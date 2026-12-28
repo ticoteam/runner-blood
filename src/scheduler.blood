@@ -165,7 +165,14 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             let stop = runner.providers.interrupt(mut t.provider)
             apply_batch(db, mut t, stop)?
         }
-        if t.interrupt_ms != 0 && now >= t.interrupt_ms + 10000 { t.outcome = "interrupted" }
+        // The update deadline already elapsed. A silent child must not
+        // consume a second full interrupt timeout. Keep the normal window
+        // while Codex can still confirm a pending steer.
+        let grace = if t.drain_capped && t.provider.state.inputs.is_empty() { 500u64 } else { 10000u64 }
+        if t.interrupt_ms != 0 && now >= t.interrupt_ms + grace {
+            close_child(mut t)
+            t.outcome = "interrupted"
+        }
         if t.admitted && !t.lease.stopped && !t.lease.lost && (now >= t.poll_ms || t.polling.handle.is_some()) {
             if t.polling.handle.is_none() { t.poll_ms = now + 1000 }
             if !t.voice.call.is_empty() { poll_call(db, port, mut t, now, mut scratch)? }
@@ -210,6 +217,11 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
         if !t.lease.lost && !t.continuation_lost && t.voice.call.is_empty() && !ephemeral(t.attempt) && t.provider.confirmed && !t.provider.session_id.is_empty() {
             db.save_session(t.bot, t.conversation, t.provider.harness, t.provider.session_id)?
             mark_acp(db, t, false)?
+        }
+        if t.drain_capped && !t.yielded {
+            // Wire diagnostic from runner-rs/src/drain.rs at c4cf6bd113.
+            let held = r#"{"kind":"diagnostic","text":"Stopped at the computer's drain time limit; this turn cannot be resumed (its harness cannot resume an interrupted turn, it ran on a fallback whose thread is not kept, or its chat keeps no session), so the run is held for review instead of queued to continue"}"#
+            record_events(db, mut t, [held], now_us())?
         }
         if t.yielded {
             let notice = if t.admitted {

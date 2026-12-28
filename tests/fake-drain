@@ -1,0 +1,55 @@
+#!/usr/bin/python3
+"""Emit partial work, read a follow-up, then stay silent even on interrupt."""
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+assert os.environ["TICO_SYNTHETIC"] == "1" and Path(".synthetic").exists()
+pi = sys.argv[1] == "pi"
+assert pi or sys.argv[1] == "claude-code"
+assert "--resume" not in sys.argv
+
+
+def send(**fields):
+    print(json.dumps(fields), flush=True)
+
+
+def mark(name):
+    with open("drain-history", "a") as stream:
+        print(name, time.monotonic(), file=stream)
+
+
+mark("process")
+first = True
+for line in sys.stdin:
+    frame = json.loads(line)
+    kind = frame["type"]
+    if pi:
+        if kind == "abort":
+            mark("interrupt")
+            continue
+        send(type="response", success=True, command=kind, id=frame["id"])
+        if kind == "clear_queue":
+            continue
+        assert kind == ("prompt" if first else "steer")
+        if first:
+            send(type="message_update", assistantMessageEvent=dict(type="text_delta", delta="partial-work"))
+        else:
+            assert frame["message"] == "Keep July."
+    else:
+        if kind == "control_request":
+            assert frame["request"]["subtype"] == "interrupt"
+            mark("interrupt")
+            continue
+        assert kind == "user"
+        if first:
+            send(type="system", subtype="init", session_id="local-a1")
+        send(type="user", uuid=frame["uuid"], message=frame["message"], isReplay=True, session_id="local-a1")
+        if first:
+            send(type="assistant", message=dict(id="partial", content=[dict(type="text", text="partial-work")]))
+        else:
+            assert "Keep July." in frame["message"]["content"][0]["text"]
+    mark("partial" if first else "read")
+    first = False

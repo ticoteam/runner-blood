@@ -358,6 +358,9 @@ priv fn bridge_ready(mut b: Bridge, mut pool: Pool, mut active: Vec<Turn>, jobs:
     if runner.lifecycle.claims_closed(b.drain, now) {
         for t in mut active {
             if !t.outcome.is_empty() || t.lease.stopped { continue }
+            if t.conversation.contains("#side:") || held_primary(t.attempt) {
+                let _ = runner.lifecycle.drain(mut b.drain, "unresumable", t.id, now)
+            }
             if t.admitted || t.uncertain_start {
                 let _ = runner.lifecycle.drain(mut b.drain, "ack", t.id, now)
             }
@@ -367,6 +370,7 @@ priv fn bridge_ready(mut b: Bridge, mut pool: Pool, mut active: Vec<Turn>, jobs:
                 t.yielded = true
                 t.text = "Handed back before starting"
             } else if action == "yielded" || action == "held" {
+                t.drain_capped = true
                 t.yielded = action == "yielded" && !ephemeral(t.attempt) && !t.conversation.contains("#side:") && !held_primary(t.attempt)
                 runner.lifecycle.interrupt(mut t.lease, "Runner draining")
             }
