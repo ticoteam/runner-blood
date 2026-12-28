@@ -2,6 +2,8 @@
 
 The [reference inventory](evidence/reference-summary.md) counts specific mapped assertions. A passing comparison run cannot certify the remaining partial behaviors. Use the links in [progress](progress.md) for earlier failures and successful checks. No live services, credentials, installations, production upgrades or releases are part of this experiment.
 
+See [the candidate results](candidate.md) for the exact revision, failed and skipped work, platform checks and measured limits.
+
 ## What the candidate must exercise
 
 * The normal runner accepts loopback claims and launches independent fake provider processes. The [ten recording comparisons](peer.md) test the peer boundary. They do not start a managed process for each recording. The separate managed suites cover claims, interruption, pressure, failed uploads, refusal, saved sessions and restart.
@@ -22,6 +24,8 @@ The [reference inventory](evidence/reference-summary.md) counts specific mapped 
 
 ## Verification procedure
 
-For a trusted push on the assigned branch, change the review identifier in `ci/review.txt` and include `[review]` in the commit subject. The standard verification workflow then runs twice for each of `blood build --dev` and `blood build --release` on independent Ubuntu x64 workers. Every functional driver and the model checks receive the corresponding binary. The native `blood test` command uses its own standard test profile in all jobs. The inventory and timing artifacts have separate names per trial. The platform workflow runs its optimized subset twice on each of Ubuntu x64, Ubuntu ARM and macOS ARM. The separate checkout jobs repeat the instrumented Git failures. The managed pressure workflow pairs healthy and delayed trials. Only the trusted repository, branch and actor can run these jobs.
+New verification launches are on hold pending an authorized Tico Cloud runner configuration. The description below records how the existing results were produced. No fallback runner is authorized during the hold.
+
+For the recorded trusted pushes on the assigned branch, a change to `ci/review.txt` and `[review]` in the commit subject selected the repeat jobs. The standard verification workflow ran twice for each of `blood build --dev` and `blood build --release` on independent Ubuntu x64 workers. Every functional driver and the model checks receive the corresponding binary. The native `blood test` command uses its own standard test profile in all jobs. The inventory and timing artifacts have separate names per trial. The platform workflow runs its optimized subset twice on each of Ubuntu x64, Ubuntu ARM and macOS ARM. The separate checkout jobs repeat the instrumented Git failures. The managed pressure workflow pairs healthy and delayed trials. Only the trusted repository, branch and actor can run these jobs.
 
 Record the exact commit and preserve all job outcomes. A failed or skipped required job prevents promotion. Do not combine green jobs from different commits or use debug results as evidence for optimized behavior. No tag, distribution binary or installation is produced.

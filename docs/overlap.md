@@ -187,3 +187,20 @@ Pi issues its initial status before the barrier and generates its own message, t
 | 7 | 4.75 | 7.97 | 4.26 | 8.25 |
 
 One trial per load. The lock and scheduler timings begin at the hub's release of the barrier, before sending the heartbeat reply. Lock sampling gaps reached 2.32 ms. First text uses peer pre-write to hub ingress. The test leaves the real synchronous group stop in place and cannot bound a blocked kernel wait.
+
+## When the first tool reply is lost
+
+[The independent reproduction at 6b41762](https://github.com/ticoteam/runner-blood/actions/runs/52379966127) follows the common pilot's [Pi cadence](https://github.com/ticoteam/runner-rust/blob/5f61bc1906bbb46967780ec11ff6326085565d52/common-pi/pi.py). All turns start together and emit 2,000 deltas each, 10 ms apart. Each peer writes four tool pairs, immediately before deltas 400, 800, 1200 and 1600. The synthetic hub stores the first batch containing a tool on each attempt and shuts down its reply direction without an HTTP response. It adds no service delay. [The test](../tests/tool_retry.py) checks byte-identical requests and keys, all intervening text, exact tool positions, local and hub rows, completion and acknowledgement.
+
+| Turns | First pair | Same request | Start p95 ms | End p95 ms | All tools p95 ms | Later pairs p95 ms | Retry p95 ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Immediate | 1/1 | 2.44 | 2.38 | 2.44 | 1.75 | 1004.91 |
+| 1 | Gated | 0/1 | 1.92 | 1008.45 | 1008.45 | 2.18 | 1006.04 |
+| 10 | Immediate | 10/10 | 16.59 | 16.55 | 15.65 | 11.79 | 1055.23 |
+| 10 | Gated | 0/10 | 25.56 | 1025.20 | 1024.43 | 26.35 | 1016.34 |
+| 30 | Immediate | 30/30 | 33.37 | 33.34 | 32.00 | 25.14 | 1015.44 |
+| 30 | Gated | 0/30 | 28.82 | 1028.96 | 1023.93 | 24.82 | 1014.05 |
+
+One round per row. Start and end measure the first pair. Tool latency starts before each peer write and ends at the first parsed receipt. Retry latency spans the first parsed receipt of a dropped request to its duplicate. With two immediate writes the hub had already stored both rows at disconnect in all 41 cases. These groupings are observations, not a scheduling guarantee or a reconstruction of the original pilot. In the gated case the peer waits for the connection shutdown before emitting the first tool end. That later event waits behind the identical retry of the unacknowledged prefix. The default one-second retry rule and event order remain unchanged.
+
+The lost-reply measurement begins before the write, so pipe blocking is included. The gate observes the hub's socket shutdown. The runner may detect it later. The 995 ms test threshold is a lower bound on the interval between receipts. At one and ten turns, p95 for each first-pair phase and the retry interval equals that phase's maximum. The cleanup probes measure when the locks were free, without proving kernel reap order or uninterrupted ownership between samples. Releasing a common barrier does not guarantee that every peer writes before teardown finishes.
