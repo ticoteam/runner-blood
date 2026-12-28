@@ -198,3 +198,5 @@ Ubuntu milliseconds. Actual infrastructure and monetary cost are unknown.
 | edit_observed_release | 5 / 5 | 0.005 (0.004–0.006) | 0.00 | 10000 (9748–10088) |
 | driver sum | 5 / 5 | 441.169 (430.637–444.668) | 32.31 (27.02–39.15) | 33052 (32980–33140) |
 | leg sum | 5 / 5 | 465.045 (450.883–474.059) | 82.33 (64.97–93.14) | 667584 (658520–702488) |
+
+The separate [serial and grouped trial](grouped.md) uses this frozen source and suite. Its results are excluded from the five-pair figures above.
