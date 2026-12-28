@@ -3,6 +3,8 @@ namespace runner.commands
 // A development model of one managed harness. The fixture supplies every
 // version, clock value and turn state. Copies are opaque numbers in this
 // process. No installer, executable, registry or tools directory is touched.
+// Doctor replays events against one tool. The live host at the end of this
+// file drives the same decisions for every tool through one shared queue.
 priv const TOOL_CHECK_S: u64 = 86400
 priv const TOOL_RETRY_S: u64 = 1800
 priv const TOOL_COLD_S: u64 = 3600
@@ -59,6 +61,9 @@ priv struct ManagedTool {
     downloads: u64 = 0
     notes: Vec<str> = []
     results: Vec<std.json.Value> = []
+    off: bool = false
+    unpinned: bool = false
+    fault: str = ""
 }
 
 priv fn plain_release(value: str) -> bool {
@@ -200,6 +205,9 @@ priv fn error_tail(message: str) -> str {
 
 priv fn tool_failed(mut t: ManagedTool, job: ToolJob, message: str) {
     let error = error_tail(message)
+    let name = t.name.clone()
+    let kind = job.kind.clone()
+    t.fault = "$name $kind failed: $error"
     if job.kind == "check" {
         // An owned machine may wake before its network does.
         t.checked = if t.owned && t.now > TOOL_CHECK_S { t.now - TOOL_CHECK_S + TOOL_RETRY_S } else { t.now }
@@ -229,6 +237,7 @@ priv fn tool_request(mut t: ManagedTool, action: str, request: str) {
     if action == "unpin" {
         t.pinned = false
         t.pin = ""
+        t.unpinned = true
         tool_result(mut t, request, "done", "$name follows the newest release again")
         return
     }
@@ -312,6 +321,14 @@ priv fn tool_switch(mut t: ManagedTool, busy: bool, quiet: u64) {
         return
     }
     if busy { return }
+    if t.off {
+        let job = copy_job(t.staged)
+        let name = t.name.clone()
+        t.staged = ToolJob {}
+        remove_copy(mut t, job.copy_id)
+        if !job.request.is_empty() { tool_result(mut t, job.request, "failed", "$name is turned off on this computer") }
+        return
+    }
     let why = switch_reason(mut t, quiet)
     if why.is_empty() { return }
     let job = copy_job(t.staged)
@@ -319,8 +336,33 @@ priv fn tool_switch(mut t: ManagedTool, busy: bool, quiet: u64) {
     tool_commit(mut t, job, why)
 }
 
+// Remove what this runner installed for a tool its owner turned off. A
+// person's own copy and any pin remain.
+priv fn tool_remove(mut t: ManagedTool) -> bool {
+    if !t.managed && t.copies.is_empty() { return false }
+    let name = t.name.clone()
+    t.managed = false
+    t.managed_version = ""
+    t.copies = []
+    t.checked = 0
+    t.latest = ""
+    t.cold_since = 0
+    t.failed = false
+    t.failed_kind = ""
+    t.failed_text = ""
+    t.tries = 0
+    t.retry_after = 0
+    t.notes.push("removed $name; it is turned off on this computer")
+    true
+}
+
 priv fn tool_next(mut t: ManagedTool) -> ToolJob {
     if t.requests.try_remove(0) is .Some(job) { return job }
+    tool_due(mut t)
+}
+
+// The work a tool needs without an owner's request.
+priv fn tool_due(mut t: ManagedTool) -> ToolJob {
     if tool_backing_off(t) || !t.staged.kind.is_empty() { return ToolJob {} }
     let source = tool_source(t)
     let exact = if t.pinned { t.pin.clone() } else { "" }
@@ -328,7 +370,7 @@ priv fn tool_next(mut t: ManagedTool) -> ToolJob {
         if t.wanted { return ToolJob { kind: "install", version: exact } }
         return ToolJob {}
     }
-    if source != "tools" { return ToolJob {} }
+    if source != "tools" || t.off { return ToolJob {} }
     let version = tool_version(t)
     if t.pinned && version != t.pin { return ToolJob { kind: "update", version: exact } }
     if !t.pinned && newer(t.latest, version) {
@@ -372,7 +414,12 @@ priv fn left_over(mut t: ManagedTool, version: str) -> u64 {
 priv fn tool_start(mut t: ManagedTool) {
     if !t.job.kind.is_empty() { return }
     let job = tool_next(mut t)
-    if job.kind.is_empty() { return }
+    tool_begin(mut t, job)
+}
+
+priv fn tool_begin(mut t: ManagedTool, next: ToolJob) {
+    if next.kind.is_empty() { return }
+    let job = copy_job(next)
     if job.kind == "check" { t.job = job; return }
     let expected = job.version.clone()
     if expected.is_empty() {
@@ -490,6 +537,19 @@ priv fn tool_rules(mut t: ManagedTool, manifest: std.json.Value, options: std.js
 
 priv fn managed_tool(manifest: std.json.Value, options: std.json.Value, installed: bool,
                      version: str, wanted: bool) -> ManagedTool {
+    let t = configured_tool(manifest, options, installed, version, wanted)
+    // The reference refuses a manifest with a malformed rule. Do not choose
+    // updates from the rules that happened to parse before it.
+    if !t.invalid.is_empty() { return t }
+    if field(options, "events") is .List(events) {
+        if events.len() > 256 { t.invalid = "too many harness events"; return t }
+        for i in 0..events.len() { tool_event(mut t, events[i]) }
+    }
+    t
+}
+
+priv fn configured_tool(manifest: std.json.Value, options: std.json.Value, installed: bool,
+                        version: str, wanted: bool) -> ManagedTool {
     let managed = installed && text(options, "source") == "tools"
     let beside = release_label(text(options, "path_version"))
     let pin = release_label(text(options, "pin"))
@@ -520,13 +580,6 @@ priv fn managed_tool(manifest: std.json.Value, options: std.json.Value, installe
         }
     }
     tool_rules(mut t, manifest, options)
-    // The reference refuses a manifest with a malformed rule. Do not choose
-    // updates from the rules that happened to parse before it.
-    if !t.invalid.is_empty() { return t }
-    if field(options, "events") is .List(events) {
-        if events.len() > 256 { t.invalid = "too many harness events"; return t }
-        for i in 0..events.len() { tool_event(mut t, events[i]) }
-    }
     t
 }
 
@@ -565,6 +618,347 @@ priv fn tool_trace(t: ManagedTool) -> std.json.Value {
     out.finish()
 }
 
+// The live development host. Every install is a timer, and its only files are
+// two JSON documents in the synthetic runner directory. One holds the
+// reference's saved sections. The other stands in for its tools directory.
+priv const HARNESS_STATE: str = "harnesses.json"
+priv const HARNESS_COPIES: str = "harness-copies.json"
+
+priv struct HarnessEntry {
+    id: str
+    tool: ManagedTool
+    needed: bool = false
+    fallback: bool = false
+    choice: Option<bool> = .None
+    delay: u64 = 0
+    errors: Vec<str> = []
+    said: u64 = 0
+}
+
+pub struct HarnessTools {
+    priv entries: Vec<HarnessEntry> = []
+    // Owner requests wait here in arrival order, across all tools.
+    priv queue: Vec<u64> = []
+    // One job runs at a time. Zero is none, otherwise the entry's place + 1.
+    priv working: u64 = 0
+    priv due: u64 = 0
+    priv loaded: bool = false
+    priv lines: Vec<str> = []
+    priv saved: str = ""
+    priv stored: str = ""
+}
+
+// None means absent. A linked, oversized or unreadable file is never replaced.
+priv fn read_harness(path: str) -> Option<str> needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(meta) {
+        if meta.kind != .File || meta.nlink != 1 || meta.len > 65536 { return .Some("") }
+        return .Some(std.sys.Fs.read_text(path) ?? "")
+    }
+    if std.sys.Fs.exists(path) ?? true { return .Some("") }
+    .None
+}
+
+priv fn store_harness(path: str, data: str) -> bool needs { std.sys.Fs } {
+    if read_harness(path) is .Some(previous) {
+        if previous.is_empty() { return false }
+        if previous == data { return true }
+    }
+    (try std.sys.Fs.write_durable(path, data, .Stable)) is .Ok(_)
+}
+
+// The reference writes fractional epoch seconds.
+priv fn saved_seconds(value: std.json.Value) -> u64 {
+    let seconds = value.as_f64() ?? 0.0
+    if seconds > 0.0 && seconds < 9000000000.0 { seconds.to_u64() } else { 0 }
+}
+
+priv fn restore_tool(mut t: ManagedTool, state: std.json.Value, id: str) {
+    let policy = field(field(state, "overrides"), id)
+    let pin = release_label(text(policy, "pin"))
+    t.pinned = text(policy, "policy") == "pinned" && !pin.is_empty()
+    t.pin = if t.pinned { pin } else { "" }
+    t.unpinned = text(policy, "policy") == "latest"
+    t.checked = if t.owned { 0 } else { saved_seconds(field(field(state, "checked"), id)) }
+    t.latest = release_label(text(field(state, "latest"), id))
+    t.cold_since = saved_seconds(field(field(state, "cold_wait"), id))
+    let failure = field(field(state, "failed"), id)
+    if !failure.is_object() { return }
+    t.failed = true
+    t.failed_at = saved_seconds(field(failure, "at"))
+    t.failed_kind = text(failure, "kind")
+    t.failed_text = error_tail(text(failure, "error"))
+    t.tries = number(failure, "tries")
+    t.retry_after = if field(failure, "retry_after").is_null() { TOOL_RETRY_S } else { saved_seconds(field(failure, "retry_after")) }
+}
+
+priv fn restore_copies(mut t: ManagedTool, row: std.json.Value) {
+    if !row.is_object() { return }
+    let version = release_label(text(row, "version"))
+    t.managed = !version.is_empty()
+    t.managed_version = version
+    t.copies = []
+    if field(row, "copies") is .List(items) {
+        for i in 0..std.num.min<u64>(items.len(), 16) {
+            t.last_copy += 1
+            t.copies.push(ToolCopy { id: t.last_copy, version: release_label(text(items[i], "version")),
+                                     whole: yes(items[i], "whole") })
+        }
+    }
+}
+
+pub fn harness_tools(config: std.json.Value) -> HarnessTools needs { std.sys.Fs } {
+    let host = HarnessTools {}
+    let fixture = field(config, "synthetic")
+    let source = field(fixture, "harnesses")
+    if !source.is_object() { return host }
+    let state = json(read_harness(HARNESS_STATE) ?? "")
+    let copies = json(read_harness(HARNESS_COPIES) ?? "")
+    for id in ["antigravity", "claude-code", "codex", "pi"] {
+        let manifest = runner.catalog.manifest(id)
+        let options = field(source, id)
+        let version = release_label(text(options, "version"))
+        let t = configured_tool(manifest, options, !version.is_empty(), version, false)
+        if t.owned { t.checked = 0 }
+        if state.is_object() { restore_tool(mut t, state, id) }
+        restore_copies(mut t, field(copies, id))
+        host.entries.push(HarnessEntry {
+            id: id.clone(), tool: t, delay: std.num.min<u64>(number(options, "delay_ms"), 60000),
+            errors: tool_strings(field(options, "errors")),
+        })
+    }
+    host
+}
+
+priv fn harness_rewant(mut host: HarnessTools) {
+    for i in 0..host.entries.len() {
+        let choice = host.entries[i].choice
+        let needed = host.entries[i].needed
+        host.entries[i].tool.wanted = needed || choice == .Some(true) ||
+            (host.entries[i].fallback && choice != .Some(false))
+        // Never before the assignments were read: a saved "off" must not
+        // remove what a bot needs.
+        host.entries[i].tool.off = host.loaded && choice == .Some(false) && !needed
+    }
+}
+
+// Harness ids of this computer's bots, and of the company's defaults.
+pub fn harness_want(mut host: HarnessTools, needed: Set<str>, defaults: Set<str>) {
+    for i in 0..host.entries.len() {
+        let id = host.entries[i].id.clone()
+        host.entries[i].needed = needed.contains(id)
+        host.entries[i].fallback = defaults.contains(id)
+    }
+    host.loaded = true
+    harness_rewant(mut host)
+}
+
+priv fn chosen(value: std.json.Value) -> bool {
+    match value {
+        .Bool(on) => on,
+        .Str(word) => !word.is_empty(),
+        .Null => false,
+        _ => value.as_f64() != .Some(0.0),
+    }
+}
+
+// Each answer replaces the owner's earlier choices. Unknown ids are ignored.
+pub fn harness_choose(mut host: HarnessTools, choices: std.json.Value) {
+    for i in 0..host.entries.len() {
+        let id = host.entries[i].id.clone()
+        host.entries[i].choice = .None
+        if choices is .Object { keys, values } {
+            for j in 0..keys.len() {
+                if keys[j] == id { host.entries[i].choice = .Some(chosen(values[j])) }
+            }
+        }
+    }
+    harness_rewant(mut host)
+}
+
+// Apply one owner's action and return its immediate answer.
+pub fn harness_request(mut host: HarnessTools, action: str, harness: str, request: str) -> (str, str) {
+    for i in 0..host.entries.len() {
+        if host.entries[i].id != harness || !host.entries[i].tool.invalid.is_empty() { continue }
+        let waiting = host.entries[i].tool.requests.len()
+        let before = host.entries[i].tool.results.len()
+        tool_request(mut host.entries[i].tool, action, request)
+        if host.entries[i].tool.requests.len() > waiting { host.queue.push(i) }
+        if host.entries[i].tool.results.try_remove(before) is .Some(row) {
+            return (text(row, "state"), text(row, "message"))
+        }
+    }
+    ("failed", "This computer does not know that harness")
+}
+
+priv fn harness_begin(mut host: HarnessTools, now: u64) {
+    if host.working != 0 { return }
+    let place: u64 = 0
+    if host.queue.try_remove(0) is .Some(i) {
+        let job = tool_next(mut host.entries[i].tool)
+        tool_begin(mut host.entries[i].tool, job)
+        place = i + 1
+    } else {
+        for i in 0..host.entries.len() {
+            if !host.entries[i].tool.invalid.is_empty() { continue }
+            let job = tool_due(mut host.entries[i].tool)
+            if job.kind.is_empty() { continue }
+            tool_begin(mut host.entries[i].tool, job)
+            place = i + 1
+            break
+        }
+    }
+    // A leftover copy or a refused release needs no worker.
+    if place == 0 || host.entries[place - 1].tool.job.kind.is_empty() { return }
+    host.working = place
+    host.due = now + host.entries[place - 1].delay
+}
+
+priv fn harness_save(mut host: HarnessTools) needs { std.sys.Fs } {
+    let overrides = std.json.object()
+    let checked = std.json.object()
+    let latest = std.json.object()
+    let failed = std.json.object()
+    let cold = std.json.object()
+    let tools = std.json.object()
+    let waits = false
+    for entry in host.entries {
+        let id = entry.id.clone()
+        if entry.tool.pinned || entry.tool.unpinned {
+            let policy = std.json.object()
+            policy.push("policy", .Str(if entry.tool.pinned { "pinned" } else { "latest" }))
+            policy.push("pin", .Str(entry.tool.pin.clone()))
+            overrides.push(id, policy.finish())
+        }
+        if entry.tool.checked != 0 { checked.push(id, std.json.Value.from_u64(entry.tool.checked)) }
+        if !entry.tool.latest.is_empty() { latest.push(id, .Str(entry.tool.latest.clone())) }
+        if entry.tool.cold_since != 0 {
+            waits = true
+            cold.push(id, std.json.Value.from_u64(entry.tool.cold_since))
+        }
+        if entry.tool.failed {
+            let failure = std.json.object()
+            failure.push("at", std.json.Value.from_u64(entry.tool.failed_at))
+            failure.push("error", .Str(entry.tool.failed_text.clone()))
+            failure.push("kind", .Str(entry.tool.failed_kind.clone()))
+            failure.push("tries", std.json.Value.from_u64(entry.tool.tries))
+            failure.push("retry_after", std.json.Value.from_u64(entry.tool.retry_after))
+            failed.push(id, failure.finish())
+        }
+        let copies: Vec<std.json.Value> = []
+        for held in entry.tool.copies {
+            let item = std.json.object()
+            item.push("version", .Str(held.version.clone()))
+            item.push("whole", .Bool(held.whole))
+            copies.push(item.finish())
+        }
+        let row = std.json.object()
+        row.push("version", .Str(entry.tool.managed_version.clone()))
+        row.push("copies", json(std.json.encode(copies)))
+        tools.push(id, row.finish())
+    }
+    let state = std.json.object()
+    state.push("overrides", overrides.finish())
+    state.push("checked", checked.finish())
+    state.push("latest", latest.finish())
+    state.push("failed", failed.finish())
+    if waits { state.push("cold_wait", cold.finish()) }
+    let data = state.finish().encode()
+    let installed = tools.finish().encode()
+    // Copies go first. A crash between the writes then leaves an installed
+    // version with an old check time, never a check time without its version.
+    if installed != host.stored && store_harness(HARNESS_COPIES, installed) { host.stored = installed }
+    if data != host.saved && store_harness(HARNESS_STATE, data) { host.saved = data }
+}
+
+// One pass of the shared worker. `busy` and `quiet_s` are keyed by harness id
+// and describe this instant: a turn that started while a download ran keeps
+// its version. True means an installed version changed.
+pub fn harness_step(mut host: HarnessTools, now: u64, wall: u64, busy: Set<str>, quiet_s: Map<str,u64>) -> bool
+    needs { std.sys.Fs } {
+    if host.entries.is_empty() { return false }
+    for i in 0..host.entries.len() { host.entries[i].tool.now = wall }
+    if host.working != 0 && now >= host.due {
+        let i = host.working - 1
+        let error = host.entries[i].errors.try_remove(0) ?? ""
+        tool_reply(mut host.entries[i].tool, error)
+        host.working = 0
+    }
+    let changed = false
+    for i in 0..host.entries.len() {
+        if !host.entries[i].tool.invalid.is_empty() { continue }
+        let id = host.entries[i].id.clone()
+        let used = busy.contains(id)
+        let before = host.entries[i].tool.managed_version.clone()
+        tool_switch(mut host.entries[i].tool, used, quiet_s.lookup(id) ?? 0)
+        if host.entries[i].tool.off && !used && host.entries[i].tool.staged.kind.is_empty() &&
+            host.entries[i].tool.job.kind.is_empty() && tool_remove(mut host.entries[i].tool) { changed = true }
+        if host.entries[i].tool.managed_version != before { changed = true }
+    }
+    harness_begin(mut host, now)
+    for i in 0..host.entries.len() {
+        while host.entries[i].said < host.entries[i].tool.notes.len() {
+            let line = host.entries[i].tool.notes[host.entries[i].said].clone()
+            host.lines.push(line)
+            host.entries[i].said += 1
+        }
+        if !host.entries[i].tool.fault.is_empty() {
+            let line = host.entries[i].tool.fault.clone()
+            host.lines.push(line)
+            host.entries[i].tool.fault = ""
+        }
+    }
+    harness_save(mut host)
+    changed
+}
+
+// Finished requests as {id, state, message}, each returned once.
+pub fn harness_results(mut host: HarnessTools) -> Vec<std.json.Value> {
+    let done: Vec<std.json.Value> = []
+    for i in 0..host.entries.len() {
+        while host.entries[i].tool.results.try_remove(0) is .Some(row) { done.push(row) }
+    }
+    done
+}
+
+pub fn harness_lines(mut host: HarnessTools) -> Vec<str> {
+    let lines = host.lines.clone()
+    host.lines = []
+    lines
+}
+
+// Work that must finish before a quiet development runner exits. A daily
+// update waiting for cold sessions can take two days and is saved instead.
+pub fn harness_pending(host: HarnessTools) -> bool {
+    if host.working != 0 || !host.queue.is_empty() { return true }
+    for entry in host.entries {
+        if !entry.tool.results.is_empty() { return true }
+        if !entry.tool.staged.kind.is_empty() && !daily_job(entry.tool.staged) { return true }
+    }
+    false
+}
+
+// The problem shown for a bot while its missing harness is being installed.
+pub fn harness_installing(host: HarnessTools, id: str) -> str {
+    for entry in host.entries {
+        if entry.id == id && entry.tool.wanted && tool_source(entry.tool).is_empty() &&
+            entry.tool.invalid.is_empty() && !tool_backing_off(entry.tool) {
+            return "${entry.tool.name} is installing"
+        }
+    }
+    ""
+}
+
+pub fn harness_rows(host: HarnessTools, runtimes: std.json.Value) -> std.json.Value {
+    let result = std.json.object()
+    for entry in host.entries {
+        let manifest = runner.catalog.manifest(entry.id)
+        let row = field(runtimes, text(manifest, "runtime"))
+        let auth = text(row, "authenticated")
+        result.push(entry.id.clone(), harness_item(manifest, entry.tool, row, auth, .Null))
+    }
+    result.finish()
+}
+
 test "broken ranges need every comparator and refuse incomplete releases" {
     assert range_contains("2.1.301", "2.1.301")
     assert !range_contains("2.1.301", "2.1.30") && !range_contains("2.1.301", "2.1.3010")
@@ -577,4 +971,44 @@ test "broken ranges need every comparator and refuse incomplete releases" {
     for bad in ["", "2.1", "~2.1.0", ">=2.1.x", "2.1.0-beta", "latest", "2..1.0"] {
         assert release_range(bad).is_empty()
     }
+}
+
+test "owner choices keep needed harnesses and remove nothing before assignments load" {
+    let host = HarnessTools {}
+    for id in ["claude-code", "codex"] {
+        let t = configured_tool(runner.catalog.manifest(id), json(r#"{"source":"tools"}"#), true, "9.0.0", false)
+        host.entries.push(HarnessEntry { id: id.clone(), tool: t })
+    }
+    harness_choose(mut host, json(r#"{"claude-code":false,"codex":false,"unknown":true}"#))
+    assert !host.entries[0].tool.off && !host.entries[1].tool.off
+    let needed: Set<str> = []
+    let defaults: Set<str> = []
+    let _ = needed.insert("claude-code")
+    let _ = defaults.insert("codex")
+    harness_want(mut host, needed, defaults)
+    assert host.entries[0].tool.wanted && !host.entries[0].tool.off
+    assert !host.entries[1].tool.wanted && host.entries[1].tool.off
+    harness_choose(mut host, json("{}"))
+    assert host.entries[1].tool.wanted && !host.entries[1].tool.off
+}
+
+test "owner requests share one queue and one worker across harnesses" {
+    let host = HarnessTools {}
+    for id in ["claude-code", "codex"] {
+        let options = json(r#"{"source":"tools","published":"9.0.1"}"#)
+        let t = configured_tool(runner.catalog.manifest(id), options, true, "9.0.0", false)
+        host.entries.push(HarnessEntry { id: id.clone(), tool: t, delay: 50 })
+    }
+    let (state, _) = harness_request(mut host, "update", "codex", "r1")
+    assert state == "queued"
+    let (again, message) = harness_request(mut host, "update", "codex", "r2")
+    assert again == "queued" && message == "An update is already waiting"
+    let (other, _) = harness_request(mut host, "update", "claude-code", "r3")
+    assert other == "queued"
+    harness_begin(mut host, 100)
+    assert host.working == 2 && host.due == 150
+    harness_begin(mut host, 101)
+    assert host.working == 2 && host.queue.len() == 1 && host.entries[0].tool.job.kind.is_empty()
+    let (missing, reason) = harness_request(mut host, "update", "unknown", "r4")
+    assert missing == "failed" && reason == "This computer does not know that harness"
 }

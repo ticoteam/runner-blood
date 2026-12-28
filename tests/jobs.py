@@ -644,7 +644,13 @@ def rewrites():
             dict(rewrite("claude"), id="non-json", source="not-json"),
         ]
         hub.pending = list(cases)
-        frames = run(dict(fixture_poll_inbox=True), *steps(450))
+        began = time.monotonic()
+        try:
+            frames = run(dict(fixture_poll_inbox=True), *steps(450))
+        finally:
+            print(f"rewrite queue elapsed_s={time.monotonic()-began:.3f} "
+                  f"claims={hub.claims} pending={len(hub.pending)} receipts={len(hub.receipts)} "
+                  f"expected={len(cases)}", flush=True)
         assert [r["id"] for r in hub.receipts] == [item["id"] for item in cases]
         failures = [i for i, row in enumerate(hub.receipts[:5]) if not isinstance(row["result"], str)]
         exits = [row["rewrite_exit"] for row in frames if row["rewrite_exit"] is not None]

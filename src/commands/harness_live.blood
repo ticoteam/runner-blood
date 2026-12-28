@@ -1,0 +1,386 @@
+namespace runner
+
+// Relays owner requests and choices for managed harnesses. Only a config with
+// a synthetic.harnesses object enables it. Each kind of request has its own
+// transfer slot, so a slow hub answer never holds back turns, heartbeats or
+// a fake download. Nothing here installs or runs an executable.
+priv const HARNESS_POLL_MS: u64 = 5000
+priv const HARNESS_BACKUP_MS: u64 = 300000
+priv const HARNESS_CONFIG_MS: u64 = 60000
+priv const HARNESS_STEP_MS: u64 = 20
+
+// A finished request is said again until the hub takes it. Its first answer
+// is progress only and is given up after a few transport failures.
+priv struct HarnessReport {
+    id: str
+    body: str
+    key: str
+    settled: bool
+    tries: u64 = 0
+    due: u64 = 0
+}
+
+priv struct HarnessHost {
+    enabled: bool
+    gateway: bool
+    tools: runner.commands.HarnessTools
+    closed: bool = false
+    started: u64 = 0
+    next_step: u64 = 0
+    // Hints received while a read is in flight ask for one more read.
+    action_wake: bool = false
+    config_wake: bool = false
+    next_poll: u64 = 0
+    next_config: u64 = 0
+    next_roster: u64 = 0
+    failures: u64 = 0
+    pause: u64 = 0
+    asked: bool = false
+    settled_config: bool = false
+    config: std.json.Value = .Null
+    roster: std.json.Value = .Null
+    fetched: u64 = 0
+    branch: bool = false
+    stale: bool = false
+    // Harness id per bot, for the "is installing" problem.
+    bots: Map<str,str> = []
+    // When a turn last used each harness.
+    used: Map<str,u64> = []
+    known: Set<str> = []
+    reports: Vec<HarnessReport> = []
+    sending: u64 = 0
+    counter: u64 = 0
+    epoch: u64 = 0
+    actions_read: Flight = Flight {}
+    config_read: Flight = Flight {}
+    roster_read: Flight = Flight {}
+    post: Flight = Flight {}
+}
+
+priv fn harness_host(config: std.json.Value) -> HarnessHost needs { std.sys.Fs } {
+    let fixture = field(config, "synthetic")
+    HarnessHost {
+        enabled: field(fixture, "harnesses").is_object(),
+        gateway: flag(fixture, "runs_gateway"),
+        tools: runner.commands.harness_tools(config),
+    }
+}
+
+priv fn harness_hints(mut host: HarnessHost, feed: Feed) {
+    if !host.enabled || host.closed { return }
+    if feed.wake.contains("harness") { host.action_wake = true }
+    if feed.wake.contains("config") { host.config_wake = true }
+}
+
+// Work that resets the idle clock. A report the hub keeps refusing stops
+// counting, so a fixture still ends.
+priv fn harness_busy(host: HarnessHost) -> bool {
+    if !host.enabled || host.closed { return false }
+    if runner.commands.harness_pending(host.tools) { return true }
+    for report in host.reports { if report.tries < 8 { return true } }
+    false
+}
+
+// A read may finish before idle exit but never resets the idle clock. The
+// first poll has to be answered or refused before a quiet runner may leave.
+priv fn harness_reading(host: HarnessHost) -> bool {
+    host.enabled && !host.closed && (!host.asked || host.actions_read.handle.is_some() ||
+        host.config_read.handle.is_some() || host.roster_read.handle.is_some())
+}
+
+priv fn harness_shutdown(mut host: HarnessHost) needs { Local } {
+    if !host.enabled || host.closed { return }
+    host.closed = true
+    abandon(mut host.actions_read)
+    abandon(mut host.config_read)
+    abandon(mut host.roster_read)
+    abandon(mut host.post)
+}
+
+priv fn harness_clip(message: str) -> str {
+    let kept = ""
+    let count: u64 = 0
+    for c in message.chars() {
+        if count == 300 { break }
+        kept.push(std.text.from_scalar(c))
+        count += 1
+    }
+    kept
+}
+
+priv fn harness_say(mut host: HarnessHost, id: str, state: str, message: str, settled: bool) {
+    host.counter += 1
+    let body = std.json.object()
+    body.push("state", .Str(state.clone()))
+    body.push("message", .Str(harness_clip(message)))
+    // A restarted runner may report the same action again with a new answer.
+    let key = "harness:$id:${host.epoch}:${host.counter}"
+    host.reports.push(HarnessReport { id: id.clone(), body: body.finish().encode(), key: key, settled: settled })
+}
+
+// Give a hub that is down time to recover before the next read.
+priv fn harness_heard(mut host: HarnessHost, status: u64, now: u64) {
+    if status == 0 || (status >= 502 && status <= 504) {
+        let wait: u64 = 1000
+        for _ in 0..std.num.min<u64>(host.failures, 5) { wait = wait * 2 }
+        host.failures += 1
+        host.pause = now + std.num.min<u64>(wait, 30000)
+    } else {
+        host.failures = 0
+        host.pause = 0
+    }
+}
+
+priv fn harness_name(config: std.json.Value, key: str) -> str {
+    let raw = string(config, key)
+    let name = raw.trim().clone()
+    if name.is_empty() { return "" }
+    runner.catalog.resolve(command_row(.Null, "harness", .Str(name)))
+}
+
+// Every harness a bot's turns may use: its own, its task model's and its
+// fallback's. Returns whether the config names any runtime at all.
+priv fn harness_uses(config: std.json.Value, mut found: Set<str>) -> bool {
+    let named = !string(config, "runtime").is_empty() || !string(config, "harness").is_empty()
+    let own = runner.catalog.resolve(config)
+    if !own.is_empty() { named = true; let _ = found.insert(own) }
+    let task = field(config, "task_model")
+    if !string(task, "model").trim().is_empty() {
+        let id = harness_name(task, "runtime")
+        if !string(task, "runtime").is_empty() { named = true }
+        if !id.is_empty() { let _ = found.insert(id) }
+    }
+    let fallback = field(config, "fallback")
+    if !string(fallback, "harness").trim().is_empty() && !string(fallback, "model").trim().is_empty() {
+        named = true
+        let id = harness_name(fallback, "harness")
+        if !id.is_empty() { let _ = found.insert(id) }
+    }
+    named
+}
+
+priv fn harness_entries(roster: std.json.Value) -> Vec<std.json.Value> {
+    if roster.is_array() { rows(roster) } else { rows(field(roster, "assignments")) }
+}
+
+priv fn harness_roster(mut host: HarnessHost, roster: std.json.Value) {
+    host.roster = roster.clone()
+    host.stale = true
+    host.branch = false
+    for entry in harness_entries(roster) {
+        if !string(field(entry, "config"), "shared_from").is_empty() { host.branch = true }
+    }
+}
+
+priv fn harness_recompute(mut host: HarnessHost) {
+    // Nothing is wanted, and nothing removed, before both reads settled.
+    if !host.stale || !host.settled_config || host.roster.is_null() { return }
+    host.stale = false
+    let needed: Set<str> = []
+    let named = false
+    host.bots = []
+    for entry in harness_entries(host.roster) {
+        if string(entry, "state") == "archived" { continue }
+        let config = field(entry, "config")
+        if harness_uses(config, mut needed) { named = true }
+        host.bots.insert(string(entry, "bot"), runner.catalog.resolve(config))
+    }
+    let defaults: Set<str> = []
+    if !named {
+        let id = harness_name(host.config, "default_runtime")
+        if !id.is_empty() { let _ = defaults.insert(id) }
+    }
+    if host.gateway {
+        let id = harness_name(host.config, "gateway_runtime")
+        if !id.is_empty() { let _ = defaults.insert(id) }
+    }
+    runner.commands.harness_want(mut host.tools, needed, defaults)
+}
+
+// The harnesses running turns hold now. A turn whose harness is not known yet
+// holds every one.
+priv fn harness_held(active: Vec<Turn>) -> Set<str> {
+    let held: Set<str> = []
+    for t in active {
+        if t.done { continue }
+        let config = field(t.attempt, "config")
+        let own = runner.catalog.resolve(config)
+        let running = runner.catalog.resolve(command_row(.Null, "harness", .Str(t.provider.harness.clone())))
+        if own.is_empty() && running.is_empty() {
+            for id in ["antigravity", "claude-code", "codex", "pi"] { let _ = held.insert(id.clone()) }
+            continue
+        }
+        if !running.is_empty() { let _ = held.insert(running) }
+        let _ = harness_uses(config, mut held)
+    }
+    held
+}
+
+priv fn harness_reads(mut host: HarnessHost, port: u64, now: u64, pushed: bool, mut scratch: std.bytes.Bytes) needs { Local } {
+    if host.config_wake && host.config_read.handle.is_none() {
+        host.config_wake = false
+        host.next_config = now
+    }
+    if host.config_read.handle.is_some() || (now >= host.next_config && now >= host.pause) {
+        if browser_http(mut host.config_read, port, "config", "", "", now, mut scratch) is .Some(r) {
+            harness_heard(mut host, r.status, now)
+            let ok = success(r) && r.body.is_object()
+            // A failed read keeps the settings of the last good one.
+            if ok { host.config = r.body.clone() }
+            if ok || !host.settled_config { host.stale = true }
+            host.settled_config = true
+            let wait = if ok && pushed && !host.branch { HARNESS_BACKUP_MS } else { HARNESS_CONFIG_MS }
+            host.next_config = now + wait
+        }
+    }
+    // A branch's assignment can change without the shared list doing so.
+    if host.roster_read.handle.is_some() || (host.branch && now >= host.next_roster && now >= host.pause) {
+        if browser_http(mut host.roster_read, port, "runners/assignments", "", "", now, mut scratch) is .Some(r) {
+            harness_heard(mut host, r.status, now)
+            if success(r) { harness_roster(mut host, r.body) }
+            host.next_roster = now + HARNESS_CONFIG_MS
+        }
+    }
+}
+
+priv fn harness_poll(mut host: HarnessHost, port: u64, now: u64, live: bool, mut scratch: std.bytes.Bytes) needs { Local } {
+    if host.action_wake && host.actions_read.handle.is_none() {
+        host.action_wake = false
+        host.next_poll = now
+    }
+    if host.actions_read.handle.is_none() && (now < host.next_poll || now < host.pause) { return }
+    let response = browser_http(mut host.actions_read, port, "runner-harness-actions", "", "", now, mut scratch)
+    let .Some(r) = response else { return }
+    host.asked = true
+    harness_heard(mut host, r.status, now)
+    if !success(r) { host.next_poll = now + HARNESS_POLL_MS; return }
+    let wait = if live { HARNESS_BACKUP_MS } else { HARNESS_POLL_MS }
+    host.next_poll = now + wait
+    // A server from before the setting sends no choices. Keep what is here.
+    let choices = field(r.body, "choices")
+    if choices.is_object() { runner.commands.harness_choose(mut host.tools, choices) }
+    for row in rows(field(r.body, "actions")) {
+        let id = string(row, "id")
+        if field(row, "id") is .Number(n) { id = n.text.clone() }
+        // The id becomes part of the report's path.
+        if !identifier(id) || !host.known.insert(id.clone()) { continue }
+        let (state, message) = runner.commands.harness_request(mut host.tools, string(row, "action"), string(row, "harness"), id)
+        let wire = if state == "queued" { "running" } else { state.clone() }
+        harness_say(mut host, id, wire, message, false)
+    }
+}
+
+// The oldest report that is due. A later answer never overtakes an earlier
+// one for the same request.
+priv fn harness_due(reports: Vec<HarnessReport>, now: u64) -> Option<u64> {
+    let waiting: Set<str> = []
+    for i in 0..reports.len() {
+        let first = waiting.insert(reports[i].id.clone())
+        if first && now >= reports[i].due { return .Some(i) }
+    }
+    .None
+}
+
+priv fn harness_post(mut host: HarnessHost, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
+    if host.post.handle.is_none() {
+        let .Some(next) = harness_due(host.reports, now) else { return }
+        host.sending = next
+    }
+    // Reports are only appended while one is in flight. Its place holds.
+    let i = host.sending
+    let id = host.reports[i].id.clone()
+    let body = host.reports[i].body.clone()
+    let key = host.reports[i].key.clone()
+    let response = browser_http(mut host.post, port, "runner-harness-actions/$id/report", body, key, now, mut scratch)
+    let .Some(r) = response else { return }
+    let accepted = r.status >= 200 && r.status < 300
+    host.reports[i].tries += 1
+    let again = !accepted && (host.reports[i].settled || (retryable(r) && host.reports[i].tries < 3))
+    if !again { let _ = host.reports.try_remove(i); return }
+    let wait: u64 = if host.reports[i].settled { 1000 } else { 250 }
+    host.reports[i].due = now + wait
+}
+
+// True when an installed version changed, so readiness is worth sending now.
+// `assignments` and `fetched` are the scheduler's last answer and its time.
+priv fn harness_tick(mut host: HarnessHost, port: u64, now: u64, assignments: std.json.Value, fetched: u64,
+                     live: bool, pushed: bool, active: Vec<Turn>, mut scratch: std.bytes.Bytes) -> bool
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !host.enabled || host.closed { return false }
+    if host.started == 0 {
+        host.started = now
+        host.epoch = (std.time.wall_ns() / 1000000).to_u64()
+    }
+    if !assignments.is_null() && fetched != host.fetched {
+        host.fetched = fetched
+        harness_roster(mut host, assignments)
+    }
+    harness_reads(mut host, port, now, pushed, mut scratch)
+    harness_recompute(mut host)
+    harness_poll(mut host, port, now, live, mut scratch)
+    let changed = false
+    if now >= host.next_step {
+        host.next_step = now + HARNESS_STEP_MS
+        // Asked here, after the reads: a turn may have started during them.
+        let held = harness_held(active)
+        let quiet: Map<str,u64> = []
+        for id in ["antigravity", "claude-code", "codex", "pi"] {
+            if held.contains(id) { host.used.insert(id.clone(), now) }
+            quiet.insert(id.clone(), (now - (host.used.lookup(id) ?? host.started)) / 1000)
+        }
+        let wall = (std.time.wall_ns() / 1000000000).to_u64()
+        changed = runner.commands.harness_step(mut host.tools, now, wall, held, quiet)
+        for row in runner.commands.harness_results(mut host.tools) {
+            harness_say(mut host, string(row, "id"), string(row, "state"), string(row, "message"), true)
+        }
+        for line in runner.commands.harness_lines(mut host.tools) { std.sys.Stdio.eprintln("Tico runner: $line") }
+    }
+    harness_post(mut host, port, now, mut scratch)
+    changed
+}
+
+// Adds the `harnesses` rows. A bot whose missing harness is on its way says
+// so in place of the PATH problem.
+priv fn harness_readiness(host: HarnessHost, ready: std.json.Value) -> std.json.Value {
+    if !host.enabled { return ready.clone() }
+    let out = command_row(ready, "harnesses", runner.commands.harness_rows(host.tools, field(ready, "runtimes")))
+    let bots = std.json.object()
+    if field(ready, "bots") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let text = runner.commands.harness_installing(host.tools, host.bots.lookup(keys[i]) ?? "")
+            let problems: Vec<std.json.Value> = []
+            let replaced = false
+            for problem in rows(field(values[i], "problems")) {
+                let missing = problem.as_str() == .Some("Runtime executable is not on PATH")
+                if missing && !text.is_empty() { problems.push(.Str(text.clone())); replaced = true }
+                else { problems.push(problem.clone()) }
+            }
+            if replaced { bots.push(keys[i], command_row(values[i], "problems", json(std.json.encode(problems)))) }
+            else { bots.push(keys[i], values[i]) }
+        }
+        return command_row(out, "bots", bots.finish())
+    }
+    out
+}
+
+test "task and fallback models need their harness only when both parts are named" {
+    let found: Set<str> = []
+    let full = json(r#"{"runtime":"claude","task_model":{"runtime":"codex","model":"m"},"fallback":{"harness":"pi","model":"m"}}"#)
+    assert harness_uses(full, mut found)
+    assert found.contains("claude-code") && found.contains("codex") && found.contains("pi")
+    let bare: Set<str> = []
+    let partial = json(r#"{"runtime":"claude","task_model":{"runtime":"codex","model":" "},"fallback":{"harness":"pi"}}"#)
+    assert harness_uses(partial, mut bare)
+    assert bare.contains("claude-code") && !bare.contains("codex") && !bare.contains("pi")
+    assert !harness_uses(json("{}"), mut bare)
+}
+
+test "a final report waits behind an unsent first answer for the same request" {
+    let reports: Vec<HarnessReport> = []
+    reports.push(HarnessReport { id: "a", body: "", key: "1", settled: false, due: 50 })
+    reports.push(HarnessReport { id: "a", body: "", key: "2", settled: true })
+    assert harness_due(reports, 10) is .None
+    reports.push(HarnessReport { id: "b", body: "", key: "3", settled: true })
+    assert harness_due(reports, 10) == .Some(2)
+    assert harness_due(reports, 50) == .Some(0)
+}

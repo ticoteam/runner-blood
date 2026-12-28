@@ -351,6 +351,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let job_poll_at: u64 = 0
     let accounts = account_host(config)
     defer account_shutdown(mut accounts)
+    let harnesses = harness_host(config)
+    defer harness_shutdown(mut harnesses)
     let disk = DiskReport {}
     let departures: Vec<runner.worktrees.Departed> = []
     let cleanup_spec = field(field(config, "synthetic"), "departed")
@@ -407,6 +409,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             screen_tick(mut screens, bridge, feed, active, at / 1000, mut scratch)
             feed.screen_wake = false
             account_hints(mut accounts, feed)
+            harness_hints(mut harnesses, feed)
             if feed.wake.contains("claim") { claim_wake(mut claims_clock, at, feed.live) }
             if feed.wake.contains("importers") { job_poll_at = 0 }
             urgent_beat = feed.urgent_heartbeat
@@ -434,19 +437,22 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             claude_sync(mut accounts.claude, active)
             if account_tick(mut accounts, port, at / 1000, mut scratch) { beat_at = 0 }
             if browser_tick(mut browsers, port, at / 1000, mut scratch) { beat_at = 0 }
+            if harness_tick(mut harnesses, port, at / 1000, negotiation.clock.snapshot, negotiation.clock.fetched,
+                            feed.live, relay_pushed(jobs), active, mut scratch) { beat_at = 0 }
         } else {
             account_shutdown(mut accounts)
             browser_shutdown(mut browsers)
+            harness_shutdown(mut harnesses)
         }
         if at >= job_poll_at {
             jobs_tick(mut jobs, port, .Null, at / 1000, bridge.closing || stop_at != 0 || !restart.since.is_empty())
             job_poll_at = at + 250000
         }
-        if !active.is_empty() || !browsers.queue.is_empty() || account_busy(accounts) || !jobs.active.is_empty() || jobs.rewrites.busy || !jobs.after.is_empty() { idle_since = at }
+        if !active.is_empty() || !browsers.queue.is_empty() || account_busy(accounts) || harness_busy(harnesses) || !jobs.active.is_empty() || jobs.rewrites.busy || !jobs.after.is_empty() { idle_since = at }
         if !recovering.is_empty() {
             replay_output(db, port, mut recovering, mut scratch)?
         }
-        if recovering.is_empty() && !bridge.closing && !account_reading(accounts) && idle_ms > 0 && at >= idle_since + idle_ms * 1000 && active.is_empty() && !outstanding(negotiation, at) { return 0 }
+        if recovering.is_empty() && !bridge.closing && !account_reading(accounts) && !harness_reading(harnesses) && idle_ms > 0 && at >= idle_since + idle_ms * 1000 && active.is_empty() && !outstanding(negotiation, at) { return 0 }
         if stop_at != 0 && active.is_empty() && !jobs.rewrites.busy && !jobs_hold_restart(jobs) && !outstanding(negotiation, at) {
             if bridge.drain.stopping && flag(field(config, "synthetic"), "observe_bridge") {
                 let running = runner.lifecycle.running_count(bridge.drain)
@@ -504,7 +510,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let summary = maintenance_readiness(runner.commands.readiness(account_config(accounts, latest_profiles, negotiation.computer_logins), assignments.body), report, mut disk, browsers.details)
                 let prepared = bridge_readiness(bridge, bot_command_readiness(summary, assignments.body))
                 let usage = usage_readiness(mut windows, prepared, config, assignments.body)
-                let ready = screen_readiness(bridge, browser_readiness(browsers, usage))
+                let ready = harness_readiness(harnesses, screen_readiness(bridge, browser_readiness(browsers, usage)))
                 if flag(field(config, "synthetic"), "observe_bridge") {
                     let _ = try std.sys.Fs.write_durable("bridge.json", bridge_snapshot(bridge), .Stable)
                 }

@@ -36,6 +36,36 @@ priv fn release_label(value: str) -> str {
     value.clone()
 }
 
+// One readiness row. Doctor and the live heartbeat share it. `row` is the
+// observed runtime and `auth` its login state, empty when not observed.
+priv fn harness_item(manifest: std.json.Value, tool: ManagedTool, row: std.json.Value, auth: str,
+                     trace: std.json.Value) -> std.json.Value {
+    let source = tool_source(tool)
+    let installed = !source.is_empty()
+    let login = if !installed { "missing" } else if auth.is_empty() { "unknown" }
+        else if auth == "rejected" { "failed" } else { auth.clone() }
+    let (state, detail) = tool_status(tool)
+    let item = std.json.object()
+    item.push("name", .Str(text(manifest, "name")))
+    item.push("runtime", .Str(text(manifest, "runtime")))
+    item.push("installed", .Bool(installed))
+    item.push("version", .Str(tool_version(tool)))
+    item.push("managed", .Bool(source == "tools"))
+    item.push("source", .Str(source.clone()))
+    item.push("pinned", .Bool(tool.pinned))
+    item.push("pin", .Str(tool.pin.clone()))
+    item.push("authenticated", .Str(login))
+    item.push("update_available", .Bool(tool_update_available(tool)))
+    item.push("latest", .Str(tool.latest.clone()))
+    item.push("wanted", .Bool(tool.wanted))
+    item.push("state", .Str(state))
+    item.push("detail", .Str(detail))
+    if !trace.is_null() { item.push("simulation", trace) }
+    if field(row, "commands").is_array() { item.push("commands", field(row, "commands")) }
+    if field(row, "goals").is_bool() { item.push("goals", field(row, "goals")) }
+    item.finish()
+}
+
 priv fn doctor_harnesses(observed: std.json.Value, runtimes: std.json.Value, fixture: std.json.Value) -> std.json.Value {
     let wanted: Set<str> = []
     if observed is .List(entries) {
@@ -47,7 +77,6 @@ priv fn doctor_harnesses(observed: std.json.Value, runtimes: std.json.Value, fix
     let result = std.json.object()
     for id in ["antigravity", "claude-code", "codex", "pi"] {
         let manifest = runner.catalog.manifest(id)
-        let name = text(manifest, "name")
         let runtime = text(manifest, "runtime")
         let row = field(runtimes, runtime)
         let options = field(field(fixture, "harnesses"), id)
@@ -58,31 +87,10 @@ priv fn doctor_harnesses(observed: std.json.Value, runtimes: std.json.Value, fix
         }
         let version = if installed { release_label(text(row, "version")) } else { "" }
         let tool = managed_tool(manifest, options, installed, version, wanted.contains(id))
-        let source = tool_source(tool)
-        installed = !source.is_empty()
-        let auth = if installed { text(row, "authenticated") } else { "missing" }
-        if installed && (!wanted.contains(id) || auth.is_empty()) { auth = "unknown" }
-        if auth == "rejected" { auth = "failed" }
-        let (state, detail) = tool_status(tool)
-        let item = std.json.object()
-        item.push("name", .Str(name))
-        item.push("runtime", .Str(runtime))
-        item.push("installed", .Bool(installed))
-        item.push("version", .Str(tool_version(tool)))
-        item.push("managed", .Bool(source == "tools"))
-        item.push("source", .Str(source.clone()))
-        item.push("pinned", .Bool(tool.pinned))
-        item.push("pin", .Str(tool.pin.clone()))
-        item.push("authenticated", .Str(auth))
-        item.push("update_available", .Bool(tool_update_available(tool)))
-        item.push("latest", .Str(tool.latest.clone()))
-        item.push("wanted", .Bool(wanted.contains(id)))
-        item.push("state", .Str(state))
-        item.push("detail", .Str(detail))
-        if field(options, "events").is_array() { item.push("simulation", tool_trace(tool)) }
-        if field(row, "commands").is_array() { item.push("commands", field(row, "commands")) }
-        if field(row, "goals").is_bool() { item.push("goals", field(row, "goals")) }
-        result.push(id.clone(), item.finish())
+        // Only an assigned runtime was observed. Another one's login is unknown.
+        let auth = if wanted.contains(id) { text(row, "authenticated") } else { "" }
+        let trace = if field(options, "events").is_array() { tool_trace(tool) } else { .Null }
+        result.push(id.clone(), harness_item(manifest, tool, row, auth, trace))
     }
     result.finish()
 }

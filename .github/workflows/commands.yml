@@ -2,7 +2,7 @@ name: Focused provider and CLI checks
 on:
   push:
     branches: [mchusma/runner-blood]
-    paths: [".github/workflows/commands.yml", "src/providers/claude*.blood", "tests/replay_controls.py", "src/browser*.blood", "src/services/mcp*.blood", "tests/capture_limits.py", "src/services/model*.blood", "src/capture.blood", "src/commands/harness*.blood", "tests/commands.py", "tests/browser_keys.py", "tests/model_endpoint.py", "tests/company_skills.py", "tests/codex_retry.py", "tests/browser.py", "tests/mcp_launch.py"]
+    paths: [".github/workflows/commands.yml", "src/providers/claude*.blood", "tests/replay_controls.py", "src/browser*.blood", "src/services/mcp*.blood", "tests/capture_limits.py", "src/services/model*.blood", "src/capture.blood", "src/commands/harness*.blood", "tests/commands.py", "tests/browser_keys.py", "tests/model_endpoint.py", "tests/company_skills.py", "tests/codex_retry.py", "tests/harness_live.py", "tests/browser.py", "tests/mcp_launch.py"]
 permissions:
   contents: read
 jobs:
@@ -33,6 +33,9 @@ jobs:
       - name: Exercise independent Codex retry deadlines and managed recovery
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py codex_retry python3 tests/codex_retry.py "$RUNNER_TEMP/runner"
+      - name: Check synthetic harness management
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py harness_live python3 tests/harness_live.py "$RUNNER_TEMP/runner"
       - name: Doctor and simulated harness versions
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py commands python3 tests/commands.py "$RUNNER_TEMP/runner"
