@@ -75,7 +75,8 @@ priv fn agy_archive(request: std.json.Value) -> std.json.Value {
     let hash = status_lower(text(metadata, "sha512"))
     if !agy_digest(hash) { return agy_rejected("sha512") }
     let prefix = "https://storage.googleapis.com/antigravity-public/antigravity-cli/$release-"
-    let .Some(relative) = std.text.strip_prefix(text(metadata, "url"), prefix) else { return agy_rejected("release_bucket") }
+    let url_text = text(metadata, "url")
+    let relative = std.text.strip_prefix(url_text, prefix) catch { _ => return agy_rejected("release_bucket") }
     let parts = relative.split("/")
     if parts.len() != 3 || !agy_digits(parts[0]) || relative != "${parts[0]}/${target.archive}" {
         return agy_rejected("archive_path")
