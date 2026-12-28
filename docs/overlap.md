@@ -84,3 +84,33 @@ individual tick counts, process memory, exits and timings.
 | 1 | 30.839 (30.812–31.127) | 0.538 (0.443–0.566) | 0.449 (0.448–0.453) | 0.063 (0.063–0.065) | 0.018 (0.018–0.029) |
 | 10 | 99.232 (95.236–105.073) | 1.257 (1.204–1.385) | 0.547 (0.542–0.555) | 0.421 (0.397–0.424) | 0.020 (0.019–0.024) |
 | 30 | 244.043 (238.986–251.068) | 3.616 (3.246–3.694) | 0.757 (0.741–1.741) | 0.924 (0.411–0.958) | 0.017 (0.010–0.021) |
+
+## Managed text gathering checkpoint
+
+[Run 52359205373](https://github.com/ticoteam/runner-blood/actions/runs/52359205373/job/161946485972) at a06bd7d used the same Pi barrier protocol on standard hosted Ubuntu 24.04 x64, AMD EPYC 9V45. The optimized runner was 5,830,520 bytes. All 15 trials reached the requested overlap. The hub accepted exactly 205 starts and 205 completions across the trials. Each child wrote three fragments. Each attempt stored two text rows with identical concatenated bytes at the hub and in SQLite. The first fragment stayed separate in every trial. The driver allows three rows if a delay separates the later fragments. These measurements include all intervening runner changes. They cannot isolate the cost of gathering.
+
+Each table gives five-trial medians and ranges. Memory is in KiB at the barrier. Hub includes the sampling driver. Tree includes the runner, adapters and children. The CPU counters use the same 10 ms ticks and independent tree total as above. See the [trial records](evidence/overlap3/) and [whole phase measurements](evidence/overlap3/resources.jsonl).
+
+| Children | Runner RSS | Child RSS sum | Hub RSS |
+|---:|---:|---:|---:|
+| 1 | 20064 (19920–20100) | 10992 (10972–10996) | 23252 (23216–23276) |
+| 10 | 20508 (20440–22448) | 109968 (109964–110000) | 23172 (22840–23336) |
+| 30 | 26416 (24484–28276) | 330004 (329908–330024) | 24036 (22840–24176) |
+
+| Children | Runner PSS | Child PSS sum | Hub PSS |
+|---:|---:|---:|---:|
+| 1 | 11948 (11870–12011) | 5272 (5269–5275) | 13065 (13022–13071) |
+| 10 | 12482 (12345–14372) | 48200 (48193–48206) | 12510 (12175–12661) |
+| 30 | 18308 (16317–20223) | 139324 (139319–139335) | 13250 (12091–13391) |
+
+| Children | Runner CPU s | Child CPU sum s | Hub CPU s | Tree CPU s |
+|---:|---:|---:|---:|---:|
+| 1 | 0.010 (0.010–0.010) | 0.010 (0.010–0.010) | 0.010 (0.010–0.011) | 0.035 (0.035–0.037) |
+| 10 | 0.060 (0.050–0.060) | 0.190 (0.170–0.200) | 0.041 (0.037–0.053) | 0.261 (0.255–0.271) |
+| 30 | 0.180 (0.170–0.180) | 0.620 (0.610–0.650) | 0.119 (0.117–0.122) | 0.822 (0.812–0.849) |
+
+| Children | Ready ms | Sampling ms | Wall s | Tree mean cores |
+|---:|---:|---:|---:|---:|
+| 1 | 51.368 (51.258–71.674) | 1.425 (1.405–1.497) | 0.475 (0.472–0.495) | 0.074 (0.073–0.077) |
+| 10 | 136.539 (116.119–432.213) | 3.849 (3.620–6.055) | 0.611 (0.594–0.913) | 0.429 (0.292–0.444) |
+| 30 | 315.830 (306.015–325.215) | 9.527 (9.335–10.019) | 0.902 (0.884–1.482) | 0.918 (0.569–0.928) |

@@ -7,6 +7,7 @@ priv const JOIN_BYTES: u64 = 16384
 
 priv struct Gather {
     seen: bool = false
+    first_read: bool = false
     due: u64 = 0
     bytes: u64 = 0
     head: std.json.Value = .Null
@@ -43,7 +44,7 @@ priv fn gather_push(mut g: Gather, mut rows: Vec<str>, raw: str, now: u64, voice
     let kind = string(event, "kind")
     let first = !g.seen
     if kind == "message" || kind == "delta" { g.seen = true }
-    if first || voice || kind != "delta" || event.get_view("voice_turn").is_some() ||
+    if (first && !g.first_read) || voice || kind != "delta" || event.get_view("voice_turn").is_some() ||
         field(event, "text").as_str().is_none() {
         gather_drain(mut g, mut rows)
         rows.push(raw.clone())
@@ -128,4 +129,25 @@ test "three adjacent eight KiB fragments take two rows even with multibyte text"
     assert g.bytes == 8192 && g.text == part
     gather_drain(mut g, mut rows)
     assert rows.len() == 2 && string(json(rows[1]), "text") == part
+}
+
+test "a ready first batch joins adjacent words and thoughts but not tools or voice" {
+    let g = Gather { first_read: true }
+    let rows: Vec<str> = []
+    for event in [r#"{"kind":"delta","text":"one "}"#,
+                  r#"{"kind":"delta","text":"two"}"#,
+                  r#"{"kind":"delta","text":"a","delta_kind":"thought"}"#,
+                  r#"{"kind":"delta","text":"b","delta_kind":"thought"}"#,
+                  r#"{"kind":"delta","text":"three"}"#,
+                  r#"{"kind":"tool","phase":"start"}"#,
+                  r#"{"kind":"delta","text":"four"}"#,
+                  r#"{"kind":"delta","text":"c","voice_turn":"v"}"#,
+                  r#"{"kind":"delta","text":"d","voice_turn":"v"}"#] {
+        gather_push(mut g, mut rows, event, 20, false)
+    }
+    let expected: Vec<str> = ["one two", "ab", "three", "", "four", "c", "d"]
+    assert rows.len() == expected.len() && g.due == 0
+    for i in 0..expected.len() { assert string(json(rows[i]), "text") == expected[i] }
+    assert string(json(rows[1]), "delta_kind") == "thought"
+    assert string(json(rows[3]), "kind") == "tool"
 }

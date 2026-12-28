@@ -159,7 +159,8 @@ def trial(n, row):
                 # Three writes per child, same barrier and payload as the
                 # frozen cohorts. A delayed child may span a gather deadline.
                 text = [e["payload"]["text"] for e in events if e["kind"] == "delta"]
-                assert text in (["done-", aid + "-ok"], ["done-", aid, "-ok"])
+                assert text in ([f"done-{aid}-ok"], ["done-" + aid, "-ok"],
+                                ["done-", aid + "-ok"], ["done-", aid, "-ok"])
                 pieces += len(text)
                 total += len(events)
         row.update(events=total, delta_rows=pieces, emitted_fragments=3*n, exact=True)

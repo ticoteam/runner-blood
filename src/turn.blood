@@ -281,6 +281,9 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
         if t.outcome.is_empty() && !t.voice.restart { t.outcome = "failed" }
         return true
     }
+    // The first read can already contain adjacent complete frames. Join
+    // these without ever waiting for the next read before the first commit.
+    t.gather.first_read = !t.gather.seen
     let bytes = scratch.view_of()
     let start: u64 = 0
     for i in 0..n.to_u64() {
@@ -292,7 +295,16 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
         if t.capture.enabled { capture_frame(mut t.capture, "in", line, now_us() / 1000) }
         let batch = receive_frame(mut t, line)
         apply_batch(db, mut t, batch)?
-        if !t.lease.lost && t.provider.reopen_prompt.is_some() { reopen_compacted(db, mut t)?; return true }
+        if !t.lease.lost && t.provider.reopen_prompt.is_some() {
+            t.gather.first_read = false
+            flush_gather(db, mut t, now_us())?
+            reopen_compacted(db, mut t)?
+            return true
+        }
+    }
+    if t.gather.first_read {
+        t.gather.first_read = false
+        flush_gather(db, mut t, now_us())?
     }
     t.partial.push_bytes(bytes[start..n.to_u64()])
     if t.partial.len() > 4000000 { t.outcome = "failed"; t.text = "Oversized provider frame" }

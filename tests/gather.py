@@ -141,8 +141,17 @@ def pi():
         (case, number), = set(re.findall(r"gather-([a-z]+)-(\d+)", row["message"]))
         peer.aid = "a" + number
         peer.send(dict(type="response", id=row["id"], command="prompt", success=True), dict(type="agent_start"))
+        if case == "burst":
+            sent = peer.send(*map(words, PIECES))
+            peer.note("burst", (peer.stored("".join(PIECES)) - sent) * 1000)
+            peer.send(*finish())
+            continue
         sent = peer.send(words(FIRST))
-        peer.note("first", (peer.stored(FIRST) - sent) * 1000)
+        peer.taken()
+        read = time.monotonic()
+        committed = peer.stored(FIRST)
+        peer.note("first", (committed - sent) * 1000)
+        peer.note("pipe", (read - sent) * 1000)
         if case == "pace":
             paced(peer)
         elif case == "large":
@@ -253,7 +262,7 @@ def timing():
         hub.handle = handle
         integration.run(hub)
         assert len(hub.completions) == ROUNDS
-        measured = {name: notes(hub, name) for name in ("first", "lone", "span", "joined", "control", "tool_at", "stream")}
+        measured = {name: notes(hub, name) for name in ("first", "pipe", "lone", "span", "joined", "control", "tool_at", "stream")}
         middle, stream_rows, spans = [], [], []
         for i in range(1, ROUNDS + 1):
             aid = f"a{i}"
@@ -292,9 +301,9 @@ def timing():
             assert 2 <= len(after) <= elapsed / EARLY + 3, ("stream rows", len(after), round(elapsed))
             stream_rows.append(len(after))
             spans += sizes[:-1]
-        delay = {name: figures(list(measured[name].values())) for name in ("first", "lone", "span", "joined", "control")}
+        delay = {name: figures(list(measured[name].values())) for name in ("first", "pipe", "lone", "span", "joined", "control")}
         hub_ms = figures([(arrived[aid] - at) * 1000 for aid, at in measured["tool_at"].items()])
-        samples = [{field: round(measured[field][f"a{i}"], 3) for field in ("first", "lone", "joined", "control")}
+        samples = [{field: round(measured[field][f"a{i}"], 3) for field in ("first", "pipe", "lone", "joined", "control")}
                    for i in range(1, ROUNDS + 1)]
         print("gather per round ms", json.dumps(samples))
         print("gather timing ms", json.dumps(dict(delay, tool_at_hub=hub_ms, stream_span=figures(spans)), sort_keys=True))
@@ -311,6 +320,17 @@ def timing():
         # Upload pacing is a separate clock. A control still bypasses it.
         assert hub_ms["best"] < LATE, "a control waited in the upload queue"
         print("PASS managed Pi first text, separate reads, bounded window and control order", flush=True)
+
+
+def burst():
+    with integration.fixture([f"gather-burst-{i}" for i in range(1, 4)], mode="resume") as hub:
+        integration.run(hub)
+        for aid in ("a1", "a2", "a3"):
+            assert hub.completions[aid]["outcome"] == "completed"
+            assert texts(delivered(hub, aid)) == ["".join(PIECES)], "first read was split"
+        observed = figures(list(notes(hub, "burst").values()))
+        print("gather first batch ms", json.dumps(observed), flush=True)
+        assert observed["best"] < PROMPT, "already available text waited for another read"
 
 
 def boundary():
@@ -430,7 +450,7 @@ def killed():
 
 
 failures = []
-for check in (timing, boundary, endings, spoken, killed):
+for check in (timing, burst, boundary, endings, spoken, killed):
     try:
         check()
     except Exception:

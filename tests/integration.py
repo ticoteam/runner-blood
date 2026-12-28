@@ -324,11 +324,20 @@ def upload_retries(delay_ms=None, *, controls=False):
         assert hub.completions["a1"]["outcome"] == "completed"
         text = [r["payload"]["text"] for r in hub.events["a1"].values() if r["kind"] == "delta"]
         expected = [f"λ{i}" for i in range(1200)]
-        assert text[0] == expected[0] and "".join(text) == "".join(expected)
+        assert "".join(text) == "".join(expected)
+        # The first read may already contain multiple complete deltas.
+        ends, at = set(), 0
+        for piece in expected:
+            at += len(piece)
+            ends.add(at)
+        at = 0
+        for row in text:
+            at += len(row)
+            assert row and at in ends and len(row.encode()) <= 16384
         if controls:
             assert text == expected
         else:
-            assert 1 < len(text) < len(expected)
+            assert 1 <= len(text) < len(expected)
         print("PASS exact UTF-8 across", len(text), "delta rows", flush=True)
         print("PASS backpressure, ambiguous upload, ordered UTF-8, upload_retry_ms",
               delay_ms if delay_ms is not None else "default", "elapsed_ms", gaps, flush=True)
