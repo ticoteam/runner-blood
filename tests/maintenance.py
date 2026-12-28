@@ -404,6 +404,102 @@ def publication(root, run, hub, db, fixture):
     assert not run("pending")["pending"]
 
 
+def publication_history(root, run, hub, db, fixture):
+    """Only a private, managed local repository can supply a content date."""
+    repo = root / "publish/demo"
+    history = repo / "history"
+    history.mkdir()
+    meta = repo / ".git"
+    committed = 1757000000
+    copied = 1800000100
+    env = {
+        "PATH": "/usr/bin:/bin", "HOME": "/dev/null", "LC_ALL": "C",
+        "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_ATTR_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_TERMINAL_PROMPT": "0",
+        "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
+        "GIT_AUTHOR_EMAIL": "fixture@example.invalid", "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+    }
+
+    def local(*args, at=committed):
+        stamp = f"@{at} +0000"
+        result = subprocess.run(
+            ["/usr/bin/git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args],
+            env=dict(env, GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp),
+            cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+        assert result.returncode == 0, (args[0], result.returncode)
+
+    local("init", "--quiet", "--template=", "--initial-branch=main")
+    trusted = ("[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n"
+               "\tbare = false\n\tlogallrefupdates = true\n")
+    (meta / "config").write_text(trusted)
+    (meta / "tico-managed").write_text("publish/demo")
+    names = ["old", "edited", "staged", "missing", "guarded", "locked", "redirected"]
+    for name in names:
+        (history / f"{name}.md").write_text(f"{name} original")
+    local("add", "--", "history")
+    local("commit", "--quiet", "-m", "Fixture reports")
+    (repo / "other.txt").write_text("Newer tree")
+    local("add", "--", "other.txt")
+    local("commit", "--quiet", "-m", "Later unrelated commit", at=committed + 9000)
+    (history / "edited.md").write_text("edited replaced")
+    (history / "staged.md").write_text("staged replacement")
+    local("add", "--", "history/staged.md")
+    (history / "new.md").write_text("untracked")
+    for path in history.iterdir():
+        os.utime(path, (copied, copied))
+    original_index = (meta / "index").read_bytes()
+    old = history / "old.md"
+    digest = hashlib.sha256(old.read_bytes()).hexdigest()
+    db.execute("INSERT INTO file_published VALUES('demo','history/old.md',?)", (digest,))
+    db.commit()
+    spoof = {f"history/{p.name}": dict(timestamp=committed - 1, sha="b" * 40,
+                                         digest=hashlib.sha256(p.read_bytes()).hexdigest())
+             for p in history.iterdir()}
+    fixture(files={"publish": ["history"]}, file_commits=spoof)
+
+    def verify(expected):
+        excluded = [f"history/{p.name}" for p in history.iterdir() if p.stem not in expected]
+        fixture(skip=excluded)
+        dates, posts = len(hub.dates), len(hub.posts)
+        assert run("scan")["scan"]["queued"] == len(expected)
+        assert len(hub.dates) == dates + 1
+        wanted = {f"history/{name}.md": stamp for name, stamp in expected.items()}
+        assert {f["path"]: f["modified"] for f in hub.dates[-1]["files"]} == wanted
+        pending = db.execute("""SELECT rel,key,modified,commit_sha FROM file_outbox
+                                JOIN file_times USING(key) WHERE phase='pending'""").fetchall()
+        assert {rel: stamp for rel, _, stamp, _ in pending} == wanted
+        assert all(key.endswith(":t") and not sha for _, key, _, sha in pending)
+        assert run("drain")["uploaded"] == len(expected)
+        uploaded = hub.posts[posts:]
+        assert {q["path"][0]: float(q["modified"][0]) for _, q, _ in uploaded} == wanted
+        for _, query, payload in uploaded:
+            assert "commit" not in query and payload == (repo / query["path"][0]).read_bytes()
+        assert run("scan")["scan"]["queued"] == 0 and len(hub.dates) == dates + 1
+        assert (meta / "index").read_bytes() == original_index
+
+    verify(dict(old=committed, edited=copied, staged=copied, new=copied))
+    old.write_text("old changed")
+    os.utime(old, (copied + 10, copied + 10))
+    verify(dict(old=copied + 10))
+    # Keep a syntactically valid ref but make its tree unavailable locally.
+    head = meta / "refs/heads/main"
+    original = head.read_bytes()
+    head.write_text("f" * 40 + "\n")
+    verify(dict(missing=copied))
+    head.write_bytes(original)
+    (meta / "config").write_text(trusted + "\tfilemode = false\n")
+    verify(dict(guarded=copied))
+    (meta / "config").write_text(trusted)
+    lock = meta / "index.lock"
+    lock.write_text("hold")
+    verify(dict(locked=copied))
+    assert lock.read_text() == "hold"
+    lock.unlink()
+    (meta / "commondir").write_text(".\n")
+    verify(dict(redirected=copied))
+    (meta / "commondir").unlink()
+
+
 def diagnostics(run, fixture, hub, db):
     db.execute("INSERT INTO attempt_stderr(attempt_id,tail) VALUES('run','synthetic tail')")
     db.executemany("INSERT INTO attempt_failed_tools(attempt_id,item_id,detail) VALUES('run',?,?)",
@@ -509,6 +605,7 @@ def main(binary):
             db = sqlite3.connect(root / "runner.sqlite")
             try:
                 publication(root, run, hub, db, fixture)
+                publication_history(root, run, hub, db, fixture)
                 diagnostics(run, fixture, hub, db)
                 diagnostic_revisions(root, run, hub, db)
                 assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)

@@ -125,8 +125,8 @@ priv fn publish_paths(root: str, fixture: std.json.Value) -> Vec<str> needs { st
     paths
 }
 
-priv fn scan_publications(db: runner.storage.Db, port: u64, bot: str, aid: str, fixture: std.json.Value) -> std.json.Value
-    needs { Local, runner.storage.SQLite, std.sys.Fs } fails { runner.storage.Error } {
+priv fn scan_publications(db: runner.storage.Db, port: u64, bot: str, aid: str, fixture: std.json.Value, periodic: bool) -> std.json.Value
+    needs { Local, runner.storage.SQLite, std.sys.Fs, std.sys.Process } fails { runner.storage.Error } {
     let root = "publish/$bot"
     let files: Vec<runner.storage.Publication> = []
     let refused: u64 = 0
@@ -134,7 +134,12 @@ priv fn scan_publications(db: runner.storage.Db, port: u64, bot: str, aid: str, 
     let dated: u64 = 0
     let skip: Set<str> = Set.new()
     for item in rows(field(fixture, "skip")) { let _ = skip.insert(item.as_str() ?? "") }
-    for rel in publish_paths(root, fixture) {
+    let paths = publish_paths(root, fixture)
+    if paths.is_empty() { return json(r#"{"queued":0,"dated":0,"refused":0}"#) }
+    let history = (try std.sys.Fs.lstat("$root/.git")) is .Ok(_)
+    let until = Local.elapsed_us() + 250000
+    for rel in paths {
+        if history && (files.len() >= 40 || (periodic && !files.is_empty() && Local.elapsed_us() >= until)) { break }
         let content: Option<Vec<u8>> = if skip.contains(rel) { .None } else { document_bytes(root, rel) }
         let .Some(data) = content else {
             let reason = if skip.contains(rel) { "excluded" } else { refused_reason(root, rel) }
@@ -147,18 +152,23 @@ priv fn scan_publications(db: runner.storage.Db, port: u64, bot: str, aid: str, 
         let key = "file:$bot:${path_hash[0..16]}:${hash[0..32]}:t"
         let stat = std.sys.Fs.lstat("$root/$rel") catch { _ => continue }
         let modified = std.json.encode(stat.modified.ns.to_f64() / 1_000_000_000.0)
-        let tracked = field(field(fixture, "file_commits"), rel)
-        let commit = ""
-        let sha = string(tracked, "sha")
-        let date = number(tracked, "timestamp", 0)
-        if valid_commit(sha) && date > 0 && date <= 9_000_000_000 && string(tracked, "digest") == hash {
-            modified = "$date"
-            commit = sha.clone()
-        }
         let file = runner.storage.Publication {
-            key, bot: bot.clone(), attempt: aid.clone(), root: root.clone(), rel: rel.clone(), digest: hash, modified, commit,
+            key, bot: bot.clone(), attempt: aid.clone(), root: root.clone(), rel: rel.clone(), digest: hash, modified,
         }
-        if !db.file_known(file)? { files.push(move file) }
+        if db.file_known(file)? { continue }
+        if history {
+            let date = runner.worktrees.publication_time(bot, rel)
+            if date > 0 { file.modified = "$date" }
+        } else {
+            let tracked = field(field(fixture, "file_commits"), rel)
+            let sha = string(tracked, "sha")
+            let date = number(tracked, "timestamp", 0)
+            if valid_commit(sha) && date > 0 && date <= 9_000_000_000 && string(tracked, "digest") == file.digest {
+                file.modified = "$date"
+                file.commit = sha.clone()
+            }
+        }
+        files.push(move file)
     }
     let start: u64 = 0
     let dating = true
