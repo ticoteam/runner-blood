@@ -1,5 +1,13 @@
 namespace runner.catalog;
 
+priv fn plan_covers(entry: std.json.Value, id: str) -> bool {
+    yes(entry, "subscribed") || !text(child(entry, "subscriptions"), runtime(id)).is_empty()
+}
+
+priv fn pi_gateway_model(entry: std.json.Value) -> bool {
+    text(child(entry, "config"), "model").starts_with("tico-")
+}
+
 // The test hub supplies a synthetic probe, never an executable path to inspect.
 priv fn observation(entry: std.json.Value, id: str) -> std.json.Value {
     let probe = child(entry, "probe")
@@ -17,6 +25,10 @@ priv fn observation(entry: std.json.Value, id: str) -> std.json.Value {
     } else if yes(probe, "rejected") || auth == "rejected" {
         auth = "rejected"
         description = "Sign-in rejected"
+    } else if id == "pi" && auth == "ready" && !pi_gateway_model(entry) && !plan_covers(entry, id) &&
+            child(entry, "bot_key").as_bool() == .Some(false) {
+        auth = "missing"
+        description = "OpenRouter API key required"
     } else if auth == "missing" || auth == "failed" {
         description = "Runtime sign-in is not ready"
     } else if auth != "ready" {
@@ -78,18 +90,23 @@ priv fn preflight(entry: std.json.Value, status: std.json.Value) -> std.json.Val
     let problems: Vec<str> = []
     let warnings: Vec<str> = []
     let auth = text(status, "authenticated")
-    let covered = yes(entry, "subscribed") || visible(child(child(entry, "subscriptions"), runtime(id)))
+    let covered = plan_covers(entry, id)
     if !present && bot != "relationship-worker" { problems.push("Missing bot repository or AGENTS.md") }
     if host.is_empty() { problems.push("No AI provider is chosen") }
     else if id.is_empty() || runtime(host) != runtime(id) { problems.push("Unsupported runtime or harness") }
     else if !yes(status, "installed") { problems.push(text(status, "detail")) }
-    else if covered && auth == "missing" {
-        auth = "ready"
+    else if covered && (auth == "missing" || auth == "rejected") {
+        // A plan unlocks the turn but does not repair a refused computer login.
+        if auth == "missing" { auth = "ready" }
     } else if !text(entry, "data_problem").is_empty() {
         problems.push(text(entry, "data_problem"))
-    } else if id == "pi" && !text(cfg, "model").starts_with("tico-") && !covered && child(entry, "bot_key").as_bool() == .Some(false) {
-        auth = "missing"
-        problems.push("OpenRouter API key required")
+    } else if id == "pi" && (auth == "ready" || auth == "missing") &&
+            (pi_gateway_model(entry) || child(entry, "bot_key").is_bool()) {
+        if pi_gateway_model(entry) || yes(entry, "bot_key") { auth = "ready" }
+        else {
+            auth = "missing"
+            problems.push("OpenRouter API key required")
+        }
     } else if auth != "ready" { problems.push(text(status, "detail")) }
     if !valid { problems.push("Configuration differs from server") }
     if (child(entry, "instruction_lines").as_u64() ?? 0) > 150 { warnings.push("AGENTS.md exceeds 150 lines") }
@@ -101,7 +118,7 @@ priv fn preflight(entry: std.json.Value, status: std.json.Value) -> std.json.Val
     result.push("repository_present", .Bool(present))
     result.push("repository_revision", .Str(text(entry, "repository_revision")))
     result.push("configuration_valid", .Bool(valid))
-    result.push("sign_in", .Str(if auth == "rejected" { "failed" } else { auth.clone() }))
+    result.push("sign_in", .Str(auth.clone()))
     result.push("ready", .Bool(problems.is_empty()))
     result.push("problems", decode(std.json.encode(problems)))
     result.push("warnings", decode(std.json.encode(warnings)))
@@ -119,6 +136,34 @@ priv fn preflight(entry: std.json.Value, status: std.json.Value) -> std.json.Val
         if request.is_object() { result.push("mail_request", request) }
     }
     result.finish()
+}
+
+priv fn wire_bot(check: std.json.Value) -> std.json.Value {
+    if text(check, "sign_in") != "rejected" { return check.clone() }
+    let projected = std.json.object()
+    if check is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "sign_in" { projected.push("sign_in", .Str("failed")) }
+            else { projected.push(keys[i], values[i]) }
+        }
+    }
+    projected.finish()
+}
+
+test "subscription coverage makes a missing login ready but preserves a rejected login" {
+    let covered = decode(r#"{"bot":"covered","config":{"runtime":"claude"},"subscriptions":{"claude":"fixture"}}"#)
+    let bare = decode(r#"{"bot":"bare","config":{"runtime":"claude"},"subscriptions":{}}"#)
+    let absent = decode(r#"{"installed":true,"authenticated":"missing","detail":"absent"}"#)
+    let denied = decode(r#"{"installed":true,"authenticated":"rejected","detail":"denied"}"#)
+    let signed = preflight(covered, absent)
+    assert yes(signed, "ready") && text(signed, "sign_in") == "ready"
+    let missing = preflight(bare, absent)
+    assert !yes(missing, "ready") && text(missing, "sign_in") == "missing"
+    let refused = preflight(covered, denied)
+    assert yes(refused, "ready") && text(refused, "sign_in") == "rejected"
+    let reported = wire_bot(refused)
+    assert yes(reported, "ready") && text(reported, "sign_in") == "failed"
+    assert !yes(preflight(bare, denied), "ready")
 }
 
 priv fn severity(row: std.json.Value) -> u64 {
@@ -143,7 +188,7 @@ pub fn readiness(assignments: std.json.Value) -> std.json.Value {
             if bot.is_empty() || seen.contains(bot) { continue }
             let id = resolve(child(entry, "config"))
             let status = observation(entry, id)
-            bots.push(bot, preflight(entry, status))
+            bots.push(bot, wire_bot(preflight(entry, status)))
             seen.push(bot)
         }
     }

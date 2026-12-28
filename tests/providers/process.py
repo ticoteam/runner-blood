@@ -110,7 +110,7 @@ def context_turns():
 context_turns()
 
 
-def missing_resume(continuation):
+def missing_resume(continuation, mode="missing"):
     with integration.fixture(["begin"]) as hub:
         original = hub.handle
 
@@ -134,20 +134,34 @@ def missing_resume(continuation):
                     ],
                 )
                 if i == 2 and continuation:
-                    attempt["continue_thread"] = session
+                    attempt["continue_thread"] = "another" if mode == "different" else session
+                    if mode == "different":
+                        attempt["config"]["compact_first"] = True
             return status, payload
 
         hub.handle = handle
         integration.run(hub)
         assert hub.completions["a1"]["text"] == "one"
-        (hub.root / "synthetic-expired").touch()
+        if mode == "missing":
+            (hub.root / "synthetic-expired").touch()
+        if mode == "refused":
+            (hub.root / "synthetic-refused").touch()
         hub.pending.append("next")
         integration.run(hub)
-        assert hub.starts["a2"] == session and len(hub.starts) == 2
+        assert len(hub.starts) == 2 and hub.starts["a2"] == ("local-a2" if mode == "different" else session)
         stages = [line.split()[1] for line in (hub.root / "synthetic-process-events").read_text().splitlines()]
         expected = ["spawn", "new", "one", "spawn", "resume"]
         if continuation:
-            assert stages == expected and hub.completions["a2"]["outcome"] == "failed"
+            if mode == "different":
+                expected = expected[:3]
+            if mode == "refused":
+                expected.append("resume")
+            assert stages == expected, stages
+            result = hub.completions["a2"]
+            assert result["outcome"] == "interrupted" and not result.get("continues")
+            assert "held for review" in result["text"]
+            with sqlite3.connect(hub.root / "runner.sqlite") as db:
+                assert db.execute("SELECT thread FROM sessions WHERE bot='fixture'").fetchall() == [(session,)]
         else:
             assert stages == expected + ["spawn", "new", "restored"]
             assert hub.completions["a2"]["text"] == "restored"
@@ -156,6 +170,8 @@ def missing_resume(continuation):
 
 missing_resume(False)
 missing_resume(True)
+missing_resume(True, "different")
+missing_resume(True, "refused")
 
 
 def claim_sequence(hub, harness, settings):

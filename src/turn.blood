@@ -4,6 +4,7 @@ priv struct Turn {
     reporting: Reporting = Reporting {}
     claimed_wall: f64 = 0.0
     start_body: str = ""
+    continuation_lost: bool = false
     failure: std.json.Value = .Null
     windows: Windows = Windows {}
     capture: Capture = Capture {}
@@ -70,6 +71,13 @@ priv fn harness(attempt: std.json.Value) -> str {
     if name == "claude" { "claude-code" } else { name }
 }
 
+priv fn interrupt_continuation(mut t: Turn) {
+    t.continuation_lost = true
+    t.outcome = "interrupted"
+    t.text = "The previous thread could not be resumed. This run is held for review to avoid repeating earlier work."
+    t.fallback_reason = ""
+}
+
 priv fn close_child(mut t: Turn) needs { Local } {
     if t.child is .Some(c) {
         let _ = Local.reap(c)
@@ -87,6 +95,11 @@ priv fn record_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: 
         if kind == "tokens" { metered(mut t, event) }
         if kind == "rate_limits" { remember_window(mut t, event); continue }
         if kind == "turn_failed" {
+            if t.provider.harness == "codex" && !string(t.attempt, "continue_thread").is_empty() &&
+                (!t.provider.confirmed || !t.provider.state.resume_failure.is_empty()) {
+                interrupt_continuation(mut t)
+                continue
+            }
             t.outcome = "failed"
             t.failure = event.clone()
             t.text = string(event, "error")
@@ -227,6 +240,13 @@ priv fn claim_turn(db: runner.storage.Db, raw: std.json.Value, replayed: bool) -
     t.claimed_wall = std.time.wall_ns().to_f64() / 1000000000.0
     t.timing.mark("claimed", stamp)
     if !source_allowed(db, attempt, previous, replayed)? {
+        if runtime == "codex" && field(attempt, "source_continuation").is_null() &&
+            identifier(string(attempt, "continue_thread")) && fork.is_empty() && !ephemeral(attempt) {
+            t.continuation_lost = true
+            t.provider.session_id = ""
+            t.provider.thread_id = "local-$id"
+            return t
+        }
         t.outcome = "failed"
         t.text = "Source session could not be confirmed"
         return t
@@ -288,7 +308,7 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     }
     if now_us() / 1000 >= t.lease.deadline_ms { return }
     let key = if t.wait_count == 0 { "started:$id" } else { "started:$id:${t.wait_count}" }
-    if runtime == "codex" && !burst_turn(t.attempt) && !held_primary(t.attempt) &&
+    if runtime == "codex" && !t.continuation_lost && !burst_turn(t.attempt) && !held_primary(t.attempt) &&
         !field(t.attempt, "start_reservation_seconds").is_null() && t.child.is_none() {
         launch_host(db, port, mut pool, mut t, stamp)?
         if t.child.is_none() || now_us() / 1000 >= t.lease.deadline_ms { return }
@@ -319,6 +339,7 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     t.poll_ms = stamp + 250
     if now_us() / 1000 >= t.lease.deadline_ms { return }
     db.phase(id, "running")?
+    if t.continuation_lost { interrupt_continuation(mut t); return }
     if burst_turn(t.attempt) && !runner.worktrees.burst_ready(string(t.attempt, "burst_repository")) {
         t.outcome = "interrupted"
         t.text = "The prepared Burst checkout is no longer available"

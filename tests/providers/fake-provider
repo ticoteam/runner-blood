@@ -84,6 +84,9 @@ def codex(frame):
         if method == "thread/resume":
             assert params["threadId"] == session and params["excludeTurns"]
             observe("resume")
+            if os.path.isfile("synthetic-refused"):
+                emit(jsonrpc="2.0", id=frame["id"], error={"message": "app server busy"})
+                return
             if os.path.isfile("synthetic-expired"):
                 emit(jsonrpc="2.0", id=frame["id"], error={"message": "thread not found"})
                 return

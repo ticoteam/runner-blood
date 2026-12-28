@@ -59,7 +59,18 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
             let _ = codex_goal(mut s, mut b)
             return
         }
-        failure(mut s, mut b, fallback(field(err, "message"), "Codex request failed"), "")
+        let reason = fallback(field(err, "message"), "Codex request failed")
+        if s.stage == "thread/resume" && !s.interrupted {
+            let missing = any_word(lower(reason), ["no rollout found", "thread not found", "no such thread", "unknown thread", "does not exist"])
+            if !missing && !s.state.resume_request.is_empty() {
+                let original = s.state.resume_request.clone()
+                s.state.resume_request = ""
+                rpc(mut s, mut b, "thread/resume", original)
+                return
+            }
+            if !missing { s.state.resume_failure = "resume_failed" }
+        }
+        failure(mut s, mut b, reason, "")
         return
     }
     let result = value(m, "result")
@@ -84,6 +95,7 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
             rpc(mut s, mut b, "thread/fork", params)
         } else if !s.session_id.is_empty() {
             params.push(",\"threadId\":${q(s.session_id)},\"excludeTurns\":true}")
+            s.state.resume_request = params.clone()
             rpc(mut s, mut b, "thread/resume", params)
         } else {
             params.push("}")
@@ -96,6 +108,7 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
             failure(mut s, mut b, "Codex did not confirm the requested thread", "")
             return
         }
+        s.state.resume_request = ""
         s.fork_from = ""
         s.thread_id = thread
         codex_send(mut s, mut b)

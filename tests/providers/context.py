@@ -104,6 +104,26 @@ def prompt_boundaries():
 
 
 def readiness_boundaries():
+    for both in (False, True):
+        entries = [dict(bot=name, config={"runtime": "pi", "model": model}, bot_key=grant)
+                   for name, model, grant in (("first", "fixture", True), ("second", "fixture", both),
+                                              ("gateway", "tico-fixture", False))]
+        status = catalog("readiness", assignments=entries)
+        assert status["runtimes"]["pi"]["authenticated"] == ("ready" if both else "missing")
+        for name, observed in status["bots"].items():
+            available = name != "second" or both
+            assert observed["ready"] == available
+            assert observed["sign_in"] == ("ready" if available else "missing")
+            assert observed["problems"] == ([] if available else ["OpenRouter API key required"])
+        assert set(status["bots"]) == {"first", "second", "gateway"}
+    for state in ("missing", "rejected"):
+        assignments = [dict(bot=bot, config={"runtime": "claude"}, probe={"authenticated": state},
+                            subscriptions={"claude": plan}) for bot, plan in (("bare", ""), ("covered", "fixture"))]
+        status = catalog("readiness", assignments=assignments)
+        assert status["runtimes"]["claude"]["authenticated"] == state
+        covered, bare = (status["bots"][bot] for bot in ("covered", "bare"))
+        assert covered["ready"] and covered["sign_in"] == ("ready" if state == "missing" else "failed")
+        assert not bare["ready"] and bare["sign_in"] == ("missing" if state == "missing" else "failed")
     for state in ("missing", "ready"):
         entry = dict(bot="fixture", config={"runtime": "antigravity"}, probe={"authenticated": state})
         bot = catalog("readiness", assignments=[entry])["bots"]["fixture"]
