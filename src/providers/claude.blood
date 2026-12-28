@@ -101,7 +101,7 @@ priv fn tool_begin(mut s: Session, mut b: Batch, block: std.json.Value, parent: 
     }
     let summary = ""
     let command = field(input, "command")
-    if !early && !name.starts_with("mcp__") {
+    if !early && name != "Skill" && !name.starts_with("mcp__") {
         let path = fallback(field(input, "file_path"), fallback(field(input, "notebook_path"), field(input, "path")))
         summary = summary_text(fallback(path, program(command)))
     }
@@ -116,7 +116,7 @@ priv fn tool_begin(mut s: Session, mut b: Batch, block: std.json.Value, parent: 
     if !update { s.state.calls.push(call.clone()) }
     let extra = ",\"summary\":${q(summary)}"
     if name == "Bash" && !command.is_empty() && s.mode != "legacy" { extra.push(shell_fields(command)) }
-    if name == "Skill" && !field(input, "skill").is_empty() {
+    if name == "Skill" && skill_name(field(input, "skill")) {
         let skill = field(input, "skill")
         extra.push(",\"skill\":${q(skill)}")
     }

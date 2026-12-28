@@ -72,7 +72,16 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
             return
         }
         if s.stage == "thread/resume" && !s.interrupted {
-            let missing = any_word(lower(reason), ["no rollout found", "thread not found", "no such thread", "unknown thread", "does not exist"])
+            let detail = lower(reason)
+            let archived = (detail.contains("session ") && detail.contains(" is archived")) || detail.contains("codex unarchive")
+            if archived && !s.state.resume_request.is_empty() && !s.session_id.is_empty() {
+                // Only the saved ID can be unarchived. A provider's error
+                // text may name a different thread or suggest a command.
+                let original = q(s.session_id)
+                rpc(mut s, mut b, "thread/unarchive", "{\"threadId\":$original}")
+                return
+            }
+            let missing = any_word(detail, ["no rollout found", "thread not found", "no such thread", "unknown thread", "does not exist"])
             if !missing && !s.state.resume_request.is_empty() {
                 let original = s.state.resume_request.clone()
                 s.state.resume_request = ""
@@ -99,6 +108,7 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
     if stage == "initialize" || stage == "skills/extraRoots/set" {
         let limit = if s.compact_at == 0 { 250000u64 } else { s.compact_at }
         let config = "\"features.memories\":false,\"model_auto_compact_token_limit\":$limit"
+        if !s.verbosity.is_empty() { config.push(",\"model_verbosity\":${q(s.verbosity)}") }
         if !s.mcp.is_empty() { config.push(",\"mcp_servers\":${s.mcp}") }
         if !s.effort.is_empty() { config.push(",\"model_reasoning_effort\":${q(s.effort)}") }
         let params = "{\"cwd\":${q(s.cwd)},$POLICY,\"sandbox\":\"danger-full-access\",\"config\":{$config}"
@@ -114,6 +124,15 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
             params.push("}")
             rpc(mut s, mut b, "thread/start", params)
         }
+    } else if stage == "thread/unarchive" {
+        let named = field(value(result, "thread"), "id")
+        if (!named.is_empty() && named != s.session_id) || s.state.resume_request.is_empty() || s.interrupted {
+            failure(mut s, mut b, "Codex did not restore the requested thread", "")
+            return
+        }
+        let params = s.state.resume_request.clone()
+        s.state.resume_request = ""
+        rpc(mut s, mut b, "thread/resume", params)
     } else if stage == "thread/start" || stage == "thread/resume" || stage == "thread/fork" {
         let thread = field(value(result, "thread"), "id")
         if thread.is_empty() || (!s.session_id.is_empty() && thread != s.session_id) ||
@@ -193,7 +212,10 @@ priv fn codex_item(mut s: Session, mut b: Batch, entry: std.json.Value, done: bo
         }
         return
     }
-    if kind == "userMessage" && parent.is_empty() && field(entry, "clientId") == s.last_input { s.state.receipt = true }
+    if kind == "userMessage" && parent.is_empty() {
+        if field(entry, "clientId") == s.last_input { s.state.receipt = true }
+        selected_skills(mut s, mut b, entry)
+    }
     let skip: Vec<str> = ["", "userMessage", "hookPrompt", "plan", "reasoning", "enteredReviewMode", "exitedReviewMode", "sleep"]
     if skip.contains(kind) { return }
     let name = kind.clone()

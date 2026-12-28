@@ -127,10 +127,11 @@ priv fn parked_tick(mut pool: Pool, mut scratch: std.bytes.Bytes, at_ms: u64) ->
 
 priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs { Local, std.sys.Fs } {
     t.provider.mcp = launch_mcp(t.attempt, t.provider.harness)
+    display_settings(mut t)
     if page_request(t.attempt) {
         if !open_page(mut t, at_ms) || !configure_window(mut t) { return }
         let settings = turn_settings(t)
-        t.child = Local.spawn(mcp_argv(argv, t.provider), t.page.path, settings, t.id)
+        t.child = Local.spawn(managed_argv(argv, t.provider), t.page.path, settings, t.id)
         return
     }
     if !configure_window(mut t) { return }
@@ -145,6 +146,8 @@ priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs {
         t.provider.harness.clone(), t.provider.model.clone(), effort, t.provider.skills.clone(),
         profile_identity(t.attempt), std.json.encode(t.provider.resident), std.json.encode(t.provider.compact_at)]
     if !t.provider.mcp.is_empty() { parts.push(t.provider.mcp.clone()) }
+    parts.push(t.provider.verbosity.clone())
+    parts.push(t.provider.claude_display.clone())
     let fingerprint = std.json.encode(parts)
     let host = runner.lifecycle.acquire(mut pool.keeper, t.provider.thread_id, t.id, fingerprint, at_ms, true)
     retire(mut pool)
@@ -173,7 +176,7 @@ priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs {
         }
     }
     t.host = .Some(host)
-    if t.child is .None { t.child = Local.spawn(mcp_argv(argv, t.provider), turn_checkout(t.attempt), settings, t.id) }
+    if t.child is .None { t.child = Local.spawn(managed_argv(argv, t.provider), turn_checkout(t.attempt), settings, t.id) }
 }
 
 priv fn park_child(mut pool: Pool, mut t: Turn, at_ms: u64) needs { Local } {

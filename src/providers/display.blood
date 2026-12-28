@@ -1,0 +1,77 @@
+namespace runner
+
+// The primary and every fallback use the bot's preferences. The synthetic
+// checkout supplies a relative memory directory inside its own guarded cwd.
+priv fn display_lower(setting: str) -> str {
+    let out = ""
+    for c in setting.chars() {
+        if c >= 'A' && c <= 'Z' { out.push(std.text.from_scalar(c + 32)) }
+        else { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+priv fn codex_verbosity(cfg: std.json.Value) -> str {
+    let out = display_lower(string(cfg, "verbosity").trim())
+    if out == "low" || out == "medium" || out == "high" { return out }
+    ""
+}
+
+priv fn claude_display(cfg: std.json.Value, memory: str) -> str {
+    let settings = std.json.object()
+    settings.push("showThinkingSummaries", .Bool(true))
+    let style = string(cfg, "output_style").trim()
+    if !style.is_empty() && display_lower(style) != "default" {
+        settings.push("outputStyle", .Str(style.clone()))
+    }
+    if !memory.is_empty() { settings.push("autoMemoryDirectory", .Str(memory.clone())) }
+    settings.finish().encode()
+}
+
+priv fn display_settings(mut t: Turn) {
+    let cfg = field(t.attempt, "config")
+    if t.provider.harness == "codex" { t.provider.verbosity = codex_verbosity(cfg) }
+    if t.provider.harness == "claude-code" {
+        let memory = if !turn_checkout(t.attempt).is_empty() && !page_request(t.attempt) && !flag(cfg, "stateless") {
+            "memory/claude"
+        } else { "" }
+        t.provider.claude_display = claude_display(cfg, memory)
+    }
+}
+
+priv fn managed_argv(argv: str, s: runner.providers.Session) -> str {
+    let result = mcp_argv(argv, s)
+    if s.harness == "claude-code" && !s.claude_display.is_empty() {
+        result.push("\n--settings\n${s.claude_display}")
+    }
+    result
+}
+
+test "display defaults and unknown values leave provider choices alone" {
+    for raw in ["{}", r#"{"output_style":null,"verbosity":null}"#, r#"{"output_style":"Default","verbosity":"loud"}"#,
+                r#"{"output_style":" ","verbosity":1}"#, r#"{"output_style":3}"#, r#"{"output_style":"deFAUlt"}"#] {
+        let cfg = json(raw)
+        assert codex_verbosity(cfg).is_empty()
+        assert claude_display(cfg, "") == r#"{"showThinkingSummaries":true}"#
+    }
+    assert codex_verbosity(json(r#"{"verbosity":"low"}"#)) == "low"
+    assert codex_verbosity(json(r#"{"verbosity":"HIGH"}"#)) == "high"
+    assert codex_verbosity(json(r#"{"verbosity":" Medium "}"#)) == "medium"
+}
+
+test "a single Claude settings argument merges optional output style and memory" {
+    for style in ["Concise", ""] {
+        for memory in ["memory/claude", ""] {
+            let cfg = command_row(.Null, "output_style", .Str(style.clone()))
+            let session = runner.providers.Session { harness: "claude-code", claude_display: claude_display(cfg, memory) }
+            let args = managed_argv("claude-code", session).split("\n")
+            assert args.len() == 3 && args[1] == "--settings"
+            let settings = json(args[2])
+            assert flag(settings, "showThinkingSummaries")
+            assert report_contains(settings, "outputStyle") == !style.is_empty()
+            assert string(settings, "outputStyle") == style
+            assert report_contains(settings, "autoMemoryDirectory") == !memory.is_empty()
+            assert string(settings, "autoMemoryDirectory") == memory
+        }
+    }
+}
