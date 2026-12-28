@@ -148,6 +148,9 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
                 t.outcome = "interrupted"
                 t.yielded = closing && !t.lease.stopped
                 t.text = "Turn returned before start"
+            } else if t.awaiting_lane {
+                blocked_preparation(port, mut t, now, can_start)
+                return false
             } else if (can_start || t.uncertain_start) && now >= t.start_at {
                 if !prepare_start(mut bridge, mut pressure, port, mut t, now) { return true }
                 if !ensure_place(port, mut t, mut scratch) { return true }
@@ -512,13 +515,14 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             reporting.active = active.len()
             active[i].reporting = reporting.clone()
             let waiting = !active[i].admitted
-            if active[i].awaiting_lane && !lane_occupied(active, i) {
+            if active[i].awaiting_lane && active[i].returning.is_empty() && active[i].outcome.is_empty() &&
+                !active[i].lease.stopped && !active[i].lease.lost && stop_at == 0 && !bridge.closing && !lane_occupied(active, i) {
                 bind_lane(db, mut active[i])?
                 load_goal_count(goal_counts, mut active[i])
             }
             let held = holds_place(active[i])
-            let allowed = !active[i].awaiting_lane && (held || starts_allowed(active[i].attempt, limit, running))
-            if waiting && allowed {
+            let allowed = held || starts_allowed(active[i].attempt, limit, running)
+            if waiting && allowed && !active[i].awaiting_lane {
                 let reminder = still_running(jobs, active[i].bot, active[i].conversation)
                 active[i].background_reminder = reminder
             }

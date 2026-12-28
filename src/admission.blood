@@ -198,6 +198,16 @@ priv fn defer_start(port: u64, mut t: Turn, reason: str, at: u64) needs { Local 
     return_place(port, mut t, reason)
 }
 
+// A lane or checkout lock may be held only briefly. Keep a claim grant
+// through the grace period, then free both seats even if the lock is still
+// held. Only ensure_place can grant the next start after a return.
+priv fn blocked_preparation(port: u64, mut t: Turn, at: u64, seat: bool) needs { Local } {
+    if t.reserved_until == 0 { return }
+    if at >= t.claimed_ms + 1500 || at >= t.reserved_until {
+        defer_start(port, mut t, "pre-start requirements", at)
+    } else if seat { t.placing = true }
+}
+
 priv fn prepare_start(mut bridge: Bridge, mut pressure: Pressure, port: u64, mut t: Turn, at: u64) -> bool
     needs { Local, std.sys.Process, std.sys.Fs } {
     if t.uncertain_start || t.reservation.handle.is_some() { return true }
@@ -213,8 +223,8 @@ priv fn prepare_start(mut bridge: Bridge, mut pressure: Pressure, port: u64, mut
     }
     if t.prepared { return browser_connected(mut t, at) }
     if bridge_conflict(bridge, t.attempt) {
-        if t.reserved_until > at { defer_start(port, mut t, "pre-start requirements", at) }
-        else { t.start_at = at + 100 }
+        t.start_at = at + 10
+        blocked_preparation(port, mut t, at, true)
         return false
     }
     t.placing = true
