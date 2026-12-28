@@ -153,6 +153,11 @@ pub fn turn_path(name: str, task: str) -> str {
 }
 
 priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    execute_checkout(action, name, task, scoped, false)?
+}
+
+priv fn execute_checkout(action: str, name: str, task: str, scoped: bool, handoff: bool) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
     if name.len() > 72 || !valid_name(name) ||
         (action != "sync" && !(action == "fetch" && task.is_empty()) && !valid_part(task, false)) {
         fail Refusal { detail: "invalid repository or task" }
@@ -322,6 +327,7 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
         if action == "cleanup" && scoped && link.session && entry_exists(retired)? {
             fail Refusal { detail: "destination already exists" }
         }
+        if handoff { save_departed(link, key)? }
         backup(path, mut link)?
         if action == "cleanup" {
             link.parking_owner = lane_owner(path)?
