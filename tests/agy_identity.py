@@ -31,6 +31,9 @@ root = Path.cwd()
 assert (root / ".synthetic").is_file()
 plan = json.loads((root / "identity-plan").read_text())
 current = None
+changes = []
+if plan["effort"]:
+    assert sys.argv[2:] == ["acp", "--gemini-dir", ".", "--app-data-dir", "antigravity-cli"]
 
 
 def send(**fields):
@@ -48,16 +51,30 @@ for raw in sys.stdin:
         offered = dict(loadSession=True) if plan["open"] == "session/load" else dict(sessionCapabilities=dict(resume={}))
         send(id=row["id"], result=dict(agentInfo=dict(version="1.5.16"), agentCapabilities=offered))
     elif method == "authenticate":
+        assert params == dict(methodId="oauth-personal")
         send(id=row["id"], result={})
     elif method in ("session/new", plan["open"]):
+        options = dict(cwd=".", mcpServers=[])
+        if method != "session/new":
+            options["sessionId"] = params["sessionId"]
+        assert params == options
         if method != "session/new" and plan["lost"]:
             send(id=row["id"], error=dict(code=-32603, message="conversation missing"))
             continue
         current = plan["new"] if method == "session/new" else params["sessionId"]
-        send(id=row["id"], result=dict(sessionId=current, configOptions=[
-            dict(id="model", currentValue="gemini-4-neon", options=[dict(value="gemini-4-neon")]),
-            dict(id="thinking_level", category="thought_level", currentValue="high")]))
+        model = dict(id="model", currentValue="gemini-4-neon",
+                     options=[dict(value="gemini-4-neon"), dict(value="gemini-4-hydrogen")])
+        effort = dict(id="thinking_level", category="thought_level", currentValue="high")
+        if plan["effort"]:
+            changes = [("model", "gemini-4-hydrogen"), ("thinking_level", plan["effort"])]
+        send(id=row["id"], result=dict(sessionId=current, configOptions=[model, effort]))
+    elif method == "session/set_config_option":
+        field, target = changes.pop(0)
+        assert params == dict(sessionId=current, configId=field, value=target)
+        (model if field == "model" else effort)["currentValue"] = target
+        send(id=row["id"], result=dict(configOptions=[model, effort]))
     elif method == "session/prompt":
+        assert not changes
         if plan["prompt"] != "refuse":
             update = dict(sessionUpdate="agent_message_chunk", messageId="m-1",
                           content=dict(type="text", text="synthetic reply"))
@@ -81,6 +98,7 @@ def step(prompt, uses, *, saved=None, new=None, lost=False, same=True):
 
 
 CASES = {
+    "effort": [step("answer", FIRST, new=FIRST, same=False), step("answer", FIRST, saved=FIRST)],
     # A restart reopens the peer's conversation under the unchanged local thread, also after either refusal.
     "restart": [
         step("answer", FIRST, new=FIRST, same=False),
@@ -129,6 +147,13 @@ def saved_rows(root):
         return []
 
 
+def pairing(root, thread):
+    with closing(sqlite3.connect((root / "runner.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute("SELECT digest FROM session_repo_rules WHERE thread=?", ("acp-conversation:" + thread,)).fetchall()
+        owed = db.execute("SELECT count(*) FROM session_repo_rules WHERE thread LIKE 'acp-history:%' AND digest='owed'").fetchone()[0]
+        return [row[0] for row in rows], owed
+
+
 def local(thread):
     try:
         value = uuid.UUID(thread)
@@ -151,20 +176,22 @@ def exercise(name, method):
             if REMOTE in json.dumps(data):
                 leaks.append(True)
             if path == "runners/assignments":
-                return 200, [dict(bot="fixture", runner_id="test", config=CONFIG)]
+                return 200, [dict(bot="fixture", runner_id="test", config=config)]
             if path.endswith("/started"):
                 at_start[path.split("/")[1]] = [row[2] for row in saved_rows(root)]
             status, body = original(path, data, key)
             if path == "jobs/claim" and body["attempt"]:
-                body["attempt"]["config"] = CONFIG
+                body["attempt"]["config"] = config
             return status, body
 
         hub.handle = handle
         thread, slot = None, None
         for number, want in enumerate(CASES[name], 1):
             aid = f"a{number}"
+            effort = ("medium", "xhigh")[number - 1] if name == "effort" else None
+            config = dict(CONFIG, model="gemini-4-hydrogen", reasoning_effort=effort) if effort else CONFIG
             (root / "identity-plan").write_text(json.dumps(dict(
-                open=method, prompt=want["prompt"], lost=want["lost"], new=want["new"])))
+                open=method, effort=effort, prompt=want["prompt"], lost=want["lost"], new=want["new"])))
             journal = root / "identity-journal"
             journal.write_text("")
             hub.pending.append("synthetic message")
@@ -184,7 +211,13 @@ def exercise(name, method):
             slot = slot or key
             output = any(row["kind"] == "delta" for row in hub.events[aid].values())
             result = hub.completions.get(aid, {})
+            remote = want["saved"] if want["prompt"] == "refuse" else want["uses"]
+            bindings, owed = pairing(root, started or "")
             checks = dict(
+                durable_binding=bindings == ([remote] if remote else []),
+                history_owed=owed == int(want["lost"] and want["prompt"] == "partial"),
+                effort_requested=sum(method_name == "session/set_config_option" for method_name, _ in calls)
+                == (2 if effort else 0),
                 runner_exited_cleanly=ran,
                 one_attempt=hub.claims == number and len(hub.completions) == number,
                 expected_outcome=result.get("outcome") == ("completed" if want["prompt"] == "answer" else "failed"),
@@ -202,6 +235,47 @@ def exercise(name, method):
             if not all(checks.values()):
                 raise Mismatch(f"step {number}: " + json.dumps(checks, sort_keys=True))
             thread = started
+
+
+def missing_pair():
+    # Model an interrupted start or an imported row without a conversation.
+    with integration.fixture(mode="resume") as hub:
+        hub.options.update(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        (hub.root / "fake-provider").write_text(PEER)
+        journal = hub.root / "identity-journal"
+        journal.write_text("")
+        (hub.root / "identity-plan").write_text(json.dumps(dict(
+            open="session/resume", prompt="answer", effort=None, lost=False, new=FIRST)))
+        original = hub.handle
+
+        def handle(path, data, key):
+            if path == "runners/assignments":
+                return 200, [dict(bot="fixture", runner_id="test", config=CONFIG)]
+            status, body = original(path, data, key)
+            if path == "jobs/claim" and body["attempt"]:
+                attempt = body["attempt"]
+                attempt["config"] = CONFIG
+                attempt["require_existing_session"] = attempt["id"] == "a2"
+            return status, body
+
+        hub.handle = handle
+        hub.pending.append("first")
+        integration.run(hub)
+        old = hub.starts["a1"]
+        assert local(old) and pairing(hub.root, old) == ([FIRST], 0)
+        with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db, db:
+            db.execute("DELETE FROM session_repo_rules WHERE thread=?", ("acp-conversation:" + old,))
+        journal.write_text("")
+        hub.pending.append("required")
+        integration.run(hub)
+        assert hub.completions["a2"]["outcome"] == "failed" and "a2" not in hub.starts
+        assert not journal.read_text() and [row[2] for row in saved_rows(hub.root)] == [old]
+        hub.pending.append("ordinary")
+        integration.run(hub)
+        fresh = hub.starts["a3"]
+        assert local(fresh) and old != fresh and pairing(hub.root, fresh) == ([FIRST], 0)
+        assert [json.loads(line)[0] for line in journal.read_text().splitlines()] == [
+            "initialize", "authenticate", "session/new", "session/prompt"]
 
 
 def main():
@@ -222,6 +296,13 @@ def main():
             print(f"FAIL {label} " + json.dumps(dict(fixture_completed=False)), flush=True)
         else:
             print(f"PASS {label}", flush=True)
+    try:
+        missing_pair()
+    except Exception:
+        print("FAIL synthetic Antigravity unpaired thread", flush=True)
+        failed = True
+    else:
+        print("PASS synthetic Antigravity unpaired thread", flush=True)
     return int(failed)
 
 
