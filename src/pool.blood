@@ -185,7 +185,9 @@ priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs {
 }
 
 priv fn park_child(mut pool: Pool, mut t: Turn, at_ms: u64) needs { Local } {
-    if burst_turn(t.attempt) || ephemeral(t.attempt) || t.outcome != "completed" || !t.provider.confirmed || t.lease.lost ||
+    if (pool.turn_homes && (flag(t.attempt, "attempt_credential_required") || !t.shell_home.is_empty() ||
+        string(turn_plan(t.attempt, usage_runtime(t.provider.harness)), "source") == "attempt")) ||
+        burst_turn(t.attempt) || ephemeral(t.attempt) || t.outcome != "completed" || !t.provider.confirmed || t.lease.lost ||
         t.provider.active || t.lease.stopped || !runner.providers.can_park(t.provider) || t.partial.len() > 0 {
         close_child(mut t)
         return

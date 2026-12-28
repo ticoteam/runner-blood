@@ -40,7 +40,7 @@ priv fn unused_homes(mut pool: Pool, turns: Vec<Turn>) needs { std.sys.Fs } {
         let path = pool.homes[i].path.clone()
         let busy = false
         for child in pool.children { if child.plan_home == path { busy = true } }
-        for t in turns { if t.plan_home == path { busy = true } }
+        for t in turns { if t.plan_home == path || t.shell_home == path { busy = true } }
         if !busy {
             if pool.homes.try_remove(i) is .Some(slot) { retire_home(slot) }
         }
@@ -56,7 +56,8 @@ priv fn materialize_plan(mut pool: Pool, mut t: Turn, host: str) -> bool needs {
     t.plan_root = ""
     let runtime = usage_runtime(host)
     let plan = turn_plan(t.attempt, runtime)
-    if plan.is_null() { return true }
+    if !prepare_shell(mut pool, mut t, runtime) { return false }
+    if plan.is_null() { return !flag(t.attempt, "attempt_credential_required") }
     let id = string(plan, "id")
     let rev = number(plan, "revision", 0)
     if !plan_identifier(id) || rev == 0 || !identifier(t.id) || !identifier(runtime) ||
@@ -67,7 +68,7 @@ priv fn materialize_plan(mut pool: Pool, mut t: Turn, host: str) -> bool needs {
     }
     if matches != 1 { return false }
     let write = rev
-    if runtime == "codex" && string(plan, "kind") == "codex_login" && string(plan, "source") != "attempt" {
+    if runtime == "codex" && string(plan, "kind") == "codex_login" && !isolated_plan(t.attempt, plan) {
         if pool.kept.lookup(id) is .Some(kept) {
             if kept.version == rev { write = kept.value }
         }
@@ -81,7 +82,7 @@ priv fn materialize_plan(mut pool: Pool, mut t: Turn, host: str) -> bool needs {
     }
     if home_owner(parent).is_empty() { return false }
     for slot in pool.homes {
-        if slot.bot != t.bot || slot.plan != id || slot.runtime != runtime { continue }
+        if slot.bot != t.bot || slot.plan != id || slot.runtime != runtime || isolated_plan(t.attempt, plan) { continue }
         let reuse = slot.path == old
         for child in pool.children {
             if child.plan_home == slot.path && !t.provider.thread_id.is_empty() &&
@@ -132,7 +133,7 @@ priv fn notice_rotation(mut pool: Pool, mut t: Turn) needs { std.sys.Fs } {
         if slot.path != t.plan_home || slot.runtime != "codex" || slot.plan != id { continue }
         let value = home_revision(slot)
         if value == 0 || value == t.written_revision { return }
-        let isolated = string(plan, "source") == "attempt"
+        let isolated = isolated_plan(t.attempt, plan)
         if !isolated {
             let kept = Revision { version: revision, value, source: t.id.clone() }
             pool.kept.insert(id.clone(), move kept)
@@ -164,5 +165,50 @@ priv fn send_rotation(mut pool: Pool, mut t: Turn, now: u64, mut scratch: std.by
         }
     }
     t.rotation = Rotation {}
+    true
+}
+
+priv fn isolated_plan(attempt: std.json.Value, plan: std.json.Value) -> bool {
+    string(plan, "source") == "attempt" || flag(attempt, "attempt_credential_required") ||
+        (string(plan, "runtime") == "codex" && field(field(attempt, "attempt_credential"), "shell").is_object())
+}
+
+// Shell access on a non-Codex turn has its own independent fixture revision.
+// Never substitute the selected payer or share a folder across attempts.
+priv fn prepare_shell(mut pool: Pool, mut t: Turn, runtime: str) -> bool needs { std.sys.Fs } {
+    let shell = field(field(t.attempt, "attempt_credential"), "shell")
+    if shell.is_null() || runtime == "codex" {
+        t.shell_home = ""
+        t.shell_root = ""
+        return true
+    }
+    let expected = turn_plan(t.attempt, "codex")
+    let rev = number(shell, "revision", 0)
+    if rev == 0 || !payer_matches(shell, expected, "codex") || !identifier(t.id) { return false }
+    let id = string(shell, "id")
+    let parent = "subscription-fixture"
+    if !(std.sys.Fs.exists(parent) ?? true) {
+        std.sys.Fs.create_dir_mode(parent, 448) catch { _ => return false }
+    }
+    if home_owner(parent).is_empty() { return false }
+    let root = std.sys.Fs.resolve(".") catch { _ => return false }
+    if root.contains("\n") || root.contains("\r") { return false }
+    let path = "$parent/shell-${t.id}-$id-$rev"
+    if !t.shell_home.is_empty() {
+        for slot in pool.homes {
+            if slot.path == path && t.shell_home == path && slot.plan == id { return home_revision(slot) == rev }
+        }
+        return false
+    }
+    if path.len() - parent.len() > 256 || (try std.sys.Fs.lstat(path)) is .Ok(_) { return false }
+    std.sys.Fs.create_dir_mode(path, 448) catch { _ => return false }
+    let owner = home_owner(path)
+    if owner.is_empty() { return false }
+    std.sys.Fs.write_durable("$path/revision.json", "$rev", .Stable) catch { _ => return false }
+    let slot = TurnHome { path: path.clone(), owner, bot: t.bot.clone(), runtime: "shell", plan: id.clone() }
+    if home_revision(slot) != rev { return false }
+    t.shell_home = path.clone()
+    t.shell_root = "$root/$path"
+    pool.homes.push(move slot)
     true
 }

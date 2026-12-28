@@ -61,6 +61,8 @@ def exercise(reference, contract, case):
             cfg["synthetic"]["account_offers"] = {"logins": {}, "refreshes": {}}
         if case in ("acp", "plans"):
             cfg["synthetic"]["account_offers"]["turn_homes"] = case == "plans"
+            if case == "plans":
+                cfg["synthetic"]["account_offers"]["claude_login"] = {}
             cfg["synthetic"]["installed"] = {"antigravity": True}
             cfg["synthetic"]["account_offers"]["logins"]["probe"] = {"accepted": True, "acp_check": True}
         path.write_text(json.dumps(cfg))
@@ -75,6 +77,8 @@ def exercise(reference, contract, case):
             hub.release.wait(8)
 
         def handle(path, data, key):
+            if path == "runner-claude-logins":
+                return 200, {}
             if path == "runner-logins":
                 return 200, {"logins": []}
             if path == "runner-subscription-refreshes":
@@ -120,7 +124,8 @@ def exercise(reference, contract, case):
             if case in ("acp", "plans"):
                 gated = gated - {"antigravity_acp_v1"}
             if case == "plans":
-                gated = gated - {"antigravity_plan_v1"}
+                gated = gated - {"antigravity_plan_v1", "model_subscription_activation_v1",
+                                  "model_subscriptions_v1", "attempt_credentials_v1", "claude_login_v1"}
             assert missing == gated and not extra
             expected = [name for name in expected if name not in gated]
             print(case, index + 1, "offers", len(observed), "missing", sorted(missing), "extra", sorted(extra),
