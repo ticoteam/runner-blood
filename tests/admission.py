@@ -125,7 +125,8 @@ def people_first():
         hub.handle = handle
         run(hub)
         assert list(hub.starts) == ["a1", "a3", "a2"]
-        assert hub.completions["a3"]["text"] == "person"
+        assert hub.completions["a3"]["outcome"] == "completed"
+        assert "human:test" in hub.completions["a3"]["text"] and hub.completions["a3"]["text"].endswith("person")
         assert hub.completions["a1"]["outcome"] == "interrupted"
 
 

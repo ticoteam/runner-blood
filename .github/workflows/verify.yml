@@ -111,14 +111,22 @@ jobs:
         id: benchmark
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py benchmark python3 tests/storage_benchmark.py "$RUNNER_TEMP/runner" --turns 1 --modes simulated accelerated --rounds 1
-      - name: Map reference contracts and test declarations
+      - name: Fetch the pinned public reference without checking out code
+        id: reference
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: |
           git init -q --bare "$RUNNER_TEMP/reference"
           git -C "$RUNNER_TEMP/reference" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+      - name: Offline pinned replay comparisons
+        id: pinned
+        if: "!cancelled() && steps.reference.outcome == 'success'"
+        run: python3 ci/meter.py pinned python3 tests/providers/pinned.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"
+      - name: Map reference contracts and test declarations
+        if: "!cancelled() && steps.reference.outcome == 'success'"
+        run: |
           python3 ci/meter.py inventory python3 tests/storage_inventory.py "$RUNNER_TEMP/reference" --out "$RUNNER_TEMP/evidence" \
             --unit '${{ steps.unit.outcome }}' --storage '${{ steps.storage.outcome }}' \
-            --models '${{ steps.models.outcome }}' --providers '${{ steps.providers.outcome }}' \
+            --pinned '${{ steps.pinned.outcome }}' --models '${{ steps.models.outcome }}' --providers '${{ steps.providers.outcome }}' \
             --lifecycle '${{ steps.lifecycle.outcome }}' --worktrees '${{ steps.worktrees.outcome }}' \
             --process '${{ steps.process.outcome }}' --maintenance '${{ steps.maintenance.outcome }}' --fallback '${{ steps.fallback.outcome }}' --services '${{ steps.services.outcome }}' \
             --accounts '${{ steps.accounts.outcome }}' --isolation '${{ steps.isolation.outcome }}' --voice '${{ steps.voice.outcome }}' --bridge '${{ steps.bridge.outcome }}' --admission '${{ steps.admission.outcome }}' --skills '${{ steps.skills.outcome }}' --botcontext '${{ steps.botcontext.outcome }}' --catalog '${{ steps.catalog.outcome }}' --jobs '${{ steps.jobs.outcome }}' --commands '${{ steps.commands.outcome }}' --benchmark '${{ steps.benchmark.outcome }}' --integration '${{ steps.integration.outcome }}'

@@ -10,6 +10,7 @@ import subprocess
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
+    "pinned": "tests/providers/pinned.py",
     "botcontext": "tests/providers/context.py",
     "skills": "tests/providers/skills.py",
     "admission": "tests/admission.py",
@@ -194,10 +195,11 @@ def inventory(args):
             evidence = CASES.get(path, {}).get(name)
             if not evidence and path in MODELS and name.startswith("fv_trace_"):
                 evidence = ("models", MODELS[path] + " observed schedule")
+            if path == "src/hosts/replay.rs" and name.endswith("_matches_its_recording"):
+                evidence = ("pinned", "Offline comparison of all ten recordings against normalized orders, frames and events")
             candidate = evidence[0] if evidence else step
             outcome = getattr(args, candidate, "unknown")
-            recording = path == "src/hosts/replay.rs" and name.endswith("_matches_its_recording")
-            verified = evidence and not ignored and not recording and outcome == "success"
+            verified = evidence and not ignored and outcome == "success"
             state = "verified" if verified else status
             note = evidence[1] if evidence else f"{gap}, no assertion-level match established"
             if name == "<unresolved>":
