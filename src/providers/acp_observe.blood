@@ -3,6 +3,10 @@ namespace runner
 priv fn acp_fixture(t: Turn) -> bool {
     if t.provider.harness != "antigravity" || !t.provider.active || t.provider.interrupted ||
         t.lease.stopped || t.lease.lost { return false }
+    acp_bound_snapshot(t)
+}
+
+priv fn acp_bound_snapshot(t: Turn) -> bool {
     let expected = string(t.attempt, "fixture_acp_steps")
     expected.len() == 36 && identifier(expected) && expected == t.provider.session_id
 }
@@ -20,15 +24,34 @@ priv fn acp_before_frame(mut t: Turn, frame: str) needs { runner.storage.SQLite 
     if (try runner.storage.acp_step(t.provider.session_id, -2)) is .Ok(mark) {
         t.provider.state.acp_log.before = mark.idx
         t.provider.state.acp_log.request = id
+        t.provider.state.acp_log.inspect_ms = t.provider.now_ms + 1000
     }
 }
 
 priv fn acp_poll_children(mut t: Turn, force: bool) needs { runner.storage.SQLite } {
+    if !force { acp_check_silence(mut t) }
     if (!force && t.provider.state.acp_children.poll_ms > t.provider.now_ms) ||
         (t.provider.state.acp_children.launched.is_empty() && !t.provider.state.acp_children.live) ||
         !acp_fixture(t) { return }
     let snapshot = runner.storage.acp_roster(t.provider.session_id) catch { _ => .Null }
     runner.providers.acp_roster_update(mut t.provider, snapshot)
+}
+
+// A silent prompt has no terminal response to trigger receive_frame. Inspect
+// only its own new terminal step at a bounded cadence. No other log condition
+// can send a retry or a continuation from this path.
+priv fn acp_check_silence(mut t: Turn) needs { runner.storage.SQLite } {
+    let mark = t.provider.state.acp_log.before
+    if mark < -1 || t.provider.now_ms < t.provider.state.acp_log.inspect_ms ||
+        t.provider.stage != "session/prompt" || !acp_fixture(t) || t.partial.len() != 0 ||
+        t.provider.state.open.len() != 1 || !t.provider.state.open.contains(t.provider.state.acp_log.request) ||
+        t.provider.state.steered || !t.provider.state.acp_work.is_empty() || t.provider.state.acp_children.live { return }
+    t.provider.state.acp_log.inspect_ms = t.provider.now_ms + 1000
+    if (try runner.storage.acp_step(t.provider.session_id, mark)) is .Ok(step) {
+        if step.failed && runner.providers.acp_broken_step(step.payload) {
+            t.provider.state.acp_log.failure = "broken"
+        }
+    }
 }
 
 priv fn receive_frame(mut t: Turn, line: str) -> runner.providers.Batch needs { runner.storage.SQLite } {

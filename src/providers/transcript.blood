@@ -9,6 +9,9 @@ priv fn refusal_key(bot: str, conversation: str, host: str, thread: str) -> str 
 
 priv fn mark_refused(db: runner.storage.Db, t: Turn) -> bool
     needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    if t.provider.harness == "antigravity" && t.provider.state.acp_log.failure == "broken" {
+        return release_broken_acp(db, t)?
+    }
     if !t.provider.began_resumed || !t.provider.confirmed || t.tools_ran || t.acted ||
         t.lease.lost || t.lease.stopped || ephemeral(t.attempt) ||
         !t.voice.call.is_empty() || !t.tried.is_empty() || !string(t.attempt, "continue_thread").is_empty() { return false }
@@ -26,8 +29,10 @@ priv fn mark_refused(db: runner.storage.Db, t: Turn) -> bool
 
 priv fn bypass_refused(db: runner.storage.Db, mut t: Turn)
     needs { runner.storage.SQLite } fails { runner.storage.Error } {
-    if !t.outcome.is_empty() || !t.tried.is_empty() || ephemeral(t.attempt) || t.provider.session_id.is_empty() ||
+    if !t.outcome.is_empty() || !t.tried.is_empty() || ephemeral(t.attempt) ||
         !string(meeting(t.attempt), "voice_call").is_empty() { return }
+    if acp_restore_pending(db, mut t)? { return }
+    if t.provider.session_id.is_empty() { return }
     let key = refusal_key(t.bot, t.conversation, t.provider.harness, t.provider.session_id)
     if db.repo_rules(key, .None)? != .Some("1") {
         // The earlier on-disk format predates scoped markers. Consult it only

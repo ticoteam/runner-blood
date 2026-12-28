@@ -1,0 +1,28 @@
+namespace runner
+
+priv fn pi_inputs_for(a: std.json.Value, asked: str, model: str) -> str {
+    let doc = json(pi_models(a, asked, 12345))
+    let provider = field(field(doc, "providers"), "tico")
+    for row in rows(field(provider, "models")) {
+        if string(row, "id") == model { return field(row, "input").encode() }
+    }
+    ""
+}
+
+test "Pi grants image input per model only for an explicit image in the capability list" {
+    let cfg = json(r#"{"gateway_inputs":{"tico-medium-1.1":["text","image","pdf"],"tico-low-fast-1.1":["text"],"tico-high-1.0":["text","image","pdf"]}}"#)
+    let ask = "tico-medium-1.1"
+    let low = "tico-low-fast-1.1"
+    assert pi_inputs_for(cfg, ask, ask) == r#"["text","image"]"#
+    assert pi_inputs_for(cfg, low, low) == r#"["text"]"#
+    assert pi_inputs_for(cfg, ask, "tico-high-1.0") == r#"["text","image"]"#
+    assert pi_inputs_for(cfg, ask, "tico-xlow-1.0") == r#"["text"]"#
+    for raw in ["null", "{}", r#"{"tico-medium-1.1":[]}"#, r#"{"tico-medium-1.1":"image"}"#] {
+        let given = command_row(.Null, "gateway_inputs", json(raw))
+        let doc = json(pi_models(given, ask, 12345))
+        let provider = field(field(doc, "providers"), "tico")
+        let models = rows(field(provider, "models"))
+        assert models.len() == 11
+        for row in models { assert field(row, "input").encode() == r#"["text"]"# }
+    }
+}

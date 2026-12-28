@@ -8,6 +8,40 @@ pub struct AcpLog {
     pub answered: bool = false,
     pub continued: bool = false,
     pub charged: bool = false,
+    pub inspect_ms: u64 = 0,
+}
+
+// Accept only the two indexed provider diagnostics. Ordinary discussion of a
+// signature, or an unrelated invalid argument, cannot discard a session.
+priv fn indexed_tail(text: str) -> str {
+    let bytes: [u8] = text
+    let n: u64 = 0
+    while n < bytes.len() && bytes[n] >= '0' && bytes[n] <= '9' { n += 1 }
+    if n == 0 { return "" }
+    text[n..].clone()
+}
+
+priv fn broken_signature(text: str) -> bool {
+    let chunks = text.split("messages.")
+    for i in 1..chunks.len() {
+        let before: [u8] = chunks[i-1]
+        if !before.is_empty() {
+            let c = before[before.len()-1]
+            if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                c == '_' || c >= 128 { continue }
+        }
+        let suffix = indexed_tail(chunks[i])
+        let content = std.text.strip_prefix(suffix, ".content.") ?? ""
+        let problem = indexed_tail(content)
+        if problem.starts_with(".thinking.signature: Field required") ||
+            problem.starts_with(": Invalid `signature` in `thinking` block") { return true }
+    }
+    false
+}
+
+pub fn acp_broken_step(text: str) -> bool {
+    let compact = text.replace("\"", "").replace(" ", "").replace("\t", "")
+    !compact.contains("reason:QUOTA_EXHAUSTED") && broken_signature(text)
 }
 
 // Only recognized provider errors can authorize another prompt. Do not
@@ -37,6 +71,7 @@ pub fn acp_observe_step(mut s: Session, text: str, answered: bool) {
     let kind = "unknown"
     let compact = text.replace("\"", "").replace(" ", "").replace("\t", "")
     if compact.contains("reason:QUOTA_EXHAUSTED") { kind = "quota" }
+    else if broken_signature(text) { kind = "broken" }
     else if step_http(text, "401") { kind = "auth" }
     else if step_http(text, "404") { kind = "missing" }
     else if step_http(text, "429") {
@@ -63,7 +98,13 @@ priv fn acp_continue(mut s: Session, mut b: Batch, stop: str) -> bool {
 priv fn acp_log_failure(mut s: Session, mut b: Batch, stop: str) -> bool {
     let kind = s.state.acp_log.failure.clone()
     if kind.is_empty() { return false }
-    if kind == "auth" {
+    if kind == "broken" {
+        // Keep this failed result out of normal thread confirmation, even
+        // when the peer emitted work before reporting the bad history.
+        s.confirmed = false
+        s.state.resume_failure = "transcript_refused"
+        failure(mut s, mut b, "Antigravity's saved conversation can no longer be sent to the model. The next message starts a new Antigravity conversation with this thread's context", "")
+    } else if kind == "auth" {
         failure(mut s, mut b, "Antigravity stopped this turn: HTTP 401 UNAUTHENTICATED", "")
     } else if kind == "missing" {
         let hint = if s.state.acp_log.answered || s.state.acp_log.continued { "" }
@@ -90,6 +131,19 @@ priv fn acp_log_failure(mut s: Session, mut b: Batch, stop: str) -> bool {
         failure(mut s, mut b, "Antigravity stopped this turn because of an error", "")
     }
     true
+}
+
+test "only indexed thinking signature errors release the ACP conversation" {
+    assert acp_broken_step("messages.1.content.0.thinking.signature: Field required")
+    assert acp_broken_step("Error 400: messages.230.content.10: Invalid `signature` in `thinking` block")
+    for text in ["notmessages.1.content.0.thinking.signature: Field required",
+                 "messages..content.0.thinking.signature: Field required",
+                 "messages.1.content..thinking.signature: Field required",
+                 "messages.1.content.0.signature: Field required",
+                 "messages.1.content.0.thinking.signature: wrong",
+                 "messages.1.content.0.thinking.signature: Field required reason:QUOTA_EXHAUSTED"] {
+        assert !acp_broken_step(text)
+    }
 }
 
 priv fn acp_charge(mut s: Session, mut b: Batch) {

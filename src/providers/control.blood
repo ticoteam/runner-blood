@@ -75,6 +75,13 @@ pub fn tick(mut s: Session, now_ms: u64) -> Batch {
     s.now_ms = now_ms
     let b = Batch {}
     if !s.active { return b }
+    if s.harness == "antigravity" && s.stage == "session/prompt" && !s.interrupted &&
+        s.state.acp_log.failure == "broken" && s.state.open.len() == 1 {
+        b.terminate = true
+        acp_charge(mut s, mut b)
+        let _ = acp_log_failure(mut s, mut b, "")
+        return b
+    }
     if s.state.pausing_goal && now_ms >= s.deadline {
         clear_stuck_goal(mut s, mut b)
         return b
