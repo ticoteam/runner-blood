@@ -76,6 +76,7 @@ priv fn interrupt_active(mut s: Session, voice: bool) -> Batch {
         s.pending = s.serial
         b.frames.push("{\"type\":\"clear_queue\",\"id\":\"${s.serial}\"}")
     } else if s.harness == "antigravity" && (s.stage == "session/prompt" || s.stage == "session/holding") {
+        s.deadline = s.now_ms + 15000
         b.frames.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${q(acp_id(s))}}}")
         if s.stage == "session/holding" { acp_release(mut s, mut b) }
     } else if s.harness == "codex" && !s.turn_id.is_empty() &&

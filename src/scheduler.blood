@@ -186,6 +186,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
         // while Codex can still confirm a pending steer.
         let grace = if t.drain_capped && t.provider.state.inputs.is_empty() { 500u64 }
             else if t.provider.harness == "claude-code" && !t.drain_capped { 20000u64 }
+            else if t.provider.harness == "antigravity" && !t.drain_capped { 15000u64 }
             else { 10000u64 }
         if t.interrupt_ms != 0 && now >= t.interrupt_ms + grace {
             close_child(mut t)
@@ -481,6 +482,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             let limit: u64 = 12000000
             for t in active {
                 if t.provider.harness == "claude-code" && !t.drain_capped { limit = 22000000 }
+                if t.provider.harness == "antigravity" && !t.drain_capped && limit < 17000000 { limit = 17000000 }
             }
             if at >= stop_at + limit { return 1 }
         }

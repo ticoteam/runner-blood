@@ -273,7 +273,13 @@ priv fn acp_finish(mut s: Session, mut b: Batch, result: std.json.Value) {
         s.state.reply.push(notes)
     }
     if !result.is_object() { failure(mut s, mut b, "Antigravity answered the prompt with no result", "") }
-    else if s.interrupted || stop == "cancelled" { complete(mut s, mut b, "interrupted", "") }
+    else if s.interrupted || stop == "cancelled" {
+        acp_note_cancel(mut s, stop)
+        // A cancelled answer to the sole prompt can establish a new
+        // conversation even if no text was sent before the stop.
+        if s.state.acp_cancelled { acp_commit(mut s, mut b) }
+        complete(mut s, mut b, "interrupted", "")
+    }
     else if acp_log_failure(mut s, mut b, stop) { return }
     else if stop == "refusal" || !s.state.acp_notice.is_empty() {
         s.state.rate_limited = true

@@ -2,7 +2,7 @@ name: Mixed heartbeat compatibility
 on:
   push:
     branches: [mchusma/runner-blood]
-    paths: ['.github/workflows/heartbeat.yml', 'src/heartbeat_fields.blood', 'src/readiness_rows.blood', 'src/negotiation.blood', 'src/worktrees/inspection.blood', 'tests/worktrees.py', 'src/worktrees/scratch.blood', 'src/worktrees/checkout.blood', 'ci/late_edit.py', 'tests/reclaim_late.py', 'src/worktrees/reclaim.blood', 'ci/checkout_grace.py', 'tests/checkout_grace.py', 'tests/cutoff.py', 'tests/fake-cutoff', 'tests/turn_poll.py', 'tests/lease_output.py', 'src/providers/claude*.blood', 'tests/sessions.py', 'tests/reply_links.py', 'src/catalog/links.blood', 'src/catalog/synthetic_billing.blood', 'src/spend.blood', 'tests/admission.py', 'src/admission.blood', 'tests/keeper_process.py', 'tests/agy_identity.py', 'tests/receipt_changes.py', 'tests/capture_limits.py', 'tests/pi_lifecycle.py', 'tests/browser_endpoint.py', 'tests/replay_controls.py', 'tests/session_copies.py', 'tests/codex_login.py', 'tests/events_catchup.py', 'tests/lane_priority.py', 'tests/plan_rotation.py', 'tests/claude_login.py', 'tests/agy_plan.py', 'tests/account_fence.py', 'tests/low_sessions.py', 'tests/events_reconnect.py', 'tests/departed_managed.py', 'tests/reclaim.py', 'tests/departed_data.py', 'tests/departed.py', 'tests/merge_keep.py', 'tests/release_session.py', 'tests/codex_resume.py', 'tests/session_save.py', 'tests/side_session.py', 'tests/agent_rules.py', 'tests/codex_kept.py', 'tests/preparation.py', 'tests/fallback_guard.py', 'tests/receipt.py', 'tests/returned.py', 'tests/perf.py', 'src/perf*.blood', 'tests/acp_errors.py', 'tests/drain_poll.py', 'tests/heartbeat_floor.py', 'tests/claude_progress.py', 'src/providers/codex_context.blood', 'tests/codex_context.py']
+    paths: ['.github/workflows/heartbeat.yml', 'src/heartbeat_fields.blood', 'src/readiness_rows.blood', 'src/negotiation.blood', 'src/worktrees/inspection.blood', 'tests/worktrees.py', 'src/worktrees/scratch.blood', 'src/worktrees/checkout.blood', 'ci/late_edit.py', 'tests/reclaim_late.py', 'src/worktrees/reclaim.blood', 'ci/checkout_grace.py', 'tests/checkout_grace.py', 'tests/cutoff.py', 'tests/fake-cutoff', 'tests/turn_poll.py', 'tests/lease_output.py', 'src/providers/claude*.blood', 'tests/sessions.py', 'tests/reply_links.py', 'src/catalog/links.blood', 'src/catalog/synthetic_billing.blood', 'src/spend.blood', 'tests/admission.py', 'src/admission.blood', 'tests/agy_cancel.py', 'tests/keeper_process.py', 'tests/agy_identity.py', 'tests/receipt_changes.py', 'tests/capture_limits.py', 'tests/pi_lifecycle.py', 'tests/browser_endpoint.py', 'tests/replay_controls.py', 'tests/session_copies.py', 'tests/codex_login.py', 'tests/events_catchup.py', 'tests/lane_priority.py', 'tests/plan_rotation.py', 'tests/claude_login.py', 'tests/agy_plan.py', 'tests/account_fence.py', 'tests/low_sessions.py', 'tests/events_reconnect.py', 'tests/departed_managed.py', 'tests/reclaim.py', 'tests/departed_data.py', 'tests/departed.py', 'tests/merge_keep.py', 'tests/release_session.py', 'tests/codex_resume.py', 'tests/session_save.py', 'tests/side_session.py', 'tests/agent_rules.py', 'tests/codex_kept.py', 'tests/preparation.py', 'tests/fallback_guard.py', 'tests/receipt.py', 'tests/returned.py', 'tests/perf.py', 'src/perf*.blood', 'tests/acp_errors.py', 'tests/drain_poll.py', 'tests/heartbeat_floor.py', 'tests/claude_progress.py', 'src/providers/codex_context.blood', 'tests/codex_context.py']
 permissions:
   contents: read
 jobs:
@@ -18,6 +18,12 @@ jobs:
         run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
       - name: Check native tests before the focused regressions
         run: python3 ci/meter.py unit blood test
+      - name: Confirm Antigravity cancellation before keeping a stopped turn
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py agy_cancel python3 tests/agy_cancel.py "$RUNNER_TEMP/runner"
+      - name: Verify local Antigravity threads and remote conversation identity
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py agy_identity python3 tests/agy_identity.py "$RUNNER_TEMP/runner"
       - name: Observe process group locks across keeper replacement and eviction
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py keeper_process python3 tests/keeper_process.py "$RUNNER_TEMP/runner"
@@ -30,9 +36,6 @@ jobs:
       - name: Check fake Codex refresh, usage windows and model catalog paging
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py codex_login python3 tests/codex_login.py "$RUNNER_TEMP/runner"
-      - name: Verify local Antigravity threads and remote conversation identity
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py agy_identity python3 tests/agy_identity.py "$RUNNER_TEMP/runner"
       - name: Verify resident replay, strict process controls and a managed Pi abort
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py replay_controls python3 tests/replay_controls.py "$RUNNER_TEMP/runner"
