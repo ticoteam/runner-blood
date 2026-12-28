@@ -65,13 +65,35 @@ def until(name):
 
 
 def ask():
+    tool = dict(toolCallId="t9")
+    if case != "untitled":
+        tool["title"] = "Push the branch"
     send(id="late-ask", method="session/request_permission", params=dict(
-        sessionId=current, toolCall=dict(toolCallId="t9", title="Push the branch"),
+        sessionId=current, toolCall=tool,
         options=[dict(optionId="allow", kind="allow_once", name="Allow")]))
 
 
 def late():
     until("go")
+    if case in ("untitled", "declined", "held", "ask_first", "speaking", "disabled_next"):
+        if case in ("held", "declined", "disabled_next"):
+            say("Tests passed.")
+            update("usage_update", used=2)
+        ask()
+        if case == "ask_first":
+            say("Pushing now.")
+        if case == "speaking":
+            say("Pushing now.")
+            while not (root / "woken").exists():
+                say(".")
+                time.sleep(0.08)
+        until("woken")
+        if case == "ask_first":
+            say(" Pushed.")
+        if case == "declined":
+            until("answered")
+        (root / "spoken").touch()
+        return
     if case == "burst":
         import fcntl
         import struct
@@ -114,7 +136,11 @@ for raw in sys.stdin:
     row = json.loads(raw)
     if "method" not in row:
         if row.get("id") == "late-ask":
-            note("answer", row["result"]["outcome"]["outcome"])
+            outcome = row["result"]["outcome"]
+            if outcome["outcome"] == "selected":
+                assert outcome["optionId"] == "allow"
+            note("answer", outcome["outcome"], (root / "second-claimed").exists(), (root / "woken").exists())
+            (root / "answered").touch()
         continue
     if "id" not in row:
         continue
@@ -160,8 +186,14 @@ class Mismatch(Exception):
     """Carries named booleans only."""
 
 
+PERMISSIONS = ("held", "declined", "untitled", "ask_first", "speaking", "disabled_next")
+
+
 def exercise(case):
-    reply, wakes, peers = CASES[case]
+    deferred = case in PERMISSIONS
+    reply, wakes, peers = CASES.get(case, ("two", 1, 1))
+    if case == "ask_first":
+        reply = "Pushed.\n\ntwo"
     with integration.fixture(["first"], mode="resume") as hub:
         root = hub.root
         (root / "fake-provider").write_text(PEER)
@@ -169,7 +201,10 @@ def exercise(case):
         journal = root / "wake-journal"
         journal.touch()
         settings = root / "runner.json"
-        settings.write_text(json.dumps({**json.loads(settings.read_text()), "idle_exit_ms": 8000}))
+        options = json.loads(settings.read_text())
+        if deferred:
+            options.setdefault("synthetic", {})["defer_acp_permissions"] = True
+        settings.write_text(json.dumps({**options, "idle_exit_ms": 4100 if deferred else 8000}))
         # Tracebacks from the runner, the peer and the hub can name temporary paths.
         hub.options.update(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         hub.handle_error = lambda *_: hub.errors.append("request")
@@ -200,8 +235,10 @@ def exercise(case):
                     queue("two")
                     return 503, dict(code="busy")
                 accepted.append(data)
+                if deferred and (root / "answered").exists():
+                    leaks.append(True)
                 (root / "woken").touch()
-                return 200, dict(woke=True)
+                return 200, dict(woke=case != "declined")
             if path == "jobs/claim" and (root / "spoken").exists():
                 if case == "burst" and "two" not in queued:
                     import time
@@ -212,7 +249,10 @@ def exercise(case):
                 queue("two")
             status, body = original(path, data, key)
             if path == "jobs/claim" and body["attempt"]:
-                body["attempt"].update(config=CONFIG, fixture_acp_wakes=case != "off")
+                if body["attempt"]["id"] == "a2":
+                    (root / "second-claimed").touch()
+                enabled = case != "off" and (case != "disabled_next" or body["attempt"]["id"] == "a1")
+                body["attempt"].update(config=CONFIG, fixture_acp_wakes=enabled)
             if path == "attempts/a1/complete":
                 (root / "go").touch()
             if path == "attempts/a2/complete":
@@ -236,7 +276,31 @@ def exercise(case):
         seen = rows()
         answers = [row[2] for row in seen if row[1] == "answer"]
         opens = [row[1] for row in seen if row[1] in ("session/new", "session/resume")]
+        expected_wake = dict(text="Tests passed.", asked=[])
+        expected_answers = ["cancelled"] if case in ("after", "off", "burst") else []
+        ordered = True
+        text_ok = True
+        if deferred:
+            expected_wake["asked"] = ["an action it gave no name" if case == "untitled" else "Push the branch"]
+            if case == "untitled":
+                expected_wake["text"] = ""
+            if case == "ask_first":
+                expected_wake["text"] = "Pushing now."
+            if case == "speaking":
+                text = accepted[0]["text"] if accepted else ""
+                text_ok = text.startswith("Pushing now.") and len(text) > 15
+                expected_wake["text"] = text
+                # Chunks sent while the wake travels can prefix the next answer.
+                actual = final("a2") or ""
+                text_ok &= actual.lstrip(".") in ("two", "\n\ntwo")
+                reply = actual
+            expected_answers = ["cancelled" if case in ("declined", "disabled_next") else "selected"]
+            order = [row[1] for row in seen if row[1] in ("session/prompt", "answer")]
+            ordered = order == ["session/prompt", "answer", "session/prompt", "session/prompt"]
+            ordered &= [row[3:] for row in seen if row[1] == "answer"] == [[case != "declined", True]]
         checks = dict(
+            answer_after_wake_and_before_prompt=ordered,
+            speaking_did_not_delay_wake=text_ok,
             runner_exited_cleanly=ran,
             three_turns_completed=[hub.completions.get(f"a{n}", {}).get("outcome") for n in (1, 2, 3)]
             == ["completed"] * 3,
@@ -244,11 +308,11 @@ def exercise(case):
             next_reply_starts_with_late_text=final("a2") == reply,
             next_stream_matches_reply=streamed("a2") == reply,
             later_turn_does_not_repeat_it=final("a3") == streamed("a3") == "three",
-            wakes_accepted=accepted == [dict(text="Tests passed.", asked=[])] * wakes,
+            wakes_accepted=accepted == [expected_wake] * wakes,
             one_wake_request=len(set(posts)) == wakes
             and all(post[:2] == ("attempts/a1/late-reply", "late-reply:a1") for post in posts),
             refused_wake_was_retried=case != "sending" or len(posts) >= 2,
-            late_permission_refused=answers == (["cancelled"] if case in ("after", "off", "burst") else []),
+            permission_decision=answers == expected_answers,
             pending_at_claim=case != "burst" or any(row[1] == "queued" and row[2] > 65536 for row in seen),
             final_event=[row["payload"]["text"] for row in hub.events["a2"].values()
                          if row["kind"] == "message" and row["payload"].get("final")] == [reply],
@@ -263,7 +327,7 @@ def exercise(case):
 
 def main():
     failed = False
-    for case in CASES:
+    for case in (*PERMISSIONS, *CASES):
         label = f"synthetic Antigravity late text {case}"
         if case == "burst" and sys.platform != "linux":
             print("SKIP Linux pipe sizing", flush=True)

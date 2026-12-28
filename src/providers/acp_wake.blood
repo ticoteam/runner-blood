@@ -10,6 +10,7 @@ priv struct Heard {
 // list or the next turn's provider decoder. A wake carries `said`. The next
 // turn's reply starts with `after`, or with `said` if no wake took it.
 priv struct AcpWake {
+    defer_asks: bool = false
     enabled: bool = false
     roster: bool = false
     synced: bool = false
@@ -110,7 +111,7 @@ priv fn acp_sending(late: AcpWake) -> bool { late.submitted && !late.finished }
 
 // Called when the next turn claims this child, before it receives a lease.
 // Complete lines still in the pipe belong to the parked period: their text is
-// handed over and their permission requests are cancelled here. If a line is
+// handed over. Only the same leased peer can inherit a pending ask. If a line is
 // unfinished or invalid the caller replaces the process and keeps the text.
 priv fn acp_take(mut saved: ParkedChild, at: u64) -> str needs { Local } {
     if saved.session.harness != "antigravity" { return "" }
@@ -127,6 +128,15 @@ priv fn acp_take(mut saved: ParkedChild, at: u64) -> str needs { Local } {
     acp_handoff(mut saved.late)
 }
 
+priv fn acp_refuse_held(mut saved: ParkedChild) needs { Local } {
+    for row in saved.session.acp_requests {
+        let raw = field(row, "id").encode()
+        let answer = "{\"jsonrpc\":\"2.0\",\"id\":$raw,\"result\":{\"outcome\":{\"outcome\":\"cancelled\"}}}"
+        if Local.frame(saved.child, answer) < 0 { saved.late.broken = true; break }
+    }
+    saved.session.acp_requests.clear()
+}
+
 priv fn acp_parked_line(mut saved: ParkedChild, row: std.json.Value) -> bool needs { Local } {
     let method = string(row, "method")
     if method.is_empty() { return false }
@@ -138,11 +148,18 @@ priv fn acp_parked_line(mut saved: ParkedChild, row: std.json.Value) -> bool nee
         if !(id is .Number) && !id.is_str() { return false }
         let raw = id.encode()
         if raw.len() > 256 { return false }
-        // No active lease exists between turns. Report a permission prompt
-        // with the wake, but never act on it on behalf of another attempt.
+        // No request may be granted while parked. Only the opt-in fake
+        // provider retains a bounded ask on this exact process.
         let body = r#""error":{"code":-32601,"message":"unsupported client request"}"#
         if method == "session/request_permission" {
-            if own { acp_late_ask(mut saved.late, params, at) }
+            if own {
+                acp_late_ask(mut saved.late, params, at)
+                if saved.late.defer_asks && saved.late.until > at &&
+                    saved.session.acp_requests.len() < 32 && row.encode().len() <= 4096 {
+                    saved.session.acp_requests.push(row.clone())
+                    return true
+                }
+            }
             body = r#""result":{"outcome":{"outcome":"cancelled"}}"#
         } else if method == "session/elicitation" || method == "elicitation/create" {
             body = r#""result":{"action":"cancel"}"#
@@ -172,7 +189,7 @@ priv fn acp_send(mut late: AcpWake, at: u64) needs { Local, std.sys.Fs, runner.s
     if result != "waiting" {
         late.finished = true
         late.watch.body = ""
-        if result != "woke" { late.until = 0 }
+        if result != "woke" { late.until = 0; late.defer_asks = false }
     }
 }
 
@@ -184,6 +201,9 @@ priv fn acp_background(mut saved: ParkedChild, at: u64) -> bool needs { Local, s
         saved.session.state.acp_children.poll_ms = at + 1000
     }
     acp_send(mut saved.late, at)
+    if !saved.session.acp_requests.is_empty() && saved.late.until <= at {
+        acp_refuse_held(mut saved)
+    }
     saved.late.until > at || saved.session.state.acp_children.live || !saved.session.state.acp_work.is_empty()
 }
 

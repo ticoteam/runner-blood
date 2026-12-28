@@ -13,6 +13,7 @@ priv struct ParkedChild {
 }
 
 priv struct Pool {
+    defer_acp: bool = false
     turn_homes: bool = false
     homes: Vec<TurnHome> = []
     kept: Map<str, Revision> = []
@@ -214,6 +215,11 @@ priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs {
                 let probe = std.bytes.Bytes.zeroed(1)
                 let after = acp_take(mut saved, at_ms)
                 let acp = saved.session.harness == "antigravity"
+                // A new lease without wake support cannot inherit an ask.
+                if !saved.session.acp_requests.is_empty() &&
+                    (!flag(t.attempt, "fixture_acp_wakes") || !saved.late.synced || at_ms >= saved.late.until) {
+                    acp_refuse_held(mut saved)
+                }
                 if !saved.late.broken && saved.partial.len() == 0 && Local.exited(saved.child) == 0 &&
                     (!saved.session.resident || Local.alone(saved.child) == 1) &&
                     ((acp && !saved.read_ready) ||
@@ -266,6 +272,7 @@ priv fn park_child(mut pool: Pool, mut t: Turn, at_ms: u64) needs { Local } {
         let retained = t.provider.clone()
         retained.acp_restore = ""
         let late = acp_wake(t)
+        late.defer_asks = pool.defer_acp && late.enabled
         pool.children.push(ParkedChild { plan_home: t.plan_home.clone(), handle: host.id, child: c, session: move retained, late })
         t.child = .None
     } else { close_child(mut t) }

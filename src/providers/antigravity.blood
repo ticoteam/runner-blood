@@ -12,6 +12,16 @@ priv fn acp_start(mut s: Session, mut b: Batch) {
         return
     }
     if s.warm && !acp_id(s).is_empty() {
+        // Only a leased, warm child can have deferred synthetic requests.
+        // Answer through the same policy as requests during the prompt.
+        if !s.acp_requests.is_empty() {
+            let held = s.acp_requests.clone()
+            s.acp_requests.clear()
+            s.stage = "session/prompt"
+            for row in held {
+                acp_permission(mut s, mut b, value(row, "id").encode(), "session/request_permission", value(row, "params"))
+            }
+        }
         acp_first_prompt(mut s, mut b)
     } else {
         rpc(mut s, mut b, "initialize", r#"{"protocolVersion":1,"clientInfo":{"name":"tico","title":"Tico","version":"0.5.4"},"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}"#)
