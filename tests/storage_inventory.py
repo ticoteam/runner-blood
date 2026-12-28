@@ -15,6 +15,7 @@ STEPS = {
     "cleanup_overlap": "tests/cleanup_overlap.py",
     "agy_cold": "tests/agy_cold.py",
     "departed_handoff": "tests/departed_handoff.py",
+    "reopen_folder": "tests/reopen_folder.py",
     "checkout_locked": "tests/checkout_locked.py",
     "reap_watch": "tests/reap_watch.py",
     "agy_tools": "tests/agy_tools.py",
@@ -294,6 +295,10 @@ def inventory(args):
                 impl, step, gap = "src/worktrees/pushes.blood", "task_pushes", (
                     "Managed claim, listing, sibling push, external fetch, cutoff and lost completion. "
                     "File-backed origin only. A configured upstream of another name is outside fixture policy")
+            if path == "src/gittests.rs" and line in (5086, 5139, 5182, 5301, 5393):
+                impl, step, gap = "src/worktrees/leftover.blood", "reopen_folder", (
+                    "Managed pending restore with exact local retirement proof only. A broken Git pointer "
+                    "still blocks the move. Files and links retain their original locations")
             if path == "src/gittests.rs" and line in (4989, 5772):
                 impl, step, gap = "src/worktrees/handoff_restore.blood", "departed_handoff", (
                     "Managed fresh workspace, task and WIP ancestry, published heads and loose bytes. "

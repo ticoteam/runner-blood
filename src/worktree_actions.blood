@@ -161,7 +161,22 @@ priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value, mu
     let info = field(row, "detail_json")
     if info is .Str(text) { info = json(text) }
     let departed = moved_checkout(info)
-    let result = if op == "cleanup" && departed && !b.handoff {
+    let kept = ""
+    let blocked = false
+    if op == "restore" && string(row, "state") == "pending" && info.is_object() && field(info, "recovery").is_null() {
+        let folder = runner.worktrees.leftover_owner(name, task, string(row, "branch"))
+        if !folder.is_empty() {
+            let key = name.replace("/", "__")
+            let slot = Local.keep_folder(task, key, folder)
+            if slot >= 0 {
+                kept = runner.worktrees.record_kept_folder(name, task, folder, slot.to_u64())
+            }
+            blocked = kept.is_empty()
+        }
+    }
+    let result = if blocked {
+        json(r#"{"error":{"detail":"Restore path already exists and is not a worktree; could not keep the existing folder beside it"}}"#)
+    } else if op == "cleanup" && departed && !b.handoff {
         json(r#"{"error":{"detail":"handoff unavailable"}}"#)
     } else if op == "cleanup" && action_closed(row, info) {
         json(runner.worktrees.retire_listed(name, task, departed))
@@ -189,6 +204,7 @@ priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value, mu
         if detail.starts_with("Restore path already exists and is not a worktree") || detail == "destination already exists" {
             previous.problem.push(". $detail")
         }
+        if !kept.is_empty() { previous.problem.push(". $kept") }
         return worktree_observation(row, name, task, previous.problem)
     }
     previous.problem = ""

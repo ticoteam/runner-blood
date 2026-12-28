@@ -730,6 +730,51 @@ static int move_copy_entry(int source, const char *name, int dest, const char *t
 #endif
 }
 
+/* Move one complete folder into a private sibling directory. The checkout
+ * proof and branch are checked by Blood. Never replace a previous recovery
+ * or follow a link, and check the opened directory again after the rename. */
+int32_t dev_keep_folder(const char *task, size_t tn, const char *key, size_t kn,
+                        const char *owner, size_t on) {
+    if (!local_file(".synthetic") || !tn || tn > 80 || !kn || kn > 73 ||
+        task[0] == '.' || key[0] == '.' || memchr(task, '/', tn) || memchr(key, '/', kn) ||
+        memchr(task, 0, tn) || memchr(key, 0, kn)) return -1;
+    char lane[81], leaf[74], slot[88];
+    memcpy(lane, task, tn);
+    lane[tn] = 0;
+    memcpy(leaf, key, kn);
+    leaf[kn] = 0;
+    int tasks = personal_dir(AT_FDCWD, "tasks");
+    if (tasks < 0) return -1;
+    int parent = personal_dir(tasks, lane);
+    close(tasks);
+    if (parent < 0) return -1;
+    int source = openat(parent, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int dest = -1, result = -1;
+    struct stat st, before;
+    if (!same_copy(source, owner, on) || fstat(source, &before) ||
+        before.st_uid != getuid() || (before.st_mode & 022)) goto done;
+    if (!fstatat(source, ".git", &st, AT_SYMLINK_NOFOLLOW) || errno != ENOENT) goto done;
+    if (mkdirat(parent, ".left-behind", 0700) && errno != EEXIST) goto done;
+    dest = personal_dir(parent, ".left-behind");
+    if (dest < 0) goto done;
+    for (int i = 0; i < 256; i++) {
+        snprintf(slot, sizeof slot, "%.58s-%d", leaf, i);
+        if (fstatat(parent, leaf, &st, AT_SYMLINK_NOFOLLOW) ||
+            st.st_dev != before.st_dev || st.st_ino != before.st_ino) break;
+        if (!move_copy_entry(parent, leaf, dest, slot)) {
+            if (!fstatat(dest, slot, &st, AT_SYMLINK_NOFOLLOW) &&
+                st.st_dev == before.st_dev && st.st_ino == before.st_ino) result = i;
+            break;
+        }
+        if (errno != EEXIST) break;
+    }
+done:
+    if (source >= 0) close(source);
+    if (dest >= 0) close(dest);
+    close(parent);
+    return result;
+}
+
 static int transfer_copy(int source, int dest) {
     int scan = dup(source);
     if (scan < 0) return 0;

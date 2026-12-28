@@ -115,6 +115,10 @@ priv fn read_checkout(name: str, task: str, legacy_branch: str, recorded: bool, 
     report.push("repo", .Str(name.clone()))
     report.push("branch", .Str(branch))
     report.push("last_commit", .Str(head))
+    if ready && !legacy && !link.kept_owner.is_empty() {
+        let note = kept_note(link) catch { _ => "" }
+        if !note.is_empty() { report.push("restore_source", .Str(note)) }
+    }
     // A proof file alone cannot establish a copy. Verify the exact local
     // recovery ref before advertising the previously saved commit.
     let prefix = "refs/tico/recovery/$task/"
