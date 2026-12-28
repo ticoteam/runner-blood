@@ -1,5 +1,24 @@
 namespace runner
 
+priv struct WorktreeRetry {
+    target: str = ""
+    problem: str = ""
+    generation: str = ""
+    failures: u64 = 0
+    until_us: u64 = 0
+}
+
+priv fn worktree_wait(failures: u64) -> u64 {
+    let seconds: Vec<u64> = [0, 300, 600, 1200, 2400, 4800, 9600, 19200, 21600]
+    seconds[std.num.min<u64>(8, failures)] * 1000000
+}
+
+test "worktree failures wait five minutes initially and at most six hours" {
+    assert worktree_wait(0) == 0 && worktree_wait(1) == 300000000
+    assert worktree_wait(2) == 600000000 && worktree_wait(7) == 19200000000
+    assert worktree_wait(8) == 21600000000 && worktree_wait(100) == 21600000000
+}
+
 priv fn action_closed(row: std.json.Value, detail: std.json.Value) -> bool {
     let status = string(row, "task_status")
     status == "done" || status == "closed" || status == "declined" || string(row, "bot_state") == "archived"
@@ -27,8 +46,49 @@ priv fn worktree_op(row: std.json.Value, action: std.json.Value) -> str {
     ""
 }
 
-priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value) -> str
+priv fn demoted_checkout(row: std.json.Value, detail: std.json.Value) -> bool {
+    let phase = field(detail, "checkout_state")
+    if string(row, "state") != "pending" || (!phase.is_null() && phase != "unverified") ||
+        string(row, "branch").is_empty() || string(row, "branch") != string(detail, "current_branch") { return false }
+    for key in ["expected_head", "checkout_target", "expected_base"] {
+        let v = field(detail, key)
+        if !v.is_null() && v != "" { return false }
+    }
+    let last = string(detail, "last_commit")
+    if last.len() != 40 { return false }
+    let bytes: [u8] = last
+    for c in bytes { if !std.enc.is_lower_hex_byte(c) { return false } }
+    let .Number(n) = field(detail, "dirty_files") else { return false }
+    std.num.parse_u64(n.text).is_some()
+}
+
+priv fn observed_checkout(row: std.json.Value, name: str, task: str) -> std.json.Value
     needs { std.sys.Fs, std.sys.Process } {
+    let detail = field(row, "detail_json")
+    if detail is .Str(text) { detail = json(text) }
+    let phase = field(detail, "checkout_state")
+    let state = string(row, "state")
+    let recorded = phase == "legacy_present" && (state == "present" || state == "unknown")
+    let candidate = ((phase.is_null() || phase == "") && state == "present") || demoted_checkout(row, detail)
+    let setup = field(detail, "setup_pending")
+    if (detail.is_object() || field(row, "detail_json").is_null()) && (recorded || candidate) &&
+        (setup.is_null() || setup is .Bool(false)) {
+        return json(runner.worktrees.inspect_record(name, task, string(row, "branch"), recorded, string(detail, "expected_base")))
+    }
+    json(runner.worktrees.inspection(name, task))
+}
+
+priv fn worktree_observation(row: std.json.Value, name: str, task: str, error: str) -> str
+    needs { std.sys.Fs, std.sys.Process } {
+    let report = observed_checkout(row, name, task)
+    if !error.is_empty() && field(report, "error").is_null() {
+        report = command_row(report, "error", .Str(error.clone()))
+    }
+    command_row(report, "link_id", field(row, "id")).encode()
+}
+
+priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value, mut previous: WorktreeRetry) -> str
+    needs { Local, std.sys.Fs, std.sys.Process } {
     let id = string(row, "id")
     let owner = string(row, "owner")
     let bot = std.text.strip_prefix(owner, "bot:") ?? owner.clone()
@@ -40,11 +100,16 @@ priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value) ->
         !runner.worktrees.matches_record(name, task, id, string(row, "branch")) {
         return refused
     }
-    if action is .Null {
-        return command_row(json(runner.worktrees.inspection(name, task)), "link_id", .Str(id.clone())).encode()
-    }
+    let target = "$bot:$name:$task"
+    if previous.target != target { previous = WorktreeRetry { target } }
+    if action is .Null { return worktree_observation(row, name, task, previous.problem) }
     let op = worktree_op(row, action)
     if op.is_empty() { return "{\"link_id\":\"$id\",\"state\":\"skipped\"}" }
+    let generation = field(action, "cleanup_retry_generation")
+    let retry = op == "cleanup" && !generation.is_null() && generation.encode() != previous.generation
+    if !retry && Local.elapsed_us() < previous.until_us {
+        return worktree_observation(row, name, task, previous.problem)
+    }
     for busy in b.tasks.values_view() {
         if busy == task { return "{\"link_id\":\"$id\",\"state\":\"busy\"}" }
     }
@@ -54,7 +119,26 @@ priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value) ->
         }
     }
     let result = json(runner.worktrees.run(op, name, task))
-    if string(result, "checkout_state") != "ready" { return refused }
+    let detail = string(field(result, "error"), "detail")
+    if detail.contains("git lock present") || detail == "worktree update awaiting acknowledgement" {
+        return "{\"link_id\":\"$id\",\"state\":\"busy\"}"
+    }
+    if retry {
+        previous.generation = generation.encode()
+        previous.failures = 0
+    }
+    if string(result, "checkout_state") != "ready" {
+        previous.failures = std.num.min<u64>(8, previous.failures + 1)
+        previous.until_us = Local.elapsed_us() + worktree_wait(previous.failures)
+        previous.problem = "Worktree action failed; history kept"
+        if detail == "Restore path already exists and is not a worktree" || detail == "destination already exists" {
+            previous.problem.push(". $detail")
+        }
+        return worktree_observation(row, name, task, previous.problem)
+    }
+    previous.problem = ""
+    previous.until_us = 0
+    previous.failures = 0
     let report = json(runner.worktrees.inspection(name, task))
     if field(report, "error") is .Null { report = command_row(report, "error", .Null) }
     command_row(report, "link_id", .Str(id.clone())).encode()
@@ -76,6 +160,7 @@ priv fn worktree_actions(mut b: Bridge, actions: Vec<std.json.Value>, stamp: boo
     }
     let seen: Set<str> = []
     let ambiguous: Set<str> = []
+    let retained: Map<str, WorktreeRetry> = []
     for row in links {
         let id = string(row, "id")
         if !seen.insert(id.clone()) { ambiguous.insert(id.clone()) }
@@ -84,13 +169,16 @@ priv fn worktree_actions(mut b: Bridge, actions: Vec<std.json.Value>, stamp: boo
         let id = string(row, "id")
         if !identifier(id) || ambiguous.contains(id) { continue }
         let action = queued.lookup(id) ?? .Null
-        let report = json(action_report(b, row, action))
+        let previous = b.worktree_retry.lookup(id) ?? WorktreeRetry {}
+        let report = json(action_report(b, row, action, mut previous))
+        if !previous.problem.is_empty() || !previous.generation.is_empty() { retained.insert(id.clone(), previous) }
         let updated = field(row, "updated")
         if stamp && updated.is_str() && string(row, "updated").len() <= 40 {
             report = command_row(report, "record_updated", updated)
         }
         reports.push(report.encode())
     }
+    b.worktree_retry = retained
     let body = std.text.join(reports, ",")
     b.reports = ",\"worktrees\":[$body]"
 }

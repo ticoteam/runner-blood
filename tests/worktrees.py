@@ -233,6 +233,21 @@ def reporting():
                        task_id="team", updated="2026-01-02T03:04:05Z")
         pending = dict(listing, id="pending", task_id="none", path="tasks/none/fixture__project")
         duplicate = dict(listing, id="duplicate")
+        legacy = dict(listing, id="legacy", task_id="old", path="tasks/old/fixture__project",
+                      state="present", branch="tico/old")
+        old = hub.root / legacy["path"]
+        old.parent.mkdir()
+        git(hub.root / added["expected_base"], "worktree", "add", "-b", legacy["branch"], str(old), "main")
+        (old / "draft").write_text("kept")
+        historical = dict(checkout_state="unverified", last_commit=git(old, "rev-parse", "HEAD"),
+                          dirty_files=1, current_branch=legacy["branch"])
+        demoted = dict(legacy, id="demoted", state="pending", detail_json=json.dumps(historical))
+        recorded = dict(legacy, id="recorded", state="unknown", detail_json={"checkout_state": "legacy_present"})
+        wrong = dict(legacy, id="wrong", branch="tico/wrong")
+        invalid = [dict(demoted, id=f"invalid-{n}", detail_json=dict(historical, **change))
+                   for n, change in enumerate([{"dirty_files": -1}, {"dirty_files": "1"}, {"last_commit": "bad"},
+                                               {"setup_pending": True}, {"current_branch": "unrelated"},
+                                               {"expected_head": historical["last_commit"]}])]
         signals = [threading.Event() for _ in range(2)]
         stage = 0
         normal = hub.handle
@@ -251,13 +266,25 @@ def reporting():
                 signals[stage].set()
                 stage += 1
                 stale = dict(listing, id="stale", branch="tico/other")
-                return 200, {"worktrees": [listing, pending, stale, duplicate, duplicate]}
+                return 200, {"worktrees": [listing, pending, stale, duplicate, duplicate,
+                                           legacy, demoted, recorded, wrong, *invalid]}
             status, response = normal(route, data, key)
             if route == "runners/assignments":
                 response[0]["fixture_repository"] = NAME
             if route == "runners/heartbeat":
                 if stage:
-                    report, missing, stale = data["worktrees"]
+                    report, missing, stale, old_report, previous, known, mismatch, *rejected = data["worktrees"]
+                    assert len(rejected) == len(invalid)
+                    assert all(row["checkout_state"] == "unverified" and row["state"] == "pending" for row in rejected)
+                    assert mismatch["state"] == "unknown" and mismatch["error"] == "checkout branch changed"
+                    for row in (old_report, previous, known):
+                        if stage == 1:
+                            assert row["state"] == "present" and row["checkout_state"] == "legacy_present"
+                            assert row["last_commit"] == historical["last_commit"] and row["dirty_files"] == 1
+                            assert row["branch"] == legacy["branch"] and "expected_head" not in row
+                        else:
+                            assert row["state"] == "pending" and row["checkout_state"] == "unverified"
+                            assert "missing tracked files" in row["error"]
                     assert stale["link_id"] == "stale" and stale["error"] == "checkout refused"
                     assert report["link_id"] == "link" and report["state"] == "present"
                     assert report["branch"] == added["branch"] and report["last_commit"] == head
@@ -272,6 +299,7 @@ def reporting():
                     assert missing["checkout_state"] == "unverified" and missing["branch"] is None
                     if stage == 1:
                         assert report["record_updated"] == missing["record_updated"] == listing["updated"]
+                        (old / "fixture.txt").rename(hub.root / "saved-fixture")
                     else:
                         assert all("record_updated" not in row for row in data["worktrees"])
                         response["restart"] = True
@@ -284,6 +312,164 @@ def reporting():
         run(hub)
         assert stage == 2 and proof.read_bytes() == original
         assert not (hub.root / "tasks/none").exists()
+        assert not (hub.root / "tasks/.checkout-state/old").exists()
+        assert not (old / "fixture.txt").exists() and (old / "draft").read_text() == "kept"
+
+
+def live_removal():
+    from integration import fixture, run
+
+    with fixture(["wait", "wait", "wait"], "stream-events") as hub:
+        rows = []
+        tasks = ["closed", "other", "parent"]
+        for task in tasks:
+            path = invoke(hub.root, "add", task)["path"]
+            rows.append(dict(id=task, owner="bot:fixture", repo=NAME, path=path, task_id=task,
+                             detail_json=dict(delete_requested=True, cleanup_retry_generation=7)))
+        normal = hub.handle
+        active = threading.Event()
+        listed = threading.Event()
+        checked = threading.Event()
+
+        def stream(path, out):
+            for i, signal in enumerate((active, listed), 1):
+                if not signal.wait(10):
+                    return
+                out.write(f'event: runner\nid: {i}\ndata: {{"kind":"worktrees"}}\n\n'.encode())
+                out.flush()
+            hub.release.wait(15)
+
+        def handle(route, data, key):
+            if route == "runners/me/worktrees":
+                listed.set()
+                return 200, {"worktrees": rows}
+            status, response = normal(route, data, key)
+            if route == "runners/assignments":
+                response[0]["fixture_repository"] = NAME
+            if route == "jobs/claim" and response["attempt"]:
+                attempt = response["attempt"]
+                attempt["bot"] = "fixture"
+                if attempt["id"] == "a2":
+                    attempt.update(lane="task:other", task={"id": "other"})
+                if attempt["id"] == "a3":
+                    attempt.update(task={"id": "child", "session_task_id": "parent"})
+            if route.endswith("/started") and len(hub.starts) == 3:
+                active.set()
+            if route.endswith("/inputs") and checked.is_set():
+                response["stop"] = True
+            if route == "runners/heartbeat" and active.is_set():
+                if not listed.is_set():
+                    response["worktree_actions"] = [
+                        dict(link_id=task, action="remove", cleanup_retry_generation=7) for task in tasks
+                    ]
+                elif not checked.is_set():
+                    assert not hub.completions
+                    assert [row["state"] for row in data["worktrees"]] == ["removed", "busy", "busy"]
+                    assert not (hub.root / rows[0]["path"]).exists()
+                    assert all((hub.root / row["path"]).is_dir() for row in rows[1:])
+                    checked.set()
+                    response["restart"] = True
+            return status, response
+
+        hub.handle = handle
+        hub.stream = stream
+        run(hub)
+        assert checked.is_set()
+
+
+def action_backoff():
+    from integration import fixture, run
+
+    with fixture([], "stream-events") as hub:
+        config = hub.root / "runner.json"
+        config.write_text(json.dumps(dict(json.loads(config.read_text()), idle_exit_ms=15000)))
+        current = invoke(hub.root, "add", "current")
+        archived = invoke(hub.root, "add", "archived")
+        live = hub.root / current["path"]
+        (live / "draft").write_text("preserved")
+        parked = hub.root / "retired/current/fixture__project"
+        invoke(hub.root, "cleanup", "archived")
+        occupied = hub.root / archived["path"]
+        occupied.mkdir()
+        parked.mkdir()
+        lock = hub.root / current["expected_base"] / ".git/refs/heads/main.lock"
+        removal = dict(id="remove", owner="bot:fixture", repo=NAME, path=current["path"], task_id="current")
+        restore = dict(id="restore", owner="bot:fixture", repo=NAME, path=archived["path"], task_id="archived")
+        signals = [threading.Event() for _ in range(7)]
+        stage = 0
+        normal = hub.handle
+
+        def stream(path, out):
+            for i, signal in enumerate(signals, 1):
+                if not signal.wait(10):
+                    return
+                out.write(f'event: runner\nid: {i}\ndata: {{"kind":"worktrees"}}\n\n'.encode())
+                out.flush()
+            hub.release.wait(10)
+
+        def handle(route, data, key):
+            nonlocal stage
+            if route == "runners/me/worktrees":
+                signals[stage].set()
+                stage += 1
+                return 200, {"worktrees": [removal, restore]}
+            status, response = normal(route, data, key)
+            if route == "runners/assignments":
+                response[0]["fixture_repository"] = NAME
+            if route != "runners/heartbeat":
+                return status, response
+            if stage:
+                attempt, remembered = data["worktrees"]
+                if stage in (1, 2):
+                    assert "destination already exists" in attempt["error"]
+                if stage in (3, 4):
+                    assert attempt["error"] == "Worktree action failed; history kept"
+                if stage == 5:
+                    assert attempt["state"] == "busy" and lock.read_text() == "still held"
+                if stage < 6:
+                    assert (live / "draft").read_text() == "preserved"
+                else:
+                    assert attempt["state"] == "removed" and not attempt.get("error")
+                    assert not live.exists() and (parked / "draft").read_text() == "preserved"
+                if stage in (1, 3):
+                    assert remembered["error"] == "Could not find it: Tracked path is not a Git worktree; left as it is"
+                if stage in (2, 6, 7):
+                    assert remembered["error"] == (
+                        "Worktree action failed; history kept. Restore path already exists and is not a worktree")
+                if stage == 4:
+                    assert remembered["error"].startswith("Could not read its remote: Git config failed")
+                if stage == 1:
+                    parked.rmdir()
+                    occupied.rmdir()
+                if stage == 2:
+                    parked.mkdir()
+                    occupied.mkdir()
+                if stage == 3:
+                    parked.rmdir()
+                    (occupied / ".git").write_text("gitdir: invalid-registration\n")
+                if stage == 4:
+                    (occupied / ".git").unlink()
+                    occupied.rmdir()
+                    lock.write_text("still held")
+                if stage == 5:
+                    lock.unlink()
+                if stage == 7:
+                    response["restart"] = True
+                    return status, response
+            generation = 1 if stage < 4 else 2
+            removal["detail_json"] = dict(delete_requested=True, cleanup_retry_generation=generation)
+            action = dict(link_id="remove", action="remove")
+            if stage >= 2:
+                action["cleanup_retry_generation"] = generation
+            response["worktree_actions"] = [action] if stage < 6 else []
+            if stage == 0:
+                response["worktree_actions"].append(dict(link_id="restore", action="restore"))
+            return status, response
+
+        hub.handle = handle
+        hub.stream = stream
+        run(hub)
+        assert stage == 7 and not occupied.exists()
 
 
 def add_and_restore(root):
@@ -1004,3 +1190,7 @@ if __name__ == "__main__":
     print("PASS reporting")
     registration()
     print("PASS registration")
+    action_backoff()
+    print("PASS action_backoff")
+    live_removal()
+    print("PASS live_removal")
