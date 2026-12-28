@@ -1,0 +1,120 @@
+namespace runner.catalog;
+
+// Data-only descriptions of the pinned harnesses. The fake host never runs installation or login commands.
+priv fn decode(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+priv fn child(v: std.json.Value, name: str) -> std.json.Value { v.get(name) ?? .Null }
+priv fn at(v: std.json.Value, index: u64) -> std.json.Value { v.at(index) ?? .Null }
+priv fn text(v: std.json.Value, name: str) -> str { child(v, name).as_str() ?? "" }
+priv fn yes(v: std.json.Value, name: str) -> bool { child(v, name).as_bool() ?? false }
+priv fn filled(s: str, alternate: str) -> str { if s.trim().is_empty() { alternate.clone() } else { s.trim() } }
+priv fn visible(v: std.json.Value) -> bool { v.len() > 0 || (v.as_bool() ?? false) || (v.as_u64() ?? 0) != 0 }
+priv fn has(v: std.json.Value, name: str) -> bool {
+    if !v.is_array() { return false }
+    for i in 0..v.len() { if (at(v, i).as_str() ?? "") == name { return true } }
+    false
+}
+
+priv fn ids() -> Vec<str> { ["antigravity", "claude-code", "codex", "pi"] }
+priv fn canonical(name: str) -> str {
+    if name == "claude" { return "claude-code" }
+    if ids().contains(name) { return name.clone() }
+    ""
+}
+priv fn runtime(id: str) -> str { if id == "claude-code" { "claude" } else { id.clone() } }
+
+pub fn resolve(config: std.json.Value) -> str {
+    let name = filled(text(config, "harness"), text(config, "runtime"))
+    if !name.is_empty() { return canonical(name) }
+    let provider = text(config, "provider").trim()
+    match provider {
+        "google" => "antigravity",
+        "openai" => "codex",
+        "anthropic" => "claude-code",
+        "" => "",
+        _ => "pi",
+    }
+}
+
+pub fn manifest(id: str) -> std.json.Value {
+    let data: str = match canonical(id) {
+        "claude-code" => r#"{"name":"Claude Code","executable":"claude","providers":["anthropic"],"install":{"method":"npm","package":"@anthropic-ai/claude-code"},"minimum":"2.1.74","auth":{"methods":["subscription","api-key"],"api_key_env":["CLAUDE_CODE_OAUTH_TOKEN","ANTHROPIC_API_KEY"]},"login":{"command":["auth","login","--claudeai"],"logout":["auth","logout"],"terminal":true,"paste_code":true,"keychain":["darwin"],"connect":["setup-token"]},"capabilities":{"terminal_login":["auth","login"],"api_keys":"computer","subscription_profiles":true,"profile_home":"HOME","profile_dirs":[".claude"],"profile_home_overrides":["CLAUDE_CONFIG_DIR"],"weekly_usage":"turns","account":"status-json","mcp_transports":["http","sse"],"serial_cold_start":true,"compaction":true,"compaction_events":true,"steer":true,"persistent_session":true,"voice_session":true,"resume_command":"claude --resume","model_list":"host","model_report":"initialize","repo_permission_lint":true,"repo_commands":true,"skill_events":true,"sign_in_status":{"check":"json","args":["auth","status","--json"],"field":"loggedIn","method_field":"authMethod","timeout_s":30}}}"#,
+        "codex" => r#"{"name":"Codex","executable":"codex","providers":["openai"],"install":{"method":"npm","package":"@openai/codex"},"minimum":"0.140.0","auth":{"methods":["device-code","subscription","api-key"],"api_key_env":["OPENAI_API_KEY"]},"login":{"command":["login","--device-auth"],"terminal":false,"logout":["logout"],"connect":["login","--device-auth"]},"capabilities":{"terminal_login":["login"],"api_keys":"computer","api_key_login":["login","--with-api-key"],"subscription_profiles":true,"profile_home":"CODEX_HOME","weekly_usage":"refresh","account":"app-server","mcp_transports":["http"],"resume_after_interrupt":true,"persistent_session":true,"voice_session":true,"voice_session_runner":"voice_session_resume_v1","steer":true,"goal_runs_across_turns":true,"compaction":true,"resume_command":"codex resume","model_list":"host","sign_in_status":{"check":"command","args":["login","status"],"ready":"logged in","not_ready":"not logged in","timeout_s":8}}}"#,
+        "antigravity" => r#"{"name":"Antigravity","executable":"agy","providers":["google"],"install":{"method":"script","requires":["curl","tar","mktemp"],"read_only":true,"prefix_env":"AGY_PREFIX","bin":"bin/agy"},"minimum":"1.5.15","auth":{"methods":["subscription"]},"login":{"command":["acp","--login","--app-data-dir","antigravity-cli"],"unified":["login","--no-browser"],"terminal":true,"paste_code":true,"logout":["acp","--app-data-dir","antigravity-cli"]},"env":{"AGY_CLI_DISABLE_AUTO_UPDATE":"true","AGY_CLI_FORCE_FILE_TOKEN_STORAGE":"1","AGY_ACP_FORCE_FILE_STORAGE":"1","SSH_CONNECTION":"127.0.0.1 0 127.0.0.1 0"},"capabilities":{"tool_events":true,"persistent_session":true,"steer":true,"weekly_usage":"turns","mcp_transports":[],"resume_command":"agy --conversation","model_list":"command","model_list_args":["models"],"sign_in_status":{"check":"command","args":["models"],"not_ready":"please sign in","timeout_s":10}}}"#,
+        "pi" => r#"{"name":"pi (multi-provider)","executable":"pi","providers":["deepseek","moonshot","mistral","openrouter"],"catch_all":true,"install":{"method":"npm","package":"@earendil-works/pi-coding-agent"},"auth":{"methods":["api-key"],"api_key_env":["OPENROUTER_API_KEY"]},"capabilities":{"api_keys":"bot","mcp_transports":["http"],"resume_command":"pi --resume","model_list":"host","isolated_user":true,"compaction":true,"compaction_events":true,"tool_events":true,"persistent_session":true,"steer":true,"sign_in_status":{"check":"bot-key"}}}"#,
+        _ => "null",
+    }
+    let raw = decode(data)
+    if !raw.is_object() { return .Null }
+    let out = std.json.object()
+    let key = canonical(id)
+    let host = runtime(key)
+    out.push("id", .Str(key))
+    out.push("runtime", .Str(host.clone()))
+    out.push("host", .Str(host))
+    out.push("version", decode(r#"{"args":["--version"],"pattern":"(\\d+\\.\\d+\\.\\d+)","broken":[]}"#))
+    out.push("update", decode(r#"{"policy":"latest"}"#))
+    if raw is .Object { keys, values } {
+        for i in 0..keys.len() { out.push(keys[i], values[i]) }
+    }
+    out.finish()
+}
+
+// Parse the first complete triplet in the CLI's version banner.
+priv fn version(banner: str) -> Vec<u64> {
+    let bytes: [u8] = banner
+    let numbers: Vec<u64> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        let start = i
+        while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
+        if i > start {
+            let n = std.num.parse_u64(banner[start..i]) ?? std.u64.MAX
+            if n == std.u64.MAX { return [] }
+            numbers.push(n)
+            if numbers.len() == 3 { return numbers }
+        }
+        if i == start || i == bytes.len() || bytes[i] != '.' { numbers.clear() }
+        i += 1
+    }
+    []
+}
+
+priv fn compare(left: Vec<u64>, right: Vec<u64>) -> i64 {
+    if left.len() != 3 || right.len() != 3 { return -1 }
+    for i in 0..3 {
+        if left[i] > right[i] { return 1 }
+        if left[i] < right[i] { return -1 }
+    }
+    0
+}
+
+priv fn in_range(release: Vec<u64>, expression: str) -> bool {
+    if expression.trim().is_empty() { return false }
+    for part in expression.trim().split(" ") {
+        if part.is_empty() { continue }
+        let other = version(part)
+        if other.is_empty() { return false }
+        let c = compare(release, other)
+        if part.starts_with(">=") { if c < 0 { return false } }
+        else if part.starts_with("<=") { if c > 0 { return false } }
+        else if part.starts_with(">") { if c <= 0 { return false } }
+        else if part.starts_with("<") { if c >= 0 { return false } }
+        else if c != 0 { return false }
+    }
+    true
+}
+
+priv fn compatibility(id: str, banner: str, broken: std.json.Value) -> str {
+    let m = manifest(id)
+    if m.is_null() { return "unknown" }
+    let numbers = version(banner)
+    if numbers.is_empty() { return "unreported" }
+    let minimum = version(text(m, "minimum"))
+    if !minimum.is_empty() && compare(numbers, minimum) < 0 { return "old" }
+    if broken.is_array() {
+        for i in 0..broken.len() {
+            if in_range(numbers, at(broken, i).as_str() ?? "") { return "broken" }
+        }
+    }
+    "ok"
+}

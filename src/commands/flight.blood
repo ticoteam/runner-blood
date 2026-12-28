@@ -1,0 +1,248 @@
+namespace runner.commands
+
+// Read only bounded regular files in the guarded fixture. Flight rows may
+// contain extra data. A summary is assembled solely from approved fields.
+priv fn duration(raw: str) -> Option<f64> {
+    let word = raw.trim()
+    let i: u64 = 0
+    while i < word.len() {
+        let c = word.byte(i)
+        if c != '.' && !(c >= '0' && c <= '9') { break }
+        i += 1
+    }
+    let value = std.num.parse_f64(word[0..i]) catch { _ => return .None }
+    let scale: f64 = match word[i..word.len()] {
+        "" | "s" => 1.0,
+        "m" => 60.0,
+        "h" => 3600.0,
+        "d" => 86400.0,
+        _ => return .None,
+    }
+    if value * scale > 9_000_000_000.0 { return .None }
+    .Some(value * scale)
+}
+
+priv fn timestamp(row: std.json.Value) -> f64 {
+    let ts = field(row, "ts")
+    if ts is .Str(s) {
+        let date = std.time.parse_rfc3339(s) catch { _ => return 0.0 }
+        return date.ns.to_f64() / 1_000_000_000.0
+    }
+    ts.as_f64() ?? 0.0
+}
+
+priv fn iso(seconds: f64) -> str {
+    if seconds < -9_000_000_000.0 || seconds > 9_000_000_000.0 { return "" }
+    std.time.format_rfc3339(std.time.Timestamp { ns: (seconds * 1_000_000_000.0).to_i64() })
+}
+
+priv fn time_of(row: std.json.Value) -> str {
+    let when = iso(timestamp(row))
+    if when.len() < 19 { return "" }
+    when[11..19].clone()
+}
+
+priv fn seconds(ms: u64) -> str {
+    let rounded = ms / 100 + (ms % 100 + 50) / 100
+    "${rounded / 10}.${rounded % 10}s"
+}
+
+priv fn token(row: std.json.Value, key: str) -> str {
+    let name = text(row, key)
+    if identifier(name) { name } else { "" }
+}
+
+priv struct Gap {
+    label: str
+    samples: Vec<u64> = []
+    largest: u64 = 0
+}
+
+priv struct Mark {
+    name: str
+    at: u64
+}
+
+priv struct Report {
+    turns: Vec<str> = []
+    beats: Vec<std.json.Value> = []
+    commands: Vec<std.json.Value> = []
+    steps: Vec<Gap> = []
+    skipped: Vec<u64> = []
+    fetched: Vec<u64> = []
+    starts: u64 = 0
+    failures: u64 = 0
+    asked: u64 = 0
+    kept: u64 = 0
+    dropped: u64 = 0
+    peak: u64 = 0
+    latest: u64 = 0
+    open_turns: u64 = 0
+    sampled: bool = false
+}
+
+priv fn add_gap(mut steps: Vec<Gap>, label: str, ms: u64) {
+    for gap in mut steps {
+        if gap.label == label {
+            gap.samples.push(ms)
+            gap.largest = std.num.max<u64>(gap.largest, ms)
+            return
+        }
+    }
+    steps.push(Gap { label: label.clone(), samples: [ms], largest: ms })
+}
+
+priv fn add_turn(mut report: Report, row: std.json.Value) {
+    let p = field(row, "phases")
+    let marks: Vec<Mark> = []
+    for name in ["claimed", "prepared", "refreshed", "placed", "harness_started", "skills_ready",
+                 "acknowledged", "claude_spawned", "harness_spawned", "claude_init", "first_output",
+                 "first_text", "first_delta_posted", "claude_result", "model_done", "scrubbed",
+                 "finished", "saved", "flushed", "complete_posted", "done"] {
+        if field(p, name).as_u64() is .Some(at) { marks.push(Mark { name: name.clone(), at }) }
+    }
+    marks.sort_by { a, b => a.at.cmp(b.at) }
+    let bot = token(row, "bot")
+    let runtime = token(row, "runtime")
+    let outcome = token(row, "outcome")
+    let took = seconds(number(row, "total_ms"))
+    let line = "  ${time_of(row)} $bot $runtime $outcome $took"
+    for i in 0..marks.len() {
+        let mark = marks[i]
+        if mark.name != "claimed" { line.push(" ${mark.name}+${seconds(mark.at)}") }
+        if i > 0 {
+            let prev = marks[i-1]
+            add_gap(mut report.steps, "${prev.name} -> ${mark.name}", mark.at - prev.at)
+        }
+    }
+    report.turns.push(move line)
+    if field(p, "acknowledged").as_u64().is_some() {
+        report.kept += 1
+        if field(p, "start_asked").as_u64().is_some() { report.asked += 1 }
+    }
+    if field(p, "prepared").as_u64() is .Some(begin) {
+        if field(p, "refreshed").as_u64() is .Some(end) {
+            let gap = std.num.max<u64>(begin, end) - begin
+            if field(p, "fetch_skipped").as_u64().is_some() { report.skipped.push(gap) }
+            if field(p, "fetched_first").as_u64().is_some() { report.fetched.push(gap) }
+        }
+    }
+}
+
+priv fn append_record(mut report: Report, row: std.json.Value) {
+    match text(row, "kind") {
+        "runner.start" => report.starts += 1,
+        "runner.turn" => add_turn(mut report, row),
+        "runner.heartbeat" => {
+            if field(row, "ok").as_bool() == .Some(false) { report.failures += 1 }
+            report.beats.push(row.clone())
+        },
+        "runner.git" => report.commands.push(row.clone()),
+        "runner.process" => {
+            report.sampled = true
+            report.latest = number(row, "rss_bytes") / 1048576
+            report.peak = std.num.max<u64>(report.latest, report.peak)
+            report.open_turns = number(row, "turns")
+            report.dropped += std.num.min<u64>(number(row, "dropped"), std.u64.MAX - report.dropped)
+        },
+        _ => {},
+    }
+}
+
+priv fn middle(mut samples: Vec<u64>) -> str {
+    if samples.is_empty() { return "-" }
+    samples.sort()
+    seconds(samples[samples.len() / 2])
+}
+
+priv fn summary(mut report: Report, path: str, cutoff: f64) -> str {
+    let out = "Flight file $path since ${iso(cutoff)}\n"
+    if report.starts > 0 { out.push("Runner starts: ${report.starts}\n") }
+    let count = report.turns.len()
+    out.push("\nTurns: $count\n")
+    for i in 0..std.num.min<u64>(20, count) { out.push("${report.turns[count-i-1]}\n") }
+    if !report.steps.is_empty() {
+        out.push("\nSlowest phases (max, median, turns):\n")
+        report.steps.sort_by { a, b => b.largest.cmp(a.largest) }
+        for i in 0..std.num.min<u64>(8, report.steps.len()) {
+            let gap = report.steps[i].clone()
+            let med = middle(mut gap.samples)
+            out.push("  ${gap.label}: ${seconds(gap.largest)} max, $med median, ${gap.samples.len()}\n")
+        }
+    }
+    if !report.skipped.is_empty() || !report.fetched.is_empty() {
+        let skip = middle(mut report.skipped)
+        let full = middle(mut report.fetched)
+        out.push("\nChat turns' checkout refresh (prepared -> refreshed, median): $skip on the runner's recent fetch (${report.skipped.len()} turns), $full fetching first (${report.fetched.len()} turns)\n")
+    }
+    if report.kept > 0 {
+        out.push("\nStart-place asks before `started`: ${report.asked} of ${report.kept} turns asked at least once\n")
+    }
+    out.push("\nSlow or failed heartbeats: ${report.beats.len()} (${report.failures} failed; slow is 1.0s+)\n")
+    report.beats.sort_by { a, b => number(b, "ms").cmp(number(a, "ms")) }
+    for i in 0..std.num.min<u64>(5, report.beats.len()) {
+        let row = report.beats[i]
+        let took = seconds(number(row, "ms"))
+        let tries = number(row, "tries")
+        out.push("  ${time_of(row)} $took tries $tries")
+        if !yes(row, "ok") {
+            let code = token(row, "code")
+            let status = number(row, "status")
+            out.push(" failed ($status $code)")
+        }
+        out.push("\n")
+    }
+    out.push("\nSlow git commands: ${report.commands.len()} (slow is 2.0s+)\n")
+    report.commands.sort_by { a, b => number(b, "ms").cmp(number(a, "ms")) }
+    for i in 0..std.num.min<u64>(10, report.commands.len()) {
+        let row = report.commands[i]
+        let verb = token(row, "verb")
+        let repo = token(row, "repo")
+        let fault = token(row, "fault")
+        let took = seconds(number(row, "ms"))
+        out.push("  ${time_of(row)} git $verb $repo $took")
+        if !fault.is_empty() { out.push(" $fault") }
+        out.push("\n")
+    }
+    if report.sampled {
+        out.push("\nProcess: ${report.latest} MB resident now, ${report.peak} MB peak; ${report.open_turns} turns open\n")
+    }
+    out.push("Dropped records: ${report.dropped}\n")
+    out
+}
+
+priv fn flight(args: Vec<str>, config: std.json.Value) -> (u8, str) needs { std.sys.Fs, std.sys.Clock } {
+    if arg(args, 1) != "summary" { return invalid("expected flight summary") }
+    let runner_id = text(config, "runner_id")
+    let dir = "state-$runner_id"
+    let since = "1h"
+    let i: u64 = 2
+    while i < args.len() {
+        if i + 1 >= args.len() { return invalid("missing flight option value") }
+        if args[i] == "--dir" { dir = args[i+1].clone() }
+        else if args[i] == "--since" { since = args[i+1].clone() }
+        else { return invalid("unknown flight option") }
+        i += 2
+    }
+    if dir != "." && !identifier(dir) { return invalid("expected a fixture directory") }
+    if (try std.sys.Fs.lstat(dir)) is .Ok(stat) {
+        if !(stat.kind is .Dir) { return invalid("expected a fixture directory") }
+    }
+    let .Some(span) = duration(since) else { return invalid("argument --since must be a duration") }
+    let cutoff = std.time.wall_ns().to_f64() / 1_000_000_000.0 - span
+    let found = false
+    let report = Report {}
+    for suffix in [".4", ".3", ".2", ".1", ""] {
+        let path = "$dir/flight.ndjson$suffix"
+        let stat = std.sys.Fs.lstat(path) catch { _ => continue }
+        if !(stat.kind is .File) || stat.nlink != 1 || stat.len > 10485760 { continue }
+        let data = std.sys.Fs.read_text(path) catch { _ => continue }
+        found = true
+        for line in data.lines() {
+            let row = json(line)
+            if timestamp(row) >= cutoff { append_record(mut report, row) }
+        }
+    }
+    if !found { return (0, "No flight file in $dir\n") }
+    (0, summary(mut report, "$dir/flight.ndjson", cutoff))
+}

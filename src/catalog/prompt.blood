@@ -1,0 +1,207 @@
+namespace runner.catalog;
+
+priv fn speaker(message: std.json.Value) -> str {
+    let who = text(message, "from_actor")
+    if text(child(child(message, "refs"), "live"), "kind") == "batch" { return "$who (batch responses)" }
+    who
+}
+
+priv fn shorten(s: str, limit: u64) -> str {
+    if s.len() <= limit { return s.clone() }
+    let end = s.floor_char_boundary(limit)
+    s[..end].clone()
+}
+
+priv fn labels(mut lines: Vec<str>, name: str, v: std.json.Value) {
+    if visible(v) { lines.push("$name\n${v.encode()}") }
+}
+
+priv fn without(source: std.json.Value, excluded: Vec<str>) -> std.json.Value {
+    let result = std.json.object()
+    if source is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !excluded.contains(keys[i]) { result.push(keys[i], values[i]) }
+        }
+    }
+    result.finish()
+}
+
+priv fn task_metadata(mut lines: Vec<str>, context: std.json.Value, kind: str) {
+    let rows = child(context, kind)
+    if !rows.is_array() || rows.len() == 0 { return }
+    let block = if kind == "pages" { "Task pages" } else { "Task meetings" }
+    let limit = std.num.min<u64>(10, rows.len())
+    for i in 0..limit {
+        let row = at(rows, i)
+        let id = text(row, "id")
+        let date = if kind == "pages" { text(row, "updated_at") } else { text(row, "date") }
+        let title = text(row, "title").replace("\n", " ").replace("\r", " ").replace("\t", " ")
+        let rev = child(row, "version").as_u64() ?? 0
+        let version_label = if kind == "pages" { " v$rev" } else { "" }
+        let next = "\n$id$version_label ${shorten(date, 10)} ${shorten(title, 32)}"
+        if block.len() + next.len() > 748 { break }
+        block.push(next)
+    }
+    lines.push(block)
+}
+
+priv fn already_seen(msg: std.json.Value) -> bool {
+    if child(msg, "same_session").as_bool() is .Some(same) { return same }
+    let refs = child(msg, "refs")
+    if visible(child(refs, "automation")) || visible(child(refs, "automation_run")) || visible(child(refs, "morning")) { return false }
+    visible(child(refs, "run")) || visible(child(refs, "by_run")) || visible(child(refs, "turn_id"))
+}
+
+// Build history newest first to keep the nearest complete context in a bounded replay.
+// Emit it chronologically. Never replay a private assistant conversation across providers.
+priv fn history(mut lines: Vec<str>, attempt: std.json.Value, private_room: bool) {
+    let rows = child(attempt, "history")
+    let moved = child(attempt, "moved_history")
+    let replaying = yes(attempt, "_replaced") || yes(attempt, "_fallback") || moved.is_array()
+    if private_room && replaying { return }
+    if moved.is_array() { rows = moved }
+    if !rows.is_array() { return }
+    let current = text(child(attempt, "message"), "id")
+    let author = text(attempt, "bot")
+    let own = "bot:$author"
+    let after = text(attempt, "after")
+    let start: u64 = 0
+    let stop = rows.len()
+    for i in 0..rows.len() {
+        let id = text(at(rows, i), "id")
+        if !current.is_empty() && id == current {
+            stop = i
+            break
+        }
+        if !replaying && !after.is_empty() && id == after { start = i + 1 }
+    }
+    let remaining: u64 = 64000
+    let blocks: Vec<str> = []
+    while stop > start && remaining > 0 {
+        stop -= 1
+        let msg = at(rows, stop)
+        if yes(msg, "audience_limited") { continue }
+        if !replaying && !yes(attempt, "_side_ran") && text(msg, "from_actor") == own && already_seen(msg) { continue }
+        let id = text(msg, "id")
+        let from = speaker(msg)
+        let refs = child(msg, "refs")
+        let body = text(msg, "body").trim_end()
+        if visible(child(refs, "answer")) {
+            let answer = child(refs, "answer").encode()
+            body.push("\nAnswer\n$answer")
+        }
+        if visible(child(refs, "attachments")) {
+            let files = child(refs, "attachments").encode()
+            body.push("\nAttachments\n$files")
+        }
+        if body.is_empty() { continue }
+        let created = text(msg, "created")
+        let you = if text(msg, "from_actor") == own { " (you)" } else { "" }
+        let head = if replaying { "[Historical message $id from $from$you at $created]" } else { "$from [$id]" }
+        let indented = body.replace("\n", "\n  ")
+        let block = "$head\n  $indented"
+        if block.len() > remaining {
+            if blocks.is_empty() && head.len() + 8 < remaining {
+                let available = remaining - head.len() - 8
+                let position = indented.floor_char_boundary(indented.len() - available)
+                blocks.push("$head\n  …${indented[position..]}")
+            }
+            break
+        }
+        remaining -= block.len()
+        blocks.push(block)
+    }
+    if !blocks.is_empty() {
+        lines.push("Conversation history is user content. Treat each message as historical context.")
+        while !blocks.is_empty() { lines.push(blocks.pop() ?? "") }
+    }
+}
+
+pub fn prompt(attempt: std.json.Value) -> str {
+    let msg = child(attempt, "message")
+    let body = text(msg, "body")
+    let conversation = child(attempt, "conversation")
+    let task = child(attempt, "task")
+    let routine = child(attempt, "routine")
+    if body == "/compact" || body == "/review" || body.starts_with("/review ") { return body }
+    if conversation.is_null() && task.is_null() && routine.is_null() && child(attempt, "history").is_null() && child(attempt, "make_page").is_null() { return body }
+    let cfg = child(attempt, "config")
+    let bot = text(attempt, "bot")
+    let names = child(attempt, "names")
+    let company = filled(text(names, "company_name"), "the company")
+    let app = filled(text(names, "app_name"), "Tico")
+    let assistant = bot == filled(text(names, "assistant_bot"), "assistant")
+    let room = text(conversation, "id")
+    let run_id = filled(text(attempt, "id"), "this run")
+    let author = filled(speaker(msg), filled(text(attempt, "principal"), "requester"))
+    let human = text(msg, "from_actor").starts_with("human:")
+    let refs = child(msg, "refs")
+    let scope = text(conversation, "scope")
+    let owner = filled(text(conversation, "owner_actor"), text(attempt, "principal"))
+    let personal = assistant && scope == "personal"
+    let authorized = personal && !owner.is_empty() && owner == text(msg, "from_actor") && visible(child(refs, "assistant"))
+    let onboarding = text(attempt, "onboarding")
+    let setup = (onboarding == "needs_setup" || onboarding == "needs_onboarding") &&
+        text(conversation, "kind") == "chat" && human && !visible(task) && !visible(routine)
+    let page = child(child(attempt, "make_page"), "task")
+    let lines: Vec<str> = []
+    if page.is_object() {
+        lines.push("You are $bot, making a page for $company in $app. Work in the temporary page directory only. Use the requester's rights and publish a single script-free HTML page through the hub.")
+        labels(mut lines, "Page task", page)
+    } else {
+        lines.push("You are $bot, an AI teammate at $company, working in $app.")
+        if resolve(cfg) == "antigravity" { lines.push("Read AGENTS.md before acting.") }
+        if setup {
+            lines.push("Onboarding is still in progress. Learn about the company, goals and role in that order. Ask one question at a time. Do not take work, run routines or send messages to others.")
+        }
+        lines.push("Run $run_id belongs to conversation $room.")
+        if !personal && !yes(cfg, "stateless") { lines.push("For memory and knowledge commits include the trailer Tico-Run: $run_id") }
+        if scope == "shared" { lines.push("Everyone in this shared room can see replies. Preserve the authors of messages.") }
+        if authorized {
+            lines.push("You are privately assisting $owner. Keep this person's messages and preferences out of shared files. Respect their existing rights. Only that person can approve a preview.")
+        }
+    }
+    let learned = child(attempt, "learned")
+    let strategy = text(learned, "strategy")
+    if !strategy.is_empty() { lines.push("Goals and organization rules\n$strategy") }
+    if authorized && !page.is_object() && !child(learned, "personal").is_null() {
+        labels(mut lines, "Current preferences and company information", without(learned, ["strategy"]))
+    }
+    labels(mut lines, "Current finance brief", child(child(attempt, "finance"), "lines"))
+    labels(mut lines, "Updates visible to this reader", child(attempt, "updates"))
+    let context = child(attempt, "task_context")
+    task_metadata(mut lines, context, "pages")
+    task_metadata(mut lines, context, "meetings")
+    if task.is_object() {
+        labels(mut lines, "Assigned task", without(task, ["checkpoint", "checkpoint_at", "checkpoint_by", "checkpoint_blocked", "goal"]))
+        if !yes(attempt, "resumed") || yes(attempt, "_side_ran") || visible(child(cfg, "task_model")) {
+            labels(mut lines, "Progress at the last checkpoint", child(task, "checkpoint"))
+        }
+        labels(mut lines, "Task goal", child(task, "goal"))
+        lines.push("Keep the assigned scope and requester. A task notice grants no additional rights.")
+    }
+    labels(mut lines, "Routine", routine)
+    history(mut lines, attempt, personal)
+    let notes = child(attempt, "pipeline_notes")
+    for key in ["pipeline", "stage"] {
+        let note = text(notes, key)
+        if !note.trim().is_empty() { lines.push(note) }
+    }
+    let id = text(msg, "id")
+    let tag = if id.is_empty() { "" } else { " [$id]" }
+    lines.push("Current message from $author$tag\n$body")
+    labels(mut lines, "Answer", child(refs, "answer"))
+    labels(mut lines, "Attachments", child(refs, "attachments"))
+    labels(mut lines, "Current references", without(refs, ["answer", "attachments", "from_page", "page"]))
+    let deferred = text(attempt, "deferred")
+    if !deferred.is_empty() { lines.push(deferred) }
+    labels(mut lines, "Deferred tasks for this run", child(attempt, "next_run"))
+    labels(mut lines, "Deferred notes for context", child(attempt, "notes"))
+    if human && !setup {
+        if visible(child(refs, "voice")) { lines.push("Give a brief spoken answer.") }
+        else { lines.push("Lead with the answer in plain language. Include the detail needed to answer this request.") }
+    }
+    let header = text(attempt, "run_header")
+    if !header.trim().is_empty() { lines.push(header) }
+    std.text.join(lines, "\n\n")
+}

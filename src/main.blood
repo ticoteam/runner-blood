@@ -13,10 +13,13 @@ priv fn input() -> str needs { std.sys.Stdio } {
 
 priv fn arg(args: Vec<str>, index: u64) -> str { args.get_cloned(index) ?? "" }
 
-priv fn dispatch(args: Vec<str>) -> u8 needs { Local, runner.storage.SQLite, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.storage.SQLite, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let command = arg(args, 0)
     if command == "--version" || command == "-V" {
         return if output("tico-runner 0.5.4 (Blood development)") { 0 } else { 1 }
+    }
+    if command == "catalog" {
+        return if output(runner.catalog.run(input())) { 0 } else { 1 }
     }
     if command == "provider-replay" {
         let report = runner.providers.replay_envelope(input())
@@ -28,13 +31,14 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, runner.storage.SQLite, std
         return if !report.is_empty() && output(report) { 0 } else { 1 }
     }
     if command == "--help" || command == "-h" {
-        return if output("tico-runner [--config runner.json] run|status|adopt|worktree|provider-replay|fv-trace|lifecycle\nDevelopment fixtures only. Enrollment and installation disabled.") { 0 } else { 1 }
+        return if output("tico-runner [--config runner.json] run|status|doctor|adopt|profile|flight|screen|worktree|git-credential\nFixtures: config|login|jobs|storage-fixture|bench|catalog|provider-replay|fv-trace|lifecycle\nDevelopment fixtures only. Enrollment and installation disabled.") { 0 } else { 1 }
     }
-    let lock = if command == "run" || command == "worktree" { 1i32 } else { 0i32 }
+    let lock = if command == "run" || command == "worktree" || command == "jobs" { 1i32 } else { 0i32 }
     if Local.guard(lock) != 1 {
         std.sys.Stdio.eprintln("Requires an exclusive synthetic fixture in a private temporary directory.")
         return 2
     }
+    if command == "jobs" { return if output(jobs_script(input())) { 0 } else { 1 } }
     if command == "worktree" {
         let task = if arg(args, 3) == "--task" { arg(args, 4) } else { arg(args, 3) }
         let report = runner.worktrees.run(arg(args, 1), arg(args, 2), task)
@@ -51,6 +55,8 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, runner.storage.SQLite, std
         let report = runner.storage.fixture("runner.sqlite") catch { e => { std.sys.Stdio.eprintln("$e"); return 1 } }
         return if output(report) { 0 } else { 1 }
     }
+    let info = std.sys.Fs.lstat("runner.json") catch { _ => return 2 }
+    if !(info.kind is .File) || info.nlink != 1 { return 2 }
     let config = json(std.sys.Fs.read_text("runner.json") ?? "")
     let .Some(port) = hub_port(string(config, "url")) else { return 2 }
     if string(config, "token") != "synthetic" || !identifier(string(config, "runner_id")) { return 2 }
@@ -59,7 +65,16 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, runner.storage.SQLite, std
     }
     if command == "status" { return status(port) }
     if command == "adopt" { return adopt(port, config, args) }
-    2
+    let body = if command == "git-credential" { input() } else { "" }
+    let reply = if command == "doctor" && field(field(config, "synthetic"), "assignments") is .Null {
+        let assigned = get(port, "runners/assignments")
+        let repos = get(port, "runners/me/repositories")
+        if !success(assigned) || !success(repos) { return 1 }
+        runner.commands.doctor(config, assigned.body, repos.body)
+    } else { runner.commands.run(args, config, body) }
+    if reply.0 == 2 { std.sys.Stdio.eprintln(reply.1) }
+    else if !reply.1.is_empty() && !output(reply.1) { return 1 }
+    reply.0
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
@@ -72,5 +87,5 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
             i += 1
         } else { args.push(a.clone()) }
     }
-    provide { Local, runner.storage.SQLite } { dispatch(args) }
+    provide { Local, JobProcess, runner.storage.SQLite } { dispatch(args) }
 }

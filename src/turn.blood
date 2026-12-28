@@ -6,6 +6,7 @@ priv struct Turn {
     conversation: str
     lease: runner.lifecycle.Lease
     provider: runner.providers.Session
+    host: Option<runner.lifecycle.Host> = .None
     child: Option<std.ffi.MutPtr<u8>> = .None
     partial: std.bytes.Bytes = std.bytes.Bytes.new()
     queue: runner.pace.Queue = runner.pace.Queue {}
@@ -138,7 +139,7 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
     true
 }
 
-priv fn launch(db: runner.storage.Db, port: u64, attempt: std.json.Value) -> Turn
+priv fn launch(db: runner.storage.Db, port: u64, mut pool: Pool, attempt: std.json.Value) -> Turn
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     let id = string(attempt, "id")
     let bot = string(attempt, "bot")
@@ -147,7 +148,7 @@ priv fn launch(db: runner.storage.Db, port: u64, attempt: std.json.Value) -> Tur
     let cfg = field(attempt, "config")
     let message = field(attempt, "message")
     let conv = empty_or(string(field(attempt, "task"), "id"), empty_or(string(message, "conversation_id"), "main"))
-    let runtime = harness(attempt)
+    let runtime = empty_or(runner.catalog.resolve(cfg), harness(attempt))
     let stamp = now_us() / 1000
     let duration = std.num.min<u64>(number(attempt, "lease_seconds", 60), 86400) * 1000
     let _ = db.epoch_moved(bot, conv, conv, number(attempt, "session_epoch", 0).to_i64())?
@@ -181,10 +182,10 @@ priv fn launch(db: runner.storage.Db, port: u64, attempt: std.json.Value) -> Tur
         arguments.push(a)
     }
     if !identifier(runtime) { fail runner.storage.Error.Invalid }
-    t.child = Local.spawn(arguments)
+    borrow_child(mut pool, mut t, arguments, stamp)
     if t.child is .None { t.outcome = "failed"; t.text = "Fake provider unavailable"; return t }
     errdefer close_child(mut t)
-    let batch = runner.providers.start(mut t.provider, string(message, "body"))
+    let batch = runner.providers.start(mut t.provider, runner.catalog.prompt(attempt))
     apply_batch(db, mut t, batch)?
     t
 }

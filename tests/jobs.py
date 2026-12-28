@@ -1,0 +1,184 @@
+"""Local-only CLI job scenarios with fresh private workspace and test hub."""
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import uuid
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from threading import Thread
+
+RUNNER = Path(sys.argv[1]).resolve()
+ID = "00000000-1111-2222-3333-444444444444"
+JOB = f"/api/v2/runners/compute/{ID}"
+
+
+class Hub(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send(self, value, status=200):
+        body = json.dumps(value).encode()
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == JOB:
+            self.send(self.server.job)
+        elif self.path == "/api/v2/runners/importers":
+            self.server.queries += 1
+            self.send({"importers": [{"source": "zoom"}, {"source": "unsupported"}]})
+        else:
+            self.send({}, 404)
+
+    def do_POST(self):
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == JOB:
+            item = (self.headers.get("Idempotency-Key"), data)
+            if data.get("starting"):
+                self.server.starts.append(item)
+            elif data["state"] != "running":
+                self.server.ends.append(item)
+                if self.server.refuse_end:
+                    self.send({}, 503)
+                    return
+            elif self.server.silent:
+                self.send({}, 503)
+                return
+            self.send({"stop": False})
+        elif self.path == "/api/v2/imports/sources/zoom/status":
+            self.server.crashes.append(data)
+            self.send({})
+        else:
+            self.send({}, 404)
+
+
+@contextmanager
+def machine(command):
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="blood-runner-") as tmp:
+        root = Path(tmp)
+        (root / ".synthetic").touch()
+        with HTTPServer(("127.0.0.1", 0), Hub) as hub:
+            hub.job = dict(id=ID, command=command, assigned_at="assignment-1", hours=1, memory_gb=0.25)
+            hub.starts, hub.ends, hub.crashes = [], [], []
+            hub.refuse_end = hub.silent = False
+            hub.queries = 0
+            thread = Thread(target=hub.serve_forever, daemon=True)
+            thread.start()
+
+            def run(*events):
+                lines = [json.dumps(dict(e, port=hub.server_port)) for e in events]
+                result = subprocess.run(
+                    [RUNNER, "jobs"], cwd=root, input="\n".join(lines), capture_output=True,
+                    text=True, timeout=15, env={"PATH": os.defpath, "HOME": str(root), "FAKE_PRIVATE": "test"},
+                )
+                assert result.returncode == 0, result.returncode
+                replies = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+                assert len(replies) == len(events)
+                assert not any(reply["errors"] for reply in replies)
+                return replies
+
+            try:
+                yield root, hub, run
+            finally:
+                hub.shutdown()
+                thread.join()
+
+
+def tick(now=0, stamp="assignment-1", stop=False, **kwargs):
+    return dict(now_ms=now, compute_jobs=[dict(id=ID, stop=stop, assigned_at=stamp)], **kwargs)
+
+
+def environment_and_retry():
+    with machine("fixture:environment") as (root, hub, run):
+        hub.refuse_end = True
+        replies = run(tick(), tick(100, wait_ms=100))
+        assert replies[0]["holds_restart"] and not replies[-1]["holds_restart"]
+        assert replies[-1]["compute_running"] == [{"id": ID, "assigned_at": "assignment-1"}]
+        expected = uuid.UUID(hashlib.sha256(f"start {ID} assignment-1".encode()).hexdigest()[:32])
+        assert hub.starts[0][0] == str(expected)
+        body = hub.ends[0][1]
+        assert body["state"] == "done" and body["exit_code"] == 0
+        assert "HOME=<job>" in body["log"] and "FAKE_PRIVATE" not in body["log"]
+        assert "HUB_TOKEN" not in body["log"] and str(root) not in body["log"]
+        assert (root / "jobs" / ID).is_dir()
+        hub.refuse_end = False
+        replies = run(tick(200), tick(300), tick(400))
+        assert len(hub.starts) == 1 and hub.ends[1] == hub.ends[0]
+        assert replies[-1]["compute_running"] == []
+        assert not (root / "jobs" / ID).exists()
+
+
+def cancel_and_restart():
+    with machine("fixture:hold") as (root, hub, run):
+        assert not run(tick(closing=True))[0]["compute_running"]
+        assert not hub.starts
+        replies = run(tick(), tick(20, stop=True))
+        assert replies[0]["holds_restart"] and not replies[-1]["compute_running"]
+        assert hub.ends[-1][1]["state"] == "stopped"
+        assert not (root / "jobs" / ID).exists()
+        hub.job.update(assigned_at="two", restartable=True)
+        assert not run(tick(stamp="two"))[0]["holds_restart"]
+        # The previous CLI invocation ended with a persisted start but no receipt.
+        run(tick(stamp="two"), tick(20, stamp="two"))
+        assert len(hub.starts) == 2 and hub.ends[-1][1]["failure_kind"] == "runner_restart"
+        assert (root / "jobs" / ID).is_dir()
+        hub.job.update(assigned_at="three", command="fixture:failure")
+        run(tick(stamp="three"), tick(20, stamp="three", wait_ms=100))
+        assert len(hub.starts) == 3 and hub.ends[-1][1]["exit_code"] == 1
+
+
+def limits_and_logs():
+    with machine("fixture:hold") as (_, hub, run):
+        hub.job["hours"] = 0.001
+        run(tick(), tick(4000))
+        assert "Time limit" in hub.ends[-1][1]["reason"]
+        hub.job.update(assigned_at="two", command="fixture:long-log", hours=1)
+        run(tick(stamp="two"), tick(100, stamp="two", wait_ms=100))
+        log = hub.ends[-1][1]["log"]
+        assert len(log) == 16000 and log.endswith("END\n")
+        hub.job.update(assigned_at="three", command="fixture:hold")
+        hub.silent = True
+        run(tick(stamp="three"), tick(1500000, stamp="three"))
+        assert hub.ends[-1][1]["failure_kind"] == "runner_restart"
+
+
+def constraints():
+    with machine("other command") as (_, hub, run):
+        run(tick(), tick(20))
+        assert not hub.starts and hub.ends[-1][1]["state"] == "failed"
+        hub.job.update(command="fixture:hold", assigned_at="two", docker=True)
+        result = run(tick(stamp="two"))[0]
+        assert not result["compute_running"] and not result["readiness"]["compute"]["docker"]
+        hub.job.update(docker=False)
+        run(tick(stamp="two"), {"compute_jobs": [], "now_ms": 100})
+        assert hub.ends[-1][1]["state"] == "stopped"
+
+
+def side_jobs():
+    with machine("fixture:hold") as (_, hub, run):
+        result = run(
+            dict(side_jobs=True, relays_pushed=True, fixture_crash="importers", fixture_close=True),
+            dict(now_ms=100, wait_ms=100), dict(now_ms=10100),
+            dict(now_ms=60100), dict(now_ms=60200, importers_hint=True),
+            dict(now_ms=60300, side_jobs=False),
+        )
+        assert result[0]["side_jobs"]["sources"] == ["zoom"]
+        assert result[0]["side_jobs"]["close-calls"]
+        assert len(hub.crashes) == 1 and hub.queries == 2
+        assert result[1]["side_jobs"]["retry_at"] == 10100
+        assert result[2]["side_jobs"]["importers"]
+        assert not result[-1]["side_jobs"]["importers"]
+        assert not result[-1]["side_jobs"]["close-calls"]
+
+
+if __name__ == "__main__":
+    for case in (environment_and_retry, cancel_and_restart, limits_and_logs, constraints, side_jobs):
+        case()
+        print("PASS", case.__name__)

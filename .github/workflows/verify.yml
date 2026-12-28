@@ -10,7 +10,7 @@ jobs:
     if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-blood'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - name: Verify compiler and dependencies
@@ -21,24 +21,63 @@ jobs:
         id: build
         run: blood build --dev runner.main -o "$RUNNER_TEMP/runner"
       - name: Unit tests
+        id: unit
         run: blood test
       - name: Identify binary
         run: env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$RUNNER_TEMP/runner" --version
       - name: SQLite compatibility
+        id: storage
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 tests/storage.py "$RUNNER_TEMP/runner"
       - name: EveryState models, traces and broken controls
+        id: models
         if: '!cancelled() && steps.build.outcome == ''success'''
         run: python3 verification/check.py "$RUNNER_TEMP/runner"
       - name: Lifecycle scenarios
+        id: lifecycle
         if: '!cancelled() && steps.build.outcome == ''success'''
         run: python3 tests/lifecycle.py "$RUNNER_TEMP/runner"
       - name: Local Git and worktree scenarios
+        id: worktrees
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 tests/worktrees.py "$RUNNER_TEMP/runner"
       - name: Provider replay
+        id: providers
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 tests/providers/replay.py "$RUNNER_TEMP/runner"
       - name: Loopback integration
+        id: integration
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 tests/integration.py "$RUNNER_TEMP/runner"
+      - name: Manifest and prompt
+        id: catalog
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 tests/catalog.py "$RUNNER_TEMP/runner"
+      - name: Registration and profile fixtures
+        id: commands
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 tests/commands.py "$RUNNER_TEMP/runner"
+      - name: Compute and side jobs
+        id: jobs
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 tests/jobs.py "$RUNNER_TEMP/runner"
+      - name: Verify stream workload shape
+        id: benchmark
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 tests/storage_benchmark.py "$RUNNER_TEMP/runner" --turns 1 --modes simulated accelerated --rounds 1
+      - name: Map reference contracts and test declarations
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: |
+          git init -q --bare "$RUNNER_TEMP/reference"
+          git -C "$RUNNER_TEMP/reference" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+          python3 tests/storage_inventory.py "$RUNNER_TEMP/reference" --out "$RUNNER_TEMP/evidence" \
+            --unit '${{ steps.unit.outcome }}' --storage '${{ steps.storage.outcome }}' \
+            --models '${{ steps.models.outcome }}' --providers '${{ steps.providers.outcome }}' \
+            --lifecycle '${{ steps.lifecycle.outcome }}' --worktrees '${{ steps.worktrees.outcome }}' \
+            --commands '${{ steps.commands.outcome }}' --benchmark '${{ steps.benchmark.outcome }}' --integration '${{ steps.integration.outcome }}'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        with:
+          name: evidence
+          path: ${{ runner.temp }}/evidence/
+          if-no-files-found: error

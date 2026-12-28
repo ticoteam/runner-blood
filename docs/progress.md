@@ -65,3 +65,27 @@ passed before native compilation found the worker lacked curl/curl.h. Bootstrap
 now checks the header and obtains the development library on the worker.
 The local hub test kills a process during an unacknowledged POST and checks
 the redelivered payload, key, sequence and completion. Its result is pending.
+
+## 11:31 UTC · First working turns
+
+[Hosted run 52285681699](https://github.com/ticoteam/runner-blood/actions/runs/52285681699)
+on 4b0d897 passed all 36 native tests at 11:30:38 and all integration steps.
+The first three fake Pi turns were confirmed at 11:30:57. Tests included
+SIGKILL after hub acceptance, concurrent starts, a refused lease renewal,
+steer, stop, a crashed CLI and a 1,200-delta UTF-8 stream with a lost response.
+The SQLite test verified the constant partial expression index via index_xinfo,
+a complete 14-table WAL file, legacy session data, 150 events across restart,
+acknowledgement monotonicity, retention and integrity_check.
+
+Eight synthetic replays exercised all four provider protocols. EveryState
+accepted all seven host and three drain schedules. Six broken invariants failed
+as expected. The broken decide-race trace diverged at line six. The broken
+host variant still satisfies NeverParkWhileTurnStillRunning. Verification
+covers the state projected by the trace drivers. Process reuse, other live
+child protocols and richer hub interactions need separate evidence.
+
+The goal counter reached 813,957 tokens around 11:31 UTC. Per-agent splits
+are unavailable. The initial crew started near 11:14 UTC. Provider helpers
+delivered protocol sessions, storage delivered database operations and a
+scheduler benchmark, and lifecycle delivered transition tests and synthetic
+Git worktrees. I integrated the process boundary, hub, scheduler and CI.

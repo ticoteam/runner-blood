@@ -174,3 +174,82 @@ check("antigravity", [
     *acp_open, inbound(id=4, error={"message": "429 QUOTA_EXHAUSTED"}), end,
 ], [[active, {"kind": "turn_failed", "error": "429 QUOTA_EXHAUSTED", "limit": True, "class": "usage_limit",
               "code": "api_error_429", "retryable": True, "capacity": False}, idle]])
+
+
+# Cover the recorded failure families with newly authored synthetic frames.
+for number, info, classification, reason in [
+    (401, "unauthorized", "permission_error", "401 Unauthorized"),
+    (429, "usageLimitExceeded", "usage_limit", "Quota exceeded"),
+]:
+    err = {"message": "stream error", "additionalDetails": reason, "codexErrorInfo": info}
+    check("codex", [*codex_init,
+          inbound(method="thread/status/changed", params={"threadId": "t", "status": {"type": "systemError"}}),
+          inbound(method="turn/completed", params={"threadId": "t", "turn": {
+              "id": "u", "status": "failed", "error": err}}), end,
+          ], [[codex_active, {"kind": "status", "thread_id": "t", "turn_id": None, "state": "systemError"},
+               {**route, "kind": "turn_failed", "error": reason, "limit": number == 429,
+                "code": f"api_error_{number}", "class": classification}]])
+
+check("claude", [*claude_open, inbound(type="result", subtype="error", is_error=True,
+                                      result="Failed to authenticate"), end],
+      [[claude_start, {"kind": "turn_failed", "error": "Failed to authenticate", "limit": False,
+                       "auth_retry": False, "auth_rejected": True, "class": "permission_error",
+                       "code": "authentication_failed", "retryable": False}, idle]], closes=1)
+
+check("claude", [*claude_open, inbound(type="rate_limit_event", rate_limit_info={
+    "status": "rejected", "rateLimitType": "five_hour", "resetsAt": 1760000000,
+}), inbound(type="result", subtype="error", is_error=True, result="usage limit"), end], [[
+    claude_start,
+    {"kind": "rate_limits", "status": "rejected", "used_percent": None, "window_minutes": 300,
+     "resets_at": "2025-10-09T08:53:20+00:00"},
+    {"kind": "turn_failed", "error": "usage limit", "limit": True, "auth_retry": False,
+     "code": "api_error_429", "class": "usage_limit", "retryable": True}, idle,
+]], closes=1)
+
+fallback_prompt = "[Historical message past from human:reader at T]\n  favorite color is green\n\nWhat color?"
+success = inbound(type="result", subtype="success", stop_reason="end_turn", result="hello")
+check("claude", [spawn, user(fallback_prompt), assistant, success, end],
+      [[claude_start, {**answer, "item_id": "m", "final": False}, answer, {**done, "stop_reason": "end_turn"}, idle]],
+      prompts=(fallback_prompt,), closes=1)
+
+shell = {"kind": "tool", "tool": "Bash", "item_id": "c", "parent_id": None, "background": True}
+check("claude", [*claude_open, inbound(type="assistant", message={
+    "id": "launch", "content": [{"type": "tool_use", "id": "c", "name": "Bash",
+                                 "input": {"command": "sleep 1", "run_in_background": True}}]}),
+    user("change", priority="next"), inbound(type="result", subtype="success", result="in progress"),
+    inbound(type="system", subtype="task_notification", tool_use_id="c", status="completed"),
+    success, end], [[claude_start, {**shell, "status": "started", "summary": "sleep", "outside_actions": [],
+                                  "reads_only": False}, {"act": "steer", "ok": True},
+                     {**shell, "status": "completed"}, answer, {**done, "stop_reason": "end_turn"}, idle]],
+    actions=[{"after_events": 2, "steer": "change"}], closes=1)
+
+agent = {"kind": "tool", "tool": "Agent", "item_id": "a", "parent_id": None}
+metadata = {"id": "a", "parent_id": None, "type": "helper", "model": None}
+usage = {"tool_uses": 1, "duration_ms": 15}
+check("claude", [*claude_open, inbound(type="assistant", message={
+    "id": "launch", "content": [{"type": "tool_use", "id": "a", "name": "Agent",
+                                 "input": {"subagent_type": "helper"}}]}),
+    inbound(type="assistant", parent_tool_use_id="a", message={"id": "child", "content": [chunk]}),
+    inbound(type="system", subtype="task_notification", tool_use_id="a", status="completed", usage=usage),
+    success, end], [[claude_start, {**agent, "summary": "", "status": "started",
+                                    "subagent": {**metadata, "status": "started"}},
+                     {**agent, "status": "completed", "subagent": {**metadata, **usage, "status": "completed"}},
+                     answer, {**done, "stop_reason": "end_turn"}, idle]], closes=1)
+
+check("pi", [
+    *pi_open,
+    inbound(type="message_end", message={"role": "assistant", "content": "part", "stopReason": "error",
+                                        "provider": "tico", "errorMessage": "timeout"}),
+    inbound(type="turn_end", message={"role": "assistant", "content": "part"}), inbound(type="agent_settled"), end,
+], [[active, *[{"kind": "message", "text": "part\n\n(The Tico AI Gateway cut this reply off: timeout)", "final": final}
+               for final in (False, True)], done, idle]])
+
+note = ("Antigravity asked a question during the run that no one could answer, so it was cancelled: "
+        "Choose (choices: A, B). Ask it on the task to get an answer.")
+check("antigravity", [*acp_open, inbound(id=15, method="session/request_permission", params={
+    "sessionId": "s", "toolCall": {"toolCallId": "interaction_2", "title": "Choose"},
+    "options": [{"kind": "allow_once", "optionId": "a", "name": "A"},
+                {"kind": "allow_always", "optionId": "b", "name": "B"}]}),
+    outgoing(jsonrpc="2.0", id=15, result={"outcome": {"outcome": "cancelled"}}),
+    inbound(id=4, result={"stopReason": "end_turn"}), end,
+], [[active, {**text, "text": "\n\n" + note}, {**answer, "text": note}, done, idle]])

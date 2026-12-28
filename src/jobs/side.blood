@@ -1,0 +1,124 @@
+namespace runner
+
+priv struct SideWorker {
+    name: str
+    sources: Vec<str> = []
+    pid: i32 = 0
+    started: u64 = 0
+    failures: u64 = 0
+    retry_at: u64 = 0
+}
+
+priv fn side_stop(mut worker: SideWorker) needs { JobProcess } {
+    if worker.pid > 0 { let _ = JobProcess.poll(worker.pid, 1) }
+    worker.pid = 0
+    worker.failures = 0
+    worker.retry_at = 0
+}
+
+priv fn side_backoff(mut worker: SideWorker, code: i32, now: u64) {
+    if code == 0 {
+        worker.failures = 0
+        worker.retry_at = now + 5000
+        return
+    }
+    if job_elapsed(now, worker.started) >= 120000 {
+        worker.failures = 0
+    } else {
+        worker.failures = std.num.min<u64>(worker.failures + 1, 6)
+    }
+    let delays: Vec<u64> = [10000, 10000, 20000, 40000, 80000, 160000, 300000]
+    worker.retry_at = now + delays[worker.failures]
+}
+
+priv fn side_poll(mut worker: SideWorker, now: u64, port: u64, crash: bool)
+    needs { Local, JobProcess, std.sys.Fs } {
+    if worker.sources.is_empty() {
+        side_stop(mut worker)
+        return
+    }
+    if worker.pid > 0 {
+        let code = JobProcess.poll(worker.pid, 0)
+        if code == -1000 { return }
+        worker.pid = 0
+        side_backoff(mut worker, code, now)
+        if code != 0 {
+            for source in worker.sources {
+                let body = r#"{"state":"error","error_code":"sync_error"}"#
+                let _ = request(port, "imports/sources/$source/status", body, "")
+            }
+        }
+    }
+    if now < worker.retry_at || !job_folder(worker.name) { return }
+    worker.started = now
+    worker.pid = JobProcess.start(std.path.join("jobs", worker.name), if crash { 2 } else { 3 }, 268435456)
+    if worker.pid <= 0 { side_backoff(mut worker, 1, now) }
+}
+
+priv fn side_tick(mut pool: JobPool, port: u64, event: std.json.Value, now: u64, closing: bool)
+    needs { Local, JobProcess, std.sys.Fs } {
+    if field(event, "side_jobs") is .Bool(enabled) { pool.side_enabled = enabled }
+    if !pool.side_enabled || closing {
+        side_stop(mut pool.importers)
+        side_stop(mut pool.calls)
+        pool.side_polled = false
+        return
+    }
+    if !pool.side_polled || now >= pool.next_poll || flag(event, "importers_hint") {
+        let response = get(port, "runners/importers")
+        if success(response) || response.status == 403 {
+            pool.importers.sources.clear()
+            if success(response) {
+                for row in rows(field(response.body, "importers")) {
+                    let source = string(row, "source")
+                    if source == "zoom" || source == "granola" || source == "google-meet" {
+                        pool.importers.sources.push(source)
+                    }
+                }
+            }
+            pool.side_polled = true
+            pool.next_poll = now + (if flag(event, "relays_pushed") { 300000 } else { 60000 })
+        } else {
+            pool.side_polled = false
+        }
+    }
+    // Presence only. This development runner never reads an account secret.
+    if field(event, "fixture_close") is .Bool(wanted) {
+        pool.calls.sources.clear()
+        if wanted { pool.calls.sources.push("close") }
+    }
+    let crash = string(event, "fixture_crash")
+    side_poll(mut pool.importers, now, port, crash == "importers")
+    side_poll(mut pool.calls, now, port, crash == "close-calls")
+}
+
+priv fn side_report(pool: JobPool) -> str {
+    let importing = pool.importers.pid > 0
+    let calling = pool.calls.pid > 0
+    let retry = pool.importers.retry_at
+    let sources = std.json.encode(pool.importers.sources)
+    "{\"importers\":$importing,\"close-calls\":$calling,\"retry_at\":$retry,\"sources\":$sources}"
+}
+
+test "side jobs exponentially back off until stable or clean restart" {
+    let worker = SideWorker { name: "importers" }
+    side_backoff(mut worker, 1, 1)
+    assert worker.retry_at == 10001
+    side_backoff(mut worker, 1, 2)
+    assert worker.retry_at == 20002
+    for i in 3..10 { side_backoff(mut worker, 1, i) }
+    assert worker.retry_at == 300009
+    side_backoff(mut worker, 1, 120000)
+    assert worker.retry_at == 130000 && worker.failures == 0
+    side_backoff(mut worker, 0, 120001)
+    assert worker.retry_at == 125001
+}
+
+test "compute fences use durable assignment keys and fixed operations" {
+    let id = "00000000-1111-2222-3333-444444444444"
+    assert job_id(id) && !job_id("../jobs")
+    assert job_id(job_key("start", id, "a"))
+    assert job_key("start", id, "a") != job_key("start", id, "b")
+    assert job_mode("fixture:success") == 1
+    assert job_mode("echo ignored") == 0
+}

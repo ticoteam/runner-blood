@@ -1,0 +1,186 @@
+"""Hosted-only inventory of the pinned reference. Never execute its code."""
+import argparse
+from collections import Counter
+import csv
+import os
+from pathlib import Path
+import re
+import subprocess
+
+PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
+STEPS = {
+    "unit": "src/storage/storage_tests.blood and src/pace/queue_tests.blood",
+    "storage": "tests/storage.py",
+    "lifecycle": "tests/lifecycle.py",
+    "models": "verification/check.py",
+    "providers": "tests/providers/",
+    "integration": "synthetic hub integration",
+    "commands": "tests/commands.py",
+    "worktrees": "tests/worktrees.py",
+    "benchmark": "tests/storage_benchmark.py",
+}
+# These cases have a specific behavioral assertion in the replacement suite.
+# A matching module or fixture path alone must never mark a test verified.
+CASES = {
+    "src/state.rs": {
+        "recovery_keeps_a_result_saved_after_the_listing": ("unit", "a late result survives another connection"),
+        "a_batch_that_fails_takes_every_row_in_it": ("unit", "write reservation rolls back a broken batch"),
+        "a_clear_made_before_the_first_turn_on_this_runner_still_starts_a_new_thread": ("unit", "epoch clears primary and side sessions"),
+        "a_state_file_from_a_runner_that_counted_session_sizes_still_opens_and_keeps_its_sessions": ("storage", "legacy thread and size rows"),
+        "python_reads_what_rust_wrote": ("storage", "Python reads Blood WAL, completion, sessions and all 14 tables"),
+    },
+    "src/upload_pace.rs": {
+        "a_failed_upload_is_tried_again_a_second_later_even_for_a_control_event": ("unit", "a failed upload keeps its rows"),
+        "ac5_waiting_deltas_go_at_the_maximum_age_or_the_byte_limit_or_a_full_upload": ("unit", "delta thresholds"),
+        "one_turn_with_fast_uploads_keeps_the_50_ms_window_and_load_widens_it_within_bounds": ("unit", "active stream count and latency"),
+    },
+}
+MODELS = {
+    "src/hosts/codex/tests/fv_trace.rs": "CodexReleaseHost",
+    "src/follow/tests/fv_trace.rs": "RunnerUpdateDrain",
+}
+MAPPING = [
+    ("src/state|src/run_diagnostics|src/sessions|src/session_sizes", "src/storage", "unit", "storage and session primitives, upstream integration incomplete"),
+    ("src/upload_pace/streamed", "src/pace/benchmark.blood", "benchmark", "synthetic FIFO service model, no HTTP or independent runtime"),
+    ("src/upload_pace", "src/pace/queue.blood", "unit", "monotonic scheduler and retry decisions"),
+    ("src/(config|profiles|screen|flight|gitcred|login|commands|readiness)", "src/commands", "commands", "guarded local command subset with synthetic profiles and tools"),
+    ("src/(lease|keeper|follow|drain|fv_trace|reap)", "src/lifecycle", "lifecycle", "state machines with simulated leases and update endpoints"),
+    ("src/(hosts|execute/stream)|tests/fixtures/(codex|claude|pi|antigravity)", "src/providers", "providers", "provider protocol subset, fixture equivalence pending"),
+    ("src/(worktrees|gitrun|gitlocks|gittests|checkout_groups)", "src/worktrees", "worktrees", "synthetic Git and worktree subset"),
+    ("src/(client|runner|wire|events|drive|config|main|commands|lock|execute|cli_contract|cli_compat|jobs|continuity)", "src", "integration", "development CLI and loopback protocol subset"),
+    ("Cargo|build.rs", "package.blood", "", "native toolchain and manifest differ"),
+]
+GAPS = [
+    ("src/mail_retire", "obsolete migration omitted on fresh installs, upgrade and cleanup require review"),
+    ("src/(signin|login|credential|accounts|device_id|claude_login)", "live accounts and credentials excluded, synthetic equivalence unverified"),
+    ("src/(isolation|sandbox|perbot|turn_users|cloud_machine|tls)", "platform or isolation behavior unverified"),
+    ("src/(browser|screen|capture|mcp|tool_relay|gateway_relay|relays)", "optional integration unverified"),
+    ("src/(sidejobs|afterwatch|files_publish|company_skills|product_files)", "side job or external helper unverified"),
+    ("harnesses/", "provider manifest, installation or version pin unverified"),
+]
+
+
+def source_map(path):
+    if path in MODELS:
+        return "src/lifecycle/trace.blood", "models", "deterministic trace boundaries only"
+    for pattern, impl, step, note in MAPPING:
+        if re.match(pattern, path) and Path(impl).exists():
+            return impl, step, note
+    for pattern, note in GAPS:
+        if re.match(pattern, path):
+            return "", "", note
+    return "", "", "no established counterpart"
+
+
+# Mask strings and comments without losing line offsets. Rust attributes can
+# span lines and ignored tests can have several attributes in either order.
+LEXEME = re.compile(
+    r'//[^\n]*|/\*.*?\*/|(?:b|c)?r(?P<hash>#{0,255})".*?"(?P=hash)'
+    r'|"(?:[^"\\]|\\.)*"|\'(?:\\.|[^\\\n\'])\'', re.S
+)
+FUNCTION = re.compile(
+    r'(?P<attrs>(?:#\s*\[[^]]*\]\s*)+)'
+    r'(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+(?P<name>\w+)\s*\('
+)
+TEST = re.compile(r'#\s*\[\s*(?:[\w:]+::)?test\b')
+IGNORE = re.compile(r'#\s*\[\s*ignore\b')
+
+
+def cases(source):
+    clean = LEXEME.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), source)
+    covered = set()
+    for match in FUNCTION.finditer(clean):
+        tags = list(TEST.finditer(match["attrs"]))
+        if not tags:
+            continue
+        covered.update(match.start() + t.start() for t in tags)
+        line = clean.count("\n", 0, match.start("name")) + 1
+        yield match["name"], line, bool(IGNORE.search(match["attrs"]))
+    # Preserve unresolved test attributes as explicit gaps, e.g. macros.
+    for token in TEST.finditer(clean):
+        if token.start() not in covered:
+            yield "<unresolved>", clean.count("\n", 0, token.start()) + 1, False
+
+
+def inventory(args):
+    def git(*cmd):
+        return subprocess.check_output(["git", "-C", args.checkout, *cmd])
+
+    tree = git("ls-tree", "-r", "-z", "--name-only", PIN, "runner-rs")
+    if not tree:
+        raise ValueError("empty pinned reference tree")
+    for raw in tree.split(b"\0"):
+        if not raw:
+            continue
+        full = raw.decode("utf-8")
+        path = full.removeprefix("runner-rs/")
+        impl, step, gap = source_map(path)
+        status = "partial" if impl else "missing"
+        if path.startswith("tests/fixtures/") or "/testdata/" in path:
+            kind = "fixture"
+        elif path.endswith(".rs"):
+            kind = "source"
+        else:
+            kind = "asset"
+        yield [kind, path, "", "", "", status, impl, STEPS.get(step, ""),
+               getattr(args, step, "unknown"), gap]
+        if not path.endswith(".rs"):
+            continue
+        source = git("show", f"{PIN}:{full}").decode("utf-8")
+        for name, line, ignored in cases(source):
+            evidence = CASES.get(path, {}).get(name)
+            if path in MODELS and name.startswith("fv_trace_"):
+                evidence = ("models", MODELS[path] + " observed schedule")
+            candidate = evidence[0] if evidence else step
+            outcome = getattr(args, candidate, "unknown")
+            verified = evidence and not ignored and outcome == "success"
+            state = "verified" if verified else status
+            note = evidence[1] if evidence else f"{gap}, no assertion-level match established"
+            if name == "<unresolved>":
+                state, note = "missing", "test attribute requires manual classification"
+            yield ["test", path, line, name, "ignored" if ignored else "declared", state,
+                   impl, STEPS.get(candidate, ""), outcome, note]
+
+
+def main():
+    cli = argparse.ArgumentParser()
+    cli.add_argument("checkout", type=Path)
+    cli.add_argument("--out", type=Path, required=True)
+    for step in STEPS:
+        cli.add_argument("--" + step, default="unknown")
+    args = cli.parse_args()
+    rows = list(inventory(args))
+    totals = Counter((row[0], row[5]) for row in rows)
+    if not any(kind == "test" for kind, _ in totals):
+        raise ValueError("reference tests not found")
+    args.out.mkdir(parents=True, exist_ok=True)
+    with (args.out / "reference.csv").open("w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow(["kind", "reference", "line", "test", "attribute", "coverage",
+                         "blood", "evidence", "step_outcome", "scope_or_gap"])
+        writer.writerows(rows)
+    run = os.getenv("GITHUB_RUN_ID", "unknown")
+    sha = os.getenv("GITHUB_SHA", "unknown")
+    notes = [
+        "# Reference inventory",
+        "",
+        f"Blood revision `{sha}` from [run {run}](https://github.com/ticoteam/runner-blood/actions/runs/{run}).",
+        f"Reference [runner-rs at {PIN[:10]}](https://github.com/ticoteam/tico/tree/{PIN}/runner-rs).",
+        "",
+        "| Kind | Verified | Partial | Missing |",
+        "| --- | ---: | ---: | ---: |",
+    ]
+    for kind in ["source", "test", "fixture", "asset"]:
+        counts = [str(totals[kind, key]) for key in ("verified", "partial", "missing")]
+        notes.append(f"| {kind} | " + " | ".join(counts) + " |")
+    ignored = sum(row[4] == "ignored" for row in rows)
+    notes.extend(["", f"Includes {ignored} ignored test declarations.",
+                  "Only individual behavioral assertions can be verified. A related suite's result alone cannot establish coverage.",
+                  "See docs/reference.md for interpretation and extraction limits."])
+    text = "\n".join(notes) + "\n"
+    (args.out / "reference-summary.md").write_text(text, encoding="utf-8")
+    print(text)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,151 @@
+namespace runner.catalog;
+
+// The test hub supplies a synthetic probe, never an executable path to inspect.
+priv fn observation(entry: std.json.Value, id: str) -> std.json.Value {
+    let probe = child(entry, "probe")
+    let installed = child(probe, "installed").as_bool() ?? !id.is_empty()
+    let banner = text(probe, "version")
+    let compat = compatibility(id, banner, child(probe, "broken"))
+    let auth = filled(text(probe, "authenticated"), "ready")
+    let description = "Synthetic provider ready"
+    if !installed {
+        auth = "missing"
+        description = "Runtime executable is not on PATH"
+    } else if compat == "old" || compat == "broken" {
+        auth = "failed"
+        description = "Unsupported provider release"
+    } else if yes(probe, "rejected") || auth == "rejected" {
+        auth = "rejected"
+        description = "Sign-in rejected"
+    } else if auth == "missing" || auth == "failed" {
+        description = "Runtime sign-in is not ready"
+    } else if auth != "ready" {
+        auth = "failed"
+        description = "Unknown provider state"
+    }
+    let output = std.json.object()
+    output.push("installed", .Bool(installed))
+    output.push("authenticated", .Str(auth.clone()))
+    output.push("detail", .Str(description))
+    output.push("version", .Str(banner))
+    let models = child(probe, "models")
+    output.push("models", if models.is_array() { models.clone() } else { decode("[]") })
+    let listed = child(probe, "listed_models")
+    if auth == "ready" && listed.is_array() && listed.len() > 0 && yes(entry, "readiness_listed_models") {
+        output.push("listed_models", listed)
+    }
+    let controls = if installed { decode(r#"["interrupt","new-session"]"#) } else { decode("[]") }
+    output.push("controls", controls)
+    if installed && child(probe, "commands").is_array() { output.push("commands", child(probe, "commands")) }
+    if installed && child(probe, "goals").is_bool() { output.push("goals", child(probe, "goals")) }
+    output.finish()
+}
+
+priv fn same_manifest(bot: str, cfg: std.json.Value, declaration: std.json.Value) -> bool {
+    if declaration.is_null() { return true }
+    if !declaration.is_object() { return false }
+    let name = text(declaration, "name")
+    if !name.is_empty() && name != bot && name != text(cfg, "name") && name != text(cfg, "shared_from") { return false }
+    if text(cfg, "model_managed_by") == "cloud" { return true }
+    let requested = text(declaration, "runtime")
+    let model = text(declaration, "model")
+    let harness = text(declaration, "harness")
+    let same_model = model.is_empty() || model == text(cfg, "model")
+    let target = runtime(resolve(cfg))
+    if (requested.is_empty() || runtime(requested) == target) && same_model { return true }
+    target == "antigravity" && (requested.is_empty() || requested == "gemini") &&
+        (harness == target || (harness.is_empty() && model == "gemini-4-neon")) &&
+        (same_model || (model == "gemini-3.8-flash" && text(cfg, "model") == "gemini-4-hydrogen"))
+}
+
+priv fn preflight(entry: std.json.Value, status: std.json.Value) -> std.json.Value {
+    let bot = text(entry, "bot")
+    let cfg = child(entry, "config")
+    let id = resolve(cfg)
+    let host = filled(text(cfg, "runtime"), runtime(id))
+    let present = child(entry, "repository_present").as_bool() ?? true
+    let valid = !id.is_empty() && same_manifest(bot, cfg, child(entry, "manifest"))
+    let problems: Vec<str> = []
+    let warnings: Vec<str> = []
+    let auth = text(status, "authenticated")
+    if !present { problems.push("Missing bot repository or AGENTS.md") }
+    if host.is_empty() { problems.push("No AI provider is chosen") }
+    else if id.is_empty() || runtime(host) != runtime(id) { problems.push("Unsupported runtime or harness") }
+    else if !yes(status, "installed") { problems.push(text(status, "detail")) }
+    else if yes(entry, "subscribed") {
+        if auth == "missing" { auth = "ready" }
+    } else if !text(entry, "data_problem").is_empty() {
+        problems.push(text(entry, "data_problem"))
+    } else if id == "pi" && !text(cfg, "model").starts_with("tico-") && child(entry, "bot_key").as_bool() == .Some(false) {
+        auth = "missing"
+        problems.push("Missing bot key grant")
+    } else if auth != "ready" { problems.push(text(status, "detail")) }
+    if !valid { problems.push("Configuration differs from server") }
+    if (child(entry, "instruction_lines").as_u64() ?? 0) > 150 { warnings.push("AGENTS.md exceeds 150 lines") }
+    let result = std.json.object()
+    result.push("runtime", .Str(runtime(host)))
+    result.push("model", .Str(text(cfg, "model")))
+    result.push("profile", .Str(text(entry, "profile")))
+    result.push("repository", .Str(bot))
+    result.push("repository_present", .Bool(present))
+    result.push("repository_revision", .Str(text(entry, "repository_revision")))
+    result.push("configuration_valid", .Bool(valid))
+    result.push("sign_in", .Str(if auth == "rejected" { "failed" } else { auth.clone() }))
+    result.push("ready", .Bool(problems.is_empty()))
+    result.push("problems", decode(std.json.encode(problems)))
+    result.push("warnings", decode(std.json.encode(warnings)))
+    if child(entry, "published").is_bool() { result.push("published", child(entry, "published")) }
+    if child(status, "commands").is_array() { result.push("commands", child(status, "commands")) }
+    if child(status, "goals").is_bool() { result.push("goals", child(status, "goals")) }
+    result.finish()
+}
+
+priv fn severity(row: std.json.Value) -> u64 {
+    match text(row, "authenticated") {
+        "rejected" => 4,
+        "failed" => 3,
+        "missing" => 2,
+        "ready" => 1,
+        _ => 0,
+    }
+}
+
+pub fn readiness(assignments: std.json.Value) -> std.json.Value {
+    let entries = if assignments.is_array() { assignments.clone() } else { child(assignments, "assignments") }
+    let bots = std.json.object()
+    let statuses = std.json.object()
+    let seen: Vec<str> = []
+    if entries.is_array() {
+        for i in 0..entries.len() {
+            let entry = at(entries, i)
+            let bot = text(entry, "bot")
+            if bot.is_empty() || seen.contains(bot) { continue }
+            let id = resolve(child(entry, "config"))
+            let status = observation(entry, id)
+            bots.push(bot, preflight(entry, status))
+            seen.push(bot)
+        }
+    }
+    for id in ids() {
+        let worst: std.json.Value = .Null
+        if entries.is_array() {
+            for i in 0..entries.len() {
+                let entry = at(entries, i)
+                if resolve(child(entry, "config")) != id { continue }
+                let probe = observation(entry, id)
+                if severity(probe) > severity(worst) { worst = probe }
+            }
+        }
+        if worst.is_null() { worst = observation(decode(r#"{"probe":{"installed":false}}"#), id) }
+        statuses.push(runtime(id), worst)
+    }
+    let result = std.json.object()
+    result.push("schema_version", std.json.Value.from_u64(1))
+    result.push("runtimes", statuses.finish())
+    result.push("bots", bots.finish())
+    result.push("worktrees", .Bool(true))
+    result.push("worktree_waits", .Bool(true))
+    result.push("worktree_recovery", .Bool(true))
+    result.push("isolated", .Bool(false))
+    result.finish()
+}

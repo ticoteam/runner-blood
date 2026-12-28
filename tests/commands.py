@@ -1,0 +1,132 @@
+"""Exercise the public CLI entirely in temporary synthetic state."""
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def main(binary):
+    with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as work:
+        root = Path(work)
+        (root / ".synthetic").touch()
+        config = root / "runner.json"
+        sentinel = "hidden-synthetic-value"
+        data = dict(runner_id="test", token="synthetic", url="http://127.0.0.1:41001",
+                    projects_dir="projects", future=sentinel, capacity=4,
+                    synthetic=dict(cpus=8, memory_mb=4096, logins={"codex": {"state": "ready"}}))
+        config.write_text(json.dumps(data))
+        config.chmod(0o600)
+
+        def update(**changed):
+            state = json.loads(config.read_text())
+            state.update(changed)
+            config.write_text(json.dumps(state))
+
+        def fixture(**changed):
+            setup = json.loads(config.read_text())["synthetic"]
+            setup.update(changed)
+            update(synthetic=setup)
+
+        def run(*args, expected=0, stdin=""):
+            proc = subprocess.run([binary, *args], input=stdin, text=True, cwd=root, capture_output=True,
+                                  timeout=15, env={"HOME": work, "PATH": "/usr/bin:/bin"})
+            assert sentinel not in proc.stdout + proc.stderr
+            assert proc.returncode == expected, (args[0], proc.returncode, expected)
+            return proc.stdout
+
+        def obj(*args, expected=0):
+            return json.loads(run(*args, expected=expected))
+
+        assert obj("config", "status") == dict(machine_capacity=4, turn_limit=4, routine_limit=3)
+        assert obj("config", "migrate")["machine_capacity"] == 12
+        update(capacity=4, turn_limit=0)
+        assert obj("config", "migrate") == dict(machine_capacity=4, turn_limit=0, routine_limit=0)
+        update(capacity="400", turn_limit=400)
+        assert obj("config", "status") == dict(machine_capacity=256, turn_limit=256, routine_limit=255)
+        assert obj("profile", "list") == dict(profiles={}, default_profile="")
+        for name in ["", "../path", "a--b", "A", "a-", "a" * 81]:
+            run("profile", "add", name, expected=2)
+        added = obj("--config", "runner.json", "profile", "add", "test-1")
+        assert added == dict(profile="test-1", default_profile="test-1", dir="profiles/test-1",
+                             share_operator=False)
+        folder = root / "profiles/test-1"
+        assert (folder / "claude/.claude").is_dir() and (folder / "codex").is_dir()
+        assert stat.S_IMODE((folder / "profile.json").stat().st_mode) == 0o600
+        assert obj("profile", "add", "other", "--share-operator")["default_profile"] == "test-1"
+        assert set(obj("profile", "list")["profiles"]) == {"test-1", "other"}
+        assert "Synthetic login ready" in run("profile", "login", "test-1", "codex")
+        run("profile", "login", "other", "codex", expected=2)
+        run("profile", "login", "test-1", "pi", expected=2)
+        (root / "profiles/unsafe").symlink_to(folder)
+        run("profile", "add", "unsafe", expected=2)
+        fixture(logins={"antigravity": {"state": "starting", "elapsed_s": 30},
+                        "codex": {"state": "waiting", "elapsed_s": 900}})
+        assert obj("login", "status", "antigravity")["state"] == "unreachable"
+        assert obj("login", "status", "codex")["state"] == "expired"
+        run("profile", "login", "test-1", "codex", expected=1)
+
+        assert obj("screen", "status") == dict(screen="off", set_by="runner config")
+        fixture(cloud=True)
+        assert obj("screen", "status")["set_by"] == "cloud machine"
+        assert obj("screen", "off")["screen"] == "off"
+        assert obj("screen", "on")["available"] is False
+        fixture(screen_env="yes", screen_tools={"Xvfb": True, "x11vnc": True, "openbox": True})
+        override = obj("screen", "off")
+        assert override["screen"] == "on" and override["set_by"] == "TICO_SCREEN"
+        assert (override["width"], override["height"]) == (1440, 900)
+        assert json.loads(config.read_text())["screen"] is False
+        assert stat.S_IMODE(config.stat().st_mode) == 0o600
+        assert json.loads(config.read_text())["future"] == sentinel
+
+        request = "protocol=https\nhost=git.invalid\npath=example/project.git\n\n"
+        fixture(git_host="git.invalid")
+        assert run("git-credential", "get", stdin=request) == "quit=true\n"
+        fixture(git_grant="example/project")
+        assert run("git-credential", "--bot", "test", "get", stdin=request) == (
+            "username=x-access-token\npassword=synthetic\n")
+        assert run("git-credential", "store", stdin=request) == ""
+        assert run("git-credential", "get", stdin=request.replace("https", "http")) == ""
+        assert run("git-credential", "get", stdin=request.replace("git.invalid", "other.invalid")) == ""
+
+        fixture(assignments=[dict(bot="demo", config=dict(runtime="codex", harness="hermes"))],
+                repositories={"repositories": [{"full_name": "Org/Repo"}, {"full_name": "../bad"}]})
+        doctor = obj("doctor", expected=1)
+        assert list(doctor) == ["runner_id", "checks", "readiness", "repositories", "credentials_directory", "note"]
+        assert doctor["checks"][0]["ready"] is False
+        assert "does not run the hermes harness" in doctor["checks"][0]["problems"][0]
+        assert doctor["credentials_directory"] == "projects/secrets"
+        assert doctor["repositories"] == [dict(full_name="Org/Repo", state="cloning", size_mb=0, last_fetch=None)]
+        fixture(assignments=[dict(bot="demo", config=dict(runtime="codex"))],
+                installed={"codex": True}, logins={"codex": {"state": "ready"}})
+        assert obj("doctor")["readiness"]["bots"]["demo"]["ready"] is True
+
+        run("flight", "summary", "--since", "-3m", expected=2)
+        run("flight", "summary", "--dir", "..", expected=2)
+        assert "No flight file" in run("flight", "summary")
+        state = root / "state-test"
+        state.mkdir()
+        stamp = time.time()
+        records = [
+            dict(ts=stamp - 3600, kind="runner.turn"),
+            dict(ts=datetime.now(timezone.utc).isoformat(), kind="runner.start"),
+            dict(ts=stamp, kind="runner.turn", bot="demo", runtime="codex", outcome="completed",
+                 total_ms=1700, phases={"claimed": 0, "acknowledged": 500, "done": 1700}),
+            dict(ts=stamp, kind="runner.heartbeat", ok=False, status=503, ms=1900, tries=2),
+            dict(ts=stamp, kind="runner.git", verb="fetch", ms=4300, argv=[sentinel]),
+            dict(ts=stamp, kind="runner.process", rss_bytes=123 * 1048576, dropped=7),
+        ]
+        (state / "flight.ndjson.1").write_text("\n".join(map(json.dumps, records[:3])))
+        (state / "flight.ndjson").write_text("invalid\n" + "\n".join(map(json.dumps, records[3:])))
+        report = run("flight", "summary", "--since", "1.5m")
+        for expected in ["Runner starts: 1", "Turns: 1", "demo codex completed 1.7s",
+                         "acknowledged -> done: 1.2s max", "1 failed", "git fetch", "123 MB peak",
+                         "Dropped records: 7"]:
+            assert expected in report, expected
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]).resolve(strict=True))

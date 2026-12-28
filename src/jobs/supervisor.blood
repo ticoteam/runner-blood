@@ -1,0 +1,144 @@
+namespace runner
+
+priv fn job_elapsed(now: u64, start: u64) -> u64 {
+    if now < start { 0 } else { now - start }
+}
+
+priv fn job_end(mut j: Compute) needs { JobProcess } {
+    if j.pid > 0 {
+        let _ = JobProcess.poll(j.pid, 1)
+        j.pid = 0
+    }
+}
+
+priv fn job_poll(mut j: Compute, port: u64, now: u64, low_disk: bool) needs { Local, JobProcess, std.sys.Fs } {
+    let id = j.id.clone()
+    let path = "runners/compute/$id"
+    if j.pid > 0 && !j.stopped && job_elapsed(now, j.last_log) >= 60000 {
+        let log = std.json.encode(job_log(id))
+        let body = "{\"state\":\"running\",\"log\":$log"
+        if !j.assigned.is_empty() {
+            let stamp = std.json.encode(j.assigned)
+            body.push(",\"assigned_at\":$stamp")
+        }
+        body.push("}")
+        let answer = request(port, path, body, "")
+        if success(answer) {
+            j.last_contact = now
+            j.stopped = flag(answer.body, "stop")
+        } else if !retryable(answer) { j.stopped = true }
+        j.last_log = now
+    }
+    if j.pid > 0 {
+        let code = JobProcess.poll(j.pid, 0)
+        if code != -1000 {
+            j.pid = 0
+            if code == 0 {
+                job_outcome(mut j, "done", "0", "", "")
+            } else if code > 0 {
+                job_outcome(mut j, "failed", "$code", "Exit code $code", "")
+            } else {
+                job_outcome(mut j, "failed", "null", "Process terminated", "")
+            }
+        } else if j.stopped {
+            job_end(mut j)
+            job_outcome(mut j, "stopped", "null", "Stopped", "")
+        } else if job_elapsed(now, j.last_contact) >= 1500000 {
+            job_end(mut j)
+            j.interrupted = true
+            job_outcome(mut j, "failed", "null", "Runner lost contact", "runner_restart")
+        } else if low_disk {
+            job_end(mut j)
+            job_outcome(mut j, "failed", "null", "Insufficient disk space", "disk_pressure")
+        } else if job_elapsed(now, j.began) >= j.timeout {
+            job_end(mut j)
+            job_outcome(mut j, "failed", "null", "Time limit exceeded", "")
+        }
+    }
+    if j.receipt.is_empty() { return }
+    if !j.stored {
+        j.stored = job_save(j, false)
+        if !j.stored { return }
+    }
+    let answer = request(port, path, j.receipt, job_key("end", id, j.assigned))
+    if retryable(answer) || (!success(answer) && (answer.status < 400 || answer.status >= 500)) { return }
+    if !job_save(j, true) { return }
+    if !j.interrupted || !j.restartable {
+        std.sys.Fs.remove_tree("jobs/$id") catch { _ => return }
+    }
+    j.finished = true
+}
+
+priv fn job_wanted(j: Compute, listed: Vec<std.json.Value>) -> bool {
+    for item in listed {
+        if string(item, "id") != j.id || flag(item, "stop") { continue }
+        let at = string(item, "assigned_at")
+        if at.is_empty() || j.assigned.is_empty() || at == j.assigned { return true }
+    }
+    false
+}
+
+priv fn jobs_tick(mut pool: JobPool, port: u64, heartbeat: std.json.Value, now_ms: u64, closing: bool)
+    needs { Local, JobProcess, std.sys.Fs } {
+    pool.closed = closing
+    if port < 1024 || port > 65535 { return }
+    let jobs = field(heartbeat, "compute_jobs")
+    if pool.active.is_empty() && !pool.side_enabled && !(jobs is .List) && !flag(heartbeat, "side_jobs") { return }
+    if !job_dir("jobs") || !job_dir("compute-jobs") {
+        pool.errors += 1
+        return
+    }
+    let listed = rows(jobs)
+    let known: Set<str> = []
+    let low_disk = flag(heartbeat, "fixture_disk_pressure")
+    let i: u64 = 0
+    while i < pool.active.len() {
+        let id = pool.active[i].id.clone()
+        let _ = known.insert(id)
+        if jobs is .List && !job_wanted(pool.active[i], listed) { pool.active[i].stopped = true }
+        let victim = low_disk && pool.active[i].pid > 0
+        if victim { low_disk = false }
+        job_poll(mut pool.active[i], port, now_ms, victim)
+        if pool.active[i].finished {
+            let _ = pool.active.try_remove(i)
+        } else { i += 1 }
+    }
+    for item in listed {
+        if pool.active.len() >= 64 { break }
+        let id = string(item, "id")
+        if !job_id(id) || !known.insert(id.clone()) { continue }
+        let assigned = string(item, "assigned_at")
+        if assigned.len() > 128 { continue }
+        let j = Compute { id, assigned, stopped: flag(item, "stop") }
+        job_launch(mut j, port, now_ms, closing)
+        if j.pid > 0 || !j.receipt.is_empty() { pool.active.push(j) }
+    }
+    side_tick(mut pool, port, heartbeat, now_ms, closing)
+}
+
+priv fn jobs_shutdown(mut pool: JobPool) needs { JobProcess } {
+    for j in mut pool.active { job_end(mut j) }
+    pool.active.clear()
+    side_stop(mut pool.importers)
+    side_stop(mut pool.calls)
+}
+
+priv fn jobs_script(input_text: str) -> str needs { Local, JobProcess, std.sys.Fs } {
+    let pool = JobPool {}
+    defer jobs_shutdown(mut pool)
+    let out = ""
+    for line in input_text.lines() {
+        if line.trim().is_empty() { continue }
+        let event = json(line)
+        let port = number(event, "port", 0)
+        JobProcess.sleep(number(event, "wait_ms", 0))
+        jobs_tick(mut pool, port, event, number(event, "now_ms", 0), flag(event, "closing"))
+        let running = jobs_running(pool)
+        let ready = jobs_readiness(pool)
+        let hold = jobs_hold_restart(pool)
+        let side = side_report(pool)
+        let errors = pool.errors
+        out.push("{\"compute_running\":$running,\"readiness\":{\"compute\":$ready},\"holds_restart\":$hold,\"side_jobs\":$side,\"errors\":$errors}\n")
+    }
+    out
+}

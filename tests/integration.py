@@ -73,11 +73,13 @@ class Hub(ThreadingHTTPServer):
             return 200, {"turns_at_once": 3}
         if path == "jobs/claim":
             assert key and data["next_run"]
+            if self.mode == "resume" and self.claims != len(self.completions):
+                return 200, {"attempt": None}
             if not self.pending:
                 return 200, {"attempt": None}
             self.claims += 1
             aid = f"a{self.claims}"
-            return 200, {"attempt": {"id": aid, "bot": f"bot{self.claims}", "config": {"harness": "pi"},
+            return 200, {"attempt": {"id": aid, "bot": "fixture" if self.mode == "resume" else f"bot{self.claims}", "config": {"harness": "pi"},
                                      "lease_seconds": 60, "message": {"body": self.pending.popleft(),
                                      "conversation_id": "main"}}}
         root, aid, action = path.split("/", 2)
@@ -171,6 +173,12 @@ def main():
             c = hub.completions[f"a{i}"]
             assert (c["outcome"], c["text"]) == ("completed", word)
         print("PASS three simultaneous turns", flush=True)
+    with fixture(["first", "second"], "resume") as hub:
+        run(hub)
+        assert hub.completions["a2"]["text"] == "second"
+        assert hub.starts["a1"] == hub.starts["a2"]
+        assert (hub.root / "launches").read_text().splitlines() == ["started"]
+        print("PASS same process and session for two turns", flush=True)
     with fixture(["stream"], "retry") as hub:
         run(hub)
         assert hub.posts["a1"][0] == hub.posts["a1"][1]

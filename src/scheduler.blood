@@ -34,7 +34,7 @@ priv fn inputs(db: runner.storage.Db, port: u64, mut t: Turn)
     }
 }
 
-priv fn advance(db: runner.storage.Db, port: u64, mut t: Turn, mut load: runner.pace.Load, mut scratch: std.bytes.Bytes) -> bool
+priv fn advance(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, mut load: runner.pace.Load, mut scratch: std.bytes.Bytes) -> bool
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     let at = now_us()
     let now = at / 1000
@@ -62,7 +62,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut t: Turn, mut load: runner.
         if t.queue.pending.len() < 1000 { worked = pump(db, mut t, mut scratch)? }
     }
     if !t.outcome.is_empty() && t.completion.is_empty() {
-        close_child(mut t)
+        park_child(mut pool, mut t, now)
         if t.lease.stopped { t.outcome = "interrupted" }
         if t.provider.confirmed && !t.provider.session_id.is_empty() {
             db.save_session(t.bot, t.conversation, t.provider.harness, t.provider.session_id)?
@@ -107,19 +107,24 @@ priv fn clean(mut active: Vec<Turn>) needs { Local } {
 }
 
 priv fn run_loop(port: u64, config: std.json.Value) -> u8
-    needs { Local, std.sys.Clock, runner.storage.SQLite } fails { runner.storage.Error } {
+    needs { Local, JobProcess, std.sys.Fs, std.sys.Clock, runner.storage.SQLite } fails { runner.storage.Error } {
     let db = runner.storage.open("runner.sqlite")?
     defer runner.storage.Db.close(move db)
     while !recover(db, port)? {
         if Local.stopping() != 0 { return 1 }
         std.sys.Clock.sleep(std.time.millis(1000))
     }
+    let jobs = JobPool {}
+    defer jobs_shutdown(mut jobs)
+    let job_poll_at: u64 = 0
+    let pool = Pool {}
+    defer close_pool(mut pool)
     let active: Vec<Turn> = []
     defer clean(mut active)
     let load = runner.pace.Load {}
     let scratch = std.bytes.Bytes.zeroed(65536)
-    let capacity = std.num.clamp<u64>(number(config, "turns_at_once", 1), 1, 256)
-    let limit = capacity
+    let capacity = runner.commands.capacity(config)
+    let limit = runner.commands.turn_limit(field(config, "turns_at_once").as_u64(), capacity)
     let claim_at: u64 = 0
     let beat_at: u64 = 0
     let stop_at: u64 = 0
@@ -131,9 +136,13 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     loop {
         let at = now_us()
         if Local.stopping() != 0 && stop_at == 0 { stop_at = at + 30000000 }
-        if !active.is_empty() { idle_since = at }
+        if at >= job_poll_at {
+            jobs_tick(mut jobs, port, .Null, at / 1000, stop_at != 0)
+            job_poll_at = at + 250000
+        }
+        if !active.is_empty() || !jobs.active.is_empty() { idle_since = at }
         if idle_ms > 0 && at >= idle_since + idle_ms * 1000 && active.is_empty() { return 0 }
-        if stop_at != 0 && active.is_empty() { return 0 }
+        if stop_at != 0 && active.is_empty() && !jobs_hold_restart(jobs) { return 0 }
         if stop_at != 0 && at >= stop_at {
             for t in mut active { runner.lifecycle.interrupt(mut t.lease, "Runner stopping") }
             if at >= stop_at + 12000000 { return 1 }
@@ -141,13 +150,21 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         if at >= beat_at && stop_at == 0 {
             let assignments = get(port, "runners/assignments")
             if success(assignments) {
-                let beat = "{\"version\":\"0.5.4\",\"platform\":\"linux\",\"capacity\":$capacity}"
+                let running = jobs_running(jobs)
+                let ready = runner.catalog.readiness(assignments.body).encode()
+                let beat = "{\"version\":\"0.5.4\",\"platform\":\"linux\",\"capacity\":$capacity,\"readiness\":$ready,\"compute_running\":$running}"
                 let reply = request(port, "runners/heartbeat", beat, "")
                 if success(reply) {
-                    limit = std.num.min<u64>(capacity, number(reply.body, "turns_at_once", capacity))
+                    limit = runner.commands.turn_limit(field(reply.body, "turns_at_once").as_u64(), capacity)
+                    jobs_tick(mut jobs, port, reply.body, at / 1000, flag(reply.body, "restart"))
                     if flag(reply.body, "restart") || flag(field(reply.body, "burst_lease"), "draining") {
                         stop_at = at + 30000000
                     }
+                    for id in rows(field(reply.body, "end_kept")) {
+                        if id is .Str(name) { runner.lifecycle.end_attempt(mut pool.keeper, name) }
+                    }
+                    runner.lifecycle.prune(mut pool.keeper, at / 1000, false)
+                    retire(mut pool)
                     mutating = false
                 }
             }
@@ -170,7 +187,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let duplicate = false
                 for t in active { if t.id == id { duplicate = true } }
                 if !duplicate {
-                    active.push(launch(db, port, attempt)?)
+                    active.push(launch(db, port, mut pool, attempt)?)
                     claim_at = 0
                     worked = true
                 }
@@ -179,7 +196,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         load.turns = active.len()
         let i: u64 = 0
         while i < active.len() {
-            if advance(db, port, mut active[i], mut load, mut scratch)? { worked = true }
+            if advance(db, port, mut pool, mut active[i], mut load, mut scratch)? { worked = true }
             if active[i].done {
                 let _ = active.try_remove(i)
                 claim_at = 0

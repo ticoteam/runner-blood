@@ -1,0 +1,44 @@
+# Durable delivery and pacing
+
+The [state schema](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/state.rs) and [synthetic workload](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/upload_pace/streamed.rs) are adapted under Apache-2.0. LICENSE and NOTICE retain the attribution.
+
+The reference uses a partial expression index on a constant to enumerate unfinished attempts. [Blood's SQLite package](https://github.com/anomalyco/blood/blob/v0.0.25/pkg/bsqlite/README.md) lists expression indexes among unsupported write schemas. The runner links system SQLite through a small POSIX C binding. It opens regular files owned by this user, applies mode 0600, binds copied text with explicit lengths and copies columns out before advancing a statement. Blood owns the two connections as one linear resource. The writer uses WAL and synchronous FULL. A separate read-only connection reads committed outbox rows. Both use a ten-second busy timeout.
+
+### Evidence map
+
+| Function or contract | Evidence | Remaining limit |
+| --- | --- | --- |
+| Existing partial expression index, all 14 tables, legacy size rows, Python interoperability, duplicate claim, credential omission | tests/storage.py | System SQLite version depends on the worker. The reference pins a bundled version. |
+| Contiguous append, all-or-nothing batch, 100-row prefix, monotone acknowledgements, snapshot and planned drain compatibility | src/storage/storage_tests.blood | Invalid JSON rejects the write. A corrupt stored JSON payload reads as null. |
+| Interrupted recovery after lost response, stable sequence range and deduplicated replay, no work after sync | tests/storage.py | This test exits between requests. It does not simulate power loss during fsync. |
+| Late result survives recovery, historical attempts protected | src/storage/storage_tests.blood | Separate handles exercise a deterministic interleaving. |
+| Delete up to three old synced runs outside the 200-row window | tests/storage.py | Startup vacuum runs above half free pages. Space reclamation and lock contention need separate evidence. |
+| Primary and side session invalidation, identity-checked forget, machine fence, cursor and digest | src/storage/storage_tests.blood | Provider-specific resume decisions also depend on the host. |
+| Input phases, stderr revisions, 20 retained failures per attempt, returning file stamps | tests/storage.py and src/storage/storage_tests.blood | Seven-day expiry and diagnostic delivery to the hub need further evidence. |
+| Retry, first visible text, urgent rows, byte and count thresholds, maximum wait, idle expiry, load smoothing | src/pace/queue_tests.blood | Fairness under blocked HTTP or slow disk remains unproved. |
+| Workload shape and ordered equality | src/pace/queue_tests.blood and tests/storage_benchmark.py | Timing uses a synthetic shared writer in one process. |
+
+See [development record](progress.md) and [inventory](reference.md) for execution outcomes. Test names above identify evidence to run. No pass is implied by this table.
+
+### Delivery contract
+
+Only committed rows enter a turn's in-memory queue. Sequence numbers start at one and the durable acknowledgement never regresses. An upload takes the oldest rows through the captured upper bound, up to 100 events and a 1,800,000-byte JSON body budget. One oversized event travels alone. Replies that reduce the maximum batch size retry a shorter ordered prefix. The key uses the attempt and inclusive sequence range. If other rows arrive before a restart, the next range can be larger. Deduplication then relies on the hub's per-attempt sequence and content comparison. The queue retains failed rows and retries after one second, including when an urgent control follows. Restart recovery bypasses the in-memory pacing clock.
+
+The adaptive delay is the larger of 50 milliseconds per active turn and four times the smoothed upload latency, bounded to 50–1,000 milliseconds. Each sample after the first contributes one quarter of the latency average. First text and controls bypass the window, as do 64 KiB, 100 waiting rows or an oldest row that has waited one second. The fixed 50 millisecond policy exists only inside the benchmark.
+
+### Reproducing the workload
+
+Use an optimized executable on a trusted GitHub-hosted ubuntu-24.04 x64 worker. The driver creates a fresh private directory and database for each sample. It alternates fixed and adaptive order by size and round.
+
+```sh
+python3 tests/storage.py "$BINARY"
+python3 tests/storage_benchmark.py "$BINARY" --rounds 5 --modes live simulated accelerated
+```
+
+Each turn starts seven milliseconds after the preceding one. The schedule emits opening status, 2,000 deltas ten milliseconds apart, a pair of tool events before each of deltas 400, 800, 1,200 and 1,600, then final message, usage and closing status. The synthetic writer holds requests for three milliseconds plus 15 microseconds per event. Input polls cost 1.5 milliseconds. The driver compares all 2,012 sequence numbers, kinds and JSON payloads per turn with the original schedule. It excludes opening status, text deltas and usage from control latency. Samples include first text and ten controls per turn, both since scheduled emission and since the durable append returned.
+
+* Live mode uses the monotonic clock and waits for deadlines. Disk, serialization, binding and acknowledgement overhead affect the measured stream. The single event loop interleaves turns and models input polls and a shared FIFO writer. It does not use independent network handler threads or measure HTTP transfer.
+* Simulated mode advances a virtual service clock while performing real SQLite operations. Disk time only contributes to elapsed wall time. Use simulated microseconds for scheduling comparisons.
+* Accelerated mode delivers 100-row bursts without deliberate delay. Only throughput, resources and ordering are meaningful in this mode. The emission instant used for latency equals commit time in this mode.
+
+The driver emits one JSON line per round and size, then medians and ranges. Percentiles use nearest rank within each round. The child reports elapsed workload microseconds and wall-clock events per second. The parent records full process duration, CPU time, peak RSS in bytes, executable size and a separate launch-through-exit timing for `--version`. Process CPU and RSS include the SQLite adapter. Dynamic library file sizes, the Python driver, provider launch and a separate HTTP hub are excluded. Startup timing includes process creation and teardown. Driver and runner times must be kept distinct.

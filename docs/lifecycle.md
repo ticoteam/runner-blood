@@ -1,0 +1,41 @@
+# Lifecycle evidence
+
+The executable takes `lifecycle` JSON lines on stdin. Time is monotonic milliseconds in `now_ms`. An omitted time keeps the previous time. One response per operation reports the result, hosts, lease flags, keeper, background attempts, follower and simulated updater. Example input for a stop acknowledged by Codex:
+
+```jsonl
+{"op":"acquire","thread":"thread","attempt":"a1","inputs":"codex"}
+{"op":"stop","reason":"quarantine"}
+{"op":"interrupt_ack"}
+{"op":"release"}
+{"op":"complete","now_ms":500}
+{"op":"release"}
+{"op":"finish"}
+{"op":"acquire","attempt":"a2"}
+```
+
+Use synthetic identifiers and an opaque launch fingerprint for `inputs`. The driver performs no network or filesystem operations. Process IDs are handles in this simulation. `Keeper.stops` records control requests. The host integration must actually close and reap its own process groups. The simulation cannot establish their liveness.
+
+| Reference behavior | Blood implementation | Evidence to run |
+| --- | --- | --- |
+| Initial lease margin 15 s, renewed margin 10 s, 10 s cadence, retryable transport failures, stale lease and Stop reason | lease.blood, tick and renew | lease unit tests, tests/lifecycle.py handoff |
+| Running turn refusal and interrupt grace of 15 s from first wait | keeper.blood, acknowledge_interrupt and release | interrupt boundary test and three schedules |
+| Tracked handoff, second lost read, no foreign eviction | keeper.blood, acquire and finish_release | stale owner unit test and four schedules |
+| Idle 120 s, background pin 4 h from first expiry, oldest first, output closed, last attempt stop, shutdown | keeper.blood | idle, capacity and handoff tests, 30 interleaved turns |
+| Start fingerprint and credential change | acquire and release, injected credential swap outcome | token swap and input change tests |
+| Desired release ordering, delayed status, claim gate, launch, target changes and bounded deferrals | update.blood, poll_start, poll_end, check_claim, drain_end | version, stale poll, newer target and legacy window tests, tests/lifecycle.py updates |
+| Docker restart, unreachable sidecar, rollback, 409, native launch failure | in-memory Updater status and response | tests/lifecycle.py updates |
+
+For renewals use `renew` with `result` set to `ok`, `retry`, `lost` or `stop`, plus optional `reason` and `duration_ms`. A `tick` requests the next lease action. Use `prune`, `end_attempt`, `output_closed` or `close` for keeper cleanup. For updates, `settings` accepts `installed`, `kind`, `runner_drain`, `planned_drain`, `timeout_ms`, `supervised`, `pinned`, `available` and `response`. Inject a simulated endpoint answer using `status` with `target`, `status` and `response`. A `poll` with `desired` captures the answer. A later `reply` applies it. A `claim` with `active` true models work still running. Use `defer_end` after a drain timeout.
+
+## EveryState on the hosted worker
+
+Run `python3 verification/check.py <binary>` after building. The checker fetches six files from [the pinned formal directory](https://github.com/ticoteam/tico/tree/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/formal) into a temporary directory and checks their Git object IDs. Supply `--formal <directory>` to use local copies of those files. EveryState 0.4.3 runs through npx. No Rust code is invoked.
+
+* CodexReleaseHost covers handoff, lost-before-release, lost-kept, lost-after-park, turn-running, interrupt-ends and interrupt-timeout. Only interrupt-ends allows one hidden model step, the turn completing during the wait.
+* RunnerUpdateDrain covers normal, decide-race and drain. The old model must reject decide-race on line 6 with exit 20.
+* Both fixed configurations must report ok. The broken configurations run each invariant separately. Six promises must break with the named invariant and exit 12. NeverParkWhileTurnStillRunning must remain true even in the old configuration.
+* The checker compares action order and observed fields before conformance. Run `<binary> fv-trace handoff` to inspect one trace. Epoch and internal poll verdicts are hidden, matching upstream observation boundaries.
+
+## Limits and status
+
+No independent CI result has been recorded by this module. See the centralized run log for measured outcomes. These are bounded schedules over deterministic synthetic actors. They do not prove scheduler fairness, independent lease thread progress, native process cleanup, durable credentials or arbitrary interleavings. The updater has no access to an installation. Supervisor launch, Docker replacement, release preparation, checkout fast-forward, machine entry detection, disk or lock probes and persistent status-file recovery remain outside the simulated endpoint. Changing `fixed` injects a recovered resource. The old-server claim window and deferral timing are evaluated against supplied time. Thirty actors in the CLI test are interleaved, without a parallel throughput claim.

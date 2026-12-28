@@ -1,0 +1,114 @@
+namespace runner.catalog;
+
+pub fn slot(id: str, model: str) -> str {
+    if model.starts_with("tico-") { "tico-gateway" } else { runtime(id) }
+}
+
+priv fn held(config: std.json.Value, host: str) -> bool {
+    let holds = child(config, "login_holds")
+    if !holds.is_array() { return false }
+    let now = child(config, "now_s").as_u64() ?? 0
+    for i in 0..holds.len() {
+        let hold = at(holds, i)
+        if text(hold, "runtime") != host || text(hold, "profile") != text(config, "profile") { continue }
+        let until = child(hold, "until").as_u64() ?? 0
+        if !text(hold, "until").is_empty() {
+            let stamp = std.time.parse_rfc3339(text(hold, "until")) ?? std.time.Timestamp { ns: 0 }
+            if stamp.ns > 0 { until = stamp.ns.to_u64() / 1_000_000_000 }
+        }
+        if until > 0 {
+            if now < until { return true }
+        } else if child(hold, "at").as_u64() is .Some(at_s) {
+            if at_s > now || now - at_s < 1800 { return true }
+        }
+    }
+    false
+}
+
+priv fn candidate(config: std.json.Value, row: std.json.Value, used: Vec<str>, named: bool) -> std.json.Value {
+    let id = resolve(row)
+    let host = runtime(id)
+    let model = text(row, "model").trim()
+    let bucket = slot(id, model)
+    if id.is_empty() || model.is_empty() || used.contains(bucket) { return .Null }
+    if named && text(row, "harness").trim().is_empty() { return .Null }
+    if !named && runtime(text(row, "runtime")) != host { return .Null }
+    if has(child(config, "blocked_fallback_runtimes"), host) { return .Null }
+    if !yes(row, "subscribed") && (yes(row, "rejected") || held(config, host)) { return .Null }
+    if child(row, "ready").as_bool() == .Some(false) { return .Null }
+    if bucket == "tico-gateway" {
+        if id != "pi" || !yes(config, "gateway_ready") || text(config, "model").starts_with("tico-") { return .Null }
+        let pick = text(config, "gateway_fallback")
+        if !named && pick.starts_with("tico-") { model = pick }
+    } else {
+        if slot(resolve(config), text(config, "model")) == bucket { return .Null }
+        if id == "pi" && !yes(row, "bot_key") && !yes(config, "bot_key") { return .Null }
+    }
+    let effort = filled(text(config, "reasoning_effort"), text(config, "effort"))
+    let compact = child(config, "compact_at")
+    if named {
+        effort = filled(text(row, "reasoning_effort"), filled(text(row, "effort"), effort))
+        if !child(row, "compact_at").is_null() { compact = child(row, "compact_at") }
+    }
+    let out = std.json.object()
+    let replace: Vec<str> = ["harness", "runtime", "model", "reasoning_effort", "effort", "compact_at", "fallback", "default"]
+    if config is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !replace.contains(keys[i]) { out.push(keys[i], values[i]) }
+        }
+    }
+    out.push("harness", .Str(host.clone()))
+    out.push("runtime", .Str(host))
+    out.push("model", .Str(model))
+    out.push("reasoning_effort", .Str(effort.clone()))
+    out.push("effort", .Str(effort))
+    out.push("compact_at", compact)
+    out.push("default", .Bool(!named))
+    out.finish()
+}
+
+pub fn fallback(config: std.json.Value, used: Vec<str>) -> std.json.Value {
+    let named = child(config, "fallback")
+    if yes(named, "off") { return .Null }
+    if !text(named, "harness").is_empty() {
+        let preferred = candidate(config, named, used, true)
+        if !preferred.is_null() { return preferred }
+        if resolve(named) != resolve(config) && !yes(named, "rejected") { return .Null }
+    }
+    let defaults = child(config, "fallback_models")
+    if defaults.is_array() {
+        for i in 0..defaults.len() {
+            let next = candidate(config, at(defaults, i), used, false)
+            if !next.is_null() { return next }
+        }
+    }
+    .Null
+}
+
+pub fn run(body: str) -> str {
+    let request = decode(body)
+    let action = text(request, "action")
+    if action == "readiness" { return readiness(request).encode() }
+    if action == "manifest" { return manifest(text(request, "harness")).encode() }
+    if action == "prompt" { return std.json.encode(prompt(child(request, "attempt"))) }
+    if action == "fallback" {
+        let tried = child(request, "used")
+        let used: Vec<str> = []
+        if tried.is_array() {
+            for i in 0..tried.len() { used.push(at(tried, i).as_str() ?? "") }
+        }
+        return fallback(child(request, "config"), used).encode()
+    }
+    if action == "update" {
+        let current = text(request, "version")
+        let release = text(request, "latest")
+        let state = compatibility(text(request, "harness"), release, child(request, "broken"))
+        let newer = compare(version(release), version(current)) > 0
+        let result = std.json.object()
+        result.push("compatibility", .Str(state.clone()))
+        result.push("would_update", .Bool(newer && state == "ok"))
+        result.push("installed", .Bool(false))
+        return result.finish().encode()
+    }
+    ""
+}
