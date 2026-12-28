@@ -347,6 +347,41 @@ def placement(root):
     assert (root / "previous/fixture.txt").read_text() == "pending local edits"
 
 
+def staged_clone(root):
+    invoke(root, "sync")
+    repos = root / "repos"
+    base = repos / "fixture__project"
+    staged = repos / ".fixture__project.part"
+    mirror = root / "mirrors/fixture__project.git"
+    (base / "AGENT.md").write_text("fixture instructions")
+    git(base, "add", "AGENT.md")
+    git(base, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "-qm", "fixture instructions")
+    expected = invoke(root, "sync")["head"]
+    base.rename(root / "source")
+    assert invoke(root, "fetchrepo") == {"state": "cloned", "head": expected}
+    assert (base / "AGENT.md").read_text() == "fixture instructions" and list(repos.iterdir()) == [base]
+    blocked = invoke(root, "fetchrepo", refused=True)
+    assert blocked["state"] == "failed"
+    assert blocked["error"]["detail"] == "project already exists here and is not an empty folder; left as it is"
+    base.rename(root / "first-clone")
+    (staged / ".git").mkdir(parents=True)
+    (staged / "draft").write_text("keep")
+    invoke(root, "fetchrepo", refused=True)
+    assert (staged / "draft").read_text() == "keep" and not base.exists()
+    (staged / "draft").rename(root / "draft")
+    assert invoke(root, "fetchrepo")["state"] == "cloned"
+    assert list(repos.iterdir()) == [base] and (base / "AGENT.md").is_file()
+    base.rename(root / "second-clone")
+    git(mirror, "update-ref", "-d", "refs/heads/main", expected)
+    empty = invoke(root, "fetchrepo", refused=True)
+    assert empty["state"] == "failed" and empty["error"]["detail"].startswith(f"GitHub's {NAME} is empty")
+    assert not base.exists() and not staged.exists()
+    mirror.rename(root / "saved-mirror")
+    assert invoke(root, "fetchrepo", refused=True)["state"] == "failed"
+    assert not base.exists() and not staged.exists()
+
+
 def preserve_metadata(root):
     first = invoke(root, "sync")["head"]
     mirror = root / "mirrors/fixture__project.git"
@@ -647,6 +682,52 @@ def freshness(root):
     assert invoke(root, "fetch", "later")["mode"] == "foreground"
 
 
+def fetch_view(root):
+    invoke(root, "sync")
+    base = root / "repos/fixture__project"
+    request(root, checkout=True, chat=True)
+    assert invoke(root, "fetch", "c1", refused=True)["error"]["detail"] == "missing fixture view"
+    git(base, "switch", "-c", "fixture-view")
+    producer = root / "producer"
+    git(base, "worktree", "add", str(producer), "main")
+
+    def advance(name):
+        (producer / name).write_text(name)
+        git(producer, "add", name)
+        git(producer, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-qm", "local change")
+        return invoke(root, "sync")["head"]
+
+    tracked = advance("first.md")
+    assert invoke(root, "fetch", "c1")["mode"] == "foreground"
+    assert (base / "first.md").read_text() == "first.md"
+    assert git(base, "rev-parse", "refs/remotes/origin/main") == tracked
+    fetch_head = base / ".git/FETCH_HEAD"
+    fetch_head.write_text("previous fetch\n")
+    latest = advance("late.md")
+    assert invoke(root, "fetch", "c2")["mode"] == "background"
+    assert not (base / "late.md").exists()
+    assert git(base, "rev-parse", "refs/tico/fetched/origin/main") == latest
+    assert git(base, "rev-parse", "refs/remotes/origin/main") == tracked
+    assert fetch_head.read_text() == "previous fetch\n"
+    assert invoke(root, "fetch", "c3")["mode"] == "background"
+    assert (base / "late.md").is_file()
+    assert git(base, "rev-parse", "refs/remotes/origin/main") == latest
+    advance("task.md")
+    request(root, checkout=True)
+    assert invoke(root, "fetch", "t1")["mode"] == "foreground"
+    assert (base / "task.md").is_file()
+    assert invoke(root, "place", "new")["state"] == "current"
+    advance("placed.md")
+    request(root, checkout=True, chat=True)
+    assert invoke(root, "fetch", "c4")["mode"] == "foreground"
+    assert (base / "placed.md").is_file()
+    advance("paused.md")
+    request(root, checkout=True, chat=True, now_ms=300000)
+    assert invoke(root, "fetch", "c5")["mode"] == "foreground"
+    assert (base / "paused.md").is_file()
+
+
 def watcher(root):
     invoke(root, "sync")
     program = root / "repos/fixture__project/watcher-task-1.txt"
@@ -697,7 +778,9 @@ def watcher(root):
 if __name__ == "__main__":
     from burst_recovery import burst_recovery
 
-    for test in (add_and_restore, attach_and_groups, recovery, interrupted_move, safety, policy, repositories, preserve_metadata, locked_metadata, freshness, watcher, placement, session_space, replaced_session, publish, burst_checkout):
+    for test in (add_and_restore, attach_and_groups, recovery, interrupted_move, safety, policy, repositories,
+                 preserve_metadata, locked_metadata, freshness, fetch_view, watcher, placement, staged_clone,
+                 session_space, replaced_session, publish, burst_checkout):
         with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as tmp:
             workspace = Path(tmp)
             (workspace / ".synthetic").touch()

@@ -313,3 +313,22 @@ The public GitHub connector refused a PR metadata update. The authenticated
 GitHub CLI updated the existing PR. All experiment paths still use only
 synthetic peers. Actual cost and per-agent cache splits remain unknown
 except for the separately reconciled retry change.
+
+## 2026-12-28 UTC · post-baseline assertion review
+
+| UTC | Revision and hosted evidence | Observation |
+| --- | --- | --- |
+| 13:20 | [e761000](https://github.com/ticoteam/runner-blood/actions/runs/52302723856) and [platforms](https://github.com/ticoteam/runner-blood/actions/runs/52302723859) | Green including parked Codex controls and persistent WAL. A separate checkpoint-only copy failed on macOS SQLite 3.43.2 and passed on 3.55.0. |
+| 13:21 | [14f9158](https://github.com/ticoteam/runner-blood/actions/runs/52303342501) | Passed the drain status change. [428cf6f](https://github.com/ticoteam/runner-blood/actions/runs/52303689923) failed at compile. Blood requires indexing a JSON object buffer. Fixed in e6297f7 in about one minute. |
+| 13:22 | [8df9fab](https://github.com/ticoteam/runner-blood/actions/runs/52303918767) | Expanded admission passed, including a recovered claim during shutdown and fallback after 422. The new Claude price check failed on the fork. Ephemeral sessions had been excluded from both reading and writing the parent balance. |
+| 13:24 | [e226a29](https://github.com/ticoteam/runner-blood/actions/runs/52304198799) | Added usage increments and per-segment feature gates. Actual Pi to Codex traffic passed the schema, totals and persistence checks. Fork still red. |
+| 13:25 | [f83f1e1](https://github.com/ticoteam/runner-blood/actions/runs/52304423707) and [platforms](https://github.com/ticoteam/runner-blood/actions/runs/52304423961) | All passed after letting an authorized fork read its parent's balance without saving over it. About three minutes from introducing the assertion to the corrective push. The stricter [runner](runner-audit.md) and [provider](provider-audit.md) audits leave 340 directly checked cases at this checkpoint. |
+| 13:26 | [f19bb44](https://github.com/ticoteam/runner-blood/actions/runs/52304628414) | Three optimized targets passed staged, working and ignored draft recovery with a separate Git index. Existing stash retained. |
+| 13:27 | [cf2c538](https://github.com/ticoteam/runner-blood/actions/runs/52304775697) | The continuation guard reused a moved string. The compiler pointed to both lines. The guard now reads the field of the owning provider. |
+| 13:29 | [6743f3f](https://github.com/ticoteam/runner-blood/actions/runs/52305069267) | Added a five-wait overload schedule, a direct interrupted outcome for missing continuations, and [historical job checkouts](job-audit.md). Additional process checks pending. |
+
+The admission audit took 415 seconds, the next compute job pass took 360
+seconds, and the provider review took approximately 13 minutes. These
+overlap the lead's time. At 13:29:17 the goal meter read 5,493,745 tokens
+after 8,125 seconds. The meter is separate from reconciled per-agent usage.
+No additional bill or cache split is available here.

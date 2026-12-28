@@ -113,9 +113,9 @@ class Contract:
 def claim(case):
     config = dict(runtime="pi", harness="pi", model="synthetic-primary")
     body = "wait-for-renew"
-    if case in ("allocated", "quota", "legacy-quota"):
+    if case in ("allocated", "quota", "legacy-quota", "busy-once"):
         config.update(runtime="codex", harness="codex")
-        body = "allocated" if case == "allocated" else "exhausted"
+        body = case if case in ("allocated", "busy-once") else "exhausted"
     elif case.startswith("lazy"):
         config.update(runtime="claude", harness="claude-code", fixture_spawn_failure="claude-code",
                       fallback=dict(harness="pi", model="synthetic-fallback", bot_key=True))
@@ -147,9 +147,10 @@ class Turn:
         self.claimed = False
         self.started = False
         self.receipt = None
+        self.retries = []
         self.last = 0
         self.discovered = False
-        self.reporting = case in ("allocated", "quota", "named")
+        self.reporting = case in ("allocated", "quota", "named", "busy-once")
         self.routes = {rule["path"].replace("{aid}", "a1"): name
                        for name, rule in contract.routes.items() if name in CORE}
 
@@ -213,7 +214,7 @@ class Turn:
                 sample = data["load_snapshot"]
                 require(sample["cpu_pct"] == 117 and sample["mem_pct"] == 32 and sample["running_turns"] == 1,
                         "snapshot at start")
-            if self.case in ("allocated", "quota", "legacy-quota"):
+            if self.case in ("allocated", "quota", "legacy-quota", "busy-once"):
                 require(data.get("harness_allocated") is True, "allocated start")
                 deadline = time.monotonic() + 1
                 while not self.stages() and time.monotonic() < deadline:
@@ -231,6 +232,8 @@ class Turn:
         if op == "events":
             first = self.last + 1
             for event in data["events"]:
+                if event["kind"] == "error":
+                    self.retries.append(event["payload"]["error"])
                 self.last += 1
                 require(event["seq"] == self.last, "non-contiguous events")
             require(key == f"events:a1:{first}:{self.last}", "event key")
@@ -267,10 +270,16 @@ class Turn:
         else:
             require(self.last and self.receipt["outcome"] == "completed" and self.receipt["text"] == "handled",
                     "provider result")
-        hosts = {"allocated": ["codex"], "quota": ["codex"], "legacy-quota": ["codex"], "named": ["pi", "codex"]}.get(self.case, ["pi"])
+        hosts = {"busy-once": ["codex"], "allocated": ["codex"], "quota": ["codex"], "legacy-quota": ["codex"], "named": ["pi", "codex"]}.get(self.case, ["pi"])
         for stage in ("spawn", "prompt"):
             require([s for s in self.stages() if s.endswith(" " + stage)] == [h + " " + stage for h in hosts],
                     "wrong process or prompt count")
+        if self.case == "busy-once":
+            require(self.stages().count("codex retry") == 1 and self.retries == ["Model overloaded, retrying (1/5)"],
+                    "missing capacity retry")
+            require(self.receipt["timings"]["phases"]["finished"] >= 1999, "busy retry delay")
+            require(not {"continues", "limited", "fallback", "failure"}.intersection(self.receipt),
+                    "stale capacity state")
         if self.case == "named" or self.case.startswith("lazy"):
             require(self.receipt["fallback"] == hosts[-1], "fallback runtime")
             require("primary_held" not in self.receipt and "primary_limited" not in self.receipt,
@@ -397,7 +406,7 @@ def main():
     contract.controls()
     print("PASS 21 pinned fixtures and schema rejection controls", flush=True)
     observed = set()
-    for case in ("allocated", "lazy-granted", "lazy-unreserved", "named", "quota", "legacy-quota", "renew"):
+    for case in ("allocated", "lazy-granted", "lazy-unreserved", "named", "quota", "legacy-quota", "renew", "busy-once"):
         print("Checking", case, flush=True)
         observed.update(exercise(contract, case))
     require(observed == CORE, "missing core wire path")

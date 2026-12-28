@@ -37,7 +37,14 @@ priv fn source_tip(key: str) -> str
         fail Refusal { detail: "missing or unmanaged fixture mirror" }
     }
     git_metadata(mirror, 0)?
-    git(mirror, ["rev-parse", "--verify", "refs/heads/main"])?
+    git(mirror, ["rev-parse", "--verify", "refs/heads/main"]) catch {
+        _ => {
+            if git(mirror, ["for-each-ref", "--format=%(refname)"])?.is_empty() {
+                fail Refusal { detail: "empty mirror" }
+            }
+            fail Refusal { detail: "missing main in mirror" }
+        }
+    }
 }
 
 priv fn local_main(base: str, key: str, tip: str)
@@ -58,12 +65,31 @@ priv fn fetch_repository(base: str, name: str, key: str) -> str
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
     if entry_exists(base)? {
         if std.sys.Fs.lstat(base)?.kind != .Dir || !std.sys.Fs.list(base)?.is_empty() {
-            fail Refusal { detail: "checkout already contains files" }
+            let repo = name.split("/")[1].clone()
+            fail Refusal { detail: "$repo already exists here and is not an empty folder; left as it is" }
         }
     }
-    let tip = source_tip(key)?
+    let tip = source_tip(key) catch {
+        Refusal { detail } => {
+            if detail == "empty mirror" {
+                fail Refusal { detail: "GitHub's $name is empty (synthetic mirror)" }
+            }
+            fail Refusal { detail }
+        },
+        std.sys.IoError { .. } => fail Refusal { detail: "fixture mirror unavailable" },
+    }
     let staged = "repos/.$key.part"
-    if entry_exists(staged)? { fail Refusal { detail: "partial checkout needs review" } }
+    // A restart between creating the staging directories and initializing
+    // Git is safe to retry in place. Never repurpose a nonempty staging tree.
+    if entry_exists(staged)? {
+        if std.sys.Fs.lstat(staged)?.kind != .Dir { fail Refusal { detail: "partial checkout needs review" } }
+        for entry in std.sys.Fs.list(staged)? {
+            if entry.name != ".git" || std.sys.Fs.lstat("$staged/.git")?.kind != .Dir ||
+                !std.sys.Fs.list("$staged/.git")?.is_empty() {
+                fail Refusal { detail: "partial checkout needs review" }
+            }
+        }
+    }
     directory(staged)?
     let _ = git(staged, ["init", "--quiet", "--template=", "--initial-branch=main"])?
     std.sys.write_text("$staged/.git/config", CONFIG)?
@@ -76,6 +102,27 @@ priv fn fetch_repository(base: str, name: str, key: str) -> str
     std.sys.Fs.rename(staged, base)?
     repository_note(name, base, tip)?
     "{\"state\":\"cloned\",\"head\":\"$tip\"}"
+}
+
+// The CLI fixture may have a separate producer on main. Only a dedicated
+// view branch can advance to the revision chosen by the turn's fetch.
+priv fn advance_view(base: str, tracked: str, source: str) needs { std.sys.Process } fails { Refusal } {
+    if !object_id(tracked) || git(base, ["symbolic-ref", "HEAD"])? != "refs/heads/fixture-view" {
+        fail Refusal { detail: "missing fixture view" }
+    }
+    let _ = git(base, ["merge-base", "--is-ancestor", tracked.clone(), source.clone()])?
+    let before = git(base, ["rev-parse", "--verify", "HEAD"])?
+    if before == tracked { return }
+    let _ = git(base, ["merge-base", "--is-ancestor", before, tracked.clone()])?
+    if !git(base, ["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
+        fail Refusal { detail: "uncommitted view changes" }
+    }
+    let entries = git(base, ["ls-tree", "-r", tracked.clone()])?
+    for row in entries.lines() {
+        if !row.starts_with("100644 blob ") { fail Refusal { detail: "unsupported view entry" } }
+    }
+    let _ = git(base, ["merge", "--ff-only", "--no-overwrite-ignore", "--quiet", tracked.clone()])?
+    if git(base, ["rev-parse", "--verify", "HEAD"])? != tracked { fail Refusal { detail: "view changed" } }
 }
 
 @derive(std.Json)

@@ -91,6 +91,7 @@ priv struct Request {
     chat: bool = false
     hint: bool = false
     pushed: bool = false
+    checkout: bool = false
     every: u64 = 60
     timeout: u64 = 60
     accepted: bool = true
@@ -140,6 +141,9 @@ priv fn fetch_core(base: str, key: str, turn: str, opts: Request) -> str
         let old = std.json.decode<Freshness>(read(path)?) catch {
             _ => fail Refusal { detail: "invalid freshness cache" }
         }
+        if !object_id(old.tracked) || (!old.behind.is_empty() && !object_id(old.behind)) {
+            fail Refusal { detail: "invalid cached revision" }
+        }
         if old.fetched_ms <= opts.now_ms {
             let age = opts.now_ms - old.fetched_ms
             if age < 15000 && old.turn == turn {
@@ -153,6 +157,7 @@ priv fn fetch_core(base: str, key: str, turn: str, opts: Request) -> str
         }
     }
     if opts.pushed { mode = "pushed" }
+    if opts.checkout { advance_view(base, cache.tracked, head)? }
     if mode != "fresh" {
         if mode == "background" {
             let _ = git(base, ["merge-base", "--is-ancestor", cache.tracked.clone(), head.clone()])?

@@ -300,6 +300,12 @@ pub fn run(action: str, name: str, task: str) -> str needs { std.sys.Fs, std.sys
         let request = options() catch { _ => return "{\"error\":{\"detail\":\"invalid session options\"}}" }
         return session(name, task, request.capacity, request.free_bytes)
     }
+    if action == "fetchrepo" {
+        return execute(action, name, task, false) catch {
+            Refusal { detail } => "{\"state\":\"failed\",\"error\":{\"detail\":\"$detail\"}}",
+            std.sys.IoError { .. } => "{\"state\":\"failed\",\"error\":{\"detail\":\"local checkout unavailable\"}}",
+        }
+    }
     execute(action, name, task, false) catch {
         Refusal { detail } => "{\"error\":{\"detail\":\"$detail\"}}",
         std.sys.IoError { .. } => "{\"error\":{\"detail\":\"local checkout unavailable\"}}",
