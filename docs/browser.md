@@ -32,15 +32,20 @@ detects, launches or connects to an installed browser.
 ## Fixture boundaries
 
 `open` accepts only `https://form.invalid` and `https://result.invalid`.
-Both names refer to in-memory pages. The form's `read` exposes a password
-field `e1` and button `e2`. Navigation invalidates the previous outline.
+Both names refer to in-memory pages. By default the form has a password
+field `e1` and button `e2`. Back on the result page is `e1`. Optional
+`synthetic.browser.pages.form` and `.result` supply titles and ordered nodes.
+A read numbers actionable nodes, labels selections and trims complete lines
+at 30,000 bytes. Password, card and one-time code fields omit values. Typed
+fields only record a filled flag, even after an empty input. The focused
+field can receive a fill without a reference. Navigation invalidates old refs.
 The simulator also handles `type`, `click`, `fill`, `press`, `input_key`,
 `scroll`, `input_scroll`, `back` and `close`. Filling requires the form site
 in `sites`, a recognized login field and a nonempty synthetic value. Queued
 work stores value presence only and discards typed text. Failure messages
 are fixed and omit command arguments.
 
-The simulator has one form field, fixed scrolling and a small key set. It
+The simulator uses supplied labels and visibility, fixed scrolling and a small key set. It
 does not reproduce Chrome, profiles on disk, proxies, account routing,
 arbitrary pages, file or image transfers, raw pointer or text input, or
 clipboard access. Copy reports `no_clipboard` when given a value.

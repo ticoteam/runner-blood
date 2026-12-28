@@ -84,3 +84,17 @@ installed in the fixture and a locally accepted Connect check enabled, the
 fourth sent 30 offers and then 32. Only `antigravity_acp_v1` was added.
 Nine names remain withheld, including the separate plan offer. The worker
 also passed the managed ACP cases. Every offer stayed in pinned order.
+
+## Account offers with active fixture processes
+
+The [aac2f36 Ubuntu job](https://github.com/ticoteam/runner-blood/actions/runs/52344454626/job/161895840885) passed the ten observed heartbeat arrays in [offer-plans.json](evidence/offer-plans.json). That job failed separately in the Pi interruption fixture, corrected later. All arrays retained the exact expected order and contained zero extra names.
+
+| Configuration | First | Next |
+| --- | ---: | ---: |
+| Default | 22 | 22 |
+| Mixed login support | 22 | 22 |
+| Login and refresh fixtures, browser and plain probe | 29 | 31 |
+| Also installed ACP fixture with accepted local check | 30 | 32 |
+| Also turn homes and Claude login fixture | 35 | 37 |
+
+The final configuration adds `model_subscriptions_v1`, `attempt_credentials_v1`, `model_subscription_activation_v1`, `claude_login_v1` and `antigravity_plan_v1`. [Managed plan tests](account-offers.md) exercise revision selection, two-way shell fallback, process isolation and refusal. These fixtures carry numeric markers only. The second body also offers a configured display and confirmed burst lease. The three model exits and browser exit remain withheld. [The browser child connection](browser.md#inherited-browser-connection) exercises just one inherited synthetic socket.

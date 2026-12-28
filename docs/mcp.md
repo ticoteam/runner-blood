@@ -27,7 +27,13 @@ to 32 entries and the rendered mapping to 32 KiB.
 Supported declarations precede granted servers. The first entry for each
 URL and variable pair wins. Different variables at one address remain
 separate. Naming reserves `tico` and suffixes collisions with `_2`, `_3`
-and so on. The final mapping participates in the process pool fingerprint.
+and so on. Unsafe name characters become underscores.
+The optional `proxied_tools` list and grants marked `proxied` use the
+synthetic `/api/v2/tool-proxy/` prefix. Identity uses the upstream address
+and variable even after rewriting. Codex `codex_stubs` reserve disabled
+table names and force conflicting bot entries under a separate name.
+There is one fixture origin. No real relay is contacted.
+The final mapping participates in the process pool fingerprint.
 Changing only the selection therefore changes the child allocation.
 
 ## Provider behavior

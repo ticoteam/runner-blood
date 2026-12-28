@@ -1,12 +1,12 @@
 # Reference inventory
 
-Blood revision `bb7eb6509f1f9c2e0778706149bf0224b083ad9a` from [run 52342653504](https://github.com/ticoteam/runner-blood/actions/runs/52342653504).
+Blood revision `f5e2458619f4bf45d375fb8df6242299e47a908f` from [run 52346880358](https://github.com/ticoteam/runner-blood/actions/runs/52346880358).
 Reference [runner-rs at c4cf6bd113](https://github.com/ticoteam/tico/tree/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs).
 
 | Kind | Verified | Partial | Missing |
 | --- | ---: | ---: | ---: |
 | source | 0 | 143 | 0 |
-| test | 621 | 940 | 0 |
+| test | 626 | 935 | 0 |
 | fixture | 0 | 73 | 0 |
 | asset | 0 | 9 | 0 |
 
