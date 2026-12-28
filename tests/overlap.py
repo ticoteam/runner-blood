@@ -52,6 +52,23 @@ def children(pid):
     return {int(n) for n in Path(f"/proc/{pid}/task/{pid}/children").read_text().split()}
 
 
+def exit_cpu(proc):
+    # Keep the Linux zombie readable until per-role accounting is captured.
+    # utime/stime include the runner's threads, cutime/cstime waited children.
+    deadline = time.monotonic() + 45
+    while not os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+        assert time.monotonic() < deadline, "exit timeout"
+        time.sleep(.002)
+    stat = Path(f"/proc/{proc.pid}/stat").read_text().rsplit(")", 1)[1].split()
+    assert stat[0] == "Z"
+    user, system, child_user, child_system = map(int, stat[11:15])
+    ticks = os.sysconf("SC_CLK_TCK")
+    assert ticks > 0 and min(user, system, child_user, child_system) >= 0
+    return dict(ticks_per_s=ticks, runner_user_ticks=user, runner_system_ticks=system,
+                children_user_ticks=child_user, children_system_ticks=child_system,
+                runner_cpu_s=(user+system)/ticks, children_cpu_s=(child_user+child_system)/ticks)
+
+
 def trial(n, row):
     aids = [f"a{i}" for i in range(1, n + 1)]
     with fixture(["overlap-" + aid for aid in aids]) as hub:
@@ -80,6 +97,7 @@ def trial(n, row):
 
         hub.handle = handle
         before = resource.getrusage(resource.RUSAGE_CHILDREN)
+        hub_before = resource.getrusage(resource.RUSAGE_SELF)
         begin = time.monotonic_ns()
         with subprocess.Popen([RUNNER, "run"], **hub.options, stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
@@ -104,6 +122,7 @@ def trial(n, row):
                            hub_kib=hub_rss, hub_pss_kib=hub_pss, child_kib=[x[0] for x in snapshots],
                            sample_us=(end-stamp)//1000, ready_us=(ready-begin)//1000)
                 (hub.root / "release").touch()
+                row.update(exit_cpu(proc))
                 assert proc.wait(timeout=45) == 0
             finally:
                 if proc.poll() is None:
@@ -112,8 +131,15 @@ def trial(n, row):
                     proc.wait(timeout=10)
         elapsed = (time.monotonic_ns()-begin)/1e9
         after = resource.getrusage(resource.RUSAGE_CHILDREN)
+        hub_after = resource.getrusage(resource.RUSAGE_SELF)
+        hub_user = hub_after.ru_utime - hub_before.ru_utime
+        hub_system = hub_after.ru_stime - hub_before.ru_stime
+        row.update(hub_user_s=hub_user, hub_system_s=hub_system, hub_cpu_s=hub_user+hub_system)
         user = after.ru_utime - before.ru_utime
         system = after.ru_stime - before.ru_stime
+        error = user + system - row["runner_cpu_s"] - row["children_cpu_s"]
+        row["cpu_rounding_s"] = error
+        assert abs(error) <= 4/row["ticks_per_s"], "role CPU does not reconcile"
         row.update(user_s=user, system_s=system, cpu_s=user+system, avg_cores=(user+system)/elapsed,
                    wall_s=elapsed, starts=sum(started.values()), completed=sum(completed.values()))
         for field in ("inblock", "oublock", "nvcsw", "nivcsw"):
