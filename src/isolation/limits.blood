@@ -50,53 +50,76 @@ priv fn quantity(text: str, ram: u64) -> u64 {
     size.to_u64()
 }
 
-priv fn scope_name(e: Input) -> str {
-    let pid = e.pid
-    let base = if e.job { "tico-job" } else { "tico-turn" }
+priv fn scope_key(attempt: str, job: bool) -> str {
+    let base = if job { "tico-job" } else { "tico-turn" }
+    if attempt.is_empty() { return base }
     let key = std.bytes.Bytes.new()
-    let bytes: [u8] = e.attempt
-    let limit: u64 = if e.job { 32 } else { 40 }
+    let bytes: [u8] = attempt
     for c in bytes {
         if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
             key.push_byte(c)
-            if key.len() >= limit { break }
+            if key.len() >= 40 { break }
         }
     }
-    if !e.stem.is_empty() {
-        let valid = e.stem.starts_with(base)
-        let chars: [u8] = e.stem
-        for c in chars {
-            if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' { continue }
-            valid = false
-        }
-        if valid { base = e.stem.clone() }
-    } else if key.len() != 0 {
-        let clean = key.to_str() ?? ""
-        base.push("-$clean")
+    let clean = key.to_str() ?? ""
+    "$base-$clean"
+}
+
+priv fn named(stem: str, base: str) -> bool {
+    if !stem.starts_with(base) { return false }
+    let chars: [u8] = stem
+    for c in chars {
+        if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' { continue }
+        return false
     }
+    true
+}
+
+priv fn scope_name(stem: str, pid: u64) -> str {
+    let base = if named(stem, "tico-turn") { stem.clone() } else { "tico-turn" }
     "$base-$pid.scope"
 }
 
+priv fn ceiling(e: Input) -> u64 {
+    if decimal(e.max_swap, 1) != 0 { return 0 }
+    let _ = std.num.parse_u64(e.max_pids.trim()) catch { _ => return 0 }
+    decimal(e.max_memory, 0)
+}
+
+priv fn in_unit(cgroup: str, unit: str) -> bool {
+    for row in cgroup.lines() {
+        if row.starts_with("0::") && row.trim().ends_with("/$unit") { return true }
+    }
+    false
+}
+
 priv fn contained(e: Input, unit: str) -> bool {
-    if decimal(e.max_memory, 0) == 0 || decimal(e.max_swap, 1) != 0 || decimal(e.max_pids, 0) == 0 { return false }
+    if ceiling(e) == 0 { return false }
     for row in e.cgroup.lines() {
-        if row.starts_with("0::/") {
-            return row.trim().ends_with("/tico-work.slice/$unit") && !row.contains("/../")
+        if row.starts_with("0::") {
+            let path = row[3..row.len()].trim()
+            return (path == "tico-work.slice/$unit" || path.ends_with("/tico-work.slice/$unit")) && !path.contains("/../")
         }
     }
     false
 }
 
 priv fn oom_count(events: str) -> u64 {
-    for line in events.lines() {
-        let row = line.trim().replace("\t", " ")
+    for row in events.lines() {
         if row.starts_with("oom_kill ") { return decimal(row[9..row.len()], 0) }
     }
     0
 }
 
+priv fn enabled(e: Input) -> bool {
+    let setting = fold(e.turn_limits)
+    if e.platform != "linux" || !e.booted || !e.runner_unit.ends_with(".service") || e.runner_unit.contains("/") { return false }
+    if setting == "0" || setting == "no" || setting == "off" || setting == "false" { return false }
+    e.cloud || setting == "1" || setting == "yes" || setting == "on" || setting == "true"
+}
+
 priv fn limits(e: Input) -> str {
-    let active = e.platform == "linux" && e.cloud
+    let active = enabled(e)
     if e.cores > 1048576 { return error("invalid_cores") }
     let amount = std.num.min(std.num.max<u64>(4294967296, e.ram / 10 * 6), e.ram / 10 * 9)
     let quota = std.num.max<u64>(1, e.cores) * 750000
@@ -116,8 +139,14 @@ priv fn limits(e: Input) -> str {
             return error("invalid_cpu")
         }
     }
-    let unit = scope_name(e)
-    let code: u64 = if e.job && (!active || amount == 0 || e.pid == 0 || !contained(e, unit)) { 125 } else { 0 }
-    let oom = oom_count(e.events)
-    "{\"active\":$active,\"memory\":$amount,\"cpu_usec\":$quota,\"scope\":\"$unit\",\"code\":$code,\"oom_kills\":$oom}"
+    if e.job { quota = 0 }
+    let stem = if e.stem.is_empty() { scope_key(e.attempt, e.job) } else { e.stem.clone() }
+    let pid = e.pid
+    if e.job && (!named(stem, "tico-job") || amount == 0) { return error("invalid_job") }
+    let unit = if e.job { "$stem-$pid.scope" } else { scope_name(stem, pid) }
+    let code: u64 = if e.job && e.must && (!active || !entered(e, unit, true)) { 125 } else { 0 }
+    let prefix = if active { std.json.encode(wrapper_prefix(e, stem, amount, quota)) } else { "null" }
+    let cap = ceiling(e)
+    let observation = memory_observation(e, unit, amount, active)
+    "{\"active\":$active,\"memory\":$amount,\"cpu_usec\":$quota,\"scope\":\"$unit\",\"code\":$code,\"ceiling\":$cap,\"wrapper\":$prefix,$observation}"
 }

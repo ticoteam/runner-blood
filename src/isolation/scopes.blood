@@ -1,0 +1,106 @@
+namespace runner.isolation
+
+// Both argument vectors are fixture data. Neither leaves the JSON driver.
+priv fn wrapper_prefix(e: Input, stem: str, memory: u64, cpu: u64) -> Vec<str> {
+    let bus = "unix:path=/run/user/1000/bus"
+    if e.job {
+        let policy = if e.must { "must" } else { "may" }
+        return ["/x/tico-runner", "--job-scope", policy, "/usr/bin/busctl", "$memory",
+                e.runner_unit.clone(), bus, "tico-work.slice", stem.clone(), "--"]
+    }
+    let args: Vec<str> = ["/x/tico-runner", "--turn-scope", "/usr/bin/busctl",
+                          "$memory", "$cpu", e.runner_unit.clone(), bus]
+    if e.work_slice { args.push("tico-work.slice") }
+    args.push("--")
+    args
+}
+
+priv fn entered(e: Input, unit: str, job: bool) -> bool {
+    if e.pid == 0 || e.manager != "accepted" || !in_unit(e.cgroup, unit) { return false }
+    !job || contained(e, unit)
+}
+
+priv fn scope_request(bus: str, unit: str, pid: u64, memory: u64, cpu: u64, service_name: str, slice: str) -> str {
+    let count: u64 = 5
+    if cpu > 0 { count += 1 }
+    if !slice.is_empty() { count += 1 }
+    let request: Vec<str> = [
+        "--address=$bus", "--timeout=5", "call", "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+        "StartTransientUnit", "ssa(sv)a(sa(sv))", unit.clone(), "fail", "$count",
+        "PIDs", "au", "1", "$pid", "MemoryMax", "t", "$memory", "OOMPolicy", "s", "stop",
+        "BindsTo", "as", "1", service_name.clone(), "Description", "s", "Tico turn"
+    ]
+    if cpu > 0 {
+        request.push("CPUQuotaPerSecUSec")
+        request.push("t")
+        request.push("$cpu")
+    }
+    if !slice.is_empty() {
+        request.push("Slice")
+        request.push("s")
+        request.push(slice.clone())
+    }
+    request.push("0")
+    std.json.encode(request)
+}
+
+priv fn wrapper(e: Input) -> str {
+    let usage = "{\"code\":2,\"would_run\":false}"
+    let args = e.args.clone()
+    if args.len() < 9 { return usage }
+    let job = args[1] == "--job-scope"
+    let pid = e.pid
+    let unit = scope_name(e.stem, pid)
+    let sep: u64 = 7
+    let memory: u64 = 0
+    let cpu: u64 = 0
+    let slice = ""
+    if job {
+        if args.len() < 11 || !named(args[8], "tico-job") { return usage }
+        memory = std.num.parse_u64(args[4]) ?? 0
+        if memory == 0 { return usage }
+        let stem = args[8].clone()
+        unit = "$stem-$pid.scope"
+        slice = args[7].clone()
+        sep = 9
+    } else if args[1] == "--turn-scope" {
+        if args[7] != "--" {
+            slice = args[7].clone()
+            sep = 8
+        }
+        memory = std.num.parse_u64(args[3]) ?? 0
+        cpu = std.num.parse_u64(args[4]) ?? 0
+    } else {
+        return usage
+    }
+    if args.len() <= sep + 1 || args[sep] != "--" { return usage }
+    let request = if memory == 0 { "null" } else { scope_request(args[6], unit, pid, memory, cpu, args[5], slice) }
+    let kept = memory > 0 && entered(e, unit, job)
+    let proceed = kept || !job || args[2] == "may"
+    let code: u64 = if proceed { 0 } else { 125 }
+    "{\"code\":$code,\"would_run\":$proceed,\"kept\":$kept,\"request\":$request}"
+}
+
+priv fn memory_failure(amount: u64) -> str {
+    let gib: u64 = 1073741824
+    let scale = (amount % gib) * 10
+    let tenths = amount / gib * 10 + scale / gib
+    let rest = scale % gib
+    if rest > gib / 2 || (rest == gib / 2 && tenths % 2 == 1) { tenths += 1 }
+    let whole = tenths / 10
+    let part = tenths % 10
+    let reason = "This turn used more than ${whole}.$part GB of memory and was stopped"
+    std.json.encode("$reason: that is the most one turn may use on this computer. Run fewer or smaller processes at once (for example, fewer test workers).")
+}
+
+priv fn memory_observation(e: Input, unit: str, amount: u64, active: bool) -> str {
+    let launch = if e.pid == 0 || (e.stem.is_empty() && e.attempt.is_empty()) || e.job { "null" } else { std.json.encode(unit) }
+    let name = if e.observed_unit.is_empty() { unit.clone() } else { e.observed_unit.clone() }
+    let own = scope_key(e.attempt, false)
+    let belongs = name.ends_with(".scope") && (name.starts_with("$own-") || e.kept_units.contains(name))
+    let count = oom_count(e.events)
+    let failure = if active && belongs && count > 0 { memory_failure(amount) } else { "null" }
+    let runner = in_unit(e.cgroup, e.runner_unit)
+    "\"launch_unit\":$launch,\"matches\":$belongs,\"in_runner\":$runner,\"oom_kills\":$count,\"failure\":$failure"
+}

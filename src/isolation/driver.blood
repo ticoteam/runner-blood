@@ -15,8 +15,8 @@ priv struct Input {
     platform: str = "linux"
     cloud: bool = false
     supervisor: u64 = 1000
-    uid: u64 = 0
-    gid: u64 = 0
+    uid: std.json.Value = .Null
+    gid: std.json.Value = .Null
     ids: str = ""
     attempt: str = ""
     processes: Vec<Member> = []
@@ -31,6 +31,15 @@ priv struct Input {
     cpu: str = ""
     stem: str = ""
     job: bool = false
+    must: bool = true
+    work_slice: bool = false
+    manager: str = "accepted"
+    args: Vec<str> = []
+    observed_unit: str = ""
+    kept_units: Vec<str> = []
+    turn_limits: str = ""
+    booted: bool = true
+    runner_unit: str = "tico-bot.service"
     cgroup: str = ""
     max_memory: str = ""
     max_swap: str = ""
@@ -49,6 +58,7 @@ priv struct World {
     first: u64 = 0
     last: u64 = 0
     holders: Map<u64, str> = []
+    grants: Map<u64, Vec<u64>> = []
     quarantine: Set<u64> = []
     timing: bool = false
     since: u64 = 0
@@ -83,12 +93,13 @@ priv fn pool(mut w: World, e: Input) -> str needs { Probe } {
 priv fn lease(mut w: World, e: Input) -> str needs { Probe } {
     if w.first == 0 || e.attempt.is_empty() { return error("missing_pool_or_owner") }
     if e.op == "release" {
-        let id = e.uid
+        let id = identity_number(e.uid, 0)
         if w.holders.lookup(id) != .Some(e.attempt.clone()) { return error("stale_lease") }
         for p in e.processes {
             if p.uid == id && !p.zombie { return error("in_use") }
         }
         let _ = w.holders.remove(id)
+        let _ = w.grants.remove(id)
         if Probe.slot(id, 1) != 1 {
             let _ = w.quarantine.insert(id)
             return error("cleanup_failed")
@@ -131,12 +142,13 @@ priv fn sandbox(mut w: World, e: Input) -> str needs { std.sys.Fs } {
     if fold(e.runtime.trim()) == "gvisor" {
         let tokens = flags.replace("\t", " ").replace("\n", " ").replace("\r", " ").split(" ")
         if !tokens.contains("--no-sandbox") {
-            if !flags.is_empty() { flags.push(" ") }
-            flags.push("--no-sandbox")
+            flags.push(" --no-sandbox")
+            flags = flags.trim()
         }
     }
     let value = std.json.encode(flags)
-    "{\"due\":$due,\"code\":$code,\"systemd\":$booted,\"flags\":$value}"
+    let enabled = after > 0
+    "{\"idle_enabled\":$enabled,\"due\":$due,\"code\":$code,\"systemd\":$booted,\"flags\":$value}"
 }
 
 priv fn marked(e: Input) -> bool needs { std.sys.Fs, Probe } {
@@ -155,19 +167,14 @@ priv fn step(mut w: World, e: Input) -> str needs { std.sys.Fs, Probe } {
         let value = marked(e)
         return "{\"detected\":$value}"
     }
-    if e.op == "identity" {
-        if e.uid == 0 || e.uid == e.supervisor || e.uid > 4294967295 || e.gid > 4294967295 {
-            return "{\"enabled\":false}"
-        }
-        let uid = e.uid
-        let gid = if e.gid == 0 { uid } else { e.gid }
-        return "{\"enabled\":true,\"uid\":$uid,\"gid\":$gid}"
-    }
+    if e.op == "identity" || e.op == "prefix" { return identity(w, e) }
+    if e.op == "grant" || e.op == "revoke" { return checkout_groups(mut w, e) }
     if e.op == "pool" { return pool(mut w, e) }
     if e.op == "take" || e.op == "release" { return lease(mut w, e) }
     if e.op == "sweep" { return sweep(e) }
     if e.op == "searches" { return searches(mut w, e) }
     if e.op == "limits" { return limits(e) }
+    if e.op == "wrapper" { return wrapper(e) }
     if e.op == "sandbox" { return sandbox(mut w, e) }
     if e.op == "probe" {
         let limited = Probe.limits() == 1
