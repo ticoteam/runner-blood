@@ -86,10 +86,19 @@ if sys.argv[2:] == ["auth", "status", "--json"]:
     job = json.loads(sys.stdin.readline())
     assert set(job) == {"lease", "revision"} and job["revision"] == 3
     name = job["lease"]
-    assert name in ("rotate", "partial", "spent", "stall")
+    assert name in ("rotate", "partial", "spent", "stall", "proved", "unproved")
+    working = root / ".claude-pending" / f"plan-1.{name}.3.working"
+    assert not working.is_symlink() and working.stat().st_nlink == 1 and working.stat().st_mode & 0o777 == 0o600
+    folder, _, inode = working.read_text().split(":")
+    assert folder == here.name and int(inode) == here.stat().st_ino
     with (root / "probes").open("a") as record:
         print(name, file=record)
-    if name == "stall":
+    if name in ("proved", "unproved"):
+        if name == "proved":
+            os.close(os.open("rotated", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        (root / "launched").touch()
+        time.sleep(6)
+    elif name == "stall":
         time.sleep(6)
     elif name == "spent":
         emit(loggedIn=False, empty=True)
@@ -300,6 +309,100 @@ def restart():
         assert not marker.exists() and sibling.read_text() == "1" and sibling.stat().st_nlink == 2
 
 
+def interrupted(name, state, *, alter=None, stop=signal.SIGKILL, keeps=False, bound=True):
+    """Stop the runner before any result, then require one replay and no second launch."""
+    with fixture() as hub:
+        configure(hub, refreshes={name: True})
+        normal = hub.handle
+        calls = []
+        offers = [refresh(name)]
+
+        def handle(path, data, key):
+            if path == "runner-claude-logins":
+                calls.append("ask")
+                return 200, {"refreshes": list(offers)}
+            if path == "runner-claude-logins/plan-1/refreshed":
+                expected = dict(lease=name, revision=3, state=state)
+                if state == "succeeded":
+                    expected["value"] = "fixture"
+                assert key and data == expected
+                private_result(hub.root, f"plan-1.{name}.3.{state}")
+                calls.append("sent")
+                return 200, {"stored": True, "revision": 4}
+            return normal(path, data, key)
+
+        hub.handle = handle
+        with subprocess.Popen([RUNNER, "run"], **hub.options) as child:
+            try:
+                deadline = time.monotonic() + 6
+                while not (hub.root / "launched").exists():
+                    assert child.poll() is None and time.monotonic() < deadline
+                    time.sleep(.01)
+                child.send_signal(stop)
+                child.wait(timeout=6)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                child.wait()
+        assert calls == ["ask"] and probe_names(hub) == [name]
+        folder = hub.root / ".claude-pending"
+        working = folder / f"plan-1.{name}.3.working"
+        assert list(folder.iterdir()) == [working]
+        scratch, = hub.root.glob(".page-*")
+        assert [item.name for item in scratch.iterdir()] == (["rotated"] if name == "proved" else [])
+        if alter:
+            alter(hub.root, working, scratch)
+        before = sorted(item.name for item in scratch.iterdir())
+        calls.clear()
+        run(hub)
+        # An unverified marker is never replayed. It only blocks a relaunch.
+        assert calls == (["sent", "ask"] if bound else ["ask", "sent", "ask"])
+        assert probe_names(hub) == [name]
+        assert list(folder.iterdir()) == ([] if bound else [working])
+        assert list(hub.root.glob(".page-*")) == ([scratch] if keeps else [])
+        if keeps:
+            assert sorted(item.name for item in scratch.iterdir()) == before
+        offers.clear()
+        calls.clear()
+        run(hub)
+        assert calls == ["ask"] and probe_names(hub) == [name]
+
+
+def refusals():
+    def linked_proof(root, working, scratch):
+        target = root / "elsewhere"
+        target.touch(mode=0o600)
+        (scratch / "rotated").unlink()
+        (scratch / "rotated").symlink_to(target)
+
+    def login_file(root, working, scratch):
+        (scratch / ".credentials.json").write_text("synthetic, never read")
+
+    def replaced(root, working, scratch):
+        scratch.rename(root / "original")
+        scratch.mkdir(mode=0o700)
+        (scratch / "rotated").touch(mode=0o600)
+
+    def linked_marker(root, working, scratch):
+        target = root / "marker"
+        working.rename(target)
+        working.symlink_to(target)
+
+    def shared_marker(root, working, scratch):
+        os.link(working, root / "marker")
+
+    def result_first(root, working, scratch):
+        kept = working.with_name("plan-1.proved.3.rejected")
+        kept.write_text("1")
+        kept.chmod(0o600)
+
+    for alter in (linked_proof, login_file, replaced):
+        interrupted("proved", "failed", alter=alter, keeps=True)
+    for alter in (linked_marker, shared_marker):
+        interrupted("proved", "failed", alter=alter, keeps=True, bound=False)
+    interrupted("proved", "rejected", alter=result_first)
+
+
 def disabled():
     with fixture() as hub:
         configure(hub, enabled=False)
@@ -448,4 +551,8 @@ live(True)
 live(False)
 usage_and_limits()
 restart()
-print("PASS Claude offer, live rotation, stale revision, bounded jobs, usage and private refresh replay")
+interrupted("proved", "succeeded")
+interrupted("unproved", "failed")
+interrupted("proved", "succeeded", stop=signal.SIGINT)
+refusals()
+print("PASS Claude offer, live rotation, stale revision, bounded jobs, usage, private refresh replay and interrupted refresh recovery")

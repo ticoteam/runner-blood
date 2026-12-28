@@ -1,0 +1,130 @@
+namespace runner
+
+// One line binds a launched refresh to its scratch folder. The folder never
+// supplies a login. Its only meaningful entry is an empty file, "rotated",
+// which the fake peer creates once both synthetic values have changed.
+priv fn claude_working(job: ClaudeJob) -> str {
+    ".claude-pending/${job.plan}.${job.id}.${job.revision}.working"
+}
+
+priv fn claude_binding(line: str) -> PageScratch {
+    if line.len() < 74 || line.len() > 160 || !line.starts_with(".page-") { return PageScratch {} }
+    let bytes: [u8] = line
+    for i in 6..line.len() {
+        let digit = bytes[i] >= '0' && bytes[i] <= '9'
+        let valid = if i < 70 { digit || (bytes[i] >= 'a' && bytes[i] <= 'f') }
+            else if i == 70 { bytes[i] == ':' }
+            else { digit || bytes[i] == ':' }
+        if !valid { return PageScratch {} }
+    }
+    PageScratch { path: line[0..70].clone(), identity: line[71..line.len()].clone() }
+}
+
+priv fn claude_bound(job: ClaudeJob) -> PageScratch needs { std.sys.Fs } {
+    if page_identity(".claude-pending").is_empty() { return PageScratch {} }
+    let path = claude_working(job)
+    let before = std.sys.Fs.lstat(path) catch { _ => return PageScratch {} }
+    if before.kind != .File || before.nlink != 1 || before.len > 160 || (before.mode & 63u16) != 0 {
+        return PageScratch {}
+    }
+    let line = std.sys.Fs.read_text(path) catch { _ => return PageScratch {} }
+    let after = std.sys.Fs.lstat(path) catch { _ => return PageScratch {} }
+    if after.kind != .File || after.inode != before.inode || after.dev != before.dev || after.nlink != 1 ||
+        line.len() != before.len { return PageScratch {} }
+    claude_binding(line)
+}
+
+// The caller launches nothing unless this returns true. An existing name,
+// including a dangling link, belongs to another attempt.
+priv fn claude_begin(job: ClaudeJob, home: PageScratch) -> bool needs { std.sys.Fs } {
+    if home.identity.is_empty() || page_identity(home.path) != home.identity ||
+        page_identity(".claude-pending").is_empty() { return false }
+    let path = claude_working(job)
+    if (try std.sys.Fs.lstat(path)) is .Ok(_) { return false }
+    std.sys.Fs.write_durable(path, "${home.path}:${home.identity}", .Stable) catch { _ => return false }
+    let bound = claude_bound(job)
+    bound.path == home.path && bound.identity == home.identity
+}
+
+// Remove only the marker bound to this exact folder.
+priv fn claude_settle(job: ClaudeJob, home: PageScratch) needs { std.sys.Fs } {
+    if home.identity.is_empty() { return }
+    let bound = claude_bound(job)
+    if bound.path != home.path || bound.identity != home.identity { return }
+    let _ = try std.sys.Fs.remove(claude_working(job))
+}
+
+// Anything beyond the lone proof makes the folder foreign. It is neither
+// opened nor removed, whether it is a link, a login or a replaced folder.
+priv fn claude_scratch(home: PageScratch) -> str needs { std.sys.Fs } {
+    if home.identity.is_empty() || page_identity(home.path) != home.identity { return "foreign" }
+    let entries = std.sys.Fs.list(home.path) catch { _ => return "foreign" }
+    if entries.is_empty() { return "empty" }
+    if entries.len() != 1 || entries[0].name != "rotated" { return "foreign" }
+    let proof = std.sys.Fs.lstat("${home.path}/rotated") catch { _ => return "foreign" }
+    if proof.kind != .File || proof.nlink != 1 || proof.len != 0 || (proof.mode & 63u16) != 0 ||
+        page_identity(home.path) != home.identity { return "foreign" }
+    "rotated"
+}
+
+// Results are loaded first and always win. Each conversion is durable before
+// its folder goes, and the working marker goes last, so a second crash can
+// only repeat cleanup.
+priv fn claude_resume(mut host: ClaudeLogins, now: u64) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(".claude-pending") catch { _ => return false }
+    for entry in entries {
+        let fields = entry.name.split(".")
+        if fields.len() != 4 || fields[3] != "working" || !claude_label(fields[0]) || !claude_label(fields[1]) { continue }
+        let revision = std.num.parse_u64(fields[2]) ?? 0
+        if revision == 0 || "$revision" != fields[2] { continue }
+        let job = ClaudeJob { plan: fields[0].clone(), id: fields[1].clone(), revision }
+        let home = claude_bound(job)
+        if home.identity.is_empty() { continue }
+        let state = claude_scratch(home)
+        if host.done.contains(job.id) {
+            let same = false
+            for kept in host.jobs {
+                if kept.id == job.id && kept.plan == job.plan && kept.revision == revision && !kept.codex { same = true }
+            }
+            if !same { continue }
+        } else {
+            job.result = if state == "rotated" { "succeeded" } else { "failed" }
+            if !claude_keep(job) { return false }
+            host.done.insert(job.id.clone(), now + 1800000)
+            host.jobs.push(job.clone())
+        }
+        if state != "foreign" && page_identity(home.path) == home.identity {
+            let _ = try std.sys.Fs.remove_tree(home.path)
+        }
+        claude_settle(job, home)
+    }
+    true
+}
+
+test "Claude working line names one scratch folder and its numeric identity" {
+    let path = ".page-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let bound = claude_binding("$path:12:345")
+    assert bound.path == path && bound.identity == "12:345"
+    for line in ["", path, "$path:", "$path/12:345", "$path:12:x45", "../$path:12:345"] {
+        assert claude_binding(line).identity.is_empty()
+    }
+}
+
+test "Claude rotation proof is one empty private file in the original scratch folder" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "probe")
+        std.sys.Fs.create_dir_mode(path, 448)?
+        let home = PageScratch { path: path.clone(), identity: page_identity(path) }
+        assert claude_scratch(home) == "empty"
+        std.sys.write_text("$path/rotated", "")?
+        assert claude_scratch(home) == "rotated"
+        assert claude_scratch(PageScratch { path: path.clone(), identity: "0:0" }) == "foreign"
+        std.sys.Fs.write_durable("$path/other", "", .Stable)?
+        assert claude_scratch(home) == "foreign"
+        std.sys.Fs.remove("$path/other")?
+        std.sys.Fs.write_durable("$path/rotated", "1", .Stable)?
+        assert claude_scratch(home) == "foreign"
+    }
+}

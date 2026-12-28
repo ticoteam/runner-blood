@@ -3,6 +3,7 @@ namespace runner
 // A refresh result consists entirely of identifiers, an integer and one of
 // three fixed states. Recovery reconstructs the report from the private
 // marker name, without ever reading a login, CLI transcript or marker body.
+// A refresh stopped before its result uses the claude_pending working line.
 priv struct ClaudeJob {
     plan: str
     id: str
@@ -45,6 +46,14 @@ priv fn claude_host(config: std.json.Value) -> ClaudeLogins {
 priv fn claude_shutdown(mut host: ClaudeLogins) needs { Local, std.sys.Fs } {
     if !host.enabled { return }
     abandon(mut host.transfer)
+    if !host.jobs.is_empty() && !host.probe.home.identity.is_empty() {
+        let job = host.jobs[0].clone()
+        // No result is durable yet. Stop the peer but leave its folder for
+        // the next start, which alone decides whether it rotated.
+        if !job.usage && !job.codex && claude_bound(job).identity == host.probe.home.identity {
+            host.probe.home = PageScratch {}
+        }
+    }
     claude_probe_close(mut host.probe)
     host = ClaudeLogins {}
 }
@@ -87,7 +96,8 @@ priv fn claude_recover(mut host: ClaudeLogins, now: u64) needs { std.sys.Fs } {
         host.done.insert(job.id.clone(), now + 1800000)
         host.jobs.push(move job)
     }
-    host.recovered = true
+    let ready = claude_resume(mut host, now)
+    host.recovered = ready
 }
 
 priv fn claude_jobs(mut host: ClaudeLogins, reply: std.json.Value, now: u64) {
@@ -203,7 +213,9 @@ priv fn claude_worker(mut host: ClaudeLogins, port: u64, now: u64, mut scratch: 
             claude_shutdown(mut host)
             return
         }
+        let home = host.probe.home.clone()
         claude_probe_close(mut host.probe)
+        if !job.usage && !job.codex { claude_settle(job, home) }
         if !job.codex && job.result == "succeeded" { claude_rotate(mut host.live, job.plan, job.revision, true) }
         host.jobs[0] = job.clone()
     }

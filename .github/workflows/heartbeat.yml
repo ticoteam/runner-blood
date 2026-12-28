@@ -18,6 +18,9 @@ jobs:
         run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
       - name: Check native tests before the focused regressions
         run: python3 ci/meter.py unit blood test
+      - name: Exercise synthetic Claude refresh, rotation and usage during concurrent turns
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py claude_login python3 tests/claude_login.py "$RUNNER_TEMP/runner"
       - name: Exercise synthetic capture privacy and byte limits
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py capture_limits python3 tests/capture_limits.py "$RUNNER_TEMP/runner"
@@ -30,9 +33,6 @@ jobs:
       - name: Check managed repo rules and private checkout lifetimes
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py session_copies python3 tests/session_copies.py "$RUNNER_TEMP/runner"
-      - name: Exercise synthetic Claude refresh, rotation and usage during concurrent turns
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py claude_login python3 tests/claude_login.py "$RUNNER_TEMP/runner"
       - name: Verify resident replay, strict process controls and a managed Pi abort
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py replay_controls python3 tests/replay_controls.py "$RUNNER_TEMP/runner"
