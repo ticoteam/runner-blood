@@ -27,6 +27,8 @@ def measure(phase, command, *, sample="verify", log=None, **options):
         data = stamp.read_text().strip().splitlines()
     row = dict(phase=phase, sample=sample, code=proc.returncode, wrapper_s=elapsed,
                revision=os.environ["GITHUB_SHA"], run=os.environ["GITHUB_RUN_ID"])
+    if os.environ.get("STUDY_PIN"):
+        row.update(source=os.environ["STUDY_PIN"], round=int(os.environ["ROUND"]))
     values = data[-1].split() if data else []
     if len(values) == len(KEYS):
         for i, (key, value) in enumerate(zip(KEYS, values)):

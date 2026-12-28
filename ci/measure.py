@@ -3,6 +3,7 @@ from pathlib import Path
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -16,7 +17,10 @@ if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or os.environ.get("RU
 ROOT = Path.cwd()
 CHECKPOINT = ROOT.name == "checkpoint"
 SOURCE = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-if CHECKPOINT:
+PIN = os.environ.get("STUDY_PIN")
+if PIN:
+    assert CHECKPOINT and SOURCE == PIN and not os.environ.get("C4_TRIAL")
+elif CHECKPOINT:
     assert SOURCE == "c0b76300d2fae10f223e3b88831762f2908ddd67"
 failures = []
 TMP = Path(os.environ["RUNNER_TEMP"])
@@ -41,7 +45,6 @@ def timed(phase, args, *, env=None, cwd=ROOT, sample="shared", data=None):
     record(sample=sample, phase=phase, seconds=elapsed, code=proc.returncode)
     if proc.returncode:
         # No raw child environment, arguments, machine paths or fixture contents.
-        import re
         print(f"Failed {phase} in {sample}")
         for path, line in re.findall(r'File "([^"]+)", line (\d+)', proc.stderr.decode(errors="replace")):
             if Path(path).name in {Path(arg).name for arg in args if str(arg).endswith(".py")}:
@@ -50,7 +53,13 @@ def timed(phase, args, *, env=None, cwd=ROOT, sample="shared", data=None):
             failures.append((sample, phase, proc.returncode))
             return ""
         sys.exit(1)
-    return proc.stdout.decode()
+    output = proc.stdout.decode()
+    if PIN and any(str(arg).startswith("tests/") for arg in args):
+        skips = sum(bool(re.match(r"^\s*skip(?:ped)?\b", line, re.I)) for line in output.splitlines())
+        record(sample=sample, phase="driver_report", driver=phase, lines=len(output.splitlines()), skip_lines=skips)
+        if skips:
+            failures.append((sample, phase, "skip"))
+    return output
 
 
 def sample(state):
@@ -87,6 +96,7 @@ def sample(state):
         drivers += ("channel", "providers/pinned", "wire_contract", "capability_offers", "browser",
                     "jobs_reminders", "account_offers", "providers/acp_connect", "account_fence",
                     "screen_poll", "mcp_launch")
+        assert len(drivers) == len(set(drivers)) == 32
     if os.environ.get("C4_TRIAL"):
         from grouping import group
         assert CHECKPOINT
@@ -134,17 +144,25 @@ def main():
            flags=["--dev", "--release"])
     # Download tool inputs once. Subsequent model checks use npm's offline cache.
     (TMP / "formal").mkdir()
-    timed("model_fetch", ["python3", "-c",
-          "import sys, pathlib, check; check.fetch(pathlib.Path(sys.argv[1]), None)",
-          TMP / "formal"], cwd=ROOT / "verification")
+    if not PIN:
+        timed("model_fetch", ["python3", "-c",
+              "import sys, pathlib, check; check.fetch(pathlib.Path(sys.argv[1]), None)",
+              TMP / "formal"], cwd=ROOT / "verification")
     if CHECKPOINT:
         timed("reference_init", ["git", "init", "-q", "--bare", TMP / "reference"])
         timed("reference_fetch", ["git", "-C", TMP / "reference", "fetch", "-q", "--no-tags", "--depth=1",
               "https://github.com/ticoteam/tico.git", "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"])
+    if PIN:
+        timed("model_blobs", ["python3", "-c",
+              "import sys, pathlib, check; check.fetch(pathlib.Path(sys.argv[1]), None, pathlib.Path(sys.argv[2]))",
+              TMP / "formal", TMP / "reference"], cwd=ROOT / "verification")
     os.environ["npm_config_cache"] = str(TMP / "npm")
     timed("proof_dependency", ["npx", "--yes", "everystate@0.4.3", "-json", "-config",
                                "RunnerUpdateDrain.cfg", "RunnerUpdateDrain.tla"], cwd=TMP / "formal")
     os.environ["npm_config_offline"] = "true"
+    if PIN:
+        cache = TMP / "study-cache"
+        assert not cache.exists() or not any(cache.iterdir())
     sample("cold")
     # Only restore the pre-edit snapshot. The cold edit remains in an
     # unreachable sibling directory for the lifetime of this ephemeral job.
