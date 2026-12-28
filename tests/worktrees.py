@@ -356,6 +356,10 @@ def mixed_heartbeat_refusals():
 
         hub.stream, hub.handle = stream, handle
         run(hub)
+        print("mixed heartbeat listings", len(listings), "posts", len(posts),
+              "capacity", [p.get("capacity") for p in posts],
+              "offer counts", [len(p.get("capabilities", [])) for p in posts],
+              "worktree fields", [sorted(p.get("worktrees", [{}])[0]) for p in posts], flush=True)
         assert len(listings) == 2 and len(posts) == 5
         initial, fewer, unstamped, reduced, fresh = posts
         report, = initial["worktrees"]
@@ -367,7 +371,9 @@ def mixed_heartbeat_refusals():
         assert unstamped == dict(fewer, worktrees=[stripped])
         assert reduced == dict(unstamped, capacity=32)
         assert fresh["capacity"] == 64 and fresh["capabilities"] == retained
-        assert fresh["worktrees"] == [stripped]
+        assert fresh["worktrees"] == [stripped], sorted(
+            key for key in set(fresh["worktrees"][0]) | set(stripped)
+            if stripped.get(key) != fresh["worktrees"][0].get(key))
         print("PASS mixed heartbeat refusals, capacities", [p["capacity"] for p in posts],
               "offers", [len(p["capabilities"]) for p in posts],
               "backup present", ["backed_up" in p["worktrees"][0] for p in posts], flush=True)

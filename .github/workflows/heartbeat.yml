@@ -1,0 +1,26 @@
+name: Mixed heartbeat compatibility
+on:
+  push:
+    branches: [mchusma/runner-blood]
+    paths: ['.github/workflows/heartbeat.yml', 'src/heartbeat_fields.blood', 'src/negotiation.blood', 'src/worktrees/inspection.blood', 'tests/worktrees.py']
+permissions:
+  contents: read
+jobs:
+  bodies:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-blood'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: python3 ci/meter.py bootstrap bash ci/bootstrap.sh
+      - run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
+      - name: Compare complete retries and fresh offer
+        run: |
+          PYTHONPATH=tests python3 ci/meter.py mixed python3 -c 'import worktrees; worktrees.mixed_heartbeat_refusals()' "$RUNNER_TEMP/runner"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: "!cancelled()"
+        with:
+          name: resources
+          path: ${{ runner.temp }}/resources.jsonl
+          if-no-files-found: error

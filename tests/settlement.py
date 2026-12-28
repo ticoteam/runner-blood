@@ -124,23 +124,28 @@ def delayed_recovery():
 def final_lease():
     with fixture(["first", "second"]) as hub:
         normal = hub.handle
-        renewed = set()
+        # Stay alive past a second renewal deadline so a leaked timer
+        # cannot disappear merely because the runner exited immediately.
+        config = hub.root / "runner.json"
+        config.write_text(json.dumps({**json.loads(config.read_text()), "idle_exit_ms": 11000}))
+        renewed = []
 
         def handle(path, data, key):
             if path.endswith("/renew"):
                 aid = path.split("/")[1]
                 with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:
                     assert db.execute("SELECT phase FROM attempts WHERE id=?", (aid,)).fetchone() == ("uploading",)
-                renewed.add(aid)
+                renewed.append(aid)
                 if aid == "a2":
-                    return 409, {"code": "stale_lease"}
+                    return 409, {"error": {"code": "stale_lease", "detail": "Lease expired",
+                                          "retryable": False}}
             if path.endswith("/events") and path.split("/")[1] not in renewed:
                 return 503, {}
             return normal(path, data, key)
 
         hub.handle = handle
         run(hub)
-        assert renewed == {"a1", "a2"} and list(hub.completions) == ["a1"]
+        assert sorted(renewed) == ["a1", "a2"] and list(hub.completions) == ["a1"]
         with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:
             assert dict(db.execute("SELECT id,phase FROM attempts")) == {"a1": "synced", "a2": "historical"}
 
