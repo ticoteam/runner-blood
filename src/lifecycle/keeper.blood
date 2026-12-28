@@ -189,6 +189,18 @@ pub fn background_finished(mut k: Keeper, id: u64) -> bool {
     false
 }
 
+// A retained provider can start another reply after the initial release.
+// Synchronization still gates visibility in the heartbeat.
+pub fn background_started(mut k: Keeper, id: u64) -> bool {
+    for entry in mut k.kept {
+        if entry.id != id || entry.background { continue }
+        entry.background = true
+        entry.pinned_ms = 0
+        return true
+    }
+    false
+}
+
 pub fn output_closed(mut k: Keeper, id: u64) {
     for i in 0..k.kept.len() {
         if k.kept[i].id == id {

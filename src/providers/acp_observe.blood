@@ -23,7 +23,22 @@ priv fn acp_before_frame(mut t: Turn, frame: str) needs { runner.storage.SQLite 
     }
 }
 
+priv fn acp_poll_children(mut t: Turn, force: bool) needs { runner.storage.SQLite } {
+    if (!force && t.provider.state.acp_children.poll_ms > t.provider.now_ms) ||
+        (t.provider.state.acp_children.launched.is_empty() && !t.provider.state.acp_children.live) ||
+        !acp_fixture(t) { return }
+    let snapshot = runner.storage.acp_roster(t.provider.session_id) catch { _ => .Null }
+    runner.providers.acp_roster_update(mut t.provider, snapshot)
+}
+
 priv fn receive_frame(mut t: Turn, line: str) -> runner.providers.Batch needs { runner.storage.SQLite } {
+    if !t.provider.state.acp_children.launched.is_empty() {
+        let row = json(line)
+        if field(row, "result").is_object() ||
+            string(field(field(row, "params"), "update"), "sessionUpdate") == "usage_update" {
+            acp_poll_children(mut t, true)
+        }
+    }
     let before = t.provider.state.acp_log.before
     if before >= -1 && t.provider.stage == "session/prompt" && acp_fixture(t) {
         let reply = json(line)

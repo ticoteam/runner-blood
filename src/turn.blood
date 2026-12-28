@@ -203,6 +203,7 @@ priv fn apply_batch(db: runner.storage.Db, mut t: Turn, incoming: runner.provide
 priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -> bool
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     let .Some(c) = t.child else { return false }
+    acp_poll_children(mut t, false)
     let n = Local.read(c, mut scratch.slice_mut(0, 65536))
     if n == 0 { return false }
     if n < 0 {

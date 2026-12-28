@@ -488,9 +488,57 @@ def acp_log(frame, word):
         {"inputTokens": 100, "outputTokens": 7})
 
 
+def acp_detached(frame, word):
+    def update(kind, sid=session, **fields):
+        emit(jsonrpc="2.0", method="session/update", params={"sessionId": sid,
+             "update": {"sessionUpdate": kind, **fields}})
+
+    def await_release():
+        deadline = time.monotonic() + 8
+        while not Path("release-acp").exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+
+    if word == "acp-wake":
+        update("agent_message_chunk", content={"text": "first"})
+        rpc(frame, stopReason="end_turn")
+        await_release()
+        update("agent_message_chunk", "foreign", content={"text": "foreign-output"})
+        update("agent_message_chunk", content={"text": "late synthetic-"})
+        update("agent_message_chunk", content={"text": "private"})
+        emit(jsonrpc="2.0", id="parked", method="session/request_permission",
+             params={"sessionId": session, "toolCall": {"title": "Run synthetic-private"},
+                     "options": [{"kind": "allow_once", "optionId": "never"}]})
+        update("usage_update", used=2)
+        return
+    from contextlib import closing
+    import sqlite3
+    launch = {"sender": session, "sourceMetadata": {"tool": {"toolCall": {"name": "invoke_subagent", "id": "call"}}}}
+    roster = {"subagents": {"child": {"messages": [launch]}}, "messages": []}
+
+    def commit_roster():
+        with closing(sqlite3.connect(f"synthetic-acp-{session}.db")) as db, db:
+            db.execute("INSERT OR REPLACE INTO roster VALUES (?,?)", (session, json.dumps(roster)))
+
+    commit_roster()
+    update("tool_call", toolCallId="call", kind="other", title="Run invoke_subagent")
+    update("tool_call_update", toolCallId="call", status="completed")
+    rpc(frame, stopReason="end_turn", usage={"inputTokens": 6, "outputTokens": 2})
+    Path("child-replied").touch()
+    await_release()
+    roster["messages"].append({"sender": "system", "sourceMetadata": {"conversationId": "child"}})
+    commit_roster()
+    update("agent_message_chunk", content={"text": "child done"})
+    update("usage_update", used=8)
+
+
 def acp(frame):
     global session, acp_guard, acp_case
     assert flags[:2] == ["acp", "--gemini-dir"]
+    if frame.get("id") == "parked":
+        assert frame["result"] == {"outcome": {"outcome": "cancelled"}}
+        observe("refused")
+        return
     method = frame["method"]
     params = frame["params"]
     if method in ("session/new", "session/resume", "session/set_config_option") and os.path.exists("synthetic-acp-select"):
@@ -603,6 +651,9 @@ def acp(frame):
             return
         if word.startswith("acp-log-") or (word == "continue" and acp_log_case):
             acp_log(frame, word)
+            return
+        if word in ("acp-child", "acp-wake"):
+            acp_detached(frame, word)
             return
         emit(jsonrpc="2.0", method="session/update", params={"sessionId": session, "update": {
             "sessionUpdate": "agent_message_chunk", "messageId": word, "content": {"type": "text", "text": word},

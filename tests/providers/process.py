@@ -11,6 +11,7 @@ import integration  # noqa: E402
 import goals  # noqa: E402
 import continuation  # noqa: E402
 import acp_logs  # noqa: E402
+import acp_detached  # noqa: E402
 
 integration.FAKE = Path(__file__).with_name("fake-provider")
 session = "56902169-0455-4859-9238-000000000012"
@@ -700,3 +701,4 @@ source_session(True)
 goals.exercise(integration, claim_sequence)
 continuation.exercise(integration, claim_sequence, session_feature, session)
 acp_logs.exercise(integration, claim_sequence, session)
+acp_detached.exercise(integration, claim_sequence, session)

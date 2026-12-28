@@ -1,0 +1,137 @@
+namespace runner
+
+// Belongs to one release of one peer. It never enters a persisted watch
+// list or the next turn's provider decoder.
+priv struct AcpWake {
+    enabled: bool = false
+    roster: bool = false
+    synced: bool = false
+    port: u64 = 0
+    text: str = ""
+    asked: Vec<str> = []
+    due: u64 = 0
+    until: u64 = 0
+    submitted: bool = false
+    finished: bool = false
+    watch: Watch = Watch { record: WatchRecord { aid: "", bot: "", session: "", secrets: false }, late: true }
+}
+
+priv fn acp_wake(t: Turn) -> AcpWake {
+    if t.provider.harness != "antigravity" { return AcpWake {} }
+    let enabled = t.port != 0 && flag(t.attempt, "fixture_acp_wakes") &&
+        !flag(field(t.attempt, "fixture_background"), "late")
+    let roster = t.provider.session_id.len() == 36 && string(t.attempt, "fixture_acp_steps") == t.provider.session_id
+    let row = WatchRecord { aid: t.id.clone(), bot: t.bot.clone(), session: t.provider.session_id.clone(), secrets: false }
+    AcpWake { enabled, roster, port: t.port, watch: Watch { record: row, late: true } }
+}
+
+priv fn acp_due(mut late: AcpWake, at: u64, wait: u64) {
+    let due = at + wait
+    if late.asked.is_empty() || late.due == 0 || late.due > due { late.due = due }
+    late.until = at + 1800000
+}
+
+priv fn acp_late_update(mut late: AcpWake, update: std.json.Value, at: u64) {
+    if !late.enabled || late.submitted { return }
+    let kind = string(update, "sessionUpdate")
+    if kind == "agent_message_chunk" {
+        let chunk = string(field(update, "content"), "text")
+        if chunk.is_empty() { return }
+        // Scrub the assembled reply, so a marker split at a frame boundary
+        // cannot survive masking. Bound stored data even without usage.
+        if late.text.len() + chunk.len() > 65536 { late.text = "[redacted]" }
+        else { late.text.push(chunk) }
+        if !late.text.trim().is_empty() { acp_due(mut late, at, 20000) }
+    } else if kind == "usage_update" && !late.text.trim().is_empty() {
+        acp_due(mut late, at, 2000)
+    }
+}
+
+priv fn acp_late_ask(mut late: AcpWake, params: std.json.Value, at: u64) {
+    if !late.enabled || late.submitted || late.asked.len() >= 32 { return }
+    let title = string(field(params, "toolCall"), "title").trim()
+    late.asked.push(watch_scrub(empty_or(title, "an action it gave no name"), 200))
+    acp_due(mut late, at, 2000)
+}
+
+priv fn acp_wake_body(late: AcpWake) -> str {
+    let lines: Vec<str> = []
+    for line in late.text.trim().lines() { lines.push(diagnostic_line(line, ["synthetic-private"])) }
+    let text = std.json.encode(watch_clip(std.text.join(lines, "\n"), 6000, false))
+    let asked = std.json.encode(late.asked)
+    "{\"text\":$text,\"asked\":$asked}"
+}
+
+priv fn acp_parked_line(mut saved: ParkedChild, row: std.json.Value) -> bool needs { Local } {
+    let method = string(row, "method")
+    if method.is_empty() { return false }
+    let params = field(row, "params")
+    let own = string(params, "sessionId") == saved.session.session_id
+    let at = saved.session.now_ms
+    let id = field(row, "id")
+    if !id.is_null() {
+        if !(id is .Number) && !id.is_str() { return false }
+        let raw = id.encode()
+        if raw.len() > 256 { return false }
+        // No active lease exists between turns. Report a permission prompt
+        // with the wake, but never act on it on behalf of another attempt.
+        let body = r#""error":{"code":-32601,"message":"unsupported client request"}"#
+        if method == "session/request_permission" {
+            if own { acp_late_ask(mut saved.late, params, at) }
+            body = r#""result":{"outcome":{"outcome":"cancelled"}}"#
+        } else if method == "session/elicitation" || method == "elicitation/create" {
+            body = r#""result":{"action":"cancel"}"#
+        }
+        let reply = "{\"jsonrpc\":\"2.0\",\"id\":$raw,$body}"
+        return Local.frame(saved.child, reply) >= 0
+    }
+    if !own || method != "session/update" { return true }
+    let update = field(params, "update")
+    runner.providers.acp_parked_update(mut saved.session, update)
+    acp_late_update(mut saved.late, update, at)
+    true
+}
+
+priv fn acp_background(mut saved: ParkedChild, at: u64) -> bool needs { Local, std.sys.Fs, runner.storage.SQLite } {
+    if saved.late.roster && saved.session.state.acp_children.poll_ms <= at {
+        let id = saved.session.session_id.clone()
+        let roster = runner.storage.acp_roster(id) catch { _ => .Null }
+        saved.session.state.acp_children.live = runner.providers.acp_children(id, roster, [], true) > 0
+        saved.session.state.acp_children.poll_ms = at + 1000
+    }
+    if saved.late.synced && saved.late.due != 0 && at >= saved.late.due && !saved.late.finished {
+        if !saved.late.submitted {
+            let body = acp_wake_body(saved.late)
+            saved.late.watch.body = body
+            saved.late.submitted = true
+            saved.late.text = ""
+            saved.late.asked.clear()
+        }
+        let port = saved.late.port
+        let result = watch_done(mut saved.late.watch, port, at, false)
+        if result != "waiting" {
+            saved.late.finished = true
+            saved.late.watch.body = ""
+            saved.late.until = if result == "woke" { at + 1800000 } else { 0 }
+        }
+    }
+    saved.late.until > at || saved.session.state.acp_children.live || !saved.session.state.acp_work.is_empty()
+}
+
+test "ACP assembles one scrubbed wake with the earliest outstanding permission deadline" {
+    let late = AcpWake { enabled: true }
+    let first = json(r#"{"sessionUpdate":"agent_message_chunk","content":{"text":"done synthetic-"}}"#)
+    let second = json(r#"{"sessionUpdate":"agent_message_chunk","content":{"text":"private"}}"#)
+    acp_late_update(mut late, first, 30)
+    assert late.due == 20030
+    acp_late_ask(mut late, json(r#"{"toolCall":{"title":"deploy synthetic-private"}}"#), 100)
+    acp_late_ask(mut late, json("{}"), 120)
+    acp_late_update(mut late, second, 140)
+    assert late.due == 2100 && late.until == 1800140
+    let body = acp_wake_body(late)
+    assert body == r#"{"text":"done [redacted]","asked":["deploy [redacted]","an action it gave no name"]}"#
+    late.submitted = true
+    acp_late_update(mut late, first, 240)
+    acp_late_ask(mut late, json("{}"), 300)
+    assert acp_wake_body(late) == body && late.due == 2100
+}

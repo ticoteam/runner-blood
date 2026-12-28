@@ -5,9 +5,16 @@ pub struct AcpWork {
     pub scheduled: bool
 }
 
+pub fn acp_parked_update(mut s: Session, update: std.json.Value) {
+    if s.active || s.harness != "antigravity" { return }
+    let b = Batch {}
+    acp_track(mut s, mut b, update)
+}
+
 // A provider can return from session/prompt while it is still executing a
 // command. A reply that arrives afterwards belongs to this same turn.
 priv fn acp_wait(mut s: Session) {
+    if s.state.acp_children.live { s.deadline = 0; return }
     if s.state.acp_work.is_empty() {
         s.deadline = s.now_ms + (if s.state.acp_replying { 120000 } else { 10000 })
         return
@@ -30,6 +37,7 @@ priv fn acp_track(mut s: Session, mut b: Batch, update: std.json.Value) {
     let ended = false
     let id = field(update, "toolCallId")
     if tool && !id.is_empty() {
+        acp_child_update(mut s.state.acp_children, update)
         let status = field(update, "status")
         let done = status == "completed" || status == "failed" || status == "cancelled"
         let known = false
@@ -52,7 +60,7 @@ priv fn acp_track(mut s: Session, mut b: Batch, update: std.json.Value) {
     if s.stage != "session/holding" { return }
     if kind == "usage_update" && s.state.acp_replying {
         s.state.acp_replying = false
-        if s.state.acp_work.is_empty() {
+        if s.state.acp_work.is_empty() && !s.state.acp_children.live {
             acp_release(mut s, mut b)
             return
         }

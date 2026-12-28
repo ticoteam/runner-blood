@@ -252,7 +252,8 @@ priv fn acp_finish(mut s: Session, mut b: Batch, result: std.json.Value) {
     if !s.state.open.is_empty() && (stop == "end_turn" || stop.is_empty()) { return }
     if acp_continue(mut s, mut b, stop) { return }
     if s.stage == "session/prompt" && stop == "end_turn" && !s.interrupted &&
-        !s.state.acp_work.is_empty() && s.state.acp_notice.is_empty() && s.state.acp_log.failure.is_empty() {
+        (!s.state.acp_work.is_empty() || s.state.acp_children.live) &&
+        s.state.acp_notice.is_empty() && s.state.acp_log.failure.is_empty() {
         s.stage = "session/holding"
         s.pending = 0
         acp_wait(mut s)

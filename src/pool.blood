@@ -7,6 +7,7 @@ priv struct ParkedChild {
     child: std.ffi.MutPtr<u8>
     session: runner.providers.Session
     partial: std.bytes.Bytes = std.bytes.Bytes.new()
+    late: AcpWake = AcpWake {}
 }
 
 priv struct Pool {
@@ -20,7 +21,10 @@ priv fn retire(mut pool: Pool) needs { Local } {
     for id in runner.lifecycle.take_stops(mut pool.keeper) {
         for i in 0..pool.children.len() {
             if pool.children[i].handle == id {
-                if pool.children.try_remove(i) is .Some(old) { let _ = Local.reap(old.child) }
+                if pool.children.try_remove(i) is .Some(old) {
+                    abandon(mut old.late.watch.flight)
+                    let _ = Local.reap(old.child)
+                }
                 break
             }
         }
@@ -28,19 +32,26 @@ priv fn retire(mut pool: Pool) needs { Local } {
 }
 
 priv fn close_pool(mut pool: Pool) needs { Local } {
-    for child in pool.children { let _ = Local.reap(child.child) }
+    for child in mut pool.children {
+        abandon(mut child.late.watch.flight)
+        let _ = Local.reap(child.child)
+    }
     pool.children.clear()
 }
 
 priv fn parked_synced(mut pool: Pool, attempt: str) {
     let _ = runner.lifecycle.synced(mut pool.keeper, attempt)
+    for saved in mut pool.children {
+        if saved.late.watch.record.aid == attempt { saved.late.synced = true }
+    }
 }
 
-// Between turns there is no lease or turn outbox. Consume only completion
-// evidence for known commands. Never run the active provider decoder here.
-priv fn parked_notice(mut saved: ParkedChild, line: str) -> bool {
+// Between turns there is no lease or turn outbox. Keep the idle protocol
+// separate from the active provider decoder.
+priv fn parked_notice(mut saved: ParkedChild, line: str) -> bool needs { Local } {
     if line.trim().is_empty() { return true }
     let row = json(line)
+    if saved.session.harness == "antigravity" { return acp_parked_line(mut saved, row) }
     let method = string(row, "method")
     if method.is_empty() || !field(row, "id").is_null() || method == "turn/started" { return false }
     if method != "item/completed" { return true }
@@ -82,11 +93,23 @@ priv fn parked_read(mut saved: ParkedChild, mut scratch: std.bytes.Bytes) -> boo
     saved.partial.len() <= 65536
 }
 
-priv fn parked_tick(mut pool: Pool, mut scratch: std.bytes.Bytes, at_ms: u64) -> bool needs { Local } {
+priv fn parked_tick(mut pool: Pool, mut scratch: std.bytes.Bytes, at_ms: u64) -> bool
+    needs { Local, std.sys.Fs, runner.storage.SQLite } {
     if pool.children.is_empty() && pool.last_working.is_empty() { return false }
     if at_ms >= pool.poll_at {
         pool.poll_at = at_ms + 25
         for saved in mut pool.children {
+            if saved.session.harness == "antigravity" {
+                saved.session.now_ms = at_ms
+                if !parked_read(mut saved, mut scratch) {
+                    runner.lifecycle.output_closed(mut pool.keeper, saved.handle)
+                } else if acp_background(mut saved, at_ms) {
+                    let _ = runner.lifecycle.background_started(mut pool.keeper, saved.handle)
+                } else {
+                    let _ = runner.lifecycle.background_finished(mut pool.keeper, saved.handle)
+                }
+                continue
+            }
             if saved.session.harness != "codex" || saved.session.commands.is_empty() { continue }
             if !parked_read(mut saved, mut scratch) {
                 runner.lifecycle.output_closed(mut pool.keeper, saved.handle)
@@ -122,7 +145,9 @@ priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs {
             if pool.children[i].handle != host.id { continue }
             if pool.children.try_remove(i) is .Some(saved) {
                 let probe = std.bytes.Bytes.zeroed(1)
-                if saved.partial.len() == 0 && (!saved.session.resident || Local.alone(saved.child) == 1) &&
+                abandon(mut saved.late.watch.flight)
+                if saved.late.due == 0 && saved.partial.len() == 0 &&
+                    (!saved.session.resident || Local.alone(saved.child) == 1) &&
                     Local.read(saved.child, mut probe.slice_mut(0, 1)) == 0 && Local.lease(saved.child, t.id) == 0 {
                     t.child = .Some(saved.child)
                     let requested = t.provider.effort.clone()
@@ -161,7 +186,8 @@ priv fn park_child(mut pool: Pool, mut t: Turn, at_ms: u64) needs { Local } {
     if result == "releasing" {
         let retained = t.provider.clone()
         retained.acp_restore = ""
-        pool.children.push(ParkedChild { handle: host.id, child: c, session: move retained })
+        let late = acp_wake(t)
+        pool.children.push(ParkedChild { handle: host.id, child: c, session: move retained, late })
         t.child = .None
     } else { close_child(mut t) }
     runner.lifecycle.finish_release(mut pool.keeper, mut host, t.lease.lost)
