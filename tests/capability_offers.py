@@ -50,8 +50,8 @@ LOGIN = {"model_sign_out_v1", "model_remove_v1", "model_connect_v1"}
 
 def exercise(reference, contract, case):
     base, (screen, browser, usage, logins, plain, burst) = pinned(reference)
-    capable = case == "all"
-    login = case in ("mixed", "all")
+    capable = case in ("all", "acp")
+    login = case == "mixed" or capable
     with fixture([], "stream-events") as hub:
         path = hub.root / "runner.json"
         cfg = json.loads(path.read_text())
@@ -59,6 +59,9 @@ def exercise(reference, contract, case):
             "plain_probe": capable, "browser": {"chrome": capable}})
         if capable:
             cfg["synthetic"]["account_offers"] = {"logins": {}, "refreshes": {}}
+        if case == "acp":
+            cfg["synthetic"]["installed"] = {"antigravity": True}
+            cfg["synthetic"]["account_offers"]["logins"]["probe"] = {"accepted": True, "acp_check": True}
         path.write_text(json.dumps(cfg))
         posted = []
         first = threading.Event()
@@ -113,6 +116,8 @@ def exercise(reference, contract, case):
                     expected.append(burst)
             missing, extra = set(expected) - set(observed), set(observed) - set(expected)
             gated = WITHHELD if capable else WITHHELD | LOGIN | {usage}
+            if case == "acp":
+                gated = gated - {"antigravity_acp_v1"}
             assert missing == gated and not extra
             expected = [name for name in expected if name not in gated]
             print(case, index + 1, "offers", len(observed), "missing", sorted(missing), "extra", sorted(extra),
@@ -124,5 +129,5 @@ def exercise(reference, contract, case):
 if __name__ == "__main__":
     reference = sys.argv[2]
     contract = Contract(reference)
-    result = {case: exercise(reference, contract, case) for case in ("default", "mixed", "all")}
+    result = {case: exercise(reference, contract, case) for case in ("default", "mixed", "all", "acp")}
     print("PASS observed capability arrays", json.dumps(result, separators=(",", ":")), flush=True)

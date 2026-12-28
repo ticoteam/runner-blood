@@ -72,3 +72,7 @@ The [managed filter](../src/capabilities.blood) applies separately from transien
 ## Execution record
 
 [Optimized x64 at 838b7e4](https://github.com/ticoteam/runner-blood/actions/runs/52317248345/job/161802589286) passed the ACP roster, parked wake, plan-switch, page, root, push, managed importer, rewrite hint, voice restart and blocked call checks. This predates the offer filter, fresh-empty retention, same-bot collision and managed voice hint. Those tests have separate outcomes in the [engineering log](progress.md). Treat test names in the linked action tables as assertions to inspect, with verification limited to recorded successful steps.
+
+## Managed probes after the first gate audit
+
+[The managed Connect check](https://github.com/ticoteam/runner-blood/actions/runs/52319175959/job/161809195589) passed ten synthetic cases at `727b517`. That job still had a separate idle issue in the combined login and inbox case. Subsequent builds condition `antigravity_acp_v1` on an installed fixture and at least one locally accepted login with the check enabled. The separate plan offer remains withheld. [The managed browser test](../tests/channel.py) exercises a fixed WebSocket exchange with the local hub. The [same-bot and voice cases](https://github.com/ticoteam/runner-blood/actions/runs/52317922137/job/161804905232) passed on Ubuntu at `a1d1623`. The [browser grant cases](https://github.com/ticoteam/runner-blood/actions/runs/52318052407/job/161805363395) passed after requiring distinct POST keys.

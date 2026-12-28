@@ -33,6 +33,7 @@ fake vendor peers, independent database assertions and measurements.
 | Area | Evidence and limits |
 |---|---|
 | Reference and omissions | [Method](docs/reference.md), [assertion audit](docs/lifecycle-audit.md), [update states](docs/update-audit.md), [runner](docs/runner-audit.md), [providers](docs/provider-audit.md), [per-file and test ledger](docs/evidence/reference.csv), [comparison requirements](COMPARISON.md) |
+| Advertised behavior | [Heartbeat order, action tests and withheld names](docs/offers.md), [MCP tool selection](docs/mcp.md) |
 | Commands, readiness and identity | [Core wire checks](docs/wire.md), [browser peer](docs/browser.md), [CLI](docs/commands.md), [synthetic accounts](docs/accounts.md), [manifest and prompts](docs/catalog.md) |
 | Provider protocols | [Replay and process scenarios](docs/providers.md), [interactive replay](docs/peer.md), [strict trace fixtures](tests/providers/traces) |
 | Concurrency and recovery | [Admission scenarios](tests/admission.py), [main loop](tests/integration.py), [lifecycle and EveryState](docs/lifecycle.md) |

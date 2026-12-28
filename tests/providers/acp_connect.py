@@ -37,6 +37,9 @@ def exercise(mode):
 
         def handle(path, data, key):
             assert "fixture-private" not in json.dumps(data)
+            if path == "runners/heartbeat":
+                assert ("antigravity_acp_v1" in data["capabilities"]) == (mode != "disabled")
+                assert "antigravity_plan_v1" not in data["capabilities"]
             if path == "runners/assignments":
                 return 200, [dict(bot="fixture", runner_id="test", computer_logins_v1=True,
                                   config=dict(runtime="antigravity", harness="antigravity"))]

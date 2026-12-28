@@ -6,9 +6,10 @@ priv fn unavailable_actions(config: std.json.Value) -> Vec<str> {
     let missing: Vec<str> = [
         "claude_login_v1", "model_subscriptions_v1", "attempt_credentials_v1",
         "model_subscription_activation_v1", "model_exit_v1", "model_exit_claude_v1",
-        "model_exit_codex_v1", "antigravity_plan_v1", "antigravity_acp_v1", "browser_exit_v1",
+        "model_exit_codex_v1", "antigravity_plan_v1", "browser_exit_v1",
     ]
     let options = field(field(config, "synthetic"), "account_offers")
+    if !acp_offered(field(config, "synthetic")) { missing.push("antigravity_acp_v1") }
     if !field(options, "logins").is_object() {
         missing.push("model_sign_out_v1")
         missing.push("model_remove_v1")
@@ -16,6 +17,19 @@ priv fn unavailable_actions(config: std.json.Value) -> Vec<str> {
     }
     if !field(options, "refreshes").is_object() { missing.push("plan_usage_v1") }
     missing
+}
+
+// The Connect protocol and managed turns must both be enabled locally.
+// A hub offer cannot opt itself in by supplying a check flag.
+priv fn acp_offered(fixture: std.json.Value) -> bool {
+    if !flag(field(fixture, "installed"), "antigravity") { return false }
+    let logins = field(field(fixture, "account_offers"), "logins")
+    if logins is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if identifier(keys[i]) && flag(values[i], "acp_check") && flag(values[i], "accepted") { return true }
+        }
+    }
+    false
 }
 
 // Synthetic service contracts only. Wire order is independent of the order
