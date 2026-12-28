@@ -1,0 +1,580 @@
+namespace runner.commands
+
+// A development model of one managed harness. The fixture supplies every
+// version, clock value and turn state. Copies are opaque numbers in this
+// process. No installer, executable, registry or tools directory is touched.
+priv const TOOL_CHECK_S: u64 = 86400
+priv const TOOL_RETRY_S: u64 = 1800
+priv const TOOL_COLD_S: u64 = 3600
+priv const TOOL_COLD_LIMIT_S: u64 = 172800
+
+// An empty kind means no job. `version` is an explicit pin only. `take` is
+// the older release chosen because the newest one is known to be broken.
+priv struct ToolJob {
+    kind: str = ""
+    version: str = ""
+    request: str = ""
+    take: str = ""
+    release: str = ""
+    copy_id: u64 = 0
+}
+
+priv struct ToolCopy {
+    id: u64
+    version: str
+    whole: bool
+}
+
+priv struct ManagedTool {
+    name: str
+    npm: bool
+    wanted: bool
+    owned: bool
+    managed: bool
+    managed_version: str
+    on_path: bool
+    path_version: str
+    pinned: bool
+    pin: str
+    latest: str
+    published: str
+    releases: Vec<str> = []
+    minimum: str = ""
+    broken: Vec<str> = []
+    invalid: str = ""
+    now: u64 = 0
+    checked: u64 = 0
+    cold_since: u64 = 0
+    failed: bool = false
+    failed_kind: str = ""
+    failed_at: u64 = 0
+    failed_text: str = ""
+    tries: u64 = 0
+    retry_after: u64 = 0
+    job: ToolJob = ToolJob {}
+    staged: ToolJob = ToolJob {}
+    requests: Vec<ToolJob> = []
+    copies: Vec<ToolCopy> = []
+    last_copy: u64 = 0
+    downloads: u64 = 0
+    notes: Vec<str> = []
+    results: Vec<std.json.Value> = []
+}
+
+priv fn plain_release(value: str) -> bool {
+    let parts = value.split(".")
+    if parts.len() != 3 { return false }
+    for part in parts {
+        if part.is_empty() { return false }
+        let bytes: [u8] = part
+        for c in bytes { if c < '0' || c > '9' { return false } }
+    }
+    release_key(value).len() == 3
+}
+
+priv fn comparator(word: str) -> (str, str) {
+    for mark in [">=", "<=", ">", "<", "="] {
+        if word.starts_with(mark) { return (mark.clone(), word[mark.len()..word.len()].clone()) }
+    }
+    ("=", word.clone())
+}
+
+// Return the entry with normalized spaces, or an empty string if any part
+// is not an exact three-number release with an optional comparator.
+priv fn release_range(value: str) -> str {
+    let words: Vec<str> = []
+    for word in value.split(" ") {
+        if word.is_empty() { continue }
+        let (_, release) = comparator(word)
+        if !plain_release(release) { return "" }
+        words.push(word.clone())
+    }
+    std.text.join(words, " ")
+}
+
+priv fn range_contains(range: str, version: str) -> bool {
+    if range.is_empty() || version.is_empty() { return false }
+    for word in range.split(" ") {
+        let (mark, release) = comparator(word)
+        let above = newer(version, release)
+        let below = newer(release, version)
+        let matches = match mark {
+            ">=" => !below,
+            "<=" => !above,
+            ">" => above,
+            "<" => below,
+            _ => !above && !below,
+        }
+        if !matches { return false }
+    }
+    true
+}
+
+priv fn broken_range(t: ManagedTool, version: str) -> str {
+    for range in t.broken {
+        if range_contains(range, version) { return range.clone() }
+    }
+    ""
+}
+
+priv fn tool_problem(t: ManagedTool, version: str) -> str {
+    let name = t.name.clone()
+    let oldest = t.minimum.clone()
+    if newer(oldest, version) { return "$name $version is older than $oldest, the oldest Tico supports; update it" }
+    let range = broken_range(t, version)
+    if range.is_empty() { return "" }
+    "$name $version is a known-broken release ($range); update it"
+}
+
+priv fn tool_held(t: ManagedTool, version: str) -> str {
+    if t.pinned || !newer(t.latest, version) { return "" }
+    let range = broken_range(t, t.latest)
+    if range.is_empty() { return "" }
+    let name = t.name.clone()
+    let latest = t.latest.clone()
+    "$name $latest is a known-broken release ($range); staying on $version"
+}
+
+// The managed copy wins on a machine Tico owns. Elsewhere a person's own
+// executable stays in front of it.
+priv fn tool_source(t: ManagedTool) -> str {
+    if t.owned && t.managed { return "tools" }
+    if t.on_path { return "path" }
+    if t.managed { return "tools" }
+    ""
+}
+
+priv fn tool_version(t: ManagedTool) -> str {
+    let source = tool_source(t)
+    if source == "tools" { return t.managed_version.clone() }
+    if source == "path" { return t.path_version.clone() }
+    ""
+}
+
+priv fn copy_job(job: ToolJob) -> ToolJob {
+    ToolJob {
+        kind: job.kind.clone(), version: job.version.clone(), request: job.request.clone(),
+        take: job.take.clone(), release: job.release.clone(), copy_id: job.copy_id,
+    }
+}
+
+priv fn daily_job(job: ToolJob) -> bool {
+    job.kind == "update" && job.request.is_empty() && job.version.is_empty()
+}
+
+priv fn tool_elapsed(t: ManagedTool, since: u64) -> u64 { if t.now > since { t.now - since } else { 0 } }
+
+priv fn tool_backing_off(t: ManagedTool) -> bool { t.failed && tool_elapsed(t, t.failed_at) < t.retry_after }
+
+priv fn tool_note(mut t: ManagedTool, line: str) {
+    if !line.is_empty() && !t.notes.contains(line) { t.notes.push(line.clone()) }
+}
+
+priv fn tool_result(mut t: ManagedTool, request: str, state: str, message: str) {
+    let row = std.json.object()
+    row.push("id", .Str(request.clone()))
+    row.push("state", .Str(state.clone()))
+    row.push("message", .Str(message.clone()))
+    t.results.push(row.finish())
+}
+
+priv fn remove_copy(mut t: ManagedTool, id: u64) {
+    let i: u64 = 0
+    while i < t.copies.len() {
+        if t.copies[i].id == id { let _ = t.copies.try_remove(i) } else { i += 1 }
+    }
+}
+
+// Keep the end of a long error, which normally contains its cause.
+priv fn error_tail(message: str) -> str {
+    let words: Vec<str> = []
+    for word in message.replace("\n", " ").replace("\t", " ").split(" ") {
+        if !word.is_empty() { words.push(word.clone()) }
+    }
+    let line = std.text.join(words, " ")
+    if line.len() <= 300 { return line }
+    let start = line.len() - 300
+    while start < line.len() && (line.byte(start) & 192u8) == 128u8 { start += 1 }
+    line[start..line.len()].clone()
+}
+
+priv fn tool_failed(mut t: ManagedTool, job: ToolJob, message: str) {
+    let error = error_tail(message)
+    if job.kind == "check" {
+        // An owned machine may wake before its network does.
+        t.checked = if t.owned && t.now > TOOL_CHECK_S { t.now - TOOL_CHECK_S + TOOL_RETRY_S } else { t.now }
+    } else {
+        let repeated = t.failed && t.failed_kind == "install" && job.kind == "install"
+        t.tries = if repeated { t.tries + 1 } else { 1 }
+        t.retry_after = TOOL_RETRY_S
+        if job.kind == "install" {
+            let wait: u64 = 60
+            for _ in 1..std.num.min<u64>(t.tries, 16) { wait = std.num.min<u64>(wait * 2, TOOL_RETRY_S) }
+            t.retry_after = wait
+        }
+        t.failed = true
+        t.failed_kind = job.kind.clone()
+        t.failed_at = t.now
+        t.failed_text = error.clone()
+    }
+    if !job.request.is_empty() { tool_result(mut t, job.request, "failed", error) }
+}
+
+priv fn tool_request(mut t: ManagedTool, action: str, request: str) {
+    let name = t.name.clone()
+    if action != "update" && action != "pin" && action != "unpin" {
+        tool_result(mut t, request, "failed", "This computer does not know that harness")
+        return
+    }
+    if action == "unpin" {
+        t.pinned = false
+        t.pin = ""
+        tool_result(mut t, request, "done", "$name follows the newest release again")
+        return
+    }
+    let source = tool_source(t)
+    if source.is_empty() {
+        tool_result(mut t, request, "failed", "$name is not installed on this computer")
+        return
+    }
+    if source != "tools" {
+        tool_result(mut t, request, "failed", "$name was installed outside Tico; update it where it was installed")
+        return
+    }
+    if action == "pin" {
+        let version = tool_version(t)
+        if version.is_empty() {
+            tool_result(mut t, request, "failed", "Could not read the installed version of $name")
+            return
+        }
+        t.pinned = true
+        t.pin = version.clone()
+        tool_result(mut t, request, "done", "$name is pinned to $version")
+        return
+    }
+    if !t.requests.is_empty() || !t.job.request.is_empty() {
+        tool_result(mut t, request, "queued", "An update is already waiting")
+        return
+    }
+    t.requests.push(ToolJob { kind: "update", request: request.clone() })
+    tool_result(mut t, request, "queued", "$name updates when no turn is using it")
+}
+
+// Only the daily update waits for prompt caches to expire. The first wait
+// is retained across restarts so a busy computer still reaches the limit.
+priv fn switch_reason(mut t: ManagedTool, quiet: u64) -> str {
+    if !daily_job(t.staged) { return "no turn running" }
+    if quiet >= TOOL_COLD_S {
+        let amount = if quiet < 7200 { quiet / 60 } else { quiet / 3600 }
+        let unit = if quiet < 7200 { "minutes" } else { "hours" }
+        return "no turn on this computer has used it for $amount $unit"
+    }
+    if t.cold_since == 0 { t.cold_since = t.now }
+    let waited = tool_elapsed(t, t.cold_since)
+    if waited < TOOL_COLD_LIMIT_S { return "" }
+    let hours = waited / 3600
+    "no turn running; sessions stayed warm for $hours hours"
+}
+
+priv fn tool_commit(mut t: ManagedTool, job: ToolJob, why: str) {
+    let name = t.name.clone()
+    let version = job.release.clone()
+    t.managed = true
+    t.managed_version = version.clone()
+    t.copies = []
+    t.failed = false
+    t.failed_kind = ""
+    t.failed_text = ""
+    t.tries = 0
+    t.retry_after = 0
+    t.cold_since = 0
+    if job.version.is_empty() {
+        t.latest = version.clone()
+        // An owner's Update moves an existing pin to the version it installed.
+        if t.pinned && job.kind == "update" { t.pin = version.clone() }
+    }
+    let line = if job.kind == "update" { "$name updated to $version ($why)" }
+        else { "installed $name $version ($why)" }
+    t.notes.push(line)
+    if !job.request.is_empty() { tool_result(mut t, job.request, "done", "$name is at $version") }
+}
+
+priv fn tool_switch(mut t: ManagedTool, busy: bool, quiet: u64) {
+    if t.staged.kind.is_empty() { return }
+    if daily_job(t.staged) && t.pinned {
+        let name = t.name.clone()
+        let version = t.staged.release.clone()
+        let id = t.staged.copy_id
+        remove_copy(mut t, id)
+        t.staged = ToolJob {}
+        t.cold_since = 0
+        t.notes.push("dropped the $name $version update; it is pinned on this computer")
+        return
+    }
+    if busy { return }
+    let why = switch_reason(mut t, quiet)
+    if why.is_empty() { return }
+    let job = copy_job(t.staged)
+    t.staged = ToolJob {}
+    tool_commit(mut t, job, why)
+}
+
+priv fn tool_next(mut t: ManagedTool) -> ToolJob {
+    if t.requests.try_remove(0) is .Some(job) { return job }
+    if tool_backing_off(t) || !t.staged.kind.is_empty() { return ToolJob {} }
+    let source = tool_source(t)
+    let exact = if t.pinned { t.pin.clone() } else { "" }
+    if source.is_empty() || (t.owned && source != "tools") {
+        if t.wanted { return ToolJob { kind: "install", version: exact } }
+        return ToolJob {}
+    }
+    if source != "tools" { return ToolJob {} }
+    let version = tool_version(t)
+    if t.pinned && version != t.pin { return ToolJob { kind: "update", version: exact } }
+    if !t.pinned && newer(t.latest, version) {
+        let held = tool_held(t, version)
+        if held.is_empty() { return ToolJob { kind: "update" } }
+        tool_note(mut t, held)
+    }
+    if tool_elapsed(t, t.checked) >= TOOL_CHECK_S { return ToolJob { kind: "check" } }
+    ToolJob {}
+}
+
+priv fn earlier_release(t: ManagedTool) -> str {
+    let best = ""
+    if !t.npm { return best }
+    for version in t.releases {
+        if !plain_release(version) || !newer(t.published, version) || newer(t.minimum, version) ||
+            !broken_range(t, version).is_empty() { continue }
+        if best.is_empty() || newer(version, best) { best = version.clone() }
+    }
+    best
+}
+
+// Reuse one complete copy left by an earlier process. Everything else except
+// the copy waiting for its switch is removed before another download.
+priv fn left_over(mut t: ManagedTool, version: str) -> u64 {
+    let found: u64 = 0
+    let i: u64 = 0
+    while i < t.copies.len() {
+        let id = t.copies[i].id
+        if id == t.staged.copy_id { i += 1; continue }
+        if found == 0 && !version.is_empty() && t.copies[i].whole && t.copies[i].version == version {
+            found = id
+            i += 1
+            continue
+        }
+        let _ = t.copies.try_remove(i)
+    }
+    found
+}
+
+priv fn tool_start(mut t: ManagedTool) {
+    if !t.job.kind.is_empty() { return }
+    let job = tool_next(mut t)
+    if job.kind.is_empty() { return }
+    if job.kind == "check" { t.job = job; return }
+    let expected = job.version.clone()
+    if expected.is_empty() {
+        let range = broken_range(t, t.published)
+        if !range.is_empty() {
+            let name = t.name.clone()
+            let latest = t.published.clone()
+            job.take = earlier_release(t)
+            if job.take.is_empty() {
+                tool_failed(mut t, job, "$name $latest is a known-broken release ($range) and no earlier release can be taken")
+                return
+            }
+            let pick = job.take.clone()
+            tool_note(mut t, "$name $latest is a known-broken release ($range); taking $pick")
+            expected = pick
+        } else if daily_job(job) { expected = t.latest.clone() }
+    }
+    let ready = left_over(mut t, expected)
+    if ready != 0 {
+        job.copy_id = ready
+        job.release = expected
+        t.staged = job
+        return
+    }
+    t.last_copy += 1
+    t.downloads += 1
+    job.copy_id = t.last_copy
+    t.copies.push(ToolCopy { id: t.last_copy, version: "", whole: false })
+    t.job = job
+}
+
+priv fn tool_reply(mut t: ManagedTool, error: str) {
+    if t.job.kind.is_empty() { tool_note(mut t, "no job is waiting for a reply"); return }
+    let job = copy_job(t.job)
+    t.job = ToolJob {}
+    let name = t.name.clone()
+    let version = if !job.version.is_empty() { job.version.clone() }
+        else if !job.take.is_empty() { job.take.clone() } else { t.published.clone() }
+    let failure = if !error.is_empty() { error.clone() }
+        else if version.is_empty() { "$name has no synthetic release" } else { "" }
+    if !failure.is_empty() {
+        if job.copy_id != 0 { remove_copy(mut t, job.copy_id) }
+        tool_failed(mut t, job, failure)
+        return
+    }
+    if job.kind == "check" {
+        t.checked = t.now
+        t.latest = version
+        return
+    }
+    for i in 0..t.copies.len() {
+        if t.copies[i].id == job.copy_id {
+            t.copies[i].version = version.clone()
+            t.copies[i].whole = true
+        }
+    }
+    job.release = version
+    t.staged = job
+}
+
+priv fn tool_event(mut t: ManagedTool, event: std.json.Value) {
+    let at = number(event, "at")
+    if at == 0 || at < t.now { tool_note(mut t, "invalid event time"); return }
+    t.now = at
+    match text(event, "op") {
+        "step" => {
+            tool_switch(mut t, yes(event, "busy"), number(event, "quiet_s"))
+            tool_start(mut t)
+        }
+        "reply" => { tool_reply(mut t, text(event, "error")) }
+        "request" => { tool_request(mut t, text(event, "action"), text(event, "id")) }
+        "publish" => {
+            t.published = release_label(text(event, "version"))
+            t.releases = tool_strings(field(event, "releases"))
+        }
+        "restart" => {
+            // Files and saved state remain. Jobs and the staged pointer do not.
+            t.job = ToolJob {}
+            t.staged = ToolJob {}
+            t.requests = []
+            if t.owned { t.checked = 0 }
+        }
+        _ => { tool_note(mut t, "unknown harness event") }
+    }
+}
+
+priv fn tool_strings(value: std.json.Value) -> Vec<str> {
+    let result: Vec<str> = []
+    if value is .List(items) {
+        for i in 0..items.len() {
+            if items[i] is .Str(entry) { result.push(entry.clone()) }
+        }
+    }
+    result
+}
+
+priv fn tool_rules(mut t: ManagedTool, manifest: std.json.Value, options: std.json.Value) {
+    let rules = field(manifest, "version")
+    let minimum = if field(options, "minimum").is_str() { text(options, "minimum") } else { text(rules, "minimum") }
+    if !minimum.is_empty() && !plain_release(minimum) {
+        t.invalid = "version.minimum or version.broken: \"$minimum\" is not a version (1.2.3)"
+        return
+    }
+    t.minimum = minimum
+    let source = if field(options, "broken").is_array() { field(options, "broken") } else { field(rules, "broken") }
+    for entry in tool_strings(source) {
+        let range = release_range(entry)
+        if range.is_empty() {
+            t.invalid = "version.minimum or version.broken: \"$entry\" is not a version (1.2.3) or a range (>=1.2.3 <1.2.5)"
+            return
+        }
+        t.broken.push(range)
+    }
+}
+
+priv fn managed_tool(manifest: std.json.Value, options: std.json.Value, installed: bool,
+                     version: str, wanted: bool) -> ManagedTool {
+    let managed = installed && text(options, "source") == "tools"
+    let beside = release_label(text(options, "path_version"))
+    let pin = release_label(text(options, "pin"))
+    let latest = release_label(text(options, "latest"))
+    let published = release_label(text(options, "published"))
+    if published.is_empty() { published = latest.clone() }
+    let t = ManagedTool {
+        name: text(manifest, "name"),
+        npm: text(field(manifest, "install"), "method") == "npm",
+        wanted: wanted,
+        owned: yes(options, "owned"),
+        managed: managed,
+        managed_version: if managed { version.clone() } else { "" },
+        on_path: (installed && !managed) || !beside.is_empty(),
+        path_version: if installed && !managed { version.clone() } else { beside },
+        pinned: !pin.is_empty(),
+        pin: pin,
+        latest: latest,
+        published: published,
+    }
+    t.releases = tool_strings(field(options, "releases"))
+    if !t.owned { t.checked = number(options, "checked") }
+    if field(options, "copies") is .List(items) {
+        for i in 0..items.len() {
+            t.last_copy += 1
+            t.copies.push(ToolCopy { id: t.last_copy, version: release_label(text(items[i], "version")),
+                                     whole: yes(items[i], "whole") })
+        }
+    }
+    tool_rules(mut t, manifest, options)
+    // The reference refuses a manifest with a malformed rule. Do not choose
+    // updates from the rules that happened to parse before it.
+    if !t.invalid.is_empty() { return t }
+    if field(options, "events") is .List(events) {
+        if events.len() > 256 { t.invalid = "too many harness events"; return t }
+        for i in 0..events.len() { tool_event(mut t, events[i]) }
+    }
+    t
+}
+
+priv fn tool_status(t: ManagedTool) -> (str, str) {
+    if !t.invalid.is_empty() { return ("failed", t.invalid.clone()) }
+    if t.job.kind == "install" { return ("installing", "") }
+    if t.job.kind == "update" { return ("updating", "") }
+    if !t.staged.kind.is_empty() { return ("updating", "Waiting for a running turn to finish") }
+    if !t.requests.is_empty() { return ("queued", "Waiting for its turn") }
+    if tool_backing_off(t) { return ("failed", t.failed_text.clone()) }
+    let version = tool_version(t)
+    let problem = tool_problem(t, version)
+    if problem.is_empty() { problem = tool_held(t, version) }
+    ("idle", problem)
+}
+
+priv fn tool_update_available(t: ManagedTool) -> bool {
+    let version = tool_version(t)
+    t.invalid.is_empty() && tool_source(t) == "tools" && newer(t.latest, version) && tool_held(t, version).is_empty()
+}
+
+// Diagnostics for replayed fixtures only. An ordinary doctor row omits them.
+priv fn tool_trace(t: ManagedTool) -> std.json.Value {
+    let copies: Vec<str> = []
+    for entry in t.copies { if entry.whole { copies.push(entry.version.clone()) } }
+    let out = std.json.object()
+    out.push("job", .Str(t.job.kind.clone()))
+    out.push("job_version", .Str(t.job.version.clone()))
+    out.push("staged", .Str(t.staged.release.clone()))
+    out.push("copies", json(std.json.encode(copies)))
+    out.push("downloads", json("${t.downloads}"))
+    out.push("retry_after", json("${t.retry_after}"))
+    out.push("cold_since", json("${t.cold_since}"))
+    out.push("notes", json(std.json.encode(t.notes)))
+    out.push("results", json(std.json.encode(t.results)))
+    out.finish()
+}
+
+test "broken ranges need every comparator and refuse incomplete releases" {
+    assert range_contains("2.1.301", "2.1.301")
+    assert !range_contains("2.1.301", "2.1.30") && !range_contains("2.1.301", "2.1.3010")
+    let span = release_range(" >=2.1.300   <2.1.305 ")
+    assert span == ">=2.1.300 <2.1.305"
+    assert range_contains(span, "2.1.300") && range_contains(span, "2.1.304")
+    assert !range_contains(span, "2.1.299") && !range_contains(span, "2.1.305")
+    assert range_contains("<=0.140.0", "0.140.0") && range_contains(">0.140.0", "0.141.0")
+    assert !range_contains("=0.140.0", "0.140.1") && !range_contains("<9.9.9", "")
+    for bad in ["", "2.1", "~2.1.0", ">=2.1.x", "2.1.0-beta", "latest", "2..1.0"] {
+        assert release_range(bad).is_empty()
+    }
+}

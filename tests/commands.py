@@ -138,6 +138,203 @@ def doctor_harnesses(obj, fixture):
     assert "2.1.73 is older than 2.1.74" in row["detail"]
 
 
+def managed_harness(obj, fixture, version="2.1.300", events=None, **options):
+    """Read one synthetic harness through doctor, optionally after replayed events."""
+    probe = dict(installed=True, authenticated="ready", version=version)
+    if events is not None:
+        options["events"] = events
+    fixture(assignments=[dict(bot="demo", config=dict(runtime="claude"), probe=probe)],
+            harnesses={"claude-code": options}, accounts={}, installed={})
+    return obj("doctor")["readiness"]["harnesses"]["claude-code"]
+
+
+def harness_versions(obj, fixture):
+    base = 1_800_000_000
+
+    def row(version, **options):
+        return managed_harness(obj, fixture, version, **options)
+
+    # A broken newest release holds the daily update, a later one does not.
+    options = dict(source="tools", checked=base, broken=[" >=2.1.400   <2.1.402 "], events=[dict(op="step", at=base)])
+    held = "Claude Code 2.1.401 is a known-broken release (>=2.1.400 <2.1.402); staying on 2.1.316"
+    result = row("2.1.316", latest="2.1.401", **options)
+    assert (result["version"], result["update_available"], result["state"], result["detail"]) == (
+        "2.1.316", False, "idle", held)
+    assert result["simulation"]["job"] == "" and result["simulation"]["notes"] == [held]
+    result = row("2.1.316", latest="2.1.402", **options)
+    assert result["update_available"] and result["simulation"]["job"] == "update"
+    assert result["simulation"]["job_version"] == ""
+    result = row("2.1.316", latest="2.1.401", pin="2.1.316", **options)
+    assert result["simulation"]["job"] == "" and result["detail"] == "" and result["pinned"]
+
+    # An installed release is reported without touching a person's own copy.
+    result = row("2.1.220", minimum="2.1.300")
+    assert (result["source"], result["state"], result["detail"]) == (
+        "path", "idle", "Claude Code 2.1.220 is older than 2.1.300, the oldest Tico supports; update it")
+    assert "simulation" not in result
+    result = row("2.1.220", broken=["2.1.220"])
+    assert result["detail"] == "Claude Code 2.1.220 is a known-broken release (2.1.220); update it"
+    for rules in (dict(broken=["~2.1.0"]), dict(minimum="2.1")):
+        result = row("2.1.220", source="tools", latest="2.1.400", events=[dict(op="step", at=base)], **rules)
+        assert result["state"] == "failed" and not result["update_available"]
+        assert result["simulation"]["job"] == "" and "is not a version (1.2.3)" in result["detail"]
+
+    # A path copy is left alone, even beside a managed one, unless Tico owns the machine.
+    step = [dict(op="step", at=base)]
+    result = row("2.1.220", latest="2.1.400", events=step)
+    assert result["source"] == "path" and not result["update_available"] and result["simulation"]["job"] == ""
+    both = dict(source="tools", path_version="2.1.220", checked=base, events=step)
+    assert row("2.1.316", **both)["version"] == "2.1.220"
+    assert row("2.1.316", owned=True, **both)["version"] == "2.1.316"
+
+
+def harness_updates(obj, fixture):
+    base = 1_800_000_000
+    events = []
+
+    def play(*added, version="2.1.300", **options):
+        events.extend(added)
+        return managed_harness(obj, fixture, version, events=events, **options)
+
+    def step(after, **state):
+        return dict(op="step", at=base + after, **state)
+
+    def reply(after, **state):
+        return dict(op="reply", at=base + after, **state)
+
+    def request(after, action):
+        return dict(op="request", at=base + after, action=action, id="r1")
+
+    # A managed install takes over between turns and is then kept current.
+    path = dict(version="2.1.220", owned=True, published="2.1.316")
+    result = play(step(0), **path)
+    assert result["state"] == "installing" and result["simulation"]["job"] == "install"
+    result = play(reply(1), step(2, busy=True), **path)
+    assert (result["source"], result["managed"], result["version"], result["state"], result["detail"]) == (
+        "path", False, "2.1.220", "updating", "Waiting for a running turn to finish")
+    result = play(step(3), **path)
+    assert (result["source"], result["managed"], result["version"], result["latest"], result["update_available"]) == (
+        "tools", True, "2.1.316", "2.1.316", False)
+    assert result["simulation"]["job"] == "check" and result["state"] == "idle"
+    result = play(dict(op="publish", at=base + 4, version="2.1.400"), reply(5), **path)
+    assert result["update_available"] and result["latest"] == "2.1.400"
+    result = play(step(6), **path)
+    assert result["simulation"]["job"] == "update" and result["simulation"]["job_version"] == ""
+
+    # A failed install leaves the path copy in use and retries with growing delays.
+    events.clear()
+    now, downloads = 0, 0
+    for wait in (60, 120, 240, 480, 960, 1800, 1800):
+        downloads += 1
+        result = play(step(now), reply(now, error="npm exited 1:\n no network"), **path)
+        assert (result["installed"], result["source"], result["managed"], result["state"], result["detail"]) == (
+            True, "path", False, "failed", "npm exited 1: no network")
+        assert result["simulation"]["retry_after"] == wait and result["simulation"]["copies"] == []
+        result = play(step(now + wait - 5), **path)
+        assert result["state"] == "failed" and result["simulation"]["job"] == ""
+        assert result["simulation"]["downloads"] == downloads
+        now += wait + 1
+    result = play(step(now), reply(now), step(now), **path)
+    assert result["source"] == "tools" and result["state"] == "idle" and result["simulation"]["retry_after"] == 0
+
+    # A failed daily update waits the full half hour.
+    daily = dict(source="tools", latest="2.1.316", checked=base)
+    events.clear()
+    result = play(step(0), reply(0, error="x"), step(1795), **daily)
+    assert result["version"] == "2.1.300" and result["state"] == "failed"
+    assert result["simulation"]["retry_after"] == 1800 and result["simulation"]["job"] == ""
+    assert play(step(1801), **daily)["simulation"]["job"] == "update"
+
+    # It waits for an hour without turns and never switches during one.
+    events.clear()
+    result = play(step(0), reply(1), step(2, quiet_s=59 * 60), step(3, quiet_s=61 * 60, busy=True), **daily)
+    assert result["version"] == "2.1.300" and result["simulation"]["staged"] == "2.1.316"
+    assert result["simulation"]["cold_since"] == base + 2
+    warm = list(events)
+    result = play(step(4, quiet_s=61 * 60), **daily)
+    assert result["version"] == "2.1.316" and result["simulation"]["staged"] == ""
+    assert result["simulation"]["cold_since"] == 0
+    assert "no turn on this computer has used it for 61 minutes" in result["simulation"]["notes"][-1]
+
+    # A pin set during that wait drops the update and its copy.
+    events[:] = warm
+    result = play(request(4, "pin"), step(5, quiet_s=61 * 60), **daily)
+    assert result["version"] == result["pin"] == "2.1.300" and result["pinned"]
+    trace = result["simulation"]
+    assert trace["results"] == [dict(id="r1", state="done", message="Claude Code is pinned to 2.1.300")]
+    assert trace["copies"] == [] and trace["staged"] == "" and trace["cold_since"] == 0 and trace["job"] == ""
+    result = play(request(6, "unpin"), step(7), **daily)
+    assert not result["pinned"] and result["pin"] == "" and result["simulation"]["job"] == "update"
+
+    # The 48-hour limit survives a restart, which reuses the finished copy.
+    events[:] = warm
+    limit = 2 + 48 * 3600
+    result = play(dict(op="restart", at=base + 10), step(11), step(limit - 60, quiet_s=300),
+                  step(limit + 1, quiet_s=300, busy=True), **daily)
+    assert result["simulation"]["staged"] == "2.1.316" and result["simulation"]["downloads"] == 1
+    assert result["simulation"]["cold_since"] == base + 2 and result["version"] == "2.1.300"
+    result = play(step(limit + 2, quiet_s=300), **daily)
+    assert result["version"] == "2.1.316"
+    assert "no turn running; sessions stayed warm for 48 hours" in result["simulation"]["notes"][-1]
+
+    # Only a complete copy of the exact expected release is reused.
+    copies = [dict(version="2.1.310", whole=True), dict(version="2.1.316", whole=False),
+              dict(version="2.1.316", whole=True)]
+    for options in (daily, dict(source="tools", pin="2.1.316", checked=base)):
+        events.clear()
+        trace = play(step(0), copies=copies, **options)["simulation"]
+        assert trace["staged"] == "2.1.316" and trace["copies"] == ["2.1.316"] and trace["downloads"] == 0
+
+    # An owner's Update asks for the newest release, keeps a waiting copy
+    # until the switch, ignores warm sessions and moves an existing pin.
+    result = play(request(1, "update"), copies=copies, **daily)
+    assert (result["state"], result["simulation"]["results"][-1]["state"]) == ("updating", "queued")
+    result = play(request(1, "update"), step(2), copies=copies, **daily)
+    assert result["simulation"]["results"][-1]["message"] == "An update is already waiting"
+    assert result["simulation"]["copies"] == ["2.1.316"] and result["simulation"]["downloads"] == 1
+    result = play(dict(op="publish", at=base + 3, version="2.1.317"), reply(4), step(5), copies=copies, **daily)
+    assert result["version"] == "2.1.317" and result["simulation"]["copies"] == []
+    assert result["simulation"]["results"][-1] == dict(id="r1", state="done", message="Claude Code is at 2.1.317")
+    events.clear()
+    result = play(request(0, "update"), step(1), reply(2), step(3), source="tools", pin="2.1.300",
+                  published="2.1.316", checked=base)
+    assert result["version"] == result["pin"] == "2.1.316" and result["pinned"]
+
+    # An update past a broken newest release takes the newest supported one below it.
+    choice = dict(source="tools", checked=base, published="2.1.305", minimum="2.1.74", broken=["2.1.305", "2.1.304"])
+    releases = ["2.1.70", "2.1.302", "2.1.303-beta.1", "2.1.303", "2.1.304", "2.1.305", "2.1.306"]
+    events.clear()
+    result = play(request(0, "update"), step(1), reply(2), step(3), releases=releases, **choice)
+    assert result["version"] == "2.1.303"
+    result = play(releases=["2.1.70"], **choice)
+    assert result["version"] == "2.1.300" and result["state"] == "failed"
+    assert result["simulation"]["results"][-1]["state"] == "failed"
+    assert "no earlier release can be taken" in result["detail"] and result["simulation"]["downloads"] == 0
+
+    # Owner actions refuse unknown actions and copies Tico did not install.
+    events.clear()
+    result = play(request(0, "nope"), request(0, "pin"), request(0, "unpin"))
+    assert [(entry["state"], entry["message"]) for entry in result["simulation"]["results"]] == [
+        ("failed", "This computer does not know that harness"),
+        ("failed", "Claude Code was installed outside Tico; update it where it was installed"),
+        ("done", "Claude Code follows the newest release again")]
+
+    # A saved check holds for a day. A wake on an owned machine checks at once,
+    # and retries a failed check in half an hour.
+    events.clear()
+    saved = dict(source="tools", checked=base)
+    assert play(dict(op="restart", at=base), step(86399), **saved)["simulation"]["job"] == ""
+    assert play(step(86400), **saved)["simulation"]["job"] == "check"
+    events.clear()
+    owned = dict(source="tools", owned=True, published="2.1.300")
+    result = play(step(0), reply(1), dict(op="restart", at=base + 2), step(3), **owned)
+    assert result["simulation"]["job"] == "check"
+    result = play(reply(4, error="npm view failed"), step(5), **owned)
+    assert result["state"] == "idle" and result["simulation"]["job"] == ""
+    assert play(step(4 + 1801), **owned)["simulation"]["job"] == "check"
+    fixture(harnesses={})
+
+
 def doctor_candidates(obj, fixture, build):
     current = dict(bot="z", profile="recover", config=dict(runtime="codex"), computer_logins_v1=True)
     old = dict(current, config=dict(runtime="codex", harness="hermes"))
@@ -533,6 +730,8 @@ def main(binary):
         assert doctor["credentials_directory"] == "projects/secrets"
         assert doctor["repositories"] == [dict(full_name="Org/Repo", state="cloning", size_mb=0, last_fetch=None)]
         doctor_harnesses(obj, fixture)
+        harness_versions(obj, fixture)
+        harness_updates(obj, fixture)
         doctor_candidates(obj, fixture, build)
         fixture(assignments=[dict(bot="demo", config=dict(runtime="codex"))],
                 installed={"codex": True}, logins={"codex": {"state": "ready"}})

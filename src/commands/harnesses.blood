@@ -56,32 +56,30 @@ priv fn doctor_harnesses(observed: std.json.Value, runtimes: std.json.Value, fix
             let available = field(fixture, "installed")
             installed = field(available, id).as_bool() ?? yes(available, runtime)
         }
+        let version = if installed { release_label(text(row, "version")) } else { "" }
+        let tool = managed_tool(manifest, options, installed, version, wanted.contains(id))
+        let source = tool_source(tool)
+        installed = !source.is_empty()
         let auth = if installed { text(row, "authenticated") } else { "missing" }
         if installed && (!wanted.contains(id) || auth.is_empty()) { auth = "unknown" }
         if auth == "rejected" { auth = "failed" }
-        let managed = installed && text(options, "source") == "tools"
-        let source = if managed { "tools" } else if installed { "path" } else { "" }
-        let version = if installed { release_label(text(row, "version")) } else { "" }
-        let latest = release_label(text(options, "latest"))
-        let pin = release_label(text(options, "pin"))
-        let oldest = text(field(manifest, "version"), "minimum")
-        let detail = ""
-        if newer(oldest, version) { detail = "$name $version is older than $oldest, the oldest Tico supports; update it" }
+        let (state, detail) = tool_status(tool)
         let item = std.json.object()
         item.push("name", .Str(name))
         item.push("runtime", .Str(runtime))
         item.push("installed", .Bool(installed))
-        item.push("version", .Str(version.clone()))
-        item.push("managed", .Bool(managed))
-        item.push("source", .Str(source))
-        item.push("pinned", .Bool(!pin.is_empty()))
-        item.push("pin", .Str(pin))
+        item.push("version", .Str(tool_version(tool)))
+        item.push("managed", .Bool(source == "tools"))
+        item.push("source", .Str(source.clone()))
+        item.push("pinned", .Bool(tool.pinned))
+        item.push("pin", .Str(tool.pin.clone()))
         item.push("authenticated", .Str(auth))
-        item.push("update_available", .Bool(managed && newer(latest, version)))
-        item.push("latest", .Str(latest))
+        item.push("update_available", .Bool(tool_update_available(tool)))
+        item.push("latest", .Str(tool.latest.clone()))
         item.push("wanted", .Bool(wanted.contains(id)))
-        item.push("state", .Str("idle"))
+        item.push("state", .Str(state))
         item.push("detail", .Str(detail))
+        if field(options, "events").is_array() { item.push("simulation", tool_trace(tool)) }
         if field(row, "commands").is_array() { item.push("commands", field(row, "commands")) }
         if field(row, "goals").is_bool() { item.push("goals", field(row, "goals")) }
         result.push(id.clone(), item.finish())
