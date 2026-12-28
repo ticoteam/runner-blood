@@ -77,7 +77,7 @@ for raw in sys.stdin:
         assert not changes
         if plan["prompt"] != "refuse":
             update = dict(sessionUpdate="agent_message_chunk", messageId="m-1",
-                          content=dict(type="text", text="synthetic reply"))
+                          content=dict(type="text", text=plan.get("reply", "synthetic reply")))
             send(method="session/update", params=dict(sessionId=current, update=update))
         if plan["prompt"] == "answer":
             send(id=row["id"], result=dict(stopReason="end_turn", usage=dict(inputTokens=2, outputTokens=1)))
@@ -207,11 +207,12 @@ def exercise(name, method):
             aid = f"a{number}"
             effort = ("medium", "xhigh")[number - 1] if name == "effort" else None
             config = dict(CONFIG, model="gemini-4-hydrogen", reasoning_effort=effort) if effort else CONFIG
+            reply = ("one", "two")[number - 1] if effort else "synthetic reply"
             (root / "identity-plan").write_text(json.dumps(dict(
-                open=method, effort=effort, prompt=want["prompt"], lost=want["lost"], new=want["new"])))
+                open=method, effort=effort, reply=reply, prompt=want["prompt"], lost=want["lost"], new=want["new"])))
             journal = root / "identity-journal"
             journal.write_text("")
-            hub.pending.append("synthetic message")
+            hub.pending.append(reply if effort else "synthetic message")
             try:
                 integration.run(hub)
                 ran = True
@@ -227,6 +228,8 @@ def exercise(name, method):
             key = rows[0][:2] if len(rows) == 1 else None
             slot = slot or key
             output = any(row["kind"] == "delta" for row in hub.events[aid].values())
+            finals = [row["payload"]["text"] for row in hub.events[aid].values()
+                      if row["kind"] == "message" and row["payload"].get("final")]
             result = hub.completions.get(aid, {})
             remote = want["saved"] if want["prompt"] == "refuse" else want["uses"]
             bindings, owed = pairing(root, started or "")
@@ -239,6 +242,7 @@ def exercise(name, method):
                 one_attempt=hub.claims == number and len(hub.completions) == number,
                 expected_outcome=result.get("outcome") == ("completed" if want["prompt"] == "answer" else "failed"),
                 expected_output=output == (want["prompt"] != "refuse"),
+                final_message=want["prompt"] != "answer" or finals == [reply],
                 started_is_local_uuid=local(started),
                 started_continuity=(started == thread) == want["same"],
                 saved_before_started=at_start.get(aid) == [started],
