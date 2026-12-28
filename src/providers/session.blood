@@ -225,6 +225,12 @@ priv fn limited(text: str) -> bool {
         "out_of_credit", "code 429", "status 429", "http 429", "code 503", "status 503", "http 503"])
 }
 
+priv fn refused_transcript(error: str) -> bool {
+    let message = lower(error)
+    message.contains("invalid_encrypted_content") ||
+        (message.contains("signature") && any_word(message, ["thinking", "invalid_request"]))
+}
+
 priv fn failure(mut s: Session, mut b: Batch, reason: str, extra: str) {
     if !s.active { return }
     if s.state.acp_log.continued { acp_charge(mut s, mut b) }
@@ -241,8 +247,7 @@ priv fn failure(mut s: Session, mut b: Batch, reason: str, extra: str) {
             "session not found", "no such session", "no such thread", "unknown thread",
             "invalid session identifier", "does not exist"]) {
             s.state.resume_failure = "not_found"
-        } else if message.contains("invalid_encrypted_content") ||
-            (message.contains("signature") && any_word(message, ["thinking", "invalid_request"])) {
+        } else if !opening && s.confirmed && s.state.after_compact.is_none() && refused_transcript(message) {
             s.state.resume_failure = "transcript_refused"
         }
     }

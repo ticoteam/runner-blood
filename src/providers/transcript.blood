@@ -1,0 +1,65 @@
+namespace runner
+
+// Session identifiers are provider-local. Bind the refusal to the same scope
+// as the saved transcript, including the active profile and subscription.
+priv fn refusal_key(bot: str, conversation: str, host: str, thread: str) -> str {
+    let parts: Vec<str> = [bot.clone(), conversation.clone(), host.clone(), thread.clone()]
+    "refused:scoped:${digest_bytes(std.json.encode(parts))}"
+}
+
+priv fn mark_refused(db: runner.storage.Db, t: Turn) -> bool
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    if !t.provider.began_resumed || !t.provider.confirmed || t.tools_ran || t.acted ||
+        t.lease.lost || t.lease.stopped || ephemeral(t.attempt) ||
+        !t.voice.call.is_empty() || !t.tried.is_empty() || !string(t.attempt, "continue_thread").is_empty() { return false }
+    let host = t.provider.harness.clone()
+    let session = t.provider.session_id.clone()
+    if session.is_empty() || t.conversation.is_empty() { return false }
+    let key = refusal_key(t.bot, t.conversation, host, session)
+    let _ = db.repo_rules(key, .Some("1"))?
+    if !t.provider.thread_id.is_empty() && session != t.provider.thread_id {
+        let other = refusal_key(t.bot, t.conversation, host, t.provider.thread_id)
+        let _ = db.repo_rules(other, .Some("1"))?
+    }
+    true
+}
+
+priv fn bypass_refused(db: runner.storage.Db, mut t: Turn)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    if !t.outcome.is_empty() || !t.tried.is_empty() || ephemeral(t.attempt) || t.provider.session_id.is_empty() ||
+        !string(meeting(t.attempt), "voice_call").is_empty() { return }
+    let key = refusal_key(t.bot, t.conversation, t.provider.harness, t.provider.session_id)
+    if db.repo_rules(key, .None)? != .Some("1") {
+        // The earlier on-disk format predates scoped markers. Consult it only
+        // for the thread just selected through the normal session checks.
+        let previous = t.provider.session_id.clone()
+        if !identifier(previous) { return }
+        if db.repo_rules("refused:$previous", .None)? != .Some("1") { return }
+    }
+    if !string(t.attempt, "continue_thread").is_empty() {
+        t.continuation_lost = true
+        return
+    }
+    // The old binding and cursor remain intact until thread_confirmed.
+    // A refused start or failed spawn leaves the handoff available on retry.
+    t.refused_thread = t.provider.session_id.clone()
+    t.provider.session_id = ""
+    t.provider.thread_id = "local-${t.id}"
+}
+
+priv fn refusal_prompt(db: runner.storage.Db, enriched: std.json.Value, thread: str) -> str
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    let cursor = db.cursor(thread, .None)? ?? ""
+    let attempt = command_row(enriched, "after", .Str(cursor.clone()))
+    let prompt = runner.catalog.replacement_prompt(attempt, cursor)
+    if prompt == "/compact" || prompt == "/review" || prompt.starts_with("/review ") { return prompt }
+    "New session: your previous session here could not be resumed because the provider refused its transcript.\n\n$prompt"
+}
+
+test "a rejected transcript cannot poison another bot, profile, host or thread" {
+    let key = refusal_key("one", "bot:subscriptions", "claude-code", "id")
+    assert key != refusal_key("two", "bot:subscriptions", "claude-code", "id")
+    assert key != refusal_key("one", "bot", "claude-code", "id")
+    assert key != refusal_key("one", "bot:subscriptions", "codex", "id")
+    assert key != refusal_key("one", "bot:subscriptions", "claude-code", "next")
+}

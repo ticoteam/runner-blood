@@ -260,6 +260,16 @@ priv fn claude_finish(mut s: Session, mut b: Batch, result: std.json.Value) {
         if body.is_empty() && value(result, "errors").is_array() &&
             lower(value(result, "errors").encode()).contains("no conversation found") {
             error = "No conversation found for the saved Claude Code session"
+        } else if body.is_empty() && value(result, "errors").is_array() {
+            // A terminal API error may be reported only in the diagnostic
+            // array. Preserve the classification without copying its text.
+            let errors = value(result, "errors")
+            for i in 0..errors.len() {
+                if refused_transcript(item(errors, i).as_str() ?? "") {
+                    error = "Claude Code rejected a thinking block signature"
+                    break
+                }
+            }
         }
         claude_failure(mut s, mut b, result, error)
     } else if s.require_existing && !s.confirmed {

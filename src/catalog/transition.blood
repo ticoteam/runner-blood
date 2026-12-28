@@ -13,6 +13,9 @@ priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: 
     if flag(refs, "voice") || flag(t.attempt, "voice_reply") || flag(t.attempt, "native_control") ||
         !string(t.attempt, "continue_thread").is_empty() || !field(t.attempt, "paid_by").is_null() ||
         string(msg, "body").starts_with("/review") || !string(refs, "goal_action").is_empty() { return false }
+    // A resumed transcript rejected by the model ends the current claim.
+    // A later ordinary claim takes the replacement path in bind_lane.
+    if t.provider.state.resume_failure == "transcript_refused" { return false }
     if !t.provider.state.resume_failure.is_empty() && t.tried.is_empty() {
         let provider = runner.providers.Session {
             harness: t.provider.harness.clone(), model: t.provider.model.clone(), effort: t.provider.effort.clone(),

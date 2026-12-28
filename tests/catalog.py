@@ -6,6 +6,7 @@ import sys
 import tempfile
 
 binary = pathlib.Path(sys.argv[1]).resolve(strict=True)
+PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 
 
 def run(action, **fields):
@@ -19,6 +20,29 @@ def run(action, **fields):
         return json.loads(proc.stdout)
 
 
+def reference_manifest(repository, harness):
+    """Read the pinned declarations as inert data, including install metadata."""
+    import tomllib
+
+    source = subprocess.run(
+        ["git", "--git-dir", repository, "show", f"{PIN}:runner-rs/harnesses/{harness}.toml"],
+        check=True, capture_output=True, text=True, timeout=10,
+    )
+    expected = tomllib.loads(source.stdout)
+    # The loader defaults runtime to host. Preserve Blood's original flat
+    # minimum alias alongside the nested TOML and normalize absent lists.
+    expected.setdefault("runtime", expected["host"])
+    expected["version"].setdefault("broken", [])
+    expected["capabilities"].setdefault("mcp_transports", [])
+    expected["capabilities"].setdefault("readiness", True)
+    expected["capabilities"].setdefault("resume_after_interrupt", True)
+    expected["bin_relative"] = (f'node_modules/.bin/{expected["executable"]}'
+                                if expected["install"]["method"] == "npm" else expected["install"]["bin"])
+    if "minimum" in expected["version"]:
+        expected["minimum"] = expected["version"]["minimum"]
+    return expected
+
+
 for harness, host, executable, version, check in (
     ("antigravity", "antigravity", "agy", "1.5.15", "command"),
     ("claude-code", "claude", "claude", "2.1.74", "json"),
@@ -26,12 +50,71 @@ for harness, host, executable, version, check in (
     ("pi", "pi", "pi", None, "bot-key"),
 ):
     manifest = run("manifest", harness=harness)
+    if len(sys.argv) > 2:
+        reference = reference_manifest(sys.argv[2], harness)
+        assert json.dumps(manifest, sort_keys=True) == json.dumps(reference, sort_keys=True), harness
     assert (manifest["host"], manifest["executable"], manifest.get("minimum")) == (host, executable, version)
+    assert manifest["version"].get("minimum") == version
+    assert manifest["capabilities"]["readiness"] and manifest["capabilities"]["resume_after_interrupt"]
+    assert manifest["bin_relative"] == ("bin/agy" if harness == "antigravity" else "node_modules/.bin/" + executable)
     assert manifest["capabilities"]["sign_in_status"]["check"] == check
     assert manifest["capabilities"]["steer"] and manifest["capabilities"]["persistent_session"]
     assert bool(manifest["install"].get("read_only")) == (harness == "antigravity")
 
 assert run("manifest", harness="unknown") is None
+assert run("manifest", harness="claude") == run("manifest", harness="claude-code")
+
+
+def observed(runtime, evidence, **entry):
+    row = dict(bot="demo", config={"runtime": runtime}, probe={"fixture_status": evidence})
+    row.update(entry)
+    report = run("readiness", assignments=[row])
+    assert "discarded-marker" not in json.dumps(report)
+    return report["runtimes"][runtime], report["bots"]["demo"]
+
+
+def status_checks():
+    for provider, runtime in [("anthropic", "claude"), ("openai", "codex"), ("google", "antigravity"),
+                              ("deepseek", "pi"), ("mistral", "pi"), ("unknown-provider", "pi")]:
+        report = run("readiness", assignments=[dict(bot="demo", config={"provider": provider})])
+        assert report["bots"]["demo"]["runtime"] == runtime
+        assert report["runtimes"][runtime]["installed"] is True
+    row, bot = observed("claude", {"reply": {"loggedIn": True, "authMethod": "oauth"}, "elapsed_ms": 29999})
+    assert bot["ready"] and row["detail"] == "Signed in with oauth"
+    row, bot = observed("claude", {"reply": {"loggedIn": True, "authMethod": "discarded-marker"}})
+    assert bot["ready"] and row["detail"] == "Signed in with Claude"
+    row, bot = observed("claude", {"reply": {"loggedIn": "true"}})
+    assert not bot["ready"] and row["detail"] == "Claude login required"
+    row, bot = observed("claude", {"reply": []})
+    assert not bot["ready"] and row["authenticated"] == "failed"
+    for runtime, limit in [("codex", 8), ("claude", 30), ("antigravity", 10)]:
+        row, bot = observed(runtime, {"elapsed_ms": limit * 1000})
+        assert not bot["ready"] and row["authenticated"] == "failed"
+        assert row["detail"].endswith("sign-in check timed out")
+    row, bot = observed("codex", {"timed_out": True}, profile="work")
+    assert row["profiles"]["work"]["authenticated"] == "unknown" and bot["ready"]
+    valid = dict(ok=True, stderr="Logged In using ChatGPT")
+    row, bot = observed("codex", valid)
+    assert bot["ready"] and row["detail"] == "Signed in with ChatGPT"
+    for status in (dict(valid, stdout="NOT logged in"), dict(valid, app_server_signed_out=True),
+                   dict(valid, ok=False), dict(ok=True, stdout="discarded-marker")):
+        row, bot = observed("codex", status)
+        assert not bot["ready"] and row["detail"] == "Codex login required"
+    row, bot = observed("codex", dict(ok=True, stdout="Logged in with API KEY", app_server_signed_out=True))
+    assert bot["ready"] and row["detail"] == "Signed in with an API key"
+    listing = dict(ok=True, stdout="alpha-high Alpha (High)\nalpha-low Alpha (Low)\n")
+    row, bot = observed("antigravity", listing, readiness_listed_models=True)
+    assert bot["ready"] and row["detail"] == "Antigravity signed in"
+    assert row["listed_models"] == [dict(slug="alpha", display_name="Alpha", efforts=["low", "high"],
+                                          default_effort="high")]
+    row, bot = observed("antigravity", dict(listing, stderr="Please SIGN IN"), readiness_listed_models=True)
+    assert "listed_models" not in row and not bot["ready"] and row["detail"] == "Antigravity sign-in required"
+    for granted in (False, True):
+        row, bot = observed("pi", valid, bot_key=granted)
+        assert bot["ready"] == granted and row["authenticated"] == ("ready" if granted else "missing")
+
+
+status_checks()
 for latest, state, predicted in (("0.139.9", "old", False), ("0.140.0", "ok", False),
                                  ("0.153.1", "broken", False), ("0.154.0", "ok", True),
                                  ("unavailable", "unreported", False)):

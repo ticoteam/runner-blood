@@ -15,6 +15,7 @@ priv fn observation(entry: std.json.Value, id: str) -> std.json.Value {
     let banner = text(probe, "version")
     let compat = compatibility(id, banner, child(probe, "broken"))
     let auth = filled(text(probe, "authenticated"), "ready")
+    let evidence = child(probe, "fixture_status")
     let description = "Synthetic provider ready"
     if !installed {
         auth = "missing"
@@ -25,6 +26,10 @@ priv fn observation(entry: std.json.Value, id: str) -> std.json.Value {
     } else if yes(probe, "rejected") || auth == "rejected" {
         auth = "rejected"
         description = "Sign-in rejected"
+    } else if evidence.is_object() && !id.is_empty() {
+        let (state, detail) = sign_in_observation(id, entry, evidence)
+        auth = state
+        description = detail
     } else if id == "pi" && auth == "ready" && !pi_gateway_model(entry) && !plan_covers(entry, id) &&
             child(entry, "bot_key").as_bool() == .Some(false) {
         auth = "missing"
@@ -51,6 +56,13 @@ priv fn observation(entry: std.json.Value, id: str) -> std.json.Value {
     let listed = child(probe, "listed_models")
     if id == "antigravity" && listed.is_null() && child(probe, "model_listing").is_str() {
         listed = runner.providers.acp_listing(text(probe, "model_listing"))
+    }
+    if auth == "ready" && listed.is_null() && evidence.is_object() {
+        let caps = child(manifest(id), "capabilities")
+        let status = child(caps, "sign_in_status")
+        if text(caps, "model_list") == "command" && child(caps, "model_list_args").encode() == child(status, "args").encode() {
+            listed = runner.providers.acp_listing(text(evidence, "stdout"))
+        }
     }
     if auth == "ready" && listed.is_array() && listed.len() > 0 && yes(entry, "readiness_listed_models") {
         let legacy = false
@@ -110,7 +122,7 @@ priv fn preflight(entry: std.json.Value, status: std.json.Value) -> std.json.Val
             auth = "missing"
             problems.push("OpenRouter API key required")
         }
-    } else if auth != "ready" { problems.push(text(status, "detail")) }
+    } else if auth != "ready" && auth != "unknown" { problems.push(text(status, "detail")) }
     if !valid { problems.push("Configuration differs from server") }
     if (child(entry, "instruction_lines").as_u64() ?? 0) > 150 { warnings.push("AGENTS.md exceeds 150 lines") }
     let result = std.json.object()
@@ -171,9 +183,10 @@ test "subscription coverage makes a missing login ready but preserves a rejected
 
 priv fn severity(row: std.json.Value) -> u64 {
     match text(row, "authenticated") {
-        "rejected" => 4,
-        "failed" => 3,
-        "missing" => 2,
+        "rejected" => 5,
+        "failed" => 4,
+        "missing" => 3,
+        "unknown" => 2,
         "ready" => 1,
         _ => 0,
     }

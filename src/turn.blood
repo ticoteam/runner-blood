@@ -5,6 +5,7 @@ priv struct Turn {
     claimed_wall: f64 = 0.0
     start_body: str = ""
     continuation_lost: bool = false
+    refused_thread: str = ""
     failure: std.json.Value = .Null
     windows: Windows = Windows {}
     capture: Capture = Capture {}
@@ -115,6 +116,16 @@ priv fn record_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: 
             if t.provider.harness == "codex" && !string(t.attempt, "continue_thread").is_empty() &&
                 (!t.provider.confirmed || !t.provider.state.resume_failure.is_empty()) {
                 interrupt_continuation(mut t)
+                continue
+            }
+            if t.provider.state.resume_failure == "transcript_refused" {
+                t.outcome = "failed"
+                t.failure = event.clone()
+                t.text = string(event, "error")
+                t.fallback_reason = ""
+                if mark_refused(db, t)? {
+                    writes.push(runner.storage.Row { kind: "diagnostic", payload: r#"{"text":"The provider refused this session's transcript. The next turn starts a new session with subsequent messages."}"# })
+                }
                 continue
             }
             if wait_capacity(mut t, event, at / 1000) {
@@ -319,6 +330,7 @@ priv fn bind_lane(db: runner.storage.Db, mut t: Turn)
         return
     }
     choose_held(db, mut t)?
+    bypass_refused(db, mut t)?
 }
 
 // Allocate a process independently from sending the first provider frame.
@@ -418,9 +430,14 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     errdefer close_child(mut t)
     if begin_call(mut t) { return }
     let enriched = if page_request(t.attempt) { t.attempt.clone() } else { bot_context(t.attempt) }
-    let prompt = provider_prompt(db, enriched, t, thread)?
+    let prompt = if t.refused_thread.is_empty() { provider_prompt(db, enriched, t, thread)? }
+        else { refusal_prompt(db, enriched, t.refused_thread)? }
     if !t.background_reminder.is_empty() { prompt.push("\n\n${t.background_reminder}") }
     prepare_acp(db, mut t)?
     let batch = start_attempt(db, mut t, prompt)?
+    if !t.refused_thread.is_empty() {
+        t.provider.session_reason = "resume_failed"
+        t.provider.session_detail = "the provider refused its transcript"
+    }
     apply_batch(db, mut t, batch)?
 }
