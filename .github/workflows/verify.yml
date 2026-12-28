@@ -27,6 +27,10 @@ jobs:
         run: python3 ci/meter.py startup env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$RUNNER_TEMP/runner" --version
       - name: Idle runner resource sample
         run: python3 ci/idle.py "$RUNNER_TEMP/runner"
+      - name: Check fake Codex refresh, usage windows and model catalog paging
+        id: codex_login
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py codex_login python3 tests/codex_login.py "$RUNNER_TEMP/runner"
       - name: Exercise warm Pi context, tool output and exit recovery
         id: pi_lifecycle
         if: "!cancelled() && steps.build.outcome == 'success'"
@@ -159,10 +163,6 @@ jobs:
         id: events_catchup
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py events_catchup python3 tests/events_catchup.py "$RUNNER_TEMP/runner"
-      - name: Check fake Codex refresh, usage windows and model catalog paging
-        id: codex_login
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py codex_login python3 tests/codex_login.py "$RUNNER_TEMP/runner"
       - name: Check session epochs and audience isolation
         id: sessions
         if: "!cancelled() && steps.build.outcome == 'success'"

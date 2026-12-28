@@ -42,8 +42,9 @@ priv fn claude_list_read(mut p: ClaudeProbe, now: u64, mut scratch: std.bytes.By
             let row = json(p.partial.to_str() ?? "")
             p.partial.clear()
             let reply = field(row, "response")
-            if p.listed.is_null() && string(row, "type") == "control_response" &&
+            if !p.listed_response && string(row, "type") == "control_response" &&
                 string(reply, "request_id") == "tico-models" {
+                p.listed_response = true
                 p.listed = runner.accounts.claude_model_rows(field(reply, "response"))
             }
         } else {

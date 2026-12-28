@@ -18,6 +18,9 @@ jobs:
         run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
       - name: Check native tests before the focused regressions
         run: python3 ci/meter.py unit blood test
+      - name: Check fake Codex refresh, usage windows and model catalog paging
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py codex_login python3 tests/codex_login.py "$RUNNER_TEMP/runner"
       - name: Exercise warm Pi context, tool output and exit recovery
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py pi_lifecycle python3 tests/pi_lifecycle.py "$RUNNER_TEMP/runner"
@@ -78,9 +81,6 @@ jobs:
       - name: Recheck failed reads and stagger restored event stream catch-up
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py events_catchup python3 tests/events_catchup.py "$RUNNER_TEMP/runner"
-      - name: Check fake Codex refresh, usage windows and model catalog paging
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py codex_login python3 tests/codex_login.py "$RUNNER_TEMP/runner"
       - name: Return a blocked lane claim after the preparation grace
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py preparation python3 tests/preparation.py "$RUNNER_TEMP/runner"

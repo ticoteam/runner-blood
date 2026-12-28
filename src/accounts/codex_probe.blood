@@ -6,6 +6,7 @@ priv struct CodexJobState {
     pending: u64 = 1
     pages: u64 = 0
     cache_until: u64 = 0
+    cache_poll: u64 = 0
     second: bool = false
     limits: std.json.Value = .Null
     models: Vec<std.json.Value> = []
@@ -84,12 +85,35 @@ priv fn codex_job_response(mut p: ClaudeProbe, job: ClaudeJob, reply: std.json.V
     ""
 }
 
-// A new empty marker in this probe's private directory stands for a
-// catalog newer than the child. Never accept a reused directory or link.
-priv fn codex_job_cached(home: PageScratch) -> bool needs { std.sys.Fs } {
-    if home.identity.is_empty() || page_identity(home.path) != home.identity { return false }
-    let meta = std.sys.Fs.lstat("${home.path}/models-cache-refreshed") catch { _ => return false }
-    meta.kind is .File && meta.nlink == 1 && meta.len == 0
+// The fixture has its own wall clock. A file may already exist when a
+// probe starts, so compare the fetch instant with the launch instant.
+priv fn codex_job_cached(home: PageScratch) -> u64 needs { std.sys.Fs } {
+    if home.identity.is_empty() || page_identity(home.path) != home.identity { return 0 }
+    let path = "${home.path}/models_cache.json"
+    let meta = std.sys.Fs.lstat(path) catch { _ => return 0 }
+    if meta.kind != .File || meta.nlink != 1 || meta.len > 8192 || (meta.mode & 63u16) != 0 { return 0 }
+    let text = std.sys.Fs.read_text(path) catch { _ => return 0 }
+    let current = std.sys.Fs.lstat(path) catch { _ => return 0 }
+    if current.inode != meta.inode || current.dev != meta.dev || current.nlink != 1 ||
+        text.len() != meta.len || page_identity(home.path) != home.identity { return 0 }
+    let fetched = string(json(text), "fetched_at")
+    let at = std.time.parse_rfc3339(fetched) catch { _ => return 0 }
+    if at.ns <= 0 { return 0 }
+    (at.ns.to_u64() + 500000) / 1000000
+}
+
+test "Codex plan cache requires its own private file and reads exact milliseconds" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "probe")
+        std.sys.Fs.create_dir_mode(path, 448)?
+        let home = PageScratch { path: path.clone(), identity: page_identity(path) }
+        assert codex_job_cached(home) == 0
+        let body = r#"{"fetched_at":"2026-11-28T10:00:00.250Z","models":[]}"#
+        std.sys.Fs.write_durable("$path/models_cache.json", body, .Stable)?
+        assert codex_job_cached(home) == 1795860000250
+    }
 }
 
 priv fn codex_job_step(mut p: ClaudeProbe, job: ClaudeJob, now: u64, timeout: u64, mut scratch: std.bytes.Bytes)
@@ -101,7 +125,10 @@ priv fn codex_job_step(mut p: ClaudeProbe, job: ClaudeJob, now: u64, timeout: u6
     }
     if now >= p.until { return codex_job_finish(p.codex, job, false) }
     if p.codex.cache_until > 0 {
-        if !codex_job_cached(p.home) {
+        if now < p.codex.cache_poll && now < p.codex.cache_until { return "" }
+        p.codex.cache_poll = now + 100
+        let fetched = codex_job_cached(p.home)
+        if fetched == 0 || fetched < job.spawned_ms {
             if now >= p.codex.cache_until { return codex_job_finish(p.codex, job, true) }
             return ""
         }

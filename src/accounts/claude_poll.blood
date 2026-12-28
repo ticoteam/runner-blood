@@ -14,6 +14,7 @@ priv struct ClaudeJob {
     names: bool = false
     refreshable: bool = false
     observed_at: u64 = 0
+    spawned_ms: u64 = 0
     snapshot: str = ""
     version: str = ""
 }
@@ -112,6 +113,8 @@ priv fn claude_jobs(mut host: ClaudeLogins, reply: std.json.Value, now: u64) {
                 job.codex = true
                 job.refreshable = flag(mode, "refreshable")
                 job.observed_at = number(mode, "now", 1800000000)
+                if job.observed_at > 9000000000 { continue }
+                job.spawned_ms = number(mode, "spawned_ms", job.observed_at * 1000)
                 job.models = flag(raw, "models")
                 job.names = flag(raw, "display_names")
             } else if usage {
