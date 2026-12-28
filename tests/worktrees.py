@@ -64,11 +64,13 @@ def registration():
         task = "task-0007"
         seen = []
         patches = []
+        patch_keys = []
         interrupt = []
+        stalled = "initializing"
 
         def select(lane, branch, key):
             config.write_text(json.dumps(dict(json.loads(config.read_text()), synthetic={
-                "worktree_turn": dict(repo=NAME, task_id=task, lane=lane),
+                "worktree_turn": dict(repo=NAME, task_id=task, lane=lane, fast_retries=True),
             })))
             return dict(link_id=key, repo=NAME, branch=branch, path=f"tasks/{lane}/fixture__project",
                         state="pending", checkout_state="queued", setup_pending=True)
@@ -97,9 +99,10 @@ def registration():
                     "state", "checkout_state", "setup_pending", "expected_head", "checkout_target", "expected_base",
                 ))
                 patches.append(data)
-                if interrupt:
-                    interrupt.pop()
-                    return 503, {}
+                assert key and proof["pending_for"]
+                patch_keys.append(key)
+                if interrupt and data["checkout_state"] == stalled:
+                    return interrupt.pop(0), {}
                 return 200, {}
             return 404, {}
 
@@ -156,15 +159,57 @@ def registration():
         assert not (root / record["path"]).exists() and seen[-1] == ("GET", "runners/me/repositories")
         setup = "echo ok > ../setup-ran"
         record = select("t11", "tico/interrupted", "link-0011")
-        interrupt.append(True)
+        start = len(patches)
+        interrupt.extend([503, 429, 500, 502])
         failed = invoke(root, "add", None, refused=True)
+        assert len(patches) == start + 4 and len(set(patch_keys[start:])) == 1
         assert "not acknowledged" in failed["error"]["detail"]
         assert patches[-1]["checkout_state"] == "initializing" and not (root / record["path"]).exists()
+        marker = root / "tasks/.checkout-state/t11/fixture__project.json"
+        held = json.loads(marker.read_text())
+        assert held["pending_from"] == "queued" and held["pending_for"]
+        record["link_id"] = "different"
+        invoke(root, "add", None, refused=True)
+        assert len(patches) == start + 4 and json.loads(marker.read_text()) == held
+        record["link_id"] = "link-0011"
         retry = invoke(root, "add", None)
         assert retry["checkout_state"] == "ready" and retry["setup_runs"] == 1
+        assert len(set(patch_keys[start:start+5])) == 1 and len(set(patch_keys[start:])) == 4
+        assert all(row == patches[start] for row in patches[start:start+5])
+        assert not json.loads(marker.read_text())["pending_for"]
         assert [row["checkout_state"] for row in patches[-5:]] == [
             "initializing", "initializing", "checkout_ready", "setup_running", "ready",
         ]
+        # A terminal rejection is never retried implicitly. Only a later
+        # invocation can retry the exact operation and then start setup.
+        record = select("t12", "tico/paused", "link-0012")
+        stalled = "setup_running"
+        start = len(patches)
+        interrupt.append(422)
+        invoke(root, "add", None, refused=True)
+        assert len(patches) == start + 3 and patches[-1]["checkout_state"] == stalled
+        assert not (root / "tasks/t12/setup-ran").exists()
+        record.update(patches[-2])
+        done = invoke(root, "add", None)
+        assert done["setup_runs"] == 1 and (root / "tasks/t12/setup-ran").is_file()
+        assert patch_keys[-3] == patch_keys[-2] != patch_keys[-1]
+        # The server applied the last PATCH, but all of its replies failed.
+        # A restart acknowledges the same operation without rerunning setup.
+        record = select("t13", "tico/replied", "link-0013")
+        stalled = "ready"
+        interrupt.extend([503] * 4)
+        invoke(root, "add", None, refused=True)
+        record.update(patches[-1])
+        assert record["checkout_state"] == "ready"
+        output = root / "tasks/t13/setup-ran"
+        before = output.stat().st_mtime_ns
+        done = invoke(root, "add", None)
+        assert done["setup_runs"] == 1 and output.stat().st_mtime_ns == before
+        assert len(set(patch_keys[-5:])) == 1 and not done["pending_for"]
+        record = select("t14", "tico/transient", "link-0014")
+        interrupt.extend([429, 503])
+        assert invoke(root, "add", None)["checkout_state"] == "ready"
+        assert not interrupt and len(set(patch_keys[-3:])) == 1
 
 
 def reporting():

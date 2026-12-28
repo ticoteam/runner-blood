@@ -63,7 +63,8 @@ priv fn fixture_setup(link: Link, mode: str) -> bool needs { std.sys.Process, st
     true
 }
 
-priv fn transition(action: str, name: str, lane: str, registration: str, branch: str, phase: str, mode: str) -> str
+priv fn transition(action: str, name: str, lane: str, registration: str, branch: str, phase: str, mode: str,
+                   binding: str, advancing: bool) -> str
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
     let path = turn_path(name, lane)
     if path.is_empty() || !turn_branch(branch) || !valid_part(registration, false) ||
@@ -87,6 +88,16 @@ priv fn transition(action: str, name: str, lane: str, registration: str, branch:
             link.repo != name || link.path != path || link.branch != branch || link.expected_base != base ||
             link.granted || link.session || (link.state != "present" && link.state != "pending") ||
             !object_id(link.checkout_target) { fail Refusal { detail: "changed registration" } }
+        if !link.pending_for.is_empty() {
+            if link.pending_for != binding || (phase != link.pending_from && phase != link.checkout_state) {
+                fail Refusal { detail: "different worktree update pending" }
+            }
+            if link.checkout_state != "initializing" {
+                let checked = link.clone()
+                verify(base, path, mut checked)?
+            } else if entry_exists(path)? { fail Refusal { detail: "initialization path occupied" } }
+            return std.json.encode(link)
+        }
         if link.checkout_state == "ready" {
             verify(base, path, mut link)?
             if link.state != "present" || link.setup_pending { fail Refusal { detail: "missing ready proof" } }
@@ -106,6 +117,8 @@ priv fn transition(action: str, name: str, lane: str, registration: str, branch:
             link.checkout_target = git(base, ["rev-parse", "--verify", "refs/heads/main"])?
             link.expected_head = link.checkout_target.clone()
         }
+        link.pending_for = binding.clone()
+        link.pending_from = phase.clone()
         save(marker, link)?
         return std.json.encode(link)
     }
@@ -113,6 +126,8 @@ priv fn transition(action: str, name: str, lane: str, registration: str, branch:
         if phase == "queued" && link.checkout_state != "setup_running" { return std.json.encode(link) }
         fail Refusal { detail: "checkout phase changed" }
     }
+    link.pending_for = binding.clone()
+    link.pending_from = phase.clone()
     if phase == "initializing" && action == "add" {
         if !entry_exists(path)? {
             let root = std.sys.Fs.resolve(".")?
@@ -127,7 +142,7 @@ priv fn transition(action: str, name: str, lane: str, registration: str, branch:
     } else if phase == "checkout_ready" || (phase == "setup_failed" && action == "setup") {
         verify(base, path, mut link)?
         begin_setup(marker, mut link)?
-    } else if phase == "setup_running" {
+    } else if phase == "setup_running" && advancing {
         verify(base, path, mut link)?
         if !fixture_setup(link, mode)? {
             link.checkout_state = "setup_failed"
@@ -144,7 +159,28 @@ priv fn transition(action: str, name: str, lane: str, registration: str, branch:
     std.json.encode(link)
 }
 
-pub fn registration_step(action: str, name: str, lane: str, registration: str, branch: str, phase: str, mode: str) -> str
+pub fn registration_step(action: str, name: str, lane: str, registration: str, branch: str, phase: str, mode: str,
+                         binding: str, advancing: bool) -> str
     needs { std.sys.Fs, std.sys.Process } {
-    transition(action, name, lane, registration, branch, phase, mode) catch { _ => "" }
+    transition(action, name, lane, registration, branch, phase, mode, binding, advancing) catch { _ => "" }
+}
+
+// Compare the complete recorded transition, so that an acknowledgement
+// cannot release another phase or a replaced local registration.
+priv fn release_patch(name: str, lane: str, binding: str, encoded: str) -> str
+    needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let link = std.json.decode<Link>(encoded) catch { _ => return "" }
+    if binding.is_empty() || link.pending_for != binding || link.registered.is_empty() ||
+        !proof_matches(name, lane, link.registered, link.branch)? { return "" }
+    let key = name.replace("/", "__")
+    let marker = "tasks/.checkout-state/$lane/$key.json"
+    if read(marker)? != encoded { return "" }
+    link.pending_for = ""
+    link.pending_from = ""
+    save(marker, link)?
+    std.json.encode(link)
+}
+
+pub fn acknowledge(name: str, lane: str, binding: str, encoded: str) -> str needs { std.sys.Fs } {
+    release_patch(name, lane, binding, encoded) catch { _ => "" }
 }

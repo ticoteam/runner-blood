@@ -95,6 +95,28 @@ priv fn worktree_actions(mut b: Bridge, actions: Vec<std.json.Value>, stamp: boo
     b.reports = ",\"worktrees\":[$body]"
 }
 
+// The standalone CLI is mutually exclusive with the scheduler. It owns all
+// synchronous retry waits. Heartbeats, renewals and interrupts never use this
+// function. The scaled delay is only for the synthetic failure fixture.
+priv fn registration_request(port: u64, path: str, body: str, operation: str, fast: bool) -> Reply
+    needs { Local, std.sys.Clock } {
+    let key = operation.clone()
+    if !body.is_empty() && key.is_empty() {
+        let stamp = std.time.wall_ns()
+        key = std.enc.hex_32(std.crypto.sha256("$path:$stamp:$body"))
+    }
+    let waits: Vec<u64> = [1000, 2000, 4000]
+    for attempt in 0..4 {
+        if Local.stopping() != 0 { return Reply {} }
+        let reply = request(port, path, body, key)
+        let temporary = reply.status == 0 || reply.status == 429 || (reply.status >= 500 && reply.status < 600)
+        if !temporary || attempt >= waits.len() { return reply }
+        let pause = waits[attempt] + Local.elapsed_us() % 200
+        std.sys.Clock.sleep(std.time.millis(if fast { pause / 100 } else { pause }))
+    }
+    Reply {}
+}
+
 // A loopback turn can register a single fixture lane with its test hub. The
 // transport is selected only by the guarded runner.json, never by a link.
 priv fn worktree_cli(action: str, repo: str, task: str) -> str
@@ -112,6 +134,7 @@ priv fn worktree_cli(action: str, repo: str, task: str) -> str
     if string(config, "token") != "synthetic" || !identifier(string(config, "runner_id")) ||
         Local.trust(trust_mode(config)) == 0 { return refused }
     let canonical = string(turn, "task_id")
+    let fast = flag(turn, "fast_retries")
     let lane = string(turn, "lane")
     let name = string(turn, "repo")
     let path = runner.worktrees.turn_path(name, lane)
@@ -122,10 +145,10 @@ priv fn worktree_cli(action: str, repo: str, task: str) -> str
     } else if repo != name { return refused }
     if !task.is_empty() {
         if !identifier(task) { return refused }
-        let lookup = get(port, "tasks/$task")
+        let lookup = registration_request(port, "tasks/$task", "", "", fast)
         if !success(lookup) || string(field(lookup.body, "task"), "id") != canonical { return refused }
     }
-    let inventory = get(port, "runners/me/repositories")
+    let inventory = registration_request(port, "runners/me/repositories", "", "", fast)
     if !success(inventory) || !flag(inventory.body, "configured") { return refused }
     let mode = ""
     for candidate in rows(field(inventory.body, "repositories")) {
@@ -143,7 +166,7 @@ priv fn worktree_cli(action: str, repo: str, task: str) -> str
     let record: std.json.Value = .Null
     let attached = ""
     if action == "setup" {
-        let listing = get(port, "tasks/$canonical/links")
+        let listing = registration_request(port, "tasks/$canonical/links", "", "", fast)
         if !success(listing) { return refused }
         for entry in rows(field(listing.body, "links")) {
             if string(entry, "kind") != "worktree" || string(entry, "path") != path ||
@@ -160,7 +183,7 @@ priv fn worktree_cli(action: str, repo: str, task: str) -> str
             endpoint.push("/attach")
             body = "{\"path\":\"$path\",\"repo\":\"$name\",\"branch\":\"$attached\"}"
         }
-        let answer = request(port, endpoint, body, "")
+        let answer = registration_request(port, endpoint, body, "", fast)
         if !success(answer) { return refused }
         record = answer.body.clone()
     }
@@ -171,27 +194,39 @@ priv fn worktree_cli(action: str, repo: str, task: str) -> str
         (action == "attach" && branch != attached) { return refused }
     let data = if action == "setup" { field(record, "detail") } else { record.clone() }
     let phase = empty_or(string(data, "checkout_state"), "queued")
-    let resume = action == "add" && (phase == "initializing" || phase == "checkout_ready")
-    if (action == "setup" && phase != "setup_failed") ||
+    let resume = action == "add" && (phase == "initializing" || phase == "checkout_ready" || phase == "setup_running")
+    if (action == "setup" && phase != "setup_failed" && phase != "setup_running" && phase != "ready") ||
         (action != "setup" && phase != "queued" && phase != "ready" && !resume) { return refused }
     if phase == "ready" || phase == "setup_failed" {
         let proof = json(runner.worktrees.inspection(name, lane))
-        if string(proof, "checkout_state") != phase || string(proof, "branch") != branch { return refused }
+        if string(proof, "branch") != branch { return refused }
+        if phase == "ready" && string(proof, "checkout_state") != phase { return refused }
         for key in ["expected_head", "expected_base", "checkout_target"] {
             if string(proof, key).is_empty() || string(proof, key) != string(data, key) { return refused }
         }
     }
+    let origin = string(config, "url")
+    let runner_id = string(config, "runner_id")
+    let binding = std.enc.hex_32(std.crypto.sha256("$origin:$runner_id:$canonical:$lane:$name:$link:$branch:$action:$mode"))
     for i in 0..5 {
-        let row = json(runner.worktrees.registration_step(action, name, lane, link, branch, phase, mode))
+        let encoded = runner.worktrees.registration_step(action, name, lane, link, branch, phase, mode, binding, i > 0)
+        let row = json(encoded)
         let next = string(row, "checkout_state")
         if next.is_empty() { return refused }
-        if next != phase {
+        if next != phase || !string(row, "pending_for").is_empty() {
             let patch = std.json.object()
             for key in ["state", "checkout_state", "setup_pending", "expected_head", "expected_base", "checkout_target"] {
                 patch.push(key, field(row, key))
             }
-            let sent = request(port, "tasks/$canonical/links/$link", patch.finish().encode(), "")
+            let body = patch.finish().encode()
+            let runs = number(row, "setup_runs", 0)
+            let key = std.enc.hex_32(std.crypto.sha256("$binding:$runs:$body"))
+            let sent = registration_request(port, "tasks/$canonical/links/$link", body, key, fast)
             if !success(sent) { return "{\"error\":{\"detail\":\"worktree update not acknowledged\"}}" }
+            if !string(row, "pending_for").is_empty() {
+                row = json(runner.worktrees.acknowledge(name, lane, binding, encoded))
+                if string(row, "checkout_state") != next { return refused }
+            }
         }
         if next == "ready" {
             let result = command_row(row, "workspace_path", .Str("$root/$path"))

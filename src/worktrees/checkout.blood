@@ -4,6 +4,8 @@ namespace runner.worktrees
 priv struct Link {
     link_id: str
     registered: str = ""
+    pending_for: str = ""
+    pending_from: str = ""
     task_id: str
     repo: str
     path: str
@@ -37,7 +39,7 @@ priv fn save(marker: str, link: Link) needs { std.sys.Fs } fails { std.sys.IoErr
     for i in 0..8 {
         let next = "$marker.next-$i"
         if entry_exists(next)? { continue }
-        std.sys.write_text(next, std.json.encode(link))?
+        std.sys.Fs.write_durable(next, std.json.encode(link), .Stable)?
         std.sys.Fs.rename(next, marker)?
         return
     }
@@ -203,6 +205,9 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
         link = std.json.decode<Link>(text) catch { _ => fail Refusal { detail: "unreadable checkout proof" } }
         if link.repo != name || link.path != path || link.task_id != task || link.expected_base != base || link.link_id != identity {
             fail Refusal { detail: "checkout proof mismatch" }
+        }
+        if !link.pending_for.is_empty() {
+            fail Refusal { detail: "worktree update awaiting acknowledgement" }
         }
     } else if action == "attach" {
         linked(base, path)?
