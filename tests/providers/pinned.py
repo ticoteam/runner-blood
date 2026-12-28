@@ -95,7 +95,7 @@ def mismatch_counts(expected, actual, stats):
 def normalize_event(host, event, transcript):
     normalized = dict(event)
     for key in ("thread_id", "turn_id"):
-        if host == "claude":
+        if host in ("claude", "pi"):
             normalized.pop(key, None)
         elif isinstance(event.get(key), str) and f'"{event[key]}"' not in transcript:
             normalized[key] = "<runner>"
@@ -114,14 +114,15 @@ def exchange(child, message):
     return json.loads(line)
 
 
-def drive_peer(child, spec, stream, expected, fallback, stats):
+def drive_peer(child, spec, stream, expected, fallback, stats, *, strict_controls=False):
     host = spec["harness"]
     queue = deque()
     aliases = {}
-    process = turns = 0
-    active = closed = False
+    process = turns = inputs = 0
+    active = closed = stopped = False
+    generated, barriers = [], []
     request = {key: spec[key] for key in ("harness", "turns", "model", "effort", "mode",
-                                          "session_id", "wall_seconds") if key in spec}
+                                          "session_id", "wall_seconds", "resident") if key in spec}
     if exchange(child, {"dir": "start", "spec": request}) != {"ready": True}:
         return False
 
@@ -135,6 +136,10 @@ def drive_peer(child, spec, stream, expected, fallback, stats):
             queue.append(json.loads(line))
         stats["pipe_steps"] += 1
         stats["pipe_controls"] += len(response["controls"])
+        for control in response["controls"]:
+            if control not in ("close", "TERM"):
+                raise ValueError
+            generated.append((process, control, inputs))
 
     for row in stream:
         kind = row["dir"]
@@ -151,7 +156,7 @@ def drive_peer(child, spec, stream, expected, fallback, stats):
             # host here. The recorded write remains solely on the peer.
             if closed:
                 return False
-            if not queue and host == "codex" and not active and turns < len(spec["turns"]):
+            if not queue and not active and turns < len(spec["turns"]):
                 turns += 1
                 step({"dir": "warm"})
             if not queue:
@@ -168,6 +173,7 @@ def drive_peer(child, spec, stream, expected, fallback, stats):
                 aliases[wanted["uuid"]] = sent["uuid"]
             stats["pipe_reads"] += 1
         elif kind == "in":
+            inputs += 1
             if "frame" in row:
                 incoming = row["frame"]
                 if (host == "claude" and incoming.get("type") == "user" and incoming.get("isReplay")
@@ -177,20 +183,32 @@ def drive_peer(child, spec, stream, expected, fallback, stats):
                 step({"dir": "in", "frame": incoming})
             else:
                 step({"dir": "in", "line": row["line"]})
+        elif kind == "tick":
+            inputs += 1
+            step({"dir": "tick", "now_ms": row["now_ms"]})
         elif kind == "close":
             if queue:
                 return False
+            barriers.append((process, "close", inputs))
             closed = True
         elif kind == "signal":
             if row.get("signal") != "TERM":
                 return False
+            barriers.append((process, "TERM", inputs))
         elif kind == "exit":
             if queue:
                 return False
             closed = True
             step({"dir": "exit", "code": row.get("code", 0), "stderr": row.get("stderr", "")})
+            stopped = turns == len(spec["turns"])
         else:
             return False
+        # Like the reference driver, stop the host after the final turn. Do
+        # not send the recorded control kind or time to the host. Late provider
+        # events can still arrive while the process drains.
+        if not active and not stopped and turns == len(spec["turns"]) and kind != "exit":
+            step({"dir": "stop"})
+            stopped = True
     if queue or active or turns != len(spec["turns"]):
         return False
     final = exchange(child, {"dir": "end"})
@@ -206,10 +224,16 @@ def drive_peer(child, spec, stream, expected, fallback, stats):
     stats["pipe_after"] = len(actual["after"])
     stats["pipe_event_diff"] = int(not equal(expected, actual))
     stats["pipe_echo_diff"] = int(host == "claude" and fallback != final["echo_by_order"])
-    return not stats["pipe_event_diff"] and not stats["pipe_echo_diff"]
+    stats["pipe_control_diff"] = difference(barriers, generated)
+    stats["pipe_control_order_diff"] = difference([b[:2] for b in barriers], [g[:2] for g in generated])
+    stats["pipe_control_late"] = sum(g[2] > b[2] for g, b in zip(generated, barriers))
+    stats["pipe_control_missing"] = max(0, len(barriers) - len(generated))
+    stats["pipe_control_extra"] = max(0, len(generated) - len(barriers))
+    return not (stats["pipe_event_diff"] or stats["pipe_echo_diff"] or
+                (strict_controls and stats["pipe_control_diff"]))
 
 
-def compare_pipe(binary, spec, stream, expected, fallback, stats):
+def compare_pipe(binary, spec, stream, expected, fallback, stats, *, strict_controls=False):
     stats.update(pipe_steps=0, pipe_reads=0, pipe_echoes=0, pipe_controls=0,
                  pipe_blocked_reads=0, pipe_frame_diff=0)
     with tempfile.TemporaryDirectory() as home, subprocess.Popen(
@@ -219,7 +243,7 @@ def compare_pipe(binary, spec, stream, expected, fallback, stats):
         timer = Timer(45, child.kill)
         timer.start()
         try:
-            return drive_peer(child, spec, stream, expected, fallback, stats)
+            return drive_peer(child, spec, stream, expected, fallback, stats, strict_controls=strict_controls)
         finally:
             timer.cancel()
             timer.join()

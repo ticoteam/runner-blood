@@ -11,6 +11,9 @@ priv struct Recorder {
     priv frame_processes: Vec<u64> = [],
     priv process: u64 = 0,
     priv closed: bool = false,
+    priv signalled: bool = false,
+    priv exited: bool = false,
+    priv completed: bool = false,
     priv writes_after_close: u64 = 0,
     priv inputs: u64 = 0,
     priv controls: Vec<str> = [],
@@ -74,17 +77,37 @@ priv fn collect_frames(mut record_log: Recorder, s: Session, b: Batch) {
         record_log.frame_offsets.push(record_log.inputs)
         record_log.frame_processes.push(record_log.process)
     }
-    if b.close {
+    if b.close && !record_log.closed {
         record_log.closed = true
         record_log.closes += 1
         record_log.controls.push("close")
         record_log.control_offsets.push(record_log.inputs)
     }
-    if b.terminate {
+    if b.terminate && !record_log.signalled {
+        record_log.signalled = true
         record_log.signals += 1
         record_log.controls.push("TERM")
         record_log.control_offsets.push(record_log.inputs)
     }
+}
+
+// The replay driver's final host.stop() runs only after the last requested
+// turn. A Codex app-server is signalled before its input is dropped. Claude
+// closes its prompt stream first, unless it already finished by closing it.
+priv fn replay_stop(mut log: Recorder, s: Session) {
+    if log.exited || log.closed { return }
+    if s.harness == "pi" {
+        collect_frames(mut log, s, Batch { terminate: true })
+    } else if s.harness == "codex" {
+        collect_frames(mut log, s, Batch { terminate: true })
+        collect_frames(mut log, s, Batch { close: true })
+    } else {
+        collect_frames(mut log, s, Batch { close: true, terminate: true })
+    }
+}
+
+priv fn replay_reusable(log: Recorder, s: Session) -> bool {
+    log.process != 0 && log.completed && !log.closed && !log.signalled && !log.exited && can_park(s)
 }
 
 priv fn replay_input(log: Recorder, row: std.json.Value) -> str {
@@ -130,6 +153,7 @@ priv fn collect(mut record_log: Recorder, mut s: Session, b: Batch, transcript: 
     dispatch_actions(mut record_log, mut s)
     for line in b.events {
         let event = std.json.Value.parse(line) ?? .Null
+        if field(event, "kind") == "turn_completed" { record_log.completed = field(event, "status") == "completed" }
         if field(event, "kind") == "thread_confirmed" || flag(event, "process_exit") ||
             !value(event, "stderr_tail").is_null() || !value(event, "failed_tool").is_null() { continue }
         if record_log.interactive { record_log.current.push(event) }
@@ -147,6 +171,7 @@ priv fn replay_session(spec: std.json.Value) -> Session {
     Session {
         harness: field(spec, "harness"), thread_id: "<runner>", session_id: field(spec, "session_id"),
         model: field(spec, "model"), effort: field(spec, "effort"), mode: field(spec, "mode"),
+        resident: flag(spec, "resident"),
         wall_seconds: count(spec, "wall_seconds"),
     }
 }
@@ -154,11 +179,19 @@ priv fn replay_session(spec: std.json.Value) -> Session {
 priv fn open_turn(mut log: Recorder, mut s: Session, turn: std.json.Value, warm: bool, transcript: str) {
     log.actions = value(turn, "actions")
     log.next = 0
+    log.completed = false
     s.turn_id = if s.harness == "codex" { "" } else { "<runner>" }
     s.warm = warm
+    if s.harness == "pi" && !field(turn, "effort").is_empty() { s.effort = field(turn, "effort") }
+    if (claude(s) || s.harness == "pi") && !s.session_id.is_empty() { s.thread_id = s.session_id.clone() }
     if !s.warm {
         log.process += 1
         log.closed = false
+        log.exited = false
+        log.signalled = false
+        log.aliases = []
+        log.generated.clear()
+        s.confirmed = false
         // Fresh Claude processes have no shared cumulative cost state.
         if claude(s) { s.previous_usage = .Null }
     }
@@ -192,11 +225,14 @@ pub fn replay(input: str, transcript: str) -> str {
         let row = std.json.Value.parse(line) ?? .Null
         let direction = field(row, "dir")
         if direction == "in" || direction == "tick" { log.inputs += 1 }
-        if direction == "spawn" || (direction == "out" && !s.active && index < turns.len() && !claude(s)) {
-            if s.active || index >= turns.len() { return "" }
+        if direction == "spawn" || (direction == "out" && !s.active && index < turns.len() && (!claude(s) || s.resident)) {
+            if s.active || index >= turns.len() || log.next != log.actions.len() { return "" }
+            if direction == "out" && !replay_reusable(log, s) { return "" }
             open_turn(mut log, mut s, item(turns, index), direction != "spawn", transcript)
             index += 1
-        } else if direction == "out" && claude(s) && field(value(row, "frame"), "type") == "user" {
+        }
+        if direction == "spawn" { continue }
+        if direction == "out" && claude(s) && field(value(row, "frame"), "type") == "user" {
             // Bind the input's placeholder to the generated identifier. The
             // recorded frame cannot provide the content of a provider write.
             if log.generated.try_remove(0) is .Some(id) {
@@ -209,10 +245,16 @@ pub fn replay(input: str, transcript: str) -> str {
             collect(mut log, mut s, received, transcript)
         } else if direction == "in" && !s.active && s.harness == "codex" && index == turns.len() {
             after_turn(mut log, mut s, value(row, "frame"), transcript)
-        } else if direction == "exit" && s.active {
-            let code = value(row, "code").as_i64() ?? 0
-            let ended = exited(mut s, code, field(row, "stderr"))
-            collect(mut log, mut s, ended, transcript)
+        } else if direction == "exit" {
+            log.exited = true
+            if s.active {
+                let code = value(row, "code").as_i64() ?? 0
+                let ended = exited(mut s, code, field(row, "stderr"))
+                collect(mut log, mut s, ended, transcript)
+            }
+        } else if direction == "stop" {
+            if s.active || index != turns.len() || log.exited { return "" }
+            replay_stop(mut log, s)
         } else if direction == "tick" && s.active {
             let elapsed = tick(mut s, count(row, "now_ms"))
             collect(mut log, mut s, elapsed, transcript)

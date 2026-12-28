@@ -8,7 +8,7 @@ priv struct PipeReplay {
     turns: std.json.Value = .Null
     next: u64 = 0
     log: Recorder = Recorder { interactive: true }
-    ended: bool = false
+    stopping: bool = false
 }
 
 priv fn pipe_step(mut p: PipeReplay, row: std.json.Value) -> str {
@@ -17,7 +17,7 @@ priv fn pipe_step(mut p: PipeReplay, row: std.json.Value) -> str {
         if direction != "start" { return "" }
         let spec = value(row, "spec")
         p.session = replay_session(spec)
-        if p.session.harness != "codex" && !claude(p.session) { return "" }
+        if p.session.harness != "codex" && p.session.harness != "pi" && !claude(p.session) { return "" }
         p.turns = value(spec, "turns")
         if !p.turns.is_array() || p.turns.len() == 0 { return "" }
         return "{\"ready\":true}\n"
@@ -34,12 +34,11 @@ priv fn pipe_step(mut p: PipeReplay, row: std.json.Value) -> str {
     if direction == "spawn" || direction == "warm" {
         if p.session.active || p.next >= p.turns.len() || p.log.next != p.log.actions.len() { return "" }
         let warm = direction == "warm"
-        if warm && (claude(p.session) || p.log.closed || p.log.process == 0 || p.ended) { return "" }
-        p.ended = false
+        if p.stopping || (warm && !replay_reusable(p.log, p.session)) { return "" }
         let turn = item(p.turns, p.next)
         p.next += 1
         open_turn(mut p.log, mut p.session, turn, warm, "")
-    } else if p.log.process == 0 || p.ended {
+    } else if p.log.process == 0 || p.log.exited {
         return ""
     } else if direction == "in" {
         p.log.inputs += 1
@@ -50,9 +49,22 @@ priv fn pipe_step(mut p: PipeReplay, row: std.json.Value) -> str {
             collect(mut p.log, mut p.session, received, "")
         } else if p.session.harness == "codex" && p.next == p.turns.len() {
             after_turn(mut p.log, mut p.session, value(row, "frame"), "")
+        } else if claude(p.session) && p.session.resident {
+            // Unattributed input on a parked process prevents a handoff.
+            let _ = receive(mut p.session, value(row, "frame").encode())
         }
+    } else if direction == "tick" {
+        let .Some(at) = value(row, "now_ms").as_u64() else { return "" }
+        if at < p.session.now_ms || !p.session.active { return "" }
+        p.log.inputs += 1
+        let elapsed = tick(mut p.session, at)
+        collect(mut p.log, mut p.session, elapsed, "")
+    } else if direction == "stop" {
+        if p.session.active || p.stopping || p.next != p.turns.len() { return "" }
+        p.stopping = true
+        replay_stop(mut p.log, p.session)
     } else if direction == "exit" {
-        p.ended = true
+        p.log.exited = true
         if p.session.active {
             let code = value(row, "code").as_i64() ?? 0
             let stopped = exited(mut p.session, code, field(row, "stderr"))

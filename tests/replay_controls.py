@@ -1,0 +1,203 @@
+#!/usr/bin/python3
+"""Synthetic, clocked provider controls and a managed Pi cancellation."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+
+
+def fake_pi():
+    assert os.environ["TICO_SYNTHETIC"] == "1" and Path(".synthetic").is_file()
+    assert sys.argv[1:4] == ["pi", "--mode", "rpc"]
+
+    def send(**frame):
+        print(json.dumps(frame), flush=True)
+
+    def observe(stage):
+        with open("pi-controls", "a") as out:
+            print(stage, os.getpid(), file=out)
+
+    observe("spawn")
+    clearing = None
+    for line in sys.stdin:
+        frame = json.loads(line)
+        kind = frame["type"]
+        if kind == "clear_queue":
+            assert clearing is None
+            observe("clear")
+            clearing = time.monotonic()
+            # The old prompt's reply must not finish the newer clear.
+            send(type="response", command="prompt", id="1", success=True)
+        elif kind == "abort":
+            assert clearing is not None and 1.8 <= time.monotonic() - clearing < 8
+            observe("abort")
+            send(type="agent_settled", aborted=True)
+        else:
+            assert kind == "prompt" and frame["message"] in ("first", "cancel", "resume")
+            observe(frame["message"])
+            send(type="response", command="prompt", id=frame["id"], success=True)
+            if frame["message"] == "cancel":
+                Path("interrupt-ready").touch()
+                continue
+            send(type="message_end", message={"role": "assistant", "content": [{"type": "text", "text": "ok"}]})
+            send(type="agent_settled")
+
+
+if Path(__file__).name == "fake-provider":
+    fake_pi()
+    sys.exit(0)
+
+import integration  # noqa: E402
+sys.path.insert(0, str(Path(__file__).with_name("providers")))
+import pinned  # noqa: E402
+
+SPAWN = {"dir": "spawn"}
+CLOSE = {"dir": "close"}
+TERM = {"dir": "signal", "signal": "TERM"}
+EXIT = {"dir": "exit", "code": 0}
+ACTIVE = {"kind": "status", "state": "active"}
+IDLE = {"kind": "status", "state": "idle"}
+DONE = {"kind": "turn_completed", "status": "completed"}
+INTERRUPTED = dict(DONE, status="interrupted")
+ACTION = {"act": "interrupt", "ok": True}
+
+
+def incoming(**values):
+    return dict(dir="in", frame=values)
+
+
+def outgoing(**values):
+    return dict(dir="out", frame=values)
+
+
+def peer(spec, rows, turns, *, reject=False):
+    stats = {}
+    answer = dict(turns=turns, after=[])
+    ok = pinned.compare_pipe(integration.RUNNER, spec, rows, answer, False, stats, strict_controls=True)
+    assert not stats.get("pipe_event_diff") and not stats.get("pipe_frame_diff"), stats
+    assert ok != reject and bool(stats["pipe_control_diff"]) == reject, stats
+    if not reject:
+        assert not stats["pipe_control_order_diff"] and not stats["pipe_control_late"]
+        assert not stats["pipe_control_extra"] and not stats["pipe_control_missing"]
+        # Run the whole turn list independently. Remove the control
+        # expectations, asking only for shutdown before the final exit.
+        data = [row for row in rows[:-1] if row["dir"] not in ("close", "signal")]
+        body = {"input": spec, "transcript": [*data, {"dir": "stop"}, EXIT]}
+        with tempfile.TemporaryDirectory() as home:
+            run = subprocess.run([integration.RUNNER, "provider-replay"], input=json.dumps(body),
+                                 text=True, capture_output=True, check=True, timeout=10, cwd=home,
+                                 env={"HOME": home, "PATH": "/usr/bin:/bin"})
+        result = json.loads(run.stdout)
+        assert result["turns"] == turns and not result["after"]
+        frames = [pinned.frame(spec["harness"], row["frame"]) for row in data if row["dir"] == "out"]
+        assert pinned.equal(frames, result["frames"], wildcard=True)
+        assert result["processes"] == [1] * len(frames) and not result["writes_after_close"]
+        wanted = [r.get("signal", "close") for r in rows if r["dir"] in ("close", "signal")]
+        position = sum(r["dir"] in ("in", "tick") for r in data)
+        assert result["controls"] == wanted and result["control_offsets"] == [position] * len(wanted)
+
+
+def claude():
+    spec = dict(harness="claude", resident=True, turns=[dict(prompt="first"), dict(prompt="second")])
+    rows = [SPAWN]
+    expected = []
+    for i, prompt in enumerate(("first", "second")):
+        uuid = "fixture-" + str(i)
+        rows.append(outgoing(type="user", uuid=uuid, message={
+            "role": "user", "content": [{"type": "text", "text": prompt}]}))
+        if not i:
+            rows.append(incoming(type="system", subtype="init", session_id="fixture"))
+        rows.append(incoming(type="user", isReplay=True, uuid=uuid, session_id="fixture"))
+        rows.append(incoming(type="result", subtype="success", result=prompt, stop_reason="end_turn"))
+        start = dict(ACTIVE, tool_events=True, warm=bool(i))
+        if not i:
+            start["warm_miss"] = "not_reused"
+        expected.append([start, dict(kind="message", final=True, text=prompt),
+                         dict(DONE, stop_reason="end_turn"), IDLE])
+    peer(spec, [*rows, CLOSE, TERM, EXIT], expected)
+    peer(spec, [*rows, TERM, CLOSE, EXIT], expected, reject=True)
+    # A silent peer holding a live interruption reaches the provider grace
+    # deadline. No event or control is fed to Blood to trigger shutdown.
+    stop = dict(prompt="cancel", actions=[{"after_events": 1, "interrupt": True}])
+    interrupted = [SPAWN, outgoing(type="user", uuid="fixture", message={
+        "role": "user", "content": [{"type": "text", "text": "cancel"}]}),
+        outgoing(type="control_request", request_id="fixture", request={"subtype": "interrupt", "cancel_queued": True}),
+        dict(dir="tick", now_ms=9999), dict(dir="tick", now_ms=10000), CLOSE, TERM, EXIT]
+    peer(dict(harness="claude", turns=[stop]), interrupted, [[expected[0][0], ACTION, INTERRUPTED, IDLE]])
+
+
+def pi():
+    stop = dict(prompt="second", effort="high", actions=[{"after_events": 2, "interrupt": True}])
+    spec = dict(harness="pi", turns=[dict(prompt="first"), stop])
+    rows = [SPAWN, outgoing(type="prompt", id="1", message="first"),
+            incoming(type="response", command="prompt", id="1", success=True),
+            incoming(type="agent_settled"), outgoing(type="set_thinking_level", level="high"),
+            outgoing(type="prompt", id="2", message="second"),
+            incoming(type="response", command="prompt", id="2", success=True),
+            incoming(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": "working"}),
+            outgoing(type="clear_queue", id="3"), dict(dir="tick", now_ms=1999),
+            dict(dir="tick", now_ms=2000), outgoing(type="abort"),
+            incoming(type="agent_settled", aborted=True)]
+    expected = [[ACTIVE, DONE, IDLE],
+                [ACTIVE, dict(kind="delta", text="working", delta_kind="text"), ACTION, INTERRUPTED, IDLE]]
+    peer(spec, [*rows, TERM, EXIT], expected)
+    peer(spec, [*rows, EXIT], expected, reject=True)
+
+
+def codex():
+    policy = {"approvalPolicy": {"granular": {
+        "mcp_elicitations": True, "request_permissions": False, "rules": False,
+        "sandbox_approval": False, "skill_approval": False,
+    }}, "approvalsReviewer": "user"}
+    spec = dict(harness="codex", session_id="saved", turns=[dict(prompt="one"), dict(prompt="two")])
+    rows = [SPAWN, outgoing(jsonrpc="2.0", id=1, method="initialize", params={
+        "clientInfo": {"name": "tico-keeper", "title": "Tico keeper", "version": "0.1"},
+        "capabilities": {"experimentalApi": True, "optOutNotificationMethods": ["turn/diff/updated"]}}),
+        incoming(id=1, result={}), outgoing(jsonrpc="2.0", method="initialized", params={}),
+        outgoing(jsonrpc="2.0", id=2, method="thread/resume", params={
+            **policy, "threadId": "saved", "excludeTurns": True, "sandbox": "danger-full-access"}),
+        incoming(id=2, result={"thread": {"id": "saved"}})]
+    expected = []
+    for number, text in enumerate(("one", "two"), 3):
+        turn = "t-" + text
+        rows.extend([outgoing(jsonrpc="2.0", id=number, method="turn/start", params={
+            **policy, "threadId": "saved", "input": [{"type": "text", "text": text}],
+            "cwd": ".", "summary": "auto", "sandboxPolicy": {"type": "dangerFullAccess"}}),
+            incoming(id=number, result={"turn": {"id": turn}}),
+            incoming(method="turn/started", params={"threadId": "saved", "turn": {"id": turn}}),
+            incoming(method="turn/completed", params={"threadId": "saved", "turn": {"id": turn, "status": "completed"}})])
+        route = {"thread_id": "saved", "turn_id": turn}
+        expected.append([dict(ACTIVE, **route, tool_events=True), dict(DONE, **route)])
+    peer(spec, [*rows, TERM, CLOSE, EXIT], expected)
+    peer(spec, [*rows, incoming(method="ignored"), TERM, CLOSE, EXIT], expected, reject=True)
+
+
+def managed_abort():
+    integration.FAKE = Path(__file__)
+    with integration.fixture(["first", "cancel", "resume"], "resume") as hub:
+        original = hub.handle
+
+        def handle(path, data, key):
+            if path == "attempts/a2/inputs":
+                return 200, {"stop": (hub.root / "interrupt-ready").exists()}
+            return original(path, data, key)
+
+        hub.handle = handle
+        integration.run(hub)
+        stages = [line.split() for line in (hub.root / "pi-controls").read_text().splitlines()]
+        assert [s[0] for s in stages] == ["spawn", "first", "cancel", "clear", "abort", "spawn", "resume"]
+        assert len({s[1] for s in stages[:5]}) == 1 and stages[4][1] != stages[5][1]
+        assert hub.starts["a1"] == hub.starts["a2"] == hub.starts["a3"]
+        assert [hub.completions[a]["outcome"] for a in ("a1", "a2", "a3")] == ["completed", "interrupted", "completed"]
+
+
+claude()
+pi()
+codex()
+managed_abort()
+print("PASS synthetic resident Claude, resumed Codex, Pi warm effort, strict controls and managed clear timeout")
