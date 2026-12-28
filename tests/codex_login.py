@@ -28,13 +28,29 @@ assert "TICO_FIXTURE_HOME" not in os.environ and not list(here.iterdir())
 assert os.environ["CODEX_INTERNAL_ORIGINATOR_OVERRIDE"] == "tico-keeper"
 case = os.environ["TICO_SYNTHETIC_CASE"]
 refresh = case in ("access", "refresh", "wrong", "spent", "partial", "unchanged", "proved", "unproved",
-                   "eof", "rpc", "wrong_proof", "no_proof")
+                   "eof", "rpc", "wrong_proof", "no_proof", "early", "early_bare", "init_error", "cut",
+                   "no_account", "signed_out", "quiet", "malformed", "denied", "cut_denial", "filled",
+                   "open_mode", "swap_home", "swap_line")
 store = "file" if refresh else "ephemeral"
 assert sys.argv[1:] == [
     "codex", "app-server", "--listen", "stdio://", "-c", f'cli_auth_credentials_store="{store}"',
     "-c", "features.plugins=false", "-c", "features.remote_plugin=false", "-c", "features.apps=false",
     "-c", "analytics.enabled=false", "-c", "check_for_update_on_startup=false",
 ]
+working = root / ".claude-pending" / f"plan.{case}.3.working.codex"
+if refresh:
+    assert not working.is_symlink() and working.stat().st_nlink == 1 and working.stat().st_mode & 0o777 == 0o600
+    folder, _, inode = working.read_text().split(":")
+    assert folder == here.name and int(inode) == here.stat().st_ino
+
+
+def rotate(home=here):
+    os.close(os.open(home / "rotated", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+
+
+def started():
+    with (root / "probes").open("a") as record:
+        print(case, file=record)
 
 
 def receive(n, method, **params):
@@ -58,23 +74,61 @@ def listed(slug):
 receive(1, "initialize", clientInfo=dict(name="tico-keeper", version="0.1"), capabilities=dict(experimentalApi=True))
 print('{"id":8,"result":{}}')
 print('{"id":1,"method":"discard"}')
+if case in ("early", "early_bare", "init_error"):
+    # The exchange ends before account/read, so the next frame has no reader.
+    started()
+    if case != "early_bare":
+        rotate()
+    os.close(0)
+    if case == "init_error":
+        print('{"id":1,"error":{"message":"fixture transport stopped"}}', flush=True)
+    else:
+        answer(1)
+    os._exit(1)
 answer(1)
 receive(0, "initialized")
 if refresh:
     receive(3, "account/read", refreshToken=True)
-    working = root / ".claude-pending" / f"plan.{case}.3.working.codex"
-    assert not working.is_symlink() and working.stat().st_nlink == 1 and working.stat().st_mode & 0o777 == 0o600
-    folder, _, inode = working.read_text().split(":")
-    assert folder == here.name and int(inode) == here.stat().st_ino
 else:
     receive(2, "account/login/start", type="chatgptAuthTokens", fixture=True)
     answer(2, type="chatgptAuthTokens")
     receive(3, "account/rateLimits/read")
-with (root / "probes").open("a") as record:
-    print(case, file=record)
+started()
+if case in ("cut", "no_account", "signed_out", "quiet", "malformed", "denied", "cut_denial", "filled", "open_mode"):
+    if case != "signed_out":
+        rotate()
+    if case == "filled":
+        (here / "rotated").write_text("1")
+    if case == "open_mode":
+        (here / "rotated").chmod(0o644)
+    if case == "cut":
+        print('{"id":3,"result":{"acc', end="", flush=True)
+    elif case == "malformed":
+        print('{"id":3,"result":[]}', flush=True)
+    elif case == "denied":
+        answer(3, account=None, account_matches=True, access_changed=False, refresh_changed=False,
+               access_present=True, refresh_present=True)
+    elif case == "cut_denial":
+        print(json.dumps(dict(id=3, result=dict(account={}, account_matches=False))), end="", flush=True)
+    else:
+        answer(3, account=None if case in ("no_account", "signed_out") else {})
+    sys.exit(1)
+if case == "swap_home":
+    # The original folder rotated, then another took its name.
+    rotate()
+    here.rename(root / "original")
+    here.mkdir(mode=0o700)
+    rotate(here)
+    sys.exit(1)
+if case == "swap_line":
+    rotate()
+    working.rename(root / "line")
+    working.symlink_to(root / "line")
+    answer(3, account={})
+    sys.exit(1)
 if case in ("eof", "rpc", "wrong_proof", "no_proof"):
     if case != "no_proof":
-        os.close(os.open("rotated", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        rotate()
     if case == "rpc":
         print('{"id":3,"error":{"message":"fixture transport stopped"}}', flush=True)
     if case == "wrong_proof":
@@ -83,7 +137,7 @@ if case in ("eof", "rpc", "wrong_proof", "no_proof"):
 if case in ("proved", "unproved"):
     # Rotated or not, the answer never arrives.
     if case == "proved":
-        os.close(os.open("rotated", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        rotate()
     (root / "launched").touch()
     time.sleep(6)
     sys.exit(0)
@@ -359,6 +413,48 @@ def interrupted(name, state, *, alter=None, stop=signal.SIGKILL, keeps=False, bo
         assert calls == ["ask"] and probe_names(hub) == [name]
 
 
+def substituted(name):
+    """Swap the folder or its line while the runner is live. Neither copy may count as proof."""
+    with fixture() as hub:
+        configure(hub, dict(refreshes={name: dict(enabled=True, refreshable=True)}))
+        normal = hub.handle
+        calls, offers = [], [leased(name)]
+
+        def handle(path, data, key):
+            if path == "runner-claude-logins":
+                calls.append("ask")
+                return 200, dict(refreshes=list(offers))
+            if path == "runner-claude-logins/plan/refreshed":
+                assert key and data == dict(lease=name, revision=3, state="failed")
+                private_result(hub.root, f"plan.{name}.3.failed.codex")
+                calls.append("sent")
+                return 200, dict(stored=True, revision=4)
+            return normal(path, data, key)
+
+        def kept():
+            folder = hub.root / ".claude-pending"
+            if name == "swap_home":
+                scratch, = hub.root.glob(".page-*")
+                assert not list(folder.iterdir())
+                for home in (scratch, hub.root / "original"):
+                    assert [item.name for item in home.iterdir()] == ["rotated"]
+            else:
+                line, = folder.iterdir()
+                assert line.name == f"plan.{name}.3.working.codex" and line.is_symlink()
+                assert (hub.root / "line").read_text().startswith(".page-")
+                assert not list(hub.root.glob(".page-*"))
+
+        hub.handle = handle
+        run(hub)
+        assert calls == ["ask", "sent", "ask"] and probe_names(hub) == [name]
+        kept()
+        offers.clear()
+        calls.clear()
+        run(hub)
+        assert calls == ["ask"] and probe_names(hub) == [name]
+        kept()
+
+
 def refusals():
     def linked_proof(root, working, scratch):
         target = root / "elsewhere"
@@ -403,10 +499,15 @@ batch(dict(absent="rejected", partial="failed", unchanged="failed"),
       dict(overflow=2, broken=2, endless=20, invalid=2))
 batch({}, dict(cached=1, stale=1, display=2, legacy=2))
 batch(dict(eof="succeeded", rpc="succeeded", wrong_proof="failed", no_proof="failed"), dict(empty=2))
+batch(dict(early="succeeded", early_bare="failed", init_error="succeeded", cut="succeeded"), dict(empty=2))
+batch(dict(no_account="succeeded", signed_out="rejected", quiet="succeeded", malformed="succeeded"), dict(empty=2))
+batch(dict(denied="rejected", cut_denial="failed", filled="failed", open_mode="failed"), dict(empty=2))
 batch(dict(proved="succeeded", unproved="failed"), dict(empty=2), timeout_ms=1000)
 restart()
 interrupted("proved", "succeeded")
 interrupted("unproved", "failed")
 interrupted("proved", "succeeded", stop=signal.SIGINT)
 refusals()
+substituted("swap_home")
+substituted("swap_line")
 print("PASS isolated Codex plan refresh, usage, catalog paging, replacement, omissions, cached fallback, private result replay and interrupted refresh recovery")

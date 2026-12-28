@@ -44,15 +44,24 @@ priv fn claude_begin(job: ClaudeJob, home: PageScratch) -> bool needs { std.sys.
     let path = claude_working(job)
     if (try std.sys.Fs.lstat(path)) is .Ok(_) { return false }
     std.sys.Fs.write_durable(path, "${home.path}:${home.identity}", .Stable) catch { _ => return false }
+    claude_binds(job, home)
+}
+
+priv fn claude_binds(job: ClaudeJob, home: PageScratch) -> bool needs { std.sys.Fs } {
+    if home.identity.is_empty() { return false }
     let bound = claude_bound(job)
     bound.path == home.path && bound.identity == home.identity
 }
 
+// Call this only after the peer has stopped. The line must name the same
+// folder on both sides of the proof check, so a swap in between is refused.
+priv fn claude_rotated(job: ClaudeJob, home: PageScratch) -> bool needs { std.sys.Fs } {
+    claude_binds(job, home) && claude_scratch(home) == "rotated" && claude_binds(job, home)
+}
+
 // Remove only the marker bound to this exact folder.
 priv fn claude_settle(job: ClaudeJob, home: PageScratch) needs { std.sys.Fs } {
-    if home.identity.is_empty() { return }
-    let bound = claude_bound(job)
-    if bound.path != home.path || bound.identity != home.identity { return }
+    if !claude_binds(job, home) { return }
     let _ = try std.sys.Fs.remove(claude_working(job))
 }
 
