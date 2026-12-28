@@ -63,7 +63,7 @@ priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: 
         if detail == "app server busy" {
             diagnostic = "Started a new session because the saved session could not be resumed (app server busy)."
         }
-        return switch_host(db, mut pool, mut t, now, provider, previous, prompt, diagnostic, true)?
+        return switch_host(db, mut pool, mut t, now, provider, previous, prompt, diagnostic, true, "")?
     }
     if t.fallback_reason.is_empty() { return false }
     let billed = 0u64
@@ -76,8 +76,12 @@ priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: 
     let previous = runner.catalog.slot(t.provider.harness, t.provider.model)
     if t.tried.contains(previous) { return false }
     t.tried.push(previous)
-    let next = runner.catalog.fallback(cfg, t.tried)
+    let next = runner.catalog.fallback(command_row(cfg, "bot", .Str(t.bot.clone())), t.tried)
     if !next.is_object() { return false }
+    // A named hop has no successor. Company defaults cover usage limits.
+    let left_named = t.tried.len() > 1 && t.provider.harness == runner.catalog.resolve(named) &&
+        t.provider.model == string(named, "model").trim()
+    if left_named || (flag(next, "default") && t.fallback_reason != "limit") { return false }
     if t.tried.len() == 1 && t.fallback_reason == "limit" && flag(next, "default") { t.primary_limited = true }
     let host = runner.catalog.resolve(next)
     let model = string(next, "model")
@@ -94,8 +98,8 @@ priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: 
         runner.catalog.prepare_side(db, t.attempt, next, t.fallback_reason, provider.thread_id,
             !saved.is_empty(), host, mut t.notes_held, mut provider.prompt_restore, mut provider.instructions)?
     } else { runner.catalog.fallback_prompt(t.attempt, next, t.fallback_reason, !saved.is_empty()) }
-    let note = "Switching to $host model $model after ${t.fallback_reason}"
-    switch_host(db, mut pool, mut t, now, provider, side, prompt, note, false)?
+    let note = runner.catalog.fallback_note(usage_runtime(t.provider.harness), next, t.fallback_reason)
+    switch_host(db, mut pool, mut t, now, provider, side, prompt, note, false, usage_runtime(host))?
 }
 
 test "observed tools and a failed drive after prompt dispatch both block fallback" {
@@ -130,7 +134,7 @@ test "a missing runtime leaves the selected harness in charge and Claude aliases
 }
 
 priv fn switch_host(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64, provider: runner.providers.Session,
-                    conversation: str, prompt: str, diagnostic: str, replacement: bool) -> bool
+                    conversation: str, prompt: str, diagnostic: str, replacement: bool, moved: str) -> bool
     needs { Local, std.sys.Fs, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     close_child(mut t)
     if !account_authorized(mut t, provider.harness) { return false }
@@ -164,9 +168,10 @@ priv fn switch_host(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64
     t.outcome = ""
     t.poll_ms = now + 250
     let note = std.json.encode(diagnostic)
-    let event = "{\"kind\":\"diagnostic\",\"text\":$note}"
+    let target = if moved.is_empty() { "" } else { ",\"fallback\":${std.json.encode(moved)}" }
+    let event = "{\"kind\":\"diagnostic\",\"text\":$note$target}"
     record_events(db, mut t, [event], now_us())?
-    if !replacement {
+    if !moved.is_empty() {
         let choice = launch_choice(t.attempt, provider.harness)
         record_mcp_problems(db, mut t, choice)?
     }

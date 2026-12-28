@@ -10,6 +10,7 @@ import subprocess
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
+    "fallback_selection": "tests/fallback_selection.py",
     "browser": "tests/browser.py",
     "mcp_launch": "tests/mcp_launch.py",
     "receipt_changes": "tests/receipt_changes.py",

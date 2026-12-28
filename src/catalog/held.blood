@@ -31,7 +31,7 @@ priv fn choose_held(db: runner.storage.Db, mut t: Turn)
     let eligible = string(t.attempt, "continue_thread").is_empty() && string(t.attempt, "fork_thread").is_empty() &&
         string(meeting(t.attempt), "voice_call").is_empty() && !flag(t.attempt, "native_control")
     let used = runner.catalog.slot(t.provider.harness, t.provider.model)
-    let next: std.json.Value = if eligible { runner.catalog.fallback(cfg, [used.clone()]) } else { .Null }
+    let next: std.json.Value = if eligible { runner.catalog.fallback(command_row(cfg, "bot", .Str(t.bot.clone())), [used.clone()]) } else { .Null }
     let host = runner.catalog.resolve(next)
     let model = string(next, "model")
     let unknown = eligible && !flag(named, "off") && identifier(requested) &&
@@ -76,7 +76,7 @@ priv fn provider_prompt(db: runner.storage.Db, enriched: std.json.Value, mut t: 
             t.provider.harness, mut t.notes_held, mut t.provider.prompt_restore, mut t.provider.instructions)?
     }
     if held_primary(t.attempt) && t.conversation.contains("#side:") {
-        let config = runner.catalog.fallback(field(t.attempt, "config"), t.tried)
+        let config = runner.catalog.fallback(command_row(field(t.attempt, "config"), "bot", .Str(t.bot.clone())), t.tried)
         if runner.catalog.task_session_key(t.attempt).starts_with("task:") {
             return runner.catalog.prepare_side(db, enriched, config, "limit", thread, resumed,
                 t.provider.harness, mut t.notes_held, mut t.provider.prompt_restore, mut t.provider.instructions)?
