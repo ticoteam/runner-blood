@@ -190,14 +190,14 @@ def claim_sequence(hub, harness, settings):
     hub.handle = handle
 
 
-def session_feature(hub):
+def session_feature(hub, **features):
     path = hub.root / "runner.json"
     path.write_text(json.dumps({**json.loads(path.read_text()), "synthetic": {"follow": True}}))
     previous = hub.handle
 
     def handle(path, data, key):
         if path == f"runners/desired?kind={integration.KIND}":
-            return 200, {"version": "0.5.4", "features": {"run_session": True}}
+            return 200, {"version": "0.5.4", "features": {"run_session": True, **features}}
         return previous(path, data, key)
 
     hub.handle = handle
@@ -602,14 +602,20 @@ def fork_session(harness):
         print("PASS", harness, "fork leaves parent intact and unknown parents are refused", flush=True)
 
 
-def source_session():
+def source_session(enabled):
     with integration.fixture(["source request"]) as hub:
         cfg = {"harness": "pi", "fallback": {"harness": "codex", "model": "substitute", "reasoning_effort": "high"}}
         settings = {"a1": {"job_id": "j1", "config": cfg, "bot_session_epoch": 3}}
         claim_sequence(hub, "pi", settings)
+        session_feature(hub, source_continue=enabled)
         integration.run(hub)
         limited = hub.completions["a1"]
         assert limited["outcome"] == "failed" and limited.get("limited"), limited
+        if not enabled:
+            assert "source_continuation" not in limited
+            with sqlite3.connect(hub.root / "runner.sqlite") as db:
+                assert not list(db.execute("SELECT 1 FROM sessions WHERE conversation='source:j1'"))
+            return
         source = limited["source_continuation"]
         assert source == {"thread_id": session, "runtime": "codex", "harness": "codex", "model": "substitute",
                           "reasoning_effort": "high", "profile": "", "epoch": ["", 3]}
@@ -639,4 +645,5 @@ def source_session():
 
 fork_session("codex")
 fork_session("claude-code")
-source_session()
+source_session(False)
+source_session(True)

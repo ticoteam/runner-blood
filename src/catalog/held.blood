@@ -78,7 +78,7 @@ priv fn provider_prompt(db: runner.storage.Db, enriched: std.json.Value, t: Turn
 priv fn held_result(t: Turn) -> str {
     let held = held_primary(t.attempt)
     let fragment = if held { ",\"primary_held\":true" } else { "" }
-    if !held && t.fallback_reason == "limit" && t.outcome == "failed" { fragment.push(",\"limited\":true") }
+    if (!held || t.admitted) && t.fallback_reason == "limit" && t.outcome == "failed" { fragment.push(",\"limited\":true") }
     if held && !t.admitted && t.outcome == "failed" && t.text.contains("login held") { fragment.push(",\"limited\":true") }
     if t.admitted && !t.tried.is_empty() && t.conversation.contains("#side:") {
         let host = if t.provider.harness == "claude-code" { "claude" } else { t.provider.harness.clone() }

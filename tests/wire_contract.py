@@ -278,6 +278,8 @@ class Turn:
             require(self.stages().count("codex retry") == 1 and self.retries == ["Model overloaded, retrying (1/5)"],
                     "missing capacity retry")
             require(self.receipt["timings"]["phases"]["finished"] >= 1999, "busy retry delay")
+            require(self.receipt["session"] == {"kind": "new", "why": "none_saved", "detail": None},
+                    "internal retry changed initial session report")
             require(not {"continues", "limited", "fallback", "failure"}.intersection(self.receipt),
                     "stale capacity state")
         if self.case == "named" or self.case.startswith("lazy"):
@@ -344,6 +346,7 @@ class API(BaseHTTPRequestHandler):
                 status, body = 200, {"version": "0.5.4", "features": {
                     "usage_requests": True, "usage_cache_writes": True,
                     "run_failure": True, "load_snapshot": True, "run_timings": True,
+                    "run_session": turn.case == "busy-once",
                     "run_timings_turn": turn.case != "named", "limit_resets_at": True}}
             else:
                 status, body = 404, {}

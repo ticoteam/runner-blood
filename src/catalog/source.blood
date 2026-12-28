@@ -155,16 +155,16 @@ priv fn source_allowed(db: runner.storage.Db, a: std.json.Value, previous: str, 
 
 priv fn save_source(db: runner.storage.Db, t: Turn) -> str
     needs { runner.storage.SQLite } fails { runner.storage.Error } {
-    if t.fallback_reason != "limit" || !t.admitted || !t.provider.confirmed || t.lease.lost || t.lease.stopped ||
+    if !flag(t.reporting.features, "source_continue") || t.outcome != "failed" ||
+        (t.fallback_reason != "limit" && !t.continues) || !t.admitted || !t.provider.confirmed || t.lease.lost || t.lease.stopped ||
         !t.voice.call.is_empty() || ephemeral(t.attempt) || !identifier(t.provider.session_id) { return "" }
     let scope = source_scope(t.attempt)
     if scope.is_empty() { return "" }
     let pinned = field(t.attempt, "source_continuation").is_object()
     if !pinned {
         if t.tried.is_empty() || !t.conversation.contains("#side:") { return "" }
-        if !t.tools_ran && t.deltas.is_empty() && t.provider.state.reply.is_empty() { return "" }
-        let lower_error = t.text.replace("Capacity", "capacity")
-        if lower_error.contains("capacity") || lower_error.contains("overloaded") { return "" }
+        if !t.tools_ran && !t.acted { return "" }
+        if !t.continues && busy_model(t.failure) { return "" }
     }
     let thread = t.provider.session_id.clone()
     let host = t.provider.harness.clone()
@@ -180,5 +180,5 @@ priv fn save_source(db: runner.storage.Db, t: Turn) -> str
         let _ = db.repo_rules(source_binding(t.attempt, t.bot), .Some(source.clone()))?
         db.save_session(t.bot, scope, host, thread)?
     }
-    ",\"limited\":true,\"source_continuation\":$source"
+    ",\"source_continuation\":$source"
 }
