@@ -1,4 +1,5 @@
 """Exercise native goal commands and cross-turn decisions with loopback peers."""
+from threading import Event
 
 GOAL = {"id": "release", "status": "active", "updated_at": "revision-1", "objective": "release-window"}
 
@@ -95,10 +96,21 @@ def controlled(integration, claim, codes, outcome):
         claim(hub, "codex", {"a1": attempt})
         previous = hub.handle
         checks = []
+        running = Event()
 
         def handle(path, data, key):
+            if path == "attempts/a1/events":
+                result = previous(path, data, key)
+                if any(row["kind"] == "status" and row["payload"].get("turn_id") == "waiting"
+                       and row["payload"].get("state") == "active" for row in data["events"]):
+                    running.set()
+                return result
             if path == "attempts/a1/goal":
                 assert not data and not key
+                # A cold peer may still be initializing when the first GET
+                # arrives. Wait for its actual turn to reach the hub.
+                assert running.wait(1.8), len(stages(hub))
+                assert len(checks) < len(codes), (len(checks), len(codes))
                 code = codes[len(checks)]
                 checks.append(code)
                 return code, {"goal": {**GOAL, "updated_at": "superseded"}}
@@ -108,7 +120,8 @@ def controlled(integration, claim, codes, outcome):
         hub.handle = handle
         integration.run(hub)
         assert checks == codes and hub.completions["a1"]["outcome"] == outcome
-        assert stages(hub) == ["spawn", "new", GOAL["objective"], "poll"]
+        observed = stages(hub)
+        assert running.is_set() and observed == ["spawn", "new", GOAL["objective"], "poll"], len(observed)
         assert [goal["status"] for goal in records(hub)] == ["active"]
 
 

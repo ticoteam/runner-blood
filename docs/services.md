@@ -8,6 +8,9 @@
 | browser | Open up to eight profile sessions, expire at 15 minutes, handle form navigation, reject stale element IDs, mask synthetic fills and track clipboard occupancy | browser |
 | relay | Restrict gateway and tool routes, model separation, grant lifecycle, pause and resume, bounded replies, rate limit reset, redirects and truncated responses | relay |
 | exit | Consume one ticket per request, enforce simulated sharing and availability, browser port and public-address policy, model route and method checks | exits |
+| tunnel | Validate synthetic browser or model opens and consume each fixture ticket once | tunnels |
+| proxy | Track bot-specific proxy identities, overlapping user grants, shared access, watcher and claim behavior, and heartbeat expiry | proxy_leases |
+| model | Check request metadata, model upload budgets, provider header selection and transport results across retries | model_requests, model_transport |
 
 ## Boundaries
 
@@ -15,19 +18,61 @@ The MCP fixture accepts symbolic variable names in `variables` and placeholder t
 
 Browser profiles use two in-memory pages, `fixture://form` and `fixture://result`. Read returns ephemeral IDs used by fill, type and click. The `secret` field is a boolean stand-in. Copy and fill store no supplied text. The driver supports back, key input, scrolling and close. Browser launch, real DOM isolation, CDP, graphics, clipboard integration, browser queues, screenshots, downloads and uploads remain unverified.
 
-Relay calls consume chunk lengths and a synthetic status. They cannot receive or forward body bytes, headers or keys. Exit decisions use an injected address class. No proxy or tunnel exists. This tests the decision boundaries only. Real peer identity, IP classification, DNS, address pinning, TLS, request parsing, byte streaming, account policy, credential exchange and live network backpressure are unproved.
+Relay calls consume chunk lengths and a synthetic status. They cannot receive or forward body bytes, headers or keys. Exit decisions use an injected address class. The service driver models proxy and tunnel decisions in memory. Real peer identity, IP classification, DNS, address pinning, TLS, raw HTTP parsing, byte streaming, account policy, credential exchange and live network backpressure are unproved.
+
+## Exit decisions
+
+The `tunnel`, `proxy` and `model` operations are restricted to the service driver.
+Scheduler turns retain the smaller `exit` operation. All three new operations
+consume synthetic metadata in `meta`. They have no transport or credential
+store. URL strings in the result describe the selected route.
+
+* `tunnels` checks an open envelope, a bounded tunnel identifier, a 64-digit
+  hexadecimal placeholder and the default browser kind. The only accepted
+  nonempty destination is `fixture.invalid`. No ticket appears in the response.
+* `proxy_leases` checks overlapping temporary grants, persistent shared access,
+  denial for unrecognized peers under isolation, and the distinction between
+  a missing browser exit and an explicit null. A stale removal cannot stop a
+  replacement. A heartbeat leaves recently used proxies and named bots alone.
+  This does not demonstrate listener shutdown or operating system UID discovery.
+* `model_requests` supplies a fixed loopback authority, header names and
+  lengths. It checks both Claude message paths, the exact beta query, Codex
+  inference and compaction, and rejection of incompatible methods, duplicate
+  names, ambiguous framing, oversized requests and content encodings. Only
+  protocol names selected for the provider appear in the result.
+* `model_transport` exercises a 32 MiB per-request limit and an aggregate
+  256 MiB local upload budget rounded up to KiB. A simulated upload frees its
+  reservation before the reply. The fixture also caps pending requests at 64
+  per attempt and retains at most 256 attempts per driver process. A full
+  budget returns busy immediately. Waiting for a permit and the separate
+  remote budget remain unmeasured.
+* A complete provider response, including a 401, settles the attempt's
+  transport successfully. A truncated response or an offline refusal records
+  a failure. A token count cannot change an inference result. The most recent
+  settled inference or compaction wins over a late earlier result. Response
+  headers use short symbolic sample values. The 429 case checks the complete
+  set of permitted sample headers and four omitted names.
 
 Run `python3 tests/services.py <binary>` on the hosted worker. See the centralized run records for actual outcomes and failures.
 
 ## Per-bot MCP selection
 
-The `perbot` operation combines declared MCP tools with the run's grants. `held` contains symbolic variable names available for this run. The resolver checks authorization and transport support before deduplicating URL and variable pairs. If another declaration passes for the same pair, it suppresses the duplicate omission. The per-bot service test covers missing grants, unsupported transports and grants absent from the original declaration. This models selection only. No credentials are resolved and no MCP request is sent.
+The `perbot` operation combines declared MCP tools with the run's grants. `held` contains symbolic variable names available for this run. The resolver checks authorization and transport support before deduplicating URL and variable pairs. If another declaration passes for the same pair, it suppresses the duplicate omission. The per-bot service test covers missing grants, unsupported transports and grants absent from the original declaration. The same grants yield an additional SSE connection for Claude and an explicit transport omission for Codex. This models selection only. No credentials are resolved and no MCP request is sent.
 
 ## CDP framing and synthetic screen sessions
 
 The `cdp` operation has in-memory `call`, `bytes` and `close` verbs. Each call retains its wire ID for up to 120 seconds. The parser accepts NUL-separated fragments, delivers a known reply only once, skips events and unknown IDs, and drops a waiter on simulated send failure. At most 64 calls and one MiB of incomplete frame data are held. Methods are limited to two read requests and navigation to the two fixture pages. This is a bounded framing test without a browser transport.
 
-`screen` takes `configure`, `reserve`, `release`, `report` and `session` operations. It uses synthetic holder records, a shared display from 99 through 120 or a checked override, and distinct per-turn displays from 121 through 199. Only a boolean true control field chooses the simulated control endpoint. Other values select view. The scheduler accepts a screen configuration in `fixture_screen` on a heartbeat, reserves a display for a `fixture_turn_display` attempt, reports active displays when supported, and removes the reservation on settlement. The service tests cover the lock policy, overrides, readiness and capacity. The bridge test checks a reservation through a live synthetic turn and its release during a drain. No real display, window manager, input device, VNC client, WebSocket, desktop image or host process participates.
+`screen` takes `lock`, `configure`, `reserve`, `release`, `report` and `session` operations. It uses synthetic holder records, a shared display from 99 through 120 or a checked override, and distinct per-turn displays from 121 through 199. Only a boolean true control field chooses the simulated control endpoint. Other values select view. The scheduler accepts a screen configuration in `fixture_screen` on a heartbeat, reserves a display for a `fixture_turn_display` attempt, reports active displays when supported, and removes the reservation on settlement. The bridge test checks a reservation through a live synthetic turn and its release during a drain. No real display, window manager, input device, VNC client, WebSocket, desktop image or host process participates.
+
+`screen_policy` checks environment precedence, explicit settings and cloud
+defaults. Unsupported hubs and disabled screens omit readiness. An enabled
+screen reports platform, missing tools, startup failure or a missing view
+or control endpoint in that order. A busy display identifies the holder only
+when the fixture supplies a live PID. `screen_sessions` exercises capacity,
+hub compatibility, main display fallback and URL construction for the two
+fixture origins. A live push changes polling from 10 to 20 seconds. Silence
+for 55 seconds or a stream drop restores the shorter interval.
 
 ## Burst recovery with the local Git fixture
 

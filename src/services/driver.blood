@@ -42,12 +42,21 @@ priv struct Event {
     display: str = ""
     turn_displays: str = ""
     displays_supported: bool = false
-    enabled: bool = false
+    enabled: std.json.Value = .Null
     available: bool = false
     holders: Vec<Holder> = []
     control: std.json.Value = .Null
     bot: str = ""
-    pushed: bool = false
+    pushed: std.json.Value = .Null
+    settings: std.json.Value = .Null
+    screen_env: str = ""
+    platform: str = "linux"
+    missing: Vec<str> = []
+    failure: str = ""
+    hub_screen: bool = true
+    view_up: bool = true
+    control_up: bool = true
+    meta: std.json.Value = .Null
 }
 
 pub struct World {
@@ -57,6 +66,9 @@ pub struct World {
     priv sessions: Vec<Session> = []
     priv leases: Vec<Grant> = []
     priv tickets: Set<str> = []
+    priv proxies: Vec<Proxy> = []
+    priv proxy_serial: u64 = 0
+    priv models: Vec<ModelState> = []
 }
 
 pub fn empty() -> World { World {} }
@@ -66,7 +78,8 @@ pub fn empty() -> World { World {} }
 pub fn scoped(mut w: World, raw: str, id: str, harness: str, now: u64) -> bool {
     let event = std.json.decode<Event>(raw) catch { _ => return false }
     if !safe_identifier(id) { return false }
-    if event.op == "cdp" || event.op == "screen" { return false }
+    if event.op == "cdp" || event.op == "screen" || event.op == "proxy" ||
+        event.op == "tunnel" || event.op == "model" { return false }
     event.now_ms = now
     event.runtime = if harness == "claude-code" { "claude" } else { harness.clone() }
     event.attempt = id.clone()
@@ -110,8 +123,11 @@ priv fn step(mut w: World, e: Event) -> str {
     if e.op == "mcp" { return mcp(e) }
     if e.op == "perbot" { return perbot(e) }
     if e.op == "cdp" { return pipe_step(mut w.cdp, e, w.now) }
-    if e.op == "screen" { return screen(mut w.displays, e) }
+    if e.op == "screen" { return screen(mut w.displays, e, w.now) }
     if e.op == "browser" { return browser(mut w, e) }
+    if e.op == "proxy" { return proxy_step(mut w, e) }
+    if e.op == "tunnel" { return open_tunnel(mut w, e) }
+    if e.op == "model" { return model_step(mut w, e) }
     if e.op == "exit" { return simulated_exit(mut w, e) }
     if e.op == "relay" { return relay(mut w, e) }
     if e.op == "status" {

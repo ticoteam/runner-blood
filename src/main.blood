@@ -102,7 +102,11 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.isolati
             return usage_error("expected a repository or path and optional --task TASK")
         }
         let report = worktree_cli(arg(args, 1), repo, task)
-        return if output(report) && (field(json(report), "error") is .Null) { 0 } else { 1 }
+        if !output(report) { return 1 }
+        let refusal = field(json(report), "error")
+        if refusal is .Null { return 0 }
+        if string(refusal, "code") == "worktree_limit" && identifier(string(field(refusal, "wait"), "id")) { return 3 }
+        return 1
     }
     if command == "bench" {
         let turns = std.num.parse_u64(arg(args, 1)) ?? 0

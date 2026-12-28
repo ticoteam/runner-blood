@@ -48,7 +48,10 @@ priv fn perbot(e: Event) -> str {
             continue
         }
         if configured(item, e.runtime, pass.variables, service) is .None {
-            missing.push(Omission { connection, reason: "$service: MCP server not passed. Unsupported transport or headers" })
+            let why = if lower(item.mcp.transport) == "sse" && e.runtime == "codex" {
+                "Codex cannot use it over SSE"
+            } else { "Unsupported transport or headers" }
+            missing.push(Omission { connection, reason: "$service: MCP server not passed. $why" })
             continue
         }
         if accepted.insert(connection) { pass.tools.push(item) }

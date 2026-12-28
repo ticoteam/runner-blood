@@ -1,0 +1,118 @@
+namespace runner.services
+
+// A tunnel open is only an envelope. No host lookup or connection is made.
+priv fn tunnel_identifier(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    let bytes: [u8] = id
+    for c in bytes {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { continue }
+        if c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+priv fn fixture_ticket(value: str) -> bool {
+    if value.len() != 64 { return false }
+    let bytes: [u8] = value
+    for c in bytes {
+        if (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || (c >= '0' && c <= '9') { continue }
+        return false
+    }
+    true
+}
+
+priv fn open_tunnel(mut w: World, e: Event) -> str {
+    let raw = e.meta.clone()
+    let op = (raw.get("op") ?? .Null).as_str() ?? ""
+    let id = (raw.get("id") ?? .Null).as_str() ?? ""
+    let kind = (raw.get("kind") ?? .Str("browser")).as_str() ?? ""
+    let ticket = (raw.get("ticket") ?? .Null).as_str() ?? ""
+    if op != "open" || !tunnel_identifier(id) || !fixture_ticket(ticket) ||
+        (kind != "model" && kind != "browser") { return rejected("bad_open", 400) }
+    let host = (raw.get("host") ?? .Null).as_str() ?? ""
+    if !host.is_empty() && host != "fixture.invalid" { return rejected("nonfixture_host", 400) }
+    let port = (raw.get("port") ?? .Null).as_u64() ?? 0
+    if port > 65535 { port = 0 }
+    if !w.tickets.insert(ticket.clone()) { return rejected("ticket_used", 409) }
+    "{\"status\":200,\"id\":\"$id\",\"kind\":\"$kind\",\"host\":\"$host\",\"port\":$port}"
+}
+
+priv struct ProxyLease {
+    owner: str
+    uid: u64
+}
+
+priv struct Proxy {
+    bot: str
+    generation: u64
+    used: u64
+    shared: Set<u64> = []
+    borrowed: Vec<ProxyLease> = []
+}
+
+priv fn proxy_access(mut proxy: Proxy, e: Event) -> str {
+    let uid = (e.meta.get("uid") ?? .Null).as_u64() ?? 4294967296
+    if e.verb == "admits" {
+        let allowed = !e.isolated || proxy.shared.contains(uid)
+        for user in proxy.borrowed { if user.uid == uid { allowed = true } }
+        return "{\"status\":200,\"allowed\":$allowed}"
+    }
+    if !safe_identifier(e.attempt) { return rejected("missing_attempt", 400) }
+    if e.verb == "release" {
+        let i: u64 = 0
+        while i < proxy.borrowed.len() {
+            if proxy.borrowed[i].owner == e.attempt { let _ = proxy.borrowed.try_remove(i) }
+            else { i += 1 }
+        }
+    } else if uid > 4294967295 {
+        return rejected("invalid_uid", 400)
+    } else if e.verb == "always" {
+        let _ = proxy.shared.insert(uid)
+    } else if e.verb == "allow" {
+        if !proxy.shared.contains(uid) { proxy.borrowed.push(ProxyLease { owner: e.attempt.clone(), uid }) }
+    } else { return rejected("invalid_verb", 400) }
+    "{\"status\":200}"
+}
+
+priv fn proxy_step(mut w: World, e: Event) -> str {
+    if e.verb == "keep" {
+        let asked = (e.meta.get("asked_ms") ?? .Null).as_u64() ?? 0
+        let i: u64 = 0
+        while i < w.proxies.len() {
+            if w.proxies[i].used < asked && !e.held.contains(w.proxies[i].bot) { let _ = w.proxies.try_remove(i) }
+            else { i += 1 }
+        }
+        return "{\"status\":200}"
+    }
+    if !safe_identifier(e.bot) { return rejected("missing_bot", 400) }
+    let slot = w.proxies.len()
+    for i in 0..w.proxies.len() {
+        if w.proxies[i].bot == e.bot { slot = i; break }
+    }
+    let exists = slot < w.proxies.len()
+    if e.verb == "turn" {
+        // A watcher omits the field. A claim explicitly names the exit or clears it.
+        if e.meta.get("browser_exit") is .Some(exit) {
+            if !exit.is_object() {
+                if exists { let _ = w.proxies.try_remove(slot) }
+                return "{\"status\":200,\"active\":false}"
+            }
+            if !exists {
+                w.proxy_serial += 1
+                w.proxies.push(Proxy { bot: e.bot.clone(), generation: w.proxy_serial, used: w.now })
+            }
+            w.proxies[slot].used = w.now
+        } else if !exists {
+            return "{\"status\":200,\"active\":false}"
+        }
+        let generation = w.proxies[slot].generation
+        return "{\"status\":200,\"active\":true,\"generation\":$generation}"
+    }
+    if !exists { return rejected("missing_proxy", 404) }
+    if e.verb == "drop" {
+        let current = w.proxies[slot].generation == e.wire_id
+        if current { let _ = w.proxies.try_remove(slot) }
+        return "{\"status\":200,\"removed\":$current}"
+    }
+    proxy_access(mut w.proxies[slot], e)
+}

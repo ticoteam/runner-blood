@@ -82,7 +82,8 @@ priv fn observed_checkout(row: std.json.Value, name: str, task: str) -> std.json
 priv fn worktree_observation(row: std.json.Value, name: str, task: str, error: str) -> str
     needs { std.sys.Fs, std.sys.Process } {
     let report = observed_checkout(row, name, task)
-    if !error.is_empty() && field(report, "error").is_null() {
+    let named = error.contains("Restore path already exists and is not a worktree; ")
+    if !error.is_empty() && (field(report, "error").is_null() || named) {
         report = command_row(report, "error", .Str(error.clone()))
     }
     command_row(report, "link_id", field(row, "id")).encode()
@@ -132,7 +133,7 @@ priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value, mu
         previous.failures = std.num.min<u64>(8, previous.failures + 1)
         previous.until_us = Local.elapsed_us() + worktree_wait(previous.failures)
         previous.problem = "Worktree action failed; history kept"
-        if detail == "Restore path already exists and is not a worktree" || detail == "destination already exists" {
+        if detail.starts_with("Restore path already exists and is not a worktree") || detail == "destination already exists" {
             previous.problem.push(". $detail")
         }
         return worktree_observation(row, name, task, previous.problem)
@@ -238,22 +239,34 @@ priv fn worktree_cli(action: str, repo: str, task: str) -> str
     let name = string(turn, "repo")
     let path = runner.worktrees.turn_path(name, lane)
     let root = std.sys.Fs.resolve(".") catch { _ => return refused }
-    if !identifier(canonical) || path.is_empty() { return refused }
+    if !identifier(canonical) || path.is_empty() {
+        return "{\"error\":{\"detail\":\"Task worktrees need a bot run and a task; use --task when this run has no current task\"}}"
+    }
     if action == "attach" {
         if repo != path && repo != "$root/$path" { return refused }
     } else if repo != name { return refused }
     if !task.is_empty() {
-        if !identifier(task) { return refused }
-        let lookup = registration_request(port, "tasks/$task", "", "", fast)
-        if !success(lookup) || string(field(lookup.body, "task"), "id") != canonical { return refused }
+        let uuid = runner.worktrees.canonical_uuid(task)
+        if !uuid.is_empty() {
+            if uuid != canonical { return refused }
+        } else {
+            let short = runner.worktrees.lookup_id(task)
+            if short.is_empty() { return refused }
+            let lookup = registration_request(port, "tasks/$short", "", "", fast)
+            if !success(lookup) { return runner.worktrees.registration_error(lookup.status, lookup.body, "", "task lookup failed") }
+            if string(field(lookup.body, "task"), "id") != canonical { return refused }
+        }
     }
     let inventory = registration_request(port, "runners/me/repositories", "", "", fast)
-    if !success(inventory) || !flag(inventory.body, "configured") { return refused }
+    if !success(inventory) { return runner.worktrees.registration_error(inventory.status, inventory.body, "", "repository lookup failed") }
+    if !flag(inventory.body, "configured") { return refused }
     let mode = ""
-    for candidate in rows(field(inventory.body, "repositories")) {
+    let repositories = rows(field(inventory.body, "repositories"))
+    for candidate in repositories {
         if string(candidate, "full_name") != name { continue }
-        if !mode.is_empty() || string(candidate, "access") != "write" ||
-            string(candidate, "default_branch") != "main" { return refused }
+        if !mode.is_empty() { return refused }
+        if string(candidate, "access") != "write" { break }
+        if string(candidate, "default_branch") != "main" { return refused }
         if !field(candidate, "setup_command").is_null() && !field(candidate, "setup_command").is_str() { return refused }
         let command = string(candidate, "setup_command")
         if command.is_empty() { mode = "none" }
@@ -261,12 +274,15 @@ priv fn worktree_cli(action: str, repo: str, task: str) -> str
         else if command == "exit 3" { mode = "fail" }
         else { return refused }
     }
-    if mode.is_empty() { return refused }
+    if mode.is_empty() {
+        let why = std.json.encode(runner.worktrees.writable_denial(name, repositories))
+        return "{\"error\":{\"detail\":$why}}"
+    }
     let record: std.json.Value = .Null
     let attached = ""
     if action == "setup" {
         let listing = registration_request(port, "tasks/$canonical/links", "", "", fast)
-        if !success(listing) { return refused }
+        if !success(listing) { return runner.worktrees.registration_error(listing.status, listing.body, "", "link lookup failed") }
         for entry in rows(field(listing.body, "links")) {
             if string(entry, "kind") != "worktree" || string(entry, "path") != path ||
                 string(entry, "repo") != name { continue }
@@ -282,8 +298,10 @@ priv fn worktree_cli(action: str, repo: str, task: str) -> str
             endpoint.push("/attach")
             body = "{\"path\":\"$path\",\"repo\":\"$name\",\"branch\":\"$attached\"}"
         }
-        let answer = registration_request(port, endpoint, body, "", fast)
-        if !success(answer) { return refused }
+        let stamp = std.time.wall_ns()
+        let operation = std.enc.hex_32(std.crypto.sha256("$endpoint:$stamp:$body"))
+        let answer = registration_request(port, endpoint, body, operation, fast)
+        if !success(answer) { return runner.worktrees.registration_error(answer.status, answer.body, operation, "registration failed") }
         record = answer.body.clone()
     }
     let link = if action == "setup" { string(record, "id") } else { string(record, "link_id") }
@@ -322,7 +340,7 @@ priv fn worktree_cli(action: str, repo: str, task: str) -> str
             let runs = number(row, "setup_runs", 0)
             let key = std.enc.hex_32(std.crypto.sha256("$binding:$runs:$body"))
             let sent = registration_request(port, "tasks/$canonical/links/$link", body, key, fast)
-            if !success(sent) { return "{\"error\":{\"detail\":\"worktree update not acknowledged\"}}" }
+            if !success(sent) { return runner.worktrees.registration_error(sent.status, sent.body, key, "worktree update not acknowledged") }
             if !string(row, "pending_for").is_empty() {
                 row = json(runner.worktrees.acknowledge(name, lane, binding, encoded))
                 if string(row, "checkout_state") != next { return refused }

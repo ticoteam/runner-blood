@@ -28,7 +28,7 @@ def git(path, *args):
     ).stdout.strip()
 
 
-def invoke(root, action, task="task-1", *, name=NAME, refused=False):
+def invoke(root, action, task="task-1", *, name=NAME, refused=False, waiting=False):
     # Inherited Git settings must have no effect on a runner-owned command.
     env = dict(ENV, GIT_DIR="not-a-repository", GIT_WORK_TREE="unrelated")
     args = [RUNNER, "worktree", action, name]
@@ -39,8 +39,8 @@ def invoke(root, action, task="task-1", *, name=NAME, refused=False):
         capture_output=True, text=True, timeout=30,
     )
     row = json.loads(result.stdout)
-    assert result.returncode == int(refused), (action, result.returncode, row.get("error"))
-    assert ("error" in row) == refused, action
+    assert result.returncode == (3 if waiting else int(refused)), (action, result.returncode, row.get("error"))
+    assert ("error" in row) == (refused or waiting), action
     return row
 
 
@@ -227,6 +227,84 @@ def registration():
         assert not (root / "tasks/t15/setup-ran").exists()
         retried = invoke(root, "setup", None)
         assert retried["setup_runs"] == 2 and retried["checkout_state"] == "ready"
+
+
+def registration_errors():
+    from integration import API, fixture
+
+    class FailureAPI(API):
+        def do_PATCH(self):
+            keys.append(self.headers.get("Idempotency-Key"))
+            if drop:
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.close_connection = True
+                return
+            super().do_GET()
+
+    with fixture() as hub:
+        hub.RequestHandlerClass = FailureAPI
+        root = hub.root
+        invoke(root, "sync")
+        config = root / "runner.json"
+        task = "02dcaa7f-bb5a-40da-9ce4-c110f2b4ab47"
+        turn = dict(repo=NAME, lane="t7", fast_retries=True)
+        repo = dict(full_name=NAME, access="read", default_branch="main")
+        seen, keys = [], []
+        drop = False
+
+        def configure():
+            config.write_text(json.dumps(dict(json.loads(config.read_text()), synthetic={"worktree_turn": turn})))
+
+        def handle(route, data, key):
+            seen.append(route)
+            if route == "tasks/%237":
+                return 200, {"task": {"id": task}}
+            if route == "runners/me/repositories":
+                return 200, dict(configured=True, repositories=[repo])
+            if route == f"tasks/{task}/worktrees":
+                return post
+            if route == f"tasks/{task}/links/link-7":
+                return patch
+            return 400, {}
+
+        hub.handle = handle
+        configure()
+        missing = invoke(root, "add", None, refused=True)["error"]
+        assert missing["detail"].startswith("Task worktrees need a bot run and a task") and not seen
+        turn["task_id"] = task
+        configure()
+        denial = invoke(root, "add", task.upper(), refused=True)["error"]
+        assert seen == ["runners/me/repositories"]
+        assert denial["detail"] == f"This bot needs write access to this repository: Tico lists {NAME} as read-only for this run (writable here: none)"
+        repo["access"] = "write"
+        post = 409, {"error": dict(code="worktree_limit", detail="All worktree slots are in use",
+                                   retryable=False, wait={"id": "wait-1", "hidden": "synthetic-private"})}
+        wait = invoke(root, "add", "#7", waiting=True)["error"]
+        assert seen[1] == "tasks/%237"
+        assert wait == dict(status=409, code="worktree_limit", detail="All worktree slots are in use",
+                            retryable=False, wait={"id": "wait-1"})
+        post = 404, {"detail": "Not Found"}
+        assert invoke(root, "add", None, refused=True)["error"]["detail"] == "The server is too old for task worktrees; update Tico"
+        post = 404, {"error": {"code": "not_found", "detail": "Task not found"}}
+        assert invoke(root, "add", None, refused=True)["error"] == dict(
+            code="not_found", detail="Task not found", status=404, retryable=False)
+        post = 409, {"error": dict(code="conflict", detail="synthetic-private", token="synthetic-private")}
+        assert "synthetic-private" not in json.dumps(invoke(root, "add", None, refused=True))
+        post = 200, dict(link_id="link-7", branch="tico/added", path="tasks/t7/fixture__project", repo=NAME,
+                         state="pending", checkout_state="queued", setup_pending=True)
+        patch = 503, {"error": dict(code="unavailable", detail="Tico is busy; try again")}
+        busy = invoke(root, "add", None, refused=True)["error"]
+        assert busy == dict(code="unavailable", detail="Tico is busy; try again", status=503, retryable=True)
+        assert len(keys) == 4 and len(set(keys)) == 1
+        drop = True
+        lost = invoke(root, "add", None, refused=True)["error"]
+        assert lost["code"] == "unavailable" and lost["retryable"] and lost["operation_id"] == keys[0]
+        assert len(keys) == 8 and len(set(keys)) == 1
+        drop = False
+        patch = 404, {"error": dict(code="not_found", detail="Worktree not found")}
+        deleted = invoke(root, "add", None, refused=True)["error"]
+        assert deleted["code"] == "not_found" and deleted["detail"] == "Worktree not found"
+        assert len(keys) == 9 and not (root / "tasks/t7/fixture__project").exists()
 
 
 def reporting():
@@ -432,10 +510,16 @@ def action_backoff():
         invoke(hub.root, "cleanup", "archived")
         occupied = hub.root / archived["path"]
         occupied.mkdir()
+        unrelated = hub.root / invoke(hub.root, "add", "blocked")["path"]
+        invoke(hub.root, "cleanup", "blocked")
+        unrelated.mkdir()
+        git(unrelated, "init", "--quiet", "--template=", "--initial-branch=independent")
+        (unrelated / "draft").write_text("keep me")
         parked.mkdir()
         lock = hub.root / current["expected_base"] / ".git/refs/heads/main.lock"
         removal = dict(id="remove", owner="bot:fixture", repo=NAME, path=current["path"], task_id="current")
         restore = dict(id="restore", owner="bot:fixture", repo=NAME, path=archived["path"], task_id="archived")
+        blocked = dict(restore, id="blocked", task_id="blocked", path="tasks/blocked/fixture__project")
         signals = [threading.Event() for _ in range(7)]
         stage = 0
         normal = hub.handle
@@ -453,14 +537,17 @@ def action_backoff():
             if route == "runners/me/worktrees":
                 signals[stage].set()
                 stage += 1
-                return 200, {"worktrees": [removal, restore]}
+                return 200, {"worktrees": [removal, restore, blocked]}
             status, response = normal(route, data, key)
             if route == "runners/assignments":
                 response[0]["fixture_repository"] = NAME
             if route != "runners/heartbeat":
                 return status, response
             if stage:
-                attempt, remembered = data["worktrees"]
+                attempt, remembered, named = data["worktrees"]
+                assert named["error"] == ("Worktree action failed; history kept. Restore path already exists "
+                                          "and is not a worktree; it holds another Git checkout; left as it is")
+                assert (unrelated / "draft").read_text() == "keep me"
                 if stage in (1, 2):
                     assert "destination already exists" in attempt["error"]
                 if stage in (3, 4):
@@ -505,6 +592,7 @@ def action_backoff():
             response["worktree_actions"] = [action] if stage < 6 else []
             if stage == 0:
                 response["worktree_actions"].append(dict(link_id="restore", action="restore"))
+                response["worktree_actions"].append(dict(link_id="blocked", action="restore"))
             return status, response
 
         hub.handle = handle
@@ -1241,6 +1329,8 @@ if __name__ == "__main__":
     print("PASS reporting")
     registration()
     print("PASS registration")
+    registration_errors()
+    print("PASS registration_errors")
     action_backoff()
     print("PASS action_backoff")
     live_removal()

@@ -8,6 +8,7 @@ priv struct Holder {
     owner: u64 = 0
     live: bool = false
     listening: bool = false
+    name: str = ""
 }
 
 priv struct Reservation {
@@ -24,6 +25,57 @@ priv struct Displays {
     main: u64 = 0
     holders: Vec<Holder> = []
     active: Vec<Reservation> = []
+    reason: str = ""
+    live: bool = false
+    heard: u64 = 0
+}
+
+priv struct ScreenLock {
+    on: bool
+    source: str
+}
+
+priv fn affirmative(text: str) -> bool {
+    let words: Vec<str> = ["1", "true", "yes", "on"]
+    words.contains(lower(text.trim()))
+}
+
+priv fn screen_lock(e: Event) -> ScreenLock {
+    if !e.screen_env.trim().is_empty() {
+        return ScreenLock { on: affirmative(e.screen_env), source: "TICO_SCREEN" }
+    }
+    let configured = e.settings.get("screen")
+    if configured.is_none() && e.enabled.is_null() && e.cloud {
+        return ScreenLock { on: true, source: "cloud machine" }
+    }
+    let v = configured ?? e.enabled.clone()
+    let on = (v is .Bool(true)) || v.as_u64() == .Some(1)
+    if v is .Str(word) { on = affirmative(word) }
+    ScreenLock { on, source: "runner config" }
+}
+
+priv fn not_ready(e: Event) -> str {
+    if e.platform != "linux" { return "Linux only for now" }
+    if !e.missing.is_empty() {
+        let tools = std.text.join(e.missing, ", ")
+        return "Missing $tools"
+    }
+    if !e.failure.is_empty() { return e.failure.clone() }
+    if !e.available || !e.control_up || !e.view_up { return "VNC is not running" }
+    ""
+}
+
+priv fn conflict(d: Displays, n: u64) -> str {
+    let who = ""
+    for h in d.holders {
+        if h.number != n || !h.live || h.owner == 0 { continue }
+        let pid = h.owner
+        who = " (pid $pid)"
+        let name = h.name.trim()
+        if safe_identifier(name) && name.len() <= 15 { who = " ($name, pid $pid)" }
+        break
+    }
+    "Display :$n is in use by another X server$who. Stop it or set TICO_SCREEN_DISPLAY to a free display."
 }
 
 priv fn display_number(value: str) -> Option<u64> {
@@ -47,24 +99,35 @@ priv fn occupied(d: Displays, number: u64) -> bool {
 }
 
 priv fn configure(mut d: Displays, e: Event) -> str {
-    d.configured = true
+    let lock = screen_lock(e)
+    d.configured = lock.on && e.hub_screen
     d.ready = false
     d.supported = e.displays_supported
     d.holders = e.holders.clone()
     let off: Vec<str> = ["0", "no", "false", "off"]
     d.turns = !off.contains(lower(e.turn_displays.trim()))
-    if !e.enabled || !e.available {
+    d.reason = not_ready(e)
+    if !lock.on || !d.reason.is_empty() {
         d.active.clear()
         return "{\"status\":200,\"available\":false}"
     }
     let n: u64 = 99
     if !e.display.trim().is_empty() {
-        let .Some(requested) = display_number(e.display) else { return rejected("invalid_display", 400) }
-        if occupied(d, requested) { return rejected("display_in_use", 409) }
+        let .Some(requested) = display_number(e.display) else {
+            d.reason = "TICO_SCREEN_DISPLAY is not a display: write a colon and a number, like :101"
+            return rejected("invalid_display", 400)
+        }
+        if occupied(d, requested) {
+            d.reason = conflict(d, requested)
+            return rejected("display_in_use", 409)
+        }
         n = requested
     } else {
         while n <= 120 && occupied(d, n) { n += 1 }
-        if n > 120 { return rejected("displays_exhausted", 409) }
+        if n > 120 {
+            d.reason = "Displays :99 to :120 are all in use by other X servers. Stop one or set TICO_SCREEN_DISPLAY to a free display."
+            return rejected("displays_exhausted", 409)
+        }
     }
     d.main = n
     d.ready = true
@@ -93,7 +156,10 @@ priv fn release_display(mut d: Displays, id: str) {
 
 priv fn display_report(d: Displays) -> str {
     if !d.configured { return "null" }
-    if !d.ready { return "{\"available\":false}" }
+    if !d.ready {
+        let why = std.json.encode(d.reason)
+        return "{\"available\":false,\"reason\":$why}"
+    }
     let extra = ""
     if d.supported && !d.active.is_empty() {
         let shown: Vec<str> = []
@@ -108,7 +174,13 @@ priv fn display_report(d: Displays) -> str {
     "{\"available\":true,\"width\":1440,\"height\":900$extra}"
 }
 
-priv fn screen(mut d: Displays, e: Event) -> str {
+priv fn screen(mut d: Displays, e: Event, now: u64) -> str {
+    if e.verb == "lock" {
+        let lock = screen_lock(e)
+        let source = lock.source.clone()
+        let on = lock.on
+        return "{\"on\":$on,\"source\":\"$source\"}"
+    }
     if e.verb == "configure" { return configure(mut d, e) }
     if e.verb == "report" { return display_report(d) }
     if !d.ready { return rejected("screen_unavailable", 503) }
@@ -126,8 +198,23 @@ priv fn screen(mut d: Displays, e: Event) -> str {
     for t in d.active { if t.number == n && t.bot == e.bot { found = true } }
     if !found { return rejected("display_unavailable", 404) }
     let endpoint = if e.control is .Bool(true) { "control" } else { "view" }
-    let poll: u64 = if e.pushed { 20 } else { 10 }
-    "{\"status\":200,\"display\":\":$n\",\"endpoint\":\"$endpoint\",\"poll_seconds\":$poll}"
+    if e.pushed is .Bool(live) {
+        d.live = live
+        d.heard = now
+    }
+    let poll: u64 = if d.live && now - d.heard < 55000 { 20 } else { 10 }
+    let extra = ""
+    if !e.session.is_empty() {
+        if !safe_identifier(e.session) { return rejected("invalid_session", 400) }
+        let base = if e.url == "https://fixture.invalid" || e.url == "https://fixture.invalid/" {
+            "wss://fixture.invalid"
+        } else if e.url == "http://127.0.0.1:8000/" || e.url == "http://127.0.0.1:8000" {
+            "ws://127.0.0.1:8000"
+        } else { return rejected("invalid_hub", 400) }
+        let id = e.session.clone()
+        extra = ",\"ws_url\":\"$base/api/v2/runners/me/screen/$id/ws\""
+    }
+    "{\"status\":200,\"display\":\":$n\",\"endpoint\":\"$endpoint\",\"poll_seconds\":$poll$extra}"
 }
 
 pub fn configure_screen(mut w: World, raw: str) -> bool {

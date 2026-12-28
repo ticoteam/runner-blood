@@ -1,0 +1,147 @@
+namespace runner.services
+
+// Synthetic HTTP metadata only. A pending request holds no body or credential.
+@derive(std.Json)
+priv struct ModelMeta {
+    version: str = "HTTP/1.1"
+    authority: str = ""
+    names: Vec<str> = []
+    connection: str = ""
+    head_bytes: u64 = 0
+    length_text: str = ""
+    body_bytes: u64 = 0
+    end_chunks: bool = false
+    refusal: str = ""
+    reply: Map<str, str> = []
+}
+
+priv struct PendingModel {
+    wire: u64
+    order: u64
+    kib: u64
+}
+
+priv struct ModelState {
+    attempt: str
+    serial: u64 = 0
+    settled: u64 = 0
+    failed: bool = false
+    pending: Vec<PendingModel> = []
+}
+
+priv fn protocol_names(runtime: str) -> Vec<str> {
+    if runtime == "claude" { return ["content-type", "accept", "anthropic-version", "anthropic-beta"] }
+    ["content-type", "accept", "openai-beta", "originator", "session_id", "conversation_id", "x-codex-turn-state"]
+}
+
+priv fn model_request(e: Event, meta: ModelMeta) -> Option<Vec<str>> {
+    if !model_route(e) || meta.version != "HTTP/1.1" || meta.head_bytes > 16384 { return .None }
+    if meta.authority != "127.0.0.1:123" || meta.body_bytes > 33554432 || meta.length_text.is_empty() { return .None }
+    let digits: [u8] = meta.length_text
+    for digit in digits { if digit < '0' || digit > '9' { return .None } }
+    if (std.num.parse_u64(meta.length_text) ?? 33554433) != meta.body_bytes { return .None }
+    let seen: Set<str> = []
+    let denied: Vec<str> = ["transfer-encoding", "content-encoding", "expect", "trailer", "upgrade"]
+    for raw in meta.names {
+        let key = lower(raw)
+        if !safe_identifier(key) || denied.contains(key) || !seen.insert(key.clone()) { return .None }
+        if key == "connection" {
+            let mode = lower(meta.connection)
+            if mode != "keep-alive" && mode != "close" { return .None }
+        }
+    }
+    if !seen.contains("host") || !seen.contains("content-length") { return .None }
+    let kept: Vec<str> = []
+    for name in protocol_names(e.runtime) {
+        if seen.contains(name) { kept.push(name.clone()) }
+    }
+    .Some(kept)
+}
+
+priv fn response_headers(meta: ModelMeta) -> str {
+    let names: Vec<str> = ["retry-after", "x-should-retry", "request-id", "x-request-id",
+                           "openai-request-id", "x-openai-request-id"]
+    let reply: Map<str, str> = []
+    for raw in meta.reply.keys_view() {
+        let key = lower(raw)
+        let value = meta.reply.lookup(raw) ?? ""
+        if !safe_identifier(key) || !safe_identifier(value) { continue }
+        if names.contains(key) || key.starts_with("x-codex-") || key.starts_with("anthropic-ratelimit-unified-") {
+            reply.insert(key, value)
+        }
+    }
+    std.json.encode(reply)
+}
+
+priv fn settle_model(mut state: ModelState, order: u64, failed: bool) {
+    // Count-token calls have no order. A late result cannot undo a retry.
+    if order <= state.settled { return }
+    state.settled = order
+    state.failed = failed
+}
+
+priv fn model_call(mut state: ModelState, e: Event, meta: ModelMeta, used: u64) -> str {
+    if e.verb == "state" {
+        let failed = state.failed
+        let count = state.pending.len()
+        return "{\"status\":200,\"transport_failed\":$failed,\"pending\":$count,\"budget_kib\":$used}"
+    }
+    if e.wire_id == 0 { return rejected("missing_wire_id", 400) }
+    let slot = state.pending.len()
+    for i in 0..state.pending.len() {
+        if state.pending[i].wire == e.wire_id { slot = i; break }
+    }
+    if e.verb == "open" {
+        if slot < state.pending.len() { return rejected("duplicate_request", 409) }
+        let .Some(kept) = model_request(e, meta) else { return rejected("model_exit_bad_request", 400) }
+        let order: u64 = 0
+        if !e.path.starts_with("/v1/messages/count_tokens") {
+            state.serial += 1
+            order = state.serial
+        }
+        let kib = (meta.body_bytes + 1023) / 1024
+        if used + kib > 262144 || state.pending.len() >= 64 {
+            settle_model(mut state, order, true)
+            return rejected("model_exit_busy", 502)
+        }
+        state.pending.push(PendingModel { wire: e.wire_id, order, kib })
+        let protocol = std.json.encode(kept)
+        let path = e.path.clone()
+        let host = if e.runtime == "claude" { "api.anthropic.com" } else { "chatgpt.com" }
+        return "{\"status\":200,\"upstream\":\"https://$host$path\",\"forward\":$protocol}"
+    }
+    if slot == state.pending.len() { return rejected("missing_request", 404) }
+    if e.verb == "uploaded" {
+        state.pending[slot].kib = 0
+        return "{\"status\":200}"
+    }
+    if e.verb != "finish" { return rejected("invalid_verb", 400) }
+    let order = state.pending[slot].order
+    let _ = state.pending.try_remove(slot)
+    let complete = meta.refusal.is_empty() && (meta.end_chunks || e.status == 204)
+    let fault = !complete && meta.refusal != "model_exit_redirect" && meta.refusal != "model_exit_bad_request"
+    settle_model(mut state, order, fault)
+    let failed = state.failed
+    let code: u64 = if meta.refusal.is_empty() { e.status } else { 502 }
+    let headers = if meta.refusal.is_empty() { response_headers(meta) } else { "{}" }
+    "{\"status\":$code,\"complete\":$complete,\"transport_failed\":$failed,\"headers\":$headers}"
+}
+
+priv fn model_step(mut w: World, e: Event) -> str {
+    if !safe_identifier(e.attempt) { return rejected("missing_attempt", 400) }
+    let meta = if e.meta.is_null() { ModelMeta {} } else {
+        std.json.decode<ModelMeta>(e.meta.encode()) catch { _ => return rejected("model_exit_bad_request", 400) }
+    }
+    let used: u64 = 0
+    let slot = w.models.len()
+    for i in 0..w.models.len() {
+        if w.models[i].attempt == e.attempt { slot = i }
+        for held in w.models[i].pending { used += held.kib }
+    }
+    if slot == w.models.len() {
+        if e.verb != "open" { return rejected("missing_attempt", 404) }
+        if w.models.len() >= 256 { return rejected("attempt_capacity", 409) }
+        w.models.push(ModelState { attempt: e.attempt.clone() })
+    }
+    model_call(mut w.models[slot], e, meta, used)
+}

@@ -132,6 +132,13 @@ priv fn backup(path: str, mut link: Link) needs { std.sys.Process } fails { Refu
 priv fn relocate(base: str, old: str, new: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
     if entry_exists(new)? {
         if old.starts_with("retired/") {
+            if std.sys.Fs.lstat(new)?.kind == .Dir {
+                if (try std.sys.Fs.lstat("$new/.git")) is .Ok(metadata) {
+                    if metadata.kind == .Dir {
+                        fail Refusal { detail: "Restore path already exists and is not a worktree; it holds another Git checkout; left as it is" }
+                    }
+                }
+            }
             fail Refusal { detail: "Restore path already exists and is not a worktree" }
         }
         fail Refusal { detail: "destination already exists" }
