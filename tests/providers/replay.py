@@ -193,6 +193,35 @@ check("pi", [
     inbound(type="error", error={"message": "429 Rate limit exceeded"}), inbound(type="agent_settled"), end,
 ], [[active, {"kind": "turn_failed", "error": "429 Rate limit exceeded", "limit": True}, idle]])
 
+gateway_errors = {
+    "cap_reached": (429, "Gateway cap reached: this gateway key has used its monthly spend limit"),
+    "out_of_credit": (429, "Tico models are paused: this company is out of credit. Your bots use their other models until credit is added"),
+    "rate_limited": (429, "Tico AI Gateway: rate limited; retrying after the Gateway's requested wait"),
+    "revoked_key": (401, "Tico AI Gateway: key not recognised"),
+    "unknown_key": (401, "Tico AI Gateway: key not recognised"),
+    "no_route": (502, "Tico AI Gateway: no Tico route for this request"),
+    "upstream_unavailable": (503, "Tico AI Gateway is unavailable, try again"),
+    "unknown_model": (400, "Tico AI Gateway: this model isn't offered. Choose another in the agent's Model controls"),
+    "upstream_refused": (400, "Tico AI Gateway refused the request as sent: unsupported choice"),
+    "unsupported_field": (400, "Tico AI Gateway refused the request as sent: unsupported choice"),
+    "bad_request": (400, "Tico AI Gateway refused the request as sent: unsupported choice"),
+}
+for code, (status, explanation) in gateway_errors.items():
+    refusal = {"code": code, "message": "unsupported choice"}
+    if status == 401:
+        refusal = {"error": refusal}
+    reason = f"{status}: " + json.dumps(refusal)
+    expected = {"kind": "turn_failed", "limit": status == 429, "error": f"{explanation} ({code})"}
+    if status in (401, 429):
+        expected["class"] = "permission_error" if status == 401 else "usage_limit"
+        expected["code"] = f"api_error_{status}"
+    if status == 401:
+        expected["error"] = f"{explanation} (api key invalid: {code})"
+    check("pi", [*pi_open, inbound(type="message_end", message={
+        "role": "assistant", "provider": "tico", "stopReason": "error", "content": [],
+        "usage": {"input": 0, "output": 0, "totalTokens": 0}, "errorMessage": reason,
+    }), inbound(type="agent_settled"), end], [[active, expected, idle]])
+
 acp_open = [
     spawn, call(1, "initialize", {
         "protocolVersion": 1, "clientInfo": {"name": "tico", "title": "Tico", "version": "0.5.4"},

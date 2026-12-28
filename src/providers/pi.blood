@@ -11,7 +11,7 @@ priv fn pi_args(s: Session) -> Vec<str> {
         "minimax-m3.1-flash" => "minimax/minimax-m3.1-flash",
         _ => s.model.clone(),
     }
-    let effort: str = match s.effort { "high" => "high", "xhigh" | "max" => "max", _ => "low" }
+    let effort: str = match lower(s.effort.trim()) { "high" => "high", "xhigh" | "max" => "max", _ => "low" }
     let service = if model.starts_with("tico-") { "tico" } else { "openrouter" }
     ["--mode", "rpc", "--provider", service, "--model", model, "--thinking", effort,
         "--tools", "read,bash,edit,write,grep,find,ls,tool_search",
@@ -36,7 +36,7 @@ priv fn pi_abort(mut s: Session, mut b: Batch) {
 
 priv fn first(u: std.json.Value, keys: Vec<str>) -> u64 {
     for key in keys {
-        let n = count(u, key)
+        let n = usage_count(u, key)
         if n > 0 { return n }
     }
     0
@@ -46,7 +46,7 @@ priv fn pi_tokens(mut s: Session, mut b: Batch, u: std.json.Value, settled: bool
     if !u.is_object() { return }
     let input = first(u, ["input", "input_tokens", "inputTokens", "prompt_tokens", "promptTokens"])
     let output = first(u, ["output", "output_tokens", "outputTokens", "completion_tokens", "completionTokens"])
-    let total = first(u, ["total", "totalTokens", "total_tokens"])
+    let total = first(u, ["total", "total_tokens", "totalTokens"])
     if total == 0 { total = input + output }
     if total == 0 && (!settled || !s.state.problem.is_empty()) { return }
     let fields = ",\"input\":$input,\"output\":$output,\"total\":$total"
@@ -82,24 +82,64 @@ priv fn pi_reply(message: std.json.Value) -> str {
     answer
 }
 
+priv fn gateway_code(text: str, explicit: str) -> str {
+    let message = lower(text)
+    let codes: Vec<str> = ["cap_reached", "revoked_key", "unknown_key", "rate_limited", "out_of_credit",
+        "unknown_model", "unsupported_field", "bad_request", "upstream_refused", "no_route", "upstream_unavailable"]
+    if codes.contains(explicit) { return explicit.clone() }
+    for code in codes { if message.contains(code) { return code.clone() } }
+    if any_word(message, ["monthly cap is reached", "gateway cap reached"]) { return "cap_reached" }
+    if message.contains("gateway key was revoked") { return "revoked_key" }
+    if message.contains("unknown gateway key") { return "unknown_key" }
+    if message.contains("too many refused keys") { return "rate_limited" }
+    if message.contains("this company is out of credit") { return "out_of_credit" }
+    if message.contains("unknown model. tico models") { return "unknown_model" }
+    if message.contains("take text and tools only") { return "unsupported_field" }
+    if message.contains("not a chat completion the gateway can send") { return "bad_request" }
+    if message.contains("refused this request as it was sent") { return "upstream_refused" }
+    if message.contains("no route for this model") { return "no_route" }
+    if any_word(message, ["the model is unavailable", "/cloudflare-5xx-errors/", "cloudflare_error"]) { return "upstream_unavailable" }
+    ""
+}
+
+priv fn gateway_reason(text: str) -> str {
+    if any_word(lower(text), ["authorization:", "bearer ", "sk-", "ghp_", "access_token", "password="]) { return "" }
+    let reason = ""
+    let size: u64 = 0
+    for c in text.trim().chars() {
+        if size == 200 { break }
+        reason.push(std.text.from_scalar(c))
+        size += 1
+    }
+    reason
+}
+
 priv fn pi_gateway(mut s: Session, text: str) -> str {
     let from = text.find("{") ?? text.len()
     let body = std.json.Value.parse(text[from..]) ?? .Null
     let source = if value(body, "error").is_object() { value(body, "error") } else { body.clone() }
-    let code = field(source, "code")
-    if text.starts_with("429") && (code == "out_of_credit" || code == "cap_reached" || code == "rate_limited") {
+    let explicit = field(source, "code")
+    let status = text[..from].trim()
+    if status == "429:" && (explicit == "out_of_credit" || explicit == "cap_reached" || explicit == "rate_limited") {
         s.state.rate_limited = true
         s.state.notes.push(",\"class\":\"usage_limit\",\"code\":\"api_error_429\"")
-    } else if text.starts_with("401") && (code == "revoked_key" || code == "unknown_key") {
+    } else if status == "401:" && (explicit == "revoked_key" || explicit == "unknown_key") {
         s.state.notes.push(",\"class\":\"permission_error\",\"code\":\"api_error_401\"")
     }
+    let code = gateway_code(text, explicit)
     match code {
         "cap_reached" => "Gateway cap reached: this gateway key has used its monthly spend limit (cap_reached)",
         "out_of_credit" => "Tico models are paused: this company is out of credit. Your bots use their other models until credit is added (out_of_credit)",
         "unknown_key" | "revoked_key" => "Tico AI Gateway: key not recognised (api key invalid: $code)",
         "rate_limited" => "Tico AI Gateway: rate limited; retrying after the Gateway's requested wait (rate_limited)",
         "upstream_unavailable" => "Tico AI Gateway is unavailable, try again (upstream_unavailable)",
-        _ => fallback(field(source, "message"), text),
+        "unknown_model" => "Tico AI Gateway: this model isn't offered. Choose another in the agent's Model controls (unknown_model)",
+        "no_route" => "Tico AI Gateway: no Tico route for this request (no_route)",
+        "upstream_refused" | "bad_request" | "unsupported_field" => {
+            let reason = fallback(gateway_reason(field(source, "message")), "the request can't be sent as it is")
+            "Tico AI Gateway refused the request as sent: $reason ($code)"
+        },
+        _ => fallback(gateway_reason(fallback(field(source, "message"), text)), "Tico AI Gateway request failed"),
     }
 }
 
@@ -110,6 +150,33 @@ priv fn pi_finish(mut s: Session, mut b: Batch, aborted: bool) {
         let fields = s.state.notes.get_cloned(0) ?? ""
         failure(mut s, mut b, reason, fields)
     } else { complete(mut s, mut b, "completed", "") }
+}
+
+test "Pi discards pre-tool text and charges one request per assistant message" {
+    let s = Session { harness: "pi", active: true }
+    let first = receive(mut s, r#"{"type":"message_end","message":{"role":"assistant","usage":{"input":"5","cacheRead":4,"cacheWrite":2,"output":1},"content":[{"type":"text","text":"working"},{"type":"toolCall","name":"read"}]}}"#)
+    assert first.events.len() == 1 && first.events[0].contains("[[7,4,1]]")
+    assert s.state.reply.is_empty()
+    let _ = receive(mut s, r#"{"type":"tool_execution_start","toolName":"read"}"#)
+    let _ = receive(mut s, r#"{"type":"tool_execution_end","toolName":"read"}"#)
+    let second = receive(mut s, r#"{"type":"message_end","message":{"role":"assistant","usage":{"promptTokens":13,"cache_read":5,"completion_tokens":3},"content":[{"type":"text","text":"answer"}]}}"#)
+    assert second.events.len() == 2 && second.events[0].contains("[[13,5,3]]")
+    assert s.context_tokens == 21 && s.state.usage.input == 29 && s.state.usage.output == 4
+    let settled = receive(mut s, r#"{"type":"agent_settled"}"#)
+    assert settled.events[0].contains("answer") && !settled.events[0].contains("working")
+}
+
+test "Pi Gateway stream codes keep the explanatory suffix and suppress private details" {
+    let s = Session { harness: "pi", active: true }
+    let code = pi_gateway(mut s, "The monthly cap is reached.")
+    assert code.ends_with("(cap_reached)") && limited(code)
+    let refused = pi_gateway(mut s, r#"400: {"code":"unsupported_field","message":"password=fixture"}"#)
+    assert !refused.contains("fixture") && refused.ends_with("(unsupported_field)")
+    let unknown = pi_gateway(mut s, "Unknown model. Tico models vary.")
+    assert unknown.ends_with("(unknown_model)") && !limited(unknown)
+    let credits = pi_gateway(mut s, "This company is out of credit.")
+    assert credits.ends_with("(out_of_credit)") && limited(credits)
+    assert s.state.notes.is_empty()
 }
 
 priv fn pi_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
@@ -196,6 +263,7 @@ priv fn pi_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
                         let reason = pi_gateway(mut s, error)
                         if !text.trim().is_empty() {
                             s.state.cut_off = true
+                            text = text.trim_end()
                             text.push("\n\n(The Tico AI Gateway cut this reply off: $reason)")
                         } else { s.state.problem = reason }
                     } else { s.state.problem = error }

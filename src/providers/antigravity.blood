@@ -200,22 +200,12 @@ priv fn acp_setup(mut s: Session, mut b: Batch, result: std.json.Value) {
     }
 }
 
-priv fn acp_count(usage: std.json.Value, key: str) -> u64 {
-    let n = value(usage, key)
-    if n is .Bool(true) { return 1 }
-    if n is .Str(raw) { return std.num.min<u64>(std.num.parse_u64(raw.trim()) ?? 0, 1_000_000_000_000) }
-    let amount = n.as_f64() ?? 0.0
-    if amount <= 0.0 { return 0 }
-    if amount > 1_000_000_000_000.0 { return 1_000_000_000_000 }
-    amount.to_u64()
-}
-
 priv fn acp_finish(mut s: Session, mut b: Batch, result: std.json.Value) {
     let stop = field(result, "stopReason")
     let usage = value(result, "usage")
-    s.state.usage.input += acp_count(usage, "inputTokens") + acp_count(usage, "cachedReadTokens")
-    s.state.usage.read += acp_count(usage, "cachedReadTokens")
-    s.state.usage.output += acp_count(usage, "outputTokens")
+    s.state.usage.input += usage_count(usage, "inputTokens") + usage_count(usage, "cachedReadTokens")
+    s.state.usage.read += usage_count(usage, "cachedReadTokens")
+    s.state.usage.output += usage_count(usage, "outputTokens")
     if !s.state.open.is_empty() && (stop == "end_turn" || stop.is_empty()) { return }
     let read = s.state.usage.read
     let input = s.state.usage.input

@@ -90,6 +90,16 @@ priv fn claude_tokens(mut s: Session, mut b: Batch) {
     emit(s, mut b, "tokens", ",\"input\":${meter.input},\"output\":${meter.output},\"total\":${meter.input + meter.output},\"cost_usd\":$cost,\"usage\":$usage")
 }
 
+priv fn usage_count(usage: std.json.Value, key: str) -> u64 {
+    let n = value(usage, key)
+    if n is .Bool(true) { return 1 }
+    if n is .Str(raw) { return std.num.min<u64>(std.num.parse_u64(raw.trim()) ?? 0, 1_000_000_000_000) }
+    let amount = n.as_f64() ?? 0.0
+    if amount <= 0.0 { return 0 }
+    if amount > 1000000000000.0 { return 1_000_000_000_000 }
+    amount.to_u64()
+}
+
 priv fn reset_time(seconds: u64) -> str {
     if seconds == 0 || seconds > 9_223_372_036 { return "null" }
     let stamp = std.time.Timestamp { ns: seconds.to_i64() * 1_000_000_000 }
