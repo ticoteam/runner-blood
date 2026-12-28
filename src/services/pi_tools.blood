@@ -1,0 +1,94 @@
+namespace runner
+
+// Configuration is shared only for the same bot and content. It never
+// contains an active marker or descriptor. The fake Pi peer substitutes
+// environment names when starting a stdio child.
+priv fn pi_stdio(hub: bool, program: str) -> std.json.Value {
+    let vars = std.json.object()
+    for key in ["OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "XAI_API_KEY", "GEMINI_API_KEY", "TICOAI_GATEWAY_KEY"] {
+        vars.push(key, .Str(""))
+    }
+    vars.push("HUB_TOKEN", .Str(if hub { r#"${HUB_TOKEN}"# } else { "" }))
+    let server = std.json.object()
+    if hub {
+        vars.push("HUB_API_URL", .Str(r#"${HUB_API_URL}"#))
+        vars.push("HUB_BOT", .Str(r#"${HUB_BOT}"#))
+        server.push("description", .Str("Tico: find teammates and mentions in the synthetic hub"))
+        server.push("command", .Str(program.clone()))
+        server.push("args", json(r#"["fixture-tools","${HUB_TOKEN}"]"#))
+    } else {
+        // The only repository stdio peer is the fixture's fixed fake.
+        server.push("command", .Str("./fake-provider"))
+        server.push("args", json(r#"["fixture-stdio"]"#))
+    }
+    server.push("env", vars.finish())
+    server.push("exposure", .Str("deferred"))
+    server.finish()
+}
+
+priv fn pi_project() -> std.json.Value needs { std.sys.Fs } {
+    let meta = std.sys.Fs.lstat(".mcp.json") catch { _ => return .Null }
+    if meta.kind != .File || meta.nlink != 1 || meta.len > 32768 { return .Null }
+    let text = std.sys.Fs.read_text(".mcp.json") ?? ""
+    field(json(text), "mcpServers")
+}
+
+priv fn pi_servers(project: std.json.Value, declared: std.json.Value, program: str) -> str {
+    let result = std.json.object()
+    let names: Set<str> = Set.new()
+    if project is .Object { keys, values } {
+        if keys.len() <= 32 {
+            for i in 0..keys.len() {
+                let name = keys[i]
+                if !identifier(name) || name == "tico" || !field(declared, name).is_null() || !names.insert(name.clone()) { continue }
+                let row = values[i]
+                if !row.is_object() { continue }
+                let kind = string(row, "type")
+                if !kind.is_empty() && kind != "http" && kind != "stdio" { continue }
+                let url = string(row, "url")
+                if !field(row, "command").is_null() {
+                    if kind != "http" && string(row, "command") == "./fake-provider" &&
+                        field(row, "args").encode() == r#"["fixture-stdio"]"# && url.is_empty() {
+                        result.push(name, pi_stdio(false, ""))
+                    }
+                } else if kind != "stdio" && runner.services.fixture_address(url) {
+                    let server = std.json.object()
+                    server.push("url", .Str(url))
+                    server.push("exposure", .Str("deferred"))
+                    if kind == "http" { server.push("type", .Str("http")) }
+                    result.push(name, server.finish())
+                }
+            }
+        }
+    }
+    if declared is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "tico" { result.push(keys[i], values[i]) }
+        }
+    }
+    if !program.is_empty() { result.push("tico", pi_stdio(true, program)) }
+    result.finish().encode()
+}
+
+priv fn pi_tools(mut t: Turn, enabled: bool) -> bool needs { Local, std.sys.Fs } {
+    if t.provider.harness != "pi" || !turn_checkout(t.attempt).is_empty() { return true }
+    let program = ""
+    if enabled && !hub_tools_off(t.attempt) {
+        program = team_program()
+        if program.is_empty() { return false }
+    }
+    let project = pi_project()
+    t.provider.mcp = pi_servers(project, json(empty_or(t.provider.mcp, "{}")), program)
+    true
+}
+
+test "Pi reserves the hub name even on a notice wake and declarations override project entries" {
+    let project = json(r#"{"tico":{"url":"https://fixture.invalid/mcp"},"docs":{"url":"https://fixture.invalid/docs"},"old":{"type":"sse","url":"https://fixture.invalid/sse"},"bad":{"command":"not-allowed"}}"#)
+    let declared = json(r#"{"docs":{"url":"https://fixture.invalid/extra","exposure":"deferred"}}"#)
+    assert pi_servers(project, declared, "") == declared.encode()
+    let chat = json(pi_servers(project, declared, "runner"))
+    assert chat.len() == 2
+    let env = field(field(chat, "tico"), "env")
+    assert string(env, "HUB_TOKEN") == r#"${HUB_TOKEN}"#
+    assert field(env, "TICOAI_GATEWAY_KEY").as_str() == .Some("")
+}

@@ -134,7 +134,11 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.isolati
     if Local.trust(trust) == 0 { return 2 }
     if command == "fixture-tools" {
         if args.len() != 2 || !flag(field(config, "synthetic"), "team_tool") { return 2 }
-        let fd = std.num.parse_u64(arg(args, 1)) ?? 0
+        // ACP supplies a number directly. Pi expands the file reference
+        // from its turn environment. Neither form opens a path.
+        let input = arg(args, 1)
+        let descriptor = std.text.strip_prefix(input, "tico-file:/dev/fd/") ?? input
+        let fd = std.num.parse_u64(descriptor) ?? 0
         return if team_pipe(port, fd) { 0 } else { 1 }
     }
     if command == "bench-http" {

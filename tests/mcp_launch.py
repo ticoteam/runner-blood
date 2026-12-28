@@ -201,12 +201,10 @@ def peer():
         assert folder.resolve().parent == root / "pi-agents"
         assert stat.S_IMODE(folder.stat().st_mode) == 0o700
         path = folder / "mcp.json"
-        assert path.exists() == bool(wanted)
-        if path.exists():
-            assert path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1
-        cfg = json.loads(path.read_text()) if wanted else {}
-        assert cfg == ({"mcpServers": wanted} if wanted else {})
-        confirm(cfg.get("mcpServers"))
+        assert path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1
+        cfg = json.loads(path.read_text())
+        assert cfg == {"mcpServers": wanted or {}}
+        confirm(cfg["mcpServers"] or None)
 
     def send(**fields):
         print(json.dumps(fields), flush=True)
@@ -322,10 +320,11 @@ def exercise(host, fallback=False, case="base"):
         assert logged == rejections(case), logged
         assert "discard-me" not in result.stdout + result.stderr + json.dumps(hub.events)
         files = list(root.glob("pi-agents/*/mcp.json"))
-        assert len(files) == (1 if host == "pi" else 0)
+        assert len(files) == (2 if host == "pi" else 0)
         if host == "pi":
             assert len(list((root / "pi-agents").iterdir())) == 2
-            assert json.loads(files[0].read_text()) == {"mcpServers": expected("pi", case)}
+            configs = [json.loads(path.read_text()) for path in files]
+            assert {"mcpServers": expected("pi", case)} in configs and {"mcpServers": {}} in configs
     assert not root.exists()
 
 
@@ -338,4 +337,7 @@ if __name__ == "__main__":
             exercise(runtime, case="merge")
         exercise("codex", fallback=True)
         exercise("codex", fallback=True, case="merge")
+        from pi_tools import exercise_lease
+        exercise_lease(False)
+        exercise_lease(True)
         print("managed MCP launch, merge, relay, omission, removal, isolation and fallback checks passed")

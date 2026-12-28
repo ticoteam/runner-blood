@@ -70,10 +70,9 @@ priv fn configure_window(mut t: Turn) -> bool needs { std.sys.Fs } {
     }
     files.push(SkillFile { path: "settings.json", content: settings.clone() })
     let fingerprint: Vec<str> = [t.bot.clone(), settings, definitions]
-    if !t.provider.mcp.is_empty() {
-        files.push(SkillFile { path: "mcp.json", content: mcp_document(t.provider.mcp) })
-        fingerprint.push(t.provider.mcp.clone())
-    }
+    let servers = empty_or(t.provider.mcp, "{}")
+    files.push(SkillFile { path: "mcp.json", content: mcp_document(servers) })
+    fingerprint.push(servers)
     let hash = digest_bytes(std.json.encode(fingerprint))
     let directory = "pi-agents/$hash"
     if !t.page.path.is_empty() {

@@ -2,13 +2,18 @@ namespace runner
 
 // A fixture can offer read-only Tico tools over stdio. The fake ACP
 // process inherits a descriptor number, never a marker in session/new.
-priv fn team_server(bot: str, origin: str, fd: i32) -> str needs { Local } {
+priv fn team_program() -> str needs { Local } {
     let buf = std.bytes.Bytes.zeroed(8192)
     let n = Local.self_path(mut buf.slice_mut(0, 8192))
-    if n <= 0 || fd < 3 || !identifier(bot) || hub_port(origin).is_none() { return "" }
+    if n <= 0 { return "" }
     let path = std.bytes.Bytes.new()
     path.push_bytes(buf.view_of()[0..n.to_u64()])
-    let file = path.to_str() ?? ""
+    path.to_str() ?? ""
+}
+
+priv fn team_server(bot: str, origin: str, fd: i32) -> str needs { Local } {
+    if fd < 3 || !identifier(bot) || hub_port(origin).is_none() { return "" }
+    let file = team_program()
     if file.is_empty() { return "" }
     let command = std.json.encode(file)
     let server = "[{\"name\":\"tico\",\"command\":$command,\"args\":[\"fixture-tools\",\"$fd\"],\"env\":["
