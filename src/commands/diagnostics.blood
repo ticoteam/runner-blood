@@ -77,6 +77,7 @@ priv fn repo_rows(source: std.json.Value) -> str {
 priv fn candidates(config: std.json.Value, assignments: std.json.Value) -> std.json.Value {
     let fixture = field(config, "synthetic")
     let installed = field(fixture, "installed")
+    let states = runner.accounts.states(field(fixture, "accounts"))
     let entries = if assignments.is_array() { assignments.clone() } else { field(assignments, "assignments") }
     let result: Vec<std.json.Value> = []
     if entries is .List(items) {
@@ -89,16 +90,28 @@ priv fn candidates(config: std.json.Value, assignments: std.json.Value) -> std.j
             let harness = runner.catalog.resolve(cfg)
             let item = entry.clone()
             if yes(entry, "repository_missing") { item = replace(item, "repository_present", .Bool(false)) }
+            let account = runner.accounts.status(states, runtime, text(entry, "profile"), bot)
             if !field(entry, "probe").is_object() {
                 let found = yes(installed, harness) || yes(installed, runtime)
-                let state = login_status(runtime, config)
+                let state = if account.is_empty() { login_status(runtime, config) } else { account.clone() }
                 let probe = json("{\"installed\":$found,\"authenticated\":\"$state\"}")
+                item = replace(item, "probe", probe)
+            } else if !account.is_empty() {
+                let probe = replace(field(entry, "probe"), "authenticated", .Str(account.clone()))
                 item = replace(item, "probe", probe)
             }
             result.push(move item)
         }
     }
     json(std.json.encode(result))
+}
+
+pub fn readiness(config: std.json.Value, assignments: std.json.Value) -> std.json.Value {
+    let ledger = field(field(config, "synthetic"), "accounts")
+    if field(ledger, "operations").is_array() {
+        return runner.catalog.readiness(candidates(config, assignments))
+    }
+    runner.catalog.readiness(assignments)
 }
 
 pub fn doctor(config: std.json.Value, assignments: std.json.Value, repositories: std.json.Value) -> (u8, str) {

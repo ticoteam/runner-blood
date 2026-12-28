@@ -103,6 +103,14 @@ def main(binary):
         fixture(assignments=[dict(bot="demo", config=dict(runtime="codex"))],
                 installed={"codex": True}, logins={"codex": {"state": "ready"}})
         assert obj("doctor")["readiness"]["bots"]["demo"]["ready"] is True
+        login = dict(op="login", reply={"account": {"type": "chatgpt", "email": "demo@example.invalid"}})
+        fixture(accounts=dict(operations=[login, dict(op="reject"), dict(op="logout", profile="test-1")]))
+        assert obj("login", "status", "codex")["state"] == "rejected"
+        report = obj("doctor", expected=1)
+        assert report["checks"][0]["sign_in"] == "failed" and "example.invalid" not in json.dumps(report)
+        assert "signed_out" in run("profile", "login", "test-1", "codex", expected=1)
+        fixture(accounts=dict(operations=[login, dict(op="reject"), dict(op="report", now=1800000300)]))
+        assert obj("doctor")["readiness"]["bots"]["demo"]["ready"] is True
 
         run("flight", "summary", "--since", "-3m", expected=2)
         run("flight", "summary", "--dir", "..", expected=2)

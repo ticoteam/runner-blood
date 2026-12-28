@@ -1,0 +1,58 @@
+name: Blood hosted comparison
+on:
+  push:
+    branches: [mchusma/runner-blood]
+    paths: [ci/study.json]
+permissions:
+  contents: read
+jobs:
+  timing:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-blood'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        round: [1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Timed compiler and native setup
+        run: bash ci/bootstrap.sh
+      - name: Cold and restored samples
+        env:
+          ROUND: ${{ matrix.round }}
+        run: python3 ci/measure.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: "!cancelled()"
+        with:
+          name: pair-${{ matrix.round }}
+          path: ${{ runner.temp }}/timings/
+          if-no-files-found: error
+  stream:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-blood'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        turns: [1, 10, 30]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: bash ci/bootstrap.sh
+      - name: Build optimized development executable
+        run: blood build --release runner.main -o "$RUNNER_TEMP/runner"
+      - name: Five rounds with fresh databases
+        env:
+          TURNS: ${{ matrix.turns }}
+        shell: bash
+        run: |
+          set -eu -o pipefail
+          python3 tests/storage_benchmark.py "$RUNNER_TEMP/runner" --rounds 5 --turns "$TURNS" --modes live simulated accelerated | tee "$RUNNER_TEMP/stream.jsonl"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: "!cancelled()"
+        with:
+          name: stream-${{ matrix.turns }}
+          path: ${{ runner.temp }}/stream.jsonl
+          if-no-files-found: error

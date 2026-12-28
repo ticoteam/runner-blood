@@ -12,7 +12,7 @@ PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
     "isolation": "tests/isolation.py",
     "accounts": "tests/accounts.py",
-    "unit": "src/storage/storage_tests.blood and src/pace/queue_tests.blood",
+    "unit": "inline Blood tests in src/",
     "storage": "tests/storage.py",
     "lifecycle": "tests/lifecycle.py",
     "models": "verification/check.py",
@@ -61,6 +61,7 @@ MODELS = {
     "src/follow/tests/fv_trace.rs": "RunnerUpdateDrain",
 }
 MAPPING = [
+    ("src/(accounts|agy_usage|signin|codex_plans|subscription_refresh|login_tests)", "src/accounts", "accounts", "synthetic account metadata only"),
     ("src/(browser|mcp|gateway_relay|tool_relay|model_exit|relays)", "src/services", "services", "synthetic service contracts only"),
     ("src/(disk_clean|session_sizes|files_publish|run_diagnostics)", "src/maintenance", "maintenance", "guarded synthetic maintenance and publication"),
     ("src/(safegit|repo_safety|repositories|fetch_fresh|watchers)", "src/worktrees", "worktrees", "local synthetic Git operations"),
