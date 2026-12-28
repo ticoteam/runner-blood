@@ -12,6 +12,39 @@ from bridge import assert_descendant_stopped, with_descendant
 from integration import fixture, in_flight, run, KIND, RUNNER
 
 
+def live_empty_hint():
+    # A live ready event can reach the runner before the server makes the
+    # corresponding turn claimable. There is no second notification.
+    with fixture([], "stream-events") as hub:
+        original = hub.handle
+        initial = threading.Event()
+        claims = []
+
+        def stream(path, out):
+            assert initial.wait(5)
+            out.write(b'event: ready\ndata: {"seq":1}\n\nevent: runner\nid: 2\ndata: {"kind":"work"}\n\n')
+            out.flush()
+            hub.release.wait(10)
+
+        def handle(path, data, key):
+            if path == "jobs/claim":
+                claims.append(time.monotonic())
+                if len(claims) == 1:
+                    initial.set()
+                if len(claims) == 2:
+                    hub.pending.append("became available")
+                    return 200, {"attempt": None}
+            return original(path, data, key)
+
+        config = hub.root / "runner.json"
+        config.write_text(json.dumps({**json.loads(config.read_text()), "idle_exit_ms": 4000}))
+        hub.stream, hub.handle = stream, handle
+        run(hub)
+        assert len(claims) >= 3 and 1.9 <= claims[2] - claims[1] < 4
+        assert hub.claims == 1 and hub.completions["a1"]["text"] == "became available"
+        print("PASS empty live claim revisited after", round(claims[2] - claims[1], 3), "seconds")
+
+
 def optional_fields():
     with fixture(["legacy"]) as hub:
         path = hub.root / "runner.json"
@@ -521,6 +554,7 @@ if __name__ == "__main__":
     people_first()
     capacity_matrix()
     task_sessions()
+    live_empty_hint()
     optional_fields()
     refusal_paths()
     fallback()

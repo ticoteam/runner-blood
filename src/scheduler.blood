@@ -244,7 +244,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let scratch = std.bytes.Bytes.zeroed(2000000)
     let capacity = runner.commands.capacity(config)
     let limit = runner.commands.turn_limit(field(config, "turns_at_once").as_u64(), capacity)
-    let claim_at: u64 = 0
+    let claims_clock = ClaimClock {}
     let beat_at: u64 = 0
     let stop_at: u64 = 0
     let negotiation = Negotiation { browser: browsers.chrome, device: runner.commands.device_id(config) ?? "" }
@@ -252,7 +252,6 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let idle_ms = std.num.min<u64>(number(config, "idle_exit_ms", 0), 86400000)
     let retry_delay = upload_retry_us(config)
     let drains = flag(field(config, "synthetic"), "drain_on_stop")
-    let idle_claims: u64 = 0
     let mutating = true
     loop {
         let at = now_us()
@@ -264,7 +263,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             health_tick(mut health, port, config, at / 1000)
             stream_tick(mut feed, port, at / 1000, mut scratch)
             bridge_hint(mut bridge, mut feed)
-            if feed.wake.contains("claim") { claim_at = 0 }
+            if feed.wake.contains("claim") { claim_wake(mut claims_clock, at, feed.live) }
             if feed.wake.contains("importers") { job_poll_at = 0 }
             for kind in feed.wake {
                 if kind != "claim" && kind != "importers" { beat_at = 0 }
@@ -326,6 +325,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let fields = json("{\"ms\":$ms,\"ok\":$ok,\"status\":${reply.status},\"tries\":${negotiation.heartbeat_posts}}")
                 let _ = runner.commands.record(config, "runner.heartbeat", fields)
                 if ok {
+                    if prepared_burst(field(ready, "bots")) { claim_wake(mut claims_clock, at, feed.live) }
                     reporting.enabled = flag(reply.body, "performance")
                     window_capabilities(mut windows, reply.body)
                     soon = accept_instructions(mut book)
@@ -352,28 +352,29 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         if bridge.exit && stop_at == 0 { stop_at = at + 30000000 }
         let max_claims = if negotiation.managed { limit * 2 } else { limit }
         let retry = outstanding(negotiation, at)
-        if (retry || (enabled && stop_at == 0 && !mutating && active.len() < max_claims)) && at >= claim_at {
+        if (retry || (enabled && stop_at == 0 && !mutating && active.len() < max_claims)) && claim_due(claims_clock, at, feed.live) {
             let reply = claim_next(mut negotiation, port, active, at)
             if success(reply) && field(reply.body, "burst_lease").is_object() { bridge_reply(mut bridge, reply.body, at / 1000) }
             let attempt = field(reply.body, "attempt")
-            idle_claims = std.num.min<u64>(idle_claims + 1, 3)
-            claim_at = at + (if feed.live && success(reply) { 300000000 } else if idle_claims == 1 { 500000 } else if idle_claims == 2 { 1000000 } else { 2000000 })
+            let acquired = false
             if success(reply) && attempt.is_object() {
                 let id = string(attempt, "id")
                 let duplicate = false
                 for t in active { if t.id == id { duplicate = true } }
                 if !duplicate && !db.seen(id)? {
-                    idle_claims = 0
+                    acquired = true
                     let turn = claim_turn(db, attempt, negotiation.replay)?
                     load_goal_count(goal_counts, mut turn)
                     if retry_delay is .Some(us) { turn.queue.retry_delay_us = us }
                     turn.secure = string(config, "url").starts_with("https://")
                     arm_renewal(port, mut turn, now_us() / 1000)
                     active.push(move turn)
-                    claim_at = 0
+                    let _ = poll_delay(mut claims_clock, true)
+                    claim_wake(mut claims_clock, at, false)
                     worked = true
                 }
             }
+            if !acquired { claim_empty(mut claims_clock, now_us(), success(reply)) }
         }
         let running: u64 = 0
         for t in active { if t.admitted && t.outcome.is_empty() { running += 1 } }
@@ -418,7 +419,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let _ = active.try_remove(i)
                 // Synchronous publication time does not count as idle time.
                 idle_since = now_us()
-                claim_at = 0
+                claim_wake(mut claims_clock, now_us(), false)
             } else { i += 1 }
         }
         if !worked {
