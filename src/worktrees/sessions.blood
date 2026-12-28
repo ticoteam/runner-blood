@@ -1,0 +1,64 @@
+namespace runner.worktrees
+
+// Count only managed task lanes for this repository. Ordinary worktrees
+// managed by hub actions and empty directories have no place in this pool.
+priv fn open_lane(name: str, task: str, capacity: u64, free_bytes: u64) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    let target = turn_path(name, task)
+    if target.is_empty() || capacity == 0 || capacity > 30 { fail Refusal { detail: "invalid session" } }
+    let key = name.replace("/", "__")
+    directory("tasks")?
+    let state = "tasks/.checkout-state"
+    directory(state)?
+    let oldest = std.sys.Fs.lstat(state)?.modified.ns
+    let victim: str = ""
+    let count: u64 = 0
+    let restore = false
+    for item in std.sys.Fs.list(state)? {
+        let id = item.name.clone()
+        let path = turn_path(name, id)
+        let proofdir = "$state/$id"
+        if path.is_empty() || std.sys.Fs.lstat(proofdir)?.kind != .Dir {
+            fail Refusal { detail: "invalid lane directory" }
+        }
+        let proof = "$proofdir/$key.json"
+        if !entry_exists(proof)? { continue }
+        let link = std.json.decode<Link>(read(proof)?) catch { _ => fail Refusal { detail: "bad lane proof" } }
+        if link.task_id != id || link.repo != name || link.path != path { fail Refusal { detail: "wrong lane proof" } }
+        if id == task {
+            if !link.evicted { return execute("add", name, task, true)? }
+            restore = true
+            continue
+        }
+        if !link.session || link.state == "retired" { continue }
+        count += 1
+        if link.granted || link.checkout_state != "ready" || link.state != "present" { continue }
+        if std.sys.Fs.lstat("tasks/$id")?.kind != .Dir { fail Refusal { detail: "unsafe lane parent" } }
+        let info = std.sys.Fs.lstat(path)?
+        if info.kind != .Dir { fail Refusal { detail: "unsafe lane" } }
+        if victim.is_empty() || info.modified.ns < oldest {
+            victim = id
+            oldest = info.modified.ns
+        }
+    }
+    if free_bytes < 5368709120 { fail Refusal { detail: "new session needs 5 GiB" } }
+    if !restore && entry_exists("tasks/$task")? {
+        if std.sys.Fs.lstat("tasks/$task")?.kind != .Dir || entry_exists(target)? {
+            fail Refusal { detail: "unmanaged session path" }
+        }
+    }
+    if count >= capacity {
+        if count > capacity || victim.is_empty() { fail Refusal { detail: "no idle session" } }
+        let _ = execute("cleanup", name, victim, true)?
+    }
+    let action = if restore { "restore" } else { "add" }
+    execute(action, name, task, true)?
+}
+
+pub fn session(name: str, task: str, capacity: u64, free_bytes: u64) -> str
+    needs { std.sys.Fs, std.sys.Process } {
+    open_lane(name, task, capacity, free_bytes) catch {
+        Refusal { detail } => "{\"error\":{\"detail\":\"$detail\"}}",
+        std.sys.IoError { .. } => "{\"error\":{\"detail\":\"session unavailable\"}}",
+    }
+}

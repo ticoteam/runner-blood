@@ -220,6 +220,49 @@ def request(root, **options):
     (root / ".repository-request.json").write_text(json.dumps(options))
 
 
+def session_space(root):
+    request(root, capacity=2)
+    one = invoke(root, "session", "one")
+    first = root / one["path"]
+    base = root / "repos/fixture__project"
+    (base / ".git/info").mkdir(exist_ok=True)
+    (base / ".git/info/exclude").write_text("notes/\n")
+    (first / "notes").mkdir()
+    (first / "notes/ignored").write_text("keep")
+    (first / "draft").write_text("staged")
+    git(first, "add", "draft")
+    (first / "draft").write_text("working")
+    (first / "untracked").write_text("other")
+    (root / "tasks/abandoned/fixture__project").mkdir(parents=True)
+    second = root / invoke(root, "session", "two")["path"]
+    os.utime(first, (1, 1))
+    os.utime(second, (2, 2))
+    assert first.is_dir()
+    invoke(root, "grant", "one")
+    invoke(root, "grant", "two")
+    assert invoke(root, "session", "three", refused=True)["error"]["detail"] == "no idle session"
+    assert first.is_dir() and second.is_dir()
+    invoke(root, "revoke", "one")
+    invoke(root, "revoke", "two")
+    request(root, capacity=2, free_bytes=5 * 1024**3 - 1)
+    assert invoke(root, "session", "two")["checkout_state"] == "ready"
+    invoke(root, "session", "three", refused=True)
+    assert first.is_dir() and second.is_dir()
+    request(root, capacity=2)
+    third = root / invoke(root, "session", "three")["path"]
+    assert not first.exists() and second.is_dir() and third.is_dir()
+    restored = invoke(root, "session", "one")
+    assert restored["group"] == one["group"] and not restored["evicted"]
+    assert git(first, "show", ":draft") == "staged"
+    assert (first / "draft").read_text() == "working"
+    assert (first / "untracked").read_text() == "other"
+    assert (first / "notes/ignored").read_text() == "keep"
+    assert not second.exists() and third.is_dir()
+    invoke(root, "cleanup", "one")
+    invoke(root, "session", "one", refused=True)
+    assert not first.exists(), "ordinary retirement must remain explicit"
+
+
 def freshness(root):
     first = invoke(root, "sync")["head"]
     base = root / "repos/fixture__project"
@@ -276,7 +319,7 @@ def watcher(root):
 
 
 if __name__ == "__main__":
-    for test in (add_and_restore, attach_and_groups, recovery, safety, repositories, preserve_metadata, locked_metadata, freshness, watcher, placement):
+    for test in (add_and_restore, attach_and_groups, recovery, safety, repositories, preserve_metadata, locked_metadata, freshness, watcher, placement, session_space):
         with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as tmp:
             workspace = Path(tmp)
             (workspace / ".synthetic").touch()
