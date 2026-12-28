@@ -20,6 +20,14 @@ priv struct HarnessReport {
     due: u64 = 0
 }
 
+// A login the hub says is out of quota until its reset. An empty profile is
+// the computer's own login.
+priv struct HarnessHold {
+    runtime: str
+    profile: str
+    until: u64
+}
+
 priv struct HarnessHost {
     enabled: bool
     gateway: bool
@@ -43,6 +51,10 @@ priv struct HarnessHost {
     // A config answer has carried `fallback_models`. From then on the last
     // good answer decides them, not the attempt.
     offers: bool = false
+    // Held logins from every good config answer, each kept until its reset.
+    holds: Vec<HarnessHold> = []
+    // Completed turns that already ended their login's hold.
+    credited: Set<str> = []
     // Runtime rows of the last readiness report.
     runtimes: std.json.Value = .Null
     roster: std.json.Value = .Null
@@ -226,7 +238,77 @@ priv fn harness_held(active: Vec<Turn>) -> Set<str> {
     held
 }
 
-priv fn harness_reads(mut host: HarnessHost, port: u64, now: u64, pushed: bool, mut scratch: std.bytes.Bytes) needs { Local } {
+// Wall nanoseconds of a reset, or zero when it cannot be read. A time without
+// an offset is UTC.
+priv fn harness_reset(raw: str) -> u64 {
+    let at = raw.trim().clone()
+    if at.is_empty() { return 0 }
+    if (try std.time.parse_rfc3339(at)) is .Ok(ts) {
+        if ts.ns > 0 { return ts.ns.to_u64() }
+        return 0
+    }
+    if (try std.time.parse_rfc3339("${at}Z")) is .Ok(ts) {
+        if ts.ns > 0 { return ts.ns.to_u64() }
+    }
+    0
+}
+
+priv fn harness_spent(holds: Vec<HarnessHold>, runtime: str, profile: str, now: u64) -> bool {
+    for hold in holds {
+        if hold.runtime == runtime && hold.profile == profile && now < hold.until { return true }
+    }
+    false
+}
+
+priv fn harness_release(mut holds: Vec<HarnessHold>, runtime: str, profile: str) {
+    let i: u64 = 0
+    while i < holds.len() {
+        if holds[i].runtime == runtime && holds[i].profile == profile { let _ = holds.try_remove(i) }
+        else { i += 1 }
+    }
+}
+
+// Take in the holds of one good config answer. A hold already running keeps
+// its own reset, even when a later answer moves it or leaves it out. A row
+// without a readable reset holds nothing.
+priv fn harness_hold(mut holds: Vec<HarnessHold>, config: std.json.Value, now: u64) {
+    let i: u64 = 0
+    while i < holds.len() {
+        if holds[i].until <= now { let _ = holds.try_remove(i) } else { i += 1 }
+    }
+    for row in rows(field(config, "login_holds")) {
+        let runtime = string(row, "runtime")
+        let profile = string(row, "profile")
+        let until = harness_reset(string(row, "until"))
+        if runtime.is_empty() || until <= now || harness_spent(holds, runtime, profile, now) { continue }
+        holds.push(HarnessHold { runtime: runtime, profile: profile, until: until })
+    }
+}
+
+// A turn that completed on a login ends its hold, once per turn. A hold read
+// while that turn's result is still on its way stands.
+priv fn harness_credit(mut host: HarnessHost, active: Vec<Turn>) {
+    let credited: Set<str> = []
+    for t in active {
+        if t.done || t.outcome != "completed" || t.completion.is_empty() { continue }
+        if !host.credited.contains(t.id) {
+            harness_release(mut host.holds, usage_runtime(t.provider.harness), source_profile(t.attempt))
+        }
+        let _ = credited.insert(t.id.clone())
+    }
+    host.credited = credited
+}
+
+// The next sign-in on a signed-out login may be someone else's.
+priv fn harness_signed_out(mut holds: Vec<HarnessHold>, roster: std.json.Value) {
+    for entry in harness_entries(roster) {
+        if string(field(entry, "probe"), "authenticated") != "missing" { continue }
+        harness_release(mut holds, usage_runtime(runner.catalog.resolve(field(entry, "config"))), source_profile(entry))
+    }
+}
+
+priv fn harness_reads(mut host: HarnessHost, port: u64, now: u64, pushed: bool, mut scratch: std.bytes.Bytes)
+    needs { Local, std.sys.Clock } {
     if host.config_wake && host.config_read.handle.is_none() {
         host.config_wake = false
         host.next_config = now
@@ -236,11 +318,12 @@ priv fn harness_reads(mut host: HarnessHost, port: u64, now: u64, pushed: bool, 
             harness_heard(mut host, r.status, now)
             let ok = success(r) && r.body.is_object()
             host.config_tried = true
-            // A failed read keeps the settings of the last good one.
+            // A failed read keeps the settings and holds of the last good one.
             if ok {
                 host.config = r.body.clone()
                 host.stale = true
                 if field(r.body, "fallback_models").is_array() { host.offers = true }
+                harness_hold(mut host.holds, r.body, std.time.wall_ns().to_u64())
             }
             // A refused first read still leaves the bots' own harnesses to
             // install. A hub that is down decides nothing until the next read.
@@ -332,6 +415,8 @@ priv fn harness_tick(mut host: HarnessHost, port: u64, now: u64, assignments: st
         host.fetched = fetched
         harness_roster(mut host, assignments)
     }
+    // Before the reads, so a hold that arrives now is not ended by an older turn.
+    harness_credit(mut host, active)
     harness_reads(mut host, port, now, pushed, mut scratch)
     // With the stream up the assignments are already here, so even a failed
     // first config read settles what the bots need.
@@ -382,7 +467,9 @@ priv fn harness_assignments(host: HarnessHost, assignments: std.json.Value) -> s
 
 // Fallback choices read the last report and never probe during a turn.
 priv fn harness_remember(mut host: HarnessHost, ready: std.json.Value) {
-    if host.enabled { host.runtimes = field(ready, "runtimes") }
+    if !host.enabled { return }
+    host.runtimes = field(ready, "runtimes")
+    harness_signed_out(mut host.holds, host.roster)
 }
 
 // Whether a company fallback may run on this harness now: not turned off here,
@@ -436,8 +523,9 @@ priv fn harness_fixed(offered: Vec<std.json.Value>, current: str) -> u64 {
 }
 
 // Bring a turn's company fallbacks up to date before it may choose one. The
-// bot's own named fallback is never touched: "off" does not apply to it.
-priv fn harness_select(host: HarnessHost, mut t: Turn) {
+// bot's own named fallback is never touched: neither "off" nor a held login
+// applies to it.
+priv fn harness_select(host: HarnessHost, mut t: Turn) needs { std.sys.Clock } {
     if !host.enabled || t.done { return }
     let config = field(t.attempt, "config")
     let before = field(config, "fallback_models")
@@ -448,13 +536,18 @@ priv fn harness_select(host: HarnessHost, mut t: Turn) {
     if offered.is_empty() && rows(before).is_empty() { return }
     let fixed: u64 = 0
     if hop { fixed = harness_fixed(offered, runner.catalog.slot(t.provider.harness, t.provider.model)) }
+    let wall = std.time.wall_ns().to_u64()
+    let login = source_profile(t.attempt)
     let marked: Vec<std.json.Value> = []
     for i in 0..offered.len() {
         // The Gateway signs in with the turn's relay, and a delivered plan
         // brings its own login. Neither asks about this computer.
         let free = string(offered[i], "model").trim().starts_with("tico-") || flag(offered[i], "subscribed")
         if i < fixed || free { marked.push(offered[i].clone()); continue }
-        let fit = harness_fit(host, runner.catalog.resolve(offered[i]), string(config, "profile"))
+        let id = runner.catalog.resolve(offered[i])
+        // Pi signs in with each bot's own key, so no shared login of it is held.
+        let spent = id != "pi" && harness_spent(host.holds, usage_runtime(id), login, wall)
+        let fit = !spent && harness_fit(host, id, string(config, "profile"))
         marked.push(harness_mark(offered[i], fit))
     }
     let after = json(std.json.encode(marked))
@@ -523,4 +616,39 @@ test "a final report waits behind an unsent first answer for the same request" {
     reports.push(HarnessReport { id: "b", body: "", key: "3", settled: true })
     assert harness_due(reports, 10) == .Some(2)
     assert harness_due(reports, 50) == .Some(0)
+}
+
+test "a held login is out until its reset and another profile keeps its own quota" {
+    let holds: Vec<HarnessHold> = []
+    let noon = harness_reset("2026-10-14T12:00:00Z")
+    let second: u64 = 1000000000
+    assert noon > 0 && harness_reset(" 2026-10-14T14:00:00+02:00 ") == noon && harness_reset("2026-10-14T12:00:00") == noon
+    harness_hold(mut holds, json(r#"{"login_holds":[{"runtime":"codex","until":"2026-10-14T12:00:00Z"},{"runtime":"claude","profile":"work","until":"2026-10-14T12:00:00Z"}]}"#), noon - second)
+    assert harness_spent(holds, "codex", "", noon - 1) && !harness_spent(holds, "codex", "", noon)
+    assert !harness_spent(holds, "codex", "work", noon - 1)
+    assert harness_spent(holds, "claude", "work", noon - 1) && !harness_spent(holds, "claude", "", noon - 1)
+}
+
+test "a running hold outlives later answers and one without a readable reset holds nothing" {
+    let holds: Vec<HarnessHold> = []
+    let noon = harness_reset("2026-10-14T12:00:00Z")
+    let second: u64 = 1000000000
+    harness_hold(mut holds, json(r#"{"login_holds":[{"runtime":"codex","until":"soon"},{"runtime":"codex","at":100},{"runtime":"codex","until":7},{"until":"2026-10-14T12:00:00Z"},"noise"]}"#), noon - second)
+    assert holds.is_empty()
+    harness_hold(mut holds, json(r#"{"login_holds":[{"runtime":"codex","until":"2026-10-14T12:00:00Z"}]}"#), noon - second)
+    for later in ["{}", r#"{"login_holds":[]}"#, r#"{"login_holds":false}"#, r#"{"login_holds":[{"runtime":"codex","until":"2026-10-14T13:00:00Z"}]}"#] {
+        harness_hold(mut holds, json(later), noon - 1)
+        assert holds.len() == 1 && holds[0].until == noon
+    }
+    // Once it has passed, the next answer decides again.
+    harness_hold(mut holds, json(r#"{"login_holds":[{"runtime":"codex","until":"2026-10-14T13:00:00Z"}]}"#), noon)
+    assert holds.len() == 1 && harness_spent(holds, "codex", "", noon + second)
+}
+
+test "a signed-out login loses its hold and a ready one keeps it" {
+    let holds: Vec<HarnessHold> = []
+    let noon = harness_reset("2026-10-14T12:00:00Z")
+    harness_hold(mut holds, json(r#"{"login_holds":[{"runtime":"claude","profile":"work","until":"2026-10-14T12:00:00Z"},{"runtime":"codex","until":"2026-10-14T12:00:00Z"}]}"#), noon - 1)
+    harness_signed_out(mut holds, json(r#"[{"config":{"runtime":"codex"},"probe":{"authenticated":"ready"}},{"config":{"runtime":"claude"},"profile":"work","probe":{"authenticated":"missing"}}]"#))
+    assert holds.len() == 1 && harness_spent(holds, "codex", "", noon - 1)
 }

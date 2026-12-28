@@ -474,6 +474,158 @@ def company_fallbacks():
             assert result["outcome"] == ("completed" if target else "failed"), (name, result)
 
 
+def stamp(seconds):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + seconds))
+
+
+def peer(case, *limited):
+    """Install the selection peer, which journals every prompt it receives."""
+    provider = case.hub.root / "fake-provider"
+    provider.write_text(peers.PEER)
+    provider.chmod(0o700)
+    (case.hub.root / "selection-limits").write_text(json.dumps(limited))
+
+
+def prompted(case):
+    journal = (case.hub.root / "selection-events").read_text().splitlines()
+    return [row[1] for row in map(json.loads, journal) if row[0] == "prompt"]
+
+
+def after_reads(case, more=lambda path: True):
+    """Refuse a start until the startup reads were taken in and `more` holds."""
+    ready = []
+
+    def before_attempt(path):
+        if path.endswith("/started"):
+            if not ready and case.polls and "config" in case.paths and case.beats:
+                ready.append(time.monotonic())
+            if not ready or time.monotonic() - ready[0] <= 0.3 or not more(path):
+                return 503, {}
+        return None
+
+    case.before_attempt = before_attempt
+
+
+HERE = {"pi": tools(), "codex": dict(version="9.0.0"), "antigravity": dict(version="9.0.0")}
+
+
+def held_logins():
+    # The attempt carries no holds. Only GET config names them.
+    PI, CODEX, AGY, KEYED = peers.PI, peers.CODEX, peers.AGY, peers.KEYED
+    both = dict(PI, fallback_models=[CODEX, AGY])
+    later = dict(runtime="codex", until=stamp(3600))
+    cases = [
+        ("held", both, [later], "antigravity"),
+        ("every login held", both, [later, dict(runtime="antigravity", until=stamp(3600))], None),
+        ("reset passed", both, [dict(later, until=stamp(-60))], "codex"),
+        ("no reset", both, [dict(runtime="codex", at=int(time.time()))], "codex"),
+        ("unreadable reset", both, [dict(later, until="soon"), "noise"], "codex"),
+        ("another profile's login", both, [dict(later, profile="work")], "codex"),
+        ("a bot's own key", dict(CODEX, fallback_models=[KEYED, AGY]), [dict(later, runtime="pi")], "pi"),
+        ("named by the bot", dict(both, fallback=CODEX), [later], "codex"),
+        ("plan delivered", dict(PI, fallback_models=[dict(CODEX, subscribed=True), AGY]), [later], "codex"),
+    ]
+    for name, attempt, holds, target in cases:
+        with relay(HERE, ["synthetic work"], "resume") as case:
+            peer(case, attempt["model"])
+            case.attempt, case.config = attempt, dict(login_holds=holds)
+            after_reads(case)
+            run(case.hub)
+            result = case.hub.completions["a1"]
+            assert prompted(case) == [attempt["runtime"]] + ([target] if target else []), (name, prompted(case))
+            assert result.get("fallback") == target, (name, result)
+            assert result["outcome"] == ("completed" if target else "failed"), (name, result)
+
+
+def held_until_reset():
+    # One config read, two turns. The second starts once the reset has passed.
+    with relay(HERE, ["before", "after"]) as case:
+        peer(case, peers.PI["model"])
+        case.attempt = dict(peers.PI, fallback_models=[peers.CODEX, peers.AGY])
+        reset = int(time.time()) + 8
+        case.config = dict(login_holds=[dict(runtime="codex", until=stamp(reset - time.time() + 0.01))])
+        finished = []
+        original = case.original
+
+        def handle(path, data, key):
+            if path == "attempts/a1/complete":
+                finished.append(time.time())
+            return original(path, data, key)
+
+        case.original = handle
+        after_reads(case, lambda path: path != "attempts/a2/started" or time.time() > reset + 0.2)
+        run(case.hub)
+        assert finished and finished[0] < reset, "the first turn outlasted the hold"
+        assert case.paths.count("config") == 1, case.paths
+        chosen = [case.hub.completions[aid].get("fallback") for aid in ("a1", "a2")]
+        assert chosen == ["antigravity", "codex"], chosen
+
+
+def held_through_errors():
+    # A failed read keeps the hold, and so does an answer that no longer lists
+    # it. A turn that completes on the login ends it.
+    with relay(HERE, mode="stream-events") as case:
+        hub, reads, seq = case.hub, [], [5]
+        peer(case, peers.PI["model"])
+        limited = dict(peers.PI, fallback_models=[peers.CODEX, peers.AGY])
+        answer = [(200, dict(login_holds=[dict(runtime="codex", until=stamp(3600))]))]
+
+        def config_reply():
+            reads.append(1)
+            return answer[0]
+
+        def stream(path, out):
+            hub.connections.append(path)
+            if len(hub.connections) > 1:
+                hub.release.wait(20)
+                return
+
+            def hint(**data):
+                seq[0] += 1
+                out.write(f"event: runner\nid: {seq[0]}\ndata: {json.dumps(data)}\n\n".encode())
+                out.flush()
+
+            def reread(reply):
+                answer[0], before = reply, len(reads)
+                hint(kind="config")
+                wait_until(lambda: len(reads) > before, "hinted config read")
+                time.sleep(0.2)
+
+            def work(config):
+                aid = f"a{hub.claims + 1}"
+                case.attempt = config
+                hub.pending.append("synthetic work")
+                hint(kind="work", bots=[f"bot{hub.claims + 1}"])
+                wait_until(lambda: aid in hub.completions, f"{aid} did not finish")
+
+            out.write(b'event: ready\ndata: {"seq":5}\n\n')
+            out.flush()
+            wait_until(lambda: case.polls and reads and case.beats, "startup reads")
+            time.sleep(0.5)
+            # The held primary is replaced during binding, before /started.
+            # Neither that primary nor the held first fallback may launch.
+            work(dict(peers.CLAUDE, primary_held=peers.HELD, fallback_models=[peers.CODEX, peers.AGY]))
+            reread((500, {}))
+            work(limited)
+            reread((200, dict(login_holds=[])))
+            work(limited)
+            reread((200, dict(login_holds="malformed")))
+            work(limited)
+            count = len(reads)
+            work(dict(peers.CODEX))
+            work(limited)
+            assert len(reads) == count, "a config read came between the last two turns"
+            hub.release.wait(20)
+
+        case.config_reply, hub.stream = config_reply, stream
+        run(hub)
+        results = [hub.completions[f"a{i}"] for i in range(1, 7)]
+        assert results[0]["primary_held"]
+        assert [row["outcome"] for row in results] == ["completed"] * 6, results
+        assert [row.get("fallback") for row in results] == ["antigravity"] * 4 + [None, "codex"], results
+        assert prompted(case) == ["antigravity"] + ["pi", "antigravity"] * 3 + ["codex", "pi", "codex"], prompted(case)
+
+
 def refused_login():
     with relay({"claude-code": tools()}) as case:
         case.assignments = [{"bot": "fixture", "config": {"runtime": "claude"}, "probe": {"rejected": True}}]
@@ -533,7 +685,8 @@ def main():
     failed = []
     for case in (disabled, update_waits_for_the_turn, answers_and_pins, one_worker, daily_update,
                  failed_install, owner_choices, company_defaults, late_off, failed_config, kept_config,
-                 restart_during_update, company_fallbacks, refused_login, pushed_actions):
+                 restart_during_update, company_fallbacks, held_logins,
+                 held_until_reset, held_through_errors, refused_login, pushed_actions):
         try:
             case()
         except Exception:

@@ -610,6 +610,9 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         while i < active.len() {
             reporting.active = active.len()
             active[i].reporting = reporting.clone()
+            // A held primary picks its replacement during lane binding.
+            // Apply the latest config even before the first start.
+            harness_select(harnesses, mut active[i])
             let waiting = !active[i].admitted
             if active[i].awaiting_lane && active[i].returning.is_empty() && active[i].outcome.is_empty() &&
                 !active[i].lease.stopped && !active[i].lease.lost && stop_at == 0 && !bridge.closing && !lane_occupied(active, i) {
@@ -622,7 +625,6 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let reminder = still_running(jobs, active[i].bot, active[i].conversation)
                 active[i].background_reminder = reminder
             }
-            harness_select(harnesses, mut active[i])
             if advance(db, port, mut bridge, mut pressure, mut pool, mut active[i], windows, allowed, stop_at != 0 || bridge.closing, mut load, mut scratch)? { worked = true }
             if merge_windows(mut windows, mut active[i].windows) { beat_at = 0 }
             let retained = holds_place(active[i])
