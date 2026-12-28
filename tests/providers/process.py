@@ -120,7 +120,7 @@ def context_turns():
             assert [row["status"] for row in goals] == (["met"] if aid == "a2" else ["active", "met"])
             assert all(row["goal_id"] == "g" and row["revision"] == ("v2" if aid == "a3" else "v1")
                        for row in goals)
-        print("PASS prompt cursor, changed standing/task data and retirement of stage and pipeline notes", flush=True)
+        print("PASS Codex prompt cursor, full standing and task data, current notes on each turn", flush=True)
 
 
 context_turns()

@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Dedicated synthetic Codex peer. No prompt data is returned or logged."""
+"""Dedicated synthetic Claude peer. No prompt data is returned or logged."""
 import json
 import sys
 
@@ -7,11 +7,11 @@ session = "13292347-0000-4000-8000-000000000001"
 
 
 def emit(**fields):
-    print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
+    print(json.dumps(fields), flush=True)
 
 
 def check(prompt):
-    tag = prompt.splitlines()[-1]
+    tag = prompt.splitlines()[-1].removeprefix("header-")
     offered = {
         "initial": [],
         "both": ["pipeline-policy", "stage-quality"],
@@ -21,6 +21,12 @@ def check(prompt):
         "retire-pipeline": ["Earlier pipeline notes are retired"],
         "after": [],
         "legacy": ["pipeline-policy", "stage-quality"],
+        "again": ["pipeline-policy", "stage-quality"],
+        "micro": [],
+        "compacted": [],
+        "full-after": ["pipeline-policy", "stage-quality"],
+        "mixed": ["stage-merge"],
+        "full-mixed": ["pipeline-policy", "stage-merge"],
     }
     assert tag in offered
     tokens = ("pipeline-policy", "stage-quality", "stage-merge",
@@ -29,30 +35,47 @@ def check(prompt):
         assert prompt.count(token) == int(token in offered[tag])
     order = [prompt.index(token) for token in offered[tag]]
     assert order == sorted(order) and all(position < prompt.index("Current message from") for position in order)
-    if tag not in ("initial", "legacy"):
-        assert prompt.startswith("Your role and standing instructions remain unchanged.")
+    assert "new-turn-content" in prompt and "current-file" in prompt
+    full = tag in ("initial", "legacy", "full-after", "full-mixed")
+    assert ("stable-policy" in prompt) == full and ("stable-task" in prompt) == full
+    assert prompt.startswith("Your role and standing instructions remain unchanged.") != full
+    assert ("Assigned task stable remains unchanged" in prompt) != full
     return tag
+
+
+def echo(frame):
+    emit(type="user", isReplay=True, uuid=frame["uuid"], message=frame["message"], session_id=session)
+
+
+def restore(tag, identifiers):
+    emit(type="system", subtype="compact_boundary")
+    frame = json.loads(sys.stdin.readline())
+    assert frame["type"] == "user" and frame["priority"] == "next" and frame["uuid"] not in identifiers
+    identifiers.add(frame["uuid"])
+    text = frame["message"]["content"][0]["text"]
+    assert text.startswith("Context restored after compaction")
+    assert text.index("stable-policy") < text.index("stable-task") < text.index("pipeline-policy")
+    if tag == "compacted":
+        assert text.index("pipeline-policy") < text.index("stage-quality")
+    else:
+        assert "stage-quality" not in text
+    for absent in ("stage-merge", "header-", "new-turn-content", "current-file", "Tico-Run:", "remain unchanged"):
+        assert absent not in text
+    echo(frame)
 
 
 for line in sys.stdin:
     frame = json.loads(line)
-    method = frame["method"]
-    if method == "initialized":
-        continue
-    if method == "initialize":
-        emit(id=frame["id"], result={})
-    elif method in ("thread/start", "thread/resume"):
-        emit(id=frame["id"], result={"thread": {"id": session}})
-    elif method == "turn/start":
-        tag = check(frame["params"]["input"][0]["text"])
-        turn = f"turn-{tag}"
-        route = dict(threadId=session, turnId=turn)
-        emit(id=frame["id"], result=dict(turn=dict(id=turn)))
-        emit(method="turn/started", params=dict(threadId=session, turn=dict(id=turn)))
-        emit(method="item/completed", params=dict(route, item=dict(id="reply", type="agentMessage",
-                                                                  text=tag, phase="final_answer")))
-        usage = dict(inputTokens=10, outputTokens=2, totalTokens=12)
-        emit(method="thread/tokenUsage/updated", params=dict(route, tokenUsage=dict(total=usage, last=usage)))
-        emit(method="turn/completed", params=dict(threadId=session, turn=dict(id=turn, status="completed")))
-    else:
-        raise AssertionError("unsupported synthetic request")
+    assert frame["type"] == "user" and "priority" not in frame
+    tag = check(frame["message"]["content"][0]["text"])
+    emit(type="system", subtype="init", session_id=session)
+    echo(frame)
+    if tag == "micro":
+        emit(type="system", subtype="microcompact_boundary")
+    if tag in ("compacted", "mixed"):
+        identifiers = {frame["uuid"]}
+        for _ in range(2 if tag == "compacted" else 1):
+            restore(tag, identifiers)
+    emit(type="assistant", message={"id": "reply", "content": [{"type": "text", "text": tag}]})
+    emit(type="result", result=tag, subtype="success", stop_reason="end_turn",
+         usage={"input_tokens": 8, "cache_read_input_tokens": 2, "output_tokens": 2})

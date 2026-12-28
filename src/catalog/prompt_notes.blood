@@ -39,7 +39,18 @@ priv fn notes_input(frame: std.json.Value) -> str {
 priv fn observe_notes(mut t: Turn, frame: str) {
     if !flag(t.reporting.features, "run_notes") || !t.admitted || t.host.is_none() ||
         !t.voice.call.is_empty() || !t.provider.state.carried_from.is_empty() { return }
-    let actual = notes_input(json(frame))
+    let sent = json(frame)
+    if !t.provider.prompt_restore.is_empty() && string(sent, "type") == "user" && string(sent, "priority") == "next" {
+        let parts = rows(field(field(sent, "message"), "content"))
+        if !parts.is_empty() && string(parts[0], "text") == t.provider.prompt_restore {
+            for key in ["pipeline", "stage"] {
+                if t.notes_held.lookup(key) == .Some("held") { let _ = t.notes_held.remove(key) }
+            }
+            t.notes_report = prompt_notes(t.attempt, t.notes_held)
+        }
+        return
+    }
+    let actual = notes_input(sent)
     if actual.is_empty() || (actual != t.provider.prompt && actual != t.provider.acp_restore) { return }
     if actual == "/compact" || actual == "/review" || actual.starts_with("/review ") { return }
     t.notes_report = prompt_notes(t.attempt, t.notes_held)

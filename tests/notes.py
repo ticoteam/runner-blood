@@ -15,7 +15,7 @@ def sequence(enabled, cases):
         settings = hub.root / "runner.json"
         settings.write_text(json.dumps(dict(json.loads(settings.read_text()), synthetic=dict(follow=True))))
         original = hub.handle
-        config = dict(harness="codex")
+        config = dict(harness="claude-code")
 
         def handle(path, data, key):
             if path == f"runners/desired?kind={integration.KIND}":
@@ -30,9 +30,11 @@ def sequence(enabled, cases):
                 if row:
                     i = int(row["id"][1:])
                     tag, offered, _ = cases[i - 1]
-                    row.update(config=config, run_header=tag, task=dict(id="stable", title="inbox"),
+                    row.update(config=config, run_header=f"header-{tag}", learned=dict(strategy="stable-policy"),
+                               task=dict(id="stable", title="inbox", description="stable-task", updated_at=i),
                                conversation=dict(kind="task", id="room"))
-                    row["message"].update(id=f"m{i}", from_actor="human:reader", body="continue")
+                    row["message"].update(id=f"m{i}", from_actor="human:reader", body="new-turn-content",
+                                          refs={"attachments": [{"id": "current-file"}]})
                     if offered is not None:
                         row["pipeline_notes"] = offered
                 return status, payload
@@ -58,6 +60,12 @@ sequence(True, [
     ("retire-stage", dict(pipeline="pipeline-policy"), dict(pipeline="held", stage="retracted")),
     ("retire-pipeline", None, dict(pipeline="retracted")),
     ("after", None, None),
+    ("again", both, dict(pipeline="given", stage="given")),
+    ("micro", both, dict(pipeline="held", stage="held")),
+    ("compacted", both, dict(pipeline="given", stage="given")),
+    ("full-after", both, dict(pipeline="given", stage="given")),
+    ("mixed", dict(both, stage="stage-merge"), dict(pipeline="given", stage="given")),
+    ("full-mixed", dict(both, stage="stage-merge"), dict(pipeline="given", stage="given")),
 ])
 sequence(False, [("legacy", both, None)])
-print("PASS per-list prompt delivery and retirement, gated completion metadata")
+print("PASS note disposition, one-time retirement, repeated Claude compaction recovery and full next prompt")

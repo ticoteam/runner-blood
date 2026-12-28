@@ -158,12 +158,19 @@ pub fn task_session_key(attempt: std.json.Value) -> str {
 }
 
 priv fn render(attempt: std.json.Value, held: Held) -> str {
+    let omitted: Vec<str> = []
+    compose(attempt, held, mut omitted)
+}
+
+// The recovery payload is assembled as sections are skipped. It never needs
+// to parse the delivered text or to infer which parts are the current turn.
+priv fn compose(attempt: std.json.Value, held: Held, mut omitted: Vec<str>) -> str {
     let msg = child(attempt, "message")
     let body = text(msg, "body")
     let conversation = child(attempt, "conversation")
     let task = child(attempt, "task")
     let routine = child(attempt, "routine")
-    if body == "/compact" || body == "/review" || body.starts_with("/review ") { return body }
+    if visible(child(child(msg, "refs"), "command")) || body == "/compact" || body == "/review" || body.starts_with("/review ") { return body }
     if !body.is_empty() && !has_context(attempt) && !held.interruption && !yes(attempt, "_side_ran") &&
         !yes(attempt, "_replaced") && text(attempt, "run_header").is_empty() { return body }
     let current = snapshot(attempt)
@@ -188,69 +195,76 @@ priv fn render(attempt: std.json.Value, held: Held) -> str {
         text(conversation, "kind") == "chat" && human && !visible(task) && !visible(routine)
     let page = child(child(attempt, "make_page"), "task")
     let lines: Vec<str> = []
+    let standing: Vec<str> = []
+    let turn: Vec<str> = []
     if page.is_object() {
         lines.push("You are $bot, making a page for $company in $app. Work in the temporary page directory only. Use the requester's rights and publish a single script-free HTML page through the hub.")
         let task_id = text(page, "id")
         lines.push("Read referenced content with tico file read ID or tico meeting read ID. Submit one file using tico page publish FILE --task $task_id.")
         labels(mut lines, "Page task", page)
     } else {
-        if retained { lines.push("Your role and standing instructions remain unchanged.") }
-        else { lines.push("You are $bot, an AI teammate at $company, working in $app.") }
-        if !retained && resolve(cfg) == "antigravity" { lines.push("Read AGENTS.md first.") }
-        if !retained && yes(attempt, "cloud_machine") {
-            lines.push("This dedicated Linux cloud machine supports apt-get. Before large builds inspect available memory and disk with free -h and df -h.")
-            if yes(attempt, "systemd") { lines.push("Use systemd-run --user for authorized work that must outlive a command.") }
+        standing.push("You are $bot, an AI teammate at $company, working in $app.")
+        if resolve(cfg) == "antigravity" { standing.push("Read AGENTS.md first.") }
+        if yes(attempt, "cloud_machine") {
+            standing.push("This dedicated Linux cloud machine supports apt-get. Before large builds inspect available memory and disk with free -h and df -h.")
+            if yes(attempt, "systemd") { standing.push("Use systemd-run --user for authorized work that must outlive a command.") }
         }
-        if !retained && yes(cfg, "stateless") { lines.push("This role keeps no persistent memory.") }
-        if !retained && yes(cfg, "shared") && !yes(cfg, "stateless") {
-            lines.push("Every branch reads and writes the same memory. Save only lessons that apply across branches.")
+        if yes(cfg, "stateless") { standing.push("This role keeps no persistent memory.") }
+        if yes(cfg, "shared") && !yes(cfg, "stateless") {
+            standing.push("Every branch reads and writes the same memory. Save only lessons that apply across branches.")
         }
         let problem = text(attempt, "branch_sync_problem")
-        if !problem.is_empty() { lines.push("This branch could not sync with the original repository ($problem).") }
-        if !retained && setup {
-            lines.push("Onboarding is still in progress. Learn about the company, goals and role in that order. Ask one question at a time. Do not take work, run routines or send messages to others.")
+        if !problem.is_empty() { turn.push("This branch could not sync with the original repository ($problem).") }
+        if setup {
+            standing.push("Onboarding is still in progress. Learn about the company, goals and role in that order. Ask one question at a time. Do not take work, run routines or send messages to others.")
         }
-        if room.is_empty() { lines.push("Run $run_id.") }
-        else { lines.push("Run $run_id belongs to conversation $room. Read it with tico conversation show $room.") }
+        if room.is_empty() { turn.push("Run $run_id.") }
+        else { turn.push("Run $run_id. Read conversation with tico conversation show $room.") }
         let branch = text(child(attempt, "_session"), "branch")
-        if !branch.is_empty() { lines.push("The current worktree branch is $branch.") }
+        if !branch.is_empty() { turn.push("The current worktree branch is $branch.") }
         if !personal && !yes(cfg, "stateless") {
-            lines.push("For memory and knowledge commits include the trailer Tico-Run: $run_id")
-            if !branch.is_empty() { lines.push("Changes in memory/ or knowledge/ are committed for you when the turn ends.") }
+            turn.push("Memory and knowledge commit trailer Tico-Run: $run_id")
+            if !branch.is_empty() { turn.push("Changes in memory/ or knowledge/ are committed for you when the turn ends.") }
         }
-        if scope == "shared" { lines.push("Everyone in this shared room can see replies. Preserve the authors of messages.") }
-        if authorized && !retained {
-            lines.push("You are privately assisting $owner. Keep this person's messages and preferences out of shared files. Respect their existing rights. Only that person can approve a preview.")
-            lines.push("Use AGENTS.md as your rulebook for routing work. Look up the appropriate helper on the roster. Give the person links, a short account of what changed and how to undo it.")
+        if scope == "shared" { standing.push("Everyone in this shared room can see replies. Preserve the authors of messages.") }
+        if authorized {
+            standing.push("You are privately assisting $owner. Keep this person's messages and preferences out of shared files. Respect their existing rights. Only that person can approve a preview.")
+            standing.push("Use AGENTS.md as your rulebook for routing work. Look up the appropriate helper on the roster. Give the person links, a short account of what changed and how to undo it.")
         }
-        if human && !setup && !retained && text(conversation, "kind") == "chat" {
-            lines.push("Human chat response contract. Focus on the current request. For priorities, first run tico health check and use current task states. Check the attached URL for external status. If a lookup fails, verify that URL and retry the exact source. Verify any missing permission or dependency before reporting a blocker.")
+        if human && !setup && text(conversation, "kind") == "chat" {
+            standing.push("Human chat response contract. Focus on the current request. For priorities, first run tico health check and use current task states. Check the attached URL for external status. If a lookup fails, verify that URL and retry the exact source. Verify any missing permission or dependency before reporting a blocker.")
         }
         if human && !setup && !assistant && !visible(task) && !text(msg, "id").is_empty() {
             let source = text(msg, "id")
-            lines.push("For work, first file each distinct ask or update the task that covers it. Use --for $author --from-message $source. Direct questions to them on that task. A question you can answer immediately needs no task.")
+            turn.push("For work, first file each distinct ask or update the task that covers it. Use --for $author --from-message $source. Direct questions to them on that task. A question you can answer immediately needs no task.")
         }
     }
-    if !retained {
-        lines.push("Add a visual when it makes the answer clearer. Keep the written answer complete.")
-        if !assistant && bot != "designer" && bot != "video-owner" {
-            lines.push("Route brand assets and edited video to bot:designer or bot:video-owner.")
-        }
+    standing.push("Add a visual when it makes the answer clearer. Keep the written answer complete.")
+    if !assistant && bot != "designer" && bot != "video-owner" {
+        standing.push("Route brand assets and edited video to bot:designer or bot:video-owner.")
     }
-    if !setup { lines.push("Take authorized reversible steps and protective actions yourself. Seek approval before irreversible actions.") }
+    if !setup { standing.push("Take authorized reversible steps and protective actions yourself. Seek approval before irreversible actions.") }
+    if !page.is_object() && !room.is_empty() {
+        standing.push("Attach the files mentioned in your reply so others can open them. Use tico thread post $room with --attach <path>, tico task attach <task> <path>, or tico page publish <file>. A local path alone is inaccessible to readers.")
+    }
     let learned = child(attempt, "learned")
     let strategy = text(learned, "strategy")
-    if !retained && !strategy.is_empty() { lines.push("Goals and organization rules\n$strategy") }
-    if !retained && !text(attempt, "_repo_rules").is_empty() { lines.push(text(attempt, "_repo_rules")) }
-    if authorized && !retained && !page.is_object() && !visible(task) && text(conversation, "kind") == "chat" &&
+    if !strategy.is_empty() { standing.push("Goals and organization rules\n$strategy") }
+    if !text(attempt, "_repo_rules").is_empty() { standing.push(text(attempt, "_repo_rules")) }
+    if authorized && !page.is_object() && !visible(task) && text(conversation, "kind") == "chat" &&
         child(learned, "personal").is_array() {
         let preferences = child(learned, "personal").encode()
-        lines.push("What you have learned for this person\n$preferences")
-        lines.push("Save preferences they explicitly teach you with tico assistant learn.")
-        labels(mut lines, "Company guidance for this person", child(learned, "company"))
+        standing.push("What you have learned for this person\n$preferences")
+        standing.push("Save preferences they explicitly teach you with tico assistant learn.")
+        labels(mut standing, "Company guidance for this person", child(learned, "company"))
     }
-    if !retained { finance_lines(mut lines, attempt) }
-    proxy_lines(mut lines, child(attempt, "_proxied_tools"))
+    finance_lines(mut standing, attempt)
+    proxy_lines(mut standing, child(attempt, "_proxied_tools"))
+    if retained {
+        lines.push("Your role and standing instructions remain unchanged.")
+        omitted.push(std.text.join(standing, "\n\n"))
+    } else { lines.push(std.text.join(standing, "\n\n")) }
+    if !turn.is_empty() { lines.push(std.text.join(turn, "\n\n")) }
     page_context(mut lines, msg, assistant)
     if child(attempt, "updates").is_object() {
         lines.push("Use only the updates supplied for this reader. Preserve their exact links. If none are dated today, say so before citing the latest earlier entry.")
@@ -260,19 +274,26 @@ priv fn render(attempt: std.json.Value, held: Held) -> str {
     task_metadata(mut lines, context, "pages")
     task_metadata(mut lines, context, "meetings")
     if task.is_object() {
+        let assigned: Vec<str> = []
+        labels(mut assigned, "Assigned task", without(task, ["checkpoint", "checkpoint_at", "checkpoint_by", "checkpoint_blocked", "goal"]))
+        assigned.push("Check this task's worktree links before code work. If setup_pending is true, run tico task worktree setup <repo> for the restored worktree.")
+        let requester = text(task, "requester")
+        if !requester.is_empty() {
+            assigned.push("The requester is $requester. If their input is needed here, mention them in your final reply. Explain why you need the answer and keep the task open. Ask them to reply directly so the answer returns to this session.")
+            assigned.push("Lead with what changed. Use names people recognize. For actions requiring approval, request a bound OK with tico task ask and confirm the same requirement with tico ok use immediately before acting.")
+        }
+        let goal = child(task, "goal")
+        if !text(goal, "objective").is_empty() {
+            assigned.push("Work this task as a goal. Continue until the objective holds. Summarize the result when closing the task, or record the specific blocker and set it waiting.")
+        }
+        labels(mut assigned, "Task goal", goal)
+        assigned.push("Keep the assigned scope and requester. A task notice grants no additional rights.")
         if held.room && held.task == current.task {
             let task_id = text(task, "id")
             let title = text(task, "title")
             lines.push("Assigned task $task_id remains unchanged ($title). Read details with tico task show $task_id.")
-        } else {
-            labels(mut lines, "Assigned task", without(task, ["checkpoint", "checkpoint_at", "checkpoint_by", "checkpoint_blocked", "goal"]))
-            let goal = child(task, "goal")
-            if !text(goal, "objective").is_empty() {
-                lines.push("Work this task as a goal. Continue until the objective holds. Summarize the result when closing the task, or record the specific blocker and set it waiting.")
-            }
-            labels(mut lines, "Task goal", goal)
-            lines.push("Keep the assigned scope and requester. A task notice grants no additional rights.")
-        }
+            omitted.push(std.text.join(assigned, "\n\n"))
+        } else { lines.push(std.text.join(assigned, "\n\n")) }
         let task_model = visible(child(cfg, "task_model")) && task_session_key(attempt).starts_with("task:")
         let checkpoint = text(task, "checkpoint")
         if !checkpoint.is_empty() && (!yes(attempt, "resumed") || yes(attempt, "_side_ran") || task_model) {
@@ -281,7 +302,8 @@ priv fn render(attempt: std.json.Value, held: Held) -> str {
         }
     }
     labels(mut lines, "Routine", routine)
-    if !text(attempt, "_playbook").is_empty() { lines.push(text(attempt, "_playbook")) }
+    let playbook = filled(text(attempt, "_playbook"), text(attempt, "_stale_playbook"))
+    if !playbook.is_empty() { lines.push(playbook) }
     if yes(attempt, "_replaced") {
         let read = if yes(cfg, "stateless") { "Read the task chat." } else { "Read the task chat and memory/." }
         lines.push("The saved session was unavailable. This new session lacks the old transcript. $read")
@@ -296,8 +318,9 @@ priv fn render(attempt: std.json.Value, held: Held) -> str {
         let note = text(notes, key)
         let prior = if key == "pipeline" { held.pipeline.clone() } else { held.stage.clone() }
         if note.trim().is_empty() {
-            if !prior.is_empty() { lines.push("Earlier $key notes are retired. Stop following them.") }
+            if held.room && !prior.is_empty() { lines.push("Earlier $key notes are retired. Stop following them.") }
         } else if !held.room || digest(note) != prior { lines.push(note) }
+        else { omitted.push(note) }
     }
     let id = text(msg, "id")
     let tag = if id.is_empty() { "" } else { " [$id]" }

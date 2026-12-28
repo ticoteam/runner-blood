@@ -18,7 +18,7 @@ priv fn digest(raw: str) -> str {
 
 priv fn snapshot(a: std.json.Value) -> Held {
     let stable = std.json.object()
-    for key in ["bot", "config", "names", "conversation", "principal", "learned", "onboarding", "_repo_rules", "finance", "cloud_machine", "systemd"] {
+    for key in ["bot", "config", "names", "conversation", "principal", "learned", "onboarding", "_repo_rules", "finance", "cloud_machine", "systemd", "_proxied_tools"] {
         stable.push(key, child(a, key))
     }
     let m = child(a, "message")
@@ -58,7 +58,35 @@ priv fn space(tokens: u64, length: u64, threshold: u64) -> bool {
     tokens > 0 && tokens < limit && (tokens + length / 4) * 10 < limit * 6
 }
 
-pub fn prepare(db: runner.storage.Db, attempt: std.json.Value, thread: str, resumed: bool, mut notes: Map<str, str>) -> str
+priv fn can_hold(a: std.json.Value, harness: str) -> bool {
+    if harness != "claude-code" && harness != "pi" { return false }
+    let cfg = child(a, "config")
+    let refs = child(child(a, "message"), "refs")
+    !yes(cfg, "stateless") && !yes(cfg, "compact_first") && !yes(a, "_side_ran") &&
+        !visible(child(refs, "command")) && !visible(child(refs, "goal_action"))
+}
+
+priv fn shortened(a: std.json.Value, held: Held, mut notes: Map<str, str>, mut restore: str) -> str {
+    if !held.room { return render(a, held) }
+    let omitted: Vec<str> = []
+    let delivered = compose(a, held, mut omitted)
+    if !omitted.is_empty() {
+        restore = "Context restored after compaction. Continue the current turn with these earlier instructions and task details.\n\n"
+        restore.push(std.text.join(omitted, "\n\n"))
+    }
+    let current = snapshot(a)
+    for key in ["pipeline", "stage"] {
+        let previous = if key == "pipeline" { held.pipeline.clone() } else { held.stage.clone() }
+        let offered = if key == "pipeline" { current.pipeline.clone() } else { current.stage.clone() }
+        if previous.is_empty() { continue }
+        if offered.is_empty() { notes.insert(key.clone(), "retracted") }
+        else if previous == offered { notes.insert(key.clone(), "held") }
+    }
+    delivered
+}
+
+pub fn prepare(db: runner.storage.Db, attempt: std.json.Value, thread: str, resumed: bool, harness: str,
+    mut notes: Map<str, str>, mut restore: str) -> str
     needs { runner.storage.SQLite } fails { runner.storage.Error } {
     if !resumed || thread.is_empty() || child(child(attempt, "make_page"), "task").is_object() {
         return prompt(attempt)
@@ -79,38 +107,40 @@ pub fn prepare(db: runner.storage.Db, attempt: std.json.Value, thread: str, resu
     let a = edited.finish()
     let previous = db.cursor("context:$thread", .None)? ?? ""
     let tokens = std.num.parse_u64(previous) ?? 0
+    // Invalidate reuse before dispatch. Only a completed turn can establish
+    // the next checkpoint. An interrupted worker must leave a full next turn.
+    if tokens > 0 { let _ = db.cursor("context:$thread", .Some(""))? }
     let threshold = requested_window(child(child(a, "config"), "compact_at"))
+    if interrupted || !can_hold(a, harness) || !space(tokens, prompt(a).len(), threshold) {
+        return render(a, Held { interruption: interrupted })
+    }
     let held = Held {
         standing: db.repo_rules("standing:$thread", .None)? ?? "",
         task: db.repo_rules("standing-task:$thread", .None)? ?? "",
         pipeline: db.repo_rules("pipeline:$thread", .None)? ?? "",
         stage: db.repo_rules("stage:$thread", .None)? ?? "",
-        room: !interrupted && !side && !yes(child(a, "config"), "compact_first") && space(tokens, prompt(a).len(), threshold),
-        interruption: interrupted,
+        room: true,
     }
-    let current = snapshot(a)
-    for key in ["pipeline", "stage"] {
-        let previous = if key == "pipeline" { held.pipeline.clone() } else { held.stage.clone() }
-        let offered = if key == "pipeline" { current.pipeline.clone() } else { current.stage.clone() }
-        if previous.is_empty() { continue }
-        if offered.is_empty() { notes.insert(key.clone(), "retracted") }
-        else if held.room && previous == offered { notes.insert(key.clone(), "held") }
-    }
-    render(a, held)
+    let delivered = shortened(a, held, mut notes, mut restore)
+    if harness != "claude-code" { restore = "" }
+    delivered
 }
 
 pub fn remember(db: runner.storage.Db, a: std.json.Value, thread: str, tokens: u64, reset: bool)
     needs { runner.storage.SQLite } fails { runner.storage.Error } {
     let msg = text(child(a, "message"), "id")
     if !msg.is_empty() { let _ = db.cursor(thread, .Some(msg))? }
-    let _ = db.cursor("context:$thread", .Some("$tokens"))?
     let _ = db.cursor("interrupted:$thread", .Some(""))?
     let _ = db.cursor("side:$thread", .Some(""))?
-    let current = if reset { Held {} } else { snapshot(a) }
+    let refs = child(child(a, "message"), "refs")
+    let clear = reset || yes(child(a, "config"), "stateless") || visible(child(refs, "command")) || visible(child(refs, "goal_action"))
+    let current = if clear { Held {} } else { snapshot(a) }
     let _ = db.repo_rules("standing:$thread", .Some(current.standing))?
     let _ = db.repo_rules("standing-task:$thread", .Some(current.task))?
     let _ = db.repo_rules("pipeline:$thread", .Some(current.pipeline))?
     let _ = db.repo_rules("stage:$thread", .Some(current.stage))?
+    let count = if clear { "" } else { "$tokens" }
+    let _ = db.cursor("context:$thread", .Some(count))?
 }
 
 test "resumed prompts require known headroom below sixty percent" {
