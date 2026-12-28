@@ -331,7 +331,7 @@ def mixed_heartbeat_refusals():
             for index, signal in enumerate(events, 1):
                 if not signal.wait(10):
                     return
-                out.write(f'event: runner\\nid: {index}\\ndata: {{"kind":"worktrees"}}\\n\\n'.encode())
+                out.write(f'event: runner\nid: {index}\ndata: {{"kind":"worktrees"}}\n\n'.encode())
                 out.flush()
             hub.release.wait(10)
 
