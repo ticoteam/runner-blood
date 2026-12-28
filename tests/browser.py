@@ -136,9 +136,13 @@ def gates(contract, chrome, readiness, refuse=False):
     with fixture() as hub:
         original = hub.handle
         beats, polls, config = [], [], []
+        initial_caps = []
         refused = []
 
         def handle(path, data, key):
+            if path == "runners/assignments":
+                return 200, [{"bot": "fixture", "runner_id": "test", "config": {"harness": "codex"},
+                              "profile": "work", "current_account": {"email": "fixture@example.invalid"}}]
             if path == "config":
                 config.append(path)
                 return 200, {"readiness_browser": readiness}
@@ -149,13 +153,33 @@ def gates(contract, chrome, readiness, refuse=False):
                 contract.check("heartbeat", "request", data)
                 beats.append(data)
                 caps = data["capabilities"]
+                row = data["readiness"]["runtimes"]["codex"]
+                require("account" not in row["profiles"]["work"], "profile wire type")
+                profile = data["profiles"][0]["runtimes"]["codex"]
+                if len(beats) == 1:
+                    require("account" not in row and "account" not in profile, "account before opt-in")
+                    return 200, {"subscription_accounts": True}
                 if refuse and "browser" in data["readiness"] and not refused:
+                    require("account" in profile and "plan_usage_v1" in caps, "negotiated report missing")
+                    initial_caps.extend(caps)
+                    refused.append("plan_usage_v1")
+                    return 422, {"detail": f"body.capabilities[{caps.index('plan_usage_v1')}]: extra"}
+                if refuse and refused == ["plan_usage_v1"]:
+                    require("browser" in data["readiness"] and "plan_usage_v1" not in caps, "plan hold")
                     refused.append("browser")
                     return 422, {"detail": "body.readiness.StructuredReadiness.browser: extra"}
-                if refuse and refused == ["browser"] and "browser_v1" in caps:
+                if refuse and refused == ["plan_usage_v1", "browser"] and "browser_v1" in caps:
+                    require(caps == [c for c in initial_caps if c != "plan_usage_v1"], "other capabilities lost")
                     require("browser" not in data["readiness"], "readiness hold")
                     refused.append("browser_v1")
                     return 422, {"detail": f"body.capabilities[{caps.index('browser_v1')}]: extra"}
+                if refuse and len(refused) == 3:
+                    require("account" in profile and "browser_v1" not in caps, "premature removal")
+                    refused.append("account")
+                    return 422, {"detail": "body.profiles[0].runtimes.codex.account: extra"}
+                if refuse and len(refused) == 4:
+                    require("account" not in row and "account" not in profile and profile["signed_in"],
+                            "account rollback")
             return original(path, data, key)
 
         hub.handle = handle
@@ -164,7 +188,7 @@ def gates(contract, chrome, readiness, refuse=False):
         require(beats and ("browser_v1" in beats[0]["capabilities"]) == chrome, "availability gating")
         last = beats[-1]
         if refuse:
-            require(len(refused) == 2 and "browser_v1" not in last["capabilities"], "capability hold")
+            require(len(refused) == 4 and "browser_v1" not in last["capabilities"], "capability hold")
         if readiness and not refuse:
             require(last["readiness"].get("browser") == {"chrome": False, "open": 0, "version": None},
                     "unavailable browser readiness")

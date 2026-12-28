@@ -226,7 +226,7 @@ def usage_heartbeat():
             status, answer = original(path, data, key)
             if path == "runners/heartbeat":
                 snapshots.append(data["readiness"]["runtimes"]["codex"])
-                answer.update(subscription_usage_sources=True, subscription_usage_attempts=True)
+                answer.update(subscription_accounts=True, subscription_usage_sources=True, subscription_usage_attempts=True)
             return status, answer
 
         hub.handle = handle

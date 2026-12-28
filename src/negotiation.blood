@@ -5,6 +5,11 @@ priv struct Negotiation {
     held: Map<str, u64> = []
     managed: bool = false
     browser: bool = false
+    accounts: bool = false
+    credentials: bool = false
+    sources: bool = false
+    attempts: bool = false
+    models: bool = false
     heartbeat_posts: u64 = 0
     unanswered: str = ""
     body: str = ""
@@ -96,7 +101,7 @@ priv fn heartbeat(mut n: Negotiation, mut book: Instructions, port: u64, capacit
     for _ in 0..20 {
         n.heartbeat_posts += 1
         let sent: Vec<str> = []
-        for name in ["fresh_session_v1", "threads_v1", "turns_at_once_v1", "task_goals_v1", "session_roots_v1", "task_lanes_v2", "harness_allocation_v1"] {
+        for name in ["fresh_session_v1", "threads_v1", "turns_at_once_v1", "task_goals_v1", "session_roots_v1", "task_lanes_v2", "harness_allocation_v1", "plan_usage_v1", "computer_logins_v1", "fork_session_v1", "source_continue_v1", "antigravity_acp_v1", "voice_inputs_v1", "push_hints_v1", "burst_preparation_v1", "burst_lease_v1"] {
             if offers(n, name, at) { sent.push(name.clone()) }
         }
         if n.browser && offers(n, "browser_v1", at) { sent.push("browser_v1") }
@@ -107,6 +112,7 @@ priv fn heartbeat(mut n: Negotiation, mut book: Instructions, port: u64, capacit
             for i in 0..keys.len() {
                 if keys[i] == "compute" || (keys[i] == "isolated" && !offers(n, "isolated", at)) { continue }
                 if keys[i] == "browser" && !offers(n, "browser", at) { continue }
+                if keys[i] == "runtimes" { info.push("runtimes", gated_runtimes(values[i], n)); continue }
                 info.push(keys[i], values[i])
             }
         }
@@ -114,12 +120,19 @@ priv fn heartbeat(mut n: Negotiation, mut book: Instructions, port: u64, capacit
         let ready = info.finish().encode()
         let device = if n.device.is_empty() || !offers(n, "device_id", at) { "" }
             else { ",\"device_id\":${std.json.encode(n.device)}" }
-        let base = "{\"version\":\"0.5.4\",\"platform\":\"$platform\",\"capacity\":$size,\"readiness\":$ready,\"capabilities\":${std.json.encode(sent)}$device$jobs$extra}"
+        let profiles = profile_reports(field(readiness, "runtimes"), n)
+        let base = "{\"version\":\"0.5.4\",\"platform\":\"$platform\",\"capacity\":$size,\"readiness\":$ready,\"capabilities\":${std.json.encode(sent)}$device$jobs$extra$profiles}"
         let beat = instruction_body(mut book, base)
         answer = request(port, "runners/heartbeat", beat, "")
-        if success(answer) { n.managed = flag(answer.body, "start_places"); break }
+        if success(answer) {
+            n.managed = flag(answer.body, "start_places")
+            report_support(mut n, answer.body)
+            break
+        }
         if answer.status == 413 && shrink_instructions(mut book) { continue }
-        if answer.status != 422 || !negotiate(mut n, failure_field(answer, "detail"), sent, at, capacity) { break }
+        if answer.status != 422 { break }
+        let detail = failure_field(answer, "detail")
+        if !negotiate(mut n, detail, sent, at, capacity) && !rollback_report(mut n, beat, detail) { break }
     }
     answer
 }

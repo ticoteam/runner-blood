@@ -3,6 +3,7 @@ namespace runner
 // Development followers discover accepted fields only from the local hub.
 // A transient discovery failure retains the previous successful response.
 priv struct Reporting {
+    enabled: bool = false
     features: std.json.Value = .Null
     sample: std.json.Value = .Null
     active: u64 = 0
@@ -29,7 +30,7 @@ priv fn reading_percent(sample: std.json.Value, key: str, maximum: f64) -> std.j
 }
 
 priv fn snapshot(r: Reporting) -> str needs { std.sys.Clock } {
-    if !flag(r.features, "load_snapshot") || !r.sample.is_object() { return "" }
+    if !r.enabled || !flag(r.features, "load_snapshot") || !r.sample.is_object() { return "" }
     let sample = std.json.object()
     sample.push("at", std.json.Value.from_f64(std.time.wall_ns().to_f64() / 1000000000.0))
     sample.push("running_turns", std.json.Value.from_u64(std.num.min<u64>(r.active, 10000)))

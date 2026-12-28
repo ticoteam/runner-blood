@@ -1,0 +1,144 @@
+namespace runner
+
+// A named profile's readiness is a narrower wire type than a runtime.
+// Send its usage in the separate profile report, never inside ProfileReadiness.
+priv fn profile_summary(row: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    for name in ["authenticated", "installed", "controls", "commands", "goals", "detail", "version",
+        "shared_login", "models", "data_problem"] {
+        let value = field(row, name)
+        if value.is_null() { continue }
+        if name == "authenticated" && string(row, "authenticated") == "rejected" { out.push(name, .Str("failed")) }
+        else { out.push(name, value) }
+    }
+    out.finish()
+}
+
+priv fn sendable_usage(window: std.json.Value, n: Negotiation) -> std.json.Value {
+    if string(window, "reported_at").is_empty() { return .Null }
+    let row = std.json.object()
+    if window is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys[i]
+            if (name == "origin" || name == "subscription_id") && !n.sources { continue }
+            if name == "attempt_id" && (!n.sources || !n.attempts) { continue }
+            row.push(name, values[i])
+        }
+    }
+    row.finish()
+}
+
+priv fn gated_row(row: std.json.Value, n: Negotiation, named: bool) -> std.json.Value {
+    let out = std.json.object()
+    if row is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys[i]
+            let value = values[i].clone()
+            if name == "profiles" {
+                let profiles = std.json.object()
+                if value is .Object { keys, values } {
+                    for j in 0..keys.len() { profiles.push(keys[j], profile_summary(values[j])) }
+                }
+                value = profiles.finish()
+            } else if name == "credential_source" && !n.credentials { continue }
+            else if name == "account" && !n.accounts { continue }
+            else if name == "weekly" || name == "five_hour" || name == "model_weekly" {
+                if name == "model_weekly" {
+                    if !n.models { continue }
+                } else if !n.accounts && !(named && name == "weekly") { continue }
+                value = sendable_usage(value, n)
+                if value.is_null() { continue }
+            }
+            out.push(name, value)
+        }
+    }
+    out.finish()
+}
+
+priv fn gated_runtimes(runtimes: std.json.Value, n: Negotiation) -> std.json.Value {
+    let out = std.json.object()
+    if runtimes is .Object { keys, values } {
+        for i in 0..keys.len() { out.push(keys[i], gated_row(values[i], n, false)) }
+    }
+    out.finish()
+}
+
+priv fn profile_reports(runtimes: std.json.Value, n: Negotiation) -> str {
+    let reports: Map<str, std.json.Value> = []
+    if runtimes is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let runtime = keys[i].clone()
+            let profiles = field(values[i], "profiles")
+            if profiles is .Object { keys, values } {
+                for j in 0..keys.len() {
+                    let name = keys[j].clone()
+                    if !identifier(name) { continue }
+                    let row = values[j]
+                    let report = std.json.object()
+                    report.push("signed_in", .Bool(string(row, "authenticated") == "ready"))
+                    for key in ["account", "weekly", "model_weekly", "five_hour"] {
+                        if field(row, key).is_object() { report.push(key.clone(), field(row, key)) }
+                    }
+                    let data = gated_row(report.finish(), n, true)
+                    let previous = reports.get(name) ?? json("{}")
+                    reports.insert(name, window_field(previous, runtime, data))
+                }
+            }
+        }
+    }
+    if reports.is_empty() { return "" }
+    let result: Vec<str> = []
+    for name in reports.keys_view() {
+        let rows = reports.get(name) ?? .Null
+        result.push("{\"name\":${std.json.encode(name)},\"runtimes\":${rows.encode()}}")
+    }
+    result.sort()
+    let data = std.text.join(result, ",")
+    ",\"profiles\":[$data]"
+}
+
+priv fn report_support(mut n: Negotiation, body: std.json.Value) {
+    n.accounts = flag(body, "subscription_accounts")
+    n.credentials = flag(body, "runtime_credential_source")
+    n.sources = flag(body, "subscription_usage_sources")
+    n.attempts = flag(body, "subscription_usage_attempts")
+    n.models = flag(body, "subscription_usage_models")
+}
+
+priv fn rollback_report(mut n: Negotiation, body: str, detail: str) -> bool {
+    if n.models && detail.contains("model_weekly") && body.contains("\"model_weekly\":") {
+        n.models = false
+        return true
+    }
+    if n.credentials && body.contains("\"credential_source\":") {
+        n.credentials = false
+        return true
+    }
+    if n.accounts && (body.contains("\"account\":") || body.contains("\"five_hour\":") || body.contains("\"weekly\":")) {
+        n.accounts = false
+        return true
+    }
+    false
+}
+
+test "report rollback removes model weeks independently and keeps the legacy named weekly window" {
+    let row = json(r#"{"account":{"plan":"pro"},"weekly":{"reported_at":"t","used_percent":17},"five_hour":{"reported_at":"t","used_percent":53},"model_weekly":{"reported_at":"t","used_percent":12}}"#)
+    let own = window_field(row, "installed", .Bool(true))
+    let named = window_field(row, "signed_in", .Bool(true))
+    let n = Negotiation { models: true, accounts: true }
+    assert rollback_report(mut n, row.encode(), "unsupported model_weekly")
+    let main = gated_row(own, n, false)
+    let profile = gated_row(named, n, true)
+    for state in [main, profile] {
+        assert field(state, "model_weekly").is_null()
+        assert number(field(state, "weekly"), "used_percent", 0) == 17
+        assert number(field(state, "five_hour"), "used_percent", 0) == 53
+        assert string(field(state, "account"), "plan") == "pro"
+    }
+    assert rollback_report(mut n, row.encode(), "account")
+    assert !rollback_report(mut n, row.encode(), "account")
+    assert gated_row(own, n, false).encode() == "{\"installed\":true}"
+    let reduced = gated_row(named, n, true)
+    assert reduced.len() == 2 && flag(reduced, "signed_in")
+    assert number(field(reduced, "weekly"), "used_percent", 0) == 17
+}
