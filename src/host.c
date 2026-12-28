@@ -770,25 +770,41 @@ int64_t dev_reap(struct child *c) {
 }
 
 /* Drain complete chunks without waiting for the SSE response to end. */
-void *dev_stream(uint64_t port, const char *path, size_t pn) {
+void *dev_stream(uint64_t port, const char *path, size_t pn, const char *cursor, size_t cn) {
+    if (cn > 256) return NULL;
+    for (size_t i = 0; i < cn; ++i) {
+        if ((unsigned char)cursor[i] < 32 || (unsigned char)cursor[i] >= 127) return NULL;
+    }
     struct transfer *t = dev_submit(port, path, pn, "", 0, "", 0);
     if (!t) return NULL;
-    if (!add_header(t, "Accept: text/event-stream") ||
+    char last[288];
+    if (cn) snprintf(last, sizeof last, "Last-Event-ID: %.*s", (int)cn, cursor);
+    if ((cn && !add_header(t, last)) || !add_header(t, "Accept: text/event-stream") ||
         curl_easy_setopt(t->easy, CURLOPT_HTTPHEADER, t->headers) ||
-        curl_easy_setopt(t->easy, CURLOPT_TIMEOUT_MS, 300000L)) {
+        curl_easy_setopt(t->easy, CURLOPT_CONNECTTIMEOUT_MS, 90000L) ||
+        curl_easy_setopt(t->easy, CURLOPT_TIMEOUT_MS, 0L)) {
         dev_drop(t);
         return NULL;
     }
     return t;
 }
 
+/* -1 normal EOF, -2 broken body, -3 no HTTP response, otherwise negative
+ * HTTP status. Deliver the buffered tail before consuming CURLMSG_DONE. */
 int32_t dev_chunk(struct transfer *t, uint8_t *out, size_t cap) {
     int active = 0;
-    if (curl_multi_perform(t->multi, &active) != CURLM_OK) return -1;
+    if (curl_multi_perform(t->multi, &active) != CURLM_OK) return -2;
     long status = 0;
-    if (curl_easy_getinfo(t->easy, CURLINFO_RESPONSE_CODE, &status) ||
-        (status && status != 200) || t->reply.n > cap) return -1;
-    if (!t->reply.n) return active ? 0 : -1;
+    if (curl_easy_getinfo(t->easy, CURLINFO_RESPONSE_CODE, &status)) return -2;
+    if (status && (status < 200 || status >= 300)) return -(int32_t)status;
+    if (t->reply.n > cap) return -2;
+    if (!t->reply.n) {
+        if (active) return 0;
+        if (!status) return -3;
+        int left = 0;
+        CURLMsg *done = curl_multi_info_read(t->multi, &left);
+        return done && done->msg == CURLMSG_DONE && done->data.result == CURLE_OK ? -1 : -2;
+    }
     int32_t n = (int32_t)t->reply.n;
     memcpy(out, t->reply.p, t->reply.n);
     t->reply.n = 0;

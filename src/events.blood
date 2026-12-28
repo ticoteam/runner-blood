@@ -9,11 +9,13 @@ priv struct Feed {
     last_id: str = ""
     partial: std.bytes.Bytes = std.bytes.Bytes.new()
     live: bool = false
+    expired: bool = false
     connected: u64 = 0
+    read_at: u64 = 0
     heard: u64 = 0
     retry: u64 = 0
-    delay: u64 = 2000
-    first_drop: u64 = 0
+    delay: u64 = 1000
+    dropped: u64 = 0
     wake: Vec<str> = []
     bots: Vec<str> = []
     pushed_bots: Vec<str> = []
@@ -48,22 +50,34 @@ priv fn hint(mut f: Feed, kind: str) {
 }
 
 priv fn dispatch_hint(mut f: Feed) {
+    if f.event.is_empty() { return }
+    if f.read_at > f.heard { f.heard = f.read_at }
     let v = json(f.data)
-    if !v.is_object() { return }
     if f.event == "ready" {
         f.screen_wake = true
         let release = string(v, "release")
-        let seq = number(v, "seq", 0)
-        let after = number(v, "after", std.u64.MAX)
-        if f.cursor.is_empty() || f.release != release || f.cursor != "$after" || seq < after {
-            hint(mut f, "all")
-            f.cursor = "$seq"
+        let seq = field(v, "seq").as_u64()
+        let after = field(v, "after").as_u64()
+        let requested: Option<u64> = try std.num.parse_u64(f.cursor)
+        let resumed = false
+        if requested is .Some(n) {
+            if seq is .Some(last) { resumed = after == .Some(n) && last >= n }
+        }
+        if !resumed || f.release != release { hint(mut f, "all") }
+        // The head announced by ready is not the last replayed event.
+        // Keep the prior cursor until a complete, identified frame arrives.
+        if f.cursor.is_empty() {
+            if seq is .Some(first) { f.cursor = "$first" }
         }
         f.release = release
         f.live = true
     } else if f.event == "reset" {
         f.screen_wake = true
         hint(mut f, "all")
+    } else if f.event == "screen_open" {
+        f.screen_wake = true
+    } else if f.event == "expired" {
+        f.expired = true
     } else if f.event == "runner" {
         let kind = string(v, "kind")
         hint(mut f, kind)
@@ -88,19 +102,21 @@ priv fn dispatch_hint(mut f: Feed) {
         }
         if kind == "screen_open" { f.screen_wake = true }
     }
-    let cursor: Option<u64> = try std.num.parse_u64(f.last_id)
-    if cursor is .Some(n) { f.cursor = "$n" }
+    if stream_cursor(f.last_id) { f.cursor = f.last_id.clone() }
 }
 
 priv fn feed_line(mut f: Feed, text: str) {
-    let line = text.trim()
+    let line = if text.ends_with("\r") { text[0..text.len()-1].clone() } else { text.clone() }
     if line.is_empty() {
         dispatch_hint(mut f)
         f.event = ""
         f.data = ""
         f.last_id = ""
+    } else if line.starts_with(":") {
+        if f.read_at > f.heard { f.heard = f.read_at }
     } else if line.starts_with("id:") {
-        f.last_id = line[3..line.len()].trim()
+        let from = if line.starts_with("id: ") { 4u64 } else { 3u64 }
+        f.last_id = line[from..line.len()].clone()
     } else if line.starts_with("event:") {
         f.event = line[6..line.len()].trim()
     } else if line.starts_with("data:") {
@@ -116,42 +132,108 @@ priv fn disconnect(mut f: Feed) needs { Local } {
     f.event = ""
     f.data = ""
     f.last_id = ""
-    if f.live { f.screen_wake = true }
-    f.live = false
+    f.expired = false
+}
+
+// Only a bounded printable cursor can be represented identically in an HTTP
+// field and a query. Keep opaque cursors opaque, including leading zeroes.
+priv fn stream_cursor(id: str) -> bool {
+    if id.is_empty() || id.len() > 256 || id.trim() != id { return false }
+    let bytes: [u8] = id
+    for c in bytes { if c < 32 || c >= 127 { return false } }
+    true
+}
+
+priv fn stream_path(cursor: str, kind: str) -> str {
+    if !stream_cursor(cursor) { return "runners/me/events?kind=$kind" }
+    let encoded = std.bytes.Bytes.new()
+    let hex = "0123456789ABCDEF"
+    let bytes: [u8] = cursor
+    for c in bytes {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~' {
+            encoded.push_byte(c)
+        } else if c == ' ' {
+            encoded.push_byte(43)
+        } else {
+            encoded.push_byte(37)
+            encoded.push_byte(hex.byte(c.to_u64() / 16))
+            encoded.push_byte(hex.byte(c.to_u64() % 16))
+        }
+    }
+    let value = encoded.to_str() ?? ""
+    "runners/me/events?after=$value&kind=$kind"
+}
+
+priv fn stream_entropy(at: u64) -> u64 needs { Local } {
+    let seed = std.bytes.Bytes.zeroed(4)
+    if Local.channel_random(mut seed.slice_mut(0, 4)) != 0 { return at % 65536 }
+    let raw = seed.view_of()
+    raw[0].to_u64() * 256 + raw[1].to_u64()
+}
+
+priv fn reconnect_wait(delay: u64, terminal: i32, dropped: u64, at: u64) -> u64 {
+    let unreachable = terminal == -3 || terminal == -502 || terminal == -503 || terminal == -504
+    if unreachable && dropped > 0 && at >= dropped && at - dropped < 90000 {
+        return std.num.min<u64>(delay, 2000)
+    }
+    delay
+}
+
+priv fn reconnect_jitter(wait: u64, draw: u64) -> u64 {
+    wait / 2 + (wait - wait / 2) * (draw % 65536) / 65535
+}
+
+priv fn reconnect_stream(mut f: Feed, at: u64, terminal: i32, draw: u64) {
+    let lifetime = at - f.connected
+    // Only a normal end after the full server lifetime can stay live. A
+    // truncated response, expiry or quiet timeout always falls back to polling.
+    if f.live && terminal == -1 && lifetime >= 240000 {
+        f.delay = 1000
+        f.retry = at
+        f.dropped = 0
+        return
+    }
+    if f.live {
+        f.screen_wake = true
+        f.live = false
+        f.dropped = at
+        if lifetime >= 30000 { f.delay = 1000 }
+    }
+    let wait = reconnect_wait(f.delay, terminal, f.dropped, at)
+    f.retry = at + reconnect_jitter(wait, draw)
+    f.delay = std.num.min<u64>(60000, f.delay * 2)
 }
 
 priv fn stream_tick(mut f: Feed, port: u64, at: u64, mut buf: std.bytes.Bytes) needs { Local } {
     if at < f.retry { return }
     if f.stream is .None {
-        let prefix = if f.cursor.is_empty() { "" } else { "after=${f.cursor}&" }
         let kind = if Local.darwin() == 1 { "mac" } else { "linux" }
-        let path = "runners/me/events?${prefix}kind=$kind"
-        f.stream = Local.stream(port, path)
+        let path = stream_path(f.cursor, kind)
+        f.stream = Local.stream(port, path, f.cursor)
         f.connected = at
-        f.heard = at
+        f.read_at = at
     }
+    let terminal: i32 = -2
     if f.stream is .Some(handle) {
         let n = Local.chunk(handle, mut buf.slice_mut(0, 65536))
         if n > 0 {
-            f.heard = at
+            f.read_at = at
             let bytes = buf.view_of()
             for i in 0..n.to_u64() {
                 if bytes[i] == 10 {
                     let line = f.partial.to_str() ?? ""
                     f.partial.clear()
                     feed_line(mut f, line)
+                    if f.expired { break }
                 } else { f.partial.push_byte(bytes[i]) }
             }
         }
-        if n >= 0 && at < f.heard + 90000 && f.partial.len() + f.data.len() < 1000000 { return }
+        if n >= 0 && !f.expired && at < f.read_at + 90000 && f.partial.len() + f.data.len() < 1000000 { return }
+        if n < 0 { terminal = n }
     }
-    let lifetime = at - f.connected
     disconnect(mut f)
-    if lifetime >= 30000 { f.delay = 2000; f.first_drop = 0 }
-    if f.first_drop == 0 { f.first_drop = at }
-    let half = f.delay / 2
-    f.retry = if lifetime >= 240000 { at } else { at + half + at % (half + 1) }
-    if at >= f.first_drop + 90000 { f.delay = std.num.min<u64>(60000, f.delay * 2) }
+    reconnect_stream(mut f, at, terminal, stream_entropy(at))
 }
 
 test "resumed stream keeps the cursor and only wakes named work" {
@@ -181,4 +263,109 @@ test "push marks only the named bot for its next checkout fetch" {
     let b = Bridge {}
     bridge_hint(mut b, mut f)
     assert f.pushed_bots.is_empty() && b.pushed.contains("one") && !b.pushed.contains("two")
+}
+
+test "a healthy event stream resets the delay, early endings double it to one minute" {
+    let f = Feed { live: true, connected: 100, delay: 32000 }
+    reconnect_stream(mut f, 30099, -1, 65535)
+    assert f.retry == 62099 && f.delay == 60000 && f.dropped == 30099
+    assert !f.live && f.screen_wake
+    f.screen_wake = false
+    reconnect_stream(mut f, 63000, -1, 65535)
+    assert f.retry == 123000 && f.delay == 60000 && !f.screen_wake
+    let stable = Feed { live: true, connected: 100, delay: 32000 }
+    reconnect_stream(mut stable, 30100, -1, 65535)
+    assert stable.retry == 31100 && stable.delay == 2000 && stable.dropped == 30100
+}
+
+test "only clean live rollover stays up and reconnects immediately" {
+    let down = Feed { connected: 1 }
+    reconnect_stream(mut down, 1001, -1, 0)
+    assert !down.live && down.dropped == 0 && down.retry == 1501
+    for elapsed in [1000u64, 239999] {
+        let cut = Feed { live: true, connected: 1 }
+        reconnect_stream(mut cut, 1 + elapsed, -1, 0)
+        assert !cut.live && cut.screen_wake && cut.retry == 501 + elapsed
+    }
+    let roll = Feed { live: true, connected: 1, delay: 32000, dropped: 10 }
+    reconnect_stream(mut roll, 240001, -1, 0)
+    assert roll.live && !roll.screen_wake && roll.retry == 240001 && roll.delay == 1000 && roll.dropped == 0
+    reconnect_stream(mut roll, 240002, -2, 0)
+    assert !roll.live && roll.retry == 240502
+    let never = Feed { connected: 1, delay: 32000 }
+    reconnect_stream(mut never, 240001, -1, 0)
+    assert !never.live && never.retry == 256001
+}
+
+test "only an unreachable server within ninety seconds of a drop gets a short retry" {
+    let transports: Vec<i32> = [-3, -502, -503, -504]
+    for reason in transports {
+        assert reconnect_wait(16000, reason, 1, 5001) == 2000
+        assert reconnect_wait(1000, reason, 1, 5001) == 1000
+        assert reconnect_wait(16000, reason, 1, 90000) == 2000
+        assert reconnect_wait(16000, reason, 1, 90001) == 16000
+        assert reconnect_wait(16000, reason, 0, 5001) == 16000
+    }
+    let ordinary: Vec<i32> = [-1, -2, -401, -404, -429, -500]
+    for reason in ordinary { assert reconnect_wait(16000, reason, 1, 5001) == 16000 }
+    let f = Feed { dropped: 200, delay: 16000 }
+    reconnect_stream(mut f, 300, -503, 65535)
+    assert f.delay == 32000 && f.retry == 2300 && f.dropped == 200
+    reconnect_stream(mut f, 2400, -500, 65535)
+    assert f.delay == 60000 && f.retry == 34400 && f.dropped == 200
+}
+
+test "two hundred reconnect samples span the upper half of the delay" {
+    let low = 2000u64
+    let high = 0u64
+    for i in 0..200 {
+        let wait = reconnect_jitter(2000, i * 31337)
+        assert wait >= 1000 && wait <= 2000
+        low = std.num.min<u64>(low, wait)
+        high = std.num.max<u64>(high, wait)
+    }
+    assert high - low > 500
+}
+
+test "screen recovery wakes once when the live stream drops" {
+    let f = Feed { read_at: 10 }
+    reconnect_stream(mut f, 2, -1, 0)
+    assert !f.screen_wake && screen_delay(f, 2) == 10000
+    feed_line(mut f, "event: ready")
+    feed_line(mut f, r#"data: {"seq":1}"#)
+    feed_line(mut f, "")
+    assert f.live && f.screen_wake && screen_delay(f, 10) == 20000
+    f.screen_wake = false
+    feed_line(mut f, "event: reset")
+    feed_line(mut f, "")
+    assert f.live && f.screen_wake
+    f.screen_wake = false
+    reconnect_stream(mut f, 12, -2, 0)
+    assert !f.live && f.screen_wake && screen_delay(f, 12) == 10000
+    f.screen_wake = false
+    reconnect_stream(mut f, 20, -2, 0)
+    assert !f.screen_wake
+}
+
+test "stream requests preserve opaque cursors and never send invalid header bytes" {
+    for kind in ["mac", "linux", "docker"] {
+        assert stream_path("", kind) == "runners/me/events?kind=$kind"
+        assert stream_path("12", kind) == "runners/me/events?after=12&kind=$kind"
+    }
+    assert stream_path("unit /+?&", "mac") == "runners/me/events?after=unit+%2F%2B%3F%26&kind=mac"
+    assert !stream_cursor("a\rb") && !stream_cursor("a\nb") && !stream_cursor("a\0b")
+    let f = Feed { cursor: "0008", release: "old" }
+    feed_line(mut f, "event: ready")
+    feed_line(mut f, r#"data: {"seq":13,"after":8,"release":"new"}"#)
+    feed_line(mut f, "")
+    assert f.cursor == "0008" && f.live && f.wake_all
+    feed_line(mut f, "id: next")
+    feed_line(mut f, "event: screen_open")
+    assert f.cursor == "0008"
+    feed_line(mut f, "")
+    assert f.cursor == "next"
+    feed_line(mut f, "id: bad\rvalue")
+    feed_line(mut f, "event: expired")
+    feed_line(mut f, "")
+    assert f.expired && f.cursor == "next"
 }
