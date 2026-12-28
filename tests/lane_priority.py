@@ -25,11 +25,13 @@ def queue(*, same_lane=False):
         release = folder / "release"
         lanes = ["main", "routine:nightly", "routine:nightly" if same_lane else "chat:person"]
         claims, grants, polls = [], [], []
+        keys = set()
         expected = ["a1", "a2", "a3"] if same_lane else ["a1", "a3", "a2"]
 
         def handle(route, data, key):
             if route.endswith("/start-place"):
-                assert data == {} and not key
+                assert data == {} and key and key not in keys
+                keys.add(key)
                 grants.append(route.split("/")[1])
                 if len(grants) > 1:
                     assert release.exists() and expected[len(grants) - 2] in hub.completions
