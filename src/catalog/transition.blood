@@ -44,19 +44,24 @@ priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: 
     // A resumed transcript rejected by the model ends the current claim.
     // A later ordinary claim takes the replacement path in bind_lane.
     if t.provider.state.resume_failure == "transcript_refused" { return false }
+    if t.provider.state.resume_failure == "fork_missing" { return retry_missing_fork(db, mut pool, mut t, now)? }
     if !t.provider.state.resume_failure.is_empty() && t.tried.is_empty() {
         let provider = runner.providers.Session {
             harness: t.provider.harness.clone(), model: t.provider.model.clone(), effort: t.provider.effort.clone(),
             thread_id: "fresh-${t.id}", turn_id: t.id.clone(), now_ms: now, skills: t.provider.skills.clone(),
         }
         let cursor = db.cursor(t.provider.session_id, .None)? ?? ""
-        let prompt = runner.catalog.replacement_prompt(t.attempt, cursor)
         let previous = t.conversation.clone()
         let reason = t.provider.state.resume_failure.clone()
+        let prompt = runner.catalog.restored_prompt(t.attempt, cursor, reason)
+        let detail = replacement_detail(t.text, reason)
         let diagnostic = match reason {
             "compact_failed" => "Started a new session because the saved session could not be compacted.",
-            "not_found" => "Started a new session because the saved session is missing from this computer.",
+            "not_found" => "Started a new session because the saved session is not on this computer.",
             _ => "Started a new session because the saved session could not be resumed.",
+        }
+        if detail == "app server busy" {
+            diagnostic = "Started a new session because the saved session could not be resumed (app server busy)."
         }
         return switch_host(db, mut pool, mut t, now, provider, previous, prompt, diagnostic, true)?
     }

@@ -1,18 +1,66 @@
 namespace runner
 
+priv fn release_session(a: std.json.Value) -> bool {
+    flag(a, "fresh_session") || !string(a, "fork_thread").is_empty()
+}
+
+// The synthetic hub can name a different room's latest session only if
+// local fixture configuration explicitly binds it to that same bot, and
+// the bot's ordinary room still has that exact Claude thread on disk.
+priv fn release_parent(db: runner.storage.Db, t: Turn, config: std.json.Value) -> bool
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    let parent = t.provider.fork_from.clone()
+    if !identifier(parent) || parent == t.provider.thread_id || t.replayed_claim ||
+        t.provider.harness != "claude-code" || t.conversation != "bot" { return false }
+    let a = t.attempt.clone()
+    let cfg = field(a, "config")
+    if string(a, "job_kind") != "release" || string(cfg, "session") != "bot" || flag(cfg, "stateless") ||
+        !source_profile(a).is_empty() || !string(a, "continue_thread").is_empty() ||
+        !string(meeting(a), "voice_call").is_empty() || !string(field(a, "conversation"), "audience_class").is_empty() ||
+        flag(a, "worktree") || flag(cfg, "task_model_fallback") { return false }
+    for key in ["session_epoch", "bot_session_epoch", "session_fence", "source_continuation",
+        "task", "make_page", "subscriptions", "paid_by", "model_exit"] {
+        if !field(a, key).is_null() { return false }
+    }
+    let rooms = field(field(config, "synthetic"), "fork_rooms")
+    let room = string(field(rooms, t.bot), parent)
+    if !identifier(room) { return false }
+    db.session(t.bot, "conversation:$room", t.provider.harness)? == .Some(parent)
+}
+
+// Only an unconfirmed fork for which Claude reported zero turns qualifies.
+// The retry keeps the requested child id, and has no parent to retry again.
+priv fn retry_missing_fork(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64) -> bool
+    needs { Local, std.sys.Fs, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    if string(t.attempt, "job_kind") != "release" || t.provider.confirmed ||
+        !t.provider.session_id.is_empty() || t.provider.fork_from.is_empty() ||
+        !t.tried.is_empty() || t.provider.harness != "claude-code" || !t.provider.state.goal_action.is_empty() ||
+        t.provider.state.usage.input != 0 || t.provider.state.usage.output != 0 { return false }
+    let next = t.provider.clone()
+    next.fork_from = ""
+    next.now_ms = now
+    let prompt = t.provider.prompt.clone()
+    let key = t.conversation.clone()
+    let diagnostic = "The session to fork was missing from this computer. Started a fresh session."
+    if !switch_host(db, mut pool, mut t, now, next, key, prompt, diagnostic, false)? { return false }
+    t.provider.session_reason = "fresh"
+    t.provider.session_detail = "the session it was to fork is not on this computer"
+    true
+}
+
 // Release work always starts cold. If this is the conversation's first
 // successful session, the next ordinary turn can continue that first thread.
 // Recheck both keys at settlement, before applying the usual epoch and fence.
 priv fn seed_release(db: runner.storage.Db, t: Turn)
     needs { runner.storage.SQLite } fails { runner.storage.Error } {
-    if !flag(t.attempt, "fresh_session") || !t.synced || !t.admitted || t.outcome != "completed" ||
+    if !release_session(t.attempt) || !t.synced || !t.admitted || t.outcome != "completed" ||
         !t.provider.confirmed || !identifier(t.provider.session_id) || !t.tried.is_empty() ||
         !t.voice.call.is_empty() || t.lease.stopped || t.lease.lost ||
         !string(t.attempt, "continue_thread").is_empty() || field(t.attempt, "source_continuation").is_object() { return }
     let fields = std.json.object()
     if t.attempt is .Object { keys, values } {
         for i in 0..keys.len() {
-            if keys[i] != "fresh_session" { fields.push(keys[i], values[i]) }
+            if keys[i] != "fresh_session" && keys[i] != "fork_thread" { fields.push(keys[i], values[i]) }
         }
     }
     let ordinary = fields.finish()

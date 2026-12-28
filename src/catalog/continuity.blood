@@ -99,7 +99,9 @@ pub fn prepare(db: runner.storage.Db, attempt: std.json.Value, thread: str, resu
         return compose_parts(attempt, Held {}, mut omitted, mut prefix)
     }
     let cursor = db.cursor(thread, .None)? ?? ""
-    let interrupted = db.cursor("interrupted:$thread", .None)? == .Some("1")
+    // Older runner stores kept this marker alongside the session's repo rules.
+    let interrupted = db.cursor("interrupted:$thread", .None)? == .Some("1") ||
+        db.repo_rules("interrupted:$thread", .None)? == .Some("1")
     let side = db.cursor("side:$thread", .None)? == .Some("1")
     let edited = std.json.object()
     if attempt is .Object { keys, values } {
@@ -138,6 +140,9 @@ pub fn remember(db: runner.storage.Db, a: std.json.Value, thread: str, tokens: u
     let msg = text(child(a, "message"), "id")
     if !msg.is_empty() { let _ = db.cursor(thread, .Some(msg))? }
     let _ = db.cursor("interrupted:$thread", .Some(""))?
+    if db.repo_rules("interrupted:$thread", .None)? == .Some("1") {
+        let _ = db.repo_rules("interrupted:$thread", .Some(""))?
+    }
     let _ = db.cursor("side:$thread", .Some(""))?
     let refs = child(child(a, "message"), "refs")
     let clear = reset || yes(child(a, "config"), "stateless") || visible(child(refs, "command")) || visible(child(refs, "goal_action"))
@@ -183,14 +188,19 @@ test "private turns retain branch warnings, page pointers and spoken rules acros
 }
 
 pub fn replacement_prompt(attempt: std.json.Value, cursor: str) -> str {
+    restored_prompt(attempt, cursor, "")
+}
+
+pub fn restored_prompt(attempt: std.json.Value, cursor: str, reason: str) -> str {
     let rebuilt = std.json.object()
-    let omit: Vec<str> = ["resumed", "after", "_replaced"]
+    let omit: Vec<str> = ["resumed", "after", "_replaced", "_replacement_reason"]
     if attempt is .Object { keys, values } {
         for i in 0..keys.len() {
             if !omit.contains(keys[i]) { rebuilt.push(keys[i], values[i]) }
         }
     }
     rebuilt.push("_replaced", .Bool(true))
+    rebuilt.push("_replacement_reason", .Str(reason.clone()))
     rebuilt.push("after", .Str(filled(text(attempt, "after"), cursor)))
     prompt(rebuilt.finish())
 }

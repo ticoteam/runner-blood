@@ -309,7 +309,9 @@ priv fn compose_parts(attempt: std.json.Value, held: Held, mut omitted: Vec<str>
         if !checkpoint.is_empty() && (!yes(attempt, "resumed") || yes(attempt, "_side_ran") ||
             yes(attempt, "_side_session") || task_model) {
             let stamp = filled(text(task, "checkpoint_at"), "None")
-            lines.push("Progress at the last checkpoint ($stamp)\n$checkpoint")
+            if yes(attempt, "_replaced") && !text(attempt, "_replacement_reason").is_empty() {
+                lines.push("Where this task stood after its last turn ($stamp):\n$checkpoint")
+            } else { lines.push("Progress at the last checkpoint ($stamp)\n$checkpoint") }
         }
     }
     labels(mut lines, "Routine", routine)
@@ -317,9 +319,22 @@ priv fn compose_parts(attempt: std.json.Value, held: Held, mut omitted: Vec<str>
     if !playbook.is_empty() { lines.push(playbook) }
     if yes(attempt, "_replaced") {
         let read = if yes(cfg, "stateless") { "Read the task chat." } else { "Read the task chat and memory/." }
-        lines.push("The saved session was unavailable. This new session lacks the old transcript. $read")
+        let why = match text(attempt, "_replacement_reason") {
+            "not_found" => "was not on this computer",
+            "compact_failed" => "could not be compacted",
+            "resume_failed" => "could not be resumed",
+            _ => "",
+        }
+        if why.is_empty() {
+            lines.push("The saved session was unavailable. This new session lacks the old transcript. $read")
+        } else {
+            lines.push("New session: your previous session here $why. This new session lacks the old transcript. Check the supplied conversation and any task checkpoint before taking further action. $read")
+        }
     }
-    if held.interruption { lines.push("Your previous turn was interrupted. Check which actions completed before continuing.") }
+    if held.interruption {
+        // Wire prompt from runner-rs/src/continuity.rs::AFTER_INTERRUPT at c4cf6bd113.
+        lines.push("Your previous turn in this session was interrupted before it finished (a restart or a Stop), and it may already have done part of its work. Check what it did (`git status`, `git log`, `tico task show`) before repeating any step.")
+    }
     if yes(attempt, "_side_session") {
         if yes(attempt, "resumed") {
             lines.push("You are resuming the task's side session. Check the latest checkpoint and intervening replies before continuing.")

@@ -68,6 +68,14 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
         }
         let reason = fallback(field(err, "message"), "Codex request failed")
         if s.state.clearing_goal { finish_goal_pause(mut s, mut b, true); return }
+        if s.stage == "thread/start" || s.stage == "thread/resume" || s.stage == "thread/fork" || s.stage == "turn/start" {
+            let policy = codex_requirement(reason)
+            if !policy.is_empty() {
+                failure(mut s, mut b, policy, ",\"class\":\"validation_error\",\"code\":\"codex_requirements\",\"retryable\":false")
+                s.state.resume_failure = ""
+                return
+            }
+        }
         // A task can still be delivered in the prompt if this app-server lacks the
         // native goal method. A rejected turn/start is never retried here.
         if s.stage == "thread/goal/set" && s.state.goal_action == "task" &&
@@ -88,7 +96,9 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
                 rpc(mut s, mut b, "thread/unarchive", "{\"threadId\":$original}")
                 return
             }
-            let missing = any_word(detail, ["no rollout found", "thread not found", "no such thread", "unknown thread", "does not exist"])
+            let missing = any_word(detail, ["no rollout found", "no conversation found", "thread not found",
+                "session not found", "no such session", "no such thread", "unknown thread",
+                "invalid session identifier", "does not exist"])
             if !missing && !s.state.resume_request.is_empty() {
                 let original = s.state.resume_request.clone()
                 s.state.resume_request = ""

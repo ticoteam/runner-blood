@@ -327,7 +327,7 @@ priv fn claim_turn(db: runner.storage.Db, raw: std.json.Value, replayed: bool) -
 
 // A hub can race a busy-lane report. Record and renew that claim immediately,
 // but resolve its session and epoch only after the previous owner settles.
-priv fn bind_lane(db: runner.storage.Db, mut t: Turn)
+priv fn bind_lane(db: runner.storage.Db, mut t: Turn, config: std.json.Value)
     needs { runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     t.awaiting_lane = false
     if !compatible_provider(mut t) { return }
@@ -336,7 +336,8 @@ priv fn bind_lane(db: runner.storage.Db, mut t: Turn)
     let replayed = t.replayed_claim
     let id = t.id.clone()
     let cleared = false
-    let previous = source_previous(db, attempt, t.bot, t.conversation, runtime, replayed, mut cleared)?
+    let previous = if release_parent(db, t, config)? { t.provider.fork_from.clone() }
+        else { source_previous(db, attempt, t.bot, t.conversation, runtime, replayed, mut cleared)? }
     if cleared { t.attempt = cleared_claim(attempt) }
     t.provider.session_id = if ephemeral(attempt) { "" } else { empty_or(string(attempt, "continue_thread"), previous) }
     t.provider.thread_id = empty_or(t.provider.session_id, "local-$id")

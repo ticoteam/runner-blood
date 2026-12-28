@@ -1,0 +1,52 @@
+#!/usr/bin/python3
+"""Synthetic session arguments only. No deployment, tool or service calls."""
+import json
+import os
+from pathlib import Path
+import sys
+
+root = Path(__file__).resolve().parent
+assert os.environ["TICO_SYNTHETIC"] == "1" and (root / ".synthetic").is_file()
+assert sys.argv[1] == "claude-code"
+flags = sys.argv[2:]
+fork = "--fork-session" in flags
+new = "--session-id" in flags
+resume = "--resume" in flags
+assert flags.count("--fork-session") == int(fork)
+assert flags.count("--session-id") == int(new)
+assert flags.count("--resume") == int(resume)
+assert (new or resume) and (new and resume) == fork
+index = flags.index("--resume" if resume else "--session-id")
+args = flags[index:index + (5 if fork else 2)]
+assert not fork or args[2:4] == ["--fork-session", "--session-id"]
+thread = args[-1]
+assert thread == "room-session" or thread.startswith("local-a")
+assert flags.count(thread) == 1
+assert ("room-session" in flags) == (thread == "room-session")
+if fork:
+    assert args[1] in ("latest-session", "gone-session", "acted-session", "wrong-session")
+    assert args[1] != thread
+else:
+    assert not set(flags).intersection(("latest-session", "gone-session", "acted-session", "wrong-session"))
+with (root / "launches").open("a") as out:
+    print(json.dumps(args), file=out)
+
+
+def emit(**fields):
+    print(json.dumps(fields), flush=True)
+
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    assert frame["type"] == "user"
+    if fork and args[1] != "latest-session":
+        parent = "different-session" if args[1] == "wrong-session" else args[1]
+        emit(type="result", subtype="error_during_execution", is_error=True,
+             num_turns=int(parent == "acted-session"),
+             errors=[f"No conversation found with session ID: {parent}"])
+        sys.exit(1)
+    emit(type="system", subtype="init", session_id=thread)
+    emit(type="assistant", message={"id": "reply", "content": [{"type": "text", "text": "done"}]})
+    emit(type="result", subtype="success", stop_reason="end_turn", result="done",
+         usage={"input_tokens": 6, "output_tokens": 2})
+    break
