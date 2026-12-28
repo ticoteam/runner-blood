@@ -42,13 +42,16 @@ priv fn acp_poll_children(mut t: Turn, force: bool) needs { runner.storage.SQLit
 // can send a retry or a continuation from this path.
 priv fn acp_check_silence(mut t: Turn) needs { runner.storage.SQLite } {
     let mark = t.provider.state.acp_log.before
-    if mark < -1 || t.provider.now_ms < t.provider.state.acp_log.inspect_ms ||
-        t.provider.stage != "session/prompt" || !acp_fixture(t) || t.partial.len() != 0 ||
+    let due = t.provider.deadline != 0 && t.provider.now_ms >= t.provider.deadline
+    if mark < -1 || (!due && t.provider.now_ms < t.provider.state.acp_log.inspect_ms) ||
+        !runner.providers.acp_watched(t.provider) || !acp_fixture(t) || t.partial.len() != 0 ||
         t.provider.state.open.len() != 1 || !t.provider.state.open.contains(t.provider.state.acp_log.request) ||
-        t.provider.state.steered || !t.provider.state.acp_work.is_empty() || t.provider.state.acp_children.live { return }
+        t.provider.state.steered || !t.provider.state.acp_work.is_empty() { return }
     t.provider.state.acp_log.inspect_ms = t.provider.now_ms + 1000
     if (try runner.storage.acp_step(runner.providers.acp_id(t.provider), mark)) is .Ok(step) {
-        if step.failed && runner.providers.acp_broken_step(step.payload) {
+        if step.failed && due {
+            runner.providers.acp_observe_step(mut t.provider, step.payload, step.answered)
+        } else if step.failed && runner.providers.acp_broken_step(step.payload) {
             t.provider.state.acp_log.failure = "broken"
         }
     }

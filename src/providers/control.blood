@@ -93,11 +93,8 @@ pub fn tick(mut s: Session, now_ms: u64) -> Batch {
     s.now_ms = now_ms
     let b = Batch {}
     if !s.active { return b }
-    if s.harness == "antigravity" && s.stage == "session/prompt" && !s.interrupted &&
-        s.state.acp_log.failure == "broken" && s.state.open.len() == 1 {
-        b.terminate = true
-        acp_charge(mut s, mut b)
-        let _ = acp_log_failure(mut s, mut b, "")
+    if acp_watched(s) && s.state.acp_log.failure == "broken" && s.state.open.len() == 1 {
+        acp_silent(mut s, mut b)
         return b
     }
     if !s.interrupted && s.state.claude_wait.unread_until != 0 && now_ms >= s.state.claude_wait.unread_until {
@@ -149,8 +146,10 @@ pub fn tick(mut s: Session, now_ms: u64) -> Batch {
             finish_settlement(mut s, mut b, false)
             return b
         }
-        if s.harness == "antigravity" && s.stage == "session/prompt" && !s.interrupted &&
-            (!s.state.running_tools.is_empty() || s.state.acp_children.live) { return b }
+        if s.harness == "antigravity" && s.stage == "session/prompt" && !s.interrupted {
+            if acp_watched(s) { acp_silent(mut s, mut b) }
+            return b
+        }
         if s.stage == "clear_queue" { pi_abort(mut s, mut b) }
         else {
             b.terminate = true

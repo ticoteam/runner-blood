@@ -82,9 +82,10 @@ priv fn acp_commit(mut s: Session, mut b: Batch) {
 
 priv fn acp_prompt(mut s: Session, mut b: Batch, text: str) {
     let params = "{\"sessionId\":${q(acp_id(s))},\"prompt\":[{\"type\":\"text\",\"text\":${q(text)}}]}"
+    let deadline = if s.state.open.is_empty() { s.now_ms + acp_silence_ms() } else { s.deadline }
     rpc(mut s, mut b, "session/prompt", params)
     s.state.open.push(s.serial)
-    s.deadline = s.now_ms + 900000
+    s.deadline = deadline
     if !s.acp_after.is_empty() {
         let after = s.acp_after.clone()
         s.acp_after = ""
@@ -99,6 +100,7 @@ priv fn acp_prompt(mut s: Session, mut b: Batch, text: str) {
 priv fn acp_permission(mut s: Session, mut b: Batch, id: str, method: str, params: std.json.Value) {
     let own = field(params, "sessionId") == acp_id(s) &&
         (s.stage == "session/prompt" || s.stage == "session/holding") && !s.interrupted
+    if !s.interrupted && s.stage == "session/prompt" { s.deadline = s.now_ms + acp_silence_ms() }
     if own && s.stage == "session/holding" { acp_wait(mut s) }
     let result: str = r#"{"outcome":{"outcome":"cancelled"}}"#
     let ask = ""
@@ -149,7 +151,9 @@ priv fn acp_permission(mut s: Session, mut b: Batch, id: str, method: str, param
 priv fn acp_update(mut s: Session, mut b: Batch, u: std.json.Value) {
     let kind = field(u, "sessionUpdate")
     let text = field(value(u, "content"), "text")
-    if !s.interrupted { s.deadline = s.now_ms + 900000 }
+    if !s.interrupted && s.stage == "session/prompt" && acp_progress(kind) {
+        s.deadline = s.now_ms + acp_silence_ms()
+    }
     if kind == "agent_message_chunk" && !text.is_empty() {
         if acp_notice(text) {
             s.state.acp_notice = text
@@ -182,7 +186,7 @@ priv fn acp_update(mut s: Session, mut b: Batch, u: std.json.Value) {
         acp_commit(mut s, mut b)
         let id = value(u, "toolCallId").encode()
         let status = field(u, "status")
-        let finished = status == "completed" || status == "failed" || status == "cancelled"
+        let finished = status == "completed" || status == "failed"
         if finished {
             for i in 0..s.state.running_tools.len() {
                 if s.state.running_tools[i] == id {
@@ -190,7 +194,8 @@ priv fn acp_update(mut s: Session, mut b: Batch, u: std.json.Value) {
                     break
                 }
             }
-        } else if id != "null" && (kind == "tool_call" || !status.is_empty()) && !s.state.running_tools.contains(id) {
+        } else if id != "null" && (status == "pending" || status == "in_progress" ||
+            (kind == "tool_call" && !value(u, "status").is_str())) && !s.state.running_tools.contains(id) {
             s.state.running_tools.push(id.clone())
         }
         if id != "null" && s.state.seen.contains(id) { return }
