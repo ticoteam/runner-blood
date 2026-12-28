@@ -26,7 +26,10 @@ priv fn account_host(config: std.json.Value) -> AccountHost {
 
 priv fn account_config(host: AccountHost, config: std.json.Value, computer: bool) -> std.json.Value {
     if !host.enabled { return config.clone() }
-    let fixture = command_row(field(config, "synthetic"), "accounts", runner.accounts.projected(host.model))
+    let source = field(config, "synthetic")
+    // A usage-only peer is independent of the assignment's login probe.
+    if !host.logins && !field(field(source, "accounts"), "operations").is_array() { return config.clone() }
+    let fixture = command_row(source, "accounts", runner.accounts.projected(host.model))
     command_row(config, "synthetic", command_row(fixture, "computer_logins", .Bool(computer)))
 }
 

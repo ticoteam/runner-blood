@@ -289,7 +289,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         if !bridge.closing && stop_at == 0 {
             if account_tick(mut accounts, port, at / 1000, mut scratch) { beat_at = 0 }
             if browser_tick(mut browsers, port, at / 1000, mut scratch) { beat_at = 0 }
-        } else { browser_shutdown(mut browsers) }
+        } else {
+            account_shutdown(mut accounts)
+            browser_shutdown(mut browsers)
+        }
         if at >= job_poll_at {
             jobs_tick(mut jobs, port, .Null, at / 1000, bridge.closing || stop_at != 0)
             job_poll_at = at + 250000
