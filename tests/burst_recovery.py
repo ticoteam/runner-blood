@@ -76,7 +76,9 @@ def burst_turns():
         assert not reports[0]["bot3"]["ready"] and not reports[0]["bot3"]["published"]
         assert "burst_preparation" not in reports[0]["bot3"]
         assert "burst_preparation" not in reports[0]["bot8"] and not reports[0]["bot8"]["configuration_valid"]
-        assert set(hub.starts) == {"a1", "a2", "a5"}
+        assert set(hub.starts) == {"a1", "a2", "a5"}, (
+            hub.claims, sorted(hub.starts),
+            {aid: (row["outcome"], row.get("burst_checkout")) for aid, row in hub.completions.items()})
         assert hub.completions["a1"]["outcome"] == "completed"
         assert "burst_checkout" not in hub.completions["a1"]
         assert git(mirror, "rev-parse", "HEAD") != published
