@@ -209,6 +209,7 @@ priv fn claim_turn(db: runner.storage.Db, raw: std.json.Value, replayed: bool) -
         t.text = "Source session could not be confirmed"
         return t
     }
+    choose_held(db, mut t)?
     if flag(attempt, "start_reserved") && !replayed { t.reserved_until = stamp + 30000 }
     t
 }
@@ -272,7 +273,7 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     errdefer close_child(mut t)
     if begin_call(db, port, mut t)? { return }
     let enriched = bot_context(t.attempt)
-    let prompt = runner.catalog.prepare(db, enriched, thread, !t.provider.session_id.is_empty())?
+    let prompt = provider_prompt(db, enriched, t, thread)?
     let batch = start_attempt(db, mut t, prompt)?
     apply_batch(db, mut t, batch)?
 }

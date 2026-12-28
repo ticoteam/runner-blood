@@ -66,6 +66,10 @@ MODELS = {
     "src/follow/tests/fv_trace.rs": "RunnerUpdateDrain",
 }
 MAPPING = [
+    ("tests/fixtures/(REPLAY|replay_proxy)", "tests/providers/replay.py", "providers", "regenerated synthetic fixtures only"),
+    ("tests/fixtures/held_fallback", "src/catalog/held.blood", "fallback", "synthetic unstarted hold trace"),
+    ("tests/fixtures/recovery-shell", "src/delivery.blood", "integration", "recovery on synthetic rows, exact fixture untested"),
+    ("src/testdata/prompt", "src/catalog/prompt.blood", "catalog", "independent prompt checks, no snapshot equivalence"),
     ("src/(env|op|warm)", "src/environment.blood", "integration", "fake provider launch and revocable markers, simulated grants and reference resolution"),
     ("src/credential_imports", "src/maintenance/service.blood", "maintenance", "synthetic name-only migration over loopback"),
     ("src/declared_access", "src/catalog/access.blood", "catalog", "declared tools and mail metadata"),
@@ -192,7 +196,8 @@ def inventory(args):
                 evidence = ("models", MODELS[path] + " observed schedule")
             candidate = evidence[0] if evidence else step
             outcome = getattr(args, candidate, "unknown")
-            verified = evidence and not ignored and outcome == "success"
+            recording = path == "src/hosts/replay.rs" and name.endswith("_matches_its_recording")
+            verified = evidence and not ignored and not recording and outcome == "success"
             state = "verified" if verified else status
             note = evidence[1] if evidence else f"{gap}, no assertion-level match established"
             if name == "<unresolved>":

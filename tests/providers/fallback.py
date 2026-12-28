@@ -49,3 +49,67 @@ run_case("after tool", False)
 run_case("after text", False)
 run_case("disabled", False, disabled=True)
 print("PASS fallback, retained billing, session separation, no repeat after tool or text")
+
+
+
+def held_case(mode):
+    with integration.fixture(["fallback first"]) as hub:
+        original = hub.handle
+        starts = []
+
+        def handle(path, data, key):
+            if path == "runners/assignments":
+                return 200, [{"bot": "fixture", "runner_id": "test", "config": {"harness": "claude-code"}}]
+            if path == "attempts/a1/started":
+                starts.append(key)
+                if mode == "refused":
+                    return 409, {"error": {"code": "refuse_start", "message": "Synthetic stop"}}
+            status, payload = original(path, data, key)
+            if path == "jobs/claim" and payload["attempt"]:
+                named = {"harness": "demonstration-missing" if mode == "missing" else "codex", "model": "substitute"}
+                config = {"runtime": "claude", "harness": "claude-code", "model": "fixture",
+                          "primary_held": "2027-01-02T06:25:00Z",
+                          "fallback": {"off": True} if mode == "off" else named}
+                payload["attempt"].update(bot="fixture", config=config)
+            return status, payload
+
+        hub.handle = handle
+        integration.run(hub)
+        assert len(hub.completions) == 1
+        completion = hub.completions["a1"]
+        assert completion.get("primary_held") is True
+        journal = hub.root / "synthetic-process-events"
+        records = [(row["kind"], row["payload"]) for row in hub.events["a1"].values()]
+        if mode == "ready":
+            assert starts == ["started:a1"] and hub.starts == {"a1": "side-a1-1"}
+            assert completion["outcome"] == "completed" and completion["text"] == "handled"
+            assert completion["fallback"] == "codex"
+            assert [line.split()[1] for line in journal.read_text().splitlines()] == ["spawn", "new", "handled"]
+            with sqlite3.connect(hub.root / "runner.sqlite") as db:
+                assert list(db.execute("SELECT conversation, runtime FROM sessions")) == [("bot#side:substitute", "codex")]
+            return
+        assert not journal.exists() and not hub.starts
+        if mode == "refused":
+            assert starts == ["started:a1"] and completion["outcome"] == "interrupted"
+            assert not completion.get("limited") and not completion.get("fallback")
+            assert not any(kind == "error" for kind, _ in records)
+            return
+        assert not starts and completion["outcome"] == "failed" and completion["limited"] is True
+        prefix = "claude login held (usage limit)"
+        if mode == "missing":
+            error = prefix + "; its fallback demonstration-missing did not start on this computer"
+            assert records == [
+                ("diagnostic", {"text": prefix + " until 06:25 UTC; running this turn on demonstration-missing",
+                                "fallback": "demonstration-missing"}),
+                ("diagnostic", {"text": "RuntimeError: fallback harness interrupted; inspect local runner"}),
+                ("error", {"error": error, "limit": True}),
+            ], records
+        else:
+            error = prefix + " until 06:25 UTC, and no fallback is ready on this computer"
+            assert records == [("error", {"error": error, "limit": True})]
+        assert completion["text"] == error and not completion.get("fallback")
+
+
+for case in ("missing", "off", "refused", "ready"):
+    held_case(case)
+print("PASS held primary, unavailable fallback before start, explicit refusal, and direct side-session launch")
