@@ -10,7 +10,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-from integration import fixture, KIND, RUNNER
+from integration import fixture, KIND, RUNNER, run
 from wire_parts.schema import Mismatch, decode, require, validate
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
@@ -39,6 +39,12 @@ class Contract:
 
         self.request = blob("requests.json")["$defs"]
         wire = blob("wire.json")
+        self.servers = {"current": self.request["Heartbeat"]["properties"]["capabilities"]}
+        self.retired = set(wire["retired"].get("heartbeat.request.capabilities[]", {}).get("values", []))
+        for release in read("ls-tree", "--name-only", ROOT + "releases").decode().splitlines():
+            definition = blob("releases/" + release + "/requests.json")["$defs"]["Heartbeat"]
+            self.servers[release] = definition["properties"]["capabilities"]
+        require(len(self.servers) > 1, "missing retained runner schema")
         self.answer = wire["$defs"]
         self.error = wire["error"]
         self.routes = wire["endpoints"]
@@ -404,6 +410,69 @@ def exercise(contract, case):
         return turn.seen
 
 
+def negotiate_capabilities(contract, name, schema, indexed, maximum=None):
+    known = set(schema["items"]["enum"])
+    if name != "current":
+        known -= contract.retired
+    with fixture([], "stream-events") as hub:
+        path = hub.root / "runner.json"
+        config = json.loads(path.read_text())
+        config.update(computer_logins_v1=True, idle_exit_ms=1200, synthetic={"plain_probe": True})
+        path.write_text(json.dumps(config))
+        normal = hub.handle
+        posted, accepted = [], []
+        first = threading.Event()
+
+        def stream(path, out):
+            if first.wait(5):
+                out.write(b'event: runner\nid: 1\ndata: {"kind":"capacity"}\n\n')
+                out.flush()
+            hub.release.wait(5)
+
+        def handle(path, data, key):
+            if path == "runners/assignments":
+                status, rows = normal(path, data, key)
+                rows[0]["computer_logins_v1"] = True
+                return status, rows
+            if path != "runners/heartbeat":
+                return normal(path, data, key)
+            contract.check("heartbeat", "request", data)
+            caps = data["capabilities"]
+            posted.append(caps)
+            if len(caps) > (maximum or schema["maxItems"]):
+                return 422, {"detail": "body.capabilities: too many items"}
+            unsupported = [i for i, value in enumerate(caps) if value not in known]
+            if unsupported:
+                detail = "body.capabilities: unsupported list"
+                if indexed:
+                    detail = "; ".join(f"body.capabilities.{i}: unknown" for i in unsupported)
+                return 422, {"detail": detail}
+            accepted.append(caps)
+            first.set()
+            return normal(path, data, key)
+
+        hub.stream, hub.handle = stream, handle
+        run(hub)
+        sent = posted[0]
+        require(len(sent) == len(set(sent)), "duplicate offer")
+        require({"computer_logins_v1", "plan_usage_v1", "model_sign_out_v1", "model_remove_v1",
+                 "model_subscription_activation_v1", "source_continue_v1", "capacity_continue_v1",
+                 "compute_jobs_v1", "compute_jobs_v2", "inbox_rewrites_v1", "inbox_rewrites_v2"} <= set(sent),
+                "missing core capabilities")
+        require(not {"burst_lease_v1", "browser_v1", "screen_v1"}.intersection(sent), "unavailable facility")
+        expected = [value for value in sent if value in known]
+        if maximum:
+            expected = [value for value in expected if value not in ("compute_jobs_v2", "compute_jobs_v1")]
+        require(len(accepted) >= 2 and all(row == expected for row in accepted), "rollback changed accepted offers")
+        dropped = len(sent) - len(expected)
+        overflow = max(0, len(sent) - (maximum or schema["maxItems"]))
+        retries = overflow + int(dropped > overflow) if indexed else dropped
+        require(len(posted) == len(accepted) + retries, "unexpected negotiation retries")
+        print("PASS heartbeat", name, "indexed" if indexed else "bare", "offers", len(sent),
+              "retained", len(expected), "retries", retries, flush=True)
+        return len(sent)
+
+
 def main():
     contract = Contract(sys.argv[2])
     contract.controls()
@@ -414,6 +483,10 @@ def main():
         observed.update(exercise(contract, case))
     require(observed == CORE, "missing core wire path")
     print("PASS all eight core paths, allocation, fallback, renewal, SSE resume and durable receipts")
+    for name, schema in contract.servers.items():
+        for indexed in (False, True):
+            count = negotiate_capabilities(contract, name, schema, indexed)
+    negotiate_capabilities(contract, "current", contract.servers["current"], True, count - 2)
 
 
 if __name__ == "__main__":
