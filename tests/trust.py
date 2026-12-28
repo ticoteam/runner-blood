@@ -5,6 +5,7 @@ import shutil
 import ssl
 import subprocess
 import tempfile
+import sys
 
 from integration import fixture, run, RUNNER
 
@@ -34,8 +35,19 @@ def check(ctx, system, bundle, available, accepted):
             run(hub)
             assert hub.completions["a1"]["text"] == "loopback" and hub.events["a1"]
         else:
+            # A refused TLS handshake ends in the server request thread.
+            # It must never dispatch the protected HTTP request.
+            requests = []
+            hub.handle = lambda *args: (requests.append(True) or (200, {}))
+            unexpected = hub.handle_error
+
+            def handshake_error(request, client_address):
+                if not isinstance(sys.exc_info()[1], ssl.SSLError):
+                    unexpected(request, client_address)
+
+            hub.handle_error = handshake_error
             result = subprocess.run([RUNNER, "status"], **hub.options, timeout=8, capture_output=True)
-            assert result.returncode == 1 and not result.stdout
+            assert result.returncode == 1 and not result.stdout and not requests
 
 
 with tempfile.TemporaryDirectory(prefix="tls-fixture-") as directory:

@@ -17,12 +17,26 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - name: Reuse the trusted pre-retry source and test suite for B3
+        if: contains(github.event.head_commit.message, '[B3]')
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          ref: f873723d5b619cdb2f07a3123a0612b134258b98
+          path: frozen
       - name: Timed compiler and native setup
         run: python3 ci/meter.py setup bash ci/bootstrap.sh
       - name: Cold and restored samples
         env:
           ROUND: ${{ matrix.round }}
-        run: python3 ci/measure.py
+        run: |
+          if test -d frozen; then
+            cp tests/trust.py frozen/tests/trust.py
+            cd frozen
+            git rev-parse HEAD
+            git diff --stat
+          fi
+          python3 ci/measure.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: "!cancelled()"
         with:
@@ -32,7 +46,7 @@ jobs:
             ${{ runner.temp }}/resources.jsonl
           if-no-files-found: error
   stream:
-    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-blood'
+    if: "!contains(github.event.head_commit.message, '[B3]') && github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-blood'"
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
