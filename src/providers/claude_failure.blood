@@ -28,9 +28,9 @@ priv fn credit_limit(text: str) -> bool {
 priv fn cooldown(s: Session, text: str) -> str {
     if s.wall_seconds == 0 || s.wall_seconds > 9_223_372_036 || s.now_ms < s.observed_ms { return "" }
     let prefix = "(reset after "
-    let .Some(start) = text.find(prefix) else { return "" }
+    let start = text.find(prefix) catch { _ => return "" }
     let rest = text[start+prefix.len()..]
-    let .Some(end) = rest.find(")") else { return "" }
+    let end = rest.find(")") catch { _ => return "" }
     let raw = rest[..end]
     let unit: u64 = 4
     let digits = false
@@ -42,6 +42,7 @@ priv fn cooldown(s: Session, text: str) -> str {
         unit = order
         digits = false
     }
+    if digits { return "" }
     let seconds = acp_interval(raw.replace(" ", ""))
     if seconds == 0 || seconds > 691200 { return "" }
     let at = s.wall_seconds + (s.now_ms - s.observed_ms)/1000 + seconds
@@ -52,7 +53,8 @@ priv fn cooldown(s: Session, text: str) -> str {
 priv fn unsupported_claude(message: str) -> bool {
     let prefix = "API Error: 400 Claude Code "
     if !message.starts_with(prefix) { return false }
-    let parts = message[prefix.len()..].split(" does not support this model; version ")
+    let rest = message[prefix.len()..].clone()
+    let parts = rest.split(" does not support this model; version ")
     if parts.len() != 2 { return false }
     let suffix = parts[1].split(" or newer is required.")
     if suffix.len() < 2 { return false }
