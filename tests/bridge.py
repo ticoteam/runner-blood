@@ -1,9 +1,54 @@
 """Integration between the loopback hub, scheduler and development fixtures."""
 
+import fcntl
 import json
 import threading
+import time
 
 from integration import fixture, run
+
+
+def with_descendant(root):
+    # A real child shares only its provider's process group. A lock gives an
+    # ownership proof without using an input PID or scanning host processes.
+    provider = root / "fake-provider"
+    provider.rename(root / "fixed-pi")
+    provider.write_text("""#!/usr/bin/python3
+import fcntl
+import os
+import signal
+import sys
+
+reader, ready = os.pipe()
+if os.fork() == 0:
+    os.close(reader)
+    signal.alarm(20)
+    for fd in range(3):
+        os.close(fd)
+    with open("descendant", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        os.write(ready, b"1")
+        os.close(ready)
+        signal.pause()
+    os._exit(0)
+os.close(ready)
+assert os.read(reader, 1) == b"1"
+os.close(reader)
+os.execv("./fixed-pi", sys.argv)
+""")
+    provider.chmod(0o700)
+
+
+def assert_descendant_stopped(root):
+    deadline = time.monotonic() + 1
+    with (root / "descendant").open("r") as lock:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                assert time.monotonic() < deadline, "surviving provider child"
+                time.sleep(0.01)
 
 
 def update_recovery():
@@ -36,12 +81,17 @@ def update_recovery():
 def during_turn():
     # A feed hint triggers the next heartbeat after the fake CLI has started.
     with fixture(["wait"], "stream-events") as hub:
+        with_descendant(hub.root)
         normal = hub.handle
         started = threading.Event()
         states = []
 
         def stream(path, out):
             assert started.wait(10)
+            deadline = time.monotonic() + 3
+            while not (hub.root / "launches").exists():
+                assert time.monotonic() < deadline, "fake provider did not launch"
+                time.sleep(0.01)
             out.write(b'event: runner\nid: 1\ndata: {"kind":"capacity"}\n\n')
             out.flush()
             hub.release.wait(15)
@@ -55,6 +105,7 @@ def during_turn():
                 states.append(state)
                 update = {"desired": "0.6.0", "drain_timeout_ms": 50}
                 if state.get("launches"):
+                    assert_descendant_stopped(hub.root)
                     assert hub.completions["a1"]["outcome"] == "interrupted"
                     assert state["completed"] == 1 and state["launches"] == 1
                     update.update(status="healthy", target="0.6.0")
@@ -107,6 +158,16 @@ def checkout():
         assert not json.loads(marker.read_text())["granted"]
         assert (hub.root / "tasks/a1/fixture__project/fixture.txt").is_file()
         assert not (hub.root / "tasks/a2").exists()
+        # Recreate the grant state left by a crash just before normal teardown.
+        stale = json.loads(marker.read_text())
+        stale.update(turn_grant=True, granted=True)
+        marker.write_text(json.dumps(stale))
+        run(hub)
+        assert not json.loads(marker.read_text())["granted"]
+        stale["turn_grant"] = False
+        marker.write_text(json.dumps(stale))
+        run(hub)
+        assert json.loads(marker.read_text())["granted"], "manual grant removed"
 
 
 def burst():

@@ -1,0 +1,145 @@
+"""Live loopback tests for admission, retries and hand-back on shutdown."""
+import json
+import signal
+import sqlite3
+import subprocess
+import threading
+import time
+
+from integration import fixture, run, RUNNER
+
+
+def fallback():
+    with fixture(["first", "second"]) as hub:
+        original = hub.handle
+        beats, claims = [], []
+
+        def handle(path, data, key):
+            if path == "runners/heartbeat":
+                beats.append(data)
+                if len(beats) == 1:
+                    assert data["capabilities"][0] == "fresh_session_v1"
+                    return 422, {"detail": "body.capabilities[0]: unsupported"}
+                assert data["capabilities"] == beats[0]["capabilities"][1:]
+                hub.heartbeat += 1
+                return 200, {"turns_at_once": 2, "start_places": True}
+            if path == "jobs/claim":
+                claims.append((key, data))
+                if len(claims) == 1:
+                    assert data["start_places"] and data["busy_lanes"] == []
+                    return 422, {"detail": "start_places: unsupported"}
+                if len(claims) == 2:
+                    assert data == {"busy_bots": [], "next_run": True}
+                if len(claims) == 3:
+                    assert data["busy_lanes"] == ["bot1|main"] and "start_places" not in data
+                    return 422, {"detail": "busy_lanes: unsupported"}
+                if len(claims) == 4:
+                    assert data == {"busy_bots": ["bot1"], "next_run": True}
+                if len(claims) > 4:
+                    assert "busy_lanes" not in data
+            return original(path, data, key)
+
+        hub.handle = handle
+        run(hub)
+        assert len(beats) == 2 and len(claims) >= 4 and len(hub.completions) == 2
+
+
+def wait():
+    with fixture(["waited", "fast"]) as hub:
+        original = hub.handle
+        attempts, grants = [], []
+
+        def handle(path, data, key):
+            if path == "jobs/claim":
+                status, reply = original(path, data, key)
+                if reply["attempt"]:
+                    reply["attempt"].update(start_reserved=True, start_reservation_seconds=30)
+                return status, reply
+            if path.endswith("/start-place"):
+                assert path == "attempts/a1/start-place"
+                grants.append(path)
+                return 200, {"reserved": len(grants) > 1}
+            if path == "attempts/a1/started":
+                attempts.append((key, data, time.monotonic()))
+                if len(attempts) == 1:
+                    return 409, {"code": "start_wait"}
+                assert list(hub.completions) == ["a2"]
+                if len(attempts) == 2:
+                    return 503, {}
+                hub.starts["a1"] = data["thread_id"]
+                return 200, {}
+            return original(path, data, key)
+
+        hub.handle = handle
+        run(hub)
+        assert [a[0] for a in attempts] == ["started:a1", "started:a1:1", "started:a1:1"]
+        assert attempts[2][1] == attempts[0][1] == attempts[1][1]
+        assert attempts[1][2] - attempts[0][2] >= 1.95 and len(grants) == 2
+        assert [c["text"] for c in hub.completions.values()] == ["fast", "waited"]
+
+
+def replay(draining):
+    with fixture(["one"]) as hub:
+        original = hub.handle
+        posts, grants = [], []
+        first = threading.Event()
+
+        def handle(path, data, key):
+            if path == "jobs/claim":
+                posts.append((key, data))
+                if len(posts) == 1:
+                    first.set()
+                    return 503, {}
+                if len(posts) == 2:
+                    status, reply = original(path, data, key)
+                    reply["attempt"].update(start_reserved=True, start_reservation_seconds=30)
+                    return status, reply
+                if len(posts) == 3:
+                    # Duplicate after settlement must not reopen the saved attempt.
+                    return 200, {"attempt": {"id": "a1", "bot": "bot1"}}
+            if path.endswith("/start-place"):
+                grants.append(path)
+                return 200, {"reserved": True}
+            return original(path, data, key)
+
+        hub.handle = handle
+        with subprocess.Popen([RUNNER, "run"], **hub.options) as child:
+            assert first.wait(5)
+            if draining:
+                child.send_signal(signal.SIGTERM)
+            assert child.wait(timeout=12) == 0
+        assert posts[0] == posts[1]
+        if draining:
+            assert len(posts) == 2 and not grants and not hub.starts
+            assert hub.completions["a1"]["outcome"] == "interrupted"
+        else:
+            assert len(grants) == 1 and len(hub.completions) == 1
+            assert (hub.root / "launches").read_text().splitlines() == ["started"]
+
+
+def input_recovery():
+    with fixture(["wait"], "steer") as hub:
+        original = hub.handle
+
+        def handle(path, data, key):
+            status, reply = original(path, data, key)
+            if path.endswith("/inputs/m1/ack") and len(hub.acks) == 1:
+                with sqlite3.connect(hub.root / "runner.sqlite") as db:
+                    assert db.execute("SELECT phase FROM inputs").fetchone() == ("accepted",)
+                return 503, {}
+            if path.endswith("/complete"):
+                assert len(hub.acks) == 2
+            return status, reply
+
+        hub.handle = handle
+        run(hub)
+        assert hub.acks == ["input-ack:a1:m1"] * 2 and hub.completions["a1"]["text"] == "continued"
+
+
+if __name__ == "__main__":
+    fallback()
+    wait()
+    replay(False)
+    replay(True)
+    input_recovery()
+    print("PASS capability rollback, lane claims, wait, lost replies, drain and input retry")

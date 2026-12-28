@@ -5,6 +5,8 @@ priv struct Recorder {
     priv turns: Vec<Vec<std.json.Value>> = [],
     priv current: Vec<std.json.Value> = [],
     priv frames: Vec<std.json.Value> = [],
+    priv frame_offsets: Vec<u64> = [],
+    priv inputs: u64 = 0,
     priv actions: std.json.Value = .Null,
     priv next: u64 = 0,
     priv closes: u64 = 0,
@@ -38,7 +40,7 @@ priv fn normalize(s: Session, m: std.json.Value, frame: bool, transcript: str) -
                     continue
                 }
             }
-            if frame && claude(s) && (key == "uuid" || (key == "request_id" && field(m, "type") == "control_request")) {
+            if frame && claude(s) && ((key == "uuid" && field(m, "type") == "user") || (key == "request_id" && field(m, "type") == "control_request")) {
                 obj.push(key, .Str("<any>"))
             } else if frame && s.harness == "codex" && key == "params" && (thread_open || method == "turn/start") {
                 obj.push(key, normalize_parameters(v, thread_open))
@@ -52,6 +54,7 @@ priv fn collect_frames(mut record_log: Recorder, s: Session, b: Batch) {
     for line in b.frames {
         let frame = std.json.Value.parse(line) ?? .Null
         record_log.frames.push(normalize(s, frame, true, ""))
+        record_log.frame_offsets.push(record_log.inputs)
     }
     if b.close { record_log.closes += 1 }
     if b.terminate { record_log.signals += 1 }
@@ -62,7 +65,9 @@ priv fn dispatch_actions(mut record_log: Recorder, mut s: Session) {
         let action = item(record_log.actions, record_log.next)
         if record_log.current.len() < count(action, "after_events") { break }
         let stop = flag(action, "interrupt")
-        let b = if stop { interrupt(mut s) } else { steer(mut s, field(action, "steer")) }
+        let b = if stop { interrupt(mut s) }
+            else if s.harness == "codex" { steer_input(mut s, "replay-steer", field(action, "steer")) }
+            else { steer(mut s, field(action, "steer")) }
         collect_frames(mut record_log, s, b)
         let outcome = std.json.object()
         outcome.push("act", .Str(if stop { "interrupt" } else { "steer" }))
@@ -102,7 +107,8 @@ pub fn replay(input: str, transcript: str) -> str {
         if line.trim().is_empty() { continue }
         let row = std.json.Value.parse(line) ?? .Null
         let direction = field(row, "dir")
-        if direction == "spawn" || (direction == "out" && !s.active && index < turns.len() && s.harness == "codex") {
+        if direction == "in" || direction == "tick" { log.inputs += 1 }
+        if direction == "spawn" || (direction == "out" && !s.active && index < turns.len() && !claude(s)) {
             if s.active || index >= turns.len() { return "" }
             let turn = item(turns, index)
             log.actions = value(turn, "actions")
@@ -116,6 +122,17 @@ pub fn replay(input: str, transcript: str) -> str {
             let text = if value(row, "frame").is_null() { field(row, "line") } else { value(row, "frame").encode() }
             let received = receive(mut s, text)
             collect(mut log, mut s, received, transcript)
+        } else if direction == "in" && !s.active && s.harness == "codex" && index == turns.len() {
+            let m = value(row, "frame")
+            let method = field(m, "method")
+            if method == "thread/status/changed" || method == "account/rateLimits/updated" || method == "thread/goal/updated" {
+                let after = Batch {}
+                codex_frame(mut s, mut after, m)
+                for raw in after.events {
+                    let event = std.json.Value.parse(raw) ?? .Null
+                    log.current.push(normalize(s, event, false, transcript))
+                }
+            }
         } else if direction == "exit" && s.active {
             let code = value(row, "code").as_i64() ?? 0
             let ended = exited(mut s, code, field(row, "stderr"))
@@ -126,7 +143,7 @@ pub fn replay(input: str, transcript: str) -> str {
         } else if direction != "out" && direction != "close" && direction != "exit" && direction != "signal" && direction != "in" { return "" }
     }
     if s.active || log.turns.len() != turns.len() { return "" }
-    "{\"turns\":${std.json.encode(log.turns)},\"after\":${std.json.encode(log.current)},\"frames\":${std.json.encode(log.frames)},\"closes\":${log.closes},\"signals\":${log.signals}}"
+    "{\"turns\":${std.json.encode(log.turns)},\"after\":${std.json.encode(log.current)},\"frames\":${std.json.encode(log.frames)},\"offsets\":${std.json.encode(log.frame_offsets)},\"closes\":${log.closes},\"signals\":${log.signals}}"
 }
 
 pub fn replay_envelope(body: str) -> str {

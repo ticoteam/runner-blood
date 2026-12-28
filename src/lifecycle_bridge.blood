@@ -13,6 +13,7 @@ priv struct Bridge {
     closing: bool = false
     exit: bool = false
     syncing: bool = false
+    recovered: bool = false
     reporting: bool = false
     retired: u64 = 0
     failures: u64 = 0
@@ -31,6 +32,14 @@ priv fn bridge_assign(mut b: Bridge, assignments: std.json.Value, now: u64)
     needs { std.sys.Fs, std.sys.Process } {
     let next: Map<str, str> = []
     let _ = now
+    if !b.recovered {
+        if !runner.worktrees.recover_grants() {
+            b.reporting = true
+            b.failures += 1
+            return
+        }
+        b.recovered = true
+    }
     for item in rows(assignments) {
         let bot = string(item, "bot")
         let name = string(item, "fixture_repository")
@@ -62,8 +71,8 @@ priv fn bridge_prepare(mut b: Bridge, attempt: std.json.Value, now: u64) -> bool
         let _ = b.pushed.remove(bot)
         let add = json(runner.worktrees.run("add", name, id))
         if string(add, "checkout_state") != "ready" { return false }
+        if !runner.worktrees.lend(name, id) { return false }
         b.checkouts.insert(id.clone(), name.clone())
-        if !flag(json(runner.worktrees.run("grant", name, id)), "granted") { return false }
     }
     let service_rows = rows(field(attempt, "fixture_services"))
     if service_rows.len() > 32 { return false }

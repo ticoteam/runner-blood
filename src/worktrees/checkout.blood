@@ -19,6 +19,7 @@ priv struct Link {
     dirty: bool = false
     group: u64 = 0
     granted: bool = false
+    turn_grant: bool = false
 }
 
 priv fn save(marker: str, link: Link) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -107,7 +108,7 @@ priv fn relocate(base: str, old: str, new: str) needs { std.sys.Fs, std.sys.Proc
     linked(base, new)?
 }
 
-priv fn execute(action: str, name: str, task: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
     if name.len() > 72 || !valid_name(name) || (action != "sync" && !valid_part(task, false)) {
         fail Refusal { detail: "invalid repository or task" }
     }
@@ -200,11 +201,16 @@ priv fn execute(action: str, name: str, task: str) -> str needs { std.sys.Fs, st
     } else if link.checkout_state != "ready" && action != "inspect" {
         fail Refusal { detail: "setup incomplete, retry setup explicitly" }
     } else if action == "grant" || action == "revoke" {
+        if scoped && action == "grant" && link.granted && !link.turn_grant {
+            fail Refusal { detail: "checkout grant already managed manually" }
+        }
         link.granted = action == "grant"
+        link.turn_grant = scoped && link.granted
     } else if action == "backup" || action == "cleanup" {
         backup(path, mut link)?
         if action == "cleanup" {
             link.granted = false
+            link.turn_grant = false
             link.state = "retiring"
             save(marker, link)?
             relocate(base, path, retired)?
@@ -216,8 +222,43 @@ priv fn execute(action: str, name: str, task: str) -> str needs { std.sys.Fs, st
 }
 
 pub fn run(action: str, name: str, task: str) -> str needs { std.sys.Fs, std.sys.Process } {
-    execute(action, name, task) catch {
+    execute(action, name, task, false) catch {
         Refusal { detail } => "{\"error\":{\"detail\":\"$detail\"}}",
         std.sys.IoError { .. } => "{\"error\":{\"detail\":\"local checkout unavailable\"}}",
     }
+}
+
+pub fn lend(name: str, task: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let _ = execute("grant", name, task, true) catch { _ => return false }
+    true
+}
+
+// The scheduler owns the exclusive workspace lock. A previous turn cannot
+// still be running in this process. CLI grants remain explicitly managed.
+pub fn recover_grants() -> bool needs { std.sys.Fs, std.sys.Process } {
+    let state = "tasks/.checkout-state"
+    if !(std.sys.Fs.exists("tasks") ?? true) { return true }
+    let root = std.sys.Fs.lstat("tasks") catch { _ => return false }
+    if root.kind != .Dir { return false }
+    if !(std.sys.Fs.exists(state) ?? true) { return true }
+    let parent = std.sys.Fs.lstat(state) catch { _ => return false }
+    if parent.kind != .Dir { return false }
+    let tasks = std.sys.Fs.list(state) catch { _ => return false }
+    for item in tasks {
+        if !valid_part(item.name, false) { return false }
+        let path = std.path.join(state, item.name)
+        let info = std.sys.Fs.lstat(path) catch { _ => return false }
+        if info.kind != .Dir { return false }
+        let proofs = std.sys.Fs.list(path) catch { _ => return false }
+        for proof in proofs {
+            if !proof.name.ends_with(".json") { continue }
+            let raw = read(std.path.join(path, proof.name)) catch { _ => return false }
+            let link = std.json.decode<Link>(raw) catch { _ => return false }
+            if !link.turn_grant { continue }
+            let key = link.repo.replace("/", "__")
+            if item.name != link.task_id || proof.name != "$key.json" { return false }
+            let _ = execute("revoke", link.repo, link.task_id, true) catch { _ => return false }
+        }
+    }
+    true
 }

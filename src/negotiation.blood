@@ -3,6 +3,7 @@ namespace runner
 priv struct Negotiation {
     held: Map<str, u64> = []
     managed: bool = false
+    heartbeat_posts: u64 = 0
     unanswered: str = ""
     body: str = ""
     sent_at: u64 = 0
@@ -80,7 +81,9 @@ priv fn negotiate(mut n: Negotiation, detail: str, sent: Vec<str>, at: u64, capa
 
 priv fn heartbeat(mut n: Negotiation, port: u64, capacity: u64, ready: str, running: str, extra: str, at: u64) -> Reply needs { Local } {
     let answer = Reply {}
+    n.heartbeat_posts = 0
     for _ in 0..20 {
+        n.heartbeat_posts += 1
         let sent: Vec<str> = []
         for name in ["fresh_session_v1", "threads_v1", "turns_at_once_v1", "task_goals_v1", "session_roots_v1", "task_lanes_v2"] {
             if offers(n, name, at) { sent.push(name.clone()) }

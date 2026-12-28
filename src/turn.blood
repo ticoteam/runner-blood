@@ -28,6 +28,7 @@ priv struct Turn {
     interrupt_ms: u64 = 0
     need_ack: bool = false
     ack_at: u64 = 0
+    claimed_ms: u64 = 0
     admitted: bool = false
     start_at: u64 = 0
     reserved_until: u64 = 0
@@ -121,6 +122,9 @@ priv fn apply_batch(db: runner.storage.Db, mut t: Turn, incoming: runner.provide
         if batch.close { Local.signal_child(c, 0) }
         if batch.terminate { Local.signal_child(c, 1) }
     }
+    for mid in batch.refused_inputs {
+        let _ = db.input_phase(t.id, mid, .Some("refused"))?
+    }
     for mid in batch.accepted_inputs {
         let _ = db.input_phase(t.id, mid, .Some("accepted"))?
         t.need_ack = true
@@ -180,7 +184,7 @@ priv fn claim_turn(db: runner.storage.Db, attempt: std.json.Value, replayed: boo
         harness: runtime.clone(), thread_id: thread.clone(), turn_id: id.clone(), session_id,
         model: string(cfg, "model"), effort: string(cfg, "effort"), now_ms: stamp,
     }
-    let t = Turn { attempt: attempt.clone(), id: id.clone(), bot, conversation: conv, provider, lease: runner.lifecycle.lease(stamp, duration), poll_ms: stamp + 250 }
+    let t = Turn { claimed_ms: stamp, attempt: attempt.clone(), id: id.clone(), bot, conversation: conv, provider, lease: runner.lifecycle.lease(stamp, duration), poll_ms: stamp + 250 }
     if flag(attempt, "start_reserved") && !replayed { t.reserved_until = stamp + 30000 }
     t
 }

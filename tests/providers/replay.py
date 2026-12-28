@@ -18,8 +18,8 @@ def call(sequence, method, params):
     return outgoing(jsonrpc="2.0", id=sequence, method=method, params=params)
 
 
-def check(harness, rows, expected, *, actions=None, prompts=("question",), closes=0, signals=0):
-    spec = {"harness": harness, "turns": [
+def check(harness, rows, expected, *, actions=None, prompts=("question",), closes=0, signals=0, spec=None, after=None, strict=False):
+    spec = spec or {"harness": harness, "turns": [
         {"prompt": text, "actions": (actions or []) if index == 0 else []} for index, text in enumerate(prompts)
     ]}
     expected_frames = [row["frame"] for row in rows if row["dir"] == "out"]
@@ -32,8 +32,17 @@ def check(harness, rows, expected, *, actions=None, prompts=("question",), close
     assert run.returncode == 0, (harness, run.returncode)
     output = json.loads(run.stdout)
     assert output["turns"] == expected, (harness, "events", output["turns"])
-    assert output["after"] == [], (harness, "late event")
+    assert output["after"] == (after or []), (harness, "late event", output["after"])
     assert output["frames"] == expected_frames, (harness, "frames", output["frames"])
+    if strict:
+        boundaries = []
+        seen = 0
+        for row in rows:
+            if row["dir"] in ("in", "tick"):
+                seen += 1
+            if row["dir"] == "out":
+                boundaries.append(seen)
+        assert output["offsets"] == boundaries, (harness, "order", output["offsets"])
     assert output["closes"] == closes and output["signals"] == signals, (harness, "process controls")
     print("passed", harness, len(expected), "turn(s)", len(expected_frames), "frame(s)")
 
@@ -253,3 +262,25 @@ check("antigravity", [*acp_open, inbound(id=15, method="session/request_permissi
     outgoing(jsonrpc="2.0", id=15, result={"outcome": {"outcome": "cancelled"}}),
     inbound(id=4, result={"stopReason": "end_turn"}), end,
 ], [[active, {**text, "text": "\n\n" + note}, {**answer, "text": note}, done, idle]])
+
+
+# Standalone synthetic fixtures follow the three-file contract. Compare each
+# outbound frame's location between incoming records in addition to contents.
+for name in ("codex-control", "claude-control"):
+    root = pathlib.Path(__file__).with_name("traces") / name
+    spec = json.loads((root / "input.json").read_text())
+    assert not spec["source"]["real"]
+    rows = [json.loads(line) for line in (root / "transcript.ndjson").read_text().splitlines()]
+    result = json.loads((root / "output.json").read_text())
+    opts = dict(spec=spec, after=result["after"], strict=True,
+                closes=sum(r["dir"] == "close" for r in rows), signals=sum(r["dir"] == "signal" for r in rows))
+    check(spec["harness"], rows, result["turns"], **opts)
+    displaced = list(rows)
+    i = next(i for i, row in enumerate(rows) if row["dir"] == "out" and rows[i + 1]["dir"] == "in")
+    displaced[i:i+2] = [rows[i+1], rows[i]]
+    try:
+        check(spec["harness"], displaced, result["turns"], **opts)
+    except AssertionError as error:
+        assert error.args[0][1] == "order"
+    else:
+        raise AssertionError("early input was not detected")

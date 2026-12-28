@@ -1,6 +1,6 @@
 """Exercise the executable against a private loopback hub and a fake CLI."""
 from collections import defaultdict, deque
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -14,6 +14,14 @@ import time
 
 RUNNER = Path(sys.argv[1]).resolve()
 FAKE = Path(__file__).with_name("fake-provider")
+
+
+# Adapted from Tico runner_support/release_update.py at c4cf6bd11319fd04
+# (Apache-2.0). Use the updater's exact read URI and SQL in a new connection
+# on every observation. No updater code or installer runs here.
+def in_flight(directory):
+    with closing(sqlite3.connect("file:" + str(Path(directory) / "runner.sqlite") + "?mode=ro", uri=True)) as db:
+        return db.execute("SELECT count(*) FROM attempts WHERE phase IN ('claimed','running')").fetchone()[0]
 
 
 class API(BaseHTTPRequestHandler):
@@ -63,6 +71,7 @@ class Hub(ThreadingHTTPServer):
         self.errors = []
         self.acks = []
         self.heartbeat = 0
+        self.active_reads = []
         self.connections = []
 
     def stream(self, path, out):
@@ -111,6 +120,11 @@ class Hub(ThreadingHTTPServer):
                                      "conversation_id": "main"}}}
         root, aid, action = path.split("/", 2)
         assert root == "attempts"
+        if action in ("started", "inputs", "renew") and self.mode in ("restart", "steer", "lost"):
+            # Each fixture below leases exactly one job. The first observation
+            # is before the start acknowledgement, all others after admission.
+            self.active_reads.append((action, in_flight(self.root)))
+            assert self.active_reads[-1][1] == 1
         if action == "started":
             assert key == f"started:{aid}"
             self.starts[aid] = data["thread_id"]
@@ -149,6 +163,8 @@ class Hub(ThreadingHTTPServer):
                     self.release.wait(5)
             return 200, {"ack_seq": rows[-1]["seq"]}
         if action == "complete":
+            if self.mode in ("restart", "steer"):
+                assert in_flight(self.root) == 0
             if self.mode == "delayed" and aid == "a2":
                 self.release.set()
             assert key == f"complete:{aid}"
@@ -230,13 +246,17 @@ def main():
         with subprocess.Popen([RUNNER, "run"], **hub.options) as child:
             try:
                 assert hub.first_post.wait(5)
+                assert in_flight(hub.root) == 1
                 other = subprocess.run([RUNNER, "run"], **hub.options, capture_output=True, timeout=3)
                 assert other.returncode == 2
             finally:
                 child.kill()
                 child.wait()
                 hub.release.set()
+        assert hub.active_reads[0] == ("started", 1)
+        assert in_flight(hub.root) == 1
         run(hub)
+        assert in_flight(hub.root) == 0
         assert hub.posts["a1"][0] == hub.posts["a1"][1]
         assert hub.completions["a1"]["outcome"] == "interrupted"
         assert hub.claims == 1
@@ -245,9 +265,14 @@ def main():
                                   ("stop", "wait", "interrupted"), ("lost", "wait", None)):
         with fixture([prompt], mode) as hub:
             run(hub)
+            if mode in ("steer", "lost"):
+                assert hub.active_reads[0] == ("started", 1)
+                assert ("inputs", 1) in hub.active_reads
+                assert in_flight(hub.root) == 0
             if mode == "steer":
                 assert hub.acks == ["input-ack:a1:m1"]
             if mode == "lost":
+                assert ("renew", 1) in hub.active_reads
                 with sqlite3.connect(hub.root / "runner.sqlite") as db:
                     assert db.execute("SELECT phase FROM attempts").fetchone() == ("historical",)
                 assert not hub.completions

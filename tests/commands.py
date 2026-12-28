@@ -135,6 +135,27 @@ def main(binary):
                          "Dropped records: 7"]:
             assert expected in report, expected
 
+        state.chmod(0o700)
+        current = state / "flight.ndjson"
+        current.unlink()
+        (state / "flight.ndjson.1").unlink()
+        git = dict(kind="runner.git", argv=["git", "-C", "projects/demo", "-c", sentinel,
+                                             "log", "-p", "--since=" + sentinel], ms=2000)
+        fixture(flight=True, flight_bytes=128, flight_rows=[git] * 7 + [dict(git, ms=1999)])
+        assert obj("flight", "record") == {"written": 7}
+        files = sorted(state.glob("flight.ndjson*"))
+        assert len(files) == 5 and files[-1].name == "flight.ndjson.4"
+        for path in files:
+            assert path.stat().st_mode & 0o077 == 0
+            content = path.read_text()
+            assert sentinel not in content and len(content.splitlines()) == 1
+            row = json.loads(content)
+            assert row["verb"] == "log" and row["repo"] == "demo" and "argv" not in row
+        previous = current.read_bytes()
+        files[-1].unlink()
+        files[-1].mkdir()
+        assert obj("flight", "record") == {"written": 0} and current.read_bytes() == previous
+
 
 if __name__ == "__main__":
     main(Path(sys.argv[1]).resolve(strict=True))

@@ -115,3 +115,22 @@ pub fn run(input: str) -> str {
     }
     out
 }
+
+test "scheduler releases only the completing attempt's simulated services" {
+    let world = empty()
+    let open = r#"{"op":"browser","verb":"open","profile":"p","url":"fixture://form"}"#
+    let lend = r#"{"op":"relay","verb":"lend","scope":"task","service":"tool"}"#
+    let call = r#"{"op":"relay","verb":"call","scope":"task","service":"tool","path":"/api/v2/tool-proxy/fixture"}"#
+    assert scoped(mut world, open, "a", "pi", 1)
+    assert scoped(mut world, open, "a-2", "pi", 2)
+    assert scoped(mut world, lend, "a", "pi", 3)
+    assert !scoped(mut world, call, "a-2", "pi", 3)
+    assert count(world) == 3
+    release(mut world, "a")
+    assert count(world) == 1
+    assert !scoped(mut world, call, "a", "pi", 4)
+    assert scoped(mut world, lend, "a-2", "pi", 5)
+    assert scoped(mut world, call, "a-2", "pi", 6)
+    release(mut world, "a-2")
+    assert count(world) == 0
+}

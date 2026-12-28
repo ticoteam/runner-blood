@@ -123,6 +123,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     needs { Local, JobProcess, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.storage.SQLite } fails { runner.storage.Error } {
     let db = runner.storage.open("runner.sqlite")?
     defer runner.storage.Db.close(move db)
+    let _ = runner.commands.record(config, "runner.start", .Null)
     let _ = try maintenance_tick(db, port, config, "drain")
     while !recover(db, port)? {
         if Local.stopping() != 0 { return 1 }
@@ -189,7 +190,11 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let running = jobs_running(jobs)
                 let ready = runner.commands.readiness(config, assignments.body).encode()
                 let reply = heartbeat(mut negotiation, port, capacity, ready, running, bridge_payload(bridge), at)
-                if success(reply) {
+                let ms = (now_us() - at) / 1000
+                let ok = success(reply)
+                let fields = json("{\"ms\":$ms,\"ok\":$ok,\"status\":${reply.status},\"tries\":${negotiation.heartbeat_posts}}")
+                let _ = runner.commands.record(config, "runner.heartbeat", fields)
+                if ok {
                     limit = runner.commands.turn_limit(field(reply.body, "turns_at_once").as_u64(), capacity)
                     bridge_reply(mut bridge, reply.body, at / 1000)
                     jobs_tick(mut jobs, port, reply.body, at / 1000, bridge.closing || flag(reply.body, "restart"))
@@ -244,6 +249,12 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if advance(db, port, mut pool, mut active[i], running < limit, stop_at != 0 || bridge.closing, mut load, mut scratch)? { worked = true }
             if waiting && active[i].admitted { running += 1 }
             if active[i].done {
+                let ms = now_us() / 1000 - active[i].claimed_ms
+                let bot = std.json.encode(active[i].bot)
+                let host = std.json.encode(active[i].provider.harness)
+                let outcome = std.json.encode(active[i].outcome)
+                let fields = json("{\"bot\":$bot,\"runtime\":$host,\"outcome\":$outcome,\"total_ms\":$ms}")
+                let _ = runner.commands.record(config, "runner.turn", fields)
                 bridge_finish(mut bridge, active[i].id)
                 let _ = active.try_remove(i)
                 claim_at = 0
