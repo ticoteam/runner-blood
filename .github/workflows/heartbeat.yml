@@ -18,12 +18,15 @@ jobs:
         run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
       - name: Check native tests before the focused regressions
         run: python3 ci/meter.py unit blood test
-      - name: Verify negotiated completion fields across a live turn and restart
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py receipt_changes python3 tests/receipt_changes.py "$RUNNER_TEMP/runner"
       - name: Observe process group locks across keeper replacement and eviction
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py keeper_process python3 tests/keeper_process.py "$RUNNER_TEMP/runner"
+      - name: Verify parked Codex processes before and after start
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py codex_kept python3 tests/codex_kept.py "$RUNNER_TEMP/runner"
+      - name: Verify negotiated completion fields across a live turn and restart
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py receipt_changes python3 tests/receipt_changes.py "$RUNNER_TEMP/runner"
       - name: Check fake Codex refresh, usage windows and model catalog paging
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py codex_login python3 tests/codex_login.py "$RUNNER_TEMP/runner"
@@ -101,9 +104,6 @@ jobs:
       - name: Return a blocked lane claim after the preparation grace
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py preparation python3 tests/preparation.py "$RUNNER_TEMP/runner"
-      - name: Verify parked Codex processes before and after start
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py codex_kept python3 tests/codex_kept.py "$RUNNER_TEMP/runner"
       - name: Check standing instructions on file changes and compaction
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py agent_rules python3 tests/agent_rules.py "$RUNNER_TEMP/runner"

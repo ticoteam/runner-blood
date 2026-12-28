@@ -10,10 +10,13 @@ Usage: keeper_process.py <runner binary>
 import fcntl
 import json
 from pathlib import Path
+import subprocess
 import sys
+import time
 
 sys.dont_write_bytecode = True
 import integration  # noqa: E402
+import agy_identity  # noqa: E402
 
 PEER = r'''#!/usr/bin/python3
 import fcntl
@@ -256,7 +259,46 @@ def named_stop():
     print("PASS named background group stopped alone, later owner and quiet group kept", flush=True)
 
 
+def exited_peer():
+    with integration.fixture(["one"], mode="resume") as hub:
+        root = hub.root
+        (root / "locks").mkdir()
+        (root / "fake-provider").write_text(agy_identity.PEER)
+        (root / "identity-plan").write_text(json.dumps(dict(
+            open="session/resume", effort=None, prompt="answer", new=agy_identity.FIRST, lost=False, leave_helper=True)))
+        settings = root / "runner.json"
+        settings.write_text(json.dumps(dict(json.loads(settings.read_text()), idle_exit_ms=5000)))
+        original = hub.handle
+
+        def handle(path, data, key):
+            if path == "runners/assignments":
+                return 200, [dict(bot="fixture", runner_id="test", config=agy_identity.CONFIG)]
+            status, answer = original(path, data, key)
+            if path == "jobs/claim" and answer["attempt"]:
+                answer["attempt"]["config"] = agy_identity.CONFIG
+            return status, answer
+
+        hub.handle = handle
+        with subprocess.Popen([integration.RUNNER, "run"], **hub.options) as process:
+            try:
+                until = time.monotonic() + 10
+                while not ((root / "ready").exists() and hub.completions) and time.monotonic() < until:
+                    time.sleep(0.01)
+                assert hub.completions["a1"]["outcome"] == "completed" and held(root) == {"helper"}
+                (root / "exit-peer").touch()
+                until = time.monotonic() + 3
+                while held(root) and time.monotonic() < until:
+                    time.sleep(0.01)
+                assert not held(root) and process.poll() is None and hub.claims == 1
+                assert process.wait(timeout=12) == 0
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+        print("PASS exited Antigravity peer releases a helper with inherited stdout before idle shutdown", flush=True)
+
+
 if __name__ == "__main__":
+    exited_peer()
     replacement("plain")
     replacement("stuck")
     past_the_limit()

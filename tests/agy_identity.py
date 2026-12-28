@@ -83,6 +83,23 @@ for raw in sys.stdin:
             send(id=row["id"], result=dict(stopReason="end_turn", usage=dict(inputTokens=2, outputTokens=1)))
         else:
             send(id=row["id"], error=dict(code=-32603, message="Internal error"))
+        # The keeper fixture leaves a helper holding stdout after the peer exits.
+        if plan.get("leave_helper"):
+            import fcntl
+            import signal
+            import time
+            signal.alarm(20)
+            if os.fork() == 0:
+                signal.alarm(20)
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                lock = open("locks/helper", "x")
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                Path("ready").touch()
+                while True:
+                    signal.pause()
+            while not Path("exit-peer").exists():
+                time.sleep(0.01)
+            os._exit(0)
     else:
         raise AssertionError("unexpected synthetic ACP method")
 '''

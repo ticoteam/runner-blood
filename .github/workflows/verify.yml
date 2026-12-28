@@ -29,14 +29,18 @@ jobs:
         run: python3 ci/meter.py startup env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$RUNNER_TEMP/runner" --version
       - name: Idle runner resource sample
         run: python3 ci/idle.py "$RUNNER_TEMP/runner"
-      - name: Verify negotiated completion fields across a live turn and restart
-        id: receipt_changes
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py receipt_changes python3 tests/receipt_changes.py "$RUNNER_TEMP/runner"
       - name: Observe process group locks across keeper replacement and eviction
         id: keeper_process
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py keeper_process python3 tests/keeper_process.py "$RUNNER_TEMP/runner"
+      - name: Verify parked Codex processes before and after start
+        id: codex_kept
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py codex_kept python3 tests/codex_kept.py "$RUNNER_TEMP/runner"
+      - name: Verify negotiated completion fields across a live turn and restart
+        id: receipt_changes
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py receipt_changes python3 tests/receipt_changes.py "$RUNNER_TEMP/runner"
       - name: Check fake Codex refresh, usage windows and model catalog paging
         id: codex_login
         if: "!cancelled() && steps.build.outcome == 'success'"
@@ -131,10 +135,6 @@ jobs:
         id: preparation
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py preparation python3 tests/preparation.py "$RUNNER_TEMP/runner"
-      - name: Verify parked Codex processes before and after start
-        id: codex_kept
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py codex_kept python3 tests/codex_kept.py "$RUNNER_TEMP/runner"
       - name: Check standing instructions on file changes and compaction
         id: agent_rules
         if: "!cancelled() && steps.build.outcome == 'success'"

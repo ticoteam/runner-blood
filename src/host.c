@@ -965,6 +965,16 @@ void dev_signal(struct child *c, int32_t how) {
     else kill(-c->pid, how == 1 ? SIGTERM : SIGKILL);
 }
 
+/* A parked peer may exit while its helper still holds stdout open. Leave
+ * the leader waitable so dev_reap owns its PID until it signals the group. */
+int32_t dev_exited(struct child *c) {
+    siginfo_t info = {0};
+    if (!c || c->pid <= 1) return 1;
+    if (waitid(P_PID, (id_t)c->pid, &info, WEXITED | WNOHANG | WNOWAIT) < 0)
+        return 0;
+    return info.si_pid == c->pid;
+}
+
 int64_t dev_reap(struct child *c) {
     (void)dev_lease(c, "", 0);
     close_fd(&c->lease);

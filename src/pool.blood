@@ -18,6 +18,7 @@ priv struct Pool {
     keeper: runner.lifecycle.Keeper = runner.lifecycle.Keeper {}
     children: Vec<ParkedChild> = []
     poll_at: u64 = 0
+    inspect_at: u64 = 0
     last_working: Vec<str> = []
 }
 
@@ -125,7 +126,15 @@ priv fn parked_tick(mut pool: Pool, mut scratch: std.bytes.Bytes, at_ms: u64) ->
     if pool.children.is_empty() && pool.last_working.is_empty() { return false }
     if at_ms >= pool.poll_at {
         pool.poll_at = at_ms + 25
+        let inspect = at_ms >= pool.inspect_at
+        if inspect { pool.inspect_at = at_ms + 500 }
         for saved in mut pool.children {
+            // An idle pipe is not proof of life. A tool in this group
+            // may have inherited its write end after the leader exited.
+            if inspect && Local.exited(saved.child) != 0 {
+                runner.lifecycle.output_closed(mut pool.keeper, saved.handle)
+                continue
+            }
             if saved.session.harness == "antigravity" {
                 saved.session.now_ms = at_ms
                 if !parked_read(mut saved, mut scratch) {
@@ -184,7 +193,7 @@ priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs {
             if pool.children.try_remove(i) is .Some(saved) {
                 let probe = std.bytes.Bytes.zeroed(1)
                 abandon(mut saved.late.watch.flight)
-                if saved.late.due == 0 && saved.partial.len() == 0 &&
+                if saved.late.due == 0 && saved.partial.len() == 0 && Local.exited(saved.child) == 0 &&
                     (!saved.session.resident || Local.alone(saved.child) == 1) &&
                     Local.read(saved.child, mut probe.slice_mut(0, 1)) == 0 && Local.lease(saved.child, t.id) == 0 {
                     t.child = .Some(saved.child)
