@@ -33,8 +33,11 @@ def send(**row):
 
 
 def prompt(model, text):
-    note("prompt", host, model, f"fallback {host} model {model}" in text)
-    return model in limited
+    # Pi takes the routed model name on argv. The prompt and limits
+    # refer to the bot's configured model name.
+    configured = "kimi-k3" if model == "moonshotai/kimi-k3" else model
+    note("prompt", host, model, f"fallback {host} model {configured}" in text)
+    return configured in limited
 
 
 def pi(frame):
@@ -153,7 +156,8 @@ def verify(config, route, *, end="completed", notes=(), limited=(), primary_limi
     result, rows, journal, sessions, starts = turn(config, limited=limited, bot=bot)
     expected = []
     for i, row in enumerate(route):
-        expected += [["spawn", row["runtime"]], ["prompt", row["runtime"], row["model"], held or i > 0]]
+        routed = "moonshotai/kimi-k3" if row == KEYED else row["model"]
+        expected += [["spawn", row["runtime"]], ["prompt", row["runtime"], routed, held or i > 0]]
     assert journal == expected, journal
     assert moves(rows) == [dict(text=text, fallback=host) for host, text in notes], moves(rows)
     assert result["outcome"] == end, result
@@ -260,7 +264,16 @@ def named_hop_ends():
 
 
 if __name__ == "__main__":
+    failed = []
     for case in (refused_for_one_bot, limited_login, spent_company_login, default_order,
                  explicit_choice_or_off, multiple_hops, named_hop_ends):
-        case()
-        print("PASS", case.__name__, flush=True)
+        try:
+            case()
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            failed.append(case.__name__)
+        else:
+            print("PASS", case.__name__, flush=True)
+    if failed:
+        raise SystemExit("Failed scenarios " + ", ".join(failed))

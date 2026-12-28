@@ -436,6 +436,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         if !bridge.closing && stop_at == 0 && restart.since.is_empty() {
             claude_sync(mut accounts.claude, active)
             if account_tick(mut accounts, port, at / 1000, mut scratch) { beat_at = 0 }
+            if agy_usage_busy(accounts.agy) && agy_usage_take(mut accounts.agy, mut windows,
+                (std.time.wall_ns() / 1000000000).to_u64()) { beat_at = 0 }
             if browser_tick(mut browsers, port, at / 1000, mut scratch) { beat_at = 0 }
             if harness_tick(mut harnesses, port, at / 1000, negotiation.clock.snapshot, negotiation.clock.fetched,
                             feed.live, relay_pushed(jobs), active, mut scratch) { beat_at = 0 }
@@ -617,6 +619,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if !held && retained { running += 1 }
             else if held && !retained { running -= 1 }
             if active[i].done {
+                agy_usage_after(mut accounts.agy, pool, active[i], at / 1000)
                 save_goal_count(mut goal_counts, active[i])
                 abandon(mut active[i].reservation)
                 abandon(mut active[i].polling)

@@ -16,6 +16,9 @@ jobs:
       - run: python3 ci/meter.py bootstrap bash ci/bootstrap.sh
       - id: build
         run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
+      - name: Check fallback selection and limited logins across multiple hops
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py fallback_selection python3 tests/fallback_selection.py "$RUNNER_TEMP/runner"
       - name: Check native tests before the focused regressions
         run: python3 ci/meter.py unit blood test
       - name: Independent replay timing and control checks
@@ -36,9 +39,6 @@ jobs:
       - name: Check synthetic harness management
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py harness_live python3 tests/harness_live.py "$RUNNER_TEMP/runner"
-      - name: Check fallback selection and limited logins across multiple hops
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py fallback_selection python3 tests/fallback_selection.py "$RUNNER_TEMP/runner"
       - name: Doctor and simulated harness versions
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py commands python3 tests/commands.py "$RUNNER_TEMP/runner"

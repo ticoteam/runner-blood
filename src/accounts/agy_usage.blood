@@ -1,0 +1,308 @@
+namespace runner
+
+// After a synthetic Antigravity plan turn, ask the fake CLI how much of the
+// plan is left. The read never runs on the turn's home. It gets a disposable
+// page folder holding only an inert marker, and that folder goes with it.
+// Nothing runs unless the fixture asks for `account_offers.agy_usage`.
+priv struct AgyUsageJob {
+    plan: str
+    attempt: str
+    revision: u64
+    unified: bool
+}
+
+priv struct AgyUsageReading {
+    plan: str
+    attempt: str
+    event: std.json.Value
+}
+
+priv struct AgyUsage {
+    enabled: bool = false
+    timeout: u64 = 30000
+    unified: Vec<str> = []
+    last: Map<str, u64> = []
+    queue: Vec<AgyUsageJob> = []
+    plan: str = ""
+    attempt: str = ""
+    child: Option<std.ffi.MutPtr<u8>> = .None
+    home: PageScratch = PageScratch {}
+    partial: std.bytes.Bytes = std.bytes.Bytes.new()
+    until: u64 = 0
+    finished: Vec<AgyUsageReading> = []
+    notices: Vec<str> = []
+}
+
+priv fn agy_usage_host(config: std.json.Value) -> AgyUsage {
+    let offers = field(field(config, "synthetic"), "account_offers")
+    let options = field(offers, "agy_usage")
+    let unified: Vec<str> = []
+    for entry in rows(field(options, "unified")) {
+        if entry is .Str(name) { unified.push(name.clone()) }
+    }
+    let timeout = std.num.min<u64>(30000, std.num.max<u64>(100, number(options, "timeout_ms", 30000)))
+    AgyUsage { enabled: options.is_object() && flag(offers, "turn_homes"), timeout, unified }
+}
+
+// A yes holds the plan's next read off for ten minutes, whatever it finds.
+priv fn agy_usage_due(mut last: Map<str, u64>, plan: str, now: u64) -> bool {
+    let expired: Vec<str> = []
+    for key in last.keys_view() {
+        if now >= (last.lookup(key) ?? 0) + 600000 { expired.push(key.clone()) }
+    }
+    for key in expired { let _ = last.remove(key) }
+    if last.contains(plan) { return false }
+    last.insert(plan.clone(), now)
+    true
+}
+
+// Call when a turn is done and its home is still in the pool. Only the
+// revision number is taken from that home. The turn waits for nothing.
+priv fn agy_usage_after(mut host: AgyUsage, pool: Pool, t: Turn, now: u64) needs { std.sys.Fs } {
+    if !host.enabled || !t.admitted || t.provider.harness != "antigravity" || t.plan_home.is_empty() { return }
+    let plan = string(agy_plan_row(t.attempt), "id")
+    if plan.is_empty() { return }
+    let revision: u64 = 0
+    for slot in pool.homes {
+        if slot.path == t.plan_home && slot.runtime == "antigravity" && slot.plan == plan { revision = home_revision(slot) }
+    }
+    if revision == 0 || !agy_usage_due(mut host.last, plan, now) { return }
+    let unified = host.unified.contains(plan)
+    host.queue.push(AgyUsageJob { plan, attempt: t.id.clone(), revision, unified })
+}
+
+priv fn agy_usage_private(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch { _ => return false }
+    stat.kind == .File && stat.nlink == 1 && (stat.mode & 63u16) == 0
+}
+
+// The names select the CLI's two storage styles. The content is a revision
+// number and never a login.
+priv fn agy_usage_marker(home: str, revision: u64, unified: bool) -> bool needs { std.sys.Fs } {
+    let parent = "$home/.gemini"
+    let folder = "$parent/antigravity-cli"
+    std.sys.Fs.create_dir_mode(parent, 448) catch { _ => return false }
+    std.sys.Fs.create_dir_mode(folder, 448) catch { _ => return false }
+    if page_identity(parent).is_empty() || page_identity(folder).is_empty() { return false }
+    let legacy = "$folder/antigravity-oauth-token"
+    let file = if unified { "$legacy-unified" } else { legacy.clone() }
+    let body = "{\"fixture\":true,\"unified\":$unified,\"revision\":$revision}"
+    std.sys.write_text(file, body) catch { _ => return false }
+    if !agy_usage_private(file) { return false }
+    if !unified { return true }
+    let session = "$legacy-unified-session"
+    std.sys.write_text(session, "") catch { _ => return false }
+    agy_usage_private(session)
+}
+
+// The process host starts from a fixed environment with HOME as the working
+// folder, so nothing of the runner's own reaches the read.
+priv fn agy_usage_settings() -> str {
+    "USERPROFILE=.\nPYTHONUNBUFFERED=1\nAGY_CLI_DISABLE_AUTO_UPDATE=true\nAGY_CLI_FORCE_FILE_TOKEN_STORAGE=1\nAGY_ACP_FORCE_FILE_STORAGE=1\nSSH_CONNECTION=127.0.0.1 0 127.0.0.1 0"
+}
+
+// An empty answer means the read is running.
+priv fn agy_usage_open(mut host: AgyUsage, job: AgyUsageJob, now: u64) -> str needs { Local, std.sys.Fs } {
+    let refused = "could not make the folder to read it in"
+    let hash = digest_bytes("agy-usage:${job.plan}:${job.attempt}:$now")
+    let folder = ".page-$hash"
+    if (try std.sys.Fs.lstat(folder)) is .Ok(_) { return refused }
+    std.sys.Fs.create_dir_mode(folder, 448) catch { _ => return refused }
+    let identity = page_identity(folder)
+    if identity.is_empty() { return refused }
+    host.home = PageScratch { path: folder.clone(), identity }
+    // Recorded before the marker or a process exists, so a killed runner's
+    // folder is cleared by the next start.
+    if !agy_scratch_hold(".", host.home) || !agy_usage_marker(folder, job.revision, job.unified) { return refused }
+    host.plan = job.plan.clone()
+    host.attempt = job.attempt.clone()
+    host.until = now + host.timeout
+    host.child = Local.spawn("antigravity\n--log-file\n./usage.log\nusage\n--json", folder, agy_usage_settings(), "check")
+    let .Some(c) = host.child else { return "could not run agy" }
+    if Local.lease(c, "") != 0 { return "could not run agy" }
+    Local.signal_child(c, 0)
+    ""
+}
+
+// The process group goes before the folder it was reading.
+priv fn agy_usage_stop(mut host: AgyUsage) needs { Local, std.sys.Fs } {
+    if host.child is .Some(c) { let _ = Local.reap(c) }
+    host.child = .None
+    agy_scratch_close(".", host.home)
+    host.home = PageScratch {}
+    host.partial.clear()
+}
+
+// The answer is one line. Log lines around it, errors and answers to another
+// command are passed over.
+priv fn agy_usage_envelope(output: [u8]) -> std.json.Value {
+    let start: u64 = 0
+    let end = output.len() + 1
+    for i in 0..end {
+        if i < output.len() && output[i] != 10 { continue }
+        let line = std.bytes.Bytes.new()
+        line.push_bytes(output[start..i])
+        start = i + 1
+        let raw = line.to_str() ?? ""
+        let text = "${raw.trim()}"
+        if !text.starts_with("{") { continue }
+        let row = json(text)
+        if string(row, "status") == "SUCCESS" && string(field(row, "command"), "name") == "usage" { return row }
+    }
+    .Null
+}
+
+priv fn agy_usage_event(row: std.json.Value, window: str, minutes: u64) -> std.json.Value {
+    let source = field(row, window)
+    if !source.is_object() { return .Null }
+    let event = std.json.object()
+    event.push("window_minutes", std.json.Value.from_u64(minutes))
+    event.push("used_percent", field(source, "used_percent"))
+    event.push("resets_at", field(source, "resets_at"))
+    event.finish()
+}
+
+// The account ledger already selects and checks the Gemini buckets.
+priv fn agy_usage_events(output: [u8]) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let events: Vec<std.json.Value> = []
+    let envelope = agy_usage_envelope(output)
+    if envelope.is_null() { return events }
+    let reply = envelope.encode()
+    let answer = rows(json(runner.accounts.run("{\"operations\":[{\"op\":\"refresh\",\"runtime\":\"agy\",\"reply\":$reply}]}")))
+    if answer.len() != 1 || string(answer[0], "state") != "succeeded" { return events }
+    let weekly = agy_usage_event(answer[0], "weekly", 10080)
+    if !weekly.is_null() { events.push(weekly) }
+    let five = agy_usage_event(answer[0], "five_hour", 300)
+    if !five.is_null() { events.push(five) }
+    events
+}
+
+priv fn agy_usage_tick(mut host: AgyUsage, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Fs } {
+    if !host.enabled { return }
+    if host.child.is_none() {
+        // One read at a time. The next plan waits its turn.
+        let .Some(job) = host.queue.try_remove(0) else { return }
+        let problem = agy_usage_open(mut host, job, now)
+        if !problem.is_empty() {
+            agy_usage_stop(mut host)
+            host.notices.push(problem)
+        }
+        return
+    }
+    if now >= host.until {
+        agy_usage_stop(mut host)
+        host.notices.push("agy took too long")
+        return
+    }
+    let .Some(c) = host.child else { return }
+    let count = Local.read(c, mut scratch.slice_mut(0, 65536))
+    if count == 0 { return }
+    if count > 0 {
+        let size = std.num.min<u64>(count.to_u64(), 1048576 - host.partial.len())
+        let bytes = scratch.view_of()
+        host.partial.push_bytes(bytes[0..size])
+        if host.partial.len() < 1048576 { return }
+    }
+    // Stop whatever the read started before looking at what it said.
+    let _ = Local.reap(c)
+    host.child = .None
+    let events = agy_usage_events(host.partial.view_of())
+    agy_usage_stop(mut host)
+    if events.is_empty() { host.notices.push("agy gave no usage reading") }
+    for event in events {
+        host.finished.push(AgyUsageReading { plan: host.plan.clone(), attempt: host.attempt.clone(), event: event.clone() })
+    }
+}
+
+// Hand finished readings to the heartbeat's windows as the turn's own rate
+// limits are. The log carries fixed words only, never what the CLI printed.
+priv fn agy_usage_take(mut host: AgyUsage, mut windows: Windows, wall: u64) -> bool needs { std.sys.Stdio } {
+    for line in host.notices { std.sys.Stdio.eprintln("Antigravity plan usage: $line") }
+    host.notices.clear()
+    if host.finished.is_empty() { return false }
+    for reading in host.finished {
+        let id = std.json.encode(reading.plan)
+        let attempt = json("{\"subscriptions\":[{\"runtime\":\"antigravity\",\"billing\":\"subscription\",\"id\":$id}]}")
+        observe_window(mut windows, attempt, "antigravity", reading.attempt, reading.event, wall)
+    }
+    host.finished.clear()
+    true
+}
+
+priv fn agy_usage_busy(host: AgyUsage) -> bool {
+    host.enabled && (host.child.is_some() || !host.queue.is_empty() || !host.finished.is_empty() || !host.notices.is_empty())
+}
+
+priv fn agy_usage_shutdown(mut host: AgyUsage) needs { Local, std.sys.Fs } {
+    if !host.enabled { return }
+    host.enabled = false
+    host.queue.clear()
+    agy_usage_stop(mut host)
+}
+
+test "Antigravity usage reads are off unless the fixture asks and has turn homes" {
+    assert !agy_usage_host(.Null).enabled
+    assert !agy_usage_host(json(r#"{"synthetic":{"account_offers":{"turn_homes":true}}}"#)).enabled
+    assert !agy_usage_host(json(r#"{"synthetic":{"account_offers":{"agy_usage":{}}}}"#)).enabled
+    let host = agy_usage_host(json(r#"{"synthetic":{"account_offers":{"turn_homes":true,"agy_usage":{"timeout_ms":90000,"unified":["two"]}}}}"#))
+    assert host.enabled && host.timeout == 30000 && host.unified.contains("two") && !agy_usage_busy(host)
+}
+
+test "an Antigravity plan is read once in ten minutes and apart from other plans" {
+    let last: Map<str, u64> = []
+    assert agy_usage_due(mut last, "one", 1000)
+    assert !agy_usage_due(mut last, "one", 61000)
+    assert agy_usage_due(mut last, "two", 61000)
+    assert !agy_usage_due(mut last, "one", 600999)
+    assert agy_usage_due(mut last, "one", 601000)
+    assert !agy_usage_due(mut last, "two", 601000)
+}
+
+test "Antigravity usage folders hold one private inert marker in the plan's own style" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        for unified in [false, true] {
+            let style = if unified { "unified" } else { "legacy" }
+            let home = std.path.join(dir.path(), style)
+            std.sys.Fs.create_dir_mode(home, 448)?
+            assert agy_usage_marker(home, 7, unified)
+            // An existing folder is never adopted.
+            assert !agy_usage_marker(home, 8, unified)
+            let folder = "$home/.gemini/antigravity-cli"
+            let file = if unified { "$folder/antigravity-oauth-token-unified" } else { "$folder/antigravity-oauth-token" }
+            let marker = json(std.sys.Fs.read_text(file)?)
+            assert flag(marker, "fixture") && flag(marker, "unified") == unified && number(marker, "revision", 0) == 7
+            let entries = std.sys.Fs.list(folder)?
+            let count: u64 = if unified { 2 } else { 1 }
+            assert entries.len() == count
+        }
+    }
+}
+
+test "Antigravity usage settings name no other Google sign-in" {
+    let settings = agy_usage_settings()
+    for wanted in ["USERPROFILE=.", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1", "AGY_CLI_DISABLE_AUTO_UPDATE=true"] {
+        assert settings.contains(wanted)
+    }
+    for absent in ["GEMINI", "GOOGLE", "GCLOUD", "CLOUDSDK", "AGY_ADC_AUTH", "AGY_UNIFIED_LOGIN", "BROWSER"] {
+        assert !settings.contains(absent)
+    }
+}
+
+test "an Antigravity usage answer is found between log lines and nothing else is read" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let answer = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.25,"reset_time":"2027-01-05T00:00:00Z"},{"id":"gemini-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}"#
+        let events = agy_usage_events("starting\n{broken\n  $answer\ndone\n")
+        assert events.len() == 2
+        assert number(events[0], "window_minutes", 0) == 10080 && number(events[0], "used_percent", 0) == 75
+        assert string(events[0], "resets_at").starts_with("2027-01-05T00:00:00")
+        assert number(events[1], "window_minutes", 0) == 300 && number(events[1], "used_percent", 9) == 0
+        assert field(events[1], "resets_at").is_null()
+        assert agy_usage_events(answer).len() == 2
+        for output in ["", "Please sign in", r#"{"status":"ERROR"}"#, r#"{"status":"SUCCESS","command":{"name":"models"}}"#,
+            r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}"#] {
+            assert agy_usage_events(output).is_empty()
+        }
+    }
+}

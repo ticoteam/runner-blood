@@ -4,6 +4,7 @@ namespace runner
 // browser commands, renewals and the event queue.
 priv struct AccountHost {
     claude: ClaudeLogins
+    agy: AgyUsage
     enabled: bool
     logins: bool
     refreshes: std.json.Value
@@ -25,7 +26,7 @@ priv struct AccountHost {
 
 priv fn account_host(config: std.json.Value) -> AccountHost {
     let opts = field(field(config, "synthetic"), "account_offers")
-    AccountHost { claude: claude_host(config), enabled: opts.is_object(), logins: field(opts, "logins").is_object(),
+    AccountHost { claude: claude_host(config), agy: agy_usage_host(config), enabled: opts.is_object(), logins: field(opts, "logins").is_object(),
         refreshes: field(opts, "refreshes"), model: runner.accounts.managed(config) }
 }
 
@@ -39,7 +40,7 @@ priv fn account_config(host: AccountHost, config: std.json.Value, computer: bool
 }
 
 priv fn account_busy(host: AccountHost) -> bool {
-    host.enabled && (!host.sessions.is_empty() || !host.usage_body.is_empty() || !host.claude.jobs.is_empty())
+    host.enabled && (!host.sessions.is_empty() || !host.usage_body.is_empty() || !host.claude.jobs.is_empty() || agy_usage_busy(host.agy))
 }
 
 // An empty periodic lookup may finish before idle exit. It must never
@@ -52,6 +53,7 @@ priv fn account_shutdown(mut host: AccountHost) needs { Local, std.sys.Fs } {
     if !host.enabled { return }
     host.enabled = false
     claude_shutdown(mut host.claude)
+    agy_usage_shutdown(mut host.agy)
     if !host.acp_id.is_empty() { close_connect(mut host.probe); host.acp_id = "" }
     abandon(mut host.poll)
     abandon(mut host.post)
@@ -196,6 +198,7 @@ priv fn account_tick(mut host: AccountHost, port: u64, now: u64, mut scratch: st
     if !host.enabled { return false }
     if host.started == 0 { host.started = now }
     claude_worker(mut host.claude, port, now, mut scratch)
+    agy_usage_tick(mut host.agy, now, mut scratch)
     if host.refreshes.is_object() { account_usage(mut host, port, now, mut scratch) }
     if !host.logins { return false }
     account_logins(mut host, port, now, mut scratch)
