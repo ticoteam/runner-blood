@@ -12,7 +12,7 @@ The development CLI accepts `worktree <action> <owner/repository> <task>`. Use a
 | place | Record a generation and fast-forward a clean returning branch once, preserving dirty and divergent checkouts | placement |
 | watch | Read synthetic watcher output through a bounded child process, split events from the log, commit watcher state only after acceptance | watcher |
 | add | Write initialization proof, create a branch and linked checkout, verify identity, run fixture setup, mark ready. A repeated add leaves ready setup unchanged | add_and_restore, recovery |
-| session | Open a task lane or restore it after parking the oldest idle lane when the repository reaches its limit | session_space, replaced_session |
+| session | Open a task lane or restore it after parking the oldest idle lane when the repository reaches its limit | session_space, replaced_session, manifest_guards |
 | attach | Require the expected path, real worktree link, matching common directory, reciprocal Git registration and branch. Adopt that checkout without rerunning setup | attach_and_groups |
 | setup | Mark setup running, check for missing tracked files, verify the fixture and commit tree, record success or failure. Failed or interrupted setup requires an explicit retry | recovery |
 | inspect | Read actual branch, head, dirty status and validated checkout identity | add_and_restore, attach_and_groups |

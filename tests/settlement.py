@@ -69,6 +69,56 @@ def recovery():
         assert hub.completions["pending"]["outcome"] == "interrupted"
 
 
+def delayed_recovery():
+    # The old input peer waits for new work. Synchronous startup would
+    # deadlock this dependency until the HTTP timeout.
+    with fixture() as hub:
+        run(hub)
+        entries = [dict(seq=i, kind="delta", payload={"text": str(i)}) for i in range(1, 206)]
+        with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:
+            db.execute("INSERT INTO attempts(id,payload,phase) VALUES ('old','{}','running')")
+            db.execute("INSERT INTO inputs VALUES ('old','m1','accepted')")
+            db.executemany("INSERT INTO events VALUES ('old',?,?,?)",
+                           [(e["seq"], e["kind"], json.dumps(e["payload"])) for e in entries])
+            db.commit()
+        hub.pending.append("new")
+        normal = hub.handle
+        waiting, released = threading.Event(), threading.Event()
+        requests = []
+
+        def handle(path, data, key):
+            if path == "attempts/old/inputs/m1/ack":
+                waiting.set()
+                assert released.wait(1.8), "recovered input acknowledgement blocked new work"
+            if path == "attempts/a1/complete":
+                assert waiting.wait(1)
+                status, answer = normal(path, data, key)
+                released.set()
+                return status, answer
+            if path == "attempts/old/events":
+                assert hub.acks == ["input-ack:old:m1"] and "a1" in hub.completions
+                requests.append(key)
+                if len(requests) == 1:
+                    return 413, {}
+                status, answer = normal(path, data, key)
+                if len(requests) == 2:
+                    return 503, {}
+                if len(requests) == 3:
+                    return 200, {"ack_seq": 21}
+                return status, answer
+            return normal(path, data, key)
+
+        hub.handle = handle
+        run(hub)
+        assert requests[:3] == ["events:old:1:100", "events:old:1:50", "events:old:1:50"]
+        assert requests[3] == "events:old:22:100"
+        assert list(hub.events["old"].values()) == entries
+        assert list(hub.completions) == ["a1", "old"] and list(hub.starts) == ["a1"]
+        with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:
+            assert db.execute("SELECT phase,ack FROM attempts WHERE id='old'").fetchone() == ("synced", 205)
+            assert db.execute("SELECT phase FROM inputs WHERE attempt_id='old'").fetchone() == ("acked",)
+
+
 def final_lease():
     with fixture(["first", "second"]) as hub:
         normal = hub.handle
@@ -150,6 +200,6 @@ def concurrent_settlement():
 
 
 def settlement():
-    for scenario in refusal, recovery, concurrent_inputs, concurrent_settlement, final_lease:
+    for scenario in refusal, recovery, delayed_recovery, concurrent_inputs, concurrent_settlement, final_lease:
         scenario()
         print("PASS", scenario.__name__, flush=True)

@@ -109,8 +109,7 @@ priv fn snapshot_drafts(path: str, mut link: Link)
     link.session_wip = snapshot
 }
 
-priv fn finish_drafts(base: str, marker: str, mut link: Link, replaced: bool)
-    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+priv fn verify_drafts(base: str, link: Link) needs { std.sys.Process } fails { Refusal } {
     if link.session_wip.is_empty() { return }
     let task = link.task_id.clone()
     let snapshot = link.session_wip.clone()
@@ -120,6 +119,15 @@ priv fn finish_drafts(base: str, marker: str, mut link: Link, replaced: bool)
         git(base, ["rev-parse", "--verify", "$reference^1"])? != link.head {
         fail Refusal { detail: "inconsistent draft snapshot" }
     }
+}
+
+priv fn finish_drafts(base: str, marker: str, mut link: Link, replaced: bool)
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    if link.session_wip.is_empty() { return }
+    verify_drafts(base, link)?
+    let task = link.task_id.clone()
+    let snapshot = link.session_wip.clone()
+    let reference = "refs/tico/session-wip/$task"
     if replaced {
         // The old lane was independently removed or moved. Keep its snapshot
         // for manual recovery. Never write over the replacement's draft.

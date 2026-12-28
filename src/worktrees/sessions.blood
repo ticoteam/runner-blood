@@ -27,6 +27,13 @@ priv fn open_lane(name: str, task: str, capacity: u64, free_bytes: u64) -> str
         if link.task_id != id || link.repo != name || link.path != path { fail Refusal { detail: "wrong lane proof" } }
         if id == task {
             if !link.evicted { return execute("add", name, task, true)? }
+            // A damaged recovery record must not displace a healthy lane.
+            let base = "repos/$key"
+            if !link.session || link.expected_base != base || std.sys.Fs.lstat("repos")?.kind != .Dir {
+                fail Refusal { detail: "invalid session base" }
+            }
+            managed(base, name)?
+            verify_drafts(base, link)?
             restore = true
             continue
         }

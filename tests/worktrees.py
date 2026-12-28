@@ -549,10 +549,19 @@ def preserve_metadata(root):
 
 
 def locked_metadata(root):
-    task = invoke(root, "add")
+    invoke(root, "sync")
     metadata = root / "repos/fixture__project/.git"
+    tree = root / "tasks/task-1/fixture__project"
+    tree.parent.mkdir(parents=True)
+    git(metadata.parent, "worktree", "add", "-b", "topic", str(tree), "main")
+    before = invoke(root, "inspect", refused=True)
+    assert before["error"]["detail"] == "missing checkout proof"
+    assert not (root / "turn-groups.json").exists()
+    task = invoke(root, "attach")
+    assert task["expected_base"] == "repos/fixture__project" and task["group"] >= 20000
+    assert invoke(root, "inspect")["group"] == task["group"]
     original = (metadata / "index").read_bytes()
-    tree = root / task["path"]
+    assert root / task["path"] == tree
     linked = Path(git(tree, "rev-parse", "--absolute-git-dir"))
     assert linked.parent == (metadata / "worktrees").resolve()
     assert Path((linked / "gitdir").read_text().strip()) == (tree / ".git").resolve()
@@ -694,6 +703,36 @@ def replaced_session(root):
     assert git(base, "for-each-ref", "--format=%(refname)", "refs/tico/session-recovery",
                "refs/tico/session-wip") == recovery
     assert (saved / "draft").read_text() == "saved draft"
+
+
+def manifest_guards(root):
+    request(root, capacity=1)
+    lane = root / invoke(root, "session", "one")["path"]
+    base = root / "repos/fixture__project"
+    draft = lane / "credentials.test"
+    draft.write_text("synthetic")
+    denied = invoke(root, "session", "two", refused=True)
+    assert denied["error"]["detail"] == "sensitive draft requires review"
+    assert draft.read_text() == "synthetic" and not (root / "tasks/two").exists()
+    draft.rename(lane / "draft")
+    (lane / "alias").symlink_to(lane / "draft")
+    invoke(root, "session", "two", refused=True)
+    assert (lane / "alias").is_symlink() and (lane / "draft").read_text() == "synthetic"
+    (lane / "alias").unlink()
+    invoke(root, "session", "two")
+    parked = root / "retired/one/fixture__project"
+    ref = "refs/tico/session-wip/one"
+    original = git(base, "rev-parse", ref)
+    head = git(base, "rev-parse", "main")
+    git(base, "update-ref", ref, head, original)
+    invoke(root, "session", "one", refused=True)
+    assert (root / "tasks/two/fixture__project").is_dir()
+    invoke(root, "restore", "one", refused=True)
+    assert not lane.exists() and (parked / "draft").read_text() == "synthetic"
+    assert git(base, "rev-parse", ref) == head
+    git(base, "update-ref", ref, original, head)
+    assert invoke(root, "session", "one")["state"] == "present"
+    assert (lane / "draft").read_text() == "synthetic"
 
 
 def publish(root):
@@ -908,7 +947,7 @@ if __name__ == "__main__":
 
     for test in (add_and_restore, attach_and_groups, recovery, interrupted_move, safety, policy, repositories,
                  preserve_metadata, locked_metadata, freshness, fetch_view, watcher, placement, staged_clone,
-                 session_space, replaced_session, publish, burst_checkout):
+                 session_space, replaced_session, manifest_guards, publish, burst_checkout):
         with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as tmp:
             workspace = Path(tmp)
             (workspace / ".synthetic").touch()

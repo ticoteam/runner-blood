@@ -49,19 +49,6 @@ priv fn inputs(db: runner.storage.Db, port: u64, mut t: Turn, mut scratch: std.b
     }
 }
 
-priv fn acknowledge(db: runner.storage.Db, port: u64, id: str) -> bool
-    needs { Local, runner.storage.SQLite } fails { runner.storage.Error } {
-    let done = true
-    for mid in db.pending_acks(id)? {
-        if !identifier(mid) { fail runner.storage.Error.Invalid }
-        let ack = request(port, "attempts/$id/inputs/$mid/ack", "{}", "input-ack:$id:$mid")
-        if success(ack) { let _ = db.input_phase(id, mid, .Some("acked"))? }
-        else if retryable(ack) { done = false }
-        else { let _ = db.input_phase(id, mid, .Some("refused"))? }
-    }
-    done
-}
-
 priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressure: Pressure, mut pool: Pool, mut t: Turn, windows: Windows, can_start: bool, closing: bool, mut load: runner.pace.Load, mut scratch: std.bytes.Bytes) -> bool
     needs { Local, std.sys.Process, std.sys.Fs, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
     let at = now_us()
@@ -209,8 +196,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     defer close_pool(mut pool)
     let active: Vec<Turn> = []
     defer clean(mut active)
-    let recovering = !recover(db, port, active)?
-    let revisit = now_us() + 1000000
+    let recovering = recovered_turns(db, config)?
+    defer clean(mut recovering)
     let load = runner.pace.Load {}
     let scratch = std.bytes.Bytes.zeroed(2000000)
     let capacity = runner.commands.capacity(config)
@@ -256,11 +243,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             job_poll_at = at + 250000
         }
         if !active.is_empty() || !browsers.queue.is_empty() || !jobs.active.is_empty() || jobs.rewrites.busy || !jobs.after.is_empty() { idle_since = at }
-        if recovering && at >= revisit && stop_at == 0 {
-            recovering = !recover(db, port, active)?
-            revisit = now_us() + 1000000
+        if !recovering.is_empty() {
+            replay_output(db, port, mut recovering, mut scratch)?
         }
-        if !recovering && !bridge.closing && idle_ms > 0 && at >= idle_since + idle_ms * 1000 && active.is_empty() && !outstanding(negotiation, at) { return 0 }
+        if recovering.is_empty() && !bridge.closing && idle_ms > 0 && at >= idle_since + idle_ms * 1000 && active.is_empty() && !outstanding(negotiation, at) { return 0 }
         if stop_at != 0 && active.is_empty() && !jobs.rewrites.busy && !jobs_hold_restart(jobs) && !outstanding(negotiation, at) { return 0 }
         if stop_at != 0 && at >= stop_at {
             for t in mut active { runner.lifecycle.interrupt(mut t.lease, "Runner stopping") }
