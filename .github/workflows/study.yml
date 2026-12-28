@@ -24,12 +24,25 @@ jobs:
           persist-credentials: false
           ref: f873723d5b619cdb2f07a3123a0612b134258b98
           path: frozen
+      - name: Freeze the green four-hour development checkpoint
+        if: contains(github.event.head_commit.message, '[C4]')
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          ref: c0b76300d2fae10f223e3b88831762f2908ddd67
+          path: checkpoint
       - name: Timed compiler and native setup
-        run: python3 ci/meter.py setup bash ci/bootstrap.sh
+        run: |
+          if test -d checkpoint; then cd checkpoint; fi
+          python3 ci/meter.py setup bash ci/bootstrap.sh
       - name: Cold and restored samples
         env:
           ROUND: ${{ matrix.round }}
         run: |
+          if test -d checkpoint; then
+            cd checkpoint
+            exec python3 ../ci/measure.py
+          fi
           if test -d frozen; then
             cp tests/trust.py frozen/tests/trust.py
             cd frozen
@@ -46,7 +59,7 @@ jobs:
             ${{ runner.temp }}/resources.jsonl
           if-no-files-found: error
   stream:
-    if: "!contains(github.event.head_commit.message, '[B3]') && github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-blood'"
+    if: "!contains(github.event.head_commit.message, '[C4]') && !contains(github.event.head_commit.message, '[B3]') && github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-blood'"
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false

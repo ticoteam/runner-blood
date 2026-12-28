@@ -14,13 +14,18 @@ if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or os.environ.get("RU
     sys.exit("Use the study workflow on ubuntu-24.04 x64")
 
 ROOT = Path.cwd()
+CHECKPOINT = ROOT.name == "checkpoint"
+SOURCE = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+if CHECKPOINT:
+    assert SOURCE == "c0b76300d2fae10f223e3b88831762f2908ddd67"
+failures = []
 TMP = Path(os.environ["RUNNER_TEMP"])
 RESULTS = TMP / "timings"
 RESULTS.mkdir(exist_ok=True)
 
 
 def record(**fields):
-    row = {"sha": os.environ["GITHUB_SHA"], "run": os.environ["GITHUB_RUN_ID"],
+    row = {"sha": os.environ["GITHUB_SHA"], "source": SOURCE, "run": os.environ["GITHUB_RUN_ID"],
            "round": int(os.environ["ROUND"]), "utc_ns": time.time_ns(), **fields}
     line = json.dumps(row, separators=(",", ":"))
     print(line, flush=True)
@@ -41,6 +46,9 @@ def timed(phase, args, *, env=None, cwd=ROOT, sample="shared", data=None):
         for path, line in re.findall(r'File "([^"]+)", line (\d+)', proc.stderr.decode(errors="replace")):
             if Path(path).name in {Path(arg).name for arg in args if str(arg).endswith(".py")}:
                 print(f"Failure location {Path(path).name} line {line}")
+        if CHECKPOINT and (phase in ("proof", "unit") or any(str(arg).startswith("tests/") for arg in args)):
+            failures.append((sample, phase, proc.returncode))
+            return ""
         sys.exit(1)
     return proc.stdout.decode()
 
@@ -72,11 +80,20 @@ def sample(state):
     step("noop", "blood", "check")
     result = step("unit", "blood", "test")
     record(sample=state, phase="test_report", counts=[x for x in result.splitlines() if x.startswith("ok listed=")])
-    for case in ("storage", "lifecycle", "worktrees", "providers/replay", "providers/process", "integration",
-                 "catalog", "commands", "jobs", "maintenance", "services", "providers/fallback", "isolation", "accounts", "admission", "bridge", "providers/voice", "providers/skills", "providers/context", "closed_wal", "trust"):
+    drivers = ("storage", "lifecycle", "worktrees", "providers/replay", "providers/process", "integration",
+                 "catalog", "commands", "jobs", "maintenance", "services", "providers/fallback", "isolation", "accounts", "admission", "bridge", "providers/voice", "providers/skills", "providers/context", "closed_wal", "trust")
+    pinned = {"providers/pinned", "wire_contract", "capability_offers", "browser", "catalog"}
+    if CHECKPOINT:
+        drivers += ("channel", "providers/pinned", "wire_contract", "capability_offers", "browser",
+                    "jobs_reminders", "account_offers", "providers/acp_connect", "account_fence",
+                    "screen_poll", "mcp_launch")
+    for case in drivers:
         path = f"tests/{case}.py"
         if (folder / path).exists():
-            step(case, "python3", path, binary)
+            extra = [TMP / "reference"] if CHECKPOINT and case in pinned else []
+            step(case, "python3", path, binary, *extra)
+        elif CHECKPOINT:
+            raise RuntimeError(f"missing checkpoint driver {case}")
         else:
             record(sample=state, phase=case, skipped="driver absent")
     step("proof", "python3", "verification/check.py", binary, "--formal", TMP / "formal")
@@ -104,17 +121,21 @@ def main():
     for key, value in json.loads((TMP / "setup.json").read_text()).items():
         record(phase=key.removesuffix("_ns"), seconds=value / 1e9)
     record(phase="machine", arch=platform.machine(), cores=len(os.sched_getaffinity(0)),
+           cpu=next(line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
+                    if line.startswith("model name")),
            memory=Path("/proc/meminfo").read_text().splitlines()[0].split()[1],
            compiler=subprocess.check_output(["blood", "--version"], text=True).strip(),
            clang=subprocess.check_output(["clang", "--version"], text=True).splitlines()[0],
            flags=["--dev", "--release"])
     # Download tool inputs once. Subsequent model checks use npm's offline cache.
     (TMP / "formal").mkdir()
-    sys.path.insert(0, str(ROOT / "verification"))
-    import check
-    begin = time.monotonic_ns()
-    check.fetch(TMP / "formal", None)
-    record(phase="model_fetch", seconds=(time.monotonic_ns() - begin) / 1e9)
+    timed("model_fetch", ["python3", "-c",
+          "import sys, pathlib, check; check.fetch(pathlib.Path(sys.argv[1]), None)",
+          TMP / "formal"], cwd=ROOT / "verification")
+    if CHECKPOINT:
+        timed("reference_init", ["git", "init", "-q", "--bare", TMP / "reference"])
+        timed("reference_fetch", ["git", "-C", TMP / "reference", "fetch", "-q", "--no-tags", "--depth=1",
+              "https://github.com/ticoteam/tico.git", "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"])
     os.environ["npm_config_cache"] = str(TMP / "npm")
     timed("proof_dependency", ["npx", "--yes", "everystate@0.4.3", "-json", "-config",
                                "RunnerUpdateDrain.cfg", "RunnerUpdateDrain.tla"], cwd=TMP / "formal")
@@ -125,6 +146,9 @@ def main():
     (TMP / "study-cache").rename(TMP / "cold-after-edit")
     timed("cache_restore", ["tar", "-xf", "warm.tar"], cwd=TMP)
     sample("warm")
+    if failures:
+        record(phase="failures", failed=failures)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
