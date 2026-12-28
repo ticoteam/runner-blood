@@ -30,8 +30,8 @@ priv fn tool_caller(me: std.json.Value) -> ToolCaller {
     }
     if field(me, "tool_packs") is .List(packs) {
         caller.core = false
-        for pack in packs {
-            if !pack.is_str() || pack.as_str() == .Some("core") { caller.core = true }
+        for i in 0..packs.len() {
+            if !packs[i].is_str() || packs[i].as_str() == .Some("core") { caller.core = true }
         }
     }
     caller
@@ -68,12 +68,13 @@ priv fn team_path(name: str, args: std.json.Value) -> str {
     if args is .Object { keys, values } {
         for i in 0..keys.len() {
             if !allowed.contains(keys[i]) { return "" }
-            if keys[i] != "limit" && !values[i].is_str() { return "" }
+            if values[i].is_null() || (keys[i] != "limit" && !values[i].is_str()) { return "" }
         }
     } else { return "" }
     let query: Vec<str> = []
     for key in allowed {
-        let .Some(raw) = args.get(key) else { continue }
+        let raw = field(args, key)
+        if raw.is_null() { continue }
         if key == "limit" {
             let .Some(n) = raw.as_f64() else { return "" }
             if n < 1.0 || n > 50.0 { return "" }
