@@ -308,6 +308,9 @@ priv fn claim_turn(db: runner.storage.Db, raw: std.json.Value, replayed: bool) -
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     let attempt = resume_source(raw)
     if page_request(attempt) { attempt = page_claim(attempt) }
+    if (try std.text.strip_prefix(string(attempt, "bot"), "bot:")) is .Ok(slug) {
+        attempt = command_row(attempt, "bot", .Str(slug.clone()))
+    }
     let id = string(attempt, "id")
     let bot = string(attempt, "bot")
     if !identifier(id) || !identifier(bot) { fail runner.storage.Error.Invalid }

@@ -25,6 +25,7 @@ priv struct Bridge {
     worktree_retry: Map<str, WorktreeRetry> = []
     owners: Map<str, str> = []
     tasks: Map<str, str> = []
+    claimed_tasks: Map<str, str> = []
     lanes: Map<str, str> = []
     memory: Set<str> = []
     publishing: Set<str> = []
@@ -190,15 +191,48 @@ priv fn bridge_conflict(b: Bridge, attempt: std.json.Value) -> bool {
     false
 }
 
+// A subtask can run in its parent's task lane. Both remain in use while
+// the lease waits for admission, runs and settles.
+priv fn bridge_claim(mut b: Bridge, attempt: std.json.Value) {
+    let id = string(attempt, "id")
+    let bot = string(attempt, "bot")
+    b.owners.insert(id.clone(), std.text.strip_prefix(bot, "bot:") ?? bot.clone())
+    b.tasks.insert(id.clone(), checkout_task(attempt))
+    b.claimed_tasks.insert(id.clone(), string(field(attempt, "task"), "id"))
+    b.lanes.insert(id.clone(), turn_lane(attempt))
+}
+
+priv fn worktree_busy(b: Bridge, bot: str, task: str, removal: bool) -> bool {
+    let slug = std.text.strip_prefix(bot, "bot:") ?? bot.clone()
+    for id in b.owners.keys_view() {
+        let own = b.owners.lookup(id) == .Some(slug.clone())
+        let lane = b.lanes.lookup(id) ?? ""
+        if !removal && own && (task.is_empty() || lane == "main") { return true }
+        if task.is_empty() || (!removal && !own) { continue }
+        if lane == "task:$task" || b.claimed_tasks.lookup(id) == .Some(task.clone()) ||
+            (b.checkouts.lookup(id).is_some() && b.tasks.lookup(id) == .Some(task.clone())) { return true }
+    }
+    false
+}
+
+test "maintenance sees both the claimed subtask and the parent checkout" {
+    let b = Bridge {}
+    bridge_claim(mut b, json(r#"{"id":"a1","bot":"bot:dev","lane":"task:t1","task":{"id":"t2","session_task_id":"t1"}}"#))
+    assert b.owners.lookup("a1") == .Some("dev")
+    assert b.tasks.lookup("a1") == .Some("t1") && b.claimed_tasks.lookup("a1") == .Some("t2")
+    assert worktree_busy(b, "dev", "t2", false) && worktree_busy(b, "bot:dev", "t1", false)
+    assert worktree_busy(b, "qa", "t1", true) && worktree_busy(b, "qa", "t2", true)
+    assert !worktree_busy(b, "dev", "t3", false) && !worktree_busy(b, "dev", "t3", true)
+    assert !worktree_busy(b, "qa", "t2", false) && !worktree_busy(b, "dev", "", true)
+}
+
 priv fn bridge_prepare(mut b: Bridge, attempt: std.json.Value, now: u64) -> bool
     needs { std.sys.Fs, std.sys.Process } {
     let id = string(attempt, "id")
     let bot = string(attempt, "bot")
     let task = checkout_task(attempt)
     if !identifier(id) || !identifier(bot) || bridge_conflict(b, attempt) { return false }
-    b.owners.insert(id.clone(), bot.clone())
-    b.tasks.insert(id.clone(), task.clone())
-    b.lanes.insert(id.clone(), turn_lane(attempt))
+    bridge_claim(mut b, attempt)
     let _ = runner.lifecycle.drain(mut b.drain, "register", id, now)
     if ephemeral(attempt) { let _ = runner.lifecycle.drain(mut b.drain, "unresumable", id, now) }
     let name = string(attempt, "fixture_repository")
@@ -287,6 +321,7 @@ priv fn bridge_finish(mut b: Bridge, id: str, completed: bool) needs { std.sys.F
         let _ = b.checkouts.remove(id)
     }
     let _ = b.tasks.remove(id)
+    let _ = b.claimed_tasks.remove(id)
     let _ = b.owners.remove(id)
     let _ = b.lanes.remove(id)
     let _ = b.memory.remove(id)

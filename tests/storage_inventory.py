@@ -10,6 +10,8 @@ import subprocess
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
+    "events_catchup": "tests/events_catchup.py",
+    "lane_priority": "tests/lane_priority.py",
     "plan_rotation": "tests/plan_rotation.py",
     "claude_login": "tests/claude_login.py",
     "agy_plan": "tests/agy_plan.py",

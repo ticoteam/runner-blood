@@ -39,3 +39,13 @@ operation or Unix second 1800000000. The tests use short retry delays.
 No real account, plan, relay or external vendor is contacted. The reference
 uses an attempt-scoped client for activation. Here the only client is the
 numeric loopback fixture client.
+
+## Managed synthetic plan iteration
+
+At [fb76515](https://github.com/ticoteam/runner-blood/actions/runs/52342063381/job/161887668644) the following checks passed on standard Ubuntu x64. These supersede the corresponding earlier gate notes above.
+
+* [Plan selection](../tests/account_fence.py) activates only the selected fallback. With `synthetic.account_offers.turn_homes` enabled, the chosen fake process reads a decimal revision from a private directory. The Codex and Antigravity children observed 2 and 4 respectively. Invalid metadata did not produce a successful turn. Disabling this option preserves the original metadata-only fixture.
+* [Antigravity](../tests/agy_plan.py) requires the ACP check, an installed fixture and turn homes for the plan offer. The fake CLI preserved its process across two turns at the same revision, started a new process after a revision change and again on plan switch. The conversation survived a restart, separate from the personal session. The test also covers Pi fallback and refusal of a redirected conversation folder. The persistent synthetic history contains a counter. There is no external installation.
+* [Claude](../tests/claude_login.py) requires the local Claude fixture plus turn homes. The refresh poll saw the oldest revision of two active copies. The fake process reported rotation of both synthetic fields, and both turn markers changed. One 503 forced a result retry. A stale reply invalidated the reported revision, then the next poll corrected both copies. A separate process death after saving a result required one report on restart without repeating the child. The private result marker contains no account payload. The test covers a child timeout and usage/reset projections. A crash before writing a result, parked Claude revisions and real CLI authentication remain outside the test.
+
+All managed home tests use synthetic numeric values only. A directory is eligible for cleanup while the runner still knows its identity, after its final active and parked holders go away. Unknown directories, invalid markers and foreign links are retained for review.

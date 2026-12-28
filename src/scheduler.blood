@@ -361,6 +361,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let mutating = true
     loop {
         let at = now_us()
+        let urgent_beat = false
         let signal = Local.stopping()
         if !immediate && (signal >= 2 || (signal == 1 && !drains)) {
             immediate = true
@@ -382,7 +383,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             account_hints(mut accounts, feed)
             if feed.wake.contains("claim") { claim_wake(mut claims_clock, at, feed.live) }
             if feed.wake.contains("importers") { job_poll_at = 0 }
+            urgent_beat = feed.urgent_heartbeat
+            if urgent_beat && beat_at != 0 { beat_at = at }
             for kind in feed.wake {
+                if urgent_beat && kind == "heartbeat" { continue }
                 if kind != "claim" && kind != "importers" { beat_at = 0 }
             }
             for t in mut active {
@@ -391,10 +395,11 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     t.inputs_clock.pending = true
                     if !t.voice.call.is_empty() { t.poll_ms = 0 }
                 }
+                if feed.voice_catchup && !t.voice.call.is_empty() { t.poll_ms = 0 }
                 call_hints(mut t, feed, voice_release, at / 1000)
             }
             if browsers.disk && feed.wake.contains("config") { browsers.config_at = 0 }
-            feed.wake.clear()
+            feed_taken(mut feed, at / 1000)
             feed.bots.clear()
             feed.voice.clear()
             feed.wake_all = false
@@ -439,7 +444,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             // answer. A fresh full pass is due at least every five minutes.
             let periodic = beat_at != 0 && feed.live && !mutating && !bridge.closing &&
                 at < negotiation.clock.fetched + 300000000 && !negotiation.clock.snapshot.is_null()
-            negotiation.clock.periodic = periodic
+            negotiation.clock.periodic = periodic && !urgent_beat
             let assignments = if periodic { Reply { status: 200, body: negotiation.clock.snapshot.clone() } }
                 else { get(port, "runners/assignments") }
             if success(assignments) {
@@ -535,6 +540,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 if !duplicate && !db.seen(id)? {
                     acquired = true
                     let turn = claim_turn(db, attempt, negotiation.replay)?
+                    bridge_claim(mut bridge, turn.attempt)
                     if retry_delay is .Some(us) { turn.queue.retry_delay_us = us }
                     turn.secure = string(config, "url").starts_with("https://")
                     if flag(field(config, "synthetic"), "short_input_recovery") { turn.inputs_clock.interval = 1500 }

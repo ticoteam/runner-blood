@@ -112,13 +112,8 @@ priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value, mu
     if !retry && Local.elapsed_us() < previous.until_us {
         return worktree_observation(row, name, task, previous.problem)
     }
-    for busy in b.tasks.values_view() {
-        if busy == task { return "{\"link_id\":\"$id\",\"state\":\"busy\"}" }
-    }
-    if op != "cleanup" {
-        for busy in b.owners.values_view() {
-            if busy == bot { return "{\"link_id\":\"$id\",\"state\":\"busy\"}" }
-        }
+    if worktree_busy(b, bot, task, op == "cleanup") {
+        return "{\"link_id\":\"$id\",\"state\":\"busy\"}"
     }
     let result = json(runner.worktrees.run(op, name, task))
     let detail = string(field(result, "error"), "detail")

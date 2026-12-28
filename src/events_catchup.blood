@@ -1,0 +1,236 @@
+namespace runner
+
+// The schedule and the last consumption of each channel both use the
+// monotonic stream clock in milliseconds. Neither grows with event count.
+priv struct FeedSlot {
+    name: str
+    at: u64
+}
+
+priv fn feed_request(mut f: Feed, name: str) {
+    if !f.wake.contains(name) { f.wake.push(name.clone()) }
+}
+
+// Record a taken hint before the associated read. Its result might never
+// arrive, even though the event that prompted it already advanced the cursor.
+priv fn feed_taken(mut f: Feed, at: u64) {
+    for name in f.wake {
+        let found = false
+        for slot in mut f.consumed {
+            if slot.name == name {
+                slot.at = at
+                found = true
+                break
+            }
+        }
+        if !found { f.consumed.push(FeedSlot { name: name.clone(), at }) }
+    }
+    f.wake.clear()
+    f.urgent_heartbeat = false
+    f.voice_catchup = false
+}
+
+priv fn feed_reask(mut f: Feed) {
+    if f.dropped == 0 { return }
+    let since = if f.dropped > 60000 { f.dropped - 60000 } else { 0u64 }
+    for slot in f.consumed {
+        if slot.at >= since && !f.wake.contains(slot.name) { f.wake.push(slot.name.clone()) }
+    }
+}
+
+// Every channel owns a disjoint portion of the window. A second reset or
+// release can fill missing slots, but cannot keep postponing an existing one.
+priv fn feed_spread(mut f: Feed, gap: bool) {
+    let step = if gap { 3125u64 } else { 2500u64 }
+    let start = f.read_at + 5000
+    let earliest = f.read_at + 30000
+    for name in channels("all") {
+        if gap && (name == "claim" || name == "heartbeat") { continue }
+        let scheduled = 0u64
+        for slot in f.catchup {
+            if slot.name == name { scheduled = slot.at; break }
+        }
+        if scheduled == 0 {
+            f.entropy = (f.entropy * 25173 + 13849) % 65536
+            scheduled = start + step * f.entropy / 65536
+            f.catchup.push(FeedSlot { name: name.clone(), at: scheduled })
+        }
+        earliest = std.num.min<u64>(earliest, scheduled)
+        start += step
+    }
+    if !gap && f.notice_at == 0 { f.notice_at = earliest }
+}
+
+priv fn feed_gap(mut f: Feed) {
+    feed_request(mut f, "claim")
+    feed_request(mut f, "heartbeat")
+    f.urgent_heartbeat = true
+    f.wake_all = true
+    feed_spread(mut f, true)
+}
+
+priv fn feed_settle(mut f: Feed, at: u64) {
+    let i = f.catchup.len()
+    while i > 0 {
+        i -= 1
+        if f.catchup[i].at > at { continue }
+        if f.catchup.try_remove(i) is .Some(slot) {
+            if slot.name == "heartbeat" { f.urgent_heartbeat = true }
+            feed_request(mut f, slot.name)
+        }
+    }
+    if f.notice_at != 0 && at >= f.notice_at {
+        f.wake_all = true
+        f.notice_at = 0
+    }
+}
+
+priv fn feed_ready(mut f: Feed, frame: std.json.Value) {
+    // The server must acknowledge the cursor on the HTTP request. A newer
+    // event received before ready cannot substitute for the requested ID.
+    let cursor = if f.connected == 0 { f.cursor.clone() } else { f.opened_cursor.clone() }
+    let requested: Option<u64> = try std.num.parse_u64(cursor)
+    let resumed = false
+    if requested is .Some(n) {
+        if field(frame, "seq").as_u64() is .Some(seq) {
+            resumed = seq >= n && field(frame, "after").as_u64() == .Some(n)
+        }
+    }
+    let release = string(frame, "release")
+    let present = field(frame, "release").is_str()
+    let changed = if f.release_seen { f.release != release || f.release_present != present }
+        else { !f.release.is_empty() && f.release != release }
+    if !f.live && !resumed {
+        if requested.is_none() {
+            f.catchup.clear()
+            f.notice_at = 0
+            hint(mut f, "all")
+        } else { feed_gap(mut f) }
+    } else {
+        if !f.live { feed_reask(mut f) }
+        if changed { feed_spread(mut f, false) }
+    }
+    f.release_seen = true
+    f.release_present = present
+    f.release = release
+}
+
+test "fresh ready wakes immediately, resume stays quiet and a release catches every channel once" {
+    let f = Feed { read_at: 100, event: "ready", data: r#"{"seq":5,"after":5,"release":"one"}"# }
+    dispatch_hint(mut f)
+    assert f.wake.contains("logins") && f.wake.contains("sync") && f.wake.len() == 10
+    assert f.wake_all && f.catchup.is_empty() && f.notice_at == 0
+    f.wake.clear()
+    f.wake_all = false
+    f.live = false
+    f.data = r#"{"seq":9,"after":5,"release":"one"}"#
+    dispatch_hint(mut f)
+    assert f.live && !f.wake_all && f.wake.is_empty() && f.catchup.is_empty()
+    f.live = false
+    f.data = r#"{"seq":9,"after":9,"release":"one"}"#
+    dispatch_hint(mut f)
+    assert f.wake.len() == 2 && f.wake.contains("claim") && f.wake.contains("heartbeat")
+    assert f.wake_all && f.urgent_heartbeat && !f.wake.contains("logins")
+    f.wake.clear()
+    f.wake_all = false
+    feed_settle(mut f, 30100)
+    assert f.wake.contains("logins") && !f.wake_all
+    f.wake.clear()
+    f.live = false
+    f.read_at = 32000
+    f.data = r#"{"seq":12,"after":5,"release":"two"}"#
+    dispatch_hint(mut f)
+    assert f.release == "two" && f.catchup.len() == 10 && !f.wake_all && f.wake.is_empty()
+    for slot in f.catchup { assert slot.at >= 37000 && slot.at < 62000 }
+    let first = f.notice_at
+    assert first == f.catchup[0].at
+    feed_settle(mut f, first - 1)
+    assert !f.wake_all && f.wake.is_empty()
+    feed_settle(mut f, first)
+    assert f.wake_all && f.wake.len() == 1 && f.wake.contains("claim")
+    f.wake_all = false
+    feed_settle(mut f, 62000)
+    assert !f.wake_all && f.wake.len() == 10 && f.wake.contains("harness") && f.wake.contains("imports")
+    assert !f.wake.contains("keys") && f.catchup.is_empty()
+    feed_taken(mut f, 62000)
+    feed_settle(mut f, 92000)
+    assert f.wake.is_empty() && !f.wake_all
+}
+
+test "resume reasks a recent read and reset preserves pending release slots and its notice" {
+    let f = Feed { event: "ready", data: r#"{"seq":5,"release":"one"}"# }
+    dispatch_hint(mut f)
+    f.wake.clear()
+    f.wake_all = false
+    feed_request(mut f, "refresh")
+    feed_taken(mut f, 1100)
+    reconnect_stream(mut f, 1400, -2, 1)
+    f.read_at = 2400
+    f.data = r#"{"seq":9,"after":5,"release":"one"}"#
+    dispatch_hint(mut f)
+    assert f.wake.len() == 1 && f.wake.contains("refresh") && !f.wake_all
+    feed_taken(mut f, 2400)
+    reconnect_stream(mut f, 2600, -2, 1)
+    f.read_at = 4600
+    f.data = r#"{"seq":3,"after":5,"release":"one"}"#
+    dispatch_hint(mut f)
+    assert f.wake.contains("claim") && !f.wake.contains("logins")
+    feed_settle(mut f, 34600)
+    assert f.wake.contains("logins") && f.wake.contains("sync")
+    feed_taken(mut f, 34600)
+    f.wake_all = false
+    f.read_at = 35000
+    f.data = r#"{"seq":12,"after":5,"release":"two"}"#
+    dispatch_hint(mut f)
+    let slots = f.catchup.clone()
+    let notice = f.notice_at
+    assert slots.len() == 10 && !f.wake_all
+    f.read_at = 36000
+    f.event = "reset"
+    dispatch_hint(mut f)
+    assert f.wake_all && f.wake.contains("claim") && !f.wake.contains("logins")
+    assert f.notice_at == notice && f.catchup.len() == slots.len()
+    for i in 0..slots.len() {
+        assert f.catchup[i].name == slots[i].name && f.catchup[i].at == slots[i].at
+    }
+    f.wake_all = false
+    feed_settle(mut f, 66000)
+    assert f.wake_all && f.catchup.is_empty()
+}
+
+test "gap separates all eight channel deadlines and releases only the first when due" {
+    let f = Feed { cursor: "5", event: "ready", read_at: 100, entropy: 65535,
+        data: r#"{"seq":9,"after":9,"release":"one"}"# }
+    dispatch_hint(mut f)
+    assert f.wake.len() == 2 && f.wake.contains("claim") && f.wake.contains("heartbeat")
+    assert f.catchup.len() == 8
+    for i in 0..8 {
+        let start = 5100 + i * 3125
+        assert f.catchup[i].at >= start && f.catchup[i].at < start + 3125
+    }
+    let first = f.catchup[0].clone()
+    let last = f.catchup[7].clone()
+    assert last.at >= first.at + 10000
+    feed_taken(mut f, 100)
+    feed_settle(mut f, first.at)
+    assert f.wake.len() == 1 && f.wake.contains(first.name) && !f.wake.contains(last.name)
+    assert f.catchup.len() == 7
+}
+
+test "reask uses drop time not reconnect time and includes reads during disconnection" {
+    let f = Feed { cursor: "9", event: "ready", data: r#"{"seq":11,"after":9}"#, dropped: 70000 }
+    feed_request(mut f, "logins")
+    feed_taken(mut f, 9999)
+    feed_request(mut f, "sync")
+    feed_taken(mut f, 10000)
+    feed_request(mut f, "refresh")
+    feed_taken(mut f, 90000)
+    f.read_at = 200000
+    dispatch_hint(mut f)
+    assert f.wake.contains("sync") && f.wake.contains("refresh") && !f.wake.contains("logins")
+    assert !f.wake_all && f.catchup.is_empty() && f.voice_catchup
+    feed_taken(mut f, 200000)
+    assert f.consumed.len() == 3 && !f.voice_catchup
+    dispatch_hint(mut f)
+    assert f.wake.is_empty()
+}

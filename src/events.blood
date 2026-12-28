@@ -3,7 +3,10 @@ namespace runner
 priv struct Feed {
     stream: Option<std.ffi.MutPtr<u8>> = .None
     cursor: str = ""
+    opened_cursor: str = ""
     release: str = ""
+    release_seen: bool = false
+    release_present: bool = false
     event: str = ""
     data: str = ""
     last_id: str = ""
@@ -16,6 +19,12 @@ priv struct Feed {
     retry: u64 = 0
     delay: u64 = 1000
     dropped: u64 = 0
+    catchup: Vec<FeedSlot> = []
+    consumed: Vec<FeedSlot> = []
+    notice_at: u64 = 0
+    entropy: u64 = 0
+    urgent_heartbeat: bool = false
+    voice_catchup: bool = false
     wake: Vec<str> = []
     bots: Vec<str> = []
     pushed_bots: Vec<str> = []
@@ -58,25 +67,18 @@ priv fn dispatch_hint(mut f: Feed) {
     if (f.event == "runner" || f.event == "ready") && !v.is_object() { return }
     if f.event == "ready" {
         f.screen_wake = true
-        let release = string(v, "release")
-        let seq = field(v, "seq").as_u64()
-        let after = field(v, "after").as_u64()
-        let requested: Option<u64> = try std.num.parse_u64(f.cursor)
-        let resumed = false
-        if requested is .Some(n) {
-            if seq is .Some(last) { resumed = after == .Some(n) && last >= n }
-        }
-        if !resumed || f.release != release { hint(mut f, "all") }
+        f.voice_catchup = true
+        feed_ready(mut f, v)
         // The head announced by ready is not the last replayed event.
         // Keep the prior cursor until a complete, identified frame arrives.
         if f.cursor.is_empty() {
-            if seq is .Some(first) { f.cursor = "$first" }
+            if field(v, "seq").as_u64() is .Some(first) { f.cursor = "$first" }
         }
-        f.release = release
         f.live = true
     } else if f.event == "reset" {
         f.screen_wake = true
-        hint(mut f, "all")
+        f.voice_catchup = true
+        feed_gap(mut f)
     } else if f.event == "screen_open" {
         f.screen_wake = true
     } else if f.event == "expired" {
@@ -209,10 +211,13 @@ priv fn reconnect_stream(mut f: Feed, at: u64, terminal: i32, draw: u64) {
 }
 
 priv fn stream_tick(mut f: Feed, port: u64, at: u64, mut buf: std.bytes.Bytes) needs { Local } {
+    feed_settle(mut f, at)
     if at < f.retry { return }
     if f.stream is .None {
         let kind = if Local.darwin() == 1 { "mac" } else { "linux" }
         let path = stream_path(f.cursor, kind)
+        f.opened_cursor = f.cursor.clone()
+        f.entropy = stream_entropy(at)
         f.stream = Local.stream(port, path, f.cursor)
         f.connected = at
         f.read_at = at
@@ -361,7 +366,11 @@ test "stream requests preserve opaque cursors and never send invalid header byte
     feed_line(mut f, "event: ready")
     feed_line(mut f, r#"data: {"seq":13,"after":8,"release":"new"}"#)
     feed_line(mut f, "")
-    assert f.cursor == "0008" && f.live && f.wake_all
+    assert f.cursor == "0008" && f.live && !f.wake_all && f.wake.is_empty()
+    let first_slot = f.notice_at
+    assert first_slot >= 5000 && first_slot < 7500
+    feed_settle(mut f, first_slot)
+    assert f.wake_all && f.wake.contains("claim")
     feed_line(mut f, "id: next")
     feed_line(mut f, "event: screen_open")
     assert f.cursor == "0008"

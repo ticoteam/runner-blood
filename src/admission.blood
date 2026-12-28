@@ -13,12 +13,32 @@ priv fn personal(a: std.json.Value) -> bool {
             string(refs, "from").starts_with("human:"))
 }
 
-// Keep claim order within a lane even if the next job already has a grant.
-// The previous owner leaves active only after settlement or terminal loss.
-priv fn lane_occupied(active: Vec<Turn>, index: u64) -> bool {
+priv fn lane_head(active: Vec<Turn>, index: u64) -> bool {
     let lane = turn_lane(active[index].attempt)
     for i in 0..index {
-        if active[i].bot == active[index].bot && turn_lane(active[i].attempt) == lane { return true }
+        if active[i].bot == active[index].bot && turn_lane(active[i].attempt) == lane { return false }
+    }
+    true
+}
+
+priv fn shared_checkout(a: std.json.Value) -> bool {
+    let lane = turn_lane(a)
+    !lane.starts_with("task:") && !lane.starts_with("entity:") && !page_request(a)
+}
+
+// Each lane is FIFO. Only its head can wait for the bot's main checkout,
+// so a person queued behind a routine in that same lane cannot deadlock it.
+// Once bound, the owner holds through settlement, even across async starts.
+priv fn lane_occupied(active: Vec<Turn>, index: u64) -> bool {
+    if !lane_head(active, index) { return true }
+    if !shared_checkout(active[index].attempt) { return false }
+    let person = personal(active[index].attempt)
+    for i in 0..active.len() {
+        if i == index || active[i].bot != active[index].bot || !shared_checkout(active[i].attempt) { continue }
+        if !active[i].awaiting_lane { return true }
+        if active[i].lease.stopped || active[i].lease.lost || !active[i].outcome.is_empty() { continue }
+        let other = personal(active[i].attempt)
+        if ((other && !person) || (other == person && i < index)) && lane_head(active, i) { return true }
     }
     false
 }
