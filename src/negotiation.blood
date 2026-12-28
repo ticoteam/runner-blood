@@ -100,22 +100,6 @@ priv fn capacity_refused(detail: str, current: u64) -> bool {
     false
 }
 
-priv fn hold_readiness(mut n: Negotiation, detail: str, at: u64) -> bool {
-    for part in detail.split("; ") {
-        let path = part.split(":")[0]
-        for key in ["isolated", "browser"] {
-            if !offers(n, key, at) { continue }
-            for prefix in ["readiness.", "readiness.StructuredReadiness."] {
-                if path == "$prefix$key" || path == "body.$prefix$key" {
-                    n.held.insert(key.clone(), at + 600000000)
-                    return true
-                }
-            }
-        }
-    }
-    false
-}
-
 priv fn heartbeat(mut n: Negotiation, mut book: Instructions, port: u64, capacity: u64, readiness: std.json.Value, compute: str, running: str, extra: str, at: u64) -> Reply needs { Local } {
     let answer = Reply {}
     let platform = if Local.darwin() == 1 { "darwin" } else { "linux" }
@@ -128,13 +112,12 @@ priv fn heartbeat(mut n: Negotiation, mut book: Instructions, port: u64, capacit
         let info = std.json.object()
         if readiness is .Object { keys, values } {
             for i in 0..keys.len() {
-                if keys[i] == "compute" || (keys[i] == "isolated" && !offers(n, "isolated", at)) { continue }
-                if keys[i] == "browser" && !offers(n, "browser", at) { continue }
+                if keys[i] == "compute" || !offers(n, "readiness.${keys[i]}", at) { continue }
                 if keys[i] == "runtimes" { info.push("runtimes", gated_runtimes(values[i], n)); continue }
                 info.push(keys[i], values[i])
             }
         }
-        if !jobs.is_empty() { info.push("compute", json(compute)) }
+        if !jobs.is_empty() && offers(n, "readiness.compute", at) { info.push("compute", json(compute)) }
         let ready = info.finish().encode()
         let device = if n.device.is_empty() || !offers(n, "device_id", at) { "" }
             else { ",\"device_id\":${std.json.encode(n.device)}" }
@@ -143,21 +126,24 @@ priv fn heartbeat(mut n: Negotiation, mut book: Instructions, port: u64, capacit
         let beat = filter_reports(n, instruction_body(mut book, base), at)
         answer = request(port, "runners/heartbeat", beat, "")
         if success(answer) {
+            if !valid_heartbeat_limit(answer.body) { return Reply { status: answer.status } }
             n.managed = flag(answer.body, "start_places")
             report_support(mut n, answer.body)
             break
         }
+        if n.heartbeat_posts == 20 { break }
         if answer.status == 413 && shrink_instructions(mut book) { continue }
         if answer.status != 422 { break }
         let detail = failure_field(answer, "detail")
         if negotiate(mut n, detail, sent, at) { continue }
-        let refused = refused_report(json(beat), detail)
+        let issued = json(beat)
+        let refused = refused_report(issued, detail)
         if !refused.is_empty() && offers(n, refused, at) {
             n.held.insert(refused, at + 600000000)
             continue
         }
         if capacity_refused(detail, size) { size = 32; continue }
-        if hold_readiness(mut n, detail, at) { continue }
+        if hold_readiness(mut n, field(issued, "readiness"), detail, at) { continue }
         if !rollback_report(mut n, beat, detail) { break }
     }
     answer

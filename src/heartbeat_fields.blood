@@ -1,5 +1,38 @@
 namespace runner
 
+// An absent or null owner limit restores automatic scheduling. Ill-typed
+// replies must leave an existing limit, including a pause, in force.
+priv fn valid_heartbeat_limit(body: std.json.Value) -> bool {
+    if !body.is_object() { return false }
+    let limit = field(body, "turns_at_once")
+    if limit.is_null() { return true }
+    if limit is .Number(n) { return (try std.num.parse_u64(n.text)) is .Some(_) }
+    false
+}
+
+// A structured readiness report and an older boolean map can appear in
+// the same validation detail. Only drop fields that were actually posted.
+priv fn hold_readiness(mut n: Negotiation, sent: std.json.Value, detail: str, at: u64) -> bool {
+    if !detail.contains("Extra") && !detail.contains("extra") && !detail.contains("EXTRA") { return false }
+    let optional: Vec<str> = ["engine", "worktree_recovery", "worktree_waits", "worktrees", "harnesses",
+        "shared_env", "recent_errors", "container_exec", "github_auth", "browser_launch", "disk", "disk_cleanup",
+        "session_worktrees", "screen", "isolated", "browser", "relationship_lanes", "compute"]
+    let words = detail.replace(";", " ").replace(":", " ").split(" ")
+    for key in optional {
+        let name = "readiness.$key"
+        if !report_contains(sent, key) || !offers(n, name, at) { continue }
+        for word in words {
+            let path = if word.starts_with("body.") { word[5..].clone() } else { word.clone() }
+            if path == name || path == "readiness.StructuredReadiness.$key" ||
+                path.starts_with("$name.") || path.starts_with("readiness.StructuredReadiness.$key.") {
+                n.held.insert(name, at + 600000000)
+                return true
+            }
+        }
+    }
+    false
+}
+
 // A field can be rejected on one list without changing the negotiated
 // support for a similarly named field anywhere else in the same heartbeat.
 priv fn report_fields() -> Vec<str> {

@@ -70,3 +70,30 @@ test "Codex instruction partitions preserve paragraph and line endings and UTF-8
     assert std.text.join(chunks, "") == "title\n\nbody\nx$tail"
     assert instruction_pieces(std.text.repeat("x", 4000)).len() == 1
 }
+
+test "Declined standing lines and a restarted older Codex never inherit the last context" {
+    let s = Session { harness: "codex", thread_id: "local", session_id: "test", instructions: "Role." }
+    let _ = start(mut s, "Role.\n\nOne")
+    let _ = receive(mut s, r#"{"id":1,"result":{"userAgent":"client/0.172.0"}}"#)
+    let resumed = r#"{"id":2,"result":{"thread":{"id":"test"}}}"#
+    let first = receive(mut s, resumed)
+    assert first.frames.len() == 1 && first.frames[0].contains("additionalContext") && s.prompt == "One"
+    let _ = receive(mut s, r#"{"id":3,"result":{"turn":{"id":"one"}}}"#)
+    let _ = receive(mut s, r#"{"method":"turn/started","params":{"threadId":"test","turn":{"id":"one"}}}"#)
+    let _ = receive(mut s, r#"{"method":"turn/completed","params":{"threadId":"test","turn":{"id":"one","status":"completed"}}}"#)
+    assert s.instructions.is_empty() && s.keeps_context
+    s.warm = true
+    let second = start(mut s, "Two")
+    assert second.frames[0].contains("turn/start") && !second.frames[0].contains("additionalContext")
+    let _ = receive(mut s, r#"{"id":4,"result":{"turn":{"id":"two"}}}"#)
+    let _ = receive(mut s, r#"{"method":"turn/started","params":{"threadId":"test","turn":{"id":"two"}}}"#)
+    let _ = receive(mut s, r#"{"method":"turn/completed","params":{"threadId":"test","turn":{"id":"two","status":"completed"}}}"#)
+    assert !s.active && s.keeps_context
+    s.warm = false
+    s.instructions = "Role."
+    let _ = start(mut s, "Role.\n\nThree")
+    let _ = receive(mut s, r#"{"id":1,"result":{"userAgent":"client/0.170.0"}}"#)
+    let third = receive(mut s, resumed)
+    assert !s.keeps_context && third.frames[0].contains("turn/start")
+    assert !third.frames[0].contains("additionalContext") && s.prompt == "Role.\n\nThree"
+}
