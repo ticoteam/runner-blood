@@ -18,6 +18,9 @@ jobs:
         run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
       - name: Check native tests before the focused regressions
         run: python3 ci/meter.py unit blood test
+      - name: Verify resident replay, strict process controls and a managed Pi abort
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py replay_controls python3 tests/replay_controls.py "$RUNNER_TEMP/runner"
       - name: Report changed synthetic Codex plans and honor server acknowledgements
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py plan_rotation python3 tests/plan_rotation.py "$RUNNER_TEMP/runner"
@@ -33,9 +36,6 @@ jobs:
       - name: Check managed repo rules and private checkout lifetimes
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py session_copies python3 tests/session_copies.py "$RUNNER_TEMP/runner"
-      - name: Verify resident replay, strict process controls and a managed Pi abort
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py replay_controls python3 tests/replay_controls.py "$RUNNER_TEMP/runner"
       - name: Validate plan revisions at child launch and fallback
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py account_fence python3 tests/account_fence.py "$RUNNER_TEMP/runner"

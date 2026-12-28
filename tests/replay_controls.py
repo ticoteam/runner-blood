@@ -38,8 +38,17 @@ def fake_pi():
             observe("abort")
             send(type="agent_settled", aborted=True)
         else:
-            assert kind == "prompt" and frame["message"] in ("first", "cancel", "resume")
-            observe(frame["message"])
+            assert kind == "prompt"
+            text = frame["message"]
+            if text not in ("first", "cancel"):
+                # A successfully interrupted session carries a warning on
+                # its first resumed prompt, even with no other context.
+                if "previous turn in this session was interrupted" not in text or "resume" not in text:
+                    observe("missing-recovery-context")
+                    raise AssertionError
+                observe("resume")
+            else:
+                observe(text)
             send(type="response", command="prompt", id=frame["id"], success=True)
             if frame["message"] == "cancel":
                 Path("interrupt-ready").touch()
@@ -190,7 +199,8 @@ def managed_abort():
         hub.handle = handle
         integration.run(hub)
         stages = [line.split() for line in (hub.root / "pi-controls").read_text().splitlines()]
-        assert [s[0] for s in stages] == ["spawn", "first", "cancel", "clear", "abort", "spawn", "resume"]
+        assert [s[0] for s in stages] == ["spawn", "first", "cancel", "clear", "abort", "spawn", "resume"], [
+            s[0] for s in stages]
         assert len({s[1] for s in stages[:5]}) == 1 and stages[4][1] != stages[5][1]
         assert hub.starts["a1"] == hub.starts["a2"] == hub.starts["a3"]
         assert [hub.completions[a]["outcome"] for a in ("a1", "a2", "a3")] == ["completed", "interrupted", "completed"]
