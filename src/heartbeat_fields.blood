@@ -6,13 +6,18 @@ priv fn report_fields() -> Vec<str> {
     ["worktrees", "profiles", "repositories", "restart", "device_id", "kept_sessions", "compute_running"]
 }
 
+priv fn report_contains(value: std.json.Value, key: str) -> bool {
+    let _ = value.get(key) catch { _ => return false }
+    true
+}
+
 priv fn reports_key(body: std.json.Value, group: str, key: str) -> bool {
     for row in rows(field(body, group)) {
         if group == "profiles" {
             if field(row, "runtimes") is .Object { keys, values } {
-                for i in 0..keys.len() { if values[i].get(key).is_some() { return true } }
+                for i in 0..keys.len() { if report_contains(values[i], key) { return true } }
             }
-        } else if row.get(key).is_some() { return true }
+        } else if report_contains(row, key) { return true }
     }
     false
 }
@@ -40,7 +45,7 @@ priv fn refused_report(body: std.json.Value, detail: str) -> str {
     }
     let first = ""
     for key in report_fields() {
-        if body.get(key).is_none() { continue }
+        if !report_contains(body, key) { continue }
         if first.is_empty() { first = key.clone() }
         for part in reason.split(" ") {
             if part == key || part == "body.$key" || part.starts_with("$key.") || part.starts_with("body.$key.") {
@@ -110,12 +115,12 @@ test "hold only refused profile and worktree fields across all rows until expiry
     let n = Negotiation {}
     for key in ["repositories", "profiles.weekly", "worktrees.backed_up"] { n.held.insert(key.clone(), 600000001) }
     let reduced = json(filter_reports(n, body.encode(), 600000000))
-    assert reduced.get("repositories").is_none() && flag(field(reduced, "readiness"), "worktrees")
+    assert !report_contains(reduced, "repositories") && flag(field(reduced, "readiness"), "worktrees")
     assert !reports_key(reduced, "profiles", "weekly") && reports_key(reduced, "profiles", "account")
     assert reports_key(reduced, "profiles", "five_hour") && reports_key(reduced, "profiles", "signed_in")
     assert !reports_key(reduced, "worktrees", "backed_up") && reports_key(reduced, "worktrees", "record_updated")
     assert reports_key(reduced, "worktrees", "backup_error")
     let restored = json(filter_reports(n, body.encode(), 600000001))
-    assert restored.get("repositories").is_some() && reports_key(restored, "profiles", "weekly")
+    assert report_contains(restored, "repositories") && reports_key(restored, "profiles", "weekly")
     assert reports_key(restored, "worktrees", "backed_up")
 }
