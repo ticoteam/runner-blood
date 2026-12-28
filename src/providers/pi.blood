@@ -54,6 +54,10 @@ priv fn pi_tokens(mut s: Session, mut b: Batch, u: std.json.Value, settled: bool
         let read = first(u, ["cacheRead", "cache_read", "cachedTokens"])
         let write = first(u, ["cacheWrite", "cache_write"])
         let all = input + read + write
+        s.state.usage.input += all
+        s.state.usage.read += read
+        s.state.usage.write += write
+        s.state.usage.output += output
         fields.push(",\"usage\":{\"input\":$all,\"cached\":$read,\"cache_write\":$write,\"output\":$output,\"requests\":[[${input + write},$read,$output]]}")
         s.context_tokens = all + output
     }

@@ -123,12 +123,12 @@ priv fn acp_setup(mut s: Session, mut b: Batch, result: std.json.Value) {
 priv fn acp_finish(mut s: Session, mut b: Batch, result: std.json.Value) {
     let stop = field(result, "stopReason")
     let usage = value(result, "usage")
-    s.state.usage.input += count(usage, "inputTokens")
+    s.state.usage.input += count(usage, "inputTokens") + count(usage, "cachedReadTokens")
     s.state.usage.read += count(usage, "cachedReadTokens")
     s.state.usage.output += count(usage, "outputTokens")
     if !s.state.open.is_empty() && stop == "end_turn" { return }
     let read = s.state.usage.read
-    let input = s.state.usage.input + read
+    let input = s.state.usage.input
     let output = s.state.usage.output
     if input + output > 0 {
         emit(s, mut b, "tokens", ",\"input\":$input,\"output\":$output,\"cached\":$read,\"total\":${input + output},\"usage\":{\"input\":$input,\"cached\":$read,\"output\":$output}")

@@ -16,12 +16,26 @@ STEPS = {
     "providers": "tests/providers/",
     "integration": "synthetic hub integration",
     "commands": "tests/commands.py",
+    "jobs": "tests/jobs.py",
+    "catalog": "tests/catalog.py",
     "worktrees": "tests/worktrees.py",
     "benchmark": "tests/storage_benchmark.py",
 }
 # These cases have a specific behavioral assertion in the replacement suite.
 # A matching module or fixture path alone must never mark a test verified.
 CASES = {
+    "src/config.rs": {
+        "an_old_setups_four_turns_become_auto_once_and_a_chosen_number_stays": ("commands", "config migrate, then explicit four"),
+        "unknown_keys_survive_a_round_trip_and_the_file_stays_private": ("commands", "preserve sentinel and mode 0600"),
+        "a_config_of_zero_turns_at_once_stays_a_pause_and_is_never_the_machines_capacity": ("commands", "owner pause and machine capacity"),
+    },
+    "src/commands.rs": {
+        "doctor_reports_the_summarized_keys_and_a_bot_that_is_not_ready": ("commands", "doctor unsupported harness and repository report"),
+    },
+    "src/screen.rs": {
+        "the_lock_is_off_unless_turned_on_and_the_environment_wins": ("commands", "screen status and synthetic override"),
+        "a_cloud_machine_has_its_screen_on_unless_its_owner_chose_otherwise": ("commands", "cloud default and explicit off"),
+    },
     "src/state.rs": {
         "recovery_keeps_a_result_saved_after_the_listing": ("unit", "a late result survives another connection"),
         "a_batch_that_fails_takes_every_row_in_it": ("unit", "write reservation rolls back a broken batch"),
@@ -40,6 +54,8 @@ MODELS = {
     "src/follow/tests/fv_trace.rs": "RunnerUpdateDrain",
 }
 MAPPING = [
+    ("src/(jobs|sidejobs)", "src/jobs", "jobs", "synthetic supervisor and side jobs, archive and isolation gaps"),
+    ("src/(manifest|harness_tools|readiness|signin|fallback|prompt)|harnesses/.*[.]toml", "src/catalog", "catalog", "synthetic manifest, readiness, fallback and prompts, no executable probes"),
     ("src/state|src/run_diagnostics|src/sessions|src/session_sizes", "src/storage", "unit", "storage and session primitives, upstream integration incomplete"),
     ("src/upload_pace/streamed", "src/pace/benchmark.blood", "benchmark", "synthetic FIFO service model, no HTTP or independent runtime"),
     ("src/upload_pace", "src/pace/queue.blood", "unit", "monotonic scheduler and retry decisions"),

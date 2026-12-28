@@ -49,6 +49,9 @@ jobs:
         id: integration
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 tests/integration.py "$RUNNER_TEMP/runner"
+      - name: Provider process reuse and restart
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 tests/providers/process.py "$RUNNER_TEMP/runner"
       - name: Manifest and prompt
         id: catalog
         if: "!cancelled() && steps.build.outcome == 'success'"
@@ -74,7 +77,7 @@ jobs:
             --unit '${{ steps.unit.outcome }}' --storage '${{ steps.storage.outcome }}' \
             --models '${{ steps.models.outcome }}' --providers '${{ steps.providers.outcome }}' \
             --lifecycle '${{ steps.lifecycle.outcome }}' --worktrees '${{ steps.worktrees.outcome }}' \
-            --commands '${{ steps.commands.outcome }}' --benchmark '${{ steps.benchmark.outcome }}' --integration '${{ steps.integration.outcome }}'
+            --catalog '${{ steps.catalog.outcome }}' --jobs '${{ steps.jobs.outcome }}' --commands '${{ steps.commands.outcome }}' --benchmark '${{ steps.benchmark.outcome }}' --integration '${{ steps.integration.outcome }}'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: "!cancelled() && steps.build.outcome == 'success'"
         with:

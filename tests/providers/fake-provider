@@ -1,0 +1,114 @@
+#!/usr/bin/python3
+"""Offline stdio peers that reject unexpected handshakes, prompts, or resume IDs."""
+import json
+import os
+import sys
+
+assert os.environ["TICO_SYNTHETIC"] == "1"
+host = sys.argv[1]
+flags = sys.argv[2:]
+session = "56902169-0455-4859-9238-000000000012"
+
+
+def emit(**fields):
+    print(json.dumps(fields), flush=True)
+
+
+def observe(stage):
+    with open("synthetic-process-events", "a", encoding="ascii") as journal:
+        journal.write(f"{os.getpid()} {stage}\n")
+
+
+def rpc(frame, **fields):
+    emit(jsonrpc="2.0", id=frame["id"], result=fields)
+
+
+def codex(frame):
+    method = frame["method"]
+    params = frame["params"]
+    assert frame["jsonrpc"] == "2.0"
+    if method == "initialize":
+        assert flags == ["app-server", "-c", "thread_unload_delay_secs=0"]
+        rpc(frame)
+    elif method == "initialized":
+        assert not params
+    elif method in ("thread/start", "thread/resume"):
+        if method == "thread/resume":
+            assert params["threadId"] == session and params["excludeTurns"]
+            observe("resume")
+        else:
+            observe("new")
+        rpc(frame, thread={"id": session})
+    elif method == "turn/start":
+        assert params["threadId"] == session
+        word = params["input"][0]["text"]
+        observe(word)
+        turn = f"turn-{word}"
+        route = {"threadId": session, "turnId": turn}
+        rpc(frame, turn={"id": turn})
+        emit(method="turn/started", params={"threadId": session, "turn": {"id": turn}})
+        emit(method="item/agentMessage/delta", params={**route, "delta": word})
+        emit(method="item/completed", params={**route, "item": {
+            "id": "reply", "type": "agentMessage", "text": word, "phase": "final_answer",
+        }})
+        n = 2 if word == "two" else 1
+        emit(method="thread/tokenUsage/updated", params={**route, "tokenUsage": {
+            "total": {"inputTokens": 10*n, "outputTokens": 2*n, "totalTokens": 12*n},
+            "last": {"inputTokens": 10, "outputTokens": 2, "totalTokens": 12},
+        }})
+        emit(method="turn/completed", params={"threadId": session, "turn": {"id": turn, "status": "completed"}})
+    else:
+        raise AssertionError(method)
+
+
+def claude(frame):
+    assert frame["type"] == "user" and frame["uuid"] and "--replay-user-messages" in flags
+    if "--resume" in flags:
+        assert flags[flags.index("--resume") + 1] == session
+        observe("resume")
+    else:
+        assert "--session-id" in flags
+        observe("new")
+    word = frame["message"]["content"][0]["text"]
+    observe(word)
+    emit(type="system", subtype="init", session_id=session)
+    emit(type="stream_event", event={"type": "content_block_delta", "delta": {"type": "text_delta", "text": word}})
+    emit(type="assistant", message={"id": "reply", "content": [{"type": "text", "text": word}]})
+    emit(type="result", result=word, subtype="success", stop_reason="end_turn",
+         usage={"input_tokens": 8, "cache_read_input_tokens": 2, "output_tokens": 2})
+
+
+def acp(frame):
+    assert flags[:2] == ["acp", "--gemini-dir"]
+    method = frame["method"]
+    params = frame["params"]
+    if method == "initialize":
+        rpc(frame, agentInfo={"version": "1.5.16"}, agentCapabilities={"sessionCapabilities": {"resume": {}}})
+    elif method == "authenticate":
+        assert params == {"methodId": "oauth-personal"}
+        rpc(frame)
+    elif method in ("session/new", "session/resume"):
+        if method == "session/resume":
+            assert params["sessionId"] == session
+            observe("resume")
+        else:
+            observe("new")
+        rpc(frame, sessionId=session, configOptions=[
+            {"id": "model", "currentValue": "gemini-4-neon"},
+            {"id": "thinking_level", "category": "thought_level", "currentValue": "high"},
+        ])
+    elif method == "session/prompt":
+        assert params["sessionId"] == session
+        word = params["prompt"][0]["text"]
+        observe(word)
+        emit(jsonrpc="2.0", method="session/update", params={"sessionId": session, "update": {
+            "sessionUpdate": "agent_message_chunk", "messageId": word, "content": {"type": "text", "text": word},
+        }})
+        rpc(frame, stopReason="end_turn", usage={"inputTokens": 8, "cachedReadTokens": 2, "outputTokens": 2})
+    else:
+        raise AssertionError(method)
+
+
+observe("spawn")
+for raw in sys.stdin:
+    {"codex": codex, "claude-code": claude, "antigravity": acp}[host](json.loads(raw))
