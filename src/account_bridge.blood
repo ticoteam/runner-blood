@@ -3,6 +3,7 @@ namespace runner
 // Separate transfer slots let a delayed usage read coexist with login reports,
 // browser commands, renewals and the event queue.
 priv struct AccountHost {
+    claude: ClaudeLogins
     enabled: bool
     logins: bool
     refreshes: std.json.Value
@@ -24,7 +25,7 @@ priv struct AccountHost {
 
 priv fn account_host(config: std.json.Value) -> AccountHost {
     let opts = field(field(config, "synthetic"), "account_offers")
-    AccountHost { enabled: opts.is_object(), logins: field(opts, "logins").is_object(),
+    AccountHost { claude: claude_host(config), enabled: opts.is_object(), logins: field(opts, "logins").is_object(),
         refreshes: field(opts, "refreshes"), model: runner.accounts.managed(config) }
 }
 
@@ -38,18 +39,19 @@ priv fn account_config(host: AccountHost, config: std.json.Value, computer: bool
 }
 
 priv fn account_busy(host: AccountHost) -> bool {
-    host.enabled && (!host.sessions.is_empty() || !host.usage_body.is_empty())
+    host.enabled && (!host.sessions.is_empty() || !host.usage_body.is_empty() || !host.claude.jobs.is_empty())
 }
 
 // An empty periodic lookup may finish before idle exit. It must never
 // reset the idle clock or a two-second poll can keep a quiet runner alive.
 priv fn account_reading(host: AccountHost) -> bool {
-    host.enabled && (host.poll.handle.is_some() || host.usage.handle.is_some())
+    host.enabled && (host.poll.handle.is_some() || host.usage.handle.is_some() || !host.claude.pages.is_empty())
 }
 
 priv fn account_shutdown(mut host: AccountHost) needs { Local, std.sys.Fs } {
     if !host.enabled { return }
     host.enabled = false
+    claude_shutdown(mut host.claude)
     if !host.acp_id.is_empty() { close_connect(mut host.probe); host.acp_id = "" }
     abandon(mut host.poll)
     abandon(mut host.post)
@@ -193,6 +195,7 @@ priv fn account_usage(mut host: AccountHost, port: u64, now: u64, mut scratch: s
 priv fn account_tick(mut host: AccountHost, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local, std.sys.Fs } {
     if !host.enabled { return false }
     if host.started == 0 { host.started = now }
+    claude_worker(mut host.claude, port, now, mut scratch)
     if host.refreshes.is_object() { account_usage(mut host, port, now, mut scratch) }
     if !host.logins { return false }
     account_logins(mut host, port, now, mut scratch)

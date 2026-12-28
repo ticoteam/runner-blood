@@ -1,0 +1,190 @@
+namespace runner
+
+// A refresh result consists entirely of identifiers, an integer and one of
+// three fixed states. Recovery reconstructs the report from the private
+// marker name, without ever reading a login, CLI transcript or marker body.
+priv struct ClaudeJob {
+    plan: str
+    id: str
+    revision: u64 = 0
+    result: str = ""
+    usage: bool = false
+}
+
+priv struct ClaudeLogins {
+    enabled: bool = false
+    fixture: std.json.Value = .Null
+    live: Vec<ClaudeLive> = []
+    recovered: bool = false
+    blocked: u64 = 0
+    next: u64 = 0
+    retry: u64 = 0
+    pages: Vec<str> = []
+    first: bool = false
+    jobs: Vec<ClaudeJob> = []
+    done: Map<str,u64> = []
+    probe: ClaudeProbe = ClaudeProbe {}
+    transfer: Flight = Flight {}
+}
+
+priv fn claude_host(config: std.json.Value) -> ClaudeLogins {
+    let options = field(field(config, "synthetic"), "account_offers")
+    let fixture = field(options, "claude_login")
+    ClaudeLogins { enabled: fixture.is_object() && flag(options, "turn_homes"), fixture }
+}
+
+priv fn claude_shutdown(mut host: ClaudeLogins) needs { Local, std.sys.Fs } {
+    if !host.enabled { return }
+    abandon(mut host.transfer)
+    claude_probe_close(mut host.probe)
+    host = ClaudeLogins {}
+}
+
+priv fn claude_record(job: ClaudeJob) -> str {
+    ".claude-pending/${job.plan}.${job.id}.${job.revision}.${job.result}"
+}
+
+priv fn claude_owned(path: str) -> bool needs { std.sys.Fs } {
+    if page_identity(".claude-pending").is_empty() { return false }
+    let meta = std.sys.Fs.lstat(path) catch { _ => return false }
+    meta.kind is .File && meta.nlink == 1 && meta.len == 1 && (meta.mode & 63u16) == 0
+}
+
+priv fn claude_keep(job: ClaudeJob) -> bool needs { std.sys.Fs } {
+    if page_identity(".claude-pending").is_empty() { return false }
+    let file = claude_record(job)
+    if (try std.sys.Fs.lstat(file)) is .Ok(_) { return false }
+    std.sys.Fs.write_durable(file, "1", .Stable) catch { _ => return false }
+    claude_owned(file)
+}
+
+priv fn claude_recover(mut host: ClaudeLogins, now: u64) needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(".claude-pending")) is .Err(_) {
+        std.sys.Fs.create_dir_mode(".claude-pending", 448) catch { _ => return }
+    }
+    if page_identity(".claude-pending").is_empty() { return }
+    let entries = std.sys.Fs.list(".claude-pending") catch { _ => return }
+    let states: Vec<str> = ["succeeded", "rejected", "failed"]
+    for entry in entries {
+        let fields = entry.name.split(".")
+        if fields.len() != 4 || !claude_label(fields[0]) || !claude_label(fields[1]) ||
+            !states.contains(fields[3]) || host.done.contains(fields[1]) { continue }
+        let revision = std.num.parse_u64(fields[2]) ?? 0
+        if revision == 0 || "$revision" != fields[2] { continue }
+        let job = ClaudeJob { plan: fields[0].clone(), id: fields[1].clone(), revision, result: fields[3].clone() }
+        if !claude_owned(claude_record(job)) { continue }
+        host.done.insert(job.id.clone(), now + 1800000)
+        host.jobs.push(move job)
+    }
+    host.recovered = true
+}
+
+priv fn claude_jobs(mut host: ClaudeLogins, reply: std.json.Value, now: u64) {
+    for kind in ["refreshes", "usage"] {
+        let batch = rows(field(reply, kind))
+        for i in 0..std.num.min<u64>(batch.len(), 4) {
+            let raw = batch[i]
+            let provider = string(raw, "provider")
+            let plan = string(raw, "subscription")
+            let usage = kind == "usage"
+            let id = if usage { string(raw, "id") } else { string(raw, "lease") }
+            if !claude_label(id) || !claude_label(plan) || (provider != "" && provider != "claude") ||
+                (host.done.lookup(id) ?? 0) > now { continue }
+            let revision = number(raw, "revision", 0)
+            let allowed = field(field(host.fixture, kind), id)
+            let job = ClaudeJob { plan, id: id.clone(), usage, revision }
+            if usage {
+                if !allowed.is_object() || !field(raw, "token").is_null() { continue }
+                job.result = runner.accounts.claude_usage(id, allowed, flag(raw, "scoped_model"))
+            } else if !(allowed is .Bool(true)) || revision == 0 || !field(raw, "value").is_null() { continue }
+            host.done.insert(id, now + 1800000)
+            host.jobs.push(move job)
+        }
+    }
+}
+
+priv fn claude_fetch(mut host: ClaudeLogins, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Fs } {
+    let path = "runner-claude-logins"
+    let body = host.pages[0].clone()
+    let result = browser_http(mut host.transfer, port, path, body, "", now, mut scratch)
+    let .Some(reply) = result else { return }
+    let _ = host.pages.try_remove(0)
+    if !success(reply) {
+        if host.first && (reply.status == 404 || reply.status == 405 || reply.status == 422) {
+            host.blocked = now + 600000
+        }
+        host.pages.clear()
+        return
+    }
+    for row in rows(field(reply.body, "tokens")) {
+        let id = string(row, "subscription")
+        let revision = number(row, "revision", 0)
+        if claude_label(id) && revision > 0 && string(row, "value") == "fixture" {
+            claude_rotate(mut host.live, id, revision, false)
+        }
+    }
+    if host.first { claude_jobs(mut host, reply.body, now) }
+    host.first = false
+}
+
+priv fn claude_result(job: ClaudeJob) -> str {
+    if job.usage { return job.result.clone() }
+    let body = std.json.object()
+    body.push("lease", .Str(job.id.clone()))
+    body.push("revision", std.json.Value.from_u64(job.revision))
+    body.push("state", .Str(job.result.clone()))
+    if job.result == "succeeded" { body.push("value", .Str("fixture")) }
+    body.finish().encode()
+}
+
+priv fn claude_worker(mut host: ClaudeLogins, port: u64, now: u64, mut scratch: std.bytes.Bytes)
+    needs { Local, std.sys.Fs } {
+    if !host.enabled { return }
+    if !host.recovered {
+        claude_recover(mut host, now)
+        if !host.recovered { host.enabled = false; return }
+    }
+    if host.jobs.is_empty() && host.pages.is_empty() {
+        if now < host.next || now < host.blocked { return }
+        host.pages = claude_pages(host.live)
+        host.first = true
+        host.next = now + 60000
+    }
+    if !host.pages.is_empty() {
+        claude_fetch(mut host, port, now, mut scratch)
+        return
+    }
+    if now < host.retry { return }
+    let job = host.jobs[0].clone()
+    if job.result.is_empty() {
+        let timeout = number(host.fixture, "timeout_ms", 60000)
+        job.result = claude_probe_step(mut host.probe, job, now, timeout, mut scratch)
+        if job.result.is_empty() { return }
+        if !claude_keep(job) {
+            // A missing durable marker cannot authorize another attempt.
+            claude_shutdown(mut host)
+            return
+        }
+        claude_probe_close(mut host.probe)
+        if job.result == "succeeded" { claude_rotate(mut host.live, job.plan, job.revision, true) }
+        host.jobs[0] = job.clone()
+    }
+    let route = if job.usage { "usage" } else { "refreshed" }
+    let path = "runner-claude-logins/${job.plan}/$route"
+    let response = browser_http(mut host.transfer, port, path, claude_result(job), "", now, mut scratch)
+    let .Some(answer) = response else { return }
+    if !job.usage {
+        if !success(answer) && retryable(answer) {
+            host.retry = now + 250
+            return
+        }
+        if job.result == "succeeded" {
+            let revision = if success(answer) && flag(answer.body, "stored") { number(answer.body, "revision", 0) } else { 0 }
+            claude_rotate(mut host.live, job.plan, revision, false)
+        }
+        let marker = claude_record(job)
+        if claude_owned(marker) { let _ = try std.sys.Fs.remove(marker) }
+        host.next = 0
+    }
+    let _ = host.jobs.try_remove(0)
+}

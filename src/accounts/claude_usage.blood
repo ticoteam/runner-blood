@@ -1,0 +1,128 @@
+namespace runner.accounts
+
+// Synthetic observations only. The fixed projection deliberately excludes
+// the peer's text, reset grant identifiers and any account metadata.
+priv fn plan_window(row: std.json.Value, model: str) -> std.json.Value {
+    let reset = text(row, "resets_at")
+    if reset.is_empty() || reset.len() > 40 || epoch(get(row, "resets_at")) == 0 { return .Null }
+    let read = get(row, "utilization").as_f64()
+    if read.is_none() { read = get(row, "percent").as_f64() }
+    let .Some(used) = read else { return .Null }
+    let out = std.json.object()
+    if !model.is_empty() { out.push("model", .Str(model.clone())) }
+    out.push("used_percent", std.json.Value.from_f64(std.num.max<f64>(0.0, std.num.min<f64>(100.0, used))))
+    out.push("resets_at", .Str(reset))
+    out.finish()
+}
+
+priv fn grant_class(row: std.json.Value) -> str {
+    if yes(row, "gives_back_weekly") { return "fable" }
+    let kind = text(row, "type")
+    if kind == "session" || kind == "weekly" || kind == "full" { return kind }
+    let five = false
+    let other = false
+    if get(row, "clears") is .List(items) {
+        for i in 0..items.len() {
+            let entry = items[i]
+            if entry is .Str("five_hour") { five = true } else { other = true }
+        }
+    }
+    if five == other { return "full" }
+    if five { "session" } else { "weekly" }
+}
+
+priv fn grant_label(id: str) -> bool {
+    if id.is_empty() || id.len() > 40 { return false }
+    let bytes: [u8] = id
+    for c in bytes {
+        if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+priv fn plan_credits(block: std.json.Value, now: u64) -> std.json.Value {
+    if !yes(block, "eligible") { return .Null }
+    let .List(entries) = get(block, "grants") else { return .Null }
+    let groups: Map<str,u64> = []
+    let expiries: Vec<u64> = []
+    let next: Option<u64> = .None
+    let total = 0u64
+    for i in 0..std.num.min<u64>(entries.len(), 100) {
+        let grant = entries[i]
+        let id = text(grant, "id")
+        if !grant_label(id) || yes(grant, "paused") || !yes(grant, "usable_now") { continue }
+        let .Some(left) = get(grant, "resets_left").as_u64() else { continue }
+        let ends = get(grant, "ends_at")
+        let expiry = std.u64.MAX
+        if !ends.is_null() {
+            if !ends.is_str() { continue }
+            expiry = epoch(ends)
+            if expiry <= now { continue }
+        }
+        if next.is_none() && id == text(block, "next_grant_id") { next = .Some(expiry) }
+        if left == 0 { continue }
+        let count = std.num.min<u64>(left, 1000)
+        total += count
+        if !expiries.contains(expiry) { expiries.push(expiry) }
+        let key = "${grant_class(grant)}:$expiry"
+        let previous = groups.lookup(key) ?? 0
+        groups.insert(key, previous + count)
+    }
+    if next.is_none() || total == 0 { return .Null }
+    expiries.sort()
+    let options: Vec<std.json.Value> = []
+    for kind in ["session", "weekly", "fable", "full"] {
+        for expiry in expiries {
+            let .Some(n) = groups.lookup("$kind:$expiry") else { continue }
+            let item = std.json.object()
+            item.push("kind", .Str(kind.clone()))
+            item.push("count", std.json.Value.from_u64(n))
+            item.push("expires_at", stamp(expiry))
+            options.push(item.finish())
+        }
+    }
+    let out = std.json.object()
+    out.push("available", std.json.Value.from_u64(total))
+    out.push("next_expires_at", stamp(next ?? 0))
+    out.push("options", decode(std.json.encode(options)))
+    out.finish()
+}
+
+pub fn claude_usage(id: str, observation: std.json.Value, scoped: bool) -> str {
+    let out = std.json.object()
+    out.push("id", .Str(id.clone()))
+    let status = count(observation, "status")
+    if status == 429 {
+        out.push("state", .Str("limited"))
+        let delay: Option<u64> = try std.num.parse_u64(text(observation, "retry_after").trim())
+        if delay is .Some(seconds) { out.push("retry_after", std.json.Value.from_u64(seconds)) }
+        else { out.push("retry_after", .Null) }
+        return out.finish().encode()
+    }
+    let week = plan_window(get(observation, "seven_day"), "")
+    if status < 200 || status >= 300 || week.is_null() {
+        out.push("state", .Str("failed"))
+        return out.finish().encode()
+    }
+    let first = ""
+    let models: Vec<std.json.Value> = []
+    if get(observation, "limits") is .List(limits) {
+        for i in 0..limits.len() {
+            let limit = limits[i]
+            let model = text(get(get(limit, "scope"), "model"), "display_name")
+            if !safe_label(model) { continue }
+            if first.is_empty() { first = model.clone() }
+            if get(limit, "is_active") is .Bool(false) { continue }
+            let row = plan_window(limit, model)
+            if !row.is_null() { models.push(move row) }
+            if models.len() == 10 { break }
+        }
+    }
+    out.push("state", .Str("succeeded"))
+    out.push("seven_day", week)
+    out.push("five_hour", plan_window(get(observation, "five_hour"), ""))
+    out.push("models", decode(std.json.encode(models)))
+    if scoped { out.push("scoped_model", if first.is_empty() { .Null } else { .Str(first) }) }
+    out.push("reset_credits", plan_credits(get(observation, "cedar_ember"), count(observation, "now")))
+    out.finish().encode()
+}

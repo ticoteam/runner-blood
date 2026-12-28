@@ -10,6 +10,7 @@ import subprocess
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
+    "claude_login": "tests/claude_login.py",
     "agy_plan": "tests/agy_plan.py",
     "low_sessions": "tests/low_sessions.py",
     "events_reconnect": "tests/events_reconnect.py",
