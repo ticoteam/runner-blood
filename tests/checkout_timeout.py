@@ -1,6 +1,7 @@
 """Hosted-only slow checkout. All Git state belongs to this fixture."""
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -96,6 +97,7 @@ def exercise(existing, moved, edit=False):
 
 
 if __name__ == "__main__":
+    assert os.environ["RUNNER_ENVIRONMENT"] == "github-hosted"
     for existing in (False, True):
         for moved in (False, True):
             exercise(existing, moved)

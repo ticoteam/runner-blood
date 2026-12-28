@@ -15,7 +15,8 @@ assert source == relative.read_text()
 # inside the checkout and holds a lock so the test can detect a surviving child.
 filter_command = """exec /usr/bin/python3 -I -S -c 'import time,fcntl,sys
 from pathlib import Path
-root = Path.cwd().parents[1]
+cwd = Path.cwd()
+root = cwd.parents[2] if cwd.parent.name == "one" else cwd.parents[1]
 if (root / ".slow-checkout").is_file():
     with (root / "writing").open("w") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
