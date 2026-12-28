@@ -262,6 +262,332 @@ def fallback():
         assert len(beats) == 2 and len(claims) >= 4 and len(hub.completions) == 2
 
 
+def delayed_grant():
+    # One routine slot and one human slot. Hold a1's start-place until
+    # the human starts. The other routine must not take the pending slot.
+    with fixture(["first", "second", "person"]) as hub:
+        original = hub.handle
+        release = threading.Event()
+        waiting = threading.Event()
+        grants, observed = [], []
+
+        def handle(path, data, key):
+            if path.endswith("/start-place"):
+                grants.append((path, data))
+                waiting.set()
+                assert release.wait(1.8), "pending reservation blocked a human start"
+                return 200, {"reserved": True}
+            status, answer = original(path, data, key)
+            if path == "runners/heartbeat":
+                answer.update(turns_at_once=2, start_places=True)
+            if path == "jobs/claim" and answer["attempt"]:
+                attempt = answer["attempt"]
+                attempt.update(start_reserved=True, start_reservation_seconds=180)
+                if attempt["id"] == "a1":
+                    attempt["fixture_grant_age_ms"] = 30000
+                if attempt["id"] == "a3":
+                    attempt["message"]["from_actor"] = "human:test"
+            if path == "attempts/a3/started":
+                assert waiting.wait(1)
+                observed.append((list(hub.starts), in_flight(hub.root)))
+                release.set()
+            return status, answer
+
+        hub.handle = handle
+        run(hub)
+        assert observed == [(["a3"], 3)]
+        assert grants == [("attempts/a1/start-place", {})]
+        assert list(hub.starts) == ["a3", "a1", "a2"]
+        assert all(c["outcome"] == "completed" for c in hub.completions.values())
+
+
+def grant_interrupted():
+    from integration import API
+
+    class CancelledGrant(API):
+        def do_POST(self):
+            try:
+                super().do_POST()
+            except (BrokenPipeError, ConnectionResetError):
+                if self.path != "/api/v2/attempts/a1/start-place":
+                    raise
+
+    with fixture(["late"]) as hub:
+        hub.RequestHandlerClass = CancelledGrant
+        original = hub.handle
+        asked, returned = threading.Event(), threading.Event()
+        posts = []
+
+        def handle(path, data, key):
+            if path == "attempts/a1/start-place":
+                posts.append(data)
+                asked.set()
+                assert returned.wait(1.8), "runner waited for the grant after interruption"
+                return 200, {"reserved": True}
+            status, answer = original(path, data, key)
+            if path == "jobs/claim" and answer["attempt"]:
+                answer["attempt"]["start_reservation_seconds"] = 180
+            if path == "attempts/a1/complete":
+                returned.set()
+            return status, answer
+
+        hub.handle = handle
+        with subprocess.Popen([RUNNER, "run"], **hub.options) as child:
+            try:
+                assert asked.wait(5)
+                child.send_signal(signal.SIGINT)
+                assert child.wait(timeout=4) == 0
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+        assert posts == [{}] and returned.is_set() and not hub.starts
+        assert hub.completions["a1"]["outcome"] == "interrupted"
+        assert not (hub.root / "launches").exists()
+
+
+def reservation_release():
+    # A fresh claim is given back under pressure. A refusal releases
+    # locally. Pressure returns while the fresh grant is in flight.
+    with fixture(["never", "replacement"]) as hub:
+        original = hub.handle
+        requests, occupants = [], []
+        answers = [
+            {"reserved": False},
+            {"reserved": False, "waiting": "computer busy"},
+            {"reserved": True},
+            {"reserved": False},
+            {"reserved": False, "stop": True},
+        ]
+
+        def handle(path, data, key):
+            if path.endswith("/start-place"):
+                assert path == "attempts/a1/start-place" and not key
+                requests.append(data)
+                return 200, answers[len(requests) - 1]
+            if path == "attempts/a2/started":
+                occupants.append((len(requests), in_flight(hub.root)))
+            status, answer = original(path, data, key)
+            if path == "runners/heartbeat":
+                answer.update(turns_at_once=1, start_places=True)
+            if path == "jobs/claim" and answer["attempt"]:
+                attempt = answer["attempt"]
+                attempt.update(start_reserved=True, start_reservation_seconds=180)
+                if attempt["id"] == "a1":
+                    attempt["fixture_pressure"] = [
+                        dict(memory=n, platform="linux") for n in (98, 79, 79, 98, 79)]
+            return status, answer
+
+        hub.handle = handle
+        run(hub)
+        busy = {"waiting": "computer busy: memory 98%"}
+        assert requests == [busy, {}, {}, busy, {}]
+        assert occupants == [(1, 2)]
+        assert list(hub.starts) == ["a2"] and hub.completions["a2"]["text"] == "replacement"
+        assert hub.completions["a1"]["outcome"] == "interrupted"
+        assert (hub.root / "launches").read_text().splitlines() == ["started"]
+
+
+def legacy_pressure():
+    with fixture(["held", "unknown"]) as hub:
+        original = hub.handle
+        claimed, delays = {}, {}
+        requests = []
+
+        def handle(path, data, key):
+            if path.endswith("/start-place"):
+                requests.append(path)
+                return 200, {"reserved": True}
+            status, answer = original(path, data, key)
+            if path == "jobs/claim" and answer["attempt"]:
+                attempt = answer["attempt"]
+                aid = attempt["id"]
+                claimed[aid] = time.monotonic()
+                samples = [dict(memory=n, platform="linux") for n in (85, 80, 79.9)]
+                attempt["fixture_pressure"] = samples if aid == "a1" else [dict(platform="linux")]
+            if path.endswith("/started"):
+                aid = path.split("/")[1]
+                delays[aid] = time.monotonic() - claimed[aid]
+            return status, answer
+
+        hub.handle = handle
+        run(hub)
+        assert list(hub.starts) == ["a2", "a1"] and not requests
+        assert delays["a1"] >= 1.95
+        assert hub.completions["a1"]["text"] == "held" and hub.completions["a2"]["text"] == "unknown"
+
+
+def draining_start():
+    # SIGTERM occurs between the keyed /started and the reply. A committed
+    # start may finish. A refused one goes back without a second request.
+    for accepted in (True, False):
+        with fixture(["draining"]) as hub:
+            enable_drain(hub)
+            original = hub.handle
+            asked, release = threading.Event(), threading.Event()
+            starts = []
+
+            def handle(path, data, key):
+                if path == "attempts/a1/started":
+                    starts.append(key)
+                    asked.set()
+                    assert release.wait(1.8)
+                    if not accepted:
+                        return 409, {"error": {"code": "start_wait"}}
+                status, reply = original(path, data, key)
+                if path == "jobs/claim" and reply["attempt"]:
+                    reply["attempt"].update(start_reserved=True, start_reservation_seconds=180)
+                return status, reply
+
+            hub.handle = handle
+            with subprocess.Popen([RUNNER, "run"], **hub.options) as child:
+                try:
+                    assert asked.wait(5)
+                    child.send_signal(signal.SIGTERM)
+                    release.set()
+                    assert child.wait(timeout=6) == 0
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait()
+            assert starts == ["started:a1"]
+            result = hub.completions["a1"]
+            notices = [e["payload"] for e in hub.events["a1"].values()
+                       if e["payload"].get("planned_drain")]
+            if accepted:
+                assert result["outcome"] == "completed" and result["text"] == "draining"
+                assert not notices and not result.get("yielded")
+            else:
+                assert result["outcome"] == "interrupted" and result["yielded"]
+                assert len(notices) == 1 and notices[0]["planned_drain"] is True
+                assert not (hub.root / "launches").exists()
+
+
+def offer_peer(hub):
+    from pathlib import Path
+    import shutil
+
+    shutil.copy(Path(__file__).with_name("providers") / "fake-offers", hub.root / "fake-provider")
+    (hub.root / "fake-provider").chmod(0o700)
+
+
+def held_fallback():
+    # The primary has never run. A later start refusal is an interruption,
+    # whereas an unavailable fallback before the first ask is a quota failure.
+    with fixture(["no fallback", "refused", "granted"], mode="resume") as hub:
+        offer_peer(hub)
+        original = hub.handle
+        posts = {"a1": [], "a2": [], "a3": []}
+        times = []
+
+        def handle(path, data, key):
+            if path.endswith(("/started", "/start-place")):
+                aid = path.split("/")[1]
+                history = posts[aid]
+                if path.endswith("/start-place"):
+                    assert not key and not data
+                    history.append("ask")
+                    if aid == "a3" and len(history) == 3:
+                        return 200, {"reserved": False, "waiting": "computer busy: memory"}
+                    return 200, {"reserved": True}
+                assert "harness_allocated" not in data
+                history.append(key)
+                if aid == "a2":
+                    times.append(time.monotonic())
+                if aid == "a2" or len(history) == 2:
+                    return 409, {"error": {"code": "start_wait", "message": "computer busy: memory"}}
+                assert aid == "a3"
+                hub.starts[aid] = data["thread_id"]
+                return 200, {"started": True}
+            status, answer = original(path, data, key)
+            if path == "runners/heartbeat":
+                answer.update(turns_at_once=2, start_places=True)
+            if path == "jobs/claim" and answer["attempt"]:
+                turn = answer["attempt"]
+                fallback = dict(harness="antigravity", model="gemini-4-neon")
+                if turn["id"] == "a1":
+                    fallback = {"off": True}
+                turn.update(start_reservation_seconds=180, fresh_session=True,
+                            config=dict(harness="codex", primary_held="held", fallback=fallback))
+            return status, answer
+
+        hub.handle = handle
+        run(hub)
+        assert posts["a1"] == []
+        assert posts["a2"] == [value for key in ["started:a2", "started:a2:1", "started:a2:2",
+                                                 "started:a2:3", "started:a2:4"] for value in ("ask", key)]
+        for earlier, later, delay in zip(times, times[1:], (1, 2, 4, 8)):
+            assert later - earlier >= delay - .05
+        assert posts["a3"] == ["ask", "started:a3", "ask", "ask", "started:a3:1"]
+        assert list(hub.starts) == ["a3"]
+        refused, missing = hub.completions["a2"], hub.completions["a1"]
+        assert refused["outcome"] == "interrupted" and refused["primary_held"] and not refused.get("limited")
+        assert not any(row["kind"] == "error" for row in hub.events["a2"].values())
+        assert missing["outcome"] == "failed" and missing["limited"]
+        assert any(row["kind"] == "error" and row["payload"]["limit"] for row in hub.events["a1"].values())
+        assert hub.completions["a3"]["text"] == "antigravity-a3"
+        assert hub.completions["a3"]["outcome"] == "completed"
+
+
+def already_allocated():
+    with fixture(["allocated"]) as hub:
+        offer_peer(hub)
+        original = hub.handle
+        places, starts = [], []
+
+        def handle(path, data, key):
+            if path.endswith("/start-place"):
+                places.append(data)
+                return 200, {"reserved": True}
+            if path.endswith("/started"):
+                starts.append((key, data))
+                if len(starts) == 1:
+                    return 409, {"error": {"code": "start_wait"}}
+                hub.starts["a1"] = data["thread_id"]
+                return 200, {}
+            status, answer = original(path, data, key)
+            if path == "jobs/claim" and answer["attempt"]:
+                answer["attempt"].update(start_reserved=True, start_reservation_seconds=180,
+                    config=dict(harness="codex"), fixture_pressure=[
+                        dict(memory=79, platform="linux"), dict(memory=98, platform="linux")])
+            return status, answer
+
+        hub.handle = handle
+        run(hub)
+        assert places == [{"harness_allocated": True}]
+        assert [key for key, _ in starts] == ["started:a1", "started:a1:1"]
+        assert all(body["harness_allocated"] is True for _, body in starts)
+        assert starts[0][1]["thread_id"] == starts[1][1]["thread_id"]
+        assert hub.completions["a1"]["text"] == "codex-a1"
+
+
+def malformed_grants():
+    with fixture(["invalid", "stopped", "retry"]) as hub:
+        original = hub.handle
+        asks = []
+
+        def handle(path, data, key):
+            if path.endswith("/start-place"):
+                assert data == {}
+                aid = path.split("/")[1]
+                asks.append(aid)
+                if aid == "a1":
+                    return 200, {"reserved": "true"}
+                if aid == "a2":
+                    return 200, {"reserved": True, "stop": True}
+                return (503, {}) if asks.count(aid) == 1 else (200, {"reserved": True})
+            status, answer = original(path, data, key)
+            if path == "jobs/claim" and answer["attempt"]:
+                answer["attempt"]["start_reservation_seconds"] = 180
+            return status, answer
+
+        hub.handle = handle
+        run(hub)
+        assert sorted(asks) == ["a1", "a2", "a3", "a3"]
+        assert list(hub.starts) == ["a3"] and hub.completions["a3"]["text"] == "retry"
+        assert all(hub.completions[aid]["outcome"] == "interrupted" for aid in ("a1", "a2"))
+
+
 def pressure():
     for stop in (False, True):
         with fixture(["one"]) as hub:
@@ -701,21 +1027,37 @@ def input_recovery():
         assert hub.acks == ["input-ack:a1:m1"] * 2 and hub.completions["a1"]["text"] == "continued"
 
 
-if __name__ == "__main__":
-    live_profiles()
-    restart_while_busy()
+def reservations():
+    delayed_grant()
+    grant_interrupted()
+    reservation_release()
+    legacy_pressure()
+    malformed_grants()
+    draining_start()
+    already_allocated()
+    held_fallback()
     pressure()
     pressure_and_lease()
     platform_pressure()
     people_first()
     capacity_matrix()
+    wait()
+    print("PASS reservation expiry, stop, pressure, allocated starts, fallback and drain")
+
+
+if __name__ == "__main__":
+    if sys.argv[2:] == ["--reservations"]:
+        reservations()
+        raise SystemExit(0)
+    live_profiles()
+    restart_while_busy()
+    reservations()
     same_bot_lanes()
     task_sessions()
     live_empty_hint()
     optional_fields()
     refusal_paths()
     fallback()
-    wait()
     replay(False)
     replay(True)
     stop_signals()

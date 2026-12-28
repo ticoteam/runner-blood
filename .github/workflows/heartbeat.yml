@@ -2,7 +2,7 @@ name: Mixed heartbeat compatibility
 on:
   push:
     branches: [mchusma/runner-blood]
-    paths: ['.github/workflows/heartbeat.yml', 'src/heartbeat_fields.blood', 'src/negotiation.blood', 'src/worktrees/inspection.blood', 'tests/worktrees.py', 'src/worktrees/scratch.blood', 'src/worktrees/checkout.blood', 'ci/late_edit.py', 'tests/cutoff.py', 'tests/fake-cutoff', 'tests/turn_poll.py', 'tests/lease_output.py', 'src/providers/claude*.blood', 'tests/sessions.py', 'tests/reply_links.py', 'src/catalog/links.blood', 'src/catalog/synthetic_billing.blood', 'src/spend.blood']
+    paths: ['.github/workflows/heartbeat.yml', 'src/heartbeat_fields.blood', 'src/negotiation.blood', 'src/worktrees/inspection.blood', 'tests/worktrees.py', 'src/worktrees/scratch.blood', 'src/worktrees/checkout.blood', 'ci/late_edit.py', 'tests/cutoff.py', 'tests/fake-cutoff', 'tests/turn_poll.py', 'tests/lease_output.py', 'src/providers/claude*.blood', 'tests/sessions.py', 'tests/reply_links.py', 'src/catalog/links.blood', 'src/catalog/synthetic_billing.blood', 'src/spend.blood', 'tests/admission.py', 'src/admission.blood']
 permissions:
   contents: read
 jobs:
@@ -17,6 +17,8 @@ jobs:
       - run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
       - name: Check native tests before the focused regressions
         run: python3 ci/meter.py unit blood test
+      - name: Check start reservations through pressure and drain
+        run: python3 ci/meter.py reservations python3 -u tests/admission.py "$RUNNER_TEMP/runner" --reservations
       - name: Check audience, epochs and clear history
         run: python3 ci/meter.py sessions python3 tests/sessions.py "$RUNNER_TEMP/runner"
       - name: Check reply links and billing signals
