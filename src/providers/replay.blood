@@ -1,0 +1,142 @@
+// Streaming trace driver. Outbound rows are expectations, never a source of provider output.
+namespace runner.providers;
+
+priv struct Recorder {
+    priv turns: Vec<Vec<std.json.Value>> = [],
+    priv current: Vec<std.json.Value> = [],
+    priv frames: Vec<std.json.Value> = [],
+    priv actions: std.json.Value = .Null,
+    priv next: u64 = 0,
+    priv closes: u64 = 0,
+    priv signals: u64 = 0,
+}
+
+priv fn normalize_parameters(params: std.json.Value, thread_open: bool) -> std.json.Value {
+    let obj = std.json.object()
+    if params is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i).clone()
+            if key == "cwd" || (thread_open && key == "config") { obj.push(key, .Str("<any>")) }
+            else { obj.push(key, values.get(i)) }
+        }
+    }
+    obj.finish()
+}
+
+priv fn normalize(s: Session, m: std.json.Value, frame: bool, transcript: str) -> std.json.Value {
+    let obj = std.json.object()
+    let method = field(m, "method")
+    let thread_open = method == "thread/start" || method == "thread/resume"
+    if m is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i).clone()
+            let v = values.get(i).clone()
+            if !frame && (key == "thread_id" || key == "turn_id") {
+                if s.harness != "codex" { continue }
+                if v.is_str() && !transcript.contains(v.encode()) {
+                    obj.push(key, .Str("<runner>"))
+                    continue
+                }
+            }
+            if frame && claude(s) && (key == "uuid" || (key == "request_id" && field(m, "type") == "control_request")) {
+                obj.push(key, .Str("<any>"))
+            } else if frame && s.harness == "codex" && key == "params" && (thread_open || method == "turn/start") {
+                obj.push(key, normalize_parameters(v, thread_open))
+            } else { obj.push(key, v) }
+        }
+    }
+    obj.finish()
+}
+
+priv fn collect_frames(mut record_log: Recorder, s: Session, b: Batch) {
+    for line in b.frames {
+        let frame = std.json.Value.parse(line) ?? .Null
+        record_log.frames.push(normalize(s, frame, true, ""))
+    }
+    if b.close { record_log.closes += 1 }
+    if b.terminate { record_log.signals += 1 }
+}
+
+priv fn dispatch_actions(mut record_log: Recorder, mut s: Session) {
+    while record_log.next < record_log.actions.len() {
+        let action = item(record_log.actions, record_log.next)
+        if record_log.current.len() < count(action, "after_events") { break }
+        let stop = flag(action, "interrupt")
+        let b = if stop { interrupt(mut s) } else { steer(mut s, field(action, "steer")) }
+        collect_frames(mut record_log, s, b)
+        let outcome = std.json.object()
+        outcome.push("act", .Str(if stop { "interrupt" } else { "steer" }))
+        outcome.push("ok", .Bool(b.accepted))
+        record_log.current.push(outcome.finish())
+        record_log.next += 1
+    }
+}
+
+priv fn collect(mut record_log: Recorder, mut s: Session, b: Batch, transcript: str) {
+    collect_frames(mut record_log, s, b)
+    dispatch_actions(mut record_log, mut s)
+    for line in b.events {
+        let event = std.json.Value.parse(line) ?? .Null
+        if field(event, "kind") == "thread_confirmed" || flag(event, "process_exit") ||
+            !value(event, "stderr_tail").is_null() || !value(event, "failed_tool").is_null() { continue }
+        record_log.current.push(normalize(s, event, false, transcript))
+        dispatch_actions(mut record_log, mut s)
+    }
+    if !s.active {
+        record_log.turns.push(record_log.current.clone())
+        record_log.current.clear()
+    }
+}
+
+pub fn replay(input: str, transcript: str) -> str {
+    let spec = std.json.Value.parse(input) ?? .Null
+    let turns = value(spec, "turns")
+    if !turns.is_array() || turns.is_null() || turns.len() == 0 { return "" }
+    let s = Session {
+        harness: field(spec, "harness"), thread_id: "<runner>", session_id: field(spec, "session_id"),
+        model: field(spec, "model"), effort: field(spec, "effort"), mode: field(spec, "mode"),
+    }
+    let log = Recorder {}
+    let index: u64 = 0
+    for line in transcript.lines() {
+        if line.trim().is_empty() { continue }
+        let row = std.json.Value.parse(line) ?? .Null
+        let direction = field(row, "dir")
+        if direction == "spawn" || (direction == "out" && !s.active && index < turns.len() && s.harness == "codex") {
+            if s.active || index >= turns.len() { return "" }
+            let turn = item(turns, index)
+            log.actions = value(turn, "actions")
+            log.next = 0
+            index += 1
+            s.turn_id = if s.harness == "codex" { "" } else { "<runner>" }
+            s.warm = direction != "spawn"
+            let started = start(mut s, field(turn, "prompt"))
+            collect(mut log, mut s, started, transcript)
+        } else if direction == "in" && s.active {
+            let text = if value(row, "frame").is_null() { field(row, "line") } else { value(row, "frame").encode() }
+            let received = receive(mut s, text)
+            collect(mut log, mut s, received, transcript)
+        } else if direction == "exit" && s.active {
+            let code = value(row, "code").as_i64() ?? 0
+            let ended = exited(mut s, code, field(row, "stderr"))
+            collect(mut log, mut s, ended, transcript)
+        } else if direction == "tick" && s.active {
+            let elapsed = tick(mut s, count(row, "now_ms"))
+            collect(mut log, mut s, elapsed, transcript)
+        } else if direction != "out" && direction != "close" && direction != "exit" && direction != "signal" && direction != "in" { return "" }
+    }
+    if s.active || log.turns.len() != turns.len() { return "" }
+    "{\"turns\":${std.json.encode(log.turns)},\"after\":${std.json.encode(log.current)},\"frames\":${std.json.encode(log.frames)},\"closes\":${log.closes},\"signals\":${log.signals}}"
+}
+
+pub fn replay_envelope(body: str) -> str {
+    let m = std.json.Value.parse(body) ?? .Null
+    let transcript = value(m, "transcript")
+    if !transcript.is_array() { return "" }
+    let lines = ""
+    for i in 0..transcript.len() {
+        lines.push(item(transcript, i).encode())
+        lines.push("\n")
+    }
+    replay(value(m, "input").encode(), lines)
+}

@@ -1,0 +1,185 @@
+namespace runner
+
+priv struct Turn {
+    id: str
+    bot: str
+    conversation: str
+    lease: runner.lifecycle.Lease
+    provider: runner.providers.Session
+    child: Option<std.ffi.MutPtr<u8>> = .None
+    partial: std.bytes.Bytes = std.bytes.Bytes.new()
+    queue: runner.pace.Queue = runner.pace.Queue {}
+    scheduled: u64 = 0
+    outcome: str = ""
+    text: str = ""
+    deltas: str = ""
+    completion: str = ""
+    retry: u64 = 0
+    batch_end: i64 = 0
+    poll_ms: u64 = 0
+    interrupt_ms: u64 = 0
+    done: bool = false
+}
+
+priv fn empty_or(s: str, fallback: str) -> str { if s.is_empty() { fallback.clone() } else { s.clone() } }
+
+priv fn harness(attempt: std.json.Value) -> str {
+    let cfg = field(attempt, "config")
+    let requested = empty_or(string(cfg, "harness"), string(attempt, "harness"))
+    let name = empty_or(requested, string(cfg, "runtime"))
+    if name == "claude" { "claude-code" } else { name }
+}
+
+priv fn close_child(mut t: Turn) needs { Local } {
+    if t.child is .Some(c) {
+        let _ = Local.reap(c)
+        t.child = .None
+    }
+}
+
+priv fn record_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: u64)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    let writes: Vec<runner.storage.Row> = []
+    for raw in events {
+        let event = json(raw)
+        let kind = string(event, "kind")
+        if kind == "turn_completed" {
+            let status = string(event, "status")
+            t.outcome = match status {
+                "completed" | "interrupted" => status.clone(),
+                _ => "failed",
+            }
+            continue
+        }
+        if kind == "thread_confirmed" {
+            let thread = empty_or(t.provider.session_id, t.provider.thread_id)
+            if !thread.is_empty() && !t.conversation.is_empty() {
+                db.save_session(t.bot, t.conversation, t.provider.harness, thread)?
+            }
+            continue
+        }
+        if kind == "message" && (flag(event, "final") || t.text.is_empty()) { t.text = string(event, "text") }
+        if kind == "delta" { t.deltas.push(string(event, "text")) }
+        if kind == "error" { t.text = string(event, "error") }
+        match kind {
+            "delta" | "message" | "tokens" | "status" | "error" | "tool" | "diagnostic" | "goal" => {
+                let payload = std.json.object()
+                if event is .Object { keys, values } {
+                    for i in 0..keys.len() {
+                        if keys[i] != "kind" { payload.push(keys[i], values[i]) }
+                    }
+                }
+                writes.push(runner.storage.Row { kind, payload: std.json.ObjectBuilder.finish(move payload).encode() })
+            },
+            _ => {}
+        }
+    }
+    if writes.is_empty() { return }
+    let last = db.append_batch(t.id, writes.view_of())?
+    let seq = last - writes.len().to_i64()
+    for row in writes {
+        seq += 1
+        t.queue.push(seq, row.kind, row.payload.len(), at)
+    }
+}
+
+priv fn apply_batch(db: runner.storage.Db, mut t: Turn, batch: runner.providers.Batch)
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    if t.child is .Some(c) {
+        for frame in batch.frames {
+            if Local.frame(c, frame) < 0 {
+                t.text = "Provider input closed"
+                t.outcome = "failed"
+                break
+            }
+        }
+        if batch.close { Local.signal_child(c, 0) }
+        if batch.terminate { Local.signal_child(c, 1) }
+    }
+    record_events(db, mut t, batch.events, now_us())?
+}
+
+priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -> bool
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let .Some(c) = t.child else { return false }
+    let n = Local.read(c, mut scratch.slice_mut(0, 65536))
+    if n == 0 { return false }
+    if n < 0 {
+        let exit_code = Local.reap(c)
+        t.child = .None
+        if t.partial.len() > 0 {
+            let line = t.partial.to_str() ?? ""
+            let final_line = runner.providers.receive(mut t.provider, line)
+            apply_batch(db, mut t, final_line)?
+        }
+        let result = runner.providers.exited(mut t.provider, exit_code, "")
+        apply_batch(db, mut t, result)?
+        if t.outcome.is_empty() { t.outcome = "failed" }
+        return true
+    }
+    let bytes = scratch.view_of()
+    let start: u64 = 0
+    for i in 0..n.to_u64() {
+        if bytes[i] != 10 { continue }
+        t.partial.push_bytes(bytes[start..i])
+        start = i + 1
+        let line = t.partial.to_str() ?? ""
+        t.partial.clear()
+        let batch = runner.providers.receive(mut t.provider, line)
+        apply_batch(db, mut t, batch)?
+    }
+    t.partial.push_bytes(bytes[start..n.to_u64()])
+    if t.partial.len() > 4000000 { t.outcome = "failed"; t.text = "Oversized provider frame" }
+    true
+}
+
+priv fn launch(db: runner.storage.Db, port: u64, attempt: std.json.Value) -> Turn
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let id = string(attempt, "id")
+    let bot = string(attempt, "bot")
+    if !identifier(id) || !identifier(bot) { fail runner.storage.Error.Invalid }
+    db.record(id, attempt.encode())?
+    let cfg = field(attempt, "config")
+    let message = field(attempt, "message")
+    let conv = empty_or(string(field(attempt, "task"), "id"), empty_or(string(message, "conversation_id"), "main"))
+    let runtime = harness(attempt)
+    let stamp = now_us() / 1000
+    let duration = std.num.min<u64>(number(attempt, "lease_seconds", 60), 86400) * 1000
+    let _ = db.epoch_moved(bot, conv, conv, number(attempt, "session_epoch", 0).to_i64())?
+    let previous = db.session(bot, conv, runtime)? ?? ""
+    let session_id = empty_or(string(attempt, "continue_thread"), previous)
+    let thread = empty_or(session_id, "local-$id")
+    let provider = runner.providers.Session {
+        harness: runtime.clone(), thread_id: thread.clone(), turn_id: id.clone(), session_id,
+        model: string(cfg, "model"), effort: string(cfg, "effort"), now_ms: stamp,
+    }
+    let t = Turn { id: id.clone(), bot, conversation: conv, provider, lease: runner.lifecycle.lease(stamp, duration), poll_ms: stamp + 250 }
+    if runner.lifecycle.tick(mut t.lease, stamp) == "lost" {
+        t.outcome = "interrupted"
+        return t
+    }
+    if !(field(attempt, "start_reservation_seconds") is .Null) {
+        let answer = request(port, "attempts/$id/start-place", "{}", "")
+        if !success(answer) || !flag(answer.body, "reserved") || flag(answer.body, "stop") {
+            t.outcome = "interrupted"
+            return t
+        }
+    }
+    let body = "{\"thread_id\":${std.json.encode(thread)}}"
+    let started = request(port, "attempts/$id/started", body, "started:$id")
+    if !success(started) { t.outcome = "interrupted"; return t }
+    db.phase(id, "running")?
+    let arguments = runtime.clone()
+    for a in runner.providers.arguments(t.provider) {
+        if a.contains("\n") { fail runner.storage.Error.Invalid }
+        arguments.push("\n")
+        arguments.push(a)
+    }
+    if !identifier(runtime) { fail runner.storage.Error.Invalid }
+    t.child = Local.spawn(arguments)
+    if t.child is .None { t.outcome = "failed"; t.text = "Fake provider unavailable"; return t }
+    errdefer close_child(mut t)
+    let batch = runner.providers.start(mut t.provider, string(message, "body"))
+    apply_batch(db, mut t, batch)?
+    t
+}

@@ -20,8 +20,8 @@ priv fn send_prefix(db: runner.storage.Db, port: u64, id: str, through: i64) -> 
             strip = true
             continue
         }
-        if answer.retry() { return 0 }
-        if !answer.ok() { return -1 }
+        if retryable(answer) { return 0 }
+        if !success(answer) { return -1 }
         let ack = number(answer.body, "ack_seq", 0)
         if ack < batch.rows[0].seq.to_u64() || ack > batch.last.to_u64() { return 0 }
         db.ack(id, ack.to_i64())?
@@ -42,8 +42,8 @@ priv fn deliver(db: runner.storage.Db, port: u64, id: str, result: str) -> bool
         if n == through { break }
     }
     let answer = request(port, "attempts/$id/complete", result, "complete:$id")
-    if answer.retry() { return false }
-    if answer.ok() {
+    if retryable(answer) { return false }
+    if success(answer) {
         db.phase(id, "synced")?
     } else {
         db.phase(id, "historical")?

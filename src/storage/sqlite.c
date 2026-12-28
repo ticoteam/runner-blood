@@ -21,7 +21,8 @@ void *blood_store_open(const uint8_t *path, size_t n, int32_t readonly) {
         int fd = open(name, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (fd < 0) goto done;
         struct stat st;
-        int ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && fchmod(fd, 0600) == 0;
+        int ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode)
+                 && st.st_uid == getuid() && st.st_nlink == 1 && fchmod(fd, 0600) == 0;
         close(fd);
         if (!ok) goto done;
     }

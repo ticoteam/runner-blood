@@ -13,10 +13,14 @@ priv fn input() -> str needs { std.sys.Stdio } {
 
 priv fn arg(args: Vec<str>, index: u64) -> str { args.get_cloned(index) ?? "" }
 
-priv fn dispatch(args: Vec<str>) -> u8 needs { Local, runner.storage.SQLite, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+priv fn dispatch(args: Vec<str>) -> u8 needs { Local, runner.storage.SQLite, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let command = arg(args, 0)
     if command == "--version" || command == "-V" {
         return if output("tico-runner 0.5.4 (Blood development)") { 0 } else { 1 }
+    }
+    if command == "provider-replay" {
+        let report = runner.providers.replay_envelope(input())
+        return if !report.is_empty() && output(report) { 0 } else { 1 }
     }
     if command == "fv-trace" || command == "lifecycle" {
         let data = if args.len() > 1 { arg(args, 1) } else { input() }
@@ -26,10 +30,15 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, runner.storage.SQLite, std
     if command == "--help" || command == "-h" {
         return if output("tico-runner [--config runner.json] status|adopt|fv-trace|lifecycle\nDevelopment fixtures only. Enrollment and installation disabled.") { 0 } else { 1 }
     }
-    let lock = if command == "run" { 1i32 } else { 0i32 }
+    let lock = if command == "run" || command == "worktree" { 1i32 } else { 0i32 }
     if Local.guard(lock) != 1 {
         std.sys.Stdio.eprintln("Requires an exclusive synthetic fixture in a private temporary directory.")
         return 2
+    }
+    if command == "worktree" {
+        let task = if arg(args, 3) == "--task" { arg(args, 4) } else { arg(args, 3) }
+        let report = runner.worktrees.run(arg(args, 1), arg(args, 2), task)
+        return if output(report) && (field(json(report), "error") is .Null) { 0 } else { 1 }
     }
     if command == "bench" {
         let turns = std.num.parse_u64(arg(args, 1)) ?? 0
@@ -50,7 +59,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, runner.storage.SQLite, std
     2
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let args: Vec<str> = []
     let i: u64 = 0
     while std.sys.Env.arg(i) is .Some(a) {

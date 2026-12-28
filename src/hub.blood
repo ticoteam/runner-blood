@@ -16,8 +16,8 @@ priv struct Reply {
     body: std.json.Value = .Null
 }
 
-fn Reply.ok(r: Reply) -> bool { r.status >= 200 && r.status < 300 && !(r.body is .Null) }
-fn Reply.retry(r: Reply) -> bool {
+priv fn success(r: Reply) -> bool { r.status >= 200 && r.status < 300 && !(r.body is .Null) }
+priv fn retryable(r: Reply) -> bool {
     r.status == 0 || r.status >= 500 || r.status == 408 || r.status == 429
 }
 
@@ -37,7 +37,7 @@ priv fn get(port: u64, path: str) -> Reply needs { Local } {
 
 priv fn adopt(port: u64, config: std.json.Value, args: Vec<str>) -> u8 needs { Local, std.sys.Stdio } {
     let eligible = get(port, "runners/eligible")
-    if !eligible.ok() { return 1 }
+    if !success(eligible) { return 1 }
     let selected = false
     for row in rows(eligible.body) {
         let bot = string(row, "bot")
@@ -61,7 +61,7 @@ priv fn adopt(port: u64, config: std.json.Value, args: Vec<str>) -> u8 needs { L
 priv fn status(port: u64) -> u8 needs { Local, std.sys.Stdio } {
     let assigned = get(port, "runners/assignments")
     let eligible = get(port, "runners/eligible")
-    if !assigned.ok() || !eligible.ok() { return 1 }
+    if !success(assigned) || !success(eligible) { return 1 }
     let a = assigned.body.encode()
     let e = eligible.body.encode()
     if output("{\"assignments\":$a,\"eligible\":$e}") { 0 } else { 1 }
