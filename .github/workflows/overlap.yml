@@ -1,0 +1,36 @@
+name: Concurrent fake CLI process memory
+on:
+  push:
+    branches: [mchusma/runner-blood]
+    paths: ['.github/workflows/overlap.yml', 'tests/overlap.py']
+permissions:
+  contents: read
+jobs:
+  measure:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-blood'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: python3 ci/meter.py setup bash ci/bootstrap.sh
+      - id: build
+        run: python3 ci/meter.py optimized blood build --release runner.main -o "$RUNNER_TEMP/runner"
+      - name: Observe all live children and compare every durable event
+        shell: bash
+        run: |
+          set -eu -o pipefail
+          failed=0
+          for count in 1 10 30; do
+            python3 ci/meter.py "children-$count" python3 tests/overlap.py "$RUNNER_TEMP/runner" "$count" |
+              tee "$RUNNER_TEMP/children-$count.jsonl" || failed=1
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: "!cancelled()"
+        with:
+          name: concurrent-children
+          path: |
+            ${{ runner.temp }}/children-*.jsonl
+            ${{ runner.temp }}/resources.jsonl
+          if-no-files-found: error
