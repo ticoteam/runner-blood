@@ -89,10 +89,12 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     }
     if !t.outcome.is_empty() && t.completion.is_empty() {
         if t.voice.call.is_empty() {
-            if t.admitted && retry_provider(db, mut pool, mut t, now)? { return true }
+            if t.admitted && (!burst_turn(t.attempt) || runner.worktrees.burst_ready(string(t.attempt, "burst_repository"))) && retry_provider(db, mut pool, mut t, now)? { return true }
+            save_cost(db, t)?
             park_child(mut pool, mut t, now)
         } else { close_child(mut t) }
         if t.lease.stopped { t.outcome = "interrupted" }
+        let burst = bridge_settle(mut bridge, mut t)
         if t.voice.call.is_empty() && !ephemeral(t.attempt) && t.provider.confirmed && !t.provider.session_id.is_empty() {
             db.save_session(t.bot, t.conversation, t.provider.harness, t.provider.session_id)?
         }
@@ -101,6 +103,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
         let output_count = t.spent_out + t.provider.state.usage.output
         let source = save_source(db, t)?
         source.push(held_result(t))
+        source.push(burst)
         let parent = parent_message(t.attempt)
         let extra = if parent.is_empty() { "" } else { ",\"parent_message_id\":${std.json.encode(parent)}" }
         let body = "{\"outcome\":\"${t.outcome}\",\"text\":$text,\"tokens_in\":$input_count,\"tokens_out\":$output_count$extra$source}"
@@ -187,11 +190,14 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let idle_since = now_us()
     let idle_ms = std.num.min<u64>(number(config, "idle_exit_ms", 0), 86400000)
     let retry_delay = upload_retry_us(config)
+    let drains = flag(field(config, "synthetic"), "drain_on_stop")
     let idle_claims: u64 = 0
     let mutating = true
     loop {
         let at = now_us()
-        if Local.stopping() != 0 && stop_at == 0 { stop_at = at + 30000000 }
+        let signal = Local.stopping()
+        if signal >= 2 || (signal == 1 && !drains) { return 0 }
+        if signal == 1 && stop_at == 0 { stop_at = at + 300000000 }
         if stop_at == 0 {
             health_tick(mut health, port, config, at / 1000)
             stream_tick(mut feed, port, at / 1000, mut scratch)
@@ -234,7 +240,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 bridge_assign(mut bridge, assignments.body, at / 1000)
                 let running = jobs_running(jobs)
                 let summary = maintenance_readiness(runner.commands.readiness(runner.commands.reload_profiles(config), assignments.body), report)
-                let ready = bot_command_readiness(summary, assignments.body)
+                let ready = bridge_readiness(bridge, bot_command_readiness(summary, assignments.body))
                 let reply = heartbeat(mut negotiation, mut book, port, capacity, ready, jobs_readiness(jobs), running, bridge_payload(bridge), at)
                 let ms = (now_us() - at) / 1000
                 let ok = success(reply)

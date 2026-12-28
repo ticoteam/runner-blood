@@ -1,14 +1,20 @@
 namespace runner.worktrees
 
+pub fn burst_path(name: str) -> str {
+    if name.len() > 72 || !valid_name(name) { return "" }
+    let key = name.replace("/", "__")
+    "repos/$key"
+}
+
 // Synthetic burst work uses the managed main checkout and the corresponding
 // bare mirror. Never turn an attempt field into a transport or an arbitrary
 // local path. Restart and admission share the read-only branch.
 priv fn check_burst(name: str, allow_publish: bool) -> bool
     needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
-    if name.len() > 72 || !valid_name(name) { return false }
+    let base = burst_path(name)
+    if base.is_empty() { return false }
     if std.sys.Fs.lstat("repos")?.kind != .Dir || std.sys.Fs.lstat("mirrors")?.kind != .Dir { return false }
     let key = name.replace("/", "__")
-    let base = "repos/$key"
     let mirror = "mirrors/$key.git"
     managed(base, name)?
     let tip = source_tip(key)?

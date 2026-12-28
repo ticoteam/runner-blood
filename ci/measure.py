@@ -89,6 +89,7 @@ def sample(state):
     original = source.read_text()
     assert original.count("(Blood development)") == 1
     source.write_text(original.replace("(Blood development)", "(Blood timing experiment)"))
+    step("edit_stamp", "bash", "ci/bootstrap.sh", "--stamp-only")
     step("edit_check", "blood", "check")
     step("edit_debug", "blood", "build", "--dev", "runner.main", "-o", debug)
     step("edit_release", "blood", "build", "--release", "runner.main", "-o", binary)

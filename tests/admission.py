@@ -6,6 +6,7 @@ import subprocess
 import threading
 import time
 
+from bridge import assert_descendant_stopped, with_descendant
 from integration import fixture, run, RUNNER
 
 
@@ -164,8 +165,64 @@ def wait():
         assert [c["text"] for c in hub.completions.values()] == ["fast", "waited"]
 
 
+def enable_drain(hub):
+    path = hub.root / "runner.json"
+    config = json.loads(path.read_text())
+    config.setdefault("synthetic", {})["drain_on_stop"] = True
+    path.write_text(json.dumps(config))
+
+
+def stop_signals():
+    for drain, first, second in [
+        (False, signal.SIGINT, None),
+        (False, signal.SIGTERM, None),
+        (True, signal.SIGINT, None),
+        (True, signal.SIGTERM, signal.SIGTERM),
+        (True, signal.SIGTERM, signal.SIGINT),
+    ]:
+        with fixture(["wait"]) as hub:
+            if drain:
+                enable_drain(hub)
+            with_descendant(hub.root)
+            original = hub.handle
+            draining = threading.Event()
+            continued = threading.Event()
+
+            def handle(path, data, key):
+                if path == "attempts/a1/inputs" and draining.is_set():
+                    continued.set()
+                return original(path, data, key)
+
+            hub.handle = handle
+            with subprocess.Popen([RUNNER, "run"], **hub.options) as child:
+                try:
+                    # The provider records launch after its descendant holds
+                    # the lock, so a clean exit must release the entire group.
+                    deadline = time.monotonic() + 6
+                    while not (hub.root / "launches").exists():
+                        assert child.poll() is None and time.monotonic() < deadline
+                        time.sleep(0.01)
+                    child.send_signal(first)
+                    if second is not None:
+                        draining.set()
+                        assert continued.wait(4), "a draining turn stopped polling inputs"
+                        assert child.poll() is None
+                        child.send_signal(second)
+                    assert child.wait(timeout=3) == 0
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait()
+            assert_descendant_stopped(hub.root)
+            assert not hub.completions
+            with sqlite3.connect(hub.root / "runner.sqlite") as db:
+                assert db.execute("SELECT phase FROM attempts").fetchall() == [("running",)]
+
+
 def replay(draining):
     with fixture(["one"]) as hub:
+        if draining:
+            enable_drain(hub)
         original = hub.handle
         posts, grants = [], []
         first = threading.Event()
@@ -230,5 +287,6 @@ if __name__ == "__main__":
     wait()
     replay(False)
     replay(True)
+    stop_signals()
     input_recovery()
-    print("PASS capability rollback, lane claims, wait, lost replies, drain and input retry")
+    print("PASS capability rollback, lane claims, wait, lost replies, drain, stop signals and input retry")

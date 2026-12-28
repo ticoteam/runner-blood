@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import stat
 import subprocess
@@ -10,6 +11,24 @@ import tempfile
 import time
 
 from integration import fixture as hub_fixture
+
+
+def check_build_id(stamp):
+    """Recompute from the source tree without invoking the bootstrap script."""
+    assert len(stamp) == 16 and set(stamp) <= set("0123456789abcdef")
+    root = Path(__file__).resolve().parents[1]
+    names = ["package.blood", "ci/bootstrap.sh"]
+    for folder, _, files in os.walk(root / "src"):
+        names.extend((Path(folder) / name).relative_to(root).as_posix() for name in files)
+    chunks = []
+    for name in sorted(names):
+        data = (root / name).read_bytes()
+        if name == "src/main.blood":
+            declaration = f'priv const BUILD_ID: str = "{stamp}"'.encode()
+            assert data.count(declaration) == 1
+            data = data.replace(declaration, b'priv const BUILD_ID: str = "unstamped"')
+        chunks.extend([f"{name}\0{len(data)}\0".encode(), data])
+    assert hashlib.sha256(b"".join(chunks)).digest()[:8].hex() == stamp
 
 
 def hub_commands(binary):
@@ -110,8 +129,7 @@ def main(binary):
             return json.loads(run(*args, expected=expected))
 
         assert run("--release") == "dev\n"
-        stamp = run("--build-id").strip()
-        assert stamp == "unstamped" or (len(stamp) in (40, 64) and set(stamp) <= set("0123456789abcdef"))
+        check_build_id(run("--build-id").strip())
         assert run("--version").startswith("tico-runner 0.5.4")
         assert "--team TEAM" in run("adopt", "--help")
         assert "profile add NAME" in run("help", "profile", "add")

@@ -8,6 +8,31 @@ case "$RUNNER_OS-$RUNNER_ARCH" in
   macOS-ARM64) arch=macos-arm64; digest=d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566 ;;
   *) exit 1 ;;
 esac
+# Follow the pinned runner's length-delimited source digest over this
+# implementation's inputs. Normalize the stamp itself for repeated builds.
+python3 - <<'PY'
+from hashlib import sha256
+from pathlib import Path
+import re
+
+main = Path("src/main.blood")
+marker = b'priv const BUILD_ID: str = "unstamped"'
+canonical, count = re.subn(rb'(?m)^priv const BUILD_ID: str = "(?:unstamped|[0-9a-f]{16})"$',
+                           marker, main.read_bytes())
+if count != 1:
+    raise SystemExit("expected a single build ID declaration")
+paths = [Path("ci/bootstrap.sh"), Path("package.blood")]
+paths.extend(path for path in Path("src").rglob("*") if path.is_file())
+digest = sha256()
+for path in sorted(paths, key=Path.as_posix):
+    data = canonical if path == main else path.read_bytes()
+    digest.update(path.as_posix().encode() + b"\0")
+    digest.update(str(len(data)).encode() + b"\0")
+    digest.update(data)
+stamp = digest.hexdigest()[:16].encode()
+main.write_bytes(canonical.replace(marker, marker.replace(b"unstamped", stamp)))
+PY
+if [[ "${1:-}" == --stamp-only ]]; then exit 0; fi
 stamp() { python3 -c 'import time; print(time.monotonic_ns())'; }
 mkdir -p "$RUNNER_TEMP/compiler"
 cd "$RUNNER_TEMP/compiler"

@@ -12,7 +12,6 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
@@ -40,7 +39,9 @@ int32_t dev_darwin(void) {
 }
 
 static volatile sig_atomic_t stopping;
-static void stop(int sig) { (void)sig; stopping = 1; }
+/* First TERM permits a drain. INT and repeated TERM force the scheduler's
+ * normal exit path, which reaps process groups outside the signal handler. */
+static void stop(int sig) { stopping = sig == SIGTERM && !stopping ? 1 : 2; }
 int32_t dev_stopping(void) { return stopping; }
 
 static int local_file(const char *name) {
@@ -92,8 +93,13 @@ int32_t dev_guard(int32_t exclusive) {
         }
     }
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGTERM, stop);
-    signal(SIGINT, stop);
+    struct sigaction action = {0};
+    action.sa_handler = stop;
+    action.sa_flags = SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    sigaddset(&action.sa_mask, SIGTERM);
+    sigaddset(&action.sa_mask, SIGINT);
+    if (sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL)) return 0;
     return 1;
 }
 
@@ -263,17 +269,18 @@ int32_t dev_lease(struct child *c, const char *id, size_t n) {
 }
 
 static int checkout_dir(const char *path, size_t length) {
-    if (length >= PATH_MAX || (length && (length < 7 || memcmp(path, "tasks/", 6) ||
+    if (length >= PATH_MAX || (length && (length < 7 || (memcmp(path, "tasks/", 6) && memcmp(path, "repos/", 6)) ||
             path[length-1] == '/' || memchr(path, 0, length)))) return -1;
     int dir = open(".", O_DIRECTORY | O_CLOEXEC | O_RDONLY);
     if (!length || dir < 0) return dir;
+    int parts = !memcmp(path, "repos/", 6) ? 2 : 3;
     char buffer[PATH_MAX];
     memcpy(buffer, path, length);
     buffer[length] = 0;
     char *piece = buffer;
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < parts; ++i) {
         char *end = strchr(piece, '/');
-        if ((end != NULL) != (i < 2)) { close(dir); return -1; }
+        if ((end != NULL) != (i + 1 < parts)) { close(dir); return -1; }
         if (end) *end = 0;
         if (!*piece || !strcmp(piece, ".") || !strcmp(piece, "..")) { close(dir); return -1; }
         int next = openat(dir, piece, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY);

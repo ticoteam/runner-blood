@@ -1,0 +1,39 @@
+namespace runner
+
+// A resumed synthetic process has no access to provider-owned files. A confirmed
+// result in this runner is the only durable evidence of its starting balance.
+priv fn profile_identity(attempt: std.json.Value) -> str {
+    let name = source_profile(attempt)
+    let binding = empty_or(string(field(attempt, "profile"), "binding"), string(attempt, "profile_binding"))
+    let parts: Vec<str> = [name, binding, source_revision(attempt).encode()]
+    std.json.encode(parts)
+}
+
+priv fn cost_key(t: Turn, session: str) -> str {
+    if t.provider.harness != "claude-code" || ephemeral(t.attempt) || !identifier(session) { return "" }
+    let parts: Vec<str> = [t.bot.clone(), profile_identity(t.attempt), turn_checkout(t.attempt), session.clone()]
+    "claude-cost:${std.json.encode(parts)}"
+}
+
+priv fn load_cost(db: runner.storage.Db, mut t: Turn)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    let session = empty_or(t.provider.session_id, t.provider.fork_from)
+    let key = cost_key(t, session)
+    if key.is_empty() { return }
+    if db.repo_rules(key, .None)? is .Some(saved) {
+        let base = json(saved)
+        if (field(base, "amount").as_f64() ?? -1.0) >= 0.0 { t.provider.previous_usage = base }
+        // If a process dies before its next result, a later retry cannot
+        // assume the unobserved attempt spent nothing. A fork leaves its
+        // parent's counters untouched.
+        if t.provider.fork_from.is_empty() { let _ = db.repo_rules(key, .Some("null"))? }
+    }
+}
+
+priv fn save_cost(db: runner.storage.Db, t: Turn)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    if t.lease.lost || !t.provider.confirmed || t.outcome != "completed" { return }
+    let key = cost_key(t, t.provider.session_id)
+    if key.is_empty() { return }
+    let _ = db.repo_rules(key, .Some(t.provider.previous_usage.encode()))?
+}

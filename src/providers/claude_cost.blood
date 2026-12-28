@@ -17,7 +17,23 @@ priv fn cost_snapshot(result: std.json.Value) -> std.json.Value {
     let snapshot = std.json.object()
     snapshot.push("amount", cost)
     let rows = value(result, "modelUsage")
-    if rows.is_object() { snapshot.push("models", rows) }
+    if rows is .Object { keys, values } {
+        if keys.len() > 256 { return .Null }
+        let models = std.json.object()
+        for i in 0..keys.len() {
+            if keys[i].len() > 256 || !values[i].is_object() { return .Null }
+            let row = std.json.object()
+            for label in ["inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "outputTokens"] {
+                let n = value(values[i], label)
+                if !n.is_null() {
+                    if (n.as_i64() ?? -1) < 0 { return .Null }
+                    row.push(label, n)
+                }
+            }
+            models.push(keys[i].clone(), row.finish())
+        }
+        snapshot.push("models", models.finish())
+    }
     snapshot.finish()
 }
 
