@@ -46,6 +46,9 @@ priv fn claude_send(mut s: Session, mut b: Batch, text: str, follow: bool) {
 }
 
 priv fn claude_start(mut s: Session, mut b: Batch) {
+    if s.session_id.is_empty() && s.fork_from.is_empty() {
+        s.previous_usage = std.json.Value.parse(r#"{"amount":0}"#) ?? .Null
+    }
     let fields = ",\"state\":\"active\",\"tool_events\":true"
     if s.mode != "legacy" {
         if s.warm { fields.push(",\"warm\":true") }
@@ -227,7 +230,7 @@ priv fn claude_message(mut s: Session, mut b: Batch, m: std.json.Value, parent: 
 }
 
 priv fn claude_finish(mut s: Session, mut b: Batch, result: std.json.Value) {
-    account(mut s.state.usage, result)
+    claude_settle(mut s, result)
     let failed = flag(result, "is_error") || field(result, "subtype").starts_with("error")
     if !failed && !s.interrupted {
         for call in s.state.calls {

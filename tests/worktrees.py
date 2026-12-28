@@ -121,18 +121,23 @@ def interrupted_move(root):
     assert not tree.exists() and (parked / "draft").read_text() == "kept"
     proof.write_text(json.dumps(marker))
     assert invoke(root, "cleanup")["state"] == "retired"
-    for replacement in ("file", "link", "directory"):
+    for replacement in ("file", "link", "directory", "checkout"):
         if replacement == "file":
             tree.write_text("unrelated")
         elif replacement == "link":
             tree.symlink_to("unrelated")
         else:
             tree.mkdir()
+            if replacement == "checkout":
+                git(tree, "init", "--quiet", "--template=", "--initial-branch=unrelated")
         identity = tree.lstat().st_ino
         invoke(root, "restore", refused=True)
         assert tree.lstat().st_ino == identity and (parked / "draft").read_text() == "kept"
         assert json.loads(proof.read_text())["state"] == "retired"
-        if replacement == "directory":
+        if replacement == "checkout":
+            assert git(tree, "symbolic-ref", "--short", "HEAD") == "unrelated"
+            tree.rename(root / "saved-unrelated")
+        elif replacement == "directory":
             tree.rmdir()
         else:
             tree.unlink()

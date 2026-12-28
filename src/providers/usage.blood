@@ -10,6 +10,7 @@ pub struct Usage {
     pub unsplit: bool = false,
     pub price: f64 = 0.0,
     pub has_price: bool = false,
+    pub unknown_price: bool = false,
     pub requests: Vec<Request> = [],
     pub settled: u64 = 0,
 }
@@ -62,11 +63,6 @@ priv fn account(mut meter: Usage, result: std.json.Value) {
         meter.hour += count(details, "ephemeral_1h_input_tokens")
         meter.has_hour = true
     } else if write > 0 { meter.unsplit = true }
-    if value(result, "total_cost_usd").as_f64() is .Some(cost) {
-        meter.price = cost
-        meter.has_price = true
-    }
-    if usage.is_object() { meter.settled = meter.requests.len() }
 }
 
 priv fn claude_tokens(mut s: Session, mut b: Batch) {
@@ -88,7 +84,7 @@ priv fn claude_tokens(mut s: Session, mut b: Batch) {
     if meter.input + meter.output == 0 { return }
     meter.settled = meter.requests.len()
     s.state.usage = meter.clone()
-    let cost = if meter.has_price { std.json.encode(meter.price) } else { "null" }
+    let cost = if meter.has_price && !meter.unknown_price { std.json.encode(meter.price) } else { "null" }
     let detail = if meter.has_hour && !meter.unsplit { ",\"cache_write_1h\":${meter.hour}" } else { "" }
     let usage = "{\"input\":${meter.input},\"cached\":${meter.read},\"cache_write\":${meter.write},\"output\":${meter.output},\"requests\":${std.json.encode(requests)}$detail}"
     emit(s, mut b, "tokens", ",\"input\":${meter.input},\"output\":${meter.output},\"total\":${meter.input + meter.output},\"cost_usd\":$cost,\"usage\":$usage")

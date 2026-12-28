@@ -524,3 +524,28 @@ test "Antigravity handles missing sign-in separately from a Google network outag
     let network = receive(mut baseline, r#"{"id":1,"error":{"code":-32000,"message":"Authentication required","data":{"detail":"dial tcp: oauth lookup, no such host"}}}"#)
     assert network.events[0].contains("network error") && !network.events[0].contains("permission_error")
 }
+
+test "Claude charges only growth from a known start and counts implicit compaction work" {
+    let base = std.json.Value.parse(r#"{"totalCostUSD":2.0,"modelUsage":{"model":{"inputTokens":10,"cacheReadInputTokens":7,"cacheCreationInputTokens":4,"outputTokens":2}}}"#)?
+    let after = r#"{"type":"result","usage":{"input_tokens":0,"output_tokens":0},"total_cost_usd":2.25,"modelUsage":{"model":{"inputTokens":13,"cacheReadInputTokens":8,"cacheCreationInputTokens":6,"outputTokens":6}}}"#
+    for fork in [false, true] {
+        let s = Session { harness: "claude", previous_usage: cost_snapshot(base) }
+        if fork { s.fork_from = "old" } else { s.session_id = "old" }
+        let _ = start(mut s, "/compact")
+        let result = receive(mut s, after)
+        let billed = std.json.Value.parse(result.events[0])?
+        assert (value(billed, "cost_usd").as_f64() ?? 0.0) == 0.25
+        assert count(billed, "input") == 6 && count(billed, "output") == 4
+        let usage = value(billed, "usage")
+        assert count(usage, "cached") == 1 && count(usage, "cache_write") == 2
+        assert value(usage, "cache_write_1h").is_null()
+    }
+    let resumed = Session { harness: "claude", session_id: "saved" }
+    let _ = start(mut resumed, "turn")
+    let unknown = receive(mut resumed, r#"{"type":"result","total_cost_usd":99.0,"usage":{"input_tokens":3,"output_tokens":4}}"#)
+    assert unknown.events[0].contains(r#""cost_usd":null"#)
+    let before = cost_snapshot(base)
+    let reduced = cost_snapshot(std.json.Value.parse(r#"{"totalCostUSD":2.5,"modelUsage":{"model":{"inputTokens":9}}}"#)?)
+    assert spent_between(before, reduced, 0).is_none()
+    assert spent_between(before, before, 10).is_none()
+}

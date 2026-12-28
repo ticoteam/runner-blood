@@ -19,9 +19,11 @@ Relay calls consume chunk lengths and a synthetic status. They cannot receive or
 
 Run `python3 tests/services.py <binary>` on the hosted worker. See the centralized run records for actual outcomes and failures.
 
-## CDP framing and synthetic screen sessions
+## Per-bot MCP selection
 
 The `perbot` operation combines declared MCP tools with the run's grants. `held` contains symbolic variable names available for this run. The resolver checks authorization and transport support before deduplicating URL and variable pairs. If another declaration passes for the same pair, it suppresses the duplicate omission. The per-bot service test covers missing grants, unsupported transports and grants absent from the original declaration. This models selection only. No credentials are resolved and no MCP request is sent.
+
+## CDP framing and synthetic screen sessions
 
 The `cdp` operation has in-memory `call`, `bytes` and `close` verbs. Each call retains its wire ID for up to 120 seconds. The parser accepts NUL-separated fragments, delivers a known reply only once, skips events and unknown IDs, and drops a waiter on simulated send failure. At most 64 calls and one MiB of incomplete frame data are held. Methods are limited to two read requests and navigation to the two fixture pages. This is a bounded framing test without a browser transport.
 
