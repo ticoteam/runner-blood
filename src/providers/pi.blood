@@ -1,5 +1,9 @@
 namespace runner.providers;
 
+priv fn pi_effort(effort: str) -> str {
+    match lower(effort.trim()) { "high" => "high", "xhigh" | "max" => "max", _ => "low" }
+}
+
 priv fn pi_args(s: Session) -> Vec<str> {
     let model: str = match s.model {
         "" | "default" | "deepseek-v4.1-flash" => "deepseek/deepseek-v4.1-flash",
@@ -11,7 +15,7 @@ priv fn pi_args(s: Session) -> Vec<str> {
         "minimax-m3.1-flash" => "minimax/minimax-m3.1-flash",
         _ => s.model.clone(),
     }
-    let effort: str = match lower(s.effort.trim()) { "high" => "high", "xhigh" | "max" => "max", _ => "low" }
+    let effort = pi_effort(s.effort)
     let service = if model.starts_with("tico-") { "tico" } else { "openrouter" }
     ["--mode", "rpc", "--provider", service, "--model", model, "--thinking", effort,
         "--tools", "read,bash,edit,write,grep,find,ls,tool_search",
@@ -19,6 +23,11 @@ priv fn pi_args(s: Session) -> Vec<str> {
 }
 
 priv fn pi_prompt(mut s: Session, mut b: Batch, text: str) {
+    let level = pi_effort(s.effort)
+    if !s.pi_thinking.is_empty() && level != s.pi_thinking {
+        b.frames.push("{\"type\":\"set_thinking_level\",\"level\":${q(level)}}")
+    }
+    s.pi_thinking = level
     s.serial += 1
     s.pending = s.serial
     s.deadline = s.now_ms + 120000

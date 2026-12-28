@@ -11,6 +11,7 @@ flags = sys.argv[2:]
 session = "56902169-0455-4859-9238-000000000012"
 replacement = "56902169-0455-4859-9238-000000000013"
 inputs = set()
+thinking = flags[flags.index("--thinking") + 1] if "--thinking" in flags else None
 
 
 def emit(**fields):
@@ -248,8 +249,24 @@ def acp(frame):
 
 
 def pi(frame):
+    global thinking
+    if frame["type"] == "set_thinking_level":
+        assert thinking == "high" and frame == {"type": "set_thinking_level", "level": "max"}
+        thinking = frame["level"]
+        observe("changed")
+        return
     assert frame["type"] == "prompt"
     word = frame["message"]
+    if word.startswith("thinking-"):
+        assert flags[flags.index("--session-id") + 1] == "local-a1"
+        assert thinking == ("high" if word == "thinking-1" else "max")
+        if word == "thinking-4":
+            assert flags[flags.index("--model") + 1] == "qwen/qwen3-coder"
+        observe(word)
+        emit(type="response", id=frame["id"], success=True, command="prompt")
+        emit(type="message_end", message={"role": "assistant", "content": word, "stopReason": "stop"})
+        emit(type="agent_settled")
+        return
     observe("primary")
     emit(type="response", id=frame["id"], success=True, command="prompt")
     if "after tool" in word:

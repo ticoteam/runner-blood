@@ -292,6 +292,31 @@ def late_command():
 late_command()
 
 
+def pi_effort():
+    with integration.fixture([f"thinking-{i}" for i in range(1, 5)], mode="resume") as hub:
+        settings = {}
+        for i in range(1, 5):
+            config = {"harness": "pi", "reasoning_effort": "high" if i == 1 else "xhigh"}
+            if i == 4:
+                config["model"] = "qwen/qwen3-coder"
+            entry = {"config": config}
+            if i >= 3:
+                entry["fixture_grants"] = [{"env": "FIXTURE_SETTING", "source": "synthetic", "revision": 1}]
+            settings[f"a{i}"] = entry
+        claim_sequence(hub, "pi", settings)
+        integration.run(hub)
+        assert [hub.completions[f"a{i}"]["text"] for i in range(1, 5)] == [f"thinking-{i}" for i in range(1, 5)]
+        lines = [line.split() for line in (hub.root / "synthetic-process-events").read_text().splitlines()]
+        assert [event for _, event in lines] == [
+            "spawn", "thinking-1", "changed", "thinking-2", "spawn", "thinking-3", "spawn", "thinking-4",
+        ]
+        assert lines[1][0] == lines[3][0]
+        print("PASS Pi in-place effort change and fresh process after grant or model change", flush=True)
+
+
+pi_effort()
+
+
 def fork_session(harness):
     with integration.fixture(["parent"]) as hub:
         settings = {

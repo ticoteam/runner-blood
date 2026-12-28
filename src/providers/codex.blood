@@ -264,7 +264,12 @@ priv fn codex_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
         if !s.confirmed { confirm(mut s, mut b, thread) }
         return
     }
-    if !child && !tid.is_empty() && !s.turn_id.is_empty() && tid != s.turn_id { return }
+    if !child && !tid.is_empty() && !s.turn_id.is_empty() && tid != s.turn_id {
+        if method == "item/completed" && thread == s.thread_id {
+            let _ = finish_earlier_command(mut s, tid, value(p, "item"))
+        }
+        return
+    }
     let entry = value(p, "item")
     let kind = field(entry, "type")
     if !child && ((method == "item/started" && kind != "userMessage" && kind != "subAgentActivity" && kind != "contextCompaction") ||

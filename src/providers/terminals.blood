@@ -17,6 +17,41 @@ pub struct Settlement {
     pub deadline: u64 = 0
 }
 
+priv fn finish_earlier_command(mut s: Session, turn: str, entry: std.json.Value) -> bool {
+    if field(entry, "type") != "commandExecution" { return false }
+    let id = field(entry, "id")
+    for i in 0..s.commands.len() {
+        if s.commands[i].turn == turn && s.commands[i].id == id {
+            let _ = s.commands.try_remove(i)
+            return true
+        }
+    }
+    false
+}
+
+// The final read can contain notices following turn/completed. They still
+// belong to this process. Never open a new turn merely because it spoke.
+priv fn codex_idle(mut s: Session, mut b: Batch, line: std.json.Value) {
+    if !value(line, "id").is_null() { return }
+    let params = value(line, "params")
+    let thread = field(params, "threadId")
+    if !thread.is_empty() && thread != s.thread_id { return }
+    match field(line, "method") {
+        "item/completed" => {
+            let entry = value(params, "item")
+            let turn = field(params, "turnId")
+            if thread == s.thread_id && finish_earlier_command(mut s, turn, entry) && turn == s.turn_id {
+                codex_item(mut s, mut b, entry, true, "")
+            }
+        },
+        "thread/status/changed" | "account/rateLimits/updated" | "thread/goal/updated" | "thread/goal/cleared" => {
+            codex_frame(mut s, mut b, line)
+        },
+        "turn/started" => { s.state.unattributed = true },
+        _ => {},
+    }
+}
+
 priv fn note_command(mut s: Session, entry: std.json.Value, done: bool) {
     let id = field(entry, "id")
     if id.is_empty() { return }
@@ -123,6 +158,18 @@ test "a command without a process cannot claim another command's terminal" {
     assert end.events.len() == 2 && end.events[0].contains("unknown") && end.events[0].contains("interrupted")
     assert end.events[1].contains("turn_completed") && !s.active
     assert s.commands.len() == 1 && s.commands[0].id == "named" && can_park(s)
+    let late = r#"{"method":"item/completed","params":{"threadId":"t","turnId":"u","item":{"type":"commandExecution","id":"named","status":"completed"}}}"#
+    let later = s.clone()
+    later.warm = true
+    later.turn_id = "next"
+    let _ = start(mut later, "new")
+    let earlier = receive(mut later, late)
+    assert earlier.events.is_empty() && later.commands.is_empty()
+    let last = receive(mut s, late)
+    assert last.events.len() == 1 && s.commands.is_empty()
+    assert receive(mut s, late).events.is_empty()
+    let idle = receive(mut s, r#"{"method":"thread/status/changed","params":{"threadId":"t","status":{"type":"idle"}}}"#)
+    assert idle.events[0].contains("idle") && !s.active
 }
 
 test "a final command notification can race the terminal list and an error waits for reconciliation" {

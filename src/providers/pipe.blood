@@ -95,3 +95,19 @@ pub fn pipe_replay() -> bool needs { std.sys.Stdio } {
         chunk.clear()
     }
 }
+
+test "interactive replay accepts no expectations and cannot finish an active turn" {
+    let peer = PipeReplay {}
+    let spec = std.json.Value.parse(r#"{"dir":"start","spec":{"harness":"codex","turns":[{"prompt":"fixture","actions":[]}]}}"#) ?? .Null
+    let spawn = std.json.Value.parse(r#"{"dir":"spawn"}"#) ?? .Null
+    let ending = std.json.Value.parse(r#"{"dir":"end"}"#) ?? .Null
+    let rejected = std.json.Value.parse(r#"{"dir":"out"}"#) ?? .Null
+    assert pipe_step(mut peer, spawn).is_empty()
+    assert !pipe_step(mut peer, spec).is_empty()
+    let response = std.json.Value.parse(pipe_step(mut peer, spawn)) ?? .Null
+    assert flag(response, "active") && count(response, "process") == 1
+    assert value(response, "writes").len() > 0
+    assert pipe_step(mut peer, rejected).is_empty()
+    assert pipe_step(mut peer, spawn).is_empty()
+    assert pipe_step(mut peer, ending).is_empty()
+}

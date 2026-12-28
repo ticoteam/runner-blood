@@ -10,6 +10,7 @@ pub struct Session {
     pub cwd: str = ".",
     pub model: str = "",
     pub effort: str = "",
+    pub pi_thinking: str = "",
     pub home: str = ".",
     pub skills: str = "",
     pub accepts_folders: bool = false,
@@ -336,6 +337,10 @@ pub fn receive(mut s: Session, line: str) -> Batch {
     let b = Batch {}
     if !s.active {
         if s.resident && claude(s) { s.state.unattributed = true }
+        if s.harness == "codex" && s.confirmed {
+            let late = std.json.Value.parse(line) ?? .Null
+            codex_idle(mut s, mut b, late)
+        }
         return b
     }
     let m = std.json.Value.parse(line) ?? .Null

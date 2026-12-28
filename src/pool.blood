@@ -35,8 +35,10 @@ priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs {
         !burst_turn(t.attempt) && string(meeting(t.attempt), "voice_call").is_empty() &&
         !flag(t.attempt, "attempt_credential_required") && field(t.attempt, "paid_by").is_null() &&
         !field(t.attempt, "model_exit").is_object()
+    // Pi applies reasoning changes over RPC before its next prompt.
+    let effort = if t.provider.harness == "pi" { "" } else { t.provider.effort.clone() }
     let parts: Vec<str> = [turn_checkout(t.attempt), settings.clone(), t.bot.clone(), t.conversation.clone(),
-        t.provider.harness.clone(), t.provider.model.clone(), t.provider.effort.clone(), t.provider.skills.clone(),
+        t.provider.harness.clone(), t.provider.model.clone(), effort, t.provider.skills.clone(),
         profile_identity(t.attempt), std.json.encode(t.provider.resident)]
     let fingerprint = std.json.encode(parts)
     let host = runner.lifecycle.acquire(mut pool.keeper, t.provider.thread_id, t.id, fingerprint, at_ms, true)
@@ -49,7 +51,9 @@ priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs {
                 if (!saved.session.resident || Local.alone(saved.child) == 1) &&
                     Local.read(saved.child, mut probe.slice_mut(0, 1)) == 0 && Local.lease(saved.child, t.id) == 0 {
                     t.child = .Some(saved.child)
+                    let requested = t.provider.effort.clone()
                     t.provider = saved.session.clone()
+                    t.provider.effort = requested
                     if t.provider.resident { t.provider.thread_id = t.provider.session_id.clone() }
                     t.provider.turn_id = t.id.clone()
                     t.provider.now_ms = at_ms
