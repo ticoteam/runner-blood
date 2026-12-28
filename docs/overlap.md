@@ -33,3 +33,54 @@ Time to barrier includes starting the runner and reaching the final prompt. The 
 Run [tests/overlap.py](../tests/overlap.py) on the trusted hosted worker with the optimized executable and each of 1, 10 and 30. Each trial uses a fresh temporary database. Machine capacity and the server limit match the requested load. Separate bot identities and human-origin synthetic prompts use the ordinary managed reservation and start paths. The fake provider acknowledges its prompt and blocks on a common release file. Before and after sampling, the exact set of distinct marker PIDs must equal the runner's direct children and the read-only updater query must return the requested count.
 
 After release, each child produces three identifiable text deltas and one answer. Each attempt must be claimed, started and completed exactly once, with eight events observed per attempt in this series. The test compares every sequence, kind and payload with the durable database, including the final acknowledgement and receipt. It checks the three deltas and the expected reply independently. The five rounds at 30 turns each delivered 240 events. The work is deliberately short. These Python peer sizes and launch costs cannot predict those of a vendor CLI or model workload.
+
+## Second cohort with shared renewal transport
+
+[Run 52313172312](https://github.com/ticoteam/runner-blood/actions/runs/52313172312)
+at `2ccbb85` used the runner source from [verified 0c21067](https://github.com/ticoteam/runner-blood/actions/runs/52311856027).
+Only the sampling script changed between those two revisions. The worker
+was an Intel Xeon 6975P-C on Ubuntu 24.04 x64. Blood 0.0.25 produced a
+4,136,416-byte optimized binary. Relative to the first cohort, both the
+CPU model and several parts of the runner changed, including the shared
+HTTP timer, append batching, provider handling and reporting. These numbers
+measure that combined revision. They do not isolate the cost of the timer.
+
+All 15 trials passed the same barrier and event checks. Across 205 distinct
+starts and completions, 1,640 events matched exactly. The 30-child runner
+median RSS rose by 2,912 KiB and median PSS rose by 2,937 KiB. All cells
+give median (minimum–maximum), five fresh processes per load.
+
+| Children | Runner RSS KiB | Child RSS sum KiB | Hub and driver RSS KiB |
+|---:|---:|---:|---:|
+| 1 | 18376 (18328–18436) | 10980 (10960–11012) | 23084 (23056–23100) |
+| 10 | 18512 (18436–18668) | 109828 (109732–109888) | 23056 (22576–23196) |
+| 30 | 20892 (20732–20964) | 329556 (329476–329688) | 23824 (22640–24108) |
+
+| Children | Runner PSS KiB | Child PSS sum KiB | Hub and driver PSS KiB |
+|---:|---:|---:|---:|
+| 1 | 10410 (10375–10456) | 5610 (5603–5615) | 13572 (13545–13601) |
+| 10 | 10604 (10527–10664) | 48633 (48629–48650) | 12916 (12436–13031) |
+| 30 | 12886 (12760–12916) | 139643 (139623–139654) | 13439 (12254–13728) |
+
+| Children | Runner CPU s | Child CPU sum s | Hub and driver CPU s | Runner tree CPU s |
+|---:|---:|---:|---:|---:|
+| 1 | 0.000 (0.000–0.000) | 0.010 (0.000–0.010) | 0.010 (0.009–0.010) | 0.028 (0.028–0.029) |
+| 10 | 0.040 (0.040–0.040) | 0.170 (0.160–0.170) | 0.034 (0.034–0.036) | 0.229 (0.220–0.232) |
+| 30 | 0.130 (0.130–0.140) | 0.560 (0.550–0.570) | 0.097 (0.095–0.107) | 0.710 (0.699–0.717) |
+
+The driver used Linux waitid with WNOWAIT to read the exited runner's
+user, system and reaped child counters before reaping it. These include
+all runner threads. Each of four counters has a 10 ms tick. The zero
+runner reading at one child means **below counter resolution**. The
+more precise RUSAGE_CHILDREN total includes the runner and descendants.
+The trial fails if the difference exceeds four ticks. Hub CPU uses
+RUSAGE_SELF from spawn through exit, including polling and sampling,
+excluding the later database comparisons. [Whole phases](evidence/overlap2/resources.jsonl)
+include that validation. [Raw trials](evidence/overlap2/) retain the
+individual tick counts, process memory, exits and timings.
+
+| Children | Ready ms | Sampling ms | Wall s | Runner tree mean cores | Counter difference s |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 30.839 (30.812–31.127) | 0.538 (0.443–0.566) | 0.449 (0.448–0.453) | 0.063 (0.063–0.065) | 0.018 (0.018–0.029) |
+| 10 | 99.232 (95.236–105.073) | 1.257 (1.204–1.385) | 0.547 (0.542–0.555) | 0.421 (0.397–0.424) | 0.020 (0.019–0.024) |
+| 30 | 244.043 (238.986–251.068) | 3.616 (3.246–3.694) | 0.757 (0.741–1.741) | 0.924 (0.411–0.958) | 0.017 (0.010–0.021) |

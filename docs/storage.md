@@ -61,3 +61,64 @@ The loopback study uses Python threads and a shared mutex. Their scheduling can 
 [Hosted macOS 15 job 161746128555](https://github.com/ticoteam/runner-blood/actions/runs/52300564250/job/161746128555) observed both WAL sidecars with system SQLite after closing the Blood writer. The pinned read-only updater query with Python SQLite 3.43.2 and 3.55.0 saw one active attempt after a clean close and zero after recovery and successful completion. On a separate checkpoint-only control copy missing both sidecars, 3.43.2 raised OperationalError and 3.55.0 succeeded. No sidecars were removed from any runner database.
 
 The original observation depended on system defaults. Starting at e761000 the macOS binding explicitly requests SQLITE_FCNTL_PERSIST_WAL on the writer and the platform test checks for both sidecars before the first read. Do not treat an isolated copy of the database file as a supported backup or transfer mechanism. [The platform fixture](../tests/closed_wal.py) keeps the external reader limitation visible.
+
+### Renewals during output and settlement
+
+The pinned [lease module](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/lease.rs)
+describes a loss of finished results after renewal stalled. Three separate
+[settlement tests](../tests/settlement.py) distinguish the paths.
+
+* `final_lease` delays event uploads after output ends. One attempt renews successfully and one loses its lease. The rejected attempt becomes historical.
+* `pending_completion_lease` holds the completion unaccepted after receiving all events. It requires a renewal while a request is open, compares every raw request body and key, accepts once and observes another eleven seconds. Earlier requests time out before acceptance. The stored-response-loss cases remain separate.
+* `contended_append_lease` waits for an actual fake CLI child, locks its SQLite database seven seconds after claim, then has that child flush a new delta. At renewal the hub probes the lock with a second writer, checks the running phase and checks that no delta has committed. The test then releases the lock and compares wire, hub and disk rows plus the exact completion.
+
+The [paired control](https://github.com/ticoteam/runner-blood/actions/runs/52308645967)
+built the clean `e56ab38` source and changed only its scheduler to the
+`d330d8a` version. Both binaries ran the same test on one hosted x64 worker.
+
+| Scheduler | POSTs | Renewal after preceding POST, seconds | Accepted | Result |
+| --- | ---: | ---: | ---: | --- |
+| Before | 5 | 1.9996 | 1 | Renewal after client timeout required an additional POST |
+| After | 4 | 0.9752 | 1 | Renewal during the open request, no additional POST or renewal |
+
+The client clock starts before server ingress. The hub declines requests
+older than 1.8 s to avoid accepting a response near the client's 2 s timeout.
+The first [control run](https://github.com/ticoteam/runner-blood/actions/runs/52308298544)
+used 2 s on both clocks and failed a count assertion on the original scheduler.
+Only the second run reached the intended negative assertion. This control
+measures correctness separately from paced upload performance.
+
+From `9769b55`, Blood arms one request per live lease in advance and
+interprets its response before scheduling the next. A shared native worker
+uses monotonic deadlines and the same loopback-only libcurl transport.
+Cancellation removes the transfer under the worker lock. The native worker
+does not own a database connection or parse protocol payloads. The timer
+covers one due renewal while Blood is blocked. Stalls spanning multiple
+intervals can still postpone subsequent renewals or processing a stop.
+If thread creation fails the scheduler uses its ordinary HTTP polling path.
+The frozen process memory measurements precede this worker.
+
+The [single-interval verification](https://github.com/ticoteam/runner-blood/actions/runs/52310531776)
+at `72b9d19` observed 3.253 s under lock, renewal at 10.002 s from claim,
+delivery 90 ms after unlock, one delta in each of the POST, hub and
+SQLite, five equal event rows and one accepted result.
+
+The next revision `0c21067` addresses the multiple-interval gap. It allows
+the transport to continue through the previous lease deadline. Only Blood
+can extend that deadline after interpreting replies. Each scheduled POST
+gets a fresh key. The worker retains replies in order and cancels further
+sends on permanent HTTP refusal. A stalled scheduler can still postpone
+processing stop messages, and a stall beyond the previously established
+deadline cannot rely on indefinite background renewal. The extended test
+uses a 20 s SQLite writer timeout on a disposable fixture only. It holds
+one transaction across the 10 and 20 second marks and checks both renewals
+before releasing the writer. The ordinary 10 s timeout remains covered.
+
+At `0c21067` the [debug job](https://github.com/ticoteam/runner-blood/actions/runs/52311856027)
+and [three optimized workers](https://github.com/ticoteam/runner-blood/actions/runs/52311855871)
+passed. On optimized Linux x64 the lock lasted 13.252 s. Renewals arrived
+10.002 and 20.002 s after claim. The queued delta arrived 4 ms after
+unlock, once each in the POST, the hub and the database. Five durable
+events matched and one result was accepted. The debug worker observed
+99 ms from unlock to delivery. The [process study](overlap.md) includes
+a second cohort with this shared worker.

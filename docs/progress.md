@@ -357,3 +357,43 @@ recovery and native goals. At 13:46 UTC the aggregate goal meter showed
 6,093,380 tokens and 9,149 seconds elapsed. The sessions overlap. Their
 cache breakdown and billing are still unknown here. The pinned baseline
 and frozen performance cohorts have not changed.
+
+### 2026-12-28 UTC · Settlement, process contention and compatibility
+
+| Push UTC | Revision and hosted evidence | Observation |
+| --- | --- | --- |
+| 13:41–13:46 | [051fe8c](https://github.com/ticoteam/runner-blood/actions/runs/52307144695), [e56ab38](https://github.com/ticoteam/runner-blood/actions/runs/52307478560), [d330d8a](https://github.com/ticoteam/runner-blood/actions/runs/52307938752) | All three verification jobs passed. The latter also verifies terminal and transient PATCH responses and post-output renewal. |
+| 13:48 | [af9a8f5](https://github.com/ticoteam/runner-blood/actions/runs/52308298544) | First control inconclusive on the earlier scheduler. The deadline measured at ingress can trail the client clock. A count assertion failed before checking renewal. |
+| 13:48–13:49 | [d6e5b17](https://github.com/ticoteam/runner-blood/actions/runs/52308356916), [32a209d](https://github.com/ticoteam/runner-blood/actions/runs/52308444371) | Passed goal revision and fallback tests and the scope and group lifetime projections. These exercise synthetic process state without changing machine privileges. |
+| 13:49–13:52 | [27e5d40](https://github.com/ticoteam/runner-blood/actions/runs/52308517244), [bef4720](https://github.com/ticoteam/runner-blood/actions/runs/52308767605), [393104e](https://github.com/ticoteam/runner-blood/actions/runs/52309063160) | Two compile failures in legacy checkout validation. Blood requires explicit JSON string variants. Parsing counts raises a typed error. Caught it as a refusal. The third run passed. About three minutes between first and corrective pushes. |
+| 13:50 | [9f7e311](https://github.com/ticoteam/runner-blood/actions/runs/52308645967) | Paired control passed with the hub rejecting deadline-edge replies. [Before and after](storage.md) isolates one scheduler change. |
+| 13:54 | [2ab372b](https://github.com/ticoteam/runner-blood/actions/runs/52309288310), [ac07a45](https://github.com/ticoteam/runner-blood/actions/runs/52309377160) | Both passed shared x64 verification. The [platform run](https://github.com/ticoteam/runner-blood/actions/runs/52309377163) failed on macOS. A goal check could overtake child startup. Made the test hub wait for the actual active state before sending the refusal. |
+| 13:56 | [3f0b756](https://github.com/ticoteam/runner-blood/actions/runs/52309762988) | Pinned 0.6.458 accepted 34 of 38 offers, with four retries on an unspecified list error and one on indexed errors. The current hub accepted all 38. Rechecked from the next SSE-triggered heartbeat. |
+| 13:59 | [c7efcad](https://github.com/ticoteam/runner-blood/actions/runs/52310220907) | Passed repeated Antigravity pressure after a tool call and strict Claude identity checks. |
+| 14:00 | [9769b55](https://github.com/ticoteam/runner-blood/actions/runs/52310312606), [platforms](https://github.com/ticoteam/runner-blood/actions/runs/52310312701) | Shared timer sent a renewal under SQLite contention. Verification and both ARM jobs passed. Optimized Linux x64 passed contention then failed the 125 ms retry bound at 960.791 and 130.557 ms. |
+| 14:00–14:01 | [4d8e04b](https://github.com/ticoteam/runner-blood/actions/runs/52310386123), [72b9d19](https://github.com/ticoteam/runner-blood/actions/runs/52310531776) and [platforms](https://github.com/ticoteam/runner-blood/actions/runs/52310531777) | Three missing-field checks used Option on throwing APIs. Changed them to explicit error handling. Verification and all three optimized workers passed. The x64 retry gaps here were 293.029 and 171.869 ms without the later batching change. |
+| 14:03–14:05 | [ceda96f](https://github.com/ticoteam/runner-blood/actions/runs/52310785005), [209b051](https://github.com/ticoteam/runner-blood/actions/runs/52310911766), [76d744f](https://github.com/ticoteam/runner-blood/actions/runs/52311151350) | Cooldown text searches can fail, and borrowed slices of two local strings could escape. The compiler pointed to the lender and consumer. Copied the slices. Also grouped adjacent deltas already available in one read into transactions of up to 32 rows to reduce synchronous work between upload polls. Kept the original timing threshold. The effect on the earlier outlier is unproven. |
+| 14:09 | [0c21067](https://github.com/ticoteam/runner-blood/actions/runs/52311856027) | Added two real renewals during one SQLite write stall. The fixture changes the writer timeout on its own connections. The default stays at ten seconds. |
+
+The provider pass ran 13:29:34–14:03:08 (2,014 s). Worktree follow-up
+took 1,016 s. The isolation, service and contention passes took 443, 454
+and 160 seconds respectively. These intervals overlap. The goal meter at
+14:09 UTC recorded 6,855,517 tokens over 10,527 seconds. No price or
+per-session cache attribution is available from this meter.
+
+### 2026-12-28 UTC · Lease, process and compatibility iteration
+
+| UTC | Revision and workflow | Finding and action |
+|---|---|---|
+| 14:13–14:16 | [0c21067 platforms](https://github.com/ticoteam/runner-blood/actions/runs/52311855871), [control](https://github.com/ticoteam/runner-blood/actions/runs/52311855901), [verification](https://github.com/ticoteam/runner-blood/actions/runs/52311856027) | All green. Two renewals under one 13.252 s lock. Optimized x64 retries took 130.878 and 131.166 ms at the 125 ms setting. The [ledger](evidence/reference-summary.md) links 413 direct assertions and retains 1,148 partial test declarations. |
+| 14:16–14:18 | [2ccbb85](https://github.com/ticoteam/runner-blood/actions/runs/52313172312) | [Second overlap cohort](overlap.md) passed 15 trials on Intel with the same runner source. At 30 children the median runner RSS was 20,892 KiB. Preserved all earlier AMD results. The tick counters cannot resolve one-child runner CPU. |
+| 14:16–14:18 | [06d91c7](https://github.com/ticoteam/runner-blood/actions/runs/52313195463), [aacb1cd](https://github.com/ticoteam/runner-blood/actions/runs/52313340134) | New doctor, diagnostic, Pi and ACP cases. Blood JSON buffers require indexing. After that correction, check passed but the debug linker could not resolve a test helper from an ordinary source file. Moved the test to its helper's test module. |
+| 14:18–14:19 | [5cb9ae6](https://github.com/ticoteam/runner-blood/actions/runs/52313537539), [0c512b4](https://github.com/ticoteam/runner-blood/actions/runs/52313701648) | Grouped command wakes, restored redaction, reminders and abandoned jobs. The first build rejected a moved directory string and two log views. Owned the values at their use sites. |
+| 14:20–14:21 | [ba463ba](https://github.com/ticoteam/runner-blood/actions/runs/52313990151), [16f6fce](https://github.com/ticoteam/runner-blood/actions/runs/52314147252) | Combined refusal audit exposed a persistent capacity clamp and refusal of unrelated fields. Added a real local Git backup and a sequence of five HTTP requests. First check caught another throwing JSON lookup. The new presence helper treats explicit null as present. |
+| 14:21–14:22 | [6e2d2af](https://github.com/ticoteam/runner-blood/actions/runs/52314209639), [0e9bf4f](https://github.com/ticoteam/runner-blood/actions/runs/52314283067) | Synthetic ACP SQLite step log, model list parsing, single continuation and cumulative usage. New account fixture stages switches and removals until verification. Only fixed synthetic login observations are supported. |
+
+Provider protocol work took 387 s, command work 432 s, the grouped jobs
+pass 615 s and the account pass 381 s. These overlap. Rework between
+the first doctor failure and the ownership fix took about three elapsed
+minutes including other implementation work. At 14:22:40 UTC the goal
+meter reported 7,318,338 tokens. Cost and category breakdown are unknown.

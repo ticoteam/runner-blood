@@ -19,3 +19,19 @@ I reviewed the 14 links in `tests/runner_coverage.json` against the individual a
 | Session boundaries | `task_sessions` inspects saved session keys and epoch scopes for private, public, legacy, nested and stateless cases. The conversation unit tests distinguish stateless chats from persistent tasks independently of key selection. |
 
 These tests use a loopback hub, temporary SQLite state and synthetic providers. They do not measure host memory pressure, real provider behavior or unadvertised integrations.
+
+## Follow-up to the initial audit
+
+The [capability tests](../src/capabilities.blood) now exercise task lanes
+with the older-capability examples, both continuation positions, and the
+full rollback sequence through fresh and fork. The [field tests](../src/heartbeat_fields.blood)
+distinguish an absent field from an explicit null and cover nested holds.
+The [mixed POST test](../tests/worktrees.py) compares full retry bodies
+and a subsequent newly built report. The workflow outcome for each row
+still controls its ledger status.
+
+The [lease regression](storage.md) exercises an ordinary durable append
+blocked over one renewal, plus two due renewals with a longer fixture
+timeout. A stop response still requires the scheduler to run. A stall
+beyond the last established deadline is outside this evidence. The worker
+cannot interpret a shortened lease while the scheduler is stalled.
