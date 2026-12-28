@@ -27,7 +27,8 @@ assert os.environ["CODEX_HOME"] == os.environ["HOME"] == "."
 assert "TICO_FIXTURE_HOME" not in os.environ and not list(here.iterdir())
 assert os.environ["CODEX_INTERNAL_ORIGINATOR_OVERRIDE"] == "tico-keeper"
 case = os.environ["TICO_SYNTHETIC_CASE"]
-refresh = case in ("access", "refresh", "wrong", "spent", "partial", "unchanged", "proved", "unproved")
+refresh = case in ("access", "refresh", "wrong", "spent", "partial", "unchanged", "proved", "unproved",
+                   "eof", "rpc", "wrong_proof", "no_proof")
 store = "file" if refresh else "ephemeral"
 assert sys.argv[1:] == [
     "codex", "app-server", "--listen", "stdio://", "-c", f'cli_auth_credentials_store="{store}"',
@@ -71,6 +72,14 @@ else:
     receive(3, "account/rateLimits/read")
 with (root / "probes").open("a") as record:
     print(case, file=record)
+if case in ("eof", "rpc", "wrong_proof", "no_proof"):
+    if case != "no_proof":
+        os.close(os.open("rotated", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    if case == "rpc":
+        print('{"id":3,"error":{"message":"fixture transport stopped"}}', flush=True)
+    if case == "wrong_proof":
+        answer(3, account={}, account_matches=False, access_changed=True, access_present=True, refresh_present=True)
+    sys.exit(1)
 if case in ("proved", "unproved"):
     # Rotated or not, the answer never arrives.
     if case == "proved":
@@ -169,18 +178,18 @@ def weekly_report(case):
     return row
 
 
-def configure(hub, modes):
+def configure(hub, modes, timeout_ms=60000):
     (hub.root / "fake-provider").write_text(CLI)
     config = hub.root / "runner.json"
-    opts = dict(turn_homes=True, claude_login=dict(codex=modes))
+    opts = dict(turn_homes=True, claude_login=dict(codex=modes, timeout_ms=timeout_ms))
     config.write_text(json.dumps(dict(json.loads(config.read_text()), synthetic=dict(account_offers=opts))))
 
 
-def batch(refreshes, usage):
+def batch(refreshes, usage, timeout_ms=60000):
     with fixture() as hub:
         modes = dict(refreshes={k: dict(enabled=True, refreshable=k != "absent") for k in refreshes},
                      usage={k: dict(enabled=True, now=1795860000, spawned_ms=1795860000250) for k in usage})
-        configure(hub, modes)
+        configure(hub, modes, timeout_ms)
         jobs = dict(refreshes=[dict(subscription="plan", lease=k, revision=3, provider="codex") for k in refreshes],
                     usage=[dict(subscription="plan", id=k, provider="codex", models=k != "plain",
                                 display_names=k in ("named", "display")) for k in usage])
@@ -393,6 +402,8 @@ batch(dict(access="succeeded", refresh="succeeded", wrong="failed", spent="rejec
 batch(dict(absent="rejected", partial="failed", unchanged="failed"),
       dict(overflow=2, broken=2, endless=20, invalid=2))
 batch({}, dict(cached=1, stale=1, display=2, legacy=2))
+batch(dict(eof="succeeded", rpc="succeeded", wrong_proof="failed", no_proof="failed"), dict(empty=2))
+batch(dict(proved="succeeded", unproved="failed"), dict(empty=2), timeout_ms=1000)
 restart()
 interrupted("proved", "succeeded")
 interrupted("unproved", "failed")

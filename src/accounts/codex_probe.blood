@@ -123,6 +123,22 @@ test "Codex plan cache requires its own private file and reads exact millisecond
     }
 }
 
+// A transport failure may follow a completed rotation. Stop the writer
+// before reading its proof, retaining the bound directory until the result
+// is durable. An explicit account answer always goes through job_refresh.
+priv fn codex_disconnected(mut p: ClaudeProbe, job: ClaudeJob) -> str needs { Local, std.sys.Fs } {
+    if job.usage || p.codex.pending != 3 { return codex_job_finish(p.codex, job, false) }
+    if p.child is .Some(c) {
+        let _ = Local.reap(c)
+        p.child = .None
+    }
+    let bound = claude_bound(job)
+    if bound.path == p.home.path && bound.identity == p.home.identity && claude_scratch(bound) == "rotated" {
+        return "succeeded"
+    }
+    "failed"
+}
+
 priv fn codex_job_step(mut p: ClaudeProbe, job: ClaudeJob, now: u64, timeout: u64, mut scratch: std.bytes.Bytes)
     -> str needs { Local, std.sys.Fs } {
     if !job.usage && !job.refreshable { return "rejected" }
@@ -130,7 +146,7 @@ priv fn codex_job_step(mut p: ClaudeProbe, job: ClaudeJob, now: u64, timeout: u6
         if claude_probe_open(mut p, job, now, timeout) { return "" }
         return codex_job_finish(p.codex, job, false)
     }
-    if now >= p.until { return codex_job_finish(p.codex, job, false) }
+    if now >= p.until { return codex_disconnected(mut p, job) }
     if p.codex.cache_until > 0 {
         if now < p.codex.cache_poll && now < p.codex.cache_until { return "" }
         p.codex.cache_poll = now + 100
@@ -147,7 +163,7 @@ priv fn codex_job_step(mut p: ClaudeProbe, job: ClaudeJob, now: u64, timeout: u6
     }
     let .Some(c) = p.child else { return codex_job_finish(p.codex, job, false) }
     let count = Local.read(c, mut scratch.slice_mut(0, 4096))
-    if count < 0 { return codex_job_finish(p.codex, job, false) }
+    if count < 0 { return codex_disconnected(mut p, job) }
     let bytes = scratch.view_of()
     for i in 0..count.to_u64() {
         if bytes[i] == 10 {
@@ -155,7 +171,7 @@ priv fn codex_job_step(mut p: ClaudeProbe, job: ClaudeJob, now: u64, timeout: u6
             p.partial.clear()
             if ((try row.get("method")) is .Ok(_)) || number(row, "id", 0) != p.codex.pending { continue }
             let reply = field(row, "result")
-            if ((try row.get("error")) is .Ok(_)) || !reply.is_object() { return codex_job_finish(p.codex, job, false) }
+            if ((try row.get("error")) is .Ok(_)) || !reply.is_object() { return codex_disconnected(mut p, job) }
             return codex_job_response(mut p, job, reply, now)
         }
         if p.partial.len() >= 262144 { return codex_job_finish(p.codex, job, false) }
