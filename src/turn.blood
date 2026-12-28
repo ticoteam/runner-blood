@@ -1,6 +1,7 @@
 namespace runner
 
 priv struct Turn {
+    gather: Gather = Gather {}
     plan_home: str = ""
     written_revision: u64 = 0
     shell_home: str = ""
@@ -119,7 +120,7 @@ priv fn close_child(mut t: Turn) needs { Local } {
     }
 }
 
-priv fn record_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: u64)
+priv fn store_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: u64)
     needs { runner.storage.SQLite } fails { runner.storage.Error } {
     let writes: Vec<runner.storage.Row> = []
     for raw in events {
@@ -177,6 +178,7 @@ priv fn record_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: 
             }
             continue
         }
+        if kind == "message" || kind == "delta" { t.timing.mark("first_output", at / 1000) }
         if (kind == "message" || (kind == "delta" && string(event, "delta_kind") != "thought")) &&
             !string(event, "text").trim().is_empty() { t.timing.mark("first_text", at / 1000) }
         let claude = t.provider.harness == "claude-code" || t.provider.harness == "claude"
@@ -220,6 +222,10 @@ priv fn record_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: 
 priv fn apply_batch(db: runner.storage.Db, mut t: Turn, incoming: runner.providers.Batch)
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     let batch = voice_batch(db, mut t, incoming)?
+    if t.gather.due != 0 && (batch.close || batch.terminate || !batch.frames.is_empty() ||
+        !batch.steered_inputs.is_empty() || !batch.accepted_inputs.is_empty() || !batch.refused_inputs.is_empty()) {
+        flush_gather(db, mut t, now_us())?
+    }
     if t.child is .Some(c) {
         for frame in batch.frames {
             if t.lease.lost { break }
@@ -276,9 +282,6 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
         return true
     }
     let bytes = scratch.view_of()
-    // Only group adjacent, already-read deltas. Preserve all event rows
-    // and commit them before any side effect or return to the scheduler.
-    let adjacent: Vec<str> = []
     let start: u64 = 0
     for i in 0..n.to_u64() {
         if bytes[i] != 10 { continue }
@@ -288,24 +291,9 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
         t.partial.clear()
         if t.capture.enabled { capture_frame(mut t.capture, "in", line, now_us() / 1000) }
         let batch = receive_frame(mut t, line)
-        if t.voice.call.is_empty() && !batch.close && !batch.terminate &&
-            batch.frames.is_empty() && batch.steered_inputs.is_empty() && batch.accepted_inputs.is_empty() && batch.refused_inputs.is_empty() &&
-            batch.events.len() == 1 && batch.events[0].starts_with("{\"kind\":\"delta\",") {
-            adjacent.push(batch.events[0].clone())
-            if adjacent.len() == 32 {
-                record_events(db, mut t, adjacent, now_us())?
-                adjacent.clear()
-            }
-            continue
-        }
-        if !adjacent.is_empty() {
-            record_events(db, mut t, adjacent, now_us())?
-            adjacent.clear()
-        }
         apply_batch(db, mut t, batch)?
         if !t.lease.lost && t.provider.reopen_prompt.is_some() { reopen_compacted(db, mut t)?; return true }
     }
-    if !adjacent.is_empty() { record_events(db, mut t, adjacent, now_us())? }
     t.partial.push_bytes(bytes[start..n.to_u64()])
     if t.partial.len() > 4000000 { t.outcome = "failed"; t.text = "Oversized provider frame" }
     true

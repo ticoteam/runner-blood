@@ -1,0 +1,131 @@
+namespace runner
+
+// The managed provider's short text window precedes SQLite and the upload
+// pacer. The pacing benchmarks feed already formed rows directly to storage.
+priv const GATHER_US: u64 = 50000
+priv const JOIN_BYTES: u64 = 16384
+
+priv struct Gather {
+    seen: bool = false
+    due: u64 = 0
+    bytes: u64 = 0
+    head: std.json.Value = .Null
+    text: str = ""
+}
+
+priv fn gather_fields(row: std.json.Value) -> u64 {
+    if row is .Object { keys, values } { return keys.len() }
+    0
+}
+
+priv fn same_delta(left: std.json.Value, right: std.json.Value) -> bool {
+    let .Object { keys, values } = left else { return false }
+    if keys.len() != gather_fields(right) { return false }
+    for i in 0..keys.len() {
+        if keys[i] == "text" { continue }
+        let .Some(v) = right.get_view(keys[i]) else { return false }
+        if values[i].encode() != v.encode() { return false }
+    }
+    true
+}
+
+priv fn gather_drain(mut g: Gather, mut rows: Vec<str>) {
+    if g.due == 0 { return }
+    rows.push(command_row(g.head, "text", .Str(g.text.clone())).encode())
+    g.head = .Null
+    g.text = ""
+    g.due = 0
+    g.bytes = 0
+}
+
+priv fn gather_push(mut g: Gather, mut rows: Vec<str>, raw: str, now: u64, voice: bool) {
+    let event = json(raw)
+    let kind = string(event, "kind")
+    let first = !g.seen
+    if kind == "message" || kind == "delta" { g.seen = true }
+    if first || voice || kind != "delta" || event.get_view("voice_turn").is_some() ||
+        field(event, "text").as_str().is_none() {
+        gather_drain(mut g, mut rows)
+        rows.push(raw.clone())
+        return
+    }
+    let text = string(event, "text")
+    if g.due != 0 && now >= g.due { gather_drain(mut g, mut rows) }
+    if g.due != 0 && (g.text.len() + text.len() > JOIN_BYTES || !same_delta(g.head, event)) {
+        // Distinct metadata starts another row within the same time window.
+        let due = g.due
+        let bytes = g.bytes
+        gather_drain(mut g, mut rows)
+        g.due = due
+        g.bytes = bytes
+    }
+    if g.due == 0 { g.due = now + GATHER_US }
+    if g.head.is_null() { g.head = event.clone() }
+    g.text.push(text)
+    g.bytes += text.len()
+    if g.bytes >= JOIN_BYTES { gather_drain(mut g, mut rows) }
+}
+
+priv fn flush_gather(db: runner.storage.Db, mut t: Turn, at: u64)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    if t.gather.due == 0 { return }
+    let ready: Vec<str> = []
+    gather_drain(mut t.gather, mut ready)
+    store_events(db, mut t, ready, at)?
+}
+
+priv fn record_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: u64)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    if events.is_empty() { return }
+    let ready: Vec<str> = []
+    let voice = !t.voice.call.is_empty()
+    for raw in events { gather_push(mut t.gather, mut ready, raw, at, voice) }
+    if !ready.is_empty() { store_events(db, mut t, ready, at)? }
+}
+
+test "first output has no wait and the deadline follows the oldest uncommitted fragment" {
+    let g = Gather {}
+    let rows: Vec<str> = []
+    let a = r#"{"kind":"delta","text":"a","item":"one"}"#
+    gather_push(mut g, mut rows, a, 10, false)
+    assert rows == [a] && g.due == 0
+    gather_push(mut g, mut rows, a, 100, false)
+    gather_push(mut g, mut rows, r#"{"item":"one","kind":"delta","text":"β"}"#, 50099, false)
+    assert g.due == 50100 && g.bytes == 3 && rows.len() == 1
+    gather_push(mut g, mut rows, a, 50100, false)
+    assert rows.len() == 2 && string(json(rows[1]), "text") == "aβ"
+    let stop = r#"{"kind":"tool"}"#
+    gather_push(mut g, mut rows, stop, 50101, false)
+    assert g.due == 0 && rows.len() == 4 && rows[3] == stop
+}
+
+test "item changes, null metadata, voice, and thought boundaries preserve order" {
+    let g = Gather { seen: true }
+    let rows: Vec<str> = []
+    for raw in [r#"{"kind":"delta","text":"a","item":"x"}"#,
+                r#"{"kind":"delta","text":"b","item":"y"}"#,
+                r#"{"kind":"delta","text":"c","other":null}"#,
+                r#"{"kind":"delta","text":"d","item":null}"#,
+                r#"{"kind":"delta","text":"e","delta_kind":"thought"}"#,
+                r#"{"kind":"delta","text":"f","voice_turn":null}"#] {
+        gather_push(mut g, mut rows, raw, 20, false)
+    }
+    assert g.due == 0 && rows.len() == 6
+    let voice = r#"{"kind":"delta","text":"voice"}"#
+    gather_push(mut g, mut rows, voice, 21, true)
+    assert rows.len() == 7 && rows[6] == voice && g.due == 0
+}
+
+test "three adjacent eight KiB fragments take two rows even with multibyte text" {
+    let g = Gather { seen: true }
+    let rows: Vec<str> = []
+    let part = "λ"
+    for i in 0..12 { part = "$part$part" }
+    assert part.len() == 8192
+    let raw = "{\"kind\":\"delta\",\"text\":\"$part\"}"
+    for i in 0..3 { gather_push(mut g, mut rows, raw, 5, false) }
+    assert rows.len() == 1 && string(json(rows[0]), "text").len() == 16384
+    assert g.bytes == 8192 && g.text == part
+    gather_drain(mut g, mut rows)
+    assert rows.len() == 2 && string(json(rows[1]), "text") == part
+}

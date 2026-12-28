@@ -289,8 +289,8 @@ def stalled_ack():
         print("PASS HTTP 413 prefix split, partial acknowledgement and locked receipt writer", flush=True)
 
 
-def upload_retries(delay_ms=None):
-    with fixture(["stream"], "retry") as hub:
+def upload_retries(delay_ms=None, *, controls=False):
+    with fixture(["stream-controls" if controls else "stream"], "retry") as hub:
         normal = hub.handle
         arrivals = []
         if delay_ms is not None:
@@ -323,7 +323,13 @@ def upload_retries(delay_ms=None):
         assert all(lower <= ms < upper for ms in gaps), (delay_ms, gaps)
         assert hub.completions["a1"]["outcome"] == "completed"
         text = [r["payload"]["text"] for r in hub.events["a1"].values() if r["kind"] == "delta"]
-        assert text == [f"λ{i}" for i in range(1200)]
+        expected = [f"λ{i}" for i in range(1200)]
+        assert text[0] == expected[0] and "".join(text) == "".join(expected)
+        if controls:
+            assert text == expected
+        else:
+            assert 1 < len(text) < len(expected)
+        print("PASS exact UTF-8 across", len(text), "delta rows", flush=True)
         print("PASS backpressure, ambiguous upload, ordered UTF-8, upload_retry_ms",
               delay_ms if delay_ms is not None else "default", "elapsed_ms", gaps, flush=True)
 
@@ -388,6 +394,7 @@ def main():
         print("PASS one blocked upload does not hold up another turn", flush=True)
     upload_retries()
     upload_retries(125)
+    upload_retries(controls=True)
     with fixture(["wait"], "restart") as hub:
         with subprocess.Popen([RUNNER, "run"], **hub.options) as child:
             try:

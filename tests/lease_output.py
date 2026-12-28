@@ -48,7 +48,8 @@ def late_output():
             assert result["tokens_in"] == 10 and result["tokens_out"] == 4
             assert .15 < received[aid] - lost[aid] < 4
             rows = list(hub.events[aid].values())
-            assert [r["payload"]["text"] for r in rows if r["kind"] == "delta"] == ["λ0", "λ1", "λ2"]
+            pieces = [r["payload"]["text"] for r in rows if r["kind"] == "delta"]
+            assert pieces[0] == "λ0" and "".join(pieces) == "λ0λ1λ2"
         assert hub.completions["a3"]["outcome"] == "interrupted" and received["a3"] - lost["a3"] < 4
         assert [r["payload"]["end_reason"] for r in hub.events["a3"].values()
                 if "end_reason" in r["payload"]] == [reason]

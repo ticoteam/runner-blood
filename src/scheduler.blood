@@ -109,6 +109,10 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     let at = now_us()
     let now = at / 1000
     let worked = false
+    if t.gather.due != 0 && at >= t.gather.due {
+        flush_gather(db, mut t, at)?
+        worked = true
+    }
     // A submitted completion still belongs to a live lease. Collect a
     // terminal reply first, then renew even while the reply is pending.
     if t.settlement.handle.is_some() && !t.capturing {
@@ -223,6 +227,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     resume_busy(db, mut t, now)?
     confirm_inputs(db, port, mut t, now, mut scratch)?
     if !t.outcome.is_empty() && t.completion.is_empty() {
+        flush_gather(db, mut t, now_us())?
         abandon(mut t.polling)
         let plan_failure = t.channel.endpoint.model.failed && t.outcome != "completed" &&
             !t.lease.stopped && !t.lease.lost && !t.drain_capped

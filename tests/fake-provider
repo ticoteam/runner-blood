@@ -67,9 +67,11 @@ for line in sys.stdin:
         emit(type="message_end", message={"role": "assistant", "content": [{"type": "text", "text": text}]})
         emit(type="agent_settled")
         continue
-    count = 1200 if text == "stream" else 201 if text == "stalled" else 3
+    count = 1200 if text in ("stream", "stream-controls") else 201 if text == "stalled" else 3
     for i in range(count):
-        emit(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": f"λ{i}"})
+        # Metered updates put a real row boundary after each fragment.
+        extra = {"usage": {"output": i + 1}} if text in ("stalled", "stream-controls") else {}
+        emit(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": f"λ{i}"}, **extra)
     emit(type="message_end", message={"role": "assistant", "content": [{"type": "text", "text": text}],
                                     "usage": {"input": 10, "output": 4, "totalTokens": 14}})
     emit(type="agent_settled")
