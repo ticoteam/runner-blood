@@ -90,6 +90,9 @@ def hub_commands(binary):
         assert [path for path, _, _ in calls] == ["runners/eligible"]
         assert invoke("adopt", "--bot=here") == ""
         assert [path for path, _, _ in calls] == ["runners/eligible"]
+        assert invoke("adopt", "--team", "eng").splitlines() == ["Assigned first to this machine"]
+        assert [path for path, _, _ in calls] == ["runners/eligible", "runners/adopt"]
+        assert calls[1][1] == {"bot": "first", "expected_generation": 7} and calls[1][2]
         result = invoke("adopt", "--bot=last", "--team", "eng", "--bot", "first")
         assert result.splitlines() == ["Assigned first to this machine", "Assigned last to this machine"]
         assert [path for path, _, _ in calls] == ["runners/eligible", "runners/adopt", "runners/adopt"]
@@ -215,6 +218,60 @@ def login_status(run, obj, fixture):
     run("login", "status", "codex", "--extra", expected=2)
 
 
+def private_profile_peer(root, run, obj, fixture):
+    """Exercise the same inherited home marker in selection and a real fixture child."""
+    outside = root / "outside"
+    outside.mkdir()
+    (outside / "sentinel").write_text("unchanged")
+    peer = root / "fake-provider"
+    peer.write_text(r'''#!/usr/bin/python3
+from pathlib import Path
+import os
+import sys
+
+assert Path(".synthetic").is_file() and os.environ["TICO_SYNTHETIC"] == "1"
+assert "FIXTURE_HIDDEN" not in os.environ
+if sys.argv[1:] == ["claude", "auth", "login"]:
+    assert os.environ["HOME"] == "profiles/test-1/claude"
+    assert "CLAUDE_CONFIG_DIR" not in os.environ and "CODEX_HOME" not in os.environ
+    target = Path(os.environ["HOME"]) / ".claude"
+else:
+    assert sys.argv[1:] == ["codex", "login"]
+    assert os.environ["CODEX_HOME"] == "profiles/test-1/codex"
+    assert os.environ["CLAUDE_CONFIG_DIR"] == "outside"
+    target = Path(os.environ["CODEX_HOME"])
+with (target / "fixture-login").open("x") as marker:
+    marker.write("synthetic")
+print("profile verified")
+''')
+    peer.chmod(0o700)
+    fixture(profile_peer=True, profile_environment={"CLAUDE_CONFIG_DIR": "outside",
+            "FIXTURE_HIDDEN": "hidden-synthetic-value"}, computer_logins=False)
+    for runtime, profile, expected in [
+        ("claude", "test-1", {"HOME": "profiles/test-1/claude"}),
+        ("claude", "other", {"CLAUDE_CONFIG_DIR": "outside"}),
+        ("codex", "test-1", {"CODEX_HOME": "profiles/test-1/codex", "CLAUDE_CONFIG_DIR": "outside"}),
+    ]:
+        fixture(assignment=dict(bot="demo", profile=profile, config=dict(runtime=runtime)))
+        assert obj("profile", "select")["environment"] == expected
+    for runtime, folder in [("claude", "claude/.claude"), ("codex", "codex")]:
+        assert "Synthetic login ready" in run("profile", "login", "test-1", runtime, inherited=True)
+        marker = root / "profiles/test-1" / folder / "fixture-login"
+        assert marker.read_text() == "synthetic" and stat.S_IMODE(marker.stat().st_mode) == 0o600
+        marker.unlink()
+    run("profile", "login", "other", "claude", expected=2)
+    replaced = root / "renamed-peer"
+    peer.rename(replaced)
+    peer.symlink_to(replaced)
+    run("profile", "login", "test-1", "claude", expected=1, inherited=True)
+    assert not (root / "profiles/test-1/claude/.claude/fixture-login").exists()
+    peer.unlink()
+    replaced.unlink()
+    assert list(outside.iterdir()) == [outside / "sentinel"]
+    assert (outside / "sentinel").read_text() == "unchanged"
+    fixture(profile_peer=False, profile_environment={})
+
+
 def main(binary):
     hub_commands(binary)
     with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as work:
@@ -236,9 +293,12 @@ def main(binary):
             setup.update(changed)
             update(synthetic=setup)
 
-        def run(*args, expected=0, stdin=""):
+        def run(*args, expected=0, stdin="", inherited=False):
+            env = {"HOME": work, "PATH": "/usr/bin:/bin"}
+            if inherited:
+                env.update(CLAUDE_CONFIG_DIR="outside", FIXTURE_HIDDEN=sentinel)
             proc = subprocess.run([binary, *args], input=stdin, text=True, cwd=root, capture_output=True,
-                                  timeout=15, env={"HOME": work, "PATH": "/usr/bin:/bin"})
+                                  timeout=15, env=env)
             assert sentinel not in proc.stdout + proc.stderr
             assert proc.returncode == expected, (args[0], proc.returncode, expected)
             return proc.stdout
@@ -318,6 +378,8 @@ def main(binary):
         fixture(installed={"claude-code": True})
         assert "Signing in to claude for profile test-1 in profiles/test-1/claude" in run(
             "profile", "login", "test-1", "claude")
+        fixture(logins={"claude": {"state": "ready"}, "codex": {"state": "ready"}})
+        private_profile_peer(root, run, obj, fixture)
         run("profile", "assign", "test-1", expected=2)
         run("profile", "remove", "test-1", expected=2)
         obj("profile", "add", "server")

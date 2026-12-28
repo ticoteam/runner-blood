@@ -192,20 +192,35 @@ priv fn severity(row: std.json.Value) -> u64 {
     }
 }
 
-pub fn readiness(assignments: std.json.Value) -> std.json.Value {
+priv fn live_entries(assignments: std.json.Value) -> std.json.Value {
     let entries = if assignments.is_array() { assignments.clone() } else { child(assignments, "assignments") }
+    let names: Vec<str> = []
+    let last: Map<str, std.json.Value> = []
+    if entries is .List(items) {
+        for i in 0..items.len() {
+            let bot = text(items[i], "bot")
+            if bot.is_empty() || text(items[i], "state") == "archived" { continue }
+            if !last.contains(bot) { names.push(bot.clone()) }
+            last.insert(bot, items[i].clone())
+        }
+    }
+    names.sort()
+    let live: Vec<std.json.Value> = []
+    for bot in names { live.push(last.lookup(bot) ?? .Null) }
+    decode(std.json.encode(live))
+}
+
+pub fn readiness(assignments: std.json.Value) -> std.json.Value {
+    let entries = live_entries(assignments)
     let bots = std.json.object()
     let statuses = std.json.object()
-    let seen: Vec<str> = []
     if entries.is_array() {
         for i in 0..entries.len() {
             let entry = at(entries, i)
             let bot = text(entry, "bot")
-            if bot.is_empty() || seen.contains(bot) { continue }
             let id = resolve(child(entry, "config"))
             let status = observation(entry, id)
             bots.push(bot, wire_bot(preflight(entry, status)))
-            seen.push(bot)
         }
     }
     for id in ids() {
@@ -224,4 +239,11 @@ pub fn readiness(assignments: std.json.Value) -> std.json.Value {
         result.push("trust", .Str("cloud_machine"))
     }
     result.finish()
+}
+
+test "only the last live assignment per bot contributes to readiness in name order" {
+    let sample = decode(r#"[{"bot":"z","state":"active"},{"bot":"a","profile":"old"},{"bot":"b","state":"archived"},{"bot":"a","profile":"new"},{"bot":"a","state":"archived"}]"#)
+    let live = live_entries(sample)
+    assert live.len() == 2 && text(at(live, 0), "bot") == "a"
+    assert text(at(live, 0), "profile") == "new" && text(at(live, 1), "bot") == "z"
 }

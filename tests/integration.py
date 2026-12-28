@@ -205,7 +205,7 @@ def fixture(prompts=(), mode="normal", *, tls=None):
         thread.start()
         (root / "runner.json").write_text(json.dumps({
             "url": f"http://127.0.0.1:{hub.server_port}", "runner_id": "test", "token": "synthetic",
-            "turns_at_once": 3, "idle_exit_ms": 2700 if mode == "stream-events" else 400,
+            "fixture_supervised": True, "turns_at_once": 3, "idle_exit_ms": 2700 if mode == "stream-events" else 400,
         }))
         hub.root = root
         hub.options = {"cwd": scratch, "env": {"HOME": scratch, "PATH": "/usr/bin:/bin"}}

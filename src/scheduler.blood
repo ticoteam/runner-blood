@@ -262,13 +262,16 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let idle_since = now_us()
     let idle_ms = std.num.min<u64>(number(config, "idle_exit_ms", 0), 86400000)
     let retry_delay = upload_retry_us(config)
+    let latest_profiles = config.clone()
+    let restart = Restart {}
+    let supervised = flag(config, "fixture_supervised")
     let drains = flag(field(config, "synthetic"), "drain_on_stop")
     let mutating = true
     loop {
         let at = now_us()
         let signal = Local.stopping()
         if signal >= 2 || (signal == 1 && !drains) { return 0 }
-        if signal == 1 && stop_at == 0 { stop_at = at + 300000000 }
+        if signal == 1 && stop_at == 0 { stop_at = at + 840000000 }
         if stop_at == 0 {
             discover(mut reporting, port, config, at)
             health_tick(mut health, port, config, at / 1000)
@@ -292,7 +295,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             feed.voice.clear()
             feed.wake_all = false
         }
-        if !bridge.closing && stop_at == 0 {
+        if !bridge.closing && stop_at == 0 && restart.since.is_empty() {
             if account_tick(mut accounts, port, at / 1000, mut scratch) { beat_at = 0 }
             if browser_tick(mut browsers, port, at / 1000, mut scratch) { beat_at = 0 }
         } else {
@@ -300,7 +303,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             browser_shutdown(mut browsers)
         }
         if at >= job_poll_at {
-            jobs_tick(mut jobs, port, .Null, at / 1000, bridge.closing || stop_at != 0)
+            jobs_tick(mut jobs, port, .Null, at / 1000, bridge.closing || stop_at != 0 || !restart.since.is_empty())
             job_poll_at = at + 250000
         }
         if !active.is_empty() || !browsers.queue.is_empty() || account_busy(accounts) || !jobs.active.is_empty() || jobs.rewrites.busy || !jobs.after.is_empty() { idle_since = at }
@@ -328,7 +331,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 negotiation.screen = flag(json(runner.services.screen_report(bridge.services)), "available")
                 negotiation.computer_logins = computer_logins(config, assignments.body)
                 let running = jobs_running(jobs)
-                let summary = maintenance_readiness(runner.commands.readiness(account_config(accounts, runner.commands.reload_profiles(config), negotiation.computer_logins), assignments.body), report)
+                latest_profiles = runner.commands.reload_profiles(latest_profiles)
+                let summary = maintenance_readiness(runner.commands.readiness(account_config(accounts, latest_profiles, negotiation.computer_logins), assignments.body), report)
                 let prepared = bridge_readiness(bridge, bot_command_readiness(summary, assignments.body))
                 let usage = usage_readiness(mut windows, prepared, config, assignments.body)
                 let ready = screen_readiness(bridge, browser_readiness(browsers, usage))
@@ -337,6 +341,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 }
                 let reports = bridge.reports.clone()
                 reports.push(runner.lifecycle.update_fields(bridge.follow))
+                reports.push(restart_field(restart))
                 let kept = runner.lifecycle.working(pool.keeper)
                 if !kept.is_empty() { reports.push(",\"kept_sessions\":${std.json.encode(kept)}") }
                 let reply = heartbeat(mut negotiation, mut book, port, capacity, ready, jobs_readiness(jobs, false), running, reports, at)
@@ -353,11 +358,12 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     soon = accept_instructions(mut book)
                     limit = runner.commands.turn_limit(field(reply.body, "turns_at_once").as_u64(), capacity)
                     bridge_reply(mut bridge, reply.body, at / 1000)
-                    if !bridge.closing { jobs_persist(db, mut jobs, port, reply.body) }
-                    jobs_tick(mut jobs, port, reply.body, at / 1000, bridge.closing || flag(reply.body, "restart"))
-                    if flag(reply.body, "restart") {
-                        stop_at = at + 30000000
+                    if supervised && flag(reply.body, "restart") && restart.since.is_empty() {
+                        request_restart(mut restart, now_us(), flag(reporting.features, "runner_drain"))
+                        soon = true
                     }
+                    if !bridge.closing && restart.since.is_empty() { jobs_persist(db, mut jobs, port, reply.body) }
+                    jobs_tick(mut jobs, port, reply.body, at / 1000, bridge.closing || !restart.since.is_empty())
                     for id in rows(field(reply.body, "end_kept")) {
                         if id is .Str(name) { runner.lifecycle.end_attempt(mut pool.keeper, name) }
                     }
@@ -369,12 +375,17 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             beat_at = at + (if soon { 0 } else if mutating { 1000000 } else if feed.live { 60000000 } else { 10000000 })
         }
         let worked = false
+        if !restart.since.is_empty() && active.is_empty() && !jobs_hold_restart(jobs) &&
+            !bridge.follow.running && !outstanding(negotiation, at) { return 0 }
+        if restart.drain && !jobs_hold_restart(jobs) {
+            let _ = runner.lifecycle.drain(mut bridge.drain, "begin", "", restart.asked / 1000)
+        }
         let enabled = bridge_ready(mut bridge, mut pool, mut active, jobs, at / 1000)
-        if bridge.closing { beat_at = std.num.min<u64>(beat_at, at + 100000) }
+        if bridge.closing && restart.since.is_empty() { beat_at = std.num.min<u64>(beat_at, at + 100000) }
         if bridge.exit && stop_at == 0 { stop_at = at + 30000000 }
         let max_claims = if negotiation.managed { limit * 2 } else { limit }
         let retry = outstanding(negotiation, at)
-        if (retry || (enabled && stop_at == 0 && !mutating && active.len() < max_claims)) && claim_due(claims_clock, at, feed.live) {
+        if (retry || (enabled && !restart_closed(restart, at) && stop_at == 0 && !mutating && active.len() < max_claims)) && claim_due(claims_clock, at, feed.live) {
             let reply = claim_next(mut negotiation, port, active, at)
             if success(reply) && field(reply.body, "burst_lease").is_object() { bridge_reply(mut bridge, reply.body, at / 1000) }
             let attempt = field(reply.body, "attempt")

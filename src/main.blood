@@ -165,6 +165,11 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.isolati
         }
         runner.commands.doctor(config, assignments, repositories, logins, BUILD_ID)
     } else { runner.commands.run(args, config, body) }
+    if command == "profile" && arg(args, 1) == "login" && reply.0 == 0 &&
+        flag(field(config, "synthetic"), "profile_peer") && !runner.commands.profile_login_peer(args, config) {
+        std.sys.Stdio.eprintln("tico-runner: synthetic profile login failed")
+        return 1
+    }
     command_reply(reply)
 }
 

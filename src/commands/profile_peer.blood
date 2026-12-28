@@ -1,0 +1,34 @@
+namespace runner.commands
+
+// The caller already checked the private development root, synthetic
+// registration, default profile and runtime. No configured executable runs.
+// A dedicated local test peer receives exactly the selected home variables.
+pub fn profile_login_peer(args: Vec<str>, config: std.json.Value) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let name = arg(args, 2)
+    let runtime = arg(args, 3)
+    if !profile_name(name) || name != text(config, "default_profile") ||
+        (runtime != "claude" && runtime != "codex") { return false }
+    let dir = "profiles/$name"
+    let entry = field(field(config, "profiles"), name)
+    if text(entry, "dir") != dir || yes(entry, "share_operator") { return false }
+    let folders: Vec<str> = ["profiles", dir.clone(), "$dir/$runtime"]
+    if runtime == "claude" { folders.push("$dir/claude/.claude") }
+    for path in folders {
+        let meta = std.sys.Fs.lstat(path) catch { _ => return false }
+        if !(meta.kind is .Dir) || (meta.mode & 63u16) != 0 { return false }
+    }
+    let peer = std.sys.Fs.lstat("fake-provider") catch { _ => return false }
+    if !(peer.kind is .File) || peer.nlink != 1 || (peer.mode & 63u16) != 0 || (peer.mode & 64u16) == 0 { return false }
+    let selected = profile_environment(config, dir, false, runtime)
+    let env: Vec<str> = ["PATH=/usr/bin:/bin", "LC_ALL=C", "TICO_SYNTHETIC=1"]
+    for key in ["HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR"] {
+        let value = text(selected, key)
+        if !value.is_empty() { env.push("$key=$value") }
+    }
+    let child = std.sys.command("./fake-provider")
+    child.env = .Some(env)
+    child.timeout_ns = 5000000000
+    child.args = if runtime == "claude" { ["claude", "auth", "login"] } else { ["codex", "login"] }
+    let output = std.sys.Process.run(child) catch { _ => return false }
+    output.stdout == "profile verified\n"
+}

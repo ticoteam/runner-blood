@@ -1,0 +1,49 @@
+namespace runner
+
+// Keep a supervisor-requested restart independent from OS stop and the
+// simulated updater. Legacy hubs keep scheduling while existing work drains.
+priv struct Restart {
+    asked: u64 = 0
+    since: str = ""
+    drain: bool = false
+}
+
+priv fn restart_closed(r: Restart, now: u64) -> bool {
+    !r.since.is_empty() && (r.drain || (now >= r.asked && now - r.asked >= 1200000000))
+}
+
+priv fn restart_field(r: Restart) -> str {
+    if r.since.is_empty() { return "" }
+    let stamp = std.json.encode(r.since)
+    ",\"restart\":{\"since\":$stamp}"
+}
+
+priv fn request_restart(mut r: Restart, at: u64, drain: bool) needs { std.sys.Clock } {
+    if !r.since.is_empty() { return }
+    let ns = std.time.wall_ns() / 1_000_000_000 * 1_000_000_000
+    r.since = std.time.format_rfc3339(std.time.Timestamp { ns }).replace("Z", "+00:00")
+    r.asked = at
+    r.drain = drain
+}
+
+test "supervisor restart keeps a legacy claim window for exactly twenty minutes" {
+    let r = Restart { drain: true }
+    assert !restart_closed(r, 1) && restart_field(r).is_empty()
+    r.asked = 500
+    r.since = "2026-10-17T11:41:00+00:00"
+    assert restart_closed(r, 500)
+    r.drain = false
+    assert !restart_closed(r, 500)
+    assert !restart_closed(r, 1199000500)
+    assert !restart_closed(r, 1200000499)
+    assert restart_closed(r, 1200000500)
+    let extra = restart_field(r)
+    let body = "{\"version\":\"test\"$extra}"
+    assert string(field(json(body), "restart"), "since") == r.since
+    let n = Negotiation {}
+    let key = refused_report(json(body), "body.restart: Extra inputs are not permitted")
+    assert key == "restart"
+    n.held.insert(key, 600000010)
+    assert filter_reports(n, body, 10) == "{\"version\":\"test\"}"
+    assert filter_reports(n, body, 600000010) == body
+}

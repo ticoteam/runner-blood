@@ -12,6 +12,115 @@ from bridge import assert_descendant_stopped, with_descendant
 from integration import fixture, in_flight, run, KIND, RUNNER
 
 
+def restart_while_busy():
+    from datetime import datetime, timezone
+    for supervised, drain in [(True, True), (True, False), (False, True)]:
+        with fixture(["restart-barrier"], "stream-events") as hub:
+            path = hub.root / "runner.json"
+            start = json.loads(path.read_text())
+            start.update(fixture_supervised=supervised, synthetic=dict(follow=True))
+            path.write_text(json.dumps(start))
+            original = hub.handle
+            requested, released = threading.Event(), threading.Event()
+            marker = hub.root / "restart-active"
+            resume = hub.root / "restart-resume"
+            reports, claims = [], []
+            since = datetime.now(timezone.utc).replace(microsecond=0)
+
+            def stream(path, out):
+                deadline = time.monotonic() + 10
+                while not marker.exists():
+                    assert time.monotonic() < deadline
+                    time.sleep(.01)
+                out.write(b'event: runner\nid: 1\ndata: {"kind":"restart"}\n\n')
+                out.flush()
+                assert requested.wait(5)
+                out.write(b'event: runner\nid: 2\ndata: {"kind":"work"}\n\n')
+                out.flush()
+                if supervised and drain:
+                    assert released.wait(5)
+                    resume.touch()
+                hub.release.wait(15)
+
+            def handle(route, data, key):
+                if route == f"runners/desired?kind={KIND}":
+                    return 200, {"features": {"runner_drain": drain}}
+                if route == "runners/heartbeat" and marker.exists():
+                    reports.append(data)
+                    if not requested.is_set():
+                        assert "restart" not in data
+                        hub.pending.append("window")
+                        requested.set()
+                        return 200, {"restart": True, "turns_at_once": 3}
+                    if supervised and len(reports) == 2:
+                        stamp = datetime.fromisoformat(data["restart"]["since"])
+                        assert since <= stamp <= datetime.now(timezone.utc)
+                        assert stamp.utcoffset().total_seconds() == 0
+                        return 422, {"error": {"code": "validation", "detail": "body.restart: Extra inputs"}}
+                    assert "restart" not in data
+                    if supervised and len(reports) == 3:
+                        assert data == {k: v for k, v in reports[1].items() if k != "restart"}
+                        released.set()
+                if route == "jobs/claim" and requested.is_set():
+                    claims.append(data)
+                if route == "attempts/a2/complete":
+                    resume.touch()
+                return original(route, data, key)
+
+            hub.stream, hub.handle = stream, handle
+            run(hub)
+            assert requested.is_set() and resume.exists()
+            assert hub.completions["a1"]["text"] == "restart-barrier"
+            if supervised:
+                assert released.is_set()
+            if supervised and drain:
+                assert not claims and hub.claims == 1
+            else:
+                assert claims and hub.completions["a2"]["text"] == "window"
+            print("PASS restart supervised", supervised, "drain", drain, "claims", hub.claims, flush=True)
+
+
+def live_profiles():
+    with fixture([], "stream-events") as hub:
+        path = hub.root / "runner.json"
+        start = json.loads(path.read_text())
+        start.update(idle_exit_ms=7500, synthetic={
+            "installed": {"codex": True},
+            "accounts": {"operations": [dict(op="login"), dict(op="logout", profile="work")]}})
+        path.write_text(json.dumps(start))
+        added = dict(start, profiles={"work": {"dir": "profiles/work"}},
+                     bot_profiles={"fixture": "work"}, url="http://127.0.0.1:1", synthetic={})
+        observed, signals = [], [threading.Event() for _ in range(3)]
+        original = hub.handle
+
+        def stream(path, out):
+            for i, signal in enumerate(signals, 1):
+                assert signal.wait(5)
+                out.write(f'event: runner\nid: {i}\ndata: {{"kind":"config"}}\n\n'.encode())
+                out.flush()
+            hub.release.wait(10)
+
+        def handle(route, data, key):
+            if route == "runners/assignments":
+                return 200, [dict(bot="fixture", config={"runtime": "codex", "harness": "codex"}),
+                             dict(bot="retired", state="archived", config={"runtime": "codex"})]
+            if route == "runners/heartbeat":
+                rows = data["readiness"]["bots"]
+                assert "retired" not in rows
+                observed.append(rows["fixture"]["ready"])
+                n = len(observed)
+                if n == 4:
+                    return 200, {"restart": True}
+                path.write_text([json.dumps(added), "{", json.dumps(start)][n-1])
+                signals[n-1].set()
+            return original(route, data, key)
+
+        hub.stream, hub.handle = stream, handle
+        run(hub)
+        assert observed == [True, False, False, True], observed
+        print("PASS profile add, unreadable file, removal and startup config retention", flush=True)
+
+
 def live_empty_hint():
     # A live ready event can reach the runner before the server makes the
     # corresponding turn claimable. There is no second notification.
@@ -592,6 +701,8 @@ def input_recovery():
 
 
 if __name__ == "__main__":
+    live_profiles()
+    restart_while_busy()
     pressure()
     pressure_and_lease()
     platform_pressure()

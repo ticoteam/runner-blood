@@ -37,6 +37,28 @@ priv fn selected_name(config: std.json.Value, assignment: std.json.Value, handsh
     name
 }
 
+// The only simulated inherited variable is a literal fixture marker.
+// Operator paths are never read from the ambient environment.
+priv fn profile_environment(config: std.json.Value, dir: str, shared: bool, runtime: str) -> std.json.Value {
+    let env = std.json.object()
+    let inherited = field(field(config, "synthetic"), "profile_environment")
+    let caps = field(runner.catalog.manifest(runtime), "capabilities")
+    let suppress = false
+    if field(caps, "profile_home_overrides") is .List(items) {
+        for i in 0..items.len() {
+            if items[i].as_str() == .Some("CLAUDE_CONFIG_DIR") { suppress = true }
+        }
+    }
+    if (shared || !suppress) && text(inherited, "CLAUDE_CONFIG_DIR") == "outside" {
+        env.push("CLAUDE_CONFIG_DIR", .Str("outside"))
+    }
+    if !shared {
+        if runtime == "codex" { env.push("CODEX_HOME", .Str("$dir/codex")) }
+        if runtime == "claude" { env.push("HOME", .Str("$dir/claude")) }
+    }
+    env.finish()
+}
+
 priv fn selection(config: std.json.Value, assignment: std.json.Value, handshake: bool) -> std.json.Value {
     let name = selected_name(config, assignment, handshake)
     if !profile_name(name) { return .Null }
@@ -48,14 +70,20 @@ priv fn selection(config: std.json.Value, assignment: std.json.Value, handshake:
     let out = std.json.object()
     out.push("name", .Str(name.clone()))
     out.push("binding", .Str(binding))
-    let env = std.json.object()
-    if !shared {
-        let runtime = text(field(assignment, "config"), "runtime")
-        if runtime == "codex" { env.push("CODEX_HOME", .Str("$dir/codex")) }
-        if runtime == "claude" { env.push("HOME", .Str("$dir/claude")) }
-    }
-    out.push("environment", env.finish())
+    let runtime = text(field(assignment, "config"), "runtime")
+    out.push("environment", profile_environment(config, dir, shared, runtime))
     out.finish()
+}
+
+test "a registration refresh leaves the start-up copy unchanged and replaces only profile keys" {
+    let initial = json(r#"{"runner_id":"test","url":"loopback","machine_capacity":2}"#)
+    let edited = json(r#"{"runner_id":"changed","url":"ignored","machine_capacity":10,"profiles":{"new":{"dir":"profiles/new"}},"default_profile":"new","bot_profiles":{"helper":"new"}}"#)
+    let next = merge_profiles(initial, edited)
+    assert field(initial, "profiles").is_null() && field(initial, "default_profile").is_null()
+    assert text(next, "runner_id") == "test" && text(next, "url") == "loopback" && number(next, "machine_capacity") == 2
+    assert text(field(next, "bot_profiles"), "helper") == "new"
+    assert text(selection(next, .Null, false), "name") == "new"
+    assert merge_profiles(next, json("{}")).encode() == initial.encode()
 }
 
 priv fn without_profile(map: std.json.Value, name: str, bots: bool) -> std.json.Value {
