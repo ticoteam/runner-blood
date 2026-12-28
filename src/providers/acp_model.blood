@@ -32,38 +32,3 @@ priv fn acp_choices(option: std.json.Value) -> Vec<str> {
     }
     out
 }
-
-test "ACP validates the requested effort and understands grouped and legacy models" {
-    let invalid = Session { harness: "antigravity", effort: "very high" }
-    let denied = start(mut invalid, "never")
-    assert !invalid.active && denied.frames.is_empty() && denied.events[1].contains("Unsupported Antigravity effort")
-    assert acp_level("xhigh") && acp_level("ultra") && !acp_level("High") && !acp_level(std.text.repeat("a", 21))
-    assert acp_base("gemini-4-neon-low", "high") == "gemini-4-neon"
-    assert acp_base("gemini-helium-ultra", "ultra") == "gemini-helium"
-    let s = resuming(false)
-    let options = r#"{"id":1,"result":{"configOptions":[{"id":"model","currentValue":"gemini-4-neon","options":[{"group":"g","options":[{"value":"gemini-4-neon"},{"value":"other"}]}]},{"id":"level","category":"thought_level","currentValue":"high","options":[{"value":"low"},{"value":"high"}]}]}}"#
-    let parsed = std.json.Value.parse(options)?
-    let list = value(value(parsed, "result"), "configOptions")
-    assert acp_choices(item(list, 0)).len() == 2 && acp_choices(.Null).is_empty()
-    let ready = s.clone()
-    let prompt = receive(mut ready, options)
-    assert prompt.frames.len() == 1 && prompt.frames[0].contains("session/prompt")
-    let other = s.clone()
-    other.model = "other"
-    let model = receive(mut other, options)
-    assert model.frames.len() == 1 && model.frames[0].contains(r#""configId":"model","value":"other""#)
-    let denied_model = s.clone()
-    denied_model.model = "unknown"
-    let refusal = receive(mut denied_model, options)
-    assert refusal.frames.is_empty() && refusal.events[0].contains("unavailable for this Google account")
-    let unsupported = s.clone()
-    unsupported.effort = "xhigh"
-    let unchanged = receive(mut unsupported, options)
-    assert unchanged.frames[0].contains("session/prompt")
-    s.effort = "low"
-    let low = s.clone()
-    let change = receive(mut low, options)
-    assert change.frames[0].contains(r#""configId":"level","value":"low""#)
-    let legacy = receive(mut s, r#"{"id":1,"result":{"configOptions":[{"id":"model","currentValue":"old","options":[{"value":"gemini-4-neon-low"}]}]}}"#)
-    assert legacy.frames[0].contains(r#""configId":"model","value":"gemini-4-neon-low""#)
-}

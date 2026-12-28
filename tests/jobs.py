@@ -1,6 +1,7 @@
 """Local-only CLI job scenarios with fresh private workspace and test hub."""
 
 import base64
+import fcntl
 import hashlib
 import io
 import json
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import uuid
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -55,7 +57,9 @@ class Hub(BaseHTTPRequestHandler):
             self.send({})
         elif self.path.endswith(("/background-done", "/late-reply")):
             self.server.notifications.append((self.path, self.headers.get("Idempotency-Key"), data))
-            self.send({"woke": True}, 503 if self.server.silent else 200)
+            if self.server.on_wake:
+                self.server.on_wake(data)
+            self.send({"woke": self.server.woke}, 503 if self.server.silent else self.server.wake_status)
         elif self.path in self.server.jobs:
             item = (self.headers.get("Idempotency-Key"), data)
             if data.get("starting"):
@@ -88,6 +92,7 @@ def machine(command):
             hub.jobs, hub.lookups, hub.on_start = {JOB: hub.job}, [], None
             hub.claims, hub.poll, hub.pending, hub.receipts = 0, {}, [], []
             hub.notifications = []
+            hub.woke, hub.wake_status, hub.on_wake = True, 200, None
             hub.starts, hub.ends, hub.crashes = [], [], []
             hub.refuse_end = hub.silent = False
             hub.queries = 0
@@ -121,6 +126,12 @@ def tick(now=0, stamp="assignment-1", stop=False, **kwargs):
 
 def environment_and_retry():
     with machine("fixture:environment") as (root, hub, run):
+        records = root / "compute-jobs"
+        records.mkdir()
+        untouched = root / "staging-target"
+        untouched.write_text("untouched")
+        reserved = records / (ID + ".json.next-0")
+        reserved.symlink_to(untouched)
         hub.refuse_end = True
         replies = run(tick(), tick(100, wait_ms=100), tick(60099))
         assert len(hub.ends) == 1
@@ -138,6 +149,9 @@ def environment_and_retry():
         assert len(hub.starts) == 1 and hub.ends[1] == hub.ends[0]
         assert replies[-1]["compute_running"] == []
         assert not (root / "jobs" / ID).exists()
+        assert reserved.is_symlink() and untouched.read_text() == "untouched"
+        run({"compute_jobs": []})
+        assert not (records / (ID + ".json")).exists()
 
 
 def unassigned_environment():
@@ -233,7 +247,7 @@ def cancel_and_restart():
 
 
 def limits_and_logs():
-    with machine("fixture:hold") as (_, hub, run):
+    with machine("fixture:hold") as (root, hub, run):
         hub.job["hours"] = 0.001
         run(tick(), tick(4000))
         assert "Time limit" in hub.ends[-1][1]["reason"]
@@ -243,7 +257,13 @@ def limits_and_logs():
         assert len(log) == 16000 and log.endswith("END\n")
         hub.job.update(assigned_at="three", command="fixture:hold")
         hub.silent = True
-        run(tick(stamp="three"), tick(1500000, stamp="three"))
+        frames = run(tick(stamp="three"), tick(1499999, stamp="three"), tick(1500000, stamp="three"))
+        assert frames[-2]["compute_running"] and not frames[-1]["compute_running"]
+        assert len(hub.ends) == 2 and (root / "jobs" / ID / "work").is_dir()
+        assert not json.loads((root / "compute-jobs" / (ID + ".json")).read_text())["receipt"]
+        hub.silent = False
+        run(tick(stamp="three"), tick(10, stamp="three"))
+        assert len(hub.starts) == len(hub.ends) == 3
         assert hub.ends[-1][1]["failure_kind"] == "runner_restart"
 
 
@@ -323,6 +343,54 @@ def abandoned_checkout():
         run({"compute_jobs": []})
         assert not stage.exists() and unrelated.is_dir() and link.is_symlink()
         assert not hub.starts and not hub.ends
+
+
+def abandoned_jobs():
+    with machine("fixture:hold") as (root, hub, run):
+        current, gone, ended, fetching, linked = [ID] + [str(uuid.UUID(int=n)) for n in range(2, 6)]
+        records, folders = root / "compute-jobs", root / "jobs"
+        records.mkdir()
+        folders.mkdir()
+        for name in (current, gone, "notes"):
+            (folders / name).mkdir()
+        for name in (current, gone, ended, linked):
+            (records / (name + ".json")).write_text("{}")
+        for name in (current, fetching):
+            (records / (name + ".checkout")).mkdir()
+        (folders / linked).symlink_to(folders / "notes", target_is_directory=True)
+        locked = folders / gone / "work"
+        locked.mkdir()
+        (locked / "kept").write_text("x")
+        (locked / "link").symlink_to(folders / "notes", target_is_directory=True)
+        (folders / "notes/keep").write_text("untouched")
+        try:
+            locked.chmod(0o500)
+            run({}, {"compute_jobs": [{"missing": "id"}]})
+            assert (locked / "kept").read_text() == "x"
+            assert (records / (ended + ".json")).is_file()
+            run(tick(closing=True))
+            assert not (folders / gone).exists()
+            assert (folders / current).is_dir()
+            assert (folders / linked).is_symlink()
+            assert (folders / "notes/keep").read_text() == "untouched"
+            assert {p.name for p in records.iterdir()} == {
+                current + ".json", current + ".checkout", linked + ".json"
+            }
+            # Repeated cleanup also forgets a record whose folder never existed.
+            (records / (gone + ".json")).write_text("{}")
+            run(tick(closing=True))
+            assert not (records / (gone + ".json")).exists()
+            assert not hub.starts and not hub.ends
+        finally:
+            if locked.is_dir():
+                locked.chmod(0o700)
+
+    with machine("fixture:hold") as (root, hub, run):
+        folder = root / "jobs" / ID
+        (folder / "work").mkdir(parents=True)
+        hub.jobs.clear()
+        run(tick())
+        assert not folder.exists() and not hub.starts and not hub.ends
 
 
 def job_checkout():
@@ -472,11 +540,17 @@ def rewrite_budget():
         assert not hub.pending and [r["id"] for r in hub.receipts] == [str(i) for i in range(55)]
 
 
+WITHHELD = ("[output withheld: the runner restarted while this command ran, and no longer holds "
+            "the run's secrets to redact it]")
+
+
+def keep(aid, **fields):
+    fields.setdefault("description", "Check synthetic-private")
+    return dict(id=aid, bot="bot", conversation_id="task:t7", fixture_background=fields)
+
+
 def background():
     with machine("fixture:hold") as (root, hub, run):
-        def keep(aid, **fields):
-            return dict(id=aid, bot="bot", fixture_background=dict(description="Check synthetic-private", **fields))
-
         command = keep("a", command="fixture:hold", limit_ms=250, secrets=True)
         late = keep("b", late=True, text="late synthetic-private", asked=["synthetic-private", "continue"])
         hub.silent = True
@@ -486,15 +560,15 @@ def background():
         assert hub.notifications[1][2]["commands"][0]["killed"]
         disk = (root / "background.json").read_text()
         assert "synthetic-private" not in disk and "pid" not in disk
+        assert [row["aid"] for row in json.loads(disk)] == ["a"] and "late" not in disk
         hub.silent = False
         frames = run(dict(now_ms=300), dict(now_ms=400))
-        assert frames[-1]["watching"] == 0 and frames[-1]["wakes"] == 2
-        assert len(hub.notifications) == 4
+        assert frames[-1]["watching"] == 0 and frames[-1]["wakes"] == 1
+        assert len(hub.notifications) == 3
         path, key, report = hub.notifications[2]
         assert path == "/api/v2/attempts/a/background-done" and key == "background-done:a"
-        assert "withheld" in report["commands"][0]["tail"]
-        assert hub.notifications[3] == hub.notifications[0]
-        assert hub.notifications[3][2]["asked"] == ["[redacted]", "continue"]
+        assert report["commands"][0]["tail"] == WITHHELD
+        assert hub.notifications[0][2]["asked"] == ["[redacted]", "continue"]
         assert "synthetic-private" not in json.dumps(hub.notifications)
         ok = keep("c", command="fixture:success")
         run(dict(fixture_watches=[ok]), dict(now_ms=100, wait_ms=100))
@@ -508,10 +582,139 @@ def background():
         assert report["description"] == "A background command" and "withheld" in report["tail"]
 
 
+def late_reply():
+    attempt = keep("a-late", late=True, text="Pushed with synthetic-private.",
+                   asked=["Run deploy synthetic-private"])
+    event = dict(fixture_watches=[attempt])
+    with machine("fixture:hold") as (root, hub, run):
+        assert run(event, {})[-1]["wakes"] == 1
+        assert hub.notifications == [("/api/v2/attempts/a-late/late-reply", "late-reply:a-late",
+                                      dict(text="Pushed with [redacted].", asked=["Run deploy [redacted]"]))]
+        assert not (root / "background.json").exists()
+        hub.woke = False
+        assert not run(event)[0]["wakes"] and len(hub.notifications) == 2
+        hub.wake_status = 403
+        assert not run(event, dict(now_ms=10000))[-1]["watching"] and len(hub.notifications) == 3
+        hub.wake_status = 429
+        frames = run(event, dict(now_ms=9999), *(dict(now_ms=n * 10000) for n in range(1, 8)))
+        assert [f["watching"] for f in frames] == [1, 1, 1, 1, 1, 1, 0, 0, 0]
+        assert len(hub.notifications) == 9
+        assert all(post == hub.notifications[0] for post in hub.notifications)
+
+
+def watch_redaction():
+    attempt = keep("summary", command="fixture:summary", secrets=True,
+                   description="Deploy with synthetic-private")
+    event = dict(fixture_watches=[attempt])
+    with machine("fixture:hold") as (root, hub, run):
+        run(event, dict(wait_ms=300, now_ms=300))
+        assert len(hub.notifications) == 1
+        path, key, data = hub.notifications[0]
+        assert (path, key) == ("/api/v2/attempts/summary/background-done", "background-done:summary")
+        assert data["commands"] == [dict(description="Deploy with [redacted]", exit=0, killed=False,
+                                         ci_watch=None, tail="token=[redacted]\n12 passed\n")]
+        hub.silent = True
+        run(event, dict(wait_ms=300, now_ms=300))
+        saved = (root / "background.json").read_text()
+        assert "synthetic-private" not in saved and json.loads(saved)[0]["commands"][0]["exit"] == 0
+        hub.silent = False
+        hub.notifications.clear()
+        run({}, {})
+        assert hub.notifications == [(path, key, dict(commands=[dict(data["commands"][0], tail=WITHHELD)]))]
+        assert "synthetic-private" not in json.dumps(hub.notifications)
+
+        private = root / "never-read"
+        private.write_text("raw legacy output")
+        legacy = dict(aid="old", bot="bot", session="task:t7",
+                      commands=[dict(description="raw legacy text", command="raw command",
+                                     pid=os.getpid(), output_file=str(private), kept_at=1.0)])
+        (root / "background.json").write_text(json.dumps([legacy]))
+        hub.silent = True
+        frame = run(dict(fixture_reminder=dict(bot="bot", session="task:t7")))[0]
+        assert '"A background command"' in frame["reminder"] and "Do not start them again." in frame["reminder"]
+        disk = (root / "background.json").read_text()
+        assert json.loads(disk)[0]["secrets"] is True and "pid" not in disk and "output_file" not in disk
+        assert hub.notifications[-1][2]["commands"] == [
+            dict(description="A background command", exit=None, killed=False, ci_watch=None, tail=WITHHELD)
+        ]
+        assert all("raw " not in s for s in (disk, frame["reminder"], json.dumps(hub.notifications)))
+
+
+def grouped_watches():
+    with machine("fixture:hold") as (root, hub, run):
+        query = dict(fixture_reminder=dict(bot="bot", session="task:t7"))
+        event = dict(fixture_watches=[keep("one", limit_ms=1000, kept=[
+            dict(command="fixture:success", description="例" * 320, ci_watch=True),
+            dict(command="fixture:failure", description="failed"),
+            dict(command="fixture:hold", description="pending"),
+        ])])
+        hub.silent = True
+        frames = run(event, dict(now_ms=100, wait_ms=300), dict(query, now_ms=200),
+                     dict(fixture_reminder=dict(bot="other", session="task:t7"), now_ms=300),
+                     dict(fixture_reminder=dict(bot="bot", session="other"), now_ms=400),
+                     dict(now_ms=1000), dict(now_ms=10999), dict(now_ms=11000))
+        assert '"pending"' in frames[2]["reminder"] and "failed" not in frames[2]["reminder"]
+        assert all(not f["reminder"] for f in frames[3:5])
+        assert len(hub.notifications) == 2 and hub.notifications[0] == hub.notifications[1]
+        commands = hub.notifications[0][2]["commands"]
+        assert commands[0]["ci_watch"] is True and commands[0]["description"] == "例" * 300
+        assert [(c["exit"], c["killed"]) for c in commands] == [(0, False), (1, False), (None, True)]
+        hub.silent = False
+        frames = run({}, {})
+        assert len(hub.notifications) == 3 and hub.notifications[2] == hub.notifications[0]
+        assert frames[-1]["wakes"] == 1 and not list((root / "jobs").glob("watch-*"))
+        mixed = keep("bad", kept=[dict(command="fixture:hold"), dict(command="not a fixture")])
+        assert not run(dict(fixture_watches=[mixed]))[0]["watching"]
+        assert not list((root / "jobs").glob("watch-*"))
+
+        # Crash after one member ended, before the group's last child exited.
+        run(event, dict(now_ms=300, wait_ms=300))
+        saved = json.loads((root / "background.json").read_text())[0]["commands"]
+        assert [row.get("exit") for row in saved] == [0, 1, None]
+        assert saved[0]["ended"] is not None and saved[2].get("ended") is None
+        assert len(hub.notifications) == 3
+        assert run({}, {})[-1]["wakes"] == 1 and len(hub.notifications) == 4
+        recovered = hub.notifications[-1][2]["commands"]
+        assert [(c["exit"], c["killed"]) for c in recovered] == [(0, False), (1, False), (None, False)]
+
+
+def watch_groups_stop():
+    with machine("fixture:hold") as (root, hub, run):
+        observations = []
+
+        def observe(_):
+            # The inherited lock is released only when both processes die.
+            deadline = time.monotonic() + 2
+            while True:
+                held = []
+                for file in (root / "jobs").glob("watch-*/tmp/output.log"):
+                    with file.open("rb") as stream:
+                        if stream.read() != b"worker ready\n":
+                            continue
+                        try:
+                            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            held.append(True)
+                        else:
+                            held.append(False)
+                if len(held) == 2 and held.count(True) == 1 or time.monotonic() >= deadline:
+                    observations.append(sorted(held))
+                    return
+                time.sleep(.01)
+
+        hub.on_wake = observe
+        frames = run(dict(fixture_watches=[keep("short", command="fixture:family", limit_ms=500),
+                                          keep("other", command="fixture:family", limit_ms=5000)]),
+                     dict(now_ms=500, wait_ms=500))
+        assert [f["watching"] for f in frames] == [2, 1] and observations == [[False, True]]
+        assert len(hub.notifications) == 1 and hub.notifications[0][1] == "background-done:short"
+        assert hub.notifications[0][2]["commands"][0]["killed"] is True
+
+
 if __name__ == "__main__":
     for case in (environment_and_retry, unassigned_environment, interrupted_progress, planned_restart,
                  cancel_and_restart, replace_after_crash, limits_and_logs, constraints, files, side_jobs,
-                 rewrites, rewrite_budget, job_checkout, abandoned_checkout, simulated_placement,
-                 background, search_pressure):
+                 rewrites, rewrite_budget, job_checkout, abandoned_checkout, abandoned_jobs, simulated_placement,
+                 background, late_reply, watch_redaction, grouped_watches, watch_groups_stop, search_pressure):
         case()
         print("PASS", case.__name__)

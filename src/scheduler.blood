@@ -385,6 +385,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             active[i].reporting = reporting.clone()
             let waiting = !active[i].admitted
             let allowed = starts_allowed(active[i].attempt, limit, running)
+            if waiting && allowed {
+                let reminder = still_running(jobs, active[i].bot, active[i].conversation)
+                active[i].background_reminder = reminder
+            }
             if advance(db, port, mut bridge, mut pressure, mut pool, mut active[i], windows, allowed, stop_at != 0 || bridge.closing, mut load, mut scratch)? { worked = true }
             if merge_windows(mut windows, mut active[i].windows) { beat_at = 0 }
             if waiting && active[i].admitted { running += 1 }

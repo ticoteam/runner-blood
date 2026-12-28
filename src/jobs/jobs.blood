@@ -4,11 +4,15 @@ priv extern service JobProcess {
     fn rewrite(mode: i32, model: [u8], prompt: [u8]) -> i32 = "dev_rewrite_start"
     fn start(folder: [u8], mode: i32, memory: u64) -> i32 = "dev_job_start"
     fn poll(pid: i32, stop: i32) -> i32 = "dev_job_poll"
+    fn clear(id: [u8], checkout: i32) -> i32 = "dev_job_clear"
     fn sleep(millis: u64) = "dev_job_sleep"
 }
 
 priv struct JobPool {
     after: Vec<Watch> = []
+    scripted: bool = false
+    watch_dirty: bool = false
+    reminder: str = ""
     restored: bool = false
     wakes: u64 = 0
     rewrites: Rewrite = Rewrite {}
@@ -44,6 +48,7 @@ priv struct Compute {
     receipt: str = ""
     retry_after: u64 = 0
     stored: bool = false
+    acknowledged: bool = false
     interrupted: bool = false
     stopped: bool = false
     finished: bool = false
@@ -151,6 +156,23 @@ priv fn job_log(id: str) -> str needs { std.sys.Fs } {
     text[offset..text.len()].clone()
 }
 
+// Preserve the previous complete receipt until its replacement is stable.
+// A dangling symlink also occupies a staging name.
+priv fn job_replace(path: str, data: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(meta) {
+        if meta.kind != .File || meta.nlink != 1 { return false }
+    }
+    if data.len() > 1000000 { return false }
+    for i in 0..8 {
+        let next = "$path.next-$i"
+        if (try std.sys.Fs.lstat(next)) is .Ok(_) { continue }
+        std.sys.Fs.write_durable(next, data, .Stable) catch { _ => return false }
+        std.sys.Fs.rename(next, path) catch { _ => return false }
+        return true
+    }
+    false
+}
+
 priv fn job_save(j: Compute, accepted: bool) -> bool needs { std.sys.Fs } {
     if j.assigned.is_empty() { return true }
     let id = j.id.clone()
@@ -158,7 +180,7 @@ priv fn job_save(j: Compute, accepted: bool) -> bool needs { std.sys.Fs } {
         assigned_at: j.assigned.clone(), receipt: if accepted { "" } else { j.receipt.clone() },
         interrupted: j.interrupted, restartable: j.restartable, checkout: j.checkout, accepted,
     }
-    (try std.sys.Fs.write_durable("compute-jobs/$id.json", std.json.encode(record), .Stable)) is .Ok(_)
+    job_replace("compute-jobs/$id.json", std.json.encode(record))
 }
 
 priv fn job_outcome(mut j: Compute, state: str, code: str, reason: str, kind: str) needs { std.sys.Fs } {
@@ -225,6 +247,7 @@ priv fn job_launch(mut j: Compute, port: u64, now: u64, closing: bool, fixture_r
         if old.assigned_at == j.assigned { return }
     }
     let reply = get(port, path)
+    if reply.status == 404 { job_forget(id); return }
     if !success(reply) || string(reply.body, "id") != id { return }
     let at = string(reply.body, "assigned_at")
     if !j.assigned.is_empty() && j.assigned != at { return }

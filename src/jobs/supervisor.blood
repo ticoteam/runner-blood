@@ -45,8 +45,10 @@ priv fn job_poll(mut j: Compute, port: u64, now: u64, disk_reason: str) needs { 
             job_outcome(mut j, "stopped", "null", "Stopped", "")
         } else if job_elapsed(now, j.last_contact) >= 1500000 {
             job_end(mut j)
-            j.interrupted = true
-            job_outcome(mut j, "failed", "null", "Runner lost contact", "runner_restart")
+            // The hub may reassign this command. Retain its start fence and
+            // workspace until the next authoritative list resolves ownership.
+            j.finished = true
+            return
         } else if !disk_reason.is_empty() {
             job_end(mut j)
             job_outcome(mut j, "failed", "null", "Insufficient disk space", disk_reason)
@@ -60,14 +62,17 @@ priv fn job_poll(mut j: Compute, port: u64, now: u64, disk_reason: str) needs { 
         j.stored = job_save(j, false)
         if !j.stored { return }
     }
-    let answer = request(port, path, j.receipt, job_key("end", id, j.assigned))
-    if retryable(answer) || (!success(answer) && (answer.status < 400 || answer.status >= 500)) {
-        j.retry_after = now + 60000
-        return
+    if !j.acknowledged {
+        let answer = request(port, path, j.receipt, job_key("end", id, j.assigned))
+        if retryable(answer) || (!success(answer) && (answer.status < 400 || answer.status >= 500)) {
+            j.retry_after = now + 60000
+            return
+        }
+        j.acknowledged = true
     }
     if !job_save(j, true) { return }
     if j.checkout || !j.interrupted || !j.restartable {
-        std.sys.Fs.remove_tree("jobs/$id") catch { _ => return }
+        if JobProcess.clear(id, 0) == 0 { j.retry_after = now + 60000; return }
     }
     j.finished = true
 }
@@ -81,27 +86,39 @@ priv fn job_wanted(j: Compute, listed: Vec<std.json.Value>) -> bool {
     false
 }
 
-// An explicit list is authoritative for abandoned private fetches. Polling
-// ticks without a list never imply revocation. A held assignment retains its
-// directory until its process and any report retry have settled.
-priv fn prune_job_checkouts(mut pool: JobPool, listed: Vec<std.json.Value>) needs { std.sys.Fs } {
+priv fn job_forget(id: str) needs { JobProcess, std.sys.Fs } {
+    if !job_id(id) || JobProcess.clear(id, 1) == 0 || JobProcess.clear(id, 0) == 0 { return }
+    let record = "compute-jobs/$id.json"
+    let info = std.sys.Fs.lstat(record) catch { _ => return }
+    if info.kind == .File && info.nlink == 1 { let _ = try std.sys.Fs.remove(record) }
+}
+
+// A missing list says nothing about ownership. A list must be well formed
+// before it can authorize removing abandoned synthetic job data.
+priv fn prune_jobs(mut pool: JobPool, listed: Vec<std.json.Value>) needs { JobProcess, std.sys.Fs } {
     let keep: Set<str> = []
-    for row in listed { let _ = keep.insert(string(row, "id")) }
+    for row in listed {
+        let id = string(row, "id")
+        if !job_id(id) { return }
+        let _ = keep.insert(id.clone())
+    }
     for job in pool.active { let _ = keep.insert(job.id.clone()) }
-    let items = std.sys.Fs.list("compute-jobs") catch { _ => { pool.errors += 1; return } }
-    for item in items {
-        if item.name.len() != 45 || !item.name.ends_with(".checkout") || !item.name.is_char_boundary(36) { continue }
-        let id = item.name[0..36].clone()
-        if !job_id(id) || keep.contains(id) { continue }
-        let path = "compute-jobs/$id.checkout"
-        let stat = std.sys.Fs.lstat(path) catch { _ => continue }
-        if stat.kind != .Dir { continue }
-        std.sys.Fs.remove_tree(path) catch { _ => { pool.errors += 1 } }
+    for dir in ["jobs", "compute-jobs"] {
+        let items = std.sys.Fs.list(dir) catch { _ => { pool.errors += 1; return } }
+        for item in items {
+            let id = item.name.clone()
+            if dir == "compute-jobs" {
+                if !((id.len() == 45 && id.ends_with(".checkout")) ||
+                     (id.len() == 41 && id.ends_with(".json"))) || !id.is_char_boundary(36) { continue }
+                id = id[0..36].clone()
+            }
+            if job_id(id) && keep.insert(id.clone()) { job_forget(id) }
+        }
     }
 }
 
 priv fn jobs_tick(mut pool: JobPool, port: u64, heartbeat: std.json.Value, now_ms: u64, closing: bool)
-    needs { Local, JobProcess, std.sys.Fs, std.sys.Process } {
+    needs { Local, JobProcess, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     pool.closed = closing
     if port < 1024 || port > 65535 { return }
     after_tick(mut pool, port, heartbeat, now_ms, closing)
@@ -115,7 +132,7 @@ priv fn jobs_tick(mut pool: JobPool, port: u64, heartbeat: std.json.Value, now_m
         return
     }
     let listed = rows(jobs)
-    if jobs is .List { prune_job_checkouts(mut pool, listed) }
+    if jobs is .List { prune_jobs(mut pool, listed) }
     let known: Set<str> = []
     if flag(heartbeat, "fixture_disk_pressure") && pool.victim.is_empty() {
         for j in mut pool.active {
@@ -164,7 +181,8 @@ priv fn jobs_tick(mut pool: JobPool, port: u64, heartbeat: std.json.Value, now_m
 
 priv fn jobs_shutdown(mut pool: JobPool) needs { Local, JobProcess, std.sys.Fs } {
     for watch in mut pool.after {
-        if watch.pid > 0 { let _ = JobProcess.poll(watch.pid, 1); watch.pid = 0 }
+        abandon(mut watch.flight)
+        watch_stop(mut watch)
     }
     rewrite_close(mut pool.rewrites)
     for j in mut pool.active { job_end(mut j) }
@@ -173,8 +191,8 @@ priv fn jobs_shutdown(mut pool: JobPool) needs { Local, JobProcess, std.sys.Fs }
     side_stop(mut pool.calls)
 }
 
-priv fn jobs_script(input_text: str) -> str needs { Local, JobProcess, std.sys.Fs, std.sys.Process } {
-    let pool = JobPool {}
+priv fn jobs_script(input_text: str) -> str needs { Local, JobProcess, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pool = JobPool { scripted: true }
     defer jobs_shutdown(mut pool)
     let out = ""
     for line in input_text.lines() {
@@ -191,7 +209,8 @@ priv fn jobs_script(input_text: str) -> str needs { Local, JobProcess, std.sys.F
         let busy = pool.rewrites.busy
         let watches = pool.after.len()
         let wakes = pool.wakes
-        out.push("{\"compute_running\":$running,\"readiness\":{\"compute\":$ready},\"holds_restart\":$hold,\"side_jobs\":$side,\"inbox_busy\":$busy,\"watching\":$watches,\"wakes\":$wakes,\"errors\":$errors}\n")
+        let reminder = std.json.encode(pool.reminder)
+        out.push("{\"compute_running\":$running,\"readiness\":{\"compute\":$ready},\"holds_restart\":$hold,\"side_jobs\":$side,\"inbox_busy\":$busy,\"watching\":$watches,\"wakes\":$wakes,\"reminder\":$reminder,\"errors\":$errors}\n")
     }
     out
 }

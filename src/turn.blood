@@ -62,6 +62,7 @@ priv struct Turn {
     sample: u64 = 0
     yielded: bool = false
     admitted: bool = false
+    background_reminder: str = ""
     start_at: u64 = 0
     reserved_until: u64 = 0
     wait_count: u64 = 0
@@ -392,6 +393,7 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     if begin_call(db, port, mut t)? { return }
     let enriched = bot_context(t.attempt)
     let prompt = provider_prompt(db, enriched, t, thread)?
+    if !t.background_reminder.is_empty() { prompt.push("\n\n${t.background_reminder}") }
     prepare_acp(db, mut t)?
     let batch = start_attempt(db, mut t, prompt)?
     apply_batch(db, mut t, batch)?

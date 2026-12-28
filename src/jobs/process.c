@@ -1,6 +1,7 @@
 /* POSIX plumbing for fixed synthetic workloads. The caller never supplies
  * executable text, an argv vector, an environment or a PID from disk. */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -9,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -23,14 +25,65 @@ static void fixture_line(const char *text) {
     if (write(1, text, size) != (ssize_t)size || write(1, "\n", 1) != 1) _exit(125);
 }
 
+/* A job can leave a read-only work directory. Grant the owner access on
+ * the already opened directory, never by resolving a path or a symlink.
+ * Bound each sweep so a large fixture cannot delay all scheduler ticks. */
+static int clear_entry(int parent, const char *name, dev_t device, unsigned depth, unsigned *left) {
+    struct stat info;
+    if (fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW)) return errno == ENOENT;
+    if (!*left || depth > 32 || info.st_dev != device) return 0;
+    --*left;
+    if (!S_ISDIR(info.st_mode)) return depth && unlinkat(parent, name, 0) == 0;
+    int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    struct stat opened;
+    if (fstat(fd, &opened) || opened.st_dev != device || opened.st_ino != info.st_ino ||
+        opened.st_uid != geteuid() || ((opened.st_mode & 0700) != 0700 && fchmod(fd, 0700))) {
+        close(fd);
+        return 0;
+    }
+    DIR *dir = fdopendir(fd);
+    if (!dir) { close(fd); return 0; }
+    int ok = 1;
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        const char *child = entry->d_name;
+        if (!strcmp(child, ".") || !strcmp(child, "..")) continue;
+        if (!clear_entry(fd, child, device, depth + 1, left)) { ok = 0; break; }
+    }
+    closedir(dir);
+    return ok && unlinkat(parent, name, AT_REMOVEDIR) == 0;
+}
+
+int32_t dev_job_clear(const char *id, size_t n, int32_t checkout) {
+    if (n != 36) return 0;
+    char name[48];
+    for (size_t i = 0; i < n; ++i) {
+        int dash = i == 8 || i == 13 || i == 18 || i == 23;
+        if (dash ? id[i] != '-' : !id[i] || !strchr("0123456789abcdef", id[i])) return 0;
+        name[i] = id[i];
+    }
+    name[n] = 0;
+    if (checkout) memcpy(name + n, ".checkout", sizeof ".checkout");
+    int parent = open(checkout ? "compute-jobs" : "jobs", O_DIRECTORY | O_RDONLY | O_NOFOLLOW);
+    if (parent < 0) return errno == ENOENT;
+    struct stat info;
+    unsigned left = 4096;
+    int ok = !fstat(parent, &info) && info.st_uid == geteuid() &&
+        clear_entry(parent, name, info.st_dev, 0, &left);
+    close(parent);
+    return ok;
+}
+
 /* Spawn in a private HOME. Only these fixed operations are available.
  * 1 success, 2 failure, 3 long-running, 4 print environment, 5 long log,
  * 6 copy, 7 through 10 fixed rewrite fixtures using a private stdin file,
  * 11 failed environment inspection with output, 12 numeric progress,
- * 13 finish normally after the fixture releases this job. */
+ * 13 finish normally after the fixture releases this job,
+ * 14 synthetic summary, 15 two processes holding a single lock. */
 static int32_t start_work(const char *folder, size_t n, int32_t mode, uint64_t memory,
                           char *model, char *system_text) {
-    if (n == 0 || n > 120 || memchr(folder, 0, n) || mode < 1 || mode > 13) return 0;
+    if (n == 0 || n > 120 || memchr(folder, 0, n) || mode < 1 || mode > 15) return 0;
     char path[128];
     memcpy(path, folder, n);
     path[n] = 0;
@@ -108,6 +161,21 @@ static int32_t start_work(const char *folder, size_t n, int32_t mode, uint64_t m
                 if (!lstat("release", &info) && S_ISREG(info.st_mode)) _exit(0);
                 nanosleep(&pause_time, NULL);
             }
+            _exit(124);
+        }
+        if (mode == 14) {
+            fixture_line("token=synthetic-private");
+            fixture_line("12 passed");
+            _exit(0);
+        }
+        if (mode == 15) {
+            /* Both processes hold the log lock until the whole group ends.
+             * A bounded lifetime also protects a fixture whose runner dies. */
+            if (flock(1, LOCK_EX | LOCK_NB)) _exit(125);
+            pid_t worker = fork();
+            if (worker < 0) _exit(125);
+            if (!worker) fixture_line("worker ready");
+            sleep(10);
             _exit(124);
         }
         if (rewrite) {
