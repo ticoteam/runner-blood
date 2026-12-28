@@ -32,7 +32,14 @@ priv fn finish_earlier_command(mut s: Session, turn: str, entry: std.json.Value)
 // The final read can contain notices following turn/completed. They still
 // belong to this process. Never open a new turn merely because it spoke.
 priv fn codex_idle(mut s: Session, mut b: Batch, line: std.json.Value) {
-    if !value(line, "id").is_null() { return }
+    if !value(line, "id").is_null() {
+        if s.state.late_start != 0 && count(line, "id") == s.state.late_start && field(line, "method").is_empty() {
+            s.state.late_start = 0
+            let id = field(value(value(line, "result"), "turn"), "id")
+            s.state.late_start_failed = !value(line, "error").is_null() || id != s.turn_id
+        }
+        return
+    }
     let params = value(line, "params")
     let thread = field(params, "threadId")
     if !thread.is_empty() && thread != s.thread_id { return }

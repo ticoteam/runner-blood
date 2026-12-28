@@ -155,12 +155,13 @@ priv fn speak(mut v: Voice, mut out: Vec<str>, event: std.json.Value, now: u64, 
 // Only the matching response settles turn/start. A turn/started notification
 // or early speech does not. An interrupt has its own, shorter limit.
 priv fn start_unanswered(mut v: Voice, s: runner.providers.Session, now: u64) -> bool {
-    if s.harness != "codex" || !s.active || s.stage != "turn/start" || s.pending == 0 {
+    let request = if s.active && s.stage == "turn/start" { s.pending } else { s.state.late_start }
+    if s.harness != "codex" || request == 0 {
         v.ack_request = 0
         return false
     }
-    if v.ack_request != s.pending {
-        v.ack_request = s.pending
+    if v.ack_request != request {
+        v.ack_request = request
         v.ack_until = now + START_ACK_MS
     }
     v.cancel_until == 0 && now >= v.ack_until
@@ -256,6 +257,10 @@ priv fn voice_batch(db: runner.storage.Db, mut t: Turn, received: runner.provide
         t.outcome.is_empty() && !t.lease.stopped && !t.lease.lost {
         batch.events.push(exit_event(ended))
         yield_call(mut t)
+    }
+    if codex && t.provider.state.late_start_failed && t.outcome.is_empty() && !t.voice.closing {
+        t.outcome = "failed"
+        t.text = "Codex refused the voice turn"
     }
     // The scheduler ticks the provider on every pass, so an empty batch still
     // reaches this check while the app server is silent.
@@ -387,7 +392,7 @@ priv fn poll_call(db: runner.storage.Db, port: u64, mut t: Turn, now: u64, mut s
         t.voice.restart = true
     }
     if t.polling.handle.is_none() {
-        let phase = if t.voice.restart { "restart" } else if t.provider.active || !t.voice.ready { "busy" } else { "ready" }
+        let phase = if t.voice.restart { "restart" } else if t.provider.active || t.voice.ack_request != 0 || !t.voice.ready { "busy" } else { "ready" }
         t.voice.poll_phase = phase.clone()
         t.poll_ms = now + call_interval(t.voice)
         t.polling.started = now_us()
@@ -424,7 +429,7 @@ priv fn poll_call(db: runner.storage.Db, port: u64, mut t: Turn, now: u64, mut s
     if t.provider.active {
         if closed || (!t.voice.question.is_empty() && t.voice.question != id) {
             t.voice.cancel_until = now + INTERRUPT_MS
-            let interrupted = runner.providers.interrupt(mut t.provider)
+            let interrupted = runner.providers.interrupt_call(mut t.provider)
             let killed = interrupted.terminate
             apply_batch(db, mut t, interrupted)?
             // Codex has no turn ID to interrupt yet, so its process ends. Do
@@ -439,6 +444,7 @@ priv fn poll_call(db: runner.storage.Db, port: u64, mut t: Turn, now: u64, mut s
     }
     // A prompt can finish while its busy poll is in flight. A busy
     // response must never claim or deliver the next question.
+    if t.voice.ack_request != 0 { return }
     if t.voice.poll_phase != "ready" { t.poll_ms = 0; return }
     if id.is_empty() || id == t.voice.previous { return }
     let prompt = call_question(mut t.voice, turn)
@@ -528,4 +534,19 @@ test "only the turn/start response ends its ten second limit" {
     let _ = runner.providers.receive(mut s, r#"{"method":"turn/completed","params":{"threadId":"call","turn":{"id":"v","status":"completed"}}}"#)
     let _ = runner.providers.start(mut s, "two")
     assert !start_unanswered(mut v, s, 70000) && !start_unanswered(mut v, s, 79999) && start_unanswered(mut v, s, 80000)
+}
+
+test "a completed voice turn still owes its matching start reply" {
+    let v = Voice {}
+    let s = runner.providers.Session { harness: "codex", session_id: "call", confirmed: true, warm: true }
+    let _ = runner.providers.start(mut s, "one")
+    let request = s.pending
+    assert request != 0 && !start_unanswered(mut v, s, 20)
+    let _ = runner.providers.receive(mut s, r#"{"method":"turn/started","params":{"threadId":"call","turn":{"id":"v"}}}"#)
+    let _ = runner.providers.receive(mut s, r#"{"method":"turn/completed","params":{"threadId":"call","turn":{"id":"v","status":"completed"}}}"#)
+    assert !s.active && s.state.late_start == request && !start_unanswered(mut v, s, 10019)
+    let _ = runner.providers.receive(mut s, r#"{"id":9999,"result":{}}"#)
+    assert start_unanswered(mut v, s, 10020)
+    let _ = runner.providers.receive(mut s, "{\"id\":$request,\"result\":{\"turn\":{\"id\":\"v\"}}}")
+    assert !start_unanswered(mut v, s, 10021) && !s.state.late_start_failed
 }

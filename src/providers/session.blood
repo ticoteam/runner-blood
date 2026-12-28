@@ -120,6 +120,10 @@ pub struct TurnState {
     pub cut_off: bool = false,
     pub settled: bool = false,
     pub receipt: bool = false,
+    // A completed voice turn may still owe an RPC reply. Keep its request
+    // separate from the active session's pending command.
+    pub late_start: u64 = 0,
+    pub late_start_failed: bool = false,
     pub awaiting_echo: Vec<str> = [],
     pub first_input: str = "",
     pub own_echo: bool = false,
@@ -191,6 +195,7 @@ priv fn confirm(mut s: Session, mut b: Batch, id: str) {
 
 priv fn end(mut s: Session, mut b: Batch) {
     refuse_inputs(mut s, mut b)
+    if s.harness == "codex" && s.stage == "turn/start" && s.state.receipt { s.state.late_start = s.pending }
     s.active = false
     s.deadline = 0
     s.retry_after = 0

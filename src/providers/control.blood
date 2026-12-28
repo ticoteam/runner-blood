@@ -38,6 +38,14 @@ pub fn steer_input(mut s: Session, id: str, text: str) -> Batch {
 }
 
 pub fn interrupt(mut s: Session) -> Batch {
+    interrupt_active(mut s, false)
+}
+
+pub fn interrupt_call(mut s: Session) -> Batch {
+    interrupt_active(mut s, true)
+}
+
+priv fn interrupt_active(mut s: Session, voice: bool) -> Batch {
     if s.state.pausing_goal || s.state.clearing_goal {
         s.state.pausing_goal = false
         s.state.clearing_goal = false
@@ -70,7 +78,8 @@ pub fn interrupt(mut s: Session) -> Batch {
     } else if s.harness == "antigravity" && (s.stage == "session/prompt" || s.stage == "session/holding") {
         b.frames.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${q(s.session_id)}}}")
         if s.stage == "session/holding" { acp_release(mut s, mut b) }
-    } else if s.harness == "codex" && !s.turn_id.is_empty() && s.pending == 0 {
+    } else if s.harness == "codex" && !s.turn_id.is_empty() &&
+        (s.pending == 0 || (voice && s.stage == "turn/start" && s.state.receipt)) {
         b.frames.push("{\"jsonrpc\":\"2.0\",\"id\":${s.serial},\"method\":\"turn/interrupt\",\"params\":{\"turnId\":${q(s.turn_id)},\"threadId\":${q(s.thread_id)}}}")
     } else {
         b.terminate = true

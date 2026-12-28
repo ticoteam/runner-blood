@@ -113,7 +113,22 @@ def saved_calls(hub):
         return db.execute("SELECT conversation,thread FROM sessions").fetchall()
 
 
-def call(host, restart=False, exits=False):
+# Speech, revocation, an interrupt reply and a terminal notification may
+# all precede the response to turn/start. Delay just the revoked start.
+DELAY_START = (UNANSWERED_START[0], """        if text == "stall":
+            waiting = m["id"]
+        else:
+            send(jsonrpc="2.0", id=m["id"], result={"turn": {"id": turn}})
+""")
+DELAY_REPLY = ("""            send(method="turn/completed", params={"threadId": session, "turn": {"id": turn, "status": "interrupted"}})
+""", """            send(method="turn/completed", params={"threadId": session, "turn": {"id": turn, "status": "interrupted"}})
+            __import__("time").sleep(1)
+            log("late")
+            send(jsonrpc="2.0", id=waiting, result={"turn": {"id": turn}})
+""")
+
+
+def call(host, restart=False, exits=False, delayed=False):
     with integration.fixture(["brief\n\nwarmup"]) as hub:
         if restart:
             vary(hub, RECAP, LONG_CONTEXT, *([EXIT_ON_CLAUDE_INTERRUPT] if exits else []))
@@ -121,6 +136,8 @@ def call(host, restart=False, exits=False):
             vary(hub, ACKNOWLEDGE, SLOW_CLAUDE)
         if host == "claude-code":
             vary(hub, NAMES_MODEL, CHILD_MODEL)
+        if delayed:
+            vary(hub, DELAY_START, DELAY_REPLY)
         revoked = []
         restarts = []
         original = hub.handle
@@ -147,6 +164,8 @@ def call(host, restart=False, exits=False):
             if path.startswith("attempts/a1/inputs?voice="):
                 phase = path.rsplit("=", 1)[-1]
                 polls.append(phase)
+                if delayed and revoked and "late" not in steps(hub):
+                    assert phase == "busy", "new question allowed before the start response"
                 if phase == "restart":
                     assert restart
                     restarts.append(time.monotonic())
@@ -179,7 +198,12 @@ def call(host, restart=False, exits=False):
             ], rows
         else:
             assert len({pid for pid, _ in rows}) == 1
-            assert [stage for _, stage in rows] == ["spawn", "primer", "first", "revoke", "interrupt", "last"], rows
+            order = ["spawn", "primer", "first", "revoke", "interrupt"]
+            if delayed:
+                order.append("late")
+                assert polls.count("busy") >= 2
+                print("PASS turn/started allowed an interrupt while turn/start stayed pending", flush=True)
+            assert [stage for _, stage in rows] == order + ["last"], rows
         result = hub.completions["a1"]
         totals = (24016, 5) if restart else (12, 3)
         assert result["outcome"] == "completed" and (result["tokens_in"], result["tokens_out"]) == totals, result
@@ -205,6 +229,7 @@ def call(host, restart=False, exits=False):
 
 for harness in ("codex", "claude-code"):
     call(harness)
+call("codex", delayed=True)
 call("claude-code", restart=True)
 call("claude-code", restart=True, exits=True)
 
