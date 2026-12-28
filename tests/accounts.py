@@ -112,6 +112,40 @@ def gemini(run):
         assert "weekly" not in run([dict(op="refresh", reply=bad)], runtime="agy")[0]
 
 
+def flows(run):
+    start = dict(op="begin_login", action="connect")
+    seen = dict(op="observe", login_id=1)
+    verdict = dict(op="verdict", login_id=1, accepted=True)
+    replacement = dict(account=dict(type="chatgpt", email="other@example.invalid"))
+    rows = run([
+        LOGIN, start, start, dict(seen, state="prompt"),
+        dict(seen, state="oauth_error"), dict(seen, state="unrelated", retry_prompt=True),
+        dict(seen, state="oauth_error", retry_prompt=True, reason="rejected"),
+        dict(seen, state="oauth_error", retry_prompt=True, reason="network"),
+        dict(verdict, reply=replacement), dict(start, action="switch"),
+        dict(verdict, reply=replacement), dict(verdict, login_id=2, accepted=False),
+        dict(start, action="switch"), dict(verdict, login_id=3, reply=replacement),
+        dict(start, action="sign_out"), dict(verdict, login_id=4),
+    ])
+    assert rows[2]["state"] == "busy"
+    assert all(row["login_state"] == "waiting" for row in rows[3:6])
+    assert rows[6]["state"] == "oauth_code_rejected" and rows[7]["state"] == "oauth_network_error"
+    assert rows[8]["login_state"] == "connected" and rows[8]["account"]["email"] == EMAIL
+    assert rows[10]["state"] == "stale"
+    assert rows[11]["account"]["email"] == EMAIL and rows[11]["probe_requests"] == 3
+    assert rows[13]["account"]["email"] == "other@example.invalid"
+    assert rows[15]["account"] is None and rows[15]["probe_requests"] == 5
+    rows = run([start, dict(op="report", now=NOW + 30), verdict], runtime="antigravity")
+    assert rows[1]["login_state"] == "unreachable" and rows[2]["state"] == "stale"
+    rows = run([start, dict(op="report", now=NOW + 900), verdict])
+    assert rows[1]["login_state"] == "expired" and rows[2]["state"] == "stale"
+    remove = dict(op="remove", subscription_id="a", verified=True)
+    held = dict(op="hold", subscription_id="a", host="worker", revision=1)
+    rows = run([LOGIN, held, remove, dict(held, op="release"), dict(remove, verified=False), remove])
+    assert rows[2]["state"] == "busy" and rows[4]["state"] == "unverified"
+    assert rows[4]["signed_in"] and not rows[5]["signed_in"]
+
+
 def owners(run):
     first = dict(host="first", subscription_id="a")
     second = dict(host="second", subscription_id="a")
@@ -156,4 +190,5 @@ if __name__ == "__main__":
         identity(run)
         limits(run)
         gemini(run)
+        flows(run)
         owners(run)

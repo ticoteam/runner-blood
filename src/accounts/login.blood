@@ -16,6 +16,8 @@ priv struct Login {
     reading: bool = false
     rejected_until: u64 = 0
     last_refresh: u64 = 0
+    flow: Flow = Flow {}
+    probes: u64 = 0
 }
 
 priv fn limited(value: str) -> str {
@@ -58,6 +60,9 @@ priv fn report(login: Login, flags: std.json.Value, now: u64, state: str, refuse
     let out = std.json.object()
     out.push("state", .Str(state.clone()))
     out.push("generation", std.json.Value.from_u64(login.generation))
+    out.push("login_id", std.json.Value.from_u64(login.flow.id))
+    out.push("login_state", .Str(login.flow.phase.clone()))
+    out.push("probe_requests", std.json.Value.from_u64(login.probes))
     out.push("signed_in", .Bool(login.signed_in))
     out.push("rejected", .Bool(refused || login.rejected_until > now))
     out.push("checked_at", stamp(login.checked))
@@ -79,14 +84,7 @@ priv fn change(mut login: Login, runtime: str, event: std.json.Value, now: u64) 
         return "stale"
     }
     if op == "login" || op == "logout" {
-        login.generation += 1
-        login.reading = false
-        login.checked = 0
-        login.windows = Windows {}
-        login.last_refresh = 0
-        login.rejected_until = 0
-        login.signed_in = op == "login"
-        login.identity = if op == "login" { identity(runtime, reply) } else { Identity {} }
+        apply_identity(mut login, runtime, op == "login", reply)
         return "ok"
     }
     if op == "start_read" {
@@ -133,5 +131,5 @@ priv fn change(mut login: Login, runtime: str, event: std.json.Value, now: u64) 
         }
         return "unavailable"
     }
-    "invalid"
+    transition(mut login, runtime, event, now)
 }

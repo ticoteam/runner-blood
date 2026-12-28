@@ -12,6 +12,7 @@ priv struct Turn {
     conversation: str
     lease: runner.lifecycle.Lease
     provider: runner.providers.Session
+    voice: Voice = Voice {}
     host: Option<runner.lifecycle.Host> = .None
     child: Option<std.ffi.MutPtr<u8>> = .None
     partial: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -106,8 +107,9 @@ priv fn record_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: 
     }
 }
 
-priv fn apply_batch(db: runner.storage.Db, mut t: Turn, batch: runner.providers.Batch)
+priv fn apply_batch(db: runner.storage.Db, mut t: Turn, incoming: runner.providers.Batch)
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let batch = voice_batch(db, mut t, incoming)?
     if t.child is .Some(c) {
         for frame in batch.frames {
             if Local.frame(c, frame) < 0 {
@@ -167,7 +169,7 @@ priv fn claim_turn(db: runner.storage.Db, attempt: std.json.Value, replayed: boo
     if !identifier(id) || !identifier(bot) { fail runner.storage.Error.Invalid }
     db.record(id, attempt.encode())?
     let cfg = field(attempt, "config")
-    let conv = conversation_key(attempt)
+    let conv = voice_key(attempt, conversation_key(attempt))
     let runtime = empty_or(runner.catalog.resolve(cfg), harness(attempt))
     let stamp = now_us() / 1000
     let duration = std.num.min<u64>(number(attempt, "lease_seconds", 60), 86400) * 1000
@@ -234,6 +236,7 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     borrow_child(mut pool, mut t, arguments, stamp)
     if t.child is .None { t.outcome = "failed"; t.text = "Fake provider unavailable"; return }
     errdefer close_child(mut t)
+    if begin_call(db, port, mut t)? { return }
     let prompt = runner.catalog.prepare(db, t.attempt, thread, !t.provider.session_id.is_empty())?
     let batch = start_attempt(db, mut t, prompt)?
     apply_batch(db, mut t, batch)?

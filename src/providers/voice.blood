@@ -1,0 +1,312 @@
+namespace runner
+
+// A call owns one provider process for many questions. Only completed primers
+// can seed a later Codex attempt, and only within this call and job.
+priv struct Voice {
+    call: str = ""
+    notes: str = ""
+    question: str = ""
+    previous: str = ""
+    spoken: str = ""
+    answer: str = ""
+    frame_ms: str = "null"
+    text_ms: str = "null"
+    poll_length: u64 = 0
+    sent: u64 = 0
+    cancel_until: u64 = 0
+    separator: bool = false
+    ready: bool = false
+    restart: bool = false
+    closing: bool = false
+}
+
+priv fn meeting(a: std.json.Value) -> std.json.Value {
+    let msg = field(a, "message")
+    if string(msg, "sender_id") != "keeper" { return .Null }
+    field(field(msg, "refs"), "live_meeting")
+}
+
+priv fn voice_key(a: std.json.Value, default_key: str) -> str {
+    let call = string(meeting(a), "voice_call")
+    if call.is_empty() { return default_key.clone() }
+    let job = string(a, "job_id")
+    "call-voice:$call:$job:$default_key"
+}
+
+priv fn call_primer(raw: str, header: str) -> str {
+    let line = header.trim()
+    if line.is_empty() { return raw.clone() }
+    let parts = raw.split("\n\n")
+    if parts.len() < 2 { return "$line\n\n$raw" }
+    let last = parts.len() - 1
+    let head = std.text.join(parts.slice(0, last), "\n\n").trim_end()
+    "$head\n\n$line\n\n${parts[last]}"
+}
+
+priv fn call_question(mut v: Voice, turn: std.json.Value) -> str {
+    let notes = string(turn, "notes")
+    let hash = std.enc.hex_32(std.crypto.sha256(notes))
+    let body = string(turn, "text")
+    let question = "Participant utterance:\n$body"
+    if hash == v.notes { return question }
+    v.notes = hash
+    "Updated call notes (context only):\n$notes\n\n$question"
+}
+
+priv fn call_answer(v: Voice) -> str {
+    let spoken = v.spoken.trim()
+    let answer = v.answer.trim()
+    if answer.starts_with(spoken) { return answer }
+    if spoken.ends_with(answer) { return spoken }
+    "$spoken\n\n$answer"
+}
+
+priv fn end_call(db: runner.storage.Db, mut t: Turn)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    t.voice.closing = true
+    t.outcome = if t.lease.stopped { "interrupted" } else { "completed" }
+    if !t.provider.session_id.is_empty() {
+        db.forget_session(t.bot, t.conversation, t.provider.harness, t.provider.session_id)?
+    }
+}
+
+priv fn speak(mut v: Voice, mut out: Vec<str>, event: std.json.Value, now: u64) {
+    let kind = string(event, "kind")
+    let id = std.json.encode(v.question)
+    let text = string(event, "text")
+    let elapsed = now - std.num.min(now, v.sent)
+    if v.frame_ms == "null" { v.frame_ms = "$elapsed" }
+    let delta = ""
+    if kind == "delta" {
+        if text.is_empty() || string(event, "delta_kind") == "thought" { return }
+        if v.separator && !v.spoken.is_empty() { v.spoken.push("\n\n") }
+        v.separator = false
+        v.spoken.push(text)
+        delta = text.clone()
+    } else if kind == "message" {
+        if !v.separator && !v.spoken.is_empty() && v.spoken.trim_end() == v.spoken { delta = " " }
+        v.separator = true
+        v.answer = text.clone()
+    } else { return }
+    if !text.is_empty() && v.text_ms == "null" { v.text_ms = "$elapsed" }
+    if !delta.is_empty() {
+        out.push("{\"kind\":\"delta\",\"voice_turn\":$id,\"text\":${std.json.encode(delta)}}")
+    }
+}
+
+priv fn final_voice(v: Voice) -> str {
+    let id = std.json.encode(v.question)
+    let text = std.json.encode(call_answer(v))
+    let timing = "{\"poll_ms\":${v.poll_length},\"first_frame_ms\":${v.frame_ms},\"first_text_ms\":${v.text_ms}}"
+    "{\"kind\":\"message\",\"voice_turn\":$id,\"text\":$text,\"final\":true,\"timing\":$timing}"
+}
+
+priv fn voice_batch(db: runner.storage.Db, mut t: Turn, received: runner.providers.Batch) -> runner.providers.Batch
+    needs { runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    if t.voice.call.is_empty() { return received.clone() }
+    let batch = received.clone()
+    batch.events.clear()
+    let now = now_us() / 1000
+    for raw in received.events {
+        let event = json(raw)
+        let kind = string(event, "kind")
+        if kind == "turn_failed" || kind == "turn_completed" {
+            t.spent_in += t.provider.state.usage.input
+            t.spent_out += t.provider.state.usage.output
+            t.provider.state.usage = runner.providers.Usage {}
+            if t.voice.closing || t.lease.stopped {
+                end_call(db, mut t)?
+                break
+            }
+            if t.voice.cancel_until != 0 {
+                t.voice.cancel_until = 0
+            } else if kind == "turn_failed" {
+                batch.events.push(raw.clone())
+                break
+            } else if t.voice.question.is_empty() {
+                if string(event, "status") != "completed" {
+                    t.outcome = "failed"
+                    t.text = "Voice primer did not complete"
+                    break
+                }
+                if t.provider.harness == "codex" && t.provider.confirmed && !t.provider.session_id.is_empty() {
+                    db.save_session(t.bot, t.conversation, t.provider.harness, t.provider.session_id)?
+                }
+                t.voice.ready = true
+            } else if string(event, "status") != "interrupted" {
+                batch.events.push(final_voice(t.voice))
+            }
+            t.voice.question = ""
+            t.poll_ms = 0
+            t.provider.warm = true
+            let limit = number(field(t.attempt, "config"), "compact_at", 180000)
+            if t.provider.harness == "claude-code" && limit > 0 && t.provider.context_tokens >= limit {
+                t.voice.restart = true
+            }
+        } else if !t.voice.question.is_empty() && t.voice.cancel_until == 0 && !t.voice.closing && !t.lease.stopped {
+            speak(mut t.voice, mut batch.events, event, now)
+        }
+    }
+    batch
+}
+
+priv fn prime_call(db: runner.storage.Db, mut t: Turn, raw: str)
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let header = string(t.attempt, "run_header")
+    let primer = call_primer(raw, header)
+    if t.provider.harness == "codex" && !primer.contains("answer in one or two short spoken sentences") {
+        primer = "For call replies, answer in one or two short spoken sentences.\n$primer"
+    }
+    if t.provider.harness == "claude-code" { t.provider.warm = true }
+    let batch = runner.providers.start(mut t.provider, primer)
+    apply_batch(db, mut t, batch)?
+}
+
+priv fn begin_call(db: runner.storage.Db, port: u64, mut t: Turn) -> bool
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let record = meeting(t.attempt)
+    let call = string(record, "voice_call")
+    if call.is_empty() { return false }
+    t.voice.call = call
+    if t.provider.harness != "codex" && t.provider.harness != "claude-code" {
+        t.outcome = "failed"
+        t.text = "Voice requires Codex or Claude Code"
+        return true
+    }
+    t.voice.notes = string(record, "notes_stamp")
+    let reply = request(port, "attempts/${t.id}/inputs?voice=busy", "{}", "")
+    let state = field(reply.body, "call_voice")
+    if !success(reply) {
+        t.outcome = "failed"
+        t.text = "Unable to fetch the call state"
+    } else if state.is_null() || flag(state, "closed") {
+        end_call(db, mut t)?
+    } else if t.provider.harness == "codex" && !t.provider.session_id.is_empty() {
+        t.voice.ready = true
+        t.voice.notes = ""
+        t.poll_ms = 0
+    } else {
+        let raw = string(field(t.attempt, "message"), "body")
+        prime_call(db, mut t, raw)?
+    }
+    true
+}
+
+priv fn restart_call(db: runner.storage.Db, mut t: Turn, state: std.json.Value, now: u64)
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let primer = string(state, "primer")
+    if primer.trim().is_empty() {
+        t.outcome = "failed"
+        t.text = "The call supplied no restart primer"
+        return
+    }
+    close_child(mut t)
+    t.partial.clear()
+    t.spent_in += t.provider.state.usage.input
+    t.spent_out += t.provider.state.usage.output
+    let host = t.provider.harness.clone()
+    if !t.provider.session_id.is_empty() {
+        db.forget_session(t.bot, t.conversation, host, t.provider.session_id)?
+    }
+    let model = t.provider.model.clone()
+    let effort = t.provider.effort.clone()
+    t.provider = runner.providers.Session {
+        harness: host.clone(), model, effort,
+        thread_id: "voice-$now", turn_id: t.id.clone(), now_ms: now,
+    }
+    let argv = host.clone()
+    for arg in runner.providers.arguments(t.provider) {
+        if arg.contains("\n") || arg.contains("\0") { fail runner.storage.Error.Invalid }
+        argv.push("\n")
+        argv.push(arg)
+    }
+    t.child = Local.spawn(argv)
+    if t.child is .None {
+        t.outcome = "failed"
+        t.text = "Voice provider did not restart"
+        return
+    }
+    t.voice.restart = false
+    t.voice.ready = false
+    t.voice.cancel_until = 0
+    t.voice.notes = string(state, "notes_stamp")
+    t.voice.question = ""
+    prime_call(db, mut t, primer)?
+}
+
+priv fn poll_call(db: runner.storage.Db, port: u64, mut t: Turn, now: u64)
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    t.poll_ms = now + 400
+    if t.voice.cancel_until != 0 {
+        if now < t.voice.cancel_until { return }
+        if t.voice.closing {
+            end_call(db, mut t)?
+            return
+        }
+        t.voice.restart = true
+    }
+    let phase = if t.voice.restart { "restart" } else if t.provider.active || !t.voice.ready { "busy" } else { "ready" }
+    let before = now_us()
+    let reply = request(port, "attempts/${t.id}/inputs?voice=$phase", "{}", "")
+    if !success(reply) {
+        if !retryable(reply) {
+            t.outcome = "failed"
+            t.text = "Call input failed"
+        }
+        return
+    }
+    let state = field(reply.body, "call_voice")
+    let turn = field(state, "turn")
+    let id = string(turn, "id")
+    let closed = state.is_null() || flag(state, "closed") || flag(reply.body, "stop")
+    if closed { t.voice.closing = true }
+    if t.voice.restart && !closed {
+        restart_call(db, mut t, state, now)?
+        return
+    }
+    if t.provider.active {
+        if closed || (!t.voice.question.is_empty() && t.voice.question != id) {
+            t.voice.cancel_until = now + 3000
+            let interrupted = runner.providers.interrupt(mut t.provider)
+            apply_batch(db, mut t, interrupted)?
+        }
+        return
+    }
+    if closed {
+        end_call(db, mut t)?
+        return
+    }
+    if id.is_empty() || id == t.voice.previous { return }
+    let prompt = call_question(mut t.voice, turn)
+    t.voice.previous = id.clone()
+    t.voice.question = id
+    t.voice.answer = ""
+    t.voice.spoken = ""
+    t.voice.separator = false
+    t.voice.poll_length = (now_us() - before) / 1000
+    t.voice.sent = now_us() / 1000
+    t.voice.text_ms = "null"
+    t.voice.frame_ms = "null"
+    let batch = runner.providers.start(mut t.provider, prompt)
+    apply_batch(db, mut t, batch)?
+}
+
+test "a call inserts each run header before its final warm-up instruction" {
+    assert call_primer("context\n\nwarmup", " header ") == "context\n\nheader\n\nwarmup"
+    assert call_primer("warmup", "header") == "header\n\nwarmup"
+    assert call_primer("warmup", "  ") == "warmup"
+}
+
+test "voice sends changed notes once, joins partial speech and ignores thoughts" {
+    let v = Voice { question: "q", sent: 12 }
+    let turn = json(r#"{"text":"Hello","notes":"Context"}"#)
+    assert call_question(mut v, turn).contains("Context")
+    assert !call_question(mut v, turn).contains("Context")
+    let events: Vec<str> = []
+    speak(mut v, mut events, json(r#"{"kind":"delta","text":"private","delta_kind":"thought"}"#), 13)
+    speak(mut v, mut events, json(r#"{"kind":"delta","text":"Yes."}"#), 14)
+    speak(mut v, mut events, json(r#"{"kind":"message","text":"Later."}"#), 15)
+    assert v.text_ms == "2" && events.len() == 2 && call_answer(v) == "Yes.\n\nLater."
+    v.answer = "Yes. Later."
+    assert call_answer(v) == "Yes. Later."
+}

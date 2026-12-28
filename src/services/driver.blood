@@ -35,12 +35,49 @@ priv struct Event {
     ticket: str = ""
 }
 
-priv struct World {
-    now: u64 = 0
-    sessions: Vec<Session> = []
-    leases: Vec<Grant> = []
-    tickets: Set<str> = []
+pub struct World {
+    priv now: u64 = 0
+    priv sessions: Vec<Session> = []
+    priv leases: Vec<Grant> = []
+    priv tickets: Set<str> = []
 }
+
+pub fn empty() -> World { World {} }
+
+// Scheduler calls are pinned to the admitted attempt and its synthetic bot.
+// Only the status goes back to the scheduler. No header or profile data does.
+pub fn scoped(mut w: World, raw: str, id: str, harness: str, now: u64) -> bool {
+    let event = std.json.decode<Event>(raw) catch { _ => return false }
+    if !safe_identifier(id) { return false }
+    event.now_ms = now
+    event.runtime = if harness == "claude-code" { "claude" } else { harness.clone() }
+    event.attempt = id.clone()
+    if event.op == "browser" {
+        if !safe_identifier(event.profile) { return false }
+        let n = id.len()
+        event.profile = "$n-$id-${event.profile}"
+    }
+    if event.op == "relay" && !safe_identifier(event.scope) { return false }
+    let result = step(mut w, event)
+    if event.op == "mcp" { return result.ends_with(",\"refused\":0}") }
+    result.starts_with("{\"status\":2")
+}
+
+pub fn release(mut w: World, id: str) {
+    let i: u64 = 0
+    while i < w.leases.len() {
+        if w.leases[i].attempt == id { let _ = w.leases.try_remove(i) }
+        else { i += 1 }
+    }
+    i = 0
+    let n = id.len()
+    while i < w.sessions.len() {
+        if w.sessions[i].profile.starts_with("$n-$id-") { let _ = w.sessions.try_remove(i) }
+        else { i += 1 }
+    }
+}
+
+pub fn count(w: World) -> u64 { w.sessions.len() + w.leases.len() }
 
 priv fn rejected(code: str, status: u64) -> str {
     "{\"status\":$status,\"error\":\"$code\"}"

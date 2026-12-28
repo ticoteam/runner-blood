@@ -108,7 +108,24 @@ priv struct Freshness {
 
 priv fn fetch(base: str, key: str, turn: str) -> str
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
-    let opts = options()?
+    fetch_core(base, key, turn, options()?)?
+}
+
+pub fn fetch_at(name: str, turn: str, at: u64, chat: bool, pushed: bool) -> bool
+    needs { std.sys.Fs, std.sys.Process } {
+    if name.len() > 72 || !valid_name(name) || !valid_part(turn, false) { return false }
+    let key = name.replace("/", "__")
+    let base = "repos/$key"
+    directory("repos") catch { _ => return false }
+    directory("mirrors") catch { _ => return false }
+    managed(base, name) catch { _ => return false }
+    let request = Request { now_ms: at, chat, pushed }
+    let _ = fetch_core(base, key, turn, request) catch { _ => return false }
+    true
+}
+
+priv fn fetch_core(base: str, key: str, turn: str, opts: Request) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
     let head = git(base, ["rev-parse", "--verify", "refs/heads/main"])?
     let path = "mirrors/$key.fetch.json"
     let mode = "foreground"

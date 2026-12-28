@@ -10,6 +10,8 @@ import subprocess
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
+    "bridge": "tests/bridge.py",
+    "voice": "tests/providers/voice.py",
     "isolation": "tests/isolation.py",
     "accounts": "tests/accounts.py",
     "unit": "inline Blood tests in src/",

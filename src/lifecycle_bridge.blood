@@ -1,0 +1,190 @@
+namespace runner
+
+// All external input comes through the same synthetic hub as the scheduler.
+// Runner updates are decisions and receipts only. No installer is addressable.
+priv struct Bridge {
+    follow: runner.lifecycle.Follower = runner.lifecycle.Follower { installed: "0.5.4" }
+    updater: runner.lifecycle.Updater = runner.lifecycle.Updater {}
+    drain: runner.lifecycle.Drain = runner.lifecycle.Drain {}
+    services: runner.services.World = runner.services.empty()
+    repositories: Map<str, str> = []
+    pushed: Set<str> = []
+    checkouts: Map<str, str> = []
+    closing: bool = false
+    exit: bool = false
+    syncing: bool = false
+    reporting: bool = false
+    retired: u64 = 0
+    failures: u64 = 0
+    completed: u64 = 0
+}
+
+priv fn bridge_hint(mut b: Bridge, mut feed: Feed) {
+    if feed.wake.contains("sync") { b.syncing = true }
+    for bot in feed.pushed_bots {
+        if b.pushed.len() < 1024 { let _ = b.pushed.insert(bot.clone()) }
+    }
+    feed.pushed_bots.clear()
+}
+
+priv fn bridge_assign(mut b: Bridge, assignments: std.json.Value, now: u64)
+    needs { std.sys.Fs, std.sys.Process } {
+    let next: Map<str, str> = []
+    let _ = now
+    for item in rows(assignments) {
+        let bot = string(item, "bot")
+        let name = string(item, "fixture_repository")
+        if name.is_empty() || !identifier(bot) || next.len() >= 32 { continue }
+        b.reporting = true
+        if b.syncing || b.repositories.lookup(bot) != .Some(name.clone()) {
+            let result = json(runner.worktrees.run("sync", name, ""))
+            if string(result, "state") != "ready" { b.failures += 1; continue }
+        }
+        next.insert(bot, name)
+    }
+    b.repositories = next
+    b.syncing = false
+}
+
+priv fn bridge_prepare(mut b: Bridge, attempt: std.json.Value, now: u64) -> bool
+    needs { std.sys.Fs, std.sys.Process } {
+    let id = string(attempt, "id")
+    let bot = string(attempt, "bot")
+    if !identifier(id) || !identifier(bot) { return false }
+    let _ = runner.lifecycle.drain(mut b.drain, "register", id, now)
+    if ephemeral(attempt) { let _ = runner.lifecycle.drain(mut b.drain, "unresumable", id, now) }
+    let name = string(attempt, "fixture_repository")
+    if !name.is_empty() {
+        if b.repositories.lookup(bot) != .Some(name.clone()) { return false }
+        let pushed = b.pushed.contains(bot)
+        let chat = flag(attempt, "chat")
+        if !runner.worktrees.fetch_at(name, id, now, chat, pushed) { return false }
+        let _ = b.pushed.remove(bot)
+        let add = json(runner.worktrees.run("add", name, id))
+        if string(add, "checkout_state") != "ready" { return false }
+        b.checkouts.insert(id.clone(), name.clone())
+        if !flag(json(runner.worktrees.run("grant", name, id)), "granted") { return false }
+    }
+    let service_rows = rows(field(attempt, "fixture_services"))
+    if service_rows.len() > 32 { return false }
+    for item in service_rows {
+        b.reporting = true
+        if !runner.services.scoped(mut b.services, item.encode(), id, harness(attempt), now) {
+            b.failures += 1
+            runner.services.release(mut b.services, id)
+            return false
+        }
+    }
+    true
+}
+
+priv fn bridge_finish(mut b: Bridge, id: str) needs { std.sys.Fs, std.sys.Process } {
+    let _ = runner.lifecycle.drain(mut b.drain, "finish", id, 0)
+    runner.services.release(mut b.services, id)
+    if b.checkouts.lookup(id) is .Some(name) {
+        let result = json(runner.worktrees.run("revoke", name, id))
+        if string(result, "checkout_state") != "ready" || flag(result, "granted") { b.failures += 1 }
+        let _ = b.checkouts.remove(id)
+    }
+    b.completed += 1
+}
+
+priv fn bridge_shutdown(mut b: Bridge) needs { std.sys.Fs, std.sys.Process } {
+    let ids: Vec<str> = []
+    for id in b.checkouts.keys_view() { ids.push(id.clone()) }
+    for id in ids { bridge_finish(mut b, id) }
+}
+
+priv fn bridge_payload(b: Bridge) -> str {
+    if !b.reporting { return "" }
+    let state = b.follow.state.clone()
+    let launches = b.updater.launches
+    let fenced = b.closing
+    let retired = b.retired
+    let completed = b.completed
+    let errors = b.failures
+    let repositories = b.repositories.len()
+    let checkouts = b.checkouts.len()
+    let services = runner.services.count(b.services)
+    ",\"fixture_state\":{\"update\":\"$state\",\"launches\":$launches,\"closed\":$fenced,\"retired\":$retired,\"completed\":$completed,\"errors\":$errors,\"repositories\":$repositories,\"checkouts\":$checkouts,\"services\":$services}"
+}
+
+priv fn bridge_update(mut b: Bridge, event: std.json.Value, now: u64) {
+    let desired = string(event, "desired")
+    let status = string(event, "status")
+    b.updater.kind = if string(event, "kind") == "service" { "service" } else { "docker" }
+    b.updater.pinned = flag(event, "pinned")
+    b.updater.fixed = flag(event, "fixed")
+    b.updater.response = number(event, "response", 200)
+    b.follow.timeout_ms = std.num.min<u64>(number(event, "timeout_ms", 1800000), 86400000)
+    if !status.is_empty() {
+        b.updater.status = status.clone()
+        b.updater.status_ms = now
+        b.updater.target = string(event, "target")
+        if status == "running" || status == "restarting" || status == "pulling" { b.updater.held = true }
+        if status == "healthy" || status == "failed" || status == "rolled_back" {
+            b.updater.held = false
+            if status == "healthy" && b.follow.running && b.follow.target == b.updater.target {
+                b.follow.installed = b.updater.target.clone()
+                b.exit = true
+            }
+        }
+    }
+    let _ = runner.lifecycle.poll_start(mut b.follow, b.updater, desired, now)
+    let _ = runner.lifecycle.poll_end(mut b.follow, now)
+}
+
+priv fn bridge_reply(mut b: Bridge, answer: std.json.Value, sent_ms: u64) {
+    let burst = field(answer, "burst_lease")
+    if burst.is_object() {
+        let stamp = number(burst, "confirmed_at_ms", 0)
+        let duration = std.num.min<u64>(number(burst, "run_seconds", 0), 86400)
+        runner.lifecycle.confirm_burst(mut b.drain, sent_ms, stamp, duration * 1000, flag(burst, "draining"))
+        b.reporting = true
+    }
+    let event = field(answer, "fixture_update")
+    if event.is_object() {
+        b.reporting = true
+        bridge_update(mut b, event, sent_ms)
+        b.drain.limit_ms = std.num.min<u64>(number(event, "drain_timeout_ms", 0), 86400000)
+    }
+    let action = if runner.lifecycle.draining(b.follow) { "begin" } else { "end" }
+    let _ = runner.lifecycle.drain(mut b.drain, action, "", sent_ms)
+    b.closing = b.exit || runner.lifecycle.claims_closed(b.drain, sent_ms)
+}
+
+priv fn bridge_ready(mut b: Bridge, mut pool: Pool, mut active: Vec<Turn>, jobs: JobPool, now: u64) -> bool
+    needs { Local } {
+    if b.drain.burst && now >= b.drain.cutoff { b.exit = true }
+    if b.drain.fenced && active.is_empty() && !jobs_hold_restart(jobs) { b.exit = true }
+    if runner.lifecycle.claims_closed(b.drain, now) {
+        for t in mut active {
+            if !t.outcome.is_empty() || t.lease.stopped { continue }
+            if t.admitted || t.uncertain_start {
+                let _ = runner.lifecycle.drain(mut b.drain, "ack", t.id, now)
+            }
+            let action = runner.lifecycle.drain(mut b.drain, "due", t.id, now)
+            if action == "returned" {
+                t.outcome = "interrupted"
+                t.text = "Handed back before starting"
+            } else if action == "yielded" || action == "held" {
+                runner.lifecycle.interrupt(mut t.lease, "Runner draining")
+            }
+        }
+    }
+    if !b.exit && b.follow.pending {
+        let busy = !active.is_empty() || jobs_hold_restart(jobs)
+        if !busy {
+            b.retired += pool.children.len()
+            runner.lifecycle.prune(mut pool.keeper, now, true)
+            retire(mut pool)
+        }
+        let result = runner.lifecycle.check_claim(mut b.follow, mut b.updater, busy, now)
+        if result == "deferring" { let _ = runner.lifecycle.drain_end(mut b.follow, now) }
+        if !runner.lifecycle.draining(b.follow) {
+            let _ = runner.lifecycle.drain(mut b.drain, "end", "", now)
+        }
+    }
+    b.closing = b.exit || runner.lifecycle.claims_closed(b.drain, now)
+    !b.closing
+}

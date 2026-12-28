@@ -1,0 +1,78 @@
+namespace runner.accounts
+
+// Observations from a fake CLI are categorical. No link, token, terminal
+// contents, account file or process handle is part of the state machine.
+priv struct Flow {
+    id: u64 = 0
+    action: str = ""
+    started: u64 = 0
+    generation: u64 = 0
+    phase: str = "idle"
+    active: bool = false
+}
+
+priv fn complete(mut login: Login, phase: str) {
+    login.flow.phase = phase.clone()
+    login.flow.active = false
+    login.probes += 1
+}
+
+priv fn apply_identity(mut login: Login, runtime: str, signed_in: bool, reply: std.json.Value) {
+    login.generation += 1
+    login.reading = false
+    login.checked = 0
+    login.windows = Windows {}
+    login.last_refresh = 0
+    login.rejected_until = 0
+    login.signed_in = signed_in
+    login.identity = if signed_in { identity(runtime, reply) } else { Identity {} }
+    complete(mut login, if signed_in { "ready" } else { "signed_out" })
+}
+
+priv fn expire(mut login: Login, runtime: str, now: u64) {
+    if !login.flow.active || now < login.flow.started { return }
+    let elapsed = now - login.flow.started
+    if elapsed >= 900 { complete(mut login, "expired") }
+    else if elapsed >= 30 && runtime == "agy" && login.flow.phase == "starting" {
+        complete(mut login, "unreachable")
+    }
+}
+
+priv fn transition(mut login: Login, runtime: str, event: std.json.Value, now: u64) -> str {
+    let op = text(event, "op")
+    if op == "begin_login" {
+        if login.flow.active { return "busy" }
+        let action = text(event, "action")
+        if action != "connect" && action != "switch" && action != "sign_out" && action != "sign_in" { return "invalid" }
+        let id = login.flow.id + 1
+        login.flow = Flow { id, action: action.clone(), started: now, phase: "starting", active: true, generation: login.generation }
+        return "started"
+    }
+    if op != "observe" && op != "verdict" && op != "cancel" { return "invalid" }
+    if !login.flow.active || login.flow.id != count(event, "login_id") { return "stale" }
+    if login.flow.generation != login.generation { complete(mut login, "cancelled"); return "stale" }
+    if op == "cancel" { complete(mut login, "cancelled"); return "ok" }
+    if op == "observe" {
+        let state = text(event, "state")
+        if state == "prompt" { login.flow.phase = "waiting"; return "ok" }
+        if state == "oauth_error" && yes(event, "retry_prompt") {
+            login.flow.phase = "retry"
+            let reason = text(event, "reason")
+            if reason == "network" { return "oauth_network_error" }
+            if reason == "rejected" { return "oauth_code_rejected" }
+            return "oauth_error"
+        }
+        return "waiting"
+    }
+    if !yes(event, "accepted") {
+        complete(mut login, "failed")
+        return "failed"
+    }
+    if login.flow.action == "connect" {
+        complete(mut login, "connected")
+    } else {
+        let signed = login.flow.action != "sign_out"
+        apply_identity(mut login, runtime, signed, get(event, "reply"))
+    }
+    "ok"
+}

@@ -73,8 +73,14 @@ priv fn step(mut ledger: Ledger, event: std.json.Value, now: u64) -> std.json.Va
     let slot = "$key:$bot"
     if !bot.is_empty() && !safe_label(bot) { return reply("invalid") }
     let account = ledger.logins.lookup(key) ?? Login {}
+    expire(mut account, runtime, now)
     let state = "ok"
-    if action == "grants" && !bot.is_empty() && runtime == "pi" {
+    if action == "remove" {
+        if !safe_label(sub) { state = "invalid" }
+        else if (ledger.references.lookup("$runtime:$sub") ?? 0) > 0 { state = "busy" }
+        else if !yes(event, "verified") { state = "unverified" }
+        else { apply_identity(mut account, runtime, false, .Null) }
+    } else if action == "grants" && !bot.is_empty() && runtime == "pi" {
         let revision = count(event, "revision")
         if revision != (ledger.grants.get(slot) ?? 0) {
             let _ = ledger.refusals.remove(slot)

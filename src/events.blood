@@ -16,6 +16,7 @@ priv struct Feed {
     first_drop: u64 = 0
     wake: Vec<str> = []
     bots: Vec<str> = []
+    pushed_bots: Vec<str> = []
     wake_all: bool = false
     voice: Vec<str> = []
 }
@@ -75,7 +76,14 @@ priv fn dispatch_hint(mut f: Feed) {
             let call = string(v, "call_id")
             if identifier(attempt) && identifier(call) { f.voice.push("$attempt|$call") }
         }
-        if kind == "screen_open" || kind == "pushed" { f.wake.push(kind) }
+        if kind == "pushed" {
+            for b in rows(field(v, "bots")) {
+                if b is .Str(name) {
+                    if identifier(name) && !f.pushed_bots.contains(name) { f.pushed_bots.push(name.clone()) }
+                }
+            }
+        }
+        if kind == "screen_open" { f.wake.push(kind) }
     }
     let cursor: Option<u64> = try std.num.parse_u64(f.last_id)
     if cursor is .Some(n) { f.cursor = "$n" }
@@ -157,4 +165,15 @@ test "resumed stream keeps the cursor and only wakes named work" {
     assert f.wake.len() == 10 && !f.wake.contains("keys")
     hint(mut f, "credentials")
     assert f.wake.len() == 11 && f.wake.contains("keys")
+}
+
+test "push marks only the named bot for its next checkout fetch" {
+    let f = Feed {}
+    feed_line(mut f, "event: runner")
+    feed_line(mut f, r#"data: {"kind":"pushed","bots":["one","one"]}"#)
+    feed_line(mut f, "")
+    assert f.wake.is_empty() && f.bots.is_empty() && !f.wake_all
+    let b = Bridge {}
+    bridge_hint(mut b, mut f)
+    assert f.pushed_bots.is_empty() && b.pushed.contains("one") && !b.pushed.contains("two")
 }

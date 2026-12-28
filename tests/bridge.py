@@ -1,0 +1,130 @@
+"""Integration between the loopback hub, scheduler and development fixtures."""
+
+import json
+import threading
+
+from integration import fixture, run
+
+
+def update_recovery():
+    with fixture(["after rollback"]) as hub:
+        normal = hub.handle
+        states = []
+        statuses = ["healthy", "unreachable", "rolled_back"]
+
+        def handle(path, data, key):
+            if path == "jobs/claim":
+                assert len(states) >= 3, "claim before simulated rollback"
+            status, response = normal(path, data, key)
+            if path == "runners/heartbeat":
+                states.append(data.get("fixture_state"))
+                update = {"desired": "0.6.0", "status": statuses[min(len(states), 3) - 1]}
+                if len(states) > 1:
+                    update["target"] = "0.6.0"
+                response["fixture_update"] = update
+            return status, response
+
+        hub.handle = handle
+        run(hub)
+        assert len(states) >= 3
+        for observation in states[1:3]:
+            assert observation["update"] == "updating" and observation["launches"] == 1
+            assert observation["closed"]
+        assert hub.completions["a1"]["text"] == "after rollback"
+
+
+def during_turn():
+    # A feed hint triggers the next heartbeat after the fake CLI has started.
+    with fixture(["wait"], "stream-events") as hub:
+        normal = hub.handle
+        started = threading.Event()
+        states = []
+
+        def stream(path, out):
+            assert started.wait(10)
+            out.write(b'event: runner\nid: 1\ndata: {"kind":"capacity"}\n\n')
+            out.flush()
+            hub.release.wait(15)
+
+        def handle(path, data, key):
+            status, response = normal(path, data, key)
+            if path == "attempts/a1/started":
+                started.set()
+            if path == "runners/heartbeat" and started.is_set():
+                state = data.get("fixture_state", {})
+                states.append(state)
+                update = {"desired": "0.6.0", "drain_timeout_ms": 50}
+                if state.get("launches"):
+                    assert hub.completions["a1"]["outcome"] == "interrupted"
+                    assert state["completed"] == 1 and state["launches"] == 1
+                    update.update(status="healthy", target="0.6.0")
+                response["fixture_update"] = update
+            return status, response
+
+        hub.stream = stream
+        hub.handle = handle
+        run(hub)
+        assert states and states[-1]["launches"] == 1
+        assert hub.completions["a1"]["outcome"] == "interrupted"
+
+
+def checkout():
+    with fixture(["checkout", "denied", "bad-service"]) as hub:
+        normal = hub.handle
+        name = "fixture/project"
+        marker = hub.root / "tasks/.checkout-state/a1/fixture__project.json"
+        services = [
+            dict(op="relay", scope="task", service="tool", verb="lend"),
+            dict(op="relay", scope="task", service="tool", verb="call", path="/api/v2/tool-proxy/fixture"),
+            dict(op="browser", profile="primary", verb="open", url="fixture://form"),
+            dict(op="mcp", tools=[dict(service="sample", mcp=dict(url="https://fixture.invalid/tool", transport="http"))]),
+        ]
+
+        def handle(path, data, key):
+            status, response = normal(path, data, key)
+            if path == "runners/assignments":
+                response.append({"bot": "bot1", "runner_id": "test", "fixture_repository": name,
+                                 "config": {"harness": "pi"}})
+            if path == "runners/heartbeat":
+                assert data["fixture_state"]["repositories"] == 1
+            if path == "jobs/claim" and response["attempt"]:
+                a = response["attempt"]
+                if a["id"] != "a3":
+                    a["fixture_repository"] = name
+                if a["id"] == "a1":
+                    a["fixture_services"] = services
+                if a["id"] == "a3":
+                    a["fixture_services"] = [dict(op="relay", scope="bad", service="gateway", verb="lend")]
+            if path == "attempts/a1/started":
+                assert json.loads(marker.read_text())["granted"]
+            return status, response
+
+        hub.handle = handle
+        run(hub)
+        assert list(hub.starts) == ["a1"]
+        assert hub.completions["a1"]["outcome"] == "completed"
+        assert all(hub.completions[aid]["outcome"] == "failed" for aid in ["a2", "a3"])
+        assert not json.loads(marker.read_text())["granted"]
+        assert (hub.root / "tasks/a1/fixture__project/fixture.txt").is_file()
+        assert not (hub.root / "tasks/a2").exists()
+
+
+def burst():
+    with fixture(["wait"]) as hub:
+        normal = hub.handle
+
+        def handle(path, data, key):
+            status, response = normal(path, data, key)
+            if path == "runners/heartbeat":
+                response["burst_lease"] = {"confirmed_at_ms": 1, "run_seconds": 1, "draining": False}
+            return status, response
+
+        hub.handle = handle
+        run(hub)
+        assert hub.completions["a1"]["outcome"] == "interrupted"
+
+
+if __name__ == "__main__":
+    for scenario in update_recovery, during_turn, checkout, burst:
+        scenario()
+        print("bridge", scenario.__name__, "passed", flush=True)
