@@ -25,6 +25,9 @@ priv struct Link {
     turn_grant: bool = false
     session: bool = false
     session_wip: str = ""
+    parking_owner: str = ""
+    draft_pending: str = ""
+    draft_release: str = ""
     tracked: str = ""
     evicted: bool = false
     publish_base: str = ""
@@ -46,30 +49,6 @@ priv fn save(marker: str, link: Link) needs { std.sys.Fs } fails { std.sys.IoErr
     fail Refusal { detail: "checkout proof staging exhausted" }
 }
 
-priv fn group_id(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
-    let file = "turn-groups.json"
-    let groups: Map<str, u64> = []
-    if entry_exists(file)? {
-        let text = read(file)?
-        groups = std.json.decode<Map<str, u64>>(text) catch {
-            _ => fail Refusal { detail: "cannot recover group map" }
-        }
-    }
-    let used: Set<u64> = []
-    for group in groups.values_view() {
-        if group < 20000 || group > 59999 || !used.insert(group) {
-            fail Refusal { detail: "unsafe checkout group assignment" }
-        }
-    }
-    if groups.lookup(path) is .Some(group) { return group }
-    for id in 20000..60000 {
-        if used.contains(id) { continue }
-        groups.insert(path.clone(), id)
-        std.sys.write_text(file, std.json.encode(groups))?
-        return id
-    }
-    fail Refusal { detail: "no free checkout group" }
-}
 
 priv fn verify(base: str, path: str, mut link: Link) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
     linked(base, path)?
@@ -244,6 +223,7 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
         }
         verify_drafts(base, link)?
         if entry_exists(retired)? {
+            parking_matches(retired, link)?
             verify(base, retired, mut link)?
             if link.head != saved { fail Refusal { detail: "parked checkout changed" } }
             if action == "cleanup" {
@@ -255,10 +235,11 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
         } else {
             verify(base, path, mut link)?
             if link.head != saved { fail Refusal { detail: "moved checkout changed" } }
-            replaced = true
+            replaced = link.parking_owner.is_empty() || lane_owner(path)? != link.parking_owner
         }
         link.state = "present"
         link.evicted = false
+        link.parking_owner = ""
     }
     if link.checkout_state == "initializing" && action == "add" && !entry_exists(path)? {
         let root = std.sys.Fs.resolve(".")?
@@ -269,6 +250,9 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
         let _ = git(base, ["worktree", "add", "--quiet", "-b", branch, "$root/$path", target])?
     }
     verify(base, path, mut link)?
+    if !link.draft_pending.is_empty() || !link.draft_release.is_empty() {
+        resume_drafts(base, marker, mut link)?
+    }
     if scoped && link.session && (action == "add" || action == "restore") {
         let _ = git(base, ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"])?
         link.tracked = "origin/main"
@@ -296,9 +280,13 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
         link.granted = action == "grant"
         link.turn_grant = scoped && link.granted
     } else if action == "backup" || action == "cleanup" {
+        if action == "cleanup" && entry_exists(retired)? {
+            fail Refusal { detail: "destination already exists" }
+        }
         backup(path, mut link)?
         if action == "cleanup" {
-            if scoped && link.session { snapshot_drafts(path, mut link)? }
+            link.parking_owner = lane_owner(path)?
+            if scoped && link.session { snapshot_drafts(path, marker, mut link)? }
             link.evicted = scoped
             link.granted = false
             link.turn_grant = false
@@ -313,6 +301,10 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
 }
 
 pub fn run(action: str, name: str, task: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if action == "recover-groups" && valid_name(name) && task.is_empty() {
+        if recover_grants() { return "{\"state\":\"recovered\"}" }
+        return "{\"error\":{\"detail\":\"checkout group recovery incomplete\"}}"
+    }
     if action == "burst-ready" || action == "burst-publish" {
         let accepted = if action == "burst-ready" { burst_ready(name) } else { burst_publish(name) }
         if accepted { return "{\"state\":\"published\"}" }
@@ -342,6 +334,7 @@ pub fn lend(name: str, task: str) -> bool needs { std.sys.Fs, std.sys.Process } 
 // The scheduler owns the exclusive workspace lock. A previous turn cannot
 // still be running in this process. CLI grants remain explicitly managed.
 pub fn recover_grants() -> bool needs { std.sys.Fs, std.sys.Process } {
+    let _ = group_table(true) catch { _ => return false }
     let state = "tasks/.checkout-state"
     if !(entry_exists("tasks") ?? true) { return true }
     let root = std.sys.Fs.lstat("tasks") catch { _ => return false }

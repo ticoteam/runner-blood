@@ -1,0 +1,161 @@
+namespace runner.worktrees
+
+// Synthetic group numbers only. The loss marker is independent of saves, so
+// replacing the JSON alone cannot silently re-enable an interrupted grant.
+priv struct GroupTable {
+    ids: Map<str, u64> = []
+    used: Set<u64> = Set.new()
+    missing: bool = false
+    filtered: bool = false
+}
+
+priv fn remember_loss() needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    if entry_exists("turn-groups.lost")? {
+        if read("turn-groups.lost")? != "scan" { fail Refusal { detail: "unsafe group recovery marker" } }
+        return
+    }
+    std.sys.Fs.write_durable("turn-groups.lost", "scan", .Stable)?
+}
+
+priv fn group_load() -> GroupTable needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    let file = "turn-groups.json"
+    if !entry_exists(file)? { return GroupTable { missing: true } }
+    let parsed = std.json.decode<Map<str, u64>>(read(file)?) catch {
+        _ => fail Refusal { detail: "cannot recover group map" }
+    }
+    let table = GroupTable {}
+    for path in parsed.keys_view() {
+        let group = parsed.get(path) ?? 0
+        if group < 20000 || group > 59999 { table.filtered = true; continue }
+        if !table.used.insert(group) { fail Refusal { detail: "unsafe checkout group assignment" } }
+        table.ids.insert(path.clone(), group)
+    }
+    table
+}
+
+priv fn save_groups(table: GroupTable) needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    let raw = std.json.encode(table.ids)
+    if raw.len() > 1048576 { fail Refusal { detail: "group map too large" } }
+    for i in 0..8 {
+        let stage = "turn-groups.json.next-$i"
+        if entry_exists(stage)? { continue }
+        std.sys.Fs.write_durable(stage, raw, .Stable)?
+        std.sys.Fs.rename(stage, "turn-groups.json")?
+        return
+    }
+    fail Refusal { detail: "group map staging exhausted" }
+}
+
+priv fn scan_group(mut table: GroupTable, id: str, file: str, link: Link)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    let key = link.repo.replace("/", "__")
+    let base = "repos/$key"
+    let lane = turn_path(link.repo, id)
+    if lane.is_empty() || file != "$key.json" || link.task_id != id || link.path != lane ||
+       link.link_id != "$id/$key" || link.expected_base != base {
+        fail Refusal { detail: "checkout group proof mismatch" }
+    }
+    if link.group == 0 && link.checkout_state == "initializing" && !link.granted { return }
+    if link.group < 20000 || link.group > 59999 || std.sys.Fs.lstat("repos")?.kind != .Dir {
+        fail Refusal { detail: "invalid checkout group proof" }
+    }
+    managed(base, link.repo)?
+    let path = lane.clone()
+    if link.state == "retired" || link.state == "retiring" {
+        if std.sys.Fs.lstat("retired")?.kind != .Dir || std.sys.Fs.lstat("retired/$id")?.kind != .Dir {
+            fail Refusal { detail: "unsafe group recovery root" }
+        }
+        if entry_exists("retired/$id/$key")? { path = "retired/$id/$key" }
+    }
+    if path == lane && std.sys.Fs.lstat("tasks/$id")?.kind != .Dir {
+        fail Refusal { detail: "unsafe group recovery path" }
+    }
+    linked(base, path)?
+    if git(path, ["symbolic-ref", "--short", "HEAD"])? != link.branch {
+        fail Refusal { detail: "checkout group branch changed" }
+    }
+    if table.ids.lookup(lane) is .Some(expected) {
+        if expected != link.group { fail Refusal { detail: "checkout group changed" } }
+    } else {
+        if !table.used.insert(link.group) { fail Refusal { detail: "duplicate checkout group" } }
+        table.ids.insert(lane, link.group)
+    }
+}
+
+priv fn scan_groups(mut table: GroupTable)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    let state = "tasks/.checkout-state"
+    if !entry_exists("tasks")? { return }
+    if std.sys.Fs.lstat("tasks")?.kind != .Dir { fail Refusal { detail: "unsafe group recovery parent" } }
+    if !entry_exists(state)? { return }
+    if std.sys.Fs.lstat(state)?.kind != .Dir { fail Refusal { detail: "unsafe group recovery state" } }
+    let remaining: u64 = 4096
+    for folder in std.sys.Fs.list(state)? {
+        if !valid_part(folder.name, false) || folder.kind != .Dir || remaining == 0 {
+            fail Refusal { detail: "incomplete checkout group scan" }
+        }
+        remaining -= 1
+        let path = std.path.join(state, folder.name)
+        for item in std.sys.Fs.list(path)? {
+            if !item.name.ends_with(".json") { continue }
+            if remaining == 0 { fail Refusal { detail: "too many checkout group proofs" } }
+            remaining -= 1
+            let raw = read(std.path.join(path, item.name))?
+            let link = std.json.decode<Link>(raw) catch { _ => fail Refusal { detail: "bad group recovery proof" } }
+            scan_group(mut table, folder.name, item.name, link)?
+        }
+    }
+}
+
+priv fn group_table(repair: bool) -> GroupTable needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    let damaged = false
+    let table = group_load() catch {
+        _ => {
+            remember_loss()?
+            if !repair { fail Refusal { detail: "cannot recover group map" } }
+            let original = read("turn-groups.json")?
+            if (try std.json.decode<Map<str, u64>>(original)) is .Ok(_) {
+                fail Refusal { detail: "conflicting group map" }
+            }
+            damaged = true
+            GroupTable { missing: true }
+        }
+    }
+    let lost = entry_exists("turn-groups.lost")?
+    if lost && !repair { fail Refusal { detail: "checkout group scan required" } }
+    if lost || table.missing || table.filtered {
+        if lost { remember_loss()? }
+        scan_groups(mut table) catch {
+            _ => {
+                remember_loss()?
+                fail Refusal { detail: "incomplete checkout group scan" }
+            }
+        }
+        if damaged {
+            let kept = false
+            for i in 0..8 {
+                let archive = "turn-groups.json.damaged-$i"
+                if entry_exists(archive)? { continue }
+                std.sys.Fs.rename("turn-groups.json", archive)?
+                kept = true
+                break
+            }
+            if !kept { fail Refusal { detail: "group recovery archives full" } }
+        }
+        if lost || table.filtered || table.ids.len() > 0 { save_groups(table)? }
+        if lost { std.sys.Fs.remove("turn-groups.lost")? }
+    }
+    table
+}
+
+priv fn group_id(path: str) -> u64 needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    let table = group_table(false)?
+    if table.ids.lookup(path) is .Some(group) { return group }
+    for id in 20000..60000 {
+        if table.used.contains(id) { continue }
+        table.ids.insert(path.clone(), id)
+        save_groups(table)?
+        return id
+    }
+    fail Refusal { detail: "no free checkout group" }
+}

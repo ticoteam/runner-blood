@@ -55,7 +55,7 @@ priv fn collect_drafts(path: str, untracked: bool, mut files: Drafts)
     }
 }
 
-priv fn snapshot_drafts(path: str, mut link: Link)
+priv fn snapshot_drafts(path: str, marker: str, mut link: Link)
     needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
     let files = Drafts {}
     collect_drafts(path, false, mut files)?
@@ -105,7 +105,10 @@ priv fn snapshot_drafts(path: str, mut link: Link)
     if !object_id(snapshot) { fail Refusal { detail: "invalid draft snapshot" } }
     if entry_exists(index)? { std.sys.Fs.remove(index)? }
     // Create only. An unrelated recovery ref must never be overwritten.
+    link.draft_pending = snapshot.clone()
+    save(marker, link)?
     let _ = git(path, ["update-ref", reference, snapshot.clone(), ""])?
+    link.draft_pending = ""
     link.session_wip = snapshot
 }
 
@@ -137,9 +140,42 @@ priv fn finish_drafts(base: str, marker: str, mut link: Link, replaced: bool)
             let _ = git(base, ["update-ref", recovery, snapshot.clone(), ""])?
         }
     }
-    // Commit the restored state first. A crash may leave a spare ref,
-    // which the next eviction preserves by refusing to overwrite it.
+    // The release receipt can survive either side of the conditional deletion.
     link.session_wip = ""
+    link.draft_release = snapshot.clone()
     save(marker, link)?
     let _ = git(base, ["update-ref", "-d", reference, snapshot])?
+    link.draft_release = ""
+    save(marker, link)?
+}
+
+priv fn resume_drafts(base: str, marker: str, mut link: Link)
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    if !link.session || link.state != "present" || !link.session_wip.is_empty() ||
+        (!link.draft_pending.is_empty() && !link.draft_release.is_empty()) {
+        fail Refusal { detail: "ambiguous session snapshot" }
+    }
+    let task = link.task_id.clone()
+    let pending = !link.draft_pending.is_empty()
+    let expected = if pending { link.draft_pending.clone() } else { link.draft_release.clone() }
+    let reference = "refs/tico/session-wip/$task"
+    if !object_id(expected) { fail Refusal { detail: "invalid session receipt" } }
+    let actual = git(base, ["for-each-ref", "--format=%(objectname)", reference.clone()])?
+    if !actual.is_empty() {
+        if actual != expected { fail Refusal { detail: "session snapshot changed" } }
+        if pending {
+            // Interruption before parking. The original remains live. Keep a
+            // recovery ref as well, in case its drafts changed in the meantime.
+            link.session_wip = expected.clone()
+            link.draft_pending = ""
+            link.parking_owner = ""
+            finish_drafts(base, marker, mut link, true)?
+            return
+        }
+        let _ = git(base, ["update-ref", "-d", reference, expected])?
+    }
+    link.parking_owner = ""
+    link.draft_pending = ""
+    link.draft_release = ""
+    save(marker, link)?
 }

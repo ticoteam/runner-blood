@@ -756,6 +756,205 @@ def attach_and_groups(root):
     invoke(root, "grant", refused=True)
 
 
+def group_recovery(root):
+    ledger = root / "turn-groups.json"
+    lost = root / "turn-groups.lost"
+
+    def recover(refused=False):
+        return invoke(root, "recover-groups", None, refused=refused)
+
+    assert recover()["state"] == "recovered"
+    assert not lost.exists() and not ledger.exists()
+    one = invoke(root, "add", "one")
+    two = invoke(root, "add", "two")
+    invoke(root, "grant", "one")  # An explicit grant survives a restart.
+    proof = root / "tasks/.checkout-state/two/fixture__project.json"
+    borrowed = json.loads(proof.read_text())
+    borrowed.update(granted=True, turn_grant=True)
+    proof.write_text(json.dumps(borrowed))
+    original = json.loads(ledger.read_text())
+    assert original == {r["path"]: r["group"] for r in [one, two]}
+    ledger.write_text("{incomplete")
+    invoke(root, "grant", "two", refused=True)
+    assert lost.is_file() and ledger.read_text() == "{incomplete"
+    # Another writer's partial save cannot clear a loss. One unsafe folder
+    # makes the entire scan incomplete, across multiple process launches.
+    ledger.write_text(json.dumps({one["path"]: one["group"], "outside": 5}))
+    blocker = root / "tasks/.checkout-state/blocked"
+    blocker.symlink_to(proof.parent)
+    recover(refused=True)
+    assert lost.is_file() and json.loads(proof.read_text())["turn_grant"]
+    assert json.loads(ledger.read_text()) == {one["path"]: one["group"], "outside": 5}
+    invoke(root, "grant", "two", refused=True)
+    blocker.unlink()
+    recover()
+    assert not lost.exists() and json.loads(ledger.read_text()) == original
+    assert invoke(root, "inspect", "one")["granted"]
+    assert not invoke(root, "inspect", "two")["granted"]
+    assert not json.loads(proof.read_text())["turn_grant"]
+    ledger.write_text(json.dumps(dict(original, outside=5)))
+    assert invoke(root, "inspect", "one")["group"] == one["group"]
+    assert not lost.exists() and json.loads(ledger.read_text()) == original
+
+    ledger.rename(root / "before-loss")
+    third = invoke(root, "add", "three")
+    assert third["group"] not in original.values() and not lost.exists()
+    original[third["path"]] = third["group"]
+    assert json.loads(ledger.read_text()) == original
+    invoke(root, "cleanup", "three")
+    ledger.write_text("{malformed")
+    staged = root / "turn-groups.json.next-0"
+    staged.write_text("unfinished")
+    recover()
+    assert (root / "turn-groups.json.damaged-0").read_text() == "{malformed"
+    assert staged.read_text() == "unfinished" and json.loads(ledger.read_text()) == original
+    assert invoke(root, "restore", "three")["group"] == third["group"]
+    ledger.rename(root / "valid-map")
+    ledger.mkdir()
+    recover(refused=True)
+    assert lost.exists() and ledger.is_dir()
+    ledger.rmdir()
+    (root / "valid-map").rename(ledger)
+    recover()
+    assert not lost.exists()
+    duplicate = dict(original)
+    duplicate[two["path"]] = one["group"]
+    ledger.write_text(json.dumps(duplicate))
+    recover(refused=True)
+    assert lost.exists() and json.loads(ledger.read_text()) == duplicate
+    ledger.write_text(json.dumps(original))
+    recover()
+    assert not lost.exists() and json.loads(ledger.read_text()) == original
+
+
+def managed_group_repair():
+    from integration import fixture, run
+
+    with fixture(["recovered"]) as hub:
+        root = hub.root
+        before = invoke(root, "session", "a1")
+        manual = invoke(root, "add", "manual")
+        invoke(root, "grant", "manual")
+        folder = root / before["path"]
+        (folder / "draft").write_text("unfinished")
+        ledger = root / "turn-groups.json"
+        groups = json.loads(ledger.read_text())
+        ledger.write_text("{interrupted")
+        proof = root / "tasks/.checkout-state/a1/fixture__project.json"
+        proof.write_text(json.dumps(dict(before, granted=True, turn_grant=True)))
+        normal = hub.handle
+        observed = []
+
+        def handle(route, data, key):
+            status, answer = normal(route, data, key)
+            if route == "runners/assignments":
+                answer.append(dict(bot="bot1", runner_id="test", fixture_repository=NAME))
+            if route == "jobs/claim" and answer.get("attempt"):
+                assert not json.loads(proof.read_text())["granted"]
+                assert json.loads(ledger.read_text()) == groups
+                answer["attempt"]["fixture_repository"] = NAME
+            if route == "attempts/a1/started":
+                current = json.loads(proof.read_text())
+                assert current["turn_grant"] and current["granted"]
+                observed.append(current["group"])
+            return status, answer
+
+        hub.handle = handle
+        run(hub)
+        assert hub.completions["a1"]["outcome"] == "completed" and observed == [before["group"]]
+        assert (folder / "draft").read_text() == "unfinished" and (folder / "launches").is_file()
+        assert not json.loads(proof.read_text())["granted"]
+        assert invoke(root, "inspect", "manual")["granted"]
+        assert groups[manual["path"]] != before["group"]
+        assert (root / "turn-groups.json.damaged-0").read_text() == "{interrupted"
+        assert not (root / "turn-groups.lost").exists()
+
+
+def session_parking(root):
+    request(root, capacity=1)
+    unrelated = root / "retired/one/.evicted-one"
+    unrelated.mkdir(parents=True)
+    (unrelated / "draft").write_text("unowned")
+    first = invoke(root, "session", "one")
+    lane = root / first["path"]
+    assert invoke(root, "session", "one")["group"] == first["group"]
+    assert (unrelated / "draft").read_text() == "unowned"
+    (lane / "draft").write_text("original")
+    second = root / invoke(root, "session", "two")["path"]
+    (second / "draft").write_text("healthy")
+    proof = root / "tasks/.checkout-state/one/fixture__project.json"
+    record = json.loads(proof.read_text())
+    parked = root / "retired/one/fixture__project"
+    base = root / "repos/fixture__project"
+    assert record["parking_owner"] == f"{parked.stat().st_dev}:{parked.stat().st_ino}"
+    assert (unrelated / "draft").read_text() == "unowned"
+    # A real linked worktree with exactly the same branch and HEAD still
+    # cannot inherit the old owner's parking record by taking its name.
+    keep = root / "original"
+    git(base, "worktree", "move", str(parked), str(keep))
+    git(keep, "switch", "-c", "original")
+    git(base, "worktree", "add", str(parked), first["branch"])
+    (parked / "draft").write_text("replacement")
+    assert git(parked, "rev-parse", "HEAD") == first["head"]
+    for action in ("cleanup", "restore", "session"):
+        refusal = invoke(root, action, "one", refused=True)
+        assert refusal["error"]["detail"] == "parked checkout was replaced"
+        assert (second / "draft").read_text() == "healthy"
+        assert (parked / "draft").read_text() == "replacement"
+        assert (keep / "draft").read_text() == "original" and (keep / ".git").is_file()
+        assert json.loads(proof.read_text()) == record and not lane.exists()
+    assert git(base, "show", "refs/tico/session-wip/one^3:draft") == "original"
+    assert (unrelated / "draft").read_text() == "unowned"
+
+
+def session_receipts(root):
+    request(root, capacity=1)
+    first = root / invoke(root, "session", "one")["path"]
+    (first / "draft").write_text("keep")
+    (first / "fixture.txt").write_text("edited")
+    second = root / invoke(root, "session", "two")["path"]
+    base = root / "repos/fixture__project"
+    proof = root / "tasks/.checkout-state/one/fixture__project.json"
+    parked = root / "retired/one/fixture__project"
+    ref = "refs/tico/session-wip/one"
+    snap = git(base, "rev-parse", ref)
+    saved = json.loads(proof.read_text())
+    git(base, "worktree", "move", str(parked), str(first))
+    # Simulate interruption before the parking move. Reopening the original
+    # consumes no new slot and must work even with very little free space.
+    request(root, capacity=2, free_bytes=1)
+    proof.write_text(json.dumps(dict(saved, state="retiring")))
+    live = invoke(root, "session", "one")
+    assert live["state"] == "present" and not live["evicted"] and not live["session_wip"]
+    assert not git(base, "for-each-ref", "--format=%(refname)", ref)
+    assert (first / "draft").read_text() == "keep" and (first / "fixture.txt").read_text() == "edited"
+    assert second.exists() and not git(base, "stash", "list")
+
+    def receipt(key, value):
+        proof.write_text(json.dumps(dict(live, **{key: value})))
+
+    # Recovery before and after the conditional ref creation.
+    receipt("draft_pending", snap)
+    assert invoke(root, "session", "one")["draft_pending"] == ""
+    git(base, "update-ref", ref, snap, "")
+    receipt("draft_pending", snap)
+    assert invoke(root, "session", "one")["draft_pending"] == ""
+    assert git(base, "show", "refs/tico/session-recovery/one^3:draft") == "keep"
+    assert not git(base, "for-each-ref", "--format=%(refname)", ref)
+    # The release marker must survive a conflicting ref without deleting it.
+    git(base, "update-ref", ref, saved["head"], "")
+    receipt("draft_release", snap)
+    invoke(root, "session", "one", refused=True)
+    assert git(base, "rev-parse", ref) == saved["head"]
+    assert json.loads(proof.read_text())["draft_release"] == snap
+    git(base, "update-ref", ref, snap, saved["head"])
+    assert invoke(root, "session", "one")["draft_release"] == ""
+    assert not git(base, "for-each-ref", "--format=%(refname)", ref)
+    receipt("draft_release", snap)
+    assert invoke(root, "session", "one")["draft_release"] == ""
+    assert (first / "draft").read_text() == "keep" and not git(base, "stash", "list")
+
+
 def recovery(root):
     row = invoke(root, "add")
     path = root / row["path"]
@@ -1416,7 +1615,8 @@ if __name__ == "__main__":
 
     for test in (add_and_restore, attach_and_groups, recovery, interrupted_move, safety, policy, repositories,
                  preserve_metadata, locked_metadata, freshness, fetch_view, watcher, placement, staged_clone,
-                 session_space, replaced_session, manifest_guards, publish, burst_checkout):
+                 session_space, replaced_session, manifest_guards, publish, burst_checkout,
+                 group_recovery, session_parking, session_receipts):
         with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as tmp:
             workspace = Path(tmp)
             (workspace / ".synthetic").touch()
@@ -1435,3 +1635,5 @@ if __name__ == "__main__":
     print("PASS action_backoff")
     live_removal()
     print("PASS live_removal")
+    managed_group_repair()
+    print("PASS managed_group_repair")

@@ -1,5 +1,46 @@
 namespace runner.worktrees
 
+priv fn lane_owner(path: str) -> str needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let info = std.sys.Fs.lstat(path)?
+    if info.kind != .Dir { fail Refusal { detail: "unsafe session folder" } }
+    "${info.dev}:${info.inode}"
+}
+
+priv fn parking_matches(path: str, link: Link) needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    if !link.parking_owner.is_empty() && lane_owner(path)? != link.parking_owner {
+        fail Refusal { detail: "parked checkout was replaced" }
+    }
+}
+
+// Check the restore target before retiring another session to make room.
+// The execution path checks it again after selecting the victim.
+priv fn session_target(base: str, key: str, link: Link) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    let id = link.task_id.clone()
+    let lane = link.path.clone()
+    let parked = "retired/$id/$key"
+    let head = link.head.clone()
+    let recovery = "refs/tico/recovery/$id/$head"
+    if link.link_id != "$id/$key" || !link.pending_for.is_empty() || link.granted ||
+        (link.state != "retiring" && link.state != "retired") || link.checkout_state != "ready" ||
+        !object_id(head) || recovery != link.backup || git(base, ["rev-parse", "--verify", recovery])? != head {
+        fail Refusal { detail: "unconfirmed session recovery" }
+    }
+    if std.sys.Fs.lstat("retired")?.kind != .Dir || std.sys.Fs.lstat("retired/$id")?.kind != .Dir ||
+        std.sys.Fs.lstat("tasks/$id")?.kind != .Dir {
+        fail Refusal { detail: "unsafe session registration" }
+    }
+    let saved = entry_exists(parked)?
+    let active = entry_exists(lane)?
+    if active == saved { fail Refusal { detail: "ambiguous session location" } }
+    if saved { parking_matches(parked, link)? }
+    let path = if saved { parked.clone() } else { lane.clone() }
+    let probe = link.clone()
+    verify(base, path, mut probe)?
+    if probe.head != head { fail Refusal { detail: "session head changed" } }
+    active && link.state == "retiring" && !link.parking_owner.is_empty() && lane_owner(path)? == link.parking_owner
+}
+
 // Count only managed task lanes for this repository. Ordinary worktrees
 // managed by hub actions and empty directories have no place in this pool.
 priv fn open_lane(name: str, task: str, capacity: u64, free_bytes: u64) -> str
@@ -34,6 +75,7 @@ priv fn open_lane(name: str, task: str, capacity: u64, free_bytes: u64) -> str
             }
             managed(base, name)?
             verify_drafts(base, link)?
+            if session_target(base, key, link)? { return execute("restore", name, task, true)? }
             restore = true
             continue
         }
