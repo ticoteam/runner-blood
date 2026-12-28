@@ -6,7 +6,7 @@ import sys
 
 sys.dont_write_bytecode = True
 from departed import age_session, disposable, open_session, sweep_sessions  # noqa: E402
-from worktrees import git  # noqa: E402
+from worktrees import git, invoke  # noqa: E402
 
 KEY = "fixture__ops"
 TASK = "amended"
@@ -35,8 +35,128 @@ def destination(root):
     return bare
 
 
+def drive(hub, listing, action):
+    from integration import run
+
+    requested = threading.Event()
+    observations = []
+    original = hub.handle
+
+    def stream(path, out):
+        if requested.wait(10):
+            out.write(b'event: runner\nid: 1\ndata: {"kind":"worktrees"}\n\n')
+            out.flush()
+        hub.release.wait(10)
+
+    def handle(route, data, key):
+        if route == "runners/me/worktrees":
+            requested.set()
+            return 200, {"worktrees": [listing]}
+        status, reply = original(route, data, key)
+        if route == "runners/assignments":
+            reply[0].update(bot="ops", fixture_repository="fixture/ops")
+        if route == "runners/heartbeat":
+            if not requested.is_set():
+                reply["worktree_actions"] = [dict(link_id="old", action=action)]
+            else:
+                observations.extend(data["worktrees"])
+                reply["restart"] = True
+        return status, reply
+
+    hub.handle, hub.stream = handle, stream
+    run(hub)
+    assert len(observations) == 1
+    return observations[0]
+
+
+def receive(source, first, head, saved, mode):
+    """Recreate just the bare refs on another disk, with no checkout or proof copied."""
+    from integration import fixture
+
+    with fixture([], "stream-events") as hub:
+        cfg = hub.root / "runner.json"
+        cfg.write_text(json.dumps(dict(json.loads(cfg.read_text()), synthetic=dict(departed=dict(handoff=True)))))
+        invoke(hub.root, "sync", name="fixture/ops")
+        base = hub.root / "repos" / KEY
+        tree = hub.root / "tasks" / TASK / KEY
+        bare = destination(hub.root)
+        if mode != "absent":
+            copy(source, bare, WIP, hub.root / "incoming.bundle")
+            task_tip, wip_tip = head, saved
+            if mode == "branch-newer":
+                task_tip, wip_tip = saved, head
+            if mode == "diverged":
+                wip_tip = git(bare, *USER, "commit-tree", f"{saved}^{{tree}}", "-p", first, "-m", "other")
+            if mode != "snapshot-only":
+                git(bare, "update-ref", REF, task_tip)
+            if mode not in ("task-only", "rewound", "local-ahead"):
+                git(bare, "update-ref", WIP, wip_tip)
+        if mode in ("rewound", "absent", "local-ahead", "retry", "active"):
+            # A local copy can be newer but it cannot prove publication.
+            copy(source, base, WIP, hub.root / "local.bundle")
+            git(base, "update-ref", REF, head if mode == "active" else saved)
+        marker = hub.root / "tasks/.checkout-state" / TASK / f"{KEY}.json"
+        if mode in ("retry", "active"):
+            open_session(hub.root, "ops", TASK)
+            (tree / "one.txt").write_bytes(b"work in progress")
+            staged = snapshot(tree)
+            proof = marker.read_bytes()
+        if mode == "occupied":
+            tree.mkdir(parents=True)
+            (tree / "draft").write_bytes(b"unowned")
+        before = git(bare, "for-each-ref")
+        local = git(base, "for-each-ref", REF)
+        recovery = dict(branch=BRANCH, published_head=first, published_heads=[first],
+                        fallback_branch="tico/task-000-recovery")
+        if mode == "missing-earlier":
+            recovery["published_heads"] = ["1" * 40, first]
+        if mode == "missing-latest":
+            recovery["published_head"] = "1" * 40
+        if mode == "rewound":
+            recovery["published_head"] = saved
+        if mode == "empty":
+            recovery["published_head"] = ""
+        if mode == "malformed":
+            recovery["published_heads"] = ["main", first]
+        detail = {} if mode == "restore" else dict(checkout_state="queued", setup_pending=True, recovery=recovery)
+        listing = dict(id="old", owner="bot:ops", repo="fixture/ops", task_id=TASK, branch=BRANCH,
+                       path=str(tree.relative_to(hub.root)), state="pending", detail_json=json.dumps(detail))
+        report = drive(hub, listing, "restore" if mode == "restore" else "prepare")
+        assert git(bare, "for-each-ref") == before and not git(base, "remote")
+        if mode in ("retry", "active"):
+            assert git(base, "for-each-ref", REF) == local
+            assert snapshot(tree) == staged and marker.read_bytes() == proof
+            assert report["dirty"] and report["state"] == "present"
+            if mode == "retry":
+                assert report["last_commit"] == saved and not report["error"]
+            else:
+                assert report["last_commit"] == head and report["error"] == "Worktree action failed; history kept"
+        elif mode in ("restore", "prepare", "branch-newer", "snapshot-only", "task-only", "local-ahead"):
+            tip = head if mode == "task-only" else saved
+            assert report["state"] == "present" and report["checkout_state"] == "ready" and not report["error"]
+            assert report["last_commit"] == report["checkout_target"] == git(tree, "rev-parse", "HEAD") == tip
+            assert git(tree, "symbolic-ref", "HEAD") == REF
+            assert (tree / "one.txt").read_text() == "amended"
+            if tip == saved:
+                assert git(tree, "rev-parse", "HEAD^") == head
+                assert (tree / "two.txt").read_bytes() == b"two\n"
+            else:
+                assert not (tree / "two.txt").exists()
+            assert not any((tree / name).exists() for name in ("ci-results", "schema.d.ts", "notes.local.md"))
+            assert not git(tree, "status", "--porcelain")
+        else:
+            assert report["error"] == "Worktree action failed; history kept", mode
+            assert git(base, "for-each-ref", REF) == local
+            assert not marker.exists()
+            if mode == "occupied":
+                assert snapshot(tree) == {"draft": b"unowned"}
+            else:
+                assert not tree.exists()
+        print("PASS managed task recovery", mode, flush=True)
+
+
 def managed(case):
-    from integration import fixture, run
+    from integration import fixture
 
     with fixture([], "stream-events") as hub:
         cfg = hub.root / "runner.json"
@@ -52,10 +172,16 @@ def managed(case):
         copy(tree, bare, REF, hub.root / "initial.bundle")
         git(bare, "update-ref", REF, first)
         (tree / "one.txt").write_text("amended")
-        git(tree, *USER, "commit", "-qam", "amended", "--amend")
+        git(tree, *USER, "commit", "-qam", "amended", *([] if case == "carry" else ["--amend"]))
         head = git(tree, "rev-parse", "HEAD")
         (tree / "notes.local.md").write_text("my note")
-        assert head != first and git(tree, "merge-base", first, head) == git(tree, "rev-parse", "HEAD^")
+        common = git(tree, "merge-base", first, head)
+        assert head != first and common == (first if case == "carry" else git(tree, "rev-parse", "HEAD^"))
+        if case == "carry":
+            (tree / "two.txt").write_bytes(b"two\n")
+            (tree / "schema.d.ts").write_text("export type A = 1;\n")
+            (tree / "ci-results").mkdir()
+            (tree / "ci-results/junit.xml").write_text("<testsuite/>\n")
         if case in ("gone", "own", "disabled"):
             for filename in ("two.txt", "schema.d.ts", "node_modules/pkg/index.js", "ci-results/junit.xml"):
                 file = tree / filename
@@ -69,7 +195,7 @@ def managed(case):
         before = snapshot(tree)
         proof = json.loads((hub.root / "tasks/.checkout-state" / TASK / f"{KEY}.json").read_text())
         detail = {k: proof[k] for k in ("expected_head", "checkout_target", "expected_base", "checkout_state")}
-        if case in ("moved", "gone", "disabled"):
+        if case in ("moved", "gone", "disabled", "carry"):
             detail["left_behind"] = "r2"
         listing = dict(id="old", owner="bot:ops", repo="fixture/ops", full_name="fixture/ops", task_id=TASK,
                        path=relative, branch=BRANCH, state="present", task_status="open",
@@ -78,38 +204,19 @@ def managed(case):
             listing.update(task_status="done", task_closed=True)
         elif case == "boolean":
             listing.update(task_status="done", task_closed=True, detail_json=dict(left_behind=True))
-        requested = threading.Event()
-        observations = []
-        original = hub.handle
-
-        def stream(path, out):
-            if requested.wait(10):
-                out.write(b'event: runner\nid: 1\ndata: {"kind":"worktrees"}\n\n')
-                out.flush()
-            hub.release.wait(10)
-
-        def handle(route, data, key):
-            if route == "runners/me/worktrees":
-                requested.set()
-                return 200, {"worktrees": [listing]}
-            status, reply = original(route, data, key)
-            if route == "runners/assignments":
-                reply[0].update(bot="ops", fixture_repository="fixture/ops")
-            if route == "runners/heartbeat":
-                if not requested.is_set():
-                    reply["worktree_actions"] = [dict(link_id="old", action="remove")]
-                else:
-                    observations.extend(data["worktrees"])
-                    reply["restart"] = True
-            return status, reply
-
-        hub.handle, hub.stream = handle, stream
-        run(hub)
-        assert len(observations) == 1
-        report = observations[0]
-        assert git(bare, "rev-parse", REF) == first
+        report = drive(hub, listing, "remove")
+        assert git(bare, "rev-parse", REF) == (head if case == "carry" else first)
         parked = hub.root / "retired" / TASK / KEY
-        if case in ("moved", "boolean"):
+        if case == "carry":
+            assert report["state"] == "removed" and not tree.exists()
+            saved = git(bare, "rev-parse", WIP)
+            assert git(bare, "rev-parse", saved + "^") == head
+            assert (parked / "notes.local.md").read_text() == "my note"
+            for mode in ("prepare", "restore", "task-only", "snapshot-only", "branch-newer", "missing-earlier",
+                         "missing-latest", "absent", "rewound", "diverged", "empty", "malformed", "occupied",
+                         "local-ahead", "retry", "active"):
+                receive(bare, first, head, saved, mode)
+        elif case in ("moved", "boolean"):
             assert report["state"] == "removed" and not tree.exists()
             assert git(bare, "rev-parse", WIP) == head
             assert git(bare, "show", WIP + ":one.txt") == "amended"
@@ -232,7 +339,7 @@ def exercise(case):
 
 
 if __name__ == "__main__":
-    for scenario in ("moved", "gone", "disabled", "own", "open", "boolean"):
+    for scenario in ("moved", "gone", "disabled", "own", "open", "boolean", "carry"):
         managed(scenario)
         print("PASS managed task handoff", scenario, flush=True)
     for scenario in ("amended", "gone", "collision", "own", "hook", "forward", "loose", "retry", "missing-blob"):

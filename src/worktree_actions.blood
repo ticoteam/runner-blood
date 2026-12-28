@@ -105,6 +105,33 @@ priv fn worktree_observation(row: std.json.Value, name: str, task: str, error: s
     command_row(report, "link_id", field(row, "id")).encode()
 }
 
+// A retired computer's report supplies ancestry requirements only.
+// Resolve the destination and the two refs from the managed identity.
+priv fn receive_handoff(enabled: bool, row: std.json.Value, info: std.json.Value, prepare: bool) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process } {
+    let refused = json(r#"{"error":{"detail":"handoff recovery refused"}}"#)
+    let branch = string(row, "branch")
+    let recovery = field(info, "recovery")
+    let heads: Vec<str> = []
+    if !enabled || string(row, "state") != "pending" { return refused }
+    if prepare || !recovery.is_null() {
+        if string(info, "checkout_state") != "queued" || !recovery.is_object() ||
+            string(recovery, "branch") != branch { return refused }
+        let supplied = field(recovery, "published_heads")
+        if !supplied.is_null() && (!supplied.is_array() || supplied.len() > 256) { return refused }
+        for item in rows(supplied) {
+            let .Str(head) = item else { return refused }
+            heads.push(head.clone())
+        }
+        // A valid list does not supersede a separate, newer publication.
+        let latest = field(recovery, "published_head")
+        if latest is .Str(head) {
+            if !heads.contains(head) { heads.push(head.clone()) }
+        } else if !latest.is_null() || heads.is_empty() { return refused }
+    }
+    json(runner.worktrees.restore_handoff(string(row, "repo"), string(row, "task_id"), branch, heads, prepare))
+}
+
 priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value, mut previous: WorktreeRetry) -> str
     needs { Local, std.sys.Fs, std.sys.Process } {
     let id = string(row, "id")
@@ -138,6 +165,10 @@ priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value, mu
         json(r#"{"error":{"detail":"handoff unavailable"}}"#)
     } else if op == "cleanup" && action_closed(row, info) {
         json(runner.worktrees.retire_listed(name, task, departed))
+    } else if op == "add" && !field(info, "recovery").is_null() {
+        receive_handoff(b.handoff, row, info, true)
+    } else if op == "restore" && b.handoff && string(row, "state") == "pending" {
+        receive_handoff(true, row, info, false)
     } else { json(runner.worktrees.run(op, name, task)) }
     let detail = string(field(result, "error"), "detail")
     if detail.contains("git lock present") || detail == "worktree update awaiting acknowledgement" {

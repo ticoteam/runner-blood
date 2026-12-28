@@ -1,0 +1,135 @@
+namespace runner.worktrees
+
+// Only commit IDs from the two validated refs can reach fetch. No branch
+// setting, remote or tracking ref is created by the transfer.
+priv fn import_tip(base: str, bare: str, tip: str)
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    if tip.is_empty() { return }
+    let root = std.sys.Fs.resolve(".")?
+    let _ = git_call(base, ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+        "--no-recurse-submodules", "--", "$root/$bare", tip.clone()], true)?
+    if git(base, ["rev-parse", "--verify", "$tip^{commit}"])? != tip {
+        fail Refusal { detail: "incomplete handoff" }
+    }
+}
+
+// Choose by ancestry. Commit dates do not order a branch and its snapshot.
+// A divergent WIP stays in the peer for review, never silently overwritten.
+priv fn newer_tip(base: str, a: str, b: str) -> str needs { std.sys.Process } fails { Refusal } {
+    if a.is_empty() || a == b { return b.clone() }
+    if b.is_empty() { return a.clone() }
+    let common = git(base, ["merge-base", a.clone(), b.clone()])?
+    if common == a { return b.clone() }
+    if common == b { return a.clone() }
+    fail Refusal { detail: "separate task histories" }
+}
+
+priv fn verify_saved_tree(base: str, tip: str) needs { std.sys.Process } fails { Refusal } {
+    let fixture = false
+    let count = 0u64
+    for row in git(base, ["ls-tree", "-r", tip.clone()])?.lines() {
+        let parts = row.split("\t")
+        count += 1
+        if count > 512 || parts.len() != 2 || (!row.starts_with("100644 blob ") && !row.starts_with("100755 blob ")) {
+            fail Refusal { detail: "unsupported handoff entry" }
+        }
+        let name = parts[1].clone()
+        if name.len() > 512 || name.starts_with("\"") || sensitive_file(name) || name == ".fixture-setup-fail" {
+            fail Refusal { detail: "handoff needs review" }
+        }
+        for part in name.split("/") {
+            if part.is_empty() || part == "." || part == ".." || lowercase_name(part) == ".git" {
+                fail Refusal { detail: "invalid handoff path" }
+            }
+        }
+        if name == "fixture.txt" { fixture = true }
+    }
+    if !fixture { fail Refusal { detail: "missing fixture file" } }
+}
+
+priv fn restore_session(name: str, task: str, branch: str, published: Vec<str>, prepare: bool) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    let path = turn_path(name, task)
+    let key = name.replace("/", "__")
+    let base = "repos/$key"
+    if path.is_empty() || !name.starts_with("fixture/") || branch != "task/$task/$key" ||
+        std.sys.Fs.lstat("repos")?.kind != .Dir {
+        fail Refusal { detail: "invalid handoff identity" }
+    }
+    managed(base, name)?
+    check_location(path)?
+    let marker = "tasks/.checkout-state/$task/$key.json"
+    for dir in ["tasks/.checkout-state", "tasks/.checkout-state/$task", "retired", "retired/$task"] {
+        if entry_exists(dir)? && std.sys.Fs.lstat(dir)?.kind != .Dir {
+            fail Refusal { detail: "invalid session parent" }
+        }
+    }
+    if entry_exists(marker)? && !prepare && published.is_empty() {
+        // Local recovery retains its own proof and may have private drafts.
+        return execute("restore", name, task, false)?
+    }
+    let bare = handoff_target(key)?
+    let wip = "wip/$branch"
+    let remote = local_branch(bare, branch)?
+    let snapshot = local_branch(bare, wip)?
+    let saved = newer_tip(bare, remote, snapshot)?
+    if saved.is_empty() { fail Refusal { detail: "missing handoff history" } }
+    for head in published {
+        if !object_id(head) || git(bare, ["merge-base", head.clone(), saved.clone()])? != head {
+            fail Refusal { detail: "missing published history" }
+        }
+    }
+    let _ = git(bare, ["fsck", "--connectivity-only", "--no-reflogs", "--no-dangling"])?
+    import_tip(base, bare, saved)?
+    let local = local_branch(base, branch)?
+    let tip = newer_tip(base, local, saved)?
+    verify_saved_tree(base, tip)?
+    if local_branch(handoff_target(key)?, branch)? != remote || local_branch(bare, wip)? != snapshot {
+        fail Refusal { detail: "handoff history changed" }
+    }
+    if entry_exists(marker)? {
+        // A repeated prepare may acknowledge a completed checkout. Never
+        // change a branch underneath an existing working directory.
+        let link = std.json.decode<Link>(read(marker)?) catch { _ => fail Refusal { detail: "invalid recovery record" } }
+        if !link.session || link.branch != branch || link.repo != name || link.task_id != task ||
+            link.path != path || link.link_id != "$task/$key" || link.expected_base != base ||
+            link.granted || !link.pending_for.is_empty() || link.setup_pending || link.state != "present" ||
+            link.checkout_state != "ready" || local != tip {
+            fail Refusal { detail: "existing checkout needs review" }
+        }
+        check_session_lock(base, path, link)?
+        verify(base, path, mut link)?
+        if link.head != tip { fail Refusal { detail: "checkout changed during recovery" } }
+        return std.json.encode(link)
+    }
+    if entry_exists(path)? || entry_exists("retired/$task/$key")? {
+        fail Refusal { detail: "handoff destination occupied" }
+    }
+    let root = std.sys.Fs.resolve(".")?
+    for row in git(base, ["worktree", "list", "--porcelain"])?.lines() {
+        if row == "worktree $root/$path" || row == "branch refs/heads/$branch" {
+            fail Refusal { detail: "existing task registration" }
+        }
+    }
+    if local_branch(base, branch)? != local {
+        fail Refusal { detail: "handoff history changed" }
+    }
+    if local != tip {
+        let _ = git(base, ["update-ref", "--no-deref", "refs/heads/$branch", tip.clone(), local.clone()])?
+    }
+    // Keep the imported branch even on a failed checkout. The normal
+    // admission and interrupted-add rules own the index and registration.
+    let result = open_lane(name, task, 30, 5368709120)?
+    let ready = std.json.decode<Link>(result) catch { _ => fail Refusal { detail: "invalid recovery result" } }
+    if ready.checkout_target != tip || ready.head != tip || local_branch(base, branch)? != tip {
+        fail Refusal { detail: "checkout changed during recovery" }
+    }
+    result
+}
+
+pub fn restore_handoff(name: str, task: str, branch: str, published: Vec<str>, prepare: bool) -> str
+    needs { std.sys.Fs, std.sys.Process } {
+    restore_session(name, task, branch, published, prepare) catch {
+        _ => r#"{"error":{"detail":"handoff recovery refused"}}"#,
+    }
+}

@@ -289,6 +289,10 @@ def inventory(args):
                 impl, step, gap = "src/worktrees/pushes.blood", "task_pushes", (
                     "Managed claim, listing, sibling push, external fetch, cutoff and lost completion. "
                     "File-backed origin only. A configured upstream of another name is outside fixture policy")
+            if path == "src/gittests.rs" and line in (4989, 5772):
+                impl, step, gap = "src/worktrees/handoff_restore.blood", "departed_handoff", (
+                    "Managed fresh workspace, task and WIP ancestry, published heads and loose bytes. "
+                    "Fixed local bare peer and session branch. Missing or divergent history requires review")
             if path == "src/gittests.rs" and line == 5564:
                 impl, step, gap = "src/worktrees/session_add.blood", "worktrees", (
                     "Separate checkout_timeout.py in the hosted checkout job exercises interrupted registration, "
