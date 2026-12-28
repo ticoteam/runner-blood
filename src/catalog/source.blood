@@ -28,16 +28,8 @@ priv fn source_key(a: std.json.Value, previous: str) -> str {
 }
 
 priv fn source_revision(a: std.json.Value) -> std.json.Value {
-    let conversation = field(a, "conversation")
-    let room = empty_or(string(conversation, "root_id"), string(conversation, "id"))
-    let epoch = field(a, "session_epoch").as_i64()
-    if conversation_key(a) == "bot" || conversation_key(a) == "public" {
-        if field(a, "bot_session_epoch").as_i64() is .Some(n) {
-            epoch = .Some(n)
-            room = ""
-        } else if room.is_empty() { epoch = .None }
-    } else if room.is_empty() { epoch = .None }
-    if epoch is .Some(current) { return json("[${std.json.encode(room)},$current]") }
+    let epoch = clear_epoch(a, conversation_key(a))
+    if epoch.revision is .Some(current) { return json("[${std.json.encode(epoch.scope)},$current]") }
     .Null
 }
 
@@ -123,15 +115,15 @@ priv fn source_binding(a: std.json.Value, bot: str) -> str {
 
 // Validate explicit requests before normal lookup can migrate a legacy key or
 // advance an epoch. An invalid handoff must leave the original sessions intact.
-priv fn source_previous(db: runner.storage.Db, a: std.json.Value, bot: str, key: str, runtime: str, replayed: bool) -> str
+priv fn source_previous(db: runner.storage.Db, a: std.json.Value, bot: str, key: str, runtime: str, replayed: bool, mut cleared: bool) -> str
     needs { runner.storage.SQLite } fails { runner.storage.Error } {
     if flag(a, "_source_refused") { return "" }
     let fork = !string(a, "fork_thread").is_empty()
-    if !fork && string(a, "continue_thread").is_empty() { return previous_thread(db, a, bot, key, runtime)? }
+    if !fork && string(a, "continue_thread").is_empty() { return lookup_thread(db, a, bot, key, runtime, mut cleared)? }
     if replayed { return "" }
     let known = db.session(bot, key, runtime)? ?? ""
     if !source_allowed(db, a, known, replayed)? { return "" }
-    if !fork { return previous_thread(db, a, bot, key, runtime)? }
+    if !fork { return lookup_thread(db, a, bot, key, runtime, mut cleared)? }
     let epoch = source_revision(a)
     if epoch.is_array() {
         let name = epoch.at(0) ?? .Null

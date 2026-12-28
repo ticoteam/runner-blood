@@ -36,42 +36,74 @@ priv fn turn_lane(a: std.json.Value) -> str {
     if key.starts_with("task:") { key } else { "main" }
 }
 
+priv struct ClearEpoch {
+    scope: str = ""
+    revision: Option<i64> = .None
+}
+
+// The deciding key is the ordinary session identity, before adding a
+// profile, plan, checkout or explicit continuation to the storage key.
+priv fn clear_epoch(a: std.json.Value, key: str) -> ClearEpoch {
+    if key == "bot" || key == "public" {
+        if field(a, "bot_session_epoch").as_i64() is .Some(n) {
+            return ClearEpoch { revision: .Some(n) }
+        }
+    }
+    let room = field(a, "conversation")
+    let scope = empty_or(string(room, "root_id"), string(room, "id"))
+    if scope.is_empty() { return ClearEpoch {} }
+    ClearEpoch { scope, revision: field(a, "session_epoch").as_i64() }
+}
+
+priv fn adopted_key(key: str) -> str {
+    let parts = key.split(":")
+    if parts.len() != 3 || parts[0] != "root" || !identifier(parts[1]) { return "" }
+    "conversation:${parts[1]}"
+}
+
+// A Clear starts a new thread. Earlier messages in the claim must not be
+// replayed there or in a fallback that starts later in the same attempt.
+priv fn cleared_claim(a: std.json.Value) -> std.json.Value {
+    let clean = std.json.object()
+    if a is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "history" && keys[i] != "moved_history" && keys[i] != "after" {
+                clean.push(keys[i], values[i])
+            }
+        }
+    }
+    clean.finish()
+}
+
 priv fn previous_thread(db: runner.storage.Db, a: std.json.Value, bot: str, key: str, runtime: str) -> str
     needs { runner.storage.SQLite } fails { runner.storage.Error } {
-    if ephemeral(a) { return "" }
-    let conv = field(a, "conversation")
-    let root = string(conv, "root_id")
-    let scope = empty_or(root, string(conv, "id"))
-    let epoch = field(a, "session_epoch").as_i64()
-    let base = conversation_key(a)
-    if base == "bot" || base == "public" {
-        if field(a, "bot_session_epoch").as_i64() is .Some(n) {
-            scope = ""
-            epoch = .Some(n)
-        } else if scope.is_empty() { epoch = .None }
-    } else if scope.is_empty() { epoch = .None }
     let cleared = false
-    if epoch is .Some(n) { cleared = db.epoch_moved(bot, scope, key, n)? }
+    lookup_thread(db, a, bot, key, runtime, mut cleared)?
+}
+
+priv fn lookup_thread(db: runner.storage.Db, a: std.json.Value, bot: str, key: str, runtime: str, mut cleared: bool) -> str
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    if ephemeral(a) { return "" }
+    let base = conversation_key(a)
+    let epoch = clear_epoch(a, base)
     let fence = field(a, "session_fence").as_i64()
     db.fence_session(bot, key, fence)?
+    if epoch.revision is .Some(n) { cleared = db.epoch_moved(bot, epoch.scope, key, n)? }
     let saved = db.session(bot, key, runtime)? ?? ""
     if !saved.is_empty() || (fence ?? 0) != 0 { return saved }
     let before = legacy_plan_key(a, key, runtime)
-    if !before.is_empty() {
-        // Check the old key's own epoch as well. A new shared key has no
-        // history of the Clear that made this legacy transcript obsolete.
-        if epoch is .Some(n) {
-            if db.epoch_moved(bot, scope, before, n)? { return "" }
-        }
-    } else if key == base && key.starts_with("root:") && identifier(root) {
-        before = "conversation:$root"
-    }
-    if cleared || before.is_empty() { return "" }
+    if before.is_empty() && key == base { before = adopted_key(key) }
+    if before.is_empty() { return "" }
     let candidates: Vec<str> = [runtime.clone()]
     if runtime == "claude-code" { candidates.push("claude") }
     for provider in candidates {
         if db.session(bot, before, provider)? is .Some(old) {
-            if !identifier(old) { return "" }
+            // A new key has no record of the Clear that obsoleted the
+            // legacy transcript. Check its own epoch before any migration.
+            if epoch.revision is .Some(n) {
+                if db.epoch_moved(bot, epoch.scope, before, n)? { cleared = true }
+            }
+            if cleared || !identifier(old) { return "" }
             db.save_session(bot, key, runtime, old)?
             db.forget_session(bot, before, provider, old)?
             return old.clone()

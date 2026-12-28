@@ -111,6 +111,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     if t.lease.lost {
         abandon(mut t.renewal)
         abandon(mut t.polling)
+        abandon(mut t.reservation)
         if !t.admitted {
             abandon(mut t.flight)
             close_child(mut t)
@@ -137,11 +138,13 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     if t.outcome.is_empty() {
         if !t.admitted {
             if (closing || t.lease.stopped) && !t.uncertain_start {
+                abandon(mut t.reservation)
                 t.outcome = "interrupted"
                 t.yielded = closing && !t.lease.stopped
                 t.text = "Turn returned before start"
             } else if (can_start || t.uncertain_start) && now >= t.start_at {
                 if !prepare_start(mut bridge, mut pressure, port, mut t, now) { return true }
+                if !ensure_place(port, mut t, mut scratch) { return true }
                 admit(db, port, mut pool, mut t, now)?
                 return true
             } else { return false }
@@ -241,6 +244,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
 priv fn clean(mut active: Vec<Turn>) needs { Local, std.sys.Fs } {
     for t in mut active {
         abandon(mut t.flight)
+        abandon(mut t.reservation)
         abandon(mut t.polling)
         abandon(mut t.renewal)
         abandon(mut t.settlement)
@@ -480,7 +484,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if !acquired { claim_empty(mut claims_clock, now_us(), success(reply)) }
         }
         let running: u64 = 0
-        for t in active { if t.admitted && t.outcome.is_empty() { running += 1 } }
+        for t in active { if holds_place(t) { running += 1 } }
         load.turns = 0
         for t in active { if t.queue.active(at) { load.turns += 1 } }
         let i: u64 = 0
@@ -492,16 +496,20 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 bind_lane(db, mut active[i])?
                 load_goal_count(goal_counts, mut active[i])
             }
-            let allowed = !active[i].awaiting_lane && starts_allowed(active[i].attempt, limit, running)
+            let held = holds_place(active[i])
+            let allowed = !active[i].awaiting_lane && (held || starts_allowed(active[i].attempt, limit, running))
             if waiting && allowed {
                 let reminder = still_running(jobs, active[i].bot, active[i].conversation)
                 active[i].background_reminder = reminder
             }
             if advance(db, port, mut bridge, mut pressure, mut pool, mut active[i], windows, allowed, stop_at != 0 || bridge.closing, mut load, mut scratch)? { worked = true }
             if merge_windows(mut windows, mut active[i].windows) { beat_at = 0 }
-            if waiting && active[i].admitted { running += 1 }
+            let retained = holds_place(active[i])
+            if !held && retained { running += 1 }
+            else if held && !retained { running -= 1 }
             if active[i].done {
                 save_goal_count(mut goal_counts, active[i])
+                abandon(mut active[i].reservation)
                 abandon(mut active[i].polling)
                 abandon(mut active[i].renewal)
                 abandon(mut active[i].settlement)

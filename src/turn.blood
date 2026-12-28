@@ -75,6 +75,8 @@ priv struct Turn {
     background_reminder: str = ""
     start_at: u64 = 0
     reserved_until: u64 = 0
+    placing: bool = false
+    reservation: Flight = Flight {}
     wait_count: u64 = 0
     uncertain_start: bool = false
     synced: bool = false
@@ -314,7 +316,7 @@ priv fn claim_turn(db: runner.storage.Db, raw: std.json.Value, replayed: bool) -
     let t = Turn { claimed_ms: stamp, replayed_claim: replayed, attempt: attempt.clone(), id: id.clone(), bot, conversation: conv, provider, lease: runner.lifecycle.lease(stamp, duration), poll_ms: stamp + 250 }
     t.claimed_wall = std.time.wall_ns().to_f64() / 1000000000.0
     t.timing.mark("claimed", stamp)
-    if flag(attempt, "start_reserved") && !replayed { t.reserved_until = stamp + 30000 }
+    record_claim_grant(mut t, stamp)
     t
 }
 
@@ -327,7 +329,9 @@ priv fn bind_lane(db: runner.storage.Db, mut t: Turn)
     let runtime = t.provider.harness.clone()
     let replayed = t.replayed_claim
     let id = t.id.clone()
-    let previous = source_previous(db, attempt, t.bot, t.conversation, runtime, replayed)?
+    let cleared = false
+    let previous = source_previous(db, attempt, t.bot, t.conversation, runtime, replayed, mut cleared)?
+    if cleared { t.attempt = cleared_claim(attempt) }
     t.provider.session_id = if ephemeral(attempt) { "" } else { empty_or(string(attempt, "continue_thread"), previous) }
     t.provider.thread_id = empty_or(t.provider.session_id, "local-$id")
     if page_request(attempt) && (burst_turn(attempt) || !t.provider.fork_from.is_empty() ||
@@ -390,20 +394,6 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     let id = t.id.clone()
     let thread = t.provider.thread_id.clone()
     let runtime = t.provider.harness.clone()
-    if !t.uncertain_start && stamp >= t.reserved_until && !(field(t.attempt, "start_reservation_seconds") is .Null) {
-        let place = if t.child.is_some() { r#"{"harness_allocated":true}"# } else { "{}" }
-        let answer = request(port, "attempts/$id/start-place", place, "")
-        if retryable(answer) || (success(answer) && !flag(answer.body, "stop") && !flag(answer.body, "reserved")) {
-            t.start_at = stamp + 1000
-            return
-        }
-        if !success(answer) || flag(answer.body, "stop") {
-            t.outcome = "interrupted"
-            t.text = "Start place refused"
-            return
-        }
-        t.reserved_until = stamp + 30000
-    }
     if now_us() / 1000 >= t.lease.deadline_ms { return }
     let key = if t.wait_count == 0 { "started:$id" } else { "started:$id:${t.wait_count}" }
     if runtime == "codex" && !t.continuation_lost && !burst_turn(t.attempt) && !held_primary(t.attempt) &&
@@ -424,6 +414,7 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
         t.start_at = stamp + waits[t.wait_count]
         t.wait_count += 1
         t.reserved_until = 0
+        t.placing = false
         return
     }
     if !success(started) || flag(started.body, "stop") {

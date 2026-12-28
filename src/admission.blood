@@ -29,6 +29,68 @@ priv fn starts_allowed(a: std.json.Value, limit: u64, used: u64) -> bool {
     used + 1 < limit || personal(a)
 }
 
+priv const KEEP_PLACE_MS: u64 = 30000
+
+// A delivery lease may wait without taking a start slot. A pending grant
+// request and an unresolved /started, however, can each become a live start.
+priv fn holds_place(t: Turn) -> bool {
+    !t.done && !t.lease.lost && t.outcome.is_empty() && (t.admitted || t.placing || t.uncertain_start)
+}
+
+priv fn record_claim_grant(mut t: Turn, at: u64) {
+    if t.replayed_claim || !flag(t.attempt, "start_reserved") ||
+        field(t.attempt, "start_reservation_seconds").is_null() { return }
+    // The synthetic hub can age an existing grant, never extend one.
+    let age = number(t.attempt, "fixture_grant_age_ms", 0)
+    if age < KEEP_PLACE_MS { t.reserved_until = at + (KEEP_PLACE_MS - age) }
+}
+
+// Only the start-place request is outstanding here. A keyed /started retry
+// resolves the original request without trying to acquire a second place.
+priv fn ensure_place(port: u64, mut t: Turn, mut scratch: std.bytes.Bytes) -> bool
+    needs { Local, std.sys.Clock } {
+    let now = now_us() / 1000
+    if t.lease.stopped && !t.uncertain_start { return false }
+    if now >= t.lease.deadline_ms || t.lease.lost { return false }
+    if t.uncertain_start || field(t.attempt, "start_reservation_seconds").is_null() { return true }
+    t.placing = true
+    if now < t.reserved_until { return true }
+    if t.reservation.handle.is_none() {
+        let body = if t.child.is_some() { r#"{"harness_allocated":true}"# } else { "{}" }
+        let id = t.id.clone()
+        t.reservation.started = now
+        t.reservation.handle = Local.submit(port, "attempts/$id/start-place", body, "")
+    }
+    let .Some(handle) = t.reservation.handle else {
+        t.placing = false
+        t.start_at = now + 1000
+        return false
+    }
+    let packed = Local.progress(handle, mut scratch.slice_mut(0, 65536))
+    if packed == std.u64.MAX { t.start_at = now + 5; return false }
+    abandon(mut t.reservation)
+    let answer = decode_reply(packed, scratch)
+    t.reserved_until = 0
+    t.placing = false
+    let reserved = field(answer.body, "reserved")
+    if flag(answer.body, "stop") || (!retryable(answer) &&
+        (!success(answer) || !(reserved is .Bool(_)))) {
+        t.outcome = "interrupted"
+        t.text = "Start place refused"
+        return false
+    }
+    if retryable(answer) || !flag(answer.body, "reserved") || now >= t.reservation.started + KEEP_PLACE_MS {
+        t.start_at = now + 1000
+        return false
+    }
+    t.placing = true
+    t.reserved_until = t.reservation.started + KEEP_PLACE_MS
+    // Recheck pressure, stop and lease on the next scheduler pass. A
+    // positive answer may have arrived after conditions changed.
+    t.start_at = now
+    false
+}
+
 // Synthetic samples supply the same percentages as Linux MemAvailable and
 // PSI some avg10. Neither a missing measurement nor macOS forces a hold.
 priv fn pressure_reason(mut p: Pressure, sample: std.json.Value, linux: bool) -> str {
@@ -45,6 +107,7 @@ priv fn pressure_reason(mut p: Pressure, sample: std.json.Value, linux: bool) ->
 
 priv fn defer_start(port: u64, mut t: Turn, reason: str, at: u64) needs { Local } {
     t.reserved_until = 0
+    t.placing = false
     t.start_at = at + 1000
     if field(t.attempt, "start_reservation_seconds").is_null() { return }
     let path = "attempts/${t.id}/start-place"
@@ -59,9 +122,9 @@ priv fn defer_start(port: u64, mut t: Turn, reason: str, at: u64) needs { Local 
 
 priv fn prepare_start(mut bridge: Bridge, mut pressure: Pressure, port: u64, mut t: Turn, at: u64) -> bool
     needs { Local, std.sys.Process, std.sys.Fs } {
-    if t.uncertain_start { return true }
+    if t.uncertain_start || t.reservation.handle.is_some() { return true }
     let samples = field(t.attempt, "fixture_pressure")
-    if t.sample < samples.len() && samples.is_array() {
+    if t.child.is_none() && t.sample < samples.len() && samples.is_array() {
         let reading = samples.at(t.sample) ?? .Null
         t.sample += 1
         let linux = match string(reading, "platform") {
@@ -81,6 +144,7 @@ priv fn prepare_start(mut bridge: Bridge, mut pressure: Pressure, port: u64, mut
         else { t.start_at = at + 100 }
         return false
     }
+    t.placing = true
     t.prepared = bridge_prepare(mut bridge, t.attempt, at)
     if t.prepared && !prepare_browser_exit(mut bridge, port, t.attempt, at, mut t.channel) {
         t.prepared = false
