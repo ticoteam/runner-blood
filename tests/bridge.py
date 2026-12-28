@@ -190,6 +190,69 @@ def checkout():
         assert json.loads(marker.read_text())["granted"], "manual grant removed"
 
 
+def worktree_actions():
+    with fixture([], "stream-events") as hub:
+        normal = hub.handle
+        name = "fixture/project"
+        path = "tasks/team/fixture__project"
+        listing = dict(id="link", owner="bot:fixture", repo=name, path=path, task_id="team")
+        signals = [threading.Event() for _ in range(5)]
+        stage = 0
+
+        def stream(path, out):
+            for i, signal in enumerate(signals, 1):
+                if not signal.wait(10):
+                    return
+                out.write(f'event: runner\nid: {i}\ndata: {{"kind":"worktrees"}}\n\n'.encode())
+                out.flush()
+            hub.release.wait(10)
+
+        def handle(route, data, key):
+            nonlocal stage
+            if route == "runners/me/worktrees":
+                signals[stage].set()
+                stage += 1
+                return 200, {"worktrees": [listing]}
+            status, response = normal(route, data, key)
+            if route == "runners/assignments":
+                response[0]["fixture_repository"] = name
+            if route != "runners/heartbeat":
+                return status, response
+            if stage:
+                report, = data["worktrees"]
+                assert report["link_id"] == "link"
+                if stage == 1:
+                    assert report["error"] == "checkout refused"
+                    assert not (hub.root / path).exists()
+                else:
+                    assert report["state"] == {2: "present", 3: "skipped", 4: "removed", 5: "present"}[stage]
+                if stage == 2:
+                    (hub.root / path / "draft").write_text("preserved")
+                if stage == 3:
+                    assert (hub.root / path / "draft").is_file()
+                if stage == 4:
+                    assert not (hub.root / path).exists()
+                if stage == 5:
+                    assert report["dirty"] and (hub.root / path / "draft").read_text() == "preserved"
+                    response["restart"] = True
+                    return status, response
+            listing["path"] = "tasks/../other" if stage == 0 else path
+            action = dict(link_id="link", action="prepare")
+            if stage in (2, 3):
+                listing["detail_json"] = dict(delete_requested=True, cleanup_retry_generation=9)
+                action.update(action="remove", cleanup_retry_generation=stage + 6)
+            if stage == 4:
+                listing["detail_json"] = {}
+                action["action"] = "restore"
+            response["worktree_actions"] = [action, action, dict(link_id="unknown", action="remove")]
+            return status, response
+
+        hub.stream = stream
+        hub.handle = handle
+        run(hub)
+        assert stage == 5 and hub.heartbeat >= 6
+
+
 def burst():
     with fixture(["wait"]) as hub:
         normal = hub.handle
@@ -326,6 +389,6 @@ def importer_recovery():
 
 
 if __name__ == "__main__":
-    for scenario in update_recovery, during_turn, checkout, burst, inbox_queue, importer_recovery, afterwatch, capture:
+    for scenario in update_recovery, during_turn, checkout, worktree_actions, burst, inbox_queue, importer_recovery, afterwatch, capture:
         scenario()
         print("bridge", scenario.__name__, "passed", flush=True)

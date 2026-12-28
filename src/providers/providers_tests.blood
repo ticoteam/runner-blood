@@ -166,6 +166,8 @@ test "native goals preserve the human objective and parse waiting lines" {
     assert waiting_on("Finished.\nWaiting on: **peer review**") == "Waiting on: peer review"
     assert waiting_on("Reported \\\"Waiting on: a build\\\" earlier") == "Waiting on: a build"
     assert waiting_on("Waiting on: <what>").is_empty()
+    assert waiting_on("Summary, WAITING ON: _Sam's approval_") == "Waiting on: Sam's approval"
+    assert waiting_on("The reason is \"waiting on: the \"green\" light\" today") == "Waiting on: the \"green\" light"
     let long = std.text.repeat("x", 3990)
     assert native_objective(long) == long
 }
@@ -473,4 +475,52 @@ test "Claude forks once and resumes the child without naming its parent" {
     let next = arguments(s)
     assert next.contains("--resume") && next.contains("child")
     assert !next.contains("--fork-session") && !next.contains("parent") && !next.contains("--session-id")
+}
+
+test "Antigravity preserves quota resets and distinguishes overloaded models from exhausted plans" {
+    let original = Session { harness: "antigravity", session_id: "saved", warm: true, wall_seconds: 1760000000 }
+    let _ = start(mut original, "task")
+    for run in 0..4 {
+        let s = original.clone()
+        let meta = if run == 0 { r#"{"quotaResetTimeStamp":"2026-01-02T04:05:06Z","quotaResetDelay":"1h"}"# }
+            else if run == 1 { r#"{"quotaResetDelay":"1h"}"# } else { "{}" }
+        let message = if run == 3 { "429 Model is at capacity" } else { "429 Quota exhausted" }
+        let record = "{\"id\":1,\"error\":{\"message\":\"$message\",\"data\":{\"details\":[{\"metadata\":$meta},{\"retryDelay\":\"42s\"}]}}}"
+        let batch = receive(mut s, record)
+        let event = std.json.Value.parse(batch.events[0])?
+        assert field(event, "class") == "usage_limit" && flag(event, "retryable") && flag(event, "limit")
+        if run == 3 {
+            assert field(event, "code") == "api_error_529" && flag(event, "capacity") && value(event, "resets_at").is_null()
+        } else {
+            assert field(event, "code") == "api_error_429" && !flag(event, "capacity")
+            let expected = if run == 0 { "2026-01-02T04:05:06Z" } else if run == 1 { "2025-10-09T09:53:20Z" } else { "2025-10-09T08:54:02Z" }
+            assert field(event, "resets_at") == expected
+        }
+    }
+    let gone = exited(mut original, 1, r#"Error: RESOURCE_EXHAUSTED (code 429) {"error":{"details":[{"metadata":{"quotaResetDelay":"1h2m3s"}}]}}"#)
+    assert gone.events[0].contains("2025-10-09T09:55:23Z") && gone.events[0].contains("process_exit")
+}
+
+test "Antigravity handles missing sign-in separately from a Google network outage" {
+    let baseline = Session { harness: "antigravity", session_id: "s", warm: true }
+    let _ = start(mut baseline, "work")
+    for msg in ["Authentication required", "No browser is available here", "UNAUTHENTICATED 401", "token refresh failed: connection refused", "MCP server failed: connection refused"] {
+        let s = baseline.clone()
+        let code = if msg.starts_with("No browser") || msg.starts_with("MCP") { "-32603" }
+            else if msg.starts_with("UNAUTH") { "401" } else { "-32000" }
+        let batch = receive(mut s, "{\"id\":1,\"error\":{\"message\":\"$msg\",\"code\":$code}}")
+        let event = std.json.Value.parse(batch.events[0])?
+        assert !flag(event, "limit")
+        if msg.starts_with("MCP") {
+            assert field(event, "error") == msg && value(event, "class").is_null()
+        } else if msg.starts_with("token") {
+            assert field(event, "error").contains("network error") && value(event, "class").is_null()
+        } else {
+            assert field(event, "class") == "permission_error" && !flag(event, "retryable")
+            if code == "401" { assert field(event, "code") == "api_error_401" }
+            else { assert field(event, "code") == "authentication_failed" }
+        }
+    }
+    let network = receive(mut baseline, r#"{"id":1,"error":{"code":-32000,"message":"Authentication required","data":{"detail":"dial tcp: oauth lookup, no such host"}}}"#)
+    assert network.events[0].contains("network error") && !network.events[0].contains("permission_error")
 }

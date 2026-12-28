@@ -67,6 +67,8 @@ priv fn switch_host(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64
     t.conversation = conversation.clone()
     borrow_child(mut pool, mut t, argv, now)
     if t.child is .None { return false }
+    t.provider.wall_seconds = (std.time.wall_ns() / 1_000_000_000).to_u64()
+    t.provider.observed_ms = t.provider.now_ms
     t.text = ""
     t.outcome = ""
     t.poll_ms = now + 250
@@ -116,7 +118,9 @@ priv fn task_goal_revision(a: std.json.Value) -> str {
 }
 
 priv fn start_attempt(db: runner.storage.Db, mut t: Turn, prompt: str) -> runner.providers.Batch
-    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    needs { runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    t.provider.wall_seconds = (std.time.wall_ns() / 1_000_000_000).to_u64()
+    t.provider.observed_ms = t.provider.now_ms
     let refs = field(field(t.attempt, "message"), "refs")
     let action = string(refs, "goal_action")
     if !action.is_empty() {

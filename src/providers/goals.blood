@@ -32,14 +32,18 @@ priv fn trim_marker(text: str) -> str {
 
 priv fn waiting_on(detail: str) -> str {
     for line in detail.replace("\\\"", "\"").split("\n") {
-        let parts = line.split("Waiting on:")
-        if parts.len() < 2 { continue }
-        let before = trim_marker(parts[0])
-        let tail = parts[1].clone()
+        let phrase = "waiting on:"
+        let at = lower(line).find(phrase) ?? line.len()
+        if at == line.len() { continue }
+        let before = trim_marker(line[..at])
+        let tail = line[at+phrase.len()..]
         if before.ends_with("\"") {
             let quoted = tail.split("\"")
-            tail = quoted[0].clone()
-        } else if !before.is_empty() { continue }
+            if quoted.len() > 1 {
+                let last = quoted[quoted.len()-1]
+                tail = tail[..tail.len()-last.len()-1]
+            }
+        }
         let what = trim_marker(tail)
         if what.starts_with("<") || what.is_empty() { continue }
         let bounded = ""

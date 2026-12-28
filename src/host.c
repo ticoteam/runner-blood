@@ -281,7 +281,8 @@ void *dev_spawn(const char *args, size_t n, const char *cwd, size_t cn,
     char vars[8192], access[64];
     char *env[96] = {"PATH=/usr/bin:/bin", "HOME=.", "LANG=C.UTF-8", "TICO_SYNTHETIC=1", access};
     if (!an || !sn || sn >= sizeof vars || memchr(settings, 0, sn) ||
-        !realpath("fake-provider", exe) || (work = checkout_dir(cwd, cn)) < 0) goto fail;
+        !getcwd(exe, sizeof exe - sizeof "/fake-provider") || (work = checkout_dir(cwd, cn)) < 0) goto fail;
+    strcat(exe, "/fake-provider");
     memcpy(vars, settings, sn);
     vars[sn] = 0;
     size_t count = 5;

@@ -84,6 +84,13 @@ pub fn exited(mut s: Session, code: i64, stderr: str) -> Batch {
     s.warm = false
     if s.active {
         if claude(s) { claude_tokens(mut s, mut b) }
+        if s.harness == "antigravity" && (stderr.starts_with("Error: RESOURCE_EXHAUSTED") ||
+            stderr.starts_with("Error: UNAUTHENTICATED") || stderr.starts_with("RESOURCE_EXHAUSTED (code 429)")) {
+            let err = std.json.object()
+            err.push("message", .Str(stderr.clone()))
+            acp_error(mut s, mut b, err.finish(), ",\"exit_code\":$code,\"process_exit\":true")
+            return b
+        }
         let reason = "Process exited (exit code $code)"
         if !s.state.problem.is_empty() { reason = s.state.problem.clone() }
         failure(mut s, mut b, reason, ",\"exit_code\":$code,\"process_exit\":true")

@@ -168,6 +168,7 @@ def placement(root):
     base.rename(root / "previous")
     clone = invoke(root, "fetchrepo")
     assert clone == {"state": "cloned", "head": new}
+    assert not (root / "repos/.fixture__project.part").exists()
     assert git(base, "rev-parse", "HEAD") == new and not git(base, "remote")
     assert (base / "fixture.txt").read_text() == "next"
     assert (root / "previous/fixture.txt").read_text() == "pending local edits"
@@ -191,6 +192,28 @@ def preserve_metadata(root):
     managed.unlink()
     managed.symlink_to("config")
     invoke(root, "sync", refused=True)
+
+
+def locked_metadata(root):
+    task = invoke(root, "add")
+    metadata = root / "repos/fixture__project/.git"
+    original = (metadata / "index").read_bytes()
+    linked = Path(git(root / task["path"], "rev-parse", "--absolute-git-dir"))
+    for lock in (metadata / "config.lock", metadata / "index.lock",
+                 metadata / "refs/heads/main.lock", linked / "index.lock"):
+        lock.write_text("held")
+        inode = lock.stat().st_ino
+        os.utime(lock, (1, 1))
+        result = invoke(root, "sync", refused=True)
+        assert "git lock present" in result["error"]["detail"]
+        assert lock.stat().st_ino == inode and lock.read_text() == "held"
+        assert (metadata / "index").read_bytes() == original
+        lock.unlink()
+    proof = root / "tasks/.checkout-state/task-1/fixture__project.json"
+    proof.unlink()
+    os.mkfifo(proof)
+    invoke(root, "inspect", refused=True)
+    assert proof.is_fifo()
 
 
 def request(root, **options):
@@ -253,7 +276,7 @@ def watcher(root):
 
 
 if __name__ == "__main__":
-    for test in (add_and_restore, attach_and_groups, recovery, safety, repositories, preserve_metadata, freshness, watcher, placement):
+    for test in (add_and_restore, attach_and_groups, recovery, safety, repositories, preserve_metadata, locked_metadata, freshness, watcher, placement):
         with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as tmp:
             workspace = Path(tmp)
             (workspace / ".synthetic").touch()
