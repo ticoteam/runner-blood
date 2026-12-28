@@ -269,6 +269,194 @@ assert "systemd-run" not in reader() and "AGENTS.md" not in reader(config={"runt
 print("PASS directed page references, tasks, private preferences, proxies, finance, updates and platform facts")
 
 
+
+def prompt_sources():
+    pages = [dict(id=f"file-{i:024}", title="Long title 🦀" * 40, version=123,
+                  updated_at="2026-11-04T10:00:00Z", content="SECRET PAGE") for i in range(12)]
+    meetings = [dict(id=f"20261104-120000-{i:04}", title="Planning\nmeeting" * 40,
+                     date="2026-11-04T10:00:00Z", transcript="SECRET AUDIO", notes="SECRET NOTES")
+                for i in range(12)]
+    built = run("prompt", attempt=dict(id="a", bot="ops", task_context=dict(pages=pages, meetings=meetings)))
+    page, meeting, _ = built[built.index("Task pages"):].split("\n\n", 2)
+    block = page + "\n\n" + meeting
+    assert len(block) <= 1500 and len(block.splitlines()) == 23 and "SECRET" not in built
+    assert "tico file read <id>" in page and "tico meeting read <id>" in meeting and "--notes" in meeting
+    for section, rows, extra in ((page, pages, " v123"), (meeting, meetings, "")):
+        header, *lines = section.splitlines()
+        assert len(lines) == 10 and all(row["id"] not in built for row in rows[10:])
+        budget = (747 - len(header)) // 10
+        for line, row in zip(lines, rows):
+            prefix = row["id"] + extra + " 2026-11-04 "
+            assert line == prefix + row["title"].replace("\n", " ")[:min(32, budget - len(prefix) - 1)]
+    for fields in (dict(bot="ops"), dict(bot="ops", make_page=dict(task=dict(id="t1"))),
+                   dict(bot="designer", config=dict(runtime="antigravity"))):
+        text = run("prompt", attempt={"id": "a", **fields})
+        assert "Take authorized reversible steps and protective actions yourself" in text
+
+
+def prompt_pages():
+    simple = dict(page="goals", label="Goals")
+    item = dict(simple, item=dict(kind="goal", id="g1"))
+    tools = dict(page="tools", label="Tools", item=dict(kind="tool", id="t1"))
+    old = dict(path="#/fallback", title="Tools")
+    command = "tico page card --page goals --for human:person --rows <json>"
+    room = dict(kind="chat", scope="personal", owner_actor="human:person")
+
+    def pointers(text, label):
+        return [json.loads(line[line.index("{"):]) for line in text.splitlines() if line.startswith(label)]
+
+    text = reader(bot="general-manager", refs={"from_page": simple})
+    assert command in text and "Never create those goals yourself" in text
+    assert pointers(text, "Page provided as user content") == [simple]
+    assert "tico page card" not in reader(bot="general-manager", refs={"from_page": dict(simple, page="listening")})
+    assert "tico page card" not in run("prompt", attempt=dict(bot="ops-lead", id="other"))
+    for bot, refs in (("ops-lead", dict(from_page=item)), ("general-manager", dict(from_page=simple, page=old))):
+        text = reader(bot=bot, conversation=room, refs=refs)
+        assert command in text and "#/fallback" not in text
+    assert "tico page card" not in reader("bot:ops", "ops-lead", conversation=room, refs=dict(from_page=simple))
+
+    detail = dict(item, label="Goals\n2027")
+    raw = dict(detail, contents="page secret", item=dict(item["item"], body="item secret"))
+    for refs, expected in ((dict(from_page=raw, page=old), [detail]), (dict(page=old), [old]), ({}, [])):
+        text = reader(bot="assistant", conversation=room, refs=dict(assistant=True, **refs))
+        assert pointers(text, "Current page supplied") == expected
+        assert not any(x in text for x in ("Page provided", "tico page card", "from_page", "page secret", "item secret"))
+    for bot, refs, rest in (("assistant", dict(assistant=True, voice=True, from_page=tools), dict(assistant=True, voice=True)),
+                            ("tools-owner", dict(from_page=tools), dict(from_page=tools))):
+        text = reader(bot=bot, conversation=room, refs=refs)
+        assert json.loads(text.split("Current references\n")[1].splitlines()[0]) == rest
+        if bot == "tools-owner":
+            assert pointers(text, "Page provided as user content") == [tools]
+    for actor in ("human:person", "bot:qa", "keeper"):
+        text = reader(actor, "ops", conversation=dict(kind="chat", id="c1"))
+        assert f"Current message from {actor} [source]:\nwhat is this?" in text
+        if actor == "human:person":
+            assert "--for human:person --from-message source" in text and "Direct questions to them on that task" in text
+        else:
+            assert "--from-message" not in text
+
+
+def prompt_history():
+    def own(index, body, **refs):
+        return dict(id=f"m{index}", from_actor="bot:assistant", body=body, refs=refs)
+
+    def conversation(rows, **fields):
+        base = dict(id="m1", from_actor="human:person", refs=dict(assistant=True), body="start request")
+        last = dict(base, id=f"m{len(rows)+2}", body="answer now")
+        attempt = dict(bot="assistant", id="a", after="m1", message=last, history=[base, *rows, last],
+                       conversation=dict(scope="personal", kind="chat", owner_actor="human:person", id="room"))
+        return run("prompt", attempt={**attempt, **fields})
+
+    rows = [own(2, "old reply", run=dict(attempt_id="a1"), answers=["m1"]),
+            own(3, "own post", by_run="a1"), own(4, "notification", automation="daily", automation_run="r1"),
+            own(5, "quiet relay", quiet=True), own(6, "automatic summary", automation="daily", by_run="a9")]
+    text = conversation(rows, resumed=True)
+    for message in rows[2:]:
+        assert f"bot:assistant [{message['id']}]: {message['body']}" in text
+    assert "old reply" not in text and "own post" not in text and "start request" not in text
+    replaced = conversation(rows, _replaced=True)
+    assert "bot:assistant [m2]: old reply" in replaced and "[m4]: notification" in replaced
+    for change in (dict(_fallback=True), dict(moved_history=rows)):
+        private = conversation(rows, _replaced=True, **change)
+        assert all(row["body"] not in private for row in rows)
+    other = [own(2, "morning report", morning="2026-11-06", by_run="a2"),
+             own(3, "deferred notice", quiet=True, by_run="a1"), own(4, "plain reply")]
+    rows = [dict(row, same_session=seen) for row, seen in zip(other, (False, True, True))]
+    text = conversation(rows, resumed=True)
+    assert "bot:assistant [m2]: morning report" in text and "deferred notice" not in text and "plain reply" not in text
+    other[2]["refs"] = dict(assistant=True, quiet=True, report_back=True)
+    legacy = conversation(other, resumed=True)
+    assert "[m2]: morning report" in legacy and "[m4]: plain reply" in legacy and "deferred notice" not in legacy
+
+
+def prompt_checkpoints():
+    cfg = dict(task_model=dict(harness="antigravity", model="sample"))
+    task = dict(id="t7", checkpoint="fallback completed", checkpoint_at="2026-10-24T05:00:00Z")
+    check = dict(id="check7", session_task_id="check7", check=dict(runtime="antigravity", model="sample", role="review"),
+                 checkpoint="review complete", checkpoint_at="2026-10-24T05:10:00Z")
+    bot = dict(cfg, session="bot")
+
+    def render(config, current=task, resumed=True, **fields):
+        return reader(config=config, task=current, resumed=resumed,
+                      conversation={"kind": "task" if current else "chat", "id": "c7"}, **fields)
+
+    header = "Progress at the last checkpoint"
+    parent = header + " (2026-10-24T05:00:00Z)\nfallback completed"
+    assert parent in render(cfg) and parent in render(cfg, resumed=False)
+    own = render(dict(cfg, session="task", subtask_session="own", fallback=dict(off=True)), check, lane="task:check7")
+    assert header + " (2026-10-24T05:10:00Z)\nreview complete" in own and "fallback completed" not in own
+    assert parent in render(bot, resumed=False) and parent in render(bot, _side_ran=True)
+    assert parent in render(bot, dict(task, private=True))
+    for text in (render(bot), render({}), render(cfg, dict(task, checkpoint=None)), render(cfg, None)):
+        assert header not in text and "fallback completed" not in text
+
+
+def prompt_replies():
+    chat = dict(conversation=dict(kind="chat", id="conversation"))
+    task = dict(conversation=dict(kind="task", id="task"), task=dict(id="task", title="publish"))
+    assistant = dict(chat, bot="assistant")
+    style = ("the answer in the first sentence", "concise by default", "full list, table, or draft", "longer reply")
+    for fields in (chat, assistant, task):
+        text = reader(**fields)
+        assert all(rule in text for rule in style) and "90 words" not in text
+    handoff = reader("bot:qa", **task)
+    assert not any(rule in handoff for rule in style)
+    for fields in (chat, assistant):
+        text = reader(refs=dict(voice=True, assistant=fields == assistant), **fields)
+        assert "one to three short plain sentences" in text and not any(rule in text for rule in style)
+    personal = dict(assistant, conversation=dict(chat["conversation"], scope="personal", owner_actor="human:person"),
+                    refs=dict(assistant=True))
+    facts = dict(personal=["report first"], company=dict(vision="ship it", priorities=["grow"], taught=["teach this"]))
+    mine = reader(**personal, learned=dict(personal=facts["personal"]))
+    assert "What you have learned" in mine and "report first" in mine and "Company guidance" not in mine
+    assert "tico assistant learn" in reader(**personal, learned=dict(personal=[]))
+    both = reader(**personal, learned=dict(facts, personal=[]))
+    assert "Company guidance" in both and all(value in both for value in ("teach this", "ship it", "grow"))
+    for text in (reader(**personal, learned=None), reader("human:other", **personal, learned=facts),
+                 reader(**personal, task=task["task"], learned=facts),
+                 reader(**dict(personal, conversation=dict(chat["conversation"], scope="shared")), learned=facts)):
+        assert all(key not in text for key in ("What you have learned", "report first", "Company guidance", "teach this"))
+
+
+def prompt_worktree():
+    def task_prompt(**config):
+        return run("prompt", attempt=dict(id="r9", bot="ops", config=config, task=dict(id="t9"),
+                   conversation=dict(id="c9", kind="task"), _session=dict(branch="tico-session/t9"),
+                   branch_sync_problem="it diverged" if config.get("shared") else None,
+                   message=dict(id="m9", from_actor="human:person", body="check the release")))
+
+    stateless = task_prompt(stateless=True)
+    assert "Run r9" in stateless and "no persistent memory" in stateless
+    assert not any(x in stateless for x in ("memory/", "Read AGENT", "state.md", "committed for you", "Tico-Run"))
+    ordinary = task_prompt()
+    assert "Tico-Run: r9" in ordinary and "memory/learnings.md" not in ordinary
+    assert "committed for you when the turn ends" in ordinary
+    branch = task_prompt(shared=True, stateless=True)
+    assert "could not sync with the original repository (it diverged)" in branch
+    assert not any(x in branch for x in ("Every branch reads", "Save only lessons", "keeping both sides",
+                                         "reading AGENTS.md and memory", "memory/", "Tico-Run"))
+    shared = task_prompt(shared=True)
+    assert "Every branch reads and writes" in shared and "Save only lessons" in shared
+    for runtime in ("claude", "codex", "antigravity"):
+        text = task_prompt(runtime=runtime)
+        assert ("Read AGENTS.md first" in text) == (runtime == "antigravity")
+        assert all(fact in text for fact in ("You are ops", "Run r9", "Tico-Run: r9", "tico conversation show c9",
+                                             "tico-session/t9", "t9"))
+        if runtime == "claude":
+            assert not any(x in text for x in ("Read AGENT", "state.md", "memory/learnings.md", "Save a working rule",
+                                               "working rules", "Use the tico CLI", "Never wait inside a command",
+                                               "HUB_DIR is Tico", "Download attached file IDs", "A task owner marks"))
+
+
+prompt_sources()
+prompt_pages()
+prompt_history()
+prompt_checkpoints()
+prompt_replies()
+prompt_worktree()
+print("PASS prompt sources, room boundaries, reply style, check lanes and worktree context")
+
+
 def preflight(bot, runtime, **fields):
     return {"bot": bot, "config": {"runtime": runtime}, **fields}
 

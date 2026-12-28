@@ -6,10 +6,22 @@ priv fn speaker(message: std.json.Value) -> str {
     who
 }
 
-priv fn shorten(s: str, limit: u64) -> str {
-    if s.len() <= limit { return s.clone() }
-    let end = s.floor_char_boundary(limit)
-    s[..end].clone()
+priv fn metadata_length(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += 1 }
+    n
+}
+
+priv fn metadata_text(s: str, limit: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n >= limit { break }
+        if c < 32 || (c >= 127 && c <= 159) { out.push(" ") }
+        else { out.push(std.text.from_scalar(c)) }
+        n += 1
+    }
+    out
 }
 
 priv fn labels(mut lines: Vec<str>, name: str, v: std.json.Value) {
@@ -29,20 +41,29 @@ priv fn without(source: std.json.Value, excluded: Vec<str>) -> std.json.Value {
 priv fn task_metadata(mut lines: Vec<str>, context: std.json.Value, kind: str) {
     let rows = child(context, kind)
     if !rows.is_array() || rows.len() == 0 { return }
-    let block = if kind == "pages" { "Task pages" } else { "Task meetings" }
+    let block = if kind == "pages" { "Task pages (tico file read <id>)" }
+        else { "Task meetings (tico meeting read <id>, add --notes for notes)" }
     let limit = std.num.min<u64>(10, rows.len())
+    // Reserve space for every selected row before allocating any of it to titles.
+    let remaining: u64 = 747 - metadata_length(block)
+    let budget = remaining / limit
     for i in 0..limit {
         let row = at(rows, i)
         let id = text(row, "id")
         let date = if kind == "pages" { text(row, "updated_at") } else { text(row, "date") }
-        let title = text(row, "title").replace("\n", " ").replace("\r", " ").replace("\t", " ")
         let rev = child(row, "version").as_u64() ?? 0
         let version_label = if kind == "pages" { " v$rev" } else { "" }
-        let next = "\n$id$version_label ${shorten(date, 10)} ${shorten(title, 32)}"
-        if block.len() + next.len() > 748 { break }
-        block.push(next)
+        let prefix = "\n$id$version_label ${metadata_text(date, 10)} "
+        let size = metadata_length(prefix)
+        if size > remaining { break }
+        let room: u64 = if size >= budget { 0 } else { budget - size }
+        let title = metadata_text(text(row, "title"), std.num.min<u64>(32, room))
+        if size + metadata_length(title) > remaining { break }
+        remaining -= size + metadata_length(title)
+        block.push(prefix)
+        block.push(title)
     }
-    lines.push(block)
+    lines.push(block.trim_end())
 }
 
 priv fn already_seen(msg: std.json.Value) -> bool {
@@ -54,11 +75,12 @@ priv fn already_seen(msg: std.json.Value) -> bool {
 
 // Build history newest first to keep the nearest complete context in a bounded replay.
 // Emit it chronologically. Never replay a private assistant conversation across providers.
-priv fn history(mut lines: Vec<str>, attempt: std.json.Value, private_room: bool) {
+priv fn history(mut lines: Vec<str>, attempt: std.json.Value, private_room: bool, owner_turn: bool) {
     let rows = child(attempt, "history")
     let moved = child(attempt, "moved_history")
-    let replaying = yes(attempt, "_replaced") || yes(attempt, "_fallback") || moved.is_array()
-    if private_room && replaying { return }
+    let transfer = yes(attempt, "_fallback") || moved.is_array()
+    let replaying = yes(attempt, "_replaced") || transfer
+    if private_room && (transfer || (replaying && !owner_turn)) { return }
     if moved.is_array() { rows = moved }
     if !rows.is_array() { return }
     let current = text(child(attempt, "message"), "id")
@@ -97,14 +119,14 @@ priv fn history(mut lines: Vec<str>, attempt: std.json.Value, private_room: bool
         if body.is_empty() { continue }
         let created = text(msg, "created")
         let you = if text(msg, "from_actor") == own { " (you)" } else { "" }
-        let head = if replaying { "[Historical message $id from $from$you at $created]" } else { "$from [$id]" }
+        let head = if transfer { "[Historical message $id from $from$you at $created]\n  " } else { "$from [$id]: " }
         let indented = body.replace("\n", "\n  ")
-        let block = "$head\n  $indented"
+        let block = "$head$indented"
         if block.len() > remaining {
             if blocks.is_empty() && head.len() + 8 < remaining {
                 let available = remaining - head.len() - 8
                 let position = indented.floor_char_boundary(indented.len() - available)
-                blocks.push("$head\n  …${indented[position..]}")
+                blocks.push("$head…${indented[position..]}")
             }
             break
         }
@@ -121,6 +143,20 @@ pub fn prompt(attempt: std.json.Value) -> str {
     render(attempt, Held {})
 }
 
+// Session routing and checkpoint visibility must agree on shared bot sessions.
+pub fn task_session_key(attempt: std.json.Value) -> str {
+    let task = child(attempt, "task")
+    let id = filled(text(task, "session_task_id"), text(task, "id"))
+    if id.is_empty() || text(attempt, "lane").starts_with("entity:") ||
+        child(child(attempt, "make_page"), "task").is_object() { return "" }
+    let cfg = child(attempt, "config")
+    let room = child(attempt, "conversation")
+    let restricted = yes(task, "private") || (child(task, "private").as_i64() ?? 0) != 0
+    let private_root = !text(room, "root_id").is_empty() && text(room, "audience_class") == "private"
+    if text(cfg, "session") == "bot" && !yes(cfg, "stateless") && !restricted && !private_root { return "bot" }
+    "task:$id"
+}
+
 priv fn render(attempt: std.json.Value, held: Held) -> str {
     let msg = child(attempt, "message")
     let body = text(msg, "body")
@@ -128,7 +164,7 @@ priv fn render(attempt: std.json.Value, held: Held) -> str {
     let task = child(attempt, "task")
     let routine = child(attempt, "routine")
     if body == "/compact" || body == "/review" || body.starts_with("/review ") { return body }
-    if !has_context(attempt) && !held.interruption && !yes(attempt, "_side_ran") &&
+    if !body.is_empty() && !has_context(attempt) && !held.interruption && !yes(attempt, "_side_ran") &&
         !yes(attempt, "_replaced") && text(attempt, "run_header").is_empty() { return body }
     let current = snapshot(attempt)
     let retained = held.room && held.standing == current.standing
@@ -146,7 +182,7 @@ priv fn render(attempt: std.json.Value, held: Held) -> str {
     let scope = text(conversation, "scope")
     let owner = filled(text(conversation, "owner_actor"), text(attempt, "principal"))
     let personal = assistant && scope == "personal"
-    let authorized = personal && !owner.is_empty() && owner == text(msg, "from_actor") && visible(child(refs, "assistant"))
+    let authorized = personal && human && owner == text(msg, "from_actor") && visible(child(refs, "assistant"))
     let onboarding = text(attempt, "onboarding")
     let setup = (onboarding == "needs_setup" || onboarding == "needs_onboarding") &&
         text(conversation, "kind") == "chat" && human && !visible(task) && !visible(routine)
@@ -160,17 +196,28 @@ priv fn render(attempt: std.json.Value, held: Held) -> str {
     } else {
         if retained { lines.push("Your role and standing instructions remain unchanged.") }
         else { lines.push("You are $bot, an AI teammate at $company, working in $app.") }
-        if !retained && resolve(cfg) == "antigravity" { lines.push("Read AGENTS.md before acting.") }
+        if !retained && resolve(cfg) == "antigravity" { lines.push("Read AGENTS.md first.") }
         if !retained && yes(attempt, "cloud_machine") {
             lines.push("This dedicated Linux cloud machine supports apt-get. Before large builds inspect available memory and disk with free -h and df -h.")
             if yes(attempt, "systemd") { lines.push("Use systemd-run --user for authorized work that must outlive a command.") }
         }
         if !retained && yes(cfg, "stateless") { lines.push("This role keeps no persistent memory.") }
+        if !retained && yes(cfg, "shared") && !yes(cfg, "stateless") {
+            lines.push("Every branch reads and writes the same memory. Save only lessons that apply across branches.")
+        }
+        let problem = text(attempt, "branch_sync_problem")
+        if !problem.is_empty() { lines.push("This branch could not sync with the original repository ($problem).") }
         if !retained && setup {
             lines.push("Onboarding is still in progress. Learn about the company, goals and role in that order. Ask one question at a time. Do not take work, run routines or send messages to others.")
         }
-        lines.push("Run $run_id belongs to conversation $room.")
-        if !personal && !yes(cfg, "stateless") { lines.push("For memory and knowledge commits include the trailer Tico-Run: $run_id") }
+        if room.is_empty() { lines.push("Run $run_id.") }
+        else { lines.push("Run $run_id belongs to conversation $room. Read it with tico conversation show $room.") }
+        let branch = text(child(attempt, "_session"), "branch")
+        if !branch.is_empty() { lines.push("The current worktree branch is $branch.") }
+        if !personal && !yes(cfg, "stateless") {
+            lines.push("For memory and knowledge commits include the trailer Tico-Run: $run_id")
+            if !branch.is_empty() { lines.push("Changes in memory/ or knowledge/ are committed for you when the turn ends.") }
+        }
         if scope == "shared" { lines.push("Everyone in this shared room can see replies. Preserve the authors of messages.") }
         if authorized {
             lines.push("You are privately assisting $owner. Keep this person's messages and preferences out of shared files. Respect their existing rights. Only that person can approve a preview.")
@@ -180,13 +227,17 @@ priv fn render(attempt: std.json.Value, held: Held) -> str {
             lines.push("When filing this request for them, identify the requester with --for $author --from-message $source. Direct questions to them on that task.")
         }
     }
-    if !setup { lines.push("Proceed with authorized reversible steps. Seek approval before irreversible actions.") }
+    if !setup { lines.push("Take authorized reversible steps and protective actions yourself. Seek approval before irreversible actions.") }
     let learned = child(attempt, "learned")
     let strategy = text(learned, "strategy")
     if !retained && !strategy.is_empty() { lines.push("Goals and organization rules\n$strategy") }
     if !retained && !text(attempt, "_repo_rules").is_empty() { lines.push(text(attempt, "_repo_rules")) }
-    if authorized && !retained && !page.is_object() && !child(learned, "personal").is_null() {
-        labels(mut lines, "Current preferences and company information", without(learned, ["strategy"]))
+    if authorized && !retained && !page.is_object() && !visible(task) && text(conversation, "kind") == "chat" &&
+        child(learned, "personal").is_array() {
+        let preferences = child(learned, "personal").encode()
+        lines.push("What you have learned for this person\n$preferences")
+        lines.push("Save preferences they explicitly teach you with tico assistant learn.")
+        labels(mut lines, "Company guidance for this person", child(learned, "company"))
     }
     if !retained { finance_lines(mut lines, attempt) }
     proxy_lines(mut lines, child(attempt, "_proxied_tools"))
@@ -206,8 +257,11 @@ priv fn render(attempt: std.json.Value, held: Held) -> str {
         } else {
             labels(mut lines, "Assigned task", without(task, ["checkpoint", "checkpoint_at", "checkpoint_by", "checkpoint_blocked", "goal"]))
         }
-        if !yes(attempt, "resumed") || yes(attempt, "_side_ran") || visible(child(cfg, "task_model")) {
-            labels(mut lines, "Progress at the last checkpoint", child(task, "checkpoint"))
+        let task_model = visible(child(cfg, "task_model")) && task_session_key(attempt).starts_with("task:")
+        let checkpoint = text(task, "checkpoint")
+        if !checkpoint.is_empty() && (!yes(attempt, "resumed") || yes(attempt, "_side_ran") || task_model) {
+            let stamp = filled(text(task, "checkpoint_at"), "None")
+            lines.push("Progress at the last checkpoint ($stamp)\n$checkpoint")
         }
         labels(mut lines, "Task goal", child(task, "goal"))
         lines.push("Keep the assigned scope and requester. A task notice grants no additional rights.")
@@ -222,7 +276,7 @@ priv fn render(attempt: std.json.Value, held: Held) -> str {
     if yes(attempt, "_side_ran") {
         lines.push("Another session may have handled intervening turns. Check its replies and the latest task before acting.")
     }
-    history(mut lines, attempt, personal)
+    history(mut lines, attempt, personal, authorized)
     let notes = child(attempt, "pipeline_notes")
     for key in ["pipeline", "stage"] {
         let note = text(notes, key)
@@ -233,17 +287,17 @@ priv fn render(attempt: std.json.Value, held: Held) -> str {
     }
     let id = text(msg, "id")
     let tag = if id.is_empty() { "" } else { " [$id]" }
-    lines.push("Current message from $author$tag\n$body")
+    lines.push("Current message from $author$tag:\n$body")
     labels(mut lines, "Answer", child(refs, "answer"))
     labels(mut lines, "Attachments", child(refs, "attachments"))
-    labels(mut lines, "Current references", without(refs, ["answer", "attachments", "from_page", "page"]))
+    labels(mut lines, "Current references", current_references(refs, assistant))
     let deferred = text(attempt, "deferred")
     if !deferred.is_empty() { lines.push(deferred) }
     labels(mut lines, "Deferred tasks for this run", child(attempt, "next_run"))
     labels(mut lines, "Deferred notes for context", child(attempt, "notes"))
     if human && !setup {
-        if visible(child(refs, "voice")) { lines.push("Give a brief spoken answer.") }
-        else { lines.push("Lead with the answer in plain language. Include the detail needed to answer this request.") }
+        if visible(child(refs, "voice")) { lines.push("Speak in one to three short plain sentences.") }
+        else { lines.push("Give the answer in the first sentence. Be concise by default. Include the full list, table, or draft requested, even when a longer reply is needed.") }
     }
     let header = text(attempt, "run_header")
     if !header.trim().is_empty() { lines.push(header) }

@@ -63,8 +63,9 @@ def managed_screens():
             final = await_state(hub, "stale response did not settle", lambda s: s["listings"] == 6)
             assert final["closed"] == 1 and final["opened"] == 2 and not final["views"]
             assert finished.wait(3)
-            send(21, kind="capacity")
-            assert retired.wait(3)
+            # The release itself must schedule a report, even with no hint
+            # after the server has accepted the completion.
+            assert retired.wait(3), "display release not reported"
             hub.release.wait(15)
 
         def handle(path, data, key):
@@ -130,7 +131,9 @@ def managed_screens():
         hub.observed_turn = False
         hub.stream, hub.handle = stream, handle
         run(hub)
-        assert retired.is_set() and hub.observed_turn and len(lists) == 6
+        assert retired.is_set(), "released display remained advertised"
+        assert hub.observed_turn, "no heartbeat advertised the held display"
+        assert len(lists) == 6, len(lists)
         assert offers[:3] == [False, True, False]
         assert hub.completions["a1"]["outcome"] == "completed"
 

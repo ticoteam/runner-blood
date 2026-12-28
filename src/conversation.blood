@@ -5,18 +5,13 @@ priv fn conversation_key(a: std.json.Value) -> str {
     if string(a, "lane").starts_with("entity:") { return "relationship-run:$id" }
     if field(field(a, "make_page"), "task").is_object() { return "make-page:$id" }
     let cfg = field(a, "config")
-    let task = field(a, "task")
     let conversation = field(a, "conversation")
-    let task_id = empty_or(string(task, "session_task_id"), string(task, "id"))
+    let task_key = runner.catalog.task_session_key(a)
+    if !task_key.is_empty() { return task_key }
     let root = string(conversation, "root_id")
     let audience = if string(conversation, "audience_class") == "private" { "private" } else { "public" }
     let mode = string(cfg, "session")
     let shared = mode == "bot" && !flag(cfg, "stateless")
-    if !task_id.is_empty() {
-        let restricted = flag(task, "private") || (field(task, "private").as_i64() ?? 0) != 0
-        if !shared || restricted || (!root.is_empty() && audience == "private") { return "task:$task_id" }
-        return "bot"
-    }
     if !root.is_empty() {
         if shared && audience == "public" { return "public" }
         return "root:$root:$audience"
@@ -95,6 +90,8 @@ test "a private task and a public task never share the bot session" {
     let b = json(r#"{"task":{"id":"two","private":false},"config":{"session":"bot"}}"#)
     assert conversation_key(b) == "bot" && turn_lane(b) == "main"
     assert turn_lane(json(r#"{"lane":"task:original","task":{"id":"next"}}"#)) == "task:original"
+    let check = json(r#"{"lane":"task:check7","task":{"id":"check7","session_task_id":"check7","check":{"role":"review","runtime":"antigravity","model":"sample"}},"config":{"session":"task","subtask_session":"own","task_model":{"model":"sample","harness":"antigravity"},"fallback":{"off":true}}}"#)
+    assert conversation_key(check) == "task:check7"
 }
 
 test "native thread roots isolate audience and follow the parent on replies" {
