@@ -18,6 +18,9 @@ jobs:
         run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
       - name: Check native tests before the focused regressions
         run: python3 ci/meter.py unit blood test
+      - name: Verify parked Codex processes before and after start
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py codex_kept python3 tests/codex_kept.py "$RUNNER_TEMP/runner"
       - name: Distinguish a finished checkout from an abandoned initialization
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py checkout_locked python3 tests/checkout_locked.py "$RUNNER_TEMP/runner"
@@ -45,9 +48,6 @@ jobs:
       - name: Observe process group locks across keeper replacement and eviction
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py keeper_process python3 tests/keeper_process.py "$RUNNER_TEMP/runner"
-      - name: Verify parked Codex processes before and after start
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py codex_kept python3 tests/codex_kept.py "$RUNNER_TEMP/runner"
       - name: Verify negotiated completion fields across a live turn and restart
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py receipt_changes python3 tests/receipt_changes.py "$RUNNER_TEMP/runner"

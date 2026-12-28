@@ -166,10 +166,11 @@ priv fn parked_tick(mut pool: Pool, mut scratch: std.bytes.Bytes, at_ms: u64) ->
                 }
                 continue
             }
-            if saved.session.harness != "codex" || saved.session.commands.is_empty() { continue }
+            if saved.session.harness != "codex" { continue }
+            let busy = !saved.session.commands.is_empty()
             if !parked_read(mut saved, mut scratch) {
                 runner.lifecycle.output_closed(mut pool.keeper, saved.handle)
-            } else if saved.session.commands.is_empty() {
+            } else if busy && saved.session.commands.is_empty() {
                 let _ = runner.lifecycle.background_finished(mut pool.keeper, saved.handle)
             }
         }
@@ -231,7 +232,7 @@ priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs {
                     (!saved.session.resident || Local.alone(saved.child) == 1) &&
                     ((acp && !saved.read_ready) ||
                         (!acp && Local.read(saved.child, mut probe.slice_mut(0, 1)) == 0)) &&
-                    Local.lease(saved.child, t.id) == 0 {
+                    ((!t.admitted && saved.session.harness == "codex") || Local.lease(saved.child, t.id) == 0) {
                     t.child = .Some(saved.child)
                     let requested = t.provider.effort.clone()
                     let wanted = t.provider.skills.clone()
@@ -263,7 +264,7 @@ priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs {
 priv fn park_child(mut pool: Pool, mut t: Turn, at_ms: u64) needs { Local } {
     let settled = t.outcome == "interrupted" && t.lease.stopped && t.lease.reason == "Stopped" &&
         !t.drain_capped && ((t.provider.harness == "pi" && t.provider.state.pi_delivery.stopped_cleanly) ||
-            runner.providers.acp_cancel_confirmed(t.provider))
+            runner.providers.acp_cancel_confirmed(t.provider) || runner.providers.codex_cancel_confirmed(t.provider))
     if t.channel.endpoint.enabled || (pool.turn_homes && (flag(t.attempt, "attempt_credential_required") || !t.shell_home.is_empty() ||
         string(turn_plan(t.attempt, usage_runtime(t.provider.harness)), "source") == "attempt")) ||
         burst_turn(t.attempt) || ephemeral(t.attempt) || !t.provider.confirmed || t.lease.lost ||

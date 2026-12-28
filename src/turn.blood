@@ -507,6 +507,15 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     if now_us() / 1000 >= t.lease.deadline_ms { return }
     db.phase(id, "running")?
     if t.continuation_lost { interrupt_continuation(mut t); return }
+    // A reserved kept host stays blank through every unaccepted /started.
+    if runtime == "codex" && t.provider.warm && t.child is .Some(kept) {
+        if Local.lease(kept, id) != 0 {
+            close_child(mut t)
+            t.text = "Kept provider could not accept its turn"
+            t.outcome = "failed"
+            return
+        }
+    }
     // A held primary selects its fallback before admission. A primary
     // that fails to allocate can still need a local check at fallback.
     t.waiting_fallback = held_primary(t.attempt)

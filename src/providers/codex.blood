@@ -401,6 +401,11 @@ priv fn codex_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
         "account/rateLimits/updated" => { limits(mut s, mut b, value(p, "rateLimits")) },
         "turn/completed" => {
             let status = fallback(field(turn, "status"), "completed")
+            // Only a matching terminal notification can close a requested stop.
+            // Neither an interrupt RPC result nor an expired grace period suffices.
+            s.state.codex_stopped = s.interrupted && status == "interrupted" &&
+                s.state.receipt && thread == s.thread_id && !tid.is_empty() && tid == s.turn_id &&
+                s.pending == 0 && s.commands.is_empty() && s.state.inputs.is_empty()
             codex_retry_clear(mut s, home, tid)
             if settle_commands(mut s, mut b, status, value(turn, "error")) { return }
             if status == "failed" { codex_error(mut s, mut b, value(turn, "error"), false) }

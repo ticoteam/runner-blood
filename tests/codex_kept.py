@@ -114,3 +114,70 @@ def exercise(case):
 for mode in ("warm", "model", "effort", "between", "ack", "reserved-ack", "during", "exit", "stop", "pressure"):
     exercise(mode)
     print("PASS Codex child", mode, flush=True)
+
+def held_boundary(case):
+    from datetime import datetime
+
+    def observed(root, stage):
+        (root / stage).touch()
+        end = time.monotonic() + 1.6
+        while not (root / (stage + "-blank")).exists():
+            assert time.monotonic() < end, (case, stage)
+            time.sleep(0.005)
+
+    stop = case in ("interrupt", "no-end")
+    with integration.fixture(["Question 0", "Question 1"], mode="resume") as hub:
+        root = hub.root
+        (root / "codex-case").write_text(case)
+        reset = int(time.time()) + 3600
+        (root / "reset").write_text(str(reset))
+        config = dict(runtime="codex", harness="codex", model="gpt-5.5",
+                      reasoning_effort="high", fallback={"off": True})
+        original = hub.handle
+
+        def handle(path, data, key):
+            if path == "runners/assignments":
+                return 200, [dict(bot="fixture", runner_id="test", config=config)]
+            if path == f"runners/desired?kind={integration.KIND}":
+                return 200, dict(version="0.5.4", features=dict(limit_resets_at=True))
+            if stop and path == "attempts/a1/inputs":
+                return 200, {"stop": any(r["kind"] == "delta" for r in list(hub.events["a1"].values()))}
+            if path == "attempts/a1/complete" and case != "no-end":
+                observed(root, "settled")
+            if path == "attempts/a2/started" and case == "interrupt":
+                observed(root, "starting")
+            if path == "jobs/claim" and "fixture" in data["busy_bots"]:
+                return 200, {"attempt": None}
+            status, reply = original(path, data, key)
+            if path == "jobs/claim" and reply["attempt"]:
+                reply["attempt"]["config"] = config
+            return status, reply
+
+        hub.handle = handle
+        integration.run(hub)
+        assert hub.claims == len(hub.completions) == 2
+        assert hub.starts["a2"] == THREAD
+        first, second = [hub.completions[k] for k in ("a1", "a2")]
+        log = [json.loads(line) for line in (root / "codex-methods").read_text().splitlines()]
+        calls = [row["method"] for row in log]
+        expected = ["spawn", "thread/start", "turn/start"]
+        if stop:
+            expected.append("turn/interrupt")
+        if case == "no-end":
+            expected += ["spawn", "thread/resume"]
+        assert calls == expected + ["turn/start"], (case, calls)
+        assert (log[0]["pid"] == log[-1]["pid"]) == (case != "no-end")
+        if stop:
+            assert first["outcome"] == "interrupted"
+            assert (second["outcome"], second["text"]) == ("completed", "Answer 1")
+        else:
+            assert first["outcome"] == "completed"
+            assert second["outcome"] == "failed" and second["limited"]
+            assert ("limit_resets_at" in second) == (case == "limits")
+            if case == "limits":
+                assert datetime.fromisoformat(second["limit_resets_at"].replace("Z", "+00:00")).timestamp() == reset
+
+
+for mode in ("interrupt", "limits", "scoped", "no-end"):
+    held_boundary(mode)
+    print("PASS Codex handoff", mode, flush=True)
