@@ -22,6 +22,7 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/prctl.h>
+#include <sys/random.h>
 #include <dirent.h>
 #elif defined(__APPLE__)
 #include <libproc.h>
@@ -299,6 +300,48 @@ static uint64_t perform(struct transfer *t) {
     CURLMsg *result = curl_multi_info_read(t->multi, &left);
     if (!result || result->msg != CURLMSG_DONE || result->data.result != CURLE_OK) return 0;
     return 1;
+}
+
+/* CONNECT_ONLY uses the same numeric loopback address, TLS verification,
+ * no proxy, and the same cancellation path as the other transfers.
+ * The Blood caller performs the fixture WebSocket handshake and framing. */
+void *dev_channel(uint64_t port) {
+    static const char route[] = "runners/me/browser-exit/tunnels";
+    struct transfer *t = dev_submit(port, route, sizeof route - 1, "", 0, "", 0);
+    if (!t) return NULL;
+    if (curl_easy_setopt(t->easy, CURLOPT_CONNECT_ONLY, 1L) ||
+        curl_easy_setopt(t->easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1)) {
+        dev_drop(t);
+        return NULL;
+    }
+    return t;
+}
+
+int32_t dev_channel_ready(struct transfer *t) {
+    uint64_t result = perform(t);
+    return result == UINT64_MAX ? 0 : result ? 1 : -1;
+}
+
+int32_t dev_channel_read(struct transfer *t, uint8_t *dst, size_t cap) {
+    size_t n = 0;
+    CURLcode rc = curl_easy_recv(t->easy, dst, cap, &n);
+    return rc == CURLE_AGAIN ? 0 : rc == CURLE_OK && n ? (int32_t)n : -1;
+}
+
+int32_t dev_channel_write(struct transfer *t, const uint8_t *src, size_t size) {
+    size_t n = 0;
+    CURLcode rc = curl_easy_send(t->easy, src, size, &n);
+    return rc == CURLE_AGAIN ? 0 : rc == CURLE_OK && n ? (int32_t)n : -1;
+}
+
+int32_t dev_channel_random(uint8_t *out, size_t cap) {
+    if (cap != 4 && cap != 16) return -1;
+#ifdef __APPLE__
+    arc4random_buf(out, cap);
+    return 0;
+#else
+    return getrandom(out, cap, 0) == (ssize_t)cap ? 0 : -1;
+#endif
 }
 
 /* Drive delayed HTTP transfers independently of synchronous local work.
