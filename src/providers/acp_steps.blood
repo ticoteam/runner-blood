@@ -1,0 +1,30 @@
+namespace runner.storage
+
+pub struct AcpStep {
+    pub idx: i64 = -2
+    pub failed: bool = false
+    pub answered: bool = false
+    pub payload: str = ""
+}
+
+// The caller supplies only a session ID. SQLite mode 2 independently checks
+// the filename, owner, single link, size, header, app ID and absence of WAL.
+pub fn acp_step(id: str, before: i64) -> AcpStep needs { SQLite } fails { Error } {
+    let path = "synthetic-acp-${id}.db"
+    let .Some(conn) = SQLite.connect(path, 2) else { fail Error.Open }
+    defer SQLite.disconnect(conn)
+    let _ = run(conn, "PRAGMA trusted_schema=OFF", [])?
+    let valid = run(conn, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='steps' AND sql='CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)'", [])?
+    if valid.len() != 1 { fail Error.Invalid }
+    if before < -1 {
+        let rows = run(conn, "SELECT coalesce(max(idx),-1) FROM steps", [])?
+        if rows.len() != 1 { fail Error.Invalid }
+        let idx = number(rows[0][0])?
+        return AcpStep { idx }
+    }
+    let rows = run(conn, "SELECT coalesce(substr(CAST(step_payload AS BLOB),1,16384),''),EXISTS(SELECT 1 FROM steps WHERE idx>CAST(?1 AS INTEGER) AND step_type=15) FROM steps WHERE idx>CAST(?1 AS INTEGER) AND idx=(SELECT max(idx) FROM steps) AND step_type=17", ["$before"])?
+    if rows.len() == 1 {
+        return AcpStep { failed: true, payload: rows[0][0].clone(), answered: rows[0][1] == "1" }
+    }
+    AcpStep {}
+}

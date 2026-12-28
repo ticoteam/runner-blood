@@ -75,6 +75,7 @@ pub struct TurnState {
     pub acp_staged: bool = false,
     pub acp_replaced: bool = false,
     pub acp_notice: str = "",
+    pub acp_log: AcpLog = AcpLog {},
     pub acp_work: Vec<AcpWork> = [],
     pub acp_replying: bool = false,
     pub inputs: Vec<Steering> = [],
@@ -224,6 +225,7 @@ priv fn limited(text: str) -> bool {
 
 priv fn failure(mut s: Session, mut b: Batch, reason: str, extra: str) {
     if !s.active { return }
+    if s.state.acp_log.continued { acp_charge(mut s, mut b) }
     if s.interrupted {
         complete(mut s, mut b, "interrupted", "")
         return

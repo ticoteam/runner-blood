@@ -180,6 +180,7 @@ priv fn apply_batch(db: runner.storage.Db, mut t: Turn, incoming: runner.provide
                 capture_start(mut t.capture, t.attempt, t.provider.harness, at)
                 capture_frame(mut t.capture, "out", frame, at)
             }
+            acp_before_frame(mut t, frame)
             if Local.frame(c, frame) < 0 {
                 t.text = "Provider input closed"
                 t.outcome = "failed"
@@ -210,7 +211,7 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
         if t.partial.len() > 0 {
             let line = t.partial.to_str() ?? ""
             if t.capture.enabled { capture_frame(mut t.capture, "in", line, now_us() / 1000) }
-            let final_line = runner.providers.receive(mut t.provider, line)
+            let final_line = receive_frame(mut t, line)
             apply_batch(db, mut t, final_line)?
             if t.provider.reopen_prompt.is_some() { reopen_compacted(db, mut t)?; return true }
         }
@@ -231,7 +232,7 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
         let line = t.partial.to_str() ?? ""
         t.partial.clear()
         if t.capture.enabled { capture_frame(mut t.capture, "in", line, now_us() / 1000) }
-        let batch = runner.providers.receive(mut t.provider, line)
+        let batch = receive_frame(mut t, line)
         if t.voice.call.is_empty() && !batch.close && !batch.terminate &&
             batch.frames.is_empty() && batch.accepted_inputs.is_empty() && batch.refused_inputs.is_empty() &&
             batch.events.len() == 1 && batch.events[0].starts_with("{\"kind\":\"delta\",") {

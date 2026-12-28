@@ -1,0 +1,104 @@
+namespace runner.providers
+
+pub struct AcpLog {
+    pub request: u64 = 0,
+    pub before: i64 = -2,
+    pub failure: str = "",
+    pub reset: str = "",
+    pub answered: bool = false,
+    pub continued: bool = false,
+    pub charged: bool = false,
+}
+
+// Only recognized provider errors can authorize another prompt. Do not
+// forward any part of a raw step, including messages, paths or links.
+priv fn step_http(text: str, code: str) -> bool {
+    let prefix = "Error $code, Message: "
+    if (try text.find(prefix)) is .Ok(at) {
+        let tail = text[at+prefix.len()..]
+        if (try tail.find(", Status: ")) is .Ok(n) {
+            if n > 0 && n+10 < tail.len() {
+                let status = tail[n+10..]
+                let bytes: [u8] = status
+                if (bytes[0] >= 'A' && bytes[0] <= 'Z') || status.starts_with(code) { return true }
+            }
+        }
+    }
+    let marker = " (code $code): "
+    if (try text.find(marker)) is .Ok(at) {
+        if at == 0 || at+marker.len() == text.len() { return false }
+        let bytes: [u8] = text
+        return bytes[at-1] >= 'A' && bytes[at-1] <= 'Z'
+    }
+    false
+}
+
+pub fn acp_observe_step(mut s: Session, text: str, answered: bool) {
+    let kind = "unknown"
+    let compact = text.replace("\"", "").replace(" ", "").replace("\t", "")
+    if compact.contains("reason:QUOTA_EXHAUSTED") { kind = "quota" }
+    else if step_http(text, "401") { kind = "auth" }
+    else if step_http(text, "404") { kind = "missing" }
+    else if step_http(text, "429") {
+        kind = if temporary_capacity(text) { "capacity" } else { "quota" }
+    } else if step_http(text, "403") { kind = "permission" }
+    else if step_http(text, "500") || step_http(text, "503") { kind = "upstream" }
+    s.state.acp_log.failure = kind
+    s.state.acp_log.answered = answered
+    s.state.acp_log.reset = acp_reset(s, text, .Null)
+}
+
+priv fn acp_continue(mut s: Session, mut b: Batch, stop: str) -> bool {
+    if s.interrupted || (stop != "end_turn" && !stop.is_empty()) ||
+        !s.state.acp_notice.is_empty() || !s.state.acp_work.is_empty() ||
+        s.state.acp_log.failure != "missing" || !s.state.acp_log.answered ||
+        s.state.acp_log.continued || s.state.steered { return false }
+    s.state.acp_log = AcpLog { continued: true }
+    s.state.break_line = true
+    s.state.message_id = ""
+    acp_prompt(mut s, mut b, "continue")
+    true
+}
+
+priv fn acp_log_failure(mut s: Session, mut b: Batch, stop: str) -> bool {
+    let kind = s.state.acp_log.failure.clone()
+    if kind.is_empty() { return false }
+    if kind == "auth" {
+        failure(mut s, mut b, "Antigravity stopped this turn: HTTP 401 UNAUTHENTICATED", "")
+    } else if kind == "missing" {
+        let hint = if s.state.acp_log.answered || s.state.acp_log.continued { "" }
+            else { "the model is unknown or not allowed for this account: " }
+        failure(mut s, mut b, "Antigravity stopped this turn: HTTP 404 NOT_FOUND: ${hint}Requested entity was not found.", "")
+    } else if kind == "permission" {
+        failure(mut s, mut b, "Antigravity stopped this turn: HTTP 403 PERMISSION_DENIED", "")
+    } else if kind == "upstream" {
+        failure(mut s, mut b, "Antigravity stopped this turn: service unavailable", "")
+    } else if kind == "capacity" && stop != "refusal" {
+        s.state.rate_limited = true
+        failure(mut s, mut b, "Antigravity model is at capacity", ",\"class\":\"usage_limit\",\"code\":\"api_error_529\",\"capacity\":true,\"retryable\":true")
+    } else if kind == "quota" || stop == "refusal" {
+        let reason = "Antigravity usage limit: you have reached your Antigravity quota for this period (QUOTA_EXHAUSTED)"
+        let details = ""
+        let reset = s.state.acp_log.reset.clone()
+        if !reset.is_empty() {
+            reason.push(", resets at $reset")
+            details = ",\"resets_at\":${q(reset)}"
+        }
+        s.state.rate_limited = true
+        failure(mut s, mut b, reason, details)
+    } else {
+        failure(mut s, mut b, "Antigravity stopped this turn because of an error", "")
+    }
+    true
+}
+
+priv fn acp_charge(mut s: Session, mut b: Batch) {
+    if s.state.acp_log.charged { return }
+    s.state.acp_log.charged = true
+    let read = s.state.usage.read
+    let input = s.state.usage.input
+    let output = s.state.usage.output
+    if input + output > 0 {
+        emit(s, mut b, "tokens", ",\"input\":$input,\"output\":$output,\"cached\":$read,\"total\":${input + output},\"usage\":{\"input\":$input,\"cached\":$read,\"output\":$output}")
+    }
+}

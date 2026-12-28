@@ -5,6 +5,7 @@
 #else
 #define _POSIX_C_SOURCE 200809L
 #endif
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdint.h>
@@ -13,6 +14,40 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <sqlite3.h>
+
+/* The test provider commits and closes before writing a prompt response.
+ * Only a standalone synthetic rollback-mode snapshot can be read this way.
+ * Never initiate recovery, create WAL sidecars, or trust arbitrary URI bytes. */
+static int fixture_snapshot(const char *name, size_t n) {
+    static const char prefix[] = "synthetic-acp-";
+    size_t start = sizeof(prefix) - 1;
+    if (n != start + 36 + 3 || memcmp(name, prefix, start) || strcmp(name + start + 36, ".db")) return 0;
+    for (size_t i = 0; i < 36; i++) {
+        char ch = name[start+i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (ch != '-') return 0;
+        } else if (!((ch >= 'a' && ch <= 'f') || (ch >= '0' && ch <= '9'))) return 0;
+    }
+    int fd = open(name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return 0;
+    struct stat st;
+    unsigned char header[100];
+    int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() && st.st_nlink == 1
+             && st.st_size >= 512 && st.st_size <= 1048576
+             && read(fd, header, sizeof(header)) == (ssize_t)sizeof(header)
+             && !memcmp(header, "SQLite format 3", 16) && header[18] == 1 && header[19] == 1
+             && !memcmp(header+24, header+92, 4) && !memcmp(header+68, "FACP", 4);
+    close(fd);
+    if (!ok) return 0;
+    const char *suffix[] = {"-journal", "-wal", "-shm"};
+    for (size_t i = 0; i < 3; i++) {
+        char path[80];
+        memcpy(path, name, n);
+        memcpy(path+n, suffix[i], strlen(suffix[i]) + 1);
+        if (!lstat(path, &st) || errno != ENOENT) return 0;
+    }
+    return 1;
+}
 
 void *blood_store_open(const uint8_t *path, size_t n, int32_t readonly) {
     if (!n || n > INT_MAX || memchr(path, 0, n)) return NULL;
@@ -32,7 +67,18 @@ void *blood_store_open(const uint8_t *path, size_t n, int32_t readonly) {
     }
     int flags = (readonly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE)
                 | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW;
-    if (sqlite3_open_v2(name, &db, flags, NULL) != SQLITE_OK) {
+    const char *target = name;
+    char uri[96];
+    if (readonly == 2) {
+        if (!fixture_snapshot(name, n)) goto done;
+        const char options[] = "?mode=ro&immutable=1";
+        memcpy(uri, "file:", 5);
+        memcpy(uri+5, name, n);
+        memcpy(uri+5+n, options, sizeof(options));
+        target = uri;
+        flags |= SQLITE_OPEN_URI;
+    }
+    if (sqlite3_open_v2(target, &db, flags, NULL) != SQLITE_OK) {
         sqlite3_close(db);
         db = NULL;
     }

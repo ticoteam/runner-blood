@@ -17,6 +17,7 @@ thinking = flags[flags.index("--thinking") + 1] if "--thinking" in flags else No
 pending_command = ""
 acp_guard = None
 acp_case = ""
+acp_log_case = ""
 acp_model = "gemini-4-neon"
 acp_level = "high"
 codex_window = 0
@@ -453,6 +454,40 @@ def acp_selection(frame):
     ])
 
 
+def acp_log(frame, word):
+    from contextlib import closing
+    import sqlite3
+
+    global acp_log_case
+    second = word == "continue"
+    if not second:
+        acp_log_case = word.removeprefix("acp-log-")
+    case = acp_log_case
+    if second and case == "rpc":
+        emit(jsonrpc="2.0", id=frame["id"], error={"message": "Antigravity backend unavailable"})
+        return
+    answered = case != "before" and not (second and case == "before-second")
+    steps = [(15, b"")] if answered else []
+    if case == "quota":
+        steps.append((17, b"reason:QUOTA_EXHAUSTED Resets in 3m"))
+    elif case == "auth":
+        steps.append((17, b"UNAUTHENTICATED (code 401): example-detail"))
+    elif not second or case in ("again", "before-second"):
+        steps.append((17, b"Error 404, Message: example-detail, Status: NOT_FOUND"))
+    if case == "superseded":
+        steps.append((15, b""))
+    if case not in ("stale", "symlink", "hardlink", "missing"):
+        with closing(sqlite3.connect(f"synthetic-acp-{session}.db")) as db, db:
+            db.executemany("INSERT INTO steps(step_type,step_payload) VALUES (?,?)", steps)
+    if answered:
+        emit(jsonrpc="2.0", method="session/update", params={"sessionId": session, "update": {
+            "sessionUpdate": "agent_message_chunk", "messageId": word, "content": {"type": "text", "text": word},
+        }})
+    stop = {"quota": "refusal", "auth": "refusal", "cancel": "cancelled"}.get(case, "end_turn")
+    rpc(frame, stopReason=stop, usage={"inputTokens": 20, "outputTokens": 3} if second else
+        {"inputTokens": 100, "outputTokens": 7})
+
+
 def acp(frame):
     global session, acp_guard, acp_case
     assert flags[:2] == ["acp", "--gemini-dir"]
@@ -565,6 +600,9 @@ def acp(frame):
             update("tool_call_update", toolCallId="run", status="completed")
             update("agent_message_chunk", content={"type": "text", "text": "finished"})
             update("usage_update", used=7)
+            return
+        if word.startswith("acp-log-") or (word == "continue" and acp_log_case):
+            acp_log(frame, word)
             return
         emit(jsonrpc="2.0", method="session/update", params={"sessionId": session, "update": {
             "sessionUpdate": "agent_message_chunk", "messageId": word, "content": {"type": "text", "text": word},

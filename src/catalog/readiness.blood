@@ -49,6 +49,9 @@ priv fn observation(entry: std.json.Value, id: str) -> std.json.Value {
     let models = child(probe, "models")
     output.push("models", if models.is_array() { models.clone() } else { decode("[]") })
     let listed = child(probe, "listed_models")
+    if id == "antigravity" && listed.is_null() && child(probe, "model_listing").is_str() {
+        listed = runner.providers.acp_listing(text(probe, "model_listing"))
+    }
     if auth == "ready" && listed.is_array() && listed.len() > 0 && yes(entry, "readiness_listed_models") {
         let legacy = false
         for i in 0..listed.len() {

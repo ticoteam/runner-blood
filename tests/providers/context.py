@@ -129,6 +129,12 @@ def readiness_boundaries():
         bot = catalog("readiness", assignments=[entry])["bots"]["fixture"]
         assert bot["sign_in"] == state and bot["ready"] == (state == "ready")
     plain = [{"slug": "current"}]
+    for enabled in (True, False):
+        entry = dict(bot="fixture", config={"runtime": "antigravity"}, readiness_listed_models=enabled,
+                     probe={"model_listing": "Only synthetic models\nhelium-high\tHelium (High)\nhelium-low\tHelium (Low)"})
+        rows = catalog("readiness", assignments=[entry])["runtimes"]["antigravity"]
+        assert rows.get("listed_models") == ([{"slug": "helium", "efforts": ["low", "high"],
+                                               "default_effort": "high", "display_name": "Helium"}] if enabled else None)
     for listed in (plain, [*plain, {"slug": "older", "legacy": True}]):
         for models, legacy in ((False, False), (False, True), (True, False), (True, True)):
             assignment = dict(bot="fixture", config={"runtime": "claude"}, probe={"listed_models": listed},
