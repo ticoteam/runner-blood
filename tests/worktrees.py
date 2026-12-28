@@ -1595,6 +1595,54 @@ def fetch_history(root):
     assert fetch_head.read_text() == "previous fetch\n"
 
 
+def damaged_mirror(root):
+    original = invoke(root, "sync")["head"]
+    base = root / "repos/fixture__project"
+    mirror = root / "mirrors/fixture__project.git"
+    saved = root / "preserved"
+    saved.mkdir()
+    hidden = "local-only-fixture"
+    git(mirror, "branch", hidden, original)
+    (mirror / "config").write_text("[broken\n")
+    inode = mirror.stat().st_ino
+
+    def refusal(reason):
+        response = invoke(root, "sync", refused=True)
+        assert response["error"]["detail"] == "refresh_mirror " + reason
+        assert hidden not in json.dumps(response)
+        assert mirror.stat().st_ino == inode and (mirror / "config").read_text() == "[broken\n"
+        assert (mirror / "refs/heads/main").read_text().strip() == original
+
+    refusal("local non-main ref is unpublished")
+    local = mirror / "refs/heads" / hidden
+    assert local.read_text().strip() == original
+    local.rename(saved / "branch")
+    packed = mirror / "packed-refs"
+    content = f"{original} refs/heads/{hidden}\n"
+    packed.write_text(content)
+    refusal("local non-main ref is unpublished")
+    assert packed.read_text() == content
+    packed.rename(saved / "packed")
+
+    git(base, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--allow-empty", "-qm", "New local main")
+    assert git(base, "rev-parse", "HEAD") != original
+    refusal("local ref refs/heads/main is unpublished or differs")
+    invoke(root, "sync", name="fixture/dependent")
+    objects = root / "repos/fixture__dependent/.git/objects"
+    (objects / "info").mkdir(exist_ok=True)
+    alternate = objects / "info/alternates"
+    target = (mirror / "objects").resolve()
+    for line in (str(target), os.path.relpath(target, objects.resolve())):
+        alternate.write_text(line + "\n")
+        refusal("another repository uses this mirror's objects")
+        assert alternate.read_text() == line + "\n"
+    alternate.rename(saved / "alternate")
+    alternate.symlink_to(saved / "alternate")
+    refusal("local ref refs/heads/main is unpublished or differs")
+    assert alternate.is_symlink()
+
+
 def orphan_review(root):
     identity = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid")
 
@@ -1787,7 +1835,8 @@ if __name__ == "__main__":
     for test in (add_and_restore, attach_and_groups, recovery, interrupted_move, safety, policy, repositories,
                  preserve_metadata, locked_metadata, freshness, fetch_view, watcher, placement, staged_clone,
                  session_space, replaced_session, manifest_guards, publish, burst_checkout,
-                 group_recovery, session_parking, session_receipts, repository_guards, fetch_history, orphan_review):
+                 group_recovery, session_parking, session_receipts, repository_guards, fetch_history, orphan_review,
+                 damaged_mirror):
         with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as tmp:
             workspace = Path(tmp)
             (workspace / ".synthetic").touch()

@@ -4,7 +4,7 @@ The development CLI accepts `worktree <action> <owner/repository> <task>`. Use a
 
 | Action | Local effect | Coverage in tests/worktrees.py |
 | --- | --- | --- |
-| sync | Initialize a managed base from one synthetic file, verify a Git bundle of main, import into a managed bare mirror, advance main only if it is a fast-forward | add_and_restore, repositories, preserve_metadata, repository_guards |
+| sync | Initialize a managed base from one synthetic file, verify a Git bundle of main, import into a managed bare mirror, advance main only if it is a fast-forward | add_and_restore, repositories, preserve_metadata, repository_guards, damaged_mirror |
 | policy | Check a proposed relative path, classify a file name and compute a work-in-progress branch without creating a checkout | policy |
 | report | Recheck dirty state, revision, registration count and local evidence of unpublished work, then refresh repositories.json | repositories, orphan_review |
 | fetch | Use the local main ref as a synthetic upstream, writing separate tracked and behind refs | freshness, fetch_view, fetch_history |
@@ -25,6 +25,8 @@ The development CLI accepts `worktree <action> <owner/repository> <task>`. Use a
 The `safety` scenario also rejects traversal, symbolic-link roots, unmanaged worktree links and repositories with hooks. Git runs via an absolute executable path with a replacement environment and a 30 s budget. Existing repositories must carry the synthetic marker and the exact local configuration created by this runner. Metadata checks reject links and alternate object directories. These checks assume trusted synthetic inputs and the exclusive application lock. They do not isolate against another process racing filesystem changes.
 
 Use `python3 tests/worktrees.py <binary>` on the hosted runner. Fixtures use local temporary directories and remove only their own data. Test outcomes belong in the centralized CI log.
+
+If the mirror configuration changes, synchronization refuses to run Git in it. The `damaged_mirror` case checks diagnostics for an unpublished loose or packed branch, a main ref different from the producer, and another managed base using the mirror's object directory. Diagnostics recognize only the fixture layout with up to 128 sibling entries and 128 loose branch names. Alternate paths are compared as text in the known absolute and relative forms and are never followed. Other formats can receive the generic configuration error. The mirror, branch names and dependent repositories stay in place. Private branch names are withheld from refusal messages.
 
 Git auto-maintenance, auto-GC and optional locks are disabled on runner invocations. The `locked_metadata` scenario checks old config, index and branch locks and a linked checkout's own index lock. It compares the base index, draft bytes and lock identities before and after refusal, both with a descriptor held open and after closing it. The CLI provides a relative location and age for recognized regular locks at least 30 minutes old. The runner never deletes them. A FIFO in place of a checkout proof must also cause refusal.
 

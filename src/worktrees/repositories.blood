@@ -19,7 +19,10 @@ priv fn refresh_mirror(key: str, bundle: str, expected: str)
     }
     git_metadata(mirror, 0)?
     if entry_exists("$mirror/worktrees")? { fail Refusal { detail: "mirror has registered worktrees" } }
-    if read("$mirror/config")? != BARE { fail Refusal { detail: "repository format cannot be read safely" } }
+    if read("$mirror/config")? != BARE {
+        let reason = mirror_problem(mirror, expected) catch { _ => "repository format cannot be read safely" }
+        fail Refusal { detail: reason }
+    }
     let refs = git(mirror, ["for-each-ref", "--format=%(refname)"])?
     if !refs.is_empty() && refs != "refs/heads/main" {
         fail Refusal { detail: "unpublished mirror refs preserved" }
