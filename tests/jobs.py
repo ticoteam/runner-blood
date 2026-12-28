@@ -255,8 +255,23 @@ def cancel_and_restart():
         assert len(hub.starts) == 2 and hub.ends[-1][1]["failure_kind"] == "runner_restart"
         assert (root / "jobs" / ID).is_dir()
         hub.job.update(assigned_at="three", command="fixture:failure")
-        run(tick(stamp="three"), tick(20, stamp="three", wait_ms=100))
-        assert len(hub.starts) == 3 and hub.ends[-1][1]["exit_code"] == 1
+        # The process group is ready at launch. waitpid(WNOHANG) may
+        # still be pending on the first poll. The extra frames only poll
+        # existing work and cannot start another assignment.
+        replies = run(tick(stamp="three"), tick(20, stamp="three", wait_ms=100, fixture_measure_wait=True),
+                      *(dict(now_ms=20 + i * 50, wait_ms=50) for i in range(1, 11)))
+        print("replacement job", "starts", len(hub.starts), "ends", len(hub.ends),
+              "first_wait_us", replies[1]["slept_us"], "pending_after_first", bool(replies[1]["compute_running"]),
+              flush=True)
+        assert len(hub.starts) == 3
+        assert hub.starts[-1][1]["assigned_at"] == "three"
+        assert len(hub.ends) == 3
+        end = hub.ends[-1][1]
+        assert end["assigned_at"] == "three"
+        assert end["state"] == "failed"
+        assert end["exit_code"] == 1
+        assert not replies[-1]["compute_running"]
+        assert not (root / "jobs" / ID).exists()
 
 
 def limits_and_logs():
