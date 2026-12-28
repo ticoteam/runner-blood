@@ -1,24 +1,48 @@
 namespace runner
 
-// The lease and poll each own one request independent of event delivery.
-// Never block one turn's renewal on another turn's input response.
+// Arm one transfer in advance so a synchronous write cannot delay its send.
+// The monotonic due time is a conservative lower bound on actual transmission.
+priv fn arm_renewal(port: u64, mut t: Turn, now: u64) needs { Local } {
+    if t.lease.done || t.lease.stopped || t.lease.lost || t.renewal.handle.is_some() ||
+        t.lease.renew_ms >= t.lease.deadline_ms { return }
+    let due = std.num.max<u64>(now, t.lease.renew_ms)
+    t.renewal.started = due
+    t.renewal.handle = Local.schedule(port, "attempts/${t.id}/renew", "{}", due - now)
+}
+
 priv fn renew_lease(port: u64, mut t: Turn, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
-    let action = runner.lifecycle.tick(mut t.lease, now)
     if t.lease.lost { return }
-    if action == "renew" && t.renewal.handle.is_none() {
+    if t.lease.stopped {
+        abandon(mut t.renewal)
+        let _ = runner.lifecycle.tick(mut t.lease, now)
+        return
+    }
+    if now < t.lease.renew_ms {
+        let _ = runner.lifecycle.tick(mut t.lease, now)
+        arm_renewal(port, mut t, now)
+        return
+    }
+    // Fall back to the usual polled transfer if no timer could be allocated.
+    if t.renewal.handle.is_none() && now < t.lease.deadline_ms {
         t.renewal.started = now
         t.renewal.handle = Local.submit(port, "attempts/${t.id}/renew", "{}", "")
     }
-    let .Some(handle) = t.renewal.handle else { return }
-    let packed = Local.progress(handle, mut scratch.slice_mut(0, 65536))
-    if packed == std.u64.MAX { return }
-    abandon(mut t.renewal)
-    let answer = decode_reply(packed, scratch)
-    let result = if retryable(answer) { "retry" }
-        else if !success(answer) { "lost" }
-        else if flag(answer.body, "stop") { "stop" } else { "ok" }
-    let duration = std.num.min<u64>(number(answer.body, "lease_seconds", 60), 86400)
-    runner.lifecycle.renew(mut t.lease, t.renewal.started, duration * 1000, result, string(answer.body, "stop_reason"))
+    if t.renewal.handle is .Some(handle) {
+        let packed = Local.progress(handle, mut scratch.slice_mut(0, 65536))
+        if packed == std.u64.MAX {
+            if now >= t.lease.deadline_ms { t.lease.lost = true }
+            return
+        }
+        abandon(mut t.renewal)
+        let answer = decode_reply(packed, scratch)
+        let result = if retryable(answer) { "retry" }
+            else if !success(answer) { "lost" }
+            else if flag(answer.body, "stop") { "stop" } else { "ok" }
+        let duration = std.num.min<u64>(number(answer.body, "lease_seconds", 60), 86400)
+        runner.lifecycle.renew(mut t.lease, t.renewal.started, duration * 1000, result, string(answer.body, "stop_reason"))
+    }
+    if now >= t.lease.deadline_ms { t.lease.lost = true }
+    arm_renewal(port, mut t, now)
 }
 
 priv fn inputs(db: runner.storage.Db, port: u64, mut t: Turn, mut scratch: std.bytes.Bytes)
@@ -140,7 +164,8 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     }
     if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
     if t.done { return true }
-    if (t.settlement.handle.is_none() || t.capturing) && t.renewal.handle.is_none() && t.accepted == 0 && !t.need_ack && !t.completion.is_empty() && t.queue.pending.is_empty() && at >= t.retry {
+    let renewing = t.renewal.handle.is_some() && now >= t.lease.renew_ms
+    if (t.settlement.handle.is_none() || t.capturing) && !renewing && t.accepted == 0 && !t.need_ack && !t.completion.is_empty() && t.queue.pending.is_empty() && at >= t.retry {
         if settle_turn(db, port, mut t, at, mut scratch)? { worked = true }
     }
     worked
@@ -336,6 +361,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     load_goal_count(goal_counts, mut turn)
                     if retry_delay is .Some(us) { turn.queue.retry_delay_us = us }
                     turn.secure = string(config, "url").starts_with("https://")
+                    arm_renewal(port, mut turn, now_us() / 1000)
                     active.push(move turn)
                     claim_at = 0
                     worked = true

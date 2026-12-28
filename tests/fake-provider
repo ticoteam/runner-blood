@@ -14,6 +14,13 @@ def emit(**frame):
     print(json.dumps(frame, ensure_ascii=False), flush=True)
 
 
+def wait_for_marker(name):
+    deadline = time.monotonic() + 18
+    while not os.path.exists(name):
+        assert time.monotonic() < deadline, "SQLite fixture gate timed out"
+        time.sleep(0.01)
+
+
 with open("launches", "a", encoding="ascii") as count:
     count.write("started\n")
 
@@ -41,6 +48,17 @@ for line in sys.stdin:
         continue
     if text == "crash":
         sys.exit(17)
+    if text == "sqlite-lease":
+        open("lease-provider-ready", "x").close()
+        wait_for_marker("lease-writer-locked")
+        emit(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": "lease-delta"})
+        open("lease-delta-flushed", "x").close()
+        # Keep settlement out of the contention window. The hub must first
+        # receive the fresh event from this still-running provider.
+        wait_for_marker("lease-delta-received")
+        emit(type="message_end", message={"role": "assistant", "content": [{"type": "text", "text": text}]})
+        emit(type="agent_settled")
+        continue
     count = 1200 if text == "stream" else 201 if text == "stalled" else 3
     for i in range(count):
         emit(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": f"λ{i}"})

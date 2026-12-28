@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -133,10 +134,16 @@ struct transfer {
     CURLM *multi;
     struct curl_slist *headers;
     struct sink reply;
+    int scheduled;
+    uint64_t due, result;
+    struct transfer *next;
 };
+
+static void timer_cancel(struct transfer *);
 
 void dev_drop(struct transfer *t) {
     if (!t) return;
+    if (t->scheduled) timer_cancel(t);
     if (t->multi) {
         if (t->easy) curl_multi_remove_handle(t->multi, t->easy);
         curl_multi_cleanup(t->multi);
@@ -194,7 +201,7 @@ static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
         snprintf(header, sizeof header, "Idempotency-Key: %.*s", (int)kn, key);
         if (!add_header(t, header)) goto fail;
     } else if (bn || binary) {
-        /* Single-threaded transport. Durable retries already have stable
+        /* The main thread prepares all transfers. Durable retries already have stable
          * keys from the outbox. Other POSTs get distinct request IDs. */
         static unsigned long long serial;
         snprintf(header, sizeof header, "Idempotency-Key: dev:%ld:%llu:%llu",
@@ -268,14 +275,130 @@ void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, s
     return t;
 }
 
-uint64_t dev_progress(struct transfer *t, uint8_t *out, size_t cap) {
+static uint64_t perform(struct transfer *t) {
     int active = 0;
     if (curl_multi_perform(t->multi, &active) != CURLM_OK) return 0;
     if (active) return UINT64_MAX;
     int left = 0;
     CURLMsg *result = curl_multi_info_read(t->multi, &left);
     if (!result || result->msg != CURLMSG_DONE || result->data.result != CURLE_OK) return 0;
-    return collect(t, out, cap);
+    return 1;
+}
+
+/* Drive one-shot delayed HTTP transfers independently of synchronous local
+ * work. The Blood caller selects every route, deadline, response and retry.
+ * Only the private libcurl handle crosses threads. Never keep Blood memory.
+ * At most one timer worker exists, and cancellation waits only for a
+ * nonblocking curl_multi_perform iteration. */
+static pthread_mutex_t timer_lock = PTHREAD_MUTEX_INITIALIZER;
+#ifdef __APPLE__
+static pthread_cond_t timer_event = PTHREAD_COND_INITIALIZER;
+#else
+static pthread_cond_t timer_event;
+static pthread_once_t init_event = PTHREAD_ONCE_INIT;
+static void init_timer_event(void) {
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&timer_event, &attr);
+    pthread_condattr_destroy(&attr);
+}
+#endif
+static struct transfer *timers;
+static int timer_running;
+
+static void timer_cancel(struct transfer *t) {
+    pthread_mutex_lock(&timer_lock);
+    struct transfer **entry = &timers;
+    while (*entry && *entry != t) entry = &(*entry)->next;
+    if (*entry) *entry = t->next;
+    pthread_cond_signal(&timer_event);
+    pthread_mutex_unlock(&timer_lock);
+}
+
+static void *time_transfers(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&timer_lock);
+    while (timers) {
+        uint64_t now = dev_elapsed_us(), wake = UINT64_MAX;
+        for (struct transfer *t = timers; t; t = t->next) {
+            if (t->result != UINT64_MAX) continue;
+            if (now >= t->due) {
+                if (!t->multi) {
+                    t->multi = curl_multi_init();
+                    if (!t->multi || curl_multi_add_handle(t->multi, t->easy) != CURLM_OK) {
+                        t->result = 0;
+                        continue;
+                    }
+                }
+                t->result = perform(t);
+                if (t->result != UINT64_MAX) continue;
+                t->due = now + 1000;
+            }
+            if (t->due < wake) wake = t->due;
+        }
+        if (wake == UINT64_MAX) {
+            pthread_cond_wait(&timer_event, &timer_lock);
+            continue;
+        }
+        now = dev_elapsed_us();
+        uint64_t us = wake > now ? wake - now : 1;
+        struct timespec until = {0};
+#ifndef __APPLE__
+        clock_gettime(CLOCK_MONOTONIC, &until);
+#endif
+        until.tv_nsec += (long)(us % 1000000) * 1000;
+        until.tv_sec += us / 1000000 + until.tv_nsec / 1000000000;
+        until.tv_nsec %= 1000000000;
+#ifdef __APPLE__
+        pthread_cond_timedwait_relative_np(&timer_event, &timer_lock, &until);
+#else
+        pthread_cond_timedwait(&timer_event, &timer_lock, &until);
+#endif
+    }
+    timer_running = 0;
+    pthread_mutex_unlock(&timer_lock);
+    return NULL;
+}
+
+void *dev_schedule(uint64_t port, const char *path, size_t pn, const char *body, size_t bn,
+                   uint64_t delay_ms) {
+    struct transfer *t = prepare(port, path, pn, body, bn, "", 0, 65536);
+    if (!t) return NULL;
+    t->due = dev_elapsed_us() + delay_ms * 1000;
+    t->result = UINT64_MAX;
+#ifndef __APPLE__
+    pthread_once(&init_event, init_timer_event);
+#endif
+    pthread_mutex_lock(&timer_lock);
+    if (!timer_running) {
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, time_transfers, NULL)) {
+            pthread_mutex_unlock(&timer_lock);
+            dev_drop(t);
+            return NULL;
+        }
+        pthread_detach(thread);
+        timer_running = 1;
+    }
+    t->scheduled = 1;
+    t->next = timers;
+    timers = t;
+    pthread_cond_signal(&timer_event);
+    pthread_mutex_unlock(&timer_lock);
+    return t;
+}
+
+uint64_t dev_progress(struct transfer *t, uint8_t *out, size_t cap) {
+    uint64_t result;
+    if (t->scheduled) {
+        pthread_mutex_lock(&timer_lock);
+        result = t->result;
+        pthread_mutex_unlock(&timer_lock);
+    } else {
+        result = perform(t);
+    }
+    return result == 1 ? collect(t, out, cap) : result;
 }
 
 struct child {
