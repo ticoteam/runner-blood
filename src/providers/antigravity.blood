@@ -23,7 +23,8 @@ priv fn acp_first_prompt(mut s: Session, mut b: Batch) {
 }
 
 priv fn acp_open(mut s: Session, mut b: Batch, fresh: bool) {
-    let config = "\"cwd\":${q(s.cwd)},\"mcpServers\":[]"
+    let servers = if s.mcp.is_empty() { "[]" } else { s.mcp.clone() }
+    let config = "\"cwd\":${q(s.cwd)},\"mcpServers\":$servers"
     if s.accepts_folders && !s.skills.is_empty() { config.push(",\"additionalDirectories\":[${q(s.skills)}]") }
     if fresh {
         rpc(mut s, mut b, "session/new", "{$config}")

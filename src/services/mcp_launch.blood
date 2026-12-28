@@ -1,0 +1,28 @@
+namespace runner
+
+// Recompute for every allocation, including a fallback to a harness that
+// supports a different set of transports. Pages have no tool grants.
+priv fn launch_mcp(attempt: std.json.Value, harness: str) -> str {
+    let opts = field(attempt, "fixture_mcp")
+    if !opts.is_object() || page_request(attempt) { return "" }
+    runner.services.launch_servers(usage_runtime(harness), opts, fixture_grants(attempt))
+}
+
+priv fn mcp_document(servers: str) -> str { "{\"mcpServers\":$servers}" }
+
+priv fn mcp_argv(argv: str, session: runner.providers.Session) -> str {
+    if session.harness != "claude-code" || session.mcp.is_empty() { return argv.clone() }
+    "$argv\n--mcp-config\n${mcp_document(session.mcp)}"
+}
+
+test "launch accepts only a generated grant and the isolated fixture endpoint" {
+    let one = json(r#"{"fixture_grants":[{"env":"FIXTURE_OPS","source":"synthetic","revision":7}],"fixture_mcp":{"tools":[{"service":"read","env":"FIXTURE_OPS","mcp":{"url":"https://fixture.invalid/mcp","headers":{"Authorization":"Bearer ${FIXTURE_OPS}"}}}]}}"#)
+    let acp = launch_mcp(one, "antigravity")
+    assert acp.contains("Bearer synthetic-7") && !acp.contains("FIXTURE_OPS")
+    let claude = launch_mcp(one, "claude-code")
+    assert !claude.contains("synthetic-7") && claude.contains("FIXTURE_OPS")
+    assert launch_mcp(command_row(one, "fixture_grants", .Null), "codex").is_empty()
+    assert launch_mcp(command_row(one, "make_page", json(r#"{"task":{"id":"example"}}"#)), "pi").is_empty()
+    let discarded = json(r#"{"fixture_mcp":{"tools":[{"service":"read","mcp":{"url":"https://fixture.invalid/unlisted"}}]}}"#)
+    assert launch_mcp(discarded, "claude-code").is_empty()
+}

@@ -59,6 +59,10 @@ priv fn allowed_url(url: str) -> bool {
 }
 
 priv fn configured(t: Tool, runtime: str, variables: Vec<str>, name: str) -> Option<str> {
+    format_server(t, runtime, variables, name, "synthetic")
+}
+
+priv fn format_server(t: Tool, runtime: str, variables: Vec<str>, name: str, marker: str) -> Option<str> {
     if !allowed_url(t.mcp.url) || t.mcp.headers.len() > 10 { return .None }
     let kind = lower(t.mcp.transport)
     if kind != "http" && kind != "sse" { return .None }
@@ -83,8 +87,8 @@ priv fn configured(t: Tool, runtime: str, variables: Vec<str>, name: str) -> Opt
             if !variable(env) || !variables.contains(env) { return .None }
             if header == "authorization" && value == "Bearer $placeholder" { auth = env.clone() }
             else if value == placeholder { env_headers.insert(key.clone(), env.clone()) }
-            else { static_headers.insert(key.clone(), "Bearer synthetic") }
-            let replaced = value.replace(placeholder, "synthetic")
+            else { static_headers.insert(key.clone(), "Bearer $marker") }
+            let replaced = value.replace(placeholder, marker)
             acp.push("{\"name\":\"$key\",\"value\":\"$replaced\"}")
         } else {
             if value != "synthetic" && value != "application/json" { return .None }
@@ -120,6 +124,11 @@ priv fn configured(t: Tool, runtime: str, variables: Vec<str>, name: str) -> Opt
 }
 
 priv fn mcp(e: Event) -> str {
+    let markers: Map<str,str> = []
+    render_servers(e, markers)
+}
+
+priv fn render_servers(e: Event, markers: Map<str,str>) -> str {
     let entries: Vec<str> = []
     let used: Set<str> = []
     let seen: Set<str> = []
@@ -140,7 +149,8 @@ priv fn mcp(e: Event) -> str {
             name.push("_$suffix")
             suffix += 1
         }
-        let .Some(config) = configured(t, e.runtime, e.variables, name) else {
+        let marker = markers.lookup(t.env) ?? "synthetic"
+        let .Some(config) = format_server(t, e.runtime, e.variables, name, marker) else {
             refused += 1
             continue
         }
@@ -154,4 +164,65 @@ priv fn mcp(e: Event) -> str {
     let body = std.text.join(entries, ",")
     if e.runtime == "antigravity" { return "{\"servers\":[$body],\"refused\":$refused}" }
     "{\"servers\":{$body},\"refused\":$refused}"
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LaunchGrant {
+    name: str
+    tool: str = ""
+    env: str
+    url: str
+    transport: str = "http"
+    headers: Map<str,str> = []
+}
+
+// A child sees only inert fixture addresses. No server discovery, operator
+// configuration, arbitrary URL suffixes, process commands or external grants.
+priv fn fixture_endpoint(tool: Tool) -> bool {
+    let addresses: Vec<str> = ["https://fixture.invalid/mcp", "https://fixture.invalid/tools",
+                     "https://fixture.invalid/docs", "https://fixture.invalid/extra",
+                     "https://fixture.invalid/sse"]
+    addresses.contains(tool.mcp.url)
+}
+
+pub fn launch_servers(runtime: str, opts: std.json.Value, grants: Vec<str>) -> str {
+    if !opts.is_object() { return "" }
+    let markers: Map<str,str> = []
+    let selection = Event { op: "mcp", runtime: runtime.clone() }
+    // Parse only the generated marker vocabulary, never a value from a tool.
+    for grant in grants {
+        let parts = grant.split("=")
+        if parts.len() != 2 || !variable(parts[0]) || !parts[0].starts_with("FIXTURE_") { continue }
+        let suffix = std.text.strip_prefix(parts[1], "synthetic-") ?? ""
+        let rev = std.num.parse_u64(suffix) ?? 0
+        if "$rev" != suffix { continue }
+        selection.variables.push(parts[0].clone())
+        markers.insert(parts[0].clone(), "synthetic-$rev")
+    }
+    // A malformed entry cannot hide a later supported grant at the same URL.
+    if (opts.get("tools") ?? .Null) is .List(tools) {
+        if tools.len() > 32 { return "" }
+        for i in 0..tools.len() {
+            let entry = std.json.decode<Tool>(tools[i].encode()) catch { _ => continue }
+            if !entry.env.is_empty() && !markers.contains(entry.env) { continue }
+            if fixture_endpoint(entry) { selection.tools.push(move entry) }
+        }
+    }
+    if (opts.get("mcp_servers") ?? .Null) is .List(items) {
+        if items.len() > 32 { return "" }
+        for i in 0..items.len() {
+            let entry = std.json.decode<LaunchGrant>(items[i].encode()) catch { _ => continue }
+            if !markers.contains(entry.env) { continue }
+            let projected = Tool { service: entry.name.clone(), env: entry.env.clone(),
+                mcp: Endpoint { url: entry.url.clone(), transport: entry.transport.clone(), headers: entry.headers.clone() } }
+            if fixture_endpoint(projected) { selection.granted.push(move projected) }
+        }
+    }
+    let result = std.json.Value.parse(render_servers(selection, markers)) ?? .Null
+    let servers = result.get("servers") ?? .Null
+    if servers.len() == 0 { return "" }
+    let encoded = servers.encode()
+    if encoded.len() > 32768 { return "" }
+    encoded
 }
