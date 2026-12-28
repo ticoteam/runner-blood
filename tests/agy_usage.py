@@ -156,7 +156,7 @@ def fixture(plans, *, usage=None, action="answer"):
         yield hub
 
 
-def run(hub):
+def run(hub, *, kept=()):
     """Run to idle exit and return the usage notices the runner logged."""
     done = subprocess.run([integration.RUNNER, "run"], **hub.options, check=True, timeout=35,
                           stderr=subprocess.PIPE, text=True)
@@ -167,7 +167,7 @@ def run(hub):
     assert not list(hub.root.glob(".page-*"))
     records = hub.root / ".agy-scratch"
     assert not records.exists() or not list(records.iterdir())
-    assert not list((hub.root / "subscription-fixture").glob("turn-*"))
+    assert set((hub.root / "subscription-fixture").glob("turn-*")) == set(kept)
     return [line.removeprefix(NOTICE) for line in done.stderr.splitlines() if line.startswith(NOTICE)]
 
 
@@ -246,7 +246,7 @@ def too_long():
         assert not any("weekly" in row for row in hub.rows)
 
 
-def left_behind():
+def left_behind(case="clean"):
     with fixture([ONE], usage={}, action="hang") as hub:
         root = hub.root
         with subprocess.Popen([integration.RUNNER, "run"], **hub.options) as child:
@@ -270,11 +270,46 @@ def left_behind():
         record, = (root / ".agy-scratch").iterdir()
         assert folder.name == row["folder"] and record.name == "check-" + folder.name[6:]
         assert (folder / ".gemini").is_dir()
-        # The next start removes the folder and its marker before any other read.
+        # A parked ACP peer can also leave its separate turn home.
+        parent = root / "subscription-fixture"
+        home, = parent.glob("turn-*")
+        marker = home / "revision.json"
+        record, = parent.glob(".owned-*")
+        assert marker.read_text() == "1" and record.stat().st_mode & 0o077 == 0
+        if case == "replaced":
+            home.rename(parent / "different")
+            home.mkdir(mode=0o700)
+            marker.write_text("1")
+            marker.chmod(0o600)
+        if case == "changed":
+            marker.write_text("2")
+        if case == "unrecorded":
+            record.unlink()
+        if case == "foreign":
+            (home / "draft").write_text("keep")
+        if case == "linked":
+            record.rename(parent / "saved")
+            record.symlink_to(parent / "saved")
+        # The next start clears the usage read. A changed or unowned turn
+        # directory must stay untouched even when it has the expected name.
         (root / "usage-action").write_text("answer")
-        notices = run(hub)
+        notices = run(hub, kept=[] if case == "clean" else [home])
         assert notices == [], notices
         assert len(reads(root)) == 1, len(reads(root))
+        if case == "clean":
+            assert not record.exists()
+        else:
+            assert marker.read_text() == ("2" if case == "changed" else "1")
+        if case == "foreign":
+            assert (home / "draft").read_text() == "keep"
+        if case == "linked":
+            assert record.is_symlink() and (parent / "saved").is_file()
+
+
+def preserved():
+    for case in ("unrecorded", "changed", "replaced", "foreign", "linked"):
+        left_behind(case)
+        print("PASS preservation", case, flush=True)
 
 
 def default_off():
@@ -284,7 +319,7 @@ def default_off():
 
 
 failed = []
-for case in (readings, refused, too_long, left_behind, default_off):
+for case in (readings, refused, too_long, left_behind, preserved, default_off):
     try:
         case()
     except Exception:

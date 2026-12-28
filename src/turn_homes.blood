@@ -32,7 +32,10 @@ priv fn home_revision(slot: TurnHome) -> u64 needs { std.sys.Fs } {
 priv fn retire_home(slot: TurnHome) needs { std.sys.Fs } {
     if home_revision(slot) == 0 { return }
     let _ = try std.sys.Fs.remove("${slot.path}/revision.json")
-    if home_owner(slot.path) == slot.owner { let _ = try std.sys.Fs.remove(slot.path) }
+    if home_owner(slot.path) != slot.owner { return }
+    std.sys.Fs.remove(slot.path) catch { _ => return }
+    let record = turn_record(slot)
+    if !turn_record_read(record).is_empty() { let _ = try std.sys.Fs.remove(record) }
 }
 
 priv fn unused_homes(mut pool: Pool, turns: Vec<Turn>) needs { std.sys.Fs } {
@@ -194,7 +197,7 @@ priv fn materialize_plan(mut pool: Pool, mut t: Turn, host: str) -> bool needs {
     if owner.is_empty() { return false }
     std.sys.Fs.write_durable("$path/revision.json", "$write", .Stable) catch { _ => return false }
     let slot = TurnHome { path: path.clone(), owner, bot: t.bot.clone(), runtime, plan: id.clone(), written: write }
-    if home_revision(slot) != write { return false }
+    if !record_turn_home(slot) { return false }
     t.plan_home = path.clone()
     t.plan_root = "$root/$path"
     pool.homes.push(move slot)
@@ -308,7 +311,7 @@ priv fn prepare_shell(mut pool: Pool, mut t: Turn, runtime: str) -> bool needs {
     if owner.is_empty() { return false }
     std.sys.Fs.write_durable("$path/revision.json", "$write", .Stable) catch { _ => return false }
     let slot = TurnHome { path: path.clone(), owner, bot: t.bot.clone(), runtime: "codex", plan: id.clone(), written: write }
-    if home_revision(slot) != write { return false }
+    if !record_turn_home(slot) { return false }
     t.shell_home = path.clone()
     t.shell_root = "$root/$path"
     pool.homes.push(move slot)
