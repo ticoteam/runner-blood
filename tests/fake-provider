@@ -44,6 +44,11 @@ for line in sys.stdin:
         assert env["FIXTURE_REPORT"] == "synthetic-4" and "FIXTURE_HELD" not in env
         assert env["GIT_AUTHOR_EMAIL"] == "fixture@bots.tico.invalid"
         assert "HUB_DB" not in env and env["PATH"] == "/usr/bin:/bin"
+    if text.startswith("salvage-"):
+        wait_for_marker(text)
+        # The hub has already sent a stale lease reply. Let the scheduler
+        # collect it before the last frames become readable.
+        time.sleep(.2)
     if text == "wait":
         continue
     if text == "crash":

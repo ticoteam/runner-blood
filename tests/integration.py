@@ -177,6 +177,12 @@ class Hub(ThreadingHTTPServer):
                     self.release.wait(5)
             return 200, {"ack_seq": rows[-1]["seq"]}
         if action == "complete":
+            if self.mode == "lost":
+                assert data["outcome"] == "failed"
+                assert data["text"] == "Computer lost or heartbeat stopped (execution lease expired)"
+                assert key == "complete:a1" and in_flight(self.root) == 0
+                self.loss_result = data
+                return 409, {"code": "stale_lease"}
             if self.mode in ("restart", "steer"):
                 assert in_flight(self.root) == 0
             if self.mode == "delayed" and aid == "a2":
@@ -414,7 +420,8 @@ def main():
             if mode == "lost":
                 assert ("renew", 1) in hub.active_reads
                 with sqlite3.connect(hub.root / "runner.sqlite") as db:
-                    assert db.execute("SELECT phase FROM attempts").fetchone() == ("historical",)
+                    phase, receipt = db.execute("SELECT phase,completion FROM attempts").fetchone()
+                    assert phase == "historical" and json.loads(receipt) == hub.loss_result
                 assert not hub.completions
             else:
                 assert hub.completions["a1"]["outcome"] == outcome

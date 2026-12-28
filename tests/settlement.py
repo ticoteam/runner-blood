@@ -141,6 +141,8 @@ def final_lease():
                                           "retryable": False}}
             if path.endswith("/events") and path.split("/")[1] not in renewed:
                 return 503, {}
+            if path == "attempts/a2/events":
+                return 409, {"code": "stale_lease"}
             return normal(path, data, key)
 
         hub.handle = handle

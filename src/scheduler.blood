@@ -66,7 +66,11 @@ priv fn inputs(db: runner.storage.Db, port: u64, mut t: Turn, mut scratch: std.b
     if packed == std.u64.MAX { return }
     abandon(mut t.polling)
     let answer = decode_reply(packed, scratch)
-    if !success(answer) { t.inputs_clock.pending = true; return }
+    if !success(answer) {
+        if failure_field(answer, "code") == "stale_lease" { t.lease.lost = true }
+        else { t.inputs_clock.pending = true }
+        return
+    }
     if flag(answer.body, "stop") { runner.lifecycle.interrupt(mut t.lease, "Stopped"); return }
     let carrying = false
     for message in rows(field(answer.body, "messages")) {
@@ -105,12 +109,30 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     }
     renew_lease(port, mut t, now, mut scratch)
     if t.lease.lost {
-        abandon(mut t.flight)
-        close_child(mut t)
-        close_page(mut t)
-        db.phase(t.id, "historical")?
-        t.done = true
-        return true
+        abandon(mut t.renewal)
+        abandon(mut t.polling)
+        if !t.admitted {
+            abandon(mut t.flight)
+            close_child(mut t)
+            close_page(mut t)
+            db.phase(t.id, "historical")?
+            t.done = true
+            return true
+        }
+        if t.outcome.is_empty() {
+            if t.salvage_until == 0 {
+                t.salvage_until = now + 10000
+                t.provider.state.active_goal = false
+                t.provider.state.after_compact = .None
+            }
+            if now >= t.salvage_until || t.resume_at != 0 {
+                t.resume_at = 0
+                t.outcome = "failed"
+                t.text = "Computer lost or heartbeat stopped (execution lease expired)"
+                let reason = std.json.encode(t.text)
+                record_events(db, mut t, ["{\"kind\":\"diagnostic\",\"end_reason\":$reason}"], at)?
+            }
+        }
     }
     if t.outcome.is_empty() {
         if !t.admitted {
@@ -125,13 +147,17 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             } else { return false }
         }
         if t.admitted && t.lease.stopped && t.interrupt_ms == 0 {
-            if !t.voice.call.is_empty() { abandon(mut t.polling) }
+            abandon(mut t.polling)
+            if !t.lease.reason.is_empty() && t.lease.reason != "Stopped" {
+                let reason = std.json.encode(diagnostic_line(t.lease.reason, []))
+                record_events(db, mut t, ["{\"kind\":\"diagnostic\",\"end_reason\":$reason}"], at)?
+            }
             t.interrupt_ms = now
             let stop = runner.providers.interrupt(mut t.provider)
             apply_batch(db, mut t, stop)?
         }
         if t.interrupt_ms != 0 && now >= t.interrupt_ms + 10000 { t.outcome = "interrupted" }
-        if t.admitted && !t.lease.stopped && (now >= t.poll_ms || t.polling.handle.is_some()) {
+        if t.admitted && !t.lease.stopped && !t.lease.lost && (now >= t.poll_ms || t.polling.handle.is_some()) {
             if t.polling.handle.is_none() { t.poll_ms = now + 1000 }
             if !t.voice.call.is_empty() { poll_call(db, port, mut t, now, mut scratch)? }
             else if t.polling.handle.is_some() || ask_turn(mut t.inputs_clock, now, t.id) {
@@ -139,8 +165,10 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             }
             if t.lease.lost { return true }
         }
-        let timer = runner.providers.tick(mut t.provider, now)
-        apply_batch(db, mut t, timer)?
+        if !t.lease.lost {
+            let timer = runner.providers.tick(mut t.provider, now)
+            apply_batch(db, mut t, timer)?
+        }
         if t.queue.pending.len() < 1000 { worked = pump(db, mut t, mut scratch)? }
     }
     if t.outcome == "completed" && t.completion.is_empty() && !t.followups.is_empty() &&
@@ -170,7 +198,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
         close_page(mut t)
         if t.lease.stopped { t.outcome = "interrupted" }
         let burst = bridge_settle(mut bridge, mut t)
-        if !t.continuation_lost && t.voice.call.is_empty() && !ephemeral(t.attempt) && t.provider.confirmed && !t.provider.session_id.is_empty() {
+        if !t.lease.lost && !t.continuation_lost && t.voice.call.is_empty() && !ephemeral(t.attempt) && t.provider.confirmed && !t.provider.session_id.is_empty() {
             db.save_session(t.bot, t.conversation, t.provider.harness, t.provider.session_id)?
             mark_acp(db, t, false)?
         }
@@ -492,7 +520,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 active[i].timing.mark("done", now_us() / 1000)
                 let report = active[i].timing.finish(fields)
                 let _ = runner.commands.record(config, "runner.turn", report)
-                if active[i].synced && active[i].outcome == "completed" {
+                if active[i].synced && !active[i].lease.lost && active[i].outcome == "completed" {
                     after_keep(mut jobs, active[i].attempt, at / 1000)
                 }
                 // A capacity hint can race the completion response. Publish

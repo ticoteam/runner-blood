@@ -57,6 +57,7 @@ priv struct Turn {
     poll_ms: u64 = 0
     inputs_clock: InputClock = InputClock {}
     interrupt_ms: u64 = 0
+    salvage_until: u64 = 0
     confirmation: Flight = Flight {}
     confirming: str = ""
     settlement: Flight = Flight {}
@@ -155,7 +156,7 @@ priv fn record_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: 
         }
         if kind == "thread_confirmed" {
             let thread = empty_or(t.provider.session_id, t.provider.thread_id)
-            if !ephemeral(t.attempt) && !thread.is_empty() && !t.conversation.is_empty() {
+            if !t.lease.lost && !ephemeral(t.attempt) && !thread.is_empty() && !t.conversation.is_empty() {
                 db.save_session(t.bot, t.conversation, t.provider.harness, thread)?
                 mark_acp(db, t, true)?
             }
@@ -194,6 +195,7 @@ priv fn apply_batch(db: runner.storage.Db, mut t: Turn, incoming: runner.provide
     let batch = voice_batch(db, mut t, incoming)?
     if t.child is .Some(c) {
         for frame in batch.frames {
+            if t.lease.lost { break }
             if t.capture.enabled {
                 let at = now_us() / 1000
                 capture_start(mut t.capture, t.attempt, t.provider.harness, at)
@@ -239,7 +241,7 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
             if t.capture.enabled { capture_frame(mut t.capture, "in", line, now_us() / 1000) }
             let final_line = receive_frame(mut t, line)
             apply_batch(db, mut t, final_line)?
-            if t.provider.reopen_prompt.is_some() { reopen_compacted(db, mut t)?; return true }
+            if !t.lease.lost && t.provider.reopen_prompt.is_some() { reopen_compacted(db, mut t)?; return true }
         }
         let result = runner.providers.exited(mut t.provider, exit_code, "")
         apply_batch(db, mut t, result)?
@@ -274,7 +276,7 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
             adjacent.clear()
         }
         apply_batch(db, mut t, batch)?
-        if t.provider.reopen_prompt.is_some() { reopen_compacted(db, mut t)?; return true }
+        if !t.lease.lost && t.provider.reopen_prompt.is_some() { reopen_compacted(db, mut t)?; return true }
     }
     if !adjacent.is_empty() { record_events(db, mut t, adjacent, now_us())? }
     t.partial.push_bytes(bytes[start..n.to_u64()])
