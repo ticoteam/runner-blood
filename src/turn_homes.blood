@@ -49,7 +49,9 @@ priv fn unused_homes(mut pool: Pool, turns: Vec<Turn>) needs { std.sys.Fs } {
 
 priv fn materialize_plan(mut pool: Pool, mut t: Turn, host: str) -> bool needs { std.sys.Fs } {
     if !pool.turn_homes { return true }
+    notice_rotation(mut pool, mut t)
     let old = t.plan_home.clone()
+    t.written_revision = 0
     t.plan_home = ""
     t.plan_root = ""
     let runtime = usage_runtime(host)
@@ -64,6 +66,13 @@ priv fn materialize_plan(mut pool: Pool, mut t: Turn, host: str) -> bool needs {
         if string(p, "runtime") == runtime { matches += 1 }
     }
     if matches != 1 { return false }
+    let write = rev
+    if runtime == "codex" && string(plan, "kind") == "codex_login" && string(plan, "source") != "attempt" {
+        if pool.kept.lookup(id) is .Some(kept) {
+            if kept.version == rev { write = kept.value }
+        }
+    }
+    t.written_revision = write
     let root = std.sys.Fs.resolve(".") catch { _ => return false }
     if root.contains("\n") || root.contains("\r") { return false }
     let parent = "subscription-fixture"
@@ -78,7 +87,7 @@ priv fn materialize_plan(mut pool: Pool, mut t: Turn, host: str) -> bool needs {
             if child.plan_home == slot.path && !t.provider.thread_id.is_empty() &&
                 child.session.session_id == t.provider.thread_id { reuse = true }
         }
-        if !reuse || home_revision(slot) != rev { continue }
+        if !reuse || home_revision(slot) != write { continue }
         t.plan_home = slot.path.clone()
         t.plan_root = "$root/${slot.path}"
         return true
@@ -88,11 +97,72 @@ priv fn materialize_plan(mut pool: Pool, mut t: Turn, host: str) -> bool needs {
     std.sys.Fs.create_dir_mode(path, 448) catch { _ => return false }
     let owner = home_owner(path)
     if owner.is_empty() { return false }
-    std.sys.Fs.write_durable("$path/revision.json", "$rev", .Stable) catch { _ => return false }
+    std.sys.Fs.write_durable("$path/revision.json", "$write", .Stable) catch { _ => return false }
     let slot = TurnHome { path: path.clone(), owner, bot: t.bot.clone(), runtime, plan: id.clone() }
-    if home_revision(slot) != rev { return false }
+    if home_revision(slot) != write { return false }
     t.plan_home = path.clone()
     t.plan_root = "$root/$path"
     pool.homes.push(move slot)
+    true
+}
+
+priv struct Revision {
+    version: u64
+    value: u64
+    source: str
+}
+
+priv struct Rotation {
+    subscription: str = ""
+    version: u64 = 0
+    value: u64 = 0
+    attempt_only: bool = false
+    poll: Flight = Flight {}
+}
+
+// Track a changed synthetic revision through transport failure. The server
+// can move its version without changing the provider's local observation.
+priv fn notice_rotation(mut pool: Pool, mut t: Turn) needs { std.sys.Fs } {
+    if t.plan_home.is_empty() || !t.rotation.subscription.is_empty() || t.lease.lost { return }
+    let plan = turn_plan(t.attempt, "codex")
+    let id = string(plan, "id")
+    let revision = number(plan, "revision", 0)
+    if string(plan, "kind") != "codex_login" || revision == 0 || !plan_identifier(id) { return }
+    for slot in pool.homes {
+        if slot.path != t.plan_home || slot.runtime != "codex" || slot.plan != id { continue }
+        let value = home_revision(slot)
+        if value == 0 || value == t.written_revision { return }
+        let isolated = string(plan, "source") == "attempt"
+        if !isolated {
+            let kept = Revision { version: revision, value, source: t.id.clone() }
+            pool.kept.insert(id.clone(), move kept)
+        }
+        t.rotation = Rotation { subscription: id, version: revision, value, attempt_only: isolated }
+        return
+    }
+}
+
+priv fn send_rotation(mut pool: Pool, mut t: Turn, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
+    let id = t.rotation.subscription.clone()
+    if id.is_empty() { return true }
+    let aid = t.id.clone()
+    let version = t.rotation.version
+    let changed = t.rotation.value
+    let body = "{\"attempt\":\"$aid\",\"subscription\":\"$id\",\"revision\":$version,\"value\":\"fixture-$changed\"}"
+    let reply = browser_http(mut t.rotation.poll, t.port, "runner-model-subscription-refresh",
+        body, "subscription:$aid:$id", now, mut scratch)
+    let .Some(r) = reply else { return false }
+    if success(r) && !t.rotation.attempt_only {
+        if pool.kept.lookup(id) is .Some(saved) {
+            // An older response cannot roll back another turn's update.
+            if saved.source == aid && saved.value == changed {
+                if flag(r.body, "stored") {
+                    let next = number(r.body, "revision", version)
+                    pool.kept.insert(id.clone(), Revision { version: next, value: changed, source: aid.clone() })
+                } else { let _ = pool.kept.remove(id) }
+            }
+        }
+    }
+    t.rotation = Rotation {}
     true
 }

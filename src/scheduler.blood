@@ -215,6 +215,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             park_child(mut pool, mut t, now)
         } else { close_child(mut t) }
         close_page(mut t)
+        notice_rotation(mut pool, mut t)
         if t.lease.stopped { t.outcome = "interrupted" }
         let burst = bridge_settle(mut bridge, mut t)
         if !t.lease.lost && !t.continuation_lost && t.voice.call.is_empty() && !ephemeral(t.attempt) && t.provider.confirmed && !t.provider.session_id.is_empty() {
@@ -253,6 +254,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     }
     if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
     if t.done { return true }
+    if !t.completion.is_empty() && !send_rotation(mut pool, mut t, now, mut scratch) { return worked }
     let renewing = t.renewal.handle.is_some() && now >= t.lease.renew_ms
     if (t.settlement.handle.is_none() || t.capturing) && !renewing && t.accepted == 0 && !t.need_ack && !t.completion.is_empty() && t.queue.pending.is_empty() && at >= t.retry {
         if settle_turn(db, port, mut t, at, mut scratch)? { worked = true }
@@ -269,6 +271,7 @@ priv fn clean(mut active: Vec<Turn>) needs { Local, std.sys.Fs } {
         abandon(mut t.settlement)
         abandon(mut t.confirmation)
         abandon(mut t.channel.transfer)
+        abandon(mut t.rotation.poll)
         close_child(mut t)
         close_page(mut t)
     }
@@ -578,6 +581,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 abandon(mut active[i].settlement)
                 abandon(mut active[i].confirmation)
                 abandon(mut active[i].channel.transfer)
+                abandon(mut active[i].rotation.poll)
                 if active[i].synced { parked_synced(mut pool, active[i].id) }
                 else {
                     runner.lifecycle.end_attempt(mut pool.keeper, active[i].id)
