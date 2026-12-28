@@ -97,7 +97,7 @@ priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: 
     let prompt = if runner.catalog.task_session_key(t.attempt).starts_with("task:") {
         runner.catalog.prepare_side(db, t.attempt, next, t.fallback_reason, provider.thread_id,
             !saved.is_empty(), host, mut t.notes_held, mut provider.prompt_restore, mut provider.instructions)?
-    } else { runner.catalog.fallback_prompt(t.attempt, next, t.fallback_reason, !saved.is_empty()) }
+    } else { fallback_context(db, t.attempt, next, t.fallback_reason, saved)? }
     let note = runner.catalog.fallback_note(usage_runtime(t.provider.harness), next, t.fallback_reason)
     switch_host(db, mut pool, mut t, now, provider, side, prompt, note, false, usage_runtime(host))?
 }

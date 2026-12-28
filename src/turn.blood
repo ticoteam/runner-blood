@@ -377,6 +377,12 @@ priv fn bind_lane(db: runner.storage.Db, mut t: Turn, config: std.json.Value)
         t.text = "Source session could not be confirmed"
         return
     }
+    // Native thread roots cannot inherit the old shared bot transcript.
+    let key = conversation_key(attempt)
+    let first = (key == "public" || key.starts_with("root:")) && previous.is_empty() &&
+        !cleared && !ephemeral(attempt) && !task_side(attempt) && !held_primary(attempt) &&
+        t.provider.session_id.is_empty() && field(attempt, "source_continuation").is_null()
+    t.attempt = command_row(t.attempt, "_first_turn", .Bool(first))
     choose_held(db, mut t)?
     if task_side(t.attempt) { bind_task_side(db, mut t)? }
     bypass_refused(db, mut t)?

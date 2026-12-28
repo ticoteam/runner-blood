@@ -75,13 +75,18 @@ priv fn already_seen(msg: std.json.Value) -> bool {
 
 // Build history newest first to keep the nearest complete context in a bounded replay.
 // Emit it chronologically. Never replay a private assistant conversation across providers.
+// A session that holds none of the conversation takes the transfer path instead.
 priv fn history(mut lines: Vec<str>, attempt: std.json.Value, private_room: bool, owner_turn: bool) {
+    let side = yes(attempt, "_side_session")
+    let replaced = yes(attempt, "_replaced")
+    let crossing = yes(attempt, "_fallback") || side || child(attempt, "moved_history").is_array()
+    if private_room && (crossing || (replaced && !owner_turn)) { return }
+    let kind = transfer_kind(attempt, private_room)
+    if !kind.is_empty() {
+        transfer_history(mut lines, attempt, kind)
+        return
+    }
     let rows = child(attempt, "history")
-    let moved = child(attempt, "moved_history")
-    let transfer = yes(attempt, "_fallback") || moved.is_array()
-    let replaying = yes(attempt, "_replaced") || transfer
-    if private_room && (transfer || (replaying && !owner_turn)) { return }
-    if moved.is_array() { rows = moved }
     if !rows.is_array() { return }
     let current = text(child(attempt, "message"), "id")
     let author = text(attempt, "bot")
@@ -95,16 +100,15 @@ priv fn history(mut lines: Vec<str>, attempt: std.json.Value, private_room: bool
             stop = i
             break
         }
-        if (!replaying || yes(attempt, "_replaced") || yes(attempt, "_side_session")) &&
-            !after.is_empty() && id == after { start = i + 1 }
+        if !after.is_empty() && id == after { start = i + 1 }
     }
     let remaining: u64 = 64000
     let blocks: Vec<str> = []
     while stop > start && remaining > 0 {
         stop -= 1
         let msg = at(rows, stop)
-        if yes(msg, "audience_limited") { continue }
-        if !replaying && !yes(attempt, "_side_ran") && text(msg, "from_actor") == own && already_seen(msg) { continue }
+        if audience_limited(msg) { continue }
+        if !replaced && !side && !yes(attempt, "_side_ran") && text(msg, "from_actor") == own && already_seen(msg) { continue }
         let id = text(msg, "id")
         let from = speaker(msg)
         let refs = child(msg, "refs")
@@ -118,9 +122,7 @@ priv fn history(mut lines: Vec<str>, attempt: std.json.Value, private_room: bool
             body.push("\nAttachments\n$files")
         }
         if body.is_empty() { continue }
-        let created = text(msg, "created")
-        let you = if text(msg, "from_actor") == own { " (you)" } else { "" }
-        let head = if transfer { "[Historical message $id from $from$you at $created]\n  " } else { "$from [$id]: " }
+        let head = "$from [$id]: "
         let indented = body.replace("\n", "\n  ")
         let block = "$head$indented"
         if block.len() > remaining {
