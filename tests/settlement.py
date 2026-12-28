@@ -113,7 +113,43 @@ def concurrent_inputs():
         assert all(row["outcome"] == "interrupted" for row in hub.completions.values())
 
 
+def concurrent_settlement():
+    # A slow reply in one attempt cannot keep a different attempt from
+    # reaching the same stage. Each stage is gated on both handlers.
+    with fixture(["wait", "wait"]) as hub:
+        normal = hub.handle
+        stages = ("inputs/m1/ack", "capture", "complete")
+        waiting = {name: threading.Barrier(2) for name in stages}
+        visited = {"a1": [], "a2": []}
+
+        def handle(path, data, key):
+            if path.endswith("/inputs"):
+                return 200, {"messages": [{"id": "m1", "body": "continued"}]}
+            if path.startswith("attempts/"):
+                _, aid, action = path.split("/", 2)
+                if action in waiting:
+                    visited[aid].append(action)
+                    waiting[action].wait(1.8)
+                    if action == "capture":
+                        assert key == f"capture:{aid}" and hub.events[aid]
+                        return 413, {}
+            status, body = normal(path, data, key)
+            if path == "jobs/claim" and body["attempt"]:
+                body["attempt"]["config"]["capture_stream"] = "on"
+            return status, body
+
+        hub.handle = handle
+        run(hub)
+        assert visited == {aid: list(stages) for aid in ("a1", "a2")}
+        assert sorted(hub.acks) == ["input-ack:a1:m1", "input-ack:a2:m1"]
+        for aid in visited:
+            assert hub.completions[aid]["text"] == "continued"
+            assert "capture" not in hub.completions[aid]
+        with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:
+            assert db.execute("SELECT count(*) FROM inputs WHERE phase='acked'").fetchone() == (2,)
+
+
 def settlement():
-    for scenario in refusal, recovery, concurrent_inputs, final_lease:
+    for scenario in refusal, recovery, concurrent_inputs, concurrent_settlement, final_lease:
         scenario()
         print("PASS", scenario.__name__, flush=True)

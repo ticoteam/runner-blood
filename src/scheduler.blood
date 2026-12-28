@@ -3,6 +3,7 @@ namespace runner
 // The lease and poll each own one request independent of event delivery.
 // Never block one turn's renewal on another turn's input response.
 priv fn renew_lease(port: u64, mut t: Turn, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
+    if t.settlement.handle.is_some() && !t.capturing { return }
     let action = runner.lifecycle.tick(mut t.lease, now)
     if t.lease.lost { return }
     if action == "renew" && t.renewal.handle.is_none() {
@@ -100,10 +101,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
         apply_batch(db, mut t, timer)?
         if t.queue.pending.len() < 1000 { worked = pump(db, mut t, mut scratch)? }
     }
-    if t.need_ack && now >= t.ack_at {
-        t.need_ack = !acknowledge(db, port, t.id)?
-        t.ack_at = now + 1000
-    }
+    confirm_inputs(db, port, mut t, now, mut scratch)?
     if !t.outcome.is_empty() && t.completion.is_empty() {
         abandon(mut t.polling)
         if t.voice.call.is_empty() {
@@ -134,25 +132,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
     if t.done { return true }
     if t.renewal.handle.is_none() && t.accepted == 0 && !t.need_ack && !t.completion.is_empty() && t.queue.pending.is_empty() && at >= t.retry {
-        // Capture is optional and never part of a durable receipt.
-        if t.capture.enabled {
-            let stream = capture_finish(t.capture)
-            t.capture = Capture {}
-            if !stream.is_empty() {
-                let id = t.id.clone()
-                let answer = request(port, "attempts/$id/capture", stream, "capture:$id")
-                if !success(answer) { std.sys.Stdio.eprintln("Stream capture for $id was refused") }
-            }
-        }
-        let result = deliver(db, port, t.id, t.completion)?
-        t.synced = result is .Accepted
-        t.done = !(result is .Retry)
-        if t.synced {
-            if t.voice.call.is_empty() && !ephemeral(t.attempt) { remember_context(db, t)? }
-            db.phase(t.id, "synced")?
-        }
-        t.retry = at + 1000000
-        worked = true
+        if settle_turn(db, port, mut t, at, mut scratch)? { worked = true }
     }
     worked
 }
@@ -162,6 +142,8 @@ priv fn clean(mut active: Vec<Turn>) needs { Local } {
         abandon(mut t.flight)
         abandon(mut t.polling)
         abandon(mut t.renewal)
+        abandon(mut t.settlement)
+        abandon(mut t.confirmation)
         close_child(mut t)
     }
 }
@@ -348,6 +330,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if active[i].done {
                 abandon(mut active[i].polling)
                 abandon(mut active[i].renewal)
+                abandon(mut active[i].settlement)
+                abandon(mut active[i].confirmation)
                 if !active[i].synced {
                     runner.lifecycle.end_attempt(mut pool.keeper, active[i].id)
                     retire(mut pool)

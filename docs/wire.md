@@ -17,4 +17,10 @@ On the trusted GitHub-hosted Ubuntu verification job, run `python3 tests/wire_co
 
 The process marker file contains only harness names and stage labels. CI diagnostics identify the scenario and failed schema rule without printing requests, replies or provider text. Process fixtures and SQLite state live in private temporary directories.
 
-The pin also declares the gated browser-command endpoint outside the core turn sequence. This test does not exercise that endpoint, released-server compatibility, or the meaning of arbitrary payload fields that the pin leaves open. Assignment, skill and input-poll replies are synthetic support routes. A successful run covers these scenarios only. See the [coverage ledger](reference.md) for revision-specific evidence.
+The pin also declares the gated browser-command endpoint outside the core turn sequence. The [browser peer](browser.md) exercises that endpoint separately. Released-server compatibility and the meaning of arbitrary payload fields that the pin leaves open remain unverified. Assignment, skill and input-poll replies are synthetic support routes. A successful run covers these scenarios only. See the [coverage ledger](reference.md) for revision-specific evidence.
+
+## Optional receipt fields
+
+A synthetic follower polls the loopback `runners/desired?kind=linux` endpoint (or `kind=mac`) when `synthetic.follow` is enabled. Successful replies supply accepted fields. Unavailable routes suppress the fields. The supported Codex quota case must include a typed usage limit, while the same failure on the older hub has only the legacy limited flag. A successful fallback cannot inherit the first provider's failure. The timing assertions check claim, admission, finish and gated warm state. When enabled, the CPU and memory readings are injected by the fixture. Running turn count and timestamps come from the runner. The saved completion remains the authority for retries.
+
+The runner does not collect host-wide process data. The load fixture and the feature poll are distinct from the simulated updater state transitions. Model call counts and transcript sizes are not yet established for every host.

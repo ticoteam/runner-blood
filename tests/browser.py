@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
+import time
 
 from integration import RUNNER, fixture
 from wire_contract import Contract, rejected
@@ -75,7 +76,7 @@ def relay(contract):
                 beats.append(data)
             if path == POLL:
                 require(not data and not key, "poll carried a request body or key")
-                polls.append(path)
+                polls.append(time.monotonic())
                 if len(polls) == 1:
                     require(completed.wait(8), "poll blocked ordinary work")
                     return 200, {"commands": batch}
@@ -106,7 +107,8 @@ def relay(contract):
 
         hub.handle = handle
         run_peer(hub, True, 4000)
-        require(hub.completions and len(polls) == 2, "ordinary work or empty poll cooldown")
+        require(hub.completions and len(polls) >= 2, "ordinary work or polling stopped")
+        require(all(b - a >= 4.9 for a, b in zip(polls[1:], polls[2:])), "fast empty poll cooldown")
         require(beats and all("browser_v1" in b["capabilities"] for b in beats), "browser capability")
         require(any(b["readiness"].get("browser") == {"chrome": True, "open": 2, "version": "fixture"}
                     for b in beats), "two active synthetic profiles")
