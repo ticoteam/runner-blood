@@ -1,0 +1,73 @@
+name: Paired adaptive HTTP validation
+on:
+  push:
+    branches: [mchusma/runner-blood]
+    paths: ['.github/workflows/variance.yml']
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-blood'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          ref: 6371cfb49b7f4755d9dc6cd20691664e07a4c692
+          path: A
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          ref: 726408a623965097a4884fe37eba0183d83b85df
+          path: B
+      - name: Shared compiler and worker details
+        working-directory: B
+        run: |
+          mkdir "$RUNNER_TEMP/paired"
+          {
+            awk -F ': ' '/^model name/ {print $2;exit}' /proc/cpuinfo
+            uname -m
+            nproc
+            grep MemTotal /proc/meminfo
+          } | tee "$RUNNER_TEMP/paired/worker.txt"
+          python3 ci/meter.py setup bash ci/bootstrap.sh
+      - name: Build and measure both revisions on this worker
+        shell: bash
+        env:
+          WORKER: ${{ matrix.worker }}
+        run: |
+          set -eu -o pipefail
+          dir="$RUNNER_TEMP/paired"
+          order="A B"
+          if (( WORKER % 2 == 0 )); then order="B A"; fi
+          echo "$order" >> "$dir/worker.txt"
+          for variant in $order; do
+            (cd "$variant"
+              export GITHUB_SHA="$(git rev-parse HEAD)"
+              export BLOOD_CACHE_DIR="$RUNNER_TEMP/cache-$variant"
+              python3 ci/meter.py optimized blood build --release runner.main -o "$RUNNER_TEMP/$variant"
+            )
+          done
+          failed=0
+          for turns in 30 1; do
+            for variant in $order; do
+              (cd "$variant"
+                export GITHUB_SHA="$(git rev-parse HEAD)"
+                python3 tests/http_benchmark.py "$RUNNER_TEMP/$variant" --turns "$turns" --rounds 5 --policy adaptive |
+                  tee "$dir/$variant-$turns.jsonl"
+              ) || failed=1
+            done
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: "!cancelled()"
+        with:
+          name: worker-${{ matrix.worker }}
+          path: |
+            ${{ runner.temp }}/paired/
+            ${{ runner.temp }}/resources.jsonl
+          if-no-files-found: error
