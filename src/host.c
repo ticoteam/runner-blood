@@ -289,7 +289,10 @@ void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, s
                          && !memcmp(path + pn - 7, "/report", 7);
     static const char desired[] = "runners/desired?";
     int discovery = pn >= sizeof desired - 1 && !memcmp(path, desired, sizeof desired - 1);
-    size_t limit = browser_poll || discovery || (pn >= 7 && !memcmp(path + pn - 7, "/inputs", 7)) ? 2000000 : 65536;
+    /* One 25 MB binary upload requires over 33 MB of base64 plus JSON.
+     * Only the single browser poll may carry a response of this size. */
+    size_t limit = browser_poll ? 36000000 :
+        (discovery || (pn >= 7 && !memcmp(path + pn - 7, "/inputs", 7)) ? 2000000 : 65536);
     struct transfer *t = prepare(port, path, pn, body, bn, key, kn, limit);
     if (!t) return NULL;
     if ((browser_poll || browser_report || browser_file(path, pn)) &&
@@ -537,6 +540,17 @@ int32_t dev_disarm(struct transfer *t) {
     if (early) t->result = 0;
     pthread_mutex_unlock(&timer_lock);
     return early;
+}
+
+/* Poll the browser command request without allocating a second maximum
+ * sized buffer. UINT64_MAX means pending, zero failed, n+1 completed. */
+uint64_t dev_poll_size(struct transfer *t) {
+    uint64_t state = perform(t);
+    return state == 1 ? t->reply.n + 1 : state;
+}
+
+uint64_t dev_copy_reply(struct transfer *t, uint8_t *out, size_t cap) {
+    return collect(t, out, cap);
 }
 
 uint64_t dev_progress(struct transfer *t, uint8_t *out, size_t cap) {

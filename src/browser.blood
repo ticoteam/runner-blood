@@ -399,6 +399,21 @@ priv fn browser_http(mut f: Flight, port: u64, path: str, body: str, key: str, n
     .Some(decode_reply(packed, scratch))
 }
 
+priv fn browser_commands(mut f: Flight, port: u64, now: u64) -> Option<Reply> needs { Local } {
+    if f.handle.is_none() {
+        f.started = now
+        f.handle = Local.submit(port, "runner-browser-commands?wait=25", "", "")
+    }
+    let .Some(handle) = f.handle else { return .Some(Reply {}) }
+    let size = Local.poll_size(handle)
+    if size == std.u64.MAX { return .None }
+    defer abandon(mut f)
+    if size == 0 || size > 36000001 { return .Some(Reply {}) }
+    let bytes = std.bytes.Bytes.zeroed(size)
+    let packed = Local.copy_reply(handle, mut bytes.slice_mut(0, size))
+    .Some(decode_reply(packed, bytes))
+}
+
 priv fn browser_received(mut h: BrowserHost, answer: Reply, now: u64) {
     if answer.status == 404 { h.poll_at = now + 300000; return }
     let commands = field(answer.body, "commands")
@@ -486,7 +501,7 @@ priv fn browser_tick(mut h: BrowserHost, port: u64, now: u64, mut scratch: std.b
     if h.chrome {
         browser_expire(mut h, now)
         if now >= h.poll_at && h.queue.len() < 64 {
-            let response = browser_http(mut h.poll, port, "runner-browser-commands?wait=25", "", "", now, mut scratch)
+            let response = browser_commands(mut h.poll, port, now)
             if response is .Some(answer) { browser_received(mut h, answer, now) }
         }
         browser_reports(mut h, port, now, mut scratch)

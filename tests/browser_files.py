@@ -137,6 +137,17 @@ def uploads(s):
     s.step(p, "cleared", "read", ['[e1] file "Attachment"'])
 
 
+def upload_boundary(s, length):
+    p = "edge"
+    s.start(p)
+    content = (bytes(range(256)) * (length // 256 + 1))[:length]
+    fits = length == 25_000_000
+    s.step(p, "file", "upload", FORM if fits else "too_large", ref="e1",
+           file=dict(name="edge.bin", data=pack(content)))
+    s.step(p, "click", "click", ref=ECHO)
+    s.step(p, "echo", "download", Saved("edge.bin", content) if fits else "no_download")
+
+
 def sending(s):
     p = "send"
     s.start(p)
@@ -283,4 +294,7 @@ def scenarios(*builders):
 if __name__ == "__main__":
     waits(*scenarios(downloads, partial, sending))
     scenarios(uploads, pictures)
+    for length in (25_000_000, 25_000_001):
+        scenarios(lambda s: upload_boundary(s, length))
+        print("PASS managed upload boundary bytes", length, flush=True)
     print("Synthetic downloads, partial files, uploads, pictures, retries and refusals passed.")
