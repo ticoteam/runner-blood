@@ -210,6 +210,23 @@ def registration():
         interrupt.extend([429, 503])
         assert invoke(root, "add", None)["checkout_state"] == "ready"
         assert not interrupt and len(set(patch_keys[-3:])) == 1
+        # Simulate a stop just after acknowledging setup_running. There is no
+        # proof that the setup executable ever finished. Only an explicit
+        # setup request can start another execution.
+        record = select("t15", "tico/ambiguous", "link-0015")
+        stalled = "setup_running"
+        interrupt.append(422)
+        invoke(root, "add", None, refused=True)
+        record.update(patches[-1])
+        marker = root / "tasks/.checkout-state/t15/fixture__project.json"
+        proof = json.loads(marker.read_text())
+        assert proof["checkout_state"] == "setup_running"
+        proof.update(pending_from="", pending_for="")
+        marker.write_text(json.dumps(proof))
+        invoke(root, "add", None, refused=True)
+        assert not (root / "tasks/t15/setup-ran").exists()
+        retried = invoke(root, "setup", None)
+        assert retried["setup_runs"] == 2 and retried["checkout_state"] == "ready"
 
 
 def reporting():

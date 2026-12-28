@@ -46,6 +46,14 @@ def task(integration, claim, harness, label, objective):
                "task": {"id": "release-task", "goal": {"goal_id": GOAL["id"], "objective": objective}}}
     with integration.fixture(["release request"], mode="resume") as hub:
         claim(hub, harness, {"a1": attempt})
+        previous = hub.handle
+
+        def handle(path, data, key):
+            if path == "attempts/a1/goal":
+                return 200, {"goal": attempt["chat_goal"]}
+            return previous(path, data, key)
+
+        hub.handle = handle
         integration.run(hub)
         assert list(hub.completions) == ["a1"]
         result = hub.completions["a1"]
@@ -69,6 +77,30 @@ def task(integration, claim, harness, label, objective):
             assert goals[1]["note"] == "pending" and goals[2]["note"] == "Waiting on: review"
 
 
+def controlled(integration, claim, codes, outcome):
+    attempt = {"chat_goal": GOAL, "run_header": "poll-goal-task",
+               "task": {"id": "goal-task", "goal": {"goal_id": GOAL["id"]}}}
+    with integration.fixture(["wait for revision"], mode="resume") as hub:
+        claim(hub, "codex", {"a1": attempt})
+        previous = hub.handle
+        checks = []
+
+        def handle(path, data, key):
+            if path == "attempts/a1/goal":
+                assert not data and not key
+                code = codes[len(checks)]
+                checks.append(code)
+                return code, {"goal": {**GOAL, "updated_at": "superseded"}}
+            assert path != "attempts/a1/inputs"
+            return previous(path, data, key)
+
+        hub.handle = handle
+        integration.run(hub)
+        assert checks == codes and hub.completions["a1"]["outcome"] == outcome
+        assert stages(hub) == ["spawn", "new", GOAL["objective"], "poll"]
+        assert [goal["status"] for goal in records(hub)] == ["active"]
+
+
 def exercise(integration, claim):
     control(integration, claim, 200, GOAL, "current")
     for stale in (None, {**GOAL, "id": "unrelated"}, {**GOAL, "updated_at": "revision-2"}):
@@ -78,4 +110,7 @@ def exercise(integration, claim):
     task(integration, claim, "codex", "managed", "managed-goal")
     task(integration, claim, "codex", "legacy", "legacy-goal")
     task(integration, claim, "claude-code", "claude", GOAL["objective"])
+    controlled(integration, claim, [503, 200], "completed")
+    controlled(integration, claim, [503, 503, 503], "failed")
+    controlled(integration, claim, [403], "failed")
     print("PASS goal scope, Codex continuation and refusal, Claude queued prompt and waiting decision", flush=True)

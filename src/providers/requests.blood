@@ -83,7 +83,7 @@ priv fn goal_update(mut s: Session, mut b: Batch, goal: std.json.Value) {
     }
 }
 
-priv fn claude_goal(s: Session, mut b: Batch, m: std.json.Value) -> bool {
+priv fn claude_goal(mut s: Session, mut b: Batch, m: std.json.Value) -> bool {
     let detail = value(m, "attachment")
     if !detail.is_object() { detail = m.clone() }
     if field(detail, "type") != "goal_status" { return false }
@@ -97,6 +97,7 @@ priv fn claude_goal(s: Session, mut b: Batch, m: std.json.Value) -> bool {
         let waiting = fallback(waiting_on(s.state.reply), waiting_on(note))
         if !waiting.is_empty() { status = "paused"; note = waiting }
     }
+    s.state.active_goal = s.goal_run && status == "active"
     let objective = clean_objective(value(detail, "condition")).encode()
     let fields = ",\"status\":${q(status)},\"note\":${q(note)},\"objective\":$objective"
     if status == "active" && value(detail, "sentinel").is_null() {

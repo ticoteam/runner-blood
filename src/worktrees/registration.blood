@@ -87,7 +87,12 @@ priv fn transition(action: str, name: str, lane: str, registration: str, branch:
         if link.link_id != "$lane/$key" || link.registered != registration || link.task_id != lane ||
             link.repo != name || link.path != path || link.branch != branch || link.expected_base != base ||
             link.granted || link.session || (link.state != "present" && link.state != "pending") ||
-            !object_id(link.checkout_target) { fail Refusal { detail: "changed registration" } }
+            !object_id(link.checkout_target) || link.expected_head != link.checkout_target {
+            fail Refusal { detail: "changed registration" }
+        }
+        let stages: Vec<str> = ["initializing", "checkout_ready", "setup_running", "setup_failed", "ready"]
+        if !stages.contains(link.checkout_state) || (link.checkout_state == "ready") != (link.state == "present") ||
+            link.setup_pending == (link.checkout_state == "ready") { fail Refusal { detail: "invalid registration proof" } }
         if !link.pending_for.is_empty() {
             if link.pending_for != binding || (phase != link.pending_from && phase != link.checkout_state) {
                 fail Refusal { detail: "different worktree update pending" }
@@ -139,7 +144,8 @@ priv fn transition(action: str, name: str, lane: str, registration: str, branch:
         verify(base, path, mut link)?
         link.checkout_state = "checkout_ready"
         save(marker, link)?
-    } else if phase == "checkout_ready" || (phase == "setup_failed" && action == "setup") {
+    } else if phase == "checkout_ready" || (action == "setup" &&
+        (phase == "setup_failed" || (phase == "setup_running" && !advancing))) {
         verify(base, path, mut link)?
         begin_setup(marker, mut link)?
     } else if phase == "setup_running" && advancing {

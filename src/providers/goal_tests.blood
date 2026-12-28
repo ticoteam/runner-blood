@@ -1,0 +1,29 @@
+namespace runner.providers
+
+test "A missing goal continuation times out and duplicate completions cannot extend it" {
+    let s = Session { active: true, harness: "codex", goal_run: true, thread_id: "th", turn_id: "first" }
+    s.state.active_goal = true
+    let line = r#"{"method":"turn/completed","params":{"threadId":"th","turn":{"id":"first","status":"completed"}}}"#
+    let _ = receive(mut s, line)
+    assert s.active && s.state.awaiting_goal && s.deadline == 30000
+    let _ = tick(mut s, 29999)
+    let _ = receive(mut s, line)
+    assert !steer(mut s, "other").accepted
+    let batch = tick(mut s, 30000)
+    assert batch.terminate && !s.active && batch.events[0].contains("turn_failed")
+}
+
+test "Only a matching goal turn can resume and its old deadline cannot stop it" {
+    let s = Session { active: true, harness: "codex", goal_run: true, thread_id: "th", turn_id: "first" }
+    s.state.active_goal = true
+    let _ = receive(mut s, r#"{"method":"turn/completed","params":{"threadId":"th","turn":{"id":"first"}}}"#)
+    let _ = receive(mut s, r#"{"method":"turn/started","params":{"threadId":"other","turn":{"id":"second"}}}"#)
+    assert s.state.awaiting_goal
+    let _ = receive(mut s, r#"{"method":"turn/started","params":{"threadId":"th","turn":{"id":"second"}}}"#)
+    assert !s.state.awaiting_goal && s.turn_id == "second" && s.state.goal_steps == 1
+    let _ = tick(mut s, 30000)
+    assert s.active && s.deadline == 0
+    let _ = receive(mut s, r#"{"method":"turn/completed","params":{"threadId":"th","turn":{"id":"second"}}}"#)
+    let batch = receive(mut s, r#"{"method":"thread/goal/cleared","params":{"threadId":"th"}}"#)
+    assert !s.active && batch.events.len() == 2 && batch.events[1].contains("turn_completed")
+}

@@ -63,6 +63,8 @@ def context_turns():
         original = hub.handle
 
         def handle(path, data, key):
+            if path.endswith("/goal"):
+                return 200, {"goal": {"id": "g", "updated_at": "v2" if path == "attempts/a3/goal" else "v1"}}
             if path == "runners/assignments":
                 return 200, [{"bot": "fixture", "runner_id": "test", "config": {"harness": "codex"}}]
             if path == "jobs/claim":

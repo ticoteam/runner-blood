@@ -183,8 +183,10 @@ priv fn complete(mut s: Session, mut b: Batch, status: str, extra: str) {
         return
     }
     if s.harness == "codex" && s.state.active_goal && status == "completed" && !s.interrupted && !s.compacting {
-        s.state.awaiting_goal = true
-        s.deadline = 0
+        if !s.state.awaiting_goal {
+            s.state.awaiting_goal = true
+            s.deadline = s.now_ms + 30000
+        }
         return
     }
     if status == "completed" && s.harness != "codex" && !s.compacting {

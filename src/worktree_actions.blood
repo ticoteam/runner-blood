@@ -48,11 +48,11 @@ priv fn worktree_op(row: std.json.Value, action: std.json.Value) -> str {
 
 priv fn demoted_checkout(row: std.json.Value, detail: std.json.Value) -> bool {
     let phase = field(detail, "checkout_state")
-    if string(row, "state") != "pending" || (!phase.is_null() && phase != "unverified") ||
+    if string(row, "state") != "pending" || (!phase.is_null() && phase != .Str("unverified")) ||
         string(row, "branch").is_empty() || string(row, "branch") != string(detail, "current_branch") { return false }
     for key in ["expected_head", "checkout_target", "expected_base"] {
         let v = field(detail, key)
-        if !v.is_null() && v != "" { return false }
+        if !v.is_null() && v != .Str("") { return false }
     }
     let last = string(detail, "last_commit")
     if last.len() != 40 { return false }
@@ -68,8 +68,8 @@ priv fn observed_checkout(row: std.json.Value, name: str, task: str) -> std.json
     if detail is .Str(text) { detail = json(text) }
     let phase = field(detail, "checkout_state")
     let state = string(row, "state")
-    let recorded = phase == "legacy_present" && (state == "present" || state == "unknown")
-    let candidate = ((phase.is_null() || phase == "") && state == "present") || demoted_checkout(row, detail)
+    let recorded = phase == .Str("legacy_present") && (state == "present" || state == "unknown")
+    let candidate = ((phase.is_null() || phase == .Str("")) && state == "present") || demoted_checkout(row, detail)
     let setup = field(detail, "setup_pending")
     if (detail.is_object() || field(row, "detail_json").is_null()) && (recorded || candidate) &&
         (setup.is_null() || setup is .Bool(false)) {
@@ -282,10 +282,11 @@ priv fn worktree_cli(action: str, repo: str, task: str) -> str
         (action == "attach" && branch != attached) { return refused }
     let data = if action == "setup" { field(record, "detail") } else { record.clone() }
     let phase = empty_or(string(data, "checkout_state"), "queued")
-    let resume = action == "add" && (phase == "initializing" || phase == "checkout_ready" || phase == "setup_running")
+    let resume = action == "add" && (phase == "initializing" || phase == "checkout_ready" ||
+        phase == "setup_running" || phase == "setup_failed")
     if (action == "setup" && phase != "setup_failed" && phase != "setup_running" && phase != "ready") ||
         (action != "setup" && phase != "queued" && phase != "ready" && !resume) { return refused }
-    if phase == "ready" || phase == "setup_failed" {
+    if phase == "ready" || phase == "setup_failed" || phase == "checkout_ready" || phase == "setup_running" {
         let proof = json(runner.worktrees.inspection(name, lane))
         if string(proof, "branch") != branch { return refused }
         if phase == "ready" && string(proof, "checkout_state") != phase { return refused }
