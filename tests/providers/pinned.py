@@ -99,6 +99,7 @@ def compare(binary, reference, host, name, stats):
         return False
     inputs = 0
     writes, offsets, controls = [], [], []
+    processes, process = [], 0
     uuids, echoes = set(), set()
     for row in stream:
         kind = row["dir"]
@@ -110,11 +111,14 @@ def compare(binary, reference, host, name, stats):
         elif kind == "out":
             writes.append(frame(host, item))
             offsets.append(inputs)
+            processes.append(process)
             if item.get("type") == "user":
                 uuids.add(item.get("uuid"))
         elif kind in ("close", "signal"):
             controls.append((row.get("signal", "close"), inputs))
-        elif kind not in ("spawn", "exit"):
+        elif kind == "spawn":
+            process += 1
+        elif kind != "exit":
             return False
     stats.update(inputs=inputs, frames=len(writes), turns=len(spec["turns"]),
                  events=sum(map(len, expected["turns"])), after=len(expected["after"]), controls=len(controls))
@@ -156,11 +160,19 @@ def compare(binary, reference, host, name, stats):
                  produced_after=len(actual["after"]), produced_controls=len(actual["controls"]))
     stats.update(contract)
     stats.update(scheduling)
-    stats["strict_failures"] = int(any(contract.values()) or any(scheduling.values()))
+    # A stdin read may consume an already queued write. It cannot consume one
+    # from a different child, after its pipe closed or beyond the next read.
+    causal = {
+        "blocked_reads": scheduling["later_writes"] + abs(len(offsets)-len(actual["offsets"])),
+        "process_diff": difference(processes, actual["processes"]),
+        "writes_after_close": actual["writes_after_close"],
+    }
+    stats.update(causal)
+    stats["strict_failures"] = int(any(contract.values()) or any(scheduling.values()) or any(causal.values()))
     if contract["event_diff"] or contract["after_diff"]:
         mismatch_counts([e for turn in events for e in turn] + expected["after"],
                         [e for turn in turns for e in turn] + actual["after"], stats)
-    return not any(contract.values())
+    return not any(contract.values()) and not any(causal.values())
 
 
 def main():

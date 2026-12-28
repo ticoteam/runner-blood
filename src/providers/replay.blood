@@ -6,6 +6,10 @@ priv struct Recorder {
     priv current: Vec<std.json.Value> = [],
     priv frames: Vec<std.json.Value> = [],
     priv frame_offsets: Vec<u64> = [],
+    priv frame_processes: Vec<u64> = [],
+    priv process: u64 = 0,
+    priv closed: bool = false,
+    priv writes_after_close: u64 = 0,
     priv inputs: u64 = 0,
     priv controls: Vec<str> = [],
     priv control_offsets: Vec<u64> = [],
@@ -61,8 +65,11 @@ priv fn collect_frames(mut record_log: Recorder, s: Session, b: Batch) {
         if claude(s) && field(frame, "type") == "user" { record_log.generated.push(field(frame, "uuid")) }
         record_log.frames.push(normalize(s, frame, true, ""))
         record_log.frame_offsets.push(record_log.inputs)
+        record_log.frame_processes.push(record_log.process)
+        if record_log.closed { record_log.writes_after_close += 1 }
     }
     if b.close {
+        record_log.closed = true
         record_log.closes += 1
         record_log.controls.push("close")
         record_log.control_offsets.push(record_log.inputs)
@@ -153,6 +160,10 @@ pub fn replay(input: str, transcript: str) -> str {
             index += 1
             s.turn_id = if s.harness == "codex" { "" } else { "<runner>" }
             s.warm = direction != "spawn"
+            if !s.warm {
+                log.process += 1
+                log.closed = false
+            }
             // Replaying a fresh CLI provides no transcript cost-state. Only
             // successive results on the same pipe can share its running total.
             if claude(s) && !s.warm { s.previous_usage = .Null }
@@ -191,6 +202,7 @@ pub fn replay(input: str, transcript: str) -> str {
     }
     if s.active || log.turns.len() != turns.len() || log.next < log.actions.len() { return "" }
     let controls = "\"controls\":${std.json.encode(log.controls)},\"control_offsets\":${std.json.encode(log.control_offsets)}"
+    controls.push(",\"processes\":${std.json.encode(log.frame_processes)},\"writes_after_close\":${log.writes_after_close}")
     "{\"turns\":${std.json.encode(log.turns)},\"after\":${std.json.encode(log.current)},\"frames\":${std.json.encode(log.frames)},\"offsets\":${std.json.encode(log.frame_offsets)},\"closes\":${log.closes},\"signals\":${log.signals},\"echo_by_order\":${s.echo_by_order},$controls}"
 }
 

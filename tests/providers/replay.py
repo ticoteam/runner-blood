@@ -51,16 +51,22 @@ def check(harness, rows, expected, *, actions=None, prompts=("question",), close
     assert output["frames"] == expected_frames, (harness, "frames", output["frames"])
     if strict:
         boundaries = []
+        processes = []
+        process = 0
         controls = []
         seen = 0
         for row in rows:
+            if row["dir"] == "spawn":
+                process += 1
             if row["dir"] in ("in", "tick"):
                 seen += 1
             if row["dir"] == "out":
                 boundaries.append(seen)
+                processes.append(process)
             if row["dir"] in ("close", "signal"):
                 controls.append((row.get("signal", "close"), seen))
         assert output["offsets"] == boundaries, (harness, "order", output["offsets"])
+        assert output["processes"] == processes and output["writes_after_close"] == 0
         if controls:
             assert list(zip(output["controls"], output["control_offsets"], strict=True)) == controls, (harness, "controls")
         if harness == "claude":
