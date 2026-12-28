@@ -34,6 +34,13 @@ pub fn steer_input(mut s: Session, id: str, text: str) -> Batch {
 }
 
 pub fn interrupt(mut s: Session) -> Batch {
+    if s.state.pausing_goal || s.state.clearing_goal {
+        s.state.pausing_goal = false
+        s.state.clearing_goal = false
+        let stopped = Batch { terminate: true }
+        complete(mut s, mut stopped, "interrupted", "")
+        return stopped
+    }
     if !s.active || s.interrupted { return Batch { accepted: false } }
     let b = Batch {}
     s.interrupted = true
@@ -66,6 +73,15 @@ pub fn tick(mut s: Session, now_ms: u64) -> Batch {
     s.now_ms = now_ms
     let b = Batch {}
     if !s.active { return b }
+    if s.state.pausing_goal && now_ms >= s.deadline {
+        clear_stuck_goal(mut s, mut b)
+        return b
+    }
+    if s.state.clearing_goal && now_ms >= s.deadline {
+        b.terminate = true
+        finish_goal_pause(mut s, mut b, true)
+        return b
+    }
     if !s.interrupted && s.state.compact_until != 0 && now_ms >= s.state.compact_until {
         b.terminate = true
         failure(mut s, mut b, "Compaction did not finish in time", "")
@@ -103,6 +119,10 @@ pub fn tick(mut s: Session, now_ms: u64) -> Batch {
 pub fn exited(mut s: Session, code: i64, stderr: str) -> Batch {
     let b = Batch {}
     s.warm = false
+    if s.state.pausing_goal || s.state.clearing_goal {
+        finish_goal_pause(mut s, mut b, true)
+        return b
+    }
     if s.active {
         if !s.state.settlement.status.is_empty() {
             finish_settlement(mut s, mut b, false)

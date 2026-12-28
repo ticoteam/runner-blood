@@ -404,6 +404,30 @@ def action_backoff():
         archived = invoke(hub.root, "add", "archived")
         live = hub.root / current["path"]
         (live / "draft").write_text("preserved")
+        base = hub.root / current["expected_base"]
+        nearby = live.parent
+        clean, dirty, ahead, ignored = (nearby / f"suite-{n}" for n in range(1, 5))
+        for extra in (clean, dirty, ahead, ignored):
+            git(base, "worktree", "add", "--detach", str(extra), "main")
+        (dirty / "draft").write_text("unsaved")
+        git(ahead, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "--allow-empty", "-qm", "unpublished")
+        (base / ".git/info").mkdir(exist_ok=True)
+        (base / ".git/info/exclude").write_text("notes-only\n")
+        (ignored / "notes-only").write_text("ignored draft")
+        venv = nearby / "venv"
+        target = nearby / "validation/target"
+        pytest = nearby / "tmp-pytest"
+        outside = hub.root / "work/venv"
+        for folder in (venv, target, pytest / "test_a0", dirty / "node_modules", nearby / "logs",
+                       outside, nearby / ".left-behind/node_modules", nearby / "special"):
+            folder.mkdir(parents=True)
+        (venv / "pyvenv.cfg").write_text("synthetic")
+        (outside / "pyvenv.cfg").write_text("synthetic")
+        (target / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+        (nearby / "logs/run.log").write_text("kept")
+        (nearby / "linked-venv").symlink_to(venv)
+        os.mkfifo(nearby / "special/CACHEDIR.TAG")
         parked = hub.root / "retired/current/fixture__project"
         invoke(hub.root, "cleanup", "archived")
         occupied = hub.root / archived["path"]
@@ -487,6 +511,16 @@ def action_backoff():
         hub.stream = stream
         run(hub)
         assert stage == 7 and not occupied.exists()
+        for gone in (venv, target, pytest, dirty / "node_modules", clean):
+            assert not gone.exists()
+        assert (nearby / "logs/run.log").read_text() == "kept"
+        assert (dirty / "draft").read_text() == "unsaved"
+        assert (ignored / "notes-only").read_text() == "ignored draft"
+        assert git(ahead, "log", "-1", "--format=%s") == "unpublished"
+        assert target.parent.is_dir() and (nearby / "linked-venv").is_symlink()
+        assert outside.is_dir() and (nearby / ".left-behind/node_modules").is_dir()
+        assert (nearby / "special/CACHEDIR.TAG").is_fifo()
+        assert len(list((hub.root / "retired/current").glob(".scratch-*/suite-1/fixture.txt"))) == 1
 
 
 def add_and_restore(root):

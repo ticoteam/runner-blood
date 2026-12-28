@@ -61,6 +61,17 @@ def task(integration, claim, harness, label, objective):
         assert result["outcome"] == ("failed" if label == "managed" else "completed")
         if label == "managed":
             assert stages(hub) == ["spawn", "new", objective, "declined"]
+            assert [row["status"] for row in goals] == ["active", "stopped"]
+        elif label.endswith("-cap"):
+            if harness == "codex":
+                assert stages(hub) == ["spawn", "new", objective, "task", "interrupt", "pause", "clear"]
+                reason = "Goal paused after 100 tries without progress: last answer"
+            else:
+                assert stages(hub) == ["spawn", "goal-command", "task", "interrupt", "clear"]
+                reason = "Goal paused after 30 tries without progress: pending 29"
+            assert goals[-1]["status"] == "paused" and goals[-1]["note"] == reason
+            assert result["text"] == f"last answer\n\n{reason}"
+            assert all("clear echo" not in str(row) for row in hub.events["a1"].values())
         elif label == "legacy":
             assert stages(hub) == ["spawn", "new", objective, "prompt-only"]
             assert not goals and result["text"] == "prompt-only"
@@ -110,6 +121,8 @@ def exercise(integration, claim):
     task(integration, claim, "codex", "managed", "managed-goal")
     task(integration, claim, "codex", "legacy", "legacy-goal")
     task(integration, claim, "claude-code", "claude", GOAL["objective"])
+    task(integration, claim, "codex", "codex-cap", GOAL["objective"])
+    task(integration, claim, "claude-code", "claude-cap", GOAL["objective"])
     controlled(integration, claim, [503, 200], "completed")
     controlled(integration, claim, [503, 503, 503], "failed")
     controlled(integration, claim, [403], "failed")

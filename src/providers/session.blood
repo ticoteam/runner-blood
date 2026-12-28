@@ -27,6 +27,7 @@ pub struct Session {
     pub session_detail: str = "",
     pub goal_run: bool = false,
     pub goal_refused: bool = false,
+    pub goal_start: u64 = 0,
     pub began_resumed: bool = false,
     pub confirmed: bool = false,
     pub context_tokens: u64 = 0,
@@ -86,6 +87,9 @@ pub struct TurnState {
     pub awaiting_goal: bool = false,
     pub goal_records: Vec<str> = [],
     pub goal_steps: u64 = 0,
+    pub pausing_goal: bool = false,
+    pub clearing_goal: bool = false,
+    pub pause_note: str = "",
     pub objective: str = "",
     pub reply: str = "",
     pub message_id: str = "",
@@ -178,6 +182,8 @@ priv fn end(mut s: Session, mut b: Batch) {
 
 priv fn complete(mut s: Session, mut b: Batch, status: str, extra: str) {
     if !s.active { return }
+    if s.state.pausing_goal { clear_stuck_goal(mut s, mut b); return }
+    if s.state.clearing_goal { finish_goal_pause(mut s, mut b, false); return }
     if status == "completed" && !s.interrupted && s.state.after_compact.is_some() {
         s.state.compact_ready = true
         return
@@ -330,6 +336,7 @@ pub fn start_goal(mut s: Session, prompt: str, action: str, objective: str) -> B
     s.active = true
     s.state = TurnState { resumed: !s.session_id.is_empty() }
     s.state.active_goal = s.goal_run && action != "pause" && action != "clear"
+    s.state.goal_steps = s.goal_start
     s.began_resumed = s.state.resumed
     s.compacted_before = false
     s.reopen_prompt = .None
@@ -384,6 +391,11 @@ pub fn receive(mut s: Session, line: str) -> Batch {
     }
     let m = std.json.Value.parse(line) ?? .Null
     if !m.is_object() { return b }
+    if s.state.clearing_goal {
+        if s.harness == "codex" && field(m, "method").is_empty() { codex_response(mut s, mut b, m) }
+        else if claude(s) && field(m, "type") == "result" { finish_goal_pause(mut s, mut b, flag(m, "is_error")) }
+        return b
+    }
     if s.resident && claude(s) && !claude_attributed(mut s, mut b, m) { return b }
     input_receipt(mut s, mut b, m)
     if s.harness == "codex" { codex_frame(mut s, mut b, m) }

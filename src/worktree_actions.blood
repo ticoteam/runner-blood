@@ -172,6 +172,16 @@ priv fn worktree_actions(mut b: Bridge, actions: Vec<std.json.Value>, stamp: boo
         let action = queued.lookup(id) ?? .Null
         let previous = b.worktree_retry.lookup(id) ?? WorktreeRetry {}
         let report = json(action_report(b, row, action, mut previous))
+        if b.tasks.is_empty() && string(report, "state") == "removed" && worktree_op(row, action) == "cleanup" &&
+            !flag(action, "release") && previous.problem.is_empty() {
+            let task = string(row, "task_id")
+            let shared = false
+            for other in links {
+                if string(other, "id") != id && string(other, "state") != "removed" &&
+                    string(other, "path").starts_with("tasks/$task/") { shared = true; break }
+            }
+            if !shared { runner.worktrees.finish_scratch(string(row, "repo"), task) }
+        }
         if !previous.problem.is_empty() || !previous.generation.is_empty() { retained.insert(id.clone(), previous) }
         let updated = field(row, "updated")
         if stamp && updated.is_str() && string(row, "updated").len() <= 40 {

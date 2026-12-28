@@ -36,6 +36,7 @@ priv fn inputs(db: runner.storage.Db, port: u64, mut t: Turn, mut scratch: std.b
     if !success(answer) { return }
     if flag(answer.body, "stop") { runner.lifecycle.interrupt(mut t.lease, "Stopped"); return }
     for message in rows(field(answer.body, "messages")) {
+        if string(message, "from_actor").starts_with("human:") { t.provider.state.goal_steps = 0 }
         let mid = string(message, "id")
         if !identifier(mid) { continue }
         let phase = db.input_phase(id, mid, .None)? ?? ""
@@ -120,6 +121,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             record_events(db, mut t, [notice], now_us())?
             t.outcome = "interrupted"
         }
+        settle_goal(db, mut t)?
         let text = if t.yielded { "\"\"" } else { std.json.encode(empty_or(t.text, t.deltas)) }
         let input_count = t.spent_in + t.provider.state.usage.input
         let output_count = t.spent_out + t.provider.state.usage.output
@@ -200,6 +202,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let feed = Feed {}
     defer disconnect(mut feed)
     let pool = Pool {}
+    let goal_counts: Map<str, u64> = []
     defer close_pool(mut pool)
     let active: Vec<Turn> = []
     defer clean(mut active)
@@ -330,6 +333,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 if !duplicate && !db.seen(id)? {
                     idle_claims = 0
                     let turn = claim_turn(db, attempt, negotiation.replay)?
+                    load_goal_count(goal_counts, mut turn)
                     if retry_delay is .Some(us) { turn.queue.retry_delay_us = us }
                     turn.secure = string(config, "url").starts_with("https://")
                     active.push(move turn)
@@ -352,6 +356,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if merge_windows(mut windows, mut active[i].windows) { beat_at = 0 }
             if waiting && active[i].admitted { running += 1 }
             if active[i].done {
+                save_goal_count(mut goal_counts, active[i])
                 abandon(mut active[i].polling)
                 abandon(mut active[i].renewal)
                 abandon(mut active[i].settlement)

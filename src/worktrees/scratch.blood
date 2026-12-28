@@ -1,0 +1,118 @@
+namespace runner.worktrees
+
+// Keep archives out of tasks. A marker must be a small, unlinked regular
+// file. In particular, a FIFO named CACHEDIR.TAG must never block a turn.
+priv fn cache_folder(path: str, name: str) -> bool needs { std.sys.Fs } {
+    let lower = lowercase_name(name)
+    if lower == "node_modules" || lower.starts_with("pytest-of-") ||
+        (lower.starts_with("tmp") && lower.contains("pytest")) { return true }
+    if (try std.sys.Fs.lstat("$path/pyvenv.cfg")) is .Ok(meta) {
+        if meta.kind == .File && meta.nlink == 1 && meta.len <= 1048576 { return true }
+    }
+    let tag = read("$path/CACHEDIR.TAG") catch { _ => return false }
+    tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55")
+}
+
+priv struct Scratch {
+    base: str
+    mirror: str
+    main: str
+    archive: str
+    markers: str
+    visits: u64 = 0
+    parked: u64 = 0
+    checkouts: u64 = 0
+}
+
+priv fn cache_contents(folder: str, depth: u64, mut sweep: Scratch) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > 12 { return false }
+    for item in std.sys.Fs.list(folder)? {
+        if sweep.visits >= 4096 || lowercase_name(item.name) == ".git" ||
+            item.name == ".left-behind" || sensitive_file(item.name) { return false }
+        sweep.visits += 1
+        let child = std.path.join(folder, item.name)
+        let info = std.sys.Fs.lstat(child)?
+        if info.kind == .Dir {
+            if !cache_contents(child, depth + 1, mut sweep)? { return false }
+        } else if info.kind != .File || info.nlink != 1 { return false }
+    }
+    true
+}
+
+priv fn park_extra(path: str, name: str, checkout: bool, mut sweep: Scratch)
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    for n in 0..64 {
+        let parent = sweep.archive.clone()
+        let folder = "$parent/.scratch-$n"
+        if entry_exists(folder)? { continue }
+        directory(folder)?
+        let target = std.path.join(folder, name)
+        if checkout { relocate(sweep.base, path, target)? }
+        else { std.sys.Fs.rename(path, target)? }
+        sweep.parked += 1
+        return
+    }
+    fail Refusal { detail: "scratch archive full" }
+}
+
+priv fn scan_scratch(folder: str, depth: u64, tree: str, mut sweep: Scratch)
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    if depth > 6 { return }
+    for item in std.sys.Fs.list(folder)? {
+        if sweep.visits >= 4096 || sweep.parked >= 32 { return }
+        sweep.visits += 1
+        let name = item.name.clone()
+        if !valid_part(name, false) && name != ".pytest_cache" && name != ".venv" { continue }
+        let path = std.path.join(folder, name)
+        if std.sys.Fs.lstat(path)?.kind != .Dir { continue }
+        let markers = sweep.markers.clone()
+        if entry_exists("$markers/$name.json")? { continue }
+        if entry_exists("$path/.git")? {
+            if !tree.is_empty() || sweep.checkouts >= 8 || std.sys.Fs.lstat("$path/.git")?.kind != .File { continue }
+            sweep.checkouts += 1
+            linked(sweep.base, path) catch { _ => continue }
+            scan_scratch(path, depth + 1, path, mut sweep)?
+            if git(path, ["rev-parse", "--abbrev-ref", "HEAD"])? != "HEAD" ||
+                !git(path, ["status", "--porcelain"])?.is_empty() ||
+                !git(path, ["ls-files", "--others", "-z"])?.is_empty() { continue }
+            let head = git(path, ["rev-parse", "--verify", "HEAD"])?
+            let published = git(sweep.mirror, ["merge-base", head.clone(), sweep.main.clone()]) catch { _ => "" }
+            if published == head { park_extra(path, name, true, mut sweep)? }
+        } else if cache_folder(path, name) {
+            if !tree.is_empty() {
+                let relative = path[tree.len()+1..path.len()].clone()
+                if !git(tree, ["ls-files", "--", relative])?.is_empty() { continue }
+            }
+            if cache_contents(path, 0, mut sweep)? { park_extra(path, name, false, mut sweep)? }
+        } else {
+            scan_scratch(path, depth + 1, tree, mut sweep)?
+        }
+    }
+}
+
+priv fn park_scratch(name: str, task: str)
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    let original = turn_path(name, task)
+    if original.is_empty() { fail Refusal { detail: "invalid finished lane" } }
+    let key = name.replace("/", "__")
+    let base = "repos/$key"
+    let archive = "retired/$task"
+    let state = "tasks/.checkout-state/$task"
+    let parents: Vec<str> = ["repos", "mirrors", "retired", archive.clone(), "tasks", "tasks/$task", "tasks/.checkout-state", state.clone()]
+    for parent in parents {
+        if std.sys.Fs.lstat(parent)?.kind != .Dir { fail Refusal { detail: "unverified scratch parent" } }
+    }
+    let link = std.json.decode<Link>(read("$state/$key.json")?) catch { _ => fail Refusal { detail: "invalid scratch marker" } }
+    if link.repo != name || link.task_id != task || link.path != original || link.state != "retired" ||
+        link.granted || link.evicted || entry_exists(original)? { fail Refusal { detail: "task still in use" } }
+    managed(base, name)?
+    linked(base, "$archive/$key")?
+    let main = source_tip(key)?
+    let sweep = Scratch { base, archive, main, mirror: "mirrors/$key.git", markers: state }
+    scan_scratch("tasks/$task", 1, "", mut sweep)?
+}
+
+pub fn finish_scratch(name: str, task: str) needs { std.sys.Fs, std.sys.Process } {
+    park_scratch(name, task) catch { _ => return }
+}

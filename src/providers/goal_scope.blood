@@ -1,5 +1,53 @@
 namespace runner
 
+// Continuations are process-local, scoped to the bot and conversation. A
+// human message resets the budget even when the native process is reused.
+priv fn load_goal_count(counts: Map<str, u64>, mut t: Turn) {
+    t.goal_key = "${t.bot}|${t.conversation}"
+    t.goal_start = 0
+    if !string(field(t.attempt, "message"), "from_actor").starts_with("human:") {
+        t.goal_start = counts.get(t.goal_key) ?? 0
+    }
+}
+
+priv fn save_goal_count(mut counts: Map<str, u64>, t: Turn) {
+    if t.goal_key.is_empty() || !t.admitted { return }
+    let n = t.provider.state.goal_steps
+    if n == 0 { let _ = counts.remove(t.goal_key) }
+    else { counts.insert(t.goal_key.clone(), n) }
+}
+
+test "Goal tries follow the bot and conversation until a human replies" {
+    let counts: Map<str, u64> = []
+    let t = Turn { bot: "one", conversation: "task:t", id: "a", admitted: true,
+        provider: runner.providers.Session { harness: "codex" }, lease: runner.lifecycle.lease(0, 60000) }
+    load_goal_count(counts, mut t)
+    t.provider.state.goal_steps = 17
+    save_goal_count(mut counts, t)
+    load_goal_count(counts, mut t)
+    assert t.goal_start == 17
+    t.bot = "other"
+    load_goal_count(counts, mut t)
+    assert t.goal_start == 0
+    t.bot = "one"
+    t.conversation = "task:different"
+    load_goal_count(counts, mut t)
+    assert t.goal_start == 0
+    t.conversation = "task:t"
+    t.attempt = json(r#"{"message":{"from_actor":"human:person"}}"#)
+    load_goal_count(counts, mut t)
+    assert t.goal_start == 0
+}
+
+priv fn settle_goal(db: runner.storage.Db, mut t: Turn)
+    needs { runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    if !t.provider.goal_run || t.provider.goal_refused || t.outcome == "completed" || t.yielded ||
+        t.continues || t.lease.lost || flag(t.failure, "limit") || flag(t.failure, "retryable") { return }
+    let note = std.json.encode("The harness run ${t.outcome}")
+    let event = "{\"kind\":\"goal\",\"status\":\"stopped\",\"note\":$note}"
+    record_events(db, mut t, [event], now_us())?
+}
+
 // A goal command may have been superseded since this attempt was queued.
 // Verify it against the loopback hub before sending anything to the child.
 priv fn prepare_goal(mut t: Turn) -> Option<runner.providers.Batch> needs { Local } {
@@ -10,6 +58,7 @@ priv fn prepare_goal(mut t: Turn) -> Option<runner.providers.Batch> needs { Loca
     let action = string(refs, "goal_action")
     t.provider.goal_run = string(goal, "status") == "active" && !string(goal, "id").is_empty()
     t.provider.goal_refused = false
+    t.provider.goal_start = t.goal_start
     if action.is_empty() { return .None }
     let reply = get(t.port, "attempts/${t.id}/goal")
     if !success(reply) {

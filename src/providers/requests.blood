@@ -100,10 +100,12 @@ priv fn claude_goal(mut s: Session, mut b: Batch, m: std.json.Value) -> bool {
     s.state.active_goal = s.goal_run && status == "active"
     let objective = clean_objective(value(detail, "condition")).encode()
     let fields = ",\"status\":${q(status)},\"note\":${q(note)},\"objective\":$objective"
-    if status == "active" && value(detail, "sentinel").is_null() {
+    let tried = status == "active" && value(detail, "sentinel").is_null()
+    if tried {
         let record_id = value(m, "uuid").encode()
         fields.push(",\"tried\":true,\"record\":$record_id")
     }
     routed(mut b, s.thread_id, "", "goal", fields)
+    if tried { goal_try(mut s, mut b, field(m, "uuid"), note) }
     true
 }

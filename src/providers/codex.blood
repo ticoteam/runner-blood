@@ -60,6 +60,7 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
             return
         }
         let reason = fallback(field(err, "message"), "Codex request failed")
+        if s.state.clearing_goal { finish_goal_pause(mut s, mut b, true); return }
         // A task can still be delivered in the prompt if this app-server lacks the
         // native goal method. A rejected turn/start is never retried here.
         if s.stage == "thread/goal/set" && s.state.goal_action == "task" &&
@@ -281,19 +282,23 @@ priv fn codex_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
     if child && method != "item/started" && method != "item/completed" { return }
     if method == "turn/started" {
         if tid.is_empty() || (s.state.receipt && s.turn_id == tid) { return }
-        if s.state.awaiting_goal {
+        let continuation = s.state.awaiting_goal
+        if continuation {
             if thread != s.thread_id || tid == s.turn_id { return }
             refuse_inputs(mut s, mut b)
             s.state.awaiting_goal = false
             s.deadline = 0
-            s.state.goal_steps += 1
-            s.state.reply = ""
         }
         s.thread_id = thread.clone()
         s.turn_id = tid
         s.state.receipt = true
         emit(s, mut b, "status", ",\"state\":\"active\",\"tool_events\":true")
         if !s.confirmed { confirm(mut s, mut b, thread) }
+        if continuation {
+            let last = s.state.reply.clone()
+            goal_try(mut s, mut b, "", last)
+            if !s.interrupted { s.state.reply = "" }
+        }
         return
     }
     if !child && !tid.is_empty() && !s.turn_id.is_empty() && tid != s.turn_id {
