@@ -127,3 +127,27 @@ display order, hidden text, model-specific summaries, one thousand private
 deltas, a fresh signal after ten seconds and a task promoted between its first
 and final tool frames. The promotion survives input refinement. The later task
 failure wins over an ordinary tool launch result.
+
+### Managed provider continuity after the five-hour checkpoint
+
+[Focused Ubuntu run at b20ba1e](https://github.com/ticoteam/runner-blood/actions/runs/52335956640/job/161866712218)
+passed ten [Codex process cases](../tests/codex_kept.py). A retained process
+that died between turns was replaced. Losing it while the second start
+acknowledgment was in flight failed that attempt without sending the question
+to a second process. A stopped start did not inherit prior usage. Different
+models or effort values opened different processes. Idle expiry is tested
+separately with an injected clock.
+
+[Claude standing instructions](../tests/agent_rules.py) were resent for a
+symlink, an unreadable file, a preferred file change and compaction. The
+fixture's file content never entered the prompt. Missing or unsafe local
+files disable shortening, while a development root without an instructions
+tree retains the default built-in rules.
+
+[The next focused job](https://github.com/ticoteam/runner-blood/actions/runs/52336636186/job/161869012471)
+also passed [five task fallback cases](../tests/side_session.py). The fake Pi
+provider received the original primary thread after a model switch and
+returned to the existing fallback thread for a later limit on that model.
+The fixture restarted the runner before returning from a third model and
+before repeating unchanged pipeline and stage notes. These are process and
+SQLite observations on synthetic sessions. They exercise no real account.

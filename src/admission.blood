@@ -208,8 +208,46 @@ priv fn blocked_preparation(port: u64, mut t: Turn, at: u64, seat: bool) needs {
     } else if seat { t.placing = true }
 }
 
+// Keep Git and its locks on the scheduler thread. A single timer can
+// return the hub reservation while a synchronous Git call is in progress.
+// The timer remains owned by the turn until cancellation or collection.
+priv fn place_checkout(mut bridge: Bridge, port: u64, mut t: Turn, at: u64) -> bool
+    needs { Local, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if t.checkout_ready { return true }
+    let git = !string(t.attempt, "fixture_repository").is_empty()
+    let timed = git && t.reserved_until > at && t.lease.deadline_ms > at + 1500
+    if timed {
+        t.reservation.handle = Local.schedule(port, "attempts/${t.id}/start-place",
+            r#"{"waiting":"pre-start requirements"}"#, 1500, 0, t.lease.deadline_ms - at)
+        if t.reservation.handle.is_none() {
+            // A failed timer cannot safely retain the grant during Git.
+            defer_start(port, mut t, "pre-start requirements", at)
+            return false
+        }
+    }
+    t.checkout_ready = bridge_prepare(mut bridge, t.attempt, at)
+    if t.reservation.handle is .Some(handle) {
+        if Local.disarm(handle) == 1 {
+            abandon(mut t.reservation)
+        } else {
+            t.returning = "pre-start requirements"
+            t.reserved_until = 0
+            t.placing = false
+            t.start_at = now_us() / 1000
+        }
+    }
+    if !t.checkout_ready {
+        t.outcome = "failed"
+        t.text = "Fixture preparation failed"
+        return false
+    }
+    // Recheck signals, lease and any release response before another
+    // preparation stage can touch this checkout or launch a provider.
+    !git
+}
+
 priv fn prepare_start(mut bridge: Bridge, mut pressure: Pressure, port: u64, mut t: Turn, at: u64) -> bool
-    needs { Local, std.sys.Process, std.sys.Fs } {
+    needs { Local, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     if t.uncertain_start || t.reservation.handle.is_some() { return true }
     let samples = field(t.attempt, "fixture_pressure")
     if t.child.is_none() && t.sample < samples.len() && samples.is_array() {
@@ -222,24 +260,21 @@ priv fn prepare_start(mut bridge: Bridge, mut pressure: Pressure, port: u64, mut
         }
     }
     if t.prepared { return browser_connected(mut t, at) }
-    if bridge_conflict(bridge, t.attempt) {
+    if !t.checkout_ready && bridge_conflict(bridge, t.attempt) {
         t.start_at = at + 10
         blocked_preparation(port, mut t, at, true)
         return false
     }
     t.placing = true
-    t.prepared = bridge_prepare(mut bridge, t.attempt, at)
-    if t.prepared && !prepare_browser_exit(mut bridge, port, t.attempt, at, mut t.channel) {
+    if !place_checkout(mut bridge, port, mut t, at) { return false }
+    if !prepare_browser_exit(mut bridge, port, t.attempt, at, mut t.channel) {
         t.prepared = false
         t.outcome = "failed"
         t.text = "Browser exit unavailable for this turn"
         return false
     }
-    if !t.prepared {
-        t.outcome = "failed"
-        t.text = "Fixture preparation failed"
-    }
-    t.prepared && browser_connected(mut t, at)
+    t.prepared = true
+    browser_connected(mut t, at)
 }
 
 priv fn browser_connected(mut t: Turn, at: u64) -> bool needs { Local } {

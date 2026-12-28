@@ -151,3 +151,20 @@ The refusal tests distinguish a rejected event batch from a rejected
 completion. Earlier revisions stopped at loss and skipped those requests.
 Pre-admission loss still ends locally. Provider-specific recovery while
 streaming voice, compaction or concurrent interruption needs further checks.
+
+### Session write failure after a successful turn
+
+[Hosted Ubuntu verification at c050091](https://github.com/ticoteam/runner-blood/actions/runs/52336715895/job/161869291228)
+passed [both injection cases](../tests/session_save.py). A temporary SQLite
+trigger on the sessions table rejects the fake Claude child's confirmed
+thread while the attempt is running. In the one-shot case, the final save
+restored the thread and the delivered message cursor. In the persistent case
+both writes failed. The hub still received the answer, with one diagnostic
+and no internal database message. No cursor was advanced for the missing
+thread. The hub and SQLite agreed on the result and final sequence. Across
+a second runner launch, each case had one process allocation, one prompt,
+one start and one completion.
+
+This isolates failure of a session write. The durable event and completion
+tables remain writable. A full disk, a lost database connection or corruption
+affecting all tables is outside the evidence.

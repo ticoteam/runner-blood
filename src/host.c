@@ -133,7 +133,7 @@ static size_t receive(void *data, size_t sz, size_t count, void *ctx) {
 struct cadence {
     uint64_t port, period, until, next;
     size_t pn, bn;
-    char path[1024], body[16];
+    char path[1024], body[64];
     struct transfer *following;
 };
 
@@ -474,7 +474,8 @@ static void *time_transfers(void *unused) {
 
 void *dev_schedule(uint64_t port, const char *path, size_t pn, const char *body, size_t bn,
                    uint64_t delay_ms, uint64_t period_ms, uint64_t span_ms) {
-    if (bn > 16 || !period_ms || span_ms > 86400000 || delay_ms > span_ms) return NULL;
+    if (bn > sizeof(((struct cadence *)0)->body) || period_ms > 86400000 ||
+        span_ms > 86400000 || delay_ms > span_ms) return NULL;
     struct transfer *t = prepare(port, path, pn, body, bn, "", 0, 65536);
     if (!t) return NULL;
     uint64_t now = dev_elapsed_us();
@@ -489,7 +490,7 @@ void *dev_schedule(uint64_t port, const char *path, size_t pn, const char *body,
     memcpy(clock->body, body, bn);
     clock->period = period_ms * 1000;
     clock->until = now + span_ms * 1000;
-    clock->next = t->due + clock->period;
+    clock->next = period_ms ? t->due + clock->period : 0;
 #ifndef __APPLE__
     pthread_once(&init_event, init_timer_event);
 #endif
@@ -510,6 +511,19 @@ void *dev_schedule(uint64_t port, const char *path, size_t pn, const char *body,
     pthread_cond_signal(&timer_event);
     pthread_mutex_unlock(&timer_lock);
     return t;
+}
+
+/* Return ownership of an unexpired one-shot without racing the first
+ * curl call. A due request remains live even if the timer thread has not
+ * reached it yet. In both cases the caller still owns the handle. */
+int32_t dev_disarm(struct transfer *t) {
+    if (!t || !t->scheduled) return 0;
+    pthread_mutex_lock(&timer_lock);
+    int early = !t->clock->period && !t->multi && t->result == UINT64_MAX &&
+                dev_elapsed_us() < t->due;
+    if (early) t->result = 0;
+    pthread_mutex_unlock(&timer_lock);
+    return early;
 }
 
 uint64_t dev_progress(struct transfer *t, uint8_t *out, size_t cap) {
