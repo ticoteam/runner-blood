@@ -1,0 +1,33 @@
+namespace runner.commands
+
+test "capacity bounds, memory pressure and routine reserve" {
+    assert capacity(json(r#"{"capacity":"  -1 "}"#)) == 1
+    assert capacity(json(r#"{"capacity":"256"}"#)) == 256
+    assert capacity(json(r#"{"synthetic":{"cpus":32,"memory_mb":65536}}"#)) == 64
+    assert capacity(json(r#"{"synthetic":{"cpus":1,"memory_mb":1024}}"#)) == 4
+    assert capacity(json(r#"{"synthetic":{"cpus":3,"memory_mb":8192}}"#)) == 15
+    assert turn_limit(.None, 0) == 1
+    assert turn_limit(.Some(0), 8) == 0
+    assert turn_limit(.Some(20), 4) == 20
+    assert routine_limit(0) == 0
+    assert routine_limit(1) == 1
+    assert routine_limit(2) == 1
+}
+
+test "flight duration accepts decimal seconds and exact time unit suffixes" {
+    assert duration("30") == .Some(30.0)
+    assert duration(" 1.25h ") == .Some(4500.0)
+    assert duration("2d") == .Some(172800.0)
+    assert duration("-5s") is .None
+    assert duration("4weeks") is .None
+    assert duration("1.0.4h") is .None
+}
+
+test "screen reason reflects the synthetic platform before missing tools" {
+    let platform = json(r#"{"os":"darwin"}"#)
+    assert text(availability(platform), "reason") == "Linux only for now"
+    let (on, source) = lock(json(r#"{"screen":true,"synthetic":{"screen_env":" NO "}}"#))
+    assert !on && source == "TICO_SCREEN"
+    let (enabled_here, _) = lock(json(r#"{"screen":" yEs "}"#))
+    assert enabled_here
+}

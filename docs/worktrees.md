@@ -23,3 +23,5 @@ Use `python3 tests/worktrees.py <binary>` on the hosted runner. Fixtures use loc
 * Setup is a deterministic local integrity check. An empty `.fixture-setup-fail` file inside a checkout induces failure. No arbitrary setup command, package installation or network access is needed.
 * Retired worktrees keep uncommitted edits locally. No remote WIP push, retirement TTL, disk-pressure deletion, job archive delivery or restore from a lost workspace is exercised. A missing or altered registration returns an error and leaves existing data alone.
 * The group map and grants model access decisions only. Actual Docker group ownership, ACLs, supervisor access, interrupted ownership repair and leased-user process isolation are unproved. This implementation requires POSIX Git at `/usr/bin/git`.
+
+At revision `4b0d897`, the lead agent reported the hosted worktree scenarios passed.

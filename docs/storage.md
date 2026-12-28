@@ -14,11 +14,11 @@ The reference uses a partial expression index on a constant to enumerate unfinis
 | Late result survives recovery, historical attempts protected | src/storage/storage_tests.blood | Separate handles exercise a deterministic interleaving. |
 | Delete up to three old synced runs outside the 200-row window | tests/storage.py | Startup vacuum runs above half free pages. Space reclamation and lock contention need separate evidence. |
 | Primary and side session invalidation, identity-checked forget, machine fence, cursor and digest | src/storage/storage_tests.blood | Provider-specific resume decisions also depend on the host. |
-| Input phases, stderr revisions, 20 retained failures per attempt, returning file stamps | tests/storage.py and src/storage/storage_tests.blood | Seven-day expiry and diagnostic delivery to the hub need further evidence. |
+| Input phases, stderr revisions, 20 retained failures per attempt, seven-day cleanup, returning file stamps | tests/storage.py and src/storage/storage_tests.blood | Diagnostic delivery to the hub needs further evidence. |
 | Retry, first visible text, urgent rows, byte and count thresholds, maximum wait, idle expiry, load smoothing | src/pace/queue_tests.blood | Fairness under blocked HTTP or slow disk remains unproved. |
 | Workload shape and ordered equality | src/pace/queue_tests.blood and tests/storage_benchmark.py | Timing uses a synthetic shared writer in one process. |
 
-See [development record](progress.md) and [inventory](reference.md) for execution outcomes. Test names above identify evidence to run. No pass is implied by this table.
+[Hosted verification of 4b0d897](https://github.com/ticoteam/runner-blood/actions/runs/52285681699) passed the SQLite interchange test and the native suite. The loopback hub exercise included SIGKILL after acceptance and restart delivery. These results apply to that revision. See [development record](progress.md) and [inventory](reference.md) for later execution outcomes and unverified extensions.
 
 ### Delivery contract
 

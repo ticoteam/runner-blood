@@ -1,0 +1,68 @@
+namespace runner
+
+// A transfer holds one immutable prefix. The active loop services all other
+// streams while this one awaits an ack. C holds no pointer to borrowed bytes.
+priv struct Flight {
+    handle: Option<std.ffi.MutPtr<u8>> = .None
+    started: u64 = 0
+    first: i64 = 0
+    last: i64 = 0
+    limit: u64 = 100
+    stripped: bool = false
+}
+
+priv fn abandon(mut f: Flight) needs { Local } {
+    if f.handle is .Some(h) { Local.drop_transfer(h); f.handle = .None }
+}
+
+priv fn upload(db: runner.storage.Db, port: u64, mut t: Turn, mut load: runner.pace.Load, mut buf: std.bytes.Bytes) -> bool
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let at = now_us()
+    if t.flight.handle is .None {
+        if t.queue.pending.is_empty() || at < t.queue.retry_at { return false }
+        if t.batch_end == 0 {
+            if t.completion.is_empty() && !t.queue.due(load, at) { return false }
+            t.batch_end = db.snapshot(t.id)?
+        }
+        let batch = db.batch_limit(t.id, t.batch_end, t.flight.limit, t.flight.stripped)?
+        if batch.rows.is_empty() { fail runner.storage.Error.Invalid }
+        let id = t.id.clone()
+        let handle = Local.submit(port, "attempts/$id/events", batch.body, batch.key)
+        if handle is .None { t.queue.failed(at); return false }
+        t.flight.handle = handle
+        t.flight.started = at
+        t.flight.first = batch.rows[0].seq
+        t.flight.last = batch.last
+    }
+    let .Some(handle) = t.flight.handle else { return false }
+    let packed = Local.progress(handle, mut buf.slice_mut(0, 65536))
+    if packed == std.u64.MAX { return false }
+    abandon(mut t.flight)
+    let answer = decode_reply(packed, buf)
+    let count = t.flight.last - t.flight.first + 1
+    if answer.status == 413 && count > 1 {
+        t.flight.limit = count.to_u64() / 2
+        return true
+    }
+    if answer.status == 422 && !t.flight.stripped && string(answer.body, "detail").contains("planned_drain") {
+        t.flight.stripped = true
+        return true
+    }
+    if answer.status >= 400 && !retryable(answer) {
+        close_child(mut t)
+        db.phase(t.id, "historical")?
+        t.done = true
+        return true
+    }
+    let ack = number(answer.body, "ack_seq", 0)
+    if !success(answer) || ack < t.flight.first.to_u64() || ack > t.flight.last.to_u64() {
+        t.queue.failed(at)
+        return true
+    }
+    load.observe(at - t.flight.started)
+    db.ack(t.id, ack.to_i64())?
+    t.queue.sent(ack.to_i64(), at)
+    t.flight = Flight {}
+    if ack == t.batch_end.to_u64() { t.batch_end = 0 }
+    true
+}

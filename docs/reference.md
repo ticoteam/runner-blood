@@ -20,7 +20,7 @@ On a trusted GitHub-hosted ubuntu-24.04 x64 worker, check out the public pinned 
 python3 tests/storage_inventory.py "$REFERENCE_CHECKOUT" --out "$RUNNER_TEMP/inventory"
 ```
 
-The optional flags `--unit`, `--storage`, `--models`, `--lifecycle`, `--providers`, `--integration`, `--worktrees` and `--benchmark` take the corresponding workflow step outcomes. The workflow should retain the CSV and summary together. These files contain public source paths and test names. The generator never writes recordings, transcript contents, raw process logs or user data.
+The optional flags `--unit`, `--storage`, `--models`, `--lifecycle`, `--providers`, `--integration`, `--worktrees`, `--commands`, `--catalog`, `--jobs` and `--benchmark` take the corresponding workflow step outcomes. The workflow should retain the CSV and summary together. These files contain public source paths and test names. The generator never writes recordings, transcript contents, raw process logs or user data.
 
 ## Review limits
 

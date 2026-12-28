@@ -42,6 +42,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, m
     if t.outcome.is_empty() {
         renew_lease(port, mut t, now)
         if t.lease.lost {
+            abandon(mut t.flight)
             close_child(mut t)
             db.phase(t.id, "historical")?
             t.done = true
@@ -74,26 +75,8 @@ priv fn advance(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, m
         t.completion = db.finish(t.id, body)?
         worked = true
     }
-    if t.queue.due(load, at) || (!t.completion.is_empty() && !t.queue.pending.is_empty() && at >= t.queue.retry_at) {
-        if t.batch_end == 0 { t.batch_end = db.snapshot(t.id)? }
-        let start = now_us()
-        let ack = send_prefix(db, port, t.id, t.batch_end)?
-        let sent = now_us()
-        if ack < 0 {
-            close_child(mut t)
-            db.phase(t.id, "historical")?
-            t.done = true
-            return true
-        }
-        if ack == 0 {
-            t.queue.failed(sent)
-        } else {
-            load.observe(sent - start)
-            t.queue.sent(ack, sent)
-            t.batch_end = 0
-        }
-        worked = true
-    }
+    if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
+    if t.done { return true }
     if !t.completion.is_empty() && t.queue.pending.is_empty() && at >= t.retry {
         t.done = deliver(db, port, t.id, t.completion)?
         t.retry = at + 1000000
@@ -103,7 +86,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, m
 }
 
 priv fn clean(mut active: Vec<Turn>) needs { Local } {
-    for t in mut active { close_child(mut t) }
+    for t in mut active { abandon(mut t.flight); close_child(mut t) }
 }
 
 priv fn run_loop(port: u64, config: std.json.Value) -> u8

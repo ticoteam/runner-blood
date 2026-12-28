@@ -61,41 +61,111 @@ static size_t receive(void *data, size_t sz, size_t count, void *ctx) {
     return sz * count;
 }
 
-/* The upper word is the HTTP status, lower word the response length. */
-uint64_t dev_request(uint64_t port, const char *path, size_t pn,
-                     const char *body, size_t bn, const char *key, size_t kn,
-                     uint8_t *out, size_t cap) {
-    if (port < 1024 || port > 65535 || !pn || pn > 1024 || kn > 512) return 0;
-    for (size_t i = 0; i < pn; ++i) if (path[i] <= 32 || path[i] >= 127) return 0;
-    for (size_t i = 0; i < kn; ++i) if (key[i] <= 32 || key[i] >= 127) return 0;
+/* The reply is owned by the transfer until collect. Requests survive across
+ * scheduler iterations only through copies held by libcurl. */
+struct transfer {
+    CURL *easy;
+    CURLM *multi;
+    struct curl_slist *headers;
+    struct sink reply;
+};
+
+void dev_drop(struct transfer *t) {
+    if (!t) return;
+    if (t->multi) {
+        if (t->easy) curl_multi_remove_handle(t->multi, t->easy);
+        curl_multi_cleanup(t->multi);
+    }
+    if (t->easy) curl_easy_cleanup(t->easy);
+    curl_slist_free_all(t->headers);
+    free(t->reply.p);
+    free(t);
+}
+
+static int add_header(struct transfer *t, const char *line) {
+    struct curl_slist *more = curl_slist_append(t->headers, line);
+    if (!more) return 0;
+    t->headers = more;
+    return 1;
+}
+
+static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
+                                const char *body, size_t bn, const char *key, size_t kn,
+                                size_t cap) {
+    if (port < 1024 || port > 65535 || !pn || pn > 1024 || kn > 512) return NULL;
+    for (size_t i = 0; i < pn; ++i) if (path[i] <= 32 || path[i] >= 127) return NULL;
+    for (size_t i = 0; i < kn; ++i) if (key[i] <= 32 || key[i] >= 127) return NULL;
+    struct transfer *t = calloc(1, sizeof *t);
+    if (!t) return NULL;
+    t->reply.p = malloc(cap);
+    t->reply.cap = cap;
+    t->easy = curl_easy_init();
+    if (!t->easy || !t->reply.p) goto fail;
+    if (!add_header(t, "Content-Type: application/json") ||
+        !add_header(t, "Authorization: Bearer synthetic")) goto fail;
     char url[1100], header[544];
     snprintf(url, sizeof url, "http://127.0.0.1:%u/api/v2/%.*s", (unsigned)port, (int)pn, path);
-    struct sink s = {out, 0, cap};
-    CURL *h = curl_easy_init();
-    if (!h) return 0;
-    struct curl_slist *headers = curl_slist_append(NULL, "Content-Type: application/json");
-    headers = curl_slist_append(headers, "Authorization: Bearer synthetic");
     if (kn) {
         snprintf(header, sizeof header, "Idempotency-Key: %.*s", (int)kn, key);
-        headers = curl_slist_append(headers, header);
+        if (!add_header(t, header)) goto fail;
     }
-    curl_easy_setopt(h, CURLOPT_URL, url);
-    curl_easy_setopt(h, CURLOPT_PROXY, "");
-    curl_easy_setopt(h, CURLOPT_NOPROXY, "*");
-    curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(h, CURLOPT_TIMEOUT_MS, 2000L);
-    curl_easy_setopt(h, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, receive);
-    curl_easy_setopt(h, CURLOPT_WRITEDATA, &s);
+#define SET(opt, val) if (curl_easy_setopt(t->easy, CURLOPT_##opt, val) != CURLE_OK) goto fail
+    SET(URL, url);
+    SET(PROXY, "");
+    SET(NOPROXY, "*");
+    SET(NOSIGNAL, 1L);
+    SET(TIMEOUT_MS, 2000L);
+    SET(HTTPHEADER, t->headers);
+    SET(WRITEFUNCTION, receive);
+    SET(WRITEDATA, &t->reply);
     if (bn) {
-        curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)bn);
-        curl_easy_setopt(h, CURLOPT_POSTFIELDS, body);
+        SET(POSTFIELDSIZE_LARGE, (curl_off_t)bn);
+        SET(COPYPOSTFIELDS, body);
     }
+#undef SET
+    return t;
+fail:
+    dev_drop(t);
+    return NULL;
+}
+
+/* The upper word is the HTTP status, lower word the response length. */
+static uint64_t collect(struct transfer *t, uint8_t *out, size_t cap) {
     long status = 0;
-    if (!curl_easy_perform(h)) curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(h);
-    return ((uint64_t)status << 32) | s.n;
+    if (t->reply.n > cap || curl_easy_getinfo(t->easy, CURLINFO_RESPONSE_CODE, &status)) return 0;
+    memcpy(out, t->reply.p, t->reply.n);
+    return ((uint64_t)status << 32) | t->reply.n;
+}
+
+uint64_t dev_request(uint64_t port, const char *path, size_t pn, const char *body, size_t bn,
+                     const char *key, size_t kn, uint8_t *out, size_t cap) {
+    struct transfer *t = prepare(port, path, pn, body, bn, key, kn, cap);
+    if (!t) return 0;
+    uint64_t result = curl_easy_perform(t->easy) ? 0 : collect(t, out, cap);
+    dev_drop(t);
+    return result;
+}
+
+void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, size_t bn,
+                 const char *key, size_t kn) {
+    struct transfer *t = prepare(port, path, pn, body, bn, key, kn, 65536);
+    if (!t) return NULL;
+    t->multi = curl_multi_init();
+    if (!t->multi || curl_multi_add_handle(t->multi, t->easy) != CURLM_OK) {
+        dev_drop(t);
+        return NULL;
+    }
+    return t;
+}
+
+uint64_t dev_progress(struct transfer *t, uint8_t *out, size_t cap) {
+    int active = 0;
+    if (curl_multi_perform(t->multi, &active) != CURLM_OK) return 0;
+    if (active) return UINT64_MAX;
+    int left = 0;
+    CURLMsg *result = curl_multi_info_read(t->multi, &left);
+    if (!result || result->msg != CURLMSG_DONE || result->data.result != CURLE_OK) return 0;
+    return collect(t, out, cap);
 }
 
 struct child {

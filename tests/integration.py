@@ -98,6 +98,8 @@ class Hub(ThreadingHTTPServer):
         if action == "renew":
             return (409, {"code": "stale_lease"}) if self.mode == "lost" else (200, {})
         if action == "events":
+            if self.mode == "delayed" and aid == "a1" and not self.posts[aid]:
+                assert self.release.wait(1.8), "first upload blocked another turn"
             rows = data["events"]
             assert 0 < len(rows) <= 100
             assert key == f"events:{aid}:{rows[0]['seq']}:{rows[-1]['seq']}"
@@ -120,6 +122,8 @@ class Hub(ThreadingHTTPServer):
                     self.release.wait(5)
             return 200, {"ack_seq": rows[-1]["seq"]}
         if action == "complete":
+            if self.mode == "delayed" and aid == "a2":
+                self.release.set()
             assert key == f"complete:{aid}"
             assert data["last_seq"] == len(self.events[aid])
             assert self.completions.setdefault(aid, data) == data
@@ -179,6 +183,10 @@ def main():
         assert hub.starts["a1"] == hub.starts["a2"]
         assert (hub.root / "launches").read_text().splitlines() == ["started"]
         print("PASS same process and session for two turns", flush=True)
+    with fixture(["slow", "ready"], "delayed") as hub:
+        run(hub)
+        assert list(hub.completions) == ["a2", "a1"]
+        print("PASS one blocked upload does not hold up another turn", flush=True)
     with fixture(["stream"], "retry") as hub:
         run(hub)
         assert hub.posts["a1"][0] == hub.posts["a1"][1]

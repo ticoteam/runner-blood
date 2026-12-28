@@ -1,10 +1,13 @@
 """Local-only CLI job scenarios with fresh private workspace and test hub."""
 
+import base64
 import hashlib
+import io
 import json
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import uuid
 from contextlib import contextmanager
@@ -161,6 +164,22 @@ def constraints():
         assert hub.ends[-1][1]["state"] == "stopped"
 
 
+def files():
+    data = b"synthetic payload\0"
+    archive = io.BytesIO()
+    with tarfile.open(fileobj=archive, mode="w:gz", format=tarfile.USTAR_FORMAT) as tar:
+        info = tarfile.TarInfo(name="input.txt")
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    with machine("fixture:copy") as (_, hub, run):
+        hub.job.update(files_base64=base64.b64encode(archive.getvalue()).decode())
+        run(tick(), tick(100, wait_ms=100))
+        raw = base64.b64decode(hub.ends[-1][1]["output_base64"])
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tar:
+            assert tar.getnames() == ["result.txt"]
+            assert tar.extractfile("result.txt").read() == data
+
+
 def side_jobs():
     with machine("fixture:hold") as (_, hub, run):
         result = run(
@@ -179,6 +198,6 @@ def side_jobs():
 
 
 if __name__ == "__main__":
-    for case in (environment_and_retry, cancel_and_restart, limits_and_logs, constraints, side_jobs):
+    for case in (environment_and_retry, cancel_and_restart, limits_and_logs, constraints, files, side_jobs):
         case()
         print("PASS", case.__name__)

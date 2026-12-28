@@ -59,7 +59,8 @@ priv fn repo_rows(source: std.json.Value) -> str {
     let entries = if source.is_array() { source.clone() } else { field(source, "repositories") }
     let rows: Vec<str> = []
     if entries is .List(items) {
-        for entry in items {
+        for i in 0..items.len() {
+            let entry = items[i]
             let name = text(entry, "full_name")
             let parts = name.split("/")
             if parts.len() == 2 && identifier(parts[0]) && identifier(parts[1]) {
@@ -73,56 +74,62 @@ priv fn repo_rows(source: std.json.Value) -> str {
     "[$body]"
 }
 
-pub fn doctor(config: std.json.Value, assignments: std.json.Value, repositories: std.json.Value) -> (u8, str) {
-    let id = text(config, "runner_id")
-    if !identifier(id) { return invalid("missing runner id") }
-    let checks: Vec<str> = []
-    let bots = std.json.object()
-    let runtimes = std.json.object()
-    let seen: Set<str> = Set.new()
-    let status: u8 = 0
+priv fn candidates(config: std.json.Value, assignments: std.json.Value) -> std.json.Value {
     let fixture = field(config, "synthetic")
     let installed = field(fixture, "installed")
-    if assignments is .List(items) {
-        for entry in items {
+    let entries = if assignments.is_array() { assignments.clone() } else { field(assignments, "assignments") }
+    let result: Vec<std.json.Value> = []
+    if entries is .List(items) {
+        for i in 0..items.len() {
+            let entry = items[i]
             let bot = text(entry, "bot")
             if !identifier(bot) { continue }
             let cfg = field(entry, "config")
             let runtime = text(cfg, "runtime")
-            let harness = if text(cfg, "harness").is_empty() { runtime.clone() } else { text(cfg, "harness") }
-            let problems: Vec<str> = []
-            if !identifier(harness) {
-                problems.push("Missing harness")
-            } else if harness != "claude" && harness != "claude-code" && harness != "codex" && harness != "pi" && harness != "antigravity" {
-                problems.push("This runner does not run the $harness harness")
-            } else if !yes(installed, harness) {
-                problems.push("$harness is unavailable")
-            }
-            if identifier(runtime) {
+            let harness = runner.catalog.resolve(cfg)
+            let item = entry.clone()
+            if yes(entry, "repository_missing") { item = replace(item, "repository_present", .Bool(false)) }
+            if !field(entry, "probe").is_object() {
+                let found = yes(installed, harness) || yes(installed, runtime)
                 let state = login_status(runtime, config)
-                if seen.insert(runtime.clone()) {
-                    runtimes.push(runtime, json("{\"sign_in\":\"$state\"}"))
-                }
-                if state == "missing" || state == "failed" || state == "expired" || state == "signed_out" {
-                    problems.push("$runtime sign-in is $state")
-                }
+                let probe = json("{\"installed\":$found,\"authenticated\":\"$state\"}")
+                item = replace(item, "probe", probe)
             }
-            if yes(entry, "repository_missing") { problems.push("Repository is unavailable") }
-            let ready = problems.is_empty()
-            if !ready { status = 1 }
-            let details = std.json.encode(problems)
-            let row = "{\"bot\":\"$bot\",\"ready\":$ready,\"problems\":$details}"
-            bots.push(bot, json(row))
-            checks.push(move row)
+            result.push(move item)
         }
     }
-    let report = std.json.object()
-    report.push("runtimes", std.json.ObjectBuilder.finish(move runtimes))
-    report.push("bots", std.json.ObjectBuilder.finish(move bots))
-    report.push("engine", json(r#"{"name":"blood","build":"development"}"#))
+    json(std.json.encode(result))
+}
+
+pub fn doctor(config: std.json.Value, assignments: std.json.Value, repositories: std.json.Value) -> (u8, str) {
+    let id = text(config, "runner_id")
+    if !identifier(id) { return invalid("missing runner id") }
+    let observed = candidates(config, assignments)
+    let report = runner.catalog.readiness(observed)
+    let bots = field(report, "bots")
+    let checks: Vec<str> = []
+    let status: u8 = 0
+    if observed is .List(items) {
+        for i in 0..items.len() {
+            let entry = items[i]
+            let bot = text(entry, "bot")
+            let row = field(bots, bot)
+            if !yes(row, "ready") { status = 1 }
+            let cfg = field(entry, "config")
+            let harness = text(cfg, "harness")
+            let item = replace(row, "bot", .Str(bot.clone()))
+            if identifier(harness) && runner.catalog.resolve(cfg).is_empty() {
+                let error = "This runner does not run the $harness harness"
+                let problems: Vec<str> = [error]
+                item = replace(item, "problems", json(std.json.encode(problems)))
+            }
+            checks.push(item.encode())
+        }
+    }
+    let out = replace(report, "engine", json(r#"{"name":"blood","build":"development"}"#))
     let (on, _) = lock(config)
-    if on { report.push("screen", availability(fixture)) }
-    let readiness = std.json.ObjectBuilder.finish(move report).encode()
+    if on { out = replace(out, "screen", availability(field(config, "synthetic"))) }
+    let readiness = out.encode()
     let list = std.text.join(checks, ",")
     let repos = repo_rows(repositories)
     let base = text(config, "projects_dir")
