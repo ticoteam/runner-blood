@@ -78,7 +78,14 @@ priv fn scan_scratch(folder: str, depth: u64, tree: str, mut sweep: Scratch)
                 !git(path, ["ls-files", "--others", "-z"])?.is_empty() { continue }
             let head = git(path, ["rev-parse", "--verify", "HEAD"])?
             let published = git(sweep.mirror, ["merge-base", head.clone(), sweep.main.clone()]) catch { _ => "" }
-            if published == head { park_extra(path, name, true, mut sweep)? }
+            if published != head { continue }
+            // The mirror lookup can take time. Recheck the detached checkout
+            // before acting. A change even later survives the whole-tree move.
+            if git(path, ["rev-parse", "--verify", "HEAD"])? != head ||
+                git(path, ["rev-parse", "--abbrev-ref", "HEAD"])? != "HEAD" ||
+                !git(path, ["status", "--porcelain"])?.is_empty() ||
+                !git(path, ["ls-files", "--others", "-z"])?.is_empty() { continue }
+            park_extra(path, name, true, mut sweep)?
         } else if cache_folder(path, name) {
             if !tree.is_empty() {
                 let relative = path[tree.len()+1..path.len()].clone()

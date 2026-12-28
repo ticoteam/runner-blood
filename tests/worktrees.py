@@ -544,7 +544,7 @@ def live_removal():
         assert checked.is_set()
 
 
-def action_backoff():
+def action_backoff(*, late=False):
     from integration import fixture, run
 
     with fixture([], "stream-events") as hub:
@@ -559,6 +559,18 @@ def action_backoff():
         clean, dirty, ahead, ignored = (nearby / f"suite-{n}" for n in range(1, 5))
         for extra in (clean, dirty, ahead, ignored):
             git(base, "worktree", "add", "--detach", str(extra), "main")
+        if late:
+            before = b"Synthetic repository fixture/project\n"
+            after = b"synthetic repository fixture/project\n"
+            assert len(before) == len(after) and before != after
+            stamp = 1700000000123456789
+            for name in ("before-check", "before-move"):
+                lane = nearby / name
+                git(base, "worktree", "add", "--detach", str(lane), "main")
+                tracked = lane / "fixture.txt"
+                assert tracked.read_bytes() == before
+                os.utime(tracked, ns=(stamp, stamp))
+                assert git(lane, "status", "--porcelain") == ""
         (dirty / "draft").write_text("unsaved")
         git(ahead, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
             "commit", "--allow-empty", "-qm", "unpublished")
@@ -680,7 +692,22 @@ def action_backoff():
         assert target.parent.is_dir() and (nearby / "linked-venv").is_symlink()
         assert outside.is_dir() and (nearby / ".left-behind/node_modules").is_dir()
         assert (nearby / "special/CACHEDIR.TAG").is_fifo()
-        assert len(list((hub.root / "retired/current").glob(".scratch-*/suite-1/fixture.txt"))) == 1
+        control, = (hub.root / "retired/current").glob(".scratch-*/suite-1/fixture.txt")
+        if late:
+            assert control.read_bytes() == before
+            assert git(control.parent, "status", "--porcelain") == ""
+            original = nearby / "before-check/fixture.txt"
+            copies = list((hub.root / "retired/current").glob(".scratch-*/before-check/fixture.txt"))
+            kept, = copies + ([original] if original.exists() else [])
+            saved, = (hub.root / "retired/current").glob(".scratch-*/before-move/fixture.txt")
+            assert not (nearby / "before-move").exists()
+            for file in (kept, saved):
+                assert file.read_bytes() == after and file.stat().st_mtime_ns == stamp
+                assert git(file.parent, "show", "HEAD:fixture.txt") == before.decode().strip()
+                assert git(file.parent, "hash-object", "--no-filters", "fixture.txt") != git(
+                    file.parent, "rev-parse", "HEAD:fixture.txt")
+            print("PASS late tracked edits, first", "retained" if kept == original else "parked verbatim",
+                  "second parked verbatim, clean control parked")
 
 
 def add_and_restore(root):

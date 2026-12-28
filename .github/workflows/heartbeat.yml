@@ -2,7 +2,7 @@ name: Mixed heartbeat compatibility
 on:
   push:
     branches: [mchusma/runner-blood]
-    paths: ['.github/workflows/heartbeat.yml', 'src/heartbeat_fields.blood', 'src/negotiation.blood', 'src/worktrees/inspection.blood', 'tests/worktrees.py']
+    paths: ['.github/workflows/heartbeat.yml', 'src/heartbeat_fields.blood', 'src/negotiation.blood', 'src/worktrees/inspection.blood', 'tests/worktrees.py', 'src/worktrees/scratch.blood', 'ci/late_edit.py']
 permissions:
   contents: read
 jobs:
@@ -18,6 +18,15 @@ jobs:
       - name: Compare complete retries and fresh offer
         run: |
           PYTHONPATH=tests python3 ci/meter.py mixed python3 -c 'import worktrees; worktrees.mixed_heartbeat_refusals()' "$RUNNER_TEMP/runner"
+      - name: Build isolated late edit regression
+        run: |
+          python3 ci/late_edit.py
+          meter="$PWD/ci/meter.py"
+          cd "$RUNNER_TEMP/late-edit"
+          python3 "$meter" late-build blood build --dev runner.main -o "$RUNNER_TEMP/edited"
+      - name: Preserve late tracked edits through managed worktree cleanup
+        run: |
+          PYTHONPATH=tests python3 ci/meter.py late-edit python3 -c 'import worktrees; worktrees.action_backoff(late=True)' "$RUNNER_TEMP/edited"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: "!cancelled()"
         with:
