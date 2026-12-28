@@ -1,11 +1,39 @@
 namespace runner
 
+// Check the resolved claim before opening any provider or changing an
+// existing session binding. Claude Code is named claude-code in the local
+// harness catalog and claude on the wire.
+priv fn compatible_provider(mut t: Turn) -> bool {
+    let cfg = field(t.attempt, "config")
+    let name = string(cfg, "harness").trim()
+    let runtime = string(cfg, "runtime").trim()
+    if name.is_empty() || runtime.is_empty() || usage_runtime(name) == usage_runtime(runtime) { return true }
+    t.outcome = "interrupted"
+    t.fallback_reason = ""
+    t.text = "The harness and runtime do not match. Update the server and run this turn again."
+    if identifier(name) && identifier(runtime) {
+        let expected = usage_runtime(name)
+        t.text = "The $name harness requires runtime $expected. The server requested $runtime. Update the server and run this turn again."
+    }
+    false
+}
+
+// A tool already reported by the driver still counts if the final batch
+// never arrives. A local failure while a prompt is outstanding also leaves
+// possible effects unknown. A failed allocation alone sent no prompt.
+priv fn tools_settled(t: Turn) -> bool {
+    if t.tools_ran || !t.provider.state.calls.is_empty() || !t.provider.state.running_tools.is_empty() ||
+        !t.provider.state.acp_work.is_empty() { return false }
+    if t.admitted && (t.provider.active || (t.provider.confirmed && flag(t.failure, "process_exit"))) { return false }
+    true
+}
+
 // A replacement harness has its own session, but the same lease and ordered event outbox.
 // Do not resend any work a provider might have begun outside this runner.
 priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64) -> bool
     needs { Local, std.sys.Fs, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     if t.outcome != "failed" || t.lease.stopped || t.lease.lost || t.provider.state.steered ||
-        t.tools_ran || t.acted || !t.deltas.is_empty() || (t.provider.compacting && !t.provider.state.after_compact.is_some()) || t.provider.interrupted ||
+        !tools_settled(t) || t.acted || !t.deltas.is_empty() || (t.provider.compacting && !t.provider.state.after_compact.is_some()) || t.provider.interrupted ||
         !t.provider.state.reply.is_empty() || now >= t.lease.deadline_ms { return false }
     let cfg = field(t.attempt, "config")
     let msg = field(t.attempt, "message")
@@ -59,6 +87,37 @@ priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: 
     let prompt = runner.catalog.fallback_prompt(t.attempt, next, t.fallback_reason, !saved.is_empty())
     let note = "Switching to $host model $model after ${t.fallback_reason}"
     switch_host(db, mut pool, mut t, now, provider, side, prompt, note, false)?
+}
+
+test "observed tools and a failed drive after prompt dispatch both block fallback" {
+    let t = Turn { id: "a", bot: "fixture", conversation: "bot", lease: runner.lifecycle.lease(0, 60000),
+        provider: runner.providers.Session { harness: "pi" }, outcome: "failed", admitted: true }
+    assert tools_settled(t)
+    t.provider.active = true
+    assert !tools_settled(t)
+    t.provider.active = false
+    t.tools_ran = true
+    assert !tools_settled(t)
+    t.tools_ran = false
+    t.provider.confirmed = true
+    t.failure = json(r#"{"process_exit":true}"#)
+    assert !tools_settled(t)
+    t.failure = json(r#"{"limit":true}"#)
+    assert tools_settled(t)
+    t.provider.state.running_tools.push("unsettled")
+    assert !tools_settled(t)
+}
+
+test "a missing runtime leaves the selected harness in charge and Claude aliases remain compatible" {
+    let t = Turn { id: "a", bot: "fixture", conversation: "bot", lease: runner.lifecycle.lease(0, 60000),
+        provider: runner.providers.Session { harness: "claude-code" } }
+    for cfg in [r#"{"harness":"pi"}"#, r#"{"runtime":"codex"}"#,
+                r#"{"harness":"claude-code","runtime":"claude"}"#, r#"{"harness":"claude","runtime":"claude-code"}"#] {
+        t.attempt = json("{\"config\":$cfg}")
+        assert compatible_provider(mut t) && t.outcome.is_empty()
+    }
+    t.attempt = json(r#"{"config":{"harness":"antigravity","runtime":"gemini"}}"#)
+    assert !compatible_provider(mut t) && t.outcome == "interrupted" && t.fallback_reason.is_empty()
 }
 
 priv fn switch_host(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64, provider: runner.providers.Session,
