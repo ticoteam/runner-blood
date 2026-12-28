@@ -258,6 +258,12 @@ priv fn tool_request(mut t: ManagedTool, action: str, request: str) {
         }
         t.pinned = true
         t.pin = version.clone()
+        // A pin can arrive before the first step has reconstructed a daily
+        // wait from the previous process. Discard only idle leftovers.
+        if t.cold_since != 0 && t.staged.kind.is_empty() && t.job.kind.is_empty() {
+            let _ = left_over(mut t, "")
+            t.cold_since = 0
+        }
         tool_result(mut t, request, "done", "$name is pinned to $version")
         return
     }

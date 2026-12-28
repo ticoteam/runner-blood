@@ -360,10 +360,13 @@ def kept_config():
             if len(hub.connections) == 1:
                 out.write(b'event: ready\ndata: {"seq":5}\n\n')
                 out.flush()
-                wait_until(lambda: case.beats and case.row("codex")["installed"], "default install")
+                # Startup reads config once. A fresh ready event wakes
+                # every channel, including config. Separate that catch-up
+                # from the later targeted hint.
+                wait_until(lambda: len(reads) == 2 and case.beats and case.row("codex")["installed"], "default install and ready catch-up")
                 out.write(b'event: runner\nid: 6\ndata: {"kind":"config"}\n\n')
                 out.flush()
-                wait_until(lambda: len(reads) > 1, "hinted config read")
+                wait_until(lambda: len(reads) == 3, "hinted config read")
                 time.sleep(0.2)
                 case.clear()
                 out.write(b'event: runner\nid: 7\ndata: {"kind":"assignments"}\n\n')
@@ -372,7 +375,7 @@ def kept_config():
 
         case.config_reply, hub.stream = config_reply, stream
         run(hub)
-        assert len(reads) == 2, reads
+        assert len(reads) == 3, reads
         row = case.row("codex")
         assert row["wanted"] and row["installed"], row
 
