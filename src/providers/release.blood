@@ -16,15 +16,20 @@ priv fn seed_release(db: runner.storage.Db, t: Turn)
         }
     }
     let ordinary = fields.finish()
-    let key = conversation_key(ordinary)
-    if ephemeral(ordinary) || key != t.conversation || key.is_empty() { return }
     let runtime = t.provider.harness.clone()
+    let key = primary_key(ordinary, runtime)
+    if ephemeral(ordinary) || key != t.conversation || key.is_empty() { return }
     let current = db.session(t.bot, key, runtime)?
     if current.is_some() { return }
     let root = string(field(ordinary, "conversation"), "root_id")
-    if key.starts_with("root:") && identifier(root) {
+    if key == conversation_key(ordinary) && key.starts_with("root:") && identifier(root) {
         let legacy = db.session(t.bot, "conversation:$root", runtime)?
         if legacy.is_some() { return }
+    }
+    let before = legacy_plan_key(ordinary, key, runtime)
+    if !before.is_empty() {
+        if db.session(t.bot, before, runtime)? is .Some(_) { return }
+        if runtime == "claude-code" && (db.session(t.bot, before, "claude")? is .Some(_)) { return }
     }
     let prior = previous_thread(db, ordinary, t.bot, key, runtime)?
     if !prior.is_empty() { return }

@@ -63,7 +63,8 @@ priv fn screen_owners(report: std.json.Value, active: Vec<Turn>, now: u64) -> Ve
         for t in active {
             if t.bot != bot || !flag(t.attempt, "fixture_turn_display") || !t.prepared { continue }
             count += 1
-            if t.done || !t.outcome.is_empty() || t.child.is_none() || now >= t.lease.deadline_ms { continue }
+            if t.done || t.lease.done || t.lease.stopped || t.lease.lost || now >= t.lease.deadline_ms { continue }
+            if !t.outcome.is_empty() || t.child.is_none() { continue }
             id = t.id.clone()
         }
         if count == 1 && !id.is_empty() { out.push(ScreenOwner { display, bot, attempt: id }) }

@@ -48,7 +48,8 @@ priv fn previous_thread(db: runner.storage.Db, a: std.json.Value, bot: str, key:
     let root = string(conv, "root_id")
     let scope = empty_or(root, string(conv, "id"))
     let epoch = field(a, "session_epoch").as_i64()
-    if key == "bot" || key == "public" || (key.starts_with("source:") && (conversation_key(a) == "bot" || conversation_key(a) == "public")) {
+    let base = conversation_key(a)
+    if base == "bot" || base == "public" {
         if field(a, "bot_session_epoch").as_i64() is .Some(n) {
             scope = ""
             epoch = .Some(n)
@@ -56,17 +57,32 @@ priv fn previous_thread(db: runner.storage.Db, a: std.json.Value, bot: str, key:
     } else if scope.is_empty() { epoch = .None }
     let cleared = false
     if epoch is .Some(n) { cleared = db.epoch_moved(bot, scope, key, n)? }
-    db.fence_session(bot, key, field(a, "session_fence").as_i64())?
+    let fence = field(a, "session_fence").as_i64()
+    db.fence_session(bot, key, fence)?
     let saved = db.session(bot, key, runtime)? ?? ""
-    if !cleared && key.starts_with("root:") && saved.is_empty() && identifier(root) {
-        let before = "conversation:$root"
-        if db.session(bot, before, runtime)? is .Some(old) {
+    if !saved.is_empty() || (fence ?? 0) != 0 { return saved }
+    let before = legacy_plan_key(a, key, runtime)
+    if !before.is_empty() {
+        // Check the old key's own epoch as well. A new shared key has no
+        // history of the Clear that made this legacy transcript obsolete.
+        if epoch is .Some(n) {
+            if db.epoch_moved(bot, scope, before, n)? { return "" }
+        }
+    } else if key == base && key.starts_with("root:") && identifier(root) {
+        before = "conversation:$root"
+    }
+    if cleared || before.is_empty() { return "" }
+    let candidates: Vec<str> = [runtime.clone()]
+    if runtime == "claude-code" { candidates.push("claude") }
+    for provider in candidates {
+        if db.session(bot, before, provider)? is .Some(old) {
+            if !identifier(old) { return "" }
             db.save_session(bot, key, runtime, old)?
-            db.forget_session(bot, before, runtime, old)?
+            db.forget_session(bot, before, provider, old)?
             return old.clone()
         }
     }
-    saved
+    ""
 }
 
 priv fn parent_message(a: std.json.Value) -> str {
