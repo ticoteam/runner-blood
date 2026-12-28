@@ -242,6 +242,26 @@ def main():
         assert hub.starts["a1"] == hub.starts["a2"]
         assert (hub.root / "launches").read_text().splitlines() == ["started"]
         print("PASS same process and session for two turns", flush=True)
+    with fixture(["lease-check-a1", "lease-check-a2", "lease-check-a3"], "resume") as hub:
+        handle = hub.handle
+
+        def grants(path, data, key):
+            status, answer = handle(path, data, key)
+            if path == "jobs/claim" and answer["attempt"]:
+                answer["attempt"].update(hub_mcp=False, github_repository="team/demo",
+                    fixture_grants=[dict(env="FIXTURE_REPORT", revision=4, source="mock-reference", resolved=True),
+                                    dict(env="FIXTURE_HELD", source="synthetic", held=True),
+                                    dict(env="PATH", source="synthetic")])
+                if hub.claims == 3:
+                    answer["attempt"]["fixture_grants"].append(dict(env="FIXTURE_MORE", source="synthetic"))
+            return status, answer
+
+        hub.handle = grants
+        run(hub)
+        assert [row["outcome"] for row in hub.completions.values()] == ["completed"] * 3
+        assert (hub.root / "launches").read_text().splitlines() == ["started"] * 2
+        assert not list(hub.root.glob(".turn-*"))
+        print("PASS transient lease markers, environment filtering and warm reuse fences", flush=True)
     with fixture(["slow", "ready"], "delayed") as hub:
         run(hub)
         assert list(hub.completions) == ["a2", "a1"]

@@ -1,5 +1,29 @@
 namespace runner.storage
 
+test "the upload budget stops before a second megabyte row and never strands a single larger row" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        db.record("big", "{}")?
+        let chunk = "x"
+        for i in 0..20 { chunk = "$chunk$chunk" }
+        let payload = "{\"text\":\"$chunk\"}"
+        let _ = db.append("big", "delta", payload)?
+        let _ = db.append("big", "delta", payload)?
+        let _ = db.append("big", "message", "{\"text\":\"$chunk$chunk\"}")?
+        for seq in 1..4 {
+            let prefix = db.batch("big", 3)?
+            assert prefix.last == seq.to_i64()
+            assert (prefix.body.len() > 1_800_000) == (seq == 3)
+            assert prefix.rows.len() == 1 && prefix.rows[0].seq == seq.to_i64()
+            db.ack("big", prefix.last)?
+        }
+        assert db.pending("big")?.is_empty()
+    }
+}
+
 test "write reservation rolls back a broken batch, snapshots are bounded, ack never rewinds" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
         let dir = std.r#test.TempDir.new()?

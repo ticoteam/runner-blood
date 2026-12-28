@@ -266,3 +266,41 @@ assert access_row({"mail": {"forward_to": "A@fixture.invalid; b@fixture.invalid,
 targets = [f"a{i}@fixture.invalid" for i in range(25)]
 assert access_row({"forward_to": targets})["mail_request"]["forward_to"] == targets[:20]
 print("PASS declared tools project variable names, synthetic presence, bounded scopes and requested mail only")
+
+
+def runtime_status(*entries, default=""):
+    return run("readiness", assignments=list(entries), default_profile=default)["runtimes"]["claude"]
+
+
+windows = {"weekly": {"used_percent": 14}, "five_hour": {"used_percent": 22, "origin": "login"}}
+key = {"source": "computer", "name": "TEST_PROVIDER"}
+local = preflight("local", "claude", probe={**windows, "key": {**key, "value": "never-project"}})
+named = preflight("lab", "claude", profile="lab", probe={"authenticated": "missing"})
+for status in ("missing", "rejected", "ready"):
+    named["probe"]["authenticated"] = status
+    merged = runtime_status(local, named)
+    assert merged["authenticated"] == status
+    assert merged["key"] == key and merged["weekly"] == windows["weekly"]
+    assert merged["five_hour"] == windows["five_hour"]
+assert runtime_status(local)["key"] == key
+default = {**local, "profile": "work"}
+assert "weekly" not in runtime_status(default)
+assert runtime_status(default, default="work")["weekly"] == windows["weekly"]
+failed = preflight("local", "claude", profile="work", probe={**windows, "authenticated": "failed"},
+                   data_problem="Test directory not writable")
+broken = runtime_status(failed, default="work")
+assert broken["data_problem"] == failed["data_problem"] and "weekly" not in broken
+plan = {"used_percent": 90, "subscription_id": "plan", "attempt_id": "example", "origin": "subscription"}
+for profile in ("", "lab"):
+    probe = {**windows, "weekly": plan, "authenticated": "missing"}
+    summary = runtime_status(preflight("x", "claude", profile=profile, probe=probe))
+    assert summary["authenticated"] == "missing" and summary["weekly"] == plan and "five_hour" not in summary
+named["probe"]["account"] = {"email": "stale@fixture.invalid"}
+for who in ("first", "second", ""):
+    identity = {"email": f"{who}@fixture.invalid"} if who else {}
+    account = runtime_status({**named, "current_account": identity})["profiles"]["lab"]
+    assert account.get("account", {}) == identity
+named["probe"]["authenticated"] = "missing"
+row = runtime_status({**named, "current_account": {"email": "former@fixture.invalid"}})
+assert "account" not in row and "account" not in row["profiles"]["lab"]
+print("PASS computer and plan windows, key attribution, freshest synthetic profile and sign-out")

@@ -172,6 +172,8 @@ def checkout():
         assert all(hub.completions[aid]["outcome"] == "failed" for aid in ["a2", "a3"])
         assert not json.loads(marker.read_text())["granted"]
         assert (hub.root / "tasks/a1/fixture__project/fixture.txt").is_file()
+        assert (hub.root / "tasks/a1/fixture__project/launches").read_text() == "started\n"
+        assert not (hub.root / "launches").exists()
         assert json.loads((hub.root / "mirrors/fixture__project.placement.json").read_text())["generation"] == "7"
         assert not (hub.root / "tasks/a2").exists()
         assert not (hub.root / "repos/fixture__guest").exists()

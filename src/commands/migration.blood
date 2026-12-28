@@ -33,6 +33,23 @@ priv fn allowed_name(label: str) -> bool {
 priv fn migration_report(config: std.json.Value) -> (u8, str) {
     let data = field(field(config, "synthetic"), "migration")
     if !yes(data, "pending") { return (0, "[]") }
+    (0, descriptor_list(data))
+}
+
+pub fn planned_grants(config: std.json.Value, entry: std.json.Value) -> str {
+    let fixture = field(config, "synthetic")
+    let data = field(field(fixture, "migration_by_bot"), text(entry, "bot"))
+    if !data.is_object() { return "[]" }
+    let cfg = field(entry, "config")
+    let plan = replace(data, "runtime", field(cfg, "runtime"))
+    if field(cfg, "tools").is_array() { plan = replace(plan, "declared", field(cfg, "tools")) }
+    if field(cfg, "fallback").is_object() {
+        plan = replace(plan, "fallback", field(field(cfg, "fallback"), "runtime"))
+    }
+    descriptor_list(plan)
+}
+
+priv fn descriptor_list(data: std.json.Value) -> str {
     let shared = labels(data, "shared")
     let files = labels(data, "files")
     let process = labels(data, "process")
@@ -78,7 +95,7 @@ priv fn migration_report(config: std.json.Value) -> (u8, str) {
         let kind = if files.contains(name) { "file" } else { "api_key" }
         result.push(json("{\"env\":\"$name\",\"kind\":\"$kind\",\"source\":\"$source\"}"))
     }
-    (0, std.json.encode(result))
+    std.json.encode(result)
 }
 
 priv fn existing_profile(name: str, entry: std.json.Value) -> bool needs { std.sys.Fs } {

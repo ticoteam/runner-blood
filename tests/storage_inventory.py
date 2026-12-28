@@ -66,6 +66,11 @@ MODELS = {
     "src/follow/tests/fv_trace.rs": "RunnerUpdateDrain",
 }
 MAPPING = [
+    ("src/(env|op|warm)", "src/environment.blood", "integration", "fake provider launch and revocable markers, simulated grants and reference resolution"),
+    ("src/credential_imports", "src/maintenance/service.blood", "maintenance", "synthetic name-only migration over loopback"),
+    ("src/declared_access", "src/catalog/access.blood", "catalog", "declared tools and mail metadata"),
+    ("src/util", "src/commands/record.blood", "commands", "diagnostic events and timing subset"),
+    ("src/temp_names", "src/host.c", "integration", "owned temporary leases use independent names"),
     ("src/(cloud_machine|searches)", "src/isolation", "isolation", "guarded ownership markers and synthetic process samples"),
     ("src/(fetchrepo|backlog|placement)", "src/worktrees", "worktrees", "local Git and generation fencing, no external endpoints"),
     ("src/perbot", "src/services/perbot.blood", "services", "synthetic per-bot service state"),

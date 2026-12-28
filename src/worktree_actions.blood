@@ -1,0 +1,82 @@
+namespace runner
+
+priv fn action_closed(row: std.json.Value, detail: std.json.Value) -> bool {
+    let status = string(row, "task_status")
+    status == "done" || status == "closed" || status == "declined" || string(row, "bot_state") == "archived"
+        || flag(detail, "delete_requested") || flag(detail, "left_behind")
+}
+
+// Compare each queued request with the current listing. A retry generation
+// authorizes only the matching explicit removal.
+priv fn worktree_op(row: std.json.Value, action: std.json.Value) -> str {
+    let detail = field(row, "detail_json")
+    if detail is .Str(text) { detail = json(text) }
+    let closed = action_closed(row, detail)
+    let kind = string(action, "action")
+    let generation = field(action, "cleanup_retry_generation")
+    if !(generation is .Null) && (kind != "remove" || !flag(detail, "delete_requested")
+        || generation.encode() != field(detail, "cleanup_retry_generation").encode()) {
+        return ""
+    }
+    if kind == "remove" {
+        if closed || (flag(action, "release") && flag(detail, "release_requested")) { return "cleanup" }
+    } else if !closed {
+        if kind == "prepare" { return "add" }
+        if kind == "restore" || kind == "backup" { return kind }
+    }
+    ""
+}
+
+priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Process } {
+    let id = string(row, "id")
+    let owner = string(row, "owner")
+    let bot = std.text.strip_prefix(owner, "bot:") ?? owner.clone()
+    let name = string(row, "repo")
+    let task = string(row, "task_id")
+    let path = runner.worktrees.turn_path(name, task)
+    let refused = "{\"link_id\":\"$id\",\"error\":\"checkout refused\"}"
+    if path.is_empty() || path != string(row, "path") || b.repositories.lookup(bot) != .Some(name.clone()) {
+        return refused
+    }
+    let op = worktree_op(row, action)
+    if op.is_empty() { return "{\"link_id\":\"$id\",\"state\":\"skipped\"}" }
+    for busy in b.tasks.values_view() {
+        if busy == task { return "{\"link_id\":\"$id\",\"state\":\"busy\"}" }
+    }
+    if op != "cleanup" {
+        for busy in b.owners.values_view() {
+            if busy == bot { return "{\"link_id\":\"$id\",\"state\":\"busy\"}" }
+        }
+    }
+    let result = json(runner.worktrees.run(op, name, task))
+    if string(result, "checkout_state") != "ready" { return refused }
+    let state = if string(result, "state") == "retired" { "removed" } else { "present" }
+    let head = field(result, "head").encode()
+    let dirty = flag(result, "dirty")
+    "{\"link_id\":\"$id\",\"state\":\"$state\",\"checkout_state\":\"ready\",\"last_commit\":$head,\"dirty\":$dirty,\"error\":null}"
+}
+
+priv fn worktree_actions(mut b: Bridge, actions: Vec<std.json.Value>)
+    needs { Local, std.sys.Fs, std.sys.Process } {
+    b.reports = ""
+    if b.port == 0 || actions.is_empty() || b.repositories.is_empty() { return }
+    let listing = get(b.port, "runners/me/worktrees")
+    if !success(listing) { b.failures += 1; return }
+    let links = rows(field(listing.body, "worktrees"))
+    if actions.len() > 32 || links.len() > 256 { b.failures += 1; return }
+    let reports: Vec<str> = []
+    let seen: Set<str> = []
+    for action in actions {
+        let id = string(action, "link_id")
+        if !identifier(id) || !seen.insert(id.clone()) { continue }
+        let matches = 0u64
+        let row: std.json.Value = .Null
+        for item in links {
+            if string(item, "id") == id { matches += 1; row = item.clone() }
+        }
+        if matches == 1 { reports.push(action_report(b, row, action)) }
+    }
+    let body = std.text.join(reports, ",")
+    b.reports = ",\"worktrees\":[$body]"
+}

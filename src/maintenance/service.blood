@@ -1,5 +1,33 @@
 namespace runner
 
+// This route is opt-in even on a synthetic registration. The local hub
+// receives a list of names and source classifications, never any values.
+priv fn credential_imports(port: u64, config: std.json.Value, assignments: std.json.Value) -> u64 needs { Local } {
+    let fixture = field(config, "synthetic")
+    if !flag(fixture, "credential_imports") { return 0 }
+    let endpoint = "runner-credential-migration"
+    let answer = get(port, endpoint)
+    if !success(answer) { return 0 }
+    let pending: Set<str> = Set.new()
+    for value in rows(field(answer.body, "bots")) {
+        if value is .Str(name) { let _ = pending.insert(name.clone()) }
+    }
+    let list = if assignments.is_array() { assignments.clone() } else { field(assignments, "assignments") }
+    let sent: u64 = 0
+    let done: Set<str> = Set.new()
+    for entry in rows(list) {
+        let bot = string(entry, "bot")
+        let owner = string(entry, "runner_id")
+        if !owner.is_empty() && owner != string(config, "runner_id") { continue }
+        if !identifier(bot) || !pending.contains(bot) || !done.insert(bot.clone()) { continue }
+        let descriptors = runner.commands.planned_grants(config, entry)
+        let payload = "{\"bot\":\"$bot\",\"credentials\":$descriptors}"
+        if !success(request(port, endpoint, payload, "")) { break }
+        sent += 1
+    }
+    sent
+}
+
 priv fn consumed(response: Reply) -> bool {
     success(response) || (response.status >= 400 && response.status < 500 && !retryable(response))
 }
@@ -47,6 +75,10 @@ priv fn maintenance_tick(db: runner.storage.Db, port: u64, config: std.json.Valu
     let fixture = field(config, "synthetic")
     let result = std.json.object()
     let all = action == "all"
+    if action == "imports" {
+        let count = credential_imports(port, config, field(fixture, "assignments"))
+        result.push("imports", std.json.Value.from_u64(count))
+    }
     if action == "health" {
         let health = Health {}
         let ticks = rows(field(field(fixture, "health"), "ticks"))

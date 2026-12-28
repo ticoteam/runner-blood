@@ -19,6 +19,12 @@ The [pinned host contracts](https://github.com/ticoteam/tico/tree/c4cf6bd11319fd
 | Calls | `voice.blood`, `tests/providers/voice.py` | Codex and Claude each run a primer, streamed questions and a revoked question. The hub receives only call-scoped text and final answers with timings. A second Claude test forces a context restart and an interrupt timeout. No actual microphone, speaker or call service is used. |
 | Goal control | `goals.blood`, `requests.blood` | Checks objective limits, waiting lines, task revision changes and ordered goal dispatch, including pause refusal and clear. Native transcript polling, retry caps and automatic continuation while parked remain open. |
 
+## Session forks and fallback continuations
+
+The loopback process suite starts Codex and Claude Code on a primary thread, requests a fork for a separate attempt, restarts and resumes the original. Codex sends `thread/fork` with the model and effort. Claude receives the parent ID and a separate child ID. Returning the parent ID as the child fails. Unknown parents are rejected before provider launch. This fixture requires matching local evidence in the same conversation. Cross-conversation release and adoption when no primary exists remain open.
+
+A separate process case sends Pi to its limit. Its Codex fallback emits text and then reaches a usage limit. The runner saves a confirmed source session per bot and job, including profile binding and worktree flags when supplied. A valid continuation uses the saved model and effort and disables further fallback. The test restarts the runner, changes the job, epoch and model individually, and asserts each refusal precedes launch. The positive case checks the resumed thread ID. The guarded context fixture covers different profiles, replay refusal and malformed metadata. The provider implementation does not establish live login identity, worktree placement or a mid-turn handoff to the hub.
+
 ## Reproduction on hosted workers
 
 Use the repository verification workflow on a trusted push to its configured development branch. The jobs run `blood test`, `python3 tests/providers/replay.py "$RUNNER_TEMP/runner"`, `python3 tests/providers/process.py "$RUNNER_TEMP/runner"` and `python3 tests/integration.py "$RUNNER_TEMP/runner"` on GitHub-hosted Ubuntu 24.04 x64. The integration fixture creates a private temporary directory, loopback-only hub and fake CLI. It removes all session data at teardown. No real installation, sign-in, provider request, enrollment or external deployment participates.

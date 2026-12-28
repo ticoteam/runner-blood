@@ -135,7 +135,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         if Local.stopping() != 0 { return 1 }
         std.sys.Clock.sleep(std.time.millis(1000))
     }
-    let bridge = Bridge {}
+    let bridge = Bridge { port }
     defer bridge_shutdown(mut bridge)
     let jobs = JobPool {}
     defer jobs_shutdown(mut jobs)
@@ -194,6 +194,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             let assignments = get(port, "runners/assignments")
             if success(assignments) {
                 let report = maintenance_tick(db, port, config, "all") catch { _ => "" }
+                let _ = credential_imports(port, config, assignments.body)
                 prepare_instructions(mut book, config, assignments.body)
                 bridge_assign(mut bridge, assignments.body, at / 1000)
                 let running = jobs_running(jobs)

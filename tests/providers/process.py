@@ -210,7 +210,7 @@ def source_session():
             assert db.execute("SELECT count(*) FROM sessions WHERE runtime='pi' AND conversation='bot'").fetchone() == (1,)
         resume = {"job_id": "j1", "bot_session_epoch": 3, "source_continuation": source,
                   "config": {"harness": "pi", "model": "wrong", "primary_held": True, "task_model_fallback": True}}
-        for index, overrides in enumerate(({"job_id": "other"}, {"bot_session_epoch": 4},
+        for index, overrides in enumerate(({"job_id": "other"}, {"bot_session_epoch": 4}, {"session_fence": 2},
                                             {"source_continuation": {**source, "model": "wrong"}}, {}), 2):
             aid = f"a{index}"
             settings[aid] = {**resume, **overrides, "_source_verified": True, "_source_refused": False}
@@ -218,6 +218,9 @@ def source_session():
             integration.run(hub)
             if overrides:
                 assert hub.completions[aid]["outcome"] == "failed" and aid not in hub.starts
+                with sqlite3.connect(hub.root / "runner.sqlite") as db:
+                    assert dict(db.execute("SELECT conversation, thread FROM sessions WHERE runtime='codex'")) == entries
+                    assert db.execute("SELECT count(*) FROM sessions WHERE runtime='pi' AND conversation='bot'").fetchone() == (1,)
             else:
                 assert hub.completions[aid]["text"] == "continued" and hub.starts[aid] == session
         stages = [line.split()[1] for line in (hub.root / "synthetic-process-events").read_text().splitlines()]

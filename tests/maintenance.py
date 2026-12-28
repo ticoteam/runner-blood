@@ -18,6 +18,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def do_GET(self):
+        assert self.path == "/api/v2/runner-credential-migration"
+        self.server.queries += 1
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"bots":["demo","foreign","unassigned"]}')
+
     def do_POST(self):
         endpoint = urlsplit(self.path)
         data = self.rfile.read(int(self.headers.get("Content-Length", "0")))
@@ -25,7 +32,9 @@ class Handler(BaseHTTPRequestHandler):
         server = self.server
         status = 200
         result = {}
-        if endpoint.path == "/api/v2/runners/idle-load":
+        if endpoint.path == "/api/v2/runner-credential-migration":
+            server.imports.append(json.loads(data))
+        elif endpoint.path == "/api/v2/runners/idle-load":
             server.load.append(json.loads(data))
             if server.statuses:
                 status = server.statuses.popleft()
@@ -56,6 +65,23 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.end_headers()
         self.wfile.write(json.dumps(result).encode())
+
+
+def imports(run, fixture, hub):
+    entry = dict(bot="demo", runner_id="test", config=dict(runtime="claude",
+                 tools=[dict(env="SEARCH_KEY", credential_profile="team")]))
+    fixture(assignments=[entry, entry, dict(entry, bot="foreign", runner_id="other"), dict(entry, bot="recent")],
+            migration_by_bot=dict(demo=dict(own=["OWN", "HUB_TOKEN"], shared=["OPENAI_API_KEY", "SHARED"],
+                team=["ANTHROPIC_API_KEY"], profiles=dict(team=["SEARCH_KEY"]), unknown="never-forward")))
+    assert run("imports") == {"imports": 0} and hub.queries == 0
+    fixture(credential_imports=True)
+    assert run("imports") == {"imports": 1} and hub.queries == 1
+    assert hub.imports == [dict(bot="demo", credentials=[
+        dict(env="OWN", kind="api_key", source="own"),
+        dict(env="SEARCH_KEY", kind="api_key", source="profile"),
+        dict(env="SHARED", kind="api_key", source="shared"),
+        dict(env="ANTHROPIC_API_KEY", kind="api_key", source="team")])]
+    fixture(credential_imports=False)
 
 
 def health(run, fixture, hub):
@@ -395,6 +421,7 @@ def main(binary):
             HTTPServer(("127.0.0.1", 0), Handler) as hub:
         hub.dates, hub.posts, hub.statuses, hub.diagnostics, hub.beats = [], [], deque(), [], []
         hub.load, hub.faults = [], []
+        hub.imports, hub.queries = [], 0
         thread = threading.Thread(target=hub.serve_forever, daemon=True)
         thread.start()
         root = Path(work)
@@ -414,6 +441,7 @@ def main(binary):
 
         fixture()
         try:
+            imports(run, fixture, hub)
             health(run, fixture, hub)
             retirement(root, run, fixture)
             instructions(root, run, fixture, hub)

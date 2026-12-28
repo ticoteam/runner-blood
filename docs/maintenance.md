@@ -6,6 +6,7 @@ Run `python3 tests/maintenance.py "$BINARY"` in the trusted hosted workflow. The
 
 | Action | Scope |
 | --- | --- |
+| `imports` | With `synthetic.credential_imports` enabled, ask the loopback hub for pending bot names. Post name, source and type metadata from `synthetic.migration_by_bot` only for matching local assignments. Never open a grants file or read any values. |
 | `health` | Drive synthetic monotonic ticks through the same idle-load and error logic as the scheduler. Send local HTTP reports using only supplied fixture data. |
 | `retire-mail` | Exercise the active retirement pass against dummy data in `retired-mail-fixture`. Remove recognized files from `projects/runtime/mail`, `projects/secrets` and immediate `state-*` directories. Unlink known symlink entries without following them. Preserve paths named by `synthetic.operator_files`. |
 | `instructions` | Submit changed files from `instructions/BOT` for owned assignments. Confirm only the versions accepted by the loopback hub. Repeat when more remain. |

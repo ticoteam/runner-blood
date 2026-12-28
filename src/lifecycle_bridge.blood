@@ -1,8 +1,22 @@
 namespace runner
 
+priv fn checkout_task(attempt: std.json.Value) -> str {
+    empty_or(string(attempt, "task_id"), string(attempt, "id"))
+}
+
+// Use after successful preparation. Recompute from the same validated
+// identifiers rather than accepting a pathname from the synthetic hub.
+priv fn turn_checkout(attempt: std.json.Value) -> str {
+    runner.worktrees.turn_path(string(attempt, "fixture_repository"), checkout_task(attempt))
+}
+
 // All external input comes through the same synthetic hub as the scheduler.
 // Runner updates are decisions and receipts only. No installer is addressable.
 priv struct Bridge {
+    port: u64 = 0
+    reports: str = ""
+    owners: Map<str, str> = []
+    tasks: Map<str, str> = []
     follow: runner.lifecycle.Follower = runner.lifecycle.Follower { installed: "0.5.4" }
     updater: runner.lifecycle.Updater = runner.lifecycle.Updater {}
     drain: runner.lifecycle.Drain = runner.lifecycle.Drain {}
@@ -75,12 +89,19 @@ priv fn bridge_prepare(mut b: Bridge, attempt: std.json.Value, now: u64) -> bool
     needs { std.sys.Fs, std.sys.Process } {
     let id = string(attempt, "id")
     let bot = string(attempt, "bot")
+    let task = checkout_task(attempt)
     if !identifier(id) || !identifier(bot) { return false }
+    b.owners.insert(id.clone(), bot.clone())
+    b.tasks.insert(id.clone(), task.clone())
     let _ = runner.lifecycle.drain(mut b.drain, "register", id, now)
     if ephemeral(attempt) { let _ = runner.lifecycle.drain(mut b.drain, "unresumable", id, now) }
     let name = string(attempt, "fixture_repository")
     if !name.is_empty() {
         if b.repositories.lookup(bot) != .Some(name.clone()) { return false }
+        if turn_checkout(attempt).is_empty() { return false }
+        for other in b.checkouts.keys_view() {
+            if b.tasks.lookup(other) == .Some(task.clone()) { return false }
+        }
         if b.generations.lookup(bot) is .Some(generation) {
             let placement = json(runner.worktrees.run("place", name, "$generation"))
             let state = string(placement, "state")
@@ -90,9 +111,9 @@ priv fn bridge_prepare(mut b: Bridge, attempt: std.json.Value, now: u64) -> bool
         let chat = flag(attempt, "chat")
         if !runner.worktrees.fetch_at(name, id, now, chat, pushed) { return false }
         let _ = b.pushed.remove(bot)
-        let add = json(runner.worktrees.run("add", name, id))
-        if string(add, "checkout_state") != "ready" { return false }
-        if !runner.worktrees.lend(name, id) { return false }
+        let add = json(runner.worktrees.run("add", name, task))
+        if string(add, "checkout_state") != "ready" || string(add, "path") != turn_checkout(attempt) { return false }
+        if !runner.worktrees.lend(name, task) { return false }
         b.checkouts.insert(id.clone(), name.clone())
     }
     if flag(attempt, "fixture_turn_display") && !runner.services.turn_screen(mut b.services, id, bot) {
@@ -116,10 +137,13 @@ priv fn bridge_finish(mut b: Bridge, id: str) needs { std.sys.Fs, std.sys.Proces
     let _ = runner.lifecycle.drain(mut b.drain, "finish", id, 0)
     runner.services.release(mut b.services, id)
     if b.checkouts.lookup(id) is .Some(name) {
-        let result = json(runner.worktrees.run("revoke", name, id))
+        let task = b.tasks.lookup(id) ?? id.clone()
+        let result = json(runner.worktrees.run("revoke", name, task))
         if string(result, "checkout_state") != "ready" || flag(result, "granted") { b.failures += 1 }
         let _ = b.checkouts.remove(id)
     }
+    let _ = b.tasks.remove(id)
+    let _ = b.owners.remove(id)
     b.completed += 1
 }
 
@@ -130,7 +154,7 @@ priv fn bridge_shutdown(mut b: Bridge) needs { std.sys.Fs, std.sys.Process } {
 }
 
 priv fn bridge_payload(b: Bridge) -> str {
-    if !b.reporting { return "" }
+    if !b.reporting { return b.reports.clone() }
     let state = b.follow.state.clone()
     let launches = b.updater.launches
     let fenced = b.closing
@@ -142,7 +166,7 @@ priv fn bridge_payload(b: Bridge) -> str {
     let services = runner.services.count(b.services)
     let screen = runner.services.screen_report(b.services)
     let backlog = b.backlog.len()
-    ",\"fixture_state\":{\"update\":\"$state\",\"launches\":$launches,\"closed\":$fenced,\"retired\":$retired,\"completed\":$completed,\"errors\":$errors,\"repositories\":$repositories,\"checkouts\":$checkouts,\"services\":$services,\"screen\":$screen,\"backlog\":$backlog}"
+    "${b.reports},\"fixture_state\":{\"update\":\"$state\",\"launches\":$launches,\"closed\":$fenced,\"retired\":$retired,\"completed\":$completed,\"errors\":$errors,\"repositories\":$repositories,\"checkouts\":$checkouts,\"services\":$services,\"screen\":$screen,\"backlog\":$backlog}"
 }
 
 priv fn bridge_update(mut b: Bridge, event: std.json.Value, now: u64) {
@@ -170,7 +194,8 @@ priv fn bridge_update(mut b: Bridge, event: std.json.Value, now: u64) {
     let _ = runner.lifecycle.poll_end(mut b.follow, now)
 }
 
-priv fn bridge_reply(mut b: Bridge, answer: std.json.Value, sent_ms: u64) {
+priv fn bridge_reply(mut b: Bridge, answer: std.json.Value, sent_ms: u64)
+    needs { Local, std.sys.Fs, std.sys.Process } {
     let screen = field(answer, "fixture_screen")
     if screen.is_object() {
         b.reporting = true
@@ -192,6 +217,9 @@ priv fn bridge_reply(mut b: Bridge, answer: std.json.Value, sent_ms: u64) {
     let action = if runner.lifecycle.draining(b.follow) { "begin" } else { "end" }
     let _ = runner.lifecycle.drain(mut b.drain, action, "", sent_ms)
     b.closing = b.exit || runner.lifecycle.claims_closed(b.drain, sent_ms)
+    if !b.closing && !flag(answer, "restart") && field(answer, "worktree_actions") is .List(_) {
+        worktree_actions(mut b, rows(field(answer, "worktree_actions")))
+    }
 }
 
 priv fn bridge_ready(mut b: Bridge, mut pool: Pool, mut active: Vec<Turn>, jobs: JobPool, now: u64) -> bool

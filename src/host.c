@@ -12,6 +12,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
@@ -215,7 +216,7 @@ uint64_t dev_progress(struct transfer *t, uint8_t *out, size_t cap) {
 
 struct child {
     pid_t pid;
-    int input, output;
+    int input, output, lease;
     size_t sent, length;
     char *pending;
 };
@@ -235,13 +236,69 @@ static int pipe_pair(int pair[2]) {
     return 0;
 }
 
-void *dev_spawn(const char *args, size_t n) {
+/* A fresh anonymous inode for each provider. Only a non-secret synthetic
+ * attempt marker can be written. No file survives a crash or a failed exec. */
+int32_t dev_lease(struct child *c, const char *id, size_t n) {
+    if (!n) return ftruncate(c->lease, 0) ? -1 : 0;
+    struct stat st;
+    if (n > 160 || memchr(id, 0, n) || fstat(c->lease, &st) || st.st_size) return -1;
+    return pwrite(c->lease, id, n, 0) == (ssize_t)n ? 0 : -1;
+}
+
+static int checkout_dir(const char *path, size_t length) {
+    if (length >= PATH_MAX || (length && (length < 7 || memcmp(path, "tasks/", 6) ||
+            path[length-1] == '/' || memchr(path, 0, length)))) return -1;
+    int dir = open(".", O_DIRECTORY | O_CLOEXEC | O_RDONLY);
+    if (!length || dir < 0) return dir;
+    char buffer[PATH_MAX];
+    memcpy(buffer, path, length);
+    buffer[length] = 0;
+    char *piece = buffer;
+    for (int i = 0; i < 3; ++i) {
+        char *end = strchr(piece, '/');
+        if ((end != NULL) != (i < 2)) { close(dir); return -1; }
+        if (end) *end = 0;
+        if (!*piece || !strcmp(piece, ".") || !strcmp(piece, "..")) { close(dir); return -1; }
+        int next = openat(dir, piece, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY);
+        close(dir);
+        if (next < 0) return -1;
+        dir = next;
+        if (end) piece = end + 1;
+    }
+    return dir;
+}
+
+void *dev_spawn(const char *args, size_t n, const char *cwd, size_t cn,
+                const char *settings, size_t sn, const char *attempt, size_t an) {
     if (!local_file("fake-provider") || !n || n > 131072 || memchr(args, 0, n)) return NULL;
     struct child *c = calloc(1, sizeof *c);
     if (!c) return NULL;
     char *copy = strndup(args, n);
     if (!copy) { free(c); return NULL; }
-    char *argv[256] = {"./fake-provider", copy};
+    c->lease = -1;
+    int read_lease = -1, work = -1;
+    char exe[PATH_MAX], lease_path[] = ".turn-XXXXXX";
+    char vars[8192], access[64];
+    char *env[96] = {"PATH=/usr/bin:/bin", "HOME=.", "LANG=C.UTF-8", "TICO_SYNTHETIC=1", access};
+    if (!an || !sn || sn >= sizeof vars || memchr(settings, 0, sn) ||
+        !realpath("fake-provider", exe) || (work = checkout_dir(cwd, cn)) < 0) goto fail;
+    memcpy(vars, settings, sn);
+    vars[sn] = 0;
+    size_t count = 5;
+    char *state = NULL;
+    for (char *item = strtok_r(vars, "\n", &state); item; item = strtok_r(NULL, "\n", &state)) {
+        if (count >= 95 || !strchr(item, '=')) goto fail;
+        env[count++] = item;
+    }
+    c->lease = mkstemp(lease_path);
+    if (c->lease < 0) goto fail;
+    read_lease = open(lease_path, O_RDONLY | O_NOFOLLOW);
+    struct stat a, b;
+    if (unlink(lease_path) || read_lease < 0 || fstat(read_lease, &a) || fstat(c->lease, &b) ||
+        a.st_dev != b.st_dev || a.st_ino != b.st_ino || a.st_nlink != 0 ||
+        fcntl(c->lease, F_SETFD, FD_CLOEXEC) < 0 || dev_lease(c, attempt, an)) goto fail;
+    snprintf(access, sizeof access, "HUB_TOKEN=tico-file:/dev/fd/%d", read_lease);
+    char *argv[256] = {exe, copy};
     size_t argc = 2;
     for (size_t i = 0; i < n; ++i) {
         if (copy[i] == '\n') {
@@ -267,7 +324,7 @@ void *dev_spawn(const char *args, size_t n) {
         int nullfd = open("/dev/null", O_WRONLY);
         if (dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0 || dup2(nullfd, 2) < 0) _exit(126);
         close(nullfd);
-        char *env[] = {"PATH=/usr/bin:/bin", "HOME=.", "LANG=C.UTF-8", "TICO_SYNTHETIC=1", NULL};
+        if (fchdir(work)) _exit(126);
         execve(argv[0], argv, env);
         _exit(127);
     }
@@ -275,11 +332,13 @@ void *dev_spawn(const char *args, size_t n) {
     if (pid < 0) { close(in[1]); close(out[0]); goto fail; }
     setpgid(pid, pid);
     free(copy);
+    close(work); close(read_lease);
     c->pid = pid;
     c->input = in[1];
     c->output = out[0];
     return c;
 fail:
+    close_fd(&work); close_fd(&read_lease); close_fd(&c->lease);
     free(copy); free(c); return NULL;
 }
 
@@ -319,6 +378,8 @@ void dev_signal(struct child *c, int32_t how) {
 }
 
 int64_t dev_reap(struct child *c) {
+    (void)dev_lease(c, "", 0);
+    close_fd(&c->lease);
     close_fd(&c->input); close_fd(&c->output);
     int status = 0;
     /* The group leader remains unreaped until its descendants are stopped. */

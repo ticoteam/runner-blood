@@ -108,6 +108,12 @@ priv fn relocate(base: str, old: str, new: str) needs { std.sys.Fs, std.sys.Proc
     linked(base, new)?
 }
 
+pub fn turn_path(name: str, task: str) -> str {
+    if name.len() > 72 || !valid_name(name) || !valid_part(task, false) { return "" }
+    let key = name.replace("/", "__")
+    "tasks/$task/$key"
+}
+
 priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
     if name.len() > 72 || !valid_name(name) || (action != "sync" && !valid_part(task, false)) {
         fail Refusal { detail: "invalid repository or task" }
@@ -142,7 +148,7 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
     directory("retired")?
     directory("retired/$task")?
     let marker = "tasks/.checkout-state/$task/$key.json"
-    let path = "tasks/$task/$key"
+    let path = turn_path(name, task)
     let retired = "retired/$task/$key"
     let branch = "task/$task/$key"
     let identity = "$task/$key"

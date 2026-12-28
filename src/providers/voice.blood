@@ -221,7 +221,8 @@ priv fn restart_call(db: runner.storage.Db, mut t: Turn, state: std.json.Value, 
         argv.push("\n")
         argv.push(arg)
     }
-    t.child = Local.spawn(argv)
+    let settings = turn_settings(t)
+    t.child = Local.spawn(argv, turn_checkout(t.attempt), settings, t.id)
     if t.child is .None {
         t.outcome = "failed"
         t.text = "Voice provider did not restart"

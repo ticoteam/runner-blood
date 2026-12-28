@@ -28,6 +28,12 @@ priv fn observation(entry: std.json.Value, id: str) -> std.json.Value {
     output.push("authenticated", .Str(auth.clone()))
     output.push("detail", .Str(description))
     output.push("version", .Str(banner))
+    let problem = access_text(child(entry, "data_problem"), 300)
+    if !problem.is_empty() { output.push("data_problem", .Str(problem)) }
+    if auth == "ready" {
+        let account = profile_account(entry)
+        if account.len() > 0 { output.push("account", account) }
+    }
     let models = child(probe, "models")
     output.push("models", if models.is_array() { models.clone() } else { decode("[]") })
     let listed = child(probe, "listed_models")
@@ -142,17 +148,7 @@ pub fn readiness(assignments: std.json.Value) -> std.json.Value {
         }
     }
     for id in ids() {
-        let worst: std.json.Value = .Null
-        if entries.is_array() {
-            for i in 0..entries.len() {
-                let entry = at(entries, i)
-                if resolve(child(entry, "config")) != id { continue }
-                let probe = observation(entry, id)
-                if severity(probe) > severity(worst) { worst = probe }
-            }
-        }
-        if worst.is_null() { worst = observation(decode(r#"{"probe":{"installed":false}}"#), id) }
-        statuses.push(runtime(id), worst)
+        statuses.push(runtime(id), runtime_snapshot(id, entries, text(assignments, "default_profile")))
     }
     let result = std.json.object()
     result.push("schema_version", std.json.Value.from_u64(1))
