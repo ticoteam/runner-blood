@@ -1,0 +1,116 @@
+namespace runner
+
+// The login control plane owns exactly one short-lived ACP probe. It never
+// borrows a turn process or sends a user prompt.
+priv struct AcpConnect {
+    id: str = ""
+    deadline: u64 = 0
+    home: PageScratch = PageScratch {}
+    child: Option<std.ffi.MutPtr<u8>> = .None
+    protocol: runner.providers.Session = runner.providers.Session { harness: "antigravity" }
+    partial: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn close_connect(mut probe: AcpConnect) needs { Local, std.sys.Fs } {
+    if probe.child is .Some(c) { let _ = Local.reap(c) }
+    if !probe.home.identity.is_empty() && page_identity(probe.home.path) == probe.home.identity {
+        let _ = try std.sys.Fs.remove_tree(probe.home.path)
+    }
+    probe = AcpConnect {}
+}
+
+// An explicit model selector takes precedence even when the account has no
+// choices. Some older peers only return models.availableModels.
+priv fn connect_models(result: std.json.Value) -> bool {
+    for entry in rows(field(result, "configOptions")) {
+        if string(entry, "id") != "model" { continue }
+        for choice in rows(field(entry, "options")) {
+            let group = field(choice, "options")
+            if group.is_array() {
+                for option in rows(group) {
+                    if field(option, "value").is_str() { return true }
+                }
+            } else if field(choice, "value").is_str() { return true }
+        }
+        return false
+    }
+    let legacy = field(field(result, "models"), "availableModels")
+    legacy.is_array() && legacy.len() > 0
+}
+
+priv fn open_connect(mut probe: AcpConnect, id: str, fixture: std.json.Value, now: u64) -> bool needs { Local, std.sys.Fs } {
+    // Use the same private, inode-checked directory format accepted by the
+    // process host for disposable page work. No login supplies a path or argv.
+    let hash = digest_bytes("acp-connect:$id:$now")
+    let path = ".page-$hash"
+    if (try std.sys.Fs.lstat(path)) is .Ok(_) { return false }
+    std.sys.Fs.create_dir_mode(path, 448) catch { _ => return false }
+    let identity = page_identity(path)
+    if identity.is_empty() { return false }
+    probe.home = PageScratch { path: path.clone(), identity }
+    probe.id = id.clone()
+    let timeout = number(fixture, "acp_timeout_ms", 300000)
+    probe.deadline = now + std.num.min(300000u64, std.num.max(100u64, timeout))
+    let argv = "antigravity"
+    for arg in runner.providers.arguments(probe.protocol) { argv.push("\n"); argv.push(arg) }
+    let settings = "TICO_SYNTHETIC_ACP_CHECK=1\nAGY_CLI_DISABLE_AUTO_UPDATE=true\nAGY_CLI_FORCE_FILE_TOKEN_STORAGE=1\nAGY_ACP_FORCE_FILE_STORAGE=1"
+    probe.child = Local.spawn(argv, path, settings, "check")
+    let .Some(c) = probe.child else { return false }
+    if Local.lease(c, "") != 0 { return false }
+    let init = runner.providers.start(mut probe.protocol, "")
+    init.frames.len() == 1 && Local.frame(c, init.frames[0]) >= 0
+}
+
+priv fn read_connect(mut probe: AcpConnect, mut scratch: std.bytes.Bytes) -> str needs { Local } {
+    let .Some(c) = probe.child else { return "failed" }
+    let n = Local.read(c, mut scratch.slice_mut(0, 4096))
+    if n < 0 { return "failed" }
+    if n == 0 { return "waiting" }
+    let bytes = scratch.view_of()
+    let start: u64 = 0
+    for i in 0..n.to_u64() {
+        if bytes[i] != 10 { continue }
+        probe.partial.push_bytes(bytes[start..i])
+        start = i + 1
+        if probe.partial.len() > 65536 { return "failed" }
+        let line = probe.partial.to_str() ?? ""
+        probe.partial.clear()
+        let row = json(line)
+        if report_contains(row, "method") || number(row, "id", 0) != probe.protocol.pending { continue }
+        if (!field(row, "jsonrpc").is_null() && string(row, "jsonrpc") != "2.0") ||
+            !field(row, "error").is_null() || !report_contains(row, "result") { return "failed" }
+        if probe.protocol.stage == "session/new" {
+            return if connect_models(field(row, "result")) { "ok" } else { "failed" }
+        }
+        if probe.protocol.stage != "initialize" && probe.protocol.stage != "authenticate" { return "failed" }
+        let next = runner.providers.receive(mut probe.protocol, line)
+        if next.frames.len() != 1 || Local.frame(c, next.frames[0]) < 0 { return "failed" }
+        // Nothing else in the read can be a reply to a request just issued.
+        return "waiting"
+    }
+    probe.partial.push_bytes(bytes[start..n.to_u64()])
+    if probe.partial.len() > 65536 { "failed" } else { "waiting" }
+}
+
+priv fn check_connect(mut probe: AcpConnect, id: str, fixture: std.json.Value, now: u64,
+                      mut scratch: std.bytes.Bytes) -> str needs { Local, std.sys.Fs } {
+    let status = "failed"
+    if identifier(id) && flag(fixture, "accepted") && flag(fixture, "acp_check") {
+        if probe.child.is_none() {
+            if open_connect(mut probe, id, fixture, now) { return "waiting" }
+        } else if probe.id == id && now < probe.deadline {
+            status = read_connect(mut probe, mut scratch)
+        }
+    }
+    if status != "waiting" { close_connect(mut probe) }
+    status
+}
+
+test "ACP Connect requires offered models and gives an explicit selector precedence" {
+    assert connect_models(json(r#"{"configOptions":[{"id":"model","options":[{"value":"one"}]}]}"#))
+    assert connect_models(json(r#"{"configOptions":[{"id":"model","options":[{"options":[{"value":"two"}]}]}]}"#))
+    assert connect_models(json(r#"{"configOptions":[{"id":"effort"}],"models":{"availableModels":[{}]}}"#))
+    assert !connect_models(json(r#"{"configOptions":[{"id":"model","currentValue":"one"}],"models":{"availableModels":[{}]}}"#))
+    assert !connect_models(json(r#"{"configOptions":[{"id":"model","options":[{"value":"group","options":[]},{"value":1}]}]}"#))
+    assert !connect_models(json(r#"{"models":{"availableModels":"wrong"}}"#))
+}

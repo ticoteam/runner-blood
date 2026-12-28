@@ -1,0 +1,79 @@
+#!/usr/bin/python3
+"""A deliberately small ACP peer for the managed synthetic Connect check."""
+import json
+import os
+from pathlib import Path
+import sys
+
+
+cwd = Path.cwd()
+root = cwd.parent
+assert cwd.name.startswith(".page-") and (root / ".synthetic").is_file()
+assert os.environ["TICO_SYNTHETIC"] == os.environ["TICO_SYNTHETIC_ACP_CHECK"] == "1"
+assert os.environ["HOME"] == "."
+assert os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
+assert os.environ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == os.environ["AGY_ACP_FORCE_FILE_STORAGE"] == "1"
+assert sys.argv[1:] == ["antigravity", "acp", "--gemini-dir", ".", "--app-data-dir", "antigravity-cli"]
+mode = (root / "synthetic-connect-mode").read_text()
+(cwd / "private").write_text("fixture")
+
+
+def record(stage):
+    with (root / "synthetic-connect-stages").open("a") as fp:
+        print(stage, file=fp)
+
+
+def send(**fields):
+    print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
+
+
+def receive(seq, method, params):
+    row = json.loads(sys.stdin.readline())
+    assert row == dict(jsonrpc="2.0", id=seq, method=method, params=params)
+    record(method)
+
+
+def block():
+    # A check can never open a user turn, run tools, or request credentials.
+    if sys.stdin.readline():
+        record("unexpected")
+    raise SystemExit
+
+
+record("launch")
+receive(1, "initialize", {
+    "protocolVersion": 1,
+    "clientInfo": dict(name="tico", title="Tico", version="0.5.4"),
+    "clientCapabilities": dict(fs=dict(readTextFile=False, writeTextFile=False), terminal=False),
+})
+if mode == "exit":
+    raise SystemExit
+if mode == "oversize":
+    send(id=1, result={"other": "a" * 65537})
+    block()
+send(id=1, method="session/request_permission", params={})
+send(id=2, error=dict(code=-32601, message="fixture-private"))
+send(id=1, result={"agentCapabilities": {}, "other": "a" * 5000})
+receive(2, "authenticate", {"methodId": "oauth-personal"})
+if mode == "refused":
+    send(id=2, error=dict(code=-32000, message="fixture-private"))
+    block()
+send(id=2, result={})
+receive(3, "session/new", {"cwd": ".", "mcpServers": []})
+if mode in ("withdraw", "timeout"):
+    send(id="3", result={"models": {"availableModels": [{}]}})
+    block()
+
+result = {"sessionId": "fixture-private"}
+if mode == "legacy":
+    result["models"] = {"availableModels": [{"modelId": "fixture"}]}
+elif mode == "empty":
+    result["configOptions"] = [dict(id="model", currentValue="old", options=[])]
+    result["models"] = {"availableModels": [{"modelId": "old"}]}
+else:
+    choices = [dict(value="fixture")]
+    if mode == "grouped":
+        choices = [dict(group="available", options=choices)]
+    result["configOptions"] = [dict(id="model", options=choices)]
+send(id=3, result=result)
+block()

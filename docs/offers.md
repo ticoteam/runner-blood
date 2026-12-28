@@ -6,11 +6,13 @@ On 2026-12-28 [the first comparison](https://github.com/ticoteam/runner-blood/ac
 
 ## Ubuntu x64 configurations
 
-| Fixture | Pinned and observed before audit, first → next | Expected from `afc8edf` | Reason for the difference |
+| Fixture | Pinned and observed before audit, first → next | Observed at `afc8edf` | Reason for the difference |
 | --- | --- | --- | --- |
 | Default | 36 → 36 | 22 → 22 | Ten unavailable actions and four account actions without a fixture |
 | Login flag and a legacy assignment | 36 → 36 | 22 → 22 | Same exclusions. One legacy assignment prevents the computer login offer |
 | Unanimous assignments, Chrome, plain probe and configured account sources | 39 → 41 | 29 → 31 | Ten unavailable actions. A synthetic server reply enables screen and confirms burst before the second POST |
+
+[The filtered comparison](https://github.com/ticoteam/runner-blood/actions/runs/52317675768/job/161804052652) passed on 2026-12-28 with zero extra names and the exact expected omissions in [six captured requests](evidence/offer-gates.json). The older 0.6.458 contract retained 24 of 28 offers after one indexed or four bare refusals. The current length-limit control dropped two of 28. Later steps failed on browser readiness, registration and the grant fixture. These are distinct from the offer checks.
 
 The [managed filter](../src/capabilities.blood) applies separately from transient ten-minute refusals. A server cannot re-enable a missing implementation by waiting. The full list remains in negotiation unit tests for positional and bare refusals. Managed tests exercise only the supported subset. Every action here is development-only. External vendors, installations and production relays are outside these tests.
 

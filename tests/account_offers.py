@@ -2,6 +2,7 @@
 from collections import defaultdict
 from datetime import datetime
 import json
+from threading import Event
 
 from integration import fixture, run
 
@@ -189,10 +190,55 @@ def plan_usage():
     refresh(dict(runtime="codex", profile=""), fixtures, dict(state="unavailable"), 404)
 
 
+def in_flight_hints():
+    with fixture([], "stream-events") as hub:
+        configure(hub, [], logins={}, refreshes={})
+        normal = hub.handle
+        posting, listed, another, finished = (Event() for _ in range(4))
+        seen = []
+        reports = []
+
+        def stream(_, out):
+            assert posting.wait(3) and listed.wait(3)
+            out.write(b'event: runner\nid: 1\ndata: {"kind":"subscription_refresh"}\n\n'
+                      b'event: runner\nid: 2\ndata: {"kind":"logins"}\n\n')
+            out.flush()
+            hub.release.wait(5)
+
+        def handle(path, data, key):
+            if path == "runner-logins":
+                if listed.is_set():
+                    another.set()
+                listed.set()
+                return 200, {"logins": []}
+            if path == "runner-subscription-refreshes":
+                seen.append("get")
+                if len(seen) > 1:
+                    assert len(reports) == 2
+                    finished.set()
+                    return 200, {"refreshes": []}
+                return 200, {"refreshes": [dict(id="hint", runtime="codex", profile="")]}
+            if path == "runner-subscription-refreshes/hint/report":
+                reports.append(data)
+                seen.append("post")
+                if len(reports) == 1:
+                    posting.set()
+                    assert another.wait(1.5), "blocked usage report delayed the sign-in hint"
+                    return 503, {}
+                return 200, {}
+            return normal(path, data, key)
+
+        hub.stream, hub.handle = stream, handle
+        run(hub)
+        assert finished.is_set() and seen == ["get", "post", "post", "get"]
+        assert reports[0] == reports[1] == dict(profile="", runtime="codex", state="unavailable")
+
+
 if __name__ == "__main__":
     sign_out()
     confirmation()
     shared_login_selection()
     connect()
     plan_usage()
+    in_flight_hints()
     print("managed synthetic login, selection, report, cancellation and plan usage checks passed")
