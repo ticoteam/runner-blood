@@ -87,7 +87,7 @@ pub fn forget_room(key: str, owner: str) needs { std.sys.Fs } {
     if !room_key(key) { return }
     let marker = "personal-copies/$key"
     if (read(marker) ?? "") == owner {
-        let _ = try retire_stage(key)
+        let _ = retire_stage(key) catch { _ => false }
         let _ = try std.sys.Fs.remove(marker)
     }
 }
@@ -174,7 +174,7 @@ priv fn stage_room(key: str, repo: str) -> str
     std.sys.Fs.write_durable("$path.owner", "stage:$key:$owner", .Stable)?
     let copied = transfer_room(path, base, head, owner) catch { _ => false }
     if !copied {
-        let _ = try retire_stage(key)
+        let _ = retire_stage(key) catch { _ => false }
         return ""
     }
     owner
