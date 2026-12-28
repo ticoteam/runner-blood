@@ -1,0 +1,35 @@
+name: Managed Pi upload pressure
+on:
+  push:
+    branches: [mchusma/runner-blood]
+    paths: ['.github/workflows/pressure.yml', 'tests/managed_pressure.py', 'ci/review.txt']
+permissions:
+  contents: read
+jobs:
+  measure:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-blood'
+    strategy:
+      fail-fast: false
+      matrix:
+        turns: [1, 10, 30]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: python3 ci/meter.py setup bash ci/bootstrap.sh
+      - run: python3 ci/meter.py optimized blood build --release runner.main -o "$RUNNER_TEMP/runner"
+      - name: Alternate five pairs on one machine
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 ci/meter.py pressure python3 tests/managed_pressure.py "$RUNNER_TEMP/runner" ${{ matrix.turns }} |
+            tee "$RUNNER_TEMP/pressure.jsonl"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: "!cancelled()"
+        with:
+          name: pressure-${{ matrix.turns }}
+          path: |
+            ${{ runner.temp }}/pressure.jsonl
+            ${{ runner.temp }}/resources.jsonl
+          if-no-files-found: error

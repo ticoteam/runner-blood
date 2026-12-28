@@ -8,6 +8,13 @@ permissions:
 jobs:
   verify:
     if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-blood'
+    # A review push runs precisely this workflow twice per binary profile.
+    # Only the two constant matrices can be selected by the commit message.
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ${{ fromJSON(contains(github.event.head_commit.message, '[review]') && '["dev","release"]' || '["dev"]') }}
+        trial: ${{ fromJSON(contains(github.event.head_commit.message, '[review]') && '[1,2]' || '[1]') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -19,9 +26,9 @@ jobs:
         run: python3 ci/meter.py bootstrap bash ci/bootstrap.sh
       - name: Check
         run: python3 ci/meter.py check blood check
-      - name: Debug build
+      - name: Build ${{ matrix.profile }} binary
         id: build
-        run: python3 ci/meter.py debug blood build --dev runner.main -o "$RUNNER_TEMP/runner"
+        run: python3 ci/meter.py ${{ matrix.profile == 'dev' && 'debug' || 'optimized' }} blood build --${{ matrix.profile }} runner.main -o "$RUNNER_TEMP/runner"
       - name: Unit tests
         id: unit
         run: python3 ci/meter.py unit blood test
@@ -418,12 +425,12 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: "!cancelled() && steps.build.outcome == 'success'"
         with:
-          name: evidence
+          name: ${{ matrix.profile == 'dev' && matrix.trial == 1 && 'evidence' || format('evidence-{0}-{1}', matrix.profile, matrix.trial) }}
           path: ${{ runner.temp }}/evidence/
           if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: "!cancelled()"
         with:
-          name: resources
+          name: ${{ matrix.profile == 'dev' && matrix.trial == 1 && 'resources' || format('resources-{0}-{1}', matrix.profile, matrix.trial) }}
           path: ${{ runner.temp }}/resources.jsonl
           if-no-files-found: error
