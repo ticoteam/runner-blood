@@ -147,6 +147,9 @@ pub fn remember(db: runner.storage.Db, a: std.json.Value, thread: str, tokens: u
     let refs = child(child(a, "message"), "refs")
     let clear = reset || yes(child(a, "config"), "stateless") || visible(child(refs, "command")) || visible(child(refs, "goal_action"))
     let current = if clear { Held {} } else { snapshot(a) }
+    if child(a, "worktrees").is_array() {
+        let _ = db.repo_rules("repo-rules:$thread", .Some(text(a, "_repo_rules_digest")))?
+    }
     let _ = db.repo_rules("standing:$thread", .Some(current.standing))?
     let _ = db.repo_rules("standing-task:$thread", .Some(current.task))?
     let _ = db.repo_rules("pipeline:$thread", .Some(current.pipeline))?

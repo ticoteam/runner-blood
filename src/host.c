@@ -3,9 +3,11 @@
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #else
+#define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include <curl/curl.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -23,7 +25,6 @@
 #ifdef __linux__
 #include <sys/prctl.h>
 #include <sys/random.h>
-#include <dirent.h>
 #elif defined(__APPLE__)
 #include <libproc.h>
 #endif
@@ -605,6 +606,142 @@ int32_t dev_lease(struct child *c, const char *id, size_t n) {
     return pwrite(c->lease, id, n, 0) == (ssize_t)n ? 0 : -1;
 }
 
+/* The runner stores only the original directory identity in its own record.
+ * Directory descriptors pin each level. Every old entry goes to a new
+ * private archive, including late edits and a swapped symlink itself. */
+static int personal_dir(int parent, const char *leaf) {
+    int fd = openat(parent, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0) return -1;
+    if (fstat(fd, &st) || st.st_uid != getuid() || (st.st_mode & 077)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int same_copy(int fd, const char *owner, size_t n) {
+    struct stat st;
+    char stamp[64];
+    if (fd < 0 || fstat(fd, &st) || !n || n >= sizeof stamp) return 0;
+    int len = snprintf(stamp, sizeof stamp, "%llu:%llu",
+                       (unsigned long long)st.st_dev, (unsigned long long)st.st_ino);
+    return len == (int)n && !memcmp(stamp, owner, n);
+}
+
+static int copy_record(const char *key, char *owner, size_t cap) {
+    int dir = personal_dir(AT_FDCWD, "personal-copies");
+    if (dir < 0) return -1;
+    int fd = openat(dir, key, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    close(dir);
+    if (fd < 0) return -1;
+    struct stat st;
+    ssize_t n = -1;
+    if (!fstat(fd, &st) && st.st_uid == getuid() && S_ISREG(st.st_mode) &&
+        st.st_nlink == 1 && st.st_size > 0 && st.st_size < (off_t)cap) {
+        n = read(fd, owner, cap);
+        if (n != st.st_size) n = -1;
+    }
+    close(fd);
+    return (int)n;
+}
+
+static int move_copy_entry(int source, const char *name, int dest, const char *target) {
+#ifdef __APPLE__
+    return renameatx_np(source, name, dest, target, RENAME_EXCL);
+#else
+    return renameat2(source, name, dest, target, RENAME_NOREPLACE);
+#endif
+}
+
+static int transfer_copy(int source, int dest) {
+    int scan = dup(source);
+    if (scan < 0) return 0;
+    DIR *dir = fdopendir(scan);
+    if (!dir) { close(scan); return 0; }
+    int ok = 1;
+    for (size_t count = 0; ok; ) {
+        errno = 0;
+        struct dirent *item = readdir(dir);
+        if (!item) { ok = !errno; break; }
+        const char *name = item->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        if (++count > 4096 || move_copy_entry(source, name, dest, name)) ok = 0;
+    }
+    rewinddir(dir);
+    while (ok) {
+        errno = 0;
+        struct dirent *item = readdir(dir);
+        if (!item) { ok = !errno; break; }
+        if (strcmp(item->d_name, ".") && strcmp(item->d_name, "..")) ok = 0;
+    }
+    closedir(dir);
+    return ok;
+}
+
+/* Mode 0 retires a recorded copy on restart. Mode 1 clears the held
+ * directory in place. Mode 2 fills it from a separately verified checkout. */
+int32_t dev_personal_copy(const char *key, size_t kn, const char *owner, size_t on,
+                          const char *source, size_t sn, int32_t mode) {
+    if (kn != 64 || mode < 0 || mode > 2 || !on || on >= 64) return 0;
+    char leaf[65], stamp[64], slot[96];
+    for (size_t i = 0; i < kn; i++)
+        if (!((key[i] >= '0' && key[i] <= '9') || (key[i] >= 'a' && key[i] <= 'f'))) return 0;
+    memcpy(leaf, key, kn);
+    leaf[kn] = 0;
+    if (copy_record(leaf, stamp, sizeof stamp) != (int)on || memcmp(owner, stamp, on)) return 0;
+    int tasks = personal_dir(AT_FDCWD, "tasks");
+    if (tasks < 0) return 0;
+    int rooms = personal_dir(tasks, ".personal-copies");
+    close(tasks);
+    if (rooms < 0) return 0;
+    int room = -1, parent = -1, extra = -1, ok = 0;
+    struct stat st;
+    if (fstatat(rooms, leaf, &st, AT_SYMLINK_NOFOLLOW)) {
+        ok = !mode && errno == ENOENT;
+        goto done;
+    }
+    if (!S_ISLNK(st.st_mode) || mode) {
+        room = personal_dir(rooms, leaf);
+        if (!same_copy(room, owner, on)) goto done;
+    }
+    if (mode == 2) {
+        parent = personal_dir(AT_FDCWD, "personal-staging");
+        if (parent < 0) goto done;
+        extra = personal_dir(parent, leaf);
+        if (!same_copy(extra, source, sn) || !transfer_copy(extra, room)) goto done;
+        if (fstatat(parent, leaf, &st, AT_SYMLINK_NOFOLLOW)) goto done;
+        struct stat staged;
+        if (fstat(extra, &staged) || staged.st_dev != st.st_dev || staged.st_ino != st.st_ino) goto done;
+        ok = !unlinkat(parent, leaf, AT_REMOVEDIR);
+    } else {
+        parent = personal_dir(AT_FDCWD, "personal-archive");
+        if (parent < 0) goto done;
+        for (int i = 0; i < 4096; i++) {
+            snprintf(slot, sizeof slot, "%s-%d", leaf, i);
+            if (!mkdirat(parent, slot, 0700)) {
+                extra = personal_dir(parent, slot);
+                break;
+            }
+            if (errno != EEXIST) goto done;
+        }
+        if (extra < 0) goto done;
+        if (!mode) ok = !move_copy_entry(rooms, leaf, extra, "room");
+        else ok = transfer_copy(room, extra);
+    }
+    if (ok && mode) {
+        int check = personal_dir(rooms, leaf);
+        ok = same_copy(check, owner, on);
+        if (check >= 0) close(check);
+    }
+done:
+    if (extra >= 0) close(extra);
+    if (parent >= 0) close(parent);
+    if (room >= 0) close(room);
+    close(rooms);
+    return ok;
+}
+
 static int checkout_dir(const char *path, size_t length) {
     if (length == 70 && !memcmp(path, ".page-", 6)) {
         char page[71];
@@ -641,6 +778,13 @@ static int checkout_dir(const char *path, size_t length) {
         if (next < 0) return -1;
         dir = next;
         if (end) piece = end + 1;
+    }
+    const char *personal = "tasks/.personal-copies/";
+    size_t prefix = strlen(personal);
+    if (length > prefix && !memcmp(path, personal, prefix)) {
+        char record[64];
+        int n = copy_record(piece, record, sizeof record);
+        if (n <= 0 || !same_copy(dir, record, (size_t)n)) { close(dir); return -1; }
     }
     return dir;
 }

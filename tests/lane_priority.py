@@ -73,6 +73,12 @@ def queue(*, same_lane=False):
 def subtask():
     with fixture(["wait"], "stream-events") as hub:
         normal = hub.handle
+        # Task context adds instructions around the message. Acknowledge
+        # the prompt and hold the process until the checked stop arrives.
+        provider = hub.root / "fake-provider"
+        source = provider.read_text()
+        assert source.count('if text == "wait":') == 1
+        provider.write_text(source.replace('if text == "wait":', 'if "wait" in text:'))
         rows = []
         actions = []
         # Include removal by a different bot and a non-destructive probe of
@@ -142,7 +148,9 @@ def subtask():
         hub.handle = handle
         hub.stream = stream
         run(hub)
-        assert checked.is_set() and list(hub.starts) == ["a1"]
+        assert checked.is_set() and list(hub.starts) == ["a1"], (
+            len(hub.starts), len(busy), live.is_set(), listed.is_set(), hub.heartbeat,
+            [c["outcome"] for c in hub.completions.values()])
         for item in rows:
             assert (hub.root / item["path"]).exists() == (item["id"] != "review-other")
         print("PASS subtask and session root kept busy across worktree owners")

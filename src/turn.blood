@@ -505,6 +505,12 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
 priv fn dispatch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, stamp: u64)
     needs { Local, std.sys.Fs, std.sys.Process, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     let thread = t.provider.thread_id.clone()
+    let room = personal_room(t.attempt)
+    if !room.is_empty() && !runner.worktrees.room_current(room) {
+        t.outcome = "failed"
+        t.text = "Personal checkout changed before launch"
+        return
+    }
     if burst_turn(t.attempt) && !runner.worktrees.burst_ready(string(t.attempt, "burst_repository")) {
         t.outcome = "interrupted"
         t.text = "The prepared Burst checkout is no longer available"
@@ -528,6 +534,13 @@ priv fn dispatch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: T
     errdefer close_child(mut t)
     if begin_call(mut t) { return }
     if !page_request(t.attempt) { t.attempt = with_instruction_hash(t.attempt) }
+    let links = field(t.attempt, "worktrees")
+    if links.is_array() && !page_request(t.attempt) {
+        let rules = runner.worktrees.checkout_rules(links)
+        let digest = if rules.is_empty() { "" } else { std.enc.hex_32(std.crypto.sha256(rules)) }
+        t.attempt = command_row(t.attempt, "_repo_rules", .Str(rules))
+        t.attempt = command_row(t.attempt, "_repo_rules_digest", .Str(digest))
+    }
     let enriched = if page_request(t.attempt) { t.attempt.clone() } else { bot_context(t.attempt) }
     let prompt = if t.refused_thread.is_empty() { provider_prompt(db, enriched, mut t, thread)? }
         else { refusal_prompt(db, enriched, t.refused_thread)? }
