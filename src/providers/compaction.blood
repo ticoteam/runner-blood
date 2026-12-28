@@ -61,5 +61,17 @@ priv fn session_report(t: Turn) -> str {
         else { why = "none_saved" }
     }
     let reason = if why.is_empty() { "null" } else { std.json.encode(why) }
-    ",\"session\":{\"kind\":\"$kind\",\"why\":$reason,\"detail\":null}"
+    let detail = if t.provider.session_detail.is_empty() { "null" } else { std.json.encode(t.provider.session_detail) }
+    ",\"session\":{\"kind\":\"$kind\",\"why\":$reason,\"detail\":$detail}"
+}
+
+// Project a fixed classification, never the provider's raw diagnostic body.
+priv fn replacement_detail(text: str, reason: str) -> str {
+    if reason == "compact_failed" {
+        if text.contains("context too large") { return "context too large" }
+        if text.contains("did not finish in time") || text.contains("timed out") { return "compaction timed out" }
+        return "provider did not confirm compaction"
+    }
+    if reason == "resume_failed" { return "provider could not resume the saved session" }
+    ""
 }

@@ -2,7 +2,7 @@
 
 The comparison target is `runner-rs` at `c4cf6bd11319fd042c6d2156ad8bdc991ba35327`. The inventory promotes a mapped test when its named CI step succeeds. Removing a direct mapping leaves the reference test visible in the inventory, with the source module's partial status. The independent test continues to run.
 
-This pass withdrew 53 direct mappings and revised 39 entries to point to more specific assertions or CI steps. It addresses the claims below. A green step covers the listed assertions only. The evidence inventory for a given hosted revision determines which checks actually passed.
+The initial pass withdrew 53 direct mappings and revised 39 entries to point to more specific assertions or CI steps. Subsequent context tests restored four mappings, and closer comparison of two replacement cases moved those to partial. A green step covers the listed assertions only. The evidence inventory for a given hosted revision determines which checks actually passed.
 
 ## Added and tightened evidence
 
@@ -14,6 +14,9 @@ This pass withdrew 53 direct mappings and revised 39 entries to point to more sp
 | `process` | `tests/providers/process.py` and `tests/providers/fake-provider` | A parent spends 0.50. The branch reports a cumulative 0.625 and owes 0.125. A parent resume reports 0.75 and owes 0.25. Each turn sends one usage row. The persisted session still belongs to the parent. |
 | `process` | Same process fixtures | Codex approval policy and reviewer are checked on thread start, turn start and thread resume. A partial weekly reading and a full model-only limit leave both plan percentages intact through heartbeat. |
 | `process` | `unconfirmed_acp` and the synthetic ACP peer | A failed model or effort confirmation receives no prompt. The next peer acquires the previous process's exclusive fixture lock, resumes the same ID, and accepts only confirmed settings. |
+| `process` | `compact_session`, `compact_codex` | Three-turn Claude and Pi fixtures check saved IDs, actual process counts, diagnostic, separate summary usage, and the negotiated session marker on only the compacted turn. A fourth Codex turn checks persistence after a refused compaction. |
+| `process` | `launch_windows`, `context_headroom` | The peer verifies the configured window, restarts after a change, and reuses equal limits. Pi checks both local configuration files. Claude sends only total result usage on this trace, so shortening requires accounting for its preceding result. |
+| `unit` | `src/catalog/continuity.blood`, `src/providers/context_limits.blood` | Default and explicit settings, prompt contribution to headroom, Pi reserve bounds and RPC timeout. |
 | `botcontext` | `tests/providers/context.py`, `fallback_choices` | Synthetic grants, independent profiles, held logins, per-hop effort and compaction, attempted slots, Gateway priority and model overrides. |
 | `botcontext` | `tests/providers/context.py`, `prompt_boundaries` | Quoted page fields, empty references, finance omission, recovery prompts and the history cursor with restricted audience. |
 | `unit`, `botcontext` | `src/catalog/readiness.blood` and `tests/providers/context.py`, `readiness_boundaries` | A subscription covers a missing or rejected host login. A rejected login retains its preflight status and maps to failed on the bot wire row. Pi grants, Gateway, Antigravity sign-in and model-list gates are checked separately. |
@@ -101,7 +104,6 @@ Names are the pinned reference test names. Each row describes why this audit lea
 
 | Reference test | Evidence still needed |
 | --- | --- |
-| `only_a_session_well_under_its_compact_at_has_room_for_a_short_prompt` | Unknown and threshold estimates are checked with one compact limit. The default limit and several prompt sizes are untested. |
 | `only_a_session_that_left_one_behind_gets_the_new_session_note` | A replacement gets a notice. Reason-specific guidance and the other suppressed cases need assertions. |
 
 ### `src/execute/tests.rs`
@@ -111,9 +113,8 @@ Names are the pinned reference test names. Each row describes why this audit lea
 | `a_codex_capacity_continuation_never_replaces_a_missing_or_refused_thread` | The missing, different and refused cases check interruption and saved state. The preceding capacity retry sequence still needs a matching assertion. |
 | `a_fallback_hop_leaves_the_primarys_saved_session_for_its_next_turn` | The primary and fallback records coexist. A later ordinary turn must still demonstrate actual primary reuse. |
 | `codex_voice_streams_interrupts_and_resumes_the_call` | The call handles an interruption and multiple utterances. A separate restart and resumed call still need verification. |
-| `compact_first_compacts_the_resumed_session_and_then_runs_the_turn` | The protocol sends both prompts. The saved-session runner, accounting and prompt restoration need integration coverage. |
-| `compact_first_compacts_the_resumed_pi_session_and_then_runs_the_turn_on_it` | Pi prompt ordering and token sums are checked in a unit. Runner persistence and actual same-process reuse across compaction remain untested. |
-| `compact_first_compacts_a_codex_thread_before_its_turn_and_a_failed_compaction_starts_a_new_session` | Failure sets a replacement reason. The whole subsequent replacement and prompt delivery are unobserved. |
+| `a_resumed_session_found_missing_restarts_with_a_new_sessions_whole_prompt` | A missing Codex thread is exercised. The reference follows Claude through an additional restored turn and the next shortened prompt on its original ID. |
+| `a_replacement_prompt_is_a_new_sessions_whole_prompt_whatever_the_thread_was_told` | The synthetic process gets the standing policy, checkpoint and recent history. The full prefix comparison, timestamp and exact restored-message framing still need assertions. |
 
 ### `src/hosts/replay.rs`
 

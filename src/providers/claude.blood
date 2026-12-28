@@ -151,6 +151,12 @@ priv fn claude_system(mut s: Session, mut b: Batch, m: std.json.Value) {
     let task = field(m, "task_id")
     if kind == "init" {
         let sid = fallback(field(m, "session_id"), s.thread_id)
+        if (s.state.after_compact.is_some() || s.compacted_before) &&
+            !s.session_id.is_empty() && sid != s.session_id {
+            b.terminate = true
+            failure(mut s, mut b, "Claude Code did not resume the compacted session", "")
+            return
+        }
         if !s.fork_from.is_empty() && sid == s.fork_from {
             failure(mut s, mut b, "Claude did not separate the fork from its source", "")
             return
@@ -241,9 +247,6 @@ priv fn claude_finish(mut s: Session, mut b: Batch, result: std.json.Value) {
     }
     let body = field(result, "result")
     let stop = value(result, "stop_reason").encode()
-    for request in s.state.usage.requests {
-        if request.stream.is_empty() { s.context_tokens = request.input + request.read + request.output }
-    }
     claude_tokens(mut s, mut b)
     if s.interrupted { complete(mut s, mut b, "interrupted", "") }
     else if failed || !s.state.problem.is_empty() {

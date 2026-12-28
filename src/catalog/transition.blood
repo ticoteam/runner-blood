@@ -22,7 +22,12 @@ priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: 
         let prompt = runner.catalog.replacement_prompt(t.attempt, cursor)
         let previous = t.conversation.clone()
         let reason = t.provider.state.resume_failure.clone()
-        return switch_host(db, mut pool, mut t, now, provider, previous, prompt, "Started a new session after $reason", true)?
+        let diagnostic = match reason {
+            "compact_failed" => "Started a new session because the saved session could not be compacted.",
+            "not_found" => "Started a new session because the saved session is missing from this computer.",
+            _ => "Started a new session because the saved session could not be resumed.",
+        }
+        return switch_host(db, mut pool, mut t, now, provider, previous, prompt, diagnostic, true)?
     }
     if t.fallback_reason.is_empty() || t.spending.len() >= 2 { return false }
     let named = field(cfg, "fallback")
@@ -66,6 +71,7 @@ priv fn switch_host(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64
     t.spent_in += t.provider.state.usage.input
     t.spent_out += t.provider.state.usage.output
     let reason = t.provider.state.resume_failure.clone()
+    let detail = replacement_detail(t.text, reason)
     if !replacement { t.new_segment = true }
     t.provider = provider.clone()
     t.conversation = conversation.clone()
@@ -83,6 +89,7 @@ priv fn switch_host(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64
     let batch = if replacement { start_attempt(db, mut t, prompt)? } else { runner.providers.start(mut t.provider, prompt) }
     if replacement {
         t.provider.session_reason = if reason == "compact_failed" || reason == "not_found" { reason } else { "resume_failed" }
+        t.provider.session_detail = detail
     }
     apply_batch(db, mut t, batch)?
     true

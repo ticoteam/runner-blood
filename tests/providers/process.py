@@ -190,20 +190,24 @@ def claim_sequence(hub, harness, settings):
     hub.handle = handle
 
 
+def session_feature(hub):
+    path = hub.root / "runner.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "synthetic": {"follow": True}}))
+    previous = hub.handle
+
+    def handle(path, data, key):
+        if path == f"runners/desired?kind={integration.KIND}":
+            return 200, {"version": "0.5.4", "features": {"run_session": True}}
+        return previous(path, data, key)
+
+    hub.handle = handle
+
+
 def compact_session(harness):
     prompts = ["context-first", "context-main", "context-last"]
     with integration.fixture(prompts, mode="resume") as hub:
-        path = hub.root / "runner.json"
-        path.write_text(json.dumps({**json.loads(path.read_text()), "synthetic": {"follow": True}}))
         claim_sequence(hub, harness, {"a1": {}, "a2": {"config": {"harness": harness, "compact_first": True}}, "a3": {}})
-        previous = hub.handle
-
-        def handle(path, data, key):
-            if path == f"runners/desired?kind={integration.KIND}":
-                return 200, {"version": "0.5.4", "features": {"run_session": True}}
-            return previous(path, data, key)
-
-        hub.handle = handle
+        session_feature(hub)
         integration.run(hub)
         saved = "local-a1" if harness == "pi" else session
         assert hub.starts == {"a1": "local-a1", "a2": saved, "a3": saved}
@@ -243,6 +247,42 @@ compact_session("pi")
 compact_session("claude-code")
 
 
+def compact_codex():
+    with integration.fixture(["initial"], mode="resume") as hub:
+        cfg = {"config": {"harness": "codex", "compact_first": True}}
+        claim_sequence(hub, "codex", {"a1": {}, "a2": cfg, "a3": cfg, "a4": {}})
+        session_feature(hub)
+        integration.run(hub)
+        hub.pending.append("compact-main")
+        integration.run(hub)
+        assert hub.completions["a2"]["session"] == {"kind": "resumed", "why": "compacted", "detail": None}
+        with sqlite3.connect(hub.root / "runner.sqlite") as db:
+            assert db.execute("SELECT thread FROM sessions").fetchall() == [(session,)]
+        (hub.root / "synthetic-compact-refusal").touch()
+        hub.pending.append("compact-replacement")
+        integration.run(hub)
+        assert hub.completions["a3"]["session"] == {
+            "kind": "new", "why": "compact_failed", "detail": "context too large"}
+        assert hub.completions["a3"]["text"] == "replacement"
+        assert "synthetic-private-detail" not in json.dumps(hub.completions)
+        assert any(e["kind"] == "diagnostic" and "could not be compacted" in e["payload"]["text"]
+                   for e in hub.events["a3"].values())
+        hub.pending.append("after-replacement")
+        integration.run(hub)
+        assert hub.completions["a4"]["session"] == {"kind": "resumed", "why": None, "detail": None}
+        assert hub.starts["a2"] == hub.starts["a3"] == session and hub.starts["a4"] != session
+        with sqlite3.connect(hub.root / "runner.sqlite") as db:
+            assert db.execute("SELECT thread FROM sessions").fetchall() == [(hub.starts["a4"],)]
+        stages = [row.split()[1] for row in (hub.root / "synthetic-process-events").read_text().splitlines()]
+        assert stages == ["spawn", "new", "initial", "spawn", "resume", "compact", "compact-main",
+                          "spawn", "resume", "compact", "spawn", "new", "replacement",
+                          "spawn", "resume", "after-replacement"], stages
+        print("PASS Codex preflight compaction, refusal, fresh session and normal resume", flush=True)
+
+
+compact_codex()
+
+
 def launch_windows():
     limits = {"tico-medium-1.0": {"contextWindow": 1000000, "maxTokens": 128000},
               "tico-low-1.0": {"maxTokens": 64000}}
@@ -279,6 +319,27 @@ def launch_windows():
 
 
 launch_windows()
+
+
+def context_headroom():
+    for limit in ("1000", 100000):
+        with integration.fixture(["request"] * 3, mode="resume") as hub:
+            settings = {}
+            for i in range(1, 4):
+                settings[f"a{i}"] = {"config": {"harness": "claude-code", "compact_at": limit},
+                                      "learned": {"strategy": "standing-material " + "e" * 1200},
+                                      "run_header": f"headroom-turn-{i}"}
+            claim_sequence(hub, "claude-code", settings)
+            integration.run(hub)
+            assert hub.starts == {"a1": "local-a1", "a2": session, "a3": session}
+            for i in range(1, 4):
+                outcome = hub.completions[f"a{i}"]
+                assert outcome["outcome"] == "completed" and outcome["text"] == f"headroom-turn-{i}"
+                assert outcome["tokens_in"] == 340 and outcome["tokens_out"] == 10
+    print("PASS Claude result-only context against short and long compaction windows", flush=True)
+
+
+context_headroom()
 
 
 def resident_claude():

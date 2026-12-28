@@ -1,20 +1,5 @@
 namespace runner
 
-// Zero means that the turn did not supply an override. A Claude process
-// leaves its own default alone. Codex and Pi use the catalog default.
-priv fn requested_window(raw: std.json.Value) -> u64 {
-    if raw is .Bool(true) { return 1 }
-    if raw is .Str(s) {
-        let n = std.num.parse_u64(s.trim()) ?? 0
-        if n > 9223372036854775807u64 { return 0 }
-        return n
-    }
-    let amount = raw.as_f64() ?? 0.0
-    if amount < 1.0 { return 0 }
-    if amount >= 9223372036854775808.0 { return 9223372036854775807u64 }
-    amount.to_u64()
-}
-
 priv fn pi_reserve(window: u64, setting: u64) -> u64 {
     let point = if setting == 0 { 250000u64 } else { setting }
     let target = if point < 100000 { 100000u64 } else { point }
@@ -69,7 +54,7 @@ priv fn pi_models(config: std.json.Value, asked: str, port: u64) -> str {
 priv fn configure_window(mut t: Turn) -> bool needs { std.sys.Fs } {
     let cfg = field(t.attempt, "config")
     let selected = if t.tried.is_empty() { cfg.clone() } else { runner.catalog.fallback(cfg, t.tried) }
-    t.provider.compact_at = requested_window(field(selected, "compact_at"))
+    t.provider.compact_at = runner.catalog.requested_window(field(selected, "compact_at"))
     if t.provider.harness != "pi" { return true }
     let files: Vec<SkillFile> = []
     let settings = "{}"
@@ -102,4 +87,7 @@ test "Pi context headroom respects the provider reserve and the minimum compacti
     assert pi_reserve(200000, 0) == 16384
     assert pi_reserve(1000000, 600000) == 400000
     assert pi_reserve(100000, 50000) == 16384
+    let s = runner.providers.Session { harness: "pi", model: "tico-medium-1.0", now_ms: 5 }
+    let _ = runner.providers.start(mut s, "check")
+    assert s.deadline == 120005
 }

@@ -430,6 +430,10 @@ test "Claude compact-first closes the summary process before reopening the saved
     let s = Session { harness: "claude-code", session_id: "saved" }
     let compact = compact_before(mut s, "after")
     assert compact.frames[0].contains("/compact")
+    let changed = s.clone()
+    let refusal = receive(mut changed, r#"{"type":"system","subtype":"init","session_id":"different"}"#)
+    assert !changed.active && refusal.terminate && changed.session_id == "saved"
+    assert refusal.events.len() == 1 && refusal.events[0].contains("turn_failed")
     let _ = receive(mut s, r#"{"type":"system","subtype":"compact_boundary"}"#)
     let hidden = receive(mut s, r#"{"type":"assistant","message":{"id":"summary","content":[{"type":"text","text":"private"}]}}"#)
     assert hidden.events.is_empty()

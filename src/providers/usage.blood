@@ -82,6 +82,12 @@ priv fn claude_tokens(mut s: Session, mut b: Batch) {
         }
     }
     if meter.input + meter.output == 0 { return }
+    // A result without stream usage is still an upper bound on the context.
+    // The latest root request, if reported, excludes any subagent work.
+    s.context_tokens = meter.input + meter.output
+    for request in meter.requests {
+        if request.stream.is_empty() { s.context_tokens = request.input + request.read + request.output }
+    }
     meter.settled = meter.requests.len()
     s.state.usage = meter.clone()
     let cost = if meter.has_price && !meter.unknown_price { std.json.encode(meter.price) } else { "null" }

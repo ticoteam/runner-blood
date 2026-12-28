@@ -88,6 +88,8 @@ def codex(frame):
     elif method in ("thread/start", "thread/resume"):
         codex_window = params["config"]["model_auto_compact_token_limit"]
         if method == "thread/resume":
+            if os.path.isfile("synthetic-compact-replaced"):
+                session = replacement
             assert params["threadId"] == session and params["excludeTurns"]
             observe("resume")
             if os.path.isfile("synthetic-refused"):
@@ -97,10 +99,19 @@ def codex(frame):
                 emit(jsonrpc="2.0", id=frame["id"], error={"message": "thread not found"})
                 return
         else:
-            if os.path.isfile("synthetic-expired"):
+            if os.path.isfile("synthetic-expired") or os.path.isfile("synthetic-compact-replaced"):
                 session = replacement
             observe("new")
         rpc(frame, thread={"id": session})
+    elif method == "thread/compact/start":
+        assert params == {"threadId": session}
+        observe("compact")
+        if os.path.isfile("synthetic-compact-refusal"):
+            Path("synthetic-compact-replaced").touch()
+            emit(jsonrpc="2.0", id=frame["id"], error={"message": "context too large (synthetic-private-detail)"})
+        else:
+            rpc(frame)
+            emit(method="thread/compacted", params={"threadId": session})
     elif method == "thread/goal/set":
         assert params["status"] == "active" and params["threadId"] == session
         assert "Waiting on:" in params["objective"]
@@ -114,6 +125,9 @@ def codex(frame):
         if "window-hop" in word:
             assert params["model"] == "substitute" and codex_window == 95000
             word = "selected-limit"
+        if "compact-replacement" in word:
+            assert session == replacement and "lacks the old transcript" in word
+            word = "replacement"
         if "recover-pass" in word:
             if word.endswith("recover-pass-1"):
                 assert "lacks the old transcript" not in word
@@ -214,6 +228,21 @@ def claude(frame):
         assert "--session-id" in flags
         observe("new")
     word = frame["message"]["content"][0]["text"]
+    if "headroom-turn-" in word:
+        label = word.splitlines()[-1]
+        initial = label == "headroom-turn-1"
+        threshold = os.environ["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]
+        assert threshold in ("1000", "100000")
+        shortened = not initial and threshold == "100000"
+        assert ("standing instructions remain unchanged" in word) == shortened
+        assert ("standing-material" in word) != shortened
+        assert ("an AI teammate at" in word) != shortened
+        if not shortened:
+            assert len(word) > 900
+        observe(label)
+        emit(type="system", subtype="init", session_id=session)
+        emit(type="result", result=label, subtype="success", usage={"input_tokens": 340, "output_tokens": 10})
+        return
     observe(word)
     emit(type="system", subtype="init", session_id=session)
     charge = {}
