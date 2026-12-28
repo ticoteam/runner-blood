@@ -48,3 +48,9 @@ The synthetic readiness input accepts `manifest.tools` or legacy `manifest.acces
 ## Limits
 
 Manifest data is compiled into the catalog. Dynamic TOML loading and full YAML parsing are unverified. Readiness consumes normalized synthetic observations. It does not inspect operator credentials, a local keychain, installed executables, private account data or real checkout paths. Provider status probes, disk measurements, login side effects and periodic refresh scheduling require separate synthetic tests. Upgrade metadata is exercised in memory, without fetching a binary. Prompt instructions use independent wording. Full onboarding and voice rules, complete proxy handling and exact upstream prompt bytes remain unverified. The bounded replay uses bytes, so multibyte text can fit fewer characters than the upstream character budget.
+
+## Managed fallback selection
+
+[20c0ea7](https://github.com/ticoteam/runner-blood/actions/runs/52356099117/job/161935828995) passed seven [selection groups](../tests/fallback_selection.py) through the scheduler and real child processes on Ubuntu x64. They check per-bot refusal and expiry at 300 seconds, primary and company holds, explicit choices, automatic ordering, a spent named hop and a three-provider route. Each scenario checks the actual process and prompt order, diagnostics and completion fields. A named failure stops the managed chain. The standalone selector can still return the next candidate.
+
+The refusal history comes from synthetic configuration. A failed login does not update it. Profile variants and a retry on another model of the same runtime after a non-quota error are incomplete. Prompt wording and the blocked named-choice case differ from the reference.

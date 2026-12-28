@@ -27,6 +27,7 @@ priv struct HarnessHost {
     closed: bool = false
     started: u64 = 0
     next_step: u64 = 0
+    stepped: bool = false
     // Hints received while a read is in flight ask for one more read.
     action_wake: bool = false
     config_wake: bool = false
@@ -37,7 +38,13 @@ priv struct HarnessHost {
     pause: u64 = 0
     asked: bool = false
     settled_config: bool = false
+    config_tried: bool = false
     config: std.json.Value = .Null
+    // A config answer has carried `fallback_models`. From then on the last
+    // good answer decides them, not the attempt.
+    offers: bool = false
+    // Runtime rows of the last readiness report.
+    runtimes: std.json.Value = .Null
     roster: std.json.Value = .Null
     fetched: u64 = 0
     branch: bool = false
@@ -118,9 +125,11 @@ priv fn harness_say(mut host: HarnessHost, id: str, state: str, message: str, se
     host.reports.push(HarnessReport { id: id.clone(), body: body.finish().encode(), key: key, settled: settled })
 }
 
+priv fn harness_down(status: u64) -> bool { status == 0 || (status >= 502 && status <= 504) }
+
 // Give a hub that is down time to recover before the next read.
 priv fn harness_heard(mut host: HarnessHost, status: u64, now: u64) {
-    if status == 0 || (status >= 502 && status <= 504) {
+    if harness_down(status) {
         let wait: u64 = 1000
         for _ in 0..std.num.min<u64>(host.failures, 5) { wait = wait * 2 }
         host.failures += 1
@@ -180,9 +189,10 @@ priv fn harness_recompute(mut host: HarnessHost) {
     let named = false
     host.bots = []
     for entry in harness_entries(host.roster) {
-        if string(entry, "state") == "archived" { continue }
         let config = field(entry, "config")
+        // The reference counts every row it is sent, archived ones too.
         if harness_uses(config, mut needed) { named = true }
+        if string(entry, "state") == "archived" { continue }
         host.bots.insert(string(entry, "bot"), runner.catalog.resolve(config))
     }
     let defaults: Set<str> = []
@@ -225,10 +235,16 @@ priv fn harness_reads(mut host: HarnessHost, port: u64, now: u64, pushed: bool, 
         if browser_http(mut host.config_read, port, "config", "", "", now, mut scratch) is .Some(r) {
             harness_heard(mut host, r.status, now)
             let ok = success(r) && r.body.is_object()
+            host.config_tried = true
             // A failed read keeps the settings of the last good one.
-            if ok { host.config = r.body.clone() }
-            if ok || !host.settled_config { host.stale = true }
-            host.settled_config = true
+            if ok {
+                host.config = r.body.clone()
+                host.stale = true
+                if field(r.body, "fallback_models").is_array() { host.offers = true }
+            }
+            // A refused first read still leaves the bots' own harnesses to
+            // install. A hub that is down decides nothing until the next read.
+            if ok || !harness_down(r.status) { host.settled_config = true }
             let wait = if ok && pushed && !host.branch { HARNESS_BACKUP_MS } else { HARNESS_CONFIG_MS }
             host.next_config = now + wait
         }
@@ -301,7 +317,8 @@ priv fn harness_post(mut host: HarnessHost, port: u64, now: u64, mut scratch: st
     host.reports[i].due = now + wait
 }
 
-// True when an installed version changed, so readiness is worth sending now.
+// True when an installed version changed or the first step ran, so readiness
+// is worth sending now.
 // `assignments` and `fetched` are the scheduler's last answer and its time.
 priv fn harness_tick(mut host: HarnessHost, port: u64, now: u64, assignments: std.json.Value, fetched: u64,
                      live: bool, pushed: bool, active: Vec<Turn>, mut scratch: std.bytes.Bytes) -> bool
@@ -316,10 +333,15 @@ priv fn harness_tick(mut host: HarnessHost, port: u64, now: u64, assignments: st
         harness_roster(mut host, assignments)
     }
     harness_reads(mut host, port, now, pushed, mut scratch)
+    // With the stream up the assignments are already here, so even a failed
+    // first config read settles what the bots need.
+    if host.config_tried && live && !host.branch { host.settled_config = true }
     harness_recompute(mut host)
     harness_poll(mut host, port, now, live, mut scratch)
     let changed = false
-    if now >= host.next_step {
+    // The first step follows the first answers, or their failure. An install of
+    // a default must not start before the owner's "off" could arrive.
+    if host.asked && host.config_tried && now >= host.next_step {
         host.next_step = now + HARNESS_STEP_MS
         // Asked here, after the reads: a turn may have started during them.
         let held = harness_held(active)
@@ -330,6 +352,9 @@ priv fn harness_tick(mut host: HarnessHost, port: u64, now: u64, assignments: st
         }
         let wall = (std.time.wall_ns() / 1000000000).to_u64()
         changed = runner.commands.harness_step(mut host.tools, now, wall, held, quiet)
+        // A report sent before the first step knew neither the owner's choices
+        // nor what is due. Send a new one.
+        if !host.stepped { host.stepped = true; changed = true }
         for row in runner.commands.harness_results(mut host.tools) {
             harness_say(mut host, string(row, "id"), string(row, "state"), string(row, "message"), true)
         }
@@ -337,6 +362,104 @@ priv fn harness_tick(mut host: HarnessHost, port: u64, now: u64, assignments: st
     }
     harness_post(mut host, port, now, mut scratch)
     changed
+}
+
+// The assignments with each probe's `installed` as a turn would find it now:
+// true once the managed copy is in, false once an "off" removed it.
+priv fn harness_assignments(host: HarnessHost, assignments: std.json.Value) -> std.json.Value {
+    if !host.enabled { return assignments.clone() }
+    let entries: Vec<std.json.Value> = []
+    for entry in harness_entries(assignments) {
+        let probe = field(entry, "probe")
+        let found = runner.commands.harness_found(host.tools, runner.catalog.resolve(field(entry, "config")))
+        // An entry without a probe already reads as installed.
+        if found.is_none() || (found == .Some(true) && !probe.is_object()) { entries.push(entry.clone()); continue }
+        entries.push(command_row(entry, "probe", command_row(probe, "installed", .Bool(found == .Some(true)))))
+    }
+    let list = json(std.json.encode(entries))
+    if assignments.is_array() { list } else { command_row(assignments, "assignments", list) }
+}
+
+// Fallback choices read the last report and never probe during a turn.
+priv fn harness_remember(mut host: HarnessHost, ready: std.json.Value) {
+    if host.enabled { host.runtimes = field(ready, "runtimes") }
+}
+
+// Whether a company fallback may run on this harness now: not turned off here,
+// installed, and signed in on the turn's profile. Refused logins and limits
+// are the catalog's to check.
+priv fn harness_fit(host: HarnessHost, id: str, profile: str) -> bool {
+    if id.is_empty() { return true }
+    if runner.commands.harness_off(host.tools, id) { return false }
+    let found = runner.commands.harness_found(host.tools, id)
+    if found == .Some(false) { return false }
+    let observed = false
+    for entry in harness_entries(host.roster) {
+        if string(entry, "state") != "archived" && runner.catalog.resolve(field(entry, "config")) == id { observed = true }
+    }
+    // The fixture observes a login only through a bot assigned to it. Without
+    // one, the row's own `ready` stands.
+    if !observed || !host.runtimes.is_object() { return true }
+    let row = field(host.runtimes, string(runner.catalog.manifest(id), "runtime"))
+    if found.is_none() && !flag(row, "installed") { return false }
+    if !profile.is_empty() { row = field(field(row, "profiles"), profile) }
+    string(row, "authenticated") == "ready"
+}
+
+// Mark or unmark one company row. A row the fixture itself calls not ready is
+// left alone, so removing our mark never makes it ready.
+priv fn harness_mark(row: std.json.Value, fit: bool) -> std.json.Value {
+    let ours = flag(row, "harness_unready")
+    if fit != ours || !row.is_object() { return row.clone() }
+    if !fit {
+        if field(row, "ready").as_bool() == .Some(false) { return row.clone() }
+        return command_row(command_row(row, "ready", .Bool(false)), "harness_unready", .Bool(true))
+    }
+    let out = std.json.object()
+    if row is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "ready" && keys[i] != "harness_unready" { out.push(keys[i], values[i]) }
+        }
+    }
+    out.finish()
+}
+
+// How many leading rows a turn's current hop fixes. The hop's settings are
+// looked up again by the same choice, so no row ahead of it may change. The
+// Gateway comes after every other provider.
+priv fn harness_fixed(offered: Vec<std.json.Value>, current: str) -> u64 {
+    if current == "tico-gateway" { return offered.len() }
+    for i in 0..offered.len() {
+        if runner.catalog.slot(runner.catalog.resolve(offered[i]), string(offered[i], "model").trim()) == current { return i + 1 }
+    }
+    0
+}
+
+// Bring a turn's company fallbacks up to date before it may choose one. The
+// bot's own named fallback is never touched: "off" does not apply to it.
+priv fn harness_select(host: HarnessHost, mut t: Turn) {
+    if !host.enabled || t.done { return }
+    let config = field(t.attempt, "config")
+    let before = field(config, "fallback_models")
+    let hop = !t.tried.is_empty()
+    let source = before.clone()
+    if host.offers && !hop { source = field(host.config, "fallback_models") }
+    let offered = rows(source)
+    if offered.is_empty() && rows(before).is_empty() { return }
+    let fixed: u64 = 0
+    if hop { fixed = harness_fixed(offered, runner.catalog.slot(t.provider.harness, t.provider.model)) }
+    let marked: Vec<std.json.Value> = []
+    for i in 0..offered.len() {
+        // The Gateway signs in with the turn's relay, and a delivered plan
+        // brings its own login. Neither asks about this computer.
+        let free = string(offered[i], "model").trim().starts_with("tico-") || flag(offered[i], "subscribed")
+        if i < fixed || free { marked.push(offered[i].clone()); continue }
+        let fit = harness_fit(host, runner.catalog.resolve(offered[i]), string(config, "profile"))
+        marked.push(harness_mark(offered[i], fit))
+    }
+    let after = json(std.json.encode(marked))
+    if after.encode() == before.encode() { return }
+    t.attempt = command_row(t.attempt, "config", command_row(config, "fallback_models", after))
 }
 
 // Adds the `harnesses` rows. A bot whose missing harness is on its way says
@@ -373,6 +496,23 @@ test "task and fallback models need their harness only when both parts are named
     assert harness_uses(partial, mut bare)
     assert bare.contains("claude-code") && !bare.contains("codex") && !bare.contains("pi")
     assert !harness_uses(json("{}"), mut bare)
+}
+
+test "a readiness mark on a company row is reversible and never lifts the fixture's own" {
+    let row = json(r#"{"runtime":"codex","model":"c"}"#)
+    let held = harness_mark(row, false)
+    assert field(held, "ready").as_bool() == .Some(false)
+    assert harness_mark(held, false).encode() == held.encode()
+    assert harness_mark(held, true).encode() == row.encode()
+    let own = json(r#"{"runtime":"codex","model":"c","ready":false}"#)
+    assert harness_mark(own, false).encode() == own.encode()
+    assert harness_mark(own, true).encode() == own.encode()
+}
+
+test "a hop fixes the company rows up to its own and the Gateway fixes them all" {
+    let offered = rows(json(r#"[{"runtime":"codex","model":"c"},{"runtime":"claude","model":"o"},{"runtime":"pi","model":"tico-medium-1.0"}]"#))
+    assert harness_fixed(offered, "codex") == 1 && harness_fixed(offered, "claude") == 2
+    assert harness_fixed(offered, "tico-gateway") == 3 && harness_fixed(offered, "antigravity") == 0
 }
 
 test "a final report waits behind an unsent first answer for the same request" {

@@ -627,6 +627,8 @@ priv const HARNESS_COPIES: str = "harness-copies.json"
 priv struct HarnessEntry {
     id: str
     tool: ManagedTool
+    // The fixture describes this tool, so its own state decides what is here.
+    modeled: bool = false
     needed: bool = false
     fallback: bool = false
     choice: Option<bool> = .None
@@ -648,10 +650,12 @@ pub struct HarnessTools {
     priv stored: str = ""
 }
 
-// None means absent. A linked, oversized or unreadable file is never replaced.
+// None means absent or empty: nothing is saved there yet. A linked, oversized
+// or unreadable file is never replaced.
 priv fn read_harness(path: str) -> Option<str> needs { std.sys.Fs } {
     if (try std.sys.Fs.lstat(path)) is .Ok(meta) {
         if meta.kind != .File || meta.nlink != 1 || meta.len > 65536 { return .Some("") }
+        if meta.len == 0 { return .None }
         return .Some(std.sys.Fs.read_text(path) ?? "")
     }
     if std.sys.Fs.exists(path) ?? true { return .Some("") }
@@ -722,7 +726,7 @@ pub fn harness_tools(config: std.json.Value) -> HarnessTools needs { std.sys.Fs 
         if state.is_object() { restore_tool(mut t, state, id) }
         restore_copies(mut t, field(copies, id))
         host.entries.push(HarnessEntry {
-            id: id.clone(), tool: t, delay: std.num.min<u64>(number(options, "delay_ms"), 60000),
+            id: id.clone(), tool: t, modeled: options.is_object(), delay: std.num.min<u64>(number(options, "delay_ms"), 60000),
             errors: tool_strings(field(options, "errors")),
         })
     }
@@ -773,6 +777,22 @@ pub fn harness_choose(mut host: HarnessTools, choices: std.json.Value) {
         }
     }
     harness_rewant(mut host)
+}
+
+// The owner turned this harness off here. That holds for a company fallback
+// even while a bot still needs it or a copy on PATH still answers.
+pub fn harness_off(host: HarnessTools, id: str) -> bool {
+    for entry in host.entries { if entry.id == id { return entry.choice == .Some(false) } }
+    false
+}
+
+// Whether a turn would find an executable now. None when the fixture does not
+// describe the tool.
+pub fn harness_found(host: HarnessTools, id: str) -> Option<bool> {
+    for entry in host.entries {
+        if entry.id == id && entry.modeled { return .Some(!tool_source(entry.tool).is_empty()) }
+    }
+    .None
 }
 
 // Apply one owner's action and return its immediate answer.
@@ -988,8 +1008,16 @@ test "owner choices keep needed harnesses and remove nothing before assignments 
     harness_want(mut host, needed, defaults)
     assert host.entries[0].tool.wanted && !host.entries[0].tool.off
     assert !host.entries[1].tool.wanted && host.entries[1].tool.off
+    // Needed or not, neither may take a company fallback.
+    assert harness_off(host, "claude-code") && harness_off(host, "codex") && !harness_off(host, "pi")
     harness_choose(mut host, json("{}"))
     assert host.entries[1].tool.wanted && !host.entries[1].tool.off
+    assert !harness_off(host, "claude-code") && !harness_off(host, "codex")
+    assert harness_found(host, "codex").is_none()
+    host.entries[1].modeled = true
+    assert harness_found(host, "codex") == .Some(true)
+    host.entries[1].tool.managed = false
+    assert harness_found(host, "codex") == .Some(false)
 }
 
 test "owner requests share one queue and one worker across harnesses" {

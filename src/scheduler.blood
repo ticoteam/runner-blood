@@ -512,10 +512,11 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 negotiation.computer_logins = computer_logins(config, assignments.body)
                 let running = jobs_running(jobs)
                 latest_profiles = runner.commands.reload_profiles(latest_profiles)
-                let summary = maintenance_readiness(runner.commands.readiness(account_config(accounts, latest_profiles, negotiation.computer_logins), assignments.body), report, mut disk, browsers.details)
+                let summary = maintenance_readiness(runner.commands.readiness(account_config(accounts, latest_profiles, negotiation.computer_logins), harness_assignments(harnesses, assignments.body)), report, mut disk, browsers.details)
                 let prepared = bridge_readiness(bridge, bot_command_readiness(summary, assignments.body))
                 let usage = usage_readiness(mut windows, prepared, config, assignments.body)
                 let ready = harness_readiness(harnesses, screen_readiness(bridge, browser_readiness(browsers, usage)))
+                harness_remember(mut harnesses, ready)
                 if flag(field(config, "synthetic"), "observe_bridge") {
                     let _ = try std.sys.Fs.write_durable("bridge.json", bridge_snapshot(bridge), .Stable)
                 }
@@ -616,6 +617,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let reminder = still_running(jobs, active[i].bot, active[i].conversation)
                 active[i].background_reminder = reminder
             }
+            harness_select(harnesses, mut active[i])
             if advance(db, port, mut bridge, mut pressure, mut pool, mut active[i], windows, allowed, stop_at != 0 || bridge.closing, mut load, mut scratch)? { worked = true }
             if merge_windows(mut windows, mut active[i].windows) { beat_at = 0 }
             let retained = holds_place(active[i])

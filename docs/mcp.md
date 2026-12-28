@@ -19,7 +19,7 @@ any MCP endpoint.
 `src/services/mcp_launch.blood` passes only the active generated
 `FIXTURE_*` markers from `fixture_grants` to `src/services/mcp.blood`.
 The host ignores supplied values. A placeholder must name the entry's own
-variable. Tools requiring unavailable grants, unsupported transports,
+variable. A declaration requires its variable only when a header uses it. Tools requiring unavailable grants, unsupported transports,
 unknown endpoint properties, commands or arbitrary literal header values
 are omitted. Pages receive no fixture tools. The fixture bounds each source
 to 32 entries and the rendered mapping to 32 KiB.
@@ -59,9 +59,7 @@ The fixture exercises portions of `mcp.rs` tests
 `servers_for_a_run_need_their_granted_variable_and_each_harness_takes_its_transports`,
 `granted_servers_never_share_a_name_nor_take_ticos_own` and
 `codex_reads_env_headers_itself_and_resolves_the_rest`.
-The pin also checks diagnostics, warning wording, arbitrary safe header
-expansion, proxy rewrites, operator stubs and repository settings.
-Those checks remain partial. No bot manifest discovery, operator files,
+[f57468b](https://github.com/ticoteam/runner-blood/actions/runs/52353968226/job/161928525166) passed exact omission diagnostics for all four harnesses and a Codex to Antigravity fallback. Rejected grants produced one set of runner log messages, while transport incompatibilities were reported per harness in turn events. The fixture checked that a refused header value never appeared. Readiness warnings, arbitrary safe header expansion, repository settings and reasons for oversized selections remain partial. No bot manifest discovery, operator files,
 credential retrieval, actual hub MCP server, live tool calls, reachability
 or vendor process is involved. Hosted verification runs
 `python3 tests/mcp_launch.py RUNNER`.

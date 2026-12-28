@@ -7,13 +7,16 @@ PATH change, link or provider login is involved.
 """
 from contextlib import contextmanager
 import json
+import signal
+import subprocess
 import sys
 import threading
 import time
 
 sys.dont_write_bytecode = True
 import integration  # noqa: E402
-from integration import fixture, run  # noqa: E402
+import fallback_selection as peers  # noqa: E402
+from integration import RUNNER, fixture, run  # noqa: E402
 
 ACTIONS = "runner-harness-actions"
 STATE, COPIES = "harnesses.json", "harness-copies.json"
@@ -30,6 +33,8 @@ class Relay:
         self.actions = []
         self.choices = None
         self.config = {}
+        self.config_reply = lambda: (200, self.config)
+        self.attempt = None
         self.assignments = [{"bot": "fixture", "runner_id": "test", "config": {"harness": "pi"}}]
         self.reports = []
         self.beats = []
@@ -44,7 +49,7 @@ class Relay:
         with self.lock:
             self.paths.append(path)
         if path == "config":
-            return 200, self.config
+            return self.config_reply()
         if path == "runners/assignments":
             return 200, self.assignments
         if path == ACTIONS:
@@ -67,8 +72,13 @@ class Relay:
             with self.lock:
                 self.beats.append(data["readiness"])
         if path.startswith("attempts/"):
-            self.before_attempt(path)
-        return self.original(path, data, key)
+            refused = self.before_attempt(path)
+            if refused:
+                return refused
+        status, answer = self.original(path, data, key)
+        if path == "jobs/claim" and self.attempt and answer["attempt"]:
+            answer["attempt"]["config"] = self.attempt
+        return status, answer
 
     def said(self, action):
         with self.lock:
@@ -272,6 +282,9 @@ def failed_install():
         row = case.row("codex")
         assert (row["installed"], row["version"], row["source"]) == (True, "9.0.0", "tools"), row
         assert case.file(STATE)["failed"] == {}
+        # The bot's own row follows the copy a turn would now find.
+        assert case.beats[-1]["runtimes"]["codex"]["installed"] is True
+        assert case.beats[-1]["bots"]["fixture"]["problems"] == []
 
 
 def owner_choices():
@@ -298,6 +311,164 @@ def company_defaults():
             run(case.hub)
             installed = {name for name, row in case.beats[-1]["harnesses"].items() if row["installed"]}
             assert installed == expected, installed
+    # relays.rs harness_runtimes counts an archived row, so no default is due.
+    with relay(sources) as case:
+        case.assignments = [{"bot": "old", "state": "archived", "config": {"runtime": "codex"}}]
+        case.config = {"default_runtime": "pi"}
+        run(case.hub)
+        installed = {name for name, row in case.beats[-1]["harnesses"].items() if row["installed"]}
+        assert installed == {"codex"}, installed
+
+
+def late_off():
+    # The owner's "off" arrives well after the config that names the default.
+    with relay({"codex": dict(published="9.0.0", delay_ms=1)}) as case:
+        case.assignments, case.config = [], {"default_runtime": "codex"}
+        case.choices = {"codex": False}
+        case.before_actions = lambda: time.sleep(0.6)
+        run(case.hub)
+        states = [(row["installed"], row["state"]) for row in (beat["harnesses"]["codex"] for beat in case.beats)]
+        assert states and set(states) == {(False, "idle")}, states
+        assert case.file(COPIES)["codex"] == {"version": "", "copies": []}
+
+
+def failed_config():
+    # A refusal still installs what a bot runs on and applies "off". A hub that
+    # is down settles nothing: no install, and no removal of a managed copy.
+    for status, codex, pi in ((500, "9.0.0", ""), (503, "", "9.0.0")):
+        with relay({"codex": dict(published="9.0.0", delay_ms=20), "pi": tools()}) as case:
+            case.assignments = [{"bot": "other", "config": {"runtime": "codex"}, "probe": {"installed": False}}]
+            case.config_reply = lambda: (status, {})
+            case.choices = {"pi": False}
+            run(case.hub)
+            held = case.file(COPIES)
+            assert (held["codex"]["version"], held["pi"]["version"]) == (codex, pi), (status, held)
+
+
+def kept_config():
+    # The hint's read fails. The last good answer still names the default.
+    with relay({"codex": dict(published="9.0.0", delay_ms=20)}, mode="stream-events") as case:
+        hub, reads = case.hub, []
+        case.assignments = []
+
+        def config_reply():
+            reads.append(1)
+            return (200, {"default_runtime": "codex"}) if len(reads) == 1 else (500, {})
+
+        def stream(path, out):
+            hub.connections.append(path)
+            if len(hub.connections) == 1:
+                out.write(b'event: ready\ndata: {"seq":5}\n\n')
+                out.flush()
+                wait_until(lambda: case.beats and case.row("codex")["installed"], "default install")
+                out.write(b'event: runner\nid: 6\ndata: {"kind":"config"}\n\n')
+                out.flush()
+                wait_until(lambda: len(reads) > 1, "hinted config read")
+                time.sleep(0.2)
+                case.clear()
+                out.write(b'event: runner\nid: 7\ndata: {"kind":"assignments"}\n\n')
+                out.flush()
+            hub.release.wait(20)
+
+        case.config_reply, hub.stream = config_reply, stream
+        run(hub)
+        assert len(reads) == 2, reads
+        row = case.row("codex")
+        assert row["wanted"] and row["installed"], row
+
+
+def restart_during_update():
+    waiting = ("running", f"{PI} updates when no turn is using it")
+    slow, quick = (dict(published="9.1.0", delay_ms=ms) for ms in (30000, 400))
+    with relay({"pi": tools(**slow)}) as case:
+        root = case.hub.root
+        cut = {"version": "9.0.0", "copies": [{"version": "", "whole": False}]}
+        case.actions = [ask("w1", "update", "pi")]
+        with subprocess.Popen([RUNNER, "run"], **case.hub.options) as child:
+            try:
+                wait_until(lambda: case.said("w1") and (root / COPIES).exists() and
+                           case.file(COPIES)["pi"] == cut, "download under way")
+                child.send_signal(signal.SIGTERM)
+                assert child.wait(timeout=6) == 0
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+        assert case.said("w1") == [waiting] and case.file(COPIES)["pi"] == cut
+        first = case.reports[0][3]
+
+        # The request lived in the process. Unless offered again it is gone.
+        # An empty state file reads as nothing saved and is written again.
+        case.configure({"pi": tools(**quick)})
+        case.clear()
+        case.actions = []
+        (root / STATE).write_text("")
+        run(case.hub)
+        assert not case.reports and case.file(COPIES)["pi"]["version"] == "9.0.0"
+        assert case.file(STATE)["overrides"] == {}
+
+        # Offered again it starts over. An owner's update takes no left copy.
+        whole = {"version": "9.1.0", "whole": True}
+        (root / COPIES).write_text(json.dumps({"pi": dict(cut, copies=cut["copies"] + [whole])}))
+        case.clear()
+        case.actions = [ask("w1", "update", "pi")]
+        run(case.hub)
+        assert case.said("w1") == [waiting, ("done", f"{PI} is at 9.1.0")]
+        assert case.reports[1][4] - case.reports[0][4] > 0.25 and case.reports[0][3] != first
+        assert case.file(COPIES)["pi"] == {"version": "9.1.0", "copies": []}
+
+
+def company_fallbacks():
+    CODEX, AGY = peers.CODEX, peers.AGY
+    path = dict(version="9.0.0")
+    here = {"pi": tools(), "codex": path, "antigravity": path}
+    off = {"codex": False}
+    other = {"bot": "other", "config": {"runtime": "codex"}}
+    signed_out = dict(other, probe={"authenticated": "missing"})
+    both = dict(fallback_models=[CODEX, AGY])
+    cases = [
+        ("control", here, both, {}, "codex"),
+        ("off but on PATH", here, both, dict(choices=off), "antigravity"),
+        ("off but needed", here, both, dict(choices=off, bots=[other]), "antigravity"),
+        ("not installed", dict(here, codex={}), both, {}, "antigravity"),
+        ("signed out", here, both, dict(bots=[signed_out]), "antigravity"),
+        ("none ready", here, both, dict(choices=dict(off, antigravity=False)), None),
+        ("plan delivered", here, dict(fallback_models=[dict(CODEX, subscribed=True), AGY]), dict(choices=off), "codex"),
+        ("named by the bot", here, dict(both, fallback=CODEX), dict(choices=off), "codex"),
+        ("company order", here, both, dict(config=dict(fallback_models=[AGY, CODEX])), "antigravity"),
+        ("company turned off", here, both, dict(config=dict(fallback_models=[])), None),
+    ]
+    for name, sources, extra, setup, target in cases:
+        with relay(sources, ["synthetic work"], "resume") as case:
+            hub = case.hub
+            provider = hub.root / "fake-provider"
+            provider.write_text(peers.PEER)
+            provider.chmod(0o700)
+            ready = []
+            (hub.root / "selection-limits").write_text(json.dumps([peers.PI["model"]]))
+            case.attempt = dict(peers.PI, **extra)
+            case.choices = setup.get("choices")
+            case.config = setup.get("config", {})
+            case.assignments += setup.get("bots", [])
+
+            def before_attempt(path):
+                # The runner waits on this answer, so holding it would hold the
+                # reads too. Refuse the start until both were taken in. It is
+                # tried again after a second.
+                if path.endswith("/started") and not (ready and time.monotonic() - ready[0] > 0.3):
+                    if not ready and case.polls and "config" in case.paths and case.beats:
+                        ready.append(time.monotonic())
+                    return 503, {}
+                return None
+
+            case.before_attempt = before_attempt
+            run(hub)
+            result = hub.completions["a1"]
+            journal = [json.loads(line) for line in (hub.root / "selection-events").read_text().splitlines()]
+            hosts = [row[1] for row in journal if row[0] == "prompt"]
+            assert hosts == ["pi"] + ([target] if target else []), (name, journal)
+            assert result.get("fallback") == target, (name, result)
+            assert result["outcome"] == ("completed" if target else "failed"), (name, result)
 
 
 def refused_login():
@@ -356,10 +527,20 @@ def pushed_actions():
 
 def main():
     assert len(sys.argv) == 2, __doc__
+    failed = []
     for case in (disabled, update_waits_for_the_turn, answers_and_pins, one_worker, daily_update,
-                 failed_install, owner_choices, company_defaults, refused_login, pushed_actions):
-        case()
-        print("PASS harness_live", case.__name__, flush=True)
+                 failed_install, owner_choices, company_defaults, late_off, failed_config, kept_config,
+                 restart_during_update, company_fallbacks, refused_login, pushed_actions):
+        try:
+            case()
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            failed.append(case.__name__)
+        else:
+            print("PASS harness_live", case.__name__, flush=True)
+    if failed:
+        raise SystemExit("Failed scenarios " + ", ".join(failed))
 
 
 if __name__ == "__main__":
