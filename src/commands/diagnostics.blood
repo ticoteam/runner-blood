@@ -93,10 +93,13 @@ priv fn candidates(config: std.json.Value, assignments: std.json.Value) -> std.j
             if yes(entry, "repository_missing") { item = replace(item, "repository_present", .Bool(false)) }
             let profile = selected_name(config, entry, yes(fixture, "computer_logins"))
             let account = runner.accounts.status(states, runtime, profile, bot)
+            // A named profile with its own logout has failed its sign-in
+            // check. An absent computer login is still a missing login.
+            let named = !profile.is_empty() && !account.is_empty()
             if account.is_empty() && profile == text(config, "default_profile") {
                 account = runner.accounts.status(states, runtime, "", bot)
             }
-            if account == "signed_out" { account = "missing" }
+            if account == "signed_out" { account = if named { "failed" } else { "missing" } }
             if !field(entry, "probe").is_object() {
                 let found = yes(installed, harness) || yes(installed, runtime)
                 let state = if account.is_empty() { login_status(runtime, config) } else { account.clone() }

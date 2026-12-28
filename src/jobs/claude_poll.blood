@@ -77,8 +77,28 @@ priv fn rewrite_poll_answer(mut w: Rewrite, port: u64, reply: Reply, now: u64) n
     rewrite_send(mut w, port, "claim", "{}")
 }
 
+test "fifty synthetic Claude plans and one ChatGPT plan fit two ordered login requests" {
+    let plans: Vec<FixturePlan> = []
+    for i in 0..50 {
+        plans.push(FixturePlan { subscription: "fixture-claude-$i", revision: 3 })
+    }
+    plans.push(FixturePlan { subscription: "fixture-chatgpt-1", revision: 7 })
+    let batches = plan_bodies(json(plan_chunk(plans)))
+    assert batches.len() == 2
+    let first = rows(field(json(batches[0]), "live"))
+    let last = rows(field(json(batches[1]), "live"))
+    assert first.len() == 50 && last.len() == 1
+    for i in 0..50 {
+        assert string(first[i], "subscription") == "fixture-claude-$i"
+        assert number(first[i], "revision", 0) == 3
+    }
+    assert string(last[0], "subscription") == "fixture-chatgpt-1"
+    assert number(last[0], "revision", 0) == 7
+    let empty = plan_bodies(.Bool(true))
+    assert empty.len() == 1 && empty[0] == r#"{"live":[]}"#
+}
+
 test "Claude plan polling accepts only fixture metadata and honors the missing-route window" {
-    assert plan_bodies(.Bool(true)) == [r#"{"live":[]}"#]
     assert plan_bodies(json(r#"{"live":[{"subscription":"other","revision":1}]}"#)).is_empty()
     let w = Rewrite { poll_managed: true, poll_at: 1 }
     assert !rewrite_poll_due(mut w, .Null, 60000)
