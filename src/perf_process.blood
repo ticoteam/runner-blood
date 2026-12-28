@@ -1,0 +1,193 @@
+namespace runner
+
+priv struct PerfProc {
+    pid: u64
+    start: u64 = 0
+    ms: u64
+    rss: u64
+    name: str
+}
+
+priv struct PerfCpu {
+    busy: u64 = 0
+    total: u64 = 0
+}
+
+priv fn perf_cpu(line: str) -> PerfCpu {
+    let words = perf_words(line)
+    if words.is_empty() || words[0] != "cpu" { return PerfCpu {} }
+    let fields: Vec<u64> = []
+    let total: u64 = 0
+    for i in 1..std.num.min<u64>(9, words.len()) {
+        if perf_uint(words[i]) is .Some(n) {
+            fields.push(n)
+            total += n
+        }
+    }
+    if fields.len() < 4 { return PerfCpu {} }
+    let idle = fields[3]
+    if fields.len() > 4 { idle += fields[4] }
+    PerfCpu { busy: total - idle, total }
+}
+
+// The command field may itself contain parentheses. Locate the last
+// closing delimiter before interpreting any of the numbered stat fields.
+priv fn perf_stat(line: str, tick: u64, page: u64) -> Option<PerfProc> {
+    let open = line.find("(") catch { _ => return .None }
+    let close = line.len()
+    while close > open && line.byte(close-1) != ')' { close -= 1 }
+    if close <= open + 1 { return .None }
+    let pid = perf_uint(line[..open].trim()) catch { _ => return .None }
+    let fields = perf_words(line[close..])
+    if pid > 4294967295u64 || fields.len() < 22 || perf_uint(fields[1]).is_none() { return .None }
+    let user = perf_uint(fields[11]) catch { _ => return .None }
+    let kernel = perf_uint(fields[12]) catch { _ => return .None }
+    let start = perf_uint(fields[19]) catch { _ => return .None }
+    let pages = perf_uint(fields[21]) catch { _ => return .None }
+    if page == 0 || pages > std.u64.MAX / page { return .None }
+    let ms = (user + kernel) * 1000 / std.num.max<u64>(tick, 1)
+    .Some(PerfProc { pid, ms, start, rss: pages * page, name: line[open+1..close-1].clone() })
+}
+
+priv fn perf_cpu_time(clock: str) -> Option<u64> {
+    let parts = clock.split("-")
+    if parts.is_empty() || parts.len() > 2 { return .None }
+    let days: u64 = 0
+    if parts.len() == 2 {
+        days = perf_uint(parts[0]) catch { _ => return .None }
+        if days > 1000000 { return .None }
+    }
+    let seconds = 0.0
+    for part in parts[parts.len()-1].split(":") {
+        let amount = std.num.parse_f64(part) catch { _ => return .None }
+        seconds = seconds * 60.0 + amount
+        if !(seconds >= 0.0 && seconds <= 1_000_000_000.0) { return .None }
+    }
+    .Some(((days.to_f64() * 86400.0 + seconds) * 1000.0).to_u64())
+}
+
+// Only the comm column is accepted. Synthetic argv and environment fields
+// have no place in this format and are never included in an output row.
+priv fn perf_ps(line: str) -> Option<PerfProc> {
+    let parts = perf_words(line)
+    if parts.len() < 5 { return .None }
+    let pid = perf_uint(parts[0]) catch { _ => return .None }
+    let parent = perf_uint(parts[1]) catch { _ => return .None }
+    if pid > 4294967295u64 || parent > 4294967295u64 { return .None }
+    let kb = perf_uint(parts[2]) catch { _ => return .None }
+    let ms = perf_cpu_time(parts[3]) catch { _ => return .None }
+    let name = parts[4].clone()
+    for i in 5..parts.len() {
+        if parts[i].starts_with("-") || parts[i].contains("=") { return .None }
+        name.push(" ")
+        name.push(parts[i])
+    }
+    .Some(PerfProc { pid, ms, rss: kb * 1024, name })
+}
+
+priv fn perf_name(raw: str) -> str {
+    let parts = raw.split("/")
+    if parts.is_empty() || raw.contains(" -") || raw.contains("=") { return "" }
+    let name = ""
+    for c in parts[parts.len()-1].chars() {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '.' || c == '_' || c == '+' || c == '-' {
+            name.push(std.text.from_scalar(c))
+            if name.len() == 40 { break }
+        }
+    }
+    name
+}
+
+priv struct PerfBaseline {
+    cpu: PerfCpu = PerfCpu {}
+    usage: Option<u64> = .None
+    procs: Vec<PerfProc> = []
+}
+
+priv fn perf_base(raw: std.json.Value) -> PerfBaseline {
+    let result = PerfBaseline {}
+    let mac = string(raw, "platform") == "darwin"
+    if !mac {
+        result.cpu = perf_cpu(string(raw, "cpu"))
+        result.usage = perf_counter(string(field(raw, "cgroup"), "cpu.stat"), "usage_usec ")
+    }
+    let tick = number(raw, "tick", 100)
+    let page = number(raw, "page_size", 4096)
+    let list = field(raw, "processes")
+    if list.is_array() {
+        for i in 0..std.num.min<u64>(list.len(), 512) {
+            let value = list.at(i) ?? .Null
+            let .Str(line) = value else { continue }
+            if line.len() > 4096 { continue }
+            let parsed = if mac { perf_ps(line) } else { perf_stat(line, tick, page) }
+            if parsed is .Some(entry) {
+                let safe = entry.clone()
+                safe.name = perf_name(entry.name)
+                result.procs.push(safe)
+            }
+        }
+    }
+    result
+}
+
+priv struct PerfGroup {
+    name: str
+    cpu: f64 = 0.0
+    mem: u64 = 0
+    count: u64 = 0
+}
+
+// Aggregate first so a multiprocess application can rank alongside one
+// large process. The sorted names break ties for both rankings.
+priv fn perf_top(previous: PerfBaseline, current: PerfBaseline, cores: f64, mut total_rate: f64) -> std.json.Value {
+    let groups: Vec<PerfGroup> = []
+    let lookup: Map<str, u64> = []
+    let names: Vec<str> = []
+    for process in current.procs {
+        let before: u64 = 0
+        for old in previous.procs {
+            if old.pid == process.pid && old.start == process.start { before = old.ms; break }
+        }
+        let rate = std.num.min<f64>(perf_sub(process.ms, before).to_f64() / 600.0, cores * 100.0)
+        total_rate += rate
+        if process.name.is_empty() { continue }
+        let index = lookup.lookup(process.name) ?? groups.len()
+        if index == groups.len() {
+            lookup.insert(process.name.clone(), index)
+            names.push(process.name.clone())
+            groups.push(PerfGroup { name: process.name.clone() })
+        }
+        groups[index].cpu += rate
+        groups[index].count += 1
+        if process.rss <= std.u64.MAX - groups[index].mem { groups[index].mem += process.rss }
+    }
+    names.sort()
+    let selected: Vec<u64> = []
+    for memory in [false, true] {
+        let seen: Vec<u64> = []
+        let limit: u64 = if memory { 4 } else { 8 }
+        for _ in 0..limit {
+            let best = groups.len()
+            for name in names {
+                let i = lookup.lookup(name) ?? groups.len()
+                if i >= groups.len() || seen.contains(i) || (!memory && groups[i].cpu < 1.0) { continue }
+                if best == groups.len() || (memory && groups[i].mem > groups[best].mem) ||
+                    (!memory && groups[i].cpu > groups[best].cpu) { best = i }
+            }
+            if best == groups.len() { break }
+            seen.push(best)
+            if !selected.contains(best) { selected.push(best) }
+        }
+    }
+    let output: Vec<std.json.Value> = []
+    for i in selected {
+        let row = std.json.object()
+        row.push("name", .Str(groups[i].name.clone()))
+        row.push("cpu", perf_decimal(groups[i].cpu))
+        row.push("mem", std.json.Value.from_u64(groups[i].mem))
+        row.push("count", std.json.Value.from_u64(groups[i].count))
+        output.push(row.finish())
+    }
+    json(std.json.encode(output))
+}

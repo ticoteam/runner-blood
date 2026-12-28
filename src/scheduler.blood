@@ -299,6 +299,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let book = Instructions {}
     let windows = Windows {}
     let reporting = Reporting {}
+    let perf = Perf {}
+    defer abandon(mut perf.upload)
     let _ = runner.accounts.clean_homes()
     let _ = retire_mail(config)
     let _ = try maintenance_tick(db, port, config, "drain")
@@ -466,6 +468,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             }
             beat_at = at + (if soon { 0 } else if mutating { 1000000 } else if feed.live { 60000000 } else { 10000000 })
         }
+        if stop_at == 0 { perf_tick(mut perf, port, config, reporting.enabled, active.len(), at / 1000, mut scratch) }
         let worked = false
         if !restart.since.is_empty() && active.is_empty() && !jobs_hold_restart(jobs) &&
             !bridge.follow.main_busy && !outstanding(negotiation, at) { return 0 }

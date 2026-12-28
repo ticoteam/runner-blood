@@ -899,7 +899,7 @@ def pressure_and_lease():
         assert hub.completions["a2"]["text"] == "parked" and hub.completions["a3"]["text"] == "other"
 
 
-def platform_pressure():
+def platform_pressure(raw=False):
     with fixture(["memory", "psi", "mac"]) as hub:
         original = hub.handle
         samples = {
@@ -907,6 +907,15 @@ def platform_pressure():
             "a2": [dict(platform="linux", memory=70, psi=n) for n in (12, 7, 4)],
             "a3": [dict(platform="darwin", memory=70, psi=25)],
         }
+        if raw:
+            # Keep the same hub assertions for percentages and text fixtures.
+            # Linux cgroup usage excludes reclaimable inactive files.
+            samples["a1"][0] = dict(perf=dict(platform="linux", docker=True,
+                meminfo="MemTotal: 1024 kB\nMemAvailable: 1024 kB\n",
+                cgroup={"memory.max": "10000", "memory.current": "9900", "memory.stat": "inactive_file 100\n"}))
+            samples["a2"] = [dict(perf=dict(platform="linux", systemd=True,
+                meminfo="MemTotal: 1000 kB\nMemAvailable: 300 kB\n",
+                memory_psi=f"some avg10={n}.00 avg60=1.2 total=1234\nfull avg10=40.00\n")) for n in (12, 7, 4)]
         grants = {aid: [] for aid in samples}
 
         def handle(path, data, key):
@@ -1289,6 +1298,7 @@ def reservations():
     pressure()
     pressure_and_lease()
     platform_pressure()
+    platform_pressure(raw=True)
     people_first()
     capacity_matrix()
     wait()

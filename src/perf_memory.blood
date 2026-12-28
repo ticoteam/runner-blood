@@ -1,0 +1,151 @@
+namespace runner
+
+// Every source is a synthetic text field. No platform commands, procfs or
+// path lookups are used, even when the requested platform matches the host.
+priv struct PerfMemory {
+    total: u64 = 0
+    available: u64 = 0
+    swap_total: u64 = 0
+    swap_used: u64 = 0
+    container: bool = false
+}
+
+priv fn perf_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0 }
+}
+
+priv fn perf_uint(s: str) -> Option<u64> {
+    let v = std.num.parse_u64(s) catch { _ => return .None }
+    if v > 9007199254740991u64 { return .None }
+    .Some(v)
+}
+
+priv fn perf_words(s: str) -> Vec<str> {
+    let result: Vec<str> = []
+    for part in s.trim().replace("\t", " ").split(" ") {
+        if !part.is_empty() { result.push(part.clone()) }
+    }
+    result
+}
+
+priv fn perf_counter(text: str, prefix: str) -> Option<u64> {
+    for line in text.split("\n") {
+        if !line.starts_with(prefix) { continue }
+        let parts = perf_words(line[prefix.len()..])
+        if parts.is_empty() { return .None }
+        let first = parts[0]
+        if first.ends_with(".") { return perf_uint(first[..first.len()-1]) }
+        return perf_uint(first)
+    }
+    .None
+}
+
+priv fn perf_linux_memory(raw: str) -> PerfMemory {
+    let available = perf_counter(raw, "MemAvailable:") ?? (perf_counter(raw, "MemFree:") ?? 0)
+    let swap = perf_counter(raw, "SwapTotal:") ?? 0
+    let free = perf_counter(raw, "SwapFree:") ?? swap
+    PerfMemory {
+        total: (perf_counter(raw, "MemTotal:") ?? 0) * 1024,
+        available: available * 1024,
+        swap_total: swap * 1024,
+        swap_used: perf_sub(swap, free) * 1024,
+    }
+}
+
+priv fn perf_vm_used(raw: str) -> u64 {
+    let size: u64 = 4096
+    let lines = raw.split("\n")
+    if !lines.is_empty() {
+        let header = lines[0].split("page size of ")
+        if header.len() > 1 { size = perf_counter(header[1], "") ?? 4096 }
+    }
+    let anon = perf_counter(raw, "Anonymous pages:") ?? 0
+    let purge = perf_counter(raw, "Pages purgeable:") ?? 0
+    let wired = perf_counter(raw, "Pages wired down:") ?? 0
+    let packed = perf_counter(raw, "Pages occupied by compressor:") ?? 0
+    let pages = perf_sub(anon, purge) + wired + packed
+    if size == 0 || pages > std.u64.MAX / size { return 0 }
+    pages * size
+}
+
+priv fn perf_swap(raw: str, name: str) -> u64 {
+    let parts = raw.split("$name = ")
+    if parts.len() < 2 { return 0 }
+    let words = perf_words(parts[1])
+    if words.is_empty() || !words[0].ends_with("M") { return 0 }
+    let value = words[0]
+    let amount = std.num.parse_f64(value[..value.len()-1]) ?? -1.0
+    if amount >= 0.0 && amount <= 1000000000.0 { return (amount * 1048576.0).to_u64() }
+    0
+}
+
+priv fn perf_memory(raw: std.json.Value) -> PerfMemory {
+    if string(raw, "platform") == "darwin" {
+        let total = number(raw, "memsize", 0)
+        let swap = string(raw, "swapusage")
+        return PerfMemory {
+            total, available: perf_sub(total, perf_vm_used(string(raw, "vm_stat"))),
+            swap_total: perf_swap(swap, "total"), swap_used: perf_swap(swap, "used"),
+        }
+    }
+    let mem = perf_linux_memory(string(raw, "meminfo"))
+    if flag(raw, "docker") {
+        let cg = field(raw, "cgroup")
+        let limit = perf_uint(string(cg, "memory.max").trim()) ?? 0
+        if limit > 0 && (mem.total == 0 || limit < mem.total) {
+            if perf_uint(string(cg, "memory.current").trim()) is .Some(current) {
+                let inactive = perf_counter(string(cg, "memory.stat"), "inactive_file ") ?? 0
+                mem.container = true
+                mem.total = limit
+                mem.available = perf_sub(limit, perf_sub(current, inactive))
+            }
+        }
+    }
+    mem
+}
+
+priv fn perf_psi(text: str, kind: str, window: str) -> Option<f64> {
+    for line in text.split("\n") {
+        if !line.starts_with("$kind ") { continue }
+        for part in perf_words(line) {
+            if !part.starts_with("$window=") { continue }
+            let value = std.num.parse_f64(part[window.len()+1..]) catch { _ => return .None }
+            if value >= 0.0 && value <= 100.0 { return .Some(value) }
+            return .None
+        }
+        break
+    }
+    .None
+}
+
+priv fn perf_stall(raw: std.json.Value, memory: bool, container: bool) -> Option<f64> {
+    if string(raw, "platform") == "darwin" || (!flag(raw, "docker") && !flag(raw, "systemd")) { return .None }
+    if !memory { return perf_psi(string(raw, "io_psi"), "full", "avg300") }
+    if container {
+        let own = perf_psi(string(field(raw, "cgroup"), "memory.pressure"), "some", "avg10")
+        if own.is_some() { return own }
+    }
+    perf_psi(string(raw, "memory_psi"), "some", "avg10")
+}
+
+priv fn perf_percentage(m: PerfMemory) -> Option<f64> {
+    if m.total == 0 { return .None }
+    .Some(100.0 * perf_sub(m.total, m.available).to_f64() / m.total.to_f64())
+}
+
+priv fn perf_decimal(value: f64) -> std.json.Value {
+    std.json.Value.from_f64((value * 10.0 + 0.5).to_u64().to_f64() / 10.0)
+}
+
+// Start admission needs just these two raw percentages, even when the
+// diagnostics feature is off. It never asks the process or disk sampler.
+priv fn perf_pressure(sample: std.json.Value) -> std.json.Value {
+    let raw = field(sample, "perf")
+    if !raw.is_object() { return sample.clone() }
+    let memory = perf_memory(raw)
+    let out = std.json.object()
+    out.push("platform", field(raw, "platform"))
+    if perf_percentage(memory) is .Some(percent) { out.push("memory", std.json.Value.from_f64(percent)) }
+    if perf_stall(raw, true, memory.container) is .Some(psi) { out.push("psi", std.json.Value.from_f64(psi)) }
+    out.finish()
+}
