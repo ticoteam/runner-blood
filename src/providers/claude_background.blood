@@ -190,7 +190,9 @@ priv fn answered_session() -> Session {
     let _ = receive(mut s, r#"{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","name":"Bash","id":"cmd","input":{"run_in_background":true}}]}}"#)
     let _ = receive(mut s, r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"t","tool_use_id":"cmd"}]}"#)
     let _ = steer_input(mut s, "follow", "Count?")
-    let _ = receive(mut s, r#"{"type":"user","isReplay":true}"#)
+    let uuid = q(s.last_input)
+    let echo = receive(mut s, "{\"type\":\"user\",\"isReplay\":true,\"uuid\":$uuid}")
+    assert echo.accepted_inputs.len() == 1 && echo.accepted_inputs[0] == "follow" && s.state.inputs.is_empty()
     let _ = receive(mut s, r#"{"type":"result","result":"Three.","stop_reason":"end_turn"}"#)
     s
 }

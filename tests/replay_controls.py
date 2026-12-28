@@ -96,10 +96,11 @@ def peer(spec, rows, turns, *, reject=False, clock=False, stop=True):
         assert not stats["pipe_control_extra"] and not stats["pipe_control_missing"]
         # Run the whole turn list independently. Remove the control
         # expectations, asking only for shutdown before the final exit.
-        # A blocked peer says only that it waits, in place of the first one.
+        # Substitute a wait only for a blocked peer. An answer that already
+        # produced close must not advance time through the interrupt grace.
         marks = [i for i, row in enumerate(rows) if row["dir"] in ("close", "signal")]
         data = [{"dir": "wait"} if i in marks else row for i, row in enumerate(rows[:-1])
-                if i not in marks or (clock and i == marks[0])]
+                if i not in marks or (stats.get("pipe_waits") == 1 and i == marks[0])]
         body = {"input": spec, "transcript": [*data, *([{"dir": "stop"}] if stop else []), EXIT]}
         with tempfile.TemporaryDirectory() as home:
             run = subprocess.run([integration.RUNNER, "provider-replay"], input=json.dumps(body),
