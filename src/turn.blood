@@ -414,6 +414,19 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     let started = request(port, "attempts/$id/started", t.start_body, key)
     t.uncertain_start = retryable(started)
     if t.uncertain_start { t.start_at = stamp + 1000; return }
+    // The hub has already taken this delivery back. Record that decision
+    // before teardown so recovery cannot synthesize a second settlement.
+    if !success(started) && failure_field(started, "code") == "payer_wait" {
+        db.phase(id, "historical")?
+        abandon(mut t.flight)
+        close_child(mut t)
+        close_page(mut t)
+        t.placing = false
+        t.reserved_until = 0
+        t.outcome = "interrupted"
+        t.done = true
+        return
+    }
     if !success(started) && failure_field(started, "code") == "burst_draining" {
         let _ = runner.lifecycle.drain(mut drain, "refuse", id, stamp)
         t.yielded = true
