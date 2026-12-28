@@ -113,6 +113,10 @@ pub fn tick(mut s: Session, now_ms: u64) -> Batch {
     if s.retry_after != 0 && now_ms >= s.retry_after && !s.interrupted && !s.state.pausing_goal && !s.state.clearing_goal {
         codex_retry_due(mut s, mut b)
     } else if s.deadline != 0 && now_ms >= s.deadline {
+        if s.harness == "codex" && s.stage == "skills/extraRoots/set" && !s.interrupted {
+            codex_ready(mut s, mut b)
+            return b
+        }
         if claude(s) && s.interrupted && !s.state.claude_wait.terminating {
             // TERM may flush the tail of a tool call. Leave the reader active
             // until the process exits, a result arrives, or the kill deadline.

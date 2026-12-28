@@ -58,3 +58,24 @@ test "Codex keeps its process and hears only changed skill roots" {
     assert skill_roots("skill-sessions/a", "skill-sessions/b") == .Some(r#"{"extraRoots":["skill-sessions/b/.claude/skills"]}"#)
     assert skill_roots("skill-sessions/b", "") == .Some(r#"{"extraRoots":[]}"#)
 }
+
+test "a silent Codex skill root update does not fail a new or kept turn" {
+    for warm in [false, true] {
+        let s = Session { harness: "codex", warm, confirmed: warm, now_ms: 7, skills: "new" }
+        if warm { s.session_id = "thread"; s.told_skills = "old" }
+        let _ = start(mut s, "ask")
+        if !warm { let _ = receive(mut s, r#"{"id":1,"result":{}}"#) }
+        assert s.stage == "skills/extraRoots/set" && s.deadline == 60007
+        let id = s.pending
+        let before = tick(mut s, 60006)
+        assert before.frames.is_empty() && before.events.is_empty() && !before.terminate
+        let next = tick(mut s, 60007)
+        assert s.active && next.frames.len() == 1 && !next.terminate
+        if warm { assert s.stage == "turn/start" && s.told_skills == "old" }
+        else { assert s.stage == "thread/start" && s.told_skills.is_empty() }
+        assert s.pending == id + 1
+        let late = receive(mut s, "{\"id\":$id,\"result\":{}}")
+        assert late.frames.is_empty() && late.events.is_empty() && s.pending == id + 1
+        assert s.told_skills != s.skills
+    }
+}

@@ -7,6 +7,7 @@ priv fn codex_start(mut s: Session, mut b: Batch) {
         s.thread_id = s.session_id.clone()
         if skill_roots(s.told_skills, s.skills) is .Some(params) {
             rpc(mut s, mut b, "skills/extraRoots/set", params)
+            s.deadline = s.now_ms + 60000
             return
         }
         codex_send(mut s, mut b)
@@ -55,6 +56,35 @@ priv fn codex_send(mut s: Session, mut b: Batch) {
     }
     params.push("}")
     rpc(mut s, mut b, "turn/start", params)
+}
+
+// A refused or timed-out root update leaves the last confirmed folder
+// unchanged. A later turn can ask again. The next RPC owns a new id.
+priv fn codex_ready(mut s: Session, mut b: Batch) {
+    s.pending = 0
+    s.deadline = 0
+    if s.warm && s.confirmed && !s.session_id.is_empty() {
+        codex_send(mut s, mut b)
+        return
+    }
+    let limit = if s.compact_at == 0 { 250000u64 } else { s.compact_at }
+    let config = "\"features.memories\":false,\"model_auto_compact_token_limit\":$limit"
+    if !s.verbosity.is_empty() { config.push(",\"model_verbosity\":${q(s.verbosity)}") }
+    if !s.mcp.is_empty() { config.push(",\"mcp_servers\":${s.mcp}") }
+    if !s.effort.is_empty() { config.push(",\"model_reasoning_effort\":${q(s.effort)}") }
+    let params = "{\"cwd\":${q(s.cwd)},$POLICY,\"sandbox\":\"danger-full-access\",\"config\":{$config}"
+    if !s.model.is_empty() { params.push(",\"model\":${q(s.model)}") }
+    if !s.fork_from.is_empty() && s.session_id.is_empty() {
+        params.push(",\"threadId\":${q(s.fork_from)}}")
+        rpc(mut s, mut b, "thread/fork", params)
+    } else if !s.session_id.is_empty() {
+        params.push(",\"threadId\":${q(s.session_id)},\"excludeTurns\":true}")
+        s.state.resume_request = params.clone()
+        rpc(mut s, mut b, "thread/resume", params)
+    } else {
+        params.push("}")
+        rpc(mut s, mut b, "thread/start", params)
+    }
 }
 
 priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
@@ -124,35 +154,15 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
         s.told_skills = ""
         if skill_roots(s.told_skills, s.skills) is .Some(params) {
             rpc(mut s, mut b, "skills/extraRoots/set", params)
+            s.deadline = s.now_ms + 60000
             return
         }
     }
     if stage == "skills/extraRoots/set" {
         if err.is_null() { s.told_skills = s.skills.clone() }
-        if s.warm && s.confirmed && !s.session_id.is_empty() {
-            codex_send(mut s, mut b)
-            return
-        }
     }
     if stage == "initialize" || stage == "skills/extraRoots/set" {
-        let limit = if s.compact_at == 0 { 250000u64 } else { s.compact_at }
-        let config = "\"features.memories\":false,\"model_auto_compact_token_limit\":$limit"
-        if !s.verbosity.is_empty() { config.push(",\"model_verbosity\":${q(s.verbosity)}") }
-        if !s.mcp.is_empty() { config.push(",\"mcp_servers\":${s.mcp}") }
-        if !s.effort.is_empty() { config.push(",\"model_reasoning_effort\":${q(s.effort)}") }
-        let params = "{\"cwd\":${q(s.cwd)},$POLICY,\"sandbox\":\"danger-full-access\",\"config\":{$config}"
-        if !s.model.is_empty() { params.push(",\"model\":${q(s.model)}") }
-        if !s.fork_from.is_empty() && s.session_id.is_empty() {
-            params.push(",\"threadId\":${q(s.fork_from)}}")
-            rpc(mut s, mut b, "thread/fork", params)
-        } else if !s.session_id.is_empty() {
-            params.push(",\"threadId\":${q(s.session_id)},\"excludeTurns\":true}")
-            s.state.resume_request = params.clone()
-            rpc(mut s, mut b, "thread/resume", params)
-        } else {
-            params.push("}")
-            rpc(mut s, mut b, "thread/start", params)
-        }
+        codex_ready(mut s, mut b)
     } else if stage == "thread/unarchive" {
         let named = field(value(result, "thread"), "id")
         if (!named.is_empty() && named != s.session_id) || s.state.resume_request.is_empty() || s.interrupted {
