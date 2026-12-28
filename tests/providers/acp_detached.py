@@ -3,6 +3,8 @@ from contextlib import closing
 import json
 import sqlite3
 
+from continuation import bound
+
 
 def exercise(integration, claim_sequence, session):
     with integration.fixture(["acp-child"], mode="resume") as hub:
@@ -27,6 +29,8 @@ def exercise(integration, claim_sequence, session):
         assert hub.completions["a1"]["outcome"] == "completed"
         assert [(e["payload"]["input"], e["payload"]["output"])
                 for e in hub.events["a1"].values() if e["kind"] == "tokens"] == [(6, 2)]
+        # The roster file is the peer's, so it is found by the peer's conversation.
+        bound(hub, hub.starts["a1"], session)
 
     with integration.fixture(["acp-wake"], mode="resume") as hub:
         config = hub.root / "runner.json"
@@ -59,7 +63,8 @@ def exercise(integration, claim_sequence, session):
         hub.handle = detached
         integration.run(hub)
         assert wakes == ["late-reply:a1"] and ["a1"] in kept and kept[-1] is None
-        assert hub.completions["a2"]["text"] == "followup" and hub.starts["a2"] == session
+        assert hub.completions["a2"]["text"] == "followup" and hub.starts["a2"] == hub.starts["a1"]
+        bound(hub, hub.starts["a1"], session)
         assert "foreign-output" not in str(hub.events) and "synthetic-private" not in str(hub.events)
         journal = (hub.root / "synthetic-process-events").read_text().splitlines()
         assert [line.split()[1] for line in journal] == ["spawn", "new", "acp-wake", "refused", "spawn", "resume", "followup"]

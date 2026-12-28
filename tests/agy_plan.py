@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import uuid
 
 sys.dont_write_bytecode = True
 import integration  # noqa: E402
@@ -13,7 +14,9 @@ import integration  # noqa: E402
 integration.FAKE = Path(__file__).with_name("fake-agy-plan")
 CONFIG = dict(runtime="antigravity", harness="antigravity", model="gemini-4-neon")
 PLAN = dict(runtime="antigravity", id="one", revision=1, billing="subscription", kind="antigravity_login")
+# The peer's conversations with and without a plan. The runner names its own threads.
 THREAD = "00000000-0000-4000-8000-000000000001"
+UNPLANNED = "00000000-0000-4000-8000-000000000002"
 
 
 def stages(root):
@@ -102,14 +105,22 @@ def run_series():
         for i, count in enumerate((1, 2, 3, 4, 1, 5), 1):
             result = hub.completions[f"a{i}"]
             assert result["outcome"] == "completed" and result["text"] == f"synthetic reply {count}", i
-        assert hub.starts["a2"] == hub.starts["a3"] == hub.starts["a4"] == hub.starts["a6"] == THREAD
+        planned, unplanned = hub.starts["a1"], hub.starts["a5"]
+        assert all(hub.starts[aid] == planned for aid in ("a2", "a3", "a4", "a6")) and planned != unplanned
+        for thread in (planned, unplanned):
+            assert str(uuid.UUID(thread)) == thread and uuid.UUID(thread).version == 4
+            assert thread not in (THREAD, UNPLANNED)
         assert (hub.root / "subscription-fixture/conversation-fixture" / THREAD).read_text() == "5"
         # One append per planned turn, across three plan homes and a restart.
         assert (hub.root / "subscription-fixture/temp-fixture/left").read_text() == "xxxxx"
         assert not list((hub.root / ".agy-scratch").iterdir())
         with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:
             sessions = dict(db.execute("SELECT conversation,thread FROM sessions WHERE runtime='antigravity'"))
-            assert sessions["bot:subscriptions"] == THREAD and sessions["bot"] != THREAD
+            assert sessions["bot:subscriptions"] == planned and sessions["bot"] == unplanned
+            remotes = dict(db.execute("SELECT thread,digest FROM session_repo_rules "
+                                      "WHERE thread LIKE 'acp-conversation:%'"))
+            assert remotes["acp-conversation:" + planned] == THREAD
+            assert remotes["acp-conversation:" + unplanned] == UNPLANNED
 
 
 def fallback():

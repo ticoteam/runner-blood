@@ -4,7 +4,10 @@ import json
 from pathlib import Path
 import sqlite3
 
+from continuation import bound
 
+
+LOCAL = "10ca1000-0000-4000-8000-000000000001"
 OLD = "00000000-0000-4000-8000-000000000001"
 NEW = "00000000-0000-4000-8000-000000000002"
 BROKEN = ("Antigravity's saved conversation can no longer be sent to the model. "
@@ -35,7 +38,8 @@ def run(integration, claim, mode):
         integration.run(hub)
         (hub.root / "synthetic-step-mode").write_text(mode)
         with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db, db:
-            db.execute("INSERT INTO sessions VALUES ('fixture','bot','antigravity',?)", (OLD,))
+            db.execute("INSERT INTO sessions VALUES ('fixture','bot','antigravity',?)", (LOCAL,))
+            db.execute("INSERT INTO session_repo_rules VALUES (?,?)", ("acp-conversation:" + LOCAL, OLD))
         with closing(sqlite3.connect(hub.root / f"synthetic-acp-{OLD}.db")) as db, db:
             db.execute("PRAGMA journal_mode=DELETE")
             db.execute("PRAGMA application_id=0x46414350")
@@ -53,10 +57,11 @@ def run(integration, claim, mode):
         })
         hub.pending.append("first")
         integration.run(hub)
-        assert hub.completions["a1"]["outcome"] == "failed", mode
+        assert hub.completions["a1"]["outcome"] == "failed" and hub.starts["a1"] == LOCAL, mode
         assert "synthetic-private-step" not in json.dumps([hub.events, hub.completions])
         if mode == "malformed":
-            assert record(hub) == ([(OLD,)], 0)
+            assert record(hub) == ([(LOCAL,)], 0)
+            bound(hub, LOCAL, OLD)
             return
         assert hub.completions["a1"]["text"] == BROKEN, mode
         assert record(hub) == ([], 1)
@@ -67,9 +72,13 @@ def run(integration, claim, mode):
         hub.pending.append("try-again")
         integration.run(hub)
         assert hub.completions["a3"]["outcome"] == ("failed" if mode == "partial" else "completed")
-        assert record(hub) == ([(NEW,)], int(mode == "partial"))
+        fresh = hub.starts["a3"]
+        assert fresh != LOCAL and record(hub) == ([(fresh,)], int(mode == "partial"))
+        bound(hub, fresh, NEW)
         hub.pending.append("follow-up")
         integration.run(hub)
-        assert hub.completions["a4"]["outcome"] == "completed" and record(hub) == ([(NEW,)], 0)
+        assert hub.completions["a4"]["outcome"] == "completed" and record(hub) == ([(fresh,)], 0)
+        assert hub.starts["a4"] == fresh
+        bound(hub, fresh, NEW)
         calls = (hub.root / "synthetic-step-open").read_text().splitlines()
         assert calls == ["session/resume", "session/new", "session/resume"]

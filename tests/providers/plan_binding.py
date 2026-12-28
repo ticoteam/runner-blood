@@ -2,6 +2,8 @@
 from pathlib import Path
 import sqlite3
 
+from continuation import bound
+
 
 def saved(hub):
     with sqlite3.connect(hub.root / "runner.sqlite") as db:
@@ -57,7 +59,12 @@ def legacy(integration, claim):
             entries = [("bot:subscription:a", "before"), ("bot:subscription:b", "stale"),
                        ("bot:profile:team:v1:subscription:a", "fenced"),
                        ("bot:profile:team:v2:subscription:b", "another-plan")]
-            db.executemany("INSERT INTO sessions VALUES ('fixture',?,'antigravity',?)", entries)
+            # Each saved thread is the runner's own. The peer's conversation is only in its mapping.
+            local = {remote: f"10ca1000-0000-4000-8000-{n:012d}" for n, (_, remote) in enumerate(entries, 1)}
+            db.executemany("INSERT INTO sessions VALUES ('fixture',?,'antigravity',?)",
+                           [(key, local[remote]) for key, remote in entries])
+            db.executemany("INSERT INTO session_repo_rules VALUES (?,?)",
+                           [("acp-conversation:" + thread, remote) for remote, thread in local.items()])
             db.executemany("INSERT INTO session_epochs VALUES ('fixture','',?,7)", [(k,) for k, _ in entries])
         cases = [
             dict(subscriptions=[a], bot_session_epoch=7),
@@ -73,8 +80,16 @@ def legacy(integration, claim):
         keys = saved(hub)
         assert ("bot:subscription:a", "antigravity") not in keys
         assert ("bot:subscription:b", "antigravity") not in keys
-        assert keys["bot:subscriptions", "antigravity"] == "antigravity-a3"
-        assert keys["bot:profile:team:v2:subscription:b", "antigravity"] == "another-plan"
+        starts = hub.starts
+        assert starts["a1"] == starts["a2"] == local["before"] and starts["a3"] == starts["a7"]
+        fresh = {starts[f"a{i}"] for i in range(3, 7)}
+        assert len(fresh) == 4 and not fresh & set(local.values())
+        assert keys["bot:subscriptions", "antigravity"] == starts["a3"]
+        bound(hub, starts["a3"], "antigravity-a3")
+        for i in (4, 5, 6):
+            bound(hub, starts[f"a{i}"], f"antigravity-a{i}")
+        assert keys["bot:profile:team:v2:subscription:b", "antigravity"] == local["another-plan"]
+        bound(hub, local["another-plan"], "another-plan")
 
 
 def legacy_claude(integration, claim, session):
@@ -105,9 +120,11 @@ def fallbacks(integration, claim):
         run_series(integration, hub, claim, "codex", cases, origins, text="offer-fallback")
         assert hub.completions["a3"]["primary_held"]
         keys = saved(hub)
-        assert keys["bot#side:gemini-4-neon", "antigravity"] == "antigravity-a1"
-        assert keys["bot#side:gemini-4-neon:subscriptions", "antigravity"] == "antigravity-a2"
-        assert keys["bot:subscription:individual#side:gemini-4-neon:subscriptions", "antigravity"] == "antigravity-a4"
+        sides = [("bot#side:gemini-4-neon", 1), ("bot#side:gemini-4-neon:subscriptions", 2),
+                 ("bot:subscription:individual#side:gemini-4-neon:subscriptions", 4)]
+        for key, origin in sides:
+            bound(hub, keys[key, "antigravity"], f"antigravity-a{origin}")
+        assert len({keys[key, "antigravity"] for key, _ in sides}) == 3
 
 
 def roots(integration, claim):

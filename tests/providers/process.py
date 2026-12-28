@@ -53,7 +53,11 @@ def exercise(harness):
             rows = hub.events[aid].values()
             assert [r["payload"]["text"] for r in rows if r["kind"] == "delta"] == [word]
             assert [r["payload"]["text"] for r in rows if r["kind"] == "message" and r["payload"]["final"]] == [word]
-        assert hub.starts["a2"] == hub.starts["a3"] == session
+        if harness == "antigravity":
+            assert hub.starts["a1"] == hub.starts["a2"] == hub.starts["a3"]
+            continuation.bound(hub, hub.starts["a1"], session)
+        else:
+            assert hub.starts["a2"] == hub.starts["a3"] == session
         observed = [line.split() for line in (hub.root / "synthetic-process-events").read_text().splitlines()]
         stages = [stage for _, stage in observed]
         if harness == "claude-code":
@@ -435,6 +439,8 @@ def replacement_acp():
         settings.update(a1={}, a2={"require_existing_session": True})
         claim_sequence(hub, "antigravity", settings)
         integration.run(hub)
+        local = hub.starts["a1"]
+        continuation.bound(hub, local, session)
         lost = hub.root / "synthetic-acp-lost"
         lost.touch()
         for n, marker in enumerate(("", "refusal", "partial", ""), 2):
@@ -451,7 +457,9 @@ def replacement_acp():
                 saved = db.execute("SELECT thread FROM sessions WHERE runtime='antigravity'").fetchall()
                 owed = db.execute("SELECT count(*) FROM session_repo_rules "
                                   "WHERE thread LIKE 'acp-history:%' AND digest='owed'").fetchone()[0]
-            assert saved == [(session if n <= 3 else "56902169-0455-4859-9238-000000000013",)]
+            # The replacement is recorded once it works. The local thread never changes.
+            assert saved == [(local,)] and hub.starts[f"a{n}"] == local
+            continuation.bound(hub, local, session if n <= 3 else "56902169-0455-4859-9238-000000000013")
             assert owed == int(n == 4)
             assert hub.completions[f"a{n}"]["outcome"] == ("completed" if n == 5 else "failed")
         stages = [line.split()[1] for line in (hub.root / "synthetic-process-events").read_text().splitlines()]
@@ -472,7 +480,8 @@ def unconfirmed_acp():
             (hub.root / "synthetic-acp-options").write_text(variant)
             hub.pending.extend(["refused", "after"])
             integration.run(hub)
-            assert hub.starts["a2"] == hub.starts["a3"] == session
+            assert hub.starts["a1"] == hub.starts["a2"] == hub.starts["a3"]
+            continuation.bound(hub, hub.starts["a1"], session)
             assert hub.completions["a2"]["outcome"] == "failed"
             assert hub.completions["a3"]["outcome"] == ("failed" if variant == "max" else "completed")
             rows = [line.split() for line in (hub.root / "synthetic-process-events").read_text().splitlines()]
@@ -498,6 +507,7 @@ def late_command():
         assert result["text"] == "finished" and result["outcome"] == "completed"
         assert result["tokens_in"] == 5 and result["tokens_out"] == 2
         assert [e["kind"] for e in hub.events["a1"].values()].count("tokens") == 1
+        continuation.bound(hub, hub.starts["a1"], session)
         print("PASS Antigravity command completion and reply after prompt settlement", flush=True)
 
 
@@ -547,7 +557,8 @@ def changing_acp():
             "spawn", "resume", "model-gemini-4-hydrogen", "level-xhigh", "select-3", "select-4",
         ], len(rows)
         assert len({pid for pid, stage in rows if stage == "spawn"}) == 3 and rows[-1][0] == rows[-2][0]
-        assert list(hub.starts.values()) == ["local-a1", session, session, session]
+        assert list(hub.starts.values()) == [hub.starts["a1"]] * 4
+        continuation.bound(hub, hub.starts["a1"], session)
         assert [hub.completions[f"a{n}"]["text"] for n in range(1, 5)] == messages
         assert all(entry["outcome"] == "completed" for entry in hub.completions.values())
         print("PASS ACP model and effort changes retire the owner and resume exactly once", flush=True)

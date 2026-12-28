@@ -8,8 +8,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import time
+import uuid
 
 sys.dont_write_bytecode = True
 CONFIGS = {
@@ -217,7 +219,26 @@ def exercise(harness, turns, *, old_peer=False, damage=None):
         assert [p.name for p in outside.iterdir()] == ["keep"] and (outside / "keep").read_text() == "untouched"
         # The operator's own provider homes never receive a skill.
         assert not any((root / home).exists() for home in (".codex", ".gemini", "skills"))
-        return [json.loads(line) for line in (root / JOURNAL).read_text().splitlines()]
+        journal = [json.loads(line) for line in (root / JOURNAL).read_text().splitlines()]
+        if harness == "antigravity":
+            check_threads(hub, turns, journal)
+        return journal
+
+
+def check_threads(hub, turns, journal):
+    """Each bot keeps one local thread, mapped to the conversation its prompts used."""
+    opened = {row["pid"]: row["thread"] for row in journal if row["method"] in ("session/new", "session/resume")}
+    prompted = [opened[row["pid"]] for row in journal if row["method"] == "turn"]
+    assert len(prompted) == len(turns)
+    with sqlite3.connect(hub.root / "runner.sqlite") as db:
+        saved = dict(db.execute("SELECT bot,thread FROM sessions WHERE runtime='antigravity'"))
+        remotes = dict(db.execute("SELECT thread,digest FROM session_repo_rules WHERE thread LIKE 'acp-conversation:%'"))
+    assert set(saved) == {bot for bot, _ in turns} and len(set(saved.values())) == len(saved)
+    for n, (bot, _) in enumerate(turns, 1):
+        thread = hub.starts[f"a{n}"]
+        assert str(uuid.UUID(thread)) == thread and uuid.UUID(thread).version == 4
+        assert thread == saved[bot] != prompted[n - 1]
+        assert remotes["acp-conversation:" + thread] == prompted[n - 1]
 
 
 def split(journal):

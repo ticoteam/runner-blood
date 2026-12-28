@@ -343,7 +343,7 @@ priv fn claim_turn(db: runner.storage.Db, raw: std.json.Value, replayed: bool) -
 // A hub can race a busy-lane report. Record and renew that claim immediately,
 // but resolve its session and epoch only after the previous owner settles.
 priv fn bind_lane(db: runner.storage.Db, mut t: Turn, config: std.json.Value)
-    needs { runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     t.awaiting_lane = false
     if !compatible_provider(mut t) { return }
     let attempt = t.attempt.clone()
@@ -380,6 +380,7 @@ priv fn bind_lane(db: runner.storage.Db, mut t: Turn, config: std.json.Value)
     choose_held(db, mut t)?
     if task_side(t.attempt) { bind_task_side(db, mut t)? }
     bypass_refused(db, mut t)?
+    if t.outcome.is_empty() { let _ = bind_acp(db, mut t)? }
 }
 
 // Allocate a process independently from sending the first provider frame.

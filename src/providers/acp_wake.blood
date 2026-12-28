@@ -20,7 +20,7 @@ priv fn acp_wake(t: Turn) -> AcpWake {
     if t.provider.harness != "antigravity" { return AcpWake {} }
     let enabled = t.port != 0 && flag(t.attempt, "fixture_acp_wakes") &&
         !flag(field(t.attempt, "fixture_background"), "late")
-    let roster = t.provider.session_id.len() == 36 && string(t.attempt, "fixture_acp_steps") == t.provider.session_id
+    let roster = acp_bound_snapshot(t)
     let row = WatchRecord { aid: t.id.clone(), bot: t.bot.clone(), session: t.provider.session_id.clone(), secrets: false }
     AcpWake { enabled, roster, port: t.port, watch: Watch { record: row, late: true } }
 }
@@ -66,7 +66,7 @@ priv fn acp_parked_line(mut saved: ParkedChild, row: std.json.Value) -> bool nee
     let method = string(row, "method")
     if method.is_empty() { return false }
     let params = field(row, "params")
-    let own = string(params, "sessionId") == saved.session.session_id
+    let own = string(params, "sessionId") == runner.providers.acp_id(saved.session)
     let at = saved.session.now_ms
     let id = field(row, "id")
     if !id.is_null() {
@@ -94,7 +94,7 @@ priv fn acp_parked_line(mut saved: ParkedChild, row: std.json.Value) -> bool nee
 
 priv fn acp_background(mut saved: ParkedChild, at: u64) -> bool needs { Local, std.sys.Fs, runner.storage.SQLite } {
     if saved.late.roster && saved.session.state.acp_children.poll_ms <= at {
-        let id = saved.session.session_id.clone()
+        let id = runner.providers.acp_id(saved.session)
         let roster = runner.storage.acp_roster(id) catch { _ => .Null }
         saved.session.state.acp_children.live = runner.providers.acp_children(id, roster, [], true) > 0
         saved.session.state.acp_children.poll_ms = at + 1000

@@ -1,5 +1,6 @@
 """Capacity after work requires the same confirmed session on a later claim."""
 import sqlite3
+import uuid
 
 
 def stages(hub):
@@ -9,6 +10,16 @@ def stages(hub):
 def sessions(hub, runtime):
     with sqlite3.connect(hub.root / "runner.sqlite") as db:
         return dict(db.execute("SELECT conversation, thread FROM sessions WHERE runtime=?", (runtime,)))
+
+
+def bound(hub, thread, remote):
+    """The runner's own saved Antigravity thread, mapped to exactly this peer conversation."""
+    value = uuid.UUID(thread)
+    assert str(value) == thread and value.version == 4 and thread != remote
+    assert thread in sessions(hub, "antigravity").values()
+    with sqlite3.connect(hub.root / "runner.sqlite") as db:
+        rows = db.execute("SELECT digest FROM session_repo_rules WHERE thread=?", ("acp-conversation:" + thread,)).fetchall()
+    assert rows == [(remote,)]
 
 
 def primary(integration, claim, feature, session, enabled):
@@ -65,17 +76,17 @@ def side(integration, claim, feature, session, capacity, source):
         assert bool(stopped.get("continues")) == enabled
         primary_session = sessions(hub, "pi")
         assert set(primary_session) == {"bot"}
-        entries = {"bot#side:gemini-4-neon": session}
-        if enabled:
-            entries["source:acp-side"] = session
-        assert sessions(hub, "antigravity") == entries
+        entries = sessions(hub, "antigravity")
+        local = entries["bot#side:gemini-4-neon"]
+        assert entries == {"bot#side:gemini-4-neon": local, **({"source:acp-side": local} if enabled else {})}
+        bound(hub, local, session)
         expected = ["spawn", "primary", "spawn", "new", "action"]
         assert stages(hub) == expected
         if not enabled:
             assert "source_continuation" not in stopped
             return
         pinned = stopped["source_continuation"]
-        assert pinned == {"thread_id": session, "runtime": "antigravity", "harness": "antigravity",
+        assert pinned == {"thread_id": local, "runtime": "antigravity", "harness": "antigravity",
                           "model": "gemini-4-neon", "reasoning_effort": "high", "profile": "", "epoch": ["", 5]}
         for i, mode in enumerate(("lost", "mismatch", "again", "continued"), 2):
             aid = f"a{i}"
@@ -96,7 +107,8 @@ def side(integration, claim, feature, session, capacity, source):
                 assert result["source_continuation"] == pinned and result["failure"] == stopped["failure"]
             else:
                 assert result["outcome"] == "failed" and not result.get("continues")
-            assert stages(hub) == expected and hub.starts[aid] == session
+            assert stages(hub) == expected and hub.starts[aid] == local
+            bound(hub, local, session)
             assert sessions(hub, "pi") == primary_session and sessions(hub, "antigravity") == entries
 
 

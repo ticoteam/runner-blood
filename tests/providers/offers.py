@@ -2,6 +2,8 @@
 from pathlib import Path
 import sqlite3
 
+from continuation import bound
+
 FALLBACK = {"harness": "codex", "fallback": {"harness": "antigravity", "model": "gemini-4-neon"}}
 
 
@@ -51,7 +53,9 @@ def fresh(integration, claim, feature):
         assert hub.starts == {"a1": "local-a1", "a2": "local-a2", "a3": "codex-a1"}
         assert [hub.completions[f"a{i}"]["text"] for i in range(1, 4)] == [
             "antigravity-a1", "antigravity-a2", "antigravity-a1"]
-        assert sessions(hub) == {"bot": "codex-a1", "bot#side:gemini-4-neon": "antigravity-a1"}
+        side = sessions(hub)["bot#side:gemini-4-neon"]
+        assert sessions(hub) == {"bot": "codex-a1", "bot#side:gemini-4-neon": side}
+        bound(hub, side, "antigravity-a1")
     print("PASS fresh_session skips primary and fallback history without replacing either", flush=True)
 
 

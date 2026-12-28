@@ -1,0 +1,47 @@
+namespace runner
+
+priv fn acp_thread() -> str needs { Local } fails { runner.storage.Error } {
+    let nonce = std.bytes.Bytes.zeroed(16)
+    if Local.channel_random(mut nonce.slice_mut(0, 16)) != 0 { fail runner.storage.Error.Invalid }
+    let data = nonce.view_of()
+    let digits: str = "0123456789abcdef"
+    let id = std.bytes.Bytes.new()
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { id.push_byte(45) }
+        let n = data[i].to_u64()
+        let high = if i == 6 { 4u64 } else if i == 8 { 8u64 + ((n / 16) % 4) } else { n / 16 }
+        id.push_byte(digits.byte(high))
+        id.push_byte(digits.byte(n % 16))
+    }
+    id.to_str() ?? ""
+}
+
+// Allocate the local thread before /started. A silent first refusal leaves
+// this row without a conversation. Never send an unpaired ID to the peer.
+priv fn bind_acp(db: runner.storage.Db, mut t: Turn) -> bool
+    needs { Local, runner.storage.SQLite } fails { runner.storage.Error } {
+    if t.provider.harness != "antigravity" { return true }
+    t.provider.acp_managed = true
+    let saved = t.provider.session_id.clone()
+    if !saved.is_empty() {
+        let remote = db.repo_rules("acp-conversation:$saved", .None)? ?? ""
+        if !remote.is_empty() {
+            t.provider.thread_id = saved
+            t.provider.acp_conversation = remote
+            return true
+        }
+    }
+    if !string(t.attempt, "continue_thread").is_empty() || flag(t.attempt, "require_existing_session") ||
+        field(t.attempt, "source_continuation").is_object() {
+        t.outcome = "failed"
+        t.text = "Antigravity could not resume the required conversation"
+        return false
+    }
+    t.provider.session_id = ""
+    t.provider.acp_conversation = ""
+    t.provider.thread_id = acp_thread()?
+    if !ephemeral(t.attempt) && !t.conversation.is_empty() {
+        db.save_session(t.bot, t.conversation, "antigravity", t.provider.thread_id)?
+    }
+    true
+}
