@@ -44,12 +44,13 @@ priv fn screen_lock(e: Event) -> ScreenLock {
     if !e.screen_env.trim().is_empty() {
         return ScreenLock { on: affirmative(e.screen_env), source: "TICO_SCREEN" }
     }
-    let configured = e.settings.get("screen")
-    if configured.is_none() && e.enabled.is_null() && e.cloud {
-        return ScreenLock { on: true, source: "cloud machine" }
+    let v = e.settings.get("screen") catch {
+        _ => {
+            if e.enabled.is_null() && e.cloud { return ScreenLock { on: true, source: "cloud machine" } }
+            e.enabled.clone()
+        }
     }
-    let v = configured ?? e.enabled.clone()
-    let on = (v is .Bool(true)) || v.as_u64() == .Some(1)
+    let on = (v is .Bool(true)) || (v.as_u64() ?? 0) == 1
     if v is .Str(word) { on = affirmative(word) }
     ScreenLock { on, source: "runner config" }
 }
