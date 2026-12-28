@@ -47,6 +47,10 @@ priv fn codex_send(mut s: Session, mut b: Batch) {
 
 priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
     if s.pending == 0 || count(m, "id") != s.pending { return }
+    if !s.state.settlement.status.is_empty() {
+        terminal_page(mut s, mut b, m)
+        return
+    }
     let err = value(m, "error")
     if !err.is_null() && s.stage != "skills/extraRoots/set" {
         if s.stage == "thread/goal/set" && s.state.goal_action == "pause" {
@@ -234,6 +238,8 @@ priv fn codex_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
         return
     }
     let thread = field(p, "threadId")
+    if !s.state.settlement.status.is_empty() && method != "item/completed" &&
+        method != "account/rateLimits/updated" && method != "thread/status/changed" { return }
     let turn = value(p, "turn")
     let tid = fallback(field(turn, "id"), field(p, "turnId"))
     if method == "thread/started" {
@@ -269,6 +275,9 @@ priv fn codex_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
         "item/agentMessage/delta" => { delta(s, mut b, field(p, "delta"), "") },
         "item/started" | "item/completed" => {
             let parent = if child { thread.clone() } else { "" }
+            if kind == "commandExecution" && !child && !tid.is_empty() {
+                note_command(mut s, entry, method == "item/completed")
+            }
             codex_item(mut s, mut b, entry, method == "item/completed", parent)
         },
         "thread/status/changed" => {
@@ -279,10 +288,15 @@ priv fn codex_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
         "account/rateLimits/updated" => { limits(mut s, mut b, value(p, "rateLimits")) },
         "turn/completed" => {
             let status = fallback(field(turn, "status"), "completed")
+            if settle_commands(mut s, mut b, status, value(turn, "error")) { return }
             if status == "failed" { codex_error(mut s, mut b, value(turn, "error"), false) }
             else { complete(mut s, mut b, status, "") }
         },
-        "error" => { codex_error(mut s, mut b, value(p, "error"), flag(p, "willRetry") || tid.is_empty()) },
+        "error" => {
+            let retry = flag(p, "willRetry") || tid.is_empty()
+            if !retry && settle_commands(mut s, mut b, "failed", value(p, "error")) { return }
+            codex_error(mut s, mut b, value(p, "error"), retry)
+        },
         "thread/compacted" => {
             s.compacted = true
             if s.compacting { complete(mut s, mut b, "completed", "") }

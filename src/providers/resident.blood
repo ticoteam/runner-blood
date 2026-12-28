@@ -34,3 +34,49 @@ priv fn claude_attributed(mut s: Session, mut b: Batch, m: std.json.Value) -> bo
     s.state.unattributed = true
     false
 }
+
+priv fn retained_session() -> Session {
+    Session { harness: "claude-code", resident: true, warm: true, confirmed: true, session_id: "same", now_ms: 20 }
+}
+
+test "a retained prompt needs its own echo, in its own session, before the deadline" {
+    for line in [
+        r#"{"type":"system","subtype":"init","session_id":"other"}"#,
+        r#"{"type":"user","isReplay":true,"uuid":"00000000-0000-4000-8000-000000000001","session_id":"other"}"#,
+    ] {
+        let s = retained_session()
+        let _ = start(mut s, "one")
+        let refuse = receive(mut s, line)
+        assert refuse.terminate && !s.active && !can_park(s)
+        assert s.session_id == "same" && refuse.frames.is_empty()
+    }
+    let s = retained_session()
+    let _ = start(mut s, "first")
+    let _ = receive(mut s, r#"{"type":"user","isReplay":true,"uuid":"another"}"#)
+    let _ = receive(mut s, r#"{"type":"result","result":"old"}"#)
+    assert s.active && !s.state.receipt && tick(mut s, 120019).events.is_empty()
+    let timed = tick(mut s, 120020)
+    assert timed.terminate && !s.active && !can_park(s) && timed.frames.is_empty()
+}
+
+test "standing state can precede the prompt echo but independent work disqualifies reuse" {
+    let s = retained_session()
+    for i in 0..3 {
+        let _ = start(mut s, "next")
+        let _ = receive(mut s, r#"{"type":"system","subtype":"init","session_id":"same"}"#)
+        let _ = receive(mut s, r#"{"type":"command_lifecycle"}"#)
+        let _ = receive(mut s, r#"{"type":"system","subtype":"status"}"#)
+        let echo = "{\"type\":\"user\",\"isReplay\":true,\"uuid\":${q(s.last_input)}}"
+        let _ = receive(mut s, echo)
+        assert s.deadline == 0 && s.state.own_echo
+        let done = receive(mut s, r#"{"type":"result","result":"new"}"#)
+        assert !done.close && can_park(s)
+    }
+    let late = receive(mut s, r#"{"type":"assistant","message":{"content":[{"type":"text","text":"stale"}]}}"#)
+    assert late.events.is_empty() && !can_park(s)
+    let cold = Session { harness: "claude-code", resident: true, confirmed: true, session_id: "same" }
+    let _ = start(mut cold, "first")
+    let _ = receive(mut cold, r#"{"type":"user","isReplay":true}"#)
+    let result = receive(mut cold, r#"{"type":"result","result":"new"}"#)
+    assert result.close && !can_park(cold)
+}
