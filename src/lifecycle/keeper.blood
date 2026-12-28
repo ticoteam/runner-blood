@@ -12,6 +12,7 @@ pub struct Parked {
     pub used_ms: u64
     pub pinned_ms: u64 = 0
     pub background: bool = false
+    pub synced: bool = false
 }
 
 @derive(std.Json)
@@ -161,10 +162,31 @@ pub fn end_attempt(mut k: Keeper, attempt: str) {
 pub fn working(k: Keeper) -> Vec<str> {
     let ids: Vec<str> = []
     for entry in k.kept {
-        if entry.background { ids.push(entry.attempt.clone()) }
+        if entry.synced && entry.background { ids.push(entry.attempt.clone()) }
     }
     ids.sort()
     ids
+}
+
+// The hub can end the work by its attempt ID only after the attempt settled.
+// A delayed acknowledgement must never name the next borrower of a thread.
+pub fn synced(mut k: Keeper, attempt: str) -> bool {
+    for entry in mut k.kept {
+        if entry.attempt != attempt || entry.synced { continue }
+        entry.synced = true
+        return entry.background
+    }
+    false
+}
+
+pub fn background_finished(mut k: Keeper, id: u64) -> bool {
+    for entry in mut k.kept {
+        if entry.id != id || !entry.background { continue }
+        entry.background = false
+        entry.pinned_ms = 0
+        return true
+    }
+    false
 }
 
 pub fn output_closed(mut k: Keeper, id: u64) {

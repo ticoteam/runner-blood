@@ -12,6 +12,7 @@ session = "56902169-0455-4859-9238-000000000012"
 replacement = "56902169-0455-4859-9238-000000000013"
 inputs = set()
 thinking = flags[flags.index("--thinking") + 1] if "--thinking" in flags else None
+pending_command = ""
 
 
 def emit(**fields):
@@ -27,8 +28,36 @@ def rpc(frame, **fields):
     emit(jsonrpc="2.0", id=frame["id"], result=fields)
 
 
+def background_list(frame):
+    assert pending_command and frame["params"] == {"threadId": session}
+    observe("listed")
+    rpc(frame, data=[{"processId": "pid"}])
+    if pending_command == "park-stop":
+        return
+    deadline = time.monotonic() + 6
+    while not os.path.isfile("allow-parked-frames"):
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+    marker = int(os.environ["HUB_TOKEN"].rsplit("/", 1)[1])
+    assert os.pread(marker, 160, 0) == b""
+    route = {"threadId": session, "turnId": f"turn-{pending_command}"}
+    item = {"type": "commandExecution", "id": "pending", "status": "completed"}
+    for override in ({"threadId": "another"}, {"turnId": "another"}, {"item": {**item, "id": "another"}}):
+        emit(method="item/completed", params={**route, "item": item, **override})
+    emit(method="item/agentMessage/delta", params={**route, "delta": "unassigned-output"})
+    line = json.dumps({"method": "item/completed", "params": {**route, "item": item}})
+    sys.stdout.write(line[:19])
+    sys.stdout.flush()
+    observe("partial")
+    if pending_command == "park-partial":
+        return
+    time.sleep(0.12)
+    observe("finished")
+    print(line[19:], flush=True)
+
+
 def codex(frame):
-    global session
+    global session, pending_command
     method = frame["method"]
     params = frame["params"]
     assert frame["jsonrpc"] == "2.0"
@@ -37,6 +66,8 @@ def codex(frame):
         rpc(frame)
     elif method == "initialized":
         assert not params
+    elif method == "thread/backgroundTerminals/list":
+        background_list(frame)
     elif method == "thread/fork":
         assert params["threadId"] == session
         assert params["config"]["model_reasoning_effort"] == "high"
@@ -118,6 +149,11 @@ def codex(frame):
         route = {"threadId": session, "turnId": turn}
         rpc(frame, turn={"id": turn})
         emit(method="turn/started", params={"threadId": session, "turn": {"id": turn}})
+        if word.startswith("park-"):
+            pending_command = word
+            emit(method="item/started", params={**route, "item": {
+                "type": "commandExecution", "id": "pending", "processId": "pid", "command": "cat fixture",
+            }})
         if word == "report-windows":
             emit(method="account/rateLimits/updated", params={"rateLimits": {
                 "planType": "pro", "primary": {"usedPercent": 32}, "secondary": {"usedPercent": 5},

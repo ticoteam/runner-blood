@@ -2,6 +2,7 @@
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 
 from integration import fixture, in_flight, run, RUNNER
@@ -10,6 +11,8 @@ from integration import fixture, in_flight, run, RUNNER
 def check(root, expected):
     sidecars = [suffix for suffix in ("wal", "shm") if (root / ("runner.sqlite-" + suffix)).exists()]
     print("clean-close reader", sqlite3.sqlite_version, "sidecars", sidecars, "expected", expected, flush=True)
+    if sys.platform == "darwin" and not (root / "control.sqlite").exists():
+        assert sidecars == ["wal", "shm"]
     assert in_flight(root) == expected
 
 

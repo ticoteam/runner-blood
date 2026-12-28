@@ -1,11 +1,7 @@
 {
   "src/execute/tests.rs": {
-    "burst_checkout_requires_a_clean_tree_published_to_base": ["worktrees", "burst_checkout refuses dirty, invalid and unavailable synthetic checkouts. burst_turns verifies the completed provider commit in the bare mirror and marks a draft unpublished"],
     "burst_turns_start_only_on_a_checkout_with_nothing_unpushed": ["worktrees", "burst_turns denies an unpublished commit, an assignment mismatch and a changed post-ack checkout before provider launch. A published guest starts normally"],
     "burst_restart_checks_the_checkout_before_recovering_its_record": ["worktrees", "burst_recovery sends six loopback completions, warns on missing or local-only started work and preserves claimed, saved, ordinary and published results"]
-  },
-  "src/readiness.rs": {
-    "burst_preparation_reaches_the_heartbeat": ["worktrees", "burst_turns inspects real heartbeat rows for the clean guest ticket and published flag and their absence or refusal on the local-only guest"]
   },
   "src/hosts/codex/tests/fv_trace.rs": {
     "fv_trace_a_released_process_is_taken_by_the_threads_next_turn": ["models", "handoff verifies keeper ownership across two attempts against CodexReleaseHost"],
@@ -22,145 +18,59 @@
     "fv_trace_a_drain_timeout_defers_the_update_and_gives_claims_back": ["models", "drain requires deferral with no updater launch"]
   },
   "src/lease.rs": {
-    "a_stop_with_a_reason_stops_the_turn_with_that_reason_and_does_not_lose_the_lease": ["unit", "stop reason survives repeated stop without setting lost"],
-    "a_definite_refusal_ends_the_renewals_and_marks_the_lease_lost": ["unit", "definite refusal returns lost and never requests another renewal"]
+    "a_stop_with_a_reason_stops_the_turn_with_that_reason_and_does_not_lose_the_lease": ["unit", "stop reason survives repeated stop without setting lost"]
   },
   "src/keeper.rs": {
+    "background_work_pins_a_session_until_it_ends_or_four_hours_pass": ["unit", "Three idle checks retain a live command. A finish clears activity and expiration waits another idle interval. A second holder survives repeated idle checks but stops once at the four-hour pin limit."],
     "an_unused_session_goes_after_two_minutes_and_is_never_taken_after": ["lifecycle", "concurrent checks both prune boundaries. acquire_without_housekeeping directly acquires at 119999, 120000 and 121000 ms and checks reuse, identity and exactly one stop even after late cleanup"],
     "release_if_never_evicts_a_newer_session_for_the_same_thread": ["unit", "Stale and current release stamps with the same thread and attempt. Only the matching stamp stops the session and a duplicate release cannot stop it twice"]
   },
   "src/drain.rs": {
-    "burst_deadline_survives_a_lost_stale_or_shorter_reply": ["unit", "burst cutoff resists stale replies and shorter confirmations"],
-    "an_update_stops_a_running_turn_after_five_minutes_and_one_it_cannot_resume_after_twenty": ["unit", "drain hands back waiting work once and respects separate caps"],
-    "a_container_stop_has_its_own_five_minutes_whatever_drain_timeout_says": ["unit", "shutdown caps an active turn at five minutes despite a ten-minute setting"],
-    "a_container_stop_keeps_its_deadline_whatever_an_update_does": ["unit", "a stop deadline survives an update ending"],
-    "start_boundary_and_deadline_survive_repeat_drain_and_update_failure": ["unit", "repeated begin does not move the deadline and returned claims stay returned"]
+    "burst_deadline_survives_a_lost_stale_or_shorter_reply": ["lifecycle", "graceful_drain checks a stale extended lease, shorter active fence, immediate return of waiting work and the unchanged running cutoff"],
+    "an_update_stops_a_running_turn_after_five_minutes_and_one_it_cannot_resume_after_twenty": ["lifecycle", "graceful_drain checks the last running millisecond and cutoff for resumable and unresumable work"],
+    "a_container_stop_has_its_own_five_minutes_whatever_drain_timeout_says": ["lifecycle", "graceful_drain checks a one-minute update and independent five-minute stop"],
+    "a_container_stop_keeps_its_deadline_whatever_an_update_does": ["lifecycle", "graceful_drain ends an overlapping update and checks preserved stop progress, blocked new work and the original cutoff"],
+    "start_boundary_and_deadline_survive_repeat_drain_and_update_failure": ["lifecycle", "graceful_drain repeats begin and due, checks one count per return, then opens a new attempt after end"]
   },
   "src/follow.rs": {
-    "deferral_statuses_obey_the_due_and_claim_rules": ["lifecycle", "update_deadlines checks native pending, running and claim decisions across status ages and explicit retry times. deferred_heartbeat completes a turn before a waiting update is due"],
-    "unfinished_drains_release_claims_on_the_short_schedule_and_reset_after_a_new_release": ["lifecycle", "incomplete_drains verifies six retry intervals capped at 3600 seconds, open claims through each delay and the first interval on a new version"],
-    "a_checkout_without_a_drain_timeout_keeps_claims_closed_until_its_turns_finish": ["lifecycle", "incomplete_drains checks a zero timeout still blocks active claims after one day and launches once idle"],
     "versions_sort_as_release_update_does": ["unit", "release version ordering, prerelease comparisons and invalid targets"],
     "old_servers_keep_the_update_claim_window": ["unit", "legacy claim window closes after 20 minutes and defers after 30"],
     "a_drain_timeout_never_clears_a_newer_pending_update": ["unit", "new target survives older drain timeout and launches when idle"],
-    "a_docker_runner_holds_work_until_the_updater_reports_how_an_unsettled_update_ended": ["lifecycle", "updates checks unreachable updater after launch, then rollback reopens claims"],
     "a_check_that_ends_after_the_update_started_leaves_it_running": ["lifecycle", "loopback uses frozen status and verifies exactly one launch"]
   },
   "src/jobs.rs": {
-    "a_job_runs_in_its_folder_with_a_bare_environment_and_reports_its_log_files_and_end": ["jobs", "environment_and_retry checks synthetic environment and exit, files checks compressed copy output"],
     "an_end_is_kept_until_the_hub_has_it_and_its_command_never_runs_twice": ["jobs", "environment_and_retry checks identical replayed receipt and one keyed start after refusal"],
-    "a_command_cut_off_is_reported_and_runs_again_only_as_a_new_assignment": ["jobs", "cancel_and_restart observes runner_restart and a new assignment before another start"],
-    "a_planned_restart_waits_for_a_job_that_may_not_run_twice_and_starts_no_other": ["jobs", "cancel_and_restart tests closing admission and nonrestartable restart hold"],
     "the_log_keeps_the_end_of_what_was_printed": ["jobs", "limits_and_logs verifies the final 16000 bytes including the END sentinel"],
-    "a_short_disk_ends_one_job_the_one_that_took_more_than_it_asked_for_first": ["unit", "single victim remains selected until settlement and priority is excess, container, largest folder"],
-    "a_checkout_a_stopped_runner_left_is_deleted": ["jobs", "job_checkout checks a stopped restartable job's checkout is removed after failure acknowledgment"]
-  },
-  "src/job_repo.rs": {
-    "a_checkout_is_one_commit_with_no_remote_no_other_branch_and_no_token": ["jobs", "job_checkout checks detached depth-one history, no other ref, no remote or fixture marker in config and no FETCH_HEAD"]
-  },
-  "src/inbox_rewrites.rs": {
-    "claude_cli_args_sets_low_effort_only_for_sonnet_5_6_and_haiku_5_5": ["jobs", "rewrites invokes three model names with CLI validation of effort presence or absence"],
-    "drain_protocol_drains_at_least_six_and_enforces_hard_cap_and_budget": ["jobs", "rewrite_budget observes exactly 24 settlements before a stop, then one with exceeded virtual budget"],
-    "wake_while_busy_finishing_triggers_fresh_serial_drain_without_concurrency": ["jobs", "rewrite_budget sends a second wake while busy and observes ordered, unique completion beyond 24"],
-    "claude_logins_poll_triggers_non_blocking_only_on_boolean_true": ["jobs", "rewrites checks a pending asynchronous poll and no claim for null, false, string or numeric hints"]
-  },
-  "src/sidejobs.rs": {
-    "a_crashing_job_backs_off_and_one_that_ran_a_while_starts_over": ["unit", "side jobs exponentially back off until stable or clean restart"]
-  },
-  "src/capture.rs": {
-    "frames_are_kept_both_ways_with_secrets_masked_in_every_form": ["unit", "capture preserves parsed structure, scrubs nested escaped and raw synthetic values, and skips blank frames"],
-    "a_frame_past_the_cap_is_skipped_and_later_ones_still_fit": ["unit", "bounded capture records omitted bytes and retains the final turn event"]
+    "a_short_disk_ends_one_job_the_one_that_took_more_than_it_asked_for_first": ["unit", "single victim remains selected until settlement and priority is excess, container, largest folder"]
   },
   "src/afterwatch.rs": {
-    "a_late_reply_goes_to_its_attempts_wake_scrubbed_and_says_whether_the_bot_woke": ["jobs", "background checks attempt-keyed late replies, redacted questions and two accepted wake results after retry"],
-    "after_a_restart_a_turn_that_held_secrets_gets_one_wake_with_its_output_withheld": ["jobs", "background restarts after a retryable failure, observes a withheld tail and only one accepted wake"],
-    "without_a_restart_the_output_is_sent_scrubbed": ["bridge", "afterwatch checks a real fixed task receipt, scrubbed description and keyed wake after completion"],
     "a_turn_stored_before_secrets_were_recorded_says_nothing_it_cannot_scrub": ["jobs", "background restores a legacy marker lacking a secrets field and observes a generic name and withheld output"]
-  },
-  "src/browser/cdp.rs": {
-    "a_reply_finds_its_waiter_and_an_event_or_unknown_id_goes_nowhere": ["services", "cdp checks request identity and session, ignores events and unknown IDs, and dispatches each reply once"],
-    "a_reply_in_many_reads_and_the_one_after_it_in_the_same_read_both_arrive": ["services", "cdp splits one null-terminated reply over two synthetic reads and dispatches both frames from the second"],
-    "call_after_reader_exit_fails_immediately": ["services", "cdp closes the synthetic reader and observes immediate reader_closed"],
-    "send_error_forgets_pending_while_reader_is_open": ["services", "cdp injects a send failure and verifies a later reply has no waiter"]
-  },
-  "src/screen.rs": {
-    "the_display_override_is_a_colon_and_a_number": ["services", "screen tests a padded override, zero and malformed punctuation and width"],
-    "a_display_another_x_server_holds_is_passed_over": ["services", "screen skips a busy synthetic lock at display 99"],
-    "a_stale_lock_and_socket_leave_the_display_free": ["services", "screen chooses display 100 with a stale injected owner and no listener"],
-    "every_display_in_use_says_so": ["services", "screen checks exhaustion when all 22 shared slots are occupied"],
-    "readiness_includes_active_turn_displays_only_when_hub_supports_them": ["services", "screen verifies two concurrent reservations are omitted from readiness once display support is disabled"],
-    "concurrent_turns_receive_distinct_displays_and_clean_up_on_drop": ["services", "screen allocates displays 121 and 122, releases one then reuses 121"]
-  },
-  "src/browser/mod.rs": {
-    "a_profile_is_one_safe_directory_name": ["services", "browser accepts synthetic profile identifiers and refuses a parent traversal"]
-  },
-  "src/gateway_relay.rs": {
-    "a_runner_without_isolation_hands_a_turn_no_relay": ["services", "relay rejects synthetic gateway admission without isolation or cloud trust"],
-    "a_redirect_is_neither_followed_nor_handed_on": ["services", "synthetic redirect returns 502 without forwarding"]
-  },
-  "src/mcp.rs": {
-    "granted_servers_never_share_a_name_nor_take_ticos_own": ["services", "mcp requires tico_2 and tico_3 after deduplicating identical grants"],
-    "servers_for_a_run_need_their_granted_variable_and_each_harness_takes_its_transports": ["services", "mcp tests missing variables and Pi SSE refusal plus HTTP on all four runtimes"]
   },
   "src/backlog.rs": {
     "a_failed_helper_is_known_with_or_without_its_reason": ["unit", "failed helper recognition covers two reasons and an ordinary helper without evaluating any helper"]
   },
   "src/cloud_machine.rs": {
-    "the_marker_base_writes_names_this_runners_user": ["isolation", "cloud checks the named synthetic user, default user, empty user and mismatched ownership"],
     "a_marker_others_could_write_or_that_is_not_one_counts_for_nothing": ["isolation", "cloud ignores missing, linked, malformed, list and writable marker or writable parent"]
   },
   "src/perbot.rs": {
-    "a_run_gets_the_servers_it_holds_credentials_for_and_says_why_not_for_the_rest": ["services", "perbot sees only the granted variable and reports the missing grant and unsupported transport separately"],
-    "a_server_the_harness_cannot_take_never_hides_the_same_connection_it_can": ["services", "perbot passes HTTP for a Pi connection declared over SSE without a duplicate warning"],
-    "a_granted_mcp_tool_reaches_the_run_whatever_bot_yaml_says": ["services", "perbot merges a different variable with one warning and an identical variable without a warning"]
-  },
-  "src/placement.rs": {
-    "a_returning_bots_old_clone_is_brought_up_once_and_a_diverged_one_is_kept": ["worktrees", "placement fast-forwards once per generation and preserves dirty tracked work and divergent local commits"]
+    "a_server_the_harness_cannot_take_never_hides_the_same_connection_it_can": ["services", "perbot passes HTTP for a Pi connection declared over SSE without a duplicate warning"]
   },
   "src/searches.rs": {
-    "only_a_search_over_every_agents_folders_counts": ["isolation", "searches classifies 9 broad and 13 narrow synthetic argument lists and excludes unrelated and reused process IDs"],
-    "a_turns_search_is_ended_on_the_second_look_and_the_runners_own_is_left": ["jobs", "search_pressure observes a controlled job still running after one look and stopped after two, using the tracked-only selector"]
-  },
-  "src/repositories.rs": {
-    "malformed_mirrors_and_old_ref_locks_are_reported_without_replacement": ["worktrees", "preserve_metadata checks malformed config and held main ref lock survive sync refusal"]
-  },
-  "src/gitlocks.rs": {
-    "old_config_index_and_ref_locks_stay_and_the_failed_git_command_reports_them": ["worktrees", "locked_metadata keeps each old lock inode and contents, checks the refusal category and compares the base index"],
-    "linked_worktree_lock_stays_and_base_index_is_unchanged": ["worktrees", "locked_metadata repeats the refusal on the linked checkout index lock and compares the base index"]
+    "only_a_search_over_every_agents_folders_counts": ["isolation", "searches classifies 9 broad and 13 narrow synthetic argument lists and excludes unrelated and reused process IDs"]
   },
   "src/gittests.rs": {
-    "a_restore_path_that_is_a_symlink_or_a_file_is_left_as_it_is": ["worktrees", "interrupted_move compares inode identity for a replacement file and dangling link and checks that both the parked draft and proof survive refusal"],
-    "a_restore_path_holding_a_working_git_checkout_is_never_moved": ["worktrees", "interrupted_move verifies an unrelated Git checkout stays at the original path and preserves its branch on refused restore"],
-    "a_failed_session_restore_keeps_its_backup_without_replaying_it": ["worktrees", "interrupted_move preserves the parked draft on blocked restores, restores once and verifies the next retry retains the checkout"],
-    "the_session_worktree_cap_evicts_the_oldest_idle_checkout_and_restores_its_work": ["worktrees", "session_space evicts the oldest idle lane under a two-slot limit, restoring both index versions, untracked and ignored drafts"],
     "empty_folders_a_stopped_runner_left_do_not_count_toward_the_session_worktree_cap": ["worktrees", "session_space adds a second lane despite a leftover empty checkout directory"],
-    "no_session_worktree_is_made_under_5_gb_free_but_one_already_made_is_used": ["worktrees", "session_space reuses an existing lane but refuses a new one a byte below the injected five-GiB floor"],
     "a_stateless_task_lane_commits_no_memory_and_leaves_what_it_wrote_in_memory_as_it_is": ["bridge", "memory_lanes leaves the stateless draft intact and checks the commit count is still one"],
     "a_memory_commit_takes_only_the_memory_folders_and_leaves_other_staged_changes_staged": ["bridge", "memory_lanes inspects the memory and knowledge commit paths and verifies the staged deletion stays in the index"],
-    "a_memory_pass_keeps_a_file_staged_in_one_version_and_edited_in_another": ["bridge", "memory_lanes checks one file retains different versions in the index and working tree after the memory commit"],
-    "a_turns_worktree_add_checks_out_sets_up_and_then_finds_it_ready": ["worktrees", "add_and_restore checks the matching branch and head, ready marker and one setup across repeated add"],
-    "a_failed_setup_is_kept_until_worktree_setup_runs_it_again": ["worktrees", "recovery keeps failed and interrupted setup on repeated add until explicit setup succeeds"],
-    "an_attached_worktree_is_registered_and_certified_ready": ["worktrees", "attach_and_groups registers a Git-created checkout, grants access on the companion only, then refuses a changed branch"],
-    "fetching_a_bots_repository_clones_it_and_leaves_no_half_clone": ["worktrees", "placement clones the fixture mirror at the expected revision, leaves no staging directory and preserves the existing checkout"]
-  },
-  "src/worktrees.rs": {
-    "worktree_paths_stay_inside_the_workspace_and_outside_repos": ["worktrees", "safety refuses traversal and linked task roots, add verifies a separate linked checkout"]
-  },
-  "src/watchers.rs": {
-    "events_are_checked_capped_and_the_rest_is_the_log": ["worktrees", "watcher caps 51 valid events at 50 and keeps extra and invalid lines in the log"],
-    "an_incident_flag_reaches_the_server_only_when_it_is_true": ["unit", "watcher relays only an explicitly true boolean incident"]
+    "a_memory_pass_keeps_a_file_staged_in_one_version_and_edited_in_another": ["bridge", "memory_lanes checks one file retains different versions in the index and working tree after the memory commit"]
   },
   "src/events.rs": {
     "a_push_is_handed_to_the_checkout_fetch_and_reads_nothing_again": ["unit", "push marks the named bot only, leaves input and channel wakes empty and transfers its flag to the next fetch"]
-  },
-  "src/isolation.rs": {
-    "off_without_a_bot_uid_and_for_the_supervisor_itself": ["isolation", "ownership checks disabled logical identity without a UID or when it equals the supervisor"]
   },
   "src/turn_users.rs": {
     "only_reserved_non_supervisor_ids_can_be_leased": ["isolation", "ownership rejects malformed and overlapping ranges and opens all 64 reserved logical slots"]
   },
   "src/sandbox.rs": {
-    "the_runner_exits_only_after_an_unbroken_idle_time": ["isolation", "sandbox exercises busy reset, settling delay, due after 60 seconds and disabled timeout"],
     "only_the_supervisors_code_replaces_a_clean_exit": ["isolation", "sandbox verifies 75 and invalid codes, then zero on idle exit"],
     "a_computer_without_systemds_directory_is_not_managed_by_it": ["isolation", "sandbox observes a missing local directory and the same fixture after creation"],
     "gvisor_turns_chromes_sandbox_off_once": ["isolation", "sandbox verifies case-insensitive runtime, absent and existing flags and an unrelated runtime"]
@@ -168,16 +78,6 @@
   "src/turn_limits.rs": {
     "a_turn_gets_most_of_the_machine_but_never_all_of_it": ["isolation", "limits checks 16, 6 and 4 GiB budgets and quotas for eight and zero cores"],
     "ops_override_the_limits_and_a_bad_value_says_so": ["isolation", "limits checks percentage, GiB, MiB and fractional sizes, disabled quota and invalid inputs"],
-    "the_scope_is_named_for_the_attempt_and_the_harness_pid": ["isolation", "limits checks sanitized attempt and valid, invalid and unrelated scope stems"],
-    "v2_job_verifies_parent_slice_and_fails_closed": ["isolation", "limits verifies synthetic exact job scope, required parent slice and finite limits or refusal code 125"],
     "nowhere_but_a_linux_cloud_machine_is_limited": ["isolation", "limits reports inactive for darwin and for noncloud Linux"]
-  },
-  "src/turn_sweep.rs": {
-    "a_kept_tree_stays_whole": ["isolation", "sweep excludes synthetic protected root, marked child and cgroup member grandchild"],
-    "a_group_whose_leaders_pid_went_to_another_process_is_left_alone": ["isolation", "sweep excludes group 20 until the current leader is explicitly kept"]
-  },
-  "src/fetch_fresh.rs": {
-    "a_turn_fetches_each_repository_once_and_every_turn_fetches_its_own": ["worktrees", "freshness checks same-turn reuse and a distinct turn against a local Git main ref"],
-    "a_chat_turn_starts_on_the_runners_recent_fetch_and_fetches_behind_it": ["worktrees", "freshness checks isolated fetched ref, unchanged FETCH_HEAD and next-chat adoption"]
   }
 }

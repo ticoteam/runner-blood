@@ -36,6 +36,17 @@ void *blood_store_open(const uint8_t *path, size_t n, int32_t readonly) {
         sqlite3_close(db);
         db = NULL;
     }
+#ifdef __APPLE__
+    /* The system read-only updater can require WAL sidecars even after
+     * a full checkpoint. Ask SQLite to preserve them on clean close. */
+    if (db && !readonly) {
+        int persist = 1;
+        if (sqlite3_file_control(db, "main", SQLITE_FCNTL_PERSIST_WAL, &persist) != SQLITE_OK) {
+            sqlite3_close(db);
+            db = NULL;
+        }
+    }
+#endif
 done:
     free(name);
     return db;

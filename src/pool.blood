@@ -6,11 +6,14 @@ priv struct ParkedChild {
     handle: u64
     child: std.ffi.MutPtr<u8>
     session: runner.providers.Session
+    partial: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 priv struct Pool {
     keeper: runner.lifecycle.Keeper = runner.lifecycle.Keeper {}
     children: Vec<ParkedChild> = []
+    poll_at: u64 = 0
+    last_working: Vec<str> = []
 }
 
 priv fn retire(mut pool: Pool) needs { Local } {
@@ -27,6 +30,76 @@ priv fn retire(mut pool: Pool) needs { Local } {
 priv fn close_pool(mut pool: Pool) needs { Local } {
     for child in pool.children { let _ = Local.reap(child.child) }
     pool.children.clear()
+}
+
+priv fn parked_synced(mut pool: Pool, attempt: str) {
+    let _ = runner.lifecycle.synced(mut pool.keeper, attempt)
+}
+
+// Between turns there is no lease or turn outbox. Consume only completion
+// evidence for known commands. Never run the active provider decoder here.
+priv fn parked_notice(mut saved: ParkedChild, line: str) -> bool {
+    if line.trim().is_empty() { return true }
+    let row = json(line)
+    let method = string(row, "method")
+    if method.is_empty() || !field(row, "id").is_null() || method == "turn/started" { return false }
+    if method != "item/completed" { return true }
+    let params = field(row, "params")
+    if string(params, "threadId") != saved.session.thread_id { return true }
+    let item = field(params, "item")
+    if string(item, "type") != "commandExecution" { return true }
+    let id = string(item, "id")
+    let turn = string(params, "turnId")
+    if id.is_empty() || turn.is_empty() { return true }
+    for i in 0..saved.session.commands.len() {
+        let command = saved.session.commands[i]
+        if command.id == id && command.turn == turn {
+            let _ = saved.session.commands.try_remove(i)
+            break
+        }
+    }
+    true
+}
+
+// Limit each parked process to one small non-blocking read per poll. Incomplete
+// lines stay with the parked host and cannot cross a lease transfer.
+priv fn parked_read(mut saved: ParkedChild, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
+    let n = Local.read(saved.child, mut scratch.slice_mut(0, 4096))
+    if n <= 0 { return n == 0 }
+    let bytes = scratch.view_of()
+    let start: u64 = 0
+    for i in 0..n.to_u64() {
+        if bytes[i] != 10 { continue }
+        saved.partial.push_bytes(bytes[start..i])
+        start = i + 1
+        if saved.partial.len() > 65536 { return false }
+        let line = saved.partial.to_str() ?? ""
+        if line.is_empty() && saved.partial.len() > 0 { return false }
+        saved.partial.clear()
+        if !parked_notice(mut saved, line) { return false }
+    }
+    saved.partial.push_bytes(bytes[start..n.to_u64()])
+    saved.partial.len() <= 65536
+}
+
+priv fn parked_tick(mut pool: Pool, mut scratch: std.bytes.Bytes, at_ms: u64) -> bool needs { Local } {
+    if pool.children.is_empty() && pool.last_working.is_empty() { return false }
+    if at_ms >= pool.poll_at {
+        pool.poll_at = at_ms + 25
+        for saved in mut pool.children {
+            if saved.session.harness != "codex" || saved.session.commands.is_empty() { continue }
+            if !parked_read(mut saved, mut scratch) {
+                runner.lifecycle.output_closed(mut pool.keeper, saved.handle)
+            } else if saved.session.commands.is_empty() {
+                let _ = runner.lifecycle.background_finished(mut pool.keeper, saved.handle)
+            }
+        }
+        retire(mut pool)
+    }
+    let current = runner.lifecycle.working(pool.keeper)
+    if current == pool.last_working { return false }
+    pool.last_working = move current
+    true
 }
 
 priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs { Local } {
@@ -48,7 +121,7 @@ priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs {
             if pool.children[i].handle != host.id { continue }
             if pool.children.try_remove(i) is .Some(saved) {
                 let probe = std.bytes.Bytes.zeroed(1)
-                if (!saved.session.resident || Local.alone(saved.child) == 1) &&
+                if saved.partial.len() == 0 && (!saved.session.resident || Local.alone(saved.child) == 1) &&
                     Local.read(saved.child, mut probe.slice_mut(0, 1)) == 0 && Local.lease(saved.child, t.id) == 0 {
                     t.child = .Some(saved.child)
                     let requested = t.provider.effort.clone()

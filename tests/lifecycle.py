@@ -214,6 +214,49 @@ def graceful_drain():
     assert frames[-1]["drain"]["turns"] == {"a1": "yielded", "a2": "returned"}
     assert frames[-1]["drain"]["handed_back"] == 2
 
+    def step(action, now=0, attempt="a1", **options):
+        return dict(op="drain", action=action, attempt=attempt, now_ms=now, **options)
+
+    # A later, shorter lease can fence admissions without moving the deadline.
+    burst = exercise(
+        dict(op="burst", confirmed_ms=1, duration_ms=240000),
+        step("start"), step("register", 0, "a2"),
+        dict(op="burst", now_ms=75000, confirmed_ms=1, duration_ms=0, fenced=True),
+        dict(op="burst", now_ms=75000, confirmed_ms=2, duration_ms=30000, fenced=True),
+        dict(op="burst", now_ms=75000, confirmed_ms=1, duration_ms=360000),
+        step("due", 75000, "a2"), step("due", 239999), step("due", 240000),
+    )
+    assert [r["result"] for r in burst[3:]] == ["closed"] * 3 + ["returned", "running", "yielded"]
+
+    defaults = exercise(
+        step("start"), step("start", 0, "a2"), step("unresumable", 0, "a2"), step("begin"),
+        step("due", 299999), step("due", 300000),
+        step("due", 1199999, "a2"), step("due", 1200000, "a2"),
+    )
+    assert [r["result"] for r in defaults[-4:]] == ["running", "yielded", "running", "held"]
+
+    # A one-minute update timeout must not shorten the independent stop.
+    update = exercise(step("start"), step("begin", limit_ms=60000), step("due", 60000))
+    assert update[-1]["result"] == "yielded"
+    stop = exercise(
+        step("start"), step("shutdown"), step("begin", limit_ms=60000), step("end"),
+        step("register", 0, "a2"), step("start", 0, "a2"),
+        step("due", 61000), step("due", 299999), step("due", 300000),
+    )
+    assert all(frame["drain"]["stopping"] for frame in stop[1:])
+    assert [r["result"] for r in stop[-4:]] == ["returned", "running", "running", "yielded"]
+
+    repeated = exercise(
+        step("register", 0, "a2"), step("start"), step("begin", limit_ms=300000),
+        step("begin", 299000, limit_ms=300000), step("start", 299000, "a2"),
+        step("due", 299000), step("due", 300000), step("due", 301000),
+        step("finish", 301000, "a2"), step("end", 301000), step("start", 301000, "retry"),
+    )
+    assert [r["result"] for r in repeated[4:8]] == ["returned", "running", "yielded", "yielded"]
+    assert [r["drain"]["handed_back"] for r in repeated[4:8]] == [1, 1, 2, 2]
+    assert repeated[-2]["result"] == "open" and repeated[-1]["result"] == "running"
+    assert not repeated[-1]["drain"]["updating"] and repeated[-1]["drain"]["handed_back"] == 0
+
 
 class Updater(BaseHTTPRequestHandler):
     def log_message(self, *args):

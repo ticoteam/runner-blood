@@ -1,5 +1,6 @@
 """End-to-end synthetic providers, warm handoff and restart from a saved session."""
 from pathlib import Path
+import json
 import sqlite3
 import sys
 import time
@@ -315,6 +316,69 @@ def pi_effort():
 
 
 pi_effort()
+
+
+def parked_codex(mode):
+    initial = f"park-{mode}"
+    with integration.fixture([initial], mode="resume") as hub:
+        options = hub.root / "runner.json"
+        # The no-work claim backoff can reach two seconds on a slow worker.
+        options.write_text(json.dumps({**json.loads(options.read_text()), "idle_exit_ms": 2600}))
+        claim_sequence(hub, "codex", {"a1": {}, "a2": {}})
+        original = hub.handle
+        journal = hub.root / "synthetic-process-events"
+        observed = []
+        queued = False
+
+        def handle(path, data, key):
+            nonlocal queued
+            if path == "jobs/claim" and mode == "partial" and ["a1"] in observed and not queued:
+                if any(row.endswith(" partial") for row in journal.read_text().splitlines()):
+                    # Allow a poll with a partial line and no remaining pipe
+                    # bytes. Even then this process must be retired.
+                    if time.monotonic() - hub.partial_at >= 0.06:
+                        hub.pending.append("followup")
+                        queued = True
+            status, answer = original(path, data, key)
+            if path != "runners/heartbeat":
+                return status, answer
+            kept = data.get("kept_sessions")
+            if kept is not None:
+                assert kept == ["a1"] and "a1" in hub.completions
+                if mode == "stop":
+                    answer["end_kept"] = ["a1"]
+                else:
+                    if not hasattr(hub, "partial_at"):
+                        hub.partial_at = time.monotonic()
+                    (hub.root / "allow-parked-frames").touch()
+            elif ["a1"] in observed and not queued:
+                if mode == "finish":
+                    # Foreign IDs and partial lines cannot end a hold.
+                    assert "finished" in journal.read_text()
+                assert mode != "partial"
+                hub.pending.append("followup")
+                queued = True
+            observed.append(kept)
+            return status, answer
+
+        hub.handle = handle
+        integration.run(hub)
+        assert observed[0] is None and ["a1"] in observed and observed[-1] is None
+        assert hub.completions["a1"]["text"] == initial and hub.completions["a2"]["text"] == "followup"
+        assert hub.starts["a2"] == session
+        assert "unassigned-output" not in json.dumps(hub.events)
+        log = [line.split() for line in journal.read_text().splitlines()]
+        stages = [stage for _, stage in log]
+        assert stages.count("listed") == 1
+        if mode == "finish":
+            assert stages.count("spawn") == 1 and log[0][0] == log[-1][0]
+        else:
+            assert stages.count("spawn") == 2 and stages[-2:] == ["resume", "followup"]
+        print("PASS Codex parked command", mode, flush=True)
+
+
+for mode in ("stop", "finish", "partial"):
+    parked_codex(mode)
 
 
 def fork_session(harness):

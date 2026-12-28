@@ -25,6 +25,14 @@ At `8589f75` the hosted process checks passed on Linux and macOS. The retained C
 
 The scheduler collects usage for explicitly billed synthetic subscription turns. It keeps the five-hour, weekly and model-specific weekly readings separately in memory. A negotiated heartbeat controls model weeks, subscription IDs and attempt attribution. A model-only Codex snapshot leaves the plan unchanged. Local readiness tests cover profile sign-out and invalid readings. Live account lookups, deliveries, refreshes and server rollback after a rejected model-week report remain outside this test.
 
+### Parked Codex commands
+
+The scheduler reports sorted attempt IDs in `kept_sessions` only while the corresponding parked sessions still have background work and the hub has acknowledged completion. The field disappears when the list becomes empty. A server response naming an attempt in `end_kept` retires the child still owned by that attempt. If the thread has moved on, an older attempt cannot stop its next borrower.
+
+The parked reader polls only Codex children with open commands. It reads at most 4096 bytes per child every 25 ms, caps incomplete lines at 64 KiB and accepts an `item/completed` notice only for a command with the recorded thread, turn and item IDs. A matching completion clears the hold once the last command ends. An incomplete frame at takeover or an unread byte forces a fresh process. Parked output never goes to another attempt's outbox.
+
+The process suite uses a loopback hub and small synthetic marker files to coordinate the fake CLI. One case tests a server stop. Another injects unrelated notifications and splits a valid completion across writes before checking warm reuse. A third requests the next turn while a partial line remains and verifies a cold resume. Autonomous goal turns, wake delivery after parking and native provider processes remain outside these cases.
+
 ## Session forks and fallback continuations
 
 Antigravity first tries the saved conversation. A mandatory continuation, lost sign-in or network error cannot switch to a fresh session. An ordinary missing session can be replaced before sending the prompt. The provider gets the reconstructed history. The old record stays intact until the model works in the replacement or the prompt succeeds. Work followed by a failure marks the replacement as needing history again. A later successful turn clears that flag. The process test checks these boundaries through five separate runs against one temporary database.
