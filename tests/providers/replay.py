@@ -141,7 +141,7 @@ check("codex", [*codex_init,
     {"dir": "tick", "now_ms": 600000},
     call(4, "turn/interrupt", turn), end,
 ], [[codex_active, {**route, "kind": "error", "error": "retrying", "limit": False},
-     {**route, "kind": "turn_failed", "error": "retrying", "limit": False}]])
+     {**route, "kind": "turn_failed", "error": "retrying (still retrying 10 minutes after the first notice, so this turn was ended)", "limit": False}]])
 
 claude_start = {**active, "tool_events": True, "warm": False, "warm_miss": "not_reused"}
 

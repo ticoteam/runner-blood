@@ -1,0 +1,277 @@
+namespace runner.providers
+
+// Codex can announce reconnects for ever. The first notice of a run fixes when
+// its turn fails. Later notices only replace the reason. A subagent's turn has
+// a run of its own, and its failure leaves the parent turn going.
+priv const CODEX_RETRY_MS: u64 = 600000
+priv const ROUTING_DENIED: str = "workspace routing discovery unauthorized (401)"
+
+pub struct CodexRetry {
+    pub thread: str
+    pub turn: str
+    pub due: u64
+    pub error: std.json.Value = .Null
+    pub child: bool = false
+}
+
+// A turn failed here while Codex may still be running it. Kept across turns, so
+// its own late ending cannot settle whichever turn has the process by then.
+pub struct CodexExpired {
+    pub thread: str
+    pub turn: str
+    pub running: bool = true
+}
+
+priv fn codex_retry_clock(mut s: Session) {
+    let next: u64 = 0
+    for run in s.state.codex_retries {
+        if next == 0 || run.due < next { next = run.due }
+    }
+    s.retry_after = next
+}
+
+priv fn codex_retry_notice(mut s: Session, thread: str, turn: str, error: std.json.Value, child: bool) {
+    if turn.is_empty() { return }
+    for old in s.codex_expired {
+        if old.turn == turn { return }
+    }
+    for i in 0..s.state.codex_retries.len() {
+        if s.state.codex_retries[i].turn == turn {
+            s.state.codex_retries[i].error = error.clone()
+            return
+        }
+    }
+    s.state.codex_retries.push(CodexRetry {
+        thread: thread.clone(), turn: turn.clone(), due: s.now_ms + CODEX_RETRY_MS, error: error.clone(), child,
+    })
+    codex_retry_clock(mut s)
+}
+
+// Without a turn id, everything on the thread counts as recovered.
+priv fn codex_retry_clear(mut s: Session, thread: str, turn: str) {
+    let i: u64 = 0
+    while i < s.state.codex_retries.len() {
+        let run = s.state.codex_retries[i].clone()
+        if run.turn == turn || (turn.is_empty() && run.thread == thread) {
+            let _ = s.state.codex_retries.try_remove(i)
+        } else { i += 1 }
+    }
+    codex_retry_clock(mut s)
+}
+
+// Only new model output proves that a retrying turn recovered. A subagent
+// ending, a compaction and the user's own message do not.
+priv fn codex_model_output(method: str, kind: str) -> bool {
+    (method == "item/started" && kind != "userMessage" && kind != "subAgentActivity" && kind != "contextCompaction") ||
+        method == "item/agentMessage/delta" || method == "item/plan/delta" || method.starts_with("item/reasoning/")
+}
+
+priv fn codex_child_retry(mut s: Session, method: str, thread: str, turn: str, params: std.json.Value) {
+    if method == "error" && flag(params, "willRetry") {
+        codex_retry_notice(mut s, thread, turn, value(params, "error"), true)
+    } else if method == "error" || method == "turn/completed" {
+        codex_retry_clear(mut s, thread, turn)
+    } else if !turn.is_empty() && codex_model_output(method, field(value(params, "item"), "type")) {
+        codex_retry_clear(mut s, thread, turn)
+    }
+}
+
+priv fn codex_expired_over(mut s: Session, thread: str, turn: str) {
+    for i in 0..s.codex_expired.len() {
+        if s.codex_expired[i].thread == thread && (turn.is_empty() || s.codex_expired[i].turn == turn) {
+            s.codex_expired[i].running = false
+        }
+    }
+}
+
+// The failure was already reported. Codex ending that turn is news only for
+// the process, which can then be kept.
+priv fn codex_late_end(mut s: Session, method: str, turn: str) -> bool {
+    if (method != "turn/completed" && method != "error") || turn.is_empty() { return false }
+    for i in 0..s.codex_expired.len() {
+        if s.codex_expired[i].turn != turn { continue }
+        if method == "turn/completed" { s.codex_expired[i].running = false }
+        return true
+    }
+    false
+}
+
+priv fn codex_turn_running(s: Session) -> bool {
+    for old in s.codex_expired {
+        if old.running && old.thread == s.thread_id { return true }
+    }
+    false
+}
+
+// A subagent's events never settle the attempt or become its text.
+pub fn codex_child_event(s: Session, event: std.json.Value) -> bool {
+    let thread = field(event, "thread_id")
+    s.harness == "codex" && !thread.is_empty() && thread != s.thread_id && s.state.children.contains(thread)
+}
+
+priv fn codex_login_changed(text: str) -> bool {
+    lower(text).contains("since logged out or signed in to another account")
+}
+
+priv fn codex_error_text(error: std.json.Value) -> str {
+    let text = fallback(field(error, "additionalDetails").trim(), field(error, "message"))
+    if !text.is_empty() { return text }
+    if error.is_null() { "the turn failed" } else { error.encode().replace(":", ": ") }
+}
+
+priv fn codex_status(error: std.json.Value) -> u64 {
+    let info = value(error, "codexErrorInfo")
+    let name = info.as_str() ?? ""
+    if name == "unauthorized" { return 401 }
+    if name == "usageLimitExceeded" || name == "rateLimitExceeded" { return 429 }
+    // The workspace lookup before a model request reports its refusal only in words.
+    for key in ["message", "additionalDetails"] {
+        if field(error, key).contains(ROUTING_DENIED) { return 401 }
+    }
+    if info is .Object { keys, values } {
+        if keys.len() > 0 { return count(values[0], "httpStatusCode") }
+    }
+    0
+}
+
+// A 401 in a notice is not yet a refusal, since Codex tries again itself. When
+// the run stalls it is one, and the text has to say so.
+priv fn codex_stalled_text(error: std.json.Value) -> str {
+    let text = codex_error_text(error)
+    let words = lower(text)
+    if (codex_status(error) == 401 || words.contains("401 unauthorized")) &&
+        !words.contains("authentication_error") && !codex_login_changed(text) {
+        text.push(" (authentication_error)")
+    }
+    text.push(" (still retrying 10 minutes after the first notice, so this turn was ended)")
+    text
+}
+
+priv fn codex_stalled_error(error: std.json.Value) -> std.json.Value {
+    let row = std.json.object()
+    row.push("message", .Str(codex_stalled_text(error)))
+    if error is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "message" && keys[i] != "additionalDetails" { row.push(keys[i], values[i]) }
+        }
+    }
+    row.finish()
+}
+
+priv fn codex_stop_expired(mut s: Session, mut b: Batch, run: CodexRetry) {
+    s.codex_expired.push(CodexExpired { thread: run.thread.clone(), turn: run.turn.clone() })
+    s.serial += 1
+    b.frames.push("{\"jsonrpc\":\"2.0\",\"id\":${s.serial},\"method\":\"turn/interrupt\",\"params\":{\"turnId\":${q(run.turn)},\"threadId\":${q(run.thread)}}}")
+}
+
+// Called by tick once retry_after has passed. Children go first, because the
+// root's failure ends the session's turn.
+priv fn codex_retry_due(mut s: Session, mut b: Batch) {
+    if s.state.pausing_goal || s.state.clearing_goal { return }
+    let children: Vec<CodexRetry> = []
+    let root: Option<CodexRetry> = .None
+    let i: u64 = 0
+    while i < s.state.codex_retries.len() {
+        let run = s.state.codex_retries[i].clone()
+        if run.due > s.now_ms { i += 1; continue }
+        let _ = s.state.codex_retries.try_remove(i)
+        if run.child { children.push(run) } else { root = .Some(run) }
+    }
+    codex_retry_clock(mut s)
+    for j in 0..children.len() {
+        let run = children[j].clone()
+        codex_stop_expired(mut s, mut b, run)
+        let text = codex_stalled_text(run.error)
+        let status = codex_status(run.error)
+        let limit = status == 429 || limited(text)
+        let extra = ",\"error\":${q(text)},\"limit\":$limit"
+        if status == 429 { extra.push(",\"code\":\"api_error_429\",\"class\":\"usage_limit\"") }
+        if status == 401 && !codex_login_changed(text) {
+            extra.push(",\"code\":\"api_error_401\",\"class\":\"permission_error\"")
+        }
+        routed(mut b, run.thread, run.turn, "turn_failed", extra)
+    }
+    let .Some(run) = root else { return }
+    codex_stop_expired(mut s, mut b, run)
+    let error = codex_stalled_error(run.error)
+    if settle_commands(mut s, mut b, "failed", error) { return }
+    codex_error(mut s, mut b, error, false)
+}
+
+priv fn retrying_session() -> Session {
+    let s = Session {
+        harness: "codex", thread_id: "root", session_id: "root", turn_id: "one",
+        active: true, confirmed: true, now_ms: 10,
+    }
+    let _ = receive(mut s, r#"{"method":"thread/started","params":{"thread":{"id":"child","parentThreadId":"root"}}}"#)
+    s
+}
+
+priv fn retry_line(thread: str, turn: str, message: str) -> str {
+    "{\"method\":\"error\",\"params\":{\"threadId\":${q(thread)},\"turnId\":${q(turn)},\"willRetry\":true,\"error\":{\"message\":${q(message)}}}}"
+}
+
+test "an expired turn holds its process until Codex ends it" {
+    for ending in [
+        r#"{"method":"turn/completed","params":{"threadId":"root","turn":{"id":"one","status":"interrupted"}}}"#,
+        r#"{"method":"thread/status/changed","params":{"threadId":"root","status":{"type":"idle"}}}"#,
+    ] {
+        let s = retrying_session()
+        let _ = receive(mut s, retry_line("root", "one", "again"))
+        assert tick(mut s, 600009).frames.is_empty() && s.active
+        let stalled = tick(mut s, 600010)
+        assert stalled.frames.len() == 1 && stalled.frames[0].contains("turn/interrupt") && !stalled.terminate
+        assert stalled.events.len() == 1 && stalled.events[0].contains("10 minutes")
+        assert !s.active && codex_turn_running(s) && !can_park(s)
+        // Neither the interrupt's answer nor another turn's end is the ending.
+        let _ = receive(mut s, r#"{"id":1,"result":{}}"#)
+        let _ = receive(mut s, r#"{"method":"turn/completed","params":{"threadId":"root","turn":{"id":"other"}}}"#)
+        assert codex_turn_running(s) && !can_park(s)
+        let late = receive(mut s, ending)
+        for event in late.events { assert !event.contains("turn_failed") && !event.contains("turn_completed") }
+        assert !codex_turn_running(s) && can_park(s)
+    }
+}
+
+test "the late ending of an expired turn cannot settle the next turn" {
+    let s = retrying_session()
+    let _ = receive(mut s, retry_line("root", "one", "again"))
+    let _ = tick(mut s, 600010)
+    s.warm = true
+    let _ = start(mut s, "next")
+    // The new turn has no id yet, so the session still names the old one.
+    let late = receive(mut s, r#"{"method":"turn/completed","params":{"threadId":"root","turn":{"id":"one","status":"interrupted"}}}"#)
+    assert late.events.is_empty() && s.active && !codex_turn_running(s)
+}
+
+test "a subagent deadline is separate from the parent's" {
+    let s = retrying_session()
+    let _ = receive(mut s, retry_line("child", "sub", "first"))
+    let _ = tick(mut s, 300000)
+    let _ = receive(mut s, retry_line("root", "one", "parent"))
+    let _ = receive(mut s, retry_line("child", "sub", "last"))
+    assert s.retry_after == 600010
+    let ended = tick(mut s, 600010)
+    assert ended.frames.len() == 1 && ended.frames[0].contains(r#""threadId":"child""#)
+    let event = std.json.Value.parse(ended.events[0])?
+    assert field(event, "thread_id") == "child" && field(event, "turn_id") == "sub"
+    assert field(event, "error").contains("last") && codex_child_event(s, event)
+    assert s.active && !codex_turn_running(s) && s.retry_after == 900000
+    // More notices on the ended turn start nothing.
+    let _ = receive(mut s, retry_line("child", "sub", "again"))
+    assert s.state.codex_retries.len() == 1
+    let _ = receive(mut s, r#"{"method":"item/agentMessage/delta","params":{"threadId":"root","turnId":"one","delta":"ok"}}"#)
+    assert s.retry_after == 0 && tick(mut s, 1200000).events.is_empty() && s.active
+}
+
+test "a stalled turn settles its commands before it fails" {
+    let s = commanding()
+    let _ = receive(mut s, retry_line("t", "u", "again"))
+    let stalled = tick(mut s, 600005)
+    assert stalled.events.is_empty() && stalled.frames.len() == 2 && s.active
+    assert stalled.frames[0].contains("turn/interrupt") && stalled.frames[1].contains("backgroundTerminals/list")
+    assert receive(mut s, r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"u","status":"interrupted"}}}"#).events.is_empty()
+    let end = receive(mut s, r#"{"id":2,"result":{"data":[]}}"#)
+    assert end.events.len() == 2 && end.events[0].contains("interrupted") && end.events[1].contains("10 minutes")
+    assert !s.active && !codex_turn_running(s)
+}

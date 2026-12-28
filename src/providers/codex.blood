@@ -209,24 +209,17 @@ priv fn codex_answer(mut b: Batch, method: str, id: str, params: std.json.Value)
 }
 
 priv fn codex_error(mut s: Session, mut b: Batch, err: std.json.Value, retry: bool) {
-    let text = fallback(field(err, "additionalDetails").trim(), field(err, "message"))
-    if text.is_empty() { text = if err.is_null() { "the turn failed" } else { err.encode().replace(":", ": ") } }
-    let info = value(err, "codexErrorInfo")
-    let name = info.as_str() ?? ""
-    let status = count(value(info, "httpConnectionFailed"), "httpStatusCode")
-    if info is .Object { keys, values } {
-        if keys.len() > 0 { status = count(values[0], "httpStatusCode") }
-    }
+    let text = codex_error_text(err)
     if retry {
-        if s.retry_after == 0 { s.retry_after = s.now_ms + 600000 }
         s.state.problem = text.clone()
         emit(s, mut b, "error", ",\"error\":${q(text)},\"limit\":${limited(text)}")
     } else {
-        if name == "usageLimitExceeded" || name == "rateLimitExceeded" || status == 429 { s.state.rate_limited = true }
+        let status = codex_status(err)
+        if status == 429 { s.state.rate_limited = true }
         if field(err, "type") == "insufficient_quota" || field(value(err, "error"), "type") == "insufficient_quota" {
             if !text.contains("insufficient_quota") { text.push(" (insufficient_quota)") }
         }
-        let extra = if status == 401 || name == "unauthorized" { ",\"code\":\"api_error_401\",\"class\":\"permission_error\"" } else { "" }
+        let extra = if status == 401 && !codex_login_changed(text) { ",\"code\":\"api_error_401\",\"class\":\"permission_error\"" } else { "" }
         failure(mut s, mut b, text, extra)
     }
 }
@@ -326,10 +319,11 @@ priv fn codex_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
         return
     }
     let thread = field(p, "threadId")
-    if !s.state.settlement.status.is_empty() && method != "item/completed" &&
-        method != "account/rateLimits/updated" && method != "thread/status/changed" { return }
     let turn = value(p, "turn")
     let tid = fallback(field(turn, "id"), field(p, "turnId"))
+    if codex_late_end(mut s, method, tid) { return }
+    if !s.state.settlement.status.is_empty() && method != "item/completed" &&
+        method != "account/rateLimits/updated" && method != "thread/status/changed" { return }
     if method == "thread/started" {
         let info = value(p, "thread")
         let source = value(value(value(info, "source"), "subAgent"), "thread_spawn")
@@ -341,6 +335,7 @@ priv fn codex_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
     }
     let child = s.state.children.contains(thread)
     if !thread.is_empty() && !s.thread_id.is_empty() && thread != s.thread_id && !child && s.mode != "legacy" { return }
+    if child { codex_child_retry(mut s, method, thread, tid, p) }
     if child && method != "item/started" && method != "item/completed" { return }
     if method == "turn/started" {
         if tid.is_empty() || (s.state.receipt && s.turn_id == tid) { return }
@@ -351,6 +346,8 @@ priv fn codex_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
             s.state.awaiting_goal = false
             s.deadline = 0
         }
+        // One turn runs on a thread, so a new one means the expired one is over.
+        codex_expired_over(mut s, thread, "")
         s.thread_id = thread.clone()
         s.turn_id = tid
         s.state.receipt = true
@@ -371,9 +368,9 @@ priv fn codex_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
     }
     let entry = value(p, "item")
     let kind = field(entry, "type")
-    if !child && ((method == "item/started" && kind != "userMessage" && kind != "subAgentActivity" && kind != "contextCompaction") ||
-        method == "item/agentMessage/delta" || method == "item/plan/delta" || method.starts_with("item/reasoning/")) {
-        s.retry_after = 0
+    let home = fallback(thread, s.thread_id)
+    if !child && codex_model_output(method, kind) {
+        codex_retry_clear(mut s, home, tid)
         s.state.problem = ""
     }
     match method {
@@ -387,18 +384,21 @@ priv fn codex_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
         },
         "thread/status/changed" => {
             let state = field(value(p, "status"), "type")
+            if state == "idle" { codex_expired_over(mut s, home, "") }
             routed(mut b, thread, "", "status", ",\"state\":${q(state)}")
         },
         "thread/tokenUsage/updated" => { codex_tokens(mut s, mut b, value(p, "tokenUsage")) },
         "account/rateLimits/updated" => { limits(mut s, mut b, value(p, "rateLimits")) },
         "turn/completed" => {
             let status = fallback(field(turn, "status"), "completed")
+            codex_retry_clear(mut s, home, tid)
             if settle_commands(mut s, mut b, status, value(turn, "error")) { return }
             if status == "failed" { codex_error(mut s, mut b, value(turn, "error"), false) }
             else { complete(mut s, mut b, status, "") }
         },
         "error" => {
             let retry = flag(p, "willRetry") || tid.is_empty()
+            if flag(p, "willRetry") { codex_retry_notice(mut s, home, tid, value(p, "error"), false) }
             if !retry && settle_commands(mut s, mut b, "failed", value(p, "error")) { return }
             codex_error(mut s, mut b, value(p, "error"), retry)
         },

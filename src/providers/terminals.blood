@@ -47,6 +47,10 @@ priv fn codex_idle(mut s: Session, mut b: Batch, line: std.json.Value) {
         "thread/status/changed" | "account/rateLimits/updated" | "thread/goal/updated" | "thread/goal/cleared" => {
             codex_frame(mut s, mut b, line)
         },
+        "turn/completed" => {
+            let home = s.thread_id.clone()
+            codex_expired_over(mut s, home, field(value(params, "turn"), "id"))
+        },
         "turn/started" => { s.state.unattributed = true },
         _ => {},
     }

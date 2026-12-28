@@ -110,11 +110,8 @@ pub fn tick(mut s: Session, now_ms: u64) -> Batch {
         failure(mut s, mut b, "Compaction did not finish in time", "")
         return b
     }
-    if s.retry_after != 0 && now_ms >= s.retry_after && !s.interrupted {
-        let problem = s.state.problem.clone()
-        b = interrupt(mut s)
-        s.interrupted = false
-        failure(mut s, mut b, problem, "")
+    if s.retry_after != 0 && now_ms >= s.retry_after && !s.interrupted && !s.state.pausing_goal && !s.state.clearing_goal {
+        codex_retry_due(mut s, mut b)
     } else if s.deadline != 0 && now_ms >= s.deadline {
         if claude(s) && s.interrupted && !s.state.claude_wait.terminating {
             // TERM may flush the tail of a tool call. Leave the reader active
