@@ -11,7 +11,26 @@ def exercise(integration, claim):
             run(integration, claim, host)
     finally:
         integration.FAKE = previous
-    print("PASS archived thread, explicit skill selection, display settings and reuse", flush=True)
+    print("PASS archived thread, skill selection, display settings, reuse and Claude tool progress", flush=True)
+
+
+def verify_progress(hub):
+    rows = list(hub.events["a5"].values())
+    assert "private-" not in json.dumps(rows)
+    signals = [e["payload"] for e in rows if e["kind"] == "delta"]
+    assert [(e["delta_kind"], e["text"]) for e in signals] == [("thought", "")]
+    visible = [e for e in rows if e["kind"] in ("message", "tool")]
+    assert [e["kind"] for e in visible] == ["message"] + ["tool"] * 7
+    intro = visible[0]["payload"]
+    assert intro["progress"] is True and intro["final"] is False
+    assert intro["text"] == "Saving notes." and intro["item_id"] == "m:thinking"
+    tools = [e["payload"] for e in visible[1:]]
+    assert [(e["item_id"], e["tool"], e["status"], e.get("summary")) for e in tools] == [
+        ("w", "Write", "started", ""), ("w", "Write", "started", "notes.md"),
+        ("w", "Write", "completed", None),
+        ("mcp", "mcp__tico__task_list", "started", ""), ("mcp", "mcp__tico__task_list", "completed", None),
+        ("shell", "Bash", "started", "gh"), ("shell", "Bash", "completed", None)]
+    assert tools[5]["outside_actions"] == ["merge pull request"]
 
 
 def run(integration, claim, host):
@@ -23,7 +42,7 @@ def run(integration, claim, host):
             config["model"] = "gpt-5.5"
             config["output_style"] = "Concise"
         cases[f"a{i}"] = dict(config=config)
-    size = 5 if host == "codex" else 4
+    size = len(cases)
     with integration.fixture(["hi"] * size, mode="resume") as hub:
         claim(hub, host, cases)
         integration.run(hub)
@@ -34,6 +53,9 @@ def run(integration, claim, host):
             row = hub.completions[aid]
             if aid == "a4" and host == "codex":
                 assert row["outcome"] == "failed" and "restore the requested thread" in row["text"]
+            elif aid == "a5" and host == "claude-code":
+                assert row["outcome"] == "completed" and row["text"] == ""
+                verify_progress(hub)
             else:
                 assert row["outcome"] == "completed" and row["text"] == "answer", (host, aid)
         assert "private-arguments" not in json.dumps(hub.events)
@@ -55,4 +77,4 @@ def run(integration, claim, host):
             assert calls["s4"]["tool"] == "mcp__repo__run" and calls["s4"]["summary"] == ""
             assert calls["s5"]["summary"] == "note.txt"
             pids = [pid for aid, pid, method in journal]
-            assert len(pids) == 4 and pids[0] != pids[1] == pids[2] != pids[3]
+            assert len(pids) == 5 and pids[0] != pids[1] == pids[2] != pids[3] != pids[4]

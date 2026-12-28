@@ -94,6 +94,7 @@ priv fn tool_begin(mut s: Session, mut b: Batch, block: std.json.Value, parent: 
     let name = field(block, "name")
     if id.is_empty() || name.is_empty() { return }
     if early && (name == "Bash" || name == "Skill" || name == "Agent" || name == "Task" || name == "Monitor") { return }
+    if early && parent.is_empty() { consume_claude_progress(mut s, mut b) }
     let input = value(block, "input")
     let call = Call {
         id: id.clone(), name: name.clone(), parent: parent.clone(), agent: field(input, "subagent_type"),
@@ -214,6 +215,7 @@ priv fn claude_message(mut s: Session, mut b: Batch, m: std.json.Value, parent: 
     for i in 0..content.len() {
         let block = item(content, i)
         let kind = field(block, "type")
+        if assistant && parent.is_empty() { claude_before_block(mut s, mut b, id, message, block) }
         if assistant && kind == "tool_use" {
             tool_begin(mut s, mut b, block, parent, false)
         } else if !assistant && kind == "tool_result" {
@@ -289,18 +291,22 @@ priv fn claude_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
         "stream_event" => {
             let event = value(m, "event")
             let kind = field(event, "type")
-            if kind == "message_start" { record(mut s.state.usage, value(event, "message"), parent) }
+            if kind == "message_start" {
+                let message = value(event, "message")
+                if parent.is_empty() && field(message, "id") != s.state.claude_progress.message {
+                    s.state.claude_progress = ClaudeProgress {}
+                }
+                record(mut s.state.usage, message, parent)
+            }
             else if kind == "message_delta" { record(mut s.state.usage, event, parent) }
             else if kind == "content_block_start" {
                 let block = value(event, "content_block")
                 if field(block, "type") == "tool_use" { tool_begin(mut s, mut b, block, parent, true) }
+                if field(block, "type") == "thinking" && parent.is_empty() { claude_activity(mut s, mut b, true) }
             } else if kind == "content_block_delta" && parent.is_empty() {
                 let chunk = value(event, "delta")
                 if field(chunk, "type") == "text_delta" { delta(s, mut b, field(chunk, "text"), "text") }
-                if field(chunk, "type") == "thinking_delta" && s.now_ms >= s.state.next_thought {
-                    emit(s, mut b, "delta", ",\"delta_kind\":\"thought\",\"text\":\"\"")
-                    s.state.next_thought = s.now_ms + 10000
-                }
+                if field(chunk, "type") == "thinking_delta" { claude_activity(mut s, mut b, false) }
             }
         },
         "rate_limit_event" => { limits(mut s, mut b, value(m, "rate_limit_info")) },

@@ -96,16 +96,43 @@ def codex(frame):
     send(id=frame["id"], result=result)
 
 
+def progress():
+    message = dict(id="m", model="claude-opus-5-5")
+
+    def block(piece, parent=None):
+        send(type="assistant", message=dict(message, content=[piece]), parent_tool_use_id=parent)
+
+    def call(key, name, args):
+        tool = dict(type="tool_use", id=key, name=name)
+        send(type="stream_event", event=dict(type="content_block_start", content_block=tool))
+        block(dict(tool, input=args))
+        block(dict(tool, input=args))
+        send(type="user", message=dict(content=[dict(type="tool_result", tool_use_id=key, content="done")]))
+
+    send(type="stream_event", event=dict(type="message_start", message=message))
+    send(type="stream_event", event=dict(type="content_block_start", content_block=dict(type="thinking")))
+    send(type="stream_event", event=dict(type="content_block_delta",
+                                        delta=dict(type="thinking_delta", thinking="private-delta")))
+    for _ in range(2):
+        block(dict(type="thinking", thinking="private-child"), parent="child")
+    block(dict(type="thinking", thinking="private-first", signature="private-signature"))
+    block(dict(type="thinking", thinking="Saving notes.", signature="private-signature"))
+    call("w", "Write", dict(file_path="notes.md", content="private-text"))
+    call("mcp", "mcp__tico__task_list", dict(q="private-query"))
+    # Protocol input only. The synthetic provider has no shell or tool dispatcher.
+    call("shell", "Bash", dict(command="gh pr merge 4"))
+
+
 def claude(frame):
     assert flags.count("--settings") == 1
     settings = json.loads(flags[flags.index("--settings") + 1])
     expected = {"showThinkingSummaries": True}
-    if aid in ("a2", "a3"):
+    if aid in ("a2", "a3", "a5"):
         expected["outputStyle"] = "Concise"
     assert settings == expected
     observe("prompt")
     session = "local-a1"
-    if aid in ("a2", "a3", "a4"):
+    if aid in ("a2", "a3", "a4", "a5"):
         assert flags[flags.index("--resume") + 1] == session
     send(type="system", subtype="init", session_id=session)
     send(type="user", uuid=frame["uuid"], isReplay=True, message=frame["message"], session_id=session)
@@ -120,7 +147,11 @@ def claude(frame):
         for key, tool, args in items:
             send(type="assistant", message=dict(id=key, content=[dict(type="tool_use", id=key, name=tool, input=args)]))
             send(type="user", message=dict(content=[dict(type="tool_result", tool_use_id=key, content="done")]))
-    send(type="result", subtype="success", result="answer")
+    if aid == "a5":
+        progress()
+        send(type="result", subtype="success", result="")
+    else:
+        send(type="result", subtype="success", result="answer")
 
 
 for raw in sys.stdin:
