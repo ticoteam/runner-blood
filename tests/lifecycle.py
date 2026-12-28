@@ -82,6 +82,102 @@ def updates():
     assert frames[-1]["follower"]["delays"] == 0
 
 
+def update_deadlines():
+    target = "0.3.47"
+    configured = dict(op="settings", kind="service", installed="0.3.46")
+    reply = dict(op="reply")
+    claim = dict(op="claim")
+    # Recreate the age and not-before boundaries from the pinned update
+    # status cases using a synthetic monotonic clock.
+    for state, ages, due_after in (
+        ("waiting", [0], 0), ("busy", [0], 0), ("updating", [0], None),
+        ("failed", [0, 21599, 21601], 21600), ("rolled_back", [0, 21601], 21600),
+        ("blocked", [0, 599, 601, 21599, 21601], 600),
+    ):
+        for seconds in ages:
+            records = exercise(configured, dict(op="status", status=state, target=target),
+                               dict(op="poll", desired=target, now_ms=1000 * seconds), reply,
+                               dict(claim, active=True))
+            due = due_after is not None and seconds >= due_after
+            assert records[-1]["follower"]["pending"] == due, (state, seconds)
+            assert records[-1]["result"] == ("blocked" if due or state == "updating" else "claim")
+            if not due:
+                assert records[-1]["follower"]["state"] == state
+
+    for state in ("idle", "waiting", "busy", "blocked"):
+        for deadline in (120000, 900000, 3600000):
+            status = dict(op="status", status=state, target=target, not_before_ms=deadline)
+            before = dict(op="poll", desired=target, now_ms=deadline - 1)
+            records = exercise(configured, status, before, reply, dict(claim, active=True), claim,
+                               dict(before, now_ms=deadline), reply, dict(claim, active=True), claim, claim)
+            held = records[5]["follower"]
+            assert held["state"] == state and not held["pending"] and held["pending_since"] == 0
+            assert [r["result"] for r in records[4:6]] == ["claim", "claim"]
+            assert records[8]["follower"]["pending_since"] == deadline
+            assert [r["result"] for r in records[8:]] == ["blocked", "launch", "blocked"]
+            assert records[-1]["updater"]["launches"] == 1
+        # A deferral never blocks a later target.
+        changed = exercise(configured, status, dict(before, desired="0.3.48"), reply, claim)
+        assert changed[-1]["result"] == "launch"
+
+
+def deferred_heartbeat():
+    from integration import fixture, run
+
+    with fixture(["available during update deferral"]) as hub:
+        normal = hub.handle
+
+        def handle(path, data, key):
+            status, body = normal(path, data, key)
+            if path == "runners/heartbeat":
+                body["fixture_update"] = dict(kind="service", status="waiting", desired="0.6.1",
+                                              target="0.6.1", retry_in_ms=120000)
+                if hub.heartbeat > 1 and not hub.claims:
+                    body["restart"] = True
+            return status, body
+
+        hub.handle = handle
+        run(hub)
+        assert hub.completions["a1"]["outcome"] == "completed"
+        assert hub.completions["a1"]["text"] == "available during update deferral"
+
+
+def incomplete_drains():
+    configured = dict(op="settings", kind="service", installed="0.4.0", timeout_ms=5000)
+    poll = dict(op="poll", desired="0.5.0")
+    reply = dict(op="reply")
+    busy = dict(op="claim", active=True)
+    finish = dict(op="defer_end")
+    claim = dict(op="claim")
+    now = 1000
+    events = [configured]
+    deadlines = []
+    for seconds in (120, 300, 900, 1800, 3600, 3600):
+        end = now + 5000
+        now = end + seconds * 1000
+        deadlines.append(now)
+        events.extend([dict(poll, now_ms=end - 5000), reply, dict(busy, now_ms=end - 1),
+                       dict(busy, now_ms=end), finish, dict(poll, now_ms=now - 1), reply, claim])
+    events.extend([dict(poll, desired="0.6.0", now_ms=now), reply, dict(busy, now_ms=now + 5000), finish])
+    frames = exercise(*events)
+    for i, deadline in enumerate(deadlines):
+        batch = frames[1 + i * 8:9 + i * 8]
+        assert [r["result"] for r in batch[2:5]] == ["blocked", "deferring", "claim"]
+        assert batch[4]["follower"]["retry_ms"] == deadline
+        assert batch[-1]["result"] == "claim" and not batch[-1]["follower"]["pending"]
+    assert frames[-1]["follower"]["delays"] == 1
+    assert frames[-1]["follower"]["retry_ms"] == now + 5000 + 120000
+    assert frames[-1]["updater"]["launches"] == 0
+
+    # Changing target one millisecond before timeout grants a full fresh
+    # drain interval. A zero timeout keeps claims closed until the turn ends.
+    swapped = exercise(configured, poll, reply, dict(poll, desired="0.5.1", now_ms=4999), reply,
+                       dict(busy, now_ms=5000), dict(busy, now_ms=9999), finish)
+    assert swapped[5]["result"] == "blocked" and swapped[6]["result"] == "deferring"
+    no_limit = exercise(dict(configured, timeout_ms=0), poll, reply, dict(busy, now_ms=86400000), claim)
+    assert no_limit[-2]["result"] == "blocked" and no_limit[-1]["result"] == "launch"
+
+
 def graceful_drain():
     frames = exercise(
         dict(op="drain", action="start"),
@@ -166,6 +262,7 @@ def loopback():
 
 
 if __name__ == "__main__":
-    for test in (handoff, concurrent, updates, graceful_drain, loopback):
+    for test in (handoff, concurrent, updates, update_deadlines, incomplete_drains, deferred_heartbeat,
+                 graceful_drain, loopback):
         test()
         print("PASS", test.__name__)

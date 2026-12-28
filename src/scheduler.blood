@@ -61,7 +61,7 @@ priv fn acknowledge(db: runner.storage.Db, port: u64, id: str) -> bool
     done
 }
 
-priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressure: Pressure, mut pool: Pool, mut t: Turn, can_start: bool, closing: bool, mut load: runner.pace.Load, mut scratch: std.bytes.Bytes) -> bool
+priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressure: Pressure, mut pool: Pool, mut t: Turn, windows: Windows, can_start: bool, closing: bool, mut load: runner.pace.Load, mut scratch: std.bytes.Bytes) -> bool
     needs { Local, std.sys.Process, std.sys.Fs, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
     let at = now_us()
     let now = at / 1000
@@ -120,6 +120,8 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
         let input_count = t.spent_in + t.provider.state.usage.input
         let output_count = t.spent_out + t.provider.state.usage.output
         let source = save_source(db, t)?
+        t.timing.mark("finished", now_us() / 1000)
+        source.push(receipt_details(t, windows))
         source.push(held_result(t))
         source.push(burst)
         let parent = parent_message(t.attempt)
@@ -187,6 +189,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let health = Health {}
     let book = Instructions {}
     let windows = Windows {}
+    let reporting = Reporting {}
     let _ = runner.accounts.clean_homes()
     let _ = retire_mail(config)
     let _ = try maintenance_tick(db, port, config, "drain")
@@ -223,6 +226,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         if signal >= 2 || (signal == 1 && !drains) { return 0 }
         if signal == 1 && stop_at == 0 { stop_at = at + 300000000 }
         if stop_at == 0 {
+            discover(mut reporting, port, config, at)
             health_tick(mut health, port, config, at / 1000)
             stream_tick(mut feed, port, at / 1000, mut scratch)
             bridge_hint(mut bridge, mut feed)
@@ -327,9 +331,11 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         for t in active { if t.queue.active(at) { load.turns += 1 } }
         let i: u64 = 0
         while i < active.len() {
+            reporting.active = active.len()
+            active[i].reporting = reporting.clone()
             let waiting = !active[i].admitted
             let allowed = starts_allowed(active[i].attempt, limit, running)
-            if advance(db, port, mut bridge, mut pressure, mut pool, mut active[i], allowed, stop_at != 0 || bridge.closing, mut load, mut scratch)? { worked = true }
+            if advance(db, port, mut bridge, mut pressure, mut pool, mut active[i], windows, allowed, stop_at != 0 || bridge.closing, mut load, mut scratch)? { worked = true }
             if merge_windows(mut windows, mut active[i].windows) { beat_at = 0 }
             if waiting && active[i].admitted { running += 1 }
             if active[i].done {

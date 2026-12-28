@@ -1,0 +1,98 @@
+namespace runner
+
+// Development followers discover accepted fields only from the local hub.
+// A transient discovery failure retains the previous successful response.
+priv struct Reporting {
+    features: std.json.Value = .Null
+    sample: std.json.Value = .Null
+    active: u64 = 0
+    next: u64 = 0
+}
+
+priv fn discover(mut r: Reporting, port: u64, config: std.json.Value, at: u64) needs { Local } {
+    let synthetic = field(config, "synthetic")
+    if !flag(synthetic, "follow") || at < r.next { return }
+    r.next = at + 60000000
+    let kind = if Local.darwin() == 1 { "mac" } else { "linux" }
+    let reply = get(port, "runners/desired?kind=$kind")
+    if success(reply) { r.features = field(reply.body, "features") }
+    else if reply.status == 404 || reply.status == 405 { r.features = .Null }
+    // Synthetic observations only. The runner never scans the host's processes.
+    r.sample = field(synthetic, "load_sample")
+}
+
+priv fn reading_percent(sample: std.json.Value, key: str, maximum: f64) -> std.json.Value {
+    let value = field(sample, key)
+    let p = value.as_f64() ?? -1.0
+    if p >= 0.0 && p <= maximum { return value }
+    .Null
+}
+
+priv fn snapshot(r: Reporting) -> str needs { std.sys.Clock } {
+    if !flag(r.features, "load_snapshot") || !r.sample.is_object() { return "" }
+    let sample = std.json.object()
+    sample.push("at", std.json.Value.from_f64(std.time.wall_ns().to_f64() / 1000000000.0))
+    sample.push("running_turns", std.json.Value.from_u64(std.num.min<u64>(r.active, 10000)))
+    sample.push("cpu_pct", reading_percent(r.sample, "cpu_pct", 1000000.0))
+    sample.push("mem_pct", reading_percent(r.sample, "mem_pct", 100.0))
+    ",\"load_snapshot\":${sample.finish().encode()}"
+}
+
+priv fn reported_failure(event: std.json.Value) -> std.json.Value {
+    let kind = string(event, "class")
+    match kind {
+        "usage_limit" | "provider_error" | "transport_error" | "permission_error" | "validation_error" | "turn_memory_limit" => {},
+        _ => { return .Null },
+    }
+    let failure = std.json.object()
+    failure.push("kind", .Str(kind))
+    let code = string(event, "code")
+    if !code.is_empty() && code.len() <= 80 && identifier(code) { failure.push("code", .Str(code)) }
+    if field(event, "retryable") is .Bool(value) { failure.push("retryable", .Bool(value)) }
+    if flag(event, "capacity") { failure.push("capacity", .Bool(true)) }
+    failure.finish()
+}
+
+priv fn receipt_details(t: Turn, windows: Windows) -> str needs { std.sys.Clock } {
+    let fields = snapshot(t.reporting)
+    let features = t.reporting.features.clone()
+    if flag(features, "run_timings") {
+        let timing = t.timing.clone()
+        if !flag(features, "run_timings_turn") {
+            timing.warm = .None
+            timing.calls = 0
+        }
+        let claimed = json("{\"claimed_at\":${t.claimed_wall}}")
+        let report = timing.finish(claimed)
+        fields.push(",\"timings\":${report.encode()}")
+    }
+    if t.outcome != "failed" { return fields }
+    let failure = reported_failure(t.failure)
+    if flag(features, "run_failure") && failure.is_object() {
+        fields.push(",\"failure\":${failure.encode()}")
+    }
+    if t.fallback_reason == "limit" {
+        if !flag(features, "limit_resets_at") || held_primary(t.attempt) { return fields }
+        let reset = string(t.failure, "resets_at")
+        if reset.is_empty() && usage_runtime(t.provider.harness) == "codex" {
+            let now = (std.time.wall_ns() / 1000000000).to_u64()
+            let profile = source_profile(t.attempt)
+            reset = window_reset(t.windows, "codex", profile, now)
+            if reset.is_empty() { reset = window_reset(windows, "codex", profile, now) }
+        }
+        if !reset.is_empty() && (try std.time.parse_rfc3339(reset)) is .Ok(_) {
+            fields.push(",\"limit_resets_at\":${std.json.encode(reset)}")
+        }
+    } else if flag(t.failure, "retryable") { fields.push(",\"retryable\":true") }
+    fields
+}
+
+test "structured turn failures carry typed fields without provider diagnostics" {
+    let event = json(r#"{"class":"provider_error","error":"hidden","capacity":true,"code":"api_error_503","retryable":false}"#)
+    let report = reported_failure(event)
+    assert string(report, "kind") == "provider_error" && flag(report, "capacity")
+    assert string(report, "code") == "api_error_503" && field(report, "retryable") is .Bool(false)
+    assert !report.encode().contains("hidden")
+    assert reported_failure(json(r#"{"class":"future_error"}"#)).is_null()
+    assert field(reported_failure(json(r#"{"class":"usage_limit","code":"not a code"}"#)), "code").is_null()
+}

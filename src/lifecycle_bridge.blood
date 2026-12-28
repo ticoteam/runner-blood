@@ -321,6 +321,10 @@ priv fn bridge_update(mut b: Bridge, event: std.json.Value, now: u64) {
     if !status.is_empty() {
         b.updater.status = status.clone()
         b.updater.status_ms = now
+        b.updater.not_before_ms = field(event, "not_before_ms").as_u64()
+        if field(event, "retry_in_ms").as_u64() is .Some(delay) {
+            b.updater.not_before_ms = .Some(now + std.num.min<u64>(delay, std.u64.MAX - now))
+        }
         b.updater.target = string(event, "target")
         if status == "running" || status == "restarting" || status == "pulling" { b.updater.held = true }
         if status == "healthy" || status == "failed" || status == "rolled_back" {

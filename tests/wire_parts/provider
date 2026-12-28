@@ -57,6 +57,11 @@ for line in sys.stdin:
         route = {"threadId": session, "turnId": turn}
         emit(jsonrpc="2.0", id=frame["id"], result={"turn": {"id": turn}})
         emit(method="turn/started", params={"threadId": session, "turn": {"id": turn}})
+        if "exhausted" in json.dumps(frame["params"]):
+            emit(method="turn/completed", params={"threadId": session, "turn": {
+                "id": turn, "status": "failed", "error": {"message": "synthetic plan exhausted",
+                                                         "codexErrorInfo": "usageLimitExceeded"}}})
+            continue
         emit(method="item/agentMessage/delta", params={**route, "delta": "handled"})
         emit(method="item/completed", params={**route, "item": {
             "id": "reply", "type": "agentMessage", "text": "handled", "phase": "final_answer"}})

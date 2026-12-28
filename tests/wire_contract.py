@@ -113,9 +113,9 @@ class Contract:
 def claim(case):
     config = dict(runtime="pi", harness="pi", model="synthetic-primary")
     body = "wait-for-renew"
-    if case == "allocated":
+    if case in ("allocated", "quota", "legacy-quota"):
         config.update(runtime="codex", harness="codex")
-        body = "allocated"
+        body = "allocated" if case == "allocated" else "exhausted"
     elif case.startswith("lazy"):
         config.update(runtime="claude", harness="claude-code", fixture_spawn_failure="claude-code",
                       fallback=dict(harness="pi", model="synthetic-fallback", bot_key=True))
@@ -148,6 +148,8 @@ class Turn:
         self.started = False
         self.receipt = None
         self.last = 0
+        self.discovered = False
+        self.reporting = case in ("allocated", "quota", "named")
         self.routes = {rule["path"].replace("{aid}", "a1"): name
                        for name, rule in contract.routes.items() if name in CORE}
 
@@ -206,13 +208,18 @@ class Turn:
                 return 200, {"reserved": True}
             retry = self.order.count("started") == 2
             require(key == ("started:a1:1" if retry else "started:a1"), "start key")
-            if self.case == "allocated":
+            require(("load_snapshot" in data) == self.reporting, "snapshot negotiation")
+            if self.reporting:
+                sample = data["load_snapshot"]
+                require(sample["cpu_pct"] == 117 and sample["mem_pct"] == 32 and sample["running_turns"] == 1,
+                        "snapshot at start")
+            if self.case in ("allocated", "quota", "legacy-quota"):
                 require(data.get("harness_allocated") is True, "allocated start")
                 deadline = time.monotonic() + 1
                 while not self.stages() and time.monotonic() < deadline:
                     time.sleep(0.01)
                 require(self.stages() == ["codex spawn"], "provider missing or consumed input before admission")
-                if not retry:
+                if self.case == "allocated" and not retry:
                     return 409, {"error": {"code": "start_wait", "detail": "occupied", "retryable": False}}
             else:
                 require("harness_allocated" not in data and not self.stages(), "preparation reported as allocation")
@@ -238,12 +245,29 @@ class Turn:
                 "missing settlement or stream")
         expected = ["started"] if self.case == "lazy-granted" else ["start_place", "started"]
         require(self.order == (expected * 2 if self.case == "allocated" else expected), "admission order")
-        if self.case == "renew":
+        require(self.discovered, "missing feature negotiation")
+        require(("timings" in self.receipt) == self.reporting, "timings gate")
+        require(("load_snapshot" in self.receipt) == self.reporting, "snapshot at completion")
+        if self.reporting:
+            timing = self.receipt["timings"]
+            require(timing["claimed_at"] > 0 and timing["phases"]["claimed"] == 0, "claim timing")
+            require(timing["phases"]["finished"] >= timing["phases"]["acknowledged"], "settlement timing")
+            require(("warm" in timing) == (self.case != "named"), "turn facts gate")
+        if self.case != "quota":
+            require("failure" not in self.receipt and "limit_resets_at" not in self.receipt, "stale failure")
+        if self.case in ("quota", "legacy-quota"):
+            require(self.receipt["outcome"] == "failed" and self.receipt["limited"] is True,
+                    "final provider limit")
+            require("retryable" not in self.receipt, "limit retry")
+            if self.case == "quota":
+                require(self.receipt["failure"] == {"kind": "usage_limit", "code": "api_error_429"},
+                        "typed failure")
+        elif self.case == "renew":
             require("renew" in self.seen and self.receipt["outcome"] == "interrupted", "renew stop")
         else:
             require(self.last and self.receipt["outcome"] == "completed" and self.receipt["text"] == "handled",
                     "provider result")
-        hosts = {"allocated": ["codex"], "named": ["pi", "codex"]}.get(self.case, ["pi"])
+        hosts = {"allocated": ["codex"], "quota": ["codex"], "legacy-quota": ["codex"], "named": ["pi", "codex"]}.get(self.case, ["pi"])
         for stage in ("spawn", "prompt"):
             require([s for s in self.stages() if s.endswith(" " + stage)] == [h + " " + stage for h in hosts],
                     "wrong process or prompt count")
@@ -289,6 +313,15 @@ class API(BaseHTTPRequestHandler):
             turn.contract.check(op, "request", data)
             status, body = turn.respond(op, data, key)
             turn.contract.check(op, "answer", body, status)
+        elif path.path == "/api/v2/runners/desired":
+            require(self.command == "GET" and path.query == "kind=" + KIND, "feature discovery path")
+            turn.discovered = True
+            if turn.reporting:
+                status, body = 200, {"version": "0.5.4", "features": {
+                    "run_failure": True, "load_snapshot": True, "run_timings": True,
+                    "run_timings_turn": turn.case != "named", "limit_resets_at": True}}
+            else:
+                status, body = 404, {}
         elif path.path == "/api/v2/runners/assignments":
             status, body = 200, [{"bot": "ops", "runner_id": "test", "config": turn.attempt["config"]}]
         elif path.path == "/api/v2/attempts/a1/inputs":
@@ -320,6 +353,7 @@ def exercise(contract, case):
         config = hub.root / "runner.json"
         values = decode(config.read_bytes())
         values["idle_exit_ms"] = 4000 if case == "renew" else 1200
+        values["synthetic"] = {"follow": True, "load_sample": {"cpu_pct": 117, "mem_pct": 32}}
         config.write_text(json.dumps(values))
         with subprocess.Popen([RUNNER, "run"], **hub.options, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL) as child:
@@ -347,7 +381,7 @@ def main():
     contract.controls()
     print("PASS 21 pinned fixtures and schema rejection controls", flush=True)
     observed = set()
-    for case in ("allocated", "lazy-granted", "lazy-unreserved", "named", "renew"):
+    for case in ("allocated", "lazy-granted", "lazy-unreserved", "named", "quota", "legacy-quota", "renew"):
         print("Checking", case, flush=True)
         observed.update(exercise(contract, case))
     require(observed == CORE, "missing core wire path")

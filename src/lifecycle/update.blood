@@ -81,6 +81,7 @@ pub struct Updater {
     pub held: bool = false
     pub fixed: bool = false
     pub status_ms: u64 = 0
+    pub not_before_ms: Option<u64> = .None
 }
 
 @derive(std.Json)
@@ -95,6 +96,7 @@ pub struct Follower {
     pub polling: bool = false
     pub observed_epoch: u64 = 0
     pub verdict: str = ""
+    pub delayed: bool = false
     pub requested: str = ""
     pub polls: u64 = 0
     pub deferring: bool = false
@@ -117,6 +119,16 @@ priv fn alive(u: Updater) -> bool {
     u.status == "pulling" || u.status == "restarting" || u.status == "running"
 }
 
+// A saved native retry time belongs to one target. Even a "waiting"
+// status must leave jobs open while its explicit delay is in force.
+priv fn retry_deadline(u: Updater, desired: str) -> Option<u64> {
+    if u.kind == "docker" || u.fixed || (u.target != desired && u.target != "v$desired") { return .None }
+    if u.status == "idle" || u.status == "busy" || u.status == "waiting" || u.status == "blocked" {
+        return u.not_before_ms
+    }
+    .None
+}
+
 priv fn observe(f: Follower, u: Updater, desired: str, now: u64) -> str {
     if alive(u) || u.held { return "updating" }
     if !behind(f.installed, desired) { return "idle" }
@@ -126,6 +138,9 @@ priv fn observe(f: Follower, u: Updater, desired: str, now: u64) -> str {
     if u.status == "unreachable" { return "failed" }
     if f.target == desired && now < f.retry_ms && !u.fixed { return f.state.clone() }
     if u.target != desired && u.target != "v$desired" { return "waiting" }
+    if retry_deadline(u, desired) is .Some(deadline) {
+        return if now < deadline { u.status.clone() } else { "waiting" }
+    }
     let age = elapsed(now, u.status_ms)
     if u.kind == "docker" && u.status == "healthy" { return "failed" }
     if u.status == "updating" {
@@ -146,6 +161,7 @@ pub fn poll_start(mut f: Follower, u: Updater, desired: str, now_ms: u64) -> boo
     f.observed_epoch = f.epoch
     f.requested = desired.clone()
     f.verdict = observe(f, u, desired, now_ms)
+    f.delayed = now_ms < (retry_deadline(u, desired) ?? 0)
     true
 }
 
@@ -167,10 +183,10 @@ pub fn poll_end(mut f: Follower, now_ms: u64) -> bool {
         f.repeats = 0
         f.retry_ms = 0
     }
-    if f.verdict == "waiting" && !f.pending { f.pending_since = now_ms }
+    if f.verdict == "waiting" && (!f.pending || f.target != f.requested) { f.pending_since = now_ms }
     f.target = f.requested.clone()
     f.state = f.verdict.clone()
-    f.pending = f.state == "waiting"
+    f.pending = f.state == "waiting" && !f.delayed
     f.running = f.state == "updating"
     if !f.pending { f.pending_since = 0 }
     true
