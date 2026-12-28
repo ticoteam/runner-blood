@@ -268,10 +268,13 @@ def browser_routes():
     with fixture(["route" + str(i) for i in range(1, 10)], "resume") as hub:
         original = hub.handle
         probes = []
+        grants = set()
 
         def handle(path, data, key):
             if path == "runners/me/browser-exit/tunnels":
-                assert not key
+                # client.rs generates a new key for a POST without an explicit key.
+                assert key and key not in grants
+                grants.add(key)
                 assert data == dict(bot="fixture", host="fixture.invalid", port=80 if hub.claims == 2 else 443)
                 probes.append(hub.claims)
                 if hub.claims == 5:

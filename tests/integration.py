@@ -334,7 +334,12 @@ def main():
         assert not hub.starts and not hub.completions
         print("PASS idle, status, generation-fenced adoption", flush=True)
     with fixture([], "stream-events") as hub:
+        # Allow startup and stream setup in addition to the 1–2 s reconnect
+        # jitter. Require the resumed cursor and the split event on the wire.
+        config = hub.root / "runner.json"
+        config.write_text(json.dumps(dict(json.loads(config.read_text()), idle_exit_ms=5000)))
         run(hub)
+        assert "a1" in hub.completions, (len(hub.connections), hub.claims, hub.heartbeat)
         assert hub.completions["a1"]["text"] == "event-driven"
         assert len(hub.connections) == 2
         print("PASS incremental SSE, reconnect cursor and targeted claim", flush=True)
