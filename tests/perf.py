@@ -18,6 +18,30 @@ def configure(hub, **synthetic):
     path.write_text(json.dumps(current))
 
 
+def fault_before_discovery():
+    with fixture() as hub:
+        fault = dict(file="src/drive.rs", line=4242, message="private-canary")
+        configure(hub, follow=True, health=dict(panics=[fault, fault]))
+        original = hub.handle
+        traffic = []
+        desired = f"runners/desired?kind={KIND}"
+
+        def handle(path, data, key):
+            traffic.append(path)
+            if path == "runners/errors":
+                assert data == dict(version="0.5.4", panics=[dict(file="src/drive.rs", line=4242)])
+                return 503, {}
+            if path == desired:
+                return 200, dict(version="0.5.4")
+            return original(path, data, key)
+
+        hub.handle = handle
+        run(hub)
+        assert traffic[:2] == ["runners/errors", desired]
+        assert traffic.count("runners/errors") == 1
+        assert "runners/assignments" in traffic and "runners/heartbeat" in traffic
+
+
 def gated(enabled, support):
     with fixture(["wait", "wait"]) as hub:
         configure(hub, follow=True, load_sample={"perf": RAW}, performance=dict(samples=[RAW, RAW], tick_ms=25))
@@ -167,6 +191,7 @@ def admission_without_diagnostics():
         assert not hub.starts and hub.completions["a1"]["outcome"] == "interrupted"
 
 
+fault_before_discovery()
 for on in (False, True):
     for supported in (False, True):
         gated(on, supported)

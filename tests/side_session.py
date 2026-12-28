@@ -73,8 +73,9 @@ def limit(model=ALT):
     return dict(primary_held="2099-01-01T00:00:00Z", fallback=dict(harness="pi", model=model))
 
 
-def exercise(turns):
-    with fixture([mid for mid, _, _ in turns], mode="resume") as hub:
+def exercise(turns, *, restart_after=None):
+    prompts = [mid for mid, _, _ in turns]
+    with fixture(prompts[:restart_after], mode="resume") as hub:
         (hub.root / "fake-provider").write_text(PEER)
         config = hub.root / "runner.json"
         config.write_text(json.dumps({**json.loads(config.read_text()), "synthetic": {"follow": True}}))
@@ -107,6 +108,11 @@ def exercise(turns):
 
         hub.handle = handle
         run(hub)
+        if restart_after is not None:
+            # Verify continuity from saved state after every provider has exited.
+            assert len(hub.completions) == restart_after
+            hub.pending.extend(prompts[restart_after:])
+            run(hub)
         assert len(hub.completions) == len(turns)
         reports = [hub.completions[f"a{n+1}"] for n in range(len(turns))]
         events = [list(hub.events[f"a{n+1}"].values()) for n in range(len(turns))]
@@ -140,7 +146,7 @@ def held_login():
     reports, _, seen = exercise([
         ("m1", {}, None), ("m2", limit(), None), ("m4", limit(), None),
         ("m4", limit(OTHER), None), ("m4", limit(), None), ("m4", {}, None),
-    ])
+    ], restart_after=4)
     first, side, again, other, returned, back = seen
     assert reports[1]["fallback"] == "pi" and side["model"] == ALT and side["fresh"]
     assert first["session"] != side["session"] == again["session"] == returned["session"]
@@ -156,7 +162,7 @@ def note_reuse():
     for config in (task_model(), limit()):
         reports, _, seen = exercise([
             ("m1", {}, None), ("m2", config, NOTES), ("m4", config, NOTES), ("m4", config, MOVED),
-        ])
+        ], restart_after=2)
         first, side, again, changed = seen
         assert first["session"] != side["session"] == again["session"] == changed["session"]
         assert side["pipeline"] and side["stage"] and not side["changed"]

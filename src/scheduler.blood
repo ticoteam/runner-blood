@@ -360,10 +360,14 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             immediate = true
             stop_at = at
         }
-        if signal == 1 && stop_at == 0 { stop_at = at + 840000000 }
+        if signal == 1 && stop_at == 0 {
+            stop_at = at + 840000000
+            let _ = runner.lifecycle.drain(mut bridge.drain, "shutdown", "", at / 1000)
+        }
         if stop_at == 0 {
-            discover(mut reporting, port, config, at)
+            // Send fault locations even if capability discovery stalls.
             health_tick(mut health, port, config, at / 1000)
+            discover(mut reporting, port, config, at)
             stream_tick(mut feed, port, at / 1000, mut scratch)
             bridge_hint(mut bridge, mut feed)
             jobs_feed(mut jobs, feed, at / 1000)
@@ -405,7 +409,15 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             replay_output(db, port, mut recovering, mut scratch)?
         }
         if recovering.is_empty() && !bridge.closing && !account_reading(accounts) && idle_ms > 0 && at >= idle_since + idle_ms * 1000 && active.is_empty() && !outstanding(negotiation, at) { return 0 }
-        if stop_at != 0 && active.is_empty() && !jobs.rewrites.busy && !jobs_hold_restart(jobs) && !outstanding(negotiation, at) { return 0 }
+        if stop_at != 0 && active.is_empty() && !jobs.rewrites.busy && !jobs_hold_restart(jobs) && !outstanding(negotiation, at) {
+            if bridge.drain.stopping && flag(field(config, "synthetic"), "observe_bridge") {
+                let running = runner.lifecycle.running_count(bridge.drain)
+                let returned = bridge.drain.handed_back
+                let progress = "{\"running\":$running,\"handed_back\":$returned}"
+                let _ = try std.sys.Fs.write_durable("drain-progress.json", progress, .Stable)
+            }
+            return 0
+        }
         if stop_at != 0 && at >= stop_at {
             for t in mut active {
                 if !t.lease.stopped && t.completion.is_empty() { runner.lifecycle.interrupt(mut t.lease, "Runner stopping") }
@@ -497,6 +509,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     if retry_delay is .Some(us) { turn.queue.retry_delay_us = us }
                     turn.secure = string(config, "url").starts_with("https://")
                     if flag(field(config, "synthetic"), "short_input_recovery") { turn.inputs_clock.interval = 1500 }
+                    let _ = runner.lifecycle.drain(mut bridge.drain, "register", id, turn.claimed_ms)
                     arm_renewal(port, mut turn, now_us() / 1000)
                     active.push(move turn)
                     let _ = poll_delay(mut claims_clock, true)
