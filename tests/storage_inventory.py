@@ -10,6 +10,7 @@ import subprocess
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
+    "departed_managed": "tests/departed_managed.py",
     "reclaim": "tests/reclaim.py",
     "departed_data": "tests/departed_data.py",
     "departed": "tests/departed.py",
@@ -99,6 +100,8 @@ MODELS = {
     "src/follow/tests/fv_trace.rs": "RunnerUpdateDrain",
 }
 MAPPING = [
+    ("[.]gitignore$", ".gitignore", "", "Blood build output directories replace Cargo target"),
+    ("tests/fixtures/model-exit-(ca|server)[.]pem$", "tests/trust.py", "trust", "ephemeral loopback TLS identities, model exit route unverified"),
     ("src/tls", "src/trust.blood", "trust", "temporary trusted roots and loopback HTTPS, OS store detection simulated"),
     ("tests/fixtures/(REPLAY|replay_proxy)", "tests/providers/replay.py", "providers", "regenerated synthetic fixtures only"),
     ("tests/fixtures/held_fallback", "src/catalog/held.blood", "fallback", "synthetic unstarted hold trace"),
@@ -230,6 +233,13 @@ def inventory(args):
                 evidence = ("models", MODELS[path] + " observed schedule")
             if path == "src/hosts/replay.rs" and name.endswith("_matches_its_recording"):
                 evidence = ("pinned", "Offline comparison of all ten recordings against normalized orders, frames and events")
+            if path == "src/sessions.rs" and line == 4095:
+                impl, step, gap = "src/maintenance/departed.blood", "departed", (
+                    "12 and 11 parked across batches. See departed_managed for a real wake and reclaim for clean removal. "
+                    "Retained drafts and unpublished work still occupy space")
+            if path == "src/disk_clean.rs" and line == 5349:
+                impl, step, gap = "src/worktrees/departed_data.blood", "departed_data", (
+                    "assignment recheck and late lock between separate review passes, recoverable parking only")
             candidate = evidence[0] if evidence else step
             outcome = getattr(args, candidate, "unknown")
             verified = evidence and not ignored and outcome == "success"

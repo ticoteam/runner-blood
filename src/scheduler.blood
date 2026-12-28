@@ -323,6 +323,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let accounts = account_host(config)
     defer account_shutdown(mut accounts)
     let disk = DiskReport {}
+    let departures: Vec<runner.worktrees.Departed> = []
+    let cleanup_spec = field(field(config, "synthetic"), "departed")
     let browsers = browser_host(config)
     defer browser_shutdown(mut browsers)
     let feed = Feed {}
@@ -442,6 +444,13 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     negotiation.clock.report = maintenance_tick(db, port, config, "all") catch { _ => "" }
                     let _ = credential_imports(port, config, assignments.body)
                     bridge_assign(mut bridge, assignments.body, at / 1000)
+                    if flag(cleanup_spec, "managed") {
+                        let quiet = bridge.recovered && !bridge.closing && restart.since.is_empty() &&
+                            bridge.publishing.is_empty() && bridge.burst_holders.is_empty() && pool.children.is_empty() &&
+                            active.is_empty() && recovering.is_empty() && jobs.active.is_empty() && jobs.after.is_empty() &&
+                            !jobs.rewrites.busy && !jobs_hold_restart(jobs)
+                        observe_departures(mut departures, cleanup_spec, assignments.body, quiet)
+                    }
                 }
                 let report = negotiation.clock.report.clone()
                 prepare_instructions(mut book, config, assignments.body)
