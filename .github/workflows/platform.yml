@@ -20,6 +20,17 @@ jobs:
       - run: bash ci/bootstrap.sh
       - id: compile
         run: blood build --release runner.main -o "$RUNNER_TEMP/runner"
+      - name: Measure sixty five-millisecond waits without queue traffic
+        run: |
+          python3 - "$RUNNER_TEMP/runner" <<'PY'
+          import sys
+          sys.path.insert(0, "tests")
+          from jobs import machine, steps
+          with machine(None) as (_, _, run):
+              frames = run(*(dict(step, fixture_measure_wait=True) for step in steps(60)))
+              waits = sorted(frame["slept_us"] for frame in frames)
+              print("script wait us total", sum(waits), "median", waits[30], "max", waits[-1])
+          PY
       - name: Exercise the same leased ACP tool in two turns
         if: "!cancelled() && steps.compile.outcome == 'success'"
         run: python3 tests/agy_tools.py "$RUNNER_TEMP/runner"

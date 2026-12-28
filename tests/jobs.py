@@ -647,10 +647,13 @@ def rewrites():
             dict(rewrite("claude"), id="non-json", source="not-json"),
         ]
         hub.pending = list(cases)
+        sequence = [dict(step, fixture_measure_wait=True) for step in steps(450)]
         replied = None
+        slept_ms = None
         began = time.monotonic()
         try:
-            frames = run(dict(fixture_poll_inbox=True), *steps(450))
+            frames = run(dict(fixture_poll_inbox=True), *sequence)
+            slept_ms = sum(frame["slept_us"] for frame in frames[1:]) / 1000
             replied = len(frames)
         except subprocess.TimeoutExpired as error:
             # A lower bound when the runner buffers stdout. No raw output.
@@ -661,7 +664,7 @@ def rewrites():
             settled = [round(at - began, 3) for at in hub.receipt_times]
             print(f"rewrite queue elapsed_s={time.monotonic()-began:.3f} "
                   f"claims={hub.claims} pending={len(hub.pending)} receipts={len(hub.receipts)} "
-                  f"expected={len(cases)} frames_seen={replied} "
+                  f"expected={len(cases)} frames_seen={replied} requested_ms=2250 slept_ms={slept_ms} "
                   f"claim_s={claimed} receipt_s={settled}", flush=True)
         assert [r["id"] for r in hub.receipts] == [item["id"] for item in cases]
         failures = [i for i, row in enumerate(hub.receipts[:5]) if not isinstance(row["result"], str)]
