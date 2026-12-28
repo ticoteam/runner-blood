@@ -18,6 +18,15 @@ jobs:
         run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
       - name: Check native tests before the focused regressions
         run: python3 ci/meter.py unit blood test
+      - name: Verify human checkout priority and parent plus child worktree protection
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py lane_priority python3 tests/lane_priority.py "$RUNNER_TEMP/runner"
+      - name: Check managed repo rules and private checkout lifetimes
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py session_copies python3 tests/session_copies.py "$RUNNER_TEMP/runner"
+      - name: Verify resident replay, strict process controls and a managed Pi abort
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py replay_controls python3 tests/replay_controls.py "$RUNNER_TEMP/runner"
       - name: Validate plan revisions at child launch and fallback
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py account_fence python3 tests/account_fence.py "$RUNNER_TEMP/runner"
@@ -60,21 +69,12 @@ jobs:
       - name: Report changed synthetic Codex plans and honor server acknowledgements
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py plan_rotation python3 tests/plan_rotation.py "$RUNNER_TEMP/runner"
-      - name: Verify human checkout priority and parent plus child worktree protection
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py lane_priority python3 tests/lane_priority.py "$RUNNER_TEMP/runner"
       - name: Recheck failed reads and stagger restored event stream catch-up
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py events_catchup python3 tests/events_catchup.py "$RUNNER_TEMP/runner"
       - name: Check fake Codex refresh, usage windows and model catalog paging
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py codex_login python3 tests/codex_login.py "$RUNNER_TEMP/runner"
-      - name: Check managed repo rules and private checkout lifetimes
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py session_copies python3 tests/session_copies.py "$RUNNER_TEMP/runner"
-      - name: Verify resident replay, strict process controls and a managed Pi abort
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py replay_controls python3 tests/replay_controls.py "$RUNNER_TEMP/runner"
       - name: Return a blocked lane claim after the preparation grace
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py preparation python3 tests/preparation.py "$RUNNER_TEMP/runner"

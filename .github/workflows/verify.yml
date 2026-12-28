@@ -27,6 +27,18 @@ jobs:
         run: python3 ci/meter.py startup env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$RUNNER_TEMP/runner" --version
       - name: Idle runner resource sample
         run: python3 ci/idle.py "$RUNNER_TEMP/runner"
+      - name: Verify human checkout priority and parent plus child worktree protection
+        id: lane_priority
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py lane_priority python3 tests/lane_priority.py "$RUNNER_TEMP/runner"
+      - name: Check managed repo rules and private checkout lifetimes
+        id: session_copies
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py session_copies python3 tests/session_copies.py "$RUNNER_TEMP/runner"
+      - name: Verify resident replay, strict process controls and a managed Pi abort
+        id: replay_controls
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py replay_controls python3 tests/replay_controls.py "$RUNNER_TEMP/runner"
       - name: Check Codex context boundaries and compatibility
         id: codexcontext
         if: "!cancelled() && steps.build.outcome == 'success'"
@@ -135,10 +147,6 @@ jobs:
         id: plan_rotation
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py plan_rotation python3 tests/plan_rotation.py "$RUNNER_TEMP/runner"
-      - name: Verify human checkout priority and parent plus child worktree protection
-        id: lane_priority
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py lane_priority python3 tests/lane_priority.py "$RUNNER_TEMP/runner"
       - name: Recheck failed reads and stagger restored event stream catch-up
         id: events_catchup
         if: "!cancelled() && steps.build.outcome == 'success'"
@@ -147,14 +155,6 @@ jobs:
         id: codex_login
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py codex_login python3 tests/codex_login.py "$RUNNER_TEMP/runner"
-      - name: Check managed repo rules and private checkout lifetimes
-        id: session_copies
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py session_copies python3 tests/session_copies.py "$RUNNER_TEMP/runner"
-      - name: Verify resident replay, strict process controls and a managed Pi abort
-        id: replay_controls
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py replay_controls python3 tests/replay_controls.py "$RUNNER_TEMP/runner"
       - name: Check session epochs and audience isolation
         id: sessions
         if: "!cancelled() && steps.build.outcome == 'success'"
