@@ -1,0 +1,40 @@
+name: Pending completion control
+on:
+  push:
+    branches: [mchusma/runner-blood]
+    paths: [.github/workflows/lease-control.yml]
+permissions:
+  contents: read
+jobs:
+  control:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-blood'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Use a clean source predating both worktree retry commits
+        run: |
+          mkdir "$RUNNER_TEMP/control"
+          git archive e56ab38f69b405082e33b6f51a3f0d76a0abc3ea | tar -x -C "$RUNNER_TEMP/control"
+          cd "$RUNNER_TEMP/control"
+          python3 ci/meter.py bootstrap bash ci/bootstrap.sh
+      - name: Build before and after with only the scheduler fix
+        run: |
+          cd "$RUNNER_TEMP/control"
+          python3 ci/meter.py before-build blood build --dev runner.main -o "$RUNNER_TEMP/before"
+          git -C "$GITHUB_WORKSPACE" show d330d8a8b33ed6b360016246a44692b6ff0b26b3:src/scheduler.blood > src/scheduler.blood
+          python3 ci/meter.py after-build blood build --dev runner.main -o "$RUNNER_TEMP/after"
+      - name: Require the precise failure on the old scheduler
+        run: |
+          set -o pipefail
+          if python3 ci/meter.py before-test env PYTHONPATH=tests python3 -c 'from settlement import pending_completion_lease as test; test()' "$RUNNER_TEMP/before" 2>&1 | tee "$RUNNER_TEMP/before.log"; then
+            echo "Control unexpectedly passed"
+            exit 1
+          fi
+          grep -Fx 'AssertionError: renewal missed the open completion' "$RUNNER_TEMP/before.log"
+      - name: Require timely renewal and one completion on the fixed scheduler
+        if: "!cancelled()"
+        run: |
+          python3 ci/meter.py after-test env PYTHONPATH=tests python3 -c 'from settlement import pending_completion_lease as test; test()' "$RUNNER_TEMP/after"

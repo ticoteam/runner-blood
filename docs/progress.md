@@ -332,3 +332,28 @@ seconds, and the provider review took approximately 13 minutes. These
 overlap the lead's time. At 13:29:17 the goal meter read 5,493,745 tokens
 after 8,125 seconds. The meter is separate from reconciled per-agent usage.
 No additional bill or cache split is available here.
+
+### 2026-12-28 UTC · Follow-up cohort after the overlap comparison
+
+| Push UTC | Revision and hosted evidence | Observation |
+| --- | --- | --- |
+| 13:29 | [6743f3f](https://github.com/ticoteam/runner-blood/actions/runs/52305069267) and [platforms](https://github.com/ticoteam/runner-blood/actions/runs/52305069244) | Passed. A refused continuation is held for review without a replacement prompt. The same host retries busy Codex requests on a bounded schedule. |
+| 13:31 | [b28ec63](https://github.com/ticoteam/runner-blood/actions/runs/52305413598) | Passed the pinned wire checks with a real two-second retry, one prompt and an empty continuation. Added staged clone and fetch visibility checks. |
+| 13:32 | [95f92b1](https://github.com/ticoteam/runner-blood/actions/runs/52305639615) | Passed. Claude restarts after compaction on the same session. Pi keeps its child. Added loopback PATCH support restricted to link operations. |
+| 13:33 | [b411f37](https://github.com/ticoteam/runner-blood/actions/runs/52305857338) | Passed metered compaction and usage feature gates plus legacy claim windows. |
+| 13:35 | [49cab26](https://github.com/ticoteam/runner-blood/actions/runs/52306131505) and [platforms](https://github.com/ticoteam/runner-blood/actions/runs/52306131503) | Passed. Registered a checkout, checked proof before reuse, retried failed setup and certified an attached checkout. The inventory reached 366 direct checks. |
+| 13:35 | [a52fd73](https://github.com/ticoteam/runner-blood/actions/runs/52306182060) | Passed. Restarted the process during simulated update holds and six successive drain deferrals. The fixture moves only its saved retry timestamps. |
+| 13:36 | [efd9718](https://github.com/ticoteam/runner-blood/actions/runs/52306312413) | Passed stale checkout and malformed hold tests and process window selection. |
+| 13:36 | [788f629](https://github.com/ticoteam/runner-blood/actions/runs/52306389985) | Passed launch and fallback window tests in the fake providers. |
+| 13:38 | [0b8ea76](https://github.com/ticoteam/runner-blood/actions/runs/52306704196) and [platforms](https://github.com/ticoteam/runner-blood/actions/runs/52306704152) | Passed. An initial recovery pass could block a fresh claim. Reused live delivery operations to let the hub hold an old input acknowledgement until fresh work completes. Checked 205 events through a size refusal, stored upload with lost reply, and partial acknowledgement. |
+| 13:41 | [051fe8c](https://github.com/ticoteam/runner-blood/actions/runs/52307144695) | Added the Codex four-attempt compact, refuse, replace and resume sequence, and prompt size checks using Claude result usage. |
+| 13:43 | [e56ab38](https://github.com/ticoteam/runner-blood/actions/runs/52307478560) | Preserved the session report through an overload retry and required negotiated source support before saving a fallback for continuation. |
+| 13:44 | [97183a3](https://github.com/ticoteam/runner-blood/actions/runs/52307624633) | Worktree retry code failed type checking. Blood identified unsigned milliseconds passed to a signed clock function. |
+| 13:46 | [d330d8a](https://github.com/ticoteam/runner-blood/actions/runs/52307938752) | Converted the bounded delay, about one minute after diagnosis. Review found another bug. While awaiting completion the scheduler skipped renewal. Added an actual ten-second renewal across HTTP timeouts, a byte equality check and observation after acceptance. |
+
+The worktree pass spanned approximately 22 minutes. The update audit took
+402 seconds. The next three parallel passes address isolation, worktree
+recovery and native goals. At 13:46 UTC the aggregate goal meter showed
+6,093,380 tokens and 9,149 seconds elapsed. The sessions overlap. Their
+cache breakdown and billing are still unknown here. The pinned baseline
+and frozen performance cohorts have not changed.

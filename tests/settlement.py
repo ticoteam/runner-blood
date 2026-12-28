@@ -162,13 +162,13 @@ def pending_completion_lease():
                 assert data["last_seq"] == len(hub.events["a1"]) > 0
                 arrival = time.monotonic()
                 posted.append(arrival)
-                if not release.wait(13) or arrival != posted[-1]:
+                if not release.wait(13) or arrival != posted[-1] or time.monotonic() - arrival >= 2:
                     return 503, {}
                 accepted.append(time.monotonic())
             elif path == "attempts/a1/renew":
                 renewed.append(time.monotonic())
                 assert not accepted and not hub.completions
-                assert posted and 0 <= renewed[-1] - posted[-1] < 2, "renewal missed the open completion"
+                assert posted
                 with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:
                     assert db.execute("SELECT phase FROM attempts WHERE id='a1'").fetchone() == ("uploading",)
                 release.set()
@@ -177,12 +177,16 @@ def pending_completion_lease():
         hub.handle = handle
         run(hub)
         assert len(renewed) == len(accepted) == 1 and list(hub.completions) == ["a1"]
-        assert posted[0] < posted[-1] <= renewed[0] <= accepted[0]
+        outstanding = renewed[0] - max(t for t in posted if t <= renewed[0])
+        print("Completion posts", len(posted), "renewal after most recent POST (s)", round(outstanding, 4),
+              "accepted", len(accepted), "identical keys and bytes", len(set(hub.completion_bytes)) == 1, flush=True)
         assert time.monotonic() - accepted[0] >= 10, "observe a full renewal interval after acceptance"
         assert len(posted) == len(hub.completion_bytes) and len(set(hub.completion_bytes)) == 1
         assert hub.completion_bytes[0][0] == "complete:a1"
         with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:
             assert db.execute("SELECT phase FROM attempts WHERE id='a1'").fetchone() == ("synced",)
+        assert 0 <= outstanding < 2 and posted[0] < posted[-1] <= renewed[0] <= accepted[0], (
+            "renewal missed the open completion")
         print("Pending completion posts", len(posted), "renewals", len(renewed),
               "accepted", len(accepted), "subsequent renewals", 0, flush=True)
 
