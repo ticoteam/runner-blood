@@ -218,3 +218,51 @@ for models, legacy in ((False, False), (False, True), (True, False), (True, True
     returned = run("readiness", assignments=[entry])["runtimes"]["claude"]
     assert returned.get("listed_models") == (listed if models and legacy else None)
 print("PASS checkout exceptions, plan isolation, bot keys, trust and model-list gates")
+
+
+def access_row(manifest, **metadata):
+    entry = dict(bot="fixture", config={"harness": "codex"}, manifest=manifest, **metadata)
+    return run("readiness", assignments=[entry])["bots"]["fixture"]
+
+
+tools = [
+    {"service": "analytics", "identity": "dev@fixture.invalid", "env": "TEST_METRICS",
+     "can": "inspect", "note": "hourly\n reports"},
+    {"service": "postgresql", "database": "release-data", "channels": [7, "#ops", {"nested": "skip"}],
+     "page": "Weekly", "read_only": True, "private_keys": "never-project", "ad_token": "never-project",
+     "notes_ref": "sk-synthetic-example", "Bad": "never-project", "can": ["read", ""]},
+    {"service": "inbox", "env": "TEST_MAIL", "identity": "{{profile}}"},
+    {"service": "planner", "vault": "hub"},
+    {"service": "board", "mcp": {"url": "http://fixture.invalid/mcp"}},
+    {"service": "trace", "mcp": {"url": "https://guest:never-project@fixture.invalid/log"},
+     "identity": "see https://guest:never-project@fixture.invalid/log"},
+    {"service": "draft", "env": "TEST_DRAFT", "mcp": {
+        "url": "https://fixture.invalid/draft", "headers": {"Authorization": "Bearer ${TEST_DRAFT}"}}},
+    None, "invalid", {"no": "service"},
+]
+bot = access_row({"tools": tools}, env_names=["TEST_METRICS"], held_names=["TEST_MAIL"],
+                 synthetic_env={"TEST_METRICS": "never-project"})
+rows = bot["tools"]
+assert len(rows) == 7 and "never-project" not in json.dumps(bot)
+assert rows[0] == dict(service="analytics", identity="dev@fixture.invalid", can=["inspect"],
+                       scope={}, env="TEST_METRICS", note="hourly reports", credential="present")
+assert rows[1]["env"] == "DB_RELEASE_DATA_URL" and rows[1]["credential"] == "missing"
+assert rows[1]["scope"] == dict(database="release-data", channels=["7", "#ops"], read_only="yes", page="Weekly")
+assert rows[2]["held"] and rows[2]["credential"] == "present" and "placeholder" in rows[2]["problem"]
+assert rows[3]["credential"] == "hub-vault" and rows[4]["credential"] == "not-declared"
+assert "must be https" in rows[4]["problem"] and "plain address" in rows[5]["problem"]
+assert rows[5]["identity"] == "see https://fixture.invalid/log"
+assert rows[6]["mcp"] == {**tools[6]["mcp"], "transport": "http"}
+assert "tools" not in access_row({"tools": "invalid"})
+assert "tools" not in access_row({"tools": tools}, repository_present=False)
+wide = {"service": "db", "can": ["read"] * 24, **{f"page{i}": True for i in range(25)}}
+bounded = access_row({"access": [wide] * 33})["tools"]
+assert len(bounded) == 30 and len(bounded[0]["scope"]) == len(bounded[0]["can"]) == 20
+for declaration in ({}, {"outbound_send": "yes"}, {"mail": {"forward_to": ["not valid", "x @x.invalid"]}}):
+    assert "mail_request" not in access_row(declaration)
+assert access_row({"outbound_send": True})["mail_request"] == dict(outbound_send=True, forward_to=[])
+assert access_row({"mail": {"forward_to": "A@fixture.invalid; b@fixture.invalid, skip, a@fixture.invalid"}})[
+    "mail_request"] == dict(outbound_send=False, forward_to=["a@fixture.invalid", "b@fixture.invalid"])
+targets = [f"a{i}@fixture.invalid" for i in range(25)]
+assert access_row({"forward_to": targets})["mail_request"]["forward_to"] == targets[:20]
+print("PASS declared tools project variable names, synthetic presence, bounded scopes and requested mail only")

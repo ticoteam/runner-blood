@@ -200,7 +200,7 @@ def source_session():
         claim_sequence(hub, "pi", settings)
         integration.run(hub)
         limited = hub.completions["a1"]
-        assert limited["outcome"] == "failed" and limited["limited"], limited
+        assert limited["outcome"] == "failed" and limited.get("limited"), limited
         source = limited["source_continuation"]
         assert source == {"thread_id": session, "runtime": "codex", "harness": "codex", "model": "substitute",
                           "reasoning_effort": "high", "profile": "", "epoch": ["", 3]}
