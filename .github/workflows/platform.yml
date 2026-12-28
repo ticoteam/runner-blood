@@ -22,7 +22,12 @@ jobs:
         run: blood build --release runner.main -o "$RUNNER_TEMP/runner"
       - name: Check parked process group cleanup on the platform
         if: "!cancelled() && steps.compile.outcome == 'success'"
-        run: python3 ci/meter.py keeper_process python3 tests/keeper_process.py "$RUNNER_TEMP/runner"
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            /usr/bin/time -l python3 tests/keeper_process.py "$RUNNER_TEMP/runner"
+          else
+            python3 ci/meter.py keeper_process python3 tests/keeper_process.py "$RUNNER_TEMP/runner"
+          fi
       - name: Recover usage scratch and preserve changed turn homes
         if: "!cancelled() && steps.compile.outcome == 'success'"
         run: python3 tests/agy_usage.py "$RUNNER_TEMP/runner"
