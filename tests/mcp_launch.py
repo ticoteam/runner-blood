@@ -43,11 +43,9 @@ def expected(host):
                 "tico_3": dict(url=MCP, env_http_headers={"X-Other": "FIXTURE_B"}),
                 "docs": dict(url=DOCS, bearer_token_env_var="FIXTURE_A")}
     if host == "antigravity":
-        primary = [{"name": "Authorization", "value": "Bearer synthetic-2"}]
-        second = [{"name": "X-Other", "value": "synthetic-4"}]
-        return [dict(name="tico_2", type="http", url=MCP, headers=primary),
-                dict(name="docs", type="sse", url=DOCS, headers=primary),
-                dict(name="tico_3", type="http", url=MCP, headers=second)]
+        # ACP can encode remote servers but this pinned harness has no
+        # enabled MCP transports. Even a fallback gets an empty list.
+        return []
     common = dict(type="http") if host == "claude-code" else dict(exposure="deferred")
     docs = dict(type="sse") if host == "claude-code" else common
     return {"tico_2": dict(url=MCP, headers=AUTH, **common),
@@ -67,7 +65,7 @@ def peer():
     marker = int(os.environ["HUB_TOKEN"].rsplit("/", 1)[1])
     aid = os.pread(marker, 160, 0).decode("ascii")
     assert aid in {"a1", "a2"}
-    wanted = expected(host) if aid == "a1" else None
+    wanted = expected(host) if aid == "a1" or host == "antigravity" else None
     checked = False
 
     def confirm(actual):
@@ -145,9 +143,7 @@ def peer():
             send(method="turn/completed", params={"threadId": session, "turn": {"id": turn, "status": "completed"}})
         elif method in ("session/new", "session/load", "session/resume"):
             assert "mcpServers" in params
-            confirm(params["mcpServers"] if wanted else (params["mcpServers"] or None))
-            if not wanted:
-                assert params["mcpServers"] == []
+            confirm(params["mcpServers"])
             session = params.get("sessionId", session)
             answer(sessionId=session, configOptions=[{"id": "model", "currentValue": "gemini-4-neon"},
                                                     {"id": "thinking_level", "currentValue": "high"}])
@@ -163,7 +159,8 @@ def peer():
 def exercise(host, fallback=False):
     import integration
     integration.FAKE = Path(__file__)
-    with integration.fixture(["check"] * (1 if fallback else 2), mode="resume") as hub:
+    count = 1 if fallback or host == "antigravity" else 2
+    with integration.fixture(["check"] * count, mode="resume") as hub:
         root = hub.root
         (root / ".mcp-launch").touch()
         normal = hub.handle
@@ -191,10 +188,14 @@ def exercise(host, fallback=False):
 
         hub.handle = handle
         integration.run(hub)
-        assert len(hub.completions) == (1 if fallback else 2)
+        assert len(hub.completions) == count
         for row in hub.completions.values():
             assert row["outcome"] == "completed" and row["text"] == "checked"
-        expected_rows = [f"{host} a1", "antigravity a1" if fallback else f"{host} a2"]
+        expected_rows = [f"{host} a1"]
+        if fallback:
+            expected_rows.append("antigravity a1")
+        elif count == 2:
+            expected_rows.append(f"{host} a2")
         assert (root / "observed").read_text().splitlines() == expected_rows
         files = list(root.glob("pi-agents/*/mcp.json"))
         assert len(files) == (1 if host == "pi" else 0)

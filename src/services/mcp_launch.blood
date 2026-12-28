@@ -5,7 +5,12 @@ namespace runner
 priv fn launch_mcp(attempt: std.json.Value, harness: str) -> str {
     let opts = field(attempt, "fixture_mcp")
     if !opts.is_object() || page_request(attempt) { return "" }
-    runner.services.launch_servers(usage_runtime(harness), opts, fixture_grants(attempt))
+    let caps = field(runner.catalog.manifest(harness), "capabilities")
+    let supported: Vec<str> = []
+    for entry in rows(field(caps, "mcp_transports")) {
+        if entry is .Str(kind) { supported.push(kind.clone()) }
+    }
+    runner.services.launch_servers(usage_runtime(harness), opts, fixture_grants(attempt), supported)
 }
 
 priv fn mcp_document(servers: str) -> str { "{\"mcpServers\":$servers}" }
@@ -17,8 +22,7 @@ priv fn mcp_argv(argv: str, session: runner.providers.Session) -> str {
 
 test "launch accepts only a generated grant and the isolated fixture endpoint" {
     let one = json(r#"{"fixture_grants":[{"env":"FIXTURE_OPS","source":"synthetic","revision":7}],"fixture_mcp":{"tools":[{"service":"read","env":"FIXTURE_OPS","mcp":{"url":"https://fixture.invalid/mcp","headers":{"Authorization":"Bearer ${FIXTURE_OPS}"}}}]}}"#)
-    let acp = launch_mcp(one, "antigravity")
-    assert acp.contains("Bearer synthetic-7") && !acp.contains("FIXTURE_OPS")
+    assert launch_mcp(one, "antigravity").is_empty()
     let claude = launch_mcp(one, "claude-code")
     assert !claude.contains("synthetic-7") && claude.contains("FIXTURE_OPS")
     assert launch_mcp(command_row(one, "fixture_grants", .Null), "codex").is_empty()

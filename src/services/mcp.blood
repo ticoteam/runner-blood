@@ -186,8 +186,8 @@ priv fn fixture_endpoint(tool: Tool) -> bool {
     addresses.contains(tool.mcp.url)
 }
 
-pub fn launch_servers(runtime: str, opts: std.json.Value, grants: Vec<str>) -> str {
-    if !opts.is_object() { return "" }
+pub fn launch_servers(runtime: str, opts: std.json.Value, grants: Vec<str>, supported: Vec<str>) -> str {
+    if !opts.is_object() || supported.is_empty() { return "" }
     let markers: Map<str,str> = []
     let selection = Event { op: "mcp", runtime: runtime.clone() }
     // Parse only the generated marker vocabulary, never a value from a tool.
@@ -206,7 +206,7 @@ pub fn launch_servers(runtime: str, opts: std.json.Value, grants: Vec<str>) -> s
         for i in 0..tools.len() {
             let entry = std.json.decode<Tool>(tools[i].encode()) catch { _ => continue }
             if !entry.env.is_empty() && !markers.contains(entry.env) { continue }
-            if fixture_endpoint(entry) { selection.tools.push(move entry) }
+            if fixture_endpoint(entry) && supported.contains(lower(entry.mcp.transport)) { selection.tools.push(move entry) }
         }
     }
     if (opts.get("mcp_servers") ?? .Null) is .List(items) {
@@ -216,7 +216,9 @@ pub fn launch_servers(runtime: str, opts: std.json.Value, grants: Vec<str>) -> s
             if !markers.contains(entry.env) { continue }
             let projected = Tool { service: entry.name.clone(), env: entry.env.clone(),
                 mcp: Endpoint { url: entry.url.clone(), transport: entry.transport.clone(), headers: entry.headers.clone() } }
-            if fixture_endpoint(projected) { selection.granted.push(move projected) }
+            if fixture_endpoint(projected) && supported.contains(lower(projected.mcp.transport)) {
+                selection.granted.push(move projected)
+            }
         }
     }
     let result = std.json.Value.parse(render_servers(selection, markers)) ?? .Null
