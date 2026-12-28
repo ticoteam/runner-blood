@@ -24,6 +24,8 @@ def fake_pi():
 
     observe("spawn")
     clearing = None
+    delayed = None
+    mode = Path("stop-mode").read_text()
     for line in sys.stdin:
         frame = json.loads(line)
         kind = frame["type"]
@@ -31,10 +33,19 @@ def fake_pi():
             assert clearing is None
             observe("clear")
             clearing = time.monotonic()
+            if mode == "early":
+                delayed = frame["id"]
+                send(type="agent_settled")
+                continue
+            if mode == "ack":
+                send(type="response", id=frame["id"], command="clear_queue", success=True)
+                continue
             # The old prompt's reply must not finish the newer clear.
             send(type="response", command="prompt", id="1", success=True)
         elif kind == "abort":
-            assert clearing is not None and 1.8 <= time.monotonic() - clearing < 8
+            assert clearing is not None and mode != "early"
+            if mode == "timeout":
+                assert 1.8 <= time.monotonic() - clearing < 8
             observe("abort")
             send(type="agent_settled", aborted=True)
         else:
@@ -47,6 +58,11 @@ def fake_pi():
                     observe("missing-recovery-context")
                     raise AssertionError
                 observe("resume")
+                if delayed is not None:
+                    assert int(frame["id"]) > int(delayed)
+                    send(type="response", id=delayed, command="clear_queue", success=True)
+                    observe("late-clear")
+                    delayed = None
             else:
                 observe(text)
             send(type="response", command="prompt", id=frame["id"], success=True)
@@ -365,9 +381,10 @@ def managed_claude():
         print(f"PASS managed Claude read after TERM, grace {elapsed:.3f}s", flush=True)
 
 
-def managed_abort():
+def managed_abort(mode):
     integration.FAKE = Path(__file__)
     with integration.fixture(["first", "cancel", "resume"], "resume") as hub:
+        (hub.root / "stop-mode").write_text(mode)
         original = hub.handle
 
         def handle(path, data, key):
@@ -378,9 +395,14 @@ def managed_abort():
         hub.handle = handle
         integration.run(hub)
         stages = [line.split() for line in (hub.root / "pi-controls").read_text().splitlines()]
-        assert [s[0] for s in stages] == ["spawn", "first", "cancel", "clear", "abort", "spawn", "resume"], [
-            s[0] for s in stages]
-        assert len({s[1] for s in stages[:5]}) == 1 and stages[4][1] != stages[5][1]
+        tail = {"timeout": ["abort", "spawn", "resume"], "ack": ["abort", "resume"],
+                "early": ["resume", "late-clear"]}[mode]
+        labels = [s[0] for s in stages]
+        assert labels == ["spawn", "first", "cancel", "clear", *tail], labels
+        if mode == "timeout":
+            assert len({s[1] for s in stages[:5]}) == 1 and stages[4][1] != stages[5][1]
+        else:
+            assert len({s[1] for s in stages}) == 1
         assert hub.starts["a1"] == hub.starts["a2"] == hub.starts["a3"]
         assert [hub.completions[a]["outcome"] for a in ("a1", "a2", "a3")] == ["completed", "interrupted", "completed"]
 
@@ -391,6 +413,8 @@ claude_drain()
 pi()
 codex()
 managed_codex()
-managed_abort()
+for mode in ("timeout", "ack", "early"):
+    managed_abort(mode)
+    print("PASS Pi managed stop", mode, flush=True)
 managed_claude()
 print("PASS synthetic resident Claude, blocked interrupt, background drain, resumed Codex, Pi warm effort, strict controls and managed clear timeout")

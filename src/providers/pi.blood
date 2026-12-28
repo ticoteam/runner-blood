@@ -215,6 +215,7 @@ priv fn pi_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
             if s.pending == 0 || id != "${s.pending}" { return }
             if s.stage == "clear_queue" {
                 if !field(m, "command").is_empty() && field(m, "command") != "clear_queue" { return }
+                s.state.pi_delivery.cleared = flag(m, "success")
                 pi_stop_notice(mut s, mut b, m)
                 pi_abort(mut s, mut b)
                 return
@@ -256,6 +257,15 @@ priv fn pi_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
         "agent_end" | "agent_settled" => {
             if s.compacting || (kind == "agent_end" && s.mode != "legacy") { return }
             if s.state.pi_delivery.reprompt && !s.interrupted { return }
+            // Only a terminal notification from Pi can clear the stop.
+            // A delayed clear reply carries its own id. It must never send
+            // an abort after the next turn has started on this process.
+            if s.interrupted && kind == "agent_settled" && !s.state.steered &&
+                s.state.problem.is_empty() && s.state.running_tools.is_empty() &&
+                s.state.queue.is_empty() && s.state.pi_delivery.applied.is_empty() {
+                s.state.pi_delivery.stopped_cleanly = s.stage == "clear_queue" ||
+                    (s.stage == "abort" && s.state.pi_delivery.cleared)
+            }
             if !s.interrupted && !flag(m, "aborted") && !s.state.queue.is_empty() {
                 let next = std.text.join(s.state.queue, "\n\n")
                 s.state.queue.clear()
