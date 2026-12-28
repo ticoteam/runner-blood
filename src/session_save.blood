@@ -1,0 +1,31 @@
+namespace runner
+
+// The provider may send its canonical thread before finishing the reply.
+// A failed provisional save must not cut off a live provider or cause a
+// second launch. The final save retries with its confirmed identity.
+priv fn stage_session(db: runner.storage.Db, mut t: Turn, thread: str)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    if (try db.save_session(t.bot, t.conversation, t.provider.harness, thread)) is .Err(_) {
+        t.session_unsaved = true
+        return
+    }
+    t.session_unsaved = false
+    mark_acp(db, t, true)?
+}
+
+priv fn finish_session(db: runner.storage.Db, mut t: Turn)
+    needs { runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let thread = t.provider.session_id.clone()
+    if t.outcome == "completed" {
+        if (try db.save_session(t.bot, t.conversation, t.provider.harness, thread)) is .Err(_) {
+            t.session_unsaved = true
+            let note = r#"{"kind":"diagnostic","text":"Completed turn kept. The runner could not save the local session. Check the runner state before continuing."}"#
+            record_events(db, mut t, [note], now_us())?
+            return
+        }
+    } else {
+        db.save_session(t.bot, t.conversation, t.provider.harness, thread)?
+    }
+    t.session_unsaved = false
+    mark_acp(db, t, false)?
+}

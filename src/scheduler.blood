@@ -218,8 +218,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
         if t.lease.stopped { t.outcome = "interrupted" }
         let burst = bridge_settle(mut bridge, mut t)
         if !t.lease.lost && !t.continuation_lost && t.voice.call.is_empty() && !ephemeral(t.attempt) && t.provider.confirmed && !t.provider.session_id.is_empty() {
-            db.save_session(t.bot, t.conversation, t.provider.harness, t.provider.session_id)?
-            mark_acp(db, t, false)?
+            finish_session(db, mut t)?
         }
         if t.drain_capped && !t.yielded {
             // Wire diagnostic from runner-rs/src/drain.rs at c4cf6bd113.

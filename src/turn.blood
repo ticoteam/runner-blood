@@ -4,6 +4,7 @@ priv struct Turn {
     reporting: Reporting = Reporting {}
     claimed_wall: f64 = 0.0
     start_body: str = ""
+    session_unsaved: bool = false
     continuation_lost: bool = false
     refused_thread: str = ""
     followups: Map<str, str> = []
@@ -164,8 +165,7 @@ priv fn record_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: 
         if kind == "thread_confirmed" {
             let thread = empty_or(t.provider.session_id, t.provider.thread_id)
             if !t.lease.lost && !ephemeral(t.attempt) && !thread.is_empty() && !t.conversation.is_empty() {
-                db.save_session(t.bot, t.conversation, t.provider.harness, thread)?
-                mark_acp(db, t, true)?
+                stage_session(db, mut t, thread)?
             }
             continue
         }
