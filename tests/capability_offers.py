@@ -50,7 +50,7 @@ LOGIN = {"model_sign_out_v1", "model_remove_v1", "model_connect_v1"}
 
 def exercise(reference, contract, case):
     base, (screen, browser, usage, logins, plain, burst) = pinned(reference)
-    capable = case in ("all", "acp")
+    capable = case in ("all", "acp", "plans")
     login = case == "mixed" or capable
     with fixture([], "stream-events") as hub:
         path = hub.root / "runner.json"
@@ -59,7 +59,8 @@ def exercise(reference, contract, case):
             "plain_probe": capable, "browser": {"chrome": capable}})
         if capable:
             cfg["synthetic"]["account_offers"] = {"logins": {}, "refreshes": {}}
-        if case == "acp":
+        if case in ("acp", "plans"):
+            cfg["synthetic"]["account_offers"]["turn_homes"] = case == "plans"
             cfg["synthetic"]["installed"] = {"antigravity": True}
             cfg["synthetic"]["account_offers"]["logins"]["probe"] = {"accepted": True, "acp_check": True}
         path.write_text(json.dumps(cfg))
@@ -116,8 +117,10 @@ def exercise(reference, contract, case):
                     expected.append(burst)
             missing, extra = set(expected) - set(observed), set(observed) - set(expected)
             gated = WITHHELD if capable else WITHHELD | LOGIN | {usage}
-            if case == "acp":
+            if case in ("acp", "plans"):
                 gated = gated - {"antigravity_acp_v1"}
+            if case == "plans":
+                gated = gated - {"antigravity_plan_v1"}
             assert missing == gated and not extra
             expected = [name for name in expected if name not in gated]
             print(case, index + 1, "offers", len(observed), "missing", sorted(missing), "extra", sorted(extra),
@@ -129,5 +132,5 @@ def exercise(reference, contract, case):
 if __name__ == "__main__":
     reference = sys.argv[2]
     contract = Contract(reference)
-    result = {case: exercise(reference, contract, case) for case in ("default", "mixed", "all", "acp")}
+    result = {case: exercise(reference, contract, case) for case in ("default", "mixed", "all", "acp", "plans")}
     print("PASS observed capability arrays", json.dumps(result, separators=(",", ":")), flush=True)

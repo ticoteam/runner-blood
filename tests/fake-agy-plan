@@ -1,0 +1,105 @@
+#!/usr/bin/python3
+"""Offline ACP protocol peer. Plan state is an integer and a turn counter."""
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+
+
+assert os.environ["TICO_SYNTHETIC"] == "1" and os.environ["HOME"] == "."
+probe = os.getenv("TICO_SYNTHETIC_ACP_CHECK") == "1"
+root = Path.cwd().parent if probe else Path.cwd()
+assert (root / ".synthetic").is_file()
+host = sys.argv[1]
+home = os.getenv("TICO_FIXTURE_HOME")
+store = os.getenv("TICO_SYNTHETIC_CONVERSATIONS")
+revision = 0
+count = 0
+assert not any(name.startswith(("GOOGLE_", "GCLOUD_", "CLOUDSDK_")) for name in os.environ)
+assert not {"AGY_ADC_AUTH", "AGY_UNIFIED_LOGIN", "GEMINI_API_KEY"} & os.environ.keys()
+
+
+def send(**fields):
+    print(json.dumps(fields), flush=True)
+
+
+def observe(action):
+    with (root / "agy-stages").open("a") as log:
+        print(action, os.getpid(), revision, count, file=log)
+
+
+def require_home():
+    folder = Path(home)
+    assert folder.is_absolute() and folder.parent == root / "subscription-fixture"
+    assert not folder.is_symlink() and stat.S_IMODE(folder.stat().st_mode) == 0o700
+    assert [p.name for p in folder.iterdir()] == ["revision.json"]
+    marker = (folder / "revision.json").read_text()
+    assert marker.isdecimal() and int(marker) > 0 and folder.name.endswith("-" + marker)
+    return int(marker)
+
+
+if host == "pi":
+    assert not home and not store and "GEMINI_HOME" not in os.environ
+    observe("pi")
+    for raw in sys.stdin:
+        row = json.loads(raw)
+        assert row["type"] == "prompt"
+        send(type="response", command="prompt", id=row["id"], success=True)
+        send(type="message_end", message=dict(role="assistant", content=[], stopReason="error",
+                                             errorMessage="429 Rate limit exceeded"))
+        send(type="agent_settled")
+    raise SystemExit
+
+assert sys.argv[1:] == ["antigravity", "acp", "--gemini-dir", home or ".", "--app-data-dir", "antigravity-cli"]
+if home or probe:
+    assert os.environ["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
+    assert os.environ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == os.environ["AGY_ACP_FORCE_FILE_STORAGE"] == "1"
+if home:
+    revision = require_home()
+    assert not probe and os.environ["GEMINI_HOME"] == home
+    assert os.environ["SSH_CONNECTION"] == "127.0.0.1 0 127.0.0.1 0"
+    folder = Path(store)
+    assert folder == root / "subscription-fixture" / ("conversation-" + os.environ["HUB_BOT"])
+    assert not folder.is_symlink() and stat.S_IMODE(folder.stat().st_mode) == 0o700
+    thread = "00000000-0000-4000-8000-000000000001"
+    history = folder / thread
+else:
+    assert not store and "GEMINI_HOME" not in os.environ
+    thread = "00000000-0000-4000-8000-000000000002"
+observe("probe" if probe else "spawn")
+for raw in sys.stdin:
+    row = json.loads(raw)
+    method, params = row["method"], row["params"]
+    if method == "initialize":
+        result = dict(agentInfo=dict(version="1.5.16"), agentCapabilities=dict(sessionCapabilities=dict(resume={})))
+    elif method == "authenticate":
+        assert params == {"methodId": "oauth-personal"}
+        result = {}
+    elif method in ("session/new", "session/resume"):
+        if method == "session/resume":
+            assert home and params["sessionId"] == thread and not history.is_symlink()
+            count = int(history.read_text())
+            assert count > 0
+        elif home:
+            assert not history.exists()
+        result = dict(sessionId=thread, configOptions=[
+            dict(id="model", currentValue="gemini-4-neon", options=[dict(value="gemini-4-neon")]),
+            dict(id="thinking_level", category="thought_level", currentValue="high")])
+        observe("checked" if probe else method)
+    elif method == "session/prompt":
+        assert not probe and params["sessionId"] == thread
+        if home:
+            assert revision == require_home()
+        count += 1
+        if home:
+            history.write_text(str(count))
+        observe("prompt")
+        answer = "synthetic reply " + str(count)
+        update = dict(sessionUpdate="agent_message_chunk", messageId=f"m-{count}",
+                      content=dict(type="text", text=answer))
+        send(jsonrpc="2.0", method="session/update", params=dict(sessionId=thread, update=update))
+        result = dict(stopReason="end_turn", usage=dict(inputTokens=8, outputTokens=2))
+    else:
+        raise AssertionError("unexpected synthetic ACP method")
+    send(jsonrpc="2.0", id=row["id"], result=result)
