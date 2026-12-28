@@ -129,6 +129,8 @@ def held_boundary(case):
     with integration.fixture(["Question 0", "Question 1"], mode="resume") as hub:
         root = hub.root
         (root / "codex-case").write_text(case)
+        settings = root / "runner.json"
+        settings.write_text(json.dumps({**json.loads(settings.read_text()), "synthetic": {"follow": True}}))
         reset = int(time.time()) + 3600
         (root / "reset").write_text(str(reset))
         config = dict(runtime="codex", harness="codex", model="gpt-5.5",

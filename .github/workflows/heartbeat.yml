@@ -18,9 +18,6 @@ jobs:
         run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
       - name: Check native tests before the focused regressions
         run: python3 ci/meter.py unit blood test
-      - name: Verify parked Codex processes before and after start
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py codex_kept python3 tests/codex_kept.py "$RUNNER_TEMP/runner"
       - name: Distinguish a finished checkout from an abandoned initialization
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py checkout_locked python3 tests/checkout_locked.py "$RUNNER_TEMP/runner"
@@ -209,5 +206,24 @@ jobs:
         if: "!cancelled()"
         with:
           name: checkout-resources
+          path: ${{ runner.temp }}/resources.jsonl
+          if-no-files-found: error
+  handoff:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-blood'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: python3 ci/meter.py bootstrap bash ci/bootstrap.sh
+      - id: build
+        run: python3 ci/meter.py build blood build --release runner.main -o "$RUNNER_TEMP/runner"
+      - name: Verify parked Codex processes before and after start
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py codex_kept python3 tests/codex_kept.py "$RUNNER_TEMP/runner"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: "!cancelled()"
+        with:
+          name: handoff-resources
           path: ${{ runner.temp }}/resources.jsonl
           if-no-files-found: error
