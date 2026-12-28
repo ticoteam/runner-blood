@@ -53,6 +53,9 @@ def run():
         db.execute("INSERT INTO import_cursors VALUES('granola', 'python-page')")
         db.execute("INSERT INTO imports VALUES('granola','call-1','done','python-meeting')")
         db.execute("INSERT INTO close_transcript_pending VALUES('call','py','2026-01-05','2026-01-06')")
+        db.execute("INSERT INTO inputs VALUES('old-0','first','accepted')")
+        db.execute("INSERT INTO events VALUES('old-0',1,'delta',?)",
+                   (json.dumps({"text": "x" * 1_048_576}),))
         db.commit()
         # Keep the Python reader open across recovery and verify a refreshed snapshot.
         resumed = invoke()
@@ -70,7 +73,12 @@ def run():
         assert list(received.values()) == [
             {"seq": i + 1, "kind": "delta", "payload": {"text": i}} for i in range(150)
         ]
+        before = db.execute("PRAGMA page_count").fetchone()[0]
+        assert db.execute("PRAGMA freelist_count").fetchone()[0] > before // 2
+        assert db.execute("SELECT count(*) FROM events WHERE attempt_id='old-0'").fetchone() == (0,)
         assert invoke() == {"events": []}
+        assert db.execute("PRAGMA page_count").fetchone()[0] < before // 2
+        assert db.execute("PRAGMA freelist_count").fetchone() == (0,)
         assert db.execute("SELECT * FROM import_cursors ORDER BY source").fetchall() == [
             ("granola", "python-page"), ("zoom", "page-2")]
         assert db.execute("SELECT * FROM imports ORDER BY source").fetchall() == [

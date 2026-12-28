@@ -70,7 +70,7 @@ priv fn report(login: Login, flags: std.json.Value, now: u64, state: str, refuse
     if login.windows.weekly is .Some(w) { out.push("weekly", report_window(w, flags)) }
     if login.windows.five is .Some(w) { out.push("five_hour", report_window(w, flags)) }
     if yes(flags, "models") {
-        if login.windows.model is .Some(w) { out.push("model", report_window(w, flags)) }
+        if login.windows.model is .Some(w) { out.push("model_weekly", report_window(w, flags)) }
     }
     out.push("limits_reset", stamp(latest_reset(login.windows, now)))
     out.finish()
@@ -119,10 +119,19 @@ priv fn change(mut login: Login, runtime: str, event: std.json.Value, now: u64) 
     }
     if op == "usage" {
         if !remember(mut login.windows, event, now) { return "invalid" }
+        let plan = text(event, "plan_type")
+        if safe_label(plan) { login.identity.plan = plan }
         return "ok"
     }
     if op == "refresh" {
-        if runtime == "codex" { return codex(mut login.windows, reply, now) }
+        if runtime == "codex" {
+            let state = codex(mut login.windows, reply, now)
+            let grouped = get(reply, "rateLimitsByLimitId")
+            let bucket = if grouped.is_object() { get(grouped, "codex") } else { get(reply, "rateLimits") }
+            let plan = text(bucket, "planType")
+            if state == "succeeded" && safe_label(plan) { login.identity.plan = plan }
+            return state
+        }
         if runtime == "claude" { return claude(mut login.windows, reply, now) }
         if runtime == "agy" {
             if login.last_refresh != 0 && now < login.last_refresh + 600 { return "throttled" }

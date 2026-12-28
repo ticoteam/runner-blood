@@ -41,7 +41,14 @@ class API(BaseHTTPRequestHandler):
                 self.end_headers()
                 hub.stream(self.path, self.wfile)
             else:
-                self.send_error(404)
+                # The runner drops an unsupported event stream at the headers.
+                # A generated HTML error body races its disconnect.
+                try:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                except (ConnectionResetError, BrokenPipeError):
+                    pass
             return
         status, body = hub.handle(self.path[8:], data, key)
         self.send_response(status)

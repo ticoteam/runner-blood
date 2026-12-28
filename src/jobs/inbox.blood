@@ -1,0 +1,188 @@
+namespace runner
+
+// A single asynchronous drain per runner. A wake during a drain is one new
+// budget, even when the wake arrives while the previous receipt is in flight.
+priv struct Rewrite {
+    busy: bool = false
+    again: bool = false
+    count: u64 = 0
+    began: u64 = 0
+    child: i32 = 0
+    child_at: u64 = 0
+    folder: bool = false
+    flight: Flight = Flight {}
+    action: str = ""
+    id: str = ""
+    runtime: str = ""
+    model: str = ""
+}
+
+priv fn rewrite_effort(model: str) -> bool {
+    model == "claude-sonnet-5-6" || model == "claude-haiku-5-5"
+}
+
+priv fn rewrite_model(runtime: str, model: str) -> bool {
+    if model.len() > 128 || !identifier(model) { return false }
+    if runtime == "claude" { return model.starts_with("claude-") }
+    if runtime == "antigravity" { return model.starts_with("gemini-") && !model.contains("orchestrator") }
+    if runtime != "codex" { return false }
+    model.starts_with("gpt-") || model.starts_with("codex-") || model.starts_with("o1-") ||
+        model.starts_with("o3-") || model.starts_with("o4-")
+}
+
+priv fn rewrite_fixture(sub: std.json.Value, runtime: str) -> bool {
+    // These are fixture markers only. Never write a subscription to disk or
+    // pass a credential to the subprocess.
+    if !(field(sub, "billing") is .Null) && string(sub, "billing") != "subscription" { return false }
+    let kind = string(sub, "kind")
+    let file = string(sub, "file")
+    let env = string(sub, "env")
+    let home = string(sub, "home_env")
+    let value = string(sub, "value")
+    if runtime == "claude" && kind == "claude_token" {
+        return value == "synthetic" && env == "CLAUDE_CODE_OAUTH_TOKEN" && file.is_empty() && home.is_empty()
+    }
+    if !env.is_empty() { return false }
+    let stub = json(value)
+    if runtime == "claude" && kind == "claude_login" {
+        let oauth = field(stub, "claudeAiOauth")
+        return file == ".credentials.json" && home == "CLAUDE_CONFIG_DIR" &&
+            string(oauth, "accessToken") == "synthetic" && (field(oauth, "refreshToken") is .Null)
+    }
+    if !home.is_empty() { return false }
+    if runtime == "codex" && kind == "codex_login" {
+        let tokens = field(stub, "tokens")
+        return file == "auth.json" && string(stub, "auth_mode") == "chatgptAuthTokens" &&
+            (field(stub, "OPENAI_API_KEY") is .Null) && (field(tokens, "refresh_token") is .Null) &&
+            string(tokens, "access_token") == "synthetic" && string(tokens, "account_id") == "fixture"
+    }
+    runtime == "antigravity" && kind == "antigravity_login" && file == "antigravity-cli/antigravity-oauth-token" &&
+        string(field(stub, "token"), "access_token") == "synthetic"
+}
+
+priv fn rewrite_content(text: str, limit: u64) -> bool {
+    if text.len() > limit || text.trim().is_empty() { return false }
+    let bytes: [u8] = text
+    for c in bytes { if c == 0 { return false } }
+    true
+}
+
+priv fn rewrite_start(mut w: Rewrite, job: std.json.Value, now: u64) -> bool needs { JobProcess, std.sys.Fs } {
+    let sub = field(job, "subscription")
+    w.runtime = string(sub, "runtime")
+    w.model = string(job, "model")
+    if !rewrite_model(w.runtime, w.model) || !rewrite_fixture(sub, w.runtime) { return false }
+    let source = string(job, "source")
+    if !rewrite_content(string(job, "system"), 65536) || !rewrite_content(source, 262144) ||
+        !json(source).is_object() { return false }
+    if !job_dir("jobs") || (std.sys.Fs.exists("jobs/inbox") ?? true) { return false }
+    if !job_folder("inbox") { return false }
+    w.folder = true
+    let instructions = string(job, "system")
+    let request = rewrite_input(w.runtime, w.model, instructions, source)
+    std.sys.write_text("jobs/inbox/work/source.json", request) catch { _ => return false }
+    let mode: i32 = if w.runtime == "codex" { 9 } else if w.runtime == "antigravity" { 10 }
+        else if rewrite_effort(w.model) { 8 } else { 7 }
+    w.child = JobProcess.rewrite(mode, w.model, instructions)
+    w.child_at = now
+    w.child > 0
+}
+
+priv fn rewrite_result(w: Rewrite) -> str needs { std.sys.Fs } {
+    let raw = job_text("jobs/inbox/tmp/output.log")
+    if raw.len() > 262144 { return "null" }
+    let value = json(raw)
+    let answer = ""
+    if w.runtime == "claude" {
+        if string(value, "type") != "result" || string(value, "subtype") != "success" { return "null" }
+        if !(field(value, "api_error_status") is .Null) { return "null" }
+        if !(field(value, "is_error") is .Null) && !(field(value, "is_error") is .Bool(false)) { return "null" }
+        let errors = field(value, "errors")
+        if !(errors is .Null) && (!(errors is .List) || !rows(errors).is_empty()) { return "null" }
+        let reason = string(value, "terminal_reason")
+        if !reason.is_empty() && reason != "completed" && reason != "end_turn" { return "null" }
+        answer = string(value, "result")
+    } else {
+        answer = rewrite_rpc(raw, w.runtime, w.model)
+    }
+    if !rewrite_content(answer, 4096) { return "null" }
+    std.json.encode(answer)
+}
+
+priv fn rewrite_cleanup(mut w: Rewrite) needs { JobProcess, std.sys.Fs } {
+    if w.child > 0 { let _ = JobProcess.poll(w.child, 1); w.child = 0 }
+    if w.folder {
+        std.sys.Fs.remove_tree("jobs/inbox") catch { _ => return }
+        w.folder = false
+    }
+}
+
+priv fn rewrite_close(mut w: Rewrite) needs { Local, JobProcess, std.sys.Fs } {
+    abandon(mut w.flight)
+    rewrite_cleanup(mut w)
+    w.busy = false
+}
+
+priv fn rewrite_send(mut w: Rewrite, port: u64, action: str, body: str) needs { Local } {
+    w.action = action.clone()
+    let path = if action == "poll" { "runner-claude-logins" } else { "runner-inbox-rewrites/$action" }
+    w.flight.handle = Local.submit(port, path, body, "")
+    if w.flight.handle is .None { w.busy = false }
+}
+
+priv fn rewrite_complete(mut w: Rewrite, port: u64, result: str) needs { Local, JobProcess, std.sys.Fs } {
+    rewrite_cleanup(mut w)
+    let id = std.json.encode(w.id)
+    rewrite_send(mut w, port, "complete", "{\"id\":$id,\"result\":$result}")
+}
+
+priv fn rewrite_tick(mut w: Rewrite, port: u64, event: std.json.Value, now: u64, closing: bool)
+    needs { Local, JobProcess, std.sys.Fs } {
+    if !closing && flag(event, "inbox_rewrites") { w.again = true }
+    if closing { w.again = false }
+    if !w.busy {
+        if closing || (!w.again && !flag(event, "fixture_poll_inbox")) { return }
+        w.busy = true
+        w.count = 0
+        w.began = now
+        if !w.again { rewrite_send(mut w, port, "poll", ""); return }
+        w.again = false
+        rewrite_send(mut w, port, "claim", "{}")
+        return
+    }
+    if w.child > 0 {
+        let code = JobProcess.poll(w.child, 0)
+        if code == -1000 && job_elapsed(now, w.child_at) < 25000 { return }
+        if code != -1000 { w.child = 0 }
+        let result = if code == 0 { rewrite_result(w) } else { "null" }
+        rewrite_complete(mut w, port, result)
+        return
+    }
+    let .Some(handle) = w.flight.handle else { w.busy = false; return }
+    let buf = std.bytes.Bytes.zeroed(524288)
+    let packed = Local.progress(handle, mut buf.slice_mut(0, 524288))
+    if packed == std.u64.MAX { return }
+    abandon(mut w.flight)
+    let answer = decode_reply(packed, buf)
+    if !success(answer) { w.busy = false; return }
+    if w.action == "claim" {
+        let job = field(answer.body, "job")
+        let id = string(job, "id")
+        if id.is_empty() || id.len() > 256 { w.busy = false; return }
+        w.id = id.clone()
+        w.count += 1
+        if closing || !rewrite_start(mut w, job, now) { rewrite_complete(mut w, port, "null") }
+        return
+    }
+    if closing || (w.action == "poll" && !flag(answer.body, "inbox_rewrites")) ||
+        w.count >= 24 || job_elapsed(now, w.began) >= 80000 {
+        w.busy = false
+        return
+    }
+    rewrite_send(mut w, port, "claim", "{}")
+}
+
+test "only the two supported Claude rewrite models request low effort" {
+    assert rewrite_effort("claude-sonnet-5-6") && rewrite_effort("claude-haiku-5-5")
+    assert !rewrite_effort("claude-opus-5") && !rewrite_effort("claude-sonnet-5-6-exp")
+}

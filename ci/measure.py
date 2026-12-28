@@ -8,6 +8,8 @@ import subprocess
 import sys
 import time
 
+from meter import measure
+
 if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or os.environ.get("RUNNER_ARCH") != "X64":
     sys.exit("Use the study workflow on ubuntu-24.04 x64")
 
@@ -28,7 +30,8 @@ def record(**fields):
 
 def timed(phase, args, *, env=None, cwd=ROOT, sample="shared", data=None):
     start = time.monotonic_ns()
-    proc = subprocess.run(args, cwd=cwd, env=env, capture_output=True, input=data)
+    proc, _ = measure(phase, args, sample=sample, log=RESULTS / "resources.jsonl",
+                      cwd=cwd, env=env, capture_output=True, input=data)
     elapsed = (time.monotonic_ns() - start) / 1e9
     record(sample=sample, phase=phase, seconds=elapsed, code=proc.returncode)
     if proc.returncode:

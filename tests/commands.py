@@ -1,5 +1,6 @@
 """Exercise the public CLI entirely in temporary synthetic state."""
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import stat
@@ -61,6 +62,35 @@ def main(binary):
         assert "Synthetic login ready" in run("profile", "login", "test-1", "codex")
         run("profile", "login", "other", "codex", expected=2)
         run("profile", "login", "test-1", "pi", expected=2)
+        run("profile", "assign", "test-1", expected=2)
+        run("profile", "remove", "test-1", expected=2)
+        obj("profile", "add", "server")
+        obj("profile", "add", "--share-operator", "unused")
+        update(bot_profiles={"ops": "other", "demo": "unused"})
+        local = dict(bot="ops", config=dict(runtime="codex"))
+        assigned = dict(local, profile="server")
+        for current in (False, True, False):
+            fixture(computer_logins=current, assignment=dict(assigned, computer_logins_v1=current))
+            row = obj("profile", "select")
+            name = "test-1" if current else "server"
+            assert row["name"] == name and row["environment"] == {"CODEX_HOME": f"profiles/{name}/codex"}
+            binding = json.dumps([f"profiles/{name}", False]).encode()
+            assert row["binding"] == hashlib.sha256(binding).hexdigest()
+        fixture(computer_logins=True, assignment=local)
+        assert obj("profile", "select")["environment"] == {}
+        fixture(assignment=dict(assigned, config=dict(runtime="claude")))
+        assert obj("profile", "select")["environment"] == {"HOME": "profiles/server/claude"}
+        fixture(assignment=dict(assigned, profile="gone"))
+        assert obj("profile", "select") is None
+        assert obj("profile", "remove", "unused") == {"removed": True}
+        assert obj("profile", "remove", "server") == {"removed": True}
+        assert not (root / "profiles/server").exists() and not (root / "profiles/unused").exists()
+        assert json.loads(config.read_text())["bot_profiles"] == {"ops": "other"}
+        registered = json.loads(config.read_text())["profiles"]
+        registered["foreign"] = {"dir": "profiles/test-1"}
+        update(profiles=registered)
+        assert obj("profile", "remove", "foreign") == {"removed": False}
+        assert folder.is_dir() and "foreign" not in obj("profile", "list")["profiles"]
         (root / "profiles/unsafe").symlink_to(folder)
         run("profile", "add", "unsafe", expected=2)
         fixture(logins={"antigravity": {"state": "starting", "elapsed_s": 30},

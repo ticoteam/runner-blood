@@ -90,7 +90,11 @@ priv fn candidates(config: std.json.Value, assignments: std.json.Value) -> std.j
             let harness = runner.catalog.resolve(cfg)
             let item = entry.clone()
             if yes(entry, "repository_missing") { item = replace(item, "repository_present", .Bool(false)) }
-            let account = runner.accounts.status(states, runtime, text(entry, "profile"), bot)
+            let profile = selected_name(config, entry, yes(fixture, "computer_logins"))
+            let account = runner.accounts.status(states, runtime, profile, bot)
+            if account.is_empty() && profile == text(config, "default_profile") {
+                account = runner.accounts.status(states, runtime, "", bot)
+            }
             if !field(entry, "probe").is_object() {
                 let found = yes(installed, harness) || yes(installed, runtime)
                 let state = if account.is_empty() { login_status(runtime, config) } else { account.clone() }

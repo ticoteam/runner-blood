@@ -14,103 +14,105 @@ jobs:
         with:
           persist-credentials: false
       - name: Verify compiler and dependencies
-        run: bash ci/bootstrap.sh
+        run: python3 ci/meter.py bootstrap bash ci/bootstrap.sh
       - name: Check
-        run: blood check
+        run: python3 ci/meter.py check blood check
       - name: Debug build
         id: build
-        run: blood build --dev runner.main -o "$RUNNER_TEMP/runner"
+        run: python3 ci/meter.py debug blood build --dev runner.main -o "$RUNNER_TEMP/runner"
       - name: Unit tests
         id: unit
-        run: blood test
+        run: python3 ci/meter.py unit blood test
       - name: Identify binary
-        run: env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$RUNNER_TEMP/runner" --version
+        run: python3 ci/meter.py startup env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$RUNNER_TEMP/runner" --version
+      - name: Idle runner resource sample
+        run: python3 ci/idle.py "$RUNNER_TEMP/runner"
       - name: SQLite compatibility
         id: storage
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 tests/storage.py "$RUNNER_TEMP/runner"
+        run: python3 ci/meter.py storage python3 tests/storage.py "$RUNNER_TEMP/runner"
       - name: EveryState models, traces and broken controls
         id: models
         if: '!cancelled() && steps.build.outcome == ''success'''
-        run: python3 verification/check.py "$RUNNER_TEMP/runner"
+        run: python3 ci/meter.py models python3 verification/check.py "$RUNNER_TEMP/runner"
       - name: Lifecycle scenarios
         id: lifecycle
         if: '!cancelled() && steps.build.outcome == ''success'''
-        run: python3 tests/lifecycle.py "$RUNNER_TEMP/runner"
+        run: python3 ci/meter.py lifecycle python3 tests/lifecycle.py "$RUNNER_TEMP/runner"
       - name: Local Git and worktree scenarios
         id: worktrees
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 tests/worktrees.py "$RUNNER_TEMP/runner"
+        run: python3 ci/meter.py worktrees python3 tests/worktrees.py "$RUNNER_TEMP/runner"
       - name: Provider replay
         id: providers
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 tests/providers/replay.py "$RUNNER_TEMP/runner"
+        run: python3 ci/meter.py providers python3 tests/providers/replay.py "$RUNNER_TEMP/runner"
       - name: Loopback integration
         id: integration
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 tests/integration.py "$RUNNER_TEMP/runner"
+        run: python3 ci/meter.py integration python3 tests/integration.py "$RUNNER_TEMP/runner"
       - name: Provider process reuse and restart
         id: process
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 tests/providers/process.py "$RUNNER_TEMP/runner"
+        run: python3 ci/meter.py process python3 tests/providers/process.py "$RUNNER_TEMP/runner"
       - name: Manifest and prompt
         id: catalog
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 tests/catalog.py "$RUNNER_TEMP/runner"
+        run: python3 ci/meter.py catalog python3 tests/catalog.py "$RUNNER_TEMP/runner"
       - name: Registration and profile fixtures
         id: commands
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 tests/commands.py "$RUNNER_TEMP/runner"
+        run: python3 ci/meter.py commands python3 tests/commands.py "$RUNNER_TEMP/runner"
       - name: Compute and side jobs
         id: jobs
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 tests/jobs.py "$RUNNER_TEMP/runner"
+        run: python3 ci/meter.py jobs python3 tests/jobs.py "$RUNNER_TEMP/runner"
       - name: Fallback admission
         id: fallback
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 tests/providers/fallback.py "$RUNNER_TEMP/runner"
+        run: python3 ci/meter.py fallback python3 tests/providers/fallback.py "$RUNNER_TEMP/runner"
       - name: Simulated optional integrations
         id: services
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 tests/services.py "$RUNNER_TEMP/runner"
+        run: python3 ci/meter.py services python3 tests/services.py "$RUNNER_TEMP/runner"
       - name: Publication, cleanup and diagnostics
         id: maintenance
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 tests/maintenance.py "$RUNNER_TEMP/runner"
+        run: python3 ci/meter.py maintenance python3 tests/maintenance.py "$RUNNER_TEMP/runner"
       - name: Synthetic account windows
         id: accounts
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 tests/accounts.py "$RUNNER_TEMP/runner"
+        run: python3 ci/meter.py accounts python3 tests/accounts.py "$RUNNER_TEMP/runner"
       - name: Process and file isolation
         id: isolation
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 tests/isolation.py "$RUNNER_TEMP/runner"
+        run: python3 ci/meter.py isolation python3 tests/isolation.py "$RUNNER_TEMP/runner"
       - name: Synthetic voice call interruption
         id: voice
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 tests/providers/voice.py "$RUNNER_TEMP/runner"
+        run: python3 ci/meter.py voice python3 tests/providers/voice.py "$RUNNER_TEMP/runner"
       - name: Checkout and service lifecycle, update and burst drain
         id: bridge
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 tests/bridge.py "$RUNNER_TEMP/runner"
+        run: python3 ci/meter.py bridge python3 tests/bridge.py "$RUNNER_TEMP/runner"
       - name: Claim and admission recovery
         id: admission
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 tests/admission.py "$RUNNER_TEMP/runner"
+        run: python3 ci/meter.py admission python3 tests/admission.py "$RUNNER_TEMP/runner"
       - name: Company skill staging, receipts and isolation
         id: skills
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 tests/providers/skills.py "$RUNNER_TEMP/runner"
+        run: python3 ci/meter.py skills python3 tests/providers/skills.py "$RUNNER_TEMP/runner"
       - name: Verify stream workload shape
         id: benchmark
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 tests/storage_benchmark.py "$RUNNER_TEMP/runner" --turns 1 --modes simulated accelerated --rounds 1
+        run: python3 ci/meter.py benchmark python3 tests/storage_benchmark.py "$RUNNER_TEMP/runner" --turns 1 --modes simulated accelerated --rounds 1
       - name: Map reference contracts and test declarations
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: |
           git init -q --bare "$RUNNER_TEMP/reference"
           git -C "$RUNNER_TEMP/reference" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git c4cf6bd11319fd042c6d2156ad8bdc991ba35327
-          python3 tests/storage_inventory.py "$RUNNER_TEMP/reference" --out "$RUNNER_TEMP/evidence" \
+          python3 ci/meter.py inventory python3 tests/storage_inventory.py "$RUNNER_TEMP/reference" --out "$RUNNER_TEMP/evidence" \
             --unit '${{ steps.unit.outcome }}' --storage '${{ steps.storage.outcome }}' \
             --models '${{ steps.models.outcome }}' --providers '${{ steps.providers.outcome }}' \
             --lifecycle '${{ steps.lifecycle.outcome }}' --worktrees '${{ steps.worktrees.outcome }}' \
@@ -121,4 +123,10 @@ jobs:
         with:
           name: evidence
           path: ${{ runner.temp }}/evidence/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: "!cancelled()"
+        with:
+          name: resources
+          path: ${{ runner.temp }}/resources.jsonl
           if-no-files-found: error

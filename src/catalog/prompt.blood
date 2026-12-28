@@ -128,8 +128,7 @@ priv fn render(attempt: std.json.Value, held: Held) -> str {
     let task = child(attempt, "task")
     let routine = child(attempt, "routine")
     if body == "/compact" || body == "/review" || body.starts_with("/review ") { return body }
-    if conversation.is_null() && task.is_null() && routine.is_null() && child(attempt, "history").is_null() &&
-        child(attempt, "make_page").is_null() && !held.interruption && !yes(attempt, "_side_ran") &&
+    if !has_context(attempt) && !held.interruption && !yes(attempt, "_side_ran") &&
         !yes(attempt, "_replaced") && text(attempt, "run_header").is_empty() { return body }
     let current = snapshot(attempt)
     let retained = held.room && held.standing == current.standing
@@ -155,11 +154,18 @@ priv fn render(attempt: std.json.Value, held: Held) -> str {
     let lines: Vec<str> = []
     if page.is_object() {
         lines.push("You are $bot, making a page for $company in $app. Work in the temporary page directory only. Use the requester's rights and publish a single script-free HTML page through the hub.")
+        let task_id = text(page, "id")
+        lines.push("Read referenced content with tico file read ID or tico meeting read ID. Submit one file using tico page publish FILE --task $task_id.")
         labels(mut lines, "Page task", page)
     } else {
         if retained { lines.push("Your role and standing instructions remain unchanged.") }
         else { lines.push("You are $bot, an AI teammate at $company, working in $app.") }
         if !retained && resolve(cfg) == "antigravity" { lines.push("Read AGENTS.md before acting.") }
+        if !retained && yes(attempt, "cloud_machine") {
+            lines.push("This dedicated Linux cloud machine supports apt-get. Before large builds inspect available memory and disk with free -h and df -h.")
+            if yes(attempt, "systemd") { lines.push("Use systemd-run --user for authorized work that must outlive a command.") }
+        }
+        if !retained && yes(cfg, "stateless") { lines.push("This role keeps no persistent memory.") }
         if !retained && setup {
             lines.push("Onboarding is still in progress. Learn about the company, goals and role in that order. Ask one question at a time. Do not take work, run routines or send messages to others.")
         }
@@ -169,7 +175,12 @@ priv fn render(attempt: std.json.Value, held: Held) -> str {
         if authorized {
             lines.push("You are privately assisting $owner. Keep this person's messages and preferences out of shared files. Respect their existing rights. Only that person can approve a preview.")
         }
+        if human && !setup && !assistant && !visible(task) && !text(msg, "id").is_empty() {
+            let source = text(msg, "id")
+            lines.push("When filing this request for them, identify the requester with --for $author --from-message $source. Direct questions to them on that task.")
+        }
     }
+    if !setup { lines.push("Proceed with authorized reversible steps. Seek approval before irreversible actions.") }
     let learned = child(attempt, "learned")
     let strategy = text(learned, "strategy")
     if !retained && !strategy.is_empty() { lines.push("Goals and organization rules\n$strategy") }
@@ -177,8 +188,13 @@ priv fn render(attempt: std.json.Value, held: Held) -> str {
     if authorized && !retained && !page.is_object() && !child(learned, "personal").is_null() {
         labels(mut lines, "Current preferences and company information", without(learned, ["strategy"]))
     }
-    labels(mut lines, "Current finance brief", child(child(attempt, "finance"), "lines"))
-    labels(mut lines, "Updates visible to this reader", child(attempt, "updates"))
+    if !retained { finance_lines(mut lines, attempt) }
+    proxy_lines(mut lines, child(attempt, "_proxied_tools"))
+    page_context(mut lines, msg, assistant)
+    if child(attempt, "updates").is_object() {
+        lines.push("Use only the updates supplied for this reader. Preserve their exact links. If none are dated today, say so before citing the latest earlier entry.")
+        labels(mut lines, "Updates visible to this reader", child(attempt, "updates"))
+    }
     let context = child(attempt, "task_context")
     task_metadata(mut lines, context, "pages")
     task_metadata(mut lines, context, "meetings")

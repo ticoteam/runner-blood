@@ -63,8 +63,8 @@ def limits(run):
     ])
     assert rows[3]["weekly"]["used_percent"] == 100 and "origin" not in rows[3]["weekly"]
     assert rows[3]["five_hour"]["used_percent"] == 23 and rows[3]["account"]["plan"] == "plus"
-    assert "model" not in rows[3] and "attempt_id" not in rows[4]["weekly"]
-    assert rows[5]["model"]["used_percent"] == 30
+    assert "model_weekly" not in rows[3] and "attempt_id" not in rows[4]["weekly"]
+    assert rows[5]["model_weekly"]["used_percent"] == 30
     assert rows[5]["weekly"]["subscription_id"] == "team" and rows[5]["weekly"]["attempt_id"] == "job"
     assert rows[5]["five_hour"]["origin"] == "login"
     assert rows[5]["limits_reset"] == "2027-01-15T09:00:00+00:00"
@@ -87,6 +87,24 @@ def limits(run):
     )], runtime="claude")
     assert rows[0]["weekly"]["used_percent"] == 42 and rows[0]["five_hour"]["used_percent"] == 3
     assert [r["state"] for r in rows] == ["succeeded", "failed", "failed"]
+    reading = dict(WEEK, profile="", used_percent=40, flags=FLAGS)
+    rows = run([
+        dict(reading, origin="subscription", subscription_id="sub-a", plan_type="pro"),
+        dict(reading, origin="subscription", subscription_id=""),
+        dict(reading, origin="login", subscription_id="sub-a"),
+        reading,
+        dict(reading, scope="model", window_minutes=None, used_percent=100, status="rejected"),
+        dict(reading, window_minutes=300, status="rejected", used_percent=None),
+        dict(reading, status="rejected", used_percent=None, resets_at=NOW + 90000),
+        dict(op="report", profile="other"), dict(op="logout", profile=""),
+    ], runtime="claude")
+    assert [(r["weekly"]["origin"], r["weekly"]["subscription_id"]) for r in rows[:4]] == [
+        ("subscription", "sub-a"), (None, None), ("login", None), (None, None)]
+    assert rows[4]["limits_reset"] is None and rows[4]["model_weekly"]["used_percent"] == 100
+    assert rows[5]["five_hour"]["used_percent"] is None and rows[5]["account"]["plan"] == "pro"
+    assert rows[5]["limits_reset"] == rows[5]["five_hour"]["resets_at"]
+    assert rows[6]["limits_reset"] == rows[6]["weekly"]["resets_at"]
+    assert all("weekly" not in r and "five_hour" not in r for r in rows[-2:])
 
 
 def gemini(run):

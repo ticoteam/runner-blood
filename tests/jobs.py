@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -37,12 +38,21 @@ class Hub(BaseHTTPRequestHandler):
         elif self.path == "/api/v2/runners/importers":
             self.server.queries += 1
             self.send({"importers": [{"source": "zoom"}, {"source": "unsupported"}]})
+        elif self.path == "/api/v2/runner-claude-logins":
+            self.send(self.server.poll)
         else:
             self.send({}, 404)
 
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if self.path == JOB:
+        if self.path == "/api/v2/runner-inbox-rewrites/claim":
+            self.server.claims += 1
+            assert data == {}
+            self.send({"job": self.server.pending.pop(0) if self.server.pending else None})
+        elif self.path == "/api/v2/runner-inbox-rewrites/complete":
+            self.server.receipts.append(data)
+            self.send({})
+        elif self.path == JOB:
             item = (self.headers.get("Idempotency-Key"), data)
             if data.get("starting"):
                 self.server.starts.append(item)
@@ -69,6 +79,7 @@ def machine(command):
         (root / ".synthetic").touch()
         with HTTPServer(("127.0.0.1", 0), Hub) as hub:
             hub.job = dict(id=ID, command=command, assigned_at="assignment-1", hours=1, memory_gb=0.25)
+            hub.claims, hub.poll, hub.pending, hub.receipts = 0, {}, [], []
             hub.starts, hub.ends, hub.crashes = [], [], []
             hub.refuse_end = hub.silent = False
             hub.queries = 0
@@ -210,7 +221,76 @@ def side_jobs():
         assert not result[-1]["side_jobs"]["close-calls"]
 
 
+def rewrite(runtime, scenario="ok", model=None):
+    if runtime == "claude":
+        sub = dict(runtime="claude", kind="claude_token", value="synthetic", env="CLAUDE_CODE_OAUTH_TOKEN")
+        default = "claude-sonnet-5-6"
+    elif runtime == "codex":
+        auth = dict(auth_mode="chatgptAuthTokens", tokens=dict(account_id="fixture", access_token="synthetic"))
+        sub = dict(runtime="codex", kind="codex_login", file="auth.json", value=json.dumps(auth))
+        default = "gpt-fixture"
+    else:
+        sub = dict(runtime="antigravity", kind="antigravity_login", file="antigravity-cli/antigravity-oauth-token",
+                   value=json.dumps(dict(token=dict(access_token="synthetic"))))
+        default = "gemini-fixture"
+    return dict(id=f"{runtime}-{scenario}", model=model or default, system="Rewrite the question",
+                source=json.dumps(dict(question="  continue  ", scenario=scenario)), subscription=sub)
+
+
+def steps(count, delta=10):
+    return [dict(wait_ms=5, now_ms=i * delta) for i in range(1, count + 1)]
+
+
+def fake_rewriter(root):
+    script = root / "fake-rewriter"
+    shutil.copy(Path(__file__).with_name("fake-rewriter"), script)
+    script.chmod(0o700)
+
+
+def rewrites():
+    with machine("fixture:success") as (root, hub, run):
+        fake_rewriter(root)
+        for trigger in [None, False, "true", 1]:
+            hub.poll = {"inbox_rewrites": trigger}
+            run(dict(fixture_poll_inbox=True), *steps(12))
+            assert hub.claims == 0
+        hub.poll = {"inbox_rewrites": True}
+        cases = [
+            rewrite("claude"), rewrite("claude", "other", "claude-haiku-5-5"),
+            rewrite("claude", "default", "claude-opus-5"), rewrite("codex"), rewrite("antigravity"),
+            rewrite("claude", "error"), rewrite("claude", "bad-output"), rewrite("claude", "fail"),
+            rewrite("codex", "agency"), rewrite("codex", "tool"), rewrite("codex", "large"),
+            rewrite("antigravity", "tool"), rewrite("antigravity", "wrong"), rewrite("antigravity", "quota"),
+            rewrite("antigravity", "bad", "gemini-orchestrator"), rewrite("claude", "bad", "gpt-4"),
+            dict(rewrite("claude"), id="non-json", source="not-json"),
+        ]
+        hub.pending = list(cases)
+        frames = run(dict(fixture_poll_inbox=True), *steps(450))
+        assert [r["id"] for r in hub.receipts] == [item["id"] for item in cases]
+        assert all(json.loads(r["result"]) == {"ask": "Continue?"} for r in hub.receipts[:5])
+        assert all(r["result"] is None for r in hub.receipts[5:])
+        assert frames[0]["holds_restart"] and not frames[-1]["inbox_busy"]
+        assert not (root / "jobs/inbox").exists()
+        hub.pending = [rewrite("codex", "wait")]
+        run(dict(inbox_rewrites=True), *steps(60, 1000))
+        assert hub.receipts[-1] == {"id": "codex-wait", "result": None}
+        assert not (root / "jobs/inbox").exists()
+
+
+def rewrite_budget():
+    with machine("fixture:success") as (_, hub, run):
+        # Invalid requests settle with null without executing a provider.
+        hub.pending = [dict(id=str(i)) for i in range(30)]
+        run(dict(inbox_rewrites=True), *steps(240))
+        assert len(hub.receipts) == 24 and hub.claims == 24
+        run(dict(inbox_rewrites=True), *steps(20, 81000))
+        assert len(hub.receipts) == 25
+        hub.pending += [dict(id=str(i)) for i in range(30, 55)]
+        run(dict(inbox_rewrites=True), dict(inbox_rewrites=True), *steps(360))
+        assert not hub.pending and [r["id"] for r in hub.receipts] == [str(i) for i in range(55)]
+
+
 if __name__ == "__main__":
-    for case in (environment_and_retry, cancel_and_restart, replace_after_crash, limits_and_logs, constraints, files, side_jobs):
+    for case in (environment_and_retry, cancel_and_restart, replace_after_crash, limits_and_logs, constraints, files, side_jobs, rewrites, rewrite_budget):
         case()
         print("PASS", case.__name__)

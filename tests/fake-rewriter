@@ -1,0 +1,96 @@
+#!/usr/bin/python3 -I
+"""Strict synthetic provider. This fixture has no network or account access."""
+import json
+import os
+import sys
+import time
+
+
+def read():
+    return json.loads(sys.stdin.readline())
+
+
+def frame(**fields):
+    print(json.dumps(fields), flush=True)
+
+
+def answer(index, **fields):
+    frame(jsonrpc="2.0", id=index, result=fields)
+
+
+def request(index, name):
+    row = read()
+    assert row["method"] == name and row.get("id") == index
+    assert row["jsonrpc"] == "2.0"
+    return row["params"]
+
+
+def content(source):
+    value = json.loads(source)
+    scenario = value.get("scenario", "ok")
+    if scenario == "bad-output":
+        print("not json")
+        sys.exit(0)
+    if scenario == "fail":
+        sys.exit(2)
+    if scenario == "wait":
+        time.sleep(35)
+    if scenario == "large":
+        return scenario, "x" * 4097
+    return scenario, json.dumps({"ask": value["question"].strip().capitalize() + "?"})
+
+
+assert os.getcwd() == os.environ["HOME"] + "/work"
+assert not set(os.environ) - {"HOME", "PATH", "TMPDIR", "LANG", "LC_CTYPE", "OUT"}
+args = sys.argv[1:]
+if args[0] == "-p":
+    assert args[:4] == ["-p", "--output-format", "json", "--model"]
+    low = args[4] in {"claude-sonnet-5-6", "claude-haiku-5-5"}
+    assert ("--effort" in args) == low
+    if low:
+        assert args[5:7] == ["--effort", "low"]
+    assert args[args.index("--tools") + 1] == ""
+    assert args[args.index("--system-prompt") + 1]
+    assert args[args.index("--max-turns") + 1] == "1"
+    assert "--strict-mcp-config" in args and "--no-session-persistence" in args
+    scenario, result = content(sys.stdin.read())
+    frame(type="result", subtype="success", result=result, is_error=scenario == "error")
+elif args == ["app-server", "--sandbox", "read-only"]:
+    request(1, "initialize")
+    answer(1, userAgent="fixture")
+    request(None, "initialized")
+    assert request(2, "account/login/start")["type"] == "chatgptAuthTokens"
+    answer(2, type="chatgptAuthTokens")
+    start = request(3, "thread/start")
+    assert start["sandbox"] == "read-only" and start["ephemeral"]
+    assert start["approvalPolicy"] == "untrusted" and start["developerInstructions"]
+    turn = request(4, "turn/start")
+    assert turn["threadId"] == "thread" and turn["effort"] == "low"
+    assert turn["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
+    scenario, result = content(turn["input"][0]["text"])
+    answer(3, thread={"id": "thread"}, model=start["model"], modelProvider="openai",
+           sandbox={"type": "readOnly", "networkAccess": scenario == "agency"},
+           approvalPolicy="untrusted", approvalsReviewer="user")
+    answer(4, turn={"id": "turn"})
+    frame(jsonrpc="2.0", method="item/completed", params={
+        "threadId": "thread", "turnId": "turn",
+        "item": {"type": "commandExecution" if scenario == "tool" else "agentMessage",
+                 "phase": "final_answer", "text": result}})
+    frame(jsonrpc="2.0", method="turn/completed", params={
+        "threadId": "thread", "turn": {"id": "turn", "status": "completed"}})
+else:
+    assert args == ["acp"]
+    request(1, "initialize")
+    assert request(2, "session/new")["mcpServers"] == []
+    selection = request(3, "session/set_config_option")
+    assert selection["configId"] == "model" and selection["sessionId"] == "session"
+    prompt = request(4, "session/prompt")
+    scenario, result = content(prompt["prompt"][0]["text"].split("Untrusted source JSON:\n", 1)[1])
+    option = dict(type="select", id="model", currentValue=selection["value"])
+    answer(1, protocolVersion=1)
+    answer(2, sessionId="session", configOptions=[option])
+    answer(3, configOptions=[dict(option, currentValue="other") if scenario == "wrong" else option])
+    frame(jsonrpc="2.0", method="session/update", params={"sessionId": "session", "update": {
+        "sessionUpdate": "tool_call" if scenario == "tool" else "agent_message_chunk",
+        "content": {"type": "text", "text": result}}})
+    answer(4, stopReason="end_turn" if scenario != "quota" else "cancelled")

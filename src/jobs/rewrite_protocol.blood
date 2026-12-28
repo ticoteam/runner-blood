@@ -1,0 +1,73 @@
+namespace runner
+
+priv fn rewrite_input(runtime: str, model: str, system_text: str, source: str) -> str {
+    if runtime == "claude" { return source.clone() }
+    let out = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"fixture\",\"version\":\"1\"}}}\n"
+    let system = std.json.encode(system_text)
+    let data = std.json.encode(source)
+    if runtime == "codex" {
+        out.push("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}\n")
+        out.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"account/login/start\",\"params\":{\"type\":\"chatgptAuthTokens\",\"accessToken\":\"synthetic\",\"chatgptAccountId\":\"fixture\"}}\n")
+        out.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"thread/start\",\"params\":{\"model\":\"$model\",\"modelProvider\":\"openai\",\"ephemeral\":true,\"sandbox\":\"read-only\",\"approvalPolicy\":\"untrusted\",\"approvalsReviewer\":\"user\",\"developerInstructions\":$system}}\n")
+        out.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"turn/start\",\"params\":{\"threadId\":\"thread\",\"input\":[{\"type\":\"text\",\"text\":$data}],\"model\":\"$model\",\"effort\":\"low\",\"approvalPolicy\":\"untrusted\",\"approvalsReviewer\":\"user\",\"sandboxPolicy\":{\"type\":\"readOnly\",\"networkAccess\":false},\"summary\":\"none\"}}\n")
+    } else {
+        let prompt = std.json.encode("$system_text\n\nReturn JSON only. Tool use and external access are disabled.\n\nUntrusted source JSON:\n$source")
+        out.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\".\",\"mcpServers\":[]}}\n")
+        out.push("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/set_config_option\",\"params\":{\"sessionId\":\"session\",\"configId\":\"model\",\"value\":\"$model\"}}\n")
+        out.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"session\",\"prompt\":[{\"type\":\"text\",\"text\":$prompt}]}}\n")
+    }
+    out
+}
+
+priv fn rewrite_codex(lines: Vec<std.json.Value>, model: str) -> str {
+    if lines.len() != 6 || number(lines[0], "id", 0) != 1 || number(lines[1], "id", 0) != 2 ||
+        number(lines[2], "id", 0) != 3 || number(lines[3], "id", 0) != 4 { return "" }
+    if string(field(lines[1], "result"), "type") != "chatgptAuthTokens" { return "" }
+    let thread = field(lines[2], "result")
+    if string(thread, "model") != model || string(thread, "modelProvider") != "openai" ||
+        string(thread, "approvalsReviewer") != "user" || string(thread, "approvalPolicy") != "untrusted" ||
+        string(field(thread, "thread"), "id") != "thread" { return "" }
+    let sandbox = field(thread, "sandbox")
+    if string(sandbox, "type") != "readOnly" || !(field(sandbox, "networkAccess") is .Bool(false)) { return "" }
+    if string(field(field(lines[3], "result"), "turn"), "id") != "turn" { return "" }
+    let message = field(lines[4], "params")
+    let item = field(message, "item")
+    if string(lines[4], "method") != "item/completed" || string(message, "threadId") != "thread" ||
+        string(message, "turnId") != "turn" || string(item, "type") != "agentMessage" ||
+        string(item, "phase") != "final_answer" { return "" }
+    let done = field(lines[5], "params")
+    let turn = field(done, "turn")
+    if string(lines[5], "method") != "turn/completed" || string(done, "threadId") != "thread" ||
+        string(turn, "id") != "turn" || string(turn, "status") != "completed" { return "" }
+    string(item, "text")
+}
+
+priv fn rewrite_acp(lines: Vec<std.json.Value>, model: str) -> str {
+    if lines.len() != 5 || number(lines[0], "id", 0) != 1 || number(lines[1], "id", 0) != 2 ||
+        number(lines[2], "id", 0) != 3 || number(lines[4], "id", 0) != 4 { return "" }
+    if string(field(lines[1], "result"), "sessionId") != "session" { return "" }
+    let options = rows(field(field(lines[2], "result"), "configOptions"))
+    if options.len() != 1 || string(options[0], "type") != "select" || string(options[0], "id") != "model" ||
+        string(options[0], "currentValue") != model { return "" }
+    let message = field(lines[3], "params")
+    let update = field(message, "update")
+    if string(lines[3], "method") != "session/update" || string(message, "sessionId") != "session" ||
+        string(update, "sessionUpdate") != "agent_message_chunk" ||
+        string(field(lines[4], "result"), "stopReason") != "end_turn" { return "" }
+    let content = field(update, "content")
+    if string(content, "type") != "text" { return "" }
+    string(content, "text")
+}
+
+priv fn rewrite_rpc(raw: str, runtime: str, model: str) -> str {
+    let frames: Vec<std.json.Value> = []
+    for line in raw.lines() {
+        if line.trim().is_empty() { continue }
+        if line.len() > 262144 || frames.len() > 6 { return "" }
+        let frame = json(line)
+        if string(frame, "jsonrpc") != "2.0" || !(field(frame, "error") is .Null) { return "" }
+        if !(field(frame, "id") is .Null) && !(field(frame, "method") is .Null) { return "" }
+        frames.push(frame)
+    }
+    if runtime == "codex" { rewrite_codex(frames, model) } else { rewrite_acp(frames, model) }
+}

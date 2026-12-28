@@ -85,6 +85,7 @@ priv fn jobs_tick(mut pool: JobPool, port: u64, heartbeat: std.json.Value, now_m
     needs { Local, JobProcess, std.sys.Fs } {
     pool.closed = closing
     if port < 1024 || port > 65535 { return }
+    rewrite_tick(mut pool.rewrites, port, heartbeat, now_ms, closing)
     let jobs = field(heartbeat, "compute_jobs")
     if pool.active.is_empty() && !pool.side_enabled && !(jobs is .List) && !flag(heartbeat, "side_jobs") { return }
     if !job_dir("jobs") || !job_dir("compute-jobs") {
@@ -119,7 +120,8 @@ priv fn jobs_tick(mut pool: JobPool, port: u64, heartbeat: std.json.Value, now_m
     side_tick(mut pool, port, heartbeat, now_ms, closing)
 }
 
-priv fn jobs_shutdown(mut pool: JobPool) needs { JobProcess } {
+priv fn jobs_shutdown(mut pool: JobPool) needs { Local, JobProcess, std.sys.Fs } {
+    rewrite_close(mut pool.rewrites)
     for j in mut pool.active { job_end(mut j) }
     pool.active.clear()
     side_stop(mut pool.importers)
@@ -141,7 +143,8 @@ priv fn jobs_script(input_text: str) -> str needs { Local, JobProcess, std.sys.F
         let hold = jobs_hold_restart(pool)
         let side = side_report(pool)
         let errors = pool.errors
-        out.push("{\"compute_running\":$running,\"readiness\":{\"compute\":$ready},\"holds_restart\":$hold,\"side_jobs\":$side,\"errors\":$errors}\n")
+        let busy = pool.rewrites.busy
+        out.push("{\"compute_running\":$running,\"readiness\":{\"compute\":$ready},\"holds_restart\":$hold,\"side_jobs\":$side,\"inbox_busy\":$busy,\"errors\":$errors}\n")
     }
     out
 }

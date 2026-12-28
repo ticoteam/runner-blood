@@ -44,6 +44,11 @@ priv fn profile(args: Vec<str>, config: std.json.Value) -> (u8, str) needs { std
     let action = arg(args, 1)
     let profiles = field(config, "profiles")
     let first = text(config, "default_profile")
+    if action == "select" && args.len() == 2 {
+        let fixture = field(config, "synthetic")
+        let row = selection(config, field(fixture, "assignment"), yes(fixture, "computer_logins"))
+        return (0, row.encode())
+    }
     if action == "list" && args.len() == 2 {
         let clean = std.json.object()
         if profiles is .Object { keys, values } {
@@ -58,10 +63,12 @@ priv fn profile(args: Vec<str>, config: std.json.Value) -> (u8, str) needs { std
         let out = replace(json("{}"), "default_profile", .Str(default_name))
         return (0, replace(out, "profiles", result).encode())
     }
-    let name = arg(args, 2)
+    let before = action == "add" && arg(args, 2) == "--share-operator"
+    let name = if before { arg(args, 3) } else { arg(args, 2) }
     if !profile_name(name) { return invalid("invalid profile name") }
+    if action == "remove" && args.len() == 3 { return unregister(config, name) }
     if action == "add" {
-        let shared = arg(args, 3) == "--share-operator"
+        let shared = before || arg(args, 3) == "--share-operator"
         if !(args.len() == 3 || (shared && args.len() == 4)) { return invalid("invalid profile options") }
         if !prepare_profile(name, shared) { return invalid("cannot create a private profile") }
         let entry = entry_for(name, shared)

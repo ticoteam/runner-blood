@@ -1,0 +1,87 @@
+namespace runner
+
+// Only explicit synthetic side-service batches use the local hub. A cursor
+// advances after the acknowledged phase is durable. A duplicate after a crash
+// is sent under the same key.
+priv fn persist_batch(db: runner.storage.Db, port: u64, batch: std.json.Value)
+    needs { Local, runner.storage.SQLite } fails { runner.storage.Error } {
+    let source = string(batch, "source")
+    if source != "zoom" && source != "granola" && source != "google-meet" { return }
+    let scope = string(batch, "scope")
+    if !identifier(scope) { return }
+    let store = "meetings:$source:$scope"
+    let cursor = db.import_cursor(store, .None)? ?? ""
+    let next = string(batch, "next")
+    if stamp_seconds(next) <= stamp_seconds(cursor) || string(batch, "cursor") != cursor { return }
+    let items = rows(field(batch, "items"))
+    if items.len() > 100 { return }
+    for item in items {
+        let id = string(item, "external_id")
+        let revision = string(item, "revision")
+        if !identifier(id) || !identifier(revision) { return }
+        let phase = db.import_phase(store, id, .None, .None)? ?? ""
+        if phase == revision { continue }
+        let body = "{\"source\":\"$source\",\"external_id\":\"$id\",\"scope\":\"$scope\",\"revision\":\"$revision\"}"
+        let result = request(port, "imports/fixture", body, "import:$source:$scope:$id:$revision")
+        let meeting = string(result.body, "meeting_id")
+        if !success(result) || !identifier(meeting) { return }
+        let _ = db.import_phase(store, id, .Some(revision), .Some(meeting))?
+    }
+    let _ = db.import_cursor(store, .Some(next))?
+}
+
+priv fn stamp_seconds(value: str) -> f64 {
+    let date = std.time.parse_rfc3339(value) catch { _ => return 0.0 }
+    date.ns.to_f64() / 1000000000.0
+}
+
+priv fn persist_calls(db: runner.storage.Db, port: u64, event: std.json.Value)
+    needs { Local, runner.storage.SQLite } fails { runner.storage.Error } {
+    let stamp = string(event, "checked")
+    let now = stamp_seconds(stamp)
+    if now <= 0.0 || stamp.len() > 40 { return }
+    let ids = rows(field(event, "added"))
+    if ids.len() > 100 { return }
+    let fresh: Set<str> = []
+    for entry in ids {
+        let id = string(entry, "external_id")
+        let kind = string(entry, "resource_type")
+        if !identifier(id) || (kind != "call" && kind != "meeting") { continue }
+        if db.import_phase("close-transcripts:$kind", id, .None, .None)? == .Some("finished") { continue }
+        let _ = fresh.insert("$kind:$id")
+        let _ = db.close_pending(kind, id, .Some(stamp.clone()), .None, false, 1)?
+    }
+    let calls = db.close_pending("", "", .None, .None, false, 20)?
+    for entry in calls {
+        let id = entry.external_id.clone()
+        let kind = entry.resource_type.clone()
+        if !identifier(id) || (kind != "call" && kind != "meeting") { continue }
+        if !fresh.contains("$kind:$id") {
+            if now - stamp_seconds(entry.created) > 2592000.0 {
+                let _ = db.close_pending(kind, id, .None, .None, true, 1)?
+                continue
+            }
+            if now - stamp_seconds(entry.last_checked) < 300.0 { continue }
+        }
+        let body = "{\"resource_type\":\"$kind\",\"external_id\":\"$id\"}"
+        let reply = request(port, "imports/fixture-close", body, "close:$kind:$id")
+        let complete = success(reply) && flag(reply.body, "available")
+        if complete {
+            let _ = db.import_phase("close-transcripts:$kind", id, .Some("finished"), .None)?
+        }
+        let done = complete || reply.status == 404
+        let _ = db.close_pending(kind, id, .Some(entry.created.clone()), .Some(stamp.clone()), done, 1)?
+    }
+}
+
+priv fn jobs_persist(db: runner.storage.Db, mut jobs: JobPool, port: u64, event: std.json.Value)
+    needs { Local, runner.storage.SQLite } {
+    if !flag(event, "side_jobs") || jobs.closed || flag(event, "restart") { return }
+    for batch in rows(field(event, "fixture_imports")) {
+        persist_batch(db, port, batch) catch { _ => { jobs.errors += 1 } }
+    }
+    let calls = field(event, "fixture_calls")
+    if calls.is_object() {
+        persist_calls(db, port, calls) catch { _ => { jobs.errors += 1 } }
+    }
+}

@@ -1,12 +1,14 @@
 namespace runner
 
 priv extern service JobProcess {
+    fn rewrite(mode: i32, model: [u8], prompt: [u8]) -> i32 = "dev_rewrite_start"
     fn start(folder: [u8], mode: i32, memory: u64) -> i32 = "dev_job_start"
     fn poll(pid: i32, stop: i32) -> i32 = "dev_job_poll"
     fn sleep(millis: u64) = "dev_job_sleep"
 }
 
 priv struct JobPool {
+    rewrites: Rewrite = Rewrite {}
     active: Vec<Compute> = []
     closed: bool = false
     importers: SideWorker = SideWorker { name: "importers" }
@@ -62,6 +64,7 @@ priv fn jobs_readiness(pool: JobPool) -> str {
 }
 
 priv fn jobs_hold_restart(pool: JobPool) -> bool {
+    if pool.rewrites.busy { return true }
     for j in pool.active {
         if !j.restartable && !j.assigned.is_empty() && !j.stored && !j.finished { return true }
     }
@@ -94,7 +97,7 @@ priv fn job_dir(path: str) -> bool needs { std.sys.Fs } {
     if !exists {
         std.sys.Fs.create_dir_mode(path, 448) catch { _ => return false }
     }
-    let info = std.sys.Fs.stat(path) catch { _ => return false }
+    let info = std.sys.Fs.lstat(path) catch { _ => return false }
     info.kind == .Dir
 }
 
@@ -104,12 +107,12 @@ priv fn job_folder(id: str) -> bool needs { std.sys.Fs } {
     let file = "$folder/tmp/output.log"
     let exists = std.sys.Fs.exists(file) catch { _ => return false }
     if !exists { return true }
-    let stat = std.sys.Fs.stat(file) catch { _ => return false }
+    let stat = std.sys.Fs.lstat(file) catch { _ => return false }
     stat.kind == .File && stat.nlink == 1
 }
 
 priv fn job_text(path: str) -> str needs { std.sys.Fs } {
-    let stat = std.sys.Fs.stat(path) catch { _ => return "" }
+    let stat = std.sys.Fs.lstat(path) catch { _ => return "" }
     if stat.kind != .File || stat.nlink != 1 || stat.len > 1000000 { return "" }
     std.sys.Fs.read_text(path) ?? ""
 }

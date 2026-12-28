@@ -11,25 +11,31 @@ import tempfile
 import time
 
 
-def timed(binary, args):
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ci"))
+from meter import measure
+
+
+def timed(binary, args, cycle):
     with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as scratch:
         root = Path(scratch)
         (root / ".synthetic").touch()
         with tempfile.TemporaryFile(dir=scratch) as out:
             begin = time.monotonic_ns()
-            with subprocess.Popen([binary, *args], cwd=root, stdout=out,
-                                  env={"HOME": scratch, "PATH": "/usr/bin:/bin"}) as child:
-                _, status, usage = os.wait4(child.pid, 0)
-                child.returncode = os.waitstatus_to_exitcode(status)
-                if child.returncode:
-                    raise RuntimeError(f"benchmark child failed ({child.returncode})")
+            phase = "-".join(args)
+            result, usage = measure(phase, [binary, *args], cwd=root, stdout=out, sample=f"runtime-{cycle}",
+                                    env={"HOME": scratch, "PATH": "/usr/bin:/bin"})
+            if result.returncode:
+                raise RuntimeError(f"benchmark child failed ({result.returncode})")
             wall = (time.monotonic_ns() - begin) / 1_000_000
             out.seek(0)
             return out.read(), {
                 "process_ms": wall,
-                "user_ms": usage.ru_utime * 1000,
-                "system_ms": usage.ru_stime * 1000,
-                "rss_bytes": usage.ru_maxrss * (1 if sys.platform == "darwin" else 1024),
+                "user_ms": usage["user_s"] * 1000,
+                "system_ms": usage["system_s"] * 1000,
+                "rss_bytes": usage["rss_kib"] * 1024,
+                "cpu_s": usage["cpu_s"],
+                "avg_cores": usage["cpu_s"] * 1000 / wall,
+                **{k: usage[k] for k in ("in_blocks", "out_blocks", "voluntary_switches", "involuntary_switches")},
             }
 
 
@@ -52,7 +58,7 @@ def main():
             "run": os.getenv("GITHUB_RUN_ID", "unknown")})
     samples = defaultdict(list)
     for cycle in range(args.rounds):
-        _, startup = timed(binary, ["--version"])
+        _, startup = timed(binary, ["--version"], cycle + 1)
         samples[("startup", 0, False)].append(startup)
         report(dict(startup, mode="startup", round=cycle + 1))
         for mode in args.modes:
@@ -64,7 +70,7 @@ def main():
                     # No simulated pacing decisions in a back-to-back burst.
                     policies = ["adaptive"]
                 for policy in policies:
-                    raw, metrics = timed(binary, ["bench", str(count), policy, mode])
+                    raw, metrics = timed(binary, ["bench", str(count), policy, mode], cycle + 1)
                     row = json.loads(raw)
                     fixed = policy == "fixed"
                     if (row["mode"], row["turns"], row["fixed"], row["events"], row["deltas"]) != (
