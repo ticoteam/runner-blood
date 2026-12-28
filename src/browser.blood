@@ -21,6 +21,11 @@ priv struct BrowserWork {
     y: f64 = -1.0
     has_value: bool = false
     on_site: bool = false
+    // An upload's content, then a download's bytes on their way to the hub.
+    file: BrowserFile = BrowserFile {}
+    decoded: bool = false
+    sending: bool = false
+    began: u64 = 0
     report: str = ""
     transfer: Flight = Flight {}
     tries: u64 = 0
@@ -42,6 +47,9 @@ priv struct BrowserPage {
     cleared: Vec<u64> = []
     selected: bool = false
     trail: Vec<str> = []
+    chosen: Vec<BrowserChoice> = []
+    upload: BrowserFile = BrowserFile {}
+    downloads: Vec<BrowserFile> = []
 }
 
 priv struct BrowserHost {
@@ -60,6 +68,7 @@ priv struct BrowserHost {
     delay_ms: u64 = 1000
     queue: Vec<BrowserWork> = []
     pages: Vec<BrowserPage> = []
+    outbox: Option<BrowserFile> = .None
 }
 
 priv fn browser_host(config: std.json.Value) -> BrowserHost {
@@ -82,7 +91,7 @@ priv fn browser_source(h: BrowserHost, page: str) -> std.json.Value {
 
 priv fn browser_view(h: BrowserHost, i: u64) -> BrowserOutline {
     let page = h.pages[i].page.clone()
-    let source = browser_cleared(browser_source(h, page), h.pages[i].cleared)
+    let source = browser_attached(browser_cleared(browser_source(h, page), h.pages[i].cleared), h.pages[i].chosen)
     browser_outline(string(source, "title"), "https://${page}.invalid", source, h.pages[i].filled, h.pages[i].focus)
 }
 
@@ -138,6 +147,15 @@ priv fn browser_work(row: std.json.Value, now: u64) -> BrowserWork {
     if verb == "input_click" {
         task.x = field(args, "x").as_f64() ?? -1.0
         task.y = field(args, "y").as_f64() ?? -1.0
+    }
+    if verb == "upload" {
+        if browser_decode(string(args, "data")) is .Some(data) {
+            task.decoded = true
+            task.file.name = browser_safe_name(string(args, "name"))
+            task.file.size = data.len()
+            // An oversized file is refused by its length alone.
+            if data.len() <= BROWSER_UPLOAD_LIMIT { task.file.data = data.clone() }
+        }
     }
     task.submit = verb == "type" && flag(args, "submit")
     if verb == "fill" {
@@ -196,7 +214,10 @@ priv fn browser_forget(mut list: Vec<u64>, n: u64) {
 
 priv fn browser_run(mut h: BrowserHost, task: BrowserWork, now: u64) -> str {
     if task.profile.is_empty() { return browser_error("bad_request", "Invalid browser profile.") }
-    if now >= task.deadline { return browser_error("browser_timeout", "This browser command expired.") }
+    if now >= task.deadline {
+        if task.began != 0 { browser_abort(mut h, task.profile, now) }
+        return browser_error("browser_timeout", "This browser command expired.")
+    }
     let verb = task.verb.clone()
     let ok = "{\"ok\":true,\"signed_in\":null}"
     if verb == "copy" {
@@ -240,6 +261,9 @@ priv fn browser_run(mut h: BrowserHost, task: BrowserWork, now: u64) -> str {
     }
     if verb == "back" && h.pages[i].trail.is_empty() {
         return browser_error("no_history", "There is no page to go back to.")
+    }
+    if verb == "download" || verb == "upload" || verb == "screenshot" {
+        return browser_file_run(mut h, i, task, now)
     }
     let action = verb.clone()
     let url = task.url.clone()
@@ -288,6 +312,10 @@ priv fn browser_run(mut h: BrowserHost, task: BrowserWork, now: u64) -> str {
     }
     let submits = browser_submits(h.pages[i], view)
     if gesture.kind == "click" && view.elements[gesture.target - 1].disabled { gesture = BrowserGesture {} }
+    let download: std.json.Value = .Null
+    if gesture.kind == "click" {
+        download = field(browser_element(browser_source(h, h.pages[i].page), gesture.target), "download")
+    }
     let acts = verb == "type" || verb == "fill" || verb == "click" || verb == "press" ||
         verb == "input_key" || verb == "input_type" || verb == "input_click"
     if front || acts {
@@ -316,6 +344,7 @@ priv fn browser_run(mut h: BrowserHost, task: BrowserWork, now: u64) -> str {
         return browser_error("bad_request", "Unsupported browser action in this fixture.")
     }
     let page = string(answer, "page")
+    browser_start_download(mut h.pages[i], download, now)
     let extra = ""
     if verb == "read" {
         h.pages[i].input = string(answer, "field")
@@ -338,6 +367,7 @@ priv fn browser_run(mut h: BrowserHost, task: BrowserWork, now: u64) -> str {
         h.pages[i].focus = 0
         h.pages[i].filled = []
         h.pages[i].cleared = []
+        h.pages[i].chosen = []
         h.pages[i].selected = false
     } else if !front && verb != "scroll" && verb != "input_scroll" {
         let target = gesture.target
@@ -404,7 +434,24 @@ priv fn browser_reports(mut h: BrowserHost, port: u64, now: u64, mut scratch: st
         if h.queue[i].report.is_empty() {
             let task = h.queue[i].clone()
             let answer = browser_run(mut h, task, now)
+            if answer.is_empty() {
+                // Still downloading. The profile's later commands wait too.
+                if h.queue[i].began == 0 { h.queue[i].began = now }
+                i += 1
+                continue
+            }
             h.queue[i].report = answer
+            h.queue[i].file = BrowserFile {}
+            let outbox = h.outbox.clone()
+            h.outbox = .None
+            if outbox is .Some(file) {
+                h.queue[i].file = file.clone()
+                h.queue[i].sending = true
+            }
+        }
+        if h.queue[i].sending && !browser_send_file(mut h.queue[i], port, now, mut scratch) {
+            i += 1
+            continue
         }
         let id = h.queue[i].id.clone()
         let report = h.queue[i].report.clone()
@@ -457,6 +504,7 @@ priv fn browser_shutdown(mut h: BrowserHost) needs { Local } {
     for i in 0..h.queue.len() { abandon(mut h.queue[i].transfer) }
     h.queue = []
     h.pages = []
+    h.outbox = .None
     h.world = runner.services.empty()
 }
 

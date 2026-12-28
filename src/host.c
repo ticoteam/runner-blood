@@ -199,6 +199,15 @@ static int link_patch_path(const char *path, size_t n) {
     return 1;
 }
 
+/* Browser files, including empty ones, use an octet-stream POST. */
+static int browser_file(const char *path, size_t n) {
+    static const char prefix[] = "runner-browser-commands/", suffix[] = "/file?name=";
+    size_t start = sizeof prefix - 1, size = sizeof suffix - 1;
+    if (n <= start || memcmp(path, prefix, start)) return 0;
+    const char *end = memchr(path + start, '/', n - start);
+    return end && end > path + start && (size_t)(path + n - end) >= size && !memcmp(end, suffix, size);
+}
+
 static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
                                 const char *body, size_t bn, const char *key, size_t kn,
                                 size_t cap) {
@@ -211,7 +220,7 @@ static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
     t->reply.cap = cap;
     t->easy = curl_easy_init();
     if (!t->easy || !t->reply.p) goto fail;
-    int binary = pn >= 14 && !memcmp(path, "files/uploads?", 14);
+    int binary = (pn >= 14 && !memcmp(path, "files/uploads?", 14)) || browser_file(path, pn);
     if (!add_header(t, binary ? "Content-Type: application/octet-stream" : "Content-Type: application/json") ||
         !add_header(t, "Authorization: Bearer synthetic")) goto fail;
     char url[1100], header[544];
@@ -283,7 +292,7 @@ void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, s
     size_t limit = browser_poll || discovery || (pn >= 7 && !memcmp(path + pn - 7, "/inputs", 7)) ? 2000000 : 65536;
     struct transfer *t = prepare(port, path, pn, body, bn, key, kn, limit);
     if (!t) return NULL;
-    if ((browser_poll || browser_report) &&
+    if ((browser_poll || browser_report || browser_file(path, pn)) &&
         curl_easy_setopt(t->easy, CURLOPT_TIMEOUT_MS, browser_poll ? 40000L : 30000L)) {
         dev_drop(t);
         return NULL;
