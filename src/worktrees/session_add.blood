@@ -102,3 +102,33 @@ priv fn session_add(base: str, path: str, branch: str, main: str, marker: str, m
     }
     let _ = git(base, ["worktree", "unlock", "$root/$path"])?
 }
+
+// A restart cannot know which missing bytes came from Git. Clear a
+// stale initialization lock only on proof of a full unmodified checkout.
+priv fn check_session_lock(base: str, path: str, link: Link)
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    let metadata = linked_metadata(base, path)?
+    if !entry_exists("$metadata/locked")? { return }
+    let reason = read("$metadata/locked")?.trim()
+    let owner = lane_owner(path)?
+    if reason != "initializing" && reason != "session-$owner" {
+        fail Refusal { detail: "session locked for review" }
+    }
+    let problem = "session checkout never finished"
+    let branch = link.branch.clone()
+    if !entry_exists("$metadata/index")? || entry_exists("$metadata/index.lock")? ||
+        read("$metadata/HEAD")?.trim() != "ref: refs/heads/$branch" {
+        fail Refusal { detail: problem }
+    }
+    let head = local_branch(base, branch)?
+    if head.is_empty() || (link.checkout_state == "initializing" && link.checkout_target != head) {
+        fail Refusal { detail: problem }
+    }
+    let _ = parked_snapshot(path, head) catch { _ => fail Refusal { detail: problem } }
+    if lane_owner(path)? != owner || linked_metadata(base, path)? != metadata ||
+        read("$metadata/locked")?.trim() != reason || entry_exists("$metadata/index.lock")? {
+        fail Refusal { detail: problem }
+    }
+    let root = std.sys.Fs.resolve(".")?
+    let _ = git(base, ["worktree", "unlock", "$root/$path"])?
+}

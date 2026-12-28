@@ -280,6 +280,9 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
             let _ = git(base, ["worktree", "add", "--quiet", "-b", branch, "$root/$path", target])?
         }
     }
+    if link.session && (action == "add" || action == "cleanup" || action == "grant") {
+        check_session_lock(base, path, link)?
+    }
     verify(base, path, mut link)?
     if action == "cleanup" { guard_cleanup(base, path)? }
     if !link.draft_pending.is_empty() || !link.draft_release.is_empty() {

@@ -10,6 +10,7 @@ import subprocess
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
+    "checkout_locked": "tests/checkout_locked.py",
     "reap_watch": "tests/reap_watch.py",
     "agy_tools": "tests/agy_tools.py",
     "fallback_history": "tests/fallback_history.py",
@@ -280,6 +281,10 @@ def inventory(args):
                 impl, step = "src/admission.blood", "lane_priority"
             if path == "src/sessions.rs" and line in (4262, 4284):
                 impl, step = "src/maintenance", "low_sessions"
+            if path == "src/gittests.rs" and line == 5564:
+                impl, step, gap = "src/worktrees/session_add.blood", "worktrees", (
+                    "Separate checkout_timeout.py in the hosted checkout job exercises interrupted registration, "
+                    "preserved local and advanced tips, cleanup, retries and a retained edit. Generic interruption detail")
             if path == "src/disk_clean.rs" and line == 5349:
                 impl, step, gap = "src/worktrees/departed_data.blood", "departed_data", (
                     "assignment recheck and late lock between separate review passes, recoverable parking only")
