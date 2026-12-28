@@ -21,7 +21,8 @@ NAME = "fixture/project"
 
 def git(path, *args):
     return subprocess.run(
-        ["/usr/bin/git", *args], capture_output=True, text=True, cwd=path,
+        ["/usr/bin/git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args],
+        capture_output=True, text=True, cwd=path,
         env=ENV, timeout=15, check=True,
     ).stdout.strip()
 

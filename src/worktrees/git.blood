@@ -49,14 +49,22 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Ref
 }
 
 priv fn git(cwd: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Refusal } {
+    git_call(cwd, args, false)?
+}
+
+priv fn git_call(cwd: str, args: Vec<str>, local_snapshot: bool) -> str needs { std.sys.Process } fails { Refusal } {
+    let allow = if local_snapshot { "GIT_ALLOW_PROTOCOL=file" } else { "GIT_ALLOW_PROTOCOL=" }
     let cmd = std.sys.command("/usr/bin/git")
     cmd.cwd = cwd.clone()
-    cmd.args = args.clone()
+    // Keep maintenance synchronous with the workspace lock. A genuine Git
+    // lock file still aborts the operation without being removed or ignored.
+    cmd.args = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"]
+    for arg in args { cmd.args.push(arg.clone()) }
     cmd.timeout_ns = 30000000000
     cmd.env = .Some([
         "PATH=/usr/bin:/bin", "HOME=/dev/null", "LC_ALL=C",
         "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_ATTR_NOSYSTEM=1",
-        "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=", "GIT_NO_REPLACE_OBJECTS=1",
+        "GIT_TERMINAL_PROMPT=0", allow, "GIT_NO_REPLACE_OBJECTS=1",
         "GIT_AUTHOR_NAME=Fixture", "GIT_COMMITTER_NAME=Fixture",
         "GIT_AUTHOR_EMAIL=fixture@example.invalid", "GIT_COMMITTER_EMAIL=fixture@example.invalid",
     ])

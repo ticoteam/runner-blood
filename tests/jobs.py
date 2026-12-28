@@ -204,6 +204,49 @@ def files():
             assert tar.extractfile("result.txt").read() == data
 
 
+def simulated_placement():
+    with machine("fixture:hold") as (root, hub, run):
+        hub.job.update(docker=True, disk_gb=0.000001)
+        frames = run(tick(fixture_container=True, fixture_residue=1), tick(10, fixture_residue=0),
+                     tick(100, fixture_disk_pressure=True))
+        assert not frames[0]["compute_running"] and frames[0]["readiness"]["compute"]["residue"] == 1
+        assert len(hub.starts) == 1 and frames[1]["compute_running"]
+        assert not frames[1]["readiness"]["compute"]["fixture_available"]
+        assert frames[2]["readiness"]["compute"]["fixture_available"]
+        assert hub.ends[-1][1]["failure_kind"] == "disk_quota"
+        assert not (root / "jobs" / ID).exists()
+
+
+def job_checkout():
+    from worktrees import NAME, git, invoke
+
+    with machine("fixture:hold") as (root, hub, run):
+        first = invoke(root, "sync")["head"]
+        base = root / "repos/fixture__project"
+        (base / "fixture.txt").write_text("synthetic second revision")
+        git(base, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-am", "Second snapshot")
+        git(base, "branch", "separate")
+        head = invoke(root, "sync")["head"]
+        assert first != head
+        hub.job.update(repo=NAME, revision=head, restartable=True)
+        result = run(tick())
+        assert result[0]["compute_running"]
+        folder = root / "jobs" / ID / "work"
+        assert (folder / "fixture.txt").read_text() == "synthetic second revision"
+        assert git(folder, "rev-list", "HEAD") == head
+        assert not git(folder, "remote")
+        assert not git(folder, "for-each-ref")
+        assert "synthetic" not in (folder / ".git/config").read_text()
+        assert not (folder / ".git/FETCH_HEAD").exists()
+        run(tick(), tick(20))
+        assert hub.ends[-1][1]["failure_kind"] == "runner_restart"
+        assert not folder.exists()
+        hub.job.update(assigned_at="two", revision=first)
+        run(tick(stamp="two"), tick(30, stamp="two"))
+        assert len(hub.starts) == 1 and hub.ends[-1][1]["state"] == "failed"
+
+
 def side_jobs():
     with machine("fixture:hold") as (_, hub, run):
         result = run(
@@ -291,6 +334,6 @@ def rewrite_budget():
 
 
 if __name__ == "__main__":
-    for case in (environment_and_retry, cancel_and_restart, replace_after_crash, limits_and_logs, constraints, files, side_jobs, rewrites, rewrite_budget):
+    for case in (environment_and_retry, cancel_and_restart, replace_after_crash, limits_and_logs, constraints, files, side_jobs, rewrites, rewrite_budget, job_checkout, simulated_placement):
         case()
         print("PASS", case.__name__)

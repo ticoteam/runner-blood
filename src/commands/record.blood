@@ -90,12 +90,13 @@ pub fn record(config: std.json.Value, kind: str, fields: std.json.Value) -> bool
     match kind {
         "runner.start" => {},
         "runner.turn" => {
+            let row = with_timings(fields)
             for key in ["bot", "runtime", "outcome"] { out.push(key, .Str(token(fields, key))) }
             for key in ["total_ms", "transcript_bytes", "model_calls"] {
-                if field(fields, key).as_u64() is .Some(n) { out.push(key, std.json.Value.from_u64(n)) }
+                if field(row, key).as_u64() is .Some(n) { out.push(key, std.json.Value.from_u64(n)) }
             }
-            if field(fields, "warm").is_bool() { out.push("warm", field(fields, "warm")) }
-            out.push("phases", phases(fields))
+            if field(row, "warm").is_bool() { out.push("warm", field(row, "warm")) }
+            out.push("phases", phases(row))
         },
         "runner.heartbeat" => {
             let ok = yes(fields, "ok")

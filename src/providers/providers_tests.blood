@@ -345,3 +345,92 @@ test "skills use harness-specific roots and a refused Codex root does not end th
     let omitted = receive(mut other, r#"{"id":2,"result":{}}"#)
     assert !omitted.frames[0].contains("additionalDirectories") && !omitted.frames[0].contains(folder)
 }
+
+test "Claude only blocks a denied quota without paid overage" {
+    for key in ["isUsingOverage", "overageInUse"] {
+        let s = Session { harness: "claude", active: true }
+        let event = "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"rateLimitType\":\"five_hour\",\"status\":\"rejected\",\"$key\":true}}"
+        let _ = receive(mut s, event)
+        assert !s.state.rate_limited && steer(mut s, "more").accepted
+    }
+    let s = Session { harness: "claude", active: true }
+    let _ = receive(mut s, r#"{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","status":"rejected","overageStatus":"allowed_warning"}}"#)
+    assert !s.state.rate_limited
+    let _ = receive(mut s, r#"{"type":"assistant","message":{"id":"normal","content":[{"type":"text","text":"I can explain usage limits."}]}}"#)
+    assert !s.state.rate_limited
+    let blocked = receive(mut s, r#"{"type":"assistant","error":"rate_limit","api_error_params":{"rate_limit_info":{"rateLimitType":"seven_day","status":"rejected","resetsAt":1760000000}},"message":{"id":"blocked","content":[{"type":"text","text":"API error"}]}}"#)
+    assert s.state.rate_limited && blocked.events[1].contains("2025-10-09T08:53:20+00:00")
+    assert !steer(mut s, "late").accepted
+}
+
+test "Claude separates model allowance and never rounds a partial window to full" {
+    let s = Session { harness: "claude", active: true }
+    let event = receive(mut s, r#"{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"seven_day_overage_included","utilization":0.333,"unifiedWindows":{"five_hour":{"utilization":0.999999},"seven_day":{"utilization":0.42}}}}"#)
+    assert event.events.len() == 3
+    assert event.events[0].contains("99.99") && event.events[0].contains("300")
+    assert event.events[1].contains("42") && event.events[1].contains("10080")
+    assert event.events[2].contains(r#""scope":"model""#) && event.events[2].contains("33.3")
+    assert event.events[2].contains(r#""window_minutes":null"#)
+}
+
+test "Codex model allowances and missing percentages cannot overwrite plan usage" {
+    let s = Session { harness: "codex", active: true }
+    let scoped = receive(mut s, r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"model-only","primary":{"usedPercent":100}}}}"#)
+    assert scoped.events.is_empty()
+    let plan = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","secondary":{"usedPercent":25}}}}"#
+    let first = receive(mut s, plan)
+    assert first.events.len() == 1 && first.events[0].contains("10080")
+    assert receive(mut s, plan).events.is_empty()
+    let partial = receive(mut s, r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":10},"secondary":{"windowDurationMins":10080}}}}"#)
+    assert partial.events.len() == 1 && partial.events[0].contains("300")
+    let _ = receive(mut s, r#"{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}"#)
+    let _ = start(mut s, "again")
+    assert receive(mut s, plan).events.len() == 1
+}
+
+test "Claude settled cache split and interrupted stream usage reach completion" {
+    let s = Session { harness: "claude", active: true }
+    let result = receive(mut s, r#"{"type":"result","usage":{"input_tokens":2,"cache_creation_input_tokens":9,"cache_creation":{"ephemeral_1h_input_tokens":3},"output_tokens":5}}"#)
+    assert result.events[0].contains(r#""cache_write_1h":3"#)
+    let c = Session { harness: "claude", active: true }
+    let _ = receive(mut c, r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"request","usage":{"input_tokens":5,"cache_read_input_tokens":3,"cache_creation_input_tokens":7,"output_tokens":1}}}}"#)
+    let unexpected = exited(mut c, 1, "")
+    assert unexpected.events[0].contains(r#""cost_usd":null"#)
+    assert !unexpected.events[0].contains("cache_write_1h")
+    assert c.state.usage.input == 15 && c.state.usage.output == 1
+}
+
+test "Codex compact-first keeps one visible turn and restores the whole prompt" {
+    let s = Session { harness: "codex", session_id: "saved", confirmed: true, warm: true }
+    let before = compact_before(mut s, "full context")
+    assert before.frames[0].contains("thread/compact/start") && !before.frames[0].contains("full context")
+    let broken = s.clone()
+    let error = receive(mut broken, r#"{"id":1,"error":{"message":"failed compaction"}}"#)
+    assert error.frames.is_empty() && !broken.active && broken.state.resume_failure == "compact_failed"
+    let _ = receive(mut s, r#"{"id":1,"result":{}}"#)
+    let prompt = receive(mut s, r#"{"method":"thread/compacted","params":{"threadId":"saved"}}"#)
+    assert s.active && !s.compacting && prompt.frames.len() == 1 && prompt.events.is_empty()
+    assert prompt.frames[0].contains("turn/start") && prompt.frames[0].contains("full context")
+}
+
+test "Pi compact-first charges summary and follow-up to one session" {
+    let s = Session { harness: "pi", session_id: "saved", thread_id: "saved" }
+    let first = compact_before(mut s, "followup")
+    assert first.frames[0].contains("compact")
+    let second = receive(mut s, r#"{"type":"compaction_end","reason":"manual","result":{"usage":{"input":4,"output":2}}}"#)
+    assert s.active && second.frames.len() == 1 && second.frames[0].contains("followup")
+    let _ = receive(mut s, r#"{"type":"message_end","message":{"role":"assistant","content":"answer","usage":{"input":3,"output":1}}}"#)
+    let _ = receive(mut s, r#"{"type":"agent_settled"}"#)
+    assert !s.active && s.state.usage.input == 7 && s.state.usage.output == 3
+}
+
+test "Claude compact-first keeps stdin available through the next prompt" {
+    let s = Session { harness: "claude-code", session_id: "saved" }
+    let compact = compact_before(mut s, "after")
+    assert compact.frames[0].contains("/compact")
+    let _ = receive(mut s, r#"{"type":"system","subtype":"compact_boundary"}"#)
+    let resumed = receive(mut s, r#"{"type":"result","subtype":"success"}"#)
+    assert !resumed.close && resumed.frames[0].contains("after") && s.active
+    let done = receive(mut s, r#"{"type":"result","subtype":"success","result":"answer"}"#)
+    assert done.close && !s.active
+}

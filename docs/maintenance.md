@@ -9,6 +9,7 @@ Run `python3 tests/maintenance.py "$BINARY"` in the trusted hosted workflow. The
 | `sizes` | Walk the immediate worktrees of each `sessions/bot-NAME` directory. Sum allocated blocks including directories. Count hardlinked files once per bot and skip symlinks and foreign devices. Report the largest 200 bots by bytes, breaking ties by name. |
 | `clean` | Consider only named `scratch/fixture-*.tmp` files in the fixture. Require regular files with a single link, on the same device and unchanged at the final metadata check. |
 | `scan` | Read safe documents from configured subfolders of `publish/BOT`. Check the attempt marker, suffix, path, digest and file metadata. Compare content dates with the local hub in groups of 500, recording up to 40 new deliveries per scan. |
+| `pending` | Return true for a queued delivery under the selected root. An unreadable outbox also returns true to prevent a cleanup decision based on missing data. |
 | `drain` | Read up to 20 pending files in insertion order. Re-open and revalidate their paths, digests and idempotency keys. Mark changed files stale. POST a binary body on success and keep transient failures eligible for retry. A permanent HTTP failure or the twentieth failed request triggers a best-effort empty failure marker. Also attempt diagnostics if enabled. |
 | `diagnostics` | With `synthetic.run_diagnostics` enabled, submit up to ten pending stderr tails and ten groups of failed tools. A successful response or terminal client error consumes the reported revision. |
 

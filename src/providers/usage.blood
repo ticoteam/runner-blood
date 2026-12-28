@@ -69,7 +69,7 @@ priv fn account(mut meter: Usage, result: std.json.Value) {
     if usage.is_object() { meter.settled = meter.requests.len() }
 }
 
-priv fn claude_tokens(s: Session, mut b: Batch) {
+priv fn claude_tokens(mut s: Session, mut b: Batch) {
     let meter = s.state.usage.clone()
     let requests: Vec<Vec<u64>> = []
     for i in 0..meter.requests.len() {
@@ -86,6 +86,8 @@ priv fn claude_tokens(s: Session, mut b: Batch) {
         }
     }
     if meter.input + meter.output == 0 { return }
+    meter.settled = meter.requests.len()
+    s.state.usage = meter.clone()
     let cost = if meter.has_price { std.json.encode(meter.price) } else { "null" }
     let detail = if meter.has_hour && !meter.unsplit { ",\"cache_write_1h\":${meter.hour}" } else { "" }
     let usage = "{\"input\":${meter.input},\"cached\":${meter.read},\"cache_write\":${meter.write},\"output\":${meter.output},\"requests\":${std.json.encode(requests)}$detail}"
@@ -98,7 +100,13 @@ priv fn reset_time(seconds: u64) -> str {
     q(std.time.format_rfc3339(stamp).replace("Z", "+00:00"))
 }
 
+priv fn overage(info: std.json.Value) -> bool {
+    let status = field(info, "overageStatus")
+    status == "allowed" || status == "allowed_warning" || flag(info, "isUsingOverage") || flag(info, "overageInUse")
+}
+
 priv fn limits(mut s: Session, mut b: Batch, info: std.json.Value) {
+    if !claude(s) && !field(info, "limitId").is_empty() && field(info, "limitId") != "codex" { return }
     let keys: Vec<str> = if claude(s) { ["five_hour", "seven_day"] } else { ["primary", "secondary"] }
     let named = field(info, "rateLimitType")
     let unified = value(info, "unifiedWindows")
@@ -125,12 +133,14 @@ priv fn limits(mut s: Session, mut b: Batch, info: std.json.Value) {
             let mins = if key == "five_hour" { "300" } else if key == "seven_day" { "10080" } else { "null" }
             fields = ",\"used_percent\":$percent,\"window_minutes\":$mins,\"status\":${optional(status)}"
             if key == "seven_day_overage_included" { fields.push(",\"scope\":\"model\"") }
-            if status == "rejected" { s.state.rate_limited = true }
+            if status == "rejected" && !overage(info) && !overage(window) { s.state.rate_limited = true }
         } else {
             if !window.is_object() { continue }
+            if !value(window, "usedPercent").is_number() { continue }
             let plan = value(info, "planType").encode()
             let used = value(window, "usedPercent").encode()
             let duration = value(window, "windowDurationMins").encode()
+            if duration == "null" { duration = if key == "primary" { "300" } else { "10080" } }
             fields = ",\"used_percent\":$used,\"window_minutes\":$duration,\"plan_type\":$plan"
         }
         fields.push(",\"resets_at\":${reset_time(reset)}")

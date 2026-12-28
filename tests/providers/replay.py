@@ -284,3 +284,44 @@ for name in ("codex-control", "claude-control"):
         assert error.args[0][1] == "order"
     else:
         raise AssertionError("early input was not detected")
+
+
+# Independent foreground controls. The interrupt arrives before the command
+# finishes. Steering during the command must preserve the model's later output.
+tool = {"kind": "tool", "item_id": "tool", "parent_id": None, "status": "started", "summary": "cat",
+        "reads_only": True, "outside_actions": []}
+foreground = inbound(type="assistant", message={"id": "launch", "content": [
+    {"type": "tool_use", "id": "tool", "name": "Bash", "input": {"command": "cat synthetic-result"}},
+]})
+interrupt = outgoing(type="control_request", request_id="<any>", request={"subtype": "interrupt", "cancel_queued": True})
+stop = {"act": "interrupt", "ok": True}
+steered = {"act": "steer", "ok": True}
+check("claude", [*claude_open, foreground, interrupt, inbound(type="result", subtype="success"),
+                 {"dir": "close"}, end], [[
+    claude_start, {**tool, "tool": "Bash"}, stop, {**done, "status": "interrupted"}, idle,
+]], actions=[{"after_events": 2, "interrupt": True}], closes=1, strict=True)
+result_block = inbound(type="user", message={"content": [
+    {"type": "tool_result", "tool_use_id": "tool", "content": "SYNTHETIC-17"},
+]})
+after_command = inbound(type="assistant", message={"id": "report", "content": [
+    {"type": "text", "text": "SYNTHETIC-17"},
+]})
+check("claude", [*claude_open, foreground, user("quote the result", priority="next"), result_block, after_command,
+                 inbound(type="result", subtype="success", result="SYNTHETIC-17", stop_reason="end_turn"), end], [[
+    claude_start, {**tool, "tool": "Bash"}, steered,
+    {"kind": "tool", "tool": "Bash", "item_id": "tool", "parent_id": None, "status": "completed"},
+    {"kind": "message", "text": "SYNTHETIC-17", "final": False, "item_id": "report"},
+    {"kind": "message", "text": "SYNTHETIC-17", "final": True}, {**done, "stop_reason": "end_turn"}, idle,
+]], actions=[{"after_events": 2, "steer": "quote the result"}], closes=1, strict=True)
+running = inbound(method="item/started", params={**turn, "item": {
+    "type": "commandExecution", "id": "tool", "command": "cat synthetic-note",
+}})
+cancelled = inbound(method="turn/completed", params={"threadId": "t", "turn": {"id": "u", "status": "interrupted"}})
+check("codex", [*codex_init, running, call(4, "turn/interrupt", turn), inbound(id=4, result={}), cancelled, end], [[
+    codex_active, {**route, **tool, "tool": "shell"}, stop, {**route, **done, "status": "interrupted"},
+]], actions=[{"after_events": 2, "interrupt": True}], strict=True)
+steer_call = call(4, "turn/steer", {"threadId": "t", "expectedTurnId": "u", "clientUserMessageId": "replay-steer",
+                                     "input": [{"type": "text", "text": "late"}]})
+check("codex", [*codex_init, steer_call, inbound(id=4, error={"message": "no active turn to steer"}), codex_done, end], [[
+    codex_active, {"act": "steer", "ok": False}, {**route, **done},
+]], actions=[{"after_events": 1, "steer": "late"}], strict=True)

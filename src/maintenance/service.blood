@@ -47,6 +47,12 @@ priv fn maintenance_tick(db: runner.storage.Db, port: u64, config: std.json.Valu
     let fixture = field(config, "synthetic")
     let result = std.json.object()
     let all = action == "all"
+    if action == "pending" {
+        let name = string(fixture, "bot")
+        let bot = if name.is_empty() { "demo" } else { name.clone() }
+        if !session_slug(bot) { fail runner.storage.Error.Invalid }
+        result.push("pending", .Bool(db.pending_under("publish/$bot")))
+    }
     if all || action == "sizes" { result.push("session_worktrees", session_usage(all)) }
     if all || action == "clean" { result.push("cleanup", scratch_cleanup(fixture, all)) }
     if all || action == "scan" || action == "drain" {

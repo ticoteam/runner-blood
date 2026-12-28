@@ -7,6 +7,7 @@ priv struct Recorder {
     priv frames: Vec<std.json.Value> = [],
     priv frame_offsets: Vec<u64> = [],
     priv inputs: u64 = 0,
+    priv steer_index: Option<u64> = .None,
     priv actions: std.json.Value = .Null,
     priv next: u64 = 0,
     priv closes: u64 = 0,
@@ -72,6 +73,7 @@ priv fn dispatch_actions(mut record_log: Recorder, mut s: Session) {
         let outcome = std.json.object()
         outcome.push("act", .Str(if stop { "interrupt" } else { "steer" }))
         outcome.push("ok", .Bool(b.accepted))
+        if !stop && s.harness == "codex" && b.accepted { record_log.steer_index = .Some(record_log.current.len()) }
         record_log.current.push(outcome.finish())
         record_log.next += 1
     }
@@ -79,6 +81,11 @@ priv fn dispatch_actions(mut record_log: Recorder, mut s: Session) {
 
 priv fn collect(mut record_log: Recorder, mut s: Session, b: Batch, transcript: str) {
     collect_frames(mut record_log, s, b)
+    if b.refused_inputs.contains("replay-steer") && s.active && !s.interrupted {
+        if record_log.steer_index is .Some(i) {
+            record_log.current[i] = std.json.Value.parse(r#"{"act":"steer","ok":false}"#) ?? .Null
+        }
+    }
     dispatch_actions(mut record_log, mut s)
     for line in b.events {
         let event = std.json.Value.parse(line) ?? .Null
@@ -90,6 +97,7 @@ priv fn collect(mut record_log: Recorder, mut s: Session, b: Batch, transcript: 
     if !s.active {
         record_log.turns.push(record_log.current.clone())
         record_log.current.clear()
+        record_log.steer_index = .None
     }
 }
 

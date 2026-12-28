@@ -32,9 +32,9 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.isolati
         return if !report.is_empty() && output(report) { 0 } else { 1 }
     }
     if command == "--help" || command == "-h" {
-        return if output("tico-runner [--config runner.json] run|status|doctor|adopt|profile|flight|screen|worktree|git-credential\nFixtures: accounts|isolation|config|login|jobs|services|maintenance|storage-fixture|bench|catalog|provider-replay|fv-trace|lifecycle\nDevelopment fixtures only. Enrollment and installation disabled.") { 0 } else { 1 }
+        return if output("tico-runner [--config runner.json] run|status|doctor|adopt|profile|flight|screen|worktree|git-credential\nFixtures: accounts|isolation|config|login|jobs|services|maintenance|storage-fixture|bench|bench-http|catalog|provider-replay|fv-trace|lifecycle\nDevelopment fixtures only. Enrollment and installation disabled.") { 0 } else { 1 }
     }
-    let lock = if command == "run" || command == "isolation" || command == "worktree" || command == "jobs" || command == "maintenance" { 1i32 } else { 0i32 }
+    let lock = if command == "run" || command == "bench-http" || command == "isolation" || command == "worktree" || command == "jobs" || command == "maintenance" { 1i32 } else { 0i32 }
     if Local.guard(lock) != 1 {
         std.sys.Stdio.eprintln("Requires an exclusive synthetic fixture in a private temporary directory.")
         return 2
@@ -63,6 +63,13 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.isolati
     let config = json(std.sys.Fs.read_text("runner.json") ?? "")
     let .Some(port) = hub_port(string(config, "url")) else { return 2 }
     if string(config, "token") != "synthetic" || !identifier(string(config, "runner_id")) { return 2 }
+    if command == "bench-http" {
+        let turns = std.num.parse_u64(arg(args, 1)) ?? 0
+        let policy = arg(args, 2)
+        if (turns != 1 && turns != 10 && turns != 30) || (policy != "adaptive" && policy != "fixed") { return 2 }
+        let report = http_benchmark(port, turns, policy == "fixed") catch { e => { std.sys.Stdio.eprintln("$e"); return 1 } }
+        return if output(report) { 0 } else { 1 }
+    }
     if command == "maintenance" {
         let report = maintenance(port, config, arg(args, 1)) catch { e => { std.sys.Stdio.eprintln("$e"); return 1 } }
         return if output(report) { 0 } else { 1 }

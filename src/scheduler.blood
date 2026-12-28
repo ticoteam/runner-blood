@@ -256,7 +256,9 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let host = std.json.encode(active[i].provider.harness)
                 let outcome = std.json.encode(active[i].outcome)
                 let fields = json("{\"bot\":$bot,\"runtime\":$host,\"outcome\":$outcome,\"total_ms\":$ms}")
-                let _ = runner.commands.record(config, "runner.turn", fields)
+                active[i].timing.mark("done", now_us() / 1000)
+                let report = active[i].timing.finish(fields)
+                let _ = runner.commands.record(config, "runner.turn", report)
                 bridge_finish(mut bridge, active[i].id)
                 let _ = active.try_remove(i)
                 claim_at = 0

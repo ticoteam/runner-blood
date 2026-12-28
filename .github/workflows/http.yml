@@ -1,0 +1,39 @@
+name: Elapsed loopback uploads
+on:
+  push:
+    branches: [mchusma/runner-blood]
+    paths: [ci/http.json]
+permissions:
+  contents: read
+jobs:
+  loopback:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-blood'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        turns: [1, 10, 30]
+        policy: [adaptive, fixed]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: python3 ci/meter.py setup bash ci/bootstrap.sh
+      - name: Optimized executable
+        run: python3 ci/meter.py optimized blood build --release runner.main -o "$RUNNER_TEMP/runner"
+      - name: Five rounds through the loopback HTTP hub
+        env:
+          SIZE: ${{ matrix.turns }}
+          POLICY: ${{ matrix.policy }}
+        shell: bash
+        run: |
+          set -eu -o pipefail
+          python3 tests/http_benchmark.py "$RUNNER_TEMP/runner" --turns "$SIZE" --rounds 5 --policy "$POLICY" | tee "$RUNNER_TEMP/http.jsonl"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: "!cancelled()"
+        with:
+          name: http-${{ matrix.policy }}-${{ matrix.turns }}
+          path: |
+            ${{ runner.temp }}/http.jsonl
+            ${{ runner.temp }}/resources.jsonl
+          if-no-files-found: error

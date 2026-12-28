@@ -180,10 +180,16 @@ priv fn claude_message(mut s: Session, mut b: Batch, m: std.json.Value, parent: 
             if text.is_empty() || s.state.seen.contains(key) { continue }
             s.state.seen.push(key)
             report(s, mut b, text, false, ",\"item_id\":${optional(id)}")
-            if field(m, "error") == "rate_limit" || field(m, "api_error") == "usage_limit_reached" {
+            let error = field(m, "error")
+            let notice = error == "rate_limit" || error == "billing_error" || field(m, "api_error") == "usage_limit_reached" ||
+                ((!error.is_empty() || field(message, "model") == "<synthetic>") && limited(text))
+            let info = value(value(m, "api_error_params"), "rate_limit_info")
+            if notice && !overage(info) {
+                if info.is_object() { limits(mut s, mut b, info) }
                 s.state.rate_limited = true
                 s.state.problem = text.clone()
                 s.deadline = s.now_ms + 2000
+                continue
             }
             s.state.reply = text
         }
@@ -203,7 +209,7 @@ priv fn claude_finish(mut s: Session, mut b: Batch, result: std.json.Value) {
     for request in s.state.usage.requests {
         if request.stream.is_empty() { s.context_tokens = request.input + request.read + request.output }
     }
-    claude_tokens(s, mut b)
+    claude_tokens(mut s, mut b)
     if s.interrupted { complete(mut s, mut b, "interrupted", "") }
     else if failed || !s.state.problem.is_empty() {
         let error = fallback(s.state.problem, fallback(body, fallback(s.state.reply, "Claude Code failed")))

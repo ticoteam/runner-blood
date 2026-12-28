@@ -46,6 +46,8 @@ pub struct Batch {
 }
 
 pub struct TurnState {
+    pub after_compact: Option<str> = .None,
+    pub compact_ready: bool = false,
     pub running_tools: Vec<str> = [],
     pub bare_resume: bool = false,
     pub inputs: Vec<Steering> = [],
@@ -140,6 +142,10 @@ priv fn end(mut s: Session, mut b: Batch) {
 
 priv fn complete(mut s: Session, mut b: Batch, status: str, extra: str) {
     if !s.active { return }
+    if status == "completed" && !s.interrupted && s.state.after_compact.is_some() {
+        s.state.compact_ready = true
+        return
+    }
     if status == "completed" && s.harness != "codex" && !s.compacting {
         report(s, mut b, s.state.reply, true, "")
     }
@@ -166,6 +172,7 @@ priv fn failure(mut s: Session, mut b: Batch, reason: str, extra: str) {
     }
     if s.state.resumed && !s.state.steered {
         let message = lower(reason)
+        if s.state.after_compact.is_some() { s.state.resume_failure = "compact_failed" }
         let opening = s.stage == "thread/resume" || s.stage == "session/resume" || s.stage == "session/load" ||
             (claude(s) && !s.confirmed)
         if opening && any_word(message, ["no rollout found", "no conversation found", "thread not found",
@@ -235,6 +242,34 @@ pub fn start(mut s: Session, prompt: str) -> Batch {
     start_goal(mut s, prompt, "", "")
 }
 
+pub fn compact_before(mut s: Session, prompt: str) -> Batch {
+    if s.active { return Batch { accepted: false } }
+    if s.session_id.is_empty() || s.harness == "antigravity" || prompt == "/compact" { return start(mut s, prompt) }
+    let batch = start(mut s, "/compact")
+    s.state.after_compact = .Some(prompt.clone())
+    batch
+}
+
+priv fn continue_compacted(mut s: Session, mut b: Batch) {
+    let .Some(prompt) = s.state.after_compact else { return }
+    let next = prompt.clone()
+    let previous = s.state.usage.clone()
+    s.active = false
+    if s.harness == "codex" {
+        s.warm = true
+        s.confirmed = true
+    }
+    let batch = start(mut s, next)
+    s.state.usage.input += previous.input
+    s.state.usage.output += previous.output
+    s.state.usage.write += previous.write
+    s.state.usage.read += previous.read
+    for frame in batch.frames { b.frames.push(frame.clone()) }
+    for event in batch.events { b.events.push(event.clone()) }
+    b.close = batch.close
+    b.terminate = batch.terminate
+}
+
 pub fn start_goal(mut s: Session, prompt: str, action: str, objective: str) -> Batch {
     if s.active { return Batch { accepted: false } }
     let b = Batch {}
@@ -287,5 +322,6 @@ pub fn receive(mut s: Session, line: str) -> Batch {
     else if claude(s) { claude_frame(mut s, mut b, m) }
     else if s.harness == "pi" { pi_frame(mut s, mut b, m) }
     else if s.harness == "antigravity" { acp_frame(mut s, mut b, m) }
+    if s.state.compact_ready { continue_compacted(mut s, mut b) }
     b
 }

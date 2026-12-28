@@ -10,7 +10,14 @@ pub struct Publication {
     pub rel: str
     pub digest: str
     pub modified: str
+    pub commit: str = ""
     pub tries: i64 = 0
+}
+
+pub fn Db.pending_under(db: Db, root: str) -> bool needs { SQLite } {
+    db.enable_files() catch { _ => return true }
+    let held = scalar(db, "SELECT 1 FROM file_outbox WHERE phase='pending' AND root=? LIMIT 1", [root.clone()]) catch { _ => return true }
+    held.is_some()
 }
 
 pub fn Db.enable_files(db: Db) needs { SQLite } fails { Error } {
@@ -49,9 +56,9 @@ pub fn Db.enqueue_file(db: Db, file: Publication, known: bool) needs { SQLite } 
         remember_file(db, file)?
     } else {
         exec(db, """
-            INSERT OR IGNORE INTO file_outbox(key,bot,attempt_id,root,rel,digest,created)
-            VALUES(?,?,?,?,?,?,(julianday('now')-2440587.5)*86400)
-            """, [file.key.clone(), file.bot.clone(), file.attempt.clone(), file.root.clone(), file.rel.clone(), file.digest.clone()])?
+            INSERT OR IGNORE INTO file_outbox(key,bot,attempt_id,root,rel,digest,commit_sha,created)
+            VALUES(?,?,?,?,?,?,?,(julianday('now')-2440587.5)*86400)
+            """, [file.key.clone(), file.bot.clone(), file.attempt.clone(), file.root.clone(), file.rel.clone(), file.digest.clone(), file.commit.clone()])?
         exec(db, "INSERT OR REPLACE INTO file_times VALUES(?,?)", [file.key.clone(), file.modified.clone()])?
     }
     exec(db, "COMMIT", [])?
@@ -60,17 +67,30 @@ pub fn Db.enqueue_file(db: Db, file: Publication, known: bool) needs { SQLite } 
 pub fn Db.pending_files(db: Db) -> Vec<Publication> needs { SQLite } fails { Error } {
     let result: Vec<Publication> = []
     for row in query(db, """
-        SELECT key,bot,attempt_id,root,rel,digest,printf('%.3f',coalesce(modified,0)),tries
+        SELECT key,bot,attempt_id,root,rel,digest,printf('%.3f',coalesce(modified,0)),tries,commit_sha
         FROM file_outbox o LEFT JOIN file_times USING(key)
         WHERE phase='pending' ORDER BY created,o.rowid LIMIT 20
         """, [])? {
         result.push(Publication {
             key: row[0].clone(), bot: row[1].clone(), attempt: row[2].clone(),
             root: row[3].clone(), rel: row[4].clone(), digest: row[5].clone(),
-            modified: row[6].clone(), tries: number(row[7])?,
+            modified: row[6].clone(), tries: number(row[7])?, commit: row[8].clone(),
         })
     }
     result
+}
+
+test "unreadable publication state conservatively protects the worktree" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        assert !db.pending_under("publish/demo")
+        exec(db, "DROP TABLE file_outbox", [])?
+        exec(db, "CREATE TABLE file_outbox(other TEXT)", [])?
+        assert db.pending_under("publish/demo")
+    }
 }
 
 pub fn Db.mark_file(db: Db, file: Publication, phase: str, reason: str, attempted: bool) needs { SQLite } fails { Error } {

@@ -2,10 +2,12 @@
 
 import fcntl
 import json
+import sqlite3
 import threading
 import time
 
 from integration import fixture, run
+from jobs import fake_rewriter, rewrite
 
 
 def with_descendant(root):
@@ -185,7 +187,76 @@ def burst():
         assert hub.completions["a1"]["outcome"] == "interrupted"
 
 
+def inbox_queue():
+    with fixture() as hub:
+        fake_rewriter(hub.root)
+        normal = hub.handle
+        pending = [rewrite("codex")]
+        completed = []
+
+        def handle(path, data, key):
+            if path == "runner-inbox-rewrites/claim":
+                return 200, {"job": pending.pop() if pending else None}
+            if path == "runner-inbox-rewrites/complete":
+                completed.append(data)
+                return 200, {}
+            status, body = normal(path, data, key)
+            if path == "runners/heartbeat":
+                body["inbox_rewrites"] = True
+            return status, body
+
+        hub.handle = handle
+        run(hub)
+        assert len(completed) == 1 and json.loads(completed[0]["result"]) == {"ask": "Continue?"}
+        assert not (hub.root / "jobs/inbox").exists()
+
+
+def importer_recovery():
+    with fixture() as hub:
+        normal = hub.handle
+        sent, checked = [], []
+        batch = dict(source="zoom", scope="team", cursor="", next="2026-01-01T00:01:00Z",
+                     items=[dict(external_id="first", revision="r1"), dict(external_id="retry", revision="r2")])
+        calls = dict(checked="2026-01-01T00:00:00Z", added=[dict(resource_type="call", external_id="one")])
+
+        def handle(path, data, key):
+            if path == "runners/importers":
+                return 200, {"importers": []}
+            if path == "imports/fixture":
+                sent.append(key)
+                if len(sent) == 2:
+                    return 503, {}
+                return 200, {"meeting_id": data["external_id"]}
+            if path == "imports/fixture-close":
+                checked.append(key)
+                return 200, {"available": len(checked) > 1}
+            status, body = normal(path, data, key)
+            if path == "runners/heartbeat":
+                body.update(side_jobs=True, fixture_imports=[batch], fixture_calls=calls)
+            return status, body
+
+        hub.handle = handle
+        run(hub)
+        with sqlite3.connect(hub.root / "runner.sqlite") as db:
+            assert db.execute("SELECT count(*) FROM import_cursors").fetchone()[0] == 0
+            assert db.execute("SELECT count(*) FROM close_transcript_pending").fetchone()[0] == 1
+        calls.update(added=[], checked="2026-01-01T00:04:59Z")
+        run(hub)
+        assert sent == ["import:zoom:team:first:r1", "import:zoom:team:retry:r2", "import:zoom:team:retry:r2"]
+        assert len(checked) == 1
+        batch.update(cursor=batch["next"], next="2026-01-01T00:06:00Z")
+        batch["items"][0]["revision"] = "r3"
+        calls.update(checked="2026-01-01T00:05:00Z")
+        run(hub)
+        assert len(sent) == 4 and sent[-1] == "import:zoom:team:first:r3"
+        assert checked == ["close:call:one"] * 2
+        with sqlite3.connect(hub.root / "runner.sqlite") as db:
+            assert db.execute("SELECT cursor FROM import_cursors WHERE source='meetings:zoom:team'").fetchone()[0] == batch["next"]
+            assert db.execute("SELECT count(*) FROM close_transcript_pending").fetchone()[0] == 0
+            assert db.execute("SELECT phase FROM imports WHERE source='close-transcripts:call'").fetchone()[0] == "finished"
+
+
 if __name__ == "__main__":
-    for scenario in update_recovery, during_turn, checkout, burst:
+    for scenario in update_recovery, during_turn, checkout, burst, inbox_queue, importer_recovery:
         scenario()
         print("bridge", scenario.__name__, "passed", flush=True)

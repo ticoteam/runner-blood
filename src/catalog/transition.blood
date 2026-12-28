@@ -5,7 +5,7 @@ namespace runner
 priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64) -> bool
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     if t.outcome != "failed" || t.lease.stopped || t.lease.lost || t.provider.state.steered ||
-        t.tools_ran || !t.deltas.is_empty() || t.provider.compacting || t.provider.interrupted ||
+        t.tools_ran || !t.deltas.is_empty() || (t.provider.compacting && !t.provider.state.after_compact.is_some()) || t.provider.interrupted ||
         !t.provider.state.reply.is_empty() || now >= t.lease.deadline_ms { return false }
     let cfg = field(t.attempt, "config")
     let msg = field(t.attempt, "message")
@@ -37,7 +37,7 @@ priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: 
     if host.is_empty() || model.is_empty() || model.contains("\n") || model.contains("\0") { return false }
     let roots = t.conversation.split("#side:")
     let side = "${roots[0]}#side:$model"
-    let saved = db.session(t.bot, side, host)? ?? ""
+    let saved = if flag(cfg, "compact_first") { "" } else { db.session(t.bot, side, host)? ?? "" }
     let provider = runner.providers.Session {
         harness: host.clone(), model: model.clone(), effort: string(next, "reasoning_effort"),
         thread_id: empty_or(saved, "side-${t.id}-${t.tried.len()}"), session_id: saved.clone(),
@@ -130,6 +130,10 @@ priv fn start_attempt(db: runner.storage.Db, mut t: Turn, prompt: str) -> runner
             let objective = string(field(t.attempt, "chat_goal"), "objective")
             return runner.providers.start_goal(mut t.provider, prompt, "task", objective)
         }
+    }
+    if flag(field(t.attempt, "config"), "compact_first") && field(refs, "command").is_null() &&
+        !prompt.starts_with("/review") {
+        return runner.providers.compact_before(mut t.provider, prompt)
     }
     runner.providers.start(mut t.provider, prompt)
 }

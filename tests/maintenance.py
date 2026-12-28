@@ -131,12 +131,17 @@ def cleanup(root, run, fixture):
         assert run("all")["cleanup"]["due"] is due
 
 
-def publication(root, run, hub, db):
+def publication(root, run, hub, db, fixture):
     reports = root / "publish/demo/reports"
     reports.mkdir(parents=True)
     document = reports / "new.pdf"
     content = b"synthetic\x00binary\xff"
     document.write_bytes(content)
+    digest = hashlib.sha256(content).hexdigest()
+    fixture(file_commits={"reports/new.pdf": dict(sha="a" * 40, digest=digest, timestamp=1757000000)})
+    assert not run("pending")["pending"]
+    db.execute("INSERT INTO file_published VALUES('demo','reports/new.pdf',?)", (digest,))
+    db.commit()
     (reports / "known.txt").write_text("dated")
     (reports / "empty.txt").touch()
     (reports / "program.txt").write_bytes(b"\x7fELF")
@@ -147,6 +152,7 @@ def publication(root, run, hub, db):
     assert run("scan")["scan"]["queued"] == 0 and not hub.dates
     marker.unlink()
     assert run("scan")["scan"] == dict(queued=1, dated=1, refused=4)
+    assert run("pending")["pending"]
     assert run("scan")["scan"]["queued"] == 0
     assert len(hub.dates) == 1
     assert db.execute("SELECT count(*) FROM file_refused").fetchone() == (4,)
@@ -154,12 +160,14 @@ def publication(root, run, hub, db):
     hub.statuses.extend([503, 200])
     assert run("drain")["uploaded"] == 0
     assert run("drain")["uploaded"] == 1
+    assert not run("pending")["pending"]
     assert hub.posts[0] == hub.posts[1]
     key, params, payload = hub.posts[0]
     path_hash = hashlib.sha256(b"reports/new.pdf").hexdigest()[:16]
     checksum = hashlib.sha256(content).hexdigest()[:32]
     assert key == f"file:demo:{path_hash}:{checksum}:t"
     assert payload == content and params["path"] == ["reports/new.pdf"]
+    assert params["commit"] == ["a" * 40] and float(params["modified"][0]) == 1757000000
     document.write_text("second revision")
     assert run("scan")["scan"]["queued"] == 1
     document.write_text("third revision")
@@ -170,6 +178,7 @@ def publication(root, run, hub, db):
     assert run("drain")["uploaded"] == 0
     assert hub.posts[-1][0] == hub.posts[-2][0] + ":not-synced"
     assert hub.posts[-1][1]["sync"] == ["failed"] and hub.posts[-1][2] == b""
+    assert "commit" not in hub.posts[-2][1] and float(hub.posts[-2][1]["modified"][0]) > 1757000000
     assert db.execute("SELECT count(*) FROM file_outbox WHERE phase='failed'").fetchone() == (1,)
 
 
@@ -217,7 +226,7 @@ def main(binary):
             cleanup(root, run, fixture)
             db = sqlite3.connect(root / "runner.sqlite")
             try:
-                publication(root, run, hub, db)
+                publication(root, run, hub, db, fixture)
                 diagnostics(run, fixture, hub, db)
                 assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
             finally:

@@ -158,3 +158,35 @@ priv fn fetch_core(base: str, key: str, turn: str, opts: Request) -> str
     let state = std.json.encode(cache)
     "{\"mode\":\"$mode\",\"state\":$state}"
 }
+
+// A job may refer only to the verified tip of an existing synthetic mirror.
+// No URL, credential, Git command, refspec or path comes from the hub.
+priv fn import_tip(name: str, revision: str, id: str) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    if name.len() > 72 || !valid_name(name) || !valid_part(id, false) || revision.len() != 40 { return false }
+    let bytes: [u8] = revision
+    for c in bytes { if !std.enc.is_lower_hex_byte(c) { return false } }
+    let key = name.replace("/", "__")
+    let mirror = "mirrors/$key.git"
+    let job = "jobs/$id"
+    let folder = "$job/work"
+    let dirs: Vec<str> = ["mirrors", mirror.clone(), "jobs", job, folder.clone()]
+    for dir in dirs { if std.sys.Fs.lstat(dir)?.kind != .Dir { return false } }
+    if !std.sys.Fs.list(folder)?.is_empty() || read("$mirror/tico-managed")? != key || read("$mirror/config")? != BARE {
+        return false
+    }
+    git_metadata(mirror, 0)?
+    if git(mirror, ["rev-parse", "--verify", "refs/heads/main"])? != revision { return false }
+    let root = std.sys.Fs.resolve(".")?
+    let _ = git(folder, ["init", "--quiet", "--template=", "--initial-branch=main"])?
+    let _ = git_call(folder, ["fetch", "--quiet", "--depth=1", "--no-tags", "--no-write-fetch-head",
+                              "--no-recurse-submodules", "--", "$root/$mirror", revision.clone()], true)?
+    let _ = git(folder, ["checkout", "--quiet", "--detach", revision.clone()])?
+    git(folder, ["rev-parse", "--verify", "HEAD"])? == revision &&
+        git(folder, ["rev-list", "--count", "HEAD"])? == "1" &&
+        git(folder, ["remote"])?.is_empty() && git(folder, ["for-each-ref"])?.is_empty()
+}
+
+pub fn snapshot(name: str, revision: str, id: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    import_tip(name, revision, id) catch { _ => false }
+}

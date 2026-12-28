@@ -1,6 +1,6 @@
 # Synthetic worktrees
 
-The development CLI accepts `worktree <action> <owner/repository> <task>`. Use a private temporary workspace with the fixture guard described by the main CLI. The executable holds the exclusive workspace lock. All Git operations are local. The CLI never fetches, pushes, resolves an account or runs repository setup scripts. Each successful operation returns a JSON object. A refusal has `error.detail` and exit code 1.
+The development CLI accepts `worktree <action> <owner/repository> <task>`. Use a private temporary workspace with the fixture guard described by the main CLI. The executable holds the exclusive workspace lock. All Git operations are local. The worktree CLI never contacts a remote, pushes, resolves an account or runs repository setup scripts. Each successful operation returns a JSON object. A refusal has `error.detail` and exit code 1.
 
 | Action | Local effect | Coverage in tests/worktrees.py |
 | --- | --- | --- |
@@ -33,4 +33,4 @@ For `watch`, the task identifies a watcher. The controlled program reads `watche
 * Retired worktrees keep uncommitted edits locally. No remote WIP push, retirement TTL, disk-pressure deletion, job archive delivery or restore from a lost workspace is exercised. A missing or altered registration returns an error and leaves existing data alone.
 * The group map and grants model access decisions only. Actual Docker group ownership, ACLs, supervisor access, interrupted ownership repair and leased-user process isolation are unproved. This implementation requires POSIX Git at `/usr/bin/git`.
 
-The [hosted run at 4b0d897](https://github.com/ticoteam/runner-blood/actions/runs/52285681699) passed the original four worktree scenarios. Later mirror, freshness and watcher cases require their own CI result.
+The [hosted run at 4b0d897](https://github.com/ticoteam/runner-blood/actions/runs/52285681699) passed the original four worktree scenarios. The parent reported a passing mirror, freshness and watcher run at `1cf8b1f`. Later optimized runs reported intermittent first-sync failures. Check the latest hosted evidence before interpreting reliability.

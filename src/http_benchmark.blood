@@ -1,0 +1,135 @@
+namespace runner
+
+// The synthetic source replaces only the provider and claim loop. The same
+// SQLite writer, adaptive queue, upload transfer and ack code serve the normal
+// run command of this development executable.
+priv struct Traffic {
+    turn: Turn
+    index: u64
+    start: u64
+    emitted: u64 = 0
+    next_poll: u64 = 0
+    poll: Flight = Flight {}
+    barrier: i64 = 0
+}
+
+priv fn end_traffic(mut lanes: Vec<Traffic>) needs { Local } {
+    for lane in mut lanes {
+        abandon(mut lane.poll)
+        abandon(mut lane.turn.flight)
+    }
+}
+
+priv fn emit_steps(db: runner.storage.Db, mut lane: Traffic, steps: [runner.pace.Step], mut stamps: Vec<str>)
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let emitted = Local.elapsed_us()
+    let first = lane.emitted
+    let rows: Vec<runner.storage.Row> = []
+    while lane.emitted < steps.len() && lane.start + steps[lane.emitted].at <= emitted {
+        rows.push(steps[lane.emitted].row.clone())
+        lane.emitted += 1
+    }
+    if rows.is_empty() { return }
+    let last = db.append_batch(lane.turn.id, rows.view_of())?
+    let committed = Local.elapsed_us()
+    let written = now_us()
+    if last.to_u64() != lane.emitted || committed < emitted { fail runner.storage.Error.Invalid }
+    for i in first..lane.emitted {
+        let seq = i + 1
+        let kind = steps[i].row.kind.clone()
+        lane.turn.queue.push(seq.to_i64(), kind, steps[i].row.payload.len(), written)
+        if seq == 2 || (seq > 1 && kind != "delta" && kind != "tokens") {
+            stamps.push("[${lane.index},$seq,$emitted,$committed]")
+        }
+    }
+}
+
+priv fn poll_bench(mut lane: Traffic, port: u64, mut scratch: std.bytes.Bytes)
+    needs { Local } fails { runner.storage.Error } {
+    if lane.poll.handle is .Some(handle) {
+        let result = Local.progress(handle, mut scratch.slice_mut(0, 65536))
+        if result == std.u64.MAX { return }
+        abandon(mut lane.poll)
+        if !success(decode_reply(result, scratch)) { fail runner.storage.Error.Invalid }
+        lane.next_poll = Local.elapsed_us() + 1000000
+        return
+    }
+    if lane.barrier == 0 || lane.turn.batch_end != 0 || lane.turn.flight.handle.is_some() { return }
+    if !lane.turn.queue.pending.is_empty() && lane.turn.queue.pending[0].seq <= lane.barrier { return }
+    lane.barrier = 0
+    lane.poll.handle = Local.submit(port, "attempts/${lane.turn.id}/inputs", "{}", "")
+    if lane.poll.handle.is_none() { fail runner.storage.Error.Invalid }
+}
+
+priv fn http_benchmark(port: u64, turns: u64, fixed: bool) -> str
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let db = runner.storage.open("runner.sqlite")?
+    defer runner.storage.Db.close(move db)
+    let steps = runner.pace.workload()
+    let scratch = std.bytes.Bytes.zeroed(65536)
+    let lanes: Vec<Traffic> = []
+    defer end_traffic(mut lanes)
+    let load = runner.pace.Load {}
+    let stamps: Vec<str> = []
+    for i in 0..turns {
+        let id = if i < 10 { "a-bench-0$i" } else { "a-bench-$i" }
+        if db.seen(id)? { fail runner.storage.Error.Invalid }
+        db.record(id, "{}")?
+        db.phase(id, "running")?
+        let turn = Turn {
+            id, bot: "bench", conversation: "synthetic", lease: runner.lifecycle.lease(0, 60000),
+            provider: runner.providers.Session { harness: "synthetic" },
+        }
+        lanes.push(Traffic { turn, index: i, start: 7000 * i })
+    }
+    let start = Local.elapsed_us()
+    for lane in mut lanes {
+        lane.start += start
+        lane.next_poll = lane.start + 1000000
+    }
+    loop {
+        if Local.stopping() != 0 || Local.elapsed_us() > start + steps[steps.len()-1].at + (turns - 1) * 7000 + 10000000 { fail runner.storage.Error.Invalid }
+        let finished: u64 = 0
+        let at = now_us()
+        load.turns = 0
+        for lane in lanes { if lane.turn.queue.active(at) { load.turns += 1 } }
+        for lane in mut lanes {
+            if lane.turn.done { fail runner.storage.Error.Invalid }
+            let now = Local.elapsed_us()
+            if now < lane.start { continue }
+            if lane.emitted < steps.len() && lane.start + steps[lane.emitted].at <= now {
+                emit_steps(db, mut lane, steps.view_of(), mut stamps)?
+            }
+            let done = lane.emitted == steps.len() && lane.turn.queue.pending.is_empty()
+            if !done && lane.poll.handle.is_none() && lane.barrier == 0 && now >= lane.next_poll {
+                lane.barrier = lane.emitted.to_i64()
+            }
+            // The one-second input pass waits for its own committed prefix.
+            // The benchmark-only fixed policy is never consulted by run_loop.
+            if lane.turn.batch_end == 0 && !lane.turn.queue.pending.is_empty() {
+                if lane.barrier > 0 && lane.turn.queue.pending[0].seq <= lane.barrier {
+                    lane.turn.batch_end = lane.barrier
+                } else if fixed {
+                    let allow = true
+                    if lane.turn.queue.posted is .Some(last) { allow = now_us() >= last + 50000 }
+                    if allow { lane.turn.batch_end = lane.emitted.to_i64() }
+                }
+            }
+            if !fixed || lane.turn.batch_end != 0 || lane.turn.flight.handle.is_some() {
+                let _ = upload(db, port, mut lane.turn, mut load, mut scratch)?
+            }
+            poll_bench(mut lane, port, mut scratch)?
+            if done && lane.poll.handle.is_none() && lane.barrier == 0 { finished += 1 }
+        }
+        if finished == turns { break }
+        std.sys.Clock.sleep(std.time.nanos(500000))
+    }
+    let elapsed = Local.elapsed_us() - start
+    if stamps.len() != turns * 11 { fail runner.storage.Error.Invalid }
+    for lane in lanes {
+        if !db.pending(lane.turn.id)?.is_empty() { fail runner.storage.Error.Invalid }
+        db.phase(lane.turn.id, "synced")?
+    }
+    let values = std.text.join(stamps, ",")
+    "{\"elapsed_us\":$elapsed,\"stamps\":[$values]}"
+}

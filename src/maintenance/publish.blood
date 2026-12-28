@@ -4,6 +4,15 @@ priv fn digest_bytes(data: [u8]) -> str {
     std.enc.hex_32(std.crypto.sha256(data))
 }
 
+priv fn valid_commit(sha: str) -> bool {
+    if sha.len() != 40 && sha.len() != 64 { return false }
+    let bytes: [u8] = sha
+    for b in bytes {
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
 priv fn safe_document(name: str) -> bool {
     if !session_slug(name) { return false }
     let bytes: [u8] = name
@@ -114,8 +123,16 @@ priv fn scan_publications(db: runner.storage.Db, port: u64, bot: str, aid: str, 
         let key = "file:$bot:${path_hash[0..16]}:${hash[0..32]}:t"
         let stat = std.sys.Fs.lstat("$root/$rel") catch { _ => continue }
         let modified = std.json.encode(stat.modified.ns.to_f64() / 1_000_000_000.0)
+        let tracked = field(field(fixture, "file_commits"), rel)
+        let commit = ""
+        let sha = string(tracked, "sha")
+        let date = number(tracked, "timestamp", 0)
+        if valid_commit(sha) && date > 0 && date <= 9_000_000_000 && string(tracked, "digest") == hash {
+            modified = "$date"
+            commit = sha.clone()
+        }
         let file = runner.storage.Publication {
-            key, bot: bot.clone(), attempt: aid.clone(), root: root.clone(), rel: rel.clone(), digest: hash, modified,
+            key, bot: bot.clone(), attempt: aid.clone(), root: root.clone(), rel: rel.clone(), digest: hash, modified, commit,
         }
         if !db.file_known(file)? { files.push(move file) }
     }
@@ -178,6 +195,7 @@ priv fn upload_files(db: runner.storage.Db, port: u64) -> u64 needs { Local, run
         let name = parts[parts.len()-1]
         let rel = file.rel.replace("/", "%2F")
         let path = "files/uploads?bot=${file.bot}&attempt=${file.attempt}&path=$rel&name=$name&modified=${file.modified}"
+        if valid_commit(file.commit) { path.push("&commit=${file.commit}") }
         let reply = binary_post(port, path, data.view_of(), file.key)
         if reply.status >= 200 && reply.status < 300 {
             db.mark_file(file, "done", "", false)?
