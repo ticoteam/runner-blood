@@ -7,6 +7,7 @@ PATH change, link or provider login is involved.
 """
 from contextlib import contextmanager
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -220,13 +221,52 @@ def answers_and_pins():
 
 def one_worker():
     slow = dict(published="9.1.0", delay_ms=400)
-    with relay({"claude-code": tools(**slow), "pi": tools(**slow)}) as case:
-        case.actions = [ask("second-id", "update", "pi"), ask("first-id", "update", "claude-code")]
-        run(case.hub)
-        order = [(action, state) for action, state, *_ in case.reports]
-        assert order == [("second-id", "running"), ("first-id", "running"),
-                         ("second-id", "done"), ("first-id", "done")], order
-        assert case.reports[3][4] - case.reports[2][4] > 0.25
+    for delayed in (False, True):
+        with relay({"claude-code": tools(**slow), "pi": tools(**slow)}) as case:
+            case.actions = [ask("second-id", "update", "pi"), ask("first-id", "update", "claude-code")]
+            copies = case.hub.root / COPIES
+            # The relay may be behind while the single worker is still progressing.
+            # Read each published version and timestamp from the same open inode.
+            changed = []
+            versions = set()
+
+            def installed():
+                try:
+                    with copies.open("rb") as handle:
+                        stamp = os.fstat(handle.fileno()).st_mtime_ns
+                        state = json.load(handle)
+                except FileNotFoundError:
+                    return False
+                for name in ("pi", "claude-code"):
+                    if name not in versions and state[name]["version"] == "9.1.0":
+                        changed.append((name, stamp))
+                        versions.add(name)
+                return len(changed) == 2
+
+            release = threading.Event()
+
+            def pause(action, state, tries):
+                if delayed and action == "second-id" and state == "running" and not tries:
+                    assert release.wait(1.8), "the worker stopped while the relay was waiting"
+
+            case.refuse = pause
+            with subprocess.Popen([RUNNER, "run"], **case.hub.options) as child:
+                try:
+                    wait_until(installed, "both harness updates")
+                    if delayed:
+                        assert len(case.reports) == 1
+                finally:
+                    release.set()
+                assert child.wait(timeout=35) == 0
+            order = [(action, state) for action, state, *_ in case.reports]
+            assert order == [("second-id", "running"), ("first-id", "running"),
+                             ("second-id", "done"), ("first-id", "done")], order
+            assert [name for name, _ in changed] == ["pi", "claude-code"]
+            switch_gap = (changed[1][1] - changed[0][1]) / 1e9
+            arrival_gap = case.reports[3][4] - case.reports[2][4]
+            print(f"update queue delayed={delayed} switch_s={switch_gap:.4f} arrival_s={arrival_gap:.4f}",
+                  flush=True)
+            assert switch_gap > 0.25
 
 
 def daily_update():
