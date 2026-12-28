@@ -1,0 +1,90 @@
+namespace runner.services
+
+// Authorization and response accounting only. A grant contains synthetic
+// identifiers. No address, credentials or forwarding primitive is available.
+priv struct Grant {
+    scope: str
+    service: str
+    attempt: str
+    paused: bool = false
+    reset_ms: u64 = 0
+}
+
+priv fn stream_result(e: Event) -> str {
+    if e.status >= 300 && e.status < 400 { return rejected("redirect_refused", 502) }
+    if e.status < 200 || e.status >= 600 { return rejected("invalid_status", 502) }
+    let received: u64 = 0
+    for part in e.chunks {
+        if part > 65536 || received > 33554432 - part { return rejected("body_too_large", 413) }
+        received += part
+    }
+    if received != e.length { return rejected("incomplete_response", 502) }
+    let status = e.status
+    "{\"status\":$status,\"received\":$received}"
+}
+
+priv fn relay(mut w: World, e: Event) -> str {
+    if !safe_identifier(e.scope) || !safe_identifier(e.attempt) { return rejected("invalid_scope", 400) }
+    if e.service != "gateway" && e.service != "tool" { return rejected("service_refused", 400) }
+    let slot = w.leases.len()
+    for i in 0..w.leases.len() {
+        if w.leases[i].scope == e.scope && w.leases[i].service == e.service {
+            slot = i
+            break
+        }
+    }
+    if e.verb == "lend" {
+        if e.service == "gateway" && !e.isolated && !e.cloud { return rejected("not_isolated", 403) }
+        if slot < w.leases.len() {
+            if w.leases[slot].attempt != e.attempt { return rejected("scope_busy", 409) }
+        } else {
+            w.leases.push(Grant { scope: e.scope.clone(), service: e.service.clone(), attempt: e.attempt.clone() })
+        }
+        return "{\"status\":200,\"active\":true}"
+    }
+    if slot == w.leases.len() || w.leases[slot].attempt != e.attempt { return rejected("no_lease", 403) }
+    if e.verb == "release" {
+        let _ = w.leases.try_remove(slot)
+        return "{\"status\":200,\"active\":false}"
+    }
+    if e.verb == "pause" || e.verb == "resume" {
+        w.leases[slot].paused = e.verb == "pause"
+        return "{\"status\":200}"
+    }
+    if e.verb != "call" { return rejected("unknown_verb", 400) }
+    if w.leases[slot].paused { return rejected("paused", 503) }
+    if w.leases[slot].reset_ms > w.now { return rejected("limited", 429) }
+    if e.service == "gateway" {
+        if e.method != "POST" || e.path != "/chat/completions" { return rejected("route_refused", 403) }
+    } else {
+        if e.method != "POST" && e.method != "GET" { return rejected("route_refused", 403) }
+        if e.path != "/api/v2/tool-proxy/fixture" { return rejected("route_refused", 403) }
+    }
+    if e.status == 429 { w.leases[slot].reset_ms = e.reset_ms }
+    stream_result(e)
+}
+
+priv fn model_route(e: Event) -> bool {
+    if e.method != "POST" { return false }
+    if e.runtime == "codex" {
+        return e.path == "/backend-api/codex/responses" || e.path == "/backend-api/codex/responses/compact"
+    }
+    if e.runtime == "claude" {
+        return e.path == "/v1/messages" || e.path == "/v1/messages/count_tokens" ||
+            e.path == "/v1/messages?beta=true" || e.path == "/v1/messages/count_tokens?beta=true"
+    }
+    false
+}
+
+priv fn simulated_exit(mut w: World, e: Event) -> str {
+    if !safe_identifier(e.ticket) { return rejected("invalid_ticket", 400) }
+    if !w.tickets.insert(e.ticket.clone()) { return rejected("ticket_used", 409) }
+    if !e.shared || !e.online { return rejected("exit_unavailable", 502) }
+    if e.service == "browser" {
+        if e.port != 80 && e.port != 443 { return rejected("port_refused", 502) }
+        if e.address_class != "public" { return rejected("address_refused", 502) }
+    } else if e.service == "model" {
+        if !model_route(e) { return rejected("route_refused", 403) }
+    } else { return rejected("service_refused", 400) }
+    stream_result(e)
+}

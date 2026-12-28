@@ -42,6 +42,10 @@ def codex(frame):
     elif method == "turn/start":
         assert params["threadId"] == session
         word = params["input"][0]["text"]
+        if "fallback codex model substitute" in word:
+            assert "fallback first" in word
+            assert "private text" not in word
+            word = "handled"
         observe(word)
         turn = f"turn-{word}"
         route = {"threadId": session, "turnId": turn}
@@ -109,6 +113,22 @@ def acp(frame):
         raise AssertionError(method)
 
 
+def pi(frame):
+    assert frame["type"] == "prompt"
+    word = frame["message"]
+    observe("primary")
+    emit(type="response", id=frame["id"], success=True, command="prompt")
+    if "after tool" in word:
+        emit(type="tool_execution_start", toolName="bash", toolCallId="one")
+        emit(type="tool_execution_end", toolName="bash", toolCallId="one")
+    elif "after text" in word:
+        emit(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": "partial"})
+    emit(type="message_end", message={"role": "assistant", "content": [], "stopReason": "error",
+                                      "errorMessage": "429 Rate limit exceeded",
+                                      "usage": {"input": 3, "output": 1}})
+    emit(type="agent_settled")
+
+
 observe("spawn")
 for raw in sys.stdin:
-    {"codex": codex, "claude-code": claude, "antigravity": acp}[host](json.loads(raw))
+    {"codex": codex, "claude-code": claude, "antigravity": acp, "pi": pi}[host](json.loads(raw))

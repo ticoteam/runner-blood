@@ -1,0 +1,94 @@
+namespace runner.providers;
+
+priv fn persistent(text: str) -> bool {
+    any_word(lower(text), ["session", "always", "permanent", "forever", "persist"])
+}
+
+priv fn answer_option(schema: std.json.Value, key: str) -> std.json.Value {
+    let choices = value(schema, "oneOf")
+    let objects = choices.is_array()
+    if !objects { choices = value(schema, "enum") }
+    let default_value = value(schema, "default")
+    let blocked = false
+    if choices.is_array() {
+        for i in 0..choices.len() {
+            let choice = item(choices, i)
+            let raw = if objects { field(choice, "const") } else { choice.as_str() ?? "" }
+            if persistent(raw) {
+                if raw == (default_value.as_str() ?? "") { blocked = true }
+                continue
+            }
+            let normalized = lower(raw.trim()).replace("_", "").replace(" ", "").replace("-", "")
+            for prefix in ["accept", "allow", "approve", "once"] {
+                if normalized == prefix || normalized == "${prefix}once" || normalized == "${prefix}onceonly" || normalized == "${prefix}thistime" {
+                    return .Str(raw.clone())
+                }
+            }
+        }
+    }
+    if field(schema, "type") == "boolean" &&
+        (persistent(key) || persistent(field(schema, "title")) || persistent(field(schema, "description"))) {
+        return .Bool(false)
+    }
+    if blocked { return .Null }
+    default_value
+}
+
+priv fn elicitation(params: std.json.Value) -> str {
+    let cancelled = r#"{"action":"cancel"}"#
+    if field(params, "mode") == "url" { return cancelled }
+    let schema = value(params, "requestedSchema")
+    if !schema.is_object() { return r#"{"action":"accept"}"# }
+    let content = std.json.object()
+    if value(schema, "properties") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let answer = answer_option(values[i], keys[i])
+            if !answer.is_null() { content.push(keys[i], answer) }
+        }
+    }
+    let answers = content.finish()
+    let required = value(schema, "required")
+    if required.is_array() {
+        for i in 0..required.len() {
+            let key = item(required, i).as_str() ?? ""
+            if key.is_empty() || value(answers, key).is_null() { return cancelled }
+        }
+    }
+    "{\"action\":\"accept\",\"content\":${answers.encode()}}"
+}
+
+priv fn goal_update(s: Session, mut b: Batch, goal: std.json.Value) {
+    let original = field(goal, "status")
+    let status: str = match original {
+        "complete" | "completed" | "met" => "met",
+        "blocked" | "paused" => "paused",
+        "usageLimited" | "budgetLimited" | "budget_limited" | "stopped" => "stopped",
+        "active" => "active",
+        _ => "",
+    }
+    if status.is_empty() { return }
+    let note = field(goal, "note")
+    if note.is_empty() && status == "stopped" { note = original }
+    let objective = value(goal, "objective").encode()
+    routed(mut b, s.thread_id, "", "goal", ",\"status\":${q(status)},\"objective\":$objective,\"note\":${q(note)}")
+}
+
+priv fn claude_goal(s: Session, mut b: Batch, m: std.json.Value) -> bool {
+    let detail = value(m, "attachment")
+    if !detail.is_object() { detail = m.clone() }
+    if field(detail, "type") != "goal_status" { return false }
+    let status = "active"
+    if flag(detail, "sentinel") {
+        if flag(detail, "met") { status = "cleared" }
+    } else if flag(detail, "failed") { status = "stopped" }
+    else if flag(detail, "met") { status = "met" }
+    let note = field(detail, "reason")
+    let objective = value(detail, "condition").encode()
+    let fields = ",\"status\":${q(status)},\"note\":${q(note)},\"objective\":$objective"
+    if status == "active" && value(detail, "sentinel").is_null() {
+        let record_id = value(m, "uuid").encode()
+        fields.push(",\"tried\":true,\"record\":$record_id")
+    }
+    routed(mut b, s.thread_id, "", "goal", fields)
+    true
+}

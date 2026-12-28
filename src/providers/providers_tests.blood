@@ -130,3 +130,32 @@ test "ACP concurrent steers wait for all prompt replies" {
     let final_batch = receive(mut s, r#"{"id":1,"result":{"stopReason":"end_turn","usage":{"inputTokens":8}}}"#)
     assert !s.active && final_batch.events[0].contains(r#""input":15"#)
 }
+
+test "Codex form replies do not create durable permissions" {
+    let s = Session { harness: "codex", active: true }
+    let allowed = receive(mut s, r#"{"method":"mcpServer/elicitation/request","id":"one","params":{"requestedSchema":{"properties":{"choice":{"enum":["allow_always","approve_once"]},"persist":{"type":"boolean","default":true}},"required":["choice","persist"]}}}"#)
+    assert allowed.frames.len() == 1 && allowed.frames[0].contains("approve_once") && allowed.frames[0].contains(r#""persist":false"#)
+    let cancelled = receive(mut s, r#"{"method":"mcpServer/elicitation/request","id":"two","params":{"requestedSchema":{"properties":{"missing":{"type":"string"}},"required":["missing"]}}}"#)
+    assert cancelled.frames.len() == 1 && cancelled.frames[0].contains("cancel")
+}
+
+test "tool metadata reports labels and suppresses command arguments" {
+    assert program("/bin/bash -lc 'cd work && cat story'") == "cat"
+    assert shell_fields("ls | wc -l").contains(r#""reads_only":true"#)
+    assert shell_fields("rg --pre tool word").contains(r#""reads_only":false"#)
+    let info = shell_fields("gh pr merge 18 && tico mail send recipient")
+    assert info.contains("merge pull request") && info.contains("send email") && !info.contains("recipient")
+    assert !limited("HTTP 413 rate limit") && !limited("Error code 502 Cloudflare overloaded")
+    assert limited("Model is at capacity")
+}
+
+test "Codex review dispatch and provider goal states" {
+    let s = Session { harness: "codex", session_id: "t", warm: true, confirmed: true }
+    let review = start(mut s, "/review tests")
+    assert review.frames[0].contains("review/start") && review.frames[0].contains(r#""instructions":"tests""#)
+    let event = receive(mut s, r#"{"method":"thread/goal/updated","params":{"threadId":"t","goal":{"status":"usageLimited"}}}"#)
+    assert event.events[0].contains(r#""status":"stopped""#)
+    let c = Session { harness: "claude", active: true }
+    let tried = receive(mut c, r#"{"type":"attachment","uuid":"one","attachment":{"type":"goal_status","condition":"tests"}} "#)
+    assert tried.events[0].contains(r#""tried":true"#)
+}

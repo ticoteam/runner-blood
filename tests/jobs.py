@@ -101,7 +101,8 @@ def tick(now=0, stamp="assignment-1", stop=False, **kwargs):
 def environment_and_retry():
     with machine("fixture:environment") as (root, hub, run):
         hub.refuse_end = True
-        replies = run(tick(), tick(100, wait_ms=100))
+        replies = run(tick(), tick(100, wait_ms=100), tick(60099))
+        assert len(hub.ends) == 1
         assert replies[0]["holds_restart"] and not replies[-1]["holds_restart"]
         assert replies[-1]["compute_running"] == [{"id": ID, "assigned_at": "assignment-1"}]
         expected = uuid.UUID(hashlib.sha256(f"start {ID} assignment-1".encode()).hexdigest()[:32])
@@ -152,6 +153,18 @@ def limits_and_logs():
         assert hub.ends[-1][1]["failure_kind"] == "runner_restart"
 
 
+def replace_after_crash():
+    with machine("fixture:hold") as (_, hub, run):
+        run(tick())
+        hub.job.update(assigned_at="two", command="fixture:success")
+        frames = run(tick(stamp="two"), tick(10, stamp="two"),
+                     tick(20, stamp="two"), tick(120, stamp="two", wait_ms=100))
+        assert frames[0]["compute_running"][0]["assigned_at"] == "assignment-1"
+        assert [data["assigned_at"] for _, data in hub.starts] == ["assignment-1", "two"]
+        assert hub.ends[0][1]["failure_kind"] == "runner_restart"
+        assert hub.ends[-1][1]["state"] == "done" and not frames[-1]["compute_running"]
+
+
 def constraints():
     with machine("other command") as (_, hub, run):
         run(tick(), tick(20))
@@ -198,6 +211,6 @@ def side_jobs():
 
 
 if __name__ == "__main__":
-    for case in (environment_and_retry, cancel_and_restart, limits_and_logs, constraints, files, side_jobs):
+    for case in (environment_and_retry, cancel_and_restart, replace_after_crash, limits_and_logs, constraints, files, side_jobs):
         case()
         print("PASS", case.__name__)

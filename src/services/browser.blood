@@ -1,0 +1,100 @@
+namespace runner.services
+
+// In-memory two-page form. Element handles belong to a single read snapshot.
+// The simulated login field stores only occupancy, never the entered text.
+priv struct Session {
+    profile: str
+    used: u64
+    page: str = "form"
+    previous: str = ""
+    read_id: u64 = 0
+    current: bool = false
+    filled: bool = false
+    copied: bool = false
+    offset: u64 = 0
+}
+
+priv fn expire(mut w: World) {
+    let i: u64 = 0
+    while i < w.sessions.len() {
+        if w.now - w.sessions[i].used >= 900000 {
+            let _ = w.sessions.try_remove(i)
+        } else { i += 1 }
+    }
+}
+
+priv fn navigate(mut s: Session, page: str) {
+    s.previous = s.page.clone()
+    s.page = page.clone()
+    s.current = false
+    s.offset = 0
+}
+
+priv fn interact(mut s: Session, e: Event) -> str {
+    let verb = e.verb.clone()
+    if verb == "open" {
+        if e.url == "fixture://form" { navigate(mut s, "form") }
+        else if e.url == "fixture://result" { navigate(mut s, "result") }
+        else { return rejected("site_not_allowed", 403) }
+    } else if verb == "back" {
+        if s.previous.is_empty() { return rejected("no_history", 409) }
+        let page = s.previous.clone()
+        navigate(mut s, page)
+    } else if verb == "read" {
+        s.read_id += 1
+        s.current = true
+        let id = s.read_id
+        if s.page == "form" {
+            return "{\"status\":200,\"page\":\"form\",\"field\":\"$id-1\",\"button\":\"$id-2\",\"masked\":true}"
+        }
+        return "{\"status\":200,\"page\":\"result\",\"button\":\"$id-2\"}"
+    } else if verb == "scroll" || verb == "input_scroll" {
+        s.offset += 600
+    } else if verb == "press" || verb == "input_key" {
+        if e.key != "Enter" && e.key != "Tab" && e.key != "Escape" { return rejected("invalid_key", 400) }
+        if e.key == "Enter" && s.filled { navigate(mut s, "result") }
+    } else if verb == "copy" {
+        if !e.secret { return rejected("missing_value", 400) }
+        s.copied = true
+    } else if verb == "click" || verb == "type" || verb == "fill" {
+        let id = s.read_id
+        if !s.current { return rejected("stale_element", 409) }
+        if verb == "click" {
+            if e.element != "$id-2" { return rejected("stale_element", 409) }
+            if s.page == "form" && !s.filled { return rejected("empty_field", 400) }
+            if s.page == "form" { navigate(mut s, "result") } else { navigate(mut s, "form") }
+        } else {
+            if s.page != "form" || e.element != "$id-1" { return rejected("stale_element", 409) }
+            if verb == "fill" && !e.secret { return rejected("missing_value", 400) }
+            s.filled = true
+            if e.submit { navigate(mut s, "result") }
+        }
+    } else { return rejected("unsupported_browser_verb", 400) }
+    let page = s.page.clone()
+    let filled = s.filled
+    let offset = s.offset
+    let copied = s.copied
+    "{\"status\":200,\"page\":\"$page\",\"filled\":$filled,\"copied\":$copied,\"scroll\":$offset}"
+}
+
+priv fn browser(mut w: World, e: Event) -> str {
+    if !safe_identifier(e.profile) { return rejected("invalid_profile", 400) }
+    for i in 0..w.sessions.len() {
+        if w.sessions[i].profile == e.profile {
+            if e.verb == "close" {
+                let _ = w.sessions.try_remove(i)
+                return "{\"status\":200}"
+            }
+            w.sessions[i].used = w.now
+            return interact(mut w.sessions[i], e)
+        }
+    }
+    if e.verb != "open" { return rejected("profile_closed", 409) }
+    if w.sessions.len() >= 8 { return rejected("browser_busy", 429) }
+    if e.url != "fixture://form" && e.url != "fixture://result" { return rejected("site_not_allowed", 403) }
+    let s = Session { profile: e.profile.clone(), used: w.now }
+    let result = interact(mut s, e)
+    s.previous = ""
+    w.sessions.push(s)
+    result
+}

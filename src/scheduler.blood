@@ -63,14 +63,15 @@ priv fn advance(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, m
         if t.queue.pending.len() < 1000 { worked = pump(db, mut t, mut scratch)? }
     }
     if !t.outcome.is_empty() && t.completion.is_empty() {
+        if retry_provider(db, mut pool, mut t, now)? { return true }
         park_child(mut pool, mut t, now)
         if t.lease.stopped { t.outcome = "interrupted" }
         if t.provider.confirmed && !t.provider.session_id.is_empty() {
             db.save_session(t.bot, t.conversation, t.provider.harness, t.provider.session_id)?
         }
         let text = std.json.encode(empty_or(t.text, t.deltas))
-        let input_count = t.provider.state.usage.input
-        let output_count = t.provider.state.usage.output
+        let input_count = t.spent_in + t.provider.state.usage.input
+        let output_count = t.spent_out + t.provider.state.usage.output
         let body = "{\"outcome\":\"${t.outcome}\",\"text\":$text,\"tokens_in\":$input_count,\"tokens_out\":$output_count}"
         t.completion = db.finish(t.id, body)?
         worked = true
@@ -93,6 +94,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     needs { Local, JobProcess, std.sys.Fs, std.sys.Clock, runner.storage.SQLite } fails { runner.storage.Error } {
     let db = runner.storage.open("runner.sqlite")?
     defer runner.storage.Db.close(move db)
+    let _ = maintenance_tick(db, port, config, "drain")?
     while !recover(db, port)? {
         if Local.stopping() != 0 { return 1 }
         std.sys.Clock.sleep(std.time.millis(1000))
@@ -133,6 +135,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         if at >= beat_at && stop_at == 0 {
             let assignments = get(port, "runners/assignments")
             if success(assignments) {
+                let _ = maintenance_tick(db, port, config, "all")?
                 let running = jobs_running(jobs)
                 let ready = runner.catalog.readiness(assignments.body).encode()
                 let beat = "{\"version\":\"0.5.4\",\"platform\":\"linux\",\"capacity\":$capacity,\"readiness\":$ready,\"compute_running\":$running}"

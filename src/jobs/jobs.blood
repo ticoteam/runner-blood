@@ -27,6 +27,7 @@ priv struct Compute {
     last_log: u64 = 0
     timeout: u64 = 3600000
     receipt: str = ""
+    retry_after: u64 = 0
     stored: bool = false
     interrupted: bool = false
     stopped: bool = false
@@ -127,7 +128,7 @@ priv fn job_save(j: Compute, accepted: bool) -> bool needs { std.sys.Fs } {
     if j.assigned.is_empty() { return true }
     let id = j.id.clone()
     let record = JobRecord {
-        assigned_at: j.assigned.clone(), receipt: j.receipt.clone(),
+        assigned_at: j.assigned.clone(), receipt: if accepted { "" } else { j.receipt.clone() },
         interrupted: j.interrupted, restartable: j.restartable, accepted,
     }
     std.sys.write_text("compute-jobs/$id.json", std.json.encode(record)) catch { _ => return false }
@@ -169,18 +170,14 @@ priv fn job_limit(v: std.json.Value, key: str, scale: f64, fallback: u64) -> u64
 priv fn job_launch(mut j: Compute, port: u64, now: u64, closing: bool) needs { Local, JobProcess, std.sys.Fs } {
     let id = j.id.clone()
     let path = "runners/compute/$id"
-    let reply = get(port, path)
-    if !success(reply) || string(reply.body, "id") != id { return }
-    let at = string(reply.body, "assigned_at")
-    if !j.assigned.is_empty() && j.assigned != at { return }
-    j.assigned = at.clone()
-    j.restartable = flag(reply.body, "restartable")
     let marker = "compute-jobs/$id.json"
-    if !at.is_empty() && (std.sys.Fs.exists(marker) ?? true) {
+    if std.sys.Fs.exists(marker) ?? true {
         let old = std.json.decode<JobRecord>(job_text(marker)) catch { _ => return }
-        if old.assigned_at == at {
-            if old.accepted { return }
+        // Settle the old assignment under its original fence even when
+        // the next heartbeat has already named a replacement.
+        if !old.accepted {
             if !job_folder(id) { return }
+            j.assigned = old.assigned_at.clone()
             j.restartable = old.restartable
             j.stored = true
             if old.receipt.is_empty() {
@@ -192,7 +189,17 @@ priv fn job_launch(mut j: Compute, port: u64, now: u64, closing: bool) needs { L
             }
             return
         }
-        if !old.accepted { return }
+        if old.assigned_at == j.assigned { return }
+    }
+    let reply = get(port, path)
+    if !success(reply) || string(reply.body, "id") != id { return }
+    let at = string(reply.body, "assigned_at")
+    if !j.assigned.is_empty() && j.assigned != at { return }
+    j.assigned = at.clone()
+    j.restartable = flag(reply.body, "restartable")
+    if !at.is_empty() && (std.sys.Fs.exists(marker) ?? true) {
+        let old = std.json.decode<JobRecord>(job_text(marker)) catch { _ => return }
+        if old.assigned_at == at || !old.accepted { return }
     }
     if closing && !j.restartable && !at.is_empty() { return }
     if flag(reply.body, "docker") || !job_folder(id) { return }

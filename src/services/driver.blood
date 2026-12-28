@@ -1,0 +1,80 @@
+namespace runner.services
+
+// Fixture commands are data. This namespace has no services for sockets,
+// processes, environment or filesystem access.
+@derive(std.Json)
+priv struct Event {
+    op: str
+    now_ms: u64 = 0
+    runtime: str = ""
+    tools: Vec<Tool> = []
+    granted: Vec<Tool> = []
+    variables: Vec<str> = []
+    profile: str = ""
+    verb: str = ""
+    url: str = ""
+    element: str = ""
+    key: str = ""
+    secret: bool = false
+    submit: bool = false
+    scope: str = ""
+    attempt: str = ""
+    service: str = ""
+    isolated: bool = false
+    cloud: bool = false
+    method: str = "POST"
+    path: str = ""
+    status: u64 = 200
+    length: u64 = 0
+    chunks: Vec<u64> = []
+    reset_ms: u64 = 0
+    shared: bool = false
+    online: bool = true
+    port: u64 = 443
+    address_class: str = ""
+    ticket: str = ""
+}
+
+priv struct World {
+    now: u64 = 0
+    sessions: Vec<Session> = []
+    leases: Vec<Grant> = []
+    tickets: Set<str> = []
+}
+
+priv fn rejected(code: str, status: u64) -> str {
+    "{\"status\":$status,\"error\":\"$code\"}"
+}
+
+priv fn step(mut w: World, e: Event) -> str {
+    if e.now_ms != 0 && e.now_ms < w.now { return rejected("clock_reversal", 400) }
+    if e.now_ms != 0 { w.now = e.now_ms }
+    expire(mut w)
+    if e.op == "mcp" { return mcp(e) }
+    if e.op == "browser" { return browser(mut w, e) }
+    if e.op == "exit" { return simulated_exit(mut w, e) }
+    if e.op == "relay" { return relay(mut w, e) }
+    if e.op == "status" {
+        let opened = w.sessions.len()
+        let leases = w.leases.len()
+        return "{\"profiles\":$opened,\"leases\":$leases}"
+    }
+    rejected("unknown_operation", 400)
+}
+
+pub fn run(input: str) -> str {
+    let world = World {}
+    let out = ""
+    for line in input.lines() {
+        if line.trim().is_empty() { continue }
+        let e = std.json.decode<Event>(line) catch {
+            _ => {
+                out.push("{\"status\":400,\"error\":\"invalid_command\"}\n")
+                continue
+            }
+        }
+        out.push(step(mut world, e))
+        out.push("\n")
+    }
+    out
+}

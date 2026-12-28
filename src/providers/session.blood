@@ -135,10 +135,14 @@ priv fn complete(mut s: Session, mut b: Batch, status: str, extra: str) {
 }
 
 priv fn limited(text: str) -> bool {
-    text.contains("429") || text.contains("usage limit") || text.contains("rate limit") ||
-        text.contains("Rate limit") || text.contains("Quota exceeded") || text.contains("QUOTA_EXHAUSTED") ||
-        text.contains("quota exhausted") || text.contains("Usage limit") || text.contains("session limit") ||
-        text.contains("insufficient_quota")
+    let normalized = lower(text)
+    if any_word(normalized, ["cloudflare_error", "/cloudflare-5xx-errors/", "http 413", "status 413", "payload too large"]) ||
+        (normalized.contains("error code 5") && normalized.contains("cloudflare")) { return false }
+    any_word(normalized, ["usage limit", "session limit", "weekly limit", "usage_limit_reached", "quota_exhausted",
+        "subscription quota exhausted", "quota exceeded. check your plan", "exceeded your current quota",
+        "insufficient_quota", "insufficient quota", "rate limit", "rate_limit", "spend limit", "spending limit",
+        "monthly limit", "no capacity available", "model is at capacity", "overloaded", "resource_exhausted",
+        "out_of_credit", "code 429", "status 429", "http 429", "code 503", "status 503", "http 503"])
 }
 
 priv fn failure(mut s: Session, mut b: Batch, reason: str, extra: str) {

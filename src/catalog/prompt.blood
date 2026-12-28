@@ -205,3 +205,25 @@ pub fn prompt(attempt: std.json.Value) -> str {
     if !header.trim().is_empty() { lines.push(header) }
     std.text.join(lines, "\n\n")
 }
+
+pub fn fallback_prompt(attempt: std.json.Value, cfg: std.json.Value, reason: str, resumed: bool) -> str {
+    let rebuilt = std.json.object()
+    let omitted: Vec<str> = ["config", "_fallback", "_side_ran", "resumed", "run_header", "continue_thread"]
+    if attempt is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !omitted.contains(keys[i]) { rebuilt.push(keys[i], values[i]) }
+        }
+    }
+    rebuilt.push("config", cfg)
+    rebuilt.push("_fallback", .Bool(true))
+    rebuilt.push("_side_ran", .Bool(resumed))
+    rebuilt.push("resumed", .Bool(resumed))
+    let body = prompt(rebuilt.finish())
+    let host = resolve(cfg)
+    let model = text(cfg, "model")
+    let cause = if reason == "limit" { "reached its usage limit" } else { "was unavailable" }
+    body.push("\n\nThe primary provider $cause. This turn uses the fallback $host model $model. Name $model when you describe which model performed this work.")
+    let header = text(attempt, "run_header")
+    if !header.trim().is_empty() { body.push("\n\n$header") }
+    body
+}

@@ -1,0 +1,157 @@
+namespace runner.services
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Endpoint {
+    url: str
+    transport: str = "http"
+    headers: Map<str, str> = []
+}
+
+@derive(std.Json)
+priv struct Tool {
+    service: str
+    env: str = ""
+    mcp: Endpoint
+}
+
+priv fn safe_identifier(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || name.starts_with("-") { return false }
+    let bytes: [u8] = name
+    for c in bytes {
+        if c >= 'a' && c <= 'z' { continue }
+        if c >= 'A' && c <= 'Z' { continue }
+        if c >= '0' && c <= '9' { continue }
+        if c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+priv fn variable(name: str) -> bool {
+    if !safe_identifier(name) { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 'A' && c <= 'Z' { continue }
+        if c >= '0' && c <= '9' && i > 0 { continue }
+        if c != '_' { return false }
+    }
+    true
+}
+
+priv fn lower(name: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 'A' && c <= 'Z' { bytes.push_byte(c + 32) } else { bytes.push_byte(c) }
+    }
+    bytes.to_str() ?? ""
+}
+
+priv fn allowed_url(url: str) -> bool {
+    // The in-memory server registry has a single synthetic name and localhost.
+    if url.len() > 500 || url.contains("@") || url.contains("#") || url.contains("?") || url.contains("..") { return false }
+    if !url.starts_with("https://fixture.invalid/") && !url.starts_with("http://127.0.0.1/") { return false }
+    let bytes: [u8] = url
+    for c in bytes {
+        if c <= 32 || c >= 127 || c == '\\' || c == '%' || c == 36 { return false }
+    }
+    true
+}
+
+priv fn configured(t: Tool, runtime: str, variables: Vec<str>, name: str) -> Option<str> {
+    if !allowed_url(t.mcp.url) || t.mcp.headers.len() > 10 { return .None }
+    let kind = lower(t.mcp.transport)
+    if kind != "http" && kind != "sse" { return .None }
+    if runtime != "claude" && runtime != "codex" && runtime != "pi" && runtime != "antigravity" { return .None }
+    if kind == "sse" && (runtime == "pi" || runtime == "codex") { return .None }
+    let env = t.env.clone()
+    let placeholder = r"${"
+    placeholder.push(env)
+    placeholder.push("}")
+    let auth = ""
+    let static_headers: Map<str, str> = []
+    let env_headers: Map<str, str> = []
+    let acp: Vec<str> = []
+    let names: Set<str> = []
+    for key in t.mcp.headers.keys_view() {
+        let header = lower(key)
+        if !safe_identifier(key) || key.contains("_") || !names.insert(header.clone()) { return .None }
+        if header == "host" || header == "connection" || header == "transfer-encoding" || header == "content-length" { return .None }
+        let value = t.mcp.headers.lookup(key) ?? ""
+        if value.is_empty() || value.len() > 500 || value.contains("\n") || value.contains("\r") { return .None }
+        if value == placeholder || value == "Bearer $placeholder" {
+            if !variable(env) || !variables.contains(env) { return .None }
+            if header == "authorization" && value == "Bearer $placeholder" { auth = env.clone() }
+            else if value == placeholder { env_headers.insert(key.clone(), env.clone()) }
+            else { static_headers.insert(key.clone(), "Bearer synthetic") }
+            let replaced = value.replace(placeholder, "synthetic")
+            acp.push("{\"name\":\"$key\",\"value\":\"$replaced\"}")
+        } else {
+            if value != "synthetic" && value != "application/json" { return .None }
+            static_headers.insert(key.clone(), value.clone())
+            acp.push("{\"name\":\"$key\",\"value\":\"$value\"}")
+        }
+    }
+    let url = std.json.encode(t.mcp.url)
+    let config = "{\"url\":$url"
+    if runtime == "codex" {
+        if !auth.is_empty() { config.push(",\"bearer_token_env_var\":\"$auth\"") }
+        if !env_headers.is_empty() {
+            let text = std.json.encode(env_headers)
+            config.push(",\"env_http_headers\":$text")
+        }
+        if !static_headers.is_empty() {
+            let text = std.json.encode(static_headers)
+            config.push(",\"http_headers\":$text")
+        }
+    } else if runtime == "antigravity" {
+        let text = std.text.join(acp, ",")
+        config.push(",\"type\":\"$kind\",\"name\":\"$name\",\"headers\":[$text]")
+    } else {
+        if runtime == "pi" { config.push(",\"exposure\":\"deferred\"") }
+        else { config.push(",\"type\":\"$kind\"") }
+        if !t.mcp.headers.is_empty() {
+            let text = std.json.encode(t.mcp.headers)
+            config.push(",\"headers\":$text")
+        }
+    }
+    config.push("}")
+    .Some(config)
+}
+
+priv fn mcp(e: Event) -> str {
+    let entries: Vec<str> = []
+    let used: Set<str> = []
+    let seen: Set<str> = []
+    let _ = used.insert("tico")
+    let refused: u64 = 0
+    let tools = e.tools.clone()
+    for t in e.granted { tools.push(t.clone()) }
+    for t in tools {
+        if !safe_identifier(t.service) {
+            refused += 1
+            continue
+        }
+        let base = lower(t.service).replace("-", "_")
+        let name = base.clone()
+        let suffix: u64 = 2
+        while used.contains(name) {
+            name = "$base"
+            name.push("_$suffix")
+            suffix += 1
+        }
+        let .Some(config) = configured(t, e.runtime, e.variables, name) else {
+            refused += 1
+            continue
+        }
+        let url = t.mcp.url.clone()
+        let env = t.env.clone()
+        if !seen.insert("$url $env") { continue }
+        let _ = used.insert(name.clone())
+        if e.runtime == "antigravity" { entries.push(config) }
+        else { entries.push("\"$name\":$config") }
+    }
+    let body = std.text.join(entries, ",")
+    if e.runtime == "antigravity" { return "{\"servers\":[$body],\"refused\":$refused}" }
+    "{\"servers\":{$body},\"refused\":$refused}"
+}

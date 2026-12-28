@@ -55,13 +55,16 @@ priv fn job_poll(mut j: Compute, port: u64, now: u64, low_disk: bool) needs { Lo
             job_outcome(mut j, "failed", "null", "Time limit exceeded", "")
         }
     }
-    if j.receipt.is_empty() { return }
+    if j.receipt.is_empty() || now < j.retry_after { return }
     if !j.stored {
         j.stored = job_save(j, false)
         if !j.stored { return }
     }
     let answer = request(port, path, j.receipt, job_key("end", id, j.assigned))
-    if retryable(answer) || (!success(answer) && (answer.status < 400 || answer.status >= 500)) { return }
+    if retryable(answer) || (!success(answer) && (answer.status < 400 || answer.status >= 500)) {
+        j.retry_after = now + 60000
+        return
+    }
     if !job_save(j, true) { return }
     if !j.interrupted || !j.restartable {
         std.sys.Fs.remove_tree("jobs/$id") catch { _ => return }

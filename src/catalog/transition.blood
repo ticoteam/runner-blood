@@ -1,0 +1,61 @@
+namespace runner
+
+// A replacement harness has its own session, but the same lease and ordered event outbox.
+// Do not resend any work a provider might have begun outside this runner.
+priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64) -> bool
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    if t.outcome != "failed" || t.fallback_reason.is_empty() || t.lease.stopped || t.lease.lost ||
+        t.tools_ran || !t.deltas.is_empty() || t.provider.compacting || t.provider.interrupted ||
+        !t.provider.state.reply.is_empty() || now >= t.lease.deadline_ms { return false }
+    let cfg = field(t.attempt, "config")
+    let msg = field(t.attempt, "message")
+    let refs = field(msg, "refs")
+    if flag(refs, "voice") || flag(t.attempt, "voice_reply") || flag(t.attempt, "native_control") ||
+        !string(t.attempt, "continue_thread").is_empty() || !field(t.attempt, "paid_by").is_null() ||
+        string(msg, "body").starts_with("/review") { return false }
+    let named = field(cfg, "fallback")
+    if t.fallback_reason != "limit" && string(named, "harness").is_empty() { return false }
+    let previous = runner.catalog.slot(t.provider.harness, t.provider.model)
+    if t.tried.contains(previous) { return false }
+    t.tried.push(previous)
+    let next = runner.catalog.fallback(cfg, t.tried)
+    if !next.is_object() { return false }
+    let host = runner.catalog.resolve(next)
+    let model = string(next, "model")
+    if host.is_empty() || model.is_empty() || model.contains("\n") || model.contains("\0") { return false }
+    let roots = t.conversation.split("#side:")
+    let side = "${roots[0]}#side:$model"
+    let saved = db.session(t.bot, side, host)? ?? ""
+    let provider = runner.providers.Session {
+        harness: host.clone(), model: model.clone(), effort: string(next, "reasoning_effort"),
+        thread_id: empty_or(saved, "side-${t.id}-${t.tried.len()}"), session_id: saved.clone(),
+        turn_id: t.id.clone(), now_ms: now,
+    }
+    let argv = host.clone()
+    for arg in runner.providers.arguments(provider) {
+        if arg.contains("\n") || arg.contains("\0") { return false }
+        argv.push("\n")
+        argv.push(arg)
+    }
+    let prompt = runner.catalog.fallback_prompt(t.attempt, next, t.fallback_reason, !saved.is_empty())
+    close_child(mut t)
+    t.host = .None
+    t.partial.clear()
+    let reason = t.fallback_reason.clone()
+    t.fallback_reason = ""
+    t.spent_in += t.provider.state.usage.input
+    t.spent_out += t.provider.state.usage.output
+    t.provider = provider
+    t.conversation = side
+    borrow_child(mut pool, mut t, argv, now)
+    if t.child is .None { return false }
+    t.text = ""
+    t.outcome = ""
+    t.poll_ms = now + 250
+    let note = std.json.encode("Switching to $host model $model after $reason")
+    let event = "{\"kind\":\"diagnostic\",\"text\":$note}"
+    record_events(db, mut t, [event], now_us())?
+    let batch = runner.providers.start(mut t.provider, prompt)
+    apply_batch(db, mut t, batch)?
+    true
+}

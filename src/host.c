@@ -27,6 +27,30 @@ static int local_file(const char *name) {
     return !lstat(name, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() && st.st_nlink == 1;
 }
 
+int64_t dev_allocated(const char *p, size_t n) {
+    if (!n || n >= PATH_MAX || p[0] == '/' || memchr(p, 0, n)) return -1;
+    char path[PATH_MAX];
+    memcpy(path, p, n);
+    path[n] = 0;
+    int fd = open(".", O_RDONLY | O_CLOEXEC | O_DIRECTORY);
+    if (fd < 0) return -1;
+    char *leaf = path, *sep;
+    while ((sep = strchr(leaf, '/'))) {
+        *sep = 0;
+        if (!*leaf || !strcmp(leaf, "..")) { close(fd); return -1; }
+        int next = openat(fd, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        close(fd);
+        if (next < 0) return -1;
+        fd = next;
+        leaf = sep + 1;
+    }
+    struct stat st;
+    int ok = strcmp(leaf, "..") && !fstatat(fd, leaf, &st, AT_SYMLINK_NOFOLLOW);
+    close(fd);
+    if (!ok || S_ISLNK(st.st_mode) || st.st_blocks < 0 || st.st_blocks > INT64_MAX / 512) return -1;
+    return st.st_blocks * 512;
+}
+
 int32_t dev_guard(int32_t exclusive) {
     char root[PATH_MAX];
     if (!getcwd(root, sizeof root)) return 0;
@@ -101,7 +125,8 @@ static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
     t->reply.cap = cap;
     t->easy = curl_easy_init();
     if (!t->easy || !t->reply.p) goto fail;
-    if (!add_header(t, "Content-Type: application/json") ||
+    int binary = pn >= 14 && !memcmp(path, "files/uploads?", 14);
+    if (!add_header(t, binary ? "Content-Type: application/octet-stream" : "Content-Type: application/json") ||
         !add_header(t, "Authorization: Bearer synthetic")) goto fail;
     char url[1100], header[544];
     snprintf(url, sizeof url, "http://127.0.0.1:%u/api/v2/%.*s", (unsigned)port, (int)pn, path);
@@ -118,9 +143,9 @@ static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
     SET(HTTPHEADER, t->headers);
     SET(WRITEFUNCTION, receive);
     SET(WRITEDATA, &t->reply);
-    if (bn) {
+    if (bn || binary) {
         SET(POSTFIELDSIZE_LARGE, (curl_off_t)bn);
-        SET(COPYPOSTFIELDS, body);
+        SET(COPYPOSTFIELDS, bn ? body : "");
     }
 #undef SET
     return t;

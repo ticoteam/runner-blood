@@ -16,6 +16,15 @@ priv fn codex_start(mut s: Session, mut b: Batch) {
 
 priv fn codex_send(mut s: Session, mut b: Batch) {
     let tid = q(s.thread_id)
+    if s.prompt == "/review" || s.prompt.starts_with("/review ") {
+        let target = r#"{"type":"uncommittedChanges"}"#
+        if s.prompt.len() > 8 {
+            let instructions = q(s.prompt[8..])
+            target = "{\"type\":\"custom\",\"instructions\":$instructions}"
+        }
+        rpc(mut s, mut b, "review/start", "{\"threadId\":$tid,\"target\":$target}")
+        return
+    }
     if s.compacting {
         rpc(mut s, mut b, "thread/compact/start", "{\"threadId\":$tid}")
         s.deadline = s.now_ms + 540000
@@ -67,19 +76,19 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
         }
         s.thread_id = thread
         codex_send(mut s, mut b)
-    } else if stage == "turn/start" {
+    } else if stage == "turn/start" || stage == "review/start" {
         let turn = field(value(result, "turn"), "id")
         if turn.is_empty() { failure(mut s, mut b, "turn/start returned no turn id", "") }
         else { s.turn_id = turn }
     }
 }
 
-priv fn codex_answer(mut b: Batch, method: str, id: str) {
+priv fn codex_answer(mut b: Batch, method: str, id: str, params: std.json.Value) {
     let result: str = match method {
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => r#"{"decision":"decline"}"#,
         "item/permissions/requestApproval" => r#"{"permissions":{},"scope":"turn"}"#,
-        "execCommandApproval" | "applyPatchApproval" => r#"{"decision":{"denied":{"rejection":"No approval is available."}}}"#,
-        "mcpServer/elicitation/request" => r#"{"action":"cancel","content":null,"_meta":null}"#,
+        "execCommandApproval" | "applyPatchApproval" => r#"{"decision":{"denied":{"rejection":"Tico runs this bot unattended, so no one can approve this request."}}}"#,
+        "mcpServer/elicitation/request" => elicitation(params),
         "item/tool/requestUserInput" => r#"{"answers":{}}"#,
         "item/tool/call" => r#"{"contentItems":[{"type":"inputText","text":"Tico registered no dynamic tools."}],"success":false}"#,
         _ => "",
@@ -152,7 +161,7 @@ priv fn codex_item(mut s: Session, mut b: Batch, entry: std.json.Value, done: bo
             let entries = value(entry, "changes")
             let paths: Vec<str> = []
             for i in 0..entries.len() { paths.push(field(item(entries, i), "path")) }
-            summary = std.text.join(paths, " ")
+            summary = summary_text(std.text.join(paths, " "))
         },
         "mcpToolCall" => {
             let server = field(entry, "server")
@@ -174,7 +183,7 @@ priv fn codex_item(mut s: Session, mut b: Batch, entry: std.json.Value, done: bo
         },
         "imageView" => {
             name = "view_image"
-            summary = field(entry, "path")
+            summary = summary_text(field(entry, "path"))
         },
         "webSearch" => { name = "web_search" },
         "subAgentActivity" => {
@@ -200,7 +209,7 @@ priv fn codex_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
     let p = value(m, "params")
     if !value(m, "id").is_null() {
         if method.is_empty() { codex_response(mut s, mut b, m) }
-        else { codex_answer(mut b, method, value(m, "id").encode()) }
+        else { codex_answer(mut b, method, value(m, "id").encode(), p) }
         return
     }
     let thread = field(p, "threadId")
@@ -258,13 +267,7 @@ priv fn codex_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
             if s.compacting { complete(mut s, mut b, "completed", "") }
         },
         "thread/goal/cleared" => { routed(mut b, thread, "", "goal", ",\"status\":\"cleared\",\"note\":\"\"") },
-        "thread/goal/updated" => {
-            let goal = value(p, "goal")
-            let status = field(goal, "status")
-            let note = field(goal, "note")
-            let objective = value(goal, "objective").encode()
-            routed(mut b, thread, "", "goal", ",\"status\":${q(status)},\"objective\":$objective,\"note\":${q(note)}")
-        },
+        "thread/goal/updated" => { goal_update(s, mut b, value(p, "goal")) },
         _ => {},
     }
 }

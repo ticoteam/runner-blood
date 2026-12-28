@@ -51,24 +51,6 @@ priv fn claude_start(mut s: Session, mut b: Batch) {
     claude_send(mut s, mut b, text, false)
 }
 
-priv fn program(line: str) -> str {
-    let parts = line.trim().replace("\t", " ").split(" ")
-    for part in parts {
-        if part.is_empty() || part.contains("=") { continue }
-        let path = part.split("/")
-        if !path.is_empty() { return path[path.len() - 1].clone() }
-    }
-    ""
-}
-
-priv fn shell_fields(line: str) -> str {
-    let command = program(line)
-    let read: Vec<str> = ["cat", "ls", "pwd", "wc", "head", "tail", "rg", "grep", "stat", "du", "df"]
-    let simple = !line.contains(">") && !line.contains("|") && !line.contains("&") && !line.contains(";") && !line.contains("$(")
-    let safe = simple && read.contains(command)
-    ",\"outside_actions\":[],\"reads_only\":$safe"
-}
-
 priv fn agent_fields(id: str, parent: str, kind: str, model: str, status: str, usage: std.json.Value) -> str {
     let extra = ""
     let keys: Vec<str> = ["tool_uses", "duration_ms"]
@@ -101,7 +83,8 @@ priv fn tool_begin(mut s: Session, mut b: Batch, block: std.json.Value, parent: 
     let summary = ""
     let command = field(input, "command")
     if !early && !name.starts_with("mcp__") {
-        summary = fallback(field(input, "file_path"), fallback(field(input, "path"), program(command)))
+        let path = fallback(field(input, "file_path"), fallback(field(input, "notebook_path"), field(input, "path")))
+        summary = summary_text(fallback(path, program(command)))
     }
     let update = false
     for old in mut s.state.calls {
@@ -224,6 +207,7 @@ priv fn claude_finish(mut s: Session, mut b: Batch, result: std.json.Value) {
 }
 
 priv fn claude_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
+    if (field(m, "type") == "goal_status" || value(m, "attachment").is_object()) && claude_goal(s, mut b, m) { return }
     let parent = field(m, "parent_tool_use_id")
     match field(m, "type") {
         "system" => { claude_system(mut s, mut b, m) },
