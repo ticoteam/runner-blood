@@ -77,7 +77,7 @@ def exercise(plan, cursors):
 ready = b'event: ready\r\ndata: {"seq":7}\r\n\r\n'
 discard = b'event: runner\nid: 999\ndata: {"kind":"work"}\n\n'
 delays = exercise([
-    (200, ready, "done"),
+    (200, ready + b'event: runner\nid: 999\ndata: {"seq":\n\n', "done"),
     (502, discard, "done"),
     (503, discard, "done"),
     (404, discard, "done"),

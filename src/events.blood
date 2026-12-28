@@ -53,6 +53,9 @@ priv fn dispatch_hint(mut f: Feed) {
     if f.event.is_empty() { return }
     if f.read_at > f.heard { f.heard = f.read_at }
     let v = json(f.data)
+    // A delimiter alone cannot commit a corrupt frame. In particular never
+    // skip later replay by acknowledging an unreadable runner event ID.
+    if (f.event == "runner" || f.event == "ready") && !v.is_object() { return }
     if f.event == "ready" {
         f.screen_wake = true
         let release = string(v, "release")
@@ -368,4 +371,17 @@ test "stream requests preserve opaque cursors and never send invalid header byte
     feed_line(mut f, "event: expired")
     feed_line(mut f, "")
     assert f.expired && f.cursor == "next"
+}
+
+test "a terminated malformed event cannot move the replay cursor or wake the scheduler" {
+    let f = Feed { cursor: "17" }
+    for event in ["runner", "ready"] {
+        for body in ["{", "null", "[]"] {
+            feed_line(mut f, "event: $event")
+            feed_line(mut f, "id: 999")
+            feed_line(mut f, "data: $body")
+            feed_line(mut f, "")
+            assert f.cursor == "17" && f.wake.is_empty() && !f.live && !f.screen_wake
+        }
+    }
 }
