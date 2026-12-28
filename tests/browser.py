@@ -234,6 +234,8 @@ def serve(batch, pages):
 
         def handle(path, data, key):
             require(CANARY not in json.dumps([path, data, key]), "browser canary reached request")
+            if path == "config":
+                return 200, {"readiness_browser": True}
             if path == POLL:
                 polls.append(path)
                 return 200, {"commands": batch if len(polls) == 1 else []}
