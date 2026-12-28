@@ -62,11 +62,37 @@ priv fn poll_bench(mut lane: Traffic, port: u64, mut scratch: std.bytes.Bytes)
     if lane.poll.handle.is_none() { fail runner.storage.Error.Invalid }
 }
 
-priv fn http_benchmark(port: u64, turns: u64, fixed: bool) -> str
-    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+// The separate AC6/AC7 regression from streamed.rs uses faster input and
+// two tool pairs. It never contributes timing samples to the full benchmark.
+priv fn retry_steps() -> Vec<runner.pace.Step> {
+    let source = runner.pace.workload()
+    let steps: Vec<runner.pace.Step> = []
+    steps.push(source[0].clone())
+    for n in 0..150 {
+        if n == 50 || n == 100 {
+            for phase in ["started", "completed"] {
+                let payload = "{\"item_id\":\"call_$n\",\"name\":\"shell\",\"phase\":\"$phase\"}"
+                let at = steps.len() * 3000
+                steps.push(runner.pace.Step { at, row: runner.storage.Row { kind: "tool", payload } })
+            }
+        }
+        let at = steps.len() * 3000
+        steps.push(runner.pace.Step { at, row: source[n + 1].row.clone() })
+    }
+    let at = steps.len() * 3000
+    let tail = source.len() - 3
+    for i in tail..source.len() {
+        steps.push(runner.pace.Step { at, row: source[i].row.clone() })
+    }
+    steps
+}
+
+priv fn http_benchmark(port: u64, turns: u64, fixed: bool, retry_fixture: bool) -> str
+    needs { Local, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
+    if retry_fixture && turns != 1 { fail runner.storage.Error.Invalid }
     let db = runner.storage.open("runner.sqlite")?
     defer runner.storage.Db.close(move db)
-    let steps = runner.pace.workload()
+    let steps = if retry_fixture { retry_steps() } else { runner.pace.workload() }
     let scratch = std.bytes.Bytes.zeroed(65536)
     let lanes: Vec<Traffic> = []
     defer end_traffic(mut lanes)
@@ -84,6 +110,7 @@ priv fn http_benchmark(port: u64, turns: u64, fixed: bool) -> str
         lanes.push(Traffic { turn, index: i, start: 7000 * i })
     }
     let start = Local.elapsed_us()
+    let background: u64 = if retry_fixture && !fixed { 9 } else { 0 }
     for lane in mut lanes {
         lane.start += start
         lane.next_poll = lane.start + 1000000
@@ -92,7 +119,7 @@ priv fn http_benchmark(port: u64, turns: u64, fixed: bool) -> str
         if Local.stopping() != 0 || Local.elapsed_us() > start + steps[steps.len()-1].at + (turns - 1) * 7000 + 10000000 { fail runner.storage.Error.Invalid }
         let finished: u64 = 0
         let at = now_us()
-        load.turns = 0
+        load.turns = background
         for lane in lanes { if lane.turn.queue.active(at) { load.turns += 1 } }
         for lane in mut lanes {
             if lane.turn.done { fail runner.storage.Error.Invalid }
@@ -126,7 +153,8 @@ priv fn http_benchmark(port: u64, turns: u64, fixed: bool) -> str
         std.sys.Clock.sleep(std.time.nanos(500000))
     }
     let elapsed = Local.elapsed_us() - start
-    if stamps.len() != turns * 11 { fail runner.storage.Error.Invalid }
+    let expected: u64 = if retry_fixture { 7 } else { turns * 11 }
+    if stamps.len() != expected { fail runner.storage.Error.Invalid }
     for lane in lanes {
         if !db.pending(lane.turn.id)?.is_empty() { fail runner.storage.Error.Invalid }
         db.phase(lane.turn.id, "synced")?

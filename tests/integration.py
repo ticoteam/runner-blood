@@ -320,6 +320,8 @@ def upload_retries(delay_ms=None):
 
 
 def main():
+    from settlement import settlement
+    settlement()
     stalled_ack()
     with fixture() as hub:
         status = subprocess.check_output([RUNNER, "--config", "runner.json", "status"], **hub.options)

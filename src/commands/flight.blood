@@ -217,12 +217,16 @@ priv fn flight(args: Vec<str>, config: std.json.Value) -> (u8, str) needs { std.
     let runner_id = text(config, "runner_id")
     let dir = "state-$runner_id"
     let since = "1h"
+    let seen_dir = false
+    let seen_since = false
     let i: u64 = 2
     while i < args.len() {
         if i + 1 >= args.len() { return invalid("missing flight option value") }
-        if args[i] == "--dir" { dir = args[i+1].clone() }
-        else if args[i] == "--since" { since = args[i+1].clone() }
-        else { return invalid("unknown flight option") }
+        let value = args[i+1]
+        if value.is_empty() || value.starts_with("-") { return invalid("missing flight option value") }
+        if args[i] == "--dir" && !seen_dir { dir = value.clone(); seen_dir = true }
+        else if args[i] == "--since" && !seen_since { since = value.clone(); seen_since = true }
+        else { return invalid("unknown or repeated flight option") }
         i += 2
     }
     if dir != "." && !identifier(dir) { return invalid("expected a fixture directory") }

@@ -9,8 +9,77 @@ import sys
 import tempfile
 import time
 
+from integration import fixture as hub_fixture
+
+
+def hub_commands(binary):
+    with hub_fixture() as hub:
+        assignments = [dict(bot="here", runner_id="test")]
+        eligible = [
+            dict(bot="first", team="eng", runner_id="other", generation=7),
+            dict(bot="here", team="eng", runner_id="test", generation=2),
+            dict(bot="last", team="ops", runner_id="other", generation=8),
+        ]
+        calls = []
+        refuse = ""
+
+        def handle(path, data, key):
+            calls.append((path, data, key))
+            if path == refuse and (not data or data["bot"] == "last"):
+                return 409, {"error": {"detail": "hidden-synthetic-value"}}
+            if path == "runners/assignments":
+                return 200, assignments
+            if path == "runners/eligible":
+                return 200, eligible
+            assert path == "runners/adopt"
+            return 200, {}
+
+        hub.handle = handle
+
+        def invoke(*args, expected=0):
+            calls.clear()
+            proc = subprocess.run([binary, *args], **hub.options, capture_output=True,
+                                  text=True, timeout=8, stdin=subprocess.DEVNULL)
+            assert proc.returncode == expected, (args[0], proc.returncode, expected)
+            assert "hidden-synthetic-value" not in proc.stdout + proc.stderr
+            if expected:
+                assert not proc.stdout and "tico-runner:" in proc.stderr
+            return proc.stdout
+
+        assert json.loads(invoke("status", "--config=runner.json")) == dict(
+            runner_id="test", assignments=assignments, eligible=eligible)
+        assert [path for path, _, _ in calls] == ["runners/assignments", "runners/eligible"]
+        refuse = "runners/assignments"
+        for command in ("status", "doctor"):
+            invoke(command, expected=1)
+            assert [path for path, _, _ in calls] == [refuse]
+        refuse = ""
+        for words in [
+            ("run", "--extra"), ("status", "extra"), ("doctor", "--extra"),
+            ("--config", "runner.json", "status", "--config", "runner.json"),
+            ("adopt",), ("adopt", "--team", ""), ("adopt", "--bot"),
+            ("adopt", "--bot", "--team", "eng"), ("adopt", "--team", "eng", "--team", "ops"),
+            ("adopt", "--bot", "first", "--unknown", "last"),
+        ]:
+            invoke(*words, expected=2)
+            assert not calls
+        invoke("adopt", "--bot", "absent", expected=2)
+        assert [path for path, _, _ in calls] == ["runners/eligible"]
+        assert invoke("adopt", "--bot=here") == ""
+        assert [path for path, _, _ in calls] == ["runners/eligible"]
+        result = invoke("adopt", "--bot=last", "--team", "eng", "--bot", "first")
+        assert result.splitlines() == ["Assigned first to this machine", "Assigned last to this machine"]
+        assert [path for path, _, _ in calls] == ["runners/eligible", "runners/adopt", "runners/adopt"]
+        assert [data for _, data, _ in calls[1:]] == [
+            dict(bot="first", expected_generation=7), dict(bot="last", expected_generation=8)]
+        assert calls[1][2] and calls[2][2] and calls[1][2] != calls[2][2]
+        refuse = "runners/adopt"
+        invoke("adopt", "--bot", "first", "--bot", "last", expected=1)
+        assert len(calls) == 3
+
 
 def main(binary):
+    hub_commands(binary)
     with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as work:
         root = Path(work)
         (root / ".synthetic").touch()
@@ -19,8 +88,6 @@ def main(binary):
         data = dict(runner_id="test", token="synthetic", url="http://127.0.0.1:41001",
                     projects_dir="projects", future=sentinel, capacity=4,
                     synthetic=dict(cpus=8, memory_mb=4096, logins={"codex": {"state": "ready"}}))
-        config.write_text(json.dumps(data))
-        config.chmod(0o600)
 
         def update(**changed):
             state = json.loads(config.read_text())
@@ -41,6 +108,35 @@ def main(binary):
 
         def obj(*args, expected=0):
             return json.loads(run(*args, expected=expected))
+
+        assert run("--release") == "dev\n"
+        stamp = run("--build-id").strip()
+        assert stamp == "unstamped" or (len(stamp) in (40, 64) and set(stamp) <= set("0123456789abcdef"))
+        assert run("--version").startswith("tico-runner 0.5.4")
+        assert "--team TEAM" in run("adopt", "--help")
+        assert "profile add NAME" in run("help", "profile", "add")
+        assert "--since" in run("flight", "summary", "-h")
+        assert run("git-credential", "store") == ""
+        assert run("git-credential", "--socket", "unused", "erase", "--bot", "demo") == ""
+        run("git-credential", "get", expected=2)
+        run("git-credential", "store", "erase", expected=2)
+        run("git-credential", "--bot", "a", "--bot", "b", "erase", expected=2)
+        run("worktree", "add", "fixture/project", "--task", expected=2)
+        run("worktree", "add", "fixture/project", "--task", "one", "extra", expected=2)
+        archive = root / "archive"
+        archive.mkdir()
+        (archive / "flight.ndjson").write_text(json.dumps(dict(ts=time.time(), kind="runner.start")))
+        assert "Runner starts: 1" in run("flight", "summary", "--since=1h", "--dir", "archive")
+        assert "Runner starts: 1" in run("flight", "summary", "--dir=archive")
+        (root / "alias").symlink_to(archive)
+        for option in [("--dir", "alias"), ("--dir", ".."), ("--dir", "--since"),
+                       ("--dir", "archive", "--dir", "archive"),
+                       ("--since", "1m", "--dir", "archive", "--since", "2m")]:
+            run("flight", "summary", *option, expected=2)
+        run("flight", "summary", expected=2)
+        assert not config.exists()
+        config.write_text(json.dumps(data))
+        config.chmod(0o600)
 
         assert obj("config", "status") == dict(machine_capacity=4, turn_limit=4, routine_limit=3)
         assert obj("config", "migrate")["machine_capacity"] == 12

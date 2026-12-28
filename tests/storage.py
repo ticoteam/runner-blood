@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 
+from storage_retry import compare_delivery
+
 
 def run():
     binary = Path(sys.argv[1]).resolve()
@@ -108,8 +110,29 @@ def run():
             "import_cursors", "imports", "left_out_reported", "close_transcript_pending",
         }
         assert db.execute("PRAGMA index_xinfo(attempts_unfinished)").fetchone()[1] == -2
+        # Upgrade an older database missing the expression index. Alphabetic
+        # order would be the reverse of the two live rows' insertion order.
+        db.executescript("""
+            DROP INDEX attempts_unfinished;
+            INSERT INTO attempts(id,payload,phase) VALUES
+                ('z-first','{}','running'), ('sent','{}','synced'),
+                ('archived','{}','historical'), ('a-last','{}','claimed');
+        """)
+        assert not db.execute("PRAGMA index_xinfo(attempts_unfinished)").fetchall()
         db.close()
+        upgraded = invoke()
+        assert upgraded["unfinished"] == ["z-first", "a-last"]
+        assert any("attempts_unfinished" in row for row in upgraded["plan"]), upgraded["plan"]
+        db = sqlite3.connect(path)
+        assert db.execute("PRAGMA index_xinfo(attempts_unfinished)").fetchone()[1] == -2
+        assert db.execute("SELECT partial FROM pragma_index_list('attempts') "
+                          "WHERE name='attempts_unfinished'").fetchone() == (1,)
+        db.execute("UPDATE attempts SET phase='synced' WHERE id='z-first'")
+        db.commit()
+        db.close()
+        assert invoke()["unfinished"] == ["a-last"]
 
 
 if __name__ == "__main__":
     run()
+    compare_delivery(Path(sys.argv[1]).resolve(strict=True))

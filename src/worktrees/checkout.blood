@@ -265,6 +265,11 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
 }
 
 pub fn run(action: str, name: str, task: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if action == "burst-ready" || action == "burst-publish" {
+        let accepted = if action == "burst-ready" { burst_ready(name) } else { burst_publish(name) }
+        if accepted { return "{\"state\":\"published\"}" }
+        return "{\"error\":{\"detail\":\"burst checkout unavailable\"}}"
+    }
     if action == "session" {
         let request = options() catch { _ => return "{\"error\":{\"detail\":\"invalid session options\"}}" }
         return session(name, task, request.capacity, request.free_bytes)

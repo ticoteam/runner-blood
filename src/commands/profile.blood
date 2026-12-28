@@ -124,23 +124,37 @@ priv fn simulate(args: Vec<str>, config: std.json.Value) -> (u8, str) {
     (0, "{\"runtime\":\"$runtime\",\"state\":\"$state\",\"synthetic\":true}")
 }
 
-// Only an explicit synthetic repository grant can produce the fixed dummy
-// reply. The socket argument is never opened, nor is the process environment.
-priv fn git_reply(args: Vec<str>, config: std.json.Value, stdin: str) -> (u8, str) {
+// A non-get invocation has no input or registration dependency.
+pub fn git_action(args: Vec<str>) -> Option<str> {
     let i: u64 = 1
     let verb = ""
+    let socket = false
+    let bot = false
     while i < args.len() {
         let option = args[i]
         if option == "--socket" || option == "--bot" {
+            if option == "--socket" {
+                if socket { return .None }
+                socket = true
+            } else {
+                if bot { return .None }
+                bot = true
+            }
             i += 1
-            if i == args.len() { return invalid("missing Git option value") }
+            if i == args.len() || args[i].is_empty() || args[i].starts_with("-") { return .None }
         } else {
-            if !verb.is_empty() || option.starts_with("-") { return invalid("unknown Git action") }
+            if !verb.is_empty() || option.is_empty() || option.starts_with("-") { return .None }
             verb = option.clone()
         }
         i += 1
     }
-    if !verb.is_empty() && verb != "get" { return (0, "") }
+    if verb.is_empty() { return .Some("get") }
+    .Some(verb)
+}
+
+// Only an explicit synthetic repository grant can produce the fixed dummy
+// reply. The socket argument is never opened, nor is the process environment.
+priv fn git_reply(config: std.json.Value, stdin: str) -> (u8, str) {
     let host = ""
     let protocol = "https"
     let repo = ""

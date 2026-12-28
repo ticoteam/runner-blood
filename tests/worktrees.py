@@ -344,6 +344,49 @@ def publish(root):
     assert invoke(root, "inspect", "conflict")["head"] == branches["conflict"]
 
 
+def burst_checkout(root):
+    base = root / "repos/fixture__project"
+    mirror = root / "mirrors/fixture__project.git"
+    initial = invoke(root, "sync")["head"]
+    assert invoke(root, "burst-ready")["state"] == "published"
+    invoke(root, "burst-ready", name="fixture/other", refused=True)
+    invoke(root, "burst-publish", name="../unsafe", refused=True)
+    marker = base / ".git/tico-managed"
+    marker.write_text("fixture/other")
+    invoke(root, "burst-ready", refused=True)
+    invoke(root, "burst-publish", refused=True)
+    marker.write_text(NAME)
+    git(base, "switch", "-c", "alternate")
+    invoke(root, "burst-ready", refused=True)
+    invoke(root, "burst-publish", refused=True)
+    git(base, "switch", "main")
+    (base / "fixture.txt").write_text("synthetic result")
+    invoke(root, "burst-ready", refused=True)
+    invoke(root, "burst-publish", refused=True)
+    git(base, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "-am", "completed turn")
+    new = git(base, "rev-parse", "HEAD")
+    invoke(root, "burst-ready", refused=True)
+    assert git(mirror, "rev-parse", "HEAD") == initial
+    assert invoke(root, "burst-publish")["state"] == "published"
+    assert git(mirror, "show", "main:fixture.txt") == "synthetic result"
+    assert git(mirror, "rev-parse", "HEAD") == new
+    assert invoke(root, "burst-ready")["state"] == "published"
+    (base / "draft").write_text("pending")
+    invoke(root, "burst-ready", refused=True)
+    assert (base / "draft").read_text() == "pending"
+    (base / "draft").unlink()
+    # A published ancestor is still safe even after the mirror moved ahead.
+    git(base, "branch", "-m", "ahead")
+    git(base, "switch", "-c", "main", initial)
+    assert invoke(root, "burst-ready")["state"] == "published"
+    unavailable = root / "unavailable.git"
+    mirror.rename(unavailable)
+    invoke(root, "burst-ready", refused=True)
+    invoke(root, "burst-publish", refused=True)
+    assert not mirror.exists() and git(unavailable, "rev-parse", "HEAD") == new
+
+
 def freshness(root):
     first = invoke(root, "sync")["head"]
     base = root / "repos/fixture__project"
@@ -400,9 +443,13 @@ def watcher(root):
 
 
 if __name__ == "__main__":
-    for test in (add_and_restore, attach_and_groups, recovery, interrupted_move, safety, repositories, preserve_metadata, locked_metadata, freshness, watcher, placement, session_space, publish):
+    from burst_recovery import burst_recovery
+
+    for test in (add_and_restore, attach_and_groups, recovery, interrupted_move, safety, repositories, preserve_metadata, locked_metadata, freshness, watcher, placement, session_space, publish, burst_checkout):
         with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as tmp:
             workspace = Path(tmp)
             (workspace / ".synthetic").touch()
             test(workspace)
         print("PASS", test.__name__)
+    burst_recovery()
+    print("PASS burst_recovery")

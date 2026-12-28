@@ -26,7 +26,20 @@ pub fn fixture(path: str) -> str needs { SQLite } fails { Error } {
         return outgoing.body
     }
     let saved = db.recovery(aid, "Runner restarted during execution", false)?
-    if saved.is_none() { return r#"{"events":[]}"# }
+    if saved.is_none() {
+        // The upgrade fixture seeds mixed attempt phases after settlement.
+        // Exercise the native recovery listing, without changing its rows.
+        let ids: Vec<str> = []
+        for row in db.unfinished()? { ids.push(row.id.clone()) }
+        if ids.is_empty() { return r#"{"events":[]}"# }
+        let plan = query(db, """
+            EXPLAIN QUERY PLAN SELECT id,payload,phase,completion FROM attempts
+            WHERE phase NOT IN ('synced','historical')
+            """, [])?
+        let details: Vec<str> = []
+        for step in plan { details.push(step[3].clone()) }
+        return "{\"events\":[],\"unfinished\":${std.json.encode(ids)},\"plan\":${std.json.encode(details)}}"
+    }
     if db.import_cursor("zoom", .None)? != .Some("page-1") ||
         db.import_phase("zoom", "call-1", .None, .None)? != .Some("created") { fail Error.Invalid }
     let oldest = db.close_pending("", "", .None, .None, false, 1)?

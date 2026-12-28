@@ -29,37 +29,66 @@ priv fn send_prefix(db: runner.storage.Db, port: u64, id: str, through: i64) -> 
     }
 }
 
-priv fn deliver(db: runner.storage.Db, port: u64, id: str, result: str) -> bool
-    needs { Local, runner.storage.SQLite } fails { runner.storage.Error } {
-    let through = db.snapshot(id)?
-    while through > 0 {
-        let n = send_prefix(db, port, id, through)?
-        if n < 0 {
-            db.phase(id, "historical")?
-            return true
-        }
-        if n == 0 { return false }
-        if n == through { break }
-    }
-    let answer = request(port, "attempts/$id/complete", result, "complete:$id")
-    if retryable(answer) { return false }
-    if success(answer) {
-        db.phase(id, "synced")?
-    } else {
-        db.phase(id, "historical")?
-    }
-    true
+@derive(Copy, Eq)
+priv enum Delivery {
+    Retry
+    Accepted
+    Refused
 }
 
-priv fn recover(db: runner.storage.Db, port: u64) -> bool
-    needs { Local, runner.storage.SQLite } fails { runner.storage.Error } {
+// Keep the original receipt intact even if the hub accepts the explanation.
+priv fn refuse(db: runner.storage.Db, port: u64, id: str, result: str, answer: Reply)
+    needs { Local, runner.storage.SQLite, std.sys.Stdio } fails { runner.storage.Error } {
+    db.phase(id, "historical")?
+    std.sys.Stdio.eprintln("Runner result for $id refused and kept locally")
+    let code = failure_field(answer, "code")
+    if code != "escape" && code != "privacy" { return }
+    let original = json(result)
+    if string(original, "outcome") != "completed" { return }
+    let refused = std.json.object()
+    if original is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "text" && keys[i] != "outcome" { refused.push(keys[i], values[i]) }
+        }
+    }
+    let detail = failure_field(answer, "detail")
+    refused.push("outcome", .Str("failed"))
+    refused.push("text", .Str("The hub refused this turn's reply: $detail"))
+    let _ = request(port, "attempts/$id/complete", refused.finish().encode(), "complete:$id:refused")
+}
+
+priv fn deliver(db: runner.storage.Db, port: u64, id: str, result: str) -> Delivery
+    needs { Local, runner.storage.SQLite, std.sys.Stdio } fails { runner.storage.Error } {
+    let answer = request(port, "attempts/$id/complete", result, "complete:$id")
+    if retryable(answer) { return .Retry }
+    if success(answer) { return .Accepted }
+    refuse(db, port, id, result, answer)?
+    .Refused
+}
+
+priv fn recover(db: runner.storage.Db, port: u64, active: Vec<Turn>) -> bool
+    needs { Local, runner.storage.SQLite, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { runner.storage.Error } {
     let done = true
     for row in db.unfinished()? {
         if !identifier(row.id) { fail runner.storage.Error.Invalid }
+        let owned = false
+        for t in active { if row.id == t.id { owned = true; break } }
+        if owned { continue }
         if !acknowledge(db, port, row.id)? { done = false; continue }
-        let burst = !string(json(row.payload), "burst_repository").is_empty()
+        let burst = row.start_confirmed() && row.completion.is_none() && runner.worktrees.burst_unpublished(row.payload)
         if db.recovery(row.id, "Runner restarted during execution", burst)? is .Some(saved) {
-            if !deliver(db, port, row.id, saved)? { done = false }
+            let through = db.snapshot(row.id)?
+            let ready = true
+            while through > 0 {
+                let n = send_prefix(db, port, row.id, through)?
+                if n < 0 { db.phase(row.id, "historical")?; ready = false; break }
+                if n == 0 { done = false; ready = false; break }
+                if n == through { break }
+            }
+            if !ready { continue }
+            let result = deliver(db, port, row.id, saved)?
+            if result is .Retry { done = false }
+            if result is .Accepted { db.phase(row.id, "synced")? }
         }
     }
     done

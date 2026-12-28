@@ -16,7 +16,7 @@ priv fn abandon(mut f: Flight) needs { Local } {
 }
 
 priv fn upload(db: runner.storage.Db, port: u64, mut t: Turn, mut load: runner.pace.Load, mut buf: std.bytes.Bytes) -> bool
-    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    needs { Local, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
     let at = now_us()
     if t.accepted > 0 && at >= t.flush_after {
         if db.try_ack(t.id, t.accepted)? { t.accepted = 0 }
@@ -54,7 +54,7 @@ priv fn upload(db: runner.storage.Db, port: u64, mut t: Turn, mut load: runner.p
     }
     if answer.status >= 400 && !retryable(answer) {
         close_child(mut t)
-        db.phase(t.id, "historical")?
+        refuse(db, port, t.id, t.completion, answer)?
         t.done = true
         return true
     }

@@ -45,19 +45,19 @@ priv fn acknowledge(db: runner.storage.Db, port: u64, id: str) -> bool
 }
 
 priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressure: Pressure, mut pool: Pool, mut t: Turn, can_start: bool, closing: bool, mut load: runner.pace.Load, mut scratch: std.bytes.Bytes) -> bool
-    needs { Local, std.sys.Process, std.sys.Fs, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    needs { Local, std.sys.Process, std.sys.Fs, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
     let at = now_us()
     let now = at / 1000
     let worked = false
+    renew_lease(port, mut t, now)
+    if t.lease.lost {
+        abandon(mut t.flight)
+        close_child(mut t)
+        db.phase(t.id, "historical")?
+        t.done = true
+        return true
+    }
     if t.outcome.is_empty() {
-        renew_lease(port, mut t, now)
-        if t.lease.lost {
-            abandon(mut t.flight)
-            close_child(mut t)
-            db.phase(t.id, "historical")?
-            t.done = true
-            return true
-        }
         if !t.admitted {
             if (closing || t.lease.stopped) && !t.uncertain_start {
                 t.outcome = "interrupted"
@@ -89,30 +89,44 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     }
     if !t.outcome.is_empty() && t.completion.is_empty() {
         if t.voice.call.is_empty() {
-            if retry_provider(db, mut pool, mut t, now)? { return true }
+            if t.admitted && retry_provider(db, mut pool, mut t, now)? { return true }
             park_child(mut pool, mut t, now)
         } else { close_child(mut t) }
         if t.lease.stopped { t.outcome = "interrupted" }
         if t.voice.call.is_empty() && !ephemeral(t.attempt) && t.provider.confirmed && !t.provider.session_id.is_empty() {
             db.save_session(t.bot, t.conversation, t.provider.harness, t.provider.session_id)?
         }
-        if t.voice.call.is_empty() && !ephemeral(t.attempt) { remember_context(db, t)? }
         let text = std.json.encode(empty_or(t.text, t.deltas))
         let input_count = t.spent_in + t.provider.state.usage.input
         let output_count = t.spent_out + t.provider.state.usage.output
-        let capture = capture_finish(t.capture)
         let source = save_source(db, t)?
         source.push(held_result(t))
         let parent = parent_message(t.attempt)
         let extra = if parent.is_empty() { "" } else { ",\"parent_message_id\":${std.json.encode(parent)}" }
-        let body = "{\"outcome\":\"${t.outcome}\",\"text\":$text,\"tokens_in\":$input_count,\"tokens_out\":$output_count$extra$source$capture}"
+        let body = "{\"outcome\":\"${t.outcome}\",\"text\":$text,\"tokens_in\":$input_count,\"tokens_out\":$output_count$extra$source}"
         t.completion = db.finish(t.id, body)?
         worked = true
     }
     if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
     if t.done { return true }
     if t.accepted == 0 && !t.need_ack && !t.completion.is_empty() && t.queue.pending.is_empty() && at >= t.retry {
-        t.done = deliver(db, port, t.id, t.completion)?
+        // Capture is optional and never part of a durable receipt.
+        if t.capture.enabled {
+            let stream = capture_finish(t.capture)
+            t.capture = Capture {}
+            if !stream.is_empty() {
+                let id = t.id.clone()
+                let answer = request(port, "attempts/$id/capture", stream, "capture:$id")
+                if !success(answer) { std.sys.Stdio.eprintln("Stream capture for $id was refused") }
+            }
+        }
+        let result = deliver(db, port, t.id, t.completion)?
+        t.synced = result is .Accepted
+        t.done = !(result is .Retry)
+        if t.synced {
+            if t.voice.call.is_empty() && !ephemeral(t.attempt) { remember_context(db, t)? }
+            db.phase(t.id, "synced")?
+        }
         t.retry = at + 1000000
         worked = true
     }
@@ -139,7 +153,7 @@ test "only bounded positive integer milliseconds override the queue default" {
 }
 
 priv fn run_loop(port: u64, config: std.json.Value) -> u8
-    needs { Local, JobProcess, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.storage.SQLite } fails { runner.storage.Error } {
+    needs { Local, JobProcess, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.storage.SQLite, std.sys.Stdio } fails { runner.storage.Error } {
     let db = runner.storage.open("runner.sqlite")?
     defer runner.storage.Db.close(move db)
     let _ = runner.commands.record(config, "runner.start", .Null)
@@ -149,10 +163,6 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let _ = runner.accounts.clean_homes()
     let _ = retire_mail(config)
     let _ = try maintenance_tick(db, port, config, "drain")
-    while !recover(db, port)? {
-        if Local.stopping() != 0 { return 1 }
-        std.sys.Clock.sleep(std.time.millis(1000))
-    }
     let bridge = Bridge { port }
     defer bridge_shutdown(mut bridge)
     let jobs = JobPool {}
@@ -164,6 +174,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     defer close_pool(mut pool)
     let active: Vec<Turn> = []
     defer clean(mut active)
+    let recovering = !recover(db, port, active)?
+    let revisit = now_us() + 1000000
     let load = runner.pace.Load {}
     let scratch = std.bytes.Bytes.zeroed(65536)
     let capacity = runner.commands.capacity(config)
@@ -202,7 +214,11 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             job_poll_at = at + 250000
         }
         if !active.is_empty() || !jobs.active.is_empty() || jobs.rewrites.busy || !jobs.after.is_empty() { idle_since = at }
-        if !bridge.closing && idle_ms > 0 && at >= idle_since + idle_ms * 1000 && active.is_empty() && !outstanding(negotiation, at) { return 0 }
+        if recovering && at >= revisit && stop_at == 0 {
+            recovering = !recover(db, port, active)?
+            revisit = now_us() + 1000000
+        }
+        if !recovering && !bridge.closing && idle_ms > 0 && at >= idle_since + idle_ms * 1000 && active.is_empty() && !outstanding(negotiation, at) { return 0 }
         if stop_at != 0 && active.is_empty() && !jobs.rewrites.busy && !jobs_hold_restart(jobs) && !outstanding(negotiation, at) { return 0 }
         if stop_at != 0 && at >= stop_at {
             for t in mut active { runner.lifecycle.interrupt(mut t.lease, "Runner stopping") }
@@ -289,10 +305,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 active[i].timing.mark("done", now_us() / 1000)
                 let report = active[i].timing.finish(fields)
                 let _ = runner.commands.record(config, "runner.turn", report)
-                if !active[i].lease.lost && active[i].outcome == "completed" {
+                if active[i].synced && active[i].outcome == "completed" {
                     after_keep(mut jobs, active[i].attempt, at / 1000)
                 }
-                bridge_finish(mut bridge, active[i].id, !active[i].lease.lost && active[i].outcome == "completed")
+                bridge_finish(mut bridge, active[i].id, active[i].synced && active[i].outcome == "completed")
                 let _ = active.try_remove(i)
                 claim_at = 0
             } else { i += 1 }

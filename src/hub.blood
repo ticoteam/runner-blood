@@ -53,34 +53,56 @@ priv fn get(port: u64, path: str) -> Reply needs { Local } {
     request(port, path, "", "")
 }
 
+// Keep hub bodies out of command diagnostics, including failures with nested
+// details supplied by the fixture.
+priv fn command_error(operation: str, reply: Reply) -> u8 needs { std.sys.Stdio } {
+    let reason = if reply.status == 0 { "hub unavailable" } else { "HTTP ${reply.status}" }
+    std.sys.Stdio.eprintln("tico-runner: $operation failed ($reason)")
+    1
+}
+
 priv fn adopt(port: u64, config: std.json.Value, args: Vec<str>) -> u8 needs { Local, std.sys.Stdio } {
+    let team = ""
+    let bots: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        let scope = arg(args, i + 1)
+        if scope.is_empty() || scope.starts_with("-") { return usage_error("expected a team or bot name") }
+        if args[i] == "--team" && team.is_empty() { team = scope.clone() }
+        else if args[i] == "--bot" { bots.push(scope.clone()) }
+        else { return usage_error("expected one --team or repeated --bot options") }
+        i += 2
+    }
+    if team.is_empty() && bots.is_empty() {
+        return usage_error("Choose --team or --bot so the assignment scope is explicit")
+    }
     let eligible = get(port, "runners/eligible")
-    if !success(eligible) { return 1 }
+    if !success(eligible) { return command_error("reading eligible bots", eligible) }
     let selected = false
+    let lines: Vec<str> = []
     for row in rows(eligible.body) {
         let bot = string(row, "bot")
         if !identifier(bot) { continue }
-        let found = false
-        for i in 1..args.len() {
-            if args[i-1] == "--team" && args[i] == string(row, "team") && !args[i].is_empty() { found = true }
-            if args[i-1] == "--bot" && args[i] == bot { found = true }
-        }
-        if !found { continue }
+        if !bots.contains(bot) && (team.is_empty() || team != string(row, "team")) { continue }
         selected = true
         if string(row, "runner_id") == string(config, "runner_id") { continue }
         let generation = field(row, "generation").encode()
         let body = "{\"bot\":\"$bot\",\"expected_generation\":$generation}"
-        if !success(request(port, "runners/adopt", body, "")) { return 1 }
-        if !output("Assigned $bot to this machine") { return 1 }
+        let answer = request(port, "runners/adopt", body, "adopt:$bot:${Local.elapsed_us()}")
+        if !success(answer) { return command_error("adopting bot", answer) }
+        lines.push("Assigned $bot to this machine")
     }
-    if selected { 0 } else { 2 }
+    if !selected { return usage_error("No eligible bots match that scope") }
+    for line in lines { if !output(line) { return 1 } }
+    0
 }
 
-priv fn status(port: u64) -> u8 needs { Local, std.sys.Stdio } {
+priv fn status(port: u64, runner_id: str) -> u8 needs { Local, std.sys.Stdio } {
     let assigned = get(port, "runners/assignments")
+    if !success(assigned) { return command_error("reading assignments", assigned) }
     let eligible = get(port, "runners/eligible")
-    if !success(assigned) || !success(eligible) { return 1 }
+    if !success(eligible) { return command_error("reading eligible bots", eligible) }
     let a = assigned.body.encode()
     let e = eligible.body.encode()
-    if output("{\"assignments\":$a,\"eligible\":$e}") { 0 } else { 1 }
+    if output("{\"runner_id\":${std.json.encode(runner_id)},\"assignments\":$a,\"eligible\":$e}") { 0 } else { 1 }
 }

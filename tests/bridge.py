@@ -356,10 +356,27 @@ def inbox_queue():
 
 
 def capture():
+    for status in (200, 413, 503):
+        capture_once(status)
+
+
+def capture_once(response):
     with fixture(["synthetic-private", "ordinary"]) as hub:
         normal = hub.handle
+        captured, completions = [], []
 
         def handle(path, data, key):
+            if path.endswith("/capture"):
+                assert key == "capture:a1" and not completions
+                assert path == "attempts/a1/capture"
+                captured.append((len(hub.events["a1"]), data))
+                return response, {}
+            if path == "attempts/a1/complete":
+                assert captured and captured[0][0] == data["last_seq"] > 0
+                assert "capture" not in data
+                completions.append(data)
+                if len(completions) == 1:
+                    return 503, {}
             status, body = normal(path, data, key)
             if path == "jobs/claim" and body.get("attempt"):
                 enabled = body["attempt"]["id"] == "a1"
@@ -368,7 +385,14 @@ def capture():
 
         hub.handle = handle
         run(hub)
-        stream = hub.completions["a1"]["capture"]
+        assert len(completions) == 2 and completions[0] == completions[1]
+        assert hub.completions["a1"]["outcome"] == "completed"
+        with sqlite3.connect(hub.root / "runner.sqlite") as db:
+            for (raw,) in db.execute("SELECT completion FROM attempts"):
+                assert "capture" not in json.loads(raw)
+        run(hub)
+        assert len(captured) == 1 and len(completions) == 2
+        stream = captured[0][1]
         assert stream["provider"] == "pi" and stream["truncated"] is False
         assert "synthetic-private" not in stream["frames"] and "[redacted]" in stream["frames"]
         frames = [json.loads(line) for line in stream["frames"].splitlines()]

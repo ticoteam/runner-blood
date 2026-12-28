@@ -9,8 +9,10 @@ The reference uses a partial expression index on a constant to enumerate unfinis
 | Function or contract | Evidence | Remaining limit |
 | --- | --- | --- |
 | Existing partial expression index, all 14 tables, legacy size rows, Python interoperability, duplicate claim, credential omission | tests/storage.py | System SQLite version depends on the worker. The reference pins a bundled version. |
+| Upgrade without the partial index, native query plan and ordered recovery | tests/storage.py and src/storage/fixture.blood | The fixture checks the plan of the pinned SELECT and separately exercises the Blood listing with explicit row order. |
 | Contiguous append, all-or-nothing batch, 100-row prefix, monotone acknowledgements, snapshot and planned drain compatibility | src/storage/storage_tests.blood | Invalid JSON rejects the write. A corrupt stored JSON payload reads as null. |
 | Interrupted recovery after lost response, stable sequence range and deduplicated replay, no work after sync | tests/storage.py | This test exits between requests. It does not simulate power loss during fsync. |
+| HTTP refusal before storage followed by a lost successful response under adaptive load | tests/storage_retry.py, called by tests/storage.py | One live turn with nine additional streams represented in the load count, as in the pinned regression. |
 | Late result survives recovery, historical attempts protected | src/storage/storage_tests.blood | Separate handles exercise a deterministic interleaving. |
 | Delete up to three old synced runs outside the 200-row window and reclaim pages on restart | tests/storage.py | Startup vacuum runs above half free pages. Contention under simultaneous writers remains unproved. |
 | Primary and side session invalidation, identity-checked forget, machine fence, cursor and digest | src/storage/storage_tests.blood | Provider-specific resume decisions also depend on the host. |
@@ -43,6 +45,10 @@ Each turn starts seven milliseconds after the preceding one. The schedule emits 
 * Accelerated mode delivers 100-row bursts without deliberate delay. Only throughput, resources and ordering are meaningful in this mode. The emission instant used for latency equals commit time in this mode.
 
 The driver emits one JSON line per round and size, then medians and ranges. Percentiles use nearest rank within each round. The child reports elapsed workload microseconds and wall-clock events per second. The parent records full process duration, CPU time, peak RSS in bytes, executable size and a separate launch-through-exit timing for `--version`. Process CPU and RSS include the SQLite adapter. Dynamic library file sizes, the Python driver, provider launch and a separate HTTP hub are excluded. Startup timing includes process creation and teardown. Driver and runner times must be kept distinct.
+
+### Separate delivery regression
+
+The storage step also runs the pinned AC6 and AC7 scenario in two fresh temporary directories. Only that fixture sets `synthetic.retry_fixture` for `bench-http 1`. It sends 150 deltas at 3 ms intervals, with tool pairs before deltas 50 and 100. The fixed control runs without faults. Under adaptive load the loopback hub refuses the first upload with 503 before storing it, stores the second and closes the connection without replying, then checks the third for an unchanged key and content. Successful acknowledgements must be monotone and end at 158. Both SQLite logs and both hub records must match every expected sequence, kind and payload. This correctness check contributes no samples to the performance study.
 
 ### Loopback HTTP study
 
