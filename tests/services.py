@@ -47,6 +47,27 @@ def mcp():
     assert row == dict(servers={}, refused=len(refused))
 
 
+def perbot():
+    base = "https://fixture.invalid/"
+    first = dict(service="first", env="A", mcp=dict(url=base+"first", headers={"Authorization": "Bearer ${A}"}))
+    other = dict(service="second", env="B", mcp=dict(url=base+"second", headers={"Authorization": "Bearer ${B}"}))
+    docs = dict(service="docs", mcp=dict(url=base+"docs", transport="sse"))
+    case = dict(op="perbot", runtime="codex", tools=[first, other, docs], variables=["A", "B"], held=["A"])
+    alternative = dict(service="docs", url=base+"docs")
+    changed = dict(service="second", url=base+"second", env="C", headers={"Authorization": "Bearer ${C}"})
+    same = dict(changed, env="B", headers={"Authorization": "Bearer ${B}"})
+    first, compatible, separate, covered = run(
+        case, dict(case, runtime="pi", tools=[docs], grants=[dict(alternative, transport="sse"), alternative]),
+        dict(case, runtime="claude", tools=[other], grants=[changed]),
+        dict(case, runtime="claude", tools=[other], grants=[same]),
+    )
+    assert list(first["servers"]) == ["first"] and len(first["problems"]) == 2
+    assert "B is not granted" in first["problems"][0] and "docs" in first["problems"][1]
+    assert list(compatible["servers"]) == ["docs"] and not compatible["problems"]
+    assert separate["servers"]["second"]["headers"] == changed["headers"] and len(separate["problems"]) == 1
+    assert covered["servers"]["second"]["headers"] == same["headers"] and not covered["problems"]
+
+
 def browser():
     def command(verb, **args):
         return dict(op="browser", profile="fixture_1", verb=verb, **args)
@@ -153,6 +174,6 @@ def screen():
 
 
 if __name__ == "__main__":
-    for case in (mcp, browser, relay, exits, cdp, screen):
+    for case in (mcp, browser, relay, exits, cdp, screen, perbot):
         case()
         print("PASS", case.__name__)

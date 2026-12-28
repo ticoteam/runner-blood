@@ -114,6 +114,11 @@ priv fn bot_fixture(input: str) -> str needs { std.sys.Fs } {
         result.push("unpushed", .Bool(!changed.is_empty() && checkout_present(bot)))
     }
     if action == "prompt" { result.push("text", .Str(runner.catalog.prompt(bot_context(request)))) }
+    if action == "commands" {
+        let assignments = field(request, "assignments")
+        let report = bot_command_readiness(runner.catalog.readiness(assignments), assignments)
+        result.push("bots", field(report, "bots"))
+    }
     if action == "ratio" { result.push("ratio", json(std.json.encode(playbook_ratio(string(request, "left"), string(request, "right"))))) }
     if action == "source" {
         let a = resume_source(field(request, "attempt"))

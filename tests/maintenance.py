@@ -25,7 +25,13 @@ class Handler(BaseHTTPRequestHandler):
         server = self.server
         status = 200
         result = {}
-        if endpoint.path == "/api/v2/runners/heartbeat":
+        if endpoint.path == "/api/v2/runners/idle-load":
+            server.load.append(json.loads(data))
+            if server.statuses:
+                status = server.statuses.popleft()
+        elif endpoint.path == "/api/v2/runners/errors":
+            server.faults.append(json.loads(data))
+        elif endpoint.path == "/api/v2/runners/heartbeat":
             assert len(data) <= 1_800_000
             server.beats.append(json.loads(data))
             if server.statuses:
@@ -50,6 +56,62 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.end_headers()
         self.wfile.write(json.dumps(result).encode())
+
+
+def health(run, fixture, hub):
+    processes = """ 72.46 2048 01:00 /fixture/bin/demo
+        11.0 3145728 20:00 /else/demo
+        75 2048 05:06 Browser Helper (Renderer)
+        1400 4096 00:00 probe
+        166 25600 00:59 recent
+        100 3145728 03:00 claude
+        99 2048 00:01:00 /fixture/Beta.v2_test-2
+        50 1024 12-03:04:05 cpu
+        49.9 2097151 12:30 quiet
+        5 2097152 12:30 memory
+        52 1024 12:30 é
+        bad 2048 12:30 ignored
+        ignored"""
+    processes += "\n50 1024 04:00 " + "a" * 60
+    containers = "web\t12.5%\t2.5GiB / 8GiB\ndb\t50.2%\t512MiB / 2GiB\nodd\tx%\t3GiB / 4GiB\nshort\t1%"
+    one = dict(ps=processes, docker=containers)
+    panics = [
+        dict(file="src/runner.rs", line=812, message="never forward this"),
+        dict(file="src/runner.rs", line=812),
+        dict(file="runner-rs/src/hosts/mac.rs", line=7),
+        dict(file="/fixture/dependencies/hidden.rs", line=11),
+        dict(file="src/../foreign.rs", line=75),
+        dict(file="src/runner.rs", line=812, at_ms=1000),
+        dict(file="src/runner.rs", line=812, at_ms=3600000),
+    ] + [dict(file="src/lanes.rs", line=i, at_ms=3600000) for i in range(100, 112)]
+    fixture(health=dict(ticks=[0, 1000, 59999, 60000, 3599999, 3600000, 3659999, 3660000, 7260000, 10860000],
+                        samples=[one, one, {}, one], panics=panics))
+    hub.statuses.extend([404, 503, 429, 200])
+    assert run("health") == dict(samples=4, fault_posts=2, refused=False)
+    assert hub.faults == [
+        dict(version="0.5.4", panics=[dict(file="src/runner.rs", line=812),
+                                      dict(file="src/hosts/mac.rs", line=7), dict(file="", line=0)]),
+        dict(version="0.5.4", panics=[dict(file="src/runner.rs", line=812)] +
+             [dict(file="src/lanes.rs", line=n) for n in range(100, 104)])]
+    assert hub.load[0] == dict(sampled_at="2027-01-15T08:01:00+00:00", busy=[])
+    assert hub.load[1]["sampled_at"] == "2027-01-15T09:01:00+00:00"
+    assert hub.load[1]["busy"] == [
+        dict(name="process:Beta.v2_test-2", cpu=99, mb=2),
+        dict(name="process:BrowserHelperRenderer", cpu=75, mb=2),
+        dict(name="process:demo", cpu=72.5, mb=3072),
+        dict(name="process:unknown", cpu=52, mb=1),
+        dict(name="container:db", cpu=50.2, mb=512),
+        dict(name="process:" + "a" * 40, cpu=50, mb=1),
+        dict(name="process:cpu", cpu=50, mb=1),
+        dict(name="container:web", cpu=12.5, mb=2560),
+        dict(name="process:memory", cpu=5, mb=2048),
+    ]
+    assert not hub.load[2]["busy"] and not hub.load[3]["busy"]
+    many = dict(ps="\n".join(f"{n} 0 04:00 demo-{n}" for n in range(10, 80)), cpu_threshold=10)
+    fixture(health=dict(ticks=[0, 60000, 3660000], samples=[many, many]))
+    hub.statuses.extend([200, 404])
+    assert run("health") == dict(samples=2, fault_posts=0, refused=True)
+    assert [entry["cpu"] for entry in hub.load[-1]["busy"]] == list(range(79, 29, -1))
 
 
 def retirement(root, run, fixture):
@@ -332,6 +394,7 @@ def main(binary):
     with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as work, \
             HTTPServer(("127.0.0.1", 0), Handler) as hub:
         hub.dates, hub.posts, hub.statuses, hub.diagnostics, hub.beats = [], [], deque(), [], []
+        hub.load, hub.faults = [], []
         thread = threading.Thread(target=hub.serve_forever, daemon=True)
         thread.start()
         root = Path(work)
@@ -351,6 +414,7 @@ def main(binary):
 
         fixture()
         try:
+            health(run, fixture, hub)
             retirement(root, run, fixture)
             instructions(root, run, fixture, hub)
             space(root, run)

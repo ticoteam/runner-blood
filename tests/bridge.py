@@ -143,10 +143,16 @@ def checkout():
         def handle(path, data, key):
             status, response = normal(path, data, key)
             if path == "runners/assignments":
-                response.append({"bot": "bot1", "runner_id": "test", "fixture_repository": name,
+                response.append({"bot": "bot1", "runner_id": "test", "fixture_repository": name, "generation": 7,
                                  "config": {"harness": "pi"}})
+                response.extend([
+                    {"bot": "alias", "runner_id": "test", "fixture_repository": name},
+                    {"bot": "guest", "runner_id": "test", "fixture_repository": "fixture/guest", "burst_guest": True},
+                    {"bot": "refused", "runner_id": "test", "fixture_repository": "fixture/refused",
+                     "fixture_helper": "!f() { echo 'failed' >&2; echo quit=true; }; f"},
+                ])
             if path == "runners/heartbeat":
-                assert data["fixture_state"]["repositories"] == 1
+                assert data["fixture_state"]["repositories"] == 2 and data["fixture_state"]["backlog"] == 1
             if path == "jobs/claim" and response["attempt"]:
                 a = response["attempt"]
                 if a["id"] != "a3":
@@ -166,7 +172,10 @@ def checkout():
         assert all(hub.completions[aid]["outcome"] == "failed" for aid in ["a2", "a3"])
         assert not json.loads(marker.read_text())["granted"]
         assert (hub.root / "tasks/a1/fixture__project/fixture.txt").is_file()
+        assert json.loads((hub.root / "mirrors/fixture__project.placement.json").read_text())["generation"] == "7"
         assert not (hub.root / "tasks/a2").exists()
+        assert not (hub.root / "repos/fixture__guest").exists()
+        assert not (hub.root / "repos/fixture__refused").exists()
         # Recreate the grant state left by a crash just before normal teardown.
         stale = json.loads(marker.read_text())
         stale.update(turn_grant=True, granted=True)

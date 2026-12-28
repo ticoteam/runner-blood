@@ -1,6 +1,7 @@
 namespace runner.isolation
 
 pub extern service Probe {
+    fn marker(foreign_owner: i32) -> i32 = "dev_isolation_marker"
     fn slot(id: u64, clean: i32) -> i32 = "dev_isolation_slot"
     fn limits() -> i32 = "dev_isolation_limits"
     fn cleanup() -> i32 = "dev_isolation_cleanup"
@@ -9,6 +10,8 @@ pub extern service Probe {
 @derive(std.Json)
 priv struct Input {
     op: str
+    user: str = ""
+    foreign_owner: bool = false
     platform: str = "linux"
     cloud: bool = false
     supervisor: u64 = 1000
@@ -17,6 +20,7 @@ priv struct Input {
     ids: str = ""
     attempt: str = ""
     processes: Vec<Member> = []
+    disk_busy: bool = false
     keep: Vec<u64> = []
     keep_trees: Vec<u64> = []
     groups: Vec<u64> = []
@@ -41,6 +45,7 @@ priv struct Input {
 }
 
 priv struct World {
+    searches: Set<str> = []
     first: u64 = 0
     last: u64 = 0
     holders: Map<u64, str> = []
@@ -134,7 +139,22 @@ priv fn sandbox(mut w: World, e: Input) -> str needs { std.sys.Fs } {
     "{\"due\":$due,\"code\":$code,\"systemd\":$booted,\"flags\":$value}"
 }
 
+priv fn marked(e: Input) -> bool needs { std.sys.Fs, Probe } {
+    if e.user.is_empty() || Probe.marker(if e.foreign_owner { 1 } else { 0 }) != 1 { return false }
+    let contents = std.sys.Fs.read_text("base/cloud-machine.json") catch { _ => return false }
+    let doc = std.json.decode<std.json.Value>(contents) catch { _ => return false }
+    if !doc.is_object() { return false }
+    if (doc.get("user") ?? .Null) is .Str(user) {
+        if !user.is_empty() { return user == e.user }
+    }
+    e.user == "user"
+}
+
 priv fn step(mut w: World, e: Input) -> str needs { std.sys.Fs, Probe } {
+    if e.op == "cloud" {
+        let value = marked(e)
+        return "{\"detected\":$value}"
+    }
     if e.op == "identity" {
         if e.uid == 0 || e.uid == e.supervisor || e.uid > 4294967295 || e.gid > 4294967295 {
             return "{\"enabled\":false}"
@@ -146,6 +166,7 @@ priv fn step(mut w: World, e: Input) -> str needs { std.sys.Fs, Probe } {
     if e.op == "pool" { return pool(mut w, e) }
     if e.op == "take" || e.op == "release" { return lease(mut w, e) }
     if e.op == "sweep" { return sweep(e) }
+    if e.op == "searches" { return searches(mut w, e) }
     if e.op == "limits" { return limits(e) }
     if e.op == "sandbox" { return sandbox(mut w, e) }
     if e.op == "probe" {

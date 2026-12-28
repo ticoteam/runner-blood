@@ -1,0 +1,74 @@
+namespace runner.isolation
+
+// Treat these words only as recorded process metadata. They never become
+// executable arguments. The fixture workspace is a logical path.
+priv fn covers(arg: str) -> bool {
+    let workspace = "/fixture/workspace"
+    if !arg.starts_with("/") || arg.contains("..") { return false }
+    let end = arg.len()
+    while end > 1 && arg.byte(end - 1) == '/' { end -= 1 }
+    let path: str = arg[0..end].clone()
+    path == "/" || path == workspace || workspace.starts_with("$path/")
+}
+
+pub fn broad_search(argv: Vec<str>) -> bool {
+    if argv.len() < 2 || argv.len() > 512 { return false }
+    let pieces = argv[0].split("/")
+    if pieces.is_empty() { return false }
+    let command = pieces[pieces.len() - 1].clone()
+    let folders = true
+    let files = false
+    let recursive = false
+    let last = false
+    let count: u64 = 0
+    let skip = false
+    let found = false
+    for i in 1..argv.len() {
+        let arg = argv[i].clone()
+        if command == "find" || command == "bfs" {
+            if skip { skip = false; continue }
+            if arg == "-maxdepth" && i + 1 < argv.len() {
+                let depth = decimal(argv[i + 1], 3)
+                if depth <= 2 { return false }
+            }
+            if !folders { continue }
+            if arg == "-S" || arg == "-D" || arg == "-regextype" { skip = true; continue }
+            if arg == "-H" || arg == "-L" || arg == "-P" || arg == "-E" || arg == "-X" ||
+                arg == "-x" || arg.starts_with("-O") || arg.starts_with("-j") { continue }
+            if arg.starts_with("-") || arg.starts_with("(") || arg.starts_with("!") { folders = false }
+            else if covers(arg) { found = true }
+        } else if arg.starts_with("-") {
+            if arg == "--files" { files = true }
+            if arg == "--recursive" || arg == "--dereference-recursive" ||
+                (!arg.starts_with("--") && (arg.contains("r") || arg.contains("R"))) {
+                recursive = true
+            }
+        } else {
+            last = covers(arg)
+            count += 1
+        }
+    }
+    if command == "find" || command == "bfs" { return found }
+    if command == "rg" { return last && (files || count >= 2) }
+    (command == "grep" || command == "ugrep") && recursive && last && count >= 2
+}
+
+priv fn searches(mut w: World, e: Input) -> str {
+    let seen: Set<str> = []
+    let ended: Vec<u64> = []
+    if e.disk_busy {
+        for p in e.processes {
+            if p.pid <= 1 || p.pid == e.supervisor || p.zombie || p.current != p.born { continue }
+            if !p.tracked || !broad_search(p.argv) { continue }
+            let id = p.pid
+            let stamp = p.born
+            let key = "$id-$stamp"
+            if !seen.insert(key.clone()) { continue }
+            if w.searches.contains(key) { ended.push(id) }
+        }
+    }
+    ended.sort()
+    w.searches = seen
+    let selected = std.json.encode(ended)
+    "{\"candidates\":$selected}"
+}

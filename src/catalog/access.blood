@@ -1,0 +1,217 @@
+namespace runner.catalog
+
+// The fixture supplies variable names, never a process environment. Whitelist
+// the display fields independently of the turn's provider configuration.
+priv fn access_case(s: str, upper: bool) -> str {
+    let out = ""
+    for c in s.chars() {
+        if upper && c >= 'a' && c <= 'z' { out.push(std.text.from_scalar(c-32)) }
+        else if !upper && c >= 'A' && c <= 'Z' { out.push(std.text.from_scalar(c+32)) }
+        else { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+priv fn access_clip(s: str, limit: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n == limit { break }
+        if c >= 32 && c != 127 {
+            out.push(std.text.from_scalar(c))
+            n += 1
+        }
+    }
+    out
+}
+
+priv fn access_word(s: str) -> str {
+    let split = s.find("://") ?? s.len()
+    if split == s.len() { return s.clone() }
+    let raw = s[split+3..]
+    let addr = raw.find("@") ?? raw.len()
+    let slash = raw.find("/") ?? raw.len()
+    if addr < slash { return "${s[..split+3]}${raw[addr+1..]}" }
+    s.clone()
+}
+
+priv fn access_text(v: std.json.Value, limit: u64) -> str {
+    if v is .Bool(b) { return if b { "yes" } else { "no" } }
+    if v is .Number(n) { return access_clip(n.text, limit) }
+    let s = v.as_str() ?? ""
+    let words: Vec<str> = []
+    for part in s.replace("\n", " ").replace("\r", " ").replace("\t", " ").split(" ") {
+        if !part.is_empty() { words.push(access_word(part)) }
+    }
+    let clean = std.text.join(words, " ")
+    let folded = access_case(clean, false)
+    for marker in ["sk-", "ghp_", "github_pat_", "bearer ", "xoxb-", "xoxp-", "-----begin ", "password=", "token="] {
+        if folded.contains(marker) { return "" }
+    }
+    access_clip(clean, limit)
+}
+
+priv fn access_values(v: std.json.Value, limit: u64) -> std.json.Value {
+    let values: Vec<str> = []
+    if v.is_str() {
+        let value = access_text(v, limit)
+        if !value.is_empty() { values.push(value) }
+    } else if v.is_array() {
+        for i in 0..std.num.min<u64>(20, v.len()) {
+            let value = access_text(at(v, i), limit)
+            if !value.is_empty() { values.push(value) }
+        }
+    }
+    decode(std.json.encode(values))
+}
+
+priv fn extra_scope(name: str) -> bool {
+    if name.len() > 40 || !variable(name) || name.starts_with("_") || access_case(name, false) != name { return false }
+    let reserved: Vec<str> = ["service", "identity", "can", "env", "note", "mcp", "scope", "vault", "headers", "value"]
+    if reserved.contains(name) || name.contains("api_key") || name.contains("private_key") { return false }
+    let markers: Vec<str> = ["secret", "password", "passwd", "passphrase", "token", "apikey", "authorization", "bearer", "credential"]
+    for part in name.split("_") {
+        if markers.contains(part) || (part.ends_with("s") && markers.contains(part[..part.len()-1])) { return false }
+    }
+    true
+}
+
+priv fn access_scope(entry: std.json.Value) -> std.json.Value {
+    let order: Vec<str> = ["database", "channels", "channel", "project", "projects", "mailbox", "mailboxes",
+        "sites", "site", "repo", "repos", "repositories", "org", "organization", "workspace", "account",
+        "region", "domain", "domains", "calendars", "folders", "drive", "drives", "bucket", "buckets", "table",
+        "tables", "dataset", "datasets", "collections", "read_only", "org_read", "max_rows", "timeout_seconds", "read_preference"]
+    if entry is .Object { keys, values } {
+        for key in keys { if !order.contains(key) && extra_scope(key) { order.push(key.clone()) } }
+    }
+    let scope = std.json.object()
+    let count: u64 = 0
+    for name in order {
+        if count == 20 { break }
+        let raw = child(entry, name)
+        if raw.is_array() {
+            let values = access_values(raw, 100)
+            if values.len() == 0 { continue }
+            scope.push(name, values)
+        } else {
+            let value = access_text(raw, 200)
+            if value.is_empty() { continue }
+            scope.push(name, .Str(value))
+        }
+        count += 1
+    }
+    scope.finish()
+}
+
+priv fn access_variable(entry: std.json.Value) -> str {
+    let explicit = text(entry, "env").trim()
+    if !explicit.is_empty() {
+        if variable(explicit) && explicit.len() <= 100 { return explicit }
+        return ""
+    }
+    let databases: Vec<str> = ["postgres", "postgresql", "mysql", "mariadb", "sqlite", "mongodb"]
+    let database = text(entry, "database").trim().replace("-", "_")
+    if database.is_empty() || !databases.contains(access_case(text(entry, "service"), false)) { return "" }
+    let name = "DB_${access_case(database, true)}_URL"
+    if variable(name) && name.len() <= 100 { return name }
+    ""
+}
+
+priv fn declared_mcp(v: std.json.Value, variable_name: str) -> std.json.Value {
+    let url = text(v, "url")
+    if !url.starts_with("https://") { return .Str("The MCP block is not valid: mcp.url must be https") }
+    if !url.starts_with("https://fixture.invalid/") || url.contains("@") || url.contains("?") || url.contains("#") ||
+        url.contains("..") || url.contains("\\") || url.contains("%") || url.contains(" ") || access_text(child(v, "url"), 500) != url {
+        return .Str("The MCP block is not valid: use a plain address for the synthetic server")
+    }
+    let transport = filled(text(v, "transport"), "http")
+    if transport != "http" && transport != "sse" { return .Str("The MCP block is not valid: transport") }
+    let out = std.json.object()
+    out.push("url", .Str(url))
+    out.push("transport", .Str(transport))
+    let headers = child(v, "headers")
+    if headers.is_object() && headers.len() > 0 {
+        let safe = std.json.object()
+        let dollar = std.text.from_scalar(36)
+        let placeholder = "$dollar{$variable_name}"
+        if headers is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let key = keys[i]
+                let value = values[i].as_str() ?? ""
+                if key.len() > 64 || !variable(key.replace("-", "_")) || variable_name.is_empty() ||
+                    (value != placeholder && value != "Bearer $placeholder") {
+                    return .Str("The MCP block is not valid: use variable placeholders")
+                }
+                safe.push(key, .Str(value))
+            }
+        }
+        out.push("headers", safe.finish())
+    } else if !headers.is_null() && !headers.is_object() { return .Str("The MCP block is not valid: headers") }
+    out.finish()
+}
+
+priv fn declared_tools(access: std.json.Value, names: std.json.Value, held: std.json.Value) -> std.json.Value {
+    let report: Vec<std.json.Value> = []
+    if access.is_array() {
+        for i in 0..access.len() {
+            if report.len() == 30 { break }
+            let tool = at(access, i)
+            let service = access_text(child(tool, "service"), 100)
+            if !tool.is_object() || service.is_empty() { continue }
+            let row = std.json.object()
+            let name = access_variable(tool)
+            let state = "missing"
+            if text(tool, "vault") == "hub" { state = "hub-vault" }
+            else if name.is_empty() { state = "not-declared" }
+            else if has(names, name) { state = "present" }
+            else if has(held, name) {
+                state = "present"
+                row.push("held", .Bool(true))
+            }
+            let identity = access_text(child(tool, "identity"), 300)
+            let problem = ""
+            let raw = child(tool, "mcp")
+            if !raw.is_null() && raw.len() > 0 {
+                let endpoint = declared_mcp(raw, name)
+                if endpoint.is_object() { row.push("mcp", endpoint) }
+                else { problem = endpoint.as_str() ?? "" }
+            }
+            if identity.contains("{{") { problem = "The identity is still the template placeholder" }
+            if !problem.is_empty() { row.push("problem", .Str(problem)) }
+            row.push("credential", .Str(state))
+            row.push("service", .Str(service))
+            row.push("identity", .Str(identity))
+            row.push("can", access_values(child(tool, "can"), 40))
+            row.push("env", .Str(name))
+            row.push("scope", access_scope(tool))
+            row.push("note", .Str(access_text(child(tool, "note"), 500)))
+            report.push(row.finish())
+        }
+    }
+    decode(std.json.encode(report))
+}
+
+priv fn mail_request(mail: std.json.Value) -> std.json.Value {
+    if !mail.is_object() { return .Null }
+    let raw = child(mail, "forward_to")
+    let values: Vec<str> = []
+    if raw.is_array() {
+        for i in 0..raw.len() { values.push(access_text(at(raw, i), 320)) }
+    } else if raw is .Str(s) {
+        for part in s.replace(";", ",").split(",") { values.push(access_text(.Str(part.clone()), 320)) }
+    }
+    let addresses: Vec<str> = []
+    for value in values {
+        let address = access_case(value, false)
+        if address.contains("@") && !address.contains(" ") && !address.contains("://") && !addresses.contains(address) {
+            addresses.push(address)
+            if addresses.len() == 20 { break }
+        }
+    }
+    let send = yes(mail, "outbound_send")
+    if !send && addresses.is_empty() { return .Null }
+    let request = std.json.object()
+    request.push("outbound_send", .Bool(send))
+    request.push("forward_to", decode(std.json.encode(addresses)))
+    request.finish()
+}

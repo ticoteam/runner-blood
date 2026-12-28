@@ -102,6 +102,16 @@ priv fn preflight(entry: std.json.Value, status: std.json.Value) -> std.json.Val
     if child(entry, "published").is_bool() { result.push("published", child(entry, "published")) }
     if child(status, "commands").is_array() { result.push("commands", child(status, "commands")) }
     if child(status, "goals").is_bool() { result.push("goals", child(status, "goals")) }
+    let declaration = child(entry, "manifest")
+    if present && declaration.is_object() {
+        let access = child(declaration, "tools")
+        if access.is_null() { access = child(declaration, "access") }
+        let tools = declared_tools(access, child(entry, "env_names"), child(entry, "held_names"))
+        if tools.len() > 0 { result.push("tools", tools) }
+        let mail = child(declaration, "mail")
+        let request = if mail.is_object() { mail_request(mail) } else { mail_request(declaration) }
+        if request.is_object() { result.push("mail_request", request) }
+    }
     result.finish()
 }
 

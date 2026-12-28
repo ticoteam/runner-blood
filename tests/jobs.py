@@ -221,6 +221,15 @@ def simulated_placement():
         assert not (root / "jobs" / ID).exists()
 
 
+def search_pressure():
+    with machine("fixture:hold") as (_, hub, run):
+        event = tick(10, fixture_disk_busy=True)
+        event["compute_jobs"][0]["fixture_search"] = ["find", "/fixture/workspace"]
+        frames = run(tick(), event, dict(event, now_ms=20))
+        assert frames[1]["compute_running"] and not frames[2]["compute_running"]
+        assert hub.ends[-1][1]["state"] == "stopped"
+
+
 def job_checkout():
     from worktrees import NAME, git, invoke
 
@@ -374,6 +383,6 @@ def background():
 
 
 if __name__ == "__main__":
-    for case in (environment_and_retry, cancel_and_restart, replace_after_crash, limits_and_logs, constraints, files, side_jobs, rewrites, rewrite_budget, job_checkout, simulated_placement, background):
+    for case in (environment_and_retry, cancel_and_restart, replace_after_crash, limits_and_logs, constraints, files, side_jobs, rewrites, rewrite_budget, job_checkout, simulated_placement, background, search_pressure):
         case()
         print("PASS", case.__name__)

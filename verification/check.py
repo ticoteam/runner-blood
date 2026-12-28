@@ -7,6 +7,8 @@ import re
 import subprocess
 import tempfile
 from pathlib import Path
+import time
+from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
 REV = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
@@ -49,8 +51,16 @@ def fetch(root, source):
             data = (source / name).read_bytes()
         else:
             url = f"https://raw.githubusercontent.com/ticoteam/tico/{REV}/formal/{name}"
-            with urlopen(url, timeout=30) as response:
-                data = response.read(1_000_000)
+            for attempt in range(4):
+                try:
+                    with urlopen(url, timeout=30) as response:
+                        data = response.read(1_000_000)
+                    break
+                except (URLError, TimeoutError) as error:
+                    if attempt == 3 or (isinstance(error, HTTPError) and error.code < 500 and error.code != 429):
+                        raise
+                    print("Transient error retrieving pinned model, retrying", name, flush=True)
+                    time.sleep(2 ** attempt)
         oid = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
         if oid != expected:
             raise ValueError(f"unexpected upstream file {name}")

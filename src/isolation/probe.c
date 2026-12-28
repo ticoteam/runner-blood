@@ -26,6 +26,22 @@ static int private_dir(int parent, const char *name) {
     return fd;
 }
 
+/* Only a temporary fixture below the guarded cwd. Do not inspect account
+ * names, host state directories or system-wide installation markers. */
+int32_t dev_isolation_marker(int32_t foreign_owner) {
+    struct stat parent, marker;
+    int dir = open("base", O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (dir < 0) return 0;
+    uid_t expected = geteuid();
+    if (foreign_owner) expected ^= 1;
+    int valid = !fstat(dir, &parent) && parent.st_uid == expected && !(parent.st_mode & 0022) &&
+        !fstatat(dir, "cloud-machine.json", &marker, AT_SYMLINK_NOFOLLOW) &&
+        S_ISREG(marker.st_mode) && !(marker.st_mode & 0022) && marker.st_nlink == 1 &&
+        marker.st_uid == expected && marker.st_size <= 16384;
+    close(dir);
+    return valid;
+}
+
 int32_t dev_isolation_slot(uint64_t id, int32_t clean) {
     if (id < 10100 || id > 10163) return 0;
     int parent = private_dir(AT_FDCWD, "turn-homes");

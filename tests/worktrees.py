@@ -144,6 +144,35 @@ def repositories(root):
     assert (base / "new.txt").read_text() == "synthetic change"
 
 
+def placement(root):
+    old = invoke(root, "sync")["head"]
+    base = root / "repos/fixture__project"
+    (base / "fixture.txt").write_text("next")
+    identity = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid")
+    git(base, *identity, "commit", "-am", "Next")
+    new = invoke(root, "sync")["head"]
+    git(base, "switch", "-c", "returning", old)
+    assert invoke(root, "place", "gen1")["state"] == "updated"
+    assert git(base, "rev-parse", "HEAD") == new
+    git(base, "switch", "-c", "local", old)
+    assert invoke(root, "place", "gen1")["head"] == new
+    assert git(base, "rev-parse", "HEAD") == old
+    (base / "fixture.txt").write_text("pending local edits")
+    assert invoke(root, "place", "gen2")["detail"] == "uncommitted changes"
+    git(base, *identity, "commit", "-am", "Diverge")
+    local = git(base, "rev-parse", "HEAD")
+    assert invoke(root, "place", "gen3")["detail"] == "diverged"
+    assert git(base, "rev-parse", "HEAD") == local
+    assert (base / "fixture.txt").read_text() == "pending local edits"
+    invoke(root, "fetchrepo", refused=True)
+    base.rename(root / "previous")
+    clone = invoke(root, "fetchrepo")
+    assert clone == {"state": "cloned", "head": new}
+    assert git(base, "rev-parse", "HEAD") == new and not git(base, "remote")
+    assert (base / "fixture.txt").read_text() == "next"
+    assert (root / "previous/fixture.txt").read_text() == "pending local edits"
+
+
 def preserve_metadata(root):
     invoke(root, "sync")
     mirror = root / "mirrors/fixture__project.git"
@@ -224,7 +253,7 @@ def watcher(root):
 
 
 if __name__ == "__main__":
-    for test in (add_and_restore, attach_and_groups, recovery, safety, repositories, preserve_metadata, freshness, watcher):
+    for test in (add_and_restore, attach_and_groups, recovery, safety, repositories, preserve_metadata, freshness, watcher, placement):
         with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as tmp:
             workspace = Path(tmp)
             (workspace / ".synthetic").touch()

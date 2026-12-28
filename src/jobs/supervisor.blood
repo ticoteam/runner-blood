@@ -107,6 +107,20 @@ priv fn jobs_tick(mut pool: JobPool, port: u64, heartbeat: std.json.Value, now_m
     while i < pool.active.len() {
         let id = pool.active[i].id.clone()
         let _ = known.insert(id.clone())
+        if jobs is .List {
+            let broad = false
+            if flag(heartbeat, "fixture_disk_busy") {
+                for item in listed {
+                    if string(item, "id") != id { continue }
+                    let words = std.json.decode<Vec<str>>(field(item, "fixture_search").encode()) catch {
+                        _ => continue
+                    }
+                    if runner.isolation.broad_search(words) { broad = true }
+                }
+            }
+            if broad && pool.active[i].search { pool.active[i].stopped = true }
+            pool.active[i].search = broad
+        }
         if jobs is .List && !job_wanted(pool.active[i], listed) { pool.active[i].stopped = true }
         let reason = if pool.victim == id { pool.disk_reason.clone() } else { "" }
         job_poll(mut pool.active[i], port, now_ms, reason)

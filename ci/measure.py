@@ -47,11 +47,15 @@ def timed(phase, args, *, env=None, cwd=ROOT, sample="shared", data=None):
 
 def sample(state):
     folder = TMP / "paired"
-    if state == "cold":
-        folder.mkdir()
-        for name in ("src", "tests", "verification"):
-            shutil.copytree(ROOT / name, folder / name)
-        shutil.copy(ROOT / "package.blood", folder)
+    # No generated files, compiler output or edited object from the first
+    # build survives into the second source tree or its HOME.
+    if state == "warm":
+        folder.rename(TMP / "cold-tree")
+        (TMP / "study-home").rename(TMP / "cold-home")
+    folder.mkdir()
+    for name in ("src", "tests", "verification", "ci"):
+        shutil.copytree(ROOT / name, folder / name)
+    shutil.copy(ROOT / "package.blood", folder)
     env = dict(os.environ, HOME=str(TMP / "study-home"), BLOOD_CACHE_DIR=str(TMP / "study-cache"))
     Path(env["HOME"]).mkdir(exist_ok=True)
     binary = folder / "runner"
@@ -63,6 +67,8 @@ def sample(state):
     step("debug", "blood", "build", "--dev", "runner.main", "-o", debug)
     step("release", "blood", "build", "--release", "runner.main", "-o", binary)
     record(sample=state, phase="size", debug_bytes=debug.stat().st_size, release_bytes=binary.stat().st_size)
+    for variant, exe in (("debug", debug), ("release", binary)):
+        assert "(Blood development)" in step("original_" + variant, exe, "--version")
     step("noop", "blood", "check")
     result = step("unit", "blood", "test")
     record(sample=state, phase="test_report", counts=[x for x in result.splitlines() if x.startswith("ok listed=")])
@@ -74,6 +80,11 @@ def sample(state):
         else:
             record(sample=state, phase=case, skipped="driver absent")
     step("proof", "python3", "verification/check.py", binary, "--formal", TMP / "formal")
+    if state == "cold":
+        cache = TMP / "study-cache"
+        assert cache.exists() and any(cache.iterdir()), "missing compiler cache"
+        timed("cache_pack", ["tar", "-cf", "warm.tar", "study-cache"], cwd=TMP)
+        record(phase="cache_bytes", value=(TMP / "warm.tar").stat().st_size)
     source = folder / "src/main.blood"
     original = source.read_text()
     assert original.count("(Blood development)") == 1
@@ -81,7 +92,8 @@ def sample(state):
     step("edit_check", "blood", "check")
     step("edit_debug", "blood", "build", "--dev", "runner.main", "-o", debug)
     step("edit_release", "blood", "build", "--release", "runner.main", "-o", binary)
-    assert "timing experiment" in step("edit_observed", binary, "--version")
+    for variant, exe in (("debug", debug), ("release", binary)):
+        assert "(Blood timing experiment)" in step("edit_observed_" + variant, exe, "--version")
     source.write_text(original)
     debug.unlink()
     binary.unlink()
@@ -107,16 +119,10 @@ def main():
                                "RunnerUpdateDrain.cfg", "RunnerUpdateDrain.tla"], cwd=TMP / "formal")
     os.environ["npm_config_offline"] = "true"
     sample("cold")
-    # Measure a local snapshot and restore. Do not silently attribute the
-    # network cost of a remote Actions cache to this phase.
-    cache = TMP / "study-cache"
-    if cache.exists() and any(cache.iterdir()):
-        timed("cache_pack", ["tar", "-cf", "warm.tar", "study-cache"], cwd=TMP)
-        cache.rename(TMP / "cache-origin")
-        timed("cache_restore", ["tar", "-xf", "warm.tar"], cwd=TMP)
-        record(phase="cache_bytes", value=(TMP / "warm.tar").stat().st_size)
-    else:
-        record(phase="cache_restore", skipped="empty Blood cache")
+    # Only restore the pre-edit snapshot. The cold edit remains in an
+    # unreachable sibling directory for the lifetime of this ephemeral job.
+    (TMP / "study-cache").rename(TMP / "cold-after-edit")
+    timed("cache_restore", ["tar", "-xf", "warm.tar"], cwd=TMP)
     sample("warm")
 
 

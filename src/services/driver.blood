@@ -9,6 +9,8 @@ priv struct Event {
     runtime: str = ""
     tools: Vec<Tool> = []
     granted: Vec<Tool> = []
+    grants: Vec<GrantedTool> = []
+    held: Vec<str> = []
     variables: Vec<str> = []
     profile: str = ""
     verb: str = ""
@@ -37,8 +39,6 @@ priv struct Event {
     session: str = ""
     wire_id: u64 = 0
     send_error: bool = false
-    name: str = ""
-    quad: Vec<u64> = []
     display: str = ""
     turn_displays: str = ""
     displays_supported: bool = false
@@ -78,6 +78,7 @@ pub fn scoped(mut w: World, raw: str, id: str, harness: str, now: u64) -> bool {
     if event.op == "relay" && !safe_identifier(event.scope) { return false }
     let result = step(mut w, event)
     if event.op == "mcp" { return result.ends_with(",\"refused\":0}") }
+    if event.op == "perbot" { return result.starts_with("{\"servers\":") }
     result.starts_with("{\"status\":2")
 }
 
@@ -107,6 +108,7 @@ priv fn step(mut w: World, e: Event) -> str {
     if e.now_ms != 0 { w.now = e.now_ms }
     expire(mut w)
     if e.op == "mcp" { return mcp(e) }
+    if e.op == "perbot" { return perbot(e) }
     if e.op == "cdp" { return pipe_step(mut w.cdp, e, w.now) }
     if e.op == "screen" { return screen(mut w.displays, e) }
     if e.op == "browser" { return browser(mut w, e) }

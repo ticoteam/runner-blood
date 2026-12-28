@@ -117,10 +117,12 @@ priv fn apply(mut ledger: Ledger, source: std.json.Value, mut results: Vec<std.j
     now
 }
 
-pub fn run(input: str) -> str {
+pub fn run(input: str) -> str needs { std.sys.Fs } {
+    let source = decode(input)
+    if get(source, "homes").is_array() { return home_script(get(source, "homes")) }
     let ledger = Ledger {}
     let results: Vec<std.json.Value> = []
-    let _ = apply(mut ledger, decode(input), mut results, true)
+    let _ = apply(mut ledger, source, mut results, true)
     std.json.encode(results)
 }
 

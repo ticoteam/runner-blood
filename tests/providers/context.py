@@ -54,6 +54,33 @@ with tempfile.TemporaryDirectory(prefix="blood-runner-context-", dir="/tmp") as 
     assert check("refresh", config=templated, files=payload)["unpushed"]
     assert not check("refresh", config=templated, files=payload)["changed"]
 
+    skills = root / ".claude" / "skills"
+    commands = root / ".claude" / "commands"
+    for name in ("first", "hidden", "invalid", "unnamed"):
+        (skills / name).mkdir(parents=True)
+    (skills / "first" / "SKILL.md").write_text(
+        "---\nname: 'draft'\ndescription: >-\n  Draft a\n  weekly report\nargument-hint: [date]\n---\nprivate body")
+    (skills / "hidden" / "SKILL.md").write_text("---\nuser-invocable: FALSE\n---\n")
+    (skills / "invalid" / "SKILL.md").write_text("---\nname: -unsafe\n---\n")
+    (skills / "unnamed" / "SKILL.md").write_text("no header")
+    (commands / "ops").mkdir(parents=True)
+    (commands / "ops" / "Report.md").write_text("---\ndescription: " + "猫" * 90 + "\n---")
+    (commands / "compact.md").write_text("built-in takes priority")
+    (commands / "linked.md").symlink_to(target)
+    (commands / "shadow").symlink_to(commands, target_is_directory=True)
+    builtin = {"name": "compact", "help": "Built in", "args": "", "kind": "harness"}
+    assignment = {"bot": "fixture", "config": {"harness": "claude-code"}, "probe": {"commands": [builtin]}}
+    discovered = check("commands", assignments=[assignment])["bots"]["fixture"]["commands"]
+    assert discovered == [
+        builtin, {"name": "draft", "help": "Draft a weekly report", "args": "[date]", "kind": "harness"},
+        {"name": "report", "help": "猫" * 79 + "…", "args": "", "kind": "harness"},
+    ]
+    codex = {**assignment, "config": {"harness": "codex"}}
+    assert check("commands", assignments=[codex])["bots"]["fixture"]["commands"] == [builtin]
+    for index in range(35):
+        (commands / f"task{index}.md").write_text("entry")
+    assert len(check("commands", assignments=[assignment])["bots"]["fixture"]["commands"]) == 30
+
     for left, right in (("abcd", "bcde"), ("", ""), ("hello reader", "hello new reader"),
                         ("xyz", "a" * 298 + "xy"), ("猫♥", "猫AB♥"), ("aba", "abba"),
                         ("xyba", "abxy"), ("☕" * 4000 + "w", "☕" * 4000)):

@@ -126,7 +126,9 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let db = runner.storage.open("runner.sqlite")?
     defer runner.storage.Db.close(move db)
     let _ = runner.commands.record(config, "runner.start", .Null)
+    let health = Health {}
     let book = Instructions {}
+    let _ = runner.accounts.clean_homes()
     let _ = retire_mail(config)
     let _ = try maintenance_tick(db, port, config, "drain")
     while !recover(db, port)? {
@@ -160,6 +162,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         let at = now_us()
         if Local.stopping() != 0 && stop_at == 0 { stop_at = at + 30000000 }
         if stop_at == 0 {
+            health_tick(mut health, port, config, at / 1000)
             stream_tick(mut feed, port, at / 1000, mut scratch)
             bridge_hint(mut bridge, mut feed)
             if feed.wake.contains("claim") { claim_at = 0 }
@@ -194,7 +197,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 prepare_instructions(mut book, config, assignments.body)
                 bridge_assign(mut bridge, assignments.body, at / 1000)
                 let running = jobs_running(jobs)
-                let ready = maintenance_readiness(runner.commands.readiness(runner.commands.reload_profiles(config), assignments.body), report)
+                let summary = maintenance_readiness(runner.commands.readiness(runner.commands.reload_profiles(config), assignments.body), report)
+                let ready = bot_command_readiness(summary, assignments.body)
                 let reply = heartbeat(mut negotiation, mut book, port, capacity, ready, jobs_readiness(jobs), running, bridge_payload(bridge), at)
                 let ms = (now_us() - at) / 1000
                 let ok = success(reply)

@@ -1,6 +1,7 @@
 """Metadata only. All commands receive synthetic provider replies on stdin."""
 import json
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -164,6 +165,60 @@ def flows(run):
     assert rows[4]["signed_in"] and not rows[5]["signed_in"]
 
 
+def subscription_homes(binary, root):
+    def exercise(events):
+        result = subprocess.run([binary, "accounts"], cwd=root, input=json.dumps(dict(homes=events)),
+                                capture_output=True, text=True, check=True, timeout=15)
+        return json.loads(result.stdout)
+
+    hold = dict(op="hold", host="one", subscription_id="team", revision=8)
+    other = dict(hold, host="two")
+    rows = exercise([
+        dict(hold, op="candidate"), dict(hold, removed=True), hold, other,
+        dict(hold, op="release"), dict(other, op="publish", revision=9, refused=True),
+        dict(other, op="inspect"), dict(other, op="publish", revision=10),
+    ])
+    assert rows[:2] == [dict(state="deferred"), dict(state="unavailable")]
+    assert rows[2]["home"] == rows[3]["home"] and rows[3]["holders"] == 2
+    assert rows[4]["active"] and rows[4]["holders"] == 1
+    assert rows[5]["state"] == "refused" and rows[6]["revision"] == 8
+    shared = root / rows[2]["home"]
+    marker = shared / "revision.json"
+    assert stat.S_IMODE(shared.stat().st_mode) == 0o700 and stat.S_IMODE(marker.stat().st_mode) == 0o600
+    assert marker.read_text() == "10"
+    saved = shared / "sessions/fixture"
+    saved.write_text("synthetic")
+    assert exercise([]) == [] and not marker.exists() and saved.read_text() == "synthetic"
+    rows = exercise([hold, other, dict(hold, op="release"), dict(other, op="release")])
+    assert rows[2]["active"] and not rows[3]["active"] and not marker.exists() and saved.exists()
+    rows = exercise([dict(hold, style="external")])
+    assert not rows[0]["active"] and not marker.exists() and saved.exists()
+    rows = exercise([dict(hold, style="attempt"), dict(hold, op="retain"), dict(hold, op="release")])
+    assert rows[0]["active"] and rows[1]["state"] == "unavailable"
+    assert not (root / rows[0]["home"]).exists()
+    claude = dict(hold, runtime="claude")
+    peer = dict(claude, host="two")
+    rows = exercise([hold, claude, peer, dict(claude, op="retain"), dict(peer, op="publish", revision=11)])
+    assert rows[1]["command_login"] and not rows[2]["command_login"]
+    assert rows[1]["home"] != rows[2]["home"] and rows[3]["retained"]
+    for r in rows[1:3]:
+        assert (root / r["home"] / "revision.json").read_text() == "11"
+    assert marker.read_text() == "8"
+    rows = exercise([dict(hold, style="key"), claude, dict(claude, op="retain"), dict(claude, op="release")])
+    assert not rows[1]["command_login"] and not (root / rows[1]["home"]).exists()
+    agy = dict(hold, runtime="antigravity")
+    rows = exercise([agy, dict(agy, host="two"), dict(agy, op="release")])
+    assert rows[0]["conversation"] == "one" and rows[0]["modes"] == ["unified", "legacy"]
+    assert rows[0]["home"] != rows[1]["home"] and not (root / rows[0]["home"]).exists()
+    target = root / "outside"
+    target.mkdir()
+    dummy = target / "revision.json"
+    dummy.write_text("17")
+    (root / "subscription-fixture/slot-codex--linked").symlink_to(target)
+    assert exercise([dict(hold, subscription_id="linked")]) == [dict(state="unsafe")]
+    assert dummy.read_text() == "17"
+
+
 def owners(run):
     first = dict(host="first", subscription_id="a")
     second = dict(host="second", subscription_id="a")
@@ -210,3 +265,4 @@ if __name__ == "__main__":
         gemini(run)
         flows(run)
         owners(run)
+        subscription_homes(binary, Path(work))

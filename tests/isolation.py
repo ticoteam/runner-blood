@@ -83,6 +83,33 @@ def hostile_fixtures(root):
     assert (homes / "10103/unexpected").exists()
 
 
+def cloud(root):
+    user = dict(op="cloud", user="user")
+    parent = root / "base"
+    parent.mkdir(mode=0o755)
+    marker = parent / "cloud-machine.json"
+    assert not operations(root, user)[0]["detected"]
+    marker.write_text('{"user":"user"}')
+    rows = operations(root, user, dict(user, user=""), dict(user, user="other"), dict(user, foreign_owner=True))
+    assert [r["detected"] for r in rows] == [True, False, False, False]
+    marker.write_text("{}")
+    assert operations(root, user)[0]["detected"]
+    marker.chmod(0o666)
+    assert not operations(root, user)[0]["detected"]
+    marker.chmod(0o644)
+    parent.chmod(0o777)
+    assert not operations(root, user)[0]["detected"]
+    parent.chmod(0o755)
+    for invalid in ["broken", '["user"]']:
+        marker.write_text(invalid)
+        assert not operations(root, user)[0]["detected"]
+    actual = root / "other"
+    actual.write_text("{}")
+    marker.unlink()
+    marker.symlink_to(actual)
+    assert not operations(root, user)[0]["detected"]
+
+
 def limits(root):
     large = dict(op="limits", ram=16 * GIB, cores=8, cloud=True)
     rows = operations(root, large, dict(large, ram=6 * GIB), dict(large, ram=4 * GIB, cores=0),
@@ -152,7 +179,23 @@ def sweep(root):
     assert rows[3] == {"limits": True, "cleanup": True}
 
 
-for scenario in ownership, hostile_fixtures, limits, sandbox, sweep:
+def searches(root):
+    wide = ["find / -name x", "/usr/bin/find /fixture -name file", "bfs -S dfs -regextype opt / -type f",
+            "find -L /fixture/workspace/ -name file", "find / -maxdepth 8 -name x", "grep -rn total /",
+            "ugrep --recursive total /fixture", "rg -l total /fixture", "rg --files /"]
+    narrow = ["find . -name x", "find /fixture/workspace/task -name x", "find /fixture2 -path / -name x",
+              "find . -exec grep /fixture", "find /fixture/workspace -maxdepth 1 -name bot",
+              "rg -g *.rs /fixture/workspace src", "grep -rn -m 1 /fixture .", "find . -not -path /fixture",
+              "grep -n / notes", "grep total /", "rg / src", "ls /", ""]
+    procs = [dict(pid=100+i, tracked=True, argv=line.split()) for i, line in enumerate(wide + narrow)]
+    procs += [dict(pid=201, tracked=False, argv=["find", "/"]),
+              dict(pid=202, tracked=True, argv=["find", "/"], born=1, current=2)]
+    event = dict(op="searches", disk_busy=True, processes=procs)
+    rows = operations(root, event, event, dict(event, disk_busy=False), event)
+    assert [r["candidates"] for r in rows] == [[], list(range(100, 100 + len(wide))), [], []]
+
+
+for scenario in ownership, hostile_fixtures, limits, sandbox, sweep, cloud, searches:
     with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as tmp:
         workspace = Path(tmp)
         (workspace / ".synthetic").touch()

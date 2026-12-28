@@ -47,6 +47,17 @@ priv fn maintenance_tick(db: runner.storage.Db, port: u64, config: std.json.Valu
     let fixture = field(config, "synthetic")
     let result = std.json.object()
     let all = action == "all"
+    if action == "health" {
+        let health = Health {}
+        let ticks = rows(field(field(fixture, "health"), "ticks"))
+        if ticks.len() > 100 { fail runner.storage.Error.Invalid }
+        for value in ticks {
+            if value.as_u64() is .Some(at) { health_tick(mut health, port, config, at) }
+        }
+        result.push("samples", std.json.Value.from_u64(health.posted))
+        result.push("fault_posts", std.json.Value.from_u64(health.fault_posts))
+        result.push("refused", .Bool(health.refused))
+    }
     if action == "retire-mail" { result.push("removed", std.json.Value.from_u64(retire_mail(config))) }
     if action == "instructions" {
         let book = Instructions {}
