@@ -188,6 +188,9 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             let timer = runner.providers.tick(mut t.provider, now)
             apply_batch(db, mut t, timer)?
         }
+        if t.channel.endpoint.enabled && !t.lease.stopped && !t.lease.lost && t.child is .Some(child) {
+            drive_endpoint(mut t.channel, mut bridge, port, t.bot, child, now, mut scratch)
+        }
         if t.queue.pending.len() < 1000 { worked = pump(db, mut t, mut scratch)? }
     }
     if t.outcome == "completed" && t.completion.is_empty() && !t.followups.is_empty() &&

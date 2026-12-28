@@ -19,6 +19,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -541,7 +542,7 @@ uint64_t dev_progress(struct transfer *t, uint8_t *out, size_t cap) {
 
 struct child {
     pid_t pid;
-    int input, output, lease;
+    int input, output, lease, browser;
     size_t sent, length;
     char *pending;
 };
@@ -797,7 +798,9 @@ void *dev_spawn(const char *args, size_t n, const char *cwd, size_t cn,
     char *copy = strndup(args, n);
     if (!copy) { free(c); return NULL; }
     c->lease = -1;
-    int read_lease = -1, work = -1;
+    c->browser = -1;
+    int read_lease = -1, work = -1, peer = -1;
+    char browser_fd[64];
     char exe[PATH_MAX], lease_path[] = ".turn-XXXXXX";
     char vars[8192], access[64];
     char *env[96] = {"PATH=/usr/bin:/bin", "HOME=.", "LANG=C.UTF-8", "TICO_SYNTHETIC=1", access};
@@ -810,6 +813,17 @@ void *dev_spawn(const char *args, size_t n, const char *cwd, size_t cn,
     char *state = NULL;
     for (char *item = strtok_r(vars, "\n", &state); item; item = strtok_r(NULL, "\n", &state)) {
         if (count >= 95 || !strchr(item, '=')) goto fail;
+        if (!strcmp(item, "TICO_SYNTHETIC_BROWSER=1")) {
+            // A single inherited connection avoids opening a listening port.
+            int pair[2];
+            if (peer >= 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) goto fail;
+            c->browser = pair[0];
+            peer = pair[1];
+            if (fcntl(c->browser, F_SETFD, FD_CLOEXEC) < 0 ||
+                fcntl(c->browser, F_SETFL, O_NONBLOCK) < 0) goto fail;
+            snprintf(browser_fd, sizeof browser_fd, "TICO_SYNTHETIC_BROWSER_FD=%d", peer);
+            item = browser_fd;
+        }
         env[count++] = item;
     }
     c->lease = mkstemp(lease_path);
@@ -854,15 +868,32 @@ void *dev_spawn(const char *args, size_t n, const char *cwd, size_t cn,
     if (pid < 0) { close(in[1]); close(out[0]); goto fail; }
     setpgid(pid, pid);
     free(copy);
-    close(work); close(read_lease);
+    close(work); close(read_lease); close_fd(&peer);
     c->pid = pid;
     c->input = in[1];
     c->output = out[0];
     return c;
 fail:
     close_fd(&work); close_fd(&read_lease); close_fd(&c->lease);
+    close_fd(&peer); close_fd(&c->browser);
     free(copy); free(c); return NULL;
 }
+
+int32_t dev_browser_read(struct child *c, uint8_t *out, size_t cap) {
+    if (c->browser < 0) return -1;
+    ssize_t n = read(c->browser, out, cap);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN)) return 0;
+    return n <= 0 ? -1 : (int32_t)n;
+}
+
+int32_t dev_browser_write(struct child *c, const uint8_t *bytes, size_t len) {
+    if (c->browser < 0) return -1;
+    ssize_t n = write(c->browser, bytes, len);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN)) return 0;
+    return n < 0 ? -1 : (int32_t)n;
+}
+
+void dev_browser_done(struct child *c) { close_fd(&c->browser); }
 
 static int flush(struct child *c) {
     while (c->sent < c->length) {
@@ -902,7 +933,7 @@ void dev_signal(struct child *c, int32_t how) {
 int64_t dev_reap(struct child *c) {
     (void)dev_lease(c, "", 0);
     close_fd(&c->lease);
-    close_fd(&c->input); close_fd(&c->output);
+    close_fd(&c->input); close_fd(&c->output); close_fd(&c->browser);
     int status = 0;
     /* The group leader remains unreaped until its descendants are stopped. */
     kill(-c->pid, SIGKILL);

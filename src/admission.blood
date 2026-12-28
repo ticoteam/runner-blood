@@ -335,6 +335,13 @@ priv fn prepare_browser_exit(mut b: Bridge, port: u64, attempt: std.json.Value, 
     let generation = runner.services.browser_route(mut b.services, bot, attempt, at)
     if field(attempt, "browser_exit").is_object() && generation == 0 { return false }
     let probe = field(attempt, "fixture_browser_request")
+    if flag(attempt, "fixture_browser_child") {
+        let name = string(field(attempt, "browser_exit"), "name")
+        if generation == 0 || !identifier(name) || !probe.is_null() { return false }
+        ch.endpoint = BrowserEndpoint { enabled: true, name: name, generation: generation }
+        ch.stage = "head"
+        return true
+    }
     if probe.is_null() { return true }
     if generation == 0 || string(probe, "host") != "fixture.invalid" { return false }
     let target = number(probe, "port", 0)

@@ -1,0 +1,204 @@
+namespace runner
+
+// One browser connection inherited by one disposable process. Only a grant
+// for fixture.invalid on the same numeric loopback hub can move any bytes.
+priv struct BrowserEndpoint {
+    enabled: bool = false
+    generation: u64 = 0
+    name: str = ""
+    port: u64 = 0
+    incoming: std.bytes.Bytes = std.bytes.Bytes.new()
+    reply: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    deadline: u64 = 0
+}
+
+priv fn browser_error(mut ch: Channel, status: u64) needs { Local } {
+    abandon(mut ch.transfer)
+    let words = match status {
+        400 => "Bad request",
+        403 => "Destination refused",
+        _ => "${ch.endpoint.name} did not answer",
+    }
+    ch.endpoint.reply.push_bytes("HTTP/1.1 $status $words\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+    ch.stage = "ending"
+}
+
+// The synthetic browser can only issue CONNECT or a bodyless GET. Build a
+// new origin-form request and carry no ambient cookies or authentication.
+priv fn browser_head(mut ep: BrowserEndpoint, text: str) -> u64 {
+    let lines = text.split("\r\n")
+    if lines.is_empty() { return 400 }
+    let words = lines[0].split(" ")
+    if words.len() != 3 || words[2] != "HTTP/1.1" { return 400 }
+    let host = ""
+    let accept = ""
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        let name = header_lower(line)
+        if name.starts_with("host:") && host.is_empty() {
+            host = name[5..name.len()].clone().trim()
+        } else if name == "accept: */*" { accept = "Accept: */*\r\n" }
+        else if !name.starts_with("proxy-connection:") && !name.starts_with("connection:") { return 400 }
+    }
+    let target = words[1].clone()
+    if words[0] == "CONNECT" {
+        if !target.contains(":") { return 400 }
+        if header_lower(target) != "fixture.invalid:443" || (!host.is_empty() && host != "fixture.invalid:443") { return 403 }
+        ep.port = 443
+        return 200
+    }
+    if words[0] != "GET" || !target.starts_with("http://") { return 400 }
+    let prefix = "http://fixture.invalid"
+    if !header_lower(target).starts_with("$prefix/") || host != "fixture.invalid" { return 403 }
+    let path = target[prefix.len()..target.len()].clone()
+    let bytes: [u8] = path
+    for b in bytes { if b < 33 || b > 126 { return 400 } }
+    ep.incoming.push_bytes("GET $path HTTP/1.1\r\nHost: fixture.invalid\r\n${accept}Connection: close\r\n\r\n")
+    ep.port = 80
+    200
+}
+
+priv fn child_request(mut ep: BrowserEndpoint, child: std.ffi.MutPtr<u8>) -> u64 needs { Local } {
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let got = Local.browser_read(child, mut buf.slice_mut(0, 4096))
+    if got < 0 { return 400 }
+    if got == 0 { return 0 }
+    ep.incoming.push_bytes(buf.view_of()[0..got.to_u64()])
+    let bytes = ep.incoming.view_of()
+    for i in 3..bytes.len {
+        if bytes[i-3] != 13 || bytes[i-2] != 10 || bytes[i-1] != 13 || bytes[i] != 10 { continue }
+        if i >= 16384 { return 400 }
+        let head = std.text.from_utf8_slice(bytes[0..i-3]) catch { _ => return 400 }
+        let trailing = i+1 != bytes.len
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(bytes[i+1..bytes.len])
+        ep.incoming = move rest
+        let code = browser_head(mut ep, head)
+        if ep.port == 80 && trailing { return 400 }
+        return code
+    }
+    if bytes.len >= 16384 { return 400 }
+    0
+}
+
+priv fn pump_server(mut ch: Channel) -> i32 needs { Local } {
+    let bytes = ch.input.view_of()
+    let pos = ch.offset
+    if bytes.len < pos+2 { return 0 }
+    let code = bytes[pos]
+    let size = bytes[pos+1].to_u64()
+    if size > 126 || (code != 130 && size > 125) { return -1 }
+    let body = pos+2
+    if size == 126 {
+        if bytes.len < pos+4 { return 0 }
+        size = 256 * bytes[pos+2].to_u64() + bytes[pos+3].to_u64()
+        if size <= 125 { return -1 }
+        body += 2
+    }
+    if bytes.len < body + size { return 0 }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(bytes[body+size..bytes.len])
+    let message = std.bytes.Bytes.new()
+    message.push_bytes(bytes[body..body+size])
+    ch.input = move rest
+    ch.offset = 0
+    if code == 130 { ch.endpoint.reply.push_bytes(message.view_of()) }
+    else if code == 136 {
+        if size == 1 || !masked(mut ch, 136, "") { return -1 }
+        ch.stage = "close"
+    } else if code == 137 {
+        if !mask_bytes(mut ch, 138, message.view_of()) { return -1 }
+    } else if code != 138 { return -1 }
+    1
+}
+
+priv fn endpoint_tick(mut ch: Channel, child: std.ffi.MutPtr<u8>, now: u64) -> bool needs { Local } {
+    let .Some(handle) = ch.transfer.handle else { return false }
+    if ch.sent < ch.output.len() {
+        let sent = Local.channel_write(handle, ch.output.view_of()[ch.sent..ch.output.len()])
+        if sent < 0 { return false }
+        ch.sent += sent.to_u64()
+        return true
+    }
+    if ch.stage == "close" { return false }
+    ch.output.clear()
+    ch.sent = 0
+    let parsed = pump_server(mut ch)
+    if parsed != 0 { return parsed > 0 }
+    let buf = std.bytes.Bytes.zeroed(8192)
+    let n = Local.channel_read(handle, mut buf.slice_mut(0, 8192))
+    if n < 0 { return false }
+    if n > 0 {
+        ch.input.push_bytes(buf.view_of()[0..n.to_u64()])
+        ch.endpoint.deadline = now + 25000
+    }
+    if ch.endpoint.incoming.len() > 0 {
+        let pending = std.bytes.Bytes.new()
+        pending.push_bytes(ch.endpoint.incoming.view_of())
+        ch.endpoint.incoming.clear()
+        return mask_bytes(mut ch, 130, pending.view_of())
+    }
+    if ch.endpoint.port == 443 {
+        let amount = Local.browser_read(child, mut buf.slice_mut(0, 8192))
+        if amount < 0 { return false }
+        if amount > 0 {
+            ch.endpoint.deadline = now + 25000
+            return mask_bytes(mut ch, 130, buf.view_of()[0..amount.to_u64()])
+        }
+    }
+    true
+}
+
+priv fn finish_endpoint(mut ch: Channel, child: std.ffi.MutPtr<u8>) needs { Local } {
+    abandon(mut ch.transfer)
+    Local.browser_done(child)
+    ch.stage = "finished"
+}
+
+priv fn drive_endpoint(mut ch: Channel, mut bridge: Bridge, port: u64, bot: str, child: std.ffi.MutPtr<u8>,
+                       now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
+    if ch.stage == "finished" { return }
+    if ch.endpoint.deadline == 0 { ch.endpoint.deadline = now + 10000 }
+    if ch.endpoint.sent < ch.endpoint.reply.len() {
+        let n = Local.browser_write(child, ch.endpoint.reply.view_of()[ch.endpoint.sent..ch.endpoint.reply.len()])
+        if n < 0 || now >= ch.endpoint.deadline { finish_endpoint(mut ch, child); return }
+        ch.endpoint.sent += n.to_u64()
+        return
+    }
+    ch.endpoint.sent = 0
+    ch.endpoint.reply.clear()
+    if ch.stage == "ending" { finish_endpoint(mut ch, child); return }
+    if ch.stage == "pump" || ch.stage == "close" {
+        if now >= ch.endpoint.deadline || !endpoint_tick(mut ch, child, now) { finish_endpoint(mut ch, child) }
+        return
+    }
+    if now >= ch.endpoint.deadline {
+        ch.endpoint.deadline = now + 1000
+        browser_error(mut ch, 502)
+        return
+    }
+    if ch.stage == "head" {
+        let status = child_request(mut ch.endpoint, child)
+        if status == 0 { return }
+        if status != 200 { browser_error(mut ch, status); return }
+        ch.endpoint.deadline = now + 25000
+        ch.stage = "grant"
+    }
+    if ch.stage == "grant" {
+        let encoded = std.json.encode(bot)
+        let target = ch.endpoint.port
+        let payload = "{\"bot\":$encoded,\"host\":\"fixture.invalid\",\"port\":$target}"
+        let .Some(answer) = browser_http(mut ch.transfer, port, "runners/me/browser-exit/tunnels", payload, "", now, mut scratch) else { return }
+        if !success(answer) || !runner.services.accept_browser_grant(mut bridge.services, answer.body, target) {
+            if failure_field(answer, "code") == "browser_exit_none" {
+                runner.services.retire_route(mut bridge.services, bot, ch.endpoint.generation)
+            }
+            browser_error(mut ch, 502)
+            return
+        }
+        if !begin_channel(mut ch, port, answer.body, now) { browser_error(mut ch, 502) }
+        return
+    }
+    if channel_step(mut ch, now) < 0 { browser_error(mut ch, 502) }
+}
