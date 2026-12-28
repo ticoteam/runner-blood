@@ -2,6 +2,8 @@
 namespace runner.providers;
 
 priv struct Recorder {
+    priv interactive: bool = false,
+    priv writes: Vec<str> = [],
     priv turns: Vec<Vec<std.json.Value>> = [],
     priv current: Vec<std.json.Value> = [],
     priv frames: Vec<std.json.Value> = [],
@@ -61,12 +63,16 @@ priv fn normalize(s: Session, m: std.json.Value, frame: bool, transcript: str) -
 
 priv fn collect_frames(mut record_log: Recorder, s: Session, b: Batch) {
     for line in b.frames {
+        if record_log.closed { record_log.writes_after_close += 1 }
+        if record_log.interactive {
+            record_log.writes.push(line.clone())
+            continue
+        }
         let frame = std.json.Value.parse(line) ?? .Null
         if claude(s) && field(frame, "type") == "user" { record_log.generated.push(field(frame, "uuid")) }
         record_log.frames.push(normalize(s, frame, true, ""))
         record_log.frame_offsets.push(record_log.inputs)
         record_log.frame_processes.push(record_log.process)
-        if record_log.closed { record_log.writes_after_close += 1 }
     }
     if b.close {
         record_log.closed = true
@@ -126,7 +132,8 @@ priv fn collect(mut record_log: Recorder, mut s: Session, b: Batch, transcript: 
         let event = std.json.Value.parse(line) ?? .Null
         if field(event, "kind") == "thread_confirmed" || flag(event, "process_exit") ||
             !value(event, "stderr_tail").is_null() || !value(event, "failed_tool").is_null() { continue }
-        record_log.current.push(normalize(s, event, false, transcript))
+        if record_log.interactive { record_log.current.push(event) }
+        else { record_log.current.push(normalize(s, event, false, transcript)) }
         dispatch_actions(mut record_log, mut s)
     }
     if !s.active {
@@ -136,15 +143,48 @@ priv fn collect(mut record_log: Recorder, mut s: Session, b: Batch, transcript: 
     }
 }
 
-pub fn replay(input: str, transcript: str) -> str {
-    let spec = std.json.Value.parse(input) ?? .Null
-    let turns = value(spec, "turns")
-    if !turns.is_array() || turns.is_null() || turns.len() == 0 { return "" }
-    let s = Session {
+priv fn replay_session(spec: std.json.Value) -> Session {
+    Session {
         harness: field(spec, "harness"), thread_id: "<runner>", session_id: field(spec, "session_id"),
         model: field(spec, "model"), effort: field(spec, "effort"), mode: field(spec, "mode"),
         wall_seconds: count(spec, "wall_seconds"),
     }
+}
+
+priv fn open_turn(mut log: Recorder, mut s: Session, turn: std.json.Value, warm: bool, transcript: str) {
+    log.actions = value(turn, "actions")
+    log.next = 0
+    s.turn_id = if s.harness == "codex" { "" } else { "<runner>" }
+    s.warm = warm
+    if !s.warm {
+        log.process += 1
+        log.closed = false
+        // Fresh Claude processes have no shared cumulative cost state.
+        if claude(s) { s.previous_usage = .Null }
+    }
+    let started = start(mut s, field(turn, "prompt"))
+    collect(mut log, mut s, started, transcript)
+}
+
+priv fn after_turn(mut log: Recorder, mut s: Session, m: std.json.Value, transcript: str) {
+    let method = field(m, "method")
+    if method == "thread/status/changed" || method == "account/rateLimits/updated" || method == "thread/goal/updated" {
+        let after = Batch {}
+        codex_frame(mut s, mut after, m)
+        if log.interactive { collect_frames(mut log, s, after) }
+        for raw in after.events {
+            let event = std.json.Value.parse(raw) ?? .Null
+            if log.interactive { log.current.push(event) }
+            else { log.current.push(normalize(s, event, false, transcript)) }
+        }
+    }
+}
+
+pub fn replay(input: str, transcript: str) -> str {
+    let spec = std.json.Value.parse(input) ?? .Null
+    let turns = value(spec, "turns")
+    if !turns.is_array() || turns.is_null() || turns.len() == 0 { return "" }
+    let s = replay_session(spec)
     let log = Recorder {}
     let index: u64 = 0
     for line in transcript.lines() {
@@ -154,21 +194,8 @@ pub fn replay(input: str, transcript: str) -> str {
         if direction == "in" || direction == "tick" { log.inputs += 1 }
         if direction == "spawn" || (direction == "out" && !s.active && index < turns.len() && !claude(s)) {
             if s.active || index >= turns.len() { return "" }
-            let turn = item(turns, index)
-            log.actions = value(turn, "actions")
-            log.next = 0
+            open_turn(mut log, mut s, item(turns, index), direction != "spawn", transcript)
             index += 1
-            s.turn_id = if s.harness == "codex" { "" } else { "<runner>" }
-            s.warm = direction != "spawn"
-            if !s.warm {
-                log.process += 1
-                log.closed = false
-            }
-            // Replaying a fresh CLI provides no transcript cost-state. Only
-            // successive results on the same pipe can share its running total.
-            if claude(s) && !s.warm { s.previous_usage = .Null }
-            let started = start(mut s, field(turn, "prompt"))
-            collect(mut log, mut s, started, transcript)
         } else if direction == "out" && claude(s) && field(value(row, "frame"), "type") == "user" {
             // Bind the input's placeholder to the generated identifier. The
             // recorded frame cannot provide the content of a provider write.
@@ -181,16 +208,7 @@ pub fn replay(input: str, transcript: str) -> str {
             let received = receive(mut s, text)
             collect(mut log, mut s, received, transcript)
         } else if direction == "in" && !s.active && s.harness == "codex" && index == turns.len() {
-            let m = value(row, "frame")
-            let method = field(m, "method")
-            if method == "thread/status/changed" || method == "account/rateLimits/updated" || method == "thread/goal/updated" {
-                let after = Batch {}
-                codex_frame(mut s, mut after, m)
-                for raw in after.events {
-                    let event = std.json.Value.parse(raw) ?? .Null
-                    log.current.push(normalize(s, event, false, transcript))
-                }
-            }
+            after_turn(mut log, mut s, value(row, "frame"), transcript)
         } else if direction == "exit" && s.active {
             let code = value(row, "code").as_i64() ?? 0
             let ended = exited(mut s, code, field(row, "stderr"))

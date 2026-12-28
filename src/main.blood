@@ -28,7 +28,7 @@ priv fn command_reply(reply: (u8, str)) -> u8 needs { std.sys.Stdio } {
 
 priv fn help(command: str, action: str) -> u8 needs { std.sys.Stdio } {
     let form = match command {
-        "" | "--help" | "-h" => "run|status|doctor|adopt|profile|flight|screen|worktree|git-credential\nOptions: --version --release --build-id\nFixtures: accounts|isolation|config|login|jobs|bot-context|services|maintenance|storage-fixture|bench|bench-http|catalog|provider-replay|fv-trace|lifecycle",
+        "" | "--help" | "-h" => "run|status|doctor|adopt|profile|flight|screen|worktree|git-credential\nOptions: --version --release --build-id\nFixtures: accounts|isolation|config|login|jobs|bot-context|services|maintenance|storage-fixture|bench|bench-http|catalog|provider-replay|provider-pipe|fv-trace|lifecycle",
         "run" | "status" | "doctor" => command.clone(),
         "adopt" => "adopt [--team TEAM] [--bot BOT]...",
         "profile" => match action {
@@ -65,6 +65,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.isolati
     if command == "catalog" {
         return if output(runner.catalog.run(input())) { 0 } else { 1 }
     }
+    if command == "provider-pipe" { return if runner.providers.pipe_replay() { 0 } else { 1 } }
     if command == "provider-replay" {
         let report = runner.providers.replay_envelope(input())
         return if !report.is_empty() && output(report) { 0 } else { 1 }

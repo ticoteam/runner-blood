@@ -10,6 +10,8 @@ import resource
 import subprocess
 import sys
 import tempfile
+from collections import deque
+from threading import Timer
 
 
 REVISION = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
@@ -88,6 +90,142 @@ def mismatch_counts(expected, actual, stats):
             shape = sum(a.keys() != b.keys() for a, b in zip(left, right))
             if shape:
                 stats[kind + "_shape_diff"] = shape
+
+
+def normalize_event(host, event, transcript):
+    normalized = dict(event)
+    for key in ("thread_id", "turn_id"):
+        if host == "claude":
+            normalized.pop(key, None)
+        elif isinstance(event.get(key), str) and f'"{event[key]}"' not in transcript:
+            normalized[key] = "<runner>"
+    return normalized
+
+
+def exchange(child, message):
+    # A single message is outstanding. Do not release the next recorded
+    # provider response until the host has delivered all writes for this one.
+    packet = json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode() + b"\n"
+    child.stdin.write(packet)
+    child.stdin.flush()
+    line = child.stdout.readline(64_000_001)
+    if len(line) > 64_000_000 or not line.endswith(b"\n"):
+        raise ValueError
+    return json.loads(line)
+
+
+def drive_peer(child, spec, stream, expected, fallback, stats):
+    host = spec["harness"]
+    queue = deque()
+    aliases = {}
+    process = turns = 0
+    active = closed = False
+    request = {key: spec[key] for key in ("harness", "turns", "model", "effort", "mode",
+                                          "session_id", "wall_seconds") if key in spec}
+    if exchange(child, {"dir": "start", "spec": request}) != {"ready": True}:
+        return False
+
+    def step(message):
+        nonlocal active
+        response = exchange(child, message)
+        if response["process"] != process or (closed and response["writes"]):
+            raise ValueError
+        active = response["active"]
+        for line in response["writes"]:
+            queue.append(json.loads(line))
+        stats["pipe_steps"] += 1
+        stats["pipe_controls"] += len(response["controls"])
+
+    for row in stream:
+        kind = row["dir"]
+        if kind == "spawn":
+            if queue or active:
+                return False
+            process += 1
+            turns += 1
+            closed = False
+            aliases.clear()
+            step({"dir": "spawn"})
+        elif kind == "out":
+            # Only a pending request for another warm turn can wake the
+            # host here. The recorded write remains solely on the peer.
+            if closed:
+                return False
+            if not queue and host == "codex" and not active and turns < len(spec["turns"]):
+                turns += 1
+                step({"dir": "warm"})
+            if not queue:
+                stats["pipe_blocked_reads"] += 1
+                return False
+            sent = queue.popleft()
+            wanted = row["frame"]
+            if not equal(frame(host, wanted), sent, wildcard=True):
+                stats["pipe_frame_diff"] += 1
+                return False
+            if host == "claude" and wanted.get("type") == "user" and wanted.get("uuid"):
+                if not isinstance(sent.get("uuid"), str) or not sent["uuid"]:
+                    return False
+                aliases[wanted["uuid"]] = sent["uuid"]
+            stats["pipe_reads"] += 1
+        elif kind == "in":
+            if "frame" in row:
+                incoming = row["frame"]
+                if (host == "claude" and incoming.get("type") == "user" and incoming.get("isReplay")
+                        and incoming.get("uuid") in aliases):
+                    incoming = dict(incoming, uuid=aliases[incoming["uuid"]])
+                    stats["pipe_echoes"] += 1
+                step({"dir": "in", "frame": incoming})
+            else:
+                step({"dir": "in", "line": row["line"]})
+        elif kind == "close":
+            if queue:
+                return False
+            closed = True
+        elif kind == "signal":
+            if row.get("signal") != "TERM":
+                return False
+        elif kind == "exit":
+            if queue:
+                return False
+            closed = True
+            step({"dir": "exit", "code": row.get("code", 0), "stderr": row.get("stderr", "")})
+        else:
+            return False
+    if queue or active or turns != len(spec["turns"]):
+        return False
+    final = exchange(child, {"dir": "end"})
+    child.stdin.close()
+    if child.stdout.read(1) or child.wait(timeout=5):
+        return False
+    transcript = json.dumps(stream, ensure_ascii=False, separators=(",", ":"))
+    actual = {
+        "turns": [[normalize_event(host, event, transcript) for event in turn] for turn in final["turns"]],
+        "after": [normalize_event(host, event, transcript) for event in final["after"]],
+    }
+    stats["pipe_events"] = sum(map(len, actual["turns"]))
+    stats["pipe_after"] = len(actual["after"])
+    stats["pipe_event_diff"] = int(not equal(expected, actual))
+    stats["pipe_echo_diff"] = int(host == "claude" and fallback != final["echo_by_order"])
+    return not stats["pipe_event_diff"] and not stats["pipe_echo_diff"]
+
+
+def compare_pipe(binary, spec, stream, expected, fallback, stats):
+    stats.update(pipe_steps=0, pipe_reads=0, pipe_echoes=0, pipe_controls=0,
+                 pipe_blocked_reads=0, pipe_frame_diff=0)
+    with tempfile.TemporaryDirectory() as home, subprocess.Popen(
+        [binary, "provider-pipe"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, cwd=home, env={"HOME": home, "PATH": "/usr/bin:/bin"},
+    ) as child:
+        timer = Timer(45, child.kill)
+        timer.start()
+        try:
+            return drive_peer(child, spec, stream, expected, fallback, stats)
+        finally:
+            timer.cancel()
+            timer.join()
+            if child.poll() is None:
+                child.kill()
+            child.wait()
 
 
 def compare(binary, reference, host, name, stats):
@@ -172,7 +310,9 @@ def compare(binary, reference, host, name, stats):
     if contract["event_diff"] or contract["after_diff"]:
         mismatch_counts([e for turn in events for e in turn] + expected["after"],
                         [e for turn in turns for e in turn] + actual["after"], stats)
-    return not any(contract.values()) and not any(causal.values())
+    peer = compare_pipe(binary, spec, stream, expected, bool(echoes - uuids), stats)
+    stats["pipe_failures"] = int(not peer)
+    return peer and not any(contract.values()) and not any(causal.values())
 
 
 def main():
