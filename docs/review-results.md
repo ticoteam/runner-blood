@@ -4,7 +4,18 @@ The [comparison source at 6ed94e8](https://github.com/ticoteam/runner-blood/tree
 
 ## Comparison decision
 
-Use **[4c2e391835399b202e399f77e825210274062d54](https://github.com/ticoteam/runner-blood/tree/4c2e391835399b202e399f77e825210274062d54)** for the managed comparison. All 18 jobs passed at that single source and test revision. This includes the interrupted incoming checkout repair. The comparison inventory and the [latest follow-up inventory](evidence/reference-summary.md) each map 690 tests directly and leaves 871 partial, including 33 ignored declarations. A green matrix establishes repeatability on the covered cases. [Outstanding behaviors](review.md#largest-remaining-limits) still preclude a claim of full parity.
+Use **[4c2e391835399b202e399f77e825210274062d54](https://github.com/ticoteam/runner-blood/tree/4c2e391835399b202e399f77e825210274062d54)** for the managed comparison. All 18 jobs passed at that single source and test revision. This includes the interrupted incoming checkout repair. Both the comparison and [9464847 inventory](https://github.com/ticoteam/runner-blood/blob/e7d2c7f41b51e331f41e6449f2b815d345b5e2ef/docs/evidence/reference-summary.md) map 690 tests directly and leave 871 partial, including 33 ignored declarations. [Subsequent changes](follow-up.md) have their own evidence. A green matrix establishes repeatability on the covered cases. [Outstanding behaviors](review.md#largest-remaining-limits) still preclude a claim of full parity.
+
+### Which result to use
+
+| Question | Evidence | Boundary |
+| --- | --- | --- |
+| Which runner should take the common workload? | [4c2e391](#follow-up-measurements) | Complete repeat matrix at one SHA. The scheduled Pi results use this repository's traffic and timing rules. |
+| What did CI cost in time? | [6ed94e8](recovery-ci.md) | Five compiler-cache pairs. The 8 ms median measured an unchanged check. The 20 unchanged builds ran separately. One optimized functional run failed outside the timing pairs. |
+| Did the replacement failure recur? | [641b5fd and the original binaries](#replacement-job-investigation) | Added bounded observation to the test driver. The original failure remains unexplained. |
+| What changed in Git publication? | [9464847](#separate-publication-follow-up) | Later implementation with focused optimized checks and one full debug run. It has no measured common-workload result here. |
+
+### Verification and workload runs
 
 | Revision | Full debug / optimized | Optimized platforms | Focused recovery | Managed performance |
 | --- | --- | --- | --- | --- |

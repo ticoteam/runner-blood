@@ -30,7 +30,7 @@ fake vendor peers, independent database assertions and measurements.
 
 ## Review and verification
 
-Start with the [managed recovery results](docs/review-results.md), [five CI pairs](docs/recovery-ci.md) and [remaining gaps](docs/review.md#largest-remaining-limits). The timed builds and the follow-up verification use distinct revisions.
+Start with the [managed recovery results](docs/review-results.md), [five CI pairs](docs/recovery-ci.md) and [remaining gaps](docs/review.md#largest-remaining-limits). Use `4c2e391` for the managed comparison. The [subsequent Antigravity and Git changes](docs/follow-up.md) have separate verification.
 
 | Area | Evidence and limits |
 |---|---|
