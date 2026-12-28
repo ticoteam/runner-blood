@@ -10,6 +10,7 @@ import subprocess
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
+    "pi_lifecycle": "tests/pi_lifecycle.py",
     "browser_endpoint": "tests/browser_endpoint.py",
     "replay_controls": "tests/replay_controls.py",
     "session_copies": "tests/session_copies.py",

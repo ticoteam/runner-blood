@@ -23,6 +23,10 @@ priv fn pi_args(s: Session) -> Vec<str> {
 }
 
 priv fn pi_prompt(mut s: Session, mut b: Batch, text: str) {
+    // Context is measured by this turn's newest assistant request. A warm
+    // child may complete a local command or compact without reporting usage.
+    // A queued follow-up within this same turn keeps its newest measurement.
+    if s.stage.is_empty() || s.stage == "compact" { s.context_tokens = 0 }
     let level = pi_effort(s.effort)
     if !s.pi_thinking.is_empty() && level != s.pi_thinking {
         b.frames.push("{\"type\":\"set_thinking_level\",\"level\":${q(level)}}")
