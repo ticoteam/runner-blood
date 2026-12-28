@@ -130,6 +130,10 @@ priv fn managed(base: str, name: str) needs { std.sys.Fs } fails { std.sys.IoErr
 // A link file alone is not proof. Its Git directory must belong to the
 // intended base, point back to this path and use this exact common directory.
 priv fn linked(base: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    let _ = linked_metadata(base, path)?
+}
+
+priv fn linked_metadata(base: str, path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
     if std.sys.Fs.lstat(path)?.kind != .Dir { fail Refusal { detail: "expected a worktree directory" } }
     let root = std.sys.Fs.resolve(".")?
     let pointer = read("$path/.git")?.trim()
@@ -141,6 +145,7 @@ priv fn linked(base: str, path: str) needs { std.sys.Fs } fails { std.sys.IoErro
     if read("$metadata/gitdir")?.trim() != "$root/$path/.git" || read("$metadata/commondir")?.trim() != "../.." {
         fail Refusal { detail: "worktree registration mismatch" }
     }
+    metadata
 }
 
 priv fn synchronize(base: str, name: str, key: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {

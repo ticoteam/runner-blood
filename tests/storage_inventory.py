@@ -10,6 +10,8 @@ import subprocess
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
+    "capacity_resume": "tests/capacity_resume.py",
+    "merge_keep": "tests/merge_keep.py",
     "release_session": "tests/release_session.py",
     "codex_resume": "tests/codex_resume.py",
     "session_save": "tests/session_save.py",

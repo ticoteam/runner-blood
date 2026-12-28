@@ -354,7 +354,9 @@ priv fn bind_lane(db: runner.storage.Db, mut t: Turn, config: std.json.Value)
             identifier(string(attempt, "continue_thread")) && t.provider.fork_from.is_empty() && !ephemeral(attempt) {
             t.continuation_lost = true
             t.provider.session_id = ""
-            t.provider.thread_id = "local-$id"
+            // A Clear invalidated a locally corroborated continuation. Use
+            // its old ID only for the start receipt, never for a new session.
+            t.provider.thread_id = if cleared { string(attempt, "continue_thread") } else { "local-$id" }
             return
         }
         t.outcome = "failed"

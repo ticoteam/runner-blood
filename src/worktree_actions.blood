@@ -133,6 +133,9 @@ priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value, mu
         previous.failures = std.num.min<u64>(8, previous.failures + 1)
         previous.until_us = Local.elapsed_us() + worktree_wait(previous.failures)
         previous.problem = "Worktree action failed; history kept"
+        if op == "cleanup" && detail == runner.worktrees.merge_refusal(false) {
+            previous.problem = runner.worktrees.merge_refusal(flag(action, "release"))
+        }
         if detail.starts_with("Restore path already exists and is not a worktree") || detail == "destination already exists" {
             previous.problem.push(". $detail")
         }

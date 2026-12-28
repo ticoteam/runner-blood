@@ -97,6 +97,24 @@ priv fn finish_setup(marker: str, mut link: Link) needs { std.sys.Fs, std.sys.Pr
     save(marker, link)?
 }
 
+pub fn merge_refusal(release: bool) -> str {
+    if release { return "kept: merge in progress; finish or abort it to free this worktree" }
+    "kept: merge in progress with resolved or unrecognised conflicts; commit or abort it to free this worktree"
+}
+
+// The index can be completely resolved while a merge still awaits a commit.
+// Check the verified per-worktree metadata before touching drafts or refs.
+priv fn guard_cleanup(base: str, path: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    let metadata = linked_metadata(base, path)?
+    if entry_exists("$metadata/MERGE_HEAD")? { fail Refusal { detail: merge_refusal(false) } }
+    for marker in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"] {
+        if entry_exists("$metadata/$marker")? { fail Refusal { detail: "kept: unfinished Git operation" } }
+    }
+    if !git(path, ["ls-files", "--unmerged", "-z"])?.is_empty() {
+        fail Refusal { detail: "kept: unmerged index entries" }
+    }
+}
+
 priv fn backup(path: str, mut link: Link) needs { std.sys.Process } fails { Refusal } {
     let head = link.head.clone()
     let task = link.task_id.clone()
@@ -251,6 +269,7 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
         let _ = git(base, ["worktree", "add", "--quiet", "-b", branch, "$root/$path", target])?
     }
     verify(base, path, mut link)?
+    if action == "cleanup" { guard_cleanup(base, path)? }
     if !link.draft_pending.is_empty() || !link.draft_release.is_empty() {
         resume_drafts(base, marker, mut link)?
     }
