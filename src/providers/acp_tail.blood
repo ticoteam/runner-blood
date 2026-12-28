@@ -50,7 +50,7 @@ priv fn save_parked_output(db: runner.storage.Db, mut pool: Pool)
     needs { Local, runner.storage.SQLite, std.sys.Stdio } {
     let failed = false
     for saved in mut pool.children {
-        if !saved.late.enabled || !saved.late.synced { continue }
+        if !saved.late.enabled { continue }
         let last = saved.session.now_ms
         acp_drain(mut saved, last)
         if acp_tail(saved) is .Some(tail) {
@@ -60,7 +60,7 @@ priv fn save_parked_output(db: runner.storage.Db, mut pool: Pool)
         }
     }
     for wake in pool.wakes {
-        if wake.synced && !wake.submitted && wake.due != 0 &&
+        if !wake.finished && !wake.submitted && wake.due != 0 &&
             (try db.keep_wake(wake.watch.record.aid, acp_wake_body(wake))) is .Err(_) { failed = true }
     }
     if (try flush_acp_tails(db, mut pool)) is .Err(_) { failed = true }

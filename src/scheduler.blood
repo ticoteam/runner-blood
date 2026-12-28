@@ -474,7 +474,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         finish_reaps(mut pool, at / 1000)
         if !active.is_empty() || !pool.reaping.is_empty() || !pool.wakes.is_empty() || !browsers.queue.is_empty() || account_busy(accounts) || harness_busy(harnesses) || !jobs.active.is_empty() || jobs.rewrites.busy || !jobs.after.is_empty() { idle_since = at }
         if !recovering.is_empty() {
-            replay_output(db, port, mut recovering, mut scratch)?
+            replay_output(db, port, mut pool, mut recovering, mut scratch)?
         }
         if recovering.is_empty() && !bridge.closing && !account_reading(accounts) && !harness_reading(harnesses) && idle_ms > 0 && at >= idle_since + idle_ms * 1000 && active.is_empty() && !outstanding(negotiation, at) { return 0 }
         if stop_at != 0 && active.is_empty() && !jobs.rewrites.busy && !jobs_hold_restart(jobs) && !outstanding(negotiation, at) {
@@ -664,10 +664,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 else {
                     runner.lifecycle.end_attempt(mut pool.keeper, active[i].id)
                     retire(mut pool)
-                    for wake in mut pool.wakes {
-                        if wake.watch.record.aid == active[i].id && !wake.synced { wake.finished = true }
-                    }
                 }
+                settle_detached(db, mut pool, active[i].id, active[i].synced)?
                 let ms = now_us() / 1000 - active[i].claimed_ms
                 let bot = std.json.encode(active[i].bot)
                 let host = std.json.encode(active[i].provider.harness)

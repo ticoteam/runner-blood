@@ -199,16 +199,18 @@ priv fn restore_acp_wakes(db: runner.storage.Db, mut pool: Pool, port: u64)
     needs { runner.storage.SQLite } fails { runner.storage.Error } {
     for entry in db.pending_wakes()? {
         if !acp_restore_body(entry[0], entry[1]) { continue }
+        if entry[2] == "historical" {
+            db.finish_wake(entry[0], entry[1])?
+            continue
+        }
         let row = WatchRecord { aid: entry[0].clone(), bot: "", session: "", secrets: false }
         let watch = Watch { record: row, body: entry[1].clone(), late: true, restored: true }
-        pool.wakes.push(AcpWake { synced: true, submitted: true, due: 1, port, watch })
+        pool.wakes.push(AcpWake { synced: entry[2] == "synced", submitted: true, due: 1, port, watch })
     }
 }
 
-// Also drives a wake whose process already went to the next turn.
-priv fn acp_send(db: runner.storage.Db, mut late: AcpWake, at: u64)
-    needs { Local, std.sys.Fs, runner.storage.SQLite } fails { runner.storage.Error } {
-    if !late.synced || late.due == 0 || at < late.due || late.finished { return }
+priv fn acp_freeze(db: runner.storage.Db, mut late: AcpWake)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
     if !late.submitted {
         let body = acp_wake_body(late)
         db.keep_wake(late.watch.record.aid, body)?
@@ -217,6 +219,13 @@ priv fn acp_send(db: runner.storage.Db, mut late: AcpWake, at: u64)
         late.said = Heard {}
         late.asked.clear()
     }
+}
+
+// Also drives a wake whose process already went to the next turn.
+priv fn acp_send(db: runner.storage.Db, mut late: AcpWake, at: u64)
+    needs { Local, std.sys.Fs, runner.storage.SQLite } fails { runner.storage.Error } {
+    if !late.synced || late.due == 0 || at < late.due || late.finished { return }
+    acp_freeze(db, mut late)?
     let port = late.port
     let result = watch_done(mut late.watch, port, at, false)
     if result != "waiting" {

@@ -134,7 +134,77 @@ def exercise(case):
         assert len(hub.wake_bytes) == before and calls().count("session/prompt") == 3, "quiet restart"
 
 
+def unsettled(accept):
+    """A detached peer exits while a1 itself is unacknowledged."""
+    with integration.fixture(["first"], mode="resume") as hub:
+        root = hub.root
+        (root / "fake-provider").write_text(PEER)
+        (root / "wake-case").write_text("exited")
+        hub.options.update(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        hub.handle_error = lambda *_: hub.errors.append("handler")
+        hub.wake_bytes, hub.completion_bytes = [], []
+        normal = hub.handle
+        retry, waiting, allow = threading.Event(), threading.Event(), threading.Event()
+
+        def handle(path, data, key):
+            if path == "runners/assignments":
+                return 200, [dict(bot="fixture", runner_id="test", config=CONFIG)]
+            if path == "attempts/a1/complete":
+                if not retry.is_set():
+                    (root / "go").touch()
+                    return 503, {}
+                waiting.set()
+                assert allow.wait(5)
+                if not accept:
+                    return 409, dict(code="stale_lease")
+            if path.endswith("/late-reply"):
+                assert accept and "a1" in hub.completions
+                assert key == "late-reply:a1" and data == dict(text="Before replacement [redacted]", asked=[])
+                return 200, {"woke": True}
+            status, answer = normal(path, data, key)
+            if path == "jobs/claim" and answer["attempt"]:
+                answer["attempt"].update(config=CONFIG, fixture_acp_wakes=True)
+            return status, answer
+
+        def stored():
+            with closing(sqlite3.connect((root / "runner.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
+                return db.execute("SELECT count(*) FROM session_repo_rules WHERE thread='acp-wake:a1'").fetchone()[0]
+
+        hub.handle = handle
+        with subprocess.Popen([integration.RUNNER, "run"], **hub.options) as first:
+            try:
+                deadline = time.monotonic() + 8
+                while not (root / "spoken").exists() or not stored():
+                    assert first.poll() is None and time.monotonic() < deadline
+                    time.sleep(.01)
+                assert not hub.wake_bytes and not hub.completions
+            finally:
+                if first.poll() is None:
+                    first.kill()
+                first.wait(timeout=5)
+        retry.set()
+        with subprocess.Popen([integration.RUNNER, "run"], **hub.options) as second:
+            try:
+                assert waiting.wait(5)
+                time.sleep(.2)
+                assert not hub.wake_bytes and stored()
+                allow.set()
+                assert second.wait(timeout=8) == 0
+            finally:
+                allow.set()
+                if second.poll() is None:
+                    second.terminate()
+        assert not stored() and len(hub.wake_bytes) == int(accept)
+        assert len(hub.completion_bytes) >= 2 and len(set(hub.completion_bytes)) == 1
+        assert (root / "wake-journal").read_text().count("session/prompt") == 1
+        integration.run(hub)
+        assert len(hub.wake_bytes) == int(accept)
+
+
 if __name__ == "__main__":
+    for accepted in (True, False):
+        unsettled(accepted)
+        print(f"PASS detached wake gated by recovered completion accepted={accepted}", flush=True)
     for mode in ("shutdown", "changed_id", "post_exit", "cold", "exited", "inflight"):
         try:
             exercise(mode)

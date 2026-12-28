@@ -97,11 +97,20 @@ priv fn close_pool(mut pool: Pool) needs { Local, std.sys.Fs, std.sys.Clock } {
     pool.children.clear()
 }
 
+priv fn settle_detached(db: runner.storage.Db, mut pool: Pool, attempt: str, accepted: bool)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    for wake in mut pool.wakes {
+        if wake.watch.record.aid != attempt || wake.synced { continue }
+        if accepted { wake.synced = true }
+        else {
+            if wake.submitted { db.finish_wake(attempt, wake.watch.body)? }
+            wake.finished = true
+        }
+    }
+}
+
 priv fn parked_synced(mut pool: Pool, attempt: str) {
     let _ = runner.lifecycle.synced(mut pool.keeper, attempt)
-    for wake in mut pool.wakes {
-        if wake.watch.record.aid == attempt { wake.synced = true }
-    }
     for saved in mut pool.children {
         if saved.late.watch.record.aid == attempt { saved.late.synced = true }
     }
@@ -190,7 +199,12 @@ priv fn parked_tick(db: runner.storage.Db, mut pool: Pool, mut scratch: std.byte
                 let _ = runner.lifecycle.background_finished(mut pool.keeper, saved.handle)
             }
         }
-        for wake in mut pool.wakes { acp_send(db, mut wake, at_ms)? }
+        for wake in mut pool.wakes {
+            // No peer can add to a detached wake. Freeze even if the
+            // original completion is still waiting on the hub.
+            if !wake.finished && !wake.synced { acp_freeze(db, mut wake)? }
+            acp_send(db, mut wake, at_ms)?
+        }
         let i = pool.wakes.len()
         while i > 0 {
             i -= 1
@@ -263,14 +277,17 @@ priv fn borrow_child(db: runner.storage.Db, mut pool: Pool, mut t: Turn, argv: s
                 } else {
                     let _ = Local.reap(saved.child)
                 }
-                t.provider.acp_after = after
                 detach_wake(mut pool, mut saved.late)
+                if !after.is_empty() {
+                    let body = acp_tail_body(t.bot, t.conversation, t.provider.acp_conversation, after)
+                    pool.tails.push(AcpTail { thread: t.provider.thread_id.clone(), body })
+                }
             }
             break
         }
     }
     if !pool.tails.is_empty() { flush_acp_tails(db, mut pool)? }
-    if !host.reused { load_acp_tail(db, mut t)? }
+    load_acp_tail(db, mut t)?
     t.host = .Some(host)
     if t.child is .None {
         t.child = Local.spawn(managed_argv(argv, t.provider), turn_checkout(t.attempt), settings, t.id)
