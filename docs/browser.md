@@ -37,7 +37,7 @@ field `e1` and button `e2`. Back on the result page is `e1`. Optional
 `synthetic.browser.pages.form` and `.result` supply titles and ordered nodes.
 A read numbers actionable nodes, labels selections and trims complete lines
 at 30,000 bytes. Password, card and one-time code fields omit values. Typed
-fields only record a filled flag, even after an empty input. The focused
+fields only record filled or cleared state. The focused
 field can receive a fill without a reference. Navigation invalidates old refs.
 The simulator also handles `type`, `click`, `fill`, `press`, `input_key`,
 `scroll`, `input_scroll`, `back` and `close`. Filling requires the form site
@@ -45,9 +45,14 @@ in `sites`, a recognized login field and a nonempty synthetic value. Queued
 work stores value presence only and discards typed text. Failure messages
 are fixed and omit command arguments.
 
-The simulator uses supplied labels and visibility, fixed scrolling and a small key set. It
+The [key and pointer scenarios](../tests/browser_keys.py) cover aliases,
+chords, focus traversal, submit, select-all then erase, pointer coordinates
+using supplied `box` rectangles, and history. No typed strings are retained.
+Backspace without a selection has no effect. Arrow keys, Escape and scrolling
+do not move a cursor or scroll a real page. The simulator uses supplied labels
+and visibility. It
 does not reproduce Chrome, profiles on disk, proxies, account routing,
-arbitrary pages, file or image transfers, raw pointer or text input, or
+arbitrary pages, file or image transfers, native pointer or text injection, or
 clipboard access. Copy reports `no_clipboard` when given a value.
 Profiles use the fixture's safe identifier subset. Report IDs are limited
 to safe path segments up to 160 bytes. Batches over 64 are discarded and
