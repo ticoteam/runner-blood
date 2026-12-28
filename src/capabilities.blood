@@ -1,0 +1,82 @@
+namespace runner
+
+// Synthetic service contracts only. Wire order is independent of the order
+// used to fall back when an old server rejects the list without indexes.
+priv fn capabilities(n: Negotiation, at: u64) -> Vec<str> {
+    let list: Vec<str> = []
+    for name in [
+        "task_lanes_v2", "session_roots_v1", "task_goals_v1", "capacity_continue_v1",
+        "source_continue_v1", "model_sign_out_v1", "model_remove_v1", "model_connect_v1",
+        "claude_login_v1", "turns_at_once_v1", "private_lanes_v1", "model_subscriptions_v1",
+        "inbox_rewrites_v1", "inbox_rewrites_v2", "attempt_credentials_v1", "model_subscription_activation_v1",
+        "browser_exit_v1", "threads_v1", "harness_allocation_v1", "make_page",
+        "fork_session_v1", "fresh_session_v1", "plan_switch_resume_v1", "voice_sessions_v1",
+        "push_hints_v1", "voice_session_resume_v1", "voice_inputs_v1", "relay_hints_v1",
+        "model_exit_v1", "antigravity_plan_v1", "model_exit_claude_v1", "model_exit_codex_v1",
+        "burst_preparation_v1", "antigravity_acp_v1", "compute_jobs_v1", "screen_v1",
+        "browser_v1", "plan_usage_v1", "computer_logins_v1", "compute_jobs_v2",
+        "burst_lease_v1",
+    ] {
+        if !offers(n, name, at) { continue }
+        if name == "screen_v1" && !n.screen { continue }
+        if name == "browser_v1" && !n.browser { continue }
+        if name == "computer_logins_v1" && !n.computer_logins { continue }
+        if name == "compute_jobs_v1" && !n.compute { continue }
+        if name == "compute_jobs_v2" && (!n.compute || !n.plain) { continue }
+        if name == "burst_lease_v1" && !n.burst { continue }
+        list.push(name.clone())
+    }
+    list
+}
+
+priv fn newest_capabilities() -> Vec<str> {
+    [
+        "burst_lease_v1", "compute_jobs_v2", "compute_jobs_v1", "inbox_rewrites_v2",
+        "inbox_rewrites_v1", "antigravity_acp_v1", "burst_preparation_v1", "model_exit_codex_v1",
+        "model_exit_claude_v1", "antigravity_plan_v1", "model_exit_v1", "attempt_credentials_v1",
+        "relay_hints_v1", "voice_inputs_v1", "voice_session_resume_v1", "push_hints_v1",
+        "voice_sessions_v1", "plan_switch_resume_v1", "claude_login_v1", "plan_usage_v1",
+        "fresh_session_v1", "fork_session_v1", "browser_v1", "make_page",
+        "harness_allocation_v1", "threads_v1", "model_subscription_activation_v1", "browser_exit_v1",
+        "model_subscriptions_v1", "private_lanes_v1", "turns_at_once_v1", "capacity_continue_v1",
+        "source_continue_v1", "model_connect_v1", "model_remove_v1", "model_sign_out_v1",
+        "computer_logins_v1", "screen_v1", "task_goals_v1", "session_roots_v1",
+        "task_lanes_v2",
+    ]
+}
+
+priv fn computer_logins(config: std.json.Value, assignments: std.json.Value) -> bool {
+    if !flag(config, "computer_logins_v1") { return false }
+    let entries = if assignments.is_array() { assignments.clone() } else { field(assignments, "assignments") }
+    if !entries.is_array() { return false }
+    for item in rows(entries) {
+        if !flag(item, "computer_logins_v1") { return false }
+    }
+    true
+}
+
+test "bare refusals remove the newest offer and every hold expires" {
+    let n = Negotiation { screen: true, browser: true, burst: true, compute: true, plain: true, computer_logins: true }
+    let all = capabilities(n, 0)
+    assert all.len() == newest_capabilities().len()
+    assert all.contains("computer_logins_v1") && all.contains("plan_usage_v1")
+    let remaining = all.len()
+    for name in newest_capabilities() {
+        let sent = capabilities(n, 12)
+        assert remaining == sent.len() && sent.contains(name)
+        assert negotiate(mut n, "body.capabilities: unsupported", sent, 12, 32)
+        assert !offers(n, name, 13)
+        remaining -= 1
+    }
+    assert capabilities(n, 600000011).is_empty()
+    assert capabilities(n, 600000012) == all
+    let limited = capabilities(Negotiation {}, 0)
+    for name in ["computer_logins_v1", "browser_v1", "screen_v1", "compute_jobs_v1", "compute_jobs_v2", "burst_lease_v1"] {
+        assert !limited.contains(name)
+    }
+    let config = json(r#"{"computer_logins_v1":true}"#)
+    let entries = json(r#"[{"computer_logins_v1":true}]"#)
+    assert computer_logins(config, entries)
+    assert !computer_logins(.Null, entries)
+    assert !computer_logins(config, json(r#"{"assignments":[{"computer_logins_v1":true},{}]}"#))
+}

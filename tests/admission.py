@@ -2,6 +2,7 @@
 import json
 from contextlib import closing
 import signal
+import sys
 import sqlite3
 import subprocess
 import threading
@@ -78,7 +79,9 @@ def refusal_paths():
         run(hub)
         assert caps[0] == caps[1] and len(caps[0]) >= 4
         assert caps[2] == caps[0][:1] + caps[0][2:]
-        assert caps[3] == caps[2][1:] and caps[4] == caps[3][:-1]
+        assert caps[3] == caps[2][1:]
+        newest = "compute_jobs_v1" if sys.platform == "linux" else "inbox_rewrites_v2"
+        assert newest in caps[3] and caps[4] == [name for name in caps[3] if name != newest]
         assert hub.completions["a1"]["text"] == "accepted"
 
 
@@ -91,9 +94,9 @@ def fallback():
             if path == "runners/heartbeat":
                 beats.append(data)
                 if len(beats) == 1:
-                    assert data["capabilities"][0] == "fresh_session_v1"
-                    return 422, {"detail": "body.capabilities[0]: unsupported"}
-                assert data["capabilities"] == beats[0]["capabilities"][1:]
+                    pos = data["capabilities"].index("fresh_session_v1")
+                    return 422, {"detail": f"body.capabilities[{pos}]: unsupported"}
+                assert data["capabilities"] == [name for name in beats[0]["capabilities"] if name != "fresh_session_v1"]
                 hub.heartbeat += 1
                 return 200, {"turns_at_once": 2, "start_places": True}
             if path == "jobs/claim":
