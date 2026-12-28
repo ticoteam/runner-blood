@@ -1,0 +1,332 @@
+namespace runner
+
+// A synthetic page is a list of nodes in reading order. A field may name the
+// secret it holds, so redaction happens here, before any text leaves the page.
+// Nodes: {text, repeat?}, {heading, level?}, {frame} or {role, label, ...}.
+priv const OUTLINE_LIMIT: u64 = 30000
+priv const OUTLINE_CUT: str = "… (the page goes on: scroll, or read again after acting)"
+
+priv struct OutlineElement {
+    role: str
+    kind: str = ""
+    control: str = ""
+    disabled: bool = false
+    locked: bool = false
+    focused: bool = false
+}
+
+priv struct BrowserOutline {
+    text: str = ""
+    elements: Vec<OutlineElement> = []
+}
+
+priv struct OutlineDraft {
+    lines: Vec<str> = []
+    size: u64 = 0
+    items: u64 = 0
+    weight: u64 = 0
+    last: str = ""
+    after_text: bool = false
+    page_cut: bool = false
+    text_cut: bool = false
+}
+
+priv fn outline_lower(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c >= 'A' && c <= 'Z' { out.push(std.text.from_scalar(c + 32)) }
+        else { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+priv fn outline_words(s: str) -> str {
+    let out = ""
+    let gap = false
+    for c in s.chars() {
+        if (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) ||
+            c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288 || c == 65279 {
+            gap = true
+            continue
+        }
+        if gap && !out.is_empty() { out.push(" ") }
+        gap = false
+        out.push(std.text.from_scalar(c))
+    }
+    out
+}
+
+// The reference measures page text in UTF-16 units and the final read in bytes.
+priv fn outline_units(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += if c > 65535 { 2 } else { 1 } }
+    n
+}
+
+priv fn outline_clip(s: str, limit: u64) -> str {
+    if outline_units(s) <= limit { return s.clone() }
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        n += if c > 65535 { 2 } else { 1 }
+        if n >= limit { break }
+        out.push(std.text.from_scalar(c))
+    }
+    "$out…"
+}
+
+priv fn outline_quoted(s: str) -> str {
+    let hex = "0123456789abcdef"
+    let out = "\""
+    for c in s.chars() {
+        if c == 34 { out.push("\\\"") }
+        else if c == 92 { out.push("\\\\") }
+        else if c == 10 { out.push("\\n") }
+        else if c == 13 { out.push("\\r") }
+        else if c == 9 { out.push("\\t") }
+        else if c == 0 { out.push("\\0") }
+        else if c < 32 || c == 127 {
+            let code = c.to_u64()
+            let high = code / 16
+            let low = code % 16
+            out.push("\\u{")
+            if high > 0 { out.push("${hex[high..high+1]}") }
+            out.push("${hex[low..low+1]}")
+            out.push("}")
+        } else { out.push(std.text.from_scalar(c)) }
+    }
+    out.push("\"")
+    out
+}
+
+// Only an http(s) origin and path. A user name, query or fragment may carry a token.
+priv fn outline_address(href: str) -> str {
+    let query = href.find("?") ?? href.len()
+    let mark = href.find("#") ?? href.len()
+    let bare = "${href[..std.num.min<u64>(query, mark)]}"
+    let split = bare.find("://") ?? bare.len()
+    if split == bare.len() { return "" }
+    let scheme = outline_lower("${bare[..split]}")
+    if scheme != "http" && scheme != "https" { return "" }
+    let rest = "${bare[split+3..]}"
+    let slash = rest.find("/") ?? rest.len()
+    let owner = "${rest[..slash]}".split("@")
+    let host = outline_lower("${owner[owner.len()-1]}")
+    if host.is_empty() { return "" }
+    let path = if slash == rest.len() { "/" } else { "${rest[slash..]}" }
+    outline_clip("$scheme://$host$path", 200)
+}
+
+// `e12` or `12` as 12. Zero is never a valid element.
+priv fn outline_ref(raw: str) -> u64 {
+    let name = raw.trim()
+    let digits = if name.starts_with("e") || name.starts_with("E") { "${name[1..]}" } else { "$name" }
+    if digits.is_empty() || digits.len() > 9 { return 0 }
+    for c in digits.chars() { if c < '0' || c > '9' { return 0 } }
+    std.num.parse_u64(digits) ?? 0
+}
+
+priv fn outline_text_field(e: OutlineElement) -> bool {
+    e.role == "textbox" || (e.role == "combobox" && !e.kind.is_empty())
+}
+
+priv fn outline_secret(node: std.json.Value, kind: str) -> bool {
+    if kind == "password" { return true }
+    let hint = outline_lower(string(node, "autocomplete"))
+    hint.contains("password") || hint.contains("cc-") || hint.contains("one-time-code")
+}
+
+// `name` is an element's own name. A label printed just before its field, or
+// just after it, would repeat that name and is dropped.
+priv fn outline_add(mut d: OutlineDraft, line: str, name: str, text: bool, weight: u64) {
+    if d.page_cut { return }
+    if d.items >= 5000 || d.weight + weight > 80000 {
+        d.page_cut = true
+        return
+    }
+    d.items += 1
+    d.weight += weight
+    if d.text_cut || (text && line == d.last) { return }
+    if !text && !name.is_empty() && name == d.last && d.after_text {
+        let at = d.lines.len() - 1
+        d.size -= d.lines[at].len() + 1
+        let _ = d.lines.try_remove(at)
+        d.after_text = false
+    }
+    if d.size + 1 + line.len() > OUTLINE_LIMIT - OUTLINE_CUT.len() - 1 {
+        d.text_cut = true
+        return
+    }
+    d.size += 1 + line.len()
+    d.lines.push(line.clone())
+    d.after_text = text
+    d.last = if text { line.clone() } else { name.clone() }
+}
+
+priv fn outline_states(node: std.json.Value, e: OutlineElement) -> Vec<str> {
+    let out: Vec<str> = []
+    if e.role == "textbox" && !e.kind.is_empty() && e.kind != "text" { out.push(e.kind.clone()) }
+    if e.disabled { out.push("disabled") }
+    if e.role == "checkbox" || e.role == "radio" || e.role == "switch" ||
+        e.role == "menuitemcheckbox" || e.role == "menuitemradio" {
+        out.push(if flag(node, "checked") { "checked" } else { "unchecked" })
+    }
+    if flag(node, "pressed") { out.push("pressed") }
+    if field(node, "expanded") is .Bool(open) { out.push(if open { "expanded" } else { "collapsed" }) }
+    if flag(node, "selected") { out.push("selected") }
+    if flag(node, "readonly") && e.role == "textbox" { out.push("read-only") }
+    if flag(node, "required") { out.push("required") }
+    if e.focused { out.push("focused") }
+    out
+}
+
+priv fn outline_element(mut d: OutlineDraft, node: std.json.Value, e: OutlineElement, n: u64, typed: bool) {
+    let placeholder = outline_words(string(node, "placeholder"))
+    let name = outline_clip(outline_words(string(node, "label")), 120)
+    if name.is_empty() {
+        name = if placeholder.is_empty() { outline_clip(outline_words(string(node, "name")), 60) }
+            else { outline_clip(placeholder, 120) }
+    }
+    let role = e.role.clone()
+    let line = "[e$n] $role"
+    if !name.is_empty() { line.push(" ${outline_quoted(name)}") }
+    if role == "link" {
+        let to = outline_address(string(node, "href"))
+        if !to.is_empty() { line.push(" -> $to") }
+    }
+    let states = outline_states(node, e)
+    let value = string(node, "value")
+    let shown = field(node, "value").is_str()
+    if role == "textbox" || role == "combobox" {
+        if typed || outline_secret(node, e.kind) {
+            shown = false
+            if typed || !value.is_empty() { states.push("filled") }
+        } else {
+            shown = !value.is_empty()
+            value = outline_clip(value, 100)
+        }
+    } else if role == "select" { value = outline_clip(outline_words(value), 100) }
+    else if role == "file" { value = outline_clip(value, 100) }
+    else if role != "slider" { shown = false }
+    if !states.is_empty() {
+        let joined = std.text.join(states, ", ")
+        line.push(" ($joined)")
+    }
+    if !placeholder.is_empty() && placeholder != name {
+        line.push(" placeholder ${outline_quoted(outline_clip(placeholder, 80))}")
+    }
+    if shown { line.push(" = ${outline_quoted(value)}") }
+    let options = rows(field(node, "options"))
+    if role == "select" && !options.is_empty() {
+        let labels: Vec<str> = []
+        for option in options {
+            if labels.len() == 20 { break }
+            if option is .Str(label) { labels.push(outline_quoted(outline_clip(outline_words(label), 60))) }
+            else { labels.push("\"\"") }
+        }
+        let joined = std.text.join(labels, ", ")
+        line.push(" options: $joined")
+        if options.len() > 20 {
+            let more = options.len() - 20
+            line.push(" (+$more more)")
+        }
+    }
+    outline_add(mut d, line, name, false, outline_units(name) + 24)
+}
+
+// `filled` holds the elements typed into since the last navigation. They keep
+// their redaction whatever kind of field the page says they are.
+priv fn browser_outline(title: str, url: str, page: std.json.Value, filled: Vec<u64>, focus: u64) -> BrowserOutline {
+    let shown_title = title.trim()
+    let head = if shown_title.is_empty() { "(no title) — $url" } else { "$shown_title — $url" }
+    let d = OutlineDraft { size: head.len() }
+    let elements: Vec<OutlineElement> = []
+    for node in rows(field(page, "nodes")) {
+        if d.page_cut { break }
+        if field(node, "text").is_str() {
+            let source = string(node, "text")
+            let count = std.num.min<u64>(5001, number(node, "repeat", 1))
+            for i in 0..count {
+                let words = outline_words(source.replace("{n}", "$i"))
+                if words.is_empty() || words == "-" { continue }
+                outline_add(mut d, outline_clip(words, 2000), "", true, outline_units(words))
+            }
+        } else if field(node, "heading").is_str() {
+            let words = outline_words(string(node, "heading"))
+            if words.is_empty() { continue }
+            let level = std.num.clamp<u64>(number(node, "level", 2), 1, 6)
+            let marks = std.text.repeat("#", level)
+            outline_add(mut d, "$marks ${outline_clip(words, 300)}", "", false, outline_units(words))
+        } else if field(node, "frame").is_str() {
+            let host = string(node, "frame")
+            if host.is_empty() { host = "frame" }
+            outline_add(mut d, "[frame] $host", "", false, 24)
+        } else if identifier(string(node, "role")) {
+            let n = elements.len() + 1
+            let e = OutlineElement {
+                role: string(node, "role"),
+                kind: outline_lower(string(node, "type")),
+                control: string(node, "control"),
+                disabled: flag(node, "disabled"),
+                locked: flag(node, "disabled") || flag(node, "readonly"),
+                focused: if focus == 0 { flag(node, "focused") } else { focus == n }
+            }
+            outline_element(mut d, node, e, n, filled.contains(n))
+            elements.push(e)
+        }
+    }
+    let text = head.clone()
+    if !d.lines.is_empty() {
+        text.push("\n")
+        text.push(std.text.join(d.lines, "\n"))
+    }
+    if d.items == 0 && !d.page_cut { text.push("\n(the page shows nothing yet)") }
+    if d.page_cut || d.text_cut || flag(page, "cut") { text.push("\n$OUTLINE_CUT") }
+    BrowserOutline { text, elements }
+}
+
+test "sign in outline numbers elements in order and folds repeated labels" {
+    let page = json(r#"{"nodes":[{"heading":"Sign in to Acme","level":1},{"text":"Welcome   back."},{"text":"Email"},{"role":"textbox","label":"Email","type":"email","required":true,"placeholder":"you@example.invalid","value":"ops@example.invalid"},{"role":"textbox","label":"Password","type":"password","value":"outline-secret"},{"text":"Password"},{"role":"checkbox","label":"Keep me signed in"},{"text":"Keep me signed in"},{"role":"select","label":"State","value":"CA","options":["AL","CA"]},{"role":"button","label":"Sign in","disabled":true},{"text":"Welcome back."},{"role":"link","label":"Forgot \"password\"?","href":"https://user:pw@form.invalid/reset?token=outline-secret#x"},{"frame":"challenge.invalid"},{"unknown":"a newer node"}]}"#)
+    let view = browser_outline("Acme", "https://form.invalid", page, [], 0)
+    let expected: Vec<str> = [
+        "Acme — https://form.invalid",
+        "# Sign in to Acme",
+        "Welcome back.",
+        "[e1] textbox \"Email\" (email, required) placeholder \"you@example.invalid\" = \"ops@example.invalid\"",
+        "[e2] textbox \"Password\" (password, filled)",
+        "[e3] checkbox \"Keep me signed in\" (unchecked)",
+        "[e4] select \"State\" = \"CA\" options: \"AL\", \"CA\"",
+        "[e5] button \"Sign in\" (disabled)",
+        "Welcome back.",
+        "[e6] link \"Forgot \\\"password\\\"?\" -> https://form.invalid/reset",
+        "[frame] challenge.invalid"
+    ]
+    assert view.text == std.text.join(expected, "\n")
+    assert view.elements.len() == 6 && view.elements[4].disabled
+}
+
+test "long outline is cut with a note and an empty page says so" {
+    let page = json(r#"{"nodes":[{"text":"row {n} of a long table of numbers","repeat":2000}]}"#)
+    let view = browser_outline("", "https://form.invalid", page, [], 0)
+    assert view.text.len() <= OUTLINE_LIMIT && view.text.len() > OUTLINE_LIMIT - 200
+    assert view.text.starts_with("(no title) — https://form.invalid\nrow 0 ")
+    assert view.text.ends_with(OUTLINE_CUT)
+    let empty = browser_outline("New Tab", "about:blank", json(r#"{"nodes":[]}"#), [], 0)
+    assert empty.text == "New Tab — about:blank\n(the page shows nothing yet)"
+    let cut = browser_outline("A", "https://form.invalid", json(r#"{"cut":true,"nodes":[{"text":"x"}]}"#), [], 0)
+    assert cut.text == "A — https://form.invalid\nx\n$OUTLINE_CUT"
+}
+
+test "outline never shows typed or secret field values" {
+    let page = json(r#"{"nodes":[{"role":"textbox","label":"Shown","type":"text","value":"outline-secret"},{"role":"textbox","label":"Card","autocomplete":"CC-number","value":"outline-secret"},{"role":"textbox","label":"Code","autocomplete":"one-time-code"},{"role":"button","label":"Go","value":"outline-secret"}]}"#)
+    let view = browser_outline("A", "https://form.invalid", page, [1], 0)
+    assert !view.text.contains("outline-secret")
+    assert view.text.contains("[e1] textbox \"Shown\" (filled)\n[e2] textbox \"Card\" (filled)\n[e3] textbox \"Code\"\n")
+    assert browser_outline("A", "https://form.invalid", page, [], 0).text.contains("\"Shown\" = \"outline-secret\"")
+    assert outline_address("javascript:alert(1)").is_empty()
+}
+
+test "element references accept the forms a bot writes" {
+    assert outline_ref("e12") == 12 && outline_ref(" 7 ") == 7 && outline_ref("E3") == 3
+    for bad in ["", "e", "e0", "button", "e1x", "-1", "e9999999999"] { assert outline_ref(bad) == 0 }
+}

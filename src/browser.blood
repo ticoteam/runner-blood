@@ -8,11 +8,12 @@ priv struct BrowserWork {
     verb: str
     deadline: u64
     url: str = ""
-    target: str = ""
+    target: u64 = 0
+    has_target: bool = false
+    login: str = ""
     key: str = ""
     submit: bool = false
     has_value: bool = false
-    valid_field: bool = false
     on_site: bool = false
     report: str = ""
     transfer: Flight = Flight {}
@@ -26,12 +27,16 @@ priv struct BrowserPage {
     page: str = "form"
     input: str = ""
     button: str = ""
+    refs: u64 = 0
+    focus: u64 = 0
+    filled: Vec<u64> = []
 }
 
 priv struct BrowserHost {
     enabled: bool
     chrome: bool
     world: runner.services.World
+    outlines: std.json.Value = .Null
     browser: bool = false
     disk: bool = false
     details: bool = false
@@ -49,7 +54,24 @@ priv fn browser_host(config: std.json.Value) -> BrowserHost {
     let opts = field(field(config, "synthetic"), "browser")
     let disk = flag(field(config, "synthetic"), "disk_details")
     BrowserHost { enabled: opts.is_object() || disk, chrome: flag(opts, "chrome"), world: runner.services.empty(),
-                  browser: opts.is_object(), disk }
+                  outlines: field(opts, "pages"), browser: opts.is_object(), disk }
+}
+
+// Configured synthetic nodes replace a page's default content. `control` ties
+// an element to the simulator's one stateful field or button.
+priv fn browser_source(h: BrowserHost, page: str) -> std.json.Value {
+    let custom = field(h.outlines, page)
+    if custom.is_object() { return custom }
+    if page == "form" {
+        return json(r#"{"title":"Form","nodes":[{"role":"textbox","label":"Password","type":"password","control":"field","focused":true},{"role":"button","label":"Submit","control":"button"}]}"#)
+    }
+    json(r#"{"title":"Result","nodes":[{"role":"button","label":"Back","control":"button"}]}"#)
+}
+
+priv fn browser_view(h: BrowserHost, i: u64) -> BrowserOutline {
+    let page = h.pages[i].page.clone()
+    let source = browser_source(h, page)
+    browser_outline(string(source, "title"), "https://${page}.invalid", source, h.pages[i].filled, h.pages[i].focus)
 }
 
 priv fn browser_readiness(h: BrowserHost, ready: std.json.Value) -> std.json.Value {
@@ -84,14 +106,14 @@ priv fn browser_work(row: std.json.Value, now: u64) -> BrowserWork {
         if url == "https://result.invalid" { task.url = "fixture://result" }
     }
     let target = string(args, "ref")
-    if target == "e1" || target == "e2" { task.target = target.clone() }
-    else if !target.is_empty() { task.target = "unknown" }
+    task.has_target = !target.is_empty()
+    task.target = outline_ref(target)
     let key = string(args, "key")
     if key == "Enter" || key == "Tab" || key == "Escape" { task.key = key.clone() }
     task.submit = verb == "type" && flag(args, "submit")
     if verb == "fill" {
         let name = string(args, "field")
-        task.valid_field = name == "username" || name == "password" || name == "code"
+        if name == "username" || name == "password" || name == "code" { task.login = name.clone() }
         for site in rows(field(row, "sites")) {
             if site is .Str(value) { if value == "form.invalid" { task.on_site = true } }
         }
@@ -144,26 +166,52 @@ priv fn browser_run(mut h: BrowserHost, task: BrowserWork, now: u64) -> str {
         }
         h.pages.push(BrowserPage { profile: task.profile.clone(), used: now })
     }
-    let element = ""
-    if task.target == "e1" { element = h.pages[i].input.clone() }
-    if task.target == "e2" { element = h.pages[i].button.clone() }
     if verb == "fill" {
-        if !task.valid_field { return browser_error("bad_request", "Unknown login field.") }
+        if task.login.is_empty() { return browser_error("bad_request", "Unknown login field.") }
         if !task.has_value { return browser_error("no_value", "This account has no such value.") }
         if !task.on_site || h.pages[i].page != "form" {
             return browser_error("not_on_site", "Open the account website before filling.")
         }
-        if task.target.is_empty() {
+    }
+    let action = verb.clone()
+    let element = ""
+    let key = task.key.clone()
+    let target: u64 = 0
+    let typing = verb == "type" || verb == "fill"
+    if typing || verb == "click" {
+        let view = browser_view(h, i)
+        target = task.target
+        if verb == "fill" && !task.has_target {
+            // Without a reference, a login value goes to the focused element.
+            for j in 0..view.elements.len() { if view.elements[j].focused { target = j + 1 } }
+            if target == 0 { return browser_error("no_field", "Click the field first or name its ref.") }
             let snapshot = json(runner.services.browser_action(mut h.world, now, task.profile,
                 "read", "", "", "", false, false))
-            element = string(snapshot, "field")
-            h.pages[i].input = element.clone()
+            h.pages[i].input = string(snapshot, "field")
             h.pages[i].button = string(snapshot, "button")
+        } else if target == 0 || target > h.pages[i].refs || target > view.elements.len() {
+            return browser_error("stale_ref", "Read the page again.")
+        }
+        let part = view.elements[target - 1].clone()
+        if typing {
+            if !outline_text_field(part) || part.locked {
+                return browser_error("no_field", "That element does not take text.")
+            }
+            if task.login == "password" && part.kind != "password" {
+                return browser_error("not_a_password_field", "That is not a password field.")
+            }
+            if part.control == "field" { element = h.pages[i].input.clone() }
+        } else if part.disabled { target = 0 }
+        else if part.control == "button" { element = h.pages[i].button.clone() }
+        // Other elements only take focus. Tab keeps the simulated page alive.
+        if element.is_empty() {
+            action = "press"
+            key = if task.submit { "Enter" } else { "Tab" }
         }
     }
     h.pages[i].used = now
-    let answer = json(runner.services.browser_action(mut h.world, now, task.profile, verb,
-        task.url, element, task.key, task.has_value, task.submit))
+    let answer = json(runner.services.browser_action(mut h.world, now, task.profile, action,
+        task.url, element, key, task.has_value, task.submit))
     if number(answer, "status", 0) != 200 {
         if string(answer, "error") == "stale_element" { return browser_error("stale_ref", "Read the page again.") }
         return browser_error("bad_request", "Unsupported browser action in this fixture.")
@@ -173,19 +221,23 @@ priv fn browser_run(mut h: BrowserHost, task: BrowserWork, now: u64) -> str {
     if verb == "read" {
         h.pages[i].input = string(answer, "field")
         h.pages[i].button = string(answer, "button")
-        let outline = if page == "form" {
-            "Form — https://form.invalid\n[e1] textbox \"Password\"\n[e2] button \"Submit\""
-        } else { "Result — https://result.invalid\n[e2] button \"Back\"" }
-        extra = ",\"text\":${std.json.encode(outline)}"
+        let view = browser_view(h, i)
+        h.pages[i].refs = view.elements.len()
+        extra = ",\"text\":${std.json.encode(view.text)}"
     } else if verb == "open" || verb == "back" || page != h.pages[i].page {
         h.pages[i].input = ""
         h.pages[i].button = ""
+        h.pages[i].refs = 0
+        h.pages[i].focus = 0
+        h.pages[i].filled = []
+    } else if target != 0 {
+        h.pages[i].focus = target
+        if typing && !h.pages[i].filled.contains(target) { h.pages[i].filled.push(target) }
     }
     h.pages[i].page = page.clone()
-    let title = if page == "form" { "Form" } else { "Result" }
-    "{\"ok\":true,\"signed_in\":null,\"title\":\"$title\",\"url\":\"https://${page}.invalid\"$extra}"
+    let title = std.json.encode(string(browser_source(h, page), "title"))
+    "{\"ok\":true,\"signed_in\":null,\"title\":$title,\"url\":\"https://${page}.invalid\"$extra}"
 }
-
 
 priv fn browser_http(mut f: Flight, port: u64, path: str, body: str, key: str, now: u64,
                      mut scratch: std.bytes.Bytes) -> Option<Reply> needs { Local } {
@@ -328,4 +380,22 @@ test "ninth browser profile evicts the least recently used page and idle pages e
     assert h.pages.len() == 1 && h.pages[0].profile == "p9"
     browser_expire(mut h, 900011)
     assert h.pages.is_empty() && runner.services.count(h.world) == 0
+}
+
+test "references follow the last read and redact typed fields until navigation" {
+    let h = browser_host(json(r#"{"synthetic":{"browser":{"chrome":true,"pages":{"form":{"title":"Two","nodes":[{"role":"textbox","label":"User","type":"text","value":"visible"},{"role":"textbox","label":"Password","type":"password","control":"field"},{"role":"button","label":"Submit","control":"button"}]}}}}}"#))
+    let task = BrowserWork { id: "x", profile: "p", deadline: 1000, verb: "open", url: "fixture://form" }
+    assert flag(json(browser_run(mut h, task, 1)), "ok")
+    let act = BrowserWork { id: "x", profile: "p", deadline: 1000, verb: "type", target: 1, has_target: true }
+    assert string(json(browser_run(mut h, act, 2)), "error") == "stale_ref"
+    let read = BrowserWork { id: "x", profile: "p", deadline: 1000, verb: "read" }
+    assert string(json(browser_run(mut h, read, 3)), "text").contains("\"User\" = \"visible\"")
+    assert flag(json(browser_run(mut h, act, 4)), "ok")
+    assert string(json(browser_run(mut h, read, 5)), "text").contains("\"User\" (focused, filled)")
+    act.target = 3
+    assert string(json(browser_run(mut h, act, 6)), "error") == "no_field"
+    act.target = 4
+    assert string(json(browser_run(mut h, act, 7)), "error") == "stale_ref"
+    assert flag(json(browser_run(mut h, task, 8)), "ok")
+    assert h.pages[0].filled.is_empty() && h.pages[0].refs == 0
 }

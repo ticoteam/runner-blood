@@ -22,10 +22,12 @@ def command(name, verb, profile="primary", *, expires=30, sites=("form.invalid",
                 sites=list(sites), profile=profile, where="central", expires_in=expires)
 
 
-def run_peer(hub, chrome, idle_ms, refresh=False):
+def run_peer(hub, chrome, idle_ms, refresh=False, pages=None):
     path = hub.root / "runner.json"
     config = json.loads(path.read_text())
     config.update(synthetic={"browser": {"chrome": chrome}}, idle_exit_ms=idle_ms)
+    if pages:
+        config["synthetic"]["browser"]["pages"] = pages
     if refresh:
         config["synthetic"]["account_offers"] = {"refreshes": {}}
     path.write_text(json.dumps(config))
@@ -134,6 +136,116 @@ def relay(contract):
             require(reports[name][0]["url"] == "https://result.invalid", "missing navigation")
 
 
+def outlines(contract):
+    """Drive configured synthetic pages through real commands. CANARY sits in the
+    page's own secret fields, so only the runner's redaction keeps it off the wire."""
+    form = {"title": "Acme", "nodes": [
+        {"heading": "Sign in to Acme", "level": 1},
+        {"text": "Email"},
+        {"role": "textbox", "label": "Email", "type": "email", "required": True,
+         "placeholder": "you@example.invalid", "value": "ops@example.invalid"},
+        {"role": "textbox", "label": "Password", "type": "password", "value": CANARY, "control": "field"},
+        {"text": "Password"},
+        {"role": "textbox", "label": "Card", "autocomplete": "cc-number", "value": CANARY},
+        {"role": "textbox", "label": "Code", "autocomplete": "one-time-code"},
+        {"role": "select", "label": "State", "value": "S1", "options": [f"S{i}" for i in range(23)]},
+        {"role": "checkbox", "label": "Remember me", "checked": True},
+        {"role": "textbox", "label": "Tenant", "value": "locked", "readonly": True},
+        {"role": "link", "label": "Reset \"it\"",
+         "href": f"https://user:{CANARY}@form.invalid/reset?token={CANARY}#{CANARY}"},
+        {"role": "button", "label": "Continue", "control": "button"},
+        {"frame": "challenge.invalid"},
+    ]}
+    long = {"title": "", "nodes": [{"role": "button", "label": "Back", "control": "button"},
+                                   {"text": "row {n} of a long table of numbers", "repeat": 2000}]}
+    before = [
+        "Acme \u2014 https://form.invalid",
+        "# Sign in to Acme",
+        '[e1] textbox "Email" (email, required) placeholder "you@example.invalid" = "ops@example.invalid"',
+        '[e2] textbox "Password" (password, filled)',
+        '[e3] textbox "Card" (filled)',
+        '[e4] textbox "Code"',
+        '[e5] select "State" = "S1" options: ' + ", ".join(f'"S{i}"' for i in range(20)) + " (+3 more)",
+        '[e6] checkbox "Remember me" (checked)',
+        '[e7] textbox "Tenant" (read-only) = "locked"',
+        '[e8] link "Reset \\"it\\"" -> https://form.invalid/reset',
+        '[e9] button "Continue"',
+        "[frame] challenge.invalid",
+    ]
+    after = list(before)
+    after[2] = '[e1] textbox "Email" (email, required, filled) placeholder "you@example.invalid"'
+    after[3] = '[e2] textbox "Password" (password, focused, filled)'
+    secret = {"value": CANARY}
+    batch = [
+        command("open", "open", url=FORM),
+        command("unread", "click", ref="e9"),
+        command("before", "read"),
+        command("unfocused", "fill", field="password") | secret,
+        command("username", "fill", field="username", ref=" 1 ") | secret,
+        command("wrong_field", "fill", field="password", ref="e1") | secret,
+        command("on_button", "type", ref="e9", text=CANARY),
+        command("locked", "type", ref="e7", text=CANARY),
+        command("zero", "click", ref="e0"),
+        command("beyond", "click", ref="e10"),
+        command("word", "click", ref="button"),
+        command("focus", "click", ref="E2"),
+        command("password", "fill", field="password") | secret,
+        command("after", "read"),
+        command("submit", "click", ref="e9"),
+        command("old", "click", ref="e1"),
+        command("long", "read"),
+        command("return", "click", ref="e1"),
+        command("fresh", "read"),
+        command("close", "close"),
+    ]
+    errors = {"unread": "stale_ref", "unfocused": "no_field", "wrong_field": "not_a_password_field",
+              "on_button": "no_field", "locked": "no_field", "zero": "stale_ref", "beyond": "stale_ref",
+              "word": "stale_ref", "old": "stale_ref"}
+    contract.check("browser_commands", "answer", {"commands": batch})
+    results = serve(batch, {"form": form, "result": long})
+    for name, result in results.items():
+        require(result["ok"] == (name not in errors) and result.get("error") == errors.get(name),
+                "outline outcome " + name)
+    require(results["before"]["text"].split("\n") == before, "numbered outline order")
+    require(results["before"]["title"] == "Acme", "page title")
+    require(results["after"]["text"].split("\n") == after, "typed field redaction")
+    require(results["fresh"]["text"].split("\n") == before, "redaction state after navigation")
+    text = results["long"]["text"]
+    require(29_800 < len(text.encode()) <= 30_000, "outline byte limit")
+    require(text.startswith('(no title) \u2014 https://result.invalid\n[e1] button "Back"\nrow 0 of '), "long outline start")
+    rows = text.split("\n")
+    require(rows[-1] == "\u2026 (the page goes on: scroll, or read again after acting)", "cut note")
+    require(rows[2:-1] == [f"row {i} of a long table of numbers" for i in range(len(rows) - 3)], "whole rows only")
+
+    batch = [command("open", "open", url=FORM), command("read", "read"), command("click", "click", ref="e1")]
+    results = serve(batch, {"form": {"title": "New Tab", "nodes": []}})
+    require(results["read"]["text"] == "New Tab \u2014 https://form.invalid\n(the page shows nothing yet)", "empty page")
+    require(results["click"].get("error") == "stale_ref", "empty page reference")
+
+
+def serve(batch, pages):
+    with fixture() as hub:
+        original = hub.handle
+        polls, reports = [], {}
+
+        def handle(path, data, key):
+            require(CANARY not in json.dumps([path, data, key]), "browser canary reached request")
+            if path == POLL:
+                polls.append(path)
+                return 200, {"commands": batch if len(polls) == 1 else []}
+            if path.startswith("runner-browser-commands/"):
+                name = path.split("/")[1]
+                require(name not in reports, "repeated report")
+                reports[name] = data
+                return 200, {}
+            return original(path, data, key)
+
+        hub.handle = handle
+        run_peer(hub, True, 4000, pages=pages)
+        require(sorted(reports) == sorted(row["id"] for row in batch), "missing outline report")
+        return reports
+
+
 def gates(contract, chrome, readiness, refuse=False):
     with fixture() as hub:
         original = hub.handle
@@ -204,7 +316,8 @@ def gates(contract, chrome, readiness, refuse=False):
 if __name__ == "__main__":
     reference = Contract(Path(sys.argv[2]).resolve())
     relay(reference)
+    outlines(reference)
     gates(reference, False, True)
     gates(reference, True, False)
     gates(reference, True, True, refuse=True)
-    print("Synthetic browser peer, profile order, deadlines, report retry and readiness gates passed.")
+    print("Synthetic browser peer, profile order, deadlines, page outlines, report retry and readiness gates passed.")

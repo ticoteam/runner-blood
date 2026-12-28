@@ -10,8 +10,10 @@ priv struct Endpoint {
 
 @derive(std.Json)
 priv struct Tool {
-    service: str
+    service: str = ""
     env: str = ""
+    // The server's own address when the run reaches it through a relay.
+    upstream: str = ""
     mcp: Endpoint
 }
 
@@ -47,6 +49,26 @@ priv fn lower(name: str) -> str {
     bytes.to_str() ?? ""
 }
 
+// Harness tool names admit lowercase letters, digits and underscores. Each
+// other character becomes one underscore, including a multibyte character.
+priv fn server_label(service: str) -> str {
+    let name = std.bytes.Bytes.new()
+    let source = lower(service.trim())
+    for i in 0..source.len() {
+        let c = source.byte(i)
+        if c >= 128 && c < 192 { continue }
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { name.push_byte(c) } else { name.push_byte(95) }
+    }
+    if name.len() == 0 { return "mcp" }
+    name.to_str() ?? "mcp"
+}
+
+priv fn transport_kind(raw: str) -> str {
+    let kind = lower(raw.trim())
+    if kind.is_empty() { return "http" }
+    kind
+}
+
 priv fn allowed_url(url: str) -> bool {
     // The in-memory server registry has a single synthetic name and localhost.
     if url.len() > 500 || url.contains("@") || url.contains("#") || url.contains("?") || url.contains("..") { return false }
@@ -64,7 +86,7 @@ priv fn configured(t: Tool, runtime: str, variables: Vec<str>, name: str) -> Opt
 
 priv fn format_server(t: Tool, runtime: str, variables: Vec<str>, name: str, marker: str) -> Option<str> {
     if !allowed_url(t.mcp.url) || t.mcp.headers.len() > 10 { return .None }
-    let kind = lower(t.mcp.transport)
+    let kind = transport_kind(t.mcp.transport)
     if kind != "http" && kind != "sse" { return .None }
     if runtime != "claude" && runtime != "codex" && runtime != "pi" && runtime != "antigravity" { return .None }
     if kind == "sse" && (runtime == "pi" || runtime == "codex") { return .None }
@@ -73,28 +95,43 @@ priv fn format_server(t: Tool, runtime: str, variables: Vec<str>, name: str, mar
     placeholder.push(env)
     placeholder.push("}")
     let auth = ""
+    let headers: Map<str, str> = []
     let static_headers: Map<str, str> = []
     let env_headers: Map<str, str> = []
     let acp: Vec<str> = []
     let names: Set<str> = []
-    for key in t.mcp.headers.keys_view() {
+    let schemes: Vec<str> = ["Bearer ", "Basic ", "Token "]
+    for raw_name in t.mcp.headers.keys_view() {
+        let key = raw_name.trim()
         let header = lower(key)
         if !safe_identifier(key) || key.contains("_") || !names.insert(header.clone()) { return .None }
         if header == "host" || header == "connection" || header == "transfer-encoding" || header == "content-length" { return .None }
-        let value = t.mcp.headers.lookup(key) ?? ""
-        if value.is_empty() || value.len() > 500 || value.contains("\n") || value.contains("\r") { return .None }
-        if value == placeholder || value == "Bearer $placeholder" {
+        let raw = t.mcp.headers.lookup(raw_name) ?? ""
+        if raw.len() > 500 || raw.contains("\n") || raw.contains("\r") { return .None }
+        let value = raw.trim()
+        if value.is_empty() { return .None }
+        let scheme = ""
+        let substituted = value == placeholder
+        for word in schemes {
+            if value == "$word$placeholder" {
+                scheme = word.clone()
+                substituted = true
+            }
+        }
+        if substituted {
             if !variable(env) || !variables.contains(env) { return .None }
-            if header == "authorization" && value == "Bearer $placeholder" { auth = env.clone() }
-            else if value == placeholder { env_headers.insert(key.clone(), env.clone()) }
-            else { static_headers.insert(key.clone(), "Bearer $marker") }
-            let replaced = value.replace(placeholder, marker)
-            acp.push("{\"name\":\"$key\",\"value\":\"$replaced\"}")
+            // Codex reads these two forms from its environment. It has no
+            // field for another scheme, so that one carries the marker.
+            if header == "authorization" && scheme == "Bearer " { auth = env.clone() }
+            else if scheme.is_empty() { env_headers.insert(key.clone(), env.clone()) }
+            else { static_headers.insert(key.clone(), "$scheme$marker") }
+            acp.push("{\"name\":\"$key\",\"value\":\"$scheme$marker\"}")
         } else {
             if value != "synthetic" && value != "application/json" { return .None }
             static_headers.insert(key.clone(), value.clone())
             acp.push("{\"name\":\"$key\",\"value\":\"$value\"}")
         }
+        headers.insert(key.clone(), value.clone())
     }
     let url = std.json.encode(t.mcp.url)
     let config = "{\"url\":$url"
@@ -114,8 +151,8 @@ priv fn format_server(t: Tool, runtime: str, variables: Vec<str>, name: str, mar
     } else {
         if runtime == "pi" { config.push(",\"exposure\":\"deferred\"") }
         else { config.push(",\"type\":\"$kind\"") }
-        if !t.mcp.headers.is_empty() {
-            let text = std.json.encode(t.mcp.headers)
+        if !headers.is_empty() {
+            let text = std.json.encode(headers)
             config.push(",\"headers\":$text")
         }
     }
@@ -137,11 +174,11 @@ priv fn render_servers(e: Event, markers: Map<str,str>) -> str {
     let tools = e.tools.clone()
     for t in e.granted { tools.push(t.clone()) }
     for t in tools {
-        if !safe_identifier(t.service) {
+        if t.service.len() > 64 {
             refused += 1
             continue
         }
-        let base = lower(t.service).replace("-", "_")
+        let base = server_label(t.service)
         let name = base.clone()
         let suffix: u64 = 2
         while used.contains(name) {
@@ -154,7 +191,9 @@ priv fn render_servers(e: Event, markers: Map<str,str>) -> str {
             refused += 1
             continue
         }
-        let url = t.mcp.url.clone()
+        // One connection is the server's own address and its variable. A
+        // relayed grant of a declared server is therefore that server.
+        let url = if t.upstream.is_empty() { t.mcp.url.clone() } else { t.upstream.clone() }
         let env = t.env.clone()
         if !seen.insert("$url $env") { continue }
         let _ = used.insert(name.clone())
@@ -175,15 +214,118 @@ priv struct LaunchGrant {
     url: str
     transport: str = "http"
     headers: Map<str,str> = []
+    proxied: bool = false
+    upstream: str = ""
+}
+
+// A variable whose value stays with the hub. `url` is the tool's relay and
+// `base` the vendor address that relay stands for.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LaunchProxy {
+    env: str
+    url: str
+    base: str = ""
 }
 
 // A child sees only inert fixture addresses. No server discovery, operator
 // configuration, arbitrary URL suffixes, process commands or external grants.
-priv fn fixture_endpoint(tool: Tool) -> bool {
+priv fn fixture_address(url: str) -> bool {
     let addresses: Vec<str> = ["https://fixture.invalid/mcp", "https://fixture.invalid/tools",
                      "https://fixture.invalid/docs", "https://fixture.invalid/extra",
                      "https://fixture.invalid/sse"]
-    addresses.contains(tool.mcp.url)
+    addresses.contains(url)
+}
+
+// Keep a grant's relay path and replace the hub's published origin with the
+// one inert origin this fixture uses. Neither name resolves.
+priv fn relay_address(url: str) -> Option<str> {
+    let parts = url.split("/api/v2/tool-proxy/")
+    if parts.len() != 2 { return .None }
+    if parts[0] != "https://tico.invalid" && parts[0] != "https://fixture.invalid" { return .None }
+    let path = parts[1].split("/")
+    if path.len() != 2 || !safe_identifier(path[0]) { return .None }
+    let leaf = path[1].clone()
+    if !fixture_address("https://fixture.invalid/$leaf") { return .None }
+    .Some("https://fixture.invalid/api/v2/tool-proxy/${parts[1]}")
+}
+
+priv fn through_proxy(url: str, proxy: LaunchProxy) -> Option<str> {
+    let base = proxy.base.clone()
+    while base.ends_with("/") { base = base[..base.len()-1].clone() }
+    if base.is_empty() || !url.starts_with(base) { return .None }
+    let rest = url[base.len()..].clone()
+    // A longer host or path segment that shares the prefix is elsewhere.
+    if !rest.is_empty() && !rest.starts_with("/") && !rest.starts_with("?") { return .None }
+    while rest.starts_with("/") { rest = rest[1..].clone() }
+    let root = proxy.url.clone()
+    while root.ends_with("/") { root = root[..root.len()-1].clone() }
+    .Some("$root/$rest")
+}
+
+// Only a header that carries the variable sends a declaration to the relay.
+priv fn launch_route(tool: Tool, proxies: Vec<LaunchProxy>) -> Option<str> {
+    let env = tool.env.clone()
+    let placeholder = r"${"
+    placeholder.push(env)
+    placeholder.push("}")
+    let used = false
+    for key in tool.mcp.headers.keys_view() {
+        let value = tool.mcp.headers.lookup(key) ?? ""
+        if value.contains(placeholder) { used = true }
+    }
+    if used {
+        for proxy in proxies {
+            if proxy.env != tool.env { continue }
+            let .Some(url) = through_proxy(tool.mcp.url, proxy) else { return .None }
+            return relay_address(url)
+        }
+    }
+    .Some(tool.mcp.url.clone())
+}
+
+// An explicit null means the default for an optional field. A null address or
+// an unknown property still reaches the strict decoder and is refused.
+priv fn present(row: std.json.Value) -> std.json.Value {
+    if row is .Object { keys, values } {
+        let optional: Vec<str> = ["service", "env", "tool", "transport", "headers", "proxied", "upstream", "base"]
+        let out = std.json.object()
+        for i in 0..keys.len() {
+            if values[i].is_null() && optional.contains(keys[i]) { continue }
+            if keys[i] == "mcp" { out.push(keys[i], present(values[i])) }
+            else { out.push(keys[i], values[i]) }
+        }
+        return out.finish()
+    }
+    row.clone()
+}
+
+// Disabled operator entries hold their names in Codex's table. A bot server
+// never merges into one, nor into another `bot_` name.
+priv fn codex_tables(servers: std.json.Value, stubs: Vec<str>) -> std.json.Value {
+    let out = std.json.object()
+    let used: Set<str> = []
+    let disabled = std.json.Value.parse(r#"{"enabled":false}"#) ?? .Null
+    for stub in stubs {
+        if stub == "tico" || !safe_identifier(stub) || !used.insert(stub.clone()) { continue }
+        out.push(stub, disabled)
+    }
+    if servers is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys[i].clone()
+            let key = name.clone()
+            if key == "tico" || used.contains(key) { key = "bot_$name" }
+            let n: u64 = 1
+            while used.contains(key) {
+                n += 1
+                key = "bot_$name"
+                key.push("_$n")
+            }
+            let _ = used.insert(key.clone())
+            out.push(key, values[i])
+        }
+    }
+    out.finish()
 }
 
 pub fn launch_servers(runtime: str, opts: std.json.Value, grants: Vec<str>, supported: Vec<str>) -> str {
@@ -200,31 +342,93 @@ pub fn launch_servers(runtime: str, opts: std.json.Value, grants: Vec<str>, supp
         selection.variables.push(parts[0].clone())
         markers.insert(parts[0].clone(), "synthetic-$rev")
     }
+    let proxies: Vec<LaunchProxy> = []
+    if (opts.get("proxied_tools") ?? .Null) is .List(items) {
+        if items.len() > 32 { return "" }
+        for i in 0..items.len() {
+            // An unreadable relay row could otherwise send a declaration
+            // straight to the vendor with a stand-in value.
+            let proxy = std.json.decode<LaunchProxy>(present(items[i]).encode()) catch { _ => return "" }
+            proxies.push(move proxy)
+        }
+    }
     // A malformed entry cannot hide a later supported grant at the same URL.
     if (opts.get("tools") ?? .Null) is .List(tools) {
         if tools.len() > 32 { return "" }
         for i in 0..tools.len() {
-            let entry = std.json.decode<Tool>(tools[i].encode()) catch { _ => continue }
-            if !entry.env.is_empty() && !markers.contains(entry.env) { continue }
-            if fixture_endpoint(entry) && supported.contains(lower(entry.mcp.transport)) { selection.tools.push(move entry) }
+            let entry = std.json.decode<Tool>(present(tools[i]).encode()) catch { _ => continue }
+            let env = entry.env.trim()
+            if !env.is_empty() && !markers.contains(env) { continue }
+            let address = entry.mcp.url.trim()
+            let kind = transport_kind(entry.mcp.transport)
+            if !fixture_address(address) || !supported.contains(kind) { continue }
+            let projected = Tool { service: entry.service.trim(), env: env.clone(), upstream: address.clone(),
+                mcp: Endpoint { url: address.clone(), transport: kind.clone(), headers: entry.mcp.headers.clone() } }
+            let .Some(url) = launch_route(projected, proxies) else { continue }
+            projected.mcp.url = url
+            selection.tools.push(move projected)
         }
     }
     if (opts.get("mcp_servers") ?? .Null) is .List(items) {
         if items.len() > 32 { return "" }
         for i in 0..items.len() {
-            let entry = std.json.decode<LaunchGrant>(items[i].encode()) catch { _ => continue }
-            if !markers.contains(entry.env) { continue }
-            let projected = Tool { service: entry.name.clone(), env: entry.env.clone(),
-                mcp: Endpoint { url: entry.url.clone(), transport: entry.transport.clone(), headers: entry.headers.clone() } }
-            if fixture_endpoint(projected) && supported.contains(lower(projected.mcp.transport)) {
-                selection.granted.push(move projected)
-            }
+            let entry = std.json.decode<LaunchGrant>(present(items[i]).encode()) catch { _ => continue }
+            let service = entry.name.trim()
+            if service.is_empty() || !markers.contains(entry.env) { continue }
+            let kind = transport_kind(entry.transport)
+            if !supported.contains(kind) { continue }
+            if !entry.upstream.is_empty() && !fixture_address(entry.upstream) { continue }
+            let url = entry.url.trim()
+            if entry.proxied {
+                let .Some(relayed) = relay_address(url) else { continue }
+                url = relayed
+            } else if !fixture_address(url) { continue }
+            let projected = Tool { service: service.clone(), env: entry.env.clone(), upstream: entry.upstream.clone(),
+                mcp: Endpoint { url: url.clone(), transport: kind.clone(), headers: entry.headers.clone() } }
+            selection.granted.push(move projected)
         }
     }
     let result = std.json.Value.parse(render_servers(selection, markers)) ?? .Null
     let servers = result.get("servers") ?? .Null
+    if runtime == "codex" {
+        let stubs: Vec<str> = []
+        if (opts.get("codex_stubs") ?? .Null) is .List(items) {
+            if items.len() > 32 { return "" }
+            for i in 0..items.len() {
+                if items[i] is .Str(name) { stubs.push(name.clone()) }
+            }
+        }
+        servers = codex_tables(servers, stubs)
+    }
     if servers.len() == 0 { return "" }
     let encoded = servers.encode()
     if encoded.len() > 32768 { return "" }
     encoded
+}
+
+test "a relay keeps the server path and refuses a shared prefix or an unknown origin" {
+    let row = LaunchProxy { env: "FIXTURE_A", url: "https://fixture.invalid/api/v2/tool-proxy/linear/", base: "https://fixture.invalid/" }
+    assert through_proxy("https://fixture.invalid/mcp", row) == .Some("https://fixture.invalid/api/v2/tool-proxy/linear/mcp")
+    assert through_proxy("https://fixture.invalid.other/mcp", row) is .None
+    row.base = ""
+    assert through_proxy("https://fixture.invalid/mcp", row) is .None
+    assert relay_address("https://tico.invalid/api/v2/tool-proxy/docs/mcp") == .Some("https://fixture.invalid/api/v2/tool-proxy/docs/mcp")
+    for url in ["https://outside.invalid/api/v2/tool-proxy/docs/mcp", "https://tico.invalid/docs/mcp",
+        "https://tico.invalid/api/v2/tool-proxy/../mcp", "https://tico.invalid/api/v2/tool-proxy/docs/other"] {
+        assert relay_address(url) is .None
+    }
+}
+
+test "server names replace each unsafe character and Codex never writes over a table" {
+    assert server_label(" Google-Drive ") == "google_drive"
+    assert server_label("acme.docs") == "acme_docs"
+    assert server_label("café") == "caf_"
+    assert server_label("") == "mcp"
+    let servers = std.json.Value.parse(r#"{"linear":{"url":"a"},"new":{"url":"b"},"tico":{"url":"c"}}"#) ?? .Null
+    let merged = codex_tables(servers, ["linear", "bot_linear", "tico"])
+    assert merged.len() == 5
+    for name in ["linear", "bot_linear", "bot_linear_2", "new", "bot_tico"] { assert merged.get(name).is_some() }
+    let entry = merged.get("bot_linear_2") ?? .Null
+    assert (entry.get("url") ?? .Null).as_str() == .Some("a")
+    assert merged.get("tico") is .None
 }

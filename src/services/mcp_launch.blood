@@ -30,3 +30,14 @@ test "launch accepts only a generated grant and the isolated fixture endpoint" {
     let discarded = json(r#"{"fixture_mcp":{"tools":[{"service":"read","mcp":{"url":"https://fixture.invalid/unlisted"}}]}}"#)
     assert launch_mcp(discarded, "claude-code").is_empty()
 }
+
+test "a Codex stub does not reach another harness and an unreadable relay row passes nothing" {
+    let one = json(r#"{"fixture_grants":[{"env":"FIXTURE_OPS","source":"synthetic","revision":7}],"fixture_mcp":{"codex_stubs":["read"],"tools":[{"service":"read","env":"FIXTURE_OPS","mcp":{"url":"https://fixture.invalid/mcp","transport":null,"headers":{"Authorization":"Bearer ${FIXTURE_OPS}"}}}]}}"#)
+    let codex = json(launch_mcp(one, "codex"))
+    assert field(field(codex, "read"), "enabled").as_bool() == .Some(false)
+    assert string(field(codex, "bot_read"), "bearer_token_env_var") == "FIXTURE_OPS"
+    let pi = json(launch_mcp(one, "pi"))
+    assert pi.len() == 1 && !field(pi, "read").is_null()
+    let options = command_row(field(one, "fixture_mcp"), "proxied_tools", json(r#"[{"env":"FIXTURE_OPS"}]"#))
+    assert launch_mcp(command_row(one, "fixture_mcp", options), "codex").is_empty()
+}
