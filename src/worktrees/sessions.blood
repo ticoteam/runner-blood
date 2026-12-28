@@ -32,6 +32,10 @@ priv fn session_target(base: str, key: str, link: Link) -> bool
     }
     let saved = entry_exists(parked)?
     let active = entry_exists(lane)?
+    if link.reclaim_intent && !active && !saved {
+        reclaimed_session(base, key, link)?
+        return false
+    }
     if active == saved { fail Refusal { detail: "ambiguous session location" } }
     if saved { parking_matches(parked, link)? }
     let path = if saved { parked.clone() } else { lane.clone() }

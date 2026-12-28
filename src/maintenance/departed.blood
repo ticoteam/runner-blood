@@ -21,6 +21,12 @@ priv fn protected_path(spec: std.json.Value, path: str) -> bool {
     scratch_contains(path, held) || scratch_contains(path, recent_observation(spec, "arriving_held", held))
 }
 
+priv fn free_session_path(spec: std.json.Value, row: runner.worktrees.Departed) -> bool {
+    let key = row.name.replace("/", "__")
+    !protected_path(spec, row.path) && !protected_path(spec, "repos/$key") &&
+        !protected_path(spec, "retired/${row.task}/$key")
+}
+
 priv fn departed_sweep(spec: std.json.Value, initial: std.json.Value, latest: std.json.Value) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let owners = field(spec, "repositories")
@@ -58,11 +64,13 @@ priv fn departed_sweep(spec: std.json.Value, initial: std.json.Value, latest: st
     let count: u64 = 0
     for row in plan {
         if flag(spec, "review_only") || parked.len() + reclaimed.len() >= enough { break }
-        let key = row.name.replace("/", "__")
-        if still_assigned(latest, owners, row.bot, row.name) || protected_path(spec, row.path) ||
-            protected_path(spec, "repos/$key") { continue }
+        if still_assigned(latest, owners, row.bot, row.name) || !free_session_path(spec, row) { continue }
         if !runner.worktrees.park_departed(row, now) { continue }
-        parked.push(row.path.clone())
+        let released = if flag(spec, "reclaim") { runner.worktrees.reclaim_parked(row.name, row.task) } else { 0u64 }
+        if released > 0 {
+            freed += released
+            reclaimed.push(row.path.clone())
+        } else { parked.push(row.path.clone()) }
         count += 1
         if count == 10 { batches.push(count); count = 0 }
     }

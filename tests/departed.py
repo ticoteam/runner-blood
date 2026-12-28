@@ -1,4 +1,6 @@
 """Disposable Git sessions only. Parked directories still occupy the same disk."""
+from contextlib import contextmanager
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -15,26 +17,55 @@ REPOS = {bot: f"fixture/{bot}" for bot in ("ops", "qa", "here", "back")}
 ASSIGNED = ["here", "back"]
 
 
+@contextmanager
+def disposable():
+    with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as directory, socket.socket() as listener:
+        root = Path(directory)
+        (root / ".synthetic").touch()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        yield root, listener
+        assert not select.select([listener], [], [], 0)[0], "restore contacted the hub"
+
+
+def open_session(root, bot, task):
+    row = invoke(root, "session", task, name=REPOS[bot])
+    assert row["session"] and row["checkout_state"] == "ready"
+    assert row["path"] == f"tasks/{task}/fixture__{bot}"
+    return row["path"]
+
+
+def age_session(root, relative, stamp, *, recent=None):
+    tree = root / relative
+    # Resolve from the real Git registration. Concurrent lanes for a
+    # repository need not have its basename as their admin directory.
+    admin = Path(git(tree, "rev-parse", "--absolute-git-dir")).resolve(strict=True)
+    assert admin.parent == (root / "repos" / tree.name / ".git/worktrees").resolve(strict=True)
+    for name, path in (("root", tree), ("index", admin / "index"), ("log", admin / "logs/HEAD")):
+        assert not path.is_symlink()
+        if name != recent:
+            os.utime(path, (stamp, stamp), follow_symlinks=False)
+    return admin
+
+
+def sweep_sessions(root, listener, **fields):
+    spec = dict(repositories=REPOS)
+    spec.update(fields)
+    config = dict(runner_id="test", token="synthetic", synthetic=dict(departed=spec),
+                  url=f"http://127.0.0.1:{listener.getsockname()[1]}")
+    (root / "runner.json").write_text(json.dumps(config))
+    proc = subprocess.run([RUNNER, "maintenance", "departed"], cwd=root, env=ENV,
+                          timeout=90, capture_output=True, check=True)
+    assert not select.select([listener], [], [], 0)[0], "cleanup contacted the hub"
+    return json.loads(proc.stdout)
+
+
 def exercise(root, listener):
     for repo in REPOS.values():
         invoke(root, "sync", name=repo)
 
-    def session(bot, task):
-        row = invoke(root, "session", task, name=REPOS[bot])
-        assert row["session"] and row["checkout_state"] == "ready"
-        assert row["path"] == f"tasks/{task}/fixture__{bot}"
-        return row["path"]
-
-    def age(relative, stamp, *, recent=None):
-        tree = root / relative
-        # Resolve from the real Git registration. Concurrent lanes for a
-        # repository need not have its basename as their admin directory.
-        admin = Path(git(tree, "rev-parse", "--absolute-git-dir")).resolve(strict=True)
-        assert admin.parent == (root / "repos" / tree.name / ".git/worktrees").resolve(strict=True)
-        for name, path in (("root", tree), ("index", admin / "index"), ("log", admin / "logs/HEAD")):
-            assert not path.is_symlink()
-            if name != recent:
-                os.utime(path, (stamp, stamp), follow_symlinks=False)
+    session = partial(open_session, root)
+    age = partial(age_session, root)
 
     # Both populations span a ten-item batch but fit the local 30-lane cap.
     ops = [session("ops", f"ops{i:02}") for i in range(12)]
@@ -76,15 +107,7 @@ def exercise(root, listener):
             assert (root / "retired" / task / repo / ".git").is_file(), path
 
     def sweep(**fields):
-        spec = dict(repositories=REPOS)
-        spec.update(fields)
-        config = dict(runner_id="test", token="synthetic", synthetic=dict(departed=spec),
-                      url=f"http://127.0.0.1:{listener.getsockname()[1]}")
-        (root / "runner.json").write_text(json.dumps(config))
-        proc = subprocess.run([RUNNER, "maintenance", "departed"], cwd=root, env=ENV,
-                              timeout=90, capture_output=True, check=True)
-        assert not select.select([listener], [], [], 0)[0], "cleanup contacted the hub"
-        result = json.loads(proc.stdout)
+        result = sweep_sessions(root, listener, **fields)
         assert result["freed_bytes"] == 0
         return result
 
@@ -139,9 +162,6 @@ def exercise(root, listener):
           "Git draft recovery, no hub connections, freed_bytes 0", flush=True)
 
 
-with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as directory, socket.socket() as listener:
-    root = Path(directory)
-    (root / ".synthetic").touch()
-    listener.bind(("127.0.0.1", 0))
-    listener.listen()
-    exercise(root, listener)
+if __name__ == "__main__":
+    with disposable() as workspace:
+        exercise(*workspace)

@@ -70,9 +70,13 @@ priv fn scan_group(mut table: GroupTable, id: str, file: str, link: Link)
     if path == lane && std.sys.Fs.lstat("tasks/$id")?.kind != .Dir {
         fail Refusal { detail: "unsafe group recovery path" }
     }
-    linked(base, path)?
-    if git(path, ["symbolic-ref", "--short", "HEAD"])? != link.branch {
-        fail Refusal { detail: "checkout group branch changed" }
+    if link.reclaim_intent && path == lane && !entry_exists(path)? {
+        reclaimed_session(base, key, link)?
+    } else {
+        linked(base, path)?
+        if git(path, ["symbolic-ref", "--short", "HEAD"])? != link.branch {
+            fail Refusal { detail: "checkout group branch changed" }
+        }
     }
     if table.ids.lookup(lane) is .Some(expected) {
         if expected != link.group { fail Refusal { detail: "checkout group changed" } }

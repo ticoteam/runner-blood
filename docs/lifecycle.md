@@ -179,3 +179,15 @@ Codex exercises this runner's early allocation path. The cases use the real
 1.5 second grace and disposable checkouts. A long synchronous Git operation
 that has already begun can still delay the return. The lane tests do not
 bound its duration.
+
+### Returning the reservation during a synchronous Git operation
+
+At [55c045d](https://github.com/ticoteam/runner-blood/actions/runs/52338198164/job/161874382964)
+a one-shot timer on the shared HTTP transport returned the reservation even
+while a real checkout was blocked. The hosted test patched an isolated copy
+to insert a gate immediately before Git added the worktree. The fast control
+started once without a wait request. The slow case returned the reservation
+after 1,502.12 ms from claim, then started and completed once after a grant.
+The refusal arrived on a wait sent at 1,502.15 ms, with zero starts and one
+completion. This resolves the return-delay gap above for this operation.
+Other local work can still wait behind synchronous Git.

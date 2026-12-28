@@ -26,6 +26,7 @@ priv struct Link {
     session: bool = false
     session_wip: str = ""
     parking_owner: str = ""
+    reclaim_intent: bool = false
     draft_pending: str = ""
     draft_release: str = ""
     tracked: str = ""
@@ -252,6 +253,12 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
             }
             relocate(base, retired, path)?
         } else {
+            if link.reclaim_intent && !entry_exists(path)? {
+                reclaimed_session(base, key, link)?
+                if action == "cleanup" { return std.json.encode(link) }
+                let root = std.sys.Fs.resolve(".")?
+                let _ = git(base, ["worktree", "add", "--quiet", "$root/$path", link.branch.clone()])?
+            }
             verify(base, path, mut link)?
             if link.head != saved { fail Refusal { detail: "moved checkout changed" } }
             replaced = link.parking_owner.is_empty() || lane_owner(path)? != link.parking_owner
@@ -259,6 +266,7 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
         link.state = "present"
         link.evicted = false
         link.parking_owner = ""
+        link.reclaim_intent = false
     }
     if link.checkout_state == "initializing" && action == "add" && !entry_exists(path)? {
         let root = std.sys.Fs.resolve(".")?
