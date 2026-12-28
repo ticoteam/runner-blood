@@ -239,8 +239,14 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             t.fallback_reason = ""
         }
         if t.voice.call.is_empty() {
-            settle_login(mut harnesses.holds, harnesses.profiles, t, windows, std.time.wall_ns().to_u64())
-            if t.admitted && !routed_account(t.attempt) && (!burst_turn(t.attempt) || runner.worktrees.burst_ready(string(t.attempt, "burst_repository"))) && retry_provider(db, mut pool, mut t, now)? { return true }
+            if !t.reap.started {
+                settle_login(mut harnesses.holds, harnesses.profiles, t, windows, std.time.wall_ns().to_u64())
+                if t.admitted && !routed_account(t.attempt) && (!burst_turn(t.attempt) || runner.worktrees.burst_ready(string(t.attempt, "burst_repository"))) && retry_provider(db, mut pool, mut t, now)? { return true }
+            }
+            if !await_reap(db, mut pool, mut t, now)? {
+                if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
+                return worked
+            }
             save_cost(db, t)?
             park_child(mut pool, mut t, now)
         } else { close_child(mut t) }
@@ -373,7 +379,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     defer disconnect(mut feed)
     let options = field(field(config, "synthetic"), "account_offers")
     let team_origin = if flag(field(config, "synthetic"), "team_tool") { string(config, "url") } else { "" }
-    let pool = Pool { team_origin, turn_homes: flag(options, "turn_homes"),
+    let pool = Pool { team_origin, reap_probe: string(field(config, "synthetic"), "codex_reap"), turn_homes: flag(options, "turn_homes"),
         defer_acp: flag(field(config, "synthetic"), "defer_acp_permissions") }
     let goal_counts: Map<str, u64> = []
     defer close_pool(mut pool)
@@ -463,7 +469,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             jobs_tick(mut jobs, port, .Null, at / 1000, bridge.closing || stop_at != 0 || !restart.since.is_empty())
             job_poll_at = at + 250000
         }
-        if !active.is_empty() || !pool.wakes.is_empty() || !browsers.queue.is_empty() || account_busy(accounts) || harness_busy(harnesses) || !jobs.active.is_empty() || jobs.rewrites.busy || !jobs.after.is_empty() { idle_since = at }
+        finish_reaps(mut pool, at / 1000)
+        if !active.is_empty() || !pool.reaping.is_empty() || !pool.wakes.is_empty() || !browsers.queue.is_empty() || account_busy(accounts) || harness_busy(harnesses) || !jobs.active.is_empty() || jobs.rewrites.busy || !jobs.after.is_empty() { idle_since = at }
         if !recovering.is_empty() {
             replay_output(db, port, mut recovering, mut scratch)?
         }

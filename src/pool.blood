@@ -13,6 +13,8 @@ priv struct ParkedChild {
 }
 
 priv struct Pool {
+    reap_probe: str = ""
+    reaping: Vec<Reaping> = []
     defer_acp: bool = false
     team_origin: str = ""
     turn_homes: bool = false
@@ -76,6 +78,8 @@ priv fn close_pool(mut pool: Pool) needs { Local, std.sys.Fs, std.sys.Clock } {
         }
     }
     for saved in mut pool.children { let _ = Local.reap(saved.child) }
+    for job in pool.reaping { let _ = Local.reap(job.child) }
+    pool.reaping.clear()
     for slot in pool.homes { retire_home(slot) }
     for wake in mut pool.wakes { abandon(mut wake.watch.flight) }
     pool.wakes.clear()

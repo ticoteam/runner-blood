@@ -1,0 +1,56 @@
+namespace runner.providers
+
+// Reaching the reporting deadline does not release the child. A later
+// successful reap still belongs to the owner of the process handle.
+pub struct ReapWatch {
+    pub started: bool = false
+    pub observed: bool = false
+    pub settled: bool = false
+    pub deadline_ms: u64 = 0
+}
+
+pub fn observe_reap(mut watch: ReapWatch, now_ms: u64, status: i32) -> str {
+    if !watch.started {
+        watch.started = true
+        watch.deadline_ms = now_ms + 6000
+    }
+    if status == 1 {
+        watch.observed = true
+        watch.settled = true
+        return ""
+    }
+    if watch.observed { return "" }
+    if status == 0 && now_ms < watch.deadline_ms { return "waiting" }
+    watch.observed = true
+    if status != 0 {
+        return r#"{"kind":"diagnostic","text":"Codex process cleanup incomplete. Could not reap the Codex app-server."}"#
+    }
+    r#"{"kind":"diagnostic","text":"Codex process cleanup incomplete. Timed out waiting for the Codex app-server to be reaped."}"#
+}
+
+test "a pending reap times out at six seconds and remains owned" {
+    let watch = ReapWatch {}
+    assert observe_reap(mut watch, 1000, 0) == "waiting"
+    assert observe_reap(mut watch, 6999, 0) == "waiting"
+    let report = observe_reap(mut watch, 7000, 0)
+    assert report.contains("Timed out") && !report.contains("leftover_processes")
+    assert watch.observed && !watch.settled
+    assert observe_reap(mut watch, 7100, -1) == ""
+    assert observe_reap(mut watch, 9000, 1) == "" && watch.settled
+}
+
+test "a failed wait cannot give a leftover count" {
+    let watch = ReapWatch {}
+    let report = observe_reap(mut watch, 1000, -1)
+    assert report.contains("Could not reap") && !report.contains("leftover_processes")
+    assert watch.observed && !watch.settled
+    assert observe_reap(mut watch, 7000, 0) == ""
+    assert observe_reap(mut watch, 8000, 1) == "" && watch.settled
+}
+
+test "a successful reap at the deadline wins" {
+    let watch = ReapWatch {}
+    assert observe_reap(mut watch, 1000, 0) == "waiting"
+    assert observe_reap(mut watch, 7000, 1) == ""
+    assert watch.observed && watch.settled
+}
