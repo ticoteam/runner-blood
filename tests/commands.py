@@ -112,6 +112,32 @@ def hub_commands(binary):
                 dict(full_name="team/demo", state="cloning", last_fetch=None, size_mb=0)])
 
 
+def doctor_harnesses(obj, fixture):
+    options = {"claude-code": {"source": "tools", "pin": "2.1.299", "latest": "2.1.300"}}
+    cli = dict(bot="demo", config=dict(runtime="claude"))
+    probe = dict(installed=True, authenticated="rejected", version="2.1.299", goals=True)
+    fixture(assignments=[dict(cli, probe=probe)], harnesses=options, accounts={}, installed={})
+    report = obj("doctor", expected=1)["readiness"]
+    assert report["runtimes"]["claude"]["authenticated"] == "rejected"
+    assert set(report["harnesses"]) == {"claude-code", "codex", "antigravity", "pi"}
+    assert report["harnesses"]["claude-code"] == dict(
+        name="Claude Code", runtime="claude", installed=True, version="2.1.299", managed=True,
+        source="tools", pinned=True, pin="2.1.299", authenticated="failed", update_available=True,
+        latest="2.1.300", wanted=True, state="idle", detail="", goals=True)
+    for key in ("codex", "pi", "antigravity"):
+        row = report["harnesses"][key]
+        assert row["authenticated"] == "missing" and row["source"] == ""
+        assert not row["installed"] and not row["wanted"]
+    fixture(assignments=[dict(cli, probe=dict(probe, authenticated="ready"))], harnesses={})
+    row = obj("doctor")["readiness"]["harnesses"]["claude-code"]
+    assert row["authenticated"] == "ready" and row["source"] == "path"
+    assert not row["managed"] and not row["update_available"] and not row["pinned"]
+    fixture(assignments=[dict(cli, probe=dict(probe, authenticated="ready", version="2.1.73"))])
+    row = obj("doctor", expected=1)["readiness"]["harnesses"]["claude-code"]
+    assert row["state"] == "idle" and row["source"] == "path"
+    assert "2.1.73 is older than 2.1.74" in row["detail"]
+
+
 def doctor_candidates(obj, fixture, build):
     current = dict(bot="z", profile="recover", config=dict(runtime="codex"), computer_logins_v1=True)
     old = dict(current, config=dict(runtime="codex", harness="hermes"))
@@ -506,6 +532,7 @@ def main(binary):
         assert "does not run the hermes harness" in doctor["checks"][0]["problems"][0]
         assert doctor["credentials_directory"] == "projects/secrets"
         assert doctor["repositories"] == [dict(full_name="Org/Repo", state="cloning", size_mb=0, last_fetch=None)]
+        doctor_harnesses(obj, fixture)
         doctor_candidates(obj, fixture, build)
         fixture(assignments=[dict(bot="demo", config=dict(runtime="codex"))],
                 installed={"codex": True}, logins={"codex": {"state": "ready"}})

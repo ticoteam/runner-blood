@@ -1,0 +1,99 @@
+namespace runner.commands
+
+// Doctor reports the synthetic tools' state without inspecting the user's
+// PATH or consulting an installer. Version labels come only from fixtures.
+priv fn release_key(label: str) -> Vec<u64> {
+    let key: Vec<u64> = []
+    let bytes: [u8] = label
+    let i: u64 = 0
+    while i < bytes.len() && bytes[i] != '-' && bytes[i] != '+' {
+        let start = i
+        while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
+        if i == start { i += 1; continue }
+        let part = std.num.parse_u64(label[start..i]) catch { _ => continue }
+        key.push(part)
+    }
+    key
+}
+
+priv fn newer(latest: str, installed: str) -> bool {
+    if latest.is_empty() || installed.is_empty() { return false }
+    let candidate = release_key(latest)
+    let current = release_key(installed)
+    let count = std.num.min<u64>(candidate.len(), current.len())
+    for i in 0..count {
+        if candidate[i] != current[i] { return candidate[i] > current[i] }
+    }
+    candidate.len() > current.len()
+}
+
+priv fn release_label(value: str) -> str {
+    if value.is_empty() || value.len() > 100 || release_key(value).len() != 3 { return "" }
+    let bytes: [u8] = value
+    for c in bytes {
+        if c != '.' && !(c >= '0' && c <= '9') { return "" }
+    }
+    value.clone()
+}
+
+priv fn doctor_harnesses(observed: std.json.Value, runtimes: std.json.Value, fixture: std.json.Value) -> std.json.Value {
+    let wanted: Set<str> = []
+    if observed is .List(entries) {
+        for i in 0..entries.len() {
+            let id = runner.catalog.resolve(field(entries[i], "config"))
+            let _ = wanted.insert(id)
+        }
+    }
+    let result = std.json.object()
+    for id in ["antigravity", "claude-code", "codex", "pi"] {
+        let manifest = runner.catalog.manifest(id)
+        let name = text(manifest, "name")
+        let runtime = text(manifest, "runtime")
+        let row = field(runtimes, runtime)
+        let options = field(field(fixture, "harnesses"), id)
+        let installed = yes(row, "installed")
+        if !wanted.contains(id) {
+            let available = field(fixture, "installed")
+            installed = field(available, id).as_bool() ?? yes(available, runtime)
+        }
+        let auth = if installed { text(row, "authenticated") } else { "missing" }
+        if installed && (!wanted.contains(id) || auth.is_empty()) { auth = "unknown" }
+        if auth == "rejected" { auth = "failed" }
+        let managed = installed && text(options, "source") == "tools"
+        let source = if managed { "tools" } else if installed { "path" } else { "" }
+        let version = if installed { release_label(text(row, "version")) } else { "" }
+        let latest = release_label(text(options, "latest"))
+        let pin = release_label(text(options, "pin"))
+        let oldest = text(field(manifest, "version"), "minimum")
+        let detail = ""
+        if newer(oldest, version) { detail = "$name $version is older than $oldest, the oldest Tico supports; update it" }
+        let item = std.json.object()
+        item.push("name", .Str(name))
+        item.push("runtime", .Str(runtime))
+        item.push("installed", .Bool(installed))
+        item.push("version", .Str(version.clone()))
+        item.push("managed", .Bool(managed))
+        item.push("source", .Str(source))
+        item.push("pinned", .Bool(!pin.is_empty()))
+        item.push("pin", .Str(pin))
+        item.push("authenticated", .Str(auth))
+        item.push("update_available", .Bool(managed && newer(latest, version)))
+        item.push("latest", .Str(latest))
+        item.push("wanted", .Bool(wanted.contains(id)))
+        item.push("state", .Str("idle"))
+        item.push("detail", .Str(detail))
+        if field(row, "commands").is_array() { item.push("commands", field(row, "commands")) }
+        if field(row, "goals").is_bool() { item.push("goals", field(row, "goals")) }
+        result.push(id.clone(), item.finish())
+    }
+    result.finish()
+}
+
+test "CLI versions compare numeric groups before a tag and need two known versions" {
+    assert newer("2.1.300", "2.1.299")
+    assert !newer("2.1.29", "2.1.299")
+    assert !newer("", "1.0.0") && !newer("1.0.0", "")
+    let key = release_key("2026.01.02-abc")
+    assert key.len() == 3 && key[0] == 2026 && key[1] == 1 && key[2] == 2
+    assert !newer("2.1.299+9", "2.1.299")
+}

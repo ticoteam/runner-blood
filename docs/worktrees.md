@@ -79,3 +79,21 @@ For `watch`, the task identifies a watcher. The controlled program reads `watche
 * The group map and grants model access decisions only. Actual Docker group ownership, ACLs, supervisor access, interrupted ownership repair and leased-user process isolation are unproved. This implementation requires POSIX Git at `/usr/bin/git`.
 
 The [hosted run at 4b0d897](https://github.com/ticoteam/runner-blood/actions/runs/52285681699) passed the original four worktree scenarios. The parent reported a passing mirror, freshness and watcher run at `1cf8b1f`. Later optimized runs reported intermittent first-sync failures. Check the latest hosted evidence before interpreting reliability.
+
+### Tracked edits during a managed sweep
+
+[The hosted regression at 4d77499](https://github.com/ticoteam/runner-blood/actions/runs/52322143319/job/161819338676)
+used the managed worktree action queue and three eligible detached Git
+checkouts under one temporary task. [The test build](../ci/late_edit.py)
+inserts only two fixed writes in an isolated source copy. The peer changes
+the first byte of a tracked file and restores its nanosecond mtime. Git
+status, local mirror ancestry and worktree moves run unchanged.
+
+The first edit after eligibility stayed in place on recheck. The second,
+after that recheck, survived verbatim in a moved checkout. The unedited
+control left the active tree and remained clean. [The assertions](../tests/worktrees.py)
+compare exact bytes, timestamp and raw object hashes against HEAD. Recovery
+depends on preserving the entire checkout even if status misses a change.
+These checks cover parking on completion. The simulated low-space scratch
+sweep is separate. Neither this test nor the managed action deletes a Git
+checkout or measures reclaimed disk blocks.

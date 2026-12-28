@@ -76,3 +76,11 @@ The [managed filter](../src/capabilities.blood) applies separately from transien
 ## Managed probes after the first gate audit
 
 [The managed Connect check](https://github.com/ticoteam/runner-blood/actions/runs/52319175959/job/161809195589) passed ten synthetic cases at `727b517`. That job still had a separate idle issue in the combined login and inbox case. Subsequent builds condition `antigravity_acp_v1` on an installed fixture and at least one locally accepted login with the check enabled. The separate plan offer remains withheld. [The managed browser test](../tests/channel.py) exercises a fixed WebSocket exchange with the local hub. The [same-bot and voice cases](https://github.com/ticoteam/runner-blood/actions/runs/52317922137/job/161804905232) passed on Ubuntu at `a1d1623`. The [browser grant cases](https://github.com/ticoteam/runner-blood/actions/runs/52318052407/job/161805363395) passed after requiring distinct POST keys.
+
+[The optional Connect comparison](https://github.com/ticoteam/runner-blood/actions/runs/52321010076/job/161815501275)
+at `ede617a` checked [eight observed requests](evidence/offer-connect.json).
+The first three configurations retained the counts above. With Antigravity
+installed in the fixture and a locally accepted Connect check enabled, the
+fourth sent 30 offers and then 32. Only `antigravity_acp_v1` was added.
+Nine names remain withheld, including the separate plan offer. The worker
+also passed the managed ACP cases. Every offer stayed in pinned order.

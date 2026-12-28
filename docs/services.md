@@ -93,3 +93,16 @@ For a normal fixture turn, seed the managed Git repository with `worktree sync`.
 Before start, a missing or mismatched checkout yields an interrupted completion with `burst_checkout` set to `mismatch`. The runner checks again after acknowledging start. It launches the fixed fake CLI in the managed base and closes its process before settlement. Only a completed, clean turn with a current matching assignment can advance the local mirror. Interrupted and failed turns receive a read-only check. Unpublished changes remain in place and produce an interrupted completion with `unpublished`. The eight-turn hub scenario covers a committed update, a dirty draft, a local-only commit, assignment and manifest mismatches and a change during acknowledgement. Its launch counter is explicitly ignored in Git. Task lanes and memory-pass runs cannot borrow the main guest checkout. No live redaction service, credential resolution or network push is exercised.
 
 The optimized macOS check at job `161739014588` exposed an unexpected dirty checkout after the first provider committed. In the passing rerun at job `161741649302`, the isolated `/usr/bin/python3` probe showed that a relative `HOME=.` created `Library/Caches/com.apple.python` in an otherwise empty directory. With `-B` the same imports created no files. The burst test provider now disables bytecode writes and supplies the same stripped Git environment as the runner. Publication still requires a clean tree. The check prints only fixed diagnostic labels and Boolean observations.
+
+## Managed browser grant transport
+
+[Eight managed exchanges](../tests/channel.py) passed on [Ubuntu x64](https://github.com/ticoteam/runner-blood/actions/runs/52320638128).
+An explicit fixture request for an exchange uses a nonblocking connection
+to the numeric loopback hub. Blood checks the WebSocket upgrade and frames.
+The peer decodes the masked binary request and replies with fixed fixture
+bytes. Tests check wrong payload, wrong accept value, refused upgrade,
+unexpected binary first frame, masked server frame, EOF and timeout.
+Another turn completes while the exchange waits. There is no arbitrary
+destination, browser connection or forwarding. The managed runner still
+withholds the browser exit offer. The same run passed the synthetic screen
+polling and stale ownership checks above.

@@ -417,3 +417,22 @@ The subsequent Claude poll correction took 387 seconds. These worker
 intervals overlap elapsed wall time. At 14:43:40 UTC the aggregate goal
 meter read 8,052,720 tokens. This meter does not break out cache or cost.
 The original benchmark cohorts remain frozen.
+
+### 2026-12-28 · managed paths and recovery, UTC
+
+| Time | Blood revision and hosted evidence | Outcome |
+| --- | --- | --- |
+| 14:47–14:52 | [a73c074](https://github.com/ticoteam/runner-blood/actions/runs/52318783625), [727b517](https://github.com/ticoteam/runner-blood/actions/runs/52319175959), [683a4d6](https://github.com/ticoteam/runner-blood/actions/runs/52319612323) | A usage-only configuration replaced readiness with empty sign-in state. Separating those inputs fixed the browser probe. Ten managed ACP checks passed, then the combined inbox and login fixture observed an extra POST. Each empty poll at two seconds reset the 2.7 second idle deadline and let a 15 second reconnect start another refresh. Empty reads can finish without resetting the timer. The full Ubuntu check passed 185 native tests. |
+| 14:53–15:01 | [2964e7b](https://github.com/ticoteam/runner-blood/actions/runs/52319771702), [9e8f688](https://github.com/ticoteam/runner-blood/actions/runs/52320638020), [f416b9e](https://github.com/ticoteam/runner-blood/actions/runs/52321232012) | Comparison with a clean interpreter isolated Darwin's rewrite environment difference. Rewrite and login passed. The remaining quota failure relied on directory allocation. A real allocated file and separate host-pressure control passed on optimized Ubuntu x64, ARM and macOS ARM. About eight minutes from the first fix to the second push. |
+| 14:55–14:58 | [4bd23d4](https://github.com/ticoteam/runner-blood/actions/runs/52320157571), [dc71fef](https://github.com/ticoteam/runner-blood/actions/runs/52320211636), [bdc89b2](https://github.com/ticoteam/runner-blood/actions/runs/52320452096), [9e8f688](https://github.com/ticoteam/runner-blood/actions/runs/52320638128) | Blood needed an explicit vector type in the screen tests. About two minutes of overlapping red builds. Enforced manifest transport restrictions before allocating MCP tools. The corrected screen, plan and profile continuity and masked WebSocket tests passed. |
+| 15:00–15:01 | [ede617a](https://github.com/ticoteam/runner-blood/actions/runs/52321010076), [f416b9e](https://github.com/ticoteam/runner-blood/actions/runs/52321232116) | Eight observed capability arrays now include optional ACP. Nine names remain withheld. Full Ubuntu verification passed with 191 native tests and 452 directly linked reference cases. The ledger still marked 1,109 partial. |
+| 15:04–15:07 | [2e82898](https://github.com/ticoteam/runner-blood/commit/2e82898), [0cc833a](https://github.com/ticoteam/runner-blood/actions/runs/52321864453), [1d6ce53](https://github.com/ticoteam/runner-blood/actions/runs/52322215501) | Local history now supplies publication dates for verified bytes. Review caught a starvation risk at the new periodic work limit. Save the last path after queueing and resume past it even if removed. Also compared four manifests and exercised legacy refusal markers and a replacement after a failed launch. Later checks tracked separately. |
+| 15:06 | [4d77499](https://github.com/ticoteam/runner-blood/actions/runs/52322143319/job/161819338676) | The managed completed-task sweep retained a tracked edit in place before the final recheck. A second edit between recheck and move survived in the parked Git checkout. The clean control moved. Both writes restored mtime and size. No space was freed. |
+| 15:11 | [3ac25d5](https://github.com/ticoteam/runner-blood/actions/runs/52323085906) | Split supervised restart from signal shutdown. Added explicit legacy claim window, drain, report refusal, live profile refresh and private login peer cases. Verification pending at this checkpoint. |
+
+Concurrent agent intervals for Connect, account corrections, screen, binding
+and MCP were approximately 340, 182, 300, 340 and 390 seconds. The history,
+rotation, transcript and harness passes reported 187, 110, 272 and 296
+seconds. These overlap wall time. The goal meter reached 8,976,741 tokens
+at 15:11:51 UTC, 14,278 elapsed seconds reported. Cache breakdown and
+billing are unavailable from that meter. Benchmark cohorts are unchanged.
