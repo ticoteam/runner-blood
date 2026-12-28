@@ -1,0 +1,118 @@
+namespace runner
+
+// A fixture can offer one read-only Tico tool over stdio. The fake ACP
+// process inherits a descriptor number, never a marker in session/new.
+priv fn team_server(bot: str, port: u64, fd: i32) -> str needs { Local } {
+    let buf = std.bytes.Bytes.zeroed(8192)
+    let n = Local.self_path(mut buf.slice_mut(0, 8192))
+    if n <= 0 || fd < 3 || !identifier(bot) { return "" }
+    let path = std.bytes.Bytes.new()
+    path.push_bytes(buf.view_of()[0..n.to_u64()])
+    let file = path.to_str() ?? ""
+    if file.is_empty() { return "" }
+    let command = std.json.encode(file)
+    let server = "[{\"name\":\"tico\",\"command\":$command,\"args\":[\"fixture-tools\",\"$fd\"],\"env\":["
+    server.push("{\"name\":\"HUB_API_URL\",\"value\":\"http://127.0.0.1:$port\"},")
+    server.push("{\"name\":\"HUB_BOT\",\"value\":\"$bot\"},")
+    server.push("{\"name\":\"HUB_TOKEN\",\"value\":\"tico-file:/dev/fd/$fd\"}]}]")
+    server
+}
+
+priv fn team_error(id: str, code: i32, reason: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(reason)}}}"
+}
+
+priv fn team_result(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+priv fn team_data(id: str, data: std.json.Value, failed: bool) -> str {
+    let body = data.encode()
+    let text = std.json.encode(body)
+    team_result(id, "{\"content\":[{\"type\":\"text\",\"text\":$text}],\"structuredContent\":$body,\"isError\":$failed}")
+}
+
+priv fn team_path(args: std.json.Value) -> str {
+    let query: Vec<str> = []
+    if args is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys[i]
+            if (name != "person" && name != "team") || !values[i].is_str() { return "" }
+        }
+    } else { return "" }
+    for key in ["person", "team"] {
+        let part = string(args, key)
+        if part.is_empty() { continue }
+        if !identifier(part) { return "" }
+        query.push("$key=$part")
+    }
+    if query.is_empty() { return "org" }
+    let filters = std.text.join(query, "&")
+    "org?$filters"
+}
+
+priv fn team_rpc(port: u64, fd: u64, row: std.json.Value) -> str needs { Local } {
+    if string(row, "jsonrpc") != "2.0" { return team_error("null", -32600, "Invalid Request") }
+    let method = string(row, "method")
+    let id = field(row, "id").encode()
+    if method.is_empty() || id == "null" { return "" }
+    let params = row.get("params") ?? json("{}")
+    if !params.is_object() { return team_error(id, -32602, "params must be an object") }
+    if method == "initialize" {
+        let version = match string(params, "protocolVersion") {
+            "2025-03-26" => "2025-03-26", "2025-06-18" => "2025-06-18", _ => "2025-11-25",
+        }
+        return team_result(id, "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"tico\",\"title\":\"Tico\",\"version\":\"0.5.4\"}}")
+    }
+    if method == "ping" { return team_result(id, "{}") }
+    if method == "tools/list" {
+        return team_result(id, r#"{"tools":[{"name":"tico_team_show","description":"Read the synthetic team chart.","inputSchema":{"type":"object","properties":{"person":{"type":"string"},"team":{"type":"string"}},"additionalProperties":false}}]}"#)
+    }
+    if method != "tools/call" { return team_error(id, -32601, "Method not found") }
+    if string(params, "name") != "tico_team_show" { return team_error(id, -32602, "Unknown tool") }
+    let path = team_path(params.get("arguments") ?? json("{}"))
+    if path.is_empty() { return team_error(id, -32602, "Invalid tool arguments") }
+    // Re-read the anonymous fixture marker on every call, including calls
+    // from a retained stdio process. A parked child cannot reach the hub.
+    let turn = Local.tool_turn(fd)
+    if turn <= 0 { return team_data(id, json(r#"{"error":"no_active_turn"}"#), true) }
+    let reply = request(port, path, "", "fixture-tool:a$turn")
+    if turn != Local.tool_turn(fd) || !success(reply) || !reply.body.is_object() {
+        return team_data(id, json(r#"{"error":"team_unavailable"}"#), true)
+    }
+    team_data(id, reply.body, false)
+}
+
+priv fn team_pipe(port: u64, fd: u64) -> bool needs { Local, std.sys.Stdio } {
+    if Local.tool_turn(fd) <= 0 { return false }
+    let chunk = std.bytes.Bytes.new()
+    let partial = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut chunk) catch { _ => return false }
+        if n == 0 { return partial.len() == 0 }
+        let bytes = chunk.view_of()
+        let offset: u64 = 0
+        for i in 0..n {
+            if bytes[i] != 10 { continue }
+            partial.push_bytes(bytes[offset..i])
+            if partial.len() > 65536 { return false }
+            let reply = if (partial.to_str() ?? "invalid").trim().is_empty() { "" }
+                else if (try std.json.Value.parse_bytes(partial.view_of())) is .Ok(row) { team_rpc(port, fd, row) }
+                else { team_error("null", -32700, "Parse error") }
+            if !reply.is_empty() && !output(reply) { return false }
+            partial.clear()
+            offset = i + 1
+        }
+        partial.push_bytes(bytes[offset..n])
+        if partial.len() > 65536 { return false }
+        chunk.clear()
+    }
+}
+
+test "team arguments can only select two filters of the local chart" {
+    assert team_path(json("{}")) == "org"
+    assert team_path(json(r#"{"team":"Design","person":"Alice"}"#)) == "org?person=Alice&team=Design"
+    assert team_path(json(r#"{"team":"Design&extra"}"#)).is_empty()
+    assert team_path(json(r#"{"team":7}"#)).is_empty()
+    assert team_path(json(r#"{"other":true}"#)).is_empty()
+}

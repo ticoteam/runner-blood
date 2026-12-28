@@ -576,10 +576,44 @@ uint64_t dev_progress(struct transfer *t, uint8_t *out, size_t cap) {
 
 struct child {
     pid_t pid;
-    int input, output, lease, browser;
+    int input, output, lease, browser, tool_fd;
     size_t sent, length;
     char *pending;
 };
+
+/* The number is meaningful in the fake peer only. The runner closes
+ * its read descriptor immediately after fork. */
+int32_t dev_tool_fd(struct child *c) { return c->tool_fd; }
+
+int32_t dev_self_path(uint8_t *dst, size_t cap) {
+#ifdef __APPLE__
+    if (cap < PROC_PIDPATHINFO_MAXSIZE) return 0;
+    int n = proc_pidpath(getpid(), dst, (uint32_t)cap);
+#else
+    ssize_t n = readlink("/proc/self/exe", (char *)dst, cap);
+#endif
+    return n > 0 && (size_t)n < cap && dst[0] == '/' ? (int32_t)n : 0;
+}
+
+/* Only a read-only, private, unlinked fixture inode can convey a numeric
+ * turn marker. No environment credentials or paths are read here. */
+int32_t dev_tool_turn(uint64_t number) {
+    if (number < 3 || number > INT_MAX) return 0;
+    int fd = (int)number;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid() || st.st_nlink ||
+        (st.st_mode & 077) || (fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDONLY ||
+        st.st_size < 2 || st.st_size > 9) return 0;
+    char marker[10];
+    ssize_t n = pread(fd, marker, sizeof marker, 0);
+    if (n != st.st_size || marker[0] != 'a' || marker[1] == '0') return 0;
+    int turn = 0;
+    for (ssize_t i = 1; i < n; i++) {
+        if (marker[i] < '0' || marker[i] > '9') return 0;
+        turn = turn * 10 + marker[i] - '0';
+    }
+    return turn;
+}
 
 /* Check the runner's own synthetic process group before parking or
  * reassigning its lease marker. Never inspect environment or command lines.
@@ -868,6 +902,7 @@ void *dev_spawn(const char *args, size_t n, const char *cwd, size_t cn,
     if (unlink(lease_path) || read_lease < 0 || fstat(read_lease, &a) || fstat(c->lease, &b) ||
         a.st_dev != b.st_dev || a.st_ino != b.st_ino || a.st_nlink != 0 ||
         fcntl(c->lease, F_SETFD, FD_CLOEXEC) < 0 || dev_lease(c, attempt, an)) goto fail;
+    c->tool_fd = read_lease;
     snprintf(access, sizeof access, "HUB_TOKEN=tico-file:/dev/fd/%d", read_lease);
     char *argv[256] = {exe, copy};
     size_t argc = 2;

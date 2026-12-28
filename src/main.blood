@@ -132,6 +132,11 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.isolati
     if string(config, "token") != "synthetic" || !identifier(string(config, "runner_id")) { return 2 }
     let trust = trust_mode(config)
     if Local.trust(trust) == 0 { return 2 }
+    if command == "fixture-tools" {
+        if args.len() != 2 || !flag(field(config, "synthetic"), "team_tool") { return 2 }
+        let fd = std.num.parse_u64(arg(args, 1)) ?? 0
+        return if team_pipe(port, fd) { 0 } else { 1 }
+    }
     if command == "bench-http" {
         let turns = std.num.parse_u64(arg(args, 1)) ?? 0
         let policy = arg(args, 2)

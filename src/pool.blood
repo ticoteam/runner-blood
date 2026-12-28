@@ -14,6 +14,7 @@ priv struct ParkedChild {
 
 priv struct Pool {
     defer_acp: bool = false
+    team_tool: bool = false
     turn_homes: bool = false
     homes: Vec<TurnHome> = []
     kept: Map<str, Revision> = []
@@ -205,6 +206,8 @@ priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs {
     if !t.provider.mcp.is_empty() { parts.push(t.provider.mcp.clone()) }
     parts.push(t.provider.verbosity.clone())
     parts.push(t.provider.claude_display.clone())
+    let team = pool.team_tool && t.provider.harness == "antigravity" && turn_checkout(t.attempt).is_empty()
+    if team { parts.push("team_tool") }
     let fingerprint = std.json.encode(parts)
     let host = runner.lifecycle.acquire(mut pool.keeper, t.provider.thread_id, t.id, fingerprint, at_ms, true)
     retire(mut pool)
@@ -245,7 +248,12 @@ priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs {
         }
     }
     t.host = .Some(host)
-    if t.child is .None { t.child = Local.spawn(managed_argv(argv, t.provider), turn_checkout(t.attempt), settings, t.id) }
+    if t.child is .None {
+        t.child = Local.spawn(managed_argv(argv, t.provider), turn_checkout(t.attempt), settings, t.id)
+        if team {
+            if t.child is .Some(child) { t.provider.mcp = team_server(t.bot, t.port, Local.tool_fd(child)) }
+        }
+    }
 }
 
 priv fn park_child(mut pool: Pool, mut t: Turn, at_ms: u64) needs { Local } {
