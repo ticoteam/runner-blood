@@ -16,7 +16,13 @@ priv fn valid_heartbeat_limit(body: std.json.Value) -> bool {
 // A structured readiness report and an older boolean map can appear in
 // the same validation detail. Only drop fields that were actually posted.
 priv fn hold_readiness(mut n: Negotiation, sent: std.json.Value, detail: str, at: u64) -> bool {
-    if !detail.contains("Extra") && !detail.contains("extra") && !detail.contains("EXTRA") { return false }
+    let extra = detail.contains("Extra") || detail.contains("extra") || detail.contains("EXTRA")
+    let row = refused_readiness_row(sent, detail, extra)
+    if !row.is_empty() && offers(n, "readiness.$row", at) {
+        n.held.insert("readiness.$row", at + 600000000)
+        return true
+    }
+    if !extra { return false }
     let optional: Vec<str> = ["engine", "worktree_recovery", "worktree_waits", "worktrees", "harnesses",
         "shared_env", "recent_errors", "container_exec", "github_auth", "browser_launch", "disk", "disk_cleanup",
         "session_worktrees", "screen", "isolated", "browser", "relationship_lanes", "compute"]
@@ -101,7 +107,7 @@ priv fn refused_report(body: std.json.Value, detail: str) -> str {
                 return "profiles.$name"
             }
         }
-        if detail.contains("weekly") && reports_key(body, "profiles", "weekly") { return "profiles.weekly" }
+        if detail.contains("weekly") && !detail.contains("readiness.") && reports_key(body, "profiles", "weekly") { return "profiles.weekly" }
         for name in ["record_updated", "backed_up", "backup_error"] {
             if detail.contains(name) && reports_key(body, "worktrees", name) { return "worktrees.$name" }
         }

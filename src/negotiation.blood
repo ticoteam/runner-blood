@@ -113,7 +113,11 @@ priv fn heartbeat(mut n: Negotiation, mut book: Instructions, port: u64, capacit
         if readiness is .Object { keys, values } {
             for i in 0..keys.len() {
                 if keys[i] == "compute" || !offers(n, "readiness.${keys[i]}", at) { continue }
-                if keys[i] == "runtimes" { info.push("runtimes", gated_runtimes(values[i], n)); continue }
+                if keys[i] == "runtimes" || keys[i] == "bots" || keys[i] == "harnesses" {
+                    let group = if keys[i] == "runtimes" { gated_runtimes(values[i], n) } else { values[i].clone() }
+                    info.push(keys[i], readiness_rows(n, keys[i], group, field(readiness, "runtimes"), at))
+                    continue
+                }
                 info.push(keys[i], values[i])
             }
         }

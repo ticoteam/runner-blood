@@ -1,0 +1,107 @@
+namespace runner
+
+// Apply compatibility to the section that was rejected. A named profile
+// and the computer's own login can carry similar usage window names.
+priv fn nested_hold(section: str, key: str) -> str {
+    if key == "commands" || key == "goals" { return "goals" }
+    if section == "runtimes" {
+        if key == "five_hour" || key == "weekly" { return "runtime_usage" }
+        if key == "key" { return "runtime_key" }
+    }
+    if section == "bots" {
+        if key == "profile" || key == "sign_in" { return "bot_profiles" }
+        if key == "repository" { return "bot_repository" }
+        if key == "mail_request" || key == "tools" { return key.clone() }
+    }
+    ""
+}
+
+priv fn refused_readiness_row(sent: std.json.Value, detail: str, extra: bool) -> str {
+    let detail_paths = detail.replace("readiness.StructuredReadiness.", "readiness.").replace(";", " ").replace(":", " ")
+    for token in detail_paths.split(" ") {
+        let path = if token.starts_with("body.") { token[5..].clone() } else { token.clone() }
+        let parts = path.split(".")
+        if parts.len() < 4 || parts[0] != "readiness" { continue }
+        let group = parts[1]
+        if group != "bots" && group != "runtimes" && group != "harnesses" { continue }
+        let key = parts[3]
+        let row = field(field(sent, group), parts[2])
+        if !report_contains(row, key) { continue }
+        if group == "bots" {
+            if key == "commands" && !detail.contains("Extra inputs") { return "repo_commands" }
+            if key == "tools" || key == "mail_request" { return key.clone() }
+        }
+        if !extra { continue }
+        let hold = nested_hold(group, key)
+        if !hold.is_empty() { return hold }
+    }
+    ""
+}
+
+priv fn readiness_rows(n: Negotiation, section: str, group: std.json.Value, runtimes: std.json.Value, at: u64) -> std.json.Value {
+    if n.held.is_empty() || !group.is_object() { return group.clone() }
+    let output = std.json.object()
+    if group is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let row = values[i]
+            let clean = std.json.object()
+            if row is .Object { keys, values } {
+                for j in 0..keys.len() {
+                    let key = keys[j]
+                    let hold = nested_hold(section, key)
+                    if !hold.is_empty() && !offers(n, "readiness.$hold", at) { continue }
+                    if section == "bots" && key == "commands" && !offers(n, "readiness.repo_commands", at) {
+                        let runtime = field(runtimes, string(row, "runtime"))
+                        let commands = field(runtime, "commands")
+                        clean.push(key, if commands.is_array() { commands } else { json("[]") })
+                    } else { clean.push(key, values[j]) }
+                }
+                output.push(keys[i], clean.finish())
+            } else { output.push(keys[i], row) }
+        }
+    }
+    output.finish()
+}
+
+test "A refusal on the runtime windows or key does not discard accounts or sibling reports" {
+    let ready = json(r#"{"recent_errors":["x"],"bots":{},"runtimes":{"claude":{"installed":true,"account":{"plan":"max"},"weekly":{"used_percent":53},"five_hour":{"used_percent":53}},"codex":{"key":{"source":"computer"},"installed":true}}}"#)
+    let runtimes = field(ready, "runtimes")
+    for suffix in ["claude.five_hour", "claude.weekly", "codex.key"] {
+        let n = Negotiation {}
+        let base = "runtimes.$suffix: Extra inputs are not permitted"
+        let detail = "body.readiness.StructuredReadiness.$base"
+        let which = if suffix == "codex.key" { "runtime_key" } else { "runtime_usage" }
+        assert refused_readiness_row(ready, "body.readiness.$base", true) == which
+        assert hold_readiness(mut n, ready, detail, 1)
+        assert !offers(n, "readiness.$which", 2)
+        let reduced = readiness_rows(n, "runtimes", runtimes, runtimes, 2)
+        let claude = field(reduced, "claude")
+        let codex = field(reduced, "codex")
+        assert flag(claude, "installed") && string(field(claude, "account"), "plan") == "max"
+        assert flag(codex, "installed")
+        assert report_contains(codex, "key") == (which == "runtime_usage")
+        assert report_contains(claude, "weekly") == (which == "runtime_key")
+        assert report_contains(claude, "five_hour") == (which == "runtime_key")
+        let sent = window_field(ready, "runtimes", reduced)
+        assert field(sent, "recent_errors").encode() == r#"["x"]"#
+        assert refused_readiness_row(sent, detail, true).is_empty()
+        assert hold_readiness(mut n, ready, "readiness.recent_errors: Extra inputs", 3)
+        assert !offers(n, "readiness.recent_errors", 4)
+        assert readiness_rows(n, "runtimes", runtimes, runtimes, 600000001).encode() == runtimes.encode()
+    }
+}
+
+test "Old bot rows use runtime commands and can refuse other metadata independently" {
+    let ready = json(r#"{"bots":{"ops":{"runtime":"pi","commands":["custom"],"profile":"work","sign_in":{},"repository":"repo","tools":[]}},"runtimes":{"pi":{"commands":["builtin"]}}}"#)
+    let n = Negotiation {}
+    assert hold_readiness(mut n, ready, "body.readiness.bots.ops.commands: bad command", 1)
+    assert hold_readiness(mut n, ready, "body.readiness.bots.ops.profile: extra", 1)
+    let bots = field(ready, "bots")
+    let runtimes = field(ready, "runtimes")
+    let out = field(readiness_rows(n, "bots", bots, runtimes, 2), "ops")
+    assert field(out, "commands").encode() == r#"["builtin"]"#
+    assert !report_contains(out, "profile") && !report_contains(out, "sign_in")
+    assert string(out, "repository") == "repo" && report_contains(out, "tools")
+    assert hold_readiness(mut n, ready, "body.readiness.runtimes.pi.commands: Extra inputs", 3)
+    assert !report_contains(field(readiness_rows(n, "bots", bots, runtimes, 4), "ops"), "commands")
+}
