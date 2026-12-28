@@ -214,6 +214,36 @@ def resident_claude():
 resident_claude()
 
 
+def usage_heartbeat():
+    with integration.fixture(["report-windows"], mode="resume") as hub:
+        claim_sequence(hub, "codex", {"a1": {"subscriptions": [
+            {"runtime": "codex", "billing": "subscription", "id": "fixture-plan"},
+        ]}})
+        original = hub.handle
+        snapshots = []
+
+        def handle(path, data, key):
+            status, answer = original(path, data, key)
+            if path == "runners/heartbeat":
+                snapshots.append(data["readiness"]["runtimes"]["codex"])
+                answer.update(subscription_usage_sources=True, subscription_usage_attempts=True)
+            return status, answer
+
+        hub.handle = handle
+        integration.run(hub)
+        assert hub.completions["a1"]["outcome"] == "completed"
+        assert len(snapshots) >= 2 and "weekly" not in snapshots[0]
+        for name, expected in (("weekly", 5), ("five_hour", 33)):
+            value = snapshots[-1][name]
+            assert value["used_percent"] == expected and value["origin"] == "subscription"
+            assert value["subscription_id"] == "fixture-plan" and value["attempt_id"] == "a1"
+            assert value["reported_at"] and not value["reported_at"].startswith("1970-")
+        print("PASS Codex partial plan usage through negotiated heartbeat", flush=True)
+
+
+usage_heartbeat()
+
+
 def fork_session(harness):
     with integration.fixture(["parent"]) as hub:
         settings = {

@@ -101,8 +101,25 @@ priv fn overage(info: std.json.Value) -> bool {
     status == "allowed" || status == "allowed_warning" || flag(info, "isUsingOverage") || flag(info, "overageInUse")
 }
 
-priv fn limits(mut s: Session, mut b: Batch, info: std.json.Value) {
-    if !claude(s) && !field(info, "limitId").is_empty() && field(info, "limitId") != "codex" { return }
+priv fn codex_limits(previous: std.json.Value, update: std.json.Value) -> std.json.Value {
+    let id = value(update, "limitId")
+    if !update.is_object() || (!id.is_null() && !(id is .Bool(false)) &&
+        (!id.is_str() || (field(update, "limitId") != "" && field(update, "limitId") != "codex"))) { return previous.clone() }
+    let snapshot = std.json.object()
+    for key in ["planType", "primary", "secondary"] {
+        if (try update.get(key)) is .Ok(current) { snapshot.push(key, current) }
+        else { snapshot.push(key, value(previous, key)) }
+    }
+    snapshot.finish()
+}
+
+priv fn limits(mut s: Session, mut b: Batch, incoming: std.json.Value) {
+    let info = incoming.clone()
+    if !claude(s) {
+        s.plan_limits = codex_limits(s.plan_limits, incoming)
+        info = s.plan_limits.clone()
+    }
+    let latest: Vec<str> = []
     let keys: Vec<str> = if claude(s) { ["five_hour", "seven_day"] } else { ["primary", "secondary"] }
     let named = field(info, "rateLimitType")
     let unified = value(info, "unifiedWindows")
@@ -121,7 +138,7 @@ priv fn limits(mut s: Session, mut b: Batch, info: std.json.Value) {
                 if status.is_empty() { status = field(info, "status") }
             }
             let percent = "null"
-            if used >= 0.0 && used <= 1.0 {
+            if used >= 0.0 && used <= 1.0 && (key == "five_hour" || key == "seven_day" || key == "seven_day_overage_included") {
                 let scaled = (used * 10000.0 + 0.5).to_u64()
                 if used < 1.0 && scaled == 10000 { scaled = 9999 }
                 percent = std.json.encode(scaled.to_f64() / 100.0)
@@ -135,16 +152,23 @@ priv fn limits(mut s: Session, mut b: Batch, info: std.json.Value) {
             if !value(window, "usedPercent").is_number() { continue }
             let plan = value(info, "planType").encode()
             let used = value(window, "usedPercent").encode()
+            let percent = value(window, "usedPercent").as_f64() ?? 0.0
+            if percent > 100.0 { used = "100.0" }
+            else if percent < 0.0 { used = "0.0" }
             let duration = value(window, "windowDurationMins").encode()
-            if duration == "null" { duration = if key == "primary" { "300" } else { "10080" } }
+            if !value(window, "windowDurationMins").is_number() {
+                let monthly = field(info, "planType") == "go" || field(info, "planType") == "free"
+                duration = if key == "secondary" { "10080" } else if monthly { "43200" } else { "300" }
+            }
             fields = ",\"used_percent\":$used,\"window_minutes\":$duration,\"plan_type\":$plan"
         }
         fields.push(",\"resets_at\":${reset_time(reset)}")
+        latest.push(fields.clone())
         if s.seen_limits.contains(fields) { continue }
         if claude(s) { emit(s, mut b, "rate_limits", fields) }
         else { routed(mut b, "", "", "rate_limits", fields) }
-        s.seen_limits.push(fields)
     }
+    s.seen_limits = move latest
 }
 
 priv fn increment(total: std.json.Value, previous: std.json.Value, last: std.json.Value, key: str) -> u64 {
@@ -152,6 +176,25 @@ priv fn increment(total: std.json.Value, previous: std.json.Value, last: std.jso
     let before = count(previous, key)
     let now = count(total, key)
     if now > before { now - before } else { 0 }
+}
+
+test "plan snapshots carry missing fields, drop explicit nulls, and ignore model allowances" {
+    let s = Session { harness: "codex", active: true }
+    let monthly = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"planType":"go","primary":{"usedPercent":180},"secondary":{"usedPercent":-2}}}}"#
+    let first = receive(mut s, monthly)
+    assert first.events.len() == 2
+    let primary = std.json.Value.parse(first.events[0])?
+    let weekly = std.json.Value.parse(first.events[1])?
+    assert count(primary, "window_minutes") == 43200 && (value(primary, "used_percent").as_f64() ?? -1.0) == 100.0
+    assert count(weekly, "window_minutes") == 10080 && (value(weekly, "used_percent").as_f64() ?? -1.0) == 0.0
+    let partial = receive(mut s, r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":15}}}}"#)
+    assert partial.events.len() == 1 && partial.events[0].contains("43200") && partial.events[0].contains("go")
+    let foreign = receive(mut s, r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"model","primary":{"usedPercent":55}}}}"#)
+    assert foreign.events.is_empty() && count(value(s.plan_limits, "primary"), "usedPercent") == 15
+    let restored = receive(mut s, monthly)
+    assert restored.events.len() == 1
+    let _ = receive(mut s, r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"secondary":null}}}"#)
+    assert value(s.plan_limits, "secondary").is_null()
 }
 
 priv fn codex_tokens(mut s: Session, mut b: Batch, usage: std.json.Value) {

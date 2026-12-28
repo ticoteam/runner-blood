@@ -117,6 +117,14 @@ def codex(frame):
         route = {"threadId": session, "turnId": turn}
         rpc(frame, turn={"id": turn})
         emit(method="turn/started", params={"threadId": session, "turn": {"id": turn}})
+        if word == "report-windows":
+            emit(method="account/rateLimits/updated", params={"rateLimits": {
+                "planType": "pro", "primary": {"usedPercent": 32}, "secondary": {"usedPercent": 5},
+            }})
+            emit(method="account/rateLimits/updated", params={"rateLimits": {"primary": {"usedPercent": 33}}})
+            emit(method="account/rateLimits/updated", params={"rateLimits": {
+                "limitId": "other", "primary": {"usedPercent": 99},
+            }})
         emit(method="item/agentMessage/delta", params={**route, "delta": word})
         emit(method="item/completed", params={**route, "item": {
             "id": "reply", "type": "agentMessage", "text": word, "phase": "final_answer",
