@@ -145,3 +145,78 @@ priv fn model_step(mut w: World, e: Event) -> str {
     }
     model_call(mut w.models[slot], e, meta, used)
 }
+
+// Metadata stays in the service ledger. Only the transport owns body bytes.
+// The inherited development endpoint permits one request per turn.
+pub fn begin_model(mut w: World, id: str, runtime: str, head: str, received: u64) -> (u64, str, u64) {
+    let bad = (400u64, "", 0u64)
+    let lines = head.split("\r\n")
+    if lines.len() < 4 || lines.len() > 128 { return bad }
+    let words = lines[0].split(" ")
+    if words.len() != 3 || words[0] != "POST" || words[2] != "HTTP/1.1" { return bad }
+    let headers: Map<str, str> = []
+    let meta = ModelMeta { head_bytes: head.len() + 4 }
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        let p = line.find(":") ?? 0
+        if p == 0 { return bad }
+        let bytes: [u8] = line
+        for c in bytes { if c < 32 || c > 126 { return bad } }
+        let key = lower(line[0..p])
+        let value = line[p+1..line.len()].trim().clone()
+        meta.names.push(key.clone())
+        headers.insert(key, value)
+    }
+    if headers.lookup("authorization") != .Some("Bearer synthetic") { return bad }
+    meta.authority = headers.lookup("host") ?? ""
+    meta.length_text = headers.lookup("content-length") ?? ""
+    meta.connection = headers.lookup("connection") ?? ""
+    meta.body_bytes = std.num.parse_u64(meta.length_text) ?? 33554433
+    if received > meta.body_bytes { return bad }
+    let path = words[1].clone()
+    let request = Event { op: "model", attempt: id.clone(), wire_id: 1, verb: "open",
+        runtime: runtime.clone(), path: path.clone(), meta: std.json.Value.parse(std.json.encode(meta)) ?? .Null }
+    let .Some(names) = model_request(request, meta) else { return bad }
+    let result = model_step(mut w, request)
+    if !result.starts_with("{\"status\":200,") { return (502, "", 0) }
+    let host = if runtime == "claude" { "api.anthropic.com" } else { "chatgpt.com" }
+    let length = meta.body_bytes
+    let wire = "POST $path HTTP/1.1\r\nHost: $host\r\nContent-Length: $length\r\n"
+    for name in names {
+        let value = headers.lookup(name) ?? ""
+        wire.push("$name: $value\r\n")
+    }
+    wire.push("\r\n")
+    (200, wire, length)
+}
+
+pub fn model_uploaded(mut w: World, id: str) {
+    let _ = model_step(mut w, Event { op: "model", attempt: id.clone(), wire_id: 1, verb: "uploaded" })
+}
+
+pub fn model_done(mut w: World, id: str, complete: bool, reason: str) -> bool {
+    let meta = ModelMeta { end_chunks: complete, refusal: reason.clone() }
+    let result = model_step(mut w, Event { op: "model", attempt: id.clone(), wire_id: 1, verb: "finish",
+        meta: std.json.Value.parse(std.json.encode(meta)) ?? .Null })
+    result.contains("\"transport_failed\":true")
+}
+
+pub fn accept_model_grant(mut w: World, grant: std.json.Value) -> bool {
+    let id = (grant.get("tunnel_id") ?? .Null).as_str() ?? ""
+    let ticket = (grant.get("ticket") ?? .Null).as_str() ?? ""
+    tunnel_identifier(id) && fixture_ticket(ticket) && w.tickets.insert(ticket.clone())
+}
+
+test "the managed model request reserves body space and filters its headers" {
+    let w = empty()
+    let head = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:123\r\nAuthorization: Bearer synthetic\r\nCookie: dropped\r\nAnthropic-Version: example\r\nContent-Length: 5"
+    let (status, wire, length) = begin_model(mut w, "demo", "claude", head, 3)
+    assert status == 200 && length == 5
+    assert wire == "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Length: 5\r\nanthropic-version: example\r\n\r\n"
+    assert w.models[0].pending[0].kib == 1
+    model_uploaded(mut w, "demo")
+    assert w.models[0].pending[0].kib == 0
+    assert model_done(mut w, "demo", false, "model_exit_offline")
+    release(mut w, "demo")
+    assert w.models.is_empty()
+}
