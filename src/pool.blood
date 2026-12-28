@@ -51,7 +51,7 @@ priv fn retire(mut pool: Pool) needs { Local } {
                     if old.late.enabled {
                         let last = old.session.now_ms
                         acp_drain(mut old, last)
-                        keep_acp_tail(mut pool, old)
+                        if acp_tail(old) is .Some(tail) { pool.tails.push(move tail) }
                     }
                     detach_wake(mut pool, mut old.late)
                     let _ = Local.reap(old.child)

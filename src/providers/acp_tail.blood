@@ -12,13 +12,13 @@ priv fn acp_tail_body(bot: str, lane: str, remote: str, text: str) -> str {
     std.json.encode(parts)
 }
 
-priv fn keep_acp_tail(mut pool: Pool, saved: ParkedChild) {
-    if !saved.late.submitted || saved.late.after.text.is_empty() { return }
+priv fn acp_tail(saved: ParkedChild) -> Option<AcpTail> {
+    if !saved.late.submitted || saved.late.after.text.is_empty() { return .None }
     let text = acp_scrubbed(saved.late.after.text)
-    if text.is_empty() { return }
+    if text.is_empty() { return .None }
     let owner = saved.late.watch.record
     let body = acp_tail_body(owner.bot, saved.late.lane, saved.session.acp_conversation, text)
-    pool.tails.push(AcpTail { thread: owner.session.clone(), body })
+    .Some(AcpTail { thread: owner.session.clone(), body })
 }
 
 priv fn flush_acp_tails(db: runner.storage.Db, mut pool: Pool)
@@ -42,4 +42,27 @@ priv fn load_acp_tail(db: runner.storage.Db, mut t: Turn)
     }
     t.provider.acp_after = text.clone()
     t.provider.acp_tail_record = body
+}
+
+// On a clean shutdown the next run owns delivery. Do not open a new HTTP
+// request while draining or retain the process and its permission requests.
+priv fn save_parked_output(db: runner.storage.Db, mut pool: Pool)
+    needs { Local, runner.storage.SQLite, std.sys.Stdio } {
+    let failed = false
+    for saved in mut pool.children {
+        if !saved.late.enabled || !saved.late.synced { continue }
+        let last = saved.session.now_ms
+        acp_drain(mut saved, last)
+        if acp_tail(saved) is .Some(tail) {
+            if (try db.repo_rules("acp-tail:${tail.thread}", .Some(tail.body.clone()))) is .Err(_) { failed = true }
+        } else if !saved.late.submitted && saved.late.due != 0 {
+            if (try db.keep_wake(saved.late.watch.record.aid, acp_wake_body(saved.late))) is .Err(_) { failed = true }
+        }
+    }
+    for wake in pool.wakes {
+        if wake.synced && !wake.submitted && wake.due != 0 &&
+            (try db.keep_wake(wake.watch.record.aid, acp_wake_body(wake))) is .Err(_) { failed = true }
+    }
+    if (try flush_acp_tails(db, mut pool)) is .Err(_) { failed = true }
+    if failed { std.sys.Stdio.eprintln("Could not save all late Antigravity replies at shutdown") }
 }

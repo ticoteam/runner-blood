@@ -27,10 +27,10 @@ def exercise(case):
         accepted, leaks, starts = {}, [], []
         tail = "Before replacement [redacted]"
         submitted = case in ("inflight", "post_exit")
-        expected = "In the first wake." if submitted else tail
+        expected = "In the first wake." if submitted or case == "changed_id" else tail
         reply = tail + "\n\ntwo" if submitted else "two"
 
-        claim = case != "post_exit"
+        claim = case not in ("post_exit", "shutdown")
 
         def outbox(pattern="acp-wake:*"):
             with closing(sqlite3.connect((root / "runner.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
@@ -70,7 +70,16 @@ def exercise(case):
             return [json.loads(line)[1] for line in (root / "wake-journal").read_text().splitlines()]
 
         hub.handle = handle
-        if not claim:
+        if case == "shutdown":
+            # Idle shutdown precedes the 20 second quiet timer.
+            settings.write_text(json.dumps(dict(json.loads(settings.read_text()), idle_exit_ms=1200)))
+            integration.run(hub)
+            assert (root / "spoken").exists() and hub.claims == 1 and not hub.wake_bytes
+            [(key, body)] = outbox()
+            assert key == "acp-wake:a1" and json.loads(body) == dict(text=tail, asked=[])
+            settings.write_text(json.dumps(dict(json.loads(settings.read_text()), idle_exit_ms=5000)))
+            claim = True
+        elif not claim:
             # The first process has exited after adding words to an already
             # submitted wake. Crash before another claim can take those words.
             with subprocess.Popen([integration.RUNNER, "run"], **hub.options) as first:
@@ -95,7 +104,11 @@ def exercise(case):
                 assert outbox() == [("acp-wake:a1", hub.wake_bytes[0][1].decode())], "frozen bytes"
                 assert calls().count("initialize") == 2 and calls().count("session/resume") == 1, "cold resume"
                 assert calls().count("session/prompt") == 2, "prompt count"
-                assert "a2" not in hub.completions and outbox("acp-tail:*") == []
+                assert "a2" not in hub.completions
+                if case == "changed_id":
+                    assert (root / "replaced").exists() and len(outbox("acp-tail:*")) == 1
+                else:
+                    assert outbox("acp-tail:*") == []
             finally:
                 if process.poll() is None:
                     process.kill()
@@ -109,7 +122,7 @@ def exercise(case):
         receipts = [body for key, body in hub.completion_bytes if key == "complete:a2"]
         assert len(receipts) >= 2 and len(set(receipts)) == 1, "completion replay"
         assert starts == ["started:a1", "started:a2", "started:a3"] and len(set(hub.starts.values())) == 1
-        assert calls().count("session/prompt") == 3 and calls().count("session/new") == 1
+        assert calls().count("session/prompt") == 3 and calls().count("session/new") == 1 + (case == "changed_id")
         for aid, text in zip(("a1", "a2", "a3"), ("first", reply, "three")):
             result = hub.completions[aid]
             assert result["outcome"] == "completed" and result["text"] == text, "final"
@@ -122,7 +135,7 @@ def exercise(case):
 
 
 if __name__ == "__main__":
-    for mode in ("post_exit", "cold", "exited", "inflight"):
+    for mode in ("shutdown", "changed_id", "post_exit", "cold", "exited", "inflight"):
         try:
             exercise(mode)
         except Exception as exc:

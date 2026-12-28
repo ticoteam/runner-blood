@@ -43,11 +43,11 @@ def send(**fields):
     write(json.dumps(dict(jsonrpc="2.0", **fields)) + "\n")
 
 
-def update(kind, session=current, **fields):
-    send(method="session/update", params=dict(sessionId=session, update=dict(sessionUpdate=kind, **fields)))
+def update(kind, session=None, **fields):
+    send(method="session/update", params=dict(sessionId=session or current, update=dict(sessionUpdate=kind, **fields)))
 
 
-def say(text, session=current):
+def say(text, session=None):
     update("agent_message_chunk", session, content=dict(type="text", text=text))
 
 
@@ -94,8 +94,8 @@ def late():
             until("answered")
         (root / "spoken").touch()
         return
-    if case in ("cold", "exited", "inflight", "post_exit"):
-        if case in ("inflight", "post_exit"):
+    if case in ("cold", "exited", "inflight", "post_exit", "shutdown", "changed_id"):
+        if case in ("inflight", "post_exit", "changed_id"):
             say("In the first wake.")
             update("usage_update", used=2)
             until("woken")
@@ -166,6 +166,13 @@ for raw in sys.stdin:
     elif method == "authenticate":
         send(id=row["id"], result={})
     elif method in ("session/new", "session/resume"):
+        if case == "changed_id" and (root / "changed").exists():
+            if method == "session/resume" and not (root / "replaced").exists():
+                assert params["sessionId"] == current
+                (root / "replaced").touch()
+                send(id=row["id"], error=dict(code=-32603, message="conversation missing"))
+                continue
+            current = "a9000000-0000-4000-8000-000000000002"
         assert params.get("sessionId") == (current if method == "session/resume" else None)
         send(id=row["id"], result=dict(sessionId=current, configOptions=[
             dict(id="model", currentValue="gemini-4-hydrogen" if (root / "changed").exists() else "gemini-4-neon"),
