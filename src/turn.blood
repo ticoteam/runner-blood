@@ -219,6 +219,9 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
         return true
     }
     let bytes = scratch.view_of()
+    // Only group adjacent, already-read deltas. Preserve all event rows
+    // and commit them before any side effect or return to the scheduler.
+    let adjacent: Vec<str> = []
     let start: u64 = 0
     for i in 0..n.to_u64() {
         if bytes[i] != 10 { continue }
@@ -228,9 +231,24 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
         t.partial.clear()
         if t.capture.enabled { capture_frame(mut t.capture, "in", line, now_us() / 1000) }
         let batch = runner.providers.receive(mut t.provider, line)
+        if t.voice.call.is_empty() && !batch.close && !batch.terminate &&
+            batch.frames.is_empty() && batch.accepted_inputs.is_empty() && batch.refused_inputs.is_empty() &&
+            batch.events.len() == 1 && batch.events[0].starts_with("{\"kind\":\"delta\",") {
+            adjacent.push(batch.events[0].clone())
+            if adjacent.len() == 32 {
+                record_events(db, mut t, adjacent, now_us())?
+                adjacent.clear()
+            }
+            continue
+        }
+        if !adjacent.is_empty() {
+            record_events(db, mut t, adjacent, now_us())?
+            adjacent.clear()
+        }
         apply_batch(db, mut t, batch)?
         if t.provider.reopen_prompt.is_some() { reopen_compacted(db, mut t)?; return true }
     }
+    if !adjacent.is_empty() { record_events(db, mut t, adjacent, now_us())? }
     t.partial.push_bytes(bytes[start..n.to_u64()])
     if t.partial.len() > 4000000 { t.outcome = "failed"; t.text = "Oversized provider frame" }
     true
