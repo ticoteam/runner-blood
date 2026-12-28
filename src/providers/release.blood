@@ -1,0 +1,48 @@
+namespace runner
+
+// Release work always starts cold. If this is the conversation's first
+// successful session, the next ordinary turn can continue that first thread.
+// Recheck both keys at settlement, before applying the usual epoch and fence.
+priv fn seed_release(db: runner.storage.Db, t: Turn)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    if !flag(t.attempt, "fresh_session") || !t.synced || !t.admitted || t.outcome != "completed" ||
+        !t.provider.confirmed || !identifier(t.provider.session_id) || !t.tried.is_empty() ||
+        !t.voice.call.is_empty() || t.lease.stopped || t.lease.lost ||
+        !string(t.attempt, "continue_thread").is_empty() || field(t.attempt, "source_continuation").is_object() { return }
+    let fields = std.json.object()
+    if t.attempt is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "fresh_session" { fields.push(keys[i], values[i]) }
+        }
+    }
+    let ordinary = fields.finish()
+    let key = conversation_key(ordinary)
+    if ephemeral(ordinary) || key != t.conversation || key.is_empty() { return }
+    let runtime = t.provider.harness.clone()
+    let current = db.session(t.bot, key, runtime)?
+    if current.is_some() { return }
+    let root = string(field(ordinary, "conversation"), "root_id")
+    if key.starts_with("root:") && identifier(root) {
+        let legacy = db.session(t.bot, "conversation:$root", runtime)?
+        if legacy.is_some() { return }
+    }
+    let prior = previous_thread(db, ordinary, t.bot, key, runtime)?
+    if !prior.is_empty() { return }
+    db.save_session(t.bot, key, runtime, t.provider.session_id)?
+    remember_context(db, t)?
+}
+
+test "page scratch and reply parents are scoped to the claim" {
+    for marker in ["a1", "a2"] {
+        let a = json("{\"id\":\"$marker\",\"config\":{\"session\":\"bot\"},\"conversation\":{\"id\":\"personal\",\"root_id\":\"personal\",\"audience_class\":\"private\"},\"make_page\":{\"task\":{\"id\":\"t1\"}}}")
+        assert conversation_key(a) == "make-page:$marker" && ephemeral(a)
+    }
+    let normal = json(r#"{"config":{"session":"bot"},"conversation":{"id":"personal","root_id":"personal","audience_class":"private"}}"#)
+    assert conversation_key(normal) == "root:personal:private" && !ephemeral(normal)
+    assert parent_message(normal).is_empty()
+    assert parent_message(json(r#"{"conversation":{"parent_message_id":""}}"#)).is_empty()
+    assert parent_message(json(r#"{"conversation":{"parent_message_id":"parent"}}"#)) == "parent"
+    assert parent_message(json(r#"{"message":{"parent_message_id":"message"}}"#)) == "message"
+    let crafted = json(r#"{"message":{"body":"parent_message_id: false","refs":{"parent_message_id":"false"}},"reply":{"parent_message_id":"false"}}"#)
+    assert parent_message(crafted).is_empty()
+}

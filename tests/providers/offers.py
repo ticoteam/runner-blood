@@ -55,6 +55,23 @@ def fresh(integration, claim, feature):
     print("PASS fresh_session skips primary and fallback history without replacing either", flush=True)
 
 
+def first_release(integration, claim, feature):
+    settings = {f"a{i}": {"fresh_session": i in (1, 3), "bot_session_epoch": 7, "session_fence": 2}
+                for i in range(1, 5)}
+    with integration.fixture(["first", "ordinary", "another", "original"], mode="resume") as hub:
+        claim(hub, "codex", settings)
+        feature(hub)
+        integration.run(hub)
+        for i, origin in enumerate((1, 1, 3, 1), 1):
+            row = hub.completions[f"a{i}"]
+            assert row["text"] == f"codex-a{origin}", i
+            assert row["session"]["kind"] == ("new" if i == origin else "resumed")
+            if i == origin:
+                assert row["session"]["why"] == "fresh"
+        assert sessions(hub) == {"bot": "codex-a1"}
+    print("PASS acknowledged first fresh session seeds an empty conversation exactly once", flush=True)
+
+
 def roots(integration, claim):
     public = {"root_id": "tree", "audience_class": "public"}
     direct = {**public, "audience_class": "private"}
@@ -95,6 +112,7 @@ def exercise(integration, claim, feature, session):
     try:
         pages(integration, claim)
         fresh(integration, claim, feature)
+        first_release(integration, claim, feature)
         roots(integration, claim)
     finally:
         integration.FAKE = previous

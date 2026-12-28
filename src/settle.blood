@@ -58,6 +58,7 @@ priv fn settle_turn(db: runner.storage.Db, port: u64, mut t: Turn, at: u64, mut 
     t.done = true
     if t.synced {
         if t.admitted && t.voice.call.is_empty() && !ephemeral(t.attempt) { remember_context(db, t)? }
+        else if flag(t.attempt, "fresh_session") { seed_release(db, t)? }
         db.phase(id, "synced")?
     } else { refuse(db, port, id, t.completion, answer)? }
     true
