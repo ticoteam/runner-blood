@@ -82,3 +82,22 @@ pub fn Db.unreported(db: Db, bot: str, files: [Stamp]) -> Vec<str> needs { SQLit
     exec(db, "COMMIT", [])?
     changes
 }
+
+// One immutable late reply per synced attempt. Like ACP conversation pairs,
+// these namespaced records leave the public schema and message cursors alone.
+// The scheduler checks settlement before saving. Do not join through attempts,
+// whose rolling 200-row history may expire before the last delivery retry.
+pub fn Db.keep_wake(db: Db, aid: str, body: str) needs { SQLite } fails { Error } {
+    let key = "acp-wake:$aid"
+    exec(db, "INSERT OR IGNORE INTO session_repo_rules(thread,digest) VALUES(?,?)",
+        [key.clone(), body.clone()])?
+    if db.repo_rules(key, .None)? != .Some(body.clone()) { fail Error.Invalid }
+}
+
+pub fn Db.pending_wakes(db: Db) -> Vec<Vec<str>> needs { SQLite } fails { Error } {
+    query(db, "SELECT substr(thread,10),digest FROM session_repo_rules WHERE thread GLOB 'acp-wake:*' AND length(CAST(digest AS BLOB))<=80000 ORDER BY rowid", [])?
+}
+
+pub fn Db.finish_wake(db: Db, aid: str, body: str) needs { SQLite } fails { Error } {
+    exec(db, "DELETE FROM session_repo_rules WHERE thread=? AND digest=?", ["acp-wake:$aid", body.clone()])?
+}

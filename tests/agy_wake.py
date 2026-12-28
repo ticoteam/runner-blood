@@ -94,6 +94,20 @@ def late():
             until("answered")
         (root / "spoken").touch()
         return
+    if case in ("cold", "exited", "inflight"):
+        if case == "inflight":
+            say("In the first wake.")
+            update("usage_update", used=2)
+            until("woken")
+        say("elsewhere", "another-conversation")
+        say("Before replacement synthetic-")
+        say("private")
+        # No usage update or terminal frame for these words.
+        write('{"jsonrpc":"2.0","method":"session/')
+        (root / "spoken").touch()
+        if case == "exited":
+            os._exit(0)
+        return
     if case == "burst":
         import fcntl
         import struct
@@ -154,7 +168,7 @@ for raw in sys.stdin:
     elif method in ("session/new", "session/resume"):
         assert params.get("sessionId") == (current if method == "session/resume" else None)
         send(id=row["id"], result=dict(sessionId=current, configOptions=[
-            dict(id="model", currentValue="gemini-4-neon"),
+            dict(id="model", currentValue="gemini-4-hydrogen" if (root / "changed").exists() else "gemini-4-neon"),
             dict(id="thinking_level", category="thought_level", currentValue="high")]))
     elif method == "session/prompt":
         assert params["sessionId"] == current

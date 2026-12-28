@@ -6,8 +6,8 @@ priv struct Heard {
     full: bool = false
 }
 
-// Belongs to one release of one peer. It never enters a persisted watch
-// list or the next turn's provider decoder. A wake carries `said`. The next
+// Belongs to one release. Only the frozen, scrubbed wake body is persisted.
+// A wake carries `said`. The next
 // turn's reply starts with `after`, or with `said` if no wake took it.
 priv struct AcpWake {
     defer_asks: bool = false
@@ -113,8 +113,8 @@ priv fn acp_sending(late: AcpWake) -> bool { late.submitted && !late.finished }
 // Complete lines still in the pipe belong to the parked period: their text is
 // handed over. Only the same leased peer can inherit a pending ask. If a line is
 // unfinished or invalid the caller replaces the process and keeps the text.
-priv fn acp_take(mut saved: ParkedChild, at: u64) -> str needs { Local } {
-    if saved.session.harness != "antigravity" { return "" }
+priv fn acp_drain(mut saved: ParkedChild, at: u64) needs { Local } {
+    if saved.session.harness != "antigravity" { return }
     saved.session.now_ms = at
     let scratch = std.bytes.Bytes.zeroed(4096)
     let rounds: u64 = 0
@@ -125,6 +125,11 @@ priv fn acp_take(mut saved: ParkedChild, at: u64) -> str needs { Local } {
         if !saved.read_ready { break }
         rounds += 1
     }
+}
+
+priv fn acp_take(mut saved: ParkedChild, at: u64) -> str needs { Local } {
+    if saved.session.harness != "antigravity" { return "" }
+    acp_drain(mut saved, at)
     acp_handoff(mut saved.late)
 }
 
@@ -174,11 +179,38 @@ priv fn acp_parked_line(mut saved: ParkedChild, row: std.json.Value) -> bool nee
     true
 }
 
+// Decode a saved body as data only. A replay cannot supply a URL, key,
+// permission decision or additional field. Require the original wire bytes.
+priv fn acp_restore_body(aid: str, body: str) -> bool {
+    if !identifier(aid) || body.len() > 80000 { return false }
+    let data = json(body)
+    let check = AcpWake {}
+    check.said.text = string(data, "text")
+    for name in rows(field(data, "asked")) {
+        let .Str(title) = name else { return false }
+        if check.asked.len() >= 32 { return false }
+        check.asked.push(watch_scrub(title, 200))
+    }
+    acp_wake_body(check) == body
+}
+
+priv fn restore_acp_wakes(db: runner.storage.Db, mut pool: Pool, port: u64)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    for entry in db.pending_wakes()? {
+        if !acp_restore_body(entry[0], entry[1]) { continue }
+        let row = WatchRecord { aid: entry[0].clone(), bot: "", session: "", secrets: false }
+        let watch = Watch { record: row, body: entry[1].clone(), late: true, restored: true }
+        pool.wakes.push(AcpWake { synced: true, submitted: true, due: 1, port, watch })
+    }
+}
+
 // Also drives a wake whose process already went to the next turn.
-priv fn acp_send(mut late: AcpWake, at: u64) needs { Local, std.sys.Fs, runner.storage.SQLite } {
+priv fn acp_send(db: runner.storage.Db, mut late: AcpWake, at: u64)
+    needs { Local, std.sys.Fs, runner.storage.SQLite } fails { runner.storage.Error } {
     if !late.synced || late.due == 0 || at < late.due || late.finished { return }
     if !late.submitted {
         let body = acp_wake_body(late)
+        db.keep_wake(late.watch.record.aid, body)?
         late.watch.body = body
         late.submitted = true
         late.said = Heard {}
@@ -187,20 +219,22 @@ priv fn acp_send(mut late: AcpWake, at: u64) needs { Local, std.sys.Fs, runner.s
     let port = late.port
     let result = watch_done(mut late.watch, port, at, false)
     if result != "waiting" {
+        if result != "exhausted" { db.finish_wake(late.watch.record.aid, late.watch.body)? }
         late.finished = true
         late.watch.body = ""
         if result != "woke" { late.until = 0; late.defer_asks = false }
     }
 }
 
-priv fn acp_background(mut saved: ParkedChild, at: u64) -> bool needs { Local, std.sys.Fs, runner.storage.SQLite } {
+priv fn acp_background(db: runner.storage.Db, mut saved: ParkedChild, at: u64) -> bool
+    needs { Local, std.sys.Fs, runner.storage.SQLite } fails { runner.storage.Error } {
     if saved.late.roster && saved.session.state.acp_children.poll_ms <= at {
         let id = runner.providers.acp_id(saved.session)
         let roster = runner.storage.acp_roster(id) catch { _ => .Null }
         saved.session.state.acp_children.live = runner.providers.acp_children(id, roster, [], true) > 0
         saved.session.state.acp_children.poll_ms = at + 1000
     }
-    acp_send(mut saved.late, at)
+    acp_send(db, mut saved.late, at)?
     if !saved.session.acp_requests.is_empty() && saved.late.until <= at {
         acp_refuse_held(mut saved)
     }

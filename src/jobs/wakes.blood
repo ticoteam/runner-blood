@@ -101,7 +101,8 @@ priv fn watch_done(mut w: Watch, port: u64, now: u64, scripted: bool) -> str nee
         if w.flight.handle is .Some(_) { return "waiting" }
     }
     w.tries += 1
-    if retryable(result) && (!w.late || w.tries < 6) {
+    if retryable(result) {
+        if w.late && w.tries >= 6 { return "exhausted" }
         w.retry = now + 10000
         return "waiting"
     }

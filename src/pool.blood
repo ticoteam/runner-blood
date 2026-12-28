@@ -28,10 +28,15 @@ priv struct Pool {
     last_working: Vec<str> = []
 }
 
-// A submitted wake belongs to the previous turn. Retain just its delivery
+// A detached wake belongs to the previous turn. Retain just its delivery
 // state, never a raw child handle that may already have been retired.
 priv fn detach_wake(mut pool: Pool, mut late: AcpWake) needs { Local } {
-    if acp_sending(late) {
+    if !late.submitted && late.due != 0 {
+        // The peer is leaving before its quiet timer ran. Send its complete
+        // text to the original attempt, only after that attempt settles.
+        late.due = 1
+    }
+    if acp_sending(late) || (!late.submitted && late.due != 0) {
         pool.wakes.push(late.clone())
         late = AcpWake {}
     } else { abandon(mut late.watch.flight) }
@@ -42,6 +47,10 @@ priv fn retire(mut pool: Pool) needs { Local } {
         for i in 0..pool.children.len() {
             if pool.children[i].handle == id {
                 if pool.children.try_remove(i) is .Some(old) {
+                    if old.late.enabled {
+                        let last = old.session.now_ms
+                        acp_drain(mut old, last)
+                    }
                     detach_wake(mut pool, mut old.late)
                     let _ = Local.reap(old.child)
                 }
@@ -88,6 +97,9 @@ priv fn close_pool(mut pool: Pool) needs { Local, std.sys.Fs, std.sys.Clock } {
 
 priv fn parked_synced(mut pool: Pool, attempt: str) {
     let _ = runner.lifecycle.synced(mut pool.keeper, attempt)
+    for wake in mut pool.wakes {
+        if wake.watch.record.aid == attempt { wake.synced = true }
+    }
     for saved in mut pool.children {
         if saved.late.watch.record.aid == attempt { saved.late.synced = true }
     }
@@ -141,8 +153,8 @@ priv fn parked_read(mut saved: ParkedChild, mut scratch: std.bytes.Bytes) -> boo
     saved.partial.len() <= 65536
 }
 
-priv fn parked_tick(mut pool: Pool, mut scratch: std.bytes.Bytes, at_ms: u64) -> bool
-    needs { Local, std.sys.Fs, runner.storage.SQLite } {
+priv fn parked_tick(db: runner.storage.Db, mut pool: Pool, mut scratch: std.bytes.Bytes, at_ms: u64) -> bool
+    needs { Local, std.sys.Fs, runner.storage.SQLite } fails { runner.storage.Error } {
     if pool.children.is_empty() && pool.last_working.is_empty() && pool.wakes.is_empty() { return false }
     if at_ms >= pool.poll_at {
         pool.poll_at = at_ms + 25
@@ -158,8 +170,9 @@ priv fn parked_tick(mut pool: Pool, mut scratch: std.bytes.Bytes, at_ms: u64) ->
             if saved.session.harness == "antigravity" {
                 saved.session.now_ms = at_ms
                 if !parked_read(mut saved, mut scratch) {
+                    saved.late.broken = true
                     runner.lifecycle.output_closed(mut pool.keeper, saved.handle)
-                } else if acp_background(mut saved, at_ms) {
+                } else if acp_background(db, mut saved, at_ms)? {
                     let _ = runner.lifecycle.background_started(mut pool.keeper, saved.handle)
                 } else {
                     let _ = runner.lifecycle.background_finished(mut pool.keeper, saved.handle)
@@ -174,7 +187,7 @@ priv fn parked_tick(mut pool: Pool, mut scratch: std.bytes.Bytes, at_ms: u64) ->
                 let _ = runner.lifecycle.background_finished(mut pool.keeper, saved.handle)
             }
         }
-        for wake in mut pool.wakes { acp_send(mut wake, at_ms) }
+        for wake in mut pool.wakes { acp_send(db, mut wake, at_ms)? }
         let i = pool.wakes.len()
         while i > 0 {
             i -= 1
@@ -215,6 +228,18 @@ priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs {
     if team { parts.push("team_tool") }
     let fingerprint = std.json.encode(parts)
     let host = runner.lifecycle.acquire(mut pool.keeper, t.provider.thread_id, t.id, fingerprint, at_ms, true)
+    if !host.reused && t.provider.acp_managed && !t.provider.acp_conversation.is_empty() {
+        // Once submitted, the old wake cannot change. Only its subsequent
+        // text may accompany a cold resume of the same conversation.
+        for saved in mut pool.children {
+            if saved.late.submitted && saved.late.watch.record.bot == t.bot &&
+                saved.late.watch.record.session == t.provider.thread_id &&
+                saved.session.acp_conversation == t.provider.acp_conversation {
+                t.provider.acp_after = acp_take(mut saved, at_ms)
+                break
+            }
+        }
+    }
     retire(mut pool)
     if host.reused {
         for i in 0..pool.children.len() {

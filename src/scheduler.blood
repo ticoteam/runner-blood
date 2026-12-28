@@ -383,6 +383,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         defer_acp: flag(field(config, "synthetic"), "defer_acp_permissions") }
     let goal_counts: Map<str, u64> = []
     defer close_pool(mut pool)
+    restore_acp_wakes(db, mut pool, port)?
     let active: Vec<Turn> = []
     defer clean(mut active)
     let recovering = recovered_turns(db, config)?
@@ -495,7 +496,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             }
             if at >= stop_at + limit { return 1 }
         }
-        if parked_tick(mut pool, mut scratch, at / 1000) { beat_at = 0 }
+        if parked_tick(db, mut pool, mut scratch, at / 1000)? { beat_at = 0 }
         if at >= prune_at {
             runner.lifecycle.prune(mut pool.keeper, at / 1000, false)
             retire(mut pool)
@@ -662,6 +663,9 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 else {
                     runner.lifecycle.end_attempt(mut pool.keeper, active[i].id)
                     retire(mut pool)
+                    for wake in mut pool.wakes {
+                        if wake.watch.record.aid == active[i].id && !wake.synced { wake.finished = true }
+                    }
                 }
                 let ms = now_us() / 1000 - active[i].claimed_ms
                 let bot = std.json.encode(active[i].bot)

@@ -10,6 +10,7 @@ import subprocess
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
+    "agy_cold": "tests/agy_cold.py",
     "departed_handoff": "tests/departed_handoff.py",
     "checkout_locked": "tests/checkout_locked.py",
     "reap_watch": "tests/reap_watch.py",

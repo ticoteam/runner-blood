@@ -43,6 +43,8 @@ priv fn acp_open(mut s: Session, mut b: Batch, fresh: bool) {
     let config = "\"cwd\":${q(s.cwd)},\"mcpServers\":$servers"
     if s.accepts_folders && !s.skills.is_empty() { config.push(",\"additionalDirectories\":[${q(s.skills)}]") }
     if fresh {
+        // A replacement conversation cannot inherit the old peer's tail.
+        s.acp_after = ""
         rpc(mut s, mut b, "session/new", "{$config}")
     } else {
         let resume = s.resume_method.clone()
