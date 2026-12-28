@@ -64,9 +64,14 @@ priv fn restore_session(name: str, task: str, branch: str, published: Vec<str>, 
             fail Refusal { detail: "invalid session parent" }
         }
     }
-    if entry_exists(marker)? && !prepare && published.is_empty() {
-        // Local recovery retains its own proof and may have private drafts.
-        return execute("restore", name, task, false)?
+    let prior: Option<Link> = .None
+    if entry_exists(marker)? {
+        let link = std.json.decode<Link>(read(marker)?) catch { _ => fail Refusal { detail: "invalid recovery record" } }
+        if !prepare && published.is_empty() && link.checkout_state != "initializing" {
+            // Local recovery retains its own proof and may have private drafts.
+            return execute("restore", name, task, false)?
+        }
+        prior = .Some(link.clone())
     }
     let bare = handoff_target(key)?
     let wip = "wip/$branch"
@@ -87,20 +92,30 @@ priv fn restore_session(name: str, task: str, branch: str, published: Vec<str>, 
     if local_branch(handoff_target(key)?, branch)? != remote || local_branch(bare, wip)? != snapshot {
         fail Refusal { detail: "handoff history changed" }
     }
-    if entry_exists(marker)? {
+    if prior is .Some(link) {
         // A repeated prepare may acknowledge a completed checkout. Never
         // change a branch underneath an existing working directory.
-        let link = std.json.decode<Link>(read(marker)?) catch { _ => fail Refusal { detail: "invalid recovery record" } }
         if !link.session || link.branch != branch || link.repo != name || link.task_id != task ||
             link.path != path || link.link_id != "$task/$key" || link.expected_base != base ||
-            link.granted || !link.pending_for.is_empty() || link.setup_pending || link.state != "present" ||
-            link.checkout_state != "ready" || local != tip {
+            link.granted || !link.pending_for.is_empty() || link.evicted || local != tip {
             fail Refusal { detail: "existing checkout needs review" }
         }
-        check_session_lock(base, path, link)?
-        verify(base, path, mut link)?
-        if link.head != tip { fail Refusal { detail: "checkout changed during recovery" } }
-        return std.json.encode(link)
+        if !link.setup_pending && link.state == "present" && link.checkout_state == "ready" {
+            check_session_lock(base, path, link)?
+            let checked = link.clone()
+            verify(base, path, mut checked)?
+            if checked.head != tip { fail Refusal { detail: "checkout changed during recovery" } }
+            return std.json.encode(checked)
+        }
+        // Git may have failed after the import and before the first setup.
+        // Only retry that exact target after the owned registration and
+        // directory are both gone. Never repair a partial tree in place.
+        if link.state != "pending" || link.checkout_state != "initializing" || link.checkout_target != tip ||
+            !link.setup_pending || link.setup_runs != 0 || !link.expected_head.is_empty() || !link.head.is_empty() {
+            fail Refusal { detail: "incomplete recovery needs review" }
+        }
+    } else if entry_exists(marker)? {
+        fail Refusal { detail: "checkout appeared during recovery" }
     }
     if entry_exists(path)? || entry_exists("retired/$task/$key")? {
         fail Refusal { detail: "handoff destination occupied" }

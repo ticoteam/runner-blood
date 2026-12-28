@@ -63,8 +63,12 @@ def drive(hub, listing, action):
                 reply["restart"] = True
         return status, reply
 
+    previous = hub.stream
     hub.handle, hub.stream = handle, stream
-    run(hub)
+    try:
+        run(hub)
+    finally:
+        hub.handle, hub.stream = original, previous
     assert len(observations) == 1
     return observations[0]
 

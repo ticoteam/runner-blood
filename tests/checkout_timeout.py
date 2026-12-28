@@ -1,6 +1,7 @@
 """Hosted-only slow checkout. All Git state belongs to this fixture."""
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -96,6 +97,65 @@ def exercise(existing, moved, edit=False):
         assert (path / "unpublished.txt").exists() == existing
 
 
+def incoming(action):
+    """Interrupt the first checkout on the receiving machine, then restart it."""
+    from departed_handoff import KEY, copy, destination, drive
+    from integration import fixture
+
+    with fixture([], "stream-events") as hub:
+        root = hub.root
+        cfg = root / "runner.json"
+        cfg.write_text(json.dumps(dict(json.loads(cfg.read_text()), synthetic=dict(departed=dict(handoff=True)))))
+        name = "fixture/ops"
+        invoke(root, "sync", name=name)
+        base = root / "repos" / KEY
+        path = root / "tasks/one" / KEY
+        marker = root / "tasks/.checkout-state/one" / f"{KEY}.json"
+        branch = f"task/one/{KEY}"
+        ref = f"refs/heads/{branch}"
+        peer = destination(root)
+        source = root / "sender"
+        source.mkdir()
+        git(source, "init", "--quiet", "--template=", "--initial-branch=main")
+        first = commit(source, "fixture.txt")
+        saved = commit(source, "z-slow.bin")
+        copy(source, peer, "refs/heads/main", root / "sent.bundle")
+        git(peer, "update-ref", ref, first)
+        git(peer, "update-ref", "refs/heads/wip/" + branch, saved)
+        refs = git(peer, "show-ref")
+        info = dict(checkout_state="queued", setup_pending=True, recovery=dict(
+            branch=branch, published_head=first, published_heads=[first])) if action == "prepare" else {}
+        listing = dict(id="old", owner="bot:ops", repo=name, task_id="one", branch=branch,
+                       path=str(path.relative_to(root)), state="pending", detail_json=json.dumps(info))
+        (base / ".git/info").mkdir(exist_ok=True)
+        (base / ".git/info/attributes").write_text("z*.bin filter=slow\n")
+        slow = root / ".slow-checkout"
+        slow.touch()
+        refused = drive(hub, listing, action)
+        assert (root / "writing").read_text().strip() == "blocked"
+        assert refused["error"] == "Worktree action failed; history kept"
+        assert not path.exists() and not locks(base) and not list(base.glob(".git/worktrees/*"))
+        proof = marker.read_bytes()
+        assert json.loads(proof)["checkout_state"] == "initializing"
+        assert git(base, "rev-parse", ref) == saved
+        slow.unlink()
+
+        # A new occupant at the old path must block a retry, including setup.
+        path.mkdir()
+        (path / "draft").write_bytes(b"keep")
+        assert drive(hub, listing, action)["error"]
+        assert marker.read_bytes() == proof and (path / "draft").read_bytes() == b"keep"
+        path.rename(root / "rescued")
+
+        result = drive(hub, listing, action)
+        assert result["state"] == "present" and result["last_commit"] == saved and not result["error"]
+        assert git(path, "symbolic-ref", "HEAD") == ref and git(path, "rev-parse", "HEAD") == saved
+        assert (path / "z-slow.bin").read_bytes() == b"synthetic\n"
+        assert git(peer, "show-ref") == refs and not locks(base)
+        assert json.loads(marker.read_text())["setup_runs"] == 1
+        print("PASS interrupted incoming checkout", action, flush=True)
+
+
 if __name__ == "__main__":
     assert os.environ["RUNNER_ENVIRONMENT"] == "github-hosted"
     for existing in (False, True):
@@ -103,3 +163,5 @@ if __name__ == "__main__":
             exercise(existing, moved)
     exercise(False, False, edit=True)
     print("checkout timeout: four clean retries and one preserved edit")
+    for action in ("prepare", "restore"):
+        incoming(action)
