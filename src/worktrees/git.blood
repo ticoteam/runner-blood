@@ -53,6 +53,10 @@ priv fn git(cwd: str, args: Vec<str>) -> str needs { std.sys.Process } fails { R
 }
 
 priv fn git_call(cwd: str, args: Vec<str>, local_snapshot: bool) -> str needs { std.sys.Process } fails { Refusal } {
+    git_index(cwd, args, local_snapshot, "")?
+}
+
+priv fn git_index(cwd: str, args: Vec<str>, local_snapshot: bool, index: str) -> str needs { std.sys.Process } fails { Refusal } {
     let allow = if local_snapshot { "GIT_ALLOW_PROTOCOL=file" } else { "GIT_ALLOW_PROTOCOL=" }
     let cmd = std.sys.command("/usr/bin/git")
     cmd.cwd = cwd.clone()
@@ -61,19 +65,25 @@ priv fn git_call(cwd: str, args: Vec<str>, local_snapshot: bool) -> str needs { 
     cmd.args = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"]
     for arg in args { cmd.args.push(arg.clone()) }
     cmd.timeout_ns = 30000000000
-    cmd.env = .Some([
+    let env: Vec<str> = [
         "PATH=/usr/bin:/bin", "HOME=/dev/null", "LC_ALL=C",
         "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_ATTR_NOSYSTEM=1",
         "GIT_TERMINAL_PROMPT=0", allow, "GIT_NO_REPLACE_OBJECTS=1", "GIT_OPTIONAL_LOCKS=0",
         "GIT_AUTHOR_NAME=Fixture", "GIT_COMMITTER_NAME=Fixture",
         "GIT_AUTHOR_EMAIL=fixture@example.invalid", "GIT_COMMITTER_EMAIL=fixture@example.invalid",
-    ])
+    ]
+    if !index.is_empty() {
+        env.push("GIT_INDEX_FILE=$index")
+        env.push("GIT_LITERAL_PATHSPECS=1")
+    }
+    cmd.env = .Some(env)
     let output = std.sys.Process.run(cmd) catch {
         _ => {
             let verb = args[0].clone()
             fail Refusal { detail: "local git $verb failed" }
         }
     }
+    if args[0] == "ls-files" && args.contains("-z") { return output.stdout.clone() }
     output.stdout.trim()
 }
 

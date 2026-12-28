@@ -21,6 +21,7 @@ priv struct Link {
     granted: bool = false
     turn_grant: bool = false
     session: bool = false
+    session_wip: str = ""
     tracked: str = ""
     evicted: bool = false
     publish_base: str = ""
@@ -211,6 +212,7 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
     } else {
         fail Refusal { detail: "missing checkout proof" }
     }
+    let replaced = false
     if link.state == "retired" || link.state == "retiring" {
         if action != "restore" && action != "cleanup" { fail Refusal { detail: "checkout is retired" } }
         let saved = link.head.clone()
@@ -231,6 +233,7 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
         } else {
             verify(base, path, mut link)?
             if link.head != saved { fail Refusal { detail: "moved checkout changed" } }
+            replaced = true
         }
         link.state = "present"
         link.evicted = false
@@ -248,6 +251,7 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
         let _ = git(base, ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"])?
         link.tracked = "origin/main"
     }
+    if action == "restore" { finish_drafts(base, marker, mut link, replaced)? }
     if action == "add" && (link.checkout_state == "initializing" || link.checkout_state == "checkout_ready") {
         link.checkout_state = "checkout_ready"
         save(marker, link)?
@@ -272,6 +276,7 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
     } else if action == "backup" || action == "cleanup" {
         backup(path, mut link)?
         if action == "cleanup" {
+            if scoped && link.session { snapshot_drafts(path, mut link)? }
             link.evicted = scoped
             link.granted = false
             link.turn_grant = false

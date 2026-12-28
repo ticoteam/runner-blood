@@ -399,7 +399,14 @@ def session_space(root):
     first = root / one["path"]
     base = root / "repos/fixture__project"
     (base / ".git/info").mkdir(exist_ok=True)
-    (base / ".git/info/exclude").write_text("notes/\n")
+    (base / ".git/info/exclude").write_text("notes/\ntarget/\n")
+    (base / "user-draft").write_text("user stash")
+    git(base, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "stash", "push", "--include-untracked", "-m", "existing user stash")
+    stash = git(base, "stash", "list", "--format=%H")
+    assert stash
+    (first / "target").mkdir()
+    (first / "target/blob").write_text("build output")
     (first / "notes").mkdir()
     (first / "notes/ignored").write_text("keep")
     (first / "draft").write_text("staged")
@@ -415,6 +422,7 @@ def session_space(root):
     invoke(root, "grant", "two")
     assert invoke(root, "session", "three", refused=True)["error"]["detail"] == "no idle session"
     assert first.is_dir() and second.is_dir()
+    assert not (root / "tasks/three/fixture__project").exists()
     invoke(root, "revoke", "one")
     invoke(root, "revoke", "two")
     request(root, capacity=2, free_bytes=4 * 1024**3)
@@ -434,16 +442,57 @@ def session_space(root):
     assert made["checkout_state"] == "ready" and made["tracked"] == "origin/main"
     third = root / made["path"]
     assert not first.exists() and second.is_dir() and third.is_dir()
+    wip = "refs/tico/session-wip/one"
+    assert git(base, "show", f"{wip}^2:draft") == "staged"
+    assert git(base, "show", f"{wip}:draft") == "working"
+    assert git(base, "ls-tree", "-r", "--name-only", f"{wip}^3").splitlines() == ["notes/ignored", "untracked"]
+    assert git(base, "show", f"{wip}^3:notes/ignored") == "keep"
+    assert git(base, "stash", "list", "--format=%H") == stash
     restored = invoke(root, "session", "one")
     assert restored["group"] == one["group"] and not restored["evicted"]
     assert git(first, "show", ":draft") == "staged"
     assert (first / "draft").read_text() == "working"
     assert (first / "untracked").read_text() == "other"
     assert (first / "notes/ignored").read_text() == "keep"
+    assert not (first / "target").exists()
+    parked_blob, = (root / "retired/one").glob(".outputs-*/target/blob")
+    assert parked_blob.read_text() == "build output"
+    assert git(base, "stash", "list", "--format=%H") == stash
+    assert not git(base, "for-each-ref", "--format=%(refname)", "refs/tico/session-wip", "refs/tico/session-recovery")
     assert not second.exists() and third.is_dir()
     invoke(root, "cleanup", "one")
     invoke(root, "session", "one", refused=True)
     assert not first.exists(), "ordinary retirement must remain explicit"
+
+
+def replaced_session(root):
+    request(root, capacity=1)
+    one = invoke(root, "session", "one")
+    first = root / one["path"]
+    base = root / "repos/fixture__project"
+    (base / ".git/info").mkdir(exist_ok=True)
+    (base / ".git/info/exclude").write_text("draft\n")
+    (first / "draft").write_text("saved draft")
+    invoke(root, "session", "two")
+    parked = root / "retired/one/fixture__project"
+    assert git(base, "show", "refs/tico/session-wip/one^3:draft") == "saved draft"
+    # Simulate a different checkout in the original slot. The superseded
+    # worktree remains intact and is never force-removed.
+    saved = root / "saved"
+    git(base, "worktree", "move", str(parked), str(saved))
+    git(saved, "switch", "-c", "saved")
+    git(base, "worktree", "add", str(first), one["branch"])
+    (first / "draft").write_text("new draft")
+    assert invoke(root, "session", "one")["checkout_state"] == "ready"
+    assert (first / "draft").read_text() == "new draft"
+    recovery = "refs/tico/session-recovery/one"
+    assert git(base, "show", f"{recovery}^3:draft") == "saved draft"
+    (first / "draft").unlink()
+    assert invoke(root, "session", "one")["checkout_state"] == "ready"
+    assert not (first / "draft").exists()
+    assert git(base, "for-each-ref", "--format=%(refname)", "refs/tico/session-recovery",
+               "refs/tico/session-wip") == recovery
+    assert (saved / "draft").read_text() == "saved draft"
 
 
 def publish(root):
@@ -610,7 +659,7 @@ def watcher(root):
 if __name__ == "__main__":
     from burst_recovery import burst_recovery
 
-    for test in (add_and_restore, attach_and_groups, recovery, interrupted_move, safety, policy, repositories, preserve_metadata, locked_metadata, freshness, watcher, placement, session_space, publish, burst_checkout):
+    for test in (add_and_restore, attach_and_groups, recovery, interrupted_move, safety, policy, repositories, preserve_metadata, locked_metadata, freshness, watcher, placement, session_space, replaced_session, publish, burst_checkout):
         with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as tmp:
             workspace = Path(tmp)
             (workspace / ".synthetic").touch()
