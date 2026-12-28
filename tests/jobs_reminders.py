@@ -6,8 +6,8 @@ import subprocess
 from threading import Event
 import time
 
-from integration import RUNNER, fixture, run
-from jobs import WITHHELD
+from integration import PLATFORM, RUNNER, fixture, run
+from jobs import ID, WITHHELD, fake_rewriter, rewrite
 
 
 @contextmanager
@@ -159,7 +159,135 @@ def refused_wake_restart():
         assert json.loads(pending.read_text()) == []
 
 
+def managed_importers():
+    with fixture([], "stream-events") as hub:
+        normal = hub.handle
+        config = hub.root / "runner.json"
+        config.write_text(json.dumps(dict(json.loads(config.read_text()), synthetic={"plain_probe": True})))
+        first, began, catchup = Event(), Event(), Event()
+        queries, advertised, claims, endings = [], [], [], []
+        job = dict(id=ID, assigned_at="one")
+        compute = PLATFORM == "linux"
+
+        def stream(_, out):
+            assert first.wait(6)
+            if compute:
+                assert began.wait(6)
+            out.write(b'event: ready\ndata: {"seq":1}\n\n')
+            out.flush()
+            assert catchup.wait(6)
+            out.write(b'event: runner\nid: 2\ndata: {"kind":"importers"}\n\n')
+            out.flush()
+            hub.release.wait(15)
+
+        def handle(path, data, key):
+            if path == "runners/importers":
+                queries.append(path)
+                if len(queries) == 1:
+                    first.set()
+                if len(queries) == 2:
+                    catchup.set()
+                return 200, {"importers": [{"source": "granola"}] if len(queries) == 3 else []}
+            if path == f"runners/compute/{ID}":
+                assert compute
+                if not data:
+                    return 200, dict(job, command="fixture:hold", memory_gb=0.25, hours=1)
+                assert key and data["assigned_at"] == "one"
+                if data.get("starting"):
+                    assert not began.is_set()
+                    began.set()
+                else:
+                    endings.append(data["state"])
+                return 200, {"stop": False}
+            status, answer = normal(path, data, key)
+            if path == "jobs/claim":
+                claims.append(data.get("start_places"))
+            if path == "runners/heartbeat":
+                offered = set(data["capabilities"])
+                assert {"relay_hints_v1", "push_hints_v1", "burst_preparation_v1"} <= offered
+                assert "burst_lease_v1" not in offered
+                for cap in ("compute_jobs_v1", "compute_jobs_v2"):
+                    assert (cap in offered) == compute
+                assert not data["readiness"]["compute"]["plain"]
+                assert not data["readiness"]["compute"]["docker"]
+                advertised.append(data["compute_running"])
+                answer.update(side_jobs=True, start_places=True)
+                if compute:
+                    answer["compute_jobs"] = [dict(job, stop=began.is_set())] if not endings else []
+            return status, answer
+
+        hub.stream, hub.handle = stream, handle
+        run(hub)
+        assert claims and all(claims) and len(queries) == 3
+        assert advertised[0] == []
+        if compute:
+            assert [job] in advertised and endings == ["stopped"]
+        else:
+            assert not endings and not any(advertised)
+
+
+def managed_login_hint():
+    with fixture([], "stream-events") as hub:
+        fake_rewriter(hub.root)
+        normal = hub.handle
+        first, caught = Event(), Event()
+        polls, claims, completions, offers = [], [], [], []
+
+        def stream(_, out):
+            assert first.wait(6)
+            out.write(b'event: ready\ndata: {"seq":1}\n\n')
+            out.flush()
+            assert caught.wait(6)
+            out.write(b'event: runner\nid: 2\ndata: {"kind":"subscription_refresh"}\n\n')
+            out.flush()
+            hub.release.wait(15)
+
+        def handle(path, data, key):
+            if path == "runner-claude-logins":
+                polls.append(path)
+                if len(polls) == 1:
+                    first.set()
+                    return 200, {"inbox_rewrites": False}
+                if len(polls) == 2:
+                    caught.set()
+                    return 200, {"inbox_rewrites": "true"}
+                return 200, {"inbox_rewrites": True}
+            if path == "runner-inbox-rewrites/claim":
+                assert data == {} and len(polls) == 3
+                claims.append(path)
+                return 200, {"job": rewrite("claude") if len(claims) == 1 else None}
+            if path == "runner-inbox-rewrites/complete":
+                completions.append(data)
+                return 200, {}
+            if path == "runners/heartbeat":
+                caps = data["capabilities"]
+                assert "inbox_rewrites_v1" in caps
+                offers.append(caps)
+                if len(offers) == 1:
+                    rejected = ["inbox_rewrites_v2"]
+                    if PLATFORM == "linux":
+                        rejected.append("compute_jobs_v2")
+                    detail = "; ".join(f"body.capabilities.{caps.index(name)}: unsupported" for name in rejected)
+                    return 422, {"error": {"code": "validation", "detail": detail}}
+                assert "inbox_rewrites_v2" not in caps and "compute_jobs_v2" not in caps
+                assert ("compute_jobs_v1" in caps) == (PLATFORM == "linux")
+            status, answer = normal(path, data, key)
+            if path == "runners/heartbeat":
+                answer["start_places"] = True
+                if len(offers) == 2:
+                    answer["fixture_poll_inbox"] = True
+            return status, answer
+
+        config = hub.root / "runner.json"
+        config.write_text(json.dumps(dict(json.loads(config.read_text()), synthetic={"plain_probe": True})))
+        hub.stream, hub.handle = stream, handle
+        run(hub)
+        assert len(offers) >= 3 and len(polls) == 3 and len(claims) == 2
+        assert len(completions) == 1 and completions[0]["id"] == "claude-ok"
+        assert json.loads(completions[0]["result"]) == {"ask": "Continue?"}
+
+
 if __name__ == "__main__":
-    for case in (reminders_across_turns, refused_wake_restart):
+    for case in (reminders_across_turns, refused_wake_restart, managed_importers, managed_login_hint):
         case()
-        print("PASS", case.__name__, flush=True)
+        print("PASS", PLATFORM, case.__name__, flush=True)

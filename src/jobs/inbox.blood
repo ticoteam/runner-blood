@@ -5,6 +5,8 @@ namespace runner
 priv struct Rewrite {
     busy: bool = false
     again: bool = false
+    poll_hints: bool = false
+    poll_pending: bool = false
     count: u64 = 0
     began: u64 = 0
     child: i32 = 0
@@ -139,13 +141,21 @@ priv fn rewrite_complete(mut w: Rewrite, port: u64, result: str) needs { Local, 
 priv fn rewrite_tick(mut w: Rewrite, port: u64, event: std.json.Value, now: u64, closing: bool)
     needs { Local, JobProcess, std.sys.Fs } {
     if !closing && flag(event, "inbox_rewrites") { w.again = true }
-    if closing { w.again = false }
+    if field(event, "fixture_poll_inbox") is .Bool(enabled) {
+        w.poll_hints = enabled
+        w.poll_pending = enabled
+    }
+    if closing { w.again = false; w.poll_pending = false }
     if !w.busy {
-        if closing || (!w.again && !flag(event, "fixture_poll_inbox")) { return }
+        if closing || (!w.again && !w.poll_pending) { return }
         w.busy = true
         w.count = 0
         w.began = now
-        if !w.again { rewrite_send(mut w, port, "poll", ""); return }
+        if !w.again {
+            w.poll_pending = false
+            rewrite_send(mut w, port, "poll", "")
+            return
+        }
         w.again = false
         rewrite_send(mut w, port, "claim", "{}")
         return

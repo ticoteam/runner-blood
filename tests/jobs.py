@@ -41,7 +41,11 @@ class Hub(BaseHTTPRequestHandler):
             self.send(self.server.jobs[self.path])
         elif self.path == "/api/v2/runners/importers":
             self.server.queries += 1
-            self.send({"importers": [{"source": "zoom"}, {"source": "unsupported"}]})
+            if self.server.importers:
+                status, names = self.server.importers.pop(0)
+                self.send({"importers": [dict(source=name) for name in names]}, status)
+            else:
+                self.send({"importers": [{"source": "zoom"}, {"source": "unsupported"}]})
         elif self.path == "/api/v2/runner-claude-logins":
             self.send(self.server.poll)
         else:
@@ -99,6 +103,7 @@ def machine(command):
             hub.starts, hub.ends, hub.crashes = [], [], []
             hub.refuse_end = hub.silent = False
             hub.queries = 0
+            hub.importers = []
             thread = Thread(target=hub.serve_forever, daemon=True)
             thread.start()
 
@@ -535,6 +540,22 @@ def side_jobs():
         assert not result[-1]["side_jobs"]["close-calls"]
 
 
+def importer_schedule():
+    with machine("fixture:hold") as (_, hub, run):
+        hub.importers = [(200, ["granola"]), (200, []), (200, []), (200, ["granola"]),
+                         (200, ["granola"]), (503, []), (403, [])]
+        frames = run(dict(side_jobs=True), dict(now_ms=59999), dict(now_ms=60000),
+                     dict(now_ms=120000, relays_pushed=True), dict(now_ms=240000),
+                     dict(now_ms=240001, importers_hint=True), dict(now_ms=540000),
+                     dict(now_ms=540001), dict(now_ms=600001, relays_pushed=False),
+                     dict(now_ms=600002))
+        assert [f["side_jobs"]["sources"] for f in frames] == [
+            ["granola"], ["granola"], [], [], [], ["granola"], ["granola"], ["granola"], ["granola"], []
+        ]
+        assert hub.queries == 7 and not hub.importers
+        assert frames[-2]["side_jobs"]["importers"] and not frames[-1]["side_jobs"]["importers"]
+
+
 def rewrite(runtime, scenario="ok", model=None):
     if runtime == "claude":
         sub = dict(runtime="claude", kind="claude_token", value="synthetic", env="CLAUDE_CODE_OAUTH_TOKEN")
@@ -830,7 +851,7 @@ def watch_groups_stop():
 if __name__ == "__main__":
     for case in (environment_and_retry, unassigned_environment, interrupted_progress, planned_restart,
                  cancel_and_restart, replace_after_crash, limits_and_logs, budget_limits, constraints, files, corrupt_files,
-                 stop_family, independent_session, side_jobs,
+                 stop_family, independent_session, side_jobs, importer_schedule,
                  rewrites, rewrite_budget, job_checkout, abandoned_checkout, abandoned_jobs, simulated_placement,
                  background, late_reply, watch_redaction, grouped_watches, watch_groups_stop, search_pressure):
         case()

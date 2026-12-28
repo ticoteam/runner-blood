@@ -48,7 +48,7 @@ priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: 
     if host.is_empty() || model.is_empty() || model.contains("\n") || model.contains("\0") { return false }
     let roots = t.conversation.split("#side:")
     let side = "${roots[0]}#side:$model"
-    let saved = if flag(cfg, "compact_first") { "" } else { db.session(t.bot, side, host)? ?? "" }
+    let saved = if ephemeral(t.attempt) || flag(cfg, "compact_first") { "" } else { db.session(t.bot, side, host)? ?? "" }
     let provider = runner.providers.Session {
         harness: host.clone(), model: model.clone(), effort: string(next, "reasoning_effort"),
         thread_id: empty_or(saved, "side-${t.id}-${t.tried.len()}"), session_id: saved.clone(),

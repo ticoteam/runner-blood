@@ -549,6 +549,22 @@ int32_t dev_lease(struct child *c, const char *id, size_t n) {
 }
 
 static int checkout_dir(const char *path, size_t length) {
+    if (length == 70 && !memcmp(path, ".page-", 6)) {
+        char page[71];
+        for (size_t i = 6; i < length; i++) {
+            if (!((path[i] >= '0' && path[i] <= '9') || (path[i] >= 'a' && path[i] <= 'f'))) return -1;
+        }
+        memcpy(page, path, length);
+        page[length] = 0;
+        int fd = open(page, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_RDONLY);
+        if (fd < 0) return -1;
+        struct stat st;
+        if (fstat(fd, &st) || st.st_uid != getuid() || (st.st_mode & 077)) {
+            close(fd);
+            return -1;
+        }
+        return fd;
+    }
     if (length >= PATH_MAX || (length && (length < 7 || (memcmp(path, "tasks/", 6) && memcmp(path, "repos/", 6)) ||
             path[length-1] == '/' || memchr(path, 0, length)))) return -1;
     int dir = open(".", O_DIRECTORY | O_CLOEXEC | O_RDONLY);

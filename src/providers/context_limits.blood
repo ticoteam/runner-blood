@@ -72,6 +72,12 @@ priv fn configure_window(mut t: Turn) -> bool needs { std.sys.Fs } {
     let fingerprint: Vec<str> = [t.bot.clone(), settings, definitions]
     let hash = digest_bytes(std.json.encode(fingerprint))
     let directory = "pi-agents/$hash"
+    if !t.page.path.is_empty() {
+        let base = "${t.page.path}/pi-agents"
+        if !skill_dir(base) || !materialize("${t.page.path}/$directory", files) { return false }
+        t.provider.pi_settings = directory
+        return true
+    }
     if !skill_dir("pi-agents") || !materialize(directory, files) { return false }
     let checkout = turn_checkout(t.attempt)
     let prefix = if checkout.starts_with("tasks/") { "../../../" }

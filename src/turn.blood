@@ -29,6 +29,7 @@ priv struct Turn {
     lease: runner.lifecycle.Lease
     provider: runner.providers.Session
     voice: Voice = Voice {}
+    page: PageScratch = PageScratch {}
     host: Option<runner.lifecycle.Host> = .None
     child: Option<std.ffi.MutPtr<u8>> = .None
     partial: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -260,6 +261,7 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
 priv fn claim_turn(db: runner.storage.Db, raw: std.json.Value, replayed: bool) -> Turn
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     let attempt = resume_source(raw)
+    if page_request(attempt) { attempt = page_claim(attempt) }
     let id = string(attempt, "id")
     let bot = string(attempt, "bot")
     if !identifier(id) || !identifier(bot) { fail runner.storage.Error.Invalid }
@@ -281,6 +283,13 @@ priv fn claim_turn(db: runner.storage.Db, raw: std.json.Value, replayed: bool) -
     let t = Turn { claimed_ms: stamp, attempt: attempt.clone(), id: id.clone(), bot, conversation: conv, provider, lease: runner.lifecycle.lease(stamp, duration), poll_ms: stamp + 250 }
     t.claimed_wall = std.time.wall_ns().to_f64() / 1000000000.0
     t.timing.mark("claimed", stamp)
+    if page_request(attempt) && (burst_turn(attempt) || !t.provider.fork_from.is_empty() ||
+        !string(attempt, "continue_thread").is_empty() || !field(attempt, "source_continuation").is_null() ||
+        !string(meeting(attempt), "voice_call").is_empty()) {
+        t.outcome = "failed"
+        t.text = "A page requires a fresh provider session"
+        return t
+    }
     if !source_allowed(db, attempt, previous, replayed)? {
         if runtime == "codex" && field(attempt, "source_continuation").is_null() &&
             identifier(string(attempt, "continue_thread")) && t.provider.fork_from.is_empty() && !ephemeral(attempt) {
@@ -304,7 +313,7 @@ priv fn launch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Tur
     needs { Local, std.sys.Fs, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     let runtime = t.provider.harness.clone()
     t.port = port
-    t.provider.skills = stage_skills(port, t.id, t.bot)
+    if !page_request(t.attempt) { t.provider.skills = stage_skills(port, t.id, t.bot) }
     let arguments = runtime.clone()
     for a in runner.providers.arguments(t.provider) {
         if a.contains("\n") { fail runner.storage.Error.Invalid }
@@ -393,7 +402,7 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     }
     errdefer close_child(mut t)
     if begin_call(db, port, mut t)? { return }
-    let enriched = bot_context(t.attempt)
+    let enriched = if page_request(t.attempt) { t.attempt.clone() } else { bot_context(t.attempt) }
     let prompt = provider_prompt(db, enriched, t, thread)?
     if !t.background_reminder.is_empty() { prompt.push("\n\n${t.background_reminder}") }
     prepare_acp(db, mut t)?

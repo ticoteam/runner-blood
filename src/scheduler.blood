@@ -95,6 +95,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     if t.lease.lost {
         abandon(mut t.flight)
         close_child(mut t)
+        close_page(mut t)
         db.phase(t.id, "historical")?
         t.done = true
         return true
@@ -136,6 +137,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             save_cost(db, t)?
             park_child(mut pool, mut t, now)
         } else { close_child(mut t) }
+        close_page(mut t)
         if t.lease.stopped { t.outcome = "interrupted" }
         let burst = bridge_settle(mut bridge, mut t)
         if !t.continuation_lost && t.voice.call.is_empty() && !ephemeral(t.attempt) && t.provider.confirmed && !t.provider.session_id.is_empty() {
@@ -177,7 +179,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     worked
 }
 
-priv fn clean(mut active: Vec<Turn>) needs { Local } {
+priv fn clean(mut active: Vec<Turn>) needs { Local, std.sys.Fs } {
     for t in mut active {
         abandon(mut t.flight)
         abandon(mut t.polling)
@@ -185,6 +187,7 @@ priv fn clean(mut active: Vec<Turn>) needs { Local } {
         abandon(mut t.settlement)
         abandon(mut t.confirmation)
         close_child(mut t)
+        close_page(mut t)
     }
 }
 
@@ -263,6 +266,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             health_tick(mut health, port, config, at / 1000)
             stream_tick(mut feed, port, at / 1000, mut scratch)
             bridge_hint(mut bridge, mut feed)
+            jobs_feed(mut jobs, feed, at / 1000)
             if feed.wake.contains("claim") { claim_wake(mut claims_clock, at, feed.live) }
             if feed.wake.contains("importers") { job_poll_at = 0 }
             for kind in feed.wake {
@@ -326,6 +330,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let _ = runner.commands.record(config, "runner.heartbeat", fields)
                 if ok {
                     if prepared_burst(field(ready, "bots")) { claim_wake(mut claims_clock, at, feed.live) }
+                    jobs.relay_accepted = offers(negotiation, "relay_hints_v1", at)
                     reporting.enabled = flag(reply.body, "performance")
                     window_capabilities(mut windows, reply.body)
                     soon = accept_instructions(mut book)

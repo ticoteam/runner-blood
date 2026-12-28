@@ -26,6 +26,17 @@ static void fixture_line(const char *text) {
     if (write(1, text, size) != (ssize_t)size || write(1, "\n", 1) != 1) _exit(125);
 }
 
+/* Never increase an inherited limit. Check the effective value before a
+ * workload can start, reporting only a numeric setup stage on failure. */
+static int limit_child(int resource, rlim_t ceiling) {
+    struct rlimit inherited, actual;
+    if (getrlimit(resource, &inherited)) return 0;
+    if (inherited.rlim_cur < ceiling) ceiling = inherited.rlim_cur;
+    struct rlimit requested = {ceiling, ceiling};
+    return !setrlimit(resource, &requested) && !getrlimit(resource, &actual) &&
+        actual.rlim_cur == ceiling && actual.rlim_max == ceiling;
+}
+
 /* A fixed, three-level workload. Every process owns a separate lock.
  * Only the final worker can announce readiness, after its ancestors have
  * acquired theirs. No process identity is published to disk or the hub. */
@@ -139,15 +150,15 @@ static int32_t start_work(const char *folder, size_t n, int32_t mode, uint64_t m
         } else if (dup2(ready[1], 3) < 0) _exit(125);
         umask(077);
         int dir = open(path, O_DIRECTORY | O_RDONLY | O_NOFOLLOW);
-        if (dir < 0 || fchdir(dir)) _exit(125);
+        if (dir < 0 || fchdir(dir)) _exit(114);
         close(dir);
         char home[PATH_MAX + 10] = "HOME=";
-        if (!getcwd(home + 5, PATH_MAX) || chdir("work")) _exit(125);
+        if (!getcwd(home + 5, PATH_MAX) || chdir("work")) _exit(115);
         int rewrite = mode >= 7 && mode <= 10;
-        if (!rewrite && !getcwd(home + 5, PATH_MAX)) _exit(125);
+        if (!rewrite && !getcwd(home + 5, PATH_MAX)) _exit(115);
         int input = open(rewrite ? "source.json" : "/dev/null", O_RDONLY | O_NOFOLLOW);
         int log = open("../tmp/output.log", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
-        if (input < 0 || log < 0 || dup2(input, 0) < 0 || dup2(log, 1) < 0 || dup2(log, 2) < 0) _exit(125);
+        if (input < 0 || log < 0 || dup2(input, 0) < 0 || dup2(log, 1) < 0 || dup2(log, 2) < 0) _exit(116);
         int first = mode == 15 ? 4 : 3;
 #if defined(__linux__)
         if (close_range(first, ~0U, 0)) {
@@ -156,10 +167,15 @@ static int32_t start_work(const char *folder, size_t n, int32_t mode, uint64_t m
 #else
         for (int i = first; i < 4096; ++i) close(i);
 #endif
-        if (memory) {
-            struct rlimit limit = {memory, memory};
-            if (setrlimit(RLIMIT_AS, &limit)) _exit(125);
-        }
+#ifdef __APPLE__
+        /* As in the isolated Darwin probe, constrain CPU time and individual
+         * files. No protected compute capability is offered on this host. */
+        (void)memory;
+        if (!limit_child(RLIMIT_FSIZE, 1048576)) _exit(118);
+        if (!limit_child(RLIMIT_CPU, 25)) _exit(119);
+#else
+        if (memory && !limit_child(RLIMIT_AS, memory)) _exit(117);
+#endif
         (void)setpriority(PRIO_PROCESS, 0, 10);
         char *env[] = {"PATH=/usr/bin:/bin", home, "LANG=C", "TMPDIR=../tmp", "OUT=../out", NULL};
         char *args[] = {"/usr/bin/printf", "fixture complete\n", NULL};

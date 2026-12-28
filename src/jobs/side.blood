@@ -55,6 +55,30 @@ priv fn side_poll(mut worker: SideWorker, now: u64, port: u64, crash: bool)
     if worker.pid <= 0 { side_backoff(mut worker, 1, now) }
 }
 
+priv fn jobs_feed(mut pool: JobPool, feed: Feed, now: u64) {
+    if feed.live && pool.relay_release != feed.release {
+        pool.relay_release = feed.release.clone()
+        pool.relay_accepted = false
+    }
+    pool.relay_fresh = feed.live && job_elapsed(now, feed.heard) < 55000
+    if feed.wake.contains("importers") { pool.importer_hint = true }
+    if pool.rewrites.poll_hints && feed.wake.contains("claude_logins") {
+        pool.rewrites.poll_pending = true
+    }
+}
+
+priv fn relay_pushed(pool: JobPool) -> bool {
+    pool.relay_accepted && pool.relay_fresh
+}
+
+priv fn side_due(pool: JobPool, now: u64) -> bool {
+    if pool.importer_hint || !pool.side_polled { return true }
+    // An answer fetched before acceptance still uses the short interval.
+    let pushed = relay_pushed(pool) && pool.polled_with_hints
+    let interval: u64 = if pushed { 300000 } else { 60000 }
+    job_elapsed(now, pool.polled_at) >= interval
+}
+
 priv fn side_tick(mut pool: JobPool, port: u64, event: std.json.Value, now: u64, closing: bool)
     needs { Local, JobProcess, std.sys.Fs } {
     if field(event, "side_jobs") is .Bool(enabled) { pool.side_enabled = enabled }
@@ -64,7 +88,15 @@ priv fn side_tick(mut pool: JobPool, port: u64, event: std.json.Value, now: u64,
         pool.side_polled = false
         return
     }
-    if !pool.side_polled || now >= pool.next_poll || flag(event, "importers_hint") {
+    if pool.scripted {
+        if field(event, "relays_pushed") is .Bool(enabled) {
+            pool.relay_accepted = enabled
+            pool.relay_fresh = enabled
+        }
+        if flag(event, "importers_hint") { pool.importer_hint = true }
+    }
+    if side_due(pool, now) {
+        pool.importer_hint = false
         let response = get(port, "runners/importers")
         if success(response) || response.status == 403 {
             pool.importers.sources.clear()
@@ -77,7 +109,8 @@ priv fn side_tick(mut pool: JobPool, port: u64, event: std.json.Value, now: u64,
                 }
             }
             pool.side_polled = true
-            pool.next_poll = now + (if flag(event, "relays_pushed") { 300000 } else { 60000 })
+            pool.polled_at = now
+            pool.polled_with_hints = relay_pushed(pool)
         } else {
             pool.side_polled = false
         }
@@ -112,6 +145,55 @@ test "side jobs exponentially back off until stable or clean restart" {
     assert worker.retry_at == 130000 && worker.failures == 0
     side_backoff(mut worker, 0, 120001)
     assert worker.retry_at == 125001
+}
+
+test "importer hints need a recent stream and accepted offer at both reads" {
+    let pool = JobPool { side_polled: true, polled_at: 1 }
+    let feed = Feed { live: true, heard: 10000 }
+    jobs_feed(mut pool, feed, 60001)
+    assert side_due(pool, 60001)
+    pool.relay_accepted = true
+    assert side_due(pool, 60001)
+    pool.polled_with_hints = true
+    assert !side_due(pool, 60001)
+    jobs_feed(mut pool, feed, 65000)
+    assert side_due(pool, 65000)
+    feed.heard = 300000
+    jobs_feed(mut pool, feed, 300000)
+    assert !side_due(pool, 300000) && side_due(pool, 300001)
+    feed.live = false
+    jobs_feed(mut pool, feed, 300000)
+    assert side_due(pool, 300000)
+    feed.wake.push("importers")
+    jobs_feed(mut pool, feed, 300000)
+    pool.polled_at = 300000
+    assert side_due(pool, 300000)
+}
+
+test "relay acceptance follows the live release and recent stream traffic" {
+    let pool = JobPool {}
+    let feed = Feed { heard: 10 }
+    feed_line(mut feed, "event: ready")
+    feed_line(mut feed, r#"data: {"seq":1,"release":"v1"}"#)
+    feed_line(mut feed, "")
+    jobs_feed(mut pool, feed, 10)
+    assert !relay_pushed(pool)
+    pool.relay_accepted = true
+    assert relay_pushed(pool)
+    jobs_feed(mut pool, feed, 56010)
+    assert !relay_pushed(pool)
+    feed.heard = 56010
+    jobs_feed(mut pool, feed, 56010)
+    assert relay_pushed(pool)
+    feed_line(mut feed, "event: ready")
+    feed_line(mut feed, r#"data: {"seq":1,"release":"v2"}"#)
+    feed_line(mut feed, "")
+    jobs_feed(mut pool, feed, 56010)
+    assert !relay_pushed(pool)
+    pool.relay_accepted = true
+    feed.live = false
+    jobs_feed(mut pool, feed, 56010)
+    assert !relay_pushed(pool)
 }
 
 test "compute fences use durable assignment keys and fixed operations" {

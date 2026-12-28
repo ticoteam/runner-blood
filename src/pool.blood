@@ -126,6 +126,12 @@ priv fn parked_tick(mut pool: Pool, mut scratch: std.bytes.Bytes, at_ms: u64) ->
 }
 
 priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs { Local, std.sys.Fs } {
+    if page_request(t.attempt) {
+        if !open_page(mut t, at_ms) || !configure_window(mut t) { return }
+        let settings = turn_settings(t)
+        t.child = Local.spawn(argv, t.page.path, settings, t.id)
+        return
+    }
     if !configure_window(mut t) { return }
     let settings = turn_settings(t)
     t.provider.resident = t.provider.harness == "claude-code" && !ephemeral(t.attempt) &&
