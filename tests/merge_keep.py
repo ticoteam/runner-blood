@@ -187,4 +187,7 @@ def managed():
 
 
 if __name__ == "__main__":
+    from merge_recovery import managed_recovery
+
     managed()
+    managed_recovery(UNRESOLVED)

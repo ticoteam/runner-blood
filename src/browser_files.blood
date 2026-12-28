@@ -86,25 +86,6 @@ priv fn browser_disk_name(name: str) -> bool {
     true
 }
 
-priv fn browser_quote(name: str) -> str {
-    let encoded = std.bytes.Bytes.new()
-    let hex = "0123456789ABCDEF"
-    let bytes: [u8] = name
-    for c in bytes {
-        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-            c == '-' || c == '_' || c == '.' || c == '~' {
-            encoded.push_byte(c)
-        } else if c == ' ' {
-            encoded.push_byte(43)
-        } else {
-            encoded.push_byte(37)
-            encoded.push_byte(hex.byte(c.to_u64() / 16))
-            encoded.push_byte(hex.byte(c.to_u64() % 16))
-        }
-    }
-    encoded.to_str() ?? ""
-}
-
 priv fn browser_element(source: std.json.Value, target: u64) -> std.json.Value {
     let n: u64 = 0
     for node in rows(field(source, "nodes")) {
@@ -259,7 +240,7 @@ priv fn browser_abort(mut h: BrowserHost, profile: str, now: u64) {
 priv fn browser_send_file(mut task: BrowserWork, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
     if task.transfer.handle is .None {
         let id = task.id.clone()
-        let name = browser_quote(task.file.name)
+        let name = query_quote(task.file.name)
         let handle = Local.submit(port, "runner-browser-commands/$id/file?name=$name", task.file.data, "browser-file-$id")
         task.transfer.started = now
         task.transfer.handle = handle
@@ -292,7 +273,7 @@ test "file names lose folders, control characters and leading dots" {
     assert browser_safe_name(" ..x.csv") == "x.csv"
     for empty in ["", "/", "a/", "...", " \t "] { assert browser_safe_name(empty) == "upload" }
     assert browser_safe_name(std.text.repeat("é", 121)) == std.text.repeat("é", 120)
-    assert browser_quote("a b/é.csv") == "a+b%2F%C3%A9.csv"
+    assert query_quote("a b/é.csv") == "a+b%2F%C3%A9.csv"
     for bad in ["", ".", "..", "a/b"] { assert !browser_disk_name(bad) }
     assert browser_disk_name(std.text.repeat("a", 255)) && !browser_disk_name(std.text.repeat("a", 256))
 }

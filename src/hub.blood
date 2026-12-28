@@ -56,6 +56,25 @@ priv fn retryable(r: Reply) -> bool {
     r.status == 0 || r.status >= 500 || r.status == 408 || r.status == 429
 }
 
+priv fn query_quote(name: str) -> str {
+    let encoded = std.bytes.Bytes.new()
+    let hex = "0123456789ABCDEF"
+    let bytes: [u8] = name
+    for c in bytes {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~' {
+            encoded.push_byte(c)
+        } else if c == ' ' {
+            encoded.push_byte(43)
+        } else {
+            encoded.push_byte(37)
+            encoded.push_byte(hex.byte(c.to_u64() / 16))
+            encoded.push_byte(hex.byte(c.to_u64() % 16))
+        }
+    }
+    encoded.to_str() ?? ""
+}
+
 priv fn request(port: u64, path: str, body: str, key: str) -> Reply needs { Local } {
     let buf = std.bytes.Bytes.zeroed(2_000_000)
     let result = Local.request(port, path, body, key, mut buf.slice_mut(0, 2_000_000))

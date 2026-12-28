@@ -242,7 +242,8 @@ priv fn borrow_child(db: runner.storage.Db, mut pool: Pool, mut t: Turn, argv: s
     if !t.provider.mcp.is_empty() { parts.push(t.provider.mcp.clone()) }
     parts.push(t.provider.verbosity.clone())
     parts.push(t.provider.claude_display.clone())
-    let team = !pool.team_origin.is_empty() && t.provider.harness == "antigravity" && turn_checkout(t.attempt).is_empty()
+    let team = !pool.team_origin.is_empty() && !hub_tools_off(t.attempt) &&
+        t.provider.harness == "antigravity" && turn_checkout(t.attempt).is_empty()
     if team { parts.push("team_tool") }
     let fingerprint = std.json.encode(parts)
     let host = runner.lifecycle.acquire(mut pool.keeper, t.provider.thread_id, t.id, fingerprint, at_ms, true)

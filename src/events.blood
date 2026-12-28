@@ -151,22 +151,7 @@ priv fn stream_cursor(id: str) -> bool {
 
 priv fn stream_path(cursor: str, kind: str) -> str {
     if !stream_cursor(cursor) { return "runners/me/events?kind=$kind" }
-    let encoded = std.bytes.Bytes.new()
-    let hex = "0123456789ABCDEF"
-    let bytes: [u8] = cursor
-    for c in bytes {
-        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-            c == '-' || c == '_' || c == '.' || c == '~' {
-            encoded.push_byte(c)
-        } else if c == ' ' {
-            encoded.push_byte(43)
-        } else {
-            encoded.push_byte(37)
-            encoded.push_byte(hex.byte(c.to_u64() / 16))
-            encoded.push_byte(hex.byte(c.to_u64() % 16))
-        }
-    }
-    let value = encoded.to_str() ?? ""
+    let value = query_quote(cursor)
     "runners/me/events?after=$value&kind=$kind"
 }
 

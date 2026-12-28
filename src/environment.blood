@@ -27,6 +27,12 @@ priv fn fixture_grants(a: std.json.Value) -> Vec<str> {
     env
 }
 
+// The hub decides whether this attempt lists built-in tools. A missing
+// switch is the original protocol and the parent environment has no vote.
+priv fn hub_tools_off(attempt: std.json.Value) -> bool {
+    field(attempt, "hub_mcp").as_bool() == .Some(false)
+}
+
 priv fn turn_settings(t: Turn) -> str {
     let bot = t.bot.clone()
     let task = string(field(t.attempt, "task"), "id")
@@ -43,7 +49,7 @@ priv fn turn_settings(t: Turn) -> str {
     }
     if !t.shell_root.is_empty() { settings.push("TICO_FIXTURE_SHELL_HOME=${t.shell_root}") }
     if !t.plan_root.is_empty() { settings.push("TICO_FIXTURE_HOME=${t.plan_root}") }
-    if field(t.attempt, "hub_mcp") is .Bool(false) { settings.push("HUB_MCP=off") }
+    if hub_tools_off(t.attempt) { settings.push("HUB_MCP=off") }
     if t.provider.harness == "claude-code" && t.provider.compact_at > 0 {
         settings.push("CLAUDE_CODE_AUTO_COMPACT_WINDOW=${t.provider.compact_at}")
     }
@@ -62,4 +68,11 @@ test "fixture grants use generated markers and exclude operator variables and ar
     let a = json(r#"{"fixture_grants":[{"env":"PATH","source":"synthetic"},{"env":"HUB_TOKEN","source":"synthetic"},{"env":"FIXTURE_A","source":"mock-reference"},{"env":"FIXTURE_X","source":"synthetic","value":"discard","revision":2},{"env":"FIXTURE_B","source":"synthetic","held":true}]}"#)
     let grants = fixture_grants(a)
     assert grants.len() == 1 && grants[0] == "FIXTURE_X=synthetic-2"
+}
+
+test "only a Boolean false disables the hub tool server" {
+    assert hub_tools_off(json(r#"{"hub_mcp":false}"#))
+    for row in ["{}", r#"{"hub_mcp":true}"#, r#"{"hub_mcp":null}"#, r#"{"hub_mcp":"false"}"#, r#"{"hub_mcp":0}"#] {
+        assert !hub_tools_off(json(row))
+    }
 }

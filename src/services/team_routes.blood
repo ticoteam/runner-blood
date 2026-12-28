@@ -1,0 +1,165 @@
+namespace runner
+
+// The two fixture reads use the core pack. As in the local MCP client, a
+// successful identity read lasts for this stdio server. A failed read is
+// retried. An enabled listing is separate from permission to call a tool.
+priv struct ToolCaller {
+    loaded: bool = false,
+    kind: str = "",
+    core: bool = true,
+}
+
+priv fn tool_caller(me: std.json.Value) -> ToolCaller {
+    if !me.is_object() || me.len() == 0 { return ToolCaller {} }
+    let caller = ToolCaller { loaded: true }
+    let kind = string(me, "kind")
+    let kinds: Vec<str> = ["owner", "admin", "member", "bot", "botops", "agent", "assistant"]
+    if kinds.contains(kind) {
+        caller.kind = kind.clone()
+    } else {
+        let role = string(me, "role")
+        let actor = string(me, "actor")
+        if role == "owner" { caller.kind = "owner" }
+        if role == "human" { caller.kind = "member" }
+        if role == "bot" {
+            caller.kind = if flag(me, "agent") { "agent" }
+                else if actor == "bot:botops" { "botops" }
+                else if actor == "bot:rules-owner" { "counsel" }
+                else { "bot" }
+        }
+    }
+    if field(me, "tool_packs") is .List(packs) {
+        caller.core = false
+        for pack in packs {
+            if !pack.is_str() || pack.as_str() == .Some("core") { caller.core = true }
+        }
+    }
+    caller
+}
+
+priv fn team_listing(caller: ToolCaller) -> str {
+    if !caller.core || caller.kind == "counsel" { return r#"{"tools":[]}"# }
+    let closed = if caller.kind == "assistant" { "" } else { ",\"additionalProperties\":false" }
+    let tools: Vec<str> = []
+    let dispatch = r#"{"tool":{"type":"string"},"arguments":{"type":"object"},"method":{"type":"string","enum":["GET"]},"path":{"type":"string","enum":["org","mentions","/api/v2/org","/api/v2/mentions"]},"query":{"type":"object"}}"#
+    let mentions = r#"{"q":{"type":"string"},"task":{"type":"string"},"thread":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50}}"#
+    let chart = r#"{"person":{"type":"string"},"team":{"type":"string"}}"#
+    tools.push(team_schema("tico_call", "Run a listed fixture read by name or GET route.", dispatch, closed))
+    tools.push(team_schema("tico_mention_search", "Find people and agents to mention.", mentions, closed))
+    tools.push(team_schema("tico_team_show", "Read the synthetic team chart.", chart, closed))
+    let body = std.text.join(tools, ",")
+    "{\"tools\":[$body]}"
+}
+
+priv fn team_schema(name: str, description: str, props: str, closed: str) -> str {
+    "{\"name\":\"$name\",\"description\":\"$description\",\"inputSchema\":{\"type\":\"object\",\"properties\":$props$closed}}"
+}
+
+priv fn team_problem(id: str, code: str, detail: str) -> str {
+    team_data(id, json("{\"error\":\"$code\",\"detail\":${std.json.encode(detail)},\"retryable\":false}"), true)
+}
+
+// A route is always compiled into the fixture. Neither the supplied path
+// nor any query key is copied into the URL.
+priv fn team_path(name: str, args: std.json.Value) -> str {
+    let chart = name == "tico_team_show"
+    if !chart && name != "tico_mention_search" { return "" }
+    let allowed: Vec<str> = if chart { ["person", "team"] } else { ["q", "task", "thread", "limit"] }
+    if args is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !allowed.contains(keys[i]) { return "" }
+            if keys[i] != "limit" && !values[i].is_str() { return "" }
+        }
+    } else { return "" }
+    let query: Vec<str> = []
+    for key in allowed {
+        let .Some(raw) = args.get(key) else { continue }
+        if key == "limit" {
+            let .Some(n) = raw.as_f64() else { return "" }
+            if n < 1.0 || n > 50.0 { return "" }
+            let limit = n.to_u64()
+            if limit.to_f64() != n { return "" }
+            query.push("limit=$limit")
+        } else {
+            let text = string(args, key)
+            if text.is_empty() { continue }
+            if text.len() > 1024 { return "" }
+            query.push("$key=${query_quote(text)}")
+        }
+    }
+    let path = if chart { "org" } else { "mentions" }
+    if query.is_empty() { return path.clone() }
+    let filters = std.text.join(query, "&")
+    let url = "$path?$filters"
+    if url.len() > 1024 { return "" }
+    url
+}
+
+priv fn team_call(port: u64, fd: u64, turn: i32, id: str, caller: ToolCaller, params: std.json.Value) -> str
+    needs { Local } {
+    if !field(params, "name").is_str() { return team_error(id, -32602, "name must be a string") }
+    let name = string(params, "name")
+    let args = params.get("arguments") ?? json("{}")
+    if !args.is_object() { return team_error(id, -32602, "arguments must be an object") }
+    if caller.kind == "counsel" { return team_problem(id, "forbidden", "This tool is not available to you") }
+    if name == "tico_call" {
+        if caller.kind.is_empty() {
+            return team_data(id, json(r#"{"error":"unavailable","detail":"Could not verify caller identity for tico_call","retryable":true}"#), true)
+        }
+        let tool = false
+        let route = false
+        if args is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let key = keys[i]
+                if (key == "arguments" || key == "query") && !values[i].is_object() {
+                    return team_problem(id, "validation", "Expected an object")
+                }
+                if key == "tool" || key == "arguments" { tool = true }
+                else if key == "method" || key == "path" || key == "query" { route = true }
+                else { return team_problem(id, "validation", "Unsupported tico_call argument") }
+            }
+        }
+        if tool == route { return team_problem(id, "usage", "Choose one tool or GET route") }
+        if tool {
+            name = string(args, "tool").trim().clone()
+            if name.is_empty() || name == "tico_call" || name == "tico_find" {
+                return team_problem(id, "usage", "Choose a concrete tool")
+            }
+            args = args.get("arguments") ?? json("{}")
+        } else {
+            if string(args, "method") != "GET" { return team_problem(id, "usage", "Only fixture reads are available") }
+            name = match string(args, "path") {
+                "org" => "tico_team_show", "/api/v2/org" => "tico_team_show",
+                "mentions" => "tico_mention_search", "/api/v2/mentions" => "tico_mention_search",
+                _ => return team_problem(id, "usage", "Unknown fixture route"),
+            }
+            args = args.get("query") ?? json("{}")
+        }
+    }
+    if name != "tico_team_show" && name != "tico_mention_search" { return team_error(id, -32602, "Unknown tool") }
+    let path = team_path(name, args)
+    if path.is_empty() { return team_problem(id, "validation", "Invalid tool arguments") }
+    if turn != Local.tool_turn(fd) { return team_data(id, json(r#"{"error":"no_active_turn"}"#), true) }
+    let reply = request(port, path, "", "fixture-tool:a$turn")
+    if turn != Local.tool_turn(fd) || !success(reply) {
+        return team_data(id, json(r#"{"error":"team_unavailable"}"#), true)
+    }
+    team_data(id, reply.body, false)
+}
+
+test "a fixture tool route has only fixed names and encoded query fields" {
+    assert team_path("tico_team_show", json("{}")) == "org"
+    assert team_path("tico_team_show", json(r#"{"team":"R&D","person":"human:Zoë"}"#)) == "org?person=human%3AZo%C3%AB&team=R%26D"
+    assert team_path("tico_mention_search", json(r#"{"q":"a b","limit":50.0}"#)) == "mentions?q=a+b&limit=50"
+    assert team_path("tico_mention_search", json(r#"{"limit":1.5}"#)).is_empty()
+    assert team_path("tico_team_show", json(r#"{"other":true}"#)).is_empty()
+    assert team_path("org", json("{}")).is_empty()
+}
+
+test "a core pack decision uses the first valid me response" {
+    assert !tool_caller(json("{}")).loaded
+    assert tool_caller(json(r#"{"kind":"bot","tool_packs":["core"]}"#)).core
+    assert tool_caller(json(r#"{"kind":"bot","tool_packs":[1]}"#)).core
+    assert !tool_caller(json(r#"{"kind":"bot","tool_packs":[]}"#)).core
+    assert tool_caller(json(r#"{"role":"bot","actor":"bot:rules-owner"}"#)).kind == "counsel"
+}
