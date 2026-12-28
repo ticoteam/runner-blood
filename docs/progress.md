@@ -290,3 +290,26 @@ lifecycle work at 12:40:49–12:45:56 and wire checks at 12:45:25–12:52:49.
 These elapsed intervals overlap. The goal meter reached 4,032,983 tokens
 after 6,006 s at 12:53:58 UTC. The [retry breakdown](retry.md) is separately
 reconciled. No cost or model-only time is inferred from elapsed time.
+
+## 12:59–13:18 UTC · Cohort D, wire and process checks
+
+| UTC | Revision and hosted run | Observation |
+|---|---|---|
+| 12:59 | [09134c5](https://github.com/ticoteam/runner-blood/actions/runs/52300062802) | Quota and older-hub assertions passed. A simulated service update with a future deadline keeps claims open. Tests exercise six retry intervals. |
+| 13:00–13:02 | [9d9040e](https://github.com/ticoteam/runner-blood/actions/runs/52300175078) and [3f7cff7](https://github.com/ticoteam/runner-blood/actions/runs/52300490819) | Confirmed Antigravity history on first work, then through refusal and restart. Tested eleven Gateway refusal families. |
+| 13:02–13:04 | [64dd428](https://github.com/ticoteam/runner-blood/actions/runs/52300564121) and [a513b16](https://github.com/ticoteam/runner-blood/actions/runs/52300862004) | The browser peer test incorrectly fixed the poll count at two. Measuring spacing between empty responses handles legitimate additional polls. About two minutes to revise, concurrent with asynchronous settlement. Two turns met at three HTTP barriers covering acknowledgements, capture refusal and completion. |
+| 13:04–13:06 | [ed3415d](https://github.com/ticoteam/runner-blood/actions/runs/52300947785) and [c6f7bba](https://github.com/ticoteam/runner-blood/actions/runs/52301129506) | Antigravity delayed-command test passed. The new [interactive peer](peer.md) passed all ten pinned sessions without providing expected frames to Blood. Five still differ in stricter timing or pipe-control diagnostics. |
+| 13:07 | [210e632](https://github.com/ticoteam/runner-blood/actions/runs/52301392441) and [4f88eb6](https://github.com/ticoteam/runner-blood/actions/runs/52301446696) | Review identified an untested half of the keeper expiration contract. Direct acquisition at three times passed. Rechecked ownership stamps and narrowed four earlier links. Tested changing Pi effort over a retained pipe and replacing the process on a grant or model change. |
+| 13:10 | [1441fa1](https://github.com/ticoteam/runner-blood/actions/runs/52301926012) | Profile rows require a narrower schema. Separated named usage from readiness. Checked missing, advertised and subsequently rejected fields. This run also gates load reporting on the heartbeat's performance flag. Compiler bootstrap exceeded two minutes on this worker. A local status query timed out during TLS negotiation. Subsequent queries recovered. |
+| 13:14 | [7a2d210](https://github.com/ticoteam/runner-blood/actions/runs/52302553985) | [Child memory](overlap.md) measured on one hosted worker with 1, 10 and 30 simultaneous Python Pi processes. All 205 turns matched the local outbox. No comparison runner sources were used. |
+| 13:15 | [e761000](https://github.com/ticoteam/runner-blood/actions/runs/52302723856) | Added parked command polling, explicit persistent WAL on macOS, [drain tests and assertion review](lifecycle-audit.md). A verified count may decrease when compound tests need further assertions. |
+
+Additional agent activity includes the browser peer from 12:55:24 to
+13:03:34, the interactive replay adapter for 341 seconds, a 444-second
+lifecycle review, provider development from 12:40:44 to 13:06:48, and
+parked command ownership from 13:11:09 to 13:15:24. These intervals include
+verification waits. At 13:18:17 the goal meter showed 4,994,420 tokens.
+The public GitHub connector refused a PR metadata update. The authenticated
+GitHub CLI updated the existing PR. All experiment paths still use only
+synthetic peers. Actual cost and per-agent cache splits remain unknown
+except for the separately reconciled retry change.

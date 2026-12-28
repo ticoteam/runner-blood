@@ -54,7 +54,12 @@ priv fn prepare_start(mut bridge: Bridge, mut pressure: Pressure, port: u64, mut
     if t.sample < samples.len() && samples.is_array() {
         let reading = samples.at(t.sample) ?? .Null
         t.sample += 1
-        let reason = pressure_reason(mut pressure, reading, Local.darwin() == 0)
+        let linux = match string(reading, "platform") {
+            "linux" => true,
+            "darwin" => false,
+            _ => Local.darwin() == 0,
+        }
+        let reason = pressure_reason(mut pressure, reading, linux)
         if !reason.is_empty() {
             defer_start(port, mut t, reason, at)
             return false

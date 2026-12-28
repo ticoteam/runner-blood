@@ -62,8 +62,10 @@ priv fn claim_next(mut n: Negotiation, port: u64, active: Vec<Turn>, at: u64) ->
 priv fn negotiate(mut n: Negotiation, detail: str, sent: Vec<str>, at: u64, capacity: u64) -> bool {
     let changed = false
     let until = at + 600000000
+    let bare = false
     for part in detail.split("; ") {
         let name = part.split(":")[0].replace("body.", "").replace("[", ".").replace("]", "")
+        if name == "capabilities" { bare = true; continue }
         if name == "capacity" && capacity > 32 && offers(n, "capacity", at) {
             n.held.insert("capacity", until)
             changed = true
@@ -87,7 +89,7 @@ priv fn negotiate(mut n: Negotiation, detail: str, sent: Vec<str>, at: u64, capa
             changed = true
         }
     }
-    if !changed && !sent.is_empty() && detail.starts_with("capabilities:") {
+    if !changed && !sent.is_empty() && bare {
         n.held.insert(sent[sent.len()-1].clone(), until)
         changed = true
     }
@@ -146,4 +148,6 @@ test "capability holds use the positions of the original request and expire" {
     assert !negotiate(mut n, "ready.capabilities.1: extra", sent, 19, 32)
     assert !negotiate(mut n, "capacity: old", sent, 19, 32)
     assert negotiate(mut n, "capacity: old", sent, 19, 64)
+    assert negotiate(mut n, "body.capabilities: bad", sent, 600000020, 32)
+    assert offers(n, "two", 600000021) && !offers(n, "three", 600000021)
 }

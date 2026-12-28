@@ -380,8 +380,10 @@ priv fn bridge_ready(mut b: Bridge, mut pool: Pool, mut active: Vec<Turn>, jobs:
             let action = runner.lifecycle.drain(mut b.drain, "due", t.id, now)
             if action == "returned" {
                 t.outcome = "interrupted"
+                t.yielded = true
                 t.text = "Handed back before starting"
             } else if action == "yielded" || action == "held" {
+                t.yielded = action == "yielded" && !ephemeral(t.attempt) && !t.conversation.contains("#side:") && !held_primary(t.attempt)
                 runner.lifecycle.interrupt(mut t.lease, "Runner draining")
             }
         }

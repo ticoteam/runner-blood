@@ -79,6 +79,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
         if !t.admitted {
             if (closing || t.lease.stopped) && !t.uncertain_start {
                 t.outcome = "interrupted"
+                t.yielded = closing && !t.lease.stopped
                 t.text = "Turn returned before start"
             } else if (can_start || t.uncertain_start) && now >= t.start_at {
                 if !prepare_start(mut bridge, mut pressure, port, mut t, now) { return true }
@@ -115,12 +116,22 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             db.save_session(t.bot, t.conversation, t.provider.harness, t.provider.session_id)?
             mark_acp(db, t, false)?
         }
-        let text = std.json.encode(empty_or(t.text, t.deltas))
+        if t.yielded {
+            let notice = if t.admitted {
+                r#"{"kind":"status","yielded":"Paused at the computer's drain time limit; work and session saved, queued to continue"}"#
+            } else {
+                r#"{"kind":"status","yielded":"Handed back before starting because the computer is draining; queued to continue","planned_drain":true}"#
+            }
+            record_events(db, mut t, [notice], now_us())?
+            t.outcome = "interrupted"
+        }
+        let text = if t.yielded { "\"\"" } else { std.json.encode(empty_or(t.text, t.deltas)) }
         let input_count = t.spent_in + t.provider.state.usage.input
         let output_count = t.spent_out + t.provider.state.usage.output
         let source = save_source(db, t)?
         t.timing.mark("finished", now_us() / 1000)
         source.push(receipt_details(t, windows))
+        if t.yielded { source.push(",\"yielded\":true") }
         source.push(held_result(t))
         source.push(burst)
         let parent = parent_message(t.attempt)
