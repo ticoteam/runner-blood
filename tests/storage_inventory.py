@@ -10,6 +10,7 @@ import subprocess
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
+    "gather": "tests/gather.py",
     "browser_files": "tests/browser_files.py",
     "agy_usage": "tests/agy_usage.py",
     "fallback_selection": "tests/fallback_selection.py",

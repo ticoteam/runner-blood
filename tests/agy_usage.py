@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -B
 """Synthetic Antigravity plan usage reads. The runner's fake CLI is a copy of this file."""
 from contextlib import contextmanager
 import json
@@ -191,7 +191,10 @@ def wait_gone(pids):
 
 def private_home(row, unified, revision):
     """The folder is private and holds one inert marker in the plan's own storage style."""
-    assert row["mode"] == 0o700 and row["entries"] == [".gemini"] and row["stdin"] == ""
+    assert row["mode"] == 0o700, oct(row["mode"])
+    assert row["entries"] == [".gemini"], (len(row["entries"]), "Library" in row["entries"],
+                                             ".cache" in row["entries"], ".gemini" in row["entries"])
+    assert row["stdin"] == "", "unexpected input"
     assert row["argv"] == ["antigravity", "--log-file", "./usage.log", "usage", "--json"]
     base = "antigravity-cli/antigravity-oauth-token"
     names = {base + "-unified", base + "-unified-session"} if unified else {base}
@@ -202,7 +205,9 @@ def private_home(row, unified, revision):
         assert row["files"].pop(base + "-unified-session")[1] == ""
     (_, text), = row["files"].values()
     assert json.loads(text) == dict(fixture=True, unified=unified, revision=revision)
-    assert row["env"] == ENV and not set(UNUSED) & row["env"].keys()
+    assert not set(UNUSED) & row["env"].keys()
+    assert row["env"] == ENV, (len(row["env"]), len(ENV),
+                               all(row["env"].get(k) == v for k, v in ENV.items()))
 
 
 def readings():
