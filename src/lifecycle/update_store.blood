@@ -36,6 +36,7 @@ priv struct UpdateObservation {
     runner_drain: bool = true
     planned_drain: bool = false
     timeout_ms: u64 = 1800000
+    drain_timeout_ms: u64 = 0
     not_before_ms: Option<u64> = .None
     retry_in_ms: Option<u64> = .None
 }
@@ -45,9 +46,14 @@ priv fn update_wall() -> u64 needs { std.sys.Clock } {
 }
 
 priv fn update_label(raw: str) -> str {
-    let i = std.num.min<u64>(300, raw.len())
-    while !raw.is_char_boundary(i) { i -= 1 }
-    raw[0..i].clone()
+    let result = ""
+    let count: u64 = 0
+    for code in raw.chars() {
+        if count == 300 { break }
+        result.push(std.text.from_scalar(code))
+        count += 1
+    }
+    result
 }
 
 // None means absent. An unreadable or linked hold must keep claims closed.
@@ -143,7 +149,13 @@ pub fn observe_update_event(mut f: Follower, mut u: Updater, event: std.json.Val
     let report = std.json.decode<UpdateObservation>(event.encode()) catch { _ => return false }
     if !report.desired.is_empty() && !valid_update_target(report.desired) { return false }
     if !report.target.is_empty() && !valid_update_target(report.target) { return false }
-    if f.hold_unreadable { return false }
+    if f.hold_unreadable {
+        if read_update(UPDATE_HOLD).is_some() { return false }
+        f.hold_unreadable = false
+        f.hold = ""
+        f.running = false
+        u.held = false
+    }
     f.reporting = true
     u.kind = if report.kind == "service" { "service" } else { "docker" }
     u.pinned = report.pinned
@@ -160,9 +172,12 @@ pub fn observe_update_event(mut f: Follower, mut u: Updater, event: std.json.Val
         u.error = update_label(if report.error.is_empty() { report.message.clone() } else { report.error.clone() })
         u.not_before_ms = report.not_before_ms
         if report.retry_in_ms is .Some(delay) { u.not_before_ms = .Some(later(now, delay)) }
-        if alive(u) || u.status == "uncertain" { u.held = true }
+        u.held = u.status == "uncertain" || u.status == "restarting"
+        if u.held && u.kind == "docker" && u.target.is_empty() {
+            let _ = store_update(UPDATE_HOLD, std.json.encode(UpdateHold { target: "" }))
+        }
         if !f.hold.is_empty() && settled(f.hold, u) {
-            if u.kind != "docker" || !clear_update_hold(f.hold) {
+            if !clear_update_hold(f.hold) {
                 f.error = "The saved update hold could not be cleared"
                 return false
             }
@@ -170,7 +185,7 @@ pub fn observe_update_event(mut f: Follower, mut u: Updater, event: std.json.Val
         }
         if f.hold.is_empty() && (u.status == "healthy" || u.status == "rolled_back" || u.status == "failed") {
             u.held = false
-            if u.status == "healthy" && f.running && release_name(f.target) == release_name(u.target) {
+            if u.status == "healthy" && f.running && !u.target.is_empty() && release_name(f.target) == release_name(u.target) {
                 f.installed = release_name(u.target)
                 exit = true
             }

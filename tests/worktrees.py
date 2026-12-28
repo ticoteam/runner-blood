@@ -64,6 +64,7 @@ def registration():
         task = "task-0007"
         seen = []
         patches = []
+        interrupt = []
 
         def select(lane, branch, key):
             config.write_text(json.dumps(dict(json.loads(config.read_text()), synthetic={
@@ -96,6 +97,9 @@ def registration():
                     "state", "checkout_state", "setup_pending", "expected_head", "checkout_target", "expected_base",
                 ))
                 patches.append(data)
+                if interrupt:
+                    interrupt.pop()
+                    return 503, {}
                 return 200, {}
             return 404, {}
 
@@ -150,6 +154,17 @@ def registration():
         setup = "non-fixture setup"
         invoke(root, "add", None, refused=True)
         assert not (root / record["path"]).exists() and seen[-1] == ("GET", "runners/me/repositories")
+        setup = "echo ok > ../setup-ran"
+        record = select("t11", "tico/interrupted", "link-0011")
+        interrupt.append(True)
+        failed = invoke(root, "add", None, refused=True)
+        assert "not acknowledged" in failed["error"]["detail"]
+        assert patches[-1]["checkout_state"] == "initializing" and not (root / record["path"]).exists()
+        retry = invoke(root, "add", None)
+        assert retry["checkout_state"] == "ready" and retry["setup_runs"] == 1
+        assert [row["checkout_state"] for row in patches[-5:]] == [
+            "initializing", "initializing", "checkout_ready", "setup_running", "ready",
+        ]
 
 
 def reporting():
@@ -190,13 +205,15 @@ def reporting():
             if route == "runners/me/worktrees":
                 signals[stage].set()
                 stage += 1
-                return 200, {"worktrees": [listing, pending, duplicate, duplicate]}
+                stale = dict(listing, id="stale", branch="tico/other")
+                return 200, {"worktrees": [listing, pending, stale, duplicate, duplicate]}
             status, response = normal(route, data, key)
             if route == "runners/assignments":
                 response[0]["fixture_repository"] = NAME
             if route == "runners/heartbeat":
                 if stage:
-                    report, missing = data["worktrees"]
+                    report, missing, stale = data["worktrees"]
+                    assert stale["link_id"] == "stale" and stale["error"] == "checkout refused"
                     assert report["link_id"] == "link" and report["state"] == "present"
                     assert report["branch"] == added["branch"] and report["last_commit"] == head
                     assert report["expected_head"] == added["head"]

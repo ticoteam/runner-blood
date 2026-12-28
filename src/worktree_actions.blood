@@ -36,7 +36,8 @@ priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value) ->
     let task = string(row, "task_id")
     let path = runner.worktrees.turn_path(name, task)
     let refused = "{\"link_id\":\"$id\",\"error\":\"checkout refused\"}"
-    if path.is_empty() || path != string(row, "path") || b.repositories.lookup(bot) != .Some(name.clone()) {
+    if path.is_empty() || path != string(row, "path") || b.repositories.lookup(bot) != .Some(name.clone()) ||
+        !runner.worktrees.matches_record(name, task, id, string(row, "branch")) {
         return refused
     }
     if action is .Null {
@@ -131,6 +132,7 @@ priv fn worktree_cli(action: str, repo: str, task: str) -> str
         if string(candidate, "full_name") != name { continue }
         if !mode.is_empty() || string(candidate, "access") != "write" ||
             string(candidate, "default_branch") != "main" { return refused }
+        if !field(candidate, "setup_command").is_null() && !field(candidate, "setup_command").is_str() { return refused }
         let command = string(candidate, "setup_command")
         if command.is_empty() { mode = "none" }
         else if command == "echo ok > ../setup-ran" { mode = "pass" }
@@ -169,8 +171,9 @@ priv fn worktree_cli(action: str, repo: str, task: str) -> str
         (action == "attach" && branch != attached) { return refused }
     let data = if action == "setup" { field(record, "detail") } else { record.clone() }
     let phase = empty_or(string(data, "checkout_state"), "queued")
+    let resume = action == "add" && (phase == "initializing" || phase == "checkout_ready")
     if (action == "setup" && phase != "setup_failed") ||
-        (action != "setup" && phase != "queued" && phase != "ready") { return refused }
+        (action != "setup" && phase != "queued" && phase != "ready" && !resume) { return refused }
     if phase == "ready" || phase == "setup_failed" {
         let proof = json(runner.worktrees.inspection(name, lane))
         if string(proof, "checkout_state") != phase || string(proof, "branch") != branch { return refused }

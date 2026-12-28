@@ -102,7 +102,8 @@ priv fn parked_tick(mut pool: Pool, mut scratch: std.bytes.Bytes, at_ms: u64) ->
     true
 }
 
-priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs { Local } {
+priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs { Local, std.sys.Fs } {
+    if !configure_window(mut t) { return }
     let settings = turn_settings(t)
     t.provider.resident = t.provider.harness == "claude-code" && !ephemeral(t.attempt) &&
         !burst_turn(t.attempt) && string(meeting(t.attempt), "voice_call").is_empty() &&
@@ -112,7 +113,7 @@ priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs {
     let effort = if t.provider.harness == "pi" { "" } else { t.provider.effort.clone() }
     let parts: Vec<str> = [turn_checkout(t.attempt), settings.clone(), t.bot.clone(), t.conversation.clone(),
         t.provider.harness.clone(), t.provider.model.clone(), effort, t.provider.skills.clone(),
-        profile_identity(t.attempt), std.json.encode(t.provider.resident)]
+        profile_identity(t.attempt), std.json.encode(t.provider.resident), std.json.encode(t.provider.compact_at)]
     let fingerprint = std.json.encode(parts)
     let host = runner.lifecycle.acquire(mut pool.keeper, t.provider.thread_id, t.id, fingerprint, at_ms, true)
     retire(mut pool)

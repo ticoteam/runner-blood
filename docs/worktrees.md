@@ -31,6 +31,10 @@ Only the fixed mirror fetch enables Git's local file transport. Missing and empt
 
 ## Dispatch on the loopback hub
 
+For a CLI registration fixture, set `synthetic.worktree_turn` in the guarded `runner.json` with `task_id`, `lane` and `repo`. A short task ID supplied on the command line must resolve to the configured task before the runner requests writable repositories. The local base must already exist. The hub can select a single-component branch beneath `tico/` for the exact synthetic lane. A registration request uses the task's worktrees endpoint. An attachment first verifies both sides of the existing Git registration and sends its branch, repository and relative path. A setup retry uses the task's links listing.
+
+The `registration` scenario checks each PATCH against the saved proof for the same phase. The runner waits for acknowledgement before further work. An already-ready response must agree with the local expected head, target and base. Repeating add in this state makes no further PATCH request. An explicit setup retry can recover a failed checkout. The two setup strings in this fixture select fixed local programs. A fixed printf child supplies the successful marker contents and a fixed awk child exits with code 3 for the failure case. The runner rejects other nonempty setup strings. It neither evaluates strings as shell input nor launches repository code.
+
 The scheduler accepts one fixture repository per assignment. It skips burst guests and the failed-helper sentinel, and deduplicates the mirror backlog. The helper string is only compared as text. A returning assignment with a generation consults the local mirror before publishing the local tip. A turn can request the assigned checkout using a task ID. Matching active tasks cannot borrow it concurrently.
 
 The scheduler derives the task from an explicit task lane or session root, falling back to a fixture task ID and then to the attempt ID. Same-path aliases share an exclusion rule. A completed turn commits changes under `memory` and `knowledge` on its task branch, with the attempt ID in a `Tico-Run` trailer. The `memory_lanes` bridge case checks the next borrower sees those changes and unrelated staged deletions and edits survive. Stateless and memory-pass turns skip those commits. No rebasing or publication to a shared upstream occurs, and nightly memory-pass edits remain local.
@@ -59,7 +63,7 @@ For `watch`, the task identifies a watcher. The controlled program reads `watche
 
 ## Scope compared with the pinned runner
 
-* The registry uses synthetic link IDs and per-task JSON files. The original marker digest, legacy adoption, hub registration, aliases, wait queues, PATCH retries, GitHub identities and mirror refresh services remain unverified. The fixture uses one local bundle per main revision, without remote mirrors or credential helpers.
+* The registry uses synthetic link IDs and per-task JSON files. The original marker digest, legacy adoption, aliases, wait queues, automatic PATCH retries, GitHub identities and mirror refresh services remain unverified. The fixture uses one local bundle per main revision, without remote mirrors or credential helpers.
 * Setup is a deterministic local integrity check. An empty `.fixture-setup-fail` file inside a checkout induces failure. No arbitrary setup command, package installation or network access is needed.
 * Retired worktrees keep uncommitted edits locally. No remote WIP push, retirement TTL, disk-pressure deletion, job archive delivery or restore from a lost workspace is exercised. A missing or altered registration returns an error and leaves existing data alone.
 * The group map and grants model access decisions only. Actual Docker group ownership, ACLs, supervisor access, interrupted ownership repair and leased-user process isolation are unproved. This implementation requires POSIX Git at `/usr/bin/git`.

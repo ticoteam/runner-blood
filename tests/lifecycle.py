@@ -260,7 +260,7 @@ def persistent_hold():
         saved = hub.root / "fixture-update-hold.json"
         target = "v0.5.4"
 
-        def process(status, to, held):
+        def process(status, to, held, malformed=False):
             reports, claims = [], []
 
             def handle(path, data, key):
@@ -280,7 +280,10 @@ def persistent_hold():
             if held:
                 assert not claims and len(reports) == 2
                 assert reports[1]["state"] == "updating"
-                assert json.loads(saved.read_text()) == {"target": target}
+                if malformed:
+                    assert saved.read_text() == "{" and "cannot be read" in reports[1]["error"]
+                else:
+                    assert json.loads(saved.read_text()) == {"target": target}
             else:
                 assert claims and not saved.exists()
             return reports
@@ -293,6 +296,10 @@ def persistent_hold():
         hub.pending.append("released after rollback")
         process("rolled_back", target, False)
         assert hub.completions["a1"]["text"] == "released after rollback"
+        process("unreachable", "", False)
+        saved.write_text("{")
+        process("rolled_back", target, True, malformed=True)
+        saved.unlink()
         process("unreachable", "", False)
 
 

@@ -1,0 +1,105 @@
+namespace runner
+
+// Zero means that the turn did not supply an override. A Claude process
+// leaves its own default alone. Codex and Pi use the catalog default.
+priv fn requested_window(raw: std.json.Value) -> u64 {
+    if raw is .Bool(true) { return 1 }
+    if raw is .Str(s) {
+        let n = std.num.parse_u64(s.trim()) ?? 0
+        if n > 9223372036854775807u64 { return 0 }
+        return n
+    }
+    let amount = raw.as_f64() ?? 0.0
+    if amount < 1.0 { return 0 }
+    if amount >= 9223372036854775808.0 { return 9223372036854775807u64 }
+    amount.to_u64()
+}
+
+priv fn pi_reserve(window: u64, setting: u64) -> u64 {
+    let point = if setting == 0 { 250000u64 } else { setting }
+    let target = if point < 100000 { 100000u64 } else { point }
+    if window <= target || window - target < 16384 { return 16384 }
+    window - target
+}
+
+priv fn pi_limit(config: std.json.Value, model: str, key: str, default_size: u64) -> u64 {
+    let entry = field(field(config, "gateway_limits"), model)
+    let size = number(entry, key, 0)
+    if size > 0 && size <= 9223372036854775807u64 { size } else { default_size }
+}
+
+priv fn pi_models(config: std.json.Value, asked: str, port: u64) -> str {
+    let catalog: Vec<str> = []
+    let labels: Vec<str> = []
+    let tiers: Vec<str> = ["X-Low", "Low", "Medium", "High", "X-High"]
+    let names: Vec<str> = ["xlow", "low", "medium", "high", "xhigh"]
+    for i in 0..tiers.len() {
+        let tier = tiers[i]
+        let slug = names[i]
+        for fast in [false, true] {
+            let suffix = if fast { "-fast" } else { "" }
+            let label = if fast { " Fast" } else { "" }
+            catalog.push("tico-$slug$suffix-1.0")
+            labels.push("Tico $tier$label 1.0")
+        }
+    }
+    if !catalog.contains(asked) { catalog.push(asked.clone()); labels.push(asked.clone()) }
+    let models: Vec<std.json.Value> = []
+    for i in 0..catalog.len() {
+        let name = catalog[i]
+        let input: Vec<str> = ["text"]
+        for kind in rows(field(field(config, "gateway_inputs"), name)) {
+            if kind.as_str() == .Some("image") { input.push("image"); break }
+        }
+        let model = std.json.object()
+        model.push("id", .Str(name.clone()))
+        model.push("name", .Str(labels[i].clone()))
+        model.push("input", json(std.json.encode(input)))
+        model.push("reasoning", .Bool(true))
+        model.push("thinkingLevelMap", json(r#"{"max":"xhigh"}"#))
+        model.push("contextWindow", std.json.Value.from_u64(pi_limit(config, name, "contextWindow", 200000)))
+        model.push("maxTokens", std.json.Value.from_u64(pi_limit(config, name, "maxTokens", 32000)))
+        models.push(model.finish())
+    }
+    // A fixture can inspect this definition but cannot select a public URL.
+    let key = std.text.from_scalar(36)
+    "{\"providers\":{\"tico\":{\"baseUrl\":\"http://127.0.0.1:$port/v1/gateway\",\"api\":\"openai-completions\",\"apiKey\":\"${key}TICOAI_GATEWAY_KEY\",\"models\":${std.json.encode(models)}}}}"
+}
+
+priv fn configure_window(mut t: Turn) -> bool needs { std.sys.Fs } {
+    let cfg = field(t.attempt, "config")
+    let selected = if t.tried.is_empty() { cfg.clone() } else { runner.catalog.fallback(cfg, t.tried) }
+    t.provider.compact_at = requested_window(field(selected, "compact_at"))
+    if t.provider.harness != "pi" { return true }
+    let files: Vec<SkillFile> = []
+    let settings = "{}"
+    let definitions = ""
+    let model = t.provider.model.clone()
+    if model.starts_with("tico-") {
+        if !identifier(model) { return false }
+        let length = pi_limit(cfg, model, "contextWindow", 200000)
+        let reserve = pi_reserve(length, t.provider.compact_at)
+        settings = "{\"retry\":{\"enabled\":false},\"shellCommandPrefix\":\"unset TICOAI_GATEWAY_KEY\",\"compaction\":{\"reserveTokens\":$reserve}}"
+        definitions = pi_models(cfg, model, t.port)
+        files.push(SkillFile { path: "models.json", content: definitions.clone() })
+    }
+    files.push(SkillFile { path: "settings.json", content: settings.clone() })
+    let fingerprint: Vec<str> = [t.bot.clone(), settings, definitions]
+    let hash = digest_bytes(std.json.encode(fingerprint))
+    let directory = "pi-agents/$hash"
+    if !skill_dir("pi-agents") || !materialize(directory, files) { return false }
+    let checkout = turn_checkout(t.attempt)
+    let prefix = if checkout.starts_with("tasks/") { "../../../" }
+        else if checkout.starts_with("repos/") { "../../" } else { "" }
+    t.provider.pi_settings = "$prefix$directory"
+    true
+}
+
+test "Pi context headroom respects the provider reserve and the minimum compaction threshold" {
+    assert pi_reserve(200000, 150000) == 50000
+    assert pi_reserve(200000, 250000) == 16384
+    assert pi_reserve(200000, 10) == 100000
+    assert pi_reserve(200000, 0) == 16384
+    assert pi_reserve(1000000, 600000) == 400000
+    assert pi_reserve(100000, 50000) == 16384
+}
