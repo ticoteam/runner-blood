@@ -116,3 +116,70 @@ The aggregate goal meter read 1,386,379 tokens at 11:45 UTC. This is a
 cumulative counter. Its cache split, billing and individual attribution
 are unknown. Elapsed time between the first turn and this entry is about
 15 minutes. Agent work overlaps CI, so attributable blocked time is unknown.
+
+## 11:47–11:57 UTC · Active consumers and admission
+
+[1cf8b1f](https://github.com/ticoteam/runner-blood/actions/runs/52288352811)
+passed the new worktree, native goal and session repair scenarios. The first
+mirror update now uses a zero object ID and checks the commit type explicitly.
+The previous failure could not identify the exact stage. We kept the lock
+checks and added sanitized stage diagnostics. [c5caf49](https://github.com/ticoteam/runner-blood/actions/runs/52288828998)
+then exposed a collision between a function named scope and Blood's concurrency
+syntax. [0b76d19](https://github.com/ticoteam/runner-blood/actions/runs/52288997394)
+needed an explicit f64 declaration for a mutable size multiplier. About two
+minutes elapsed across these iterations. The edits overlapped scheduler work.
+
+[8ef4d9e](https://github.com/ticoteam/runner-blood/actions/runs/52289156095)
+passed voice turns, sandbox probes and bridge tests. The lifecycle agent
+connected local Git grants, service isolation, a simulated updater and
+burst cutoff. The provider agent added confirmed steer IDs and call-scoped
+sessions. I split admission from launch and delayed input acknowledgement
+until confirmation. [4f3c6dd](https://github.com/ticoteam/runner-blood/actions/runs/52289586091)
+checked capability refusals, lane rollback, ambiguous starts, a lost claim
+during SIGTERM and a retry after the first input acknowledgement failed.
+
+The coordinator identified another consumer in runner_support/release_update.py.
+The integration test uses its exact read-only URI and SQL at claim, input,
+renewal, lease loss, completion, SIGKILL and restart. It saw one live attempt
+before settlement, including while the runner was dead before recovery.
+All post-settlement observations were zero. The original expression index
+survived writes. The durability agent added import and Close state methods.
+[a88b923](https://github.com/ticoteam/runner-blood/actions/runs/52289845628)
+checked Python and Blood writes across three processes. Checks at phase
+boundaries leave sub-observation races unproved.
+
+## 11:54–12:06 UTC · Measurement and platform diagnosis
+
+The [first timing study](https://github.com/ticoteam/runner-blood/actions/runs/52289462050)
+completed five stream rounds per size but lost three paired CI samples.
+Two stopped on worktrees, one on voice. Failure output was captured too
+aggressively to attribute those failures. The next harness emits sanitized
+source locations. We retained each original phase record and kept the modeled
+stream results separate. See [measurement notes](measurements.md).
+
+The [first platform check](https://github.com/ticoteam/runner-blood/actions/runs/52289845671)
+passed on both Linux architectures. Darwin needed its native feature macro to
+expose O_NOFOLLOW. [c51277b](https://github.com/ticoteam/runner-blood/actions/runs/52290161391)
+then passed macOS ARM64 and Linux x64. Linux ARM64 exposed the hub trying to
+send an HTML 404 body after the unsupported SSE client disconnected. The hub
+now sends empty 404 responses. The subsequent [x64 failure](https://github.com/ticoteam/runner-blood/actions/runs/52290485781)
+identified a transient Git lock immediately after a synthetic commit. We
+disabled automatic Git maintenance in the fixture commands while preserving
+the lock rejection test. These findings are plausible explanations for the
+earlier failures. Their individual causes remain unconfirmed.
+
+[4a0ec18](https://github.com/ticoteam/runner-blood/actions/runs/52290485812)
+passed the instrumented functional suite. GNU time recorded the runner,
+build, test and proof phases separately. The coordinator requested real HTTP
+as well as the modeled experiment. I added an elapsed driver around the actual
+upload function. The durability agent wrote an independent Python hub and
+schedule comparator. [cccd286](https://github.com/ticoteam/runner-blood/actions/runs/52291072739)
+failed at compile time because insertion moved an identifier still needed to
+select a disk-pressure victim. Blood identified both locations and suggested
+the clone used in 60377c8. The new HTTP run is pending.
+
+At 12:04 UTC the aggregate goal meter read 2,181,169 tokens. The three agents
+worked in parallel with the lead throughout. The meter provides elapsed time
+and a total, with no billing or cache breakdown. The main source of rework
+was interface coordination during simultaneous edits. Staging by path and
+checking a specific revision helped separate incomplete work.

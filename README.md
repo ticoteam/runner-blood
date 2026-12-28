@@ -1,2 +1,52 @@
-# runner-blood
-Experimental Blood rewrite of the Tico runner for development and comparative testing.
+# Tico runner in Blood
+
+An independent development implementation of the [Tico runner at c4cf6bd113](https://github.com/ticoteam/tico/tree/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs).
+Review is open in [PR 1](https://github.com/ticoteam/runner-blood/pull/1).
+The [coverage ledger](docs/evidence/reference-summary.md) tracks the current
+evidence checkpoint. **Full functional parity remains open.**
+
+The executable is deliberately limited to private temporary fixtures, synthetic
+accounts and an IPv4 loopback test hub. There is no deployment, enrollment
+or release path. Do not point it at a real runner database. Provider commands
+use fixed test executables and an isolated environment. Development operations
+that touch files are confined to guarded test workspaces.
+
+## How a turn runs
+
+1. Read assignments, report readiness, negotiate supported fields and claim
+   work. A lost claim response keeps its original key and request.
+2. Record the receipt in SQLite. Select an isolated session, obtain start
+   admission and open or reuse a fake Codex, Claude Code, Antigravity or Pi host.
+3. Decode provider frames, persist events and track input confirmations.
+   Concurrent uploads send ordered prefixes. The database holds the durable
+   acknowledgement and final result across process restarts.
+4. Release scoped services and checkout grants. Handoff to the simulated
+   updater waits for active work and retires reusable hosts.
+
+Blood owns runner decisions, state transitions, protocols and SQL. Narrow
+native bindings provide system SQLite, libcurl, POSIX process groups, file
+metadata and resource controls. The Python harness supplies the loopback hub,
+fake vendor peers, independent database assertions and measurements.
+
+## Review and verification
+
+| Area | Evidence and limits |
+|---|---|
+| Reference and omissions | [Method](docs/reference.md), [per-file and test ledger](docs/evidence/reference.csv), [comparison requirements](COMPARISON.md) |
+| Commands, readiness and identity | [CLI](docs/commands.md), [synthetic accounts](docs/accounts.md), [manifest and prompts](docs/catalog.md) |
+| Provider protocols | [Replay and process scenarios](docs/providers.md), [strict trace fixtures](tests/providers/traces) |
+| Concurrency and recovery | [Admission scenarios](tests/admission.py), [main loop](tests/integration.py), [lifecycle and EveryState](docs/lifecycle.md) |
+| Persistence and resources | [SQLite and pacing](docs/storage.md), [worktrees](docs/worktrees.md), [maintenance](docs/maintenance.md), [isolation](docs/isolation.md) |
+| Integrations | [Compute and side jobs](docs/jobs.md), [optional services](docs/services.md), [joint scenarios](tests/bridge.py) |
+| Engineering study | [Progress and failures](docs/progress.md), [measurement method and provisional results](docs/measurements.md) |
+
+Use the [hosted verification workflow](.github/workflows/verify.yml) on
+the trusted development branch. It checks the pinned compiler archive,
+builds Blood 0.0.25, runs native tests and executable scenarios, and compares
+the trace projections with the public EveryState models. The separate
+[platform workflow](.github/workflows/platform.yml) exercises optimized
+builds. All build and test commands in this repository are for standard
+GitHub-hosted workers. Keep the Mac free of builds, suites and benchmarks.
+
+The public reference is licensed under Apache-2.0. See [LICENSE](LICENSE),
+[NOTICE](NOTICE) and [third-party terms](MIT-T3-Code.txt).
