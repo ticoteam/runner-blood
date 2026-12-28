@@ -18,6 +18,9 @@ jobs:
         run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
       - name: Check native tests before the focused regressions
         run: python3 ci/meter.py unit blood test
+      - name: Exercise warm Pi context, tool output and exit recovery
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py pi_lifecycle python3 tests/pi_lifecycle.py "$RUNNER_TEMP/runner"
       - name: Check managed repo rules and private checkout lifetimes
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py session_copies python3 tests/session_copies.py "$RUNNER_TEMP/runner"
@@ -30,9 +33,6 @@ jobs:
       - name: Report changed synthetic Codex plans and honor server acknowledgements
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py plan_rotation python3 tests/plan_rotation.py "$RUNNER_TEMP/runner"
-      - name: Exercise warm Pi context, tool output and exit recovery
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py pi_lifecycle python3 tests/pi_lifecycle.py "$RUNNER_TEMP/runner"
       - name: Exercise a synthetic child browser over a loopback grant
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py browser_endpoint python3 tests/browser_endpoint.py "$RUNNER_TEMP/runner"

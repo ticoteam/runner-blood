@@ -46,9 +46,9 @@ priv fn input_receipt(mut s: Session, mut b: Batch, m: std.json.Value) {
         client = field(m, "uuid")
         ok = true
     } else if s.harness == "pi" {
-        if field(m, "type") != "response" { return }
-        sequence = std.num.parse_u64(field(m, "id")) ?? 0
-        ok = flag(m, "success")
+        // The Pi response can arrive after settlement and require a
+        // correlated queue check. Handle that with its other RPCs.
+        return
     } else if s.harness == "antigravity" && field(m, "method").is_empty() {
         sequence = count(m, "id")
         ok = value(m, "result").is_object() && value(m, "error").is_null() &&

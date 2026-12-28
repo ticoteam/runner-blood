@@ -5,12 +5,87 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
+import time
 
 sys.dont_write_bytecode = True
 NOTE = "synthetic-pipeline-guidance"
 CASES = ("pi-metered", "pi-unmetered", "pi-refresh", "pi-threshold", "pi-summary",
          "pi-tool", "pi-delta", "pi-answer", "pi-crash", "pi-recovered", "pi-credit", "pi-cap")
+FOLLOWUP = "Include all these notes. " + "The blue and green drafts both need review. " * 80
+
+
+def delivery_peer(send, observe):
+    mode = Path("pi-race").read_text()
+    steer = checking = None
+
+    def receipt(row, **fields):
+        send(type="response", command=row["type"], id=row["id"], success=True, **fields)
+
+    def answer(text):
+        send(type="message_end", message={"role": "assistant", "content": text})
+        send(type="agent_settled")
+
+    for line in sys.stdin:
+        row = json.loads(line)
+        if row["type"] == "prompt":
+            if steer is None:
+                assert row["message"] == "open"
+                observe("open")
+                receipt(row)
+            else:
+                assert mode in ("unread", "handoff") and row["message"] == FOLLOWUP
+                observe("reprompt")
+                if mode == "handoff":
+                    # This response belongs to an older prompt. It must
+                    # not clear the newer prompt's queue or resend the text.
+                    receipt(steer)
+                receipt(row)
+                answer("second answer")
+        elif row["type"] == "steer":
+            assert steer is None and row["message"] == FOLLOWUP
+            steer = row
+            observe("steer")
+            if mode == "stop_read":
+                receipt(row)
+                send(type="queue_update", steering=[FOLLOWUP], followUp=[])
+                continue
+            if mode == "handoff":
+                send(type="queue_update", steering=[FOLLOWUP], followUp=[])
+            answer("first answer")
+            if mode != "handoff":
+                receipt(row)
+        elif row["type"] == "clear_queue":
+            if mode == "handoff":
+                assert "id" not in row
+                observe("drain")
+                continue
+            if mode == "stop_read" or checking is not None:
+                assert mode in ("stop_read", "stop")
+                observe("stop")
+                if checking:
+                    assert row["id"] != checking["id"]
+                    receipt(checking, data={"steering": []})
+                receipt(row, data={"steering": [FOLLOWUP], "followUp": ["untrusted fixture text"]})
+                continue
+            checking = row
+            observe("check")
+            # Unrelated and duplicate responses have no effect.
+            receipt(steer)
+            if mode in ("stop", "restart"):
+                Path("pi-checking").touch()
+                continue
+            if mode == "invalid":
+                receipt(row, data={"followUp": []})
+            else:
+                receipt(row, data={"steering": [FOLLOWUP] if mode == "unread" else []})
+        elif row["type"] == "abort":
+            assert mode in ("stop", "stop_read")
+            observe("abort")
+            send(type="agent_settled", aborted=True)
+        else:
+            raise AssertionError("unexpected Pi delivery operation")
 
 
 def fake_pi():
@@ -27,6 +102,8 @@ def fake_pi():
             print(os.getpid(), session, label, int(full), file=log)
 
     observe("spawn")
+    if Path("pi-race").exists():
+        return delivery_peer(send, observe)
     for line in sys.stdin:
         row = json.loads(line)
         assert row["type"] == "prompt"
@@ -166,7 +243,73 @@ def refused_gateway():
             assert not any(r["kind"] == "tokens" for r in hub.events[aid].values())
 
 
+def late_delivery(mode):
+    with integration.fixture(["open"]) as hub:
+        (hub.root / "pi-race").write_text(mode)
+        original = hub.handle
+        checkpoint = hub.root / "pi-checking"
+        acks = []
+
+        def phase():
+            uri = (hub.root / "runner.sqlite").as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                return db.execute("SELECT phase FROM inputs WHERE attempt_id='a1' AND message_id='m1'").fetchone()
+
+        def handle(path, data, key):
+            if path == "attempts/a1/inputs":
+                if (mode == "stop" and checkpoint.exists()) or (mode == "stop_read" and acks):
+                    return 200, {"stop": True}
+                return 200, {"messages": [dict(id="m1", body=FOLLOWUP)]}
+            if path == "attempts/a1/inputs/m1/ack":
+                assert mode in ("read", "unread", "handoff", "stop_read")
+                assert phase() == ("accepted",) and not hub.completions
+                expected = {"read": "check", "stop_read": "steer"}.get(mode, "reprompt")
+                assert observe_processes(hub)[-1][2] == expected
+                acks.append(key)
+                if mode == "read" and len(acks) == 1:
+                    return 503, {}
+                return 200, {}
+            return original(path, data, key)
+
+        hub.handle = handle
+        if mode == "restart":
+            with subprocess.Popen([integration.RUNNER, "run"], **hub.options) as child:
+                try:
+                    deadline = time.monotonic() + 8
+                    while not checkpoint.exists():
+                        assert child.poll() is None and time.monotonic() < deadline
+                        time.sleep(0.02)
+                    assert phase() == ("steered",) and not acks and not hub.completions
+                finally:
+                    child.kill()
+                    child.wait()
+        integration.run(hub)
+        result = hub.completions["a1"]
+        stages = [row[2] for row in observe_processes(hub)]
+        tail = {"handoff": ["drain", "reprompt"], "stop": ["check", "stop", "abort"],
+                "stop_read": ["stop", "abort"], "unread": ["check", "reprompt"]}.get(mode, ["check"])
+        assert stages == ["spawn", "open", "steer", *tail], (mode, stages)
+        assert len(hub.starts) == hub.claims == 1
+        if mode in ("restart", "stop", "invalid"):
+            assert not acks and result["undelivered"] == ["m1"] and phase() == ("carried",)
+        else:
+            assert acks == ["input-ack:a1:m1"] * (2 if mode == "read" else 1)
+            assert phase() == ("acked",) and "undelivered" not in result
+        if mode in ("stop", "stop_read", "restart"):
+            assert result["outcome"] == "interrupted"
+        else:
+            assert result["outcome"] == "completed"
+            assert result["text"] == ("second answer" if mode in ("handoff", "unread") else "first answer")
+        notices = [r["payload"]["text"] for r in hub.events["a1"].values()
+                   if r["kind"] == "diagnostic" and r["payload"].get("text", "").startswith("Stop cleared")]
+        wanted = "Stop cleared 1 queued message the agent had not read:\n\n" + FOLLOWUP
+        assert notices == ([wanted] if mode == "stop_read" else [])
+
+
 context_turns()
 after_exit()
 refused_gateway()
 print("PASS managed Pi context, compaction, tools, crash recovery and synthetic gateway limits")
+for scenario in ("read", "unread", "handoff", "invalid", "stop", "stop_read", "restart"):
+    late_delivery(scenario)
+    print("PASS managed Pi delivery", scenario, flush=True)

@@ -7,6 +7,7 @@ pub fn steer(mut s: Session, text: str) -> Batch {
 pub fn steer_input(mut s: Session, id: str, text: str) -> Batch {
     let b = Batch {}
     if !s.active || s.interrupted || s.compacting || s.state.awaiting_goal || text.is_empty() || s.state.rate_limited { return Batch { accepted: false } }
+    if s.harness == "pi" && pi_reconciling(s) { return Batch { accepted: false } }
     if !id.is_empty() {
         for request in s.state.inputs {
             if request.id == id { return Batch { accepted: false } }
@@ -28,7 +29,10 @@ pub fn steer_input(mut s: Session, id: str, text: str) -> Batch {
     } else { b.accepted = false }
     if b.accepted {
         s.state.steered = true
-        if !id.is_empty() { s.state.inputs.push(Steering { id: id.clone(), sequence: s.serial, client: s.last_input.clone() }) }
+        if !id.is_empty() {
+            let client = if s.harness == "pi" { text.clone() } else { s.last_input.clone() }
+            s.state.inputs.push(Steering { id: id.clone(), sequence: s.serial, client })
+        }
     }
     b
 }

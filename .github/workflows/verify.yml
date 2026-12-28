@@ -27,6 +27,10 @@ jobs:
         run: python3 ci/meter.py startup env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$RUNNER_TEMP/runner" --version
       - name: Idle runner resource sample
         run: python3 ci/idle.py "$RUNNER_TEMP/runner"
+      - name: Exercise warm Pi context, tool output and exit recovery
+        id: pi_lifecycle
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py pi_lifecycle python3 tests/pi_lifecycle.py "$RUNNER_TEMP/runner"
       - name: Check managed repo rules and private checkout lifetimes
         id: session_copies
         if: "!cancelled() && steps.build.outcome == 'success'"
@@ -43,10 +47,6 @@ jobs:
         id: plan_rotation
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py plan_rotation python3 tests/plan_rotation.py "$RUNNER_TEMP/runner"
-      - name: Exercise warm Pi context, tool output and exit recovery
-        id: pi_lifecycle
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py pi_lifecycle python3 tests/pi_lifecycle.py "$RUNNER_TEMP/runner"
       - name: Exercise a synthetic child browser over a loopback grant
         id: browser_endpoint
         if: "!cancelled() && steps.build.outcome == 'success'"

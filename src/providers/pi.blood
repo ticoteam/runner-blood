@@ -160,6 +160,7 @@ priv fn pi_gateway(mut s: Session, text: str) -> str {
 }
 
 priv fn pi_finish(mut s: Session, mut b: Batch, aborted: bool) {
+    s.state.pi_delivery.applied.clear()
     if s.interrupted { complete(mut s, mut b, "interrupted", "") }
     else if aborted || !s.state.problem.is_empty() {
         let reason = fallback(s.state.problem, "pi stopped the turn before it ended")
@@ -199,19 +200,33 @@ priv fn pi_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
     let kind = field(m, "type")
     let id = field(m, "id")
     let message = value(m, "message")
+    if pi_receipt(mut s, mut b, m) { return }
+    // This turn is finished except for its pending input RPCs. Late
+    // output must not replace its answer or enqueue an unrelated prompt.
+    if s.stage == "settled_steer" { return }
+    if s.stage == "check_queue" {
+        if kind == "response" && id == "${s.pending}" && field(m, "command") == "clear_queue" {
+            pi_checked(mut s, mut b, m)
+        }
+        return
+    }
     match kind {
         "response" => {
             if s.pending == 0 || id != "${s.pending}" { return }
             if s.stage == "clear_queue" {
+                if !field(m, "command").is_empty() && field(m, "command") != "clear_queue" { return }
+                pi_stop_notice(mut s, mut b, m)
                 pi_abort(mut s, mut b)
                 return
             }
+            if s.state.pi_delivery.reprompt && field(m, "command") != "prompt" { return }
             s.pending = 0
             s.deadline = 0
             if !flag(m, "success") {
                 let error = fallback(field(m, "error"), "pi refused the ${s.stage}")
                 failure(mut s, mut b, error, "")
             } else if !s.compacting {
+                if s.state.pi_delivery.reprompt { pi_reprompted(mut s, mut b) }
                 if field(value(m, "data"), "disposition") == "handled" { pi_finish(mut s, mut b, false); return }
                 let tid = s.thread_id.clone()
                 confirm(mut s, mut b, tid)
@@ -240,11 +255,16 @@ priv fn pi_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
         },
         "agent_end" | "agent_settled" => {
             if s.compacting || (kind == "agent_end" && s.mode != "legacy") { return }
+            if s.state.pi_delivery.reprompt && !s.interrupted { return }
             if !s.interrupted && !flag(m, "aborted") && !s.state.queue.is_empty() {
                 let next = std.text.join(s.state.queue, "\n\n")
                 s.state.queue.clear()
                 b.frames.push(r#"{"type":"clear_queue"}"#)
                 pi_prompt(mut s, mut b, next)
+            } else if !s.interrupted && !flag(m, "aborted") && !s.state.inputs.is_empty() && s.state.problem.is_empty() {
+                s.stage = "settled_steer"
+                s.pending = 0
+                s.deadline = s.now_ms + 120000
             } else { pi_finish(mut s, mut b, flag(m, "aborted")) }
         },
         "compaction_end" => {
