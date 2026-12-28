@@ -115,6 +115,12 @@ priv fn model_call(mut state: ModelState, e: Event, meta: ModelMeta, used: u64) 
         state.pending[slot].kib = 0
         return "{\"status\":200}"
     }
+    if e.verb == "cancel" {
+        // Release the slot without a result. The last settled one stands.
+        let _ = state.pending.try_remove(slot)
+        let failed = state.failed
+        return "{\"status\":200,\"transport_failed\":$failed}"
+    }
     if e.verb != "finish" { return rejected("invalid_verb", 400) }
     let order = state.pending[slot].order
     let _ = state.pending.try_remove(slot)
@@ -147,7 +153,8 @@ priv fn model_step(mut w: World, e: Event) -> str {
 }
 
 // Metadata stays in the service ledger. Only the transport owns body bytes.
-// The inherited development endpoint permits one request per turn.
+// The inherited development endpoint sends one request at a time. Each settles
+// before the next opens, so the same local wire number can be used again.
 pub fn begin_model(mut w: World, id: str, runtime: str, head: str, received: u64) -> (u64, str, u64) {
     let bad = (400u64, "", 0u64)
     let lines = head.split("\r\n")
@@ -201,6 +208,11 @@ pub fn model_done(mut w: World, id: str, complete: bool, reason: str) -> bool {
     result.contains("\"transport_failed\":true")
 }
 
+pub fn model_dropped(mut w: World, id: str) -> bool {
+    let result = model_step(mut w, Event { op: "model", attempt: id.clone(), wire_id: 1, verb: "cancel" })
+    result.contains("\"transport_failed\":true")
+}
+
 pub fn accept_model_grant(mut w: World, grant: std.json.Value) -> bool {
     let id = (grant.get("tunnel_id") ?? .Null).as_str() ?? ""
     let ticket = (grant.get("ticket") ?? .Null).as_str() ?? ""
@@ -219,4 +231,58 @@ test "the managed model request reserves body space and filters its headers" {
     assert model_done(mut w, "demo", false, "model_exit_offline")
     release(mut w, "demo")
     assert w.models.is_empty()
+}
+
+priv fn sample_model(mut w: World, runtime: str, path: str, complete: bool, reason: str) -> bool {
+    let head = "POST $path HTTP/1.1\r\nHost: 127.0.0.1:123\r\nAuthorization: Bearer synthetic\r\nConnection: keep-alive\r\nContent-Length: 2"
+    let (status, wire, length) = begin_model(mut w, "demo", runtime, head, 2)
+    assert status == 200 && length == 2 && !wire.contains("onnection")
+    model_done(mut w, "demo", complete, reason)
+}
+
+test "sequential model results keep the last inference and ignore token counts" {
+    let w = empty()
+    let count = "/v1/messages/count_tokens?beta=true"
+    assert !sample_model(mut w, "claude", count, false, "model_exit_unavailable")
+    assert sample_model(mut w, "claude", "/v1/messages", false, "model_exit_unavailable")
+    assert sample_model(mut w, "claude", count, true, "")
+    assert !sample_model(mut w, "claude", "/v1/messages?beta=true", true, "")
+    assert w.models.len() == 1 && w.models[0].pending.is_empty() && w.models[0].serial == 2
+}
+
+test "Codex compaction decides the transport result like inference" {
+    let w = empty()
+    let turn = "/backend-api/codex/responses"
+    let compact = "/backend-api/codex/responses/compact"
+    assert !sample_model(mut w, "codex", turn, true, "")
+    assert sample_model(mut w, "codex", compact, false, "model_exit_offline")
+    assert !sample_model(mut w, "codex", compact, true, "")
+    assert sample_model(mut w, "codex", turn, false, "model_exit_stale")
+    assert !sample_model(mut w, "codex", compact, true, "")
+}
+
+test "a cancelled model request releases its slot and keeps the earlier failure" {
+    let w = empty()
+    assert sample_model(mut w, "claude", "/v1/messages", false, "model_exit_offline")
+    let head = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:123\r\nAuthorization: Bearer synthetic\r\nContent-Length: 2"
+    let (status, _, _) = begin_model(mut w, "demo", "claude", head, 2)
+    assert status == 200 && w.models[0].pending.len() == 1
+    assert model_dropped(mut w, "demo") && w.models[0].pending.is_empty()
+}
+
+test "a late failure from an older model request cannot undo a completed retry" {
+    let state = ModelState { attempt: "demo" }
+    let meta = ModelMeta { names: ["host", "content-length"], authority: "127.0.0.1:123", length_text: "0" }
+    for wire_id in [1u64, 2u64, 3u64] {
+        let open = Event { op: "model", wire_id, verb: "open", runtime: "claude", path: "/v1/messages" }
+        assert model_call(mut state, open, meta, 0).starts_with("{\"status\":200,")
+        if wire_id == 2 {
+            let _ = model_call(mut state, Event { op: "model", wire_id, verb: "finish" }, ModelMeta { refusal: "model_exit_offline" }, 0)
+            assert state.failed
+        }
+    }
+    let retry = model_call(mut state, Event { op: "model", wire_id: 3, verb: "finish", status: 401 }, ModelMeta { end_chunks: true }, 0)
+    assert retry.contains("\"status\":401,\"complete\":true,\"transport_failed\":false")
+    let _ = model_call(mut state, Event { op: "model", wire_id: 1, verb: "finish" }, ModelMeta { refusal: "model_exit_unavailable" }, 0)
+    assert !state.failed && state.pending.is_empty()
 }
