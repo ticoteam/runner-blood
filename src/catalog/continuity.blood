@@ -28,7 +28,7 @@ priv fn snapshot(a: std.json.Value) -> Held {
     stable.push("routine", .Bool(visible(child(a, "routine"))))
     let task = child(a, "task")
     let metadata = without(task, ["updated", "updated_at", "checkpoint_state", "stale_asked_at",
-        "checkpoint", "checkpoint_at", "checkpoint_by", "checkpoint_blocked", "goal"])
+        "checkpoint", "checkpoint_at", "checkpoint_by", "checkpoint_blocked"])
     let notes = child(a, "pipeline_notes")
     Held {
         standing: digest(stable.finish().encode()),
@@ -58,7 +58,7 @@ priv fn space(tokens: u64, length: u64, threshold: u64) -> bool {
     tokens > 0 && tokens < limit && (tokens + length / 4) * 10 < limit * 6
 }
 
-pub fn prepare(db: runner.storage.Db, attempt: std.json.Value, thread: str, resumed: bool) -> str
+pub fn prepare(db: runner.storage.Db, attempt: std.json.Value, thread: str, resumed: bool, mut notes: Map<str, str>) -> str
     needs { runner.storage.SQLite } fails { runner.storage.Error } {
     if !resumed || thread.is_empty() || child(child(attempt, "make_page"), "task").is_object() {
         return prompt(attempt)
@@ -87,6 +87,14 @@ pub fn prepare(db: runner.storage.Db, attempt: std.json.Value, thread: str, resu
         stage: db.repo_rules("stage:$thread", .None)? ?? "",
         room: !interrupted && !side && !yes(child(a, "config"), "compact_first") && space(tokens, prompt(a).len(), threshold),
         interruption: interrupted,
+    }
+    let current = snapshot(a)
+    for key in ["pipeline", "stage"] {
+        let previous = if key == "pipeline" { held.pipeline.clone() } else { held.stage.clone() }
+        let offered = if key == "pipeline" { current.pipeline.clone() } else { current.stage.clone() }
+        if previous.is_empty() { continue }
+        if offered.is_empty() { notes.insert(key, "retracted") }
+        else if held.room && previous == offered { notes.insert(key, "held") }
     }
     render(a, held)
 }
@@ -121,6 +129,20 @@ test "resumed prompts require known headroom below sixty percent" {
     for none in ["0", "-1", "null", "\"\"", "\"auto\""] {
         assert requested_window(decode(none)) == 0
     }
+}
+
+test "private turns retain branch warnings, page pointers and spoken rules across a standing prefix" {
+    let first = decode(r#"{"bot":"assistant","config":{"shared":true},"conversation":{"id":"c1","kind":"chat","scope":"personal","owner_actor":"human:reader"},"message":{"id":"m1","from_actor":"human:reader","body":"start","refs":{"assistant":true}}}"#)
+    let next = decode(r#"{"bot":"assistant","config":{"shared":true},"conversation":{"id":"c1","kind":"chat","scope":"personal","owner_actor":"human:reader"},"message":{"id":"m2","from_actor":"human:reader","body":"again","refs":{"assistant":true,"voice":true,"page":{"path":"docs/x","title":"X"}}},"resumed":true,"branch_sync_problem":"it diverged"}"#)
+    assert prompt(first).contains("You are privately assisting")
+    let previous = snapshot(first)
+    previous.room = true
+    let current = render(next, previous)
+    assert current.starts_with("Your role and standing instructions remain unchanged.")
+    assert current.contains("one to three short plain sentences")
+    assert current.contains("could not sync with the original repository (it diverged)")
+    assert current.contains("Current page supplied") && current.contains(r#"{"path":"docs/x","title":"X"}"#)
+    assert !current.contains("You are privately assisting") && !current.contains("concise by default")
 }
 
 pub fn replacement_prompt(attempt: std.json.Value, cursor: str) -> str {

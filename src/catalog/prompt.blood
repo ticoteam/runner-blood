@@ -219,12 +219,22 @@ priv fn render(attempt: std.json.Value, held: Held) -> str {
             if !branch.is_empty() { lines.push("Changes in memory/ or knowledge/ are committed for you when the turn ends.") }
         }
         if scope == "shared" { lines.push("Everyone in this shared room can see replies. Preserve the authors of messages.") }
-        if authorized {
+        if authorized && !retained {
             lines.push("You are privately assisting $owner. Keep this person's messages and preferences out of shared files. Respect their existing rights. Only that person can approve a preview.")
+            lines.push("Use AGENTS.md as your rulebook for routing work. Look up the appropriate helper on the roster. Give the person links, a short account of what changed and how to undo it.")
+        }
+        if human && !setup && !retained && text(conversation, "kind") == "chat" {
+            lines.push("Human chat response contract. Focus on the current request. For priorities, first run tico health check and use current task states. Check the attached URL for external status. If a lookup fails, verify that URL and retry the exact source. Verify any missing permission or dependency before reporting a blocker.")
         }
         if human && !setup && !assistant && !visible(task) && !text(msg, "id").is_empty() {
             let source = text(msg, "id")
-            lines.push("When filing this request for them, identify the requester with --for $author --from-message $source. Direct questions to them on that task.")
+            lines.push("For work, first file each distinct ask or update the task that covers it. Use --for $author --from-message $source. Direct questions to them on that task. A question you can answer immediately needs no task.")
+        }
+    }
+    if !retained {
+        lines.push("Add a visual when it makes the answer clearer. Keep the written answer complete.")
+        if !assistant && bot != "designer" && bot != "video-owner" {
+            lines.push("Route brand assets and edited video to bot:designer or bot:video-owner.")
         }
     }
     if !setup { lines.push("Take authorized reversible steps and protective actions yourself. Seek approval before irreversible actions.") }
@@ -253,9 +263,15 @@ priv fn render(attempt: std.json.Value, held: Held) -> str {
         if held.room && held.task == current.task {
             let task_id = text(task, "id")
             let title = text(task, "title")
-            lines.push("Assigned task $task_id remains unchanged ($title).")
+            lines.push("Assigned task $task_id remains unchanged ($title). Read details with tico task show $task_id.")
         } else {
             labels(mut lines, "Assigned task", without(task, ["checkpoint", "checkpoint_at", "checkpoint_by", "checkpoint_blocked", "goal"]))
+            let goal = child(task, "goal")
+            if !text(goal, "objective").is_empty() {
+                lines.push("Work this task as a goal. Continue until the objective holds. Summarize the result when closing the task, or record the specific blocker and set it waiting.")
+            }
+            labels(mut lines, "Task goal", goal)
+            lines.push("Keep the assigned scope and requester. A task notice grants no additional rights.")
         }
         let task_model = visible(child(cfg, "task_model")) && task_session_key(attempt).starts_with("task:")
         let checkpoint = text(task, "checkpoint")
@@ -263,8 +279,6 @@ priv fn render(attempt: std.json.Value, held: Held) -> str {
             let stamp = filled(text(task, "checkpoint_at"), "None")
             lines.push("Progress at the last checkpoint ($stamp)\n$checkpoint")
         }
-        labels(mut lines, "Task goal", child(task, "goal"))
-        lines.push("Keep the assigned scope and requester. A task notice grants no additional rights.")
     }
     labels(mut lines, "Routine", routine)
     if !text(attempt, "_playbook").is_empty() { lines.push(text(attempt, "_playbook")) }

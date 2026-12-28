@@ -7,6 +7,8 @@ priv struct Turn {
     continuation_lost: bool = false
     refused_thread: str = ""
     followups: Map<str, str> = []
+    notes_held: Map<str, str> = []
+    notes_report: str = ""
     failure: std.json.Value = .Null
     windows: Windows = Windows {}
     capture: Capture = Capture {}
@@ -202,6 +204,7 @@ priv fn apply_batch(db: runner.storage.Db, mut t: Turn, incoming: runner.provide
                 t.outcome = "failed"
                 break
             }
+            observe_notes(mut t, frame)
         }
         if batch.close { Local.signal_child(c, 0) }
         if batch.terminate { Local.signal_child(c, 1) }
@@ -436,7 +439,7 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     errdefer close_child(mut t)
     if begin_call(mut t) { return }
     let enriched = if page_request(t.attempt) { t.attempt.clone() } else { bot_context(t.attempt) }
-    let prompt = if t.refused_thread.is_empty() { provider_prompt(db, enriched, t, thread)? }
+    let prompt = if t.refused_thread.is_empty() { provider_prompt(db, enriched, mut t, thread)? }
         else { refusal_prompt(db, enriched, t.refused_thread)? }
     if !t.background_reminder.is_empty() { prompt.push("\n\n${t.background_reminder}") }
     prepare_acp(db, mut t)?

@@ -1,0 +1,55 @@
+namespace runner.catalog
+
+test "the configured assistant follows its roster only for the person's own request" {
+    let sample = r#"{"id":"a","bot":"BOT","names":{"assistant_bot":"ROLE"},"conversation":{"id":"room","kind":"chat","scope":"personal","owner_actor":"human:reader","room_key":"ROOM"},"message":{"id":"m","body":"plan","from_actor":"human:reader","refs":{"assistant":true}}}"#
+    let owner = sample.replace("BOT", "assistant").replace("ROLE", "assistant").replace("ROOM", "assistant")
+    let answer = prompt(decode(owner))
+    assert answer.contains("You are privately assisting human:reader.")
+    assert answer.contains("Add a visual") && !answer.contains("bot:designer")
+    assert answer.contains("AGENTS.md as your rulebook") && !answer.contains("--request-id turn")
+    assert !answer.contains("first file each distinct ask")
+    for hint in ["Human chat response contract", "first run tico health check", "retry the exact source",
+        "Verify any missing permission or dependency before reporting a blocker"] {
+        assert answer.contains(hint)
+    }
+    let wake = owner.replace(r#""from_actor":"human:reader""#, r#""from_actor":"bot:assistant""#)
+    let unmarked = owner.replace(r#""assistant":true"#, "")
+    for other in [wake, unmarked] {
+        let text = prompt(decode(other))
+        assert !text.contains("privately assisting") && !text.contains("with their rights")
+    }
+    let ordinary = prompt(decode(sample.replace("BOT", "ops").replace("ROLE", "assistant").replace("ROOM", "ops")))
+    assert ordinary.contains("first file each distinct ask") && ordinary.contains("Human chat response contract")
+    let renamed = sample.replace("ROLE", "coo")
+    let coo = prompt(decode(renamed.replace("BOT", "coo").replace("ROOM", "coo")))
+    assert coo.contains("You are privately assisting human:reader.") && !coo.contains("first file each distinct ask")
+    assert !prompt(decode(renamed.replace("BOT", "assistant").replace("ROOM", "assistant"))).contains("privately assisting")
+    for key in ["ceo", "strategy", "strategy-owner"] {
+        let turn = sample.replace("BOT", "ops-lead").replace("ROLE", "assistant").replace("ROOM", key)
+        assert !prompt(decode(turn)).contains("privately assisting")
+    }
+}
+
+test "rule, strategy and task edits invalidate only the affected prompt section" {
+    let base = r#"{"bot":"eng","names":{"company_name":"Sample"},"_repo_rules":"policy-one","learned":{"strategy":"now"},"task":{"id":"ticket-1","request":{"text":"login step"},"goal":{"objective":"green"},"updated":1},"message":{"id":"m1","from_actor":"human:reader","body":"check"}} "#
+    let held = snapshot(decode(base))
+    held.room = true
+    let next = base.replace(r#""updated":1"#, r#""updated":2"#).replace("m1", "m2")
+    let unchanged = render(decode(next), held)
+    assert unchanged.contains("Assigned task ticket-1 remains unchanged") && !unchanged.contains("login step")
+    let short = "Your role and standing instructions remain unchanged."
+    for revision in [next.replace("policy-one", "policy-two"), next.replace("now", "later")] {
+        let updated = render(decode(revision), held)
+        assert !updated.contains(short) && updated.contains("an AI teammate at Sample")
+    }
+    let changed = next.replace("login step", "payment step")
+    let revised = render(decode(changed), held)
+    assert revised.starts_with(short) && revised.contains("Assigned task\n") && revised.contains("payment step")
+    assert revised.contains("Work this task as a goal") && revised.contains("green")
+    let objective = render(decode(next.replace("green", "published")), held)
+    assert objective.starts_with(short) && objective.contains("Assigned task\n") && objective.contains("published")
+    let other = decode(next.replace("ticket-1", "ticket-2"))
+    let reassigned = render(other, held)
+    assert reassigned.contains("Assigned task\n") && reassigned.contains("ticket-2")
+    assert render(other, Held {}) == prompt(other)
+}

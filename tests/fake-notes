@@ -1,0 +1,58 @@
+#!/usr/bin/python3
+"""Dedicated synthetic Codex peer. No prompt data is returned or logged."""
+import json
+import sys
+
+session = "13292347-0000-4000-8000-000000000001"
+
+
+def emit(**fields):
+    print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
+
+
+def check(prompt):
+    tag = prompt.splitlines()[-1]
+    offered = {
+        "initial": [],
+        "both": ["pipeline-policy", "stage-quality"],
+        "held": [],
+        "moved": ["stage-merge"],
+        "retire-stage": ["Earlier stage notes are retired"],
+        "retire-pipeline": ["Earlier pipeline notes are retired"],
+        "after": [],
+        "legacy": ["pipeline-policy", "stage-quality"],
+    }
+    assert tag in offered
+    tokens = ("pipeline-policy", "stage-quality", "stage-merge",
+              "Earlier stage notes are retired", "Earlier pipeline notes are retired")
+    for token in tokens:
+        assert prompt.count(token) == int(token in offered[tag])
+    order = [prompt.index(token) for token in offered[tag]]
+    assert order == sorted(order) and all(position < prompt.index("Current message from") for position in order)
+    if tag not in ("initial", "legacy"):
+        assert prompt.startswith("Your role and standing instructions remain unchanged.")
+    return tag
+
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    method = frame["method"]
+    if method == "initialized":
+        continue
+    if method == "initialize":
+        emit(id=frame["id"], result={})
+    elif method in ("thread/start", "thread/resume"):
+        emit(id=frame["id"], result={"thread": {"id": session}})
+    elif method == "turn/start":
+        tag = check(frame["params"]["input"][0]["text"])
+        turn = f"turn-{tag}"
+        route = dict(threadId=session, turnId=turn)
+        emit(id=frame["id"], result=dict(turn=dict(id=turn)))
+        emit(method="turn/started", params=dict(threadId=session, turn=dict(id=turn)))
+        emit(method="item/completed", params=dict(route, item=dict(id="reply", type="agentMessage",
+                                                                  text=tag, phase="final_answer")))
+        usage = dict(inputTokens=10, outputTokens=2, totalTokens=12)
+        emit(method="thread/tokenUsage/updated", params=dict(route, tokenUsage=dict(total=usage, last=usage)))
+        emit(method="turn/completed", params=dict(threadId=session, turn=dict(id=turn, status="completed")))
+    else:
+        raise AssertionError("unsupported synthetic request")
