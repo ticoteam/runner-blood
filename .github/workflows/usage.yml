@@ -1,0 +1,21 @@
+name: Antigravity usage and recovery
+on:
+  push:
+    branches: [mchusma/runner-blood]
+    paths: ['.github/workflows/usage.yml', 'tests/agy_usage.py', 'src/accounts/agy_usage.blood', 'src/providers/agy_scratch.blood', 'src/providers/windows.blood']
+permissions:
+  contents: read
+jobs:
+  usage:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-blood'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: python3 ci/meter.py bootstrap bash ci/bootstrap.sh
+      - id: build
+        run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
+      - name: Verify synthetic Antigravity plan usage and process cleanup
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py agy_usage python3 tests/agy_usage.py "$RUNNER_TEMP/runner"

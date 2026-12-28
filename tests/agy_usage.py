@@ -207,8 +207,9 @@ def private_home(row, unified, revision):
 
 def readings():
     with fixture([ONE, ONE, TWO, None], usage={"unified": ["two"]}) as hub:
-        assert run(hub) == []
-        assert len(hub.completions) == 4
+        notices = run(hub)
+        assert notices == [], notices
+        assert len(hub.completions) == 4, len(hub.completions)
         # The second turn on a plan is inside its ten minutes. A turn without a plan reads nothing.
         first, second = reads(hub.root)
         assert first["folder"] != second["folder"]
@@ -271,7 +272,9 @@ def left_behind():
         assert (folder / ".gemini").is_dir()
         # The next start removes the folder and its marker before any other read.
         (root / "usage-action").write_text("answer")
-        assert run(hub) == [] and len(reads(root)) == 1
+        notices = run(hub)
+        assert notices == [], notices
+        assert len(reads(root)) == 1, len(reads(root))
 
 
 def default_off():
@@ -280,10 +283,17 @@ def default_off():
         assert not reads(hub.root) and not any("weekly" in row for row in hub.rows)
 
 
-readings()
-refused()
-too_long()
-left_behind()
-default_off()
+failed = []
+for case in (readings, refused, too_long, left_behind, default_off):
+    try:
+        case()
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        failed.append(case.__name__)
+    else:
+        print("PASS", case.__name__, flush=True)
+if failed:
+    raise SystemExit("Failed scenarios " + ", ".join(failed))
 print("PASS Antigravity usage reads in a private folder with both marker styles and a clean environment")
 print("PASS usage heartbeat attribution, cooldown, timeout, folder removal, restart clearing and default off")
