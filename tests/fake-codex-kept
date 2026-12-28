@@ -76,9 +76,9 @@ for raw in sys.stdin:
         record(method, question=index, model=params["model"], effort=params["effort"])
         if case == "during" and index == 1:
             os._exit(17)
-        if case in ("interrupt", "no-end", "limits", "scoped"):
+        if case in ("interrupt", "no-end", "limits", "scoped", "api"):
             assert marker() == (b"a1" if index == 0 else b"a2")
-        if case in ("limits", "scoped"):
+        if case in ("limits", "scoped", "api"):
             usage(30 if index == 0 else 100, scoped=case == "scoped" and index == 1)
         turn = "turn-" + str(index)
         send(id=msg["id"], result=dict(turn=dict(id=turn)))
@@ -86,7 +86,7 @@ for raw in sys.stdin:
         if case in ("interrupt", "no-end") and index == 0:
             send(method="item/agentMessage/delta", params=dict(threadId=thread, turnId=turn, itemId="first", delta="partial"))
             continue
-        if case in ("limits", "scoped") and index == 1:
+        if case in ("limits", "scoped", "api") and index == 1:
             send(method="turn/completed", params=dict(threadId=thread, turn=dict(
                 id=turn, status="failed", error=dict(message="synthetic plan exhausted",
                                                     codexErrorInfo="usageLimitExceeded"))))
@@ -98,7 +98,7 @@ for raw in sys.stdin:
         send(method="thread/tokenUsage/updated", params=dict(threadId=thread, turnId=turn,
              tokenUsage=dict(total=total, last=last)))
         send(method="turn/completed", params=dict(threadId=thread, turn=dict(id=turn, status="completed")))
-        if case in ("limits", "scoped") and index == 0:
+        if case in ("limits", "scoped", "api") and index == 0:
             wait_for("settled")
             assert marker() == b""
             usage(100)

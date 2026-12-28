@@ -134,7 +134,8 @@ def held_boundary(case):
         reset = int(time.time()) + 3600
         (root / "reset").write_text(str(reset))
         config = dict(runtime="codex", harness="codex", model="gpt-5.5",
-                      reasoning_effort="high", fallback={"off": True})
+                      reasoning_effort="high", fallback={"off": True},
+                      billing="api_key" if case == "api" else "subscription")
         original = hub.handle
 
         def handle(path, data, key):
@@ -180,6 +181,6 @@ def held_boundary(case):
                 assert datetime.fromisoformat(second["limit_resets_at"].replace("Z", "+00:00")).timestamp() == reset
 
 
-for mode in ("interrupt", "limits", "scoped", "no-end"):
+for mode in ("interrupt", "limits", "scoped", "api", "no-end"):
     held_boundary(mode)
     print("PASS Codex handoff", mode, flush=True)
