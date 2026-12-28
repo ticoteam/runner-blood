@@ -1,0 +1,73 @@
+namespace runner
+
+priv struct ClaudeCatalog {
+    until: u64 = 0
+    models: std.json.Value = .Null
+}
+
+// One control request to a private fake peer. No chat input, real login,
+// user settings, provider installation or remote transport is involved.
+priv fn claude_list_open(mut p: ClaudeProbe, job: ClaudeJob, folder: str) -> bool needs { Local } {
+    let argv = "claude-code\n-p\n--input-format\nstream-json\n--output-format\nstream-json\n--verbose\n--setting-sources\nproject,local\n--no-session-persistence\n--strict-mcp-config\n--settings\n{\"disableAllHooks\":true}"
+    let env = "CLAUDE_CONFIG_DIR=.\nTICO_SYNTHETIC_CASE=${job.id}"
+    p.child = Local.spawn(argv, folder, env, "check")
+    let .Some(c) = p.child else { return false }
+    if Local.lease(c, "") != 0 { return false }
+    let frame = r#"{"type":"control_request","request_id":"tico-models","request":{"subtype":"initialize"}}"#
+    if Local.frame(c, frame) < 0 { return false }
+    Local.signal_child(c, 0)
+    true
+}
+
+priv fn claude_list_read(mut p: ClaudeProbe, now: u64, mut scratch: std.bytes.Bytes) -> Option<std.json.Value>
+    needs { Local } {
+    let .Some(c) = p.child else { return .Some(.Null) }
+    if now >= p.until { return .Some(.Null) }
+    if p.exit_after > 0 {
+        if now < p.exit_after { return .None }
+        p.child = .None
+        if Local.reap(c) != 0 { return .Some(.Null) }
+        return .Some(p.listed.clone())
+    }
+    let n = Local.read(c, mut scratch.slice_mut(0, 4096))
+    if n < 0 {
+        // Drain output through EOF before reaping. Allow the fixture to
+        // finish its exit after closing stdout.
+        p.exit_after = now + 25
+        return .None
+    }
+    let bytes = scratch.view_of()
+    for i in 0..n.to_u64() {
+        if bytes[i] == 10 {
+            let row = json(p.partial.to_str() ?? "")
+            p.partial.clear()
+            let reply = field(row, "response")
+            if p.listed.is_null() && string(row, "type") == "control_response" &&
+                string(reply, "request_id") == "tico-models" {
+                p.listed = runner.accounts.claude_model_rows(field(reply, "response"))
+            }
+        } else {
+            if p.partial.len() >= 262144 { return .Some(.Null) }
+            p.partial.push_byte(bytes[i])
+        }
+    }
+    .None
+}
+
+priv fn claude_list_step(mut host: ClaudeLogins, job: ClaudeJob, now: u64, timeout: u64, mut scratch: std.bytes.Bytes)
+    -> str needs { Local, std.sys.Fs } {
+    let key = "${job.plan}:${job.version}"
+    let entry = host.catalogs.lookup(key) ?? ClaudeCatalog {}
+    if now >= entry.until {
+        if host.probe.child.is_none() {
+            if claude_probe_open(mut host.probe, job, now, std.num.min<u64>(timeout, 20000)) { return "" }
+        } else {
+            let .Some(models) = claude_list_read(mut host.probe, now, mut scratch) else { return "" }
+            if !models.is_null() { entry.models = models.clone() }
+        }
+        entry.until = now + 3600000
+        host.catalogs.insert(key.clone(), entry.clone())
+    }
+    if entry.models.is_null() { return job.snapshot.clone() }
+    command_row(json(job.snapshot), "claude_models", entry.models).encode()
+}

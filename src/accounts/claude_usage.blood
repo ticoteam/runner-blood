@@ -40,6 +40,23 @@ priv fn grant_label(id: str) -> bool {
     true
 }
 
+// Reject non-ASCII digits before taking a byte slice. Check the date
+// separately from the offset so normalization cannot repair a bad day.
+priv fn grant_stamp(value: std.json.Value) -> u64 {
+    let .Str(raw) = value else { return 0 }
+    if raw.len() < 20 || raw.len() > 40 { return 0 }
+    let bytes: [u8] = raw
+    for c in bytes {
+        if (c < '0' || c > '9') && c != '-' && c != '+' && c != ':' && c != '.' && c != 'T' && c != 'Z' { return 0 }
+    }
+    if bytes[10] != 'T' || bytes[13] != ':' || bytes[16] != ':' { return 0 }
+    let date = raw[0..10].clone()
+    let midnight = epoch(.Str("${date}T00:00:00Z"))
+    let normalized = stamp(midnight).as_str() ?? ""
+    if !normalized.starts_with(date) { return 0 }
+    epoch(value)
+}
+
 priv fn plan_credits(block: std.json.Value, now: u64) -> std.json.Value {
     if !yes(block, "eligible") { return .Null }
     let .List(entries) = get(block, "grants") else { return .Null }
@@ -55,8 +72,7 @@ priv fn plan_credits(block: std.json.Value, now: u64) -> std.json.Value {
         let ends = get(grant, "ends_at")
         let expiry = std.u64.MAX
         if !ends.is_null() {
-            if !ends.is_str() { continue }
-            expiry = epoch(ends)
+            expiry = grant_stamp(ends)
             if expiry <= now { continue }
         }
         if next.is_none() && id == text(block, "next_grant_id") { next = .Some(expiry) }

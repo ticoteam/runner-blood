@@ -28,6 +28,56 @@ def emit(**fields):
     print(json.dumps(fields), flush=True)
 
 
+if sys.argv[2] == "-p":
+    assert sys.argv[2:] == [
+        "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        "--setting-sources", "project,local", "--no-session-persistence", "--strict-mcp-config",
+        "--settings", '{"disableAllHooks":true}',
+    ]
+    assert os.environ["HOME"] == os.environ["CLAUDE_CONFIG_DIR"] == "."
+    assert all(k not in os.environ for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+                                             "CLAUDE_CODE_OAUTH_TOKEN", "TICO_FIXTURE_HOME"))
+    here = Path.cwd()
+    assert here.parent == root and here.name.startswith(".page-") and not (here.stat().st_mode & 0o077)
+    assert not list(here.iterdir())
+    assert json.loads(sys.stdin.readline()) == dict(type="control_request", request_id="tico-models",
+                                                  request=dict(subtype="initialize"))
+    assert not sys.stdin.read()
+    name = os.environ["TICO_SYNTHETIC_CASE"]
+    with (root / "model-probes").open("a") as record:
+        print(name, file=record)
+
+    def row(slug, name, *efforts, overflow=False, alias="model"):
+        return dict(value=alias, resolvedModel=slug, displayName=name, overflow=overflow,
+                    supportedEffortLevels=list(efforts))
+
+    levels = ["low", "medium", "high", "xhigh", "max"]
+    rows = [row("claude-opus-5-6", "Default (recommended)", "high", "max", alias="default"),
+            row("claude-sonnet-5-6", "Sonnet 5.6", "high")]
+    if name == "empty":
+        rows = []
+    elif name == "oversized":
+        rows = [row(f"claude-{i}", "Model") for i in range(101)]
+    elif name == "alias":
+        rows = [row("claude-opus-5", "Opus 5", overflow=True), row("claude-opus-5", "Opus")]
+    elif name == "detailed":
+        rows = [
+            row("claude-opus-5-5", "Default (recommended)", *levels, alias="default"),
+            row("claude-opus-5-5", "Opus 5.5", *levels), row("claude-fable-5-2", "Fable 5.2", *levels),
+            row("claude-fable-5-1", "Fable 5.1", "low", "high", "ultra", overflow=True),
+            row("claude-haiku-4-5-20251001", "Haiku 4.5", overflow=True),
+            row("claude-opus-4-6", "Opus 4.6", "low", "medium", "high", "max", overflow=True),
+            row("claude-next-20260101", "Next"), row("invalid-model:0", "Invalid"), dict(value="sonnet"),
+        ]
+    elif name in ("single", "badexit"):
+        rows = [row("claude-opus-5-5", "Opus 5.5", "high")]
+    emit(type="system", subtype="hook")
+    emit(type="control_response", response=dict(request_id="another", response=dict(models=[])))
+    result = {"commands": []} if name == "missing" else {"models": rows}
+    emit(type="control_response", response=dict(subtype="success", request_id="tico-models", response=result))
+    sys.exit(3 if name == "badexit" else 0)
+
+
 if sys.argv[2:] == ["auth", "status", "--json"]:
     assert os.environ["TICO_SYNTHETIC_CLAUDE_CHECK"] == "1" and os.environ["HOME"] == "."
     here = Path.cwd()
@@ -265,6 +315,134 @@ def disabled():
         run(hub)
 
 
+def managed_usage(observations, *, probes=(), plans=None, models=False):
+    assert len(observations) <= 4
+    plans = plans or {}
+    with fixture() as hub:
+        configure(hub, usage=observations)
+        normal = hub.handle
+        results = {}
+
+        def handle(route, data, key):
+            if route == "runner-claude-logins":
+                assert key and data == dict(live=[])
+                return 200, dict(usage=[dict(subscription=plans.get(name, "plan"), id=name, provider="claude",
+                                             scoped_model=True, models=models) for name in observations])
+            if route.startswith("runner-claude-logins/"):
+                name = data["id"]
+                assert key and route == "runner-claude-logins/" + plans.get(name, "plan") + "/usage"
+                assert name not in results and name in observations
+                results[name] = data
+                return 200, {}
+            return normal(route, data, key)
+
+        hub.handle = handle
+        run(hub)
+        assert list(results) == list(observations)
+        log = hub.root / "model-probes"
+        assert (log.read_text().splitlines() if log.exists() else []) == list(probes)
+        assert not list(hub.root.glob(".page-*"))
+        return results
+
+
+def listings():
+    week = dict(utilization=42.5, resets_at="2026-11-20T10:00:00Z")
+    base = dict(status=200, seven_day=week, list_cli=True, version="2.1.353")
+
+    def model(slug, name, *efforts, **extra):
+        return dict(slug=slug, display_name=name, default_effort=None, efforts=list(efforts), **extra)
+
+    def check(observations, probes, plans, expected):
+        results = managed_usage(observations, probes=probes, plans=plans, models=True)
+        for name, result in results.items():
+            target = dict(id=name, state="succeeded", seven_day=dict(used_percent=42.5, resets_at=week["resets_at"]),
+                          five_hour=None, scoped_model=None, models=[], reset_credits=None)
+            if name in expected:
+                target.update(claude_models=expected[name])
+            assert result == target
+
+    catalog = [model("claude-opus-5-6", None, "high", "max"), model("claude-sonnet-5-6", "Sonnet 5.6", "high")]
+    check(dict(first=base, again=base, empty=base, upgraded=dict(base, version="2.1.354")),
+          ["first", "empty", "upgraded"], {"empty": "second-plan"},
+          dict(first=catalog, again=catalog, upgraded=catalog))
+    levels = ["low", "medium", "high", "xhigh", "max"]
+    details = [
+        model("claude-opus-5-5", "Opus 5.5", *levels), model("claude-fable-5-2", "Fable 5.2", *levels),
+        model("claude-fable-5-1", "Fable 5.1", "low", "high", legacy=True),
+        model("claude-haiku-4-5", "Haiku 4.5", legacy=True),
+        model("claude-opus-4-6", "Opus 4.6", "low", "medium", "high", "max", legacy=True),
+        model("claude-next-20260101", "Next"),
+    ]
+    names = ["detailed", "alias", "missing", "oversized"]
+    check(dict.fromkeys(names, base), names, {k: k for k in names},
+          dict(detailed=details, alias=[model("claude-opus-5", "Opus 5")]))
+    check(dict(single=base, badexit=base, cached=base, managed=dict(base, managed=True)),
+          ["single", "badexit"], dict(badexit="two", cached="two", managed="three"),
+          dict(single=[model("claude-opus-5-5", "Opus 5.5", "high")]))
+
+
+def week_and_credits():
+    from datetime import datetime
+    reset = "2026-11-20T10:00:00Z"
+    now = int(datetime.fromisoformat("2026-11-28T12:00:00+00:00").timestamp())
+    base = dict(status=200, seven_day=dict(utilization=42.5, resets_at=reset), now=now)
+    active = dict(kind="weekly", percent=97, resets_at=reset, is_active=True, scope=dict(model=dict(display_name="Opus")))
+    hidden = dict(kind="weekly", percent=10, is_active=False, scope=dict(model=dict(display_name="Haiku")))
+    bare = dict(kind="weekly", percent=10, resets_at=reset)
+    answers = managed_usage(dict(first=dict(base, five_hour=None, limits=[active, hidden, bare]),
+                                 dropped=dict(base, limits=[bare, hidden, active]),
+                                 missing=dict(status=200, five_hour={"utilization": 3})))
+    for case, expected in [("first", "Opus"), ("dropped", "Haiku")]:
+        assert answers[case] == dict(id=case, state="succeeded", seven_day=dict(used_percent=42.5, resets_at=reset),
+                                     five_hour=None, scoped_model=expected, reset_credits=None,
+                                     models=[dict(model="Opus", used_percent=97, resets_at=reset)])
+    assert answers["missing"] == dict(id="missing", state="failed")
+
+    def grant(name, left=1, end=None, **attrs):
+        return dict(id=name, resets_left=left, usable_now=True, ends_at=end, **attrs)
+
+    def with_grants(rows, next_id):
+        return dict(base, cedar_ember=dict(eligible=True, next_grant_id=next_id, grants=rows))
+
+    def weekly(day, count=1):
+        stamp = f"2026-12-{day:02d}T00:00:00+00:00" if day else None
+        return dict(kind="weekly", count=count, expires_at=stamp)
+
+    grants = [
+        grant("week", 2, "2026-12-03T10:00:00Z", type="weekly"), grant("session", clears=["five_hour"]),
+        grant("fable", gives_back_weekly=True),
+        grant("both", end="2026-12-01T00:00:00+02:00", clears=["five_hour", "seven_day"]),
+        grant("paused", 5, paused=True), dict(grant("later", 5), usable_now=False),
+        grant("expired", 5, "2026-11-28T11:59:59Z"), grant("bad", 5, "2027-02-30T10:00:00Z"),
+        grant("used", 0), grant("INVALID ID", 5), grant("negative", -1),
+    ]
+    answers = managed_usage(dict(usable=with_grants(grants, "week"), stale=with_grants(grants, "paused"),
+                                 none=base, disabled=dict(base, cedar_ember=dict(eligible=False, grants=grants))))
+    at = "2026-12-03T10:00:00+00:00"
+    assert answers["usable"]["reset_credits"] == dict(available=5, next_expires_at=at, options=[
+        dict(kind="session", count=1, expires_at=None), dict(kind="weekly", count=2, expires_at=at),
+        dict(kind="fable", count=1, expires_at=None),
+        dict(kind="full", count=1, expires_at="2026-11-30T22:00:00+00:00")])
+    assert all(answers[k]["reset_credits"] is None for k in ("stale", "none", "disabled"))
+    groups = [grant(f"g_{day}", 1, f"2026-12-{day:02d}T00:00:00Z", type="weekly") for day in range(1, 22)]
+    rows = [dict(groups[0], resets_left=600), dict(groups[8], resets_left=600),
+            dict(groups[8], id="more", resets_left=5000), grant("forever", type="weekly")]
+    answers = managed_usage(dict(forward=with_grants(rows, "g_1"), reverse=with_grants(rows[::-1], "g_1"),
+                                 many=with_grants(groups, "g_1")))
+    for k in ("forward", "reverse"):
+        assert answers[k]["reset_credits"] == dict(available=2201, next_expires_at=weekly(1)["expires_at"],
+                                                  options=[weekly(1, 600), weekly(9, 1600), weekly(None)])
+    assert answers["many"]["reset_credits"] == dict(available=21, next_expires_at=weekly(1)["expires_at"],
+                                                    options=[weekly(i) for i in range(1, 22)])
+    digits = ["2026-11-2\u0661T10:00:00Z", "\u0662026-11-21T10:00:00Z", "2026-11-21T10:00:00Z"]
+    answers = managed_usage({key: dict(with_grants([grant("date", end=day)], "date"), now=0)
+                             for key, day in zip(("bad", "other", "ascii"), digits)})
+    assert answers["bad"]["reset_credits"] is None and answers["other"]["reset_credits"] is None
+    assert answers["ascii"]["reset_credits"]["next_expires_at"] == "2026-11-21T10:00:00+00:00"
+
+
+listings()
+week_and_credits()
 disabled()
 live(True)
 live(False)

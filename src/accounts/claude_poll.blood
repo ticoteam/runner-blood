@@ -14,6 +14,8 @@ priv struct ClaudeJob {
     names: bool = false
     refreshable: bool = false
     observed_at: u64 = 0
+    snapshot: str = ""
+    version: str = ""
 }
 
 priv struct ClaudeLogins {
@@ -28,6 +30,7 @@ priv struct ClaudeLogins {
     first: bool = false
     jobs: Vec<ClaudeJob> = []
     done: Map<str,u64> = []
+    catalogs: Map<str,ClaudeCatalog> = []
     probe: ClaudeProbe = ClaudeProbe {}
     transfer: Flight = Flight {}
 }
@@ -112,8 +115,19 @@ priv fn claude_jobs(mut host: ClaudeLogins, reply: std.json.Value, now: u64) {
                 job.models = flag(raw, "models")
                 job.names = flag(raw, "display_names")
             } else if usage {
-                if !allowed.is_object() || !field(raw, "token").is_null() { continue }
+                if !allowed.is_object() || !field(raw, "token").is_null() || !field(raw, "value").is_null() ||
+                    !field(raw, "account_id").is_null() { continue }
                 job.result = runner.accounts.claude_usage(id, allowed, flag(raw, "scoped_model"))
+                if flag(raw, "models") && flag(allowed, "list_cli") && !flag(allowed, "managed") &&
+                    string(json(job.result), "state") == "succeeded" {
+                    let version = string(allowed, "version")
+                    if identifier(version) {
+                        job.snapshot = job.result.clone()
+                        job.result = ""
+                        job.version = version
+                        job.models = true
+                    }
+                }
             } else if !(allowed is .Bool(true)) || revision == 0 || !field(raw, "value").is_null() { continue }
             host.done.insert(id, now + 1800000)
             host.jobs.push(move job)
@@ -177,6 +191,7 @@ priv fn claude_worker(mut host: ClaudeLogins, port: u64, now: u64, mut scratch: 
     if job.result.is_empty() {
         let timeout = number(host.fixture, "timeout_ms", 60000)
         let outcome = if job.codex { codex_job_step(mut host.probe, job, now, timeout, mut scratch) }
+            else if job.usage { claude_list_step(mut host, job, now, timeout, mut scratch) }
             else { claude_probe_step(mut host.probe, job, now, timeout, mut scratch) }
         job.result = outcome
         if job.result.is_empty() { return }

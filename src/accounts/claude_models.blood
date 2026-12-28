@@ -1,0 +1,71 @@
+namespace runner.accounts
+
+priv struct ClaudeModel {
+    slug: str
+    efforts: Vec<str> = []
+    name: str = ""
+    legacy: bool = true
+}
+
+// Only known model families have dated aliases (runner-rs
+// src/hosts/claude.rs at c4cf6bd113). Keep unknown IDs intact.
+priv fn claude_model_slug(id: str) -> str {
+    if !safe_label(id) || id.starts_with("-") || id.starts_with(".") { return "" }
+    let bytes: [u8] = id
+    for c in bytes {
+        if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '.' { return "" }
+    }
+    if id.len() <= 9 || bytes[id.len()-9] != '-' { return id.clone() }
+    for i in id.len()-8..id.len() {
+        if bytes[i] < '0' || bytes[i] > '9' { return id.clone() }
+    }
+    let base = id[0..id.len()-9].clone()
+    let known: Vec<str> = ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-sonnet-5-5",
+        "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-opus-5", "claude-opus-4-8",
+        "claude-opus-4-7", "claude-opus-4-6", "claude-opus-4-5", "claude-sonnet-5", "claude-sonnet-4-6",
+        "claude-haiku-5-5", "claude-haiku-4-5"]
+    if known.contains(base) { base.clone() } else { id.clone() }
+}
+
+pub fn claude_model_rows(answer: std.json.Value) -> std.json.Value {
+    let .List(items) = get(answer, "models") else { return .Null }
+    let models: Vec<ClaudeModel> = []
+    let positions: Map<str,u64> = []
+    let allowed: Vec<str> = ["low", "medium", "high", "xhigh", "max"]
+    for i in 0..items.len() {
+        let raw = items[i]
+        let slug = claude_model_slug(text(raw, "resolvedModel").trim())
+        if slug.is_empty() { continue }
+        let index = positions.lookup(slug) ?? models.len()
+        if index == models.len() {
+            if index == 100 { return .Null }
+            positions.insert(slug.clone(), index)
+            models.push(ClaudeModel { slug })
+        }
+        if !yes(raw, "overflow") { models[index].legacy = false }
+        if models[index].name.is_empty() && text(raw, "value") != "default" {
+            let name = text(raw, "displayName").trim()
+            if safe_label(name) { models[index].name = name.clone() }
+        }
+        if get(raw, "supportedEffortLevels") is .List(levels) {
+            for j in 0..levels.len() {
+                let .Str(level) = levels[j] else { continue }
+                if allowed.contains(level) && !models[index].efforts.contains(level) {
+                    models[index].efforts.push(level.clone())
+                }
+            }
+        }
+    }
+    if models.is_empty() { return .Null }
+    let rows: Vec<std.json.Value> = []
+    for model in models {
+        let item = std.json.object()
+        item.push("slug", .Str(model.slug.clone()))
+        item.push("efforts", decode(std.json.encode(model.efforts)))
+        item.push("default_effort", .Null)
+        item.push("display_name", if model.name.is_empty() { .Null } else { .Str(model.name.clone()) })
+        if model.legacy { item.push("legacy", .Bool(true)) }
+        rows.push(item.finish())
+    }
+    decode(std.json.encode(rows))
+}
