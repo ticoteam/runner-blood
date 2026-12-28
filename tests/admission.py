@@ -356,6 +356,7 @@ def reservation_release():
     with fixture(["never", "replacement"]) as hub:
         original = hub.handle
         requests, occupants = [], []
+        replacement = threading.Event()
         answers = [
             {"reserved": False},
             {"reserved": False, "waiting": "computer busy"},
@@ -368,9 +369,18 @@ def reservation_release():
             if path.endswith("/start-place"):
                 assert path == "attempts/a1/start-place" and not key
                 requests.append(data)
-                return 200, answers[len(requests) - 1]
+                index = len(requests) - 1
+                if index == 0:
+                    # Make the runner admit another routine before answering
+                    # the first turn's release. A synchronous post deadlocks.
+                    assert replacement.wait(1.8), "return blocked the replacement start"
+                    assert len(requests) == 1
+                return 200, answers[index]
+            if path == "jobs/claim" and hub.claims == 1 and not requests:
+                return 200, {"attempt": None}
             if path == "attempts/a2/started":
                 occupants.append((len(requests), in_flight(hub.root)))
+                replacement.set()
             status, answer = original(path, data, key)
             if path == "runners/heartbeat":
                 answer.update(turns_at_once=1, start_places=True)
@@ -624,7 +634,7 @@ def already_allocated():
 
 
 def malformed_grants():
-    with fixture(["invalid", "stopped", "retry"]) as hub:
+    with fixture(["invalid", "stopped", "retry", "invalid stop"]) as hub:
         original = hub.handle
         asks = []
 
@@ -637,6 +647,8 @@ def malformed_grants():
                     return 200, {"reserved": "true"}
                 if aid == "a2":
                     return 200, {"reserved": True, "stop": True}
+                if aid == "a4":
+                    return 200, {"reserved": True, "stop": "false"}
                 return (503, {}) if asks.count(aid) == 1 else (200, {"reserved": True})
             status, answer = original(path, data, key)
             if path == "jobs/claim" and answer["attempt"]:
@@ -645,9 +657,9 @@ def malformed_grants():
 
         hub.handle = handle
         run(hub)
-        assert sorted(asks) == ["a1", "a2", "a3", "a3"]
+        assert sorted(asks) == ["a1", "a2", "a3", "a3", "a4"]
         assert list(hub.starts) == ["a3"] and hub.completions["a3"]["text"] == "retry"
-        assert all(hub.completions[aid]["outcome"] == "interrupted" for aid in ("a1", "a2"))
+        assert all(hub.completions[aid]["outcome"] == "interrupted" for aid in ("a1", "a2", "a4"))
 
 
 def pressure():

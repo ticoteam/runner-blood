@@ -73,8 +73,9 @@ priv fn ensure_place(port: u64, mut t: Turn, mut scratch: std.bytes.Bytes) -> bo
     t.reserved_until = 0
     t.placing = false
     let reserved = field(answer.body, "reserved")
+    let stop = field(answer.body, "stop")
     if flag(answer.body, "stop") || (!retryable(answer) &&
-        (!success(answer) || !(reserved is .Bool(_)))) {
+        (!success(answer) || !(reserved is .Bool(_)) || (!stop.is_null() && !(stop is .Bool(_))))) {
         t.outcome = "interrupted"
         t.text = "Start place refused"
         return false
@@ -105,19 +106,40 @@ priv fn pressure_reason(mut p: Pressure, sample: std.json.Value, linux: bool) ->
     "computer busy: memory $pct%"
 }
 
+// Return and grant deliberately share one transfer. A turn may not race
+// a new request against its own unresolved release. Other turns can use
+// the released local slot immediately.
+priv fn return_place(port: u64, mut t: Turn, reason: str) needs { Local } {
+    let id = t.id.clone()
+    let encoded = std.json.encode(reason)
+    t.returning = reason.clone()
+    t.reservation.handle = Local.submit(port, "attempts/$id/start-place", "{\"waiting\":$encoded}", "")
+}
+
+priv fn returned_place(port: u64, mut t: Turn, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
+    let .Some(handle) = t.reservation.handle else { t.returning = ""; return true }
+    let packed = Local.progress(handle, mut scratch.slice_mut(0, 65536))
+    if packed == std.u64.MAX { return false }
+    abandon(mut t.reservation)
+    let reply = decode_reply(packed, scratch)
+    let downgrade = reply.status == 422 && t.returning.starts_with("computer busy: memory ")
+    t.returning = ""
+    if downgrade {
+        return_place(port, mut t, "pre-start requirements")
+        return false
+    }
+    if (!success(reply) && !retryable(reply)) || flag(reply.body, "stop") {
+        runner.lifecycle.interrupt(mut t.lease, "Start place refused")
+    }
+    true
+}
+
 priv fn defer_start(port: u64, mut t: Turn, reason: str, at: u64) needs { Local } {
     t.reserved_until = 0
     t.placing = false
     t.start_at = at + 1000
     if field(t.attempt, "start_reservation_seconds").is_null() { return }
-    let path = "attempts/${t.id}/start-place"
-    let reply = request(port, path, "{\"waiting\":${std.json.encode(reason)}}", "")
-    if reply.status == 422 && reason.starts_with("computer busy: memory ") {
-        reply = request(port, path, r#"{"waiting":"pre-start requirements"}"#, "")
-    }
-    if (!success(reply) && !retryable(reply)) || flag(reply.body, "stop") {
-        runner.lifecycle.interrupt(mut t.lease, "Start place refused")
-    }
+    return_place(port, mut t, reason)
 }
 
 priv fn prepare_start(mut bridge: Bridge, mut pressure: Pressure, port: u64, mut t: Turn, at: u64) -> bool
