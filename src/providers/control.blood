@@ -82,6 +82,12 @@ pub fn tick(mut s: Session, now_ms: u64) -> Batch {
         let _ = acp_log_failure(mut s, mut b, "")
         return b
     }
+    if !s.interrupted && s.state.claude_wait.unread_until != 0 && now_ms >= s.state.claude_wait.unread_until {
+        b.terminate = true
+        claude_tokens(mut s, mut b)
+        failure(mut s, mut b, "Claude Code did not read a follow-up", "")
+        return b
+    }
     if s.state.pausing_goal && now_ms >= s.deadline {
         clear_stuck_goal(mut s, mut b)
         return b

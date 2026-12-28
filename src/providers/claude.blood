@@ -36,6 +36,7 @@ priv fn claude_send(mut s: Session, mut b: Batch, text: str, follow: bool) {
     s.state.awaiting_echo.push(s.last_input.clone())
     let priority = if follow { ",\"priority\":\"next\"" } else { "" }
     if follow {
+        s.state.claude_wait.answered = false
         for call in s.state.calls {
             if !call.done && !call.background && call.parent.is_empty() && (call.name == "Agent" || call.name == "Task") {
                 s.serial += 1
@@ -94,7 +95,10 @@ priv fn tool_begin(mut s: Session, mut b: Batch, block: std.json.Value, parent: 
     let name = field(block, "name")
     if id.is_empty() || name.is_empty() { return }
     if early && (name == "Bash" || name == "Skill" || name == "Agent" || name == "Task" || name == "Monitor") { return }
-    if early && parent.is_empty() { consume_claude_progress(mut s, mut b) }
+    if early && parent.is_empty() {
+        consume_claude_progress(mut s, mut b)
+        s.state.reply = ""
+    }
     let input = value(block, "input")
     let call = Call {
         id: id.clone(), name: name.clone(), parent: parent.clone(), agent: field(input, "subagent_type"),
@@ -217,7 +221,20 @@ priv fn claude_message(mut s: Session, mut b: Batch, m: std.json.Value, parent: 
             if match_at is .Some(index) {
                 let _ = s.state.awaiting_echo.try_remove(index)
                 s.state.receipt = true
+                if s.state.awaiting_echo.is_empty() ||
+                    (s.state.awaiting_echo.len() == 1 && s.state.awaiting_echo[0] == s.state.first_input) {
+                    s.state.claude_wait.unread_until = 0
+                }
             }
+        }
+    }
+    let parts = ClaudeText {}
+    if assistant && parent.is_empty() {
+        // Emit all display summaries before announcing calls from this line.
+        for i in 0..content.len() {
+            let block = item(content, i)
+            claude_before_block(mut s, mut b, id, message, block)
+            collect_claude_text(mut parts, block)
         }
     }
     let launches = false
@@ -231,7 +248,6 @@ priv fn claude_message(mut s: Session, mut b: Batch, m: std.json.Value, parent: 
     for i in 0..content.len() {
         let block = item(content, i)
         let kind = field(block, "type")
-        if assistant && parent.is_empty() { claude_before_block(mut s, mut b, id, message, block) }
         if assistant && kind == "tool_use" {
             tool_begin(mut s, mut b, block, parent, false)
         } else if !assistant && kind == "tool_result" {
@@ -239,26 +255,9 @@ priv fn claude_message(mut s: Session, mut b: Batch, m: std.json.Value, parent: 
                 else if launches { "backgrounded" }
                 else { "completed" }
             tool_change(mut s, mut b, field(block, "tool_use_id"), "", status, false, block)
-        } else if assistant && kind == "text" && parent.is_empty() {
-            let text = field(block, "text")
-            let key = "$id:$i:$text"
-            if text.is_empty() || s.state.seen.contains(key) { continue }
-            s.state.seen.push(key)
-            report(s, mut b, text, false, ",\"item_id\":${optional(id)}")
-            let error = field(m, "error")
-            let notice = error == "rate_limit" || error == "billing_error" || field(m, "api_error") == "usage_limit_reached" ||
-                ((!error.is_empty() || field(message, "model") == "<synthetic>") && limited(text))
-            let info = value(value(m, "api_error_params"), "rate_limit_info")
-            if notice && !overage(info) {
-                if info.is_object() { limits(mut s, mut b, info) }
-                s.state.rate_limited = true
-                s.state.problem = text.clone()
-                s.deadline = s.now_ms + 2000
-                continue
-            }
-            s.state.reply = text
         }
     }
+    if assistant && parent.is_empty() { claude_text(mut s, mut b, m, parts) }
 }
 
 priv fn claude_finish(mut s: Session, mut b: Batch, result: std.json.Value) {
@@ -292,12 +291,20 @@ priv fn claude_finish(mut s: Session, mut b: Batch, result: std.json.Value) {
 }
 
 priv fn claude_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
-    if (field(m, "type") == "goal_status" || value(m, "attachment").is_object()) && claude_goal(mut s, mut b, m) { return }
     let parent = field(m, "parent_tool_use_id")
+    if !parent.is_empty() {
+        // Child traffic contributes usage and tool lifecycle only.
+        let kind = field(m, "type")
+        let subtype = field(m, "subtype")
+        let task = kind == "system" && (subtype == "task_started" || subtype == "task_updated" || subtype == "task_notification")
+        if kind != "assistant" && kind != "user" && kind != "stream_event" && !task { return }
+    } else if (field(m, "type") == "goal_status" || value(m, "attachment").is_object()) && claude_goal(mut s, mut b, m) { return }
+    if s.state.claude_wait.unread_until > 0 { s.state.claude_wait.unread_until = s.now_ms + 120000 }
     match field(m, "type") {
         "system" => { claude_system(mut s, mut b, m) },
         "assistant" | "user" => { claude_message(mut s, mut b, m, parent) },
         "stream_event" => {
+            if parent.is_empty() { claude_resumed_output(mut s) }
             let event = value(m, "event")
             let kind = field(event, "type")
             if kind == "message_start" {

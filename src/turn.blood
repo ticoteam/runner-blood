@@ -162,9 +162,17 @@ priv fn record_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: 
             }
             continue
         }
-        if kind == "delta" || kind == "message" { t.timing.mark("first_text", at / 1000) }
+        if (kind == "message" || (kind == "delta" && string(event, "delta_kind") != "thought")) &&
+            !string(event, "text").trim().is_empty() { t.timing.mark("first_text", at / 1000) }
+        let claude = t.provider.harness == "claude-code" || t.provider.harness == "claude"
+        if claude && kind == "tool" && string(event, "parent_id").is_empty() && string(event, "status") == "started" {
+            t.text = ""
+            t.deltas = ""
+        }
         if kind == "message" { t.acted = true }
-        if kind == "message" && !flag(event, "progress") && (flag(event, "final") || t.text.is_empty()) { t.text = string(event, "text") }
+        if kind == "message" && !flag(event, "progress") && (claude || flag(event, "final") || t.text.is_empty()) {
+            t.text = string(event, "text")
+        }
         if kind == "delta" && string(event, "delta_kind") != "thought" { t.deltas.push(string(event, "text")) }
         if kind == "tool" { t.tools_ran = true }
         if kind == "error" { t.text = string(event, "error") }

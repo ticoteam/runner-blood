@@ -7,6 +7,7 @@ pub struct ClaudeWait {
     pub listed: bool = false,
     pub held: bool = false,
     pub answered: bool = false,
+    pub unread_until: u64 = 0,
     pub input: str = "",
     pub body: str = "",
     pub stop: str = "null",
@@ -23,7 +24,7 @@ priv fn claude_roster(mut s: Session, mut b: Batch, tasks: std.json.Value) {
             return
         }
     }
-    if !s.state.claude_wait.answered || s.interrupted || s.state.rate_limited { return }
+    if !s.state.claude_wait.answered || s.interrupted || !s.state.problem.is_empty() { return }
     let answer = s.state.claude_wait.clone()
     s.state.claude_wait.answered = false
     if s.last_input != answer.input { return }
@@ -32,6 +33,15 @@ priv fn claude_roster(mut s: Session, mut b: Batch, tasks: std.json.Value) {
 }
 
 priv fn claude_holds(mut s: Session, body: str, stop: str) -> bool {
+    // Even an empty task list does not settle a result that predates
+    // consumption of a steer. Its own answer will carry the next result.
+    for id in s.state.awaiting_echo {
+        if id != s.state.first_input {
+            s.state.claude_wait.answered = false
+            s.state.claude_wait.unread_until = s.now_ms + 120000
+            return true
+        }
+    }
     if !s.state.claude_wait.listed {
         // Older emitters report individual calls and send another result
         // when the tool finishes, without ever sending a roster.
@@ -41,11 +51,7 @@ priv fn claude_holds(mut s: Session, body: str, stop: str) -> bool {
         return false
     }
     if !s.state.claude_wait.held { return false }
-    let unread = false
-    for id in s.state.awaiting_echo {
-        if id != s.state.first_input { unread = true }
-    }
-    s.state.claude_wait.answered = !unread
+    s.state.claude_wait.answered = true
     s.state.claude_wait.input = s.last_input.clone()
     s.state.claude_wait.body = body.clone()
     s.state.claude_wait.stop = stop.clone()
@@ -57,7 +63,7 @@ priv fn claude_answer(mut s: Session, mut b: Batch, body: str, stop: str) {
         failure(mut s, mut b, "Claude Code did not confirm the required session", "")
         return
     }
-    if !body.is_empty() { s.state.reply = body.clone() }
+    if !body.trim().is_empty() { s.state.reply = body.clone() }
     complete(mut s, mut b, "completed", ",\"stop_reason\":$stop")
 }
 
@@ -98,4 +104,27 @@ test "an empty Claude roster cannot close an unanswered follow-up or another tas
     let _ = receive(mut s, r#"{"type":"user","isReplay":true}"#)
     let _ = receive(mut s, r#"{"type":"result","result":"New."}"#)
     assert !s.active && s.state.reply == "New."
+}
+
+test "an early result and an empty roster still wait for a follow-up echo and its own answer" {
+    for consume in [true, false] {
+        let s = Session { harness: "claude-code", active: true, now_ms: 50, serial: 1 }
+        let _ = receive(mut s, r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#)
+        let next = steer_input(mut s, "m", "Follow-up")
+        assert next.accepted
+        let early = receive(mut s, r#"{"type":"result","result":"Earlier."}"#)
+        assert early.events.is_empty() && s.active
+        let _ = tick(mut s, 120049)
+        assert s.active
+        if consume {
+            let _ = receive(mut s, r#"{"type":"user","isReplay":true}"#)
+            let _ = tick(mut s, 240050)
+            assert s.active
+            let _ = receive(mut s, r#"{"type":"result","result":"Later."}"#)
+            assert !s.active && s.state.reply == "Later."
+        } else {
+            let expired = tick(mut s, 120050)
+            assert expired.terminate && !s.active
+        }
+    }
 }
