@@ -189,6 +189,7 @@ priv fn claude_message(mut s: Session, mut b: Batch, m: std.json.Value, parent: 
     let id = field(message, "id")
     let content = value(message, "content")
     let assistant = field(m, "type") == "assistant"
+    if assistant && parent.is_empty() && field(m, "error") == "authentication_failed" { s.state.auth_failed = true }
     if assistant { record(mut s.state.usage, message, parent) }
     if !assistant && parent.is_empty() && !s.state.awaiting_echo.is_empty() {
         let sid = field(m, "session_id")
@@ -260,7 +261,7 @@ priv fn claude_finish(mut s: Session, mut b: Batch, result: std.json.Value) {
             lower(value(result, "errors").encode()).contains("no conversation found") {
             error = "No conversation found for the saved Claude Code session"
         }
-        failure(mut s, mut b, error, "")
+        claude_failure(mut s, mut b, result, error)
     } else if s.require_existing && !s.confirmed {
         failure(mut s, mut b, "Claude Code did not confirm the required session", "")
     } else {

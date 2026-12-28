@@ -1,0 +1,80 @@
+namespace runner.providers
+
+priv fn rejected(status: u64, body: str, other: str) -> std.json.Value {
+    let s = Session { harness: "claude-code", active: true, wall_seconds: 1798761600 }
+    let line = "{\"type\":\"result\",\"terminal_reason\":\"api_error\",\"is_error\":true,\"result\":${q(body)},\"errors\":[${q(other)}],\"api_error_status\":$status}"
+    let batch = receive(mut s, line)
+    for raw in batch.events {
+        let e = std.json.Value.parse(raw) ?? .Null
+        if field(e, "kind") == "turn_failed" { return e }
+    }
+    .Null
+}
+
+test "Claude status-only limits and billing errors are distinct from temporary pressure" {
+    assert !limited("Request rejected")
+    let full = rejected(429, "Request rejected", "")
+    assert flag(full, "limit") && !flag(full, "capacity") && flag(full, "retryable")
+    assert value(full, "resets_at").is_null() && field(full, "code") == "api_error_429"
+    let busy = rejected(529, "server unavailable", "")
+    assert flag(busy, "limit") && flag(busy, "capacity") && flag(busy, "retryable")
+    assert field(busy, "code") == "api_error_529" && field(busy, "class") == "usage_limit"
+    for e in [rejected(402, "Account balance", ""), rejected(400, "Credit balance is too low", "")] {
+        assert flag(e, "limit") && !flag(e, "capacity") && flag(e, "retryable")
+    }
+    assert limited("HTTP 402 Payment Required") && limited("Credit balance is too low")
+    assert !temporary_capacity("Model is at capacity and quota resets in one hour")
+}
+
+test "Claude reads cooldowns from the result or separate error and rejects unbounded intervals" {
+    let full = rejected(429, "No room (reset after 1h30m)", "")
+    assert field(full, "resets_at") == "2027-01-01T01:30:00+00:00"
+    assert field(full, "class") == "usage_limit" && flag(full, "retryable")
+    let wrapped = rejected(503, r#"Proxy [429] {"type":"rate_limit_error"} (reset after 45s)"#, "")
+    assert field(wrapped, "code") == "api_error_429" && field(wrapped, "class") == "usage_limit"
+    assert field(wrapped, "resets_at") == "2027-01-01T00:00:45+00:00"
+    let empty = rejected(429, "", "cooling down (reset after 10m)")
+    assert field(empty, "resets_at") == "2027-01-01T00:10:00+00:00"
+    let other = rejected(429, "Try later", "cooling down (reset after 5m)")
+    assert field(other, "resets_at") == "2027-01-01T00:05:00+00:00"
+    let valid = rejected(429, "(reset after 2m 5s)", "")
+    assert field(valid, "resets_at") == "2027-01-01T00:02:05+00:00"
+    for bad in ["0s", "300h", "1m5h", "99999999999999999999999m", "1d", "1h5"] {
+        let e = rejected(429, "(reset after $bad)", "")
+        assert value(e, "resets_at").is_null()
+    }
+}
+
+test "A large request and an unsupported Claude version cannot enter quota fallback" {
+    for message in ["API Error: 413 rate limited", "HTTP 413", "<title>413 Request Entity Too Large</title>"] {
+        let e = rejected(413, message, "")
+        assert field(e, "class") == "validation_error" && field(e, "code") == "request_too_large"
+        assert !flag(e, "limit") && value(e, "retryable") is .Bool(false)
+        let s = Session { harness: "codex", active: true }
+        let b = Batch {}
+        failure(mut s, mut b, message, "")
+        assert b.events[0].contains(r#""retryable":false"#)
+    }
+    assert !oversized_request("Changed 1413 lines")
+    assert !limited("HTTP 413 Payload Too Large (rate_limit_error)") && limited("API Error: 429 (rate_limit_error)")
+    let large = rejected(413, "usage limit", "")
+    assert !flag(large, "limit") && field(large, "code") == "request_too_large"
+    let old = rejected(400, "API Error: 400 Claude Code 2.0.0 does not support this model; version 2.3.0 or newer is required.", "")
+    assert field(old, "class") == "validation_error" && field(old, "code") == "unsupported_version"
+    assert value(old, "retryable") is .Bool(false)
+}
+
+test "An assistant authentication flag survives an opaque terminal error" {
+    let s = Session { harness: "claude-code", active: true }
+    let _ = receive(mut s, r#"{"type":"assistant","error":"authentication_failed","message":{"content":[]}}"#)
+    let b = receive(mut s, r#"{"type":"result","is_error":true,"result":"Unable to verify the session"}"#)
+    let found = false
+    for raw in b.events {
+        let e = std.json.Value.parse(raw) ?? .Null
+        if field(e, "kind") != "turn_failed" { continue }
+        found = true
+        assert field(e, "class") == "permission_error" && flag(e, "auth_rejected")
+        assert value(e, "retryable") is .Bool(false)
+    }
+    assert found
+}

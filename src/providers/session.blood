@@ -110,6 +110,7 @@ pub struct TurnState {
     pub settlement: Settlement = Settlement {},
     pub result: std.json.Value = .Null,
     pub rate_limited: bool = false,
+    pub auth_failed: bool = false,
     pub open: Vec<u64> = [],
     pub break_line: bool = false,
     pub next_thought: u64 = 0,
@@ -212,9 +213,9 @@ priv fn temporary_capacity(text: str) -> bool {
 
 priv fn limited(text: str) -> bool {
     let normalized = lower(text)
-    if any_word(normalized, ["cloudflare_error", "/cloudflare-5xx-errors/", "http 413", "status 413", "payload too large"]) ||
+    if oversized_request(text) || any_word(normalized, ["cloudflare_error", "/cloudflare-5xx-errors/"]) ||
         (normalized.contains("error code 5") && normalized.contains("cloudflare")) { return false }
-    any_word(normalized, ["usage limit", "session limit", "weekly limit", "usage_limit_reached", "quota_exhausted",
+    credit_limit(text) || any_word(normalized, ["usage limit", "session limit", "weekly limit", "usage_limit_reached", "quota_exhausted",
         "subscription quota exhausted", "quota exceeded. check your plan", "exceeded your current quota",
         "insufficient_quota", "insufficient quota", "rate limit", "rate_limit", "spend limit", "spending limit",
         "monthly limit", "no capacity available", "model is at capacity", "overloaded", "resource_exhausted",
@@ -241,9 +242,12 @@ priv fn failure(mut s: Session, mut b: Batch, reason: str, extra: str) {
             s.state.resume_failure = "transcript_refused"
         }
     }
-    let quota = limited(reason) || s.state.rate_limited
+    let validation = oversized_request(reason) || extra.contains("\"class\":\"validation_error\"")
+    let quota = !validation && (limited(reason) || s.state.rate_limited)
     let fields = ",\"error\":${q(reason)},\"limit\":$quota$extra"
-    if !extra.contains("\"class\"") {
+    if validation && !extra.contains("\"class\"") {
+        fields.push(",\"class\":\"validation_error\",\"code\":\"request_too_large\",\"retryable\":false")
+    } else if !extra.contains("\"class\"") {
         let auth = reason.contains("401") || reason.contains("UNAUTHENTICATED") || reason.contains("authenticate")
         if claude(s) {
             fields.push(",\"auth_retry\":false")
