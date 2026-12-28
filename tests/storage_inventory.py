@@ -240,7 +240,10 @@ def inventory(args):
         if not path.endswith(".rs"):
             continue
         source = git("show", f"{PIN}:{full}").decode("utf-8")
+        source_default = impl, step, gap
         for name, line, ignored in cases(source):
+            # Case-specific evidence must not leak to later tests in the same file.
+            impl, step, gap = source_default
             evidence = CASES.get(path, {}).get(name)
             if not evidence and path in MODELS and name.startswith("fv_trace_"):
                 evidence = ("models", MODELS[path] + " observed schedule")
@@ -250,6 +253,12 @@ def inventory(args):
                 impl, step, gap = "src/maintenance/departed.blood", "departed", (
                     "12 and 11 parked across batches. See departed_managed for a real wake and reclaim for clean removal. "
                     "Retained drafts and unpublished work still occupy space")
+            if path == "src/sessions.rs" and line in (4212, 4361, 4398, 4620):
+                impl, step = "src/worktrees/session_copies.blood", "session_copies"
+            if path == "src/sessions.rs" and line in (4483, 4507):
+                impl, step = "src/admission.blood", "lane_priority"
+            if path == "src/sessions.rs" and line in (4262, 4284):
+                impl, step = "src/maintenance", "low_sessions"
             if path == "src/disk_clean.rs" and line == 5349:
                 impl, step, gap = "src/worktrees/departed_data.blood", "departed_data", (
                     "assignment recheck and late lock between separate review passes, recoverable parking only")

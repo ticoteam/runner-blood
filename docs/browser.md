@@ -58,3 +58,9 @@ work, transient and permanent refusals, a waiting command that expires,
 navigation, masking, availability and independent refusal gates. Blood unit
 cases cover receipt budgets, old replies, cooldowns, eviction and idle expiry.
 Real browser behavior remains outside this fixture.
+
+## Inherited browser connection
+
+At [5d2f10f](https://github.com/ticoteam/runner-blood/actions/runs/52345858224/job/161900655308) the [managed child test](../tests/browser_endpoint.py) passed seven cases on GitHub-hosted Ubuntu x64. A synthetic turn with a named browser exit and `fixture_browser_child` receives one side of an anonymous socket pair. It cannot choose the network peer. The runner validates the request, asks its configured numeric loopback hub for a one-use grant, verifies the WebSocket upgrade and pumps binary data. The fake child sends 10,496 bytes including data coalesced with the CONNECT request. The relay returns 9,984 bytes across multiple frames. Both sides compare every byte, including non-UTF-8 data. Ping, pong, close, a pending grant beside another completed turn and rewritten plain HTTP are exercised. Refusal by the hub or relay produces a named 502. Invalid host, port and headers never reach the grant endpoint.
+
+Only CONNECT to fixture.invalid on port 443 and a bodyless GET for that host on port 80 are accepted. The runner does not resolve names, listen on a browser port or dial a destination. The connection belongs to the launched child and cannot be parked. The fixture supports one connection per child, final frames up to 65,535 bytes and a limited header set. Multi-connection browser lifetime, real browser launch, the remote exit service, routing and general HTTP remain gaps. The browser exit capability stays withheld.
