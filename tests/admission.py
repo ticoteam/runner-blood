@@ -1,5 +1,6 @@
 """Live loopback tests for admission, retries and hand-back on shutdown."""
 import json
+from contextlib import closing
 import signal
 import sqlite3
 import subprocess
@@ -7,7 +8,7 @@ import threading
 import time
 
 from bridge import assert_descendant_stopped, with_descendant
-from integration import fixture, run, RUNNER
+from integration import fixture, in_flight, run, KIND, RUNNER
 
 
 def optional_fields():
@@ -20,11 +21,19 @@ def optional_fields():
         beats = []
 
         def handle(endpoint, data, key):
+            if endpoint == "runners/assignments":
+                status, rows = original(endpoint, data, key)
+                return status, {"assignments": rows, "isolated": True}
+            if endpoint == "jobs/claim":
+                assert len(beats) == 3
             if endpoint == "runners/heartbeat":
                 beats.append(data)
                 assert "compute" in data["readiness"]
                 if len(beats) == 1:
                     assert len(data["device_id"]) == 64
+                    assert data["readiness"]["isolated"] is True
+                    assert data["readiness"]["bots"]["fixture"]["ready"] is True
+                    assert data["readiness"]["runtimes"]["pi"]["installed"] is True
                     return 422, {"error": {"code": "validation", "detail": "body.device_id: Extra inputs are not permitted"}}
                 assert "device_id" not in data
                 if len(beats) == 2:
@@ -37,6 +46,40 @@ def optional_fields():
         hub.handle = handle
         run(hub)
         assert len(beats) == 3 and hub.completions["a1"]["text"] == "legacy"
+        assert beats[1] == {k: v for k, v in beats[0].items() if k != "device_id"}
+        assert beats[2] == dict(beats[1], readiness={
+            k: v for k, v in beats[1]["readiness"].items() if k != "isolated"})
+
+
+def refusal_paths():
+    with fixture(["accepted"]) as hub:
+        original = hub.handle
+        path = hub.root / "runner.json"
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), idle_exit_ms=1800)))
+        caps = []
+        bot = "body.readiness.StructuredReadiness.bots.capabilities.commands.0.name: Field required"
+
+        def handle(endpoint, data, key):
+            if endpoint == "runners/heartbeat":
+                caps.append(data["capabilities"])
+                if len(caps) == 1:
+                    return 422, {"detail": bot}
+                if len(caps) == 2:
+                    return 422, {"detail": bot + "; body.capabilities.1: unsupported"}
+                if len(caps) == 3:
+                    return 422, {"detail": "capabilities.0: unsupported"}
+                if len(caps) == 4:
+                    return 422, {"detail": "body.capabilities: bad"}
+            if endpoint == "jobs/claim":
+                assert len(caps) == 5
+            return original(endpoint, data, key)
+
+        hub.handle = handle
+        run(hub)
+        assert caps[0] == caps[1] and len(caps[0]) >= 4
+        assert caps[2] == caps[0][:1] + caps[0][2:]
+        assert caps[3] == caps[2][1:] and caps[4] == caps[3][:-1]
+        assert hub.completions["a1"]["text"] == "accepted"
 
 
 def fallback():
@@ -57,7 +100,7 @@ def fallback():
                 claims.append((key, data))
                 if len(claims) == 1:
                     assert data["start_places"] and data["busy_lanes"] == []
-                    return 422, {"detail": "start_places: unsupported"}
+                    return 422, {"error": {"code": "validation", "detail": "body.start_places: Extra inputs are not permitted"}}
                 if len(claims) == 2:
                     assert data == {"busy_bots": [], "next_run": True}
                 if len(claims) == 3:
@@ -66,7 +109,7 @@ def fallback():
                 if len(claims) == 4:
                     assert data == {"busy_bots": ["bot1"], "next_run": True}
                 if len(claims) > 4:
-                    assert "busy_lanes" not in data
+                    assert "busy_lanes" not in data and "start_places" not in data
             return original(path, data, key)
 
         hub.handle = handle
@@ -85,7 +128,7 @@ def pressure():
                     status, answer = original(path, data, key)
                     if answer["attempt"]:
                         answer["attempt"].update(start_reserved=True, start_reservation_seconds=180,
-                            fixture_pressure=[{"memory": 98}, {"memory": 82}, {"memory": 79}])
+                            fixture_pressure=[{"memory": n, "platform": "linux"} for n in (98, 82, 79)])
                     return status, answer
                 if path.endswith("/start-place"):
                     assert not (hub.root / "launches").exists()
@@ -104,6 +147,73 @@ def pressure():
             else:
                 assert waits[2:] == [{"waiting": "computer busy: memory 82%"}, {}]
                 assert hub.completions["a1"]["text"] == "one"
+
+
+def pressure_and_lease():
+    # Two routine places are available. A held lease frees its place for a
+    # third routine without interrupting the first one.
+    with fixture(["wait", "parked", "other"]) as hub:
+        original = hub.handle
+        waits = []
+
+        def handle(path, data, key):
+            if path == "attempts/a2/start-place":
+                assert "a1" in hub.starts and "a1" not in hub.completions
+                assert "a2" not in hub.starts and in_flight(hub.root) >= 2
+                waits.append(data)
+                return 200, {"reserved": not data}
+            status, answer = original(path, data, key)
+            if path == "runners/heartbeat":
+                answer.update(turns_at_once=3, start_places=True)
+            if path == "jobs/claim" and answer["attempt"]:
+                attempt = answer["attempt"]
+                attempt.update(start_reserved=True, start_reservation_seconds=180)
+                if attempt["id"] == "a2":
+                    attempt["fixture_pressure"] = [dict(memory=n, platform="linux") for n in (98, 82, 79)]
+            if path == "attempts/a1/inputs" and "a2" in hub.completions:
+                answer["stop"] = True
+            return status, answer
+
+        hub.handle = handle
+        run(hub)
+        assert waits == [{"waiting": "computer busy: memory 98%"},
+                         {"waiting": "computer busy: memory 82%"}, {}]
+        assert list(hub.starts) == ["a1", "a3", "a2"]
+        assert hub.completions["a2"]["text"] == "parked" and hub.completions["a3"]["text"] == "other"
+
+
+def platform_pressure():
+    with fixture(["memory", "psi", "mac"]) as hub:
+        original = hub.handle
+        samples = {
+            "a1": [dict(platform=p, memory=98) for p in ("linux", "darwin")],
+            "a2": [dict(platform="linux", memory=70, psi=n) for n in (12, 7, 4)],
+            "a3": [dict(platform="darwin", memory=70, psi=25)],
+        }
+        grants = {aid: [] for aid in samples}
+
+        def handle(path, data, key):
+            if path.endswith("/start-place"):
+                aid = path.split("/")[1]
+                grants[aid].append(data)
+                return 200, {"reserved": not data}
+            status, answer = original(path, data, key)
+            if path == "runners/heartbeat":
+                answer.update(turns_at_once=1)
+            if path == "jobs/claim" and answer["attempt"]:
+                turn = answer["attempt"]
+                turn.update(start_reservation_seconds=180, fixture_pressure=samples[turn["id"]])
+            return status, answer
+
+        hub.handle = handle
+        run(hub)
+        assert grants == {
+            "a1": [{"waiting": "computer busy: memory 98%"}, {}],
+            "a2": [{"waiting": "computer busy: memory 70%"}] * 2 + [{}],
+            "a3": [{}],
+        }
+        assert set(hub.starts) == set(samples) == set(hub.completions)
+        assert all(c["outcome"] == "completed" for c in hub.completions.values())
 
 
 def people_first():
@@ -129,6 +239,90 @@ def people_first():
         assert hub.completions["a3"]["outcome"] == "completed"
         assert "Current message from human:test\nperson" in hub.completions["a3"]["text"].split("\n\n")
         assert hub.completions["a1"]["outcome"] == "interrupted"
+
+
+def capacity_matrix():
+    # Hold each fake provider through two input polls at saturation. Count the
+    # claims and starts separately before permitting any turn to finish.
+    for limit, managed, count, expected in (
+            (3, True, 6, ["a1", "a2", "a6"]),
+            (3, False, 3, ["a1", "a2", "a3"]),
+            (1, True, 2, ["a1"]),
+            (0, True, 0, [])):
+        with fixture(["wait"] * max(count, 1)) as hub:
+            original = hub.handle
+            provider = hub.root / "fake-provider"
+            script = provider.read_text()
+            assert script.count('if text == "wait":') == 1
+            provider.write_text(script.replace('if text == "wait":', 'if "wait" in text:'))
+            claims, snapshots = [], []
+            release = threading.Event()
+
+            def handle(path, data, key):
+                if path == "jobs/claim" and not release.is_set():
+                    claims.append(data)
+                if path.endswith("/inputs"):
+                    if path == "attempts/a1/inputs" and len(hub.starts) >= len(expected) and not release.is_set():
+                        snapshots.append((len(claims), list(hub.starts)))
+                        if len(snapshots) == 2:
+                            release.set()
+                    return 200, {"stop": release.is_set()}
+                status, answer = original(path, data, key)
+                if path == "runners/heartbeat":
+                    answer.update(turns_at_once=limit, start_places=managed)
+                if path == "jobs/claim" and answer["attempt"] and managed:
+                    turn = answer["attempt"]
+                    turn.update(start_reserved=True, start_reservation_seconds=180)
+                    if hub.claims == count:
+                        turn["message"]["from_actor"] = "human:fixture"
+                return status, answer
+
+            hub.handle = handle
+            run(hub)
+            assert len(claims) == count
+            assert all(c.get("start_places", False) is managed and c["next_run"]
+                       and "people_only" not in c for c in claims)
+            assert snapshots == ([(count, expected)] * 2 if count else [])
+            assert len(hub.starts) == len(hub.completions) == count
+
+
+def task_sessions():
+    public = dict(id="public", root_id="root", audience_class="public")
+    private_room = dict(id="private", root_id="private", audience_class="private")
+    legacy = dict(id="old")
+    cases = [(dict(id="one", private=value), room, False, "task:one", room.get("root_id", room["id"]))
+             for room in (public, legacy) for value in (1, True)]
+    cases.extend([
+        (dict(id="two", session_task_id="one", private=1), public, False, "task:one", "root"),
+        (dict(id="three", private=0), private_room, False, "task:three", "private"),
+        (dict(id="three", private=0), public, False, "bot", ""),
+        (dict(id="three", private=False), legacy, False, "bot", ""),
+        (None, public, False, "public", ""),
+        (None, legacy, False, "bot", ""),
+        (dict(id="four", private=0), legacy, True, "task:four", "old"),
+    ])
+    with fixture(["hello"] * len(cases)) as hub:
+        original = hub.handle
+
+        def handle(path, data, key):
+            status, answer = original(path, data, key)
+            if path == "jobs/claim" and answer["attempt"]:
+                task, room, stateless, _, _ = cases[hub.claims - 1]
+                turn = answer["attempt"]
+                turn.update(task=task, conversation=room, session_epoch=2, bot_session_epoch=7)
+                turn["config"].update(session="bot", stateless=stateless)
+            return status, answer
+
+        hub.handle = handle
+        run(hub)
+        assert len(hub.completions) == len(cases)
+        with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:
+            saved = set(db.execute("SELECT bot, conversation FROM sessions"))
+            epochs = set(db.execute("SELECT bot, conversation_id, session, epoch FROM session_epochs"))
+        for n, (_, _, _, session, scope) in enumerate(cases, 1):
+            bot = f"bot{n}"
+            assert (bot, session) in saved
+            assert (bot, scope, session, 2 if scope else 7) in epochs
 
 
 def wait():
@@ -165,10 +359,12 @@ def wait():
         assert [c["text"] for c in hub.completions.values()] == ["fast", "waited"]
 
 
-def enable_drain(hub):
+def enable_drain(hub, follow=False):
     path = hub.root / "runner.json"
     config = json.loads(path.read_text())
     config.setdefault("synthetic", {})["drain_on_stop"] = True
+    if follow:
+        config["synthetic"]["follow"] = True
     path.write_text(json.dumps(config))
 
 
@@ -220,20 +416,41 @@ def stop_signals():
 
 
 def replay(draining):
-    with fixture(["one"]) as hub:
+    with fixture(["one"], "normal" if draining else "stream-events") as hub:
         if draining:
-            enable_drain(hub)
+            enable_drain(hub, follow=True)
         original = hub.handle
         posts, grants = [], []
+        offers, uploads, desired = [], [], []
         first = threading.Event()
 
+        def stream(path, out):
+            # Change the claim protocol between the lost answer and its replay.
+            # The in-flight key must keep the original body across negotiation.
+            if first.wait(5):
+                out.write(b'event: ready\ndata: {"seq":1}\n\n')
+                out.write(b'event: runner\nid: 2\ndata: {"kind":"capacity"}\n\n')
+                out.flush()
+                hub.release.wait(10)
+
         def handle(path, data, key):
+            if draining and path == f"runners/desired?kind={KIND}":
+                desired.append(path)
+                return 200, {"features": {"planned_drain": True, "runner_drain": True}}
+            if path == "runners/heartbeat":
+                status, reply = original(path, data, key)
+                offers.append(bool(posts) and not draining)
+                reply["start_places"] = offers[-1]
+                return status, reply
             if path == "jobs/claim":
                 posts.append((key, data))
                 if len(posts) == 1:
+                    assert key and "start_places" not in data
                     first.set()
                     return 503, {}
                 if len(posts) == 2:
+                    if not draining:
+                        assert offers[-1] and posts[0] == posts[1]
                     status, reply = original(path, data, key)
                     reply["attempt"].update(start_reserved=True, start_reservation_seconds=30)
                     return status, reply
@@ -243,8 +460,17 @@ def replay(draining):
             if path.endswith("/start-place"):
                 grants.append(path)
                 return 200, {"reserved": True}
+            if draining and path == "attempts/a1/events":
+                uploads.append(data)
+                if len(uploads) == 1:
+                    return 422, {"error": {"code": "validation",
+                                          "detail": "body.events.0.payload.planned_drain: Extra inputs are not permitted"}}
+            if draining and path == "attempts/a1/complete":
+                assert len(uploads) == 2
             return original(path, data, key)
 
+        if not draining:
+            hub.stream = stream
         hub.handle = handle
         with subprocess.Popen([RUNNER, "run"], **hub.options) as child:
             assert first.wait(5)
@@ -253,9 +479,15 @@ def replay(draining):
             assert child.wait(timeout=12) == 0
         assert posts[0] == posts[1]
         if draining:
-            assert len(posts) == 2 and not grants and not hub.starts
+            assert desired and len(posts) == 2 and not grants and not hub.starts
+            assert len(uploads) == 2 and len(uploads[0]["events"]) == 1
+            assert uploads[0]["events"][0]["payload"].pop("planned_drain") is True
+            assert uploads[0] == uploads[1]
+            assert "before starting" in uploads[1]["events"][0]["payload"]["yielded"]
             assert hub.completions["a1"]["outcome"] == "interrupted"
+            assert hub.completions["a1"]["yielded"] is True
         else:
+            assert posts[2][0] and posts[2][0] != posts[1][0] and posts[2][1]["start_places"] is True
             assert len(grants) == 1 and len(hub.completions) == 1
             assert (hub.root / "launches").read_text().splitlines() == ["started"]
 
@@ -281,8 +513,13 @@ def input_recovery():
 
 if __name__ == "__main__":
     pressure()
+    pressure_and_lease()
+    platform_pressure()
     people_first()
+    capacity_matrix()
+    task_sessions()
     optional_fields()
+    refusal_paths()
     fallback()
     wait()
     replay(False)

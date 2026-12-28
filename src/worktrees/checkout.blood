@@ -21,6 +21,7 @@ priv struct Link {
     granted: bool = false
     turn_grant: bool = false
     session: bool = false
+    tracked: str = ""
     evicted: bool = false
     publish_base: str = ""
     publish_head: str = ""
@@ -117,7 +118,12 @@ priv fn backup(path: str, mut link: Link) needs { std.sys.Process } fails { Refu
 }
 
 priv fn relocate(base: str, old: str, new: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
-    if entry_exists(new)? { fail Refusal { detail: "destination already exists" } }
+    if entry_exists(new)? {
+        if old.starts_with("retired/") {
+            fail Refusal { detail: "Restore path already exists and is not a worktree" }
+        }
+        fail Refusal { detail: "destination already exists" }
+    }
     let root = std.sys.Fs.resolve(".")?
     let _ = git(base, ["worktree", "move", "$root/$old", "$root/$new"])?
     linked(base, new)?
@@ -142,6 +148,16 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
     if action == "fetchrepo" { return fetch_repository(base, name, key)? }
     if action == "sync" || action == "add" {
         let revision = synchronize(base, name, key)?
+        if scoped && action == "add" {
+            // Synchronization already copied this commit into the local
+            // mirror. Initialize its tracking ref once without resetting a
+            // ref that another fetch has updated independently.
+            let remote = "refs/remotes/origin/main"
+            let existing = git(base, ["show-ref", "--verify", "--hash", remote.clone()]) catch { _ => "" }
+            if existing.is_empty() {
+                let _ = git(base, ["update-ref", remote, revision.clone(), ""])?
+            }
+        }
         repository_note(name, base, revision) catch {
             Refusal { detail } => fail Refusal { detail: "repository_note $detail" },
             std.sys.IoError { .. } => fail Refusal { detail: "repository_note io" },
@@ -227,6 +243,10 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
         let _ = git(base, ["worktree", "add", "--quiet", "-b", branch, "$root/$path", target])?
     }
     verify(base, path, mut link)?
+    if scoped && link.session && (action == "add" || action == "restore") {
+        let _ = git(base, ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"])?
+        link.tracked = "origin/main"
+    }
     if action == "add" && (link.checkout_state == "initializing" || link.checkout_state == "checkout_ready") {
         link.checkout_state = "checkout_ready"
         save(marker, link)?

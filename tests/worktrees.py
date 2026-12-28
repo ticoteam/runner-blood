@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 RUNNER = Path(sys.argv[1]).resolve()
@@ -38,6 +39,78 @@ def invoke(root, action, task="task-1", *, name=NAME, refused=False):
     assert result.returncode == int(refused), (action, result.returncode, row.get("error"))
     assert ("error" in row) == refused, action
     return row
+
+
+def reporting():
+    from integration import fixture, run
+
+    with fixture([], "stream-events") as hub:
+        config = hub.root / "runner.json"
+        config.write_text(json.dumps(dict(json.loads(config.read_text()), idle_exit_ms=15000)))
+        added = invoke(hub.root, "add", "team")
+        proof = hub.root / "tasks/.checkout-state/team/fixture__project.json"
+        original = proof.read_bytes()
+        tree = hub.root / added["path"]
+        (tree / "fixture.txt").write_text("synthetic change")
+        git(tree, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-am", "synthetic change")
+        head = git(tree, "rev-parse", "HEAD")
+        draft = tree / "private-draft"
+        draft.write_bytes(b"x" * 1048576)
+        (tree / "link").symlink_to(draft)
+        listing = dict(id="link", owner="bot:fixture", repo=NAME, path=added["path"],
+                       task_id="team", updated="2026-01-02T03:04:05Z")
+        pending = dict(listing, id="pending", task_id="none", path="tasks/none/fixture__project")
+        duplicate = dict(listing, id="duplicate")
+        signals = [threading.Event() for _ in range(2)]
+        stage = 0
+        normal = hub.handle
+
+        def stream(path, out):
+            for i, signal in enumerate(signals, 1):
+                if not signal.wait(10):
+                    return
+                out.write(f'event: runner\nid: {i}\ndata: {{"kind":"worktrees"}}\n\n'.encode())
+                out.flush()
+            hub.release.wait(10)
+
+        def handle(route, data, key):
+            nonlocal stage
+            if route == "runners/me/worktrees":
+                signals[stage].set()
+                stage += 1
+                return 200, {"worktrees": [listing, pending, duplicate, duplicate]}
+            status, response = normal(route, data, key)
+            if route == "runners/assignments":
+                response[0]["fixture_repository"] = NAME
+            if route == "runners/heartbeat":
+                if stage:
+                    report, missing = data["worktrees"]
+                    assert report["link_id"] == "link" and report["state"] == "present"
+                    assert report["branch"] == added["branch"] and report["last_commit"] == head
+                    assert report["expected_head"] == added["head"]
+                    assert report["checkout_target"] == added["checkout_target"]
+                    assert report["repo"] == NAME and report["expected_base"] == added["expected_base"]
+                    assert report["dirty"] and report["dirty_files"] == 2
+                    assert report["ahead"] == 1 and report["behind"] == 0
+                    assert report["size_mb"] == 1.0 and report["last_activity"] > 0
+                    assert "private-draft" not in json.dumps(report)
+                    assert missing["link_id"] == "pending" and missing["state"] == "pending"
+                    assert missing["checkout_state"] == "unverified" and missing["branch"] is None
+                    if stage == 1:
+                        assert report["record_updated"] == missing["record_updated"] == listing["updated"]
+                    else:
+                        assert all("record_updated" not in row for row in data["worktrees"])
+                        response["restart"] = True
+                        return status, response
+                response.update(worktree_actions=[], worktree_record_stamp=stage == 0)
+            return status, response
+
+        hub.stream = stream
+        hub.handle = handle
+        run(hub)
+        assert stage == 2 and proof.read_bytes() == original
+        assert not (hub.root / "tasks/none").exists()
 
 
 def add_and_restore(root):
@@ -121,25 +194,42 @@ def interrupted_move(root):
     assert not tree.exists() and (parked / "draft").read_text() == "kept"
     proof.write_text(json.dumps(marker))
     assert invoke(root, "cleanup")["state"] == "retired"
-    for replacement in ("file", "link", "directory", "checkout"):
+    elsewhere = root / "unrelated"
+    elsewhere.mkdir()
+    (elsewhere / "unsaved").write_text("not ours")
+    for replacement in ("file", "link", "dangling", "directory", "checkout"):
         if replacement == "file":
             tree.write_text("unrelated")
         elif replacement == "link":
+            tree.symlink_to(elsewhere)
+        elif replacement == "dangling":
             tree.symlink_to("unrelated")
         else:
             tree.mkdir()
             if replacement == "checkout":
                 git(tree, "init", "--quiet", "--template=", "--initial-branch=unrelated")
+                git(tree, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "--allow-empty", "-qm", "unrelated history")
+                (tree / "unsaved").write_text("local draft")
         identity = tree.lstat().st_ino
-        invoke(root, "restore", refused=True)
+        siblings = set(tree.parent.iterdir())
+        refusal = invoke(root, "restore", refused=True)
+        assert set(tree.parent.iterdir()) == siblings
         assert tree.lstat().st_ino == identity and (parked / "draft").read_text() == "kept"
         assert json.loads(proof.read_text())["state"] == "retired"
         if replacement == "checkout":
+            assert "Restore path already exists and is not a worktree" in refusal["error"]["detail"]
             assert git(tree, "symbolic-ref", "--short", "HEAD") == "unrelated"
+            assert (tree / "unsaved").read_text() == "local draft"
             tree.rename(root / "saved-unrelated")
         elif replacement == "directory":
             tree.rmdir()
         else:
+            if replacement == "file":
+                assert tree.read_text() == "unrelated"
+            elif replacement == "link":
+                assert tree.is_symlink() and tree.readlink() == elsewhere
+                assert (elsewhere / "unsaved").read_text() == "not ours"
             tree.unlink()
     original = proof.read_text()
     assert invoke(root, "restore")["state"] == "present"
@@ -193,16 +283,22 @@ def placement(root):
     git(base, *identity, "commit", "-am", "Next")
     new = invoke(root, "sync")["head"]
     git(base, "switch", "-c", "returning", old)
-    assert invoke(root, "place", "gen1")["state"] == "updated"
+    (base / "untracked").write_text("uncommitted")
+    updated = invoke(root, "place", "gen1")
+    assert updated["state"] == "updated" and not updated["detail"]
+    assert (base / "untracked").read_text() == "uncommitted"
     assert git(base, "rev-parse", "HEAD") == new
     git(base, "switch", "-c", "local", old)
     assert invoke(root, "place", "gen1")["head"] == new
     assert git(base, "rev-parse", "HEAD") == old
     (base / "fixture.txt").write_text("pending local edits")
-    assert invoke(root, "place", "gen2")["detail"] == "uncommitted changes"
+    dirty = invoke(root, "place", "gen2")
+    assert dirty["detail"] == "uncommitted changes"
     git(base, *identity, "commit", "-am", "Diverge")
     local = git(base, "rev-parse", "HEAD")
-    assert invoke(root, "place", "gen3")["detail"] == "diverged"
+    assert invoke(root, "place", "gen2") == dirty
+    kept = invoke(root, "place", "gen3")
+    assert kept["detail"] == "diverged" and kept["state"] == "kept"
     assert git(base, "rev-parse", "HEAD") == local
     assert (base / "fixture.txt").read_text() == "pending local edits"
     invoke(root, "fetchrepo", refused=True)
@@ -285,12 +381,22 @@ def session_space(root):
     assert first.is_dir() and second.is_dir()
     invoke(root, "revoke", "one")
     invoke(root, "revoke", "two")
+    request(root, capacity=2, free_bytes=4 * 1024**3)
+    refused = invoke(root, "session", "three", refused=True)
+    assert refused["tracked"] == "" and "4.0 GB free" in refused["error"]["detail"]
+    assert "needs 5 GB" in refused["error"]["detail"]
+    assert not (root / "tasks/three/fixture__project").exists()
+    assert not git(base, "branch", "--list", "task/three/fixture__project")
+    kept = invoke(root, "session", "two")
+    assert kept["checkout_state"] == "ready" and kept["tracked"] == "origin/main"
+    assert git(base, "rev-parse", kept["tracked"]) == kept["expected_head"]
     request(root, capacity=2, free_bytes=5 * 1024**3 - 1)
-    assert invoke(root, "session", "two")["checkout_state"] == "ready"
     invoke(root, "session", "three", refused=True)
     assert first.is_dir() and second.is_dir()
-    request(root, capacity=2)
-    third = root / invoke(root, "session", "three")["path"]
+    request(root, capacity=2, free_bytes=5 * 1024**3)
+    made = invoke(root, "session", "three")
+    assert made["checkout_state"] == "ready" and made["tracked"] == "origin/main"
+    third = root / made["path"]
     assert not first.exists() and second.is_dir() and third.is_dir()
     restored = invoke(root, "session", "one")
     assert restored["group"] == one["group"] and not restored["evicted"]
@@ -350,6 +456,8 @@ def burst_checkout(root):
     initial = invoke(root, "sync")["head"]
     assert invoke(root, "burst-ready")["state"] == "published"
     invoke(root, "burst-ready", name="fixture/other", refused=True)
+    invoke(root, "burst-publish", name="fixture/other", refused=True)
+    assert git(mirror, "rev-parse", "HEAD") == initial
     invoke(root, "burst-publish", name="../unsafe", refused=True)
     marker = base / ".git/tico-managed"
     marker.write_text("fixture/other")
@@ -440,6 +548,27 @@ def watcher(root):
     invoke(root, "watch", refused=True)
     request(root, now_ms=120000)
     assert invoke(root, "watch")["counter"] == 2
+    detail = ["starting", 'tico-event {"op": "nope", "key": "k"}',
+              'tico-event {"op": "done", "key": "  "}', "tico-event not json", "done"]
+    valid = "tico-event " + json.dumps(dict(op="task", key="hq:1", title="λ"*400, extra=1))
+    program.write_text("\r\n".join([detail[0], valid, *detail[1:]]))
+    request(root, now_ms=180000)
+    normalized = invoke(root, "watch")
+    assert normalized["events"] == [dict(op="task", key="hq:1", title="λ"*300)]
+    assert normalized["log"] == "\n".join(detail)
+    comments = [dict(op="comment", key=f"k{i}") for i in range(60)]
+    all_lines = ["tico-event " + json.dumps(event) for event in comments]
+    program.write_text("\n".join(all_lines) + "\n")
+    request(root, now_ms=240000)
+    capped = invoke(root, "watch")
+    assert capped["events"] == comments[:50] and capped["log"].splitlines() == all_lines[50:]
+    variants = [dict(op="task", key="a", incident=True), dict(op="comment", key="b", incident="yes"),
+                dict(op="task", key="c", incident=False)]
+    program.write_text("\n".join("tico-event " + json.dumps(event) for event in variants))
+    request(root, now_ms=300000)
+    assert invoke(root, "watch")["events"] == [
+        variants[0], dict(op="comment", key="b"), dict(op="task", key="c"),
+    ]
 
 
 if __name__ == "__main__":
@@ -453,3 +582,5 @@ if __name__ == "__main__":
         print("PASS", test.__name__)
     burst_recovery()
     print("PASS burst_recovery")
+    reporting()
+    print("PASS reporting")

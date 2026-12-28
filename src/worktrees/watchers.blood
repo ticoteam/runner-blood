@@ -8,7 +8,14 @@ priv struct WatchState {
 
 priv fn watch_clip(s: str, maximum: u64) -> str {
     if s.len() <= maximum { return s.clone() }
-    s[0..s.floor_char_boundary(maximum)].clone()
+    let clipped = ""
+    let count = 0u64
+    for c in s.chars() {
+        if count >= maximum { break }
+        clipped.push(std.text.from_scalar(c))
+        count += 1
+    }
+    clipped
 }
 
 priv fn watch_event(line: str) -> Option<str> {
@@ -68,7 +75,7 @@ priv fn watch(base: str, key: str, task: str) -> str
     let scrubbed = result.stdout.replace("synthetic-private", "[redacted]")
     let events: Vec<str> = []
     let log: Vec<str> = []
-    for line in scrubbed.lines() {
+    for line in scrubbed.replace("\r\n", "\n").lines() {
         if events.len() < 50 {
             if watch_event(line) is .Some(event) {
                 events.push(event)
@@ -87,8 +94,11 @@ priv fn watch(base: str, key: str, task: str) -> str
 }
 
 test "watcher only relays an explicitly true incident" {
-    let row = watch_event(r#"tico-event {"op":"task","key":"one","incident":true}"#) ?? ""
-    let other = watch_event(r#"tico-event {"op":"done","key":"two","incident":"true"}"#) ?? ""
-    assert row.contains("incident") && !other.contains("incident")
+    let row = watch_event(r#"tico-event {"op":"task","key":"a","incident":true}"#) ?? ""
+    let other = watch_event(r#"tico-event {"op":"comment","key":"b","incident":"yes"}"#) ?? ""
+    let disabled = watch_event(r#"tico-event {"op":"task","key":"c","incident":false}"#) ?? ""
+    assert row == r#"{"op":"task","incident":true,"key":"a"}"#
+    assert other == r#"{"op":"comment","key":"b"}"#
+    assert disabled == r#"{"op":"task","key":"c"}"#
     assert watch_event(r#"tico-event {"op":"task","key":" "}"#) is .None
 }

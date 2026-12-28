@@ -41,7 +41,12 @@ priv fn open_lane(name: str, task: str, capacity: u64, free_bytes: u64) -> str
             oldest = info.modified.ns
         }
     }
-    if free_bytes < 5368709120 { fail Refusal { detail: "new session needs 5 GiB" } }
+    if free_bytes < 5368709120 {
+        let tenths = (free_bytes * 10 + 536870912) / 1073741824
+        let whole = tenths / 10
+        let fraction = tenths % 10
+        fail Refusal { detail: "Only $whole.$fraction GB free on this computer, and a new session worktree needs 5 GB" }
+    }
     if !restore && entry_exists("tasks/$task")? {
         if std.sys.Fs.lstat("tasks/$task")?.kind != .Dir || entry_exists(target)? {
             fail Refusal { detail: "unmanaged session path" }
@@ -58,7 +63,7 @@ priv fn open_lane(name: str, task: str, capacity: u64, free_bytes: u64) -> str
 pub fn session(name: str, task: str, capacity: u64, free_bytes: u64) -> str
     needs { std.sys.Fs, std.sys.Process } {
     open_lane(name, task, capacity, free_bytes) catch {
-        Refusal { detail } => "{\"error\":{\"detail\":\"$detail\"}}",
+        Refusal { detail } => "{\"tracked\":\"\",\"error\":{\"detail\":\"$detail\"}}",
         std.sys.IoError { .. } => "{\"error\":{\"detail\":\"session unavailable\"}}",
     }
 }
