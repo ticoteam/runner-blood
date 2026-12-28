@@ -9,6 +9,11 @@ priv struct ClaudeJob {
     revision: u64 = 0
     result: str = ""
     usage: bool = false
+    codex: bool = false
+    models: bool = false
+    names: bool = false
+    refreshable: bool = false
+    observed_at: u64 = 0
 }
 
 priv struct ClaudeLogins {
@@ -41,7 +46,8 @@ priv fn claude_shutdown(mut host: ClaudeLogins) needs { Local, std.sys.Fs } {
 }
 
 priv fn claude_record(job: ClaudeJob) -> str {
-    ".claude-pending/${job.plan}.${job.id}.${job.revision}.${job.result}"
+    let suffix = if job.codex { ".codex" } else { "" }
+    ".claude-pending/${job.plan}.${job.id}.${job.revision}.${job.result}$suffix"
 }
 
 priv fn claude_owned(path: str) -> bool needs { std.sys.Fs } {
@@ -67,11 +73,12 @@ priv fn claude_recover(mut host: ClaudeLogins, now: u64) needs { std.sys.Fs } {
     let states: Vec<str> = ["succeeded", "rejected", "failed"]
     for entry in entries {
         let fields = entry.name.split(".")
-        if fields.len() != 4 || !claude_label(fields[0]) || !claude_label(fields[1]) ||
+        let codex = fields.len() == 5 && fields[4] == "codex"
+        if (!codex && fields.len() != 4) || !claude_label(fields[0]) || !claude_label(fields[1]) ||
             !states.contains(fields[3]) || host.done.contains(fields[1]) { continue }
         let revision = std.num.parse_u64(fields[2]) ?? 0
         if revision == 0 || "$revision" != fields[2] { continue }
-        let job = ClaudeJob { plan: fields[0].clone(), id: fields[1].clone(), revision, result: fields[3].clone() }
+        let job = ClaudeJob { plan: fields[0].clone(), id: fields[1].clone(), revision, result: fields[3].clone(), codex }
         if !claude_owned(claude_record(job)) { continue }
         host.done.insert(job.id.clone(), now + 1800000)
         host.jobs.push(move job)
@@ -88,12 +95,23 @@ priv fn claude_jobs(mut host: ClaudeLogins, reply: std.json.Value, now: u64) {
             let plan = string(raw, "subscription")
             let usage = kind == "usage"
             let id = if usage { string(raw, "id") } else { string(raw, "lease") }
-            if !claude_label(id) || !claude_label(plan) || (provider != "" && provider != "claude") ||
+            if !claude_label(id) || !claude_label(plan) || (provider != "" && provider != "claude" && provider != "codex") ||
                 (host.done.lookup(id) ?? 0) > now { continue }
             let revision = number(raw, "revision", 0)
             let allowed = field(field(host.fixture, kind), id)
             let job = ClaudeJob { plan, id: id.clone(), usage, revision }
-            if usage {
+            if provider == "codex" {
+                // The same queue carries both providers. Only local, per-id
+                // opt-in can start the separate synthetic app-server.
+                let mode = field(field(field(host.fixture, "codex"), kind), id)
+                if !flag(mode, "enabled") || (!usage && revision == 0) || !field(raw, "token").is_null() ||
+                    !field(raw, "value").is_null() || !field(raw, "account_id").is_null() { continue }
+                job.codex = true
+                job.refreshable = flag(mode, "refreshable")
+                job.observed_at = number(mode, "now", 1800000000)
+                job.models = flag(raw, "models")
+                job.names = flag(raw, "display_names")
+            } else if usage {
                 if !allowed.is_object() || !field(raw, "token").is_null() { continue }
                 job.result = runner.accounts.claude_usage(id, allowed, flag(raw, "scoped_model"))
             } else if !(allowed is .Bool(true)) || revision == 0 || !field(raw, "value").is_null() { continue }
@@ -158,15 +176,17 @@ priv fn claude_worker(mut host: ClaudeLogins, port: u64, now: u64, mut scratch: 
     let job = host.jobs[0].clone()
     if job.result.is_empty() {
         let timeout = number(host.fixture, "timeout_ms", 60000)
-        job.result = claude_probe_step(mut host.probe, job, now, timeout, mut scratch)
+        let outcome = if job.codex { codex_job_step(mut host.probe, job, now, timeout, mut scratch) }
+            else { claude_probe_step(mut host.probe, job, now, timeout, mut scratch) }
+        job.result = outcome
         if job.result.is_empty() { return }
-        if !claude_keep(job) {
+        if !job.usage && !claude_keep(job) {
             // A missing durable marker cannot authorize another attempt.
             claude_shutdown(mut host)
             return
         }
         claude_probe_close(mut host.probe)
-        if job.result == "succeeded" { claude_rotate(mut host.live, job.plan, job.revision, true) }
+        if !job.codex && job.result == "succeeded" { claude_rotate(mut host.live, job.plan, job.revision, true) }
         host.jobs[0] = job.clone()
     }
     let route = if job.usage { "usage" } else { "refreshed" }
@@ -178,7 +198,7 @@ priv fn claude_worker(mut host: ClaudeLogins, port: u64, now: u64, mut scratch: 
             host.retry = now + 250
             return
         }
-        if job.result == "succeeded" {
+        if !job.codex && job.result == "succeeded" {
             let revision = if success(answer) && flag(answer.body, "stored") { number(answer.body, "revision", 0) } else { 0 }
             claude_rotate(mut host.live, job.plan, revision, false)
         }

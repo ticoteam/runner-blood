@@ -1,0 +1,64 @@
+namespace runner.accounts
+
+priv fn codex_job_window(slot: Option<Window>) -> std.json.Value {
+    let .Some(window) = slot else { return .Null }
+    let row = std.json.object()
+    row.push("used_percent", window.used)
+    row.push("resets_at", stamp(window.reset))
+    row.finish()
+}
+
+pub fn codex_job_report(id: str, reply: std.json.Value, now: u64, models: Vec<std.json.Value>, complete: bool) -> str {
+    let history = Windows {}
+    let out = std.json.object()
+    out.push("id", .Str(id.clone()))
+    if codex(mut history, reply, now) != "succeeded" {
+        out.push("state", .Str("failed"))
+    } else {
+        out.push("state", .Str("succeeded"))
+        out.push("seven_day", codex_job_window(history.weekly))
+        out.push("five_hour", codex_job_window(history.five))
+        if complete && models.len() <= 100 { out.push("codex_models", decode(std.json.encode(models))) }
+    }
+    out.finish().encode()
+}
+
+priv fn codex_job_model(row: std.json.Value, slug: str, names: bool) -> std.json.Value {
+    let model = std.json.object()
+    model.push("slug", .Str(slug.clone()))
+    let efforts: Vec<str> = []
+    if get(row, "supportedReasoningEfforts") is .List(options) {
+        for i in 0..options.len() {
+            let effort = text(options[i], "reasoningEffort")
+            if effort.len() <= 20 && safe_label(effort) { efforts.push(move effort) }
+            if efforts.len() == 12 { break }
+        }
+    }
+    model.push("efforts", decode(std.json.encode(efforts)))
+    let preferred = text(row, "defaultReasoningEffort")
+    if preferred.len() <= 20 && safe_label(preferred) { model.push("default_effort", .Str(preferred)) }
+    else { model.push("default_effort", .Null) }
+    if names {
+        let name = text(row, "displayName").trim()
+        model.push("display_name", if safe_label(name) { .Str(name.clone()) } else { .Null })
+    }
+    model.finish()
+}
+
+// The fixture's short safe labels exclude account data. One overflow
+// entry is retained so the report can omit an oversized catalog whole.
+pub fn codex_job_page(mut models: Vec<std.json.Value>, page: std.json.Value, names: bool) {
+    let .List(items) = get(page, "data") else { return }
+    for i in 0..items.len() {
+        if models.len() > 100 { return }
+        let row = items[i]
+        if yes(row, "hidden") { continue }
+        let slug = (get(row, "model").as_str() ?? text(row, "id")).trim()
+        if !safe_label(slug) { continue }
+        let seen = false
+        for previous in models {
+            if text(previous, "slug") == slug { seen = true; break }
+        }
+        if !seen { models.push(codex_job_model(row, slug, names)) }
+    }
+}

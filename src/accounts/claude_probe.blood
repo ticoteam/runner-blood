@@ -3,6 +3,7 @@ namespace runner
 // A separate process slot for the fixed local fake CLI. The frame contains
 // only a safe lease label and revision. Never pass through a provider value.
 priv struct ClaudeProbe {
+    codex: CodexJobState = CodexJobState {}
     child: Option<std.ffi.MutPtr<u8>> = .None
     home: PageScratch = PageScratch {}
     partial: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -26,6 +27,7 @@ priv fn claude_probe_open(mut p: ClaudeProbe, job: ClaudeJob, now: u64, timeout:
     if identity.is_empty() { return false }
     p.home = PageScratch { path: folder.clone(), identity }
     p.until = now + std.num.min<u64>(60000, std.num.max<u64>(timeout, 100))
+    if job.codex { return codex_job_open(mut p, job, folder) }
     p.child = Local.spawn("claude-code\nauth\nstatus\n--json", folder, "TICO_SYNTHETIC_CLAUDE_CHECK=1", "check")
     let .Some(c) = p.child else { return false }
     if Local.lease(c, "") != 0 { return false }

@@ -2,7 +2,7 @@ name: Mixed heartbeat compatibility
 on:
   push:
     branches: [mchusma/runner-blood]
-    paths: ['.github/workflows/heartbeat.yml', 'src/heartbeat_fields.blood', 'src/readiness_rows.blood', 'src/negotiation.blood', 'src/worktrees/inspection.blood', 'tests/worktrees.py', 'src/worktrees/scratch.blood', 'src/worktrees/checkout.blood', 'ci/late_edit.py', 'tests/reclaim_late.py', 'src/worktrees/reclaim.blood', 'ci/checkout_grace.py', 'tests/checkout_grace.py', 'tests/cutoff.py', 'tests/fake-cutoff', 'tests/turn_poll.py', 'tests/lease_output.py', 'src/providers/claude*.blood', 'tests/sessions.py', 'tests/reply_links.py', 'src/catalog/links.blood', 'src/catalog/synthetic_billing.blood', 'src/spend.blood', 'tests/admission.py', 'src/admission.blood', 'tests/events_catchup.py', 'tests/lane_priority.py', 'tests/plan_rotation.py', 'tests/claude_login.py', 'tests/agy_plan.py', 'tests/account_fence.py', 'tests/low_sessions.py', 'tests/events_reconnect.py', 'tests/departed_managed.py', 'tests/reclaim.py', 'tests/departed_data.py', 'tests/departed.py', 'tests/merge_keep.py', 'tests/release_session.py', 'tests/codex_resume.py', 'tests/session_save.py', 'tests/side_session.py', 'tests/agent_rules.py', 'tests/codex_kept.py', 'tests/preparation.py', 'tests/fallback_guard.py', 'tests/receipt.py', 'tests/returned.py', 'tests/perf.py', 'src/perf*.blood', 'tests/acp_errors.py', 'tests/drain_poll.py', 'tests/heartbeat_floor.py', 'tests/claude_progress.py', 'src/providers/codex_context.blood', 'tests/codex_context.py']
+    paths: ['.github/workflows/heartbeat.yml', 'src/heartbeat_fields.blood', 'src/readiness_rows.blood', 'src/negotiation.blood', 'src/worktrees/inspection.blood', 'tests/worktrees.py', 'src/worktrees/scratch.blood', 'src/worktrees/checkout.blood', 'ci/late_edit.py', 'tests/reclaim_late.py', 'src/worktrees/reclaim.blood', 'ci/checkout_grace.py', 'tests/checkout_grace.py', 'tests/cutoff.py', 'tests/fake-cutoff', 'tests/turn_poll.py', 'tests/lease_output.py', 'src/providers/claude*.blood', 'tests/sessions.py', 'tests/reply_links.py', 'src/catalog/links.blood', 'src/catalog/synthetic_billing.blood', 'src/spend.blood', 'tests/admission.py', 'src/admission.blood', 'tests/codex_login.py', 'tests/events_catchup.py', 'tests/lane_priority.py', 'tests/plan_rotation.py', 'tests/claude_login.py', 'tests/agy_plan.py', 'tests/account_fence.py', 'tests/low_sessions.py', 'tests/events_reconnect.py', 'tests/departed_managed.py', 'tests/reclaim.py', 'tests/departed_data.py', 'tests/departed.py', 'tests/merge_keep.py', 'tests/release_session.py', 'tests/codex_resume.py', 'tests/session_save.py', 'tests/side_session.py', 'tests/agent_rules.py', 'tests/codex_kept.py', 'tests/preparation.py', 'tests/fallback_guard.py', 'tests/receipt.py', 'tests/returned.py', 'tests/perf.py', 'src/perf*.blood', 'tests/acp_errors.py', 'tests/drain_poll.py', 'tests/heartbeat_floor.py', 'tests/claude_progress.py', 'src/providers/codex_context.blood', 'tests/codex_context.py']
 permissions:
   contents: read
 jobs:
@@ -66,6 +66,9 @@ jobs:
       - name: Recheck failed reads and stagger restored event stream catch-up
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py events_catchup python3 tests/events_catchup.py "$RUNNER_TEMP/runner"
+      - name: Check fake Codex refresh, usage windows and model catalog paging
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py codex_login python3 tests/codex_login.py "$RUNNER_TEMP/runner"
       - name: Return a blocked lane claim after the preparation grace
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py preparation python3 tests/preparation.py "$RUNNER_TEMP/runner"

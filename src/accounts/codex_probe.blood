@@ -1,0 +1,131 @@
+namespace runner
+
+// Only the runner's isolated fake-provider runs here. All account changes
+// are observations from a synthetic peer. No provider file is opened.
+priv struct CodexJobState {
+    pending: u64 = 1
+    pages: u64 = 0
+    cache_until: u64 = 0
+    second: bool = false
+    limits: std.json.Value = .Null
+    models: Vec<std.json.Value> = []
+}
+
+priv fn codex_job_rpc(p: ClaudeProbe, method: str, params: str) -> bool needs { Local } {
+    let .Some(c) = p.child else { return false }
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":${p.codex.pending},\"method\":\"$method\",\"params\":$params}"
+    Local.frame(c, line) >= 0
+}
+
+priv fn codex_job_open(mut p: ClaudeProbe, job: ClaudeJob, folder: str) -> bool needs { Local } {
+    let store = if job.usage { "ephemeral" } else { "file" }
+    let args = "codex\napp-server\n--listen\nstdio://\n-c\ncli_auth_credentials_store=\"$store\"\n-c\nfeatures.plugins=false\n-c\nfeatures.remote_plugin=false\n-c\nfeatures.apps=false\n-c\nanalytics.enabled=false\n-c\ncheck_for_update_on_startup=false"
+    let settings = "CODEX_HOME=.\nCODEX_INTERNAL_ORIGINATOR_OVERRIDE=tico-keeper\nTICO_SYNTHETIC_CASE=${job.id}"
+    p.child = Local.spawn(args, folder, settings, "check")
+    let .Some(c) = p.child else { return false }
+    if Local.lease(c, "") != 0 { return false }
+    codex_job_rpc(p, "initialize", r#"{"clientInfo":{"name":"tico-keeper","version":"0.1"},"capabilities":{"experimentalApi":true}}"#)
+}
+
+priv fn codex_job_finish(state: CodexJobState, job: ClaudeJob, complete: bool) -> str {
+    if !job.usage { return "failed" }
+    runner.accounts.codex_job_report(job.id, state.limits, job.observed_at, state.models, complete)
+}
+
+priv fn codex_job_refresh(reply: std.json.Value) -> str {
+    if flag(reply, "access_present") && flag(reply, "refresh_present") && flag(reply, "account_matches") &&
+        (flag(reply, "access_changed") || flag(reply, "refresh_changed")) { return "succeeded" }
+    if field(reply, "account").is_null() { "rejected" } else { "failed" }
+}
+
+priv fn codex_job_list(mut p: ClaudeProbe, job: ClaudeJob, cursor: str) -> str needs { Local } {
+    if p.codex.pages >= 20 || cursor.len() > 512 { return codex_job_finish(p.codex, job, false) }
+    p.codex.pages += 1
+    p.codex.pending += 1
+    let params = if cursor.is_empty() { "{}" } else { "{\"cursor\":${std.json.encode(cursor)}}" }
+    if !codex_job_rpc(p, "model/list", params) { return codex_job_finish(p.codex, job, false) }
+    ""
+}
+
+priv fn codex_job_response(mut p: ClaudeProbe, job: ClaudeJob, reply: std.json.Value, now: u64) -> str needs { Local } {
+    let id = p.codex.pending
+    if id == 1 {
+        let .Some(c) = p.child else { return codex_job_finish(p.codex, job, false) }
+        if Local.frame(c, r#"{"method":"initialized","params":{}}"#) < 0 { return codex_job_finish(p.codex, job, false) }
+        if job.usage {
+            p.codex.pending = 2
+            if !codex_job_rpc(p, "account/login/start", r#"{"type":"chatgptAuthTokens","fixture":true}"#) {
+                return codex_job_finish(p.codex, job, false)
+            }
+        } else {
+            p.codex.pending = 3
+            if !codex_job_rpc(p, "account/read", r#"{"refreshToken":true}"#) { return "failed" }
+        }
+        return ""
+    }
+    if id == 2 {
+        p.codex.pending = 3
+        if string(reply, "type") != "chatgptAuthTokens" || !codex_job_rpc(p, "account/rateLimits/read", "{}") {
+            return codex_job_finish(p.codex, job, false)
+        }
+        return ""
+    }
+    if id == 3 {
+        if !job.usage { return codex_job_refresh(reply) }
+        p.codex.limits = reply.clone()
+        if !job.models { return codex_job_finish(p.codex, job, false) }
+        return codex_job_list(mut p, job, "")
+    }
+    runner.accounts.codex_job_page(mut p.codex.models, reply, job.names)
+    let cursor = string(reply, "nextCursor")
+    if !cursor.is_empty() { return codex_job_list(mut p, job, cursor) }
+    if p.codex.second { return codex_job_finish(p.codex, job, true) }
+    p.codex.cache_until = now + 3000
+    ""
+}
+
+// A new empty marker in this probe's private directory stands for a
+// catalog newer than the child. Never accept a reused directory or link.
+priv fn codex_job_cached(home: PageScratch) -> bool needs { std.sys.Fs } {
+    if home.identity.is_empty() || page_identity(home.path) != home.identity { return false }
+    let meta = std.sys.Fs.lstat("${home.path}/models-cache-refreshed") catch { _ => return false }
+    meta.kind is .File && meta.nlink == 1 && meta.len == 0
+}
+
+priv fn codex_job_step(mut p: ClaudeProbe, job: ClaudeJob, now: u64, timeout: u64, mut scratch: std.bytes.Bytes)
+    -> str needs { Local, std.sys.Fs } {
+    if !job.usage && !job.refreshable { return "rejected" }
+    if p.child.is_none() {
+        if claude_probe_open(mut p, job, now, timeout) { return "" }
+        return codex_job_finish(p.codex, job, false)
+    }
+    if now >= p.until { return codex_job_finish(p.codex, job, false) }
+    if p.codex.cache_until > 0 {
+        if !codex_job_cached(p.home) {
+            if now >= p.codex.cache_until { return codex_job_finish(p.codex, job, true) }
+            return ""
+        }
+        p.codex.second = true
+        p.codex.models.clear()
+        p.codex.pages = 0
+        p.codex.cache_until = 0
+        return codex_job_list(mut p, job, "")
+    }
+    let .Some(c) = p.child else { return codex_job_finish(p.codex, job, false) }
+    let count = Local.read(c, mut scratch.slice_mut(0, 4096))
+    if count < 0 { return codex_job_finish(p.codex, job, false) }
+    let bytes = scratch.view_of()
+    for i in 0..count.to_u64() {
+        if bytes[i] == 10 {
+            let row = json(p.partial.to_str() ?? "")
+            p.partial.clear()
+            if ((try row.get("method")) is .Ok(_)) || number(row, "id", 0) != p.codex.pending { continue }
+            let reply = field(row, "result")
+            if ((try row.get("error")) is .Ok(_)) || !reply.is_object() { return codex_job_finish(p.codex, job, false) }
+            return codex_job_response(mut p, job, reply, now)
+        }
+        if p.partial.len() >= 262144 { return codex_job_finish(p.codex, job, false) }
+        p.partial.push_byte(bytes[i])
+    }
+    ""
+}
