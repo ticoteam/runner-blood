@@ -32,6 +32,15 @@ jobs:
               waits = sorted(frame["slept_us"] for frame in frames)
               print("script wait us total", sum(waits), "median", waits[30], "max", waits[-1])
           PY
+      - name: Repeat the unchanged rewrite queue on macOS
+        if: runner.os == 'macOS'
+        run: |
+          cd tests
+          python3 - "$RUNNER_TEMP/runner" <<'PY'
+          import jobs
+          for trial in range(3):
+              jobs.rewrites()
+          PY
       - name: Exercise the same leased ACP tool in two turns
         if: "!cancelled() && steps.compile.outcome == 'success'"
         run: python3 tests/agy_tools.py "$RUNNER_TEMP/runner"

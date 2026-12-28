@@ -12,6 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#ifdef __APPLE__
+#include <sys/event.h>
+#endif
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -299,7 +302,25 @@ int32_t dev_job_poll(int32_t pid, int32_t stop) {
 }
 
 void dev_job_sleep(uint64_t millis) {
+    if (millis == 0) return;
     if (millis > 1000) millis = 1000;
+#ifdef __APPLE__
+    /* Only the scripted jobs driver sleeps here. Background timer coalescing
+     * stretched its 450 five-ms ticks past the entire test deadline. Use a
+     * single precise timer per tick without changing process scheduling. */
+    int queue = kqueue();
+    if (queue >= 0) {
+        struct kevent timer, event;
+        EV_SET(&timer, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_CRITICAL, (intptr_t)millis, NULL);
+        int ready = kevent(queue, &timer, 1, NULL, 0, NULL);
+        if (!ready) {
+            do { ready = kevent(queue, NULL, 0, &event, 1, NULL); }
+            while (ready < 0 && errno == EINTR);
+        }
+        close(queue);
+        if (ready == 1 && !(event.flags & EV_ERROR)) return;
+    }
+#endif
     struct timespec delay = {millis / 1000, (millis % 1000) * 1000000};
     while (nanosleep(&delay, &delay) < 0 && errno == EINTR) {}
 }
