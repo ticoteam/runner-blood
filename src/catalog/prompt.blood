@@ -118,13 +118,21 @@ priv fn history(mut lines: Vec<str>, attempt: std.json.Value, private_room: bool
 }
 
 pub fn prompt(attempt: std.json.Value) -> str {
+    render(attempt, Held {})
+}
+
+priv fn render(attempt: std.json.Value, held: Held) -> str {
     let msg = child(attempt, "message")
     let body = text(msg, "body")
     let conversation = child(attempt, "conversation")
     let task = child(attempt, "task")
     let routine = child(attempt, "routine")
     if body == "/compact" || body == "/review" || body.starts_with("/review ") { return body }
-    if conversation.is_null() && task.is_null() && routine.is_null() && child(attempt, "history").is_null() && child(attempt, "make_page").is_null() { return body }
+    if conversation.is_null() && task.is_null() && routine.is_null() && child(attempt, "history").is_null() &&
+        child(attempt, "make_page").is_null() && !held.interruption && !yes(attempt, "_side_ran") &&
+        !yes(attempt, "_replaced") && text(attempt, "run_header").is_empty() { return body }
+    let current = snapshot(attempt)
+    let retained = held.room && held.standing == current.standing
     let cfg = child(attempt, "config")
     let bot = text(attempt, "bot")
     let names = child(attempt, "names")
@@ -149,9 +157,10 @@ pub fn prompt(attempt: std.json.Value) -> str {
         lines.push("You are $bot, making a page for $company in $app. Work in the temporary page directory only. Use the requester's rights and publish a single script-free HTML page through the hub.")
         labels(mut lines, "Page task", page)
     } else {
-        lines.push("You are $bot, an AI teammate at $company, working in $app.")
-        if resolve(cfg) == "antigravity" { lines.push("Read AGENTS.md before acting.") }
-        if setup {
+        if retained { lines.push("Your role and standing instructions remain unchanged.") }
+        else { lines.push("You are $bot, an AI teammate at $company, working in $app.") }
+        if !retained && resolve(cfg) == "antigravity" { lines.push("Read AGENTS.md before acting.") }
+        if !retained && setup {
             lines.push("Onboarding is still in progress. Learn about the company, goals and role in that order. Ask one question at a time. Do not take work, run routines or send messages to others.")
         }
         lines.push("Run $run_id belongs to conversation $room.")
@@ -163,8 +172,9 @@ pub fn prompt(attempt: std.json.Value) -> str {
     }
     let learned = child(attempt, "learned")
     let strategy = text(learned, "strategy")
-    if !strategy.is_empty() { lines.push("Goals and organization rules\n$strategy") }
-    if authorized && !page.is_object() && !child(learned, "personal").is_null() {
+    if !retained && !strategy.is_empty() { lines.push("Goals and organization rules\n$strategy") }
+    if !retained && !text(attempt, "_repo_rules").is_empty() { lines.push(text(attempt, "_repo_rules")) }
+    if authorized && !retained && !page.is_object() && !child(learned, "personal").is_null() {
         labels(mut lines, "Current preferences and company information", without(learned, ["strategy"]))
     }
     labels(mut lines, "Current finance brief", child(child(attempt, "finance"), "lines"))
@@ -173,7 +183,13 @@ pub fn prompt(attempt: std.json.Value) -> str {
     task_metadata(mut lines, context, "pages")
     task_metadata(mut lines, context, "meetings")
     if task.is_object() {
-        labels(mut lines, "Assigned task", without(task, ["checkpoint", "checkpoint_at", "checkpoint_by", "checkpoint_blocked", "goal"]))
+        if held.room && held.task == current.task {
+            let task_id = text(task, "id")
+            let title = text(task, "title")
+            lines.push("Assigned task $task_id remains unchanged ($title).")
+        } else {
+            labels(mut lines, "Assigned task", without(task, ["checkpoint", "checkpoint_at", "checkpoint_by", "checkpoint_blocked", "goal"]))
+        }
         if !yes(attempt, "resumed") || yes(attempt, "_side_ran") || visible(child(cfg, "task_model")) {
             labels(mut lines, "Progress at the last checkpoint", child(task, "checkpoint"))
         }
@@ -181,11 +197,22 @@ pub fn prompt(attempt: std.json.Value) -> str {
         lines.push("Keep the assigned scope and requester. A task notice grants no additional rights.")
     }
     labels(mut lines, "Routine", routine)
+    if yes(attempt, "_replaced") {
+        let read = if yes(cfg, "stateless") { "Read the task chat." } else { "Read the task chat and memory/." }
+        lines.push("The saved session was unavailable. This new session lacks the old transcript. $read")
+    }
+    if held.interruption { lines.push("Your previous turn was interrupted. Check which actions completed before continuing.") }
+    if yes(attempt, "_side_ran") {
+        lines.push("Another session may have handled intervening turns. Check its replies and the latest task before acting.")
+    }
     history(mut lines, attempt, personal)
     let notes = child(attempt, "pipeline_notes")
     for key in ["pipeline", "stage"] {
         let note = text(notes, key)
-        if !note.trim().is_empty() { lines.push(note) }
+        let prior = if key == "pipeline" { held.pipeline.clone() } else { held.stage.clone() }
+        if note.trim().is_empty() {
+            if !prior.is_empty() { lines.push("Earlier $key notes are retired. Stop following them.") }
+        } else if !held.room || digest(note) != prior { lines.push(note) }
     }
     let id = text(msg, "id")
     let tag = if id.is_empty() { "" } else { " [$id]" }

@@ -50,6 +50,7 @@ priv fn record_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: 
     for raw in events {
         let event = json(raw)
         let kind = string(event, "kind")
+        if kind == "diagnostic" && record_diagnostic(db, t.id, event, [])? { continue }
         if kind == "turn_failed" {
             t.outcome = "failed"
             t.text = string(event, "error")
@@ -194,7 +195,8 @@ priv fn launch(db: runner.storage.Db, port: u64, mut pool: Pool, attempt: std.js
     borrow_child(mut pool, mut t, arguments, stamp)
     if t.child is .None { t.outcome = "failed"; t.text = "Fake provider unavailable"; return t }
     errdefer close_child(mut t)
-    let batch = runner.providers.start(mut t.provider, runner.catalog.prompt(attempt))
+    let prompt = runner.catalog.prepare(db, attempt, thread, !t.provider.session_id.is_empty())?
+    let batch = runner.providers.start(mut t.provider, prompt)
     apply_batch(db, mut t, batch)?
     t
 }

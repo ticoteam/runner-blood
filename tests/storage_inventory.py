@@ -3,6 +3,7 @@ import argparse
 from collections import Counter
 import csv
 import os
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -16,6 +17,10 @@ STEPS = {
     "providers": "tests/providers/",
     "integration": "synthetic hub integration",
     "commands": "tests/commands.py",
+    "process": "tests/providers/process.py",
+    "services": "tests/services.py",
+    "maintenance": "tests/maintenance.py",
+    "fallback": "tests/providers/fallback.py",
     "jobs": "tests/jobs.py",
     "catalog": "tests/catalog.py",
     "worktrees": "tests/worktrees.py",
@@ -54,6 +59,11 @@ MODELS = {
     "src/follow/tests/fv_trace.rs": "RunnerUpdateDrain",
 }
 MAPPING = [
+    ("src/(browser|mcp|gateway_relay|tool_relay|model_exit|relays)", "src/services", "services", "synthetic service contracts only"),
+    ("src/(disk_clean|session_sizes|files_publish|run_diagnostics)", "src/maintenance", "maintenance", "guarded synthetic maintenance and publication"),
+    ("src/(safegit|repo_safety|repositories|fetch_fresh|watchers)", "src/worktrees", "worktrees", "local synthetic Git operations"),
+    ("src/events", "src/events.blood", "integration", "loopback SSE and polling"),
+
     ("src/(jobs|sidejobs)", "src/jobs", "jobs", "synthetic supervisor and side jobs, archive and isolation gaps"),
     ("src/(manifest|harness_tools|readiness|signin|fallback|prompt)|harnesses/.*[.]toml", "src/catalog", "catalog", "synthetic manifest, readiness, fallback and prompts, no executable probes"),
     ("src/state|src/run_diagnostics|src/sessions|src/session_sizes", "src/storage", "unit", "storage and session primitives, upstream integration incomplete"),
@@ -145,7 +155,7 @@ def inventory(args):
         source = git("show", f"{PIN}:{full}").decode("utf-8")
         for name, line, ignored in cases(source):
             evidence = CASES.get(path, {}).get(name)
-            if path in MODELS and name.startswith("fv_trace_"):
+            if not evidence and path in MODELS and name.startswith("fv_trace_"):
                 evidence = ("models", MODELS[path] + " observed schedule")
             candidate = evidence[0] if evidence else step
             outcome = getattr(args, candidate, "unknown")
@@ -165,13 +175,19 @@ def main():
     for step in STEPS:
         cli.add_argument("--" + step, default="unknown")
     args = cli.parse_args()
+    for path in sorted(Path("tests").rglob("*coverage.json")):
+        for module, tests in json.loads(path.read_text()).items():
+            for case, (step, explanation) in tests.items():
+                if step not in STEPS or not explanation:
+                    raise ValueError(f"Unrecognized evidence for {module} {case}")
+                CASES.setdefault(module, {})[case] = (step, explanation)
     rows = list(inventory(args))
     totals = Counter((row[0], row[5]) for row in rows)
     if not any(kind == "test" for kind, _ in totals):
         raise ValueError("reference tests not found")
     args.out.mkdir(parents=True, exist_ok=True)
     with (args.out / "reference.csv").open("w", newline="", encoding="utf-8") as file:
-        writer = csv.writer(file)
+        writer = csv.writer(file, lineterminator="\n")
         writer.writerow(["kind", "reference", "line", "test", "attribute", "coverage",
                          "blood", "evidence", "step_outcome", "scope_or_gap"])
         writer.writerows(rows)

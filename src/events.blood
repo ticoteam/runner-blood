@@ -1,0 +1,159 @@
+namespace runner
+
+priv struct Feed {
+    stream: Option<std.ffi.MutPtr<u8>> = .None
+    cursor: str = ""
+    release: str = ""
+    event: str = ""
+    data: str = ""
+    last_id: str = ""
+    partial: std.bytes.Bytes = std.bytes.Bytes.new()
+    live: bool = false
+    connected: u64 = 0
+    heard: u64 = 0
+    retry: u64 = 0
+    delay: u64 = 2000
+    first_drop: u64 = 0
+    wake: Vec<str> = []
+    bots: Vec<str> = []
+    wake_all: bool = false
+    voice: Vec<str> = []
+}
+
+priv fn channels(kind: str) -> Vec<str> {
+    match kind {
+        "work" => ["claim"],
+        "repositories" | "assignments" => ["sync"],
+        "credentials" => ["sync", "keys"],
+        "config" => ["sync", "config"],
+        "worktrees" | "restart" | "performance" | "browser_exit" | "capacity" | "kept_sessions" => ["heartbeat"],
+        "logins" => ["logins"],
+        "harness_actions" => ["harness"],
+        "credential_imports" => ["imports"],
+        "subscription_refresh" => ["refresh", "claude_logins"],
+        "importers" => ["importers"],
+        "screen_open" | "voice_inputs" | "pushed" => [],
+        _ => ["claim", "sync", "config", "heartbeat", "logins", "harness", "imports", "refresh", "claude_logins", "importers"],
+    }
+}
+
+priv fn hint(mut f: Feed, kind: str) {
+    let names = channels(kind)
+    for name in names {
+        if !f.wake.contains(name) { f.wake.push(name.clone()) }
+    }
+    if names.len() == 10 { f.wake_all = true }
+}
+
+priv fn dispatch_hint(mut f: Feed) {
+    let v = json(f.data)
+    if !v.is_object() { return }
+    if f.event == "ready" {
+        let release = string(v, "release")
+        let seq = number(v, "seq", 0)
+        let after = number(v, "after", std.u64.MAX)
+        if f.cursor.is_empty() || f.release != release || f.cursor != "$after" || seq < after {
+            hint(mut f, "all")
+            f.cursor = "$seq"
+        }
+        f.release = release
+        f.live = true
+    } else if f.event == "reset" {
+        hint(mut f, "all")
+    } else if f.event == "runner" {
+        let kind = string(v, "kind")
+        hint(mut f, kind)
+        if kind == "work" {
+            let bots = rows(field(v, "bots"))
+            if bots.is_empty() { f.wake_all = true }
+            for bot in bots {
+                if bot is .Str(name) { f.bots.push(name.clone()) }
+            }
+        }
+        if kind == "voice_inputs" {
+            let attempt = string(v, "attempt_id")
+            let call = string(v, "call_id")
+            if identifier(attempt) && identifier(call) { f.voice.push("$attempt|$call") }
+        }
+        if kind == "screen_open" || kind == "pushed" { f.wake.push(kind) }
+    }
+    if !f.last_id.is_empty() && (try std.num.parse_u64(f.last_id)) is .Ok(_) { f.cursor = f.last_id.clone() }
+}
+
+priv fn feed_line(mut f: Feed, text: str) {
+    let line = text.trim()
+    if line.is_empty() {
+        dispatch_hint(mut f)
+        f.event = ""
+        f.data = ""
+        f.last_id = ""
+    } else if line.starts_with("id:") {
+        f.last_id = line[3..line.len()].trim()
+    } else if line.starts_with("event:") {
+        f.event = line[6..line.len()].trim()
+    } else if line.starts_with("data:") {
+        if !f.data.is_empty() { f.data.push("\n") }
+        f.data.push(line[5..line.len()].trim())
+    }
+}
+
+priv fn disconnect(mut f: Feed) needs { Local } {
+    if f.stream is .Some(h) { Local.drop_transfer(h) }
+    f.stream = .None
+    f.partial.clear()
+    f.event = ""
+    f.data = ""
+    f.last_id = ""
+    f.live = false
+}
+
+priv fn stream_tick(mut f: Feed, port: u64, at: u64, mut buf: std.bytes.Bytes) needs { Local } {
+    if at < f.retry { return }
+    if f.stream is .None {
+        let prefix = if f.cursor.is_empty() { "" } else { "after=${f.cursor}&" }
+        let path = "runners/me/events?${prefix}kind=linux"
+        f.stream = Local.stream(port, path)
+        f.connected = at
+        f.heard = at
+    }
+    if f.stream is .Some(handle) {
+        let n = Local.chunk(handle, mut buf.slice_mut(0, 65536))
+        if n > 0 {
+            f.heard = at
+            let bytes = buf.view_of()
+            for i in 0..n.to_u64() {
+                if bytes[i] == 10 {
+                    let line = f.partial.to_str() ?? ""
+                    f.partial.clear()
+                    feed_line(mut f, line)
+                } else { f.partial.push_byte(bytes[i]) }
+            }
+        }
+        if n >= 0 && at < f.heard + 90000 && f.partial.len() + f.data.len() < 1000000 { return }
+    }
+    let lifetime = at - f.connected
+    disconnect(mut f)
+    if lifetime >= 30000 { f.delay = 2000; f.first_drop = 0 }
+    if f.first_drop == 0 { f.first_drop = at }
+    let half = f.delay / 2
+    f.retry = if lifetime >= 240000 { at } else { at + half + at % (half + 1) }
+    if at >= f.first_drop + 90000 { f.delay = std.num.min<u64>(60000, f.delay * 2) }
+}
+
+test "resumed stream keeps the cursor and only wakes named work" {
+    let f = Feed { cursor: "4", release: "1" }
+    feed_line(mut f, "event: ready")
+    feed_line(mut f, r#"data: {"seq":5,"after":4,"release":"1"}"#)
+    feed_line(mut f, "")
+    assert f.live && f.wake.is_empty() && f.cursor == "4"
+    feed_line(mut f, "event: runner")
+    feed_line(mut f, "id: 5")
+    feed_line(mut f, r#"data: {"kind":"work","bots":["one"]}"#)
+    feed_line(mut f, "")
+    assert f.cursor == "5" && f.bots.contains("one") && !f.wake_all
+    assert f.wake.len() == 1 && f.wake[0] == "claim"
+    hint(mut f, "unknown")
+    assert f.wake.len() == 10 && !f.wake.contains("keys")
+    hint(mut f, "credentials")
+    assert f.wake.len() == 11 && f.wake.contains("keys")
+}

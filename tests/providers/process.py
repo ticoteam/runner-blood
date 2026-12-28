@@ -52,3 +52,47 @@ def exercise(harness):
 
 for name in ("claude-code", "codex", "antigravity"):
     exercise(name)
+
+
+def context_turns():
+    with integration.fixture(["first", "second", "third"]) as hub:
+        original = hub.handle
+
+        def handle(path, data, key):
+            if path == "runners/assignments":
+                return 200, [{"bot": "fixture", "runner_id": "test", "config": {"harness": "codex"}}]
+            if path == "jobs/claim":
+                if "fixture" in data["busy_bots"]:
+                    return 200, {"attempt": None}
+                status, payload = original(path, data, key)
+                attempt = payload["attempt"]
+                if attempt:
+                    i = int(attempt["id"][1:])
+                    attempt["message"].update(id=f"m{i}", from_actor="human:reader")
+                    attempt.update(
+                        bot="fixture", config={"harness": "codex"}, run_header=f"context-pass-{i}",
+                        task={"id": "stable", "description": "task-details" if i < 3 else "updated-details",
+                              "updated_at": i, "checkpoint": "checkpoint-content"},
+                        learned={"strategy": "standing-policy" if i < 3 else "new-policy"},
+                        pipeline_notes={"pipeline": "pipeline-rules", "stage": "stage-rules"} if i < 3 else {},
+                        history=[
+                            {"id": "old", "body": "opening-note"},
+                            {"id": "m1", "body": "first"},
+                            {"id": "mine", "from_actor": "bot:fixture", "body": "skip-my-reply", "same_session": True},
+                            {"id": "new", "body": "middle-note"},
+                            {"id": "limited", "body": "restricted-secret", "audience_limited": True},
+                            {"id": "m2", "body": "second"},
+                            {"id": "latest", "body": "last-note"},
+                            {"id": "m3", "body": "third"},
+                        ],
+                    )
+                return status, payload
+            return original(path, data, key)
+
+        hub.handle = handle
+        integration.run(hub)
+        assert [hub.completions[f"a{i}"]["text"] for i in (1, 2, 3)] == ["one", "two", "three"]
+        print("PASS prompt cursor, changed standing/task data and retirement of stage and pipeline notes", flush=True)
+
+
+context_turns()

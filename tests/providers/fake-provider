@@ -46,6 +46,24 @@ def codex(frame):
             assert "fallback first" in word
             assert "private text" not in word
             word = "handled"
+        if "context-pass-" in word:
+            assert "restricted-secret" not in word
+            if word.endswith("context-pass-1"):
+                assert all(key in word for key in ("standing-policy", "task-details", "stage-rules",
+                                                     "pipeline-rules", "checkpoint-content", "opening-note"))
+                word = "one"
+            elif word.endswith("context-pass-2"):
+                assert all(key not in word for key in ("standing-policy", "task-details", "stage-rules",
+                                                         "pipeline-rules", "checkpoint-content",
+                                                         "opening-note", "skip-my-reply"))
+                assert all(key in word for key in ("middle-note", "unchanged", "Run a2", "Tico-Run: a2"))
+                word = "two"
+            else:
+                assert word.endswith("context-pass-3")
+                assert all(key in word for key in ("new-policy", "updated-details", "pipeline notes are retired",
+                                                     "stage notes are retired", "last-note"))
+                assert all(key not in word for key in ("middle-note", "opening-note", "skip-my-reply"))
+                word = "three"
         observe(word)
         turn = f"turn-{word}"
         route = {"threadId": session, "turnId": turn}

@@ -1,0 +1,122 @@
+namespace runner
+
+// Redact before slicing, so a truncated credential cannot lose its prefix.
+priv fn diagnostic_line(raw: str, masks: Vec<str>) -> str {
+    let line = raw.clone()
+    for mask in masks {
+        if !mask.is_empty() { line = line.replace(mask, "[redacted]") }
+    }
+    let bytes: [u8] = line
+    let lower = std.bytes.Bytes.new()
+    let run: u64 = 0
+    for c in bytes {
+        if c < 32 && c != 9 { return "[redacted]" }
+        lower.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '+' || c == '=' {
+            run += 1
+            if run >= 32 { return "[redacted]" }
+        } else {
+            run = 0
+        }
+    }
+    let folded = lower.to_str() ?? ""
+    for marker in ["bearer ", "basic ", "sk-", "pk-", "xai-", "gsk-", "ghp_", "github_pat_",
+                   "password", "token", "api_key", "api-key", "api key", "secret"] {
+        if folded.contains(marker) { return "[redacted]" }
+    }
+    if line.len() > 8192 { return "[oversized diagnostic line]" }
+    line
+}
+
+priv fn diagnostic_tail(raw: str, masks: Vec<str>, lines: u64, bytes: u64) -> str {
+    let source = raw.lines()
+    let recent: Vec<str> = []
+    let space = bytes
+    for i in 0..std.num.min<u64>(lines, source.len()) {
+        let line = diagnostic_line(source[source.len()-1-i], masks)
+        if line.len() + 1 > space { break }
+        space -= line.len() + 1
+        recent.push(move line)
+    }
+    let result = ""
+    for i in 0..recent.len() {
+        if i != 0 { result.push("\n") }
+        result.push(recent[recent.len()-1-i])
+    }
+    result
+}
+
+priv fn process_reason(code: i64) -> str {
+    if code < 0 {
+        let value = "$code"
+        let signal = value[1..value.len()]
+        return "Process exited (signal $signal)"
+    }
+    "Process exited (exit code $code)"
+}
+
+priv fn record_diagnostic(db: runner.storage.Db, aid: str, event: std.json.Value, masks: Vec<str>) -> bool
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    let handled = false
+    if field(event, "stderr_tail") is .Str(tail) {
+        db.stderr(aid, diagnostic_tail(tail, masks, 200, 65536))?
+        handled = true
+    }
+    let detail = field(event, "failed_tool")
+    if detail.is_object() {
+        let id = diagnostic_line(string(detail, "item_id"), masks)
+        let tool = diagnostic_line(string(detail, "tool"), masks)
+        let command = diagnostic_line(string(detail, "command"), masks)
+        let output = diagnostic_tail(string(detail, "output_tail"), masks, 40, 4096)
+        let result = std.json.object()
+        result.push("item_id", .Str(id))
+        result.push("tool", .Str(tool))
+        let length = command.floor_char_boundary(std.num.min<u64>(1000, command.len()))
+        result.push("command", .Str(command[0..length].clone()))
+        result.push("output_tail", .Str(output))
+        let exit_code = field(detail, "exit_code")
+        result.push("exit_code", if exit_code.is_number() { exit_code.clone() } else { .Null })
+        db.failed_tool(aid, result.finish().encode())?
+        handled = true
+    }
+    handled
+}
+
+test "signal does not imply memory exhaustion and stderr is capped before storage" {
+    assert process_reason(-9) == "Process exited (signal 9)"
+    assert process_reason(-15) == "Process exited (signal 15)"
+    let raw = ""
+    for i in 0..300 { raw.push("line $i\n") }
+    let tail = diagnostic_tail(raw, [], 200, 65536)
+    assert tail.starts_with("line 100\n") && tail.lines().len() == 200
+    let large = ""
+    for i in 0..200 {
+        for j in 0..100 { large.push("sample ") }
+        large.push("\n")
+    }
+    assert diagnostic_tail(large, [], 200, 65536).len() <= 65536
+    assert diagnostic_line("failure λ-sensitive", ["λ-sensitive"]) == "failure [redacted]"
+    assert diagnostic_line("test/source/file.rs", []) == "test/source/file.rs"
+    assert diagnostic_line("token=synthetic", []) == "[redacted]"
+}
+
+test "failed tool and latest diagnostic revision are independent of normal events" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, runner.storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = runner.storage.open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer runner.storage.Db.close(move db)
+        db.record("run", "{}")?
+        let first = json(r#"{"stderr_tail":"first"}"#)
+        let next = json(r#"{"stderr_tail":"last fixture-mask","failed_tool":{"item_id":"one","tool":"shell","command":"print fixture-mask","exit_code":2,"output_tail":"failure fixture-mask"}}"#)
+        assert record_diagnostic(db, "run", first, [])?
+        assert record_diagnostic(db, "run", next, ["fixture-mask"])?
+        let tails = db.pending_stderr(.Some("run"))?
+        let failed = db.pending_failed_tools(.Some("run"))?
+        assert tails.len() == 1 && tails[0].revision == 2
+        assert tails[0].text == "last [redacted]"
+        assert failed.len() == 1 && !failed[0].detail.contains("fixture-mask")
+        assert db.pending("run")?.is_empty()
+    }
+}

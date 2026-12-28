@@ -26,6 +26,15 @@ class API(BaseHTTPRequestHandler):
         assert self.headers.get("Authorization") == "Bearer synthetic"
         assert self.path.startswith("/api/v2/")
         key = self.headers.get("Idempotency-Key")
+        if self.path.startswith("/api/v2/runners/me/events?"):
+            if hub.mode == "stream-events":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                hub.stream(self.path, self.wfile)
+            else:
+                self.send_error(404)
+            return
         status, body = hub.handle(self.path[8:], data, key)
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -54,6 +63,24 @@ class Hub(ThreadingHTTPServer):
         self.errors = []
         self.acks = []
         self.heartbeat = 0
+        self.connections = []
+
+    def stream(self, path, out):
+        self.connections.append(path)
+        if len(self.connections) == 1:
+            assert path.endswith("?kind=linux")
+            out.write(b'event: ready\r\ndata: {"seq":2}\r\n\r\n')
+            out.write(b'event: runner\nid: 3\ndata: {"kind":"capacity"}\n\n')
+            return
+        assert path.endswith("?after=3&kind=linux")
+        out.write(b'event: ready\ndata: {"seq":3,"after":3}\n\n')
+        self.pending.append("event-driven")
+        out.write(b'event: runner\nid: 4\ndata: {"ki')
+        out.flush()
+        time.sleep(0.04)
+        out.write(b'nd":"work","bots":["bot1"]}\n\n')
+        self.release.wait(6)
+
 
     def handle_error(self, request, client_address):
         self.errors.append(str(sys.exc_info()[1]))
@@ -143,7 +170,7 @@ def fixture(prompts=(), mode="normal"):
         thread.start()
         (root / "runner.json").write_text(json.dumps({
             "url": f"http://127.0.0.1:{hub.server_port}", "runner_id": "test", "token": "synthetic",
-            "turns_at_once": 3, "idle_exit_ms": 400,
+            "turns_at_once": 3, "idle_exit_ms": 2700 if mode == "stream-events" else 400,
         }))
         hub.root = root
         hub.options = {"cwd": scratch, "env": {"HOME": scratch, "PATH": "/usr/bin:/bin"}}
@@ -170,6 +197,11 @@ def main():
         run(hub)
         assert not hub.starts and not hub.completions
         print("PASS idle, status, generation-fenced adoption", flush=True)
+    with fixture([], "stream-events") as hub:
+        run(hub)
+        assert hub.completions["a1"]["text"] == "event-driven"
+        assert len(hub.connections) == 2
+        print("PASS incremental SSE, reconnect cursor and targeted claim", flush=True)
     with fixture(["first", "second", "third"]) as hub:
         run(hub)
         assert len(hub.completions) == 3

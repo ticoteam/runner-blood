@@ -309,3 +309,29 @@ int64_t dev_reap(struct child *c) {
     if (pid < 0) return -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
 }
+
+/* Drain complete chunks without waiting for the SSE response to end. */
+void *dev_stream(uint64_t port, const char *path, size_t pn) {
+    struct transfer *t = dev_submit(port, path, pn, "", 0, "", 0);
+    if (!t) return NULL;
+    if (!add_header(t, "Accept: text/event-stream") ||
+        curl_easy_setopt(t->easy, CURLOPT_HTTPHEADER, t->headers) ||
+        curl_easy_setopt(t->easy, CURLOPT_TIMEOUT_MS, 300000L)) {
+        dev_drop(t);
+        return NULL;
+    }
+    return t;
+}
+
+int32_t dev_chunk(struct transfer *t, uint8_t *out, size_t cap) {
+    int active = 0;
+    if (curl_multi_perform(t->multi, &active) != CURLM_OK) return -1;
+    long status = 0;
+    if (curl_easy_getinfo(t->easy, CURLINFO_RESPONSE_CODE, &status) ||
+        (status && status != 200) || t->reply.n > cap) return -1;
+    if (!t->reply.n) return active ? 0 : -1;
+    int32_t n = (int32_t)t->reply.n;
+    memcpy(out, t->reply.p, t->reply.n);
+    t->reply.n = 0;
+    return n;
+}

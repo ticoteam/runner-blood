@@ -1,0 +1,77 @@
+{
+  "src/hosts/codex/tests/fv_trace.rs": {
+    "fv_trace_a_released_process_is_taken_by_the_threads_next_turn": ["models", "handoff verifies keeper ownership across two attempts against CodexReleaseHost"],
+    "fv_trace_a_lease_lost_before_release_stops_the_process_and_the_next_turn_starts_fresh": ["models", "lost-before-release checks Stop1 before Fresh2"],
+    "fv_trace_a_lease_lost_after_the_handoff_leaves_the_next_turns_process_alone": ["models", "lost-after-park checks that a reparked process survives ReleaseIf"],
+    "fv_trace_a_lease_lost_after_parking_stops_only_its_own_entry": ["models", "lost-kept observes the original process stopped and its successor started fresh"],
+    "fv_trace_a_turn_still_running_is_never_parked": ["models", "turn-running requires Refuse1 and Stop1 without a park"],
+    "fv_trace_an_interrupted_turn_is_parked_once_it_ends": ["models", "interrupt-ends allows one hidden completion before parking"],
+    "fv_trace_an_interrupted_turn_that_never_ends_is_not_parked": ["models", "interrupt-timeout observes GiveUp1 followed by Stop1 and a fresh session"]
+  },
+  "src/follow/tests/fv_trace.rs": {
+    "fv_trace_an_update_is_found_launched_once_and_holds_claims": ["models", "normal checks launch count, updater state and claims against RunnerUpdateDrain"],
+    "fv_trace_a_check_that_started_before_the_launch_never_undoes_it": ["models", "decide-race conforms and its broken control fails at line 6"],
+    "fv_trace_a_drain_timeout_defers_the_update_and_gives_claims_back": ["models", "drain requires deferral with no updater launch"]
+  },
+  "src/lease.rs": {
+    "a_stop_with_a_reason_stops_the_turn_with_that_reason_and_does_not_lose_the_lease": ["unit", "stop reason survives repeated stop without setting lost"],
+    "a_definite_refusal_ends_the_renewals_and_marks_the_lease_lost": ["unit", "definite refusal returns lost and never requests another renewal"]
+  },
+  "src/keeper.rs": {
+    "only_the_session_an_ended_turn_left_working_is_named_and_ended": ["lifecycle", "handoff verifies a stale stop leaves a2 working and a2 stop closes it"],
+    "a_session_whose_token_cannot_be_blanked_is_not_kept": ["unit", "injected failed credential clearing forces stop and leaves keeper empty"],
+    "an_unused_session_goes_after_two_minutes_and_is_never_taken_after": ["lifecycle", "concurrent checks 30 keeper entries at 119999 and 120000 ms"],
+    "background_work_pins_a_session_until_it_ends_or_four_hours_pass": ["unit", "idle expiration checks background pin and four-hour release"],
+    "the_oldest_goes_past_the_limit_and_every_one_when_the_runner_stops": ["unit", "keeper capacity test checks oldest, shutdown and pending stops"],
+    "release_if_never_evicts_a_newer_session_for_the_same_thread": ["unit", "stale owner cannot take back a reparked process"]
+  },
+  "src/drain.rs": {
+    "burst_deadline_survives_a_lost_stale_or_shorter_reply": ["unit", "burst cutoff resists stale replies and shorter confirmations"],
+    "an_update_stops_a_running_turn_after_five_minutes_and_one_it_cannot_resume_after_twenty": ["unit", "drain hands back waiting work once and respects separate caps"],
+    "a_container_stop_has_its_own_five_minutes_whatever_drain_timeout_says": ["unit", "shutdown caps an active turn at five minutes despite a ten-minute setting"],
+    "a_container_stop_keeps_its_deadline_whatever_an_update_does": ["unit", "a stop deadline survives an update ending"],
+    "start_boundary_and_deadline_survive_repeat_drain_and_update_failure": ["unit", "repeated begin does not move the deadline and returned claims stay returned"]
+  },
+  "src/follow.rs": {
+    "versions_sort_as_release_update_does": ["unit", "release version ordering, prerelease comparisons and invalid targets"],
+    "old_servers_keep_the_update_claim_window": ["unit", "legacy claim window closes after 20 minutes and defers after 30"],
+    "a_drain_timeout_never_clears_a_newer_pending_update": ["unit", "new target survives older drain timeout and launches when idle"],
+    "a_docker_runner_holds_work_until_the_updater_reports_how_an_unsettled_update_ended": ["lifecycle", "updates checks unreachable updater after launch, then rollback reopens claims"],
+    "a_check_that_ends_after_the_update_started_leaves_it_running": ["lifecycle", "loopback uses frozen status and verifies exactly one launch"]
+  },
+  "src/jobs.rs": {
+    "a_job_runs_in_its_folder_with_a_bare_environment_and_reports_its_log_files_and_end": ["jobs", "environment_and_retry checks synthetic environment and exit, files checks compressed copy output"],
+    "an_end_is_kept_until_the_hub_has_it_and_its_command_never_runs_twice": ["jobs", "environment_and_retry checks identical replayed receipt and one keyed start after refusal"],
+    "a_command_cut_off_is_reported_and_runs_again_only_as_a_new_assignment": ["jobs", "cancel_and_restart observes runner_restart and a new assignment before another start"],
+    "a_planned_restart_waits_for_a_job_that_may_not_run_twice_and_starts_no_other": ["jobs", "cancel_and_restart tests closing admission and nonrestartable restart hold"],
+    "the_log_keeps_the_end_of_what_was_printed": ["jobs", "limits_and_logs verifies the final 16000 bytes including the END sentinel"]
+  },
+  "src/sidejobs.rs": {
+    "a_crashing_job_backs_off_and_one_that_ran_a_while_starts_over": ["unit", "side jobs exponentially back off until stable or clean restart"]
+  },
+  "src/browser/mod.rs": {
+    "a_profile_is_one_safe_directory_name": ["services", "browser accepts synthetic profile identifiers and refuses a parent traversal"]
+  },
+  "src/gateway_relay.rs": {
+    "a_runner_without_isolation_hands_a_turn_no_relay": ["services", "relay rejects synthetic gateway admission without isolation or cloud trust"],
+    "a_redirect_is_neither_followed_nor_handed_on": ["services", "synthetic redirect returns 502 without forwarding"]
+  },
+  "src/mcp.rs": {
+    "granted_servers_never_share_a_name_nor_take_ticos_own": ["services", "mcp requires tico_2 and tico_3 after deduplicating identical grants"],
+    "servers_for_a_run_need_their_granted_variable_and_each_harness_takes_its_transports": ["services", "mcp tests missing variables and Pi SSE refusal plus HTTP on all four runtimes"]
+  },
+  "src/repositories.rs": {
+    "malformed_mirrors_and_old_ref_locks_are_reported_without_replacement": ["worktrees", "preserve_metadata checks malformed config and held main ref lock survive sync refusal"]
+  },
+  "src/worktrees.rs": {
+    "worktree_paths_stay_inside_the_workspace_and_outside_repos": ["worktrees", "safety refuses traversal and linked task roots, add verifies a separate linked checkout"]
+  },
+  "src/watchers.rs": {
+    "events_are_checked_capped_and_the_rest_is_the_log": ["worktrees", "watcher caps 51 valid events at 50 and keeps extra and invalid lines in the log"],
+    "an_incident_flag_reaches_the_server_only_when_it_is_true": ["unit", "watcher relays only an explicitly true boolean incident"]
+  },
+  "src/fetch_fresh.rs": {
+    "a_turn_fetches_each_repository_once_and_every_turn_fetches_its_own": ["worktrees", "freshness checks same-turn reuse and a distinct turn against a local Git main ref"],
+    "a_chat_turn_starts_on_the_runners_recent_fetch_and_fetches_behind_it": ["worktrees", "freshness checks isolated fetched ref, unchanged FETCH_HEAD and next-chat adoption"]
+  }
+}

@@ -1,0 +1,91 @@
+namespace runner.catalog
+
+// The session cache contains only digests, cursor IDs, token counts and flags.
+// A full block is always safer when the provider's available context is unknown.
+priv struct Held {
+    standing: str = ""
+    task: str = ""
+    pipeline: str = ""
+    stage: str = ""
+    room: bool = false
+    interruption: bool = false
+}
+
+priv fn digest(raw: str) -> str {
+    if raw.trim().is_empty() { return "" }
+    std.enc.hex_32(std.crypto.sha256(raw))
+}
+
+priv fn snapshot(a: std.json.Value) -> Held {
+    let stable = std.json.object()
+    for key in ["bot", "config", "names", "conversation", "principal", "learned", "onboarding", "_repo_rules"] {
+        stable.push(key, child(a, key))
+    }
+    let m = child(a, "message")
+    stable.push("author", child(m, "from_actor"))
+    stable.push("assistant", child(child(m, "refs"), "assistant"))
+    stable.push("attached_task", .Bool(visible(child(a, "task"))))
+    stable.push("routine", .Bool(visible(child(a, "routine"))))
+    let task = child(a, "task")
+    let metadata = without(task, ["updated", "updated_at", "checkpoint_state", "stale_asked_at",
+        "checkpoint", "checkpoint_at", "checkpoint_by", "checkpoint_blocked", "goal"])
+    let notes = child(a, "pipeline_notes")
+    Held {
+        standing: digest(stable.finish().encode()),
+        task: if task.is_object() { digest(metadata.encode()) } else { "" },
+        pipeline: digest(text(notes, "pipeline")),
+        stage: digest(text(notes, "stage")),
+    }
+}
+
+priv fn space(tokens: u64, length: u64, threshold: u64) -> bool {
+    let limit = std.num.min<u64>(threshold, 1000000000)
+    tokens > 0 && tokens < limit && (tokens + length / 4) * 10 < limit * 6
+}
+
+pub fn prepare(db: runner.storage.Db, attempt: std.json.Value, thread: str, resumed: bool) -> str
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    if !resumed || thread.is_empty() || child(child(attempt, "make_page"), "task").is_object() {
+        return prompt(attempt)
+    }
+    let cursor = db.cursor(thread, .None)? ?? ""
+    let interrupted = db.cursor("interrupted:$thread", .None)? == .Some("1")
+    let side = db.cursor("side:$thread", .None)? == .Some("1")
+    let edited = std.json.object()
+    if attempt is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "resumed" || keys[i] == "_side_ran" || keys[i] == "after" { continue }
+            edited.push(keys[i], values[i])
+        }
+    }
+    edited.push("resumed", .Bool(true))
+    edited.push("_side_ran", .Bool(side || yes(attempt, "_side_ran")))
+    edited.push("after", .Str(filled(text(attempt, "after"), cursor)))
+    let a = edited.finish()
+    let previous = db.cursor("context:$thread", .None)? ?? ""
+    let tokens = std.num.parse_u64(previous) ?? 0
+    let threshold = child(child(a, "config"), "compact_at").as_u64() ?? 250000
+    let held = Held {
+        standing: db.repo_rules("standing:$thread", .None)? ?? "",
+        task: db.repo_rules("standing-task:$thread", .None)? ?? "",
+        pipeline: db.repo_rules("pipeline:$thread", .None)? ?? "",
+        stage: db.repo_rules("stage:$thread", .None)? ?? "",
+        room: !interrupted && !side && space(tokens, prompt(a).len(), threshold),
+        interruption: interrupted,
+    }
+    render(a, held)
+}
+
+pub fn remember(db: runner.storage.Db, a: std.json.Value, thread: str, tokens: u64, reset: bool)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    let msg = text(child(a, "message"), "id")
+    if !msg.is_empty() { let _ = db.cursor(thread, .Some(msg))? }
+    let _ = db.cursor("context:$thread", .Some("$tokens"))?
+    let _ = db.cursor("interrupted:$thread", .Some(""))?
+    let _ = db.cursor("side:$thread", .Some(""))?
+    let current = if reset { Held {} } else { snapshot(a) }
+    let _ = db.repo_rules("standing:$thread", .Some(current.standing))?
+    let _ = db.repo_rules("standing-task:$thread", .Some(current.task))?
+    let _ = db.repo_rules("pipeline:$thread", .Some(current.pipeline))?
+    let _ = db.repo_rules("stage:$thread", .Some(current.stage))?
+}

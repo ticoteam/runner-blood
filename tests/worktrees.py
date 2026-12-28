@@ -125,8 +125,105 @@ def safety(root):
     invoke(root, "sync", refused=True)
 
 
+def repositories(root):
+    original = invoke(root, "sync")
+    base = root / "repos/fixture__project"
+    mirror = root / "mirrors/fixture__project.git"
+    assert git(mirror, "rev-parse", "HEAD") == original["head"]
+    assert git(mirror, "rev-parse", "--is-bare-repository") == "true"
+    assert not git(mirror, "remote")
+    invoke(root, "add")
+    (base / "new.txt").write_text("synthetic change")
+    report = invoke(root, "report")
+    assert report["worktrees"] == 2 and report["dirty"]
+    assert json.loads((root / "repositories.json").read_text())[NAME] == report
+    git(mirror, "branch", "local-only")
+    invoke(root, "sync", refused=True)
+    assert git(mirror, "rev-parse", "local-only") == original["head"]
+    assert (base / "new.txt").read_text() == "synthetic change"
+
+
+def preserve_metadata(root):
+    invoke(root, "sync")
+    mirror = root / "mirrors/fixture__project.git"
+    original = (mirror / "config").read_text()
+    (mirror / "config").write_text("[broken\n")
+    invoke(root, "sync", refused=True)
+    assert (mirror / "config").read_text() == "[broken\n"
+    (mirror / "config").write_text(original)
+    lock = mirror / "refs/heads/main.lock"
+    lock.write_text("held")
+    invoke(root, "sync", refused=True)
+    assert lock.read_text() == "held"
+    lock.unlink()
+    base = root / "repos/fixture__project/.git"
+    managed = base / "tico-managed"
+    managed.unlink()
+    managed.symlink_to("config")
+    invoke(root, "sync", refused=True)
+
+
+def request(root, **options):
+    (root / ".repository-request.json").write_text(json.dumps(options))
+
+
+def freshness(root):
+    first = invoke(root, "sync")["head"]
+    base = root / "repos/fixture__project"
+    assert invoke(root, "fetch")["mode"] == "foreground"
+    request(root, now_ms=14999)
+    assert invoke(root, "fetch")["mode"] == "fresh"
+    assert invoke(root, "fetch", "other")["mode"] == "foreground"
+    (base / "fixture.txt").write_text("synthetic next revision")
+    git(base, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-am", "Change")
+    second = invoke(root, "sync")["head"]
+    assert first != second
+    assert git(root / "mirrors/fixture__project.git", "rev-parse", "HEAD") == second
+    request(root, now_ms=15500, chat=True)
+    chat = invoke(root, "fetch", "chat")
+    assert chat["mode"] == "background" and chat["state"]["tracked"] == first
+    assert git(base, "rev-parse", "refs/tico/fetched/origin/main") == second
+    assert git(base, "rev-parse", "refs/remotes/origin/main") == first
+    assert not (base / ".git/FETCH_HEAD").exists()
+    assert invoke(root, "fetch", "chat2")["state"]["tracked"] == second
+    request(root, now_ms=16000, hint=True, chat=True)
+    assert invoke(root, "fetch", "chat2")["mode"] == "foreground"
+    request(root, now_ms=17000, pushed=True)
+    assert invoke(root, "fetch", "push")["mode"] == "pushed"
+    request(root, now_ms=18000)
+    assert invoke(root, "fetch", "push")["mode"] == "fresh"
+    request(root, now_ms=317000, chat=True)
+    assert invoke(root, "fetch", "later")["mode"] == "foreground"
+
+
+def watcher(root):
+    invoke(root, "sync")
+    program = root / "repos/fixture__project/watcher-task-1.txt"
+    lines = ["synthetic-private", "tico-event invalid", 'tico-event {"op":"invalid","key":"bad"}']
+    lines += ["tico-event " + json.dumps(dict(op="task", key=str(i), incident=i == 1,
+                                               unknown=True, title="synthetic-private")) for i in range(51)]
+    program.write_text("\n".join(lines))
+    request(root, accepted=False)
+    first = invoke(root, "watch")
+    assert len(first["events"]) == 50 and first["counter"] == 0
+    assert "invalid" in first["log"] and '"50"' in first["log"]
+    assert "synthetic-private" not in json.dumps(first)
+    assert "incident" not in first["events"][0] and first["events"][1]["incident"]
+    assert "unknown" not in first["events"][1]
+    request(root, now_ms=59999)
+    assert invoke(root, "watch")["state"] == "waiting"
+    request(root, now_ms=60000)
+    assert invoke(root, "watch")["counter"] == 1
+    request(root, now_ms=120000, every=59)
+    invoke(root, "watch", refused=True)
+    request(root, now_ms=120000, timeout=1, fixture_timeout=True)
+    invoke(root, "watch", refused=True)
+    request(root, now_ms=120000)
+    assert invoke(root, "watch")["counter"] == 2
+
+
 if __name__ == "__main__":
-    for test in (add_and_restore, attach_and_groups, recovery, safety):
+    for test in (add_and_restore, attach_and_groups, recovery, safety, repositories, preserve_metadata, freshness, watcher):
         with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as tmp:
             workspace = Path(tmp)
             (workspace / ".synthetic").touch()

@@ -59,3 +59,26 @@ priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: 
     apply_batch(db, mut t, batch)?
     true
 }
+
+priv fn remember_context(db: runner.storage.Db, t: Turn)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    let thread = t.provider.session_id.clone()
+    if thread.is_empty() || !t.provider.confirmed || t.lease.lost { return }
+    if t.outcome == "interrupted" {
+        let _ = db.cursor("interrupted:$thread", .Some("1"))?
+        return
+    }
+    if t.outcome != "completed" { return }
+    let side = t.conversation.contains("#side:")
+    if side {
+        let parts = t.conversation.split("#side:")
+        let primary = empty_or(runner.catalog.resolve(field(t.attempt, "config")), harness(t.attempt))
+        if db.session(t.bot, parts[0], primary)? is .Some(previous) {
+            let _ = db.cursor("side:$previous", .Some("1"))?
+        }
+    }
+    let command = string(field(t.attempt, "message"), "body")
+    let reset = side || t.provider.compacted || t.provider.compacting || command.starts_with("/review") ||
+        command.starts_with("/goal") || field(t.attempt, "make_page").is_object()
+    runner.catalog.remember(db, t.attempt, thread, t.provider.context_tokens, reset)?
+}

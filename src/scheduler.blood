@@ -69,6 +69,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, m
         if t.provider.confirmed && !t.provider.session_id.is_empty() {
             db.save_session(t.bot, t.conversation, t.provider.harness, t.provider.session_id)?
         }
+        remember_context(db, t)?
         let text = std.json.encode(empty_or(t.text, t.deltas))
         let input_count = t.spent_in + t.provider.state.usage.input
         let output_count = t.spent_out + t.provider.state.usage.output
@@ -94,7 +95,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     needs { Local, JobProcess, std.sys.Fs, std.sys.Clock, runner.storage.SQLite } fails { runner.storage.Error } {
     let db = runner.storage.open("runner.sqlite")?
     defer runner.storage.Db.close(move db)
-    let _ = maintenance_tick(db, port, config, "drain")?
+    let _ = try maintenance_tick(db, port, config, "drain")
     while !recover(db, port)? {
         if Local.stopping() != 0 { return 1 }
         std.sys.Clock.sleep(std.time.millis(1000))
@@ -102,6 +103,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let jobs = JobPool {}
     defer jobs_shutdown(mut jobs)
     let job_poll_at: u64 = 0
+    let feed = Feed {}
+    defer disconnect(mut feed)
     let pool = Pool {}
     defer close_pool(mut pool)
     let active: Vec<Turn> = []
@@ -117,10 +120,26 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let body = ""
     let idle_since = now_us()
     let idle_ms = std.num.min<u64>(number(config, "idle_exit_ms", 0), 86400000)
+    let idle_claims: u64 = 0
     let mutating = true
     loop {
         let at = now_us()
         if Local.stopping() != 0 && stop_at == 0 { stop_at = at + 30000000 }
+        if stop_at == 0 {
+            stream_tick(mut feed, port, at / 1000, mut scratch)
+            if feed.wake.contains("claim") { claim_at = 0 }
+            if feed.wake.contains("importers") { job_poll_at = 0 }
+            for kind in feed.wake {
+                if kind != "claim" && kind != "importers" { beat_at = 0 }
+            }
+            for t in mut active {
+                if feed.wake_all || feed.bots.contains(t.bot) { t.poll_ms = 0 }
+            }
+            feed.wake.clear()
+            feed.bots.clear()
+            feed.voice.clear()
+            feed.wake_all = false
+        }
         if at >= job_poll_at {
             jobs_tick(mut jobs, port, .Null, at / 1000, stop_at != 0)
             job_poll_at = at + 250000
@@ -135,7 +154,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         if at >= beat_at && stop_at == 0 {
             let assignments = get(port, "runners/assignments")
             if success(assignments) {
-                let _ = maintenance_tick(db, port, config, "all")?
+                let _ = try maintenance_tick(db, port, config, "all")
                 let running = jobs_running(jobs)
                 let ready = runner.catalog.readiness(assignments.body).encode()
                 let beat = "{\"version\":\"0.5.4\",\"platform\":\"linux\",\"capacity\":$capacity,\"readiness\":$ready,\"compute_running\":$running}"
@@ -154,7 +173,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     mutating = false
                 }
             }
-            beat_at = at + (if mutating { 1000000 } else { 10000000 })
+            beat_at = at + (if mutating { 1000000 } else if feed.live { 60000000 } else { 10000000 })
         }
         let worked = false
         if stop_at == 0 && !mutating && active.len() < limit && at >= claim_at {
@@ -167,12 +186,14 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             let reply = request(port, "jobs/claim", body, key)
             if !retryable(reply) { key = "" }
             let attempt = field(reply.body, "attempt")
-            claim_at = at + 250000
+            idle_claims = std.num.min<u64>(idle_claims + 1, 3)
+            claim_at = at + (if feed.live && success(reply) { 300000000 } else if idle_claims == 1 { 500000 } else if idle_claims == 2 { 1000000 } else { 2000000 })
             if success(reply) && attempt.is_object() {
                 let id = string(attempt, "id")
                 let duplicate = false
                 for t in active { if t.id == id { duplicate = true } }
                 if !duplicate {
+                    idle_claims = 0
                     active.push(launch(db, port, mut pool, attempt)?)
                     claim_at = 0
                     worked = true
