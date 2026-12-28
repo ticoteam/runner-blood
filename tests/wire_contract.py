@@ -176,6 +176,9 @@ class Turn:
         if self.case != "renew" or not first:
             self.work.set()
         out.write(json.dumps(work).encode() + b"\n\n")
+        if self.case == "renew" and first:
+            # This malformed payload must not advance the reconnect cursor.
+            out.write(b'event: runner\nid: 999\ndata: {"seq":\n\n')
         out.flush()
         if self.work.is_set():
             self.hub.release.wait(25)
@@ -269,6 +272,7 @@ class API(BaseHTTPRequestHandler):
         if self.command == "POST":
             require(key and key.strip(), "missing idempotency key")
             require(self.headers.get_content_type() == "application/json", "request media type")
+        raw = self.rfile.read(size)
         if path.path in turn.routes:
             op = turn.routes[path.path]
             require(self.command == turn.contract.routes[op]["method"], op + " method")
@@ -281,7 +285,7 @@ class API(BaseHTTPRequestHandler):
                 turn.stream(path.query, self.wfile)
                 return
             require(not path.query, op + " query")
-            data = decode(self.rfile.read(size))
+            data = decode(raw)
             turn.contract.check(op, "request", data)
             status, body = turn.respond(op, data, key)
             turn.contract.check(op, "answer", body, status)

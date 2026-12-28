@@ -2,16 +2,62 @@
 
 import json
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 
 from integration import fixture, run
 from worktrees import NAME, git, invoke
 
 
+def cache_probe(root):
+    # The child host sets HOME to its working directory. Observe the system
+    # Python's behavior in a separate empty fixture, outside all Git trees.
+    for mode in ([], ["-B"]):
+        scratch = root / ("python-no-bytecode" if mode else "python-default")
+        scratch.mkdir()
+        result = subprocess.run(
+            ["/usr/bin/python3", *mode, "-c", "import json, os, subprocess, sys, time"],
+            cwd=scratch, env={"HOME": ".", "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+            capture_output=True, timeout=10,
+        )
+        assert result.returncode == 0, ("python probe", result.returncode)
+        print("burst cache probe", {"bytecode_disabled": bool(mode), "created_files": any(scratch.iterdir()),
+                                    "python_cache": (scratch / "Library/Caches/com.apple.python").exists()},
+              flush=True)
+
+
+def publication_report(root, main, mirror, original):
+    # Emit only fixed stage labels and booleans. Neither child output nor
+    # Git paths, contents, configuration, or object IDs belong in the log.
+    stage = root / "provider-stage"
+    value = stage.read_text() if stage.is_file() else "not_started"
+    result = {"provider": value if value in ("not_started", "edit", "commit", "git_error",
+                                            "git_timeout", "committed") else "unknown",
+              "launches": (main / "launches").exists(),
+              "python_cache": (main / "Library/Caches/com.apple.python").exists(),
+              "index_locked": (main / ".git/index.lock").exists()}
+    try:
+        state = git(main, "status", "--porcelain", "--untracked-files=normal").splitlines()
+        local = git(main, "rev-parse", "HEAD")
+        remote = git(mirror, "rev-parse", "HEAD")
+        result.update(local_changed=local != original, mirror_changed=remote != original,
+                      equal_heads=local == remote, clean=not state,
+                      fixture_changed=any(line.endswith(" fixture.txt") for line in state),
+                      untracked=any(line.startswith("??") for line in state),
+                      library_untracked="?? Library/" in state,
+                      counter_untracked="?? launches" in state)
+    except (OSError, subprocess.SubprocessError):
+        result["inspection_failed"] = True
+    return result
+
+
 def burst_turns():
     # The first two turns contend for one main checkout. The provider's
     # launch counter is ignored by Git so clean work remains publishable.
     with fixture(["publish", "edit", "local", "mismatch", "changed", "missing", "unassigned", "invalid"]) as hub:
+        if sys.platform == "darwin":
+            cache_probe(hub.root)
         normal = hub.handle
         published = invoke(hub.root, "sync")["head"]
         main = hub.root / "repos/fixture__project"
@@ -27,17 +73,36 @@ def burst_turns():
         (main / ".git/info").mkdir(exist_ok=True)
         (main / ".git/info/exclude").write_text("launches\n")
         provider = hub.root / "fake-provider"
-        provider.write_text(provider.read_text().replace('    if text == "wait":', '''
+        script = provider.read_text()
+        assert script.startswith("#!/usr/bin/python3\n") and script.count('    if text == "wait":') == 1
+        script = script.replace("#!/usr/bin/python3\n", "#!/usr/bin/python3 -B\n", 1)
+        provider.write_text(script.replace('    if text == "wait":', '''
     if text == "publish":
         import subprocess
+        def mark(stage):
+            with open(os.path.join(os.path.dirname(__file__), "provider-stage"), "w") as output:
+                output.write(stage)
+        mark("edit")
         with open("fixture.txt", "w") as note:
             note.write("published turn")
-        subprocess.run(["/usr/bin/git", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
-                        "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                        "commit", "-am", "completed"], capture_output=True, timeout=10, check=True,
-                       env={"PATH": "/usr/bin:/bin", "HOME": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
-                            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_ALLOW_PROTOCOL": "",
-                            "GIT_TERMINAL_PROMPT": "0"})
+        mark("commit")
+        try:
+            subprocess.run(["/usr/bin/git", "-c", "maintenance.auto=false", "-c", "gc.auto=0",
+                            "commit", "-am", "completed"], capture_output=True, timeout=10, check=True,
+                           env={"PATH": "/usr/bin:/bin", "HOME": "/dev/null", "LC_ALL": "C",
+                                "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+                                "GIT_ATTR_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_TERMINAL_PROMPT": "0",
+                                "GIT_NO_REPLACE_OBJECTS": "1", "GIT_OPTIONAL_LOCKS": "0",
+                                "GIT_AUTHOR_NAME": "Fixture", "GIT_COMMITTER_NAME": "Fixture",
+                                "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+                                "GIT_COMMITTER_EMAIL": "fixture@example.invalid"})
+        except subprocess.TimeoutExpired:
+            mark("git_timeout")
+            raise
+        except (OSError, subprocess.CalledProcessError):
+            mark("git_error")
+            raise
+        mark("committed")
     if text == "edit":
         with open("draft", "w") as note:
             note.write("unpublished turn")
@@ -78,6 +143,7 @@ def burst_turns():
         assert "burst_preparation" not in reports[0]["bot8"] and not reports[0]["bot8"]["configuration_valid"]
         assert set(hub.starts) == {"a1", "a2", "a5"}, (
             hub.claims, sorted(hub.starts),
+            publication_report(hub.root, main, mirror, published),
             {aid: (row["outcome"], row.get("burst_checkout")) for aid, row in hub.completions.items()})
         assert hub.completions["a1"]["outcome"] == "completed"
         assert "burst_checkout" not in hub.completions["a1"]

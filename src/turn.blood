@@ -1,6 +1,7 @@
 namespace runner
 
 priv struct Turn {
+    windows: Windows = Windows {}
     capture: Capture = Capture {}
     id: str
     port: u64 = 0
@@ -72,6 +73,7 @@ priv fn record_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: 
         let event = json(raw)
         let kind = string(event, "kind")
         if kind == "diagnostic" && record_diagnostic(db, t.id, event, [])? { continue }
+        if kind == "rate_limits" { remember_window(mut t, event); continue }
         if kind == "turn_failed" {
             t.outcome = "failed"
             t.text = string(event, "error")

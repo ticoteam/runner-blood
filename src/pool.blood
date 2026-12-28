@@ -32,7 +32,9 @@ priv fn close_pool(mut pool: Pool) needs { Local } {
 priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs { Local } {
     let settings = turn_settings(t)
     t.provider.resident = t.provider.harness == "claude-code" && !ephemeral(t.attempt) &&
-        !burst_turn(t.attempt) && string(meeting(t.attempt), "voice_call").is_empty()
+        !burst_turn(t.attempt) && string(meeting(t.attempt), "voice_call").is_empty() &&
+        !flag(t.attempt, "attempt_credential_required") && field(t.attempt, "paid_by").is_null() &&
+        !field(t.attempt, "model_exit").is_object()
     let parts: Vec<str> = [turn_checkout(t.attempt), settings.clone(), t.bot.clone(), t.conversation.clone(),
         t.provider.harness.clone(), t.provider.model.clone(), t.provider.effort.clone(), t.provider.skills.clone(),
         profile_identity(t.attempt), std.json.encode(t.provider.resident)]
