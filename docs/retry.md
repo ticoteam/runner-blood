@@ -31,8 +31,21 @@ out of the transport, persistence and unrelated clocks.
 | UTC start | 2026-12-28 12:32:13 |
 | Implementation ready for CI (UTC) | 2026-12-28 12:34:09 |
 | Active agent wall time before CI | 116 s, including source reading, edits and documentation |
-| Uncached input, cache reads, cache writes, output, billed cost | Unknown, no usage counters exposed to this agent |
-| First build, regression results, measured retry intervals | Pending hosted verification |
+| Through the full second 12:34:09 | 31,028 non-cache input, 4,455 output, 509,103 cache reads, 0 writes. Total 544,586, or 35,483 excluding reads |
+| Whole worker thread through 12:34:20.112 | 31,477 non-cache input, 4,736 output, 596,772 cache reads, 0 writes. Total 632,985, or 36,213 excluding reads |
+| Cost | Unknown |
+| First build and regression | [ba58562, run 52296157937](https://github.com/ticoteam/runner-blood/actions/runs/52296157937). Compilation and retry checks passed. A TLS negative fixture failed separately. |
+| Default interval | 1,006.296 ms |
+| Configured 125 ms | 192.525 ms after 503, 130.441 ms after invalid acknowledgement |
+
+The comparison coordinator reconstructed the usage totals. Use the whole
+thread for comparisons. The 116 seconds measure implementation through
+handoff, excluding review, waiting for CI and later integration work.
+The parent of the retry change is `f873723`, which has the same runner
+source as the frozen revision plus test harness corrections. The first
+hosted run had no other source changes. Each elapsed check observed every
+delta and identical keys for retries. These three observations do not
+estimate a latency distribution.
 
 ## Reproduce
 

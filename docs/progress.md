@@ -251,3 +251,23 @@ cases as offline inputs clarified how to exercise recorded protocol traffic.
 Keep independent synthetic peers, no account access and no transcript logs.
 The latest compiled held-login branch hit a missing type for a null expression.
 An explicit JSON type makes its intended fallback contract clear.
+
+## 12:27–12:42 UTC · Baseline B and first iteration
+
+| UTC | Revision and hosted run | Observation |
+|---|---|---|
+| 12:27–12:32 | [b266310](https://github.com/ticoteam/runner-blood/actions/runs/52295149163) and [e7fe32d](https://github.com/ticoteam/runner-blood/actions/runs/52295249095) | Ten public recordings matched ordered events, outgoing frames and echo mode. Five differed on stricter timing and control checks. The admission assertion overlooked the response style after a human message. |
+| 12:31 | [726408a](https://github.com/ticoteam/runner-blood/actions/runs/52295581817) | Froze the comparison before the fresh retry change. All 30 HTTP rounds passed. [Timing B](https://github.com/ticoteam/runner-blood/actions/runs/52295581944) stopped in cold admission on five workers. |
+| 12:35 | [f873723](https://github.com/ticoteam/runner-blood/actions/runs/52296133462) | Preserved Blood sources. Checked the attributed message block and moved TLS negotiation into request threads to avoid blocking a synchronous heartbeat behind the event stream. All ten replay contracts passed. [Timing B2](https://github.com/ticoteam/runner-blood/actions/runs/52296133440) reached the TLS negative test. A correctly rejected chain appeared as a server exception. |
+| 12:35 | [ba58562](https://github.com/ticoteam/runner-blood/actions/runs/52296157937) | [Retry exercise](retry.md) passed after 116 s of fresh agent development. The unrelated TLS fixture still failed. |
+| 12:36–12:38 | [9f27258](https://github.com/ticoteam/runner-blood/actions/runs/52296252118) and [fc3fcf0](https://github.com/ticoteam/runner-blood/actions/runs/52296389558) | Blood rejected is_empty on a JSON key buffer. A length check compiled and 105 unit tests passed. The new session accounting produced an extra token event in the pinned Claude compaction case. |
+| 12:38 | [2a0e180](https://github.com/ticoteam/runner-blood/actions/runs/52296674320) | Timing B3 checks out the exact f873723 pre-retry tree and replaces only the TLS test. It expects rejected chains and checks that HTTP is never dispatched. The earlier two attempts cost about seven elapsed minutes, mostly concurrent with implementation. |
+| 12:39 | [542e88a](https://github.com/ticoteam/runner-blood/actions/runs/52296857178) | [Review findings](parity-review.md) drove settlement, cursor, recovery, burst, CLI and expression-index upgrade regressions. [Platform matrix](https://github.com/ticoteam/runner-blood/actions/runs/52296857103) includes actual HTTP refusal followed by an accepted write with its answer lost. |
+
+The original three agents finished their first assignments between 12:18
+and 12:35. A fourth reviewed the tree for 174 seconds and a fifth handled
+the retry exercise. Reusing the reviewers and original agents for CLI,
+storage and burst coverage took about 216, 165 and 165 agent-seconds
+respectively. Those intervals overlap. At 12:40:55 the goal meter showed
+3,521,037 tokens and 5,222 seconds. This is a goal meter reading, separate
+from the coordinator's worker-level token reconciliation.

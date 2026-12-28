@@ -74,3 +74,44 @@ cannot be added. [Raw samples and resource data](evidence/scheduled/)
 | 10 | fixed | 15.438 / 1.336 / 112.493 | 73.998 / 56.618 / 123.650 | 73.745 / 56.257 / 123.166 | 75.350 / 56.928 / 166.626 | 100.907 / 1.948 / 131.923 | 107.805 / 58.920 / 163.131 | 107.555 / 58.793 / 127.404 | 119.651 / 59.265 / 178.769 |
 | 30 | adaptive | 19.707 / 15.509 / 110.268 | 67.760 / 50.374 / 160.763 | 67.192 / 49.911 / 78.633 | 87.316 / 63.312 / 171.613 | 4.864 / 4.101 / 12.897 | 33.456 / 30.886 / 67.243 | 33.248 / 30.615 / 67.020 | 37.539 / 33.543 / 68.959 |
 | 30 | fixed | 54.718 / 12.522 / 228.108 | 229.917 / 97.969 / 321.206 | 229.565 / 97.677 / 320.656 | 238.866 / 100.016 / 398.256 | 91.166 / 35.667 / 301.647 | 232.495 / 187.786 / 425.851 | 232.360 / 187.684 / 425.712 | 234.790 / 222.417 / 433.251 |
+
+## Frozen pre-retry series B
+
+[Run 52295581817](https://github.com/ticoteam/runner-blood/actions/runs/52295581817)
+at `726408a` passed all 30 rounds. The release binary occupied 3,404,128
+bytes. The six independent Ubuntu 24.04 x64 jobs used fresh databases.
+The same order and exact content assertions apply at rest and at the hub.
+[Raw round, build and resource measurements](evidence/httpB/) give the
+underlying counts, time, CPU, I/O, faults and context switches.
+
+| Turns | Policy | First wait | First emitted | First committed | First scheduled | Control wait | Control emitted | Control committed | Control scheduled |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | adaptive | 0.221 / 0.154 / 0.472 | 1.260 / 1.157 / 5.684 | 0.884 / 0.823 / 0.965 | 1.629 / 1.402 / 5.905 | 89.312 / 11.526 / 171.807 | 5.944 / 1.484 / 19.713 | 5.707 / 1.028 / 19.546 | 95.350 / 17.470 / 177.593 |
+| 1 | fixed | 0.215 / 0.055 / 0.431 | 47.009 / 46.856 / 47.299 | 46.496 / 46.179 / 46.667 | 47.275 / 47.064 / 47.514 | 0.548 / 0.468 / 0.646 | 51.531 / 50.112 / 52.844 | 51.274 / 49.893 / 52.556 | 51.611 / 50.758 / 52.992 |
+| 10 | adaptive | 0.536 / 0.435 / 0.555 | 1.094 / 1.084 / 1.418 | 0.941 / 0.813 / 1.177 | 1.541 / 1.502 / 1.971 | 0.542 / 0.527 / 0.563 | 4.922 / 1.757 / 5.101 | 4.855 / 1.653 / 5.035 | 5.368 / 2.278 / 5.528 |
+| 10 | fixed | 0.527 / 0.479 / 0.532 | 48.683 / 48.401 / 48.951 | 48.438 / 48.172 / 48.774 | 48.993 / 48.562 / 49.442 | 0.565 / 0.520 / 0.567 | 51.860 / 50.664 / 54.155 | 51.803 / 50.601 / 54.045 | 52.185 / 50.702 / 54.609 |
+| 30 | adaptive | 0.851 / 0.761 / 1.719 | 1.701 / 1.590 / 3.203 | 1.505 / 1.444 / 2.969 | 2.362 / 2.324 / 4.549 | 0.681 / 0.645 / 0.685 | 27.780 / 26.340 / 28.730 | 27.729 / 26.287 / 28.660 | 28.280 / 26.951 / 28.961 |
+| 30 | fixed | 19.677 / 8.462 / 69.816 | 103.830 / 89.192 / 431.688 | 103.562 / 88.968 / 431.326 | 112.653 / 89.694 / 438.367 | 99.411 / 8.391 / 121.818 | 207.591 / 101.845 / 234.812 | 207.456 / 101.690 / 234.560 | 214.452 / 102.399 / 362.613 |
+
+The table above shows round p95 in ms as median / minimum / maximum.
+The table below reports medians. Runner RSS includes the native adapters.
+The Python process runs the hub, verification and driver together. Its
+RSS is a separate high-water mark. Summing the peaks would not measure
+peak simultaneous memory.
+
+| Turns | Policy | Uploads / turn | Events / s | Wall s | Runner CPU s | Cores | RSS KiB | Driver CPU s | Driver RSS KiB |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | adaptive | 309.000 | 100.119 | 20.110 | 0.470 | 0.023 | 15656 | 0.248 | 27740 |
+| 1 | fixed | 380.000 | 99.869 | 20.160 | 0.550 | 0.027 | 15588 | 0.302 | 27828 |
+| 10 | adaptive | 50.600 | 998.078 | 20.170 | 1.020 | 0.051 | 17756 | 0.446 | 40948 |
+| 10 | fixed | 378.000 | 995.995 | 20.210 | 1.860 | 0.092 | 17920 | 1.560 | 41952 |
+| 30 | adaptive | 43.567 | 2973.542 | 20.320 | 2.450 | 0.121 | 19000 | 1.083 | 63136 |
+| 30 | fixed | 169.967 | 2964.450 | 20.390 | 4.560 | 0.224 | 20328 | 2.783 | 65084 |
+
+At 30 turns the scheduled first-text median fell from 87.316 ms in the
+earlier series to 2.362 ms here. The observed time waiting to enter the
+loop also fell. At one turn, adaptive control arrival took 95.350 ms
+from schedule despite 5.944 ms from emission. The emitters share one
+loop with SQLite and libcurl, unlike the reference's separate emitter.
+Worker and storage variability preclude attributing these changes to a
+specific revision. Both series are retained.
