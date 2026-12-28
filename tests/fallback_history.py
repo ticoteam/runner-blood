@@ -46,11 +46,14 @@ def codex(frame):
         return
     if method == "thread/start":
         send(id=frame["id"], result=dict(thread=dict(id="th-1")))
+    elif method == "thread/resume":
+        assert frame["params"]["threadId"] == "th-1"
+        send(id=frame["id"], result=dict(thread=dict(id="th-1")))
     elif method == "turn/start":
-        turn = dict(id="turn-1")
+        turn = dict(id=f"turn-{os.getpid()}")
         send(id=frame["id"], result=dict(turn=turn))
         send(method="turn/started", params=dict(threadId="th-1", turn=turn))
-        send(method="item/completed", params=dict(threadId="th-1", turnId="turn-1", item=dict(
+        send(method="item/completed", params=dict(threadId="th-1", turnId=turn["id"], item=dict(
             type="agentMessage", id="reply", phase="final_answer", text="from codex")))
         send(method="turn/completed", params=dict(threadId="th-1", turn=dict(turn, status="completed")))
     else:
@@ -111,7 +114,7 @@ class Hub(ThreadingHTTPServer):
                 claimed, self.claimed = self.claimed, True
             return 200, dict(attempt=None if claimed else self.attempt)
         root, aid, action = path.split("/", 2)
-        assert root == "attempts" and aid == "a1", path
+        assert root == "attempts" and aid == self.attempt["id"], path
         if action == "skills":
             return 404, {}
         if action == "events":
@@ -125,33 +128,50 @@ class Hub(ThreadingHTTPServer):
         return 200, {}
 
 
-def drive(**fields):
-    """Run one leased turn whose Pi primary is spent. Return the fallback prompt and all output."""
-    attempt = dict(id="a1", lease_seconds=60, config=dict(
-        runtime="pi", harness="pi", model="kimi-main",
-        fallback=dict(runtime="codex", harness="codex", model="gpt-test")), **fields)
+def run_turns(*turns, held=False):
+    """Restart the runner over one synthetic database between successive claims."""
+    config = dict(runtime="pi", harness="pi", model="kimi-main",
+                  fallback=dict(runtime="codex", harness="codex", model="gpt-test"))
+    attempts = [dict(fields, id=f"a{n}", lease_seconds=60, config=dict(config))
+                for n, fields in enumerate(turns, 1)]
+    if held:
+        attempts[-1]["config"]["primary_held"] = "usage"
+    recorded = []
     with tempfile.TemporaryDirectory(prefix="blood-runner-history-", dir="/tmp") as scratch:
         root = Path(scratch)
         (root / ".synthetic").touch()
         (root / "fake-provider").write_text(PEER)
         (root / "fake-provider").chmod(0o700)
-        with Hub(attempt) as hub:
+        with Hub(attempts[0]) as hub:
             thread = threading.Thread(target=hub.serve_forever, kwargs=dict(poll_interval=0.05))
             thread.start()
             try:
                 (root / "runner.json").write_text(json.dumps(dict(
                     url=f"http://127.0.0.1:{hub.server_port}", runner_id="test", token="synthetic",
                     fixture_supervised=True, turns_at_once=1, idle_exit_ms=400)))
-                subprocess.run([RUNNER, "run"], cwd=root, env=dict(HOME=scratch, PATH="/usr/bin:/bin"),
-                               check=True, timeout=35)
+                for attempt in attempts:
+                    with hub.lock:
+                        hub.attempt, hub.claimed = attempt, False
+                    subprocess.run([RUNNER, "run"], cwd=root, env=dict(HOME=scratch, PATH="/usr/bin:/bin"),
+                                   check=True, timeout=35)
+                    log = root / "history-frames"
+                    recorded.append([json.loads(line) for line in log.read_text().splitlines()])
+                    log.unlink()
             finally:
                 hub.shutdown()
                 thread.join()
             assert not hub.errors, hub.errors
-            result = hub.completions["a1"]
-            assert (result["outcome"], result["text"], result["fallback"]) == ("completed", "from codex", "codex"), result
+            for attempt in attempts:
+                result = hub.completions[attempt["id"]]
+                assert (result["outcome"], result["text"], result["fallback"]) == (
+                    "completed", "from codex", "codex"), result
+                assert bool(result.get("primary_held")) == bool(attempt["config"].get("primary_held"))
             output = json.dumps([hub.events, hub.completions])
-        frames = [json.loads(line) for line in (root / "history-frames").read_text().splitlines()]
+    return recorded, output
+
+
+def drive(**fields):
+    (frames,), output = run_turns(fields)
     primary, = [frame["message"] for host, frame in frames if host == "pi" and frame["type"] == "prompt"]
     if fields["conversation"].get("root_id"):
         assert "first turn on a new session" in primary and ids(primary) == ["m1"]
@@ -259,6 +279,41 @@ def live_private_room():
     assert "Synthetic private" not in crossed
 
 
+def live_resumed_cursors():
+    rows = [
+        row("m1", ANA, "Read by the first fallback"),
+        row("m2", ANA, "First fallback question"),
+        row("m3", OPS, "Primary reply the fallback missed", refs=dict(run="earlier"), same_session=True),
+        row("m4", BO, "Newer than both cursors"),
+        row("m5", ANA, "What is next?"),
+    ]
+    for held in (False, True):
+        # A held primary chooses its side thread before launch. A Pi limit switches after launch.
+        recorded, _ = run_turns(base(history=rows[:2], message=rows[1]),
+                                base(history=rows, message=rows[-1], after="m3"), held=held)
+        opened, prompts = [], []
+        for frames in recorded:
+            calls = [frame for host, frame in frames if host == "codex"]
+            opened.append([(call["method"], call["params"].get("threadId")) for call in calls
+                           if call["method"] in ("thread/start", "thread/resume")])
+            turn, = [call["params"] for call in calls if call["method"] == "turn/start"]
+            assert turn["threadId"] == "th-1"
+            prompts.append(turn["input"][0]["text"])
+        assert opened == [[("thread/start", None)], [("thread/resume", "th-1")]], opened
+        assert any(host == "pi" for host, _ in recorded[1]) != held
+        first, second = prompts
+        assert ids(first) == ["m1"] and "fresh fallback thread" in first
+        assert first.count("First fallback question") == 1
+        assert replayed(second) == [
+            "[Historical message m3 from bot:ops (you) at t3]",
+            "  Primary reply the fallback missed",
+            "[Historical message m4 from human:bo@acme.test at t4]",
+            "  Newer than both cursors",
+        ], replayed(second)
+        assert "fresh fallback thread" not in second and second.count("What is next?") == 1
+        assert "Read by the first fallback" not in second and "First fallback question" not in second
+
+
 def first_turn():
     # fallback.rs:1267. The same rows seed a session's first turn.
     fields = base(history=LIMITED, message=LIMITED[-1])
@@ -338,7 +393,8 @@ def budget():
 
 if __name__ == "__main__":
     failed = []
-    for case in (live_fallback_replay, live_audience_limits, live_private_room, first_turn, audience_marks,
+    for case in (live_fallback_replay, live_audience_limits, live_private_room, live_resumed_cursors,
+                 first_turn, audience_marks,
                  moved_rows, private_rooms, side_sessions, budget):
         try:
             case()
