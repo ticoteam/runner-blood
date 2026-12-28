@@ -1,0 +1,226 @@
+namespace runner
+
+// A listing yields synthetic view records. No display name or session identifier
+// becomes a network target, a file name or an input event.
+priv struct ScreenOwner {
+    display: str
+    bot: str
+    attempt: str
+}
+
+@derive(std.Json)
+priv struct ScreenView {
+    session_id: str
+    display: str
+    attempt: str
+    until_ms: u64
+}
+
+priv struct ScreenHost {
+    enabled: bool = false
+    observe: bool = false
+    up: bool = false
+    pending: bool = false
+    listing: Flight = Flight {}
+    owners: Vec<ScreenOwner> = []
+    views: Vec<ScreenView> = []
+    polled_at: u64 = 0
+    listings: u64 = 0
+    rejected: u64 = 0
+    opened: u64 = 0
+    expired: u64 = 0
+    closed: u64 = 0
+}
+
+priv fn screen_host(config: std.json.Value) -> ScreenHost {
+    let opts = field(config, "synthetic")
+    ScreenHost { enabled: flag(opts, "screen_sessions"), observe: flag(opts, "observe_bridge") }
+}
+
+priv fn screen_readiness(b: Bridge, ready: std.json.Value) -> std.json.Value {
+    let data = json(runner.services.screen_report(b.services))
+    if !data.is_object() { return ready.clone() }
+    command_row(ready, "screen", data)
+}
+
+priv fn screen_delay(feed: Feed, now: u64) -> u64 {
+    if feed.live && job_elapsed(now, feed.heard) < 55000 { return 20000 }
+    10000
+}
+
+// A reservation alone is insufficient. Bind an offer to one running provider
+// and keep the original attempt identity across the asynchronous listing.
+priv fn screen_owners(report: std.json.Value, active: Vec<Turn>, now: u64) -> Vec<ScreenOwner> {
+    let out: Vec<ScreenOwner> = []
+    if !flag(report, "available") { return out }
+    out.push(ScreenOwner { display: "main", bot: "", attempt: "" })
+    let displays = rows(field(report, "displays"))
+    for row in displays {
+        let bot = string(row, "bot")
+        let display = string(row, "display")
+        let id = ""
+        let count: u64 = 0
+        for t in active {
+            if t.bot != bot || !flag(t.attempt, "fixture_turn_display") || !t.prepared { continue }
+            count += 1
+            if t.done || !t.outcome.is_empty() || t.child.is_none() || now >= t.lease.deadline_ms { continue }
+            id = t.id.clone()
+        }
+        if count == 1 && !id.is_empty() { out.push(ScreenOwner { display, bot, attempt: id }) }
+    }
+    out
+}
+
+priv fn screen_held(owners: Vec<ScreenOwner>, display: str, attempt: str) -> bool {
+    for o in owners { if o.display == display && o.attempt == attempt { return true } }
+    false
+}
+
+priv fn screen_prune(mut h: ScreenHost, owners: Vec<ScreenOwner>, now: u64) {
+    let i: u64 = 0
+    while i < h.views.len() {
+        if now >= h.views[i].until_ms { h.expired += 1 }
+        else if !screen_held(owners, h.views[i].display, h.views[i].attempt) { h.closed += 1 }
+        else { i += 1; continue }
+        let _ = h.views.try_remove(i)
+    }
+}
+
+// expires_in is an optional synthetic lifetime in seconds. A slow listing
+// spends that budget too. Every view has the same 61-minute backstop.
+priv fn screen_until(row: std.json.Value, began: u64) -> u64 {
+    let ttl = field(row, "expires_in")
+    if ttl is .Null { return began + 3660000 }
+    let .Some(seconds) = ttl.as_f64() else { return began }
+    if seconds <= 0.0 { return began }
+    if seconds >= 3660.0 { return began + 3660000 }
+    began + (seconds * 1000.0).to_u64()
+}
+
+priv fn screen_offer(mut h: ScreenHost, row: std.json.Value, owners: Vec<ScreenOwner>, now: u64) {
+    if h.views.len() >= 16 || flag(row, "control") { return }
+    let id = string(row, "session_id")
+    if !identifier(id) || id.contains(".") { return }
+    for v in h.views { if v.session_id == id { return } }
+    let until = screen_until(row, h.listing.started)
+    if until <= now { return }
+    let target = field(row, "display")
+    let display = if target is .Null { "main" } else { string(row, "display").trim() }
+    if !(target is .Null) && !display.starts_with(":") { return }
+    let bot = field(row, "bot")
+    for o in h.owners {
+        if o.display != display || !screen_held(owners, display, o.attempt) { continue }
+        if !(bot is .Null) && !(bot == .Str(o.bot.clone())) { continue }
+        h.views.push(ScreenView { session_id: id, display, attempt: o.attempt.clone(), until_ms: until })
+        h.opened += 1
+        return
+    }
+}
+
+priv fn screen_accept(mut h: ScreenHost, reply: Reply, owners: Vec<ScreenOwner>, now: u64) {
+    let sessions = field(reply.body, "sessions")
+    if !success(reply) || !sessions.is_array() || sessions.len() > 64 { h.rejected += 1; return }
+    if sessions is .List(items) {
+        for i in 0..items.len() { screen_offer(mut h, items[i], owners, now) }
+    }
+}
+
+priv fn screen_observe(h: ScreenHost) needs { std.sys.Fs } {
+    if !h.observe { return }
+    let views = std.json.encode(h.views)
+    let listings = h.listings
+    let rejected = h.rejected
+    let opened = h.opened
+    let expired = h.expired
+    let closed = h.closed
+    let state = "{\"views\":$views,\"listings\":$listings,\"rejected\":$rejected,\"opened\":$opened,\"expired\":$expired,\"closed\":$closed}"
+    let _ = try std.sys.Fs.write_durable("screen.json", state, .Stable)
+}
+
+priv fn screen_tick(mut h: ScreenHost, b: Bridge, feed: Feed, active: Vec<Turn>, now: u64,
+                    mut scratch: std.bytes.Bytes) needs { Local, std.sys.Fs } {
+    if !h.enabled { return }
+    let report = json(runner.services.screen_report(b.services))
+    if b.closing || !flag(report, "available") {
+        if h.up {
+            h.up = false
+            h.pending = false
+            abandon(mut h.listing)
+            h.owners.clear()
+            screen_prune(mut h, [], now)
+            screen_observe(h)
+        }
+        return
+    }
+    if !h.up || feed.screen_wake { h.pending = true }
+    h.up = true
+    let owners = screen_owners(report, active, now)
+    let before = h.views.len()
+    screen_prune(mut h, owners, now)
+    if before != h.views.len() { screen_observe(h) }
+    if h.listing.handle.is_none() {
+        let elapsed = job_elapsed(now, h.polled_at)
+        if !h.pending && elapsed < screen_delay(feed, now) { return }
+        if h.listings > 0 && elapsed < 100 { return }
+        h.pending = false
+        h.polled_at = now
+        h.owners = owners.clone()
+        h.listing.started = now
+        h.listing.handle = Local.submit(b.port, "runners/me/screen/sessions", "", "")
+    }
+    let result = Reply {}
+    if h.listing.handle is .Some(handle) {
+        if job_elapsed(now, h.listing.started) < 3000 {
+            let packed = Local.progress(handle, mut scratch.slice_mut(0, 65536))
+            if packed == std.u64.MAX { return }
+            result = decode_reply(packed, scratch)
+        }
+        abandon(mut h.listing)
+    }
+    h.listings += 1
+    screen_accept(mut h, result, owners, now)
+    h.owners.clear()
+    screen_observe(h)
+}
+
+test "only screen hints wake the listing without a heartbeat and quiet streams use ten seconds" {
+    let f = Feed { live: true, heard: 5, event: "runner", data: r#"{"kind":"screen_open"}"# }
+    dispatch_hint(mut f)
+    assert f.screen_wake && f.wake.is_empty()
+    assert screen_delay(f, 55004) == 20000
+    assert screen_delay(f, 55005) == 10000
+    f.live = false
+    assert screen_delay(f, 20) == 10000
+    f.screen_wake = false
+    f.data = r#"{"kind":"capacity"}"#
+    dispatch_hint(mut f)
+    assert !f.screen_wake && f.wake.contains("heartbeat")
+    for name in ["ready", "reset"] {
+        f.event = name.clone()
+        f.data = "{}"
+        dispatch_hint(mut f)
+        assert f.screen_wake
+        f.screen_wake = false
+    }
+}
+
+test "a reused display cannot inherit a slow view and a listing has bounded admission" {
+    let old = ScreenOwner { display: ":121", bot: "fixture", attempt: "a1" }
+    let fresh = ScreenOwner { display: ":121", bot: "fixture", attempt: "a2" }
+    let h = ScreenHost { owners: [old.clone()] }
+    let item = json(r#"{"session_id":"test","display":":121"}"#)
+    screen_offer(mut h, item, [fresh.clone()], 10)
+    assert h.views.is_empty()
+    let owners = [old.clone()]
+    screen_offer(mut h, item, owners, 10)
+    assert h.views.len() == 1 && h.views[0].until_ms == 3660000
+    screen_prune(mut h, [fresh], 11)
+    assert h.views.is_empty() && h.closed == 1
+    for i in 0..64 {
+        let row = command_row(item, "session_id", .Str("view-$i"))
+        screen_offer(mut h, row, owners, 12)
+    }
+    assert h.views.len() == 16 && h.opened == 17
+    screen_prune(mut h, owners, 3660000)
+    assert h.expired == 16 && h.views.is_empty()
+}

@@ -18,6 +18,7 @@ priv struct Feed {
     bots: Vec<str> = []
     pushed_bots: Vec<str> = []
     wake_all: bool = false
+    screen_wake: bool = false
     voice: Vec<str> = []
 }
 
@@ -50,6 +51,7 @@ priv fn dispatch_hint(mut f: Feed) {
     let v = json(f.data)
     if !v.is_object() { return }
     if f.event == "ready" {
+        f.screen_wake = true
         let release = string(v, "release")
         let seq = number(v, "seq", 0)
         let after = number(v, "after", std.u64.MAX)
@@ -60,6 +62,7 @@ priv fn dispatch_hint(mut f: Feed) {
         f.release = release
         f.live = true
     } else if f.event == "reset" {
+        f.screen_wake = true
         hint(mut f, "all")
     } else if f.event == "runner" {
         let kind = string(v, "kind")
@@ -83,7 +86,7 @@ priv fn dispatch_hint(mut f: Feed) {
                 }
             }
         }
-        if kind == "screen_open" { f.wake.push(kind) }
+        if kind == "screen_open" { f.screen_wake = true }
     }
     let cursor: Option<u64> = try std.num.parse_u64(f.last_id)
     if cursor is .Some(n) { f.cursor = "$n" }
@@ -113,6 +116,7 @@ priv fn disconnect(mut f: Feed) needs { Local } {
     f.event = ""
     f.data = ""
     f.last_id = ""
+    if f.live { f.screen_wake = true }
     f.live = false
 }
 
