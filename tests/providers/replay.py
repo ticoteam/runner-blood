@@ -249,6 +249,95 @@ check("antigravity", [
               "code": "api_error_429", "retryable": True, "capacity": False}, idle]])
 
 
+# The delayed settlement belongs to an earlier prompt. The extension dialog
+# has to be answered on this process before the summary arrives.
+check("pi", [
+    spawn, outgoing(type="compact", id="1"),
+    inbound(type="response", id="1", success=True, command="compact", data={"disposition": "handled"}),
+    inbound(type="agent_settled"), inbound(type="extension_ui_request", method="editor", id="dialog"),
+    outgoing(type="extension_ui_response", id="dialog", cancelled=True),
+    inbound(type="compaction_end", reason="manual", result={
+        "summary": "hidden", "estimatedTokensAfter": 14, "usage": {"input": 5, "output": 1},
+    }), end,
+], [[active, {"kind": "tokens", "input": 5, "output": 1, "total": 6, "usage": {
+    "input": 5, "cached": 0, "cache_write": 0, "output": 1, "requests": [[5, 0, 1]],
+}}, done, idle]], prompts=("/compact",))
+check("pi", [
+    *pi_open, inbound(type="queue_update", steering=["extra"], followUp=["later"]),
+    inbound(type="agent_end"), inbound(type="agent_settled"),
+    outgoing(type="clear_queue"), outgoing(type="prompt", id="2", message="extra\n\nlater"),
+    inbound(type="response", id="2", command="prompt", success=True),
+    inbound(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": "hello"},
+            usage={"inputTokens": 8, "outputTokens": 1}),
+    inbound(type="turn_end", message={"role": "assistant", "content": "hello"}),
+    inbound(type="agent_settled"), end,
+], [[active, text, {"kind": "tokens", "input": 8, "output": 1, "total": 9}, answer, done, idle]])
+check("pi", [
+    *pi_open, inbound(type="message_end", message={"role": "assistant", "provider": "tico", "content": []}),
+    inbound(type="error", error={"message": '429: {"code":"cap_reached"}'}),
+    inbound(type="agent_settled"), end,
+], [[active, {"kind": "turn_failed", "limit": True, "class": "usage_limit", "code": "api_error_429",
+              "error": gateway_errors["cap_reached"][1] + " (cap_reached)"}, idle]])
+
+
+def acp_update(session="s", **event):
+    return inbound(method="session/update", params={"sessionId": session, "update": event})
+
+
+def acp_chunk(value, session="s"):
+    return acp_update(session, sessionUpdate="agent_message_chunk", content={"type": "text", "text": value})
+
+
+acp_terminal = inbound(id=4, result={"stopReason": "end_turn"})
+notice = "⚠ Weekly quota reached. Resets in 2h."
+check("antigravity", [
+    *acp_open, acp_chunk(notice), acp_chunk("\n"), acp_chunk("Quoted text."), acp_terminal, end,
+], [[active, {**text, "text": notice + "\n"}, {**text, "text": "Quoted text."},
+     {**answer, "text": notice + "\nQuoted text."}, done, idle]])
+for reply, why in (
+    (None, "Antigravity answered the prompt with no result"),
+    ({"stopReason": "max_tokens"}, "Antigravity stopped: the answer reached the model's output token limit"),
+    ({"stopReason": "max_turn_requests"}, "Antigravity stopped: the turn reached its limit of model requests"),
+):
+    check("antigravity", [
+        *acp_open, acp_chunk("hello"), inbound(id=4, result=reply), end,
+    ], [[active, text, {"kind": "turn_failed", "error": why, "limit": False}, idle]])
+tool_update = acp_update(sessionUpdate="tool_call_update", toolCallId="saved", status="completed")
+check("antigravity", [
+    *acp_open, tool_update, tool_update, inbound(id=4, result={"stopReason": "refusal"}), end,
+], [[active, {"kind": "tool", "tool": "tool", "status": "started", "item_id": "saved"},
+     {"kind": "turn_failed", "limit": True, "class": "usage_limit", "code": "api_error_429",
+      "capacity": False, "retryable": True,
+      "error": "Antigravity usage limit: you have reached your Antigravity quota for this period (QUOTA_EXHAUSTED)"}, idle]])
+
+legacy = {"id": "model", "currentValue": "old", "options": [
+    {"group": "synthetic", "options": [{"value": "gemini-4-neon-low"}]}]}
+check("antigravity", [
+    *acp_open[:-2], inbound(id=3, result={"sessionId": "ABC", "configOptions": [legacy]}),
+    call(4, "session/set_config_option", {"sessionId": "ABC", "configId": "model", "value": "gemini-4-neon-low"}),
+    inbound(id=4, result={"configOptions": [{**legacy, "currentValue": "gemini-4-neon-low"}]}),
+    call(5, "session/prompt", {"sessionId": "ABC", "prompt": [chunk]}),
+    acp_chunk("discard", "abc"), acp_chunk("hello", "ABC"), inbound(id=5, result={"stopReason": "end_turn"}), end,
+], [[active, text, answer, done, idle]], spec={"harness": "antigravity", "effort": "low",
+                                              "turns": [{"prompt": "question"}]})
+
+# Late replies to the old resume cannot bind a new prompt to stale input.
+resume_spec = {"harness": "antigravity", "session_id": "previous", "turns": [{"prompt": "question"}]}
+resume_open = [
+    *acp_open[:2], inbound(id=1, result={"agentCapabilities": {"sessionCapabilities": {"resume": {}}}}),
+    *acp_open[3:5], call(3, "session/resume", {"sessionId": "previous", "cwd": ".", "mcpServers": []}),
+]
+check("antigravity", [
+    *resume_open, {"dir": "tick", "now_ms": 89999}, {"dir": "tick", "now_ms": 90000},
+    call(4, "session/new", {"cwd": ".", "mcpServers": []}),
+    inbound(id=3, result={"sessionId": "previous"}), inbound(id=4, result={"sessionId": "s"}),
+    call(5, "session/prompt", {"sessionId": "s", "prompt": [chunk]}),
+    acp_chunk("wrong", "previous"), acp_chunk("hello"), inbound(id=5, result={"stopReason": "end_turn"}), end,
+], [[active, text, answer, done, idle]], spec=resume_spec)
+check("antigravity", [
+    *resume_open, inbound(id=3, error={"code": 403, "message": "Permission denied"}), end,
+], [[active, {"kind": "turn_failed", "error": "Permission denied", "limit": False}, idle]], spec=resume_spec)
+
 # Cover the recorded failure families with newly authored synthetic frames.
 for number, info, classification, reason in [
     (401, "unauthorized", "permission_error", "401 Unauthorized"),

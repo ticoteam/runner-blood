@@ -50,6 +50,10 @@ def hub_commands(binary):
                 return 200, assignments
             if path == "runners/eligible":
                 return 200, eligible
+            if path == "config":
+                return 200, {"computer_logins_v1": True}
+            if path == "runners/me/repositories":
+                return 200, {"repositories": [{"full_name": "team/demo"}]}
             assert path == "runners/adopt"
             return 200, {}
 
@@ -95,6 +99,71 @@ def hub_commands(binary):
         refuse = "runners/adopt"
         invoke("adopt", "--bot", "first", "--bot", "last", expected=1)
         assert len(calls) == 3
+        assignments[:] = [dict(bot="demo", config={"runtime": "codex"}, probe={"installed": True,
+                         "authenticated": "ready"})]
+        for refuse in ("config", "runners/me/repositories", ""):
+            report = json.loads(invoke("doctor"))
+            assert [path for path, _, _ in calls] == ["runners/assignments", "config", "runners/me/repositories"]
+            assert report["checks"][0]["ready"]
+            assert report["repositories"] == ([] if refuse == "runners/me/repositories" else [
+                dict(full_name="team/demo", state="cloning", last_fetch=None, size_mb=0)])
+
+
+def doctor_candidates(obj, fixture, build):
+    current = dict(bot="z", profile="recover", config=dict(runtime="codex"), computer_logins_v1=True)
+    old = dict(current, config=dict(runtime="codex", harness="hermes"))
+    archived = dict(old, state="archived", computer_logins_v1=False)
+    other = dict(current, bot="a", profile="other")
+    fixture(computer_logins=True, installed={"codex": True}, logins={"codex": {"state": "ready"}},
+            assignments=[old, current, archived, other, dict(archived, bot="unused")],
+            repositories={"repositories": [{"full_name": name} for name in
+                          ("a-b/test_1.0", "owner.invalid/test", "owner_X/test", "owner/..", "owner/x/y")]})
+    report = obj("doctor")
+    assert report["readiness"]["engine"] == {"name": "blood", "build": build}
+    assert list(report["readiness"]["bots"]) == ["a", "z"]
+    assert [r["bot"] for r in report["checks"]] == ["a", "z"]
+    assert all(r["profile"] == "test-1" and r["harness"] == "codex" and r["ready"] for r in report["checks"])
+    assert [r["full_name"] for r in report["repositories"]] == ["a-b/test_1.0"]
+    fixture(assignments=[current, dict(other, computer_logins_v1=False)])
+    assert [r["profile"] for r in obj("doctor")["checks"]] == ["other", "recover"]
+    fixture(computer_logins=False, assignments=[dict(current, profile="gone")])
+    report = obj("doctor", expected=1)
+    row = report["checks"][0]
+    assert not row["ready"] and row["profile"] == "" and "not on this computer" in row["problems"][0]
+    assert report["readiness"]["bots"]["z"]["problems"] == row["problems"]
+    fixture(assignments=[dict(current, config=dict(runtime="pi"), probe=dict(installed=True, authenticated="ready"))])
+    row = obj("doctor", expected=1)["checks"][0]
+    assert not row["ready"] and "does not cover" in row["problems"][0]
+
+
+def flight_phases(state, run):
+    stamp = time.time()
+    turn = dict(ts=stamp, kind="runner.turn", bot="ops", runtime="claude", outcome="completed", total_ms=9000)
+    refresh = dict(claimed=0, prepared=400, refreshed=460, placed=500, acknowledged=600, done=9000)
+    rows = [
+        dict(turn, bot="stale-bot", ts=stamp - 9000),
+        dict(turn, bot="other", total_ms=84000, phases=dict(claimed=0, placed=1200, harness_started=1500,
+             first_output=6000, finished=80000, complete_posted=81000, done=84000)),
+        dict(turn, runtime="codex", total_ms=76100, phases=dict(claimed=0, first_output=2000, model_done=30000,
+             scrubbed=75000, saved=75100, finished=75100, flushed=75200, complete_posted=76000, done=76100)),
+        dict(turn, phases=dict(refresh, fetch_skipped=420)),
+        dict(turn, phases=dict(refresh, start_asked=5, fetched_first=1250, refreshed=1300, placed=1350, acknowledged=1600)),
+        dict(ts=stamp, kind="runner.heartbeat", ok=True, tries=1, ms=4200),
+        dict(ts=stamp, kind="runner.git", verb="fetch", repo="other", ms=9000),
+        dict(ts=stamp, kind="runner.process", rss_bytes=50 * 1048576, dropped=3, turns=1),
+    ]
+    path = state / "flight.ndjson"
+    path.write_text("\n".join(map(json.dumps, rows)))
+    report = run("flight", "summary")
+    for part in ("Turns: 4", "ops claude completed 9.0s prepared+0.4s refreshed+0.5s placed+0.5s",
+                 "0.1s on the runner's recent fetch (1 turns), 0.9s fetching first (1 turns)",
+                 "other claude completed 84.0s placed+1.2s", "first_output -> finished: 74.0s max",
+                 "model_done -> scrubbed: 45.0s max", "model_done+30.0s scrubbed+75.0s finished+75.1s saved+75.1s flushed+75.2s",
+                 "4.2s tries 1", "git fetch other 9.0s", "Dropped records: 3",
+                 "Start-place asks before `started`: 1 of 2 turns asked at least once"):
+        assert part in report, part
+    assert "stale-bot" not in report
+    path.unlink()
 
 
 def main(binary):
@@ -129,7 +198,8 @@ def main(binary):
             return json.loads(run(*args, expected=expected))
 
         assert run("--release") == "dev\n"
-        check_build_id(run("--build-id").strip())
+        build = run("--build-id").strip()
+        check_build_id(build)
         assert run("--version").startswith("tico-runner 0.5.4")
         assert "--team TEAM" in run("adopt", "--help")
         assert "profile add NAME" in run("help", "profile", "add")
@@ -163,7 +233,7 @@ def main(binary):
         update(capacity="400", turn_limit=400)
         assert obj("config", "status") == dict(machine_capacity=256, turn_limit=256, routine_limit=255)
         assert obj("profile", "list") == dict(profiles={}, default_profile="")
-        for name in ["", "../path", "a--b", "A", "a-", "a" * 81]:
+        for name in ["", "../path", "a--b", "A", "a-", "-a", "Bad Name", "a_", "a" * 81]:
             run("profile", "add", name, expected=2)
         added = obj("--config", "runner.json", "profile", "add", "test-1")
         assert added == dict(profile="test-1", default_profile="test-1", dir="profiles/test-1",
@@ -171,11 +241,25 @@ def main(binary):
         folder = root / "profiles/test-1"
         assert (folder / "claude/.claude").is_dir() and (folder / "codex").is_dir()
         assert stat.S_IMODE((folder / "profile.json").stat().st_mode) == 0o600
+        assert json.loads((folder / "profile.json").read_text()) == dict(name="test-1", share_operator=False)
+        assert obj("profile", "list") == dict(default_profile="test-1",
+            profiles={"test-1": dict(dir="profiles/test-1", share_operator=False)})
+        assert json.loads(config.read_text())["future"] == sentinel
         assert obj("profile", "add", "other", "--share-operator")["default_profile"] == "test-1"
         assert set(obj("profile", "list")["profiles"]) == {"test-1", "other"}
         assert "Synthetic login ready" in run("profile", "login", "test-1", "codex")
         run("profile", "login", "other", "codex", expected=2)
-        run("profile", "login", "test-1", "pi", expected=2)
+        update(default_profile="other")
+        run("profile", "login", "other", "codex", expected=2)
+        update(default_profile="test-1")
+        for unsupported in ("pi", "antigravity", "claude-code", "unknown"):
+            run("profile", "login", "test-1", unsupported, expected=2)
+        run("profile", "login", "missing", "codex", expected=2)
+        fixture(installed={"claude-code": False}, logins={"claude": {"state": "ready"}})
+        run("profile", "login", "test-1", "claude", expected=2)
+        fixture(installed={"claude-code": True})
+        assert "Signing in to claude for profile test-1 in profiles/test-1/claude" in run(
+            "profile", "login", "test-1", "claude")
         run("profile", "assign", "test-1", expected=2)
         run("profile", "remove", "test-1", expected=2)
         obj("profile", "add", "server")
@@ -191,7 +275,14 @@ def main(binary):
             binding = json.dumps([f"profiles/{name}", False]).encode()
             assert row["binding"] == hashlib.sha256(binding).hexdigest()
         fixture(computer_logins=True, assignment=local)
-        assert obj("profile", "select")["environment"] == {}
+        shared = obj("profile", "select")
+        assert shared["name"] == "other" and shared["environment"] == {}
+        assert shared["binding"] == hashlib.sha256(json.dumps(["profiles/other", True]).encode()).hexdigest()
+        fixture(assignment=assigned)
+        assert obj("profile", "select")["name"] == "server"
+        fixture(assignment=dict(local, bot="unmapped", config=dict(runtime="claude")))
+        default = obj("profile", "select")
+        assert default["name"] == "test-1" and default["environment"] == {"HOME": "profiles/test-1/claude"}
         fixture(assignment=dict(assigned, config=dict(runtime="claude")))
         assert obj("profile", "select")["environment"] == {"HOME": "profiles/server/claude"}
         fixture(assignment=dict(assigned, profile="gone"))
@@ -261,10 +352,20 @@ def main(binary):
         fixture(cloud=True)
         assert obj("screen", "status")["set_by"] == "cloud machine"
         assert obj("screen", "off")["screen"] == "off"
-        assert obj("screen", "on")["available"] is False
+        missing = obj("screen", "on")
+        assert not missing["available"] and missing["reason"] == "Missing Xvfb, x11vnc, a window manager"
+        fixture(screen_env="0")
+        assert obj("screen", "status") == dict(screen="off", set_by="TICO_SCREEN")
+        fixture(os="macos", screen_env=" ")
+        assert obj("screen", "status") == dict(screen="on", set_by="runner config", available=False,
+                                               reason="Linux only for now")
+        fixture(os="linux", screen_tools={"Xvfb": True, "x11vnc": True, "matchbox-window-manager": True})
+        assert obj("screen", "status")["available"]
         fixture(screen_env="yes", screen_tools={"Xvfb": True, "x11vnc": True, "openbox": True})
         override = obj("screen", "off")
         assert override["screen"] == "on" and override["set_by"] == "TICO_SCREEN"
+        assert override["note"] == "TICO_SCREEN is set and wins over this setting"
+        assert "note" not in obj("screen", "status")
         assert (override["width"], override["height"]) == (1440, 900)
         assert json.loads(config.read_text())["screen"] is False
         assert stat.S_IMODE(config.stat().st_mode) == 0o600
@@ -284,10 +385,12 @@ def main(binary):
                 repositories={"repositories": [{"full_name": "Org/Repo"}, {"full_name": "../bad"}]})
         doctor = obj("doctor", expected=1)
         assert list(doctor) == ["runner_id", "checks", "readiness", "repositories", "credentials_directory", "note"]
-        assert doctor["checks"][0]["ready"] is False
+        assert doctor["checks"][0]["bot"] == "demo" and doctor["checks"][0]["ready"] is False
+        assert isinstance(doctor["readiness"]["runtimes"], dict) and isinstance(doctor["readiness"]["bots"]["demo"], dict)
         assert "does not run the hermes harness" in doctor["checks"][0]["problems"][0]
         assert doctor["credentials_directory"] == "projects/secrets"
         assert doctor["repositories"] == [dict(full_name="Org/Repo", state="cloning", size_mb=0, last_fetch=None)]
+        doctor_candidates(obj, fixture, build)
         fixture(assignments=[dict(bot="demo", config=dict(runtime="codex"))],
                 installed={"codex": True}, logins={"codex": {"state": "ready"}})
         assert obj("doctor")["readiness"]["bots"]["demo"]["ready"] is True
@@ -327,6 +430,7 @@ def main(binary):
         current = state / "flight.ndjson"
         current.unlink()
         (state / "flight.ndjson.1").unlink()
+        flight_phases(state, run)
         git = dict(kind="runner.git", argv=["git", "-C", "projects/demo", "-c", sentinel,
                                              "log", "-p", "--since=" + sentinel], ms=2000)
         fixture(flight=True, flight_bytes=128, flight_rows=[git] * 7 + [dict(git, ms=1999)])

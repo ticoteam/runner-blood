@@ -39,6 +39,7 @@ priv fn help(command: str, action: str) -> u8 needs { std.sys.Stdio } {
         },
         "flight" => "flight summary [--since DURATION] [--dir DIR]",
         "screen" => "screen on|off|status",
+        "maintenance" => "maintenance sizes|clean|scan|pending|drain|diagnostics|all|health|imports|instructions|retire-mail",
         "worktree" => "worktree add|attach|setup REPO_OR_PATH [--task TASK]",
         "git-credential" => "git-credential [--socket PATH] [--bot BOT] [ACTION]",
         _ => return usage_error("unknown command"),
@@ -57,6 +58,11 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.isolati
     if command.is_empty() { return usage_error("expected a command, see --help") }
     if args.len() != 1 && (command == "run" || command == "status" || command == "doctor") {
         return usage_error("$command takes no arguments")
+    }
+    if command == "maintenance" {
+        let actions: Vec<str> = ["sizes", "clean", "scan", "pending", "drain", "diagnostics",
+                                 "all", "health", "imports", "instructions", "retire-mail"]
+        if args.len() != 2 || !actions.contains(arg(args, 1)) { return usage_error("expected one maintenance action") }
     }
     if command == "--version" || command == "-V" {
         return if output("tico-runner 0.5.4 (Blood development)") { 0 } else { 1 }
@@ -143,12 +149,21 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.isolati
     if command == "status" { return status(port, string(config, "runner_id")) }
     if command == "adopt" { return adopt(port, config, args) }
     let body = if command == "git-credential" { input() } else { "" }
-    let reply = if command == "doctor" && field(field(config, "synthetic"), "assignments") is .Null {
-        let assigned = get(port, "runners/assignments")
-        if !success(assigned) { return command_error("reading assignments", assigned) }
-        let repos = get(port, "runners/me/repositories")
-        if !success(repos) { return command_error("reading repositories", repos) }
-        runner.commands.doctor(config, assigned.body, repos.body)
+    let reply = if command == "doctor" {
+        let fixture = field(config, "synthetic")
+        let assignments = field(fixture, "assignments")
+        let repositories = field(fixture, "repositories")
+        let logins = flag(fixture, "computer_logins")
+        if assignments.is_null() {
+            let assigned = get(port, "runners/assignments")
+            if !success(assigned) { return command_error("reading assignments", assigned) }
+            assignments = assigned.body.clone()
+            let company = get(port, "config")
+            logins = success(company) && flag(company.body, "computer_logins_v1")
+            let repos = get(port, "runners/me/repositories")
+            repositories = if success(repos) { repos.body.clone() } else { .Null }
+        }
+        runner.commands.doctor(config, assignments, repositories, logins, BUILD_ID)
     } else { runner.commands.run(args, config, body) }
     command_reply(reply)
 }

@@ -1,0 +1,45 @@
+namespace runner.providers
+
+test "A Pi exit retains the confirmed session and emits the exit status once" {
+    let s = Session { harness: "pi", thread_id: "saved" }
+    let _ = start(mut s, "first")
+    let _ = receive(mut s, r#"{"type":"response","id":"1","success":true}"#)
+    let stopped = exited(mut s, 3, "")
+    assert stopped.events.len() == 2 && s.confirmed && !s.active && s.session_id == "saved"
+    let event = std.json.Value.parse(stopped.events[0])?
+    assert field(event, "kind") == "turn_failed" && count(event, "exit_code") == 3 && flag(event, "process_exit")
+    assert exited(mut s, 3, "").events.is_empty()
+}
+
+test "Pi manual compaction ignores prompt settlement and handled responses before the summary" {
+    let s = Session { harness: "pi", thread_id: "one" }
+    let _ = start(mut s, "/compact")
+    let ack = receive(mut s, r#"{"type":"response","id":"1","success":true,"data":{"disposition":"handled"}}"#)
+    assert ack.events.is_empty() && s.active && !s.confirmed
+    let late = receive(mut s, r#"{"type":"agent_settled"}"#)
+    assert late.events.is_empty() && s.active
+    let done = receive(mut s, r#"{"type":"compaction_end","reason":"manual","result":{"summary":"ok","usage":{"input":8,"output":3},"estimatedTokensAfter":12}}"#)
+    assert done.events.len() == 4 && s.compacted && s.confirmed && !s.active && s.context_tokens == 12
+    let _ = start(mut s, "next")
+    let _ = receive(mut s, r#"{"type":"compaction_end","reason":"threshold","result":{"summary":"one"}}"#)
+    let _ = receive(mut s, r#"{"type":"compaction_end","reason":"threshold","aborted":true}"#)
+    assert s.active && s.compacted
+}
+
+test "Pi ignores late queue clear replies after a stopped turn settles" {
+    let s = Session { harness: "pi", thread_id: "one" }
+    let _ = start(mut s, "old")
+    let _ = receive(mut s, r#"{"type":"response","id":"1","success":true}"#)
+    let stop = interrupt(mut s)
+    assert stop.frames[0].contains("clear_queue")
+    let stopped = receive(mut s, r#"{"type":"agent_settled","aborted":true}"#)
+    assert !s.active && stopped.events[0].contains("interrupted")
+    let again = start(mut s, "next")
+    assert again.frames[0].contains(r#""id":"3""#)
+    let delayed = receive(mut s, r#"{"type":"response","id":"2","command":"clear_queue","success":true}"#)
+    assert delayed.frames.is_empty() && delayed.events.is_empty() && s.pending == 3
+    let _ = receive(mut s, r#"{"type":"response","id":"3","success":true}"#)
+    let _ = receive(mut s, r#"{"type":"message_end","message":{"role":"assistant","content":"completed next"}}"#)
+    let done = receive(mut s, r#"{"type":"agent_settled"}"#)
+    assert done.frames.is_empty() && done.events[0].contains("completed next") && done.events[1].contains("completed")
+}

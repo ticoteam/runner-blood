@@ -520,6 +520,48 @@ def pi_effort():
 pi_effort()
 
 
+def changing_acp():
+    messages = [f"select-{n}" for n in range(1, 5)]
+    with integration.fixture(messages, mode="resume") as hub:
+        (hub.root / "synthetic-acp-select").touch()
+        settings = {f"a{n}": {"config": {
+            "harness": "antigravity",
+            "model": "gemini-4-hydrogen" if n >= 3 else "gemini-4-neon",
+            "reasoning_effort": "medium" if n == 1 else "xhigh",
+        }} for n in range(1, 5)}
+        claim_sequence(hub, "antigravity", settings)
+        integration.run(hub)
+        rows = [line.split() for line in (hub.root / "synthetic-process-events").read_text().splitlines()]
+        assert [stage for _, stage in rows] == [
+            "spawn", "new", "level-medium", "select-1",
+            "spawn", "resume", "level-xhigh", "select-2",
+            "spawn", "resume", "model-gemini-4-hydrogen", "level-xhigh", "select-3", "select-4",
+        ], len(rows)
+        assert len({pid for pid, stage in rows if stage == "spawn"}) == 3 and rows[-1][0] == rows[-2][0]
+        assert list(hub.starts.values()) == ["local-a1", session, session, session]
+        assert [hub.completions[f"a{n}"]["text"] for n in range(1, 5)] == messages
+        assert all(entry["outcome"] == "completed" for entry in hub.completions.values())
+        print("PASS ACP model and effort changes retire the owner and resume exactly once", flush=True)
+
+
+def pi_exit():
+    with integration.fixture(["pi-exit", "pi-after"], mode="resume") as hub:
+        claim_sequence(hub, "pi", {"a1": {}, "a2": {}})
+        integration.run(hub)
+        rows = [line.split() for line in (hub.root / "synthetic-process-events").read_text().splitlines()]
+        assert [stage for _, stage in rows] == ["spawn", "pi-exit", "spawn", "pi-after"], len(rows)
+        assert rows[0][0] != rows[2][0]
+        assert hub.starts == {"a1": "local-a1", "a2": "local-a1"}
+        assert hub.completions["a1"]["outcome"] == "failed"
+        assert "Process exited (exit code " in hub.completions["a1"]["text"]
+        assert hub.completions["a2"]["outcome"] == "completed" and hub.completions["a2"]["text"] == "back"
+        print("PASS Pi exits before settlement and the next process keeps the same session", flush=True)
+
+
+changing_acp()
+pi_exit()
+
+
 def parked_codex(mode):
     initial = f"park-{mode}"
     with integration.fixture([initial], mode="resume") as hub:

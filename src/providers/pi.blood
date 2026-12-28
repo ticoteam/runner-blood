@@ -57,7 +57,7 @@ priv fn pi_tokens(mut s: Session, mut b: Batch, u: std.json.Value, settled: bool
     let output = first(u, ["output", "output_tokens", "outputTokens", "completion_tokens", "completionTokens"])
     let total = first(u, ["total", "total_tokens", "totalTokens"])
     if total == 0 { total = input + output }
-    if total == 0 && (!settled || !s.state.problem.is_empty()) { return }
+    if total == 0 && (!settled || (!s.state.problem.is_empty() && s.state.seen.contains("pi:gateway"))) { return }
     let fields = ",\"input\":$input,\"output\":$output,\"total\":$total"
     if settled {
         let read = first(u, ["cacheRead", "cache_read", "cachedTokens"])
@@ -74,7 +74,10 @@ priv fn pi_tokens(mut s: Session, mut b: Batch, u: std.json.Value, settled: bool
 }
 
 priv fn pi_reply(message: std.json.Value) -> str {
-    if message.is_str() { return message.as_str() ?? "" }
+    if message is .Str(text) {
+        if text.trim().is_empty() { return "" }
+        return text.clone()
+    }
     let role = field(message, "role")
     if !role.is_empty() && role != "assistant" { return "" }
     let content = value(message, "content")
@@ -204,8 +207,8 @@ priv fn pi_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
             if !flag(m, "success") {
                 let error = fallback(field(m, "error"), "pi refused the ${s.stage}")
                 failure(mut s, mut b, error, "")
-            } else if field(value(m, "data"), "disposition") == "handled" { pi_finish(mut s, mut b, false) }
-            else if !s.compacting {
+            } else if !s.compacting {
+                if field(value(m, "data"), "disposition") == "handled" { pi_finish(mut s, mut b, false); return }
                 let tid = s.thread_id.clone()
                 confirm(mut s, mut b, tid)
             }
@@ -232,7 +235,7 @@ priv fn pi_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
             }
         },
         "agent_end" | "agent_settled" => {
-            if kind == "agent_end" && s.mode != "legacy" { return }
+            if s.compacting || (kind == "agent_end" && s.mode != "legacy") { return }
             if !s.interrupted && !flag(m, "aborted") && !s.state.queue.is_empty() {
                 let next = std.text.join(s.state.queue, "\n\n")
                 s.state.queue.clear()
@@ -243,9 +246,11 @@ priv fn pi_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
         "compaction_end" => {
             let result = value(m, "result")
             let error = field(m, "errorMessage")
-            s.compacted = !flag(m, "aborted") && (result.is_object() || error.contains("Already compacted"))
-            if s.compacting && field(m, "reason") == "manual" {
-                if s.compacted {
+            let manual = s.compacting && field(m, "reason") == "manual"
+            let succeeded = !flag(m, "aborted") && (result.is_object() || (manual && error.contains("Already compacted")))
+            if succeeded { s.compacted = true }
+            if manual {
+                if succeeded {
                     let tid = s.thread_id.clone()
                     confirm(mut s, mut b, tid)
                     pi_tokens(mut s, mut b, value(result, "usage"), true)
@@ -267,17 +272,21 @@ priv fn pi_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
             }
             if field(message, "role") == "assistant" {
                 let error = field(message, "errorMessage")
+                let gateway = field(message, "provider") == "tico"
+                if gateway && !s.state.seen.contains("pi:gateway") { s.state.seen.push("pi:gateway") }
+                let partial = false
                 if field(message, "stopReason") == "error" && !error.is_empty() {
-                    if field(message, "provider") == "tico" {
+                    if gateway {
                         let reason = pi_gateway(mut s, error)
                         if !text.trim().is_empty() {
+                            partial = true
                             s.state.cut_off = true
                             text = text.trim_end()
                             text.push("\n\n(The Tico AI Gateway cut this reply off: $reason)")
                         } else { s.state.problem = reason }
                     } else { s.state.problem = error }
                 }
-                if !s.state.cut_off { pi_tokens(mut s, mut b, value(message, "usage"), true) }
+                if !partial { pi_tokens(mut s, mut b, value(message, "usage"), true) }
             }
             if !text.is_empty() {
                 report(s, mut b, text, false, "")
@@ -291,7 +300,11 @@ priv fn pi_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
         },
         "error" => {
             let error = value(m, "error")
-            s.state.problem = error.as_str() ?? fallback(field(error, "message"), fallback(field(m, "message"), "pi error"))
+            let problem = error.as_str() ?? fallback(field(error, "message"), fallback(field(m, "message"), "pi error"))
+            if s.state.seen.contains("pi:gateway") || s.model.starts_with("tico-") {
+                problem = pi_gateway(mut s, problem)
+            }
+            s.state.problem = problem
         },
         _ => {},
     }

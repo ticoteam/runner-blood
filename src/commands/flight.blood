@@ -61,6 +61,7 @@ priv struct Gap {
 priv struct Mark {
     name: str
     at: u64
+    order: u64
 }
 
 priv struct Report {
@@ -99,9 +100,12 @@ priv fn add_turn(mut report: Report, row: std.json.Value) {
                  "acknowledged", "claude_spawned", "harness_spawned", "claude_init", "first_output",
                  "first_text", "first_delta_posted", "claude_result", "model_done", "scrubbed",
                  "finished", "saved", "flushed", "complete_posted", "done"] {
-        if field(p, name).as_u64() is .Some(at) { marks.push(Mark { name: name.clone(), at }) }
+        if field(p, name).as_u64() is .Some(at) {
+            let order = marks.len()
+            marks.push(Mark { name: name.clone(), at, order })
+        }
     }
-    marks.sort_by { a, b => a.at.cmp(b.at) }
+    marks.sort_by { a, b => if a.at == b.at { a.order.cmp(b.order) } else { a.at.cmp(b.at) } }
     let bot = token(row, "bot")
     let runtime = token(row, "runtime")
     let outcome = token(row, "outcome")

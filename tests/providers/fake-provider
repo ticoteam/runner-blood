@@ -17,6 +17,8 @@ thinking = flags[flags.index("--thinking") + 1] if "--thinking" in flags else No
 pending_command = ""
 acp_guard = None
 acp_case = ""
+acp_model = "gemini-4-neon"
+acp_level = "high"
 codex_window = 0
 
 
@@ -423,11 +425,42 @@ def claude(frame):
             time.sleep(0.001)
 
 
+def acp_selection(frame):
+    global acp_model, acp_level, acp_guard
+    method, params = frame["method"], frame["params"]
+    if method in ("session/new", "session/resume"):
+        # A changed fingerprint must retire the old process before acquiring
+        # the same conversation in another process.
+        assert acp_guard is None
+        acp_guard = open("synthetic-acp-select", "r+", encoding="ascii")
+        fcntl.flock(acp_guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert params.get("sessionId") == (session if method == "session/resume" else None)
+        observe("resume" if method == "session/resume" else "new")
+    else:
+        assert params["sessionId"] == session
+        if params["configId"] == "model":
+            acp_model = params["value"]
+            observe("model-" + acp_model)
+        else:
+            assert params["configId"] == "thinking_level"
+            acp_level = params["value"]
+            observe("level-" + acp_level)
+    rpc(frame, sessionId=session, configOptions=[
+        {"id": "model", "currentValue": acp_model, "options": [{"group": "stable", "options": [
+            {"value": "gemini-4-neon"}, {"value": "gemini-4-hydrogen"}]}]},
+        {"id": "thinking_level", "category": "thought_level", "currentValue": acp_level,
+         "options": [{"value": value} for value in ("medium", "high", "xhigh")]},
+    ])
+
+
 def acp(frame):
     global session, acp_guard, acp_case
     assert flags[:2] == ["acp", "--gemini-dir"]
     method = frame["method"]
     params = frame["params"]
+    if method in ("session/new", "session/resume", "session/set_config_option") and os.path.exists("synthetic-acp-select"):
+        acp_selection(frame)
+        return
     if method == "initialize":
         rpc(frame, agentInfo={"version": "1.5.16"}, agentCapabilities={"sessionCapabilities": {"resume": {}}})
     elif method == "authenticate":
@@ -493,6 +526,10 @@ def acp(frame):
     elif method == "session/prompt":
         assert params["sessionId"] == session
         word = params["prompt"][0]["text"]
+        if word.startswith("select-"):
+            n = int(word[-1])
+            assert acp_model == ("gemini-4-hydrogen" if n >= 3 else "gemini-4-neon")
+            assert acp_level == ("medium" if n == 1 else "xhigh")
         if "capacity-side-" in word:
             marker = word.split("capacity-side-")[-1].split()[0]
             assert session != replacement
@@ -557,6 +594,15 @@ def pi(frame):
         return
     assert frame["type"] == "prompt"
     word = frame["message"]
+    if word in ("pi-exit", "pi-after"):
+        assert flags[flags.index("--session-id") + 1] == "local-a1"
+        observe(word)
+        emit(type="response", id=frame["id"], success=True, command="prompt")
+        if word == "pi-exit":
+            os._exit(3)
+        emit(type="message_end", message={"role": "assistant", "content": "back"})
+        emit(type="agent_settled")
+        return
     if word.startswith("window-pi-"):
         assert flags[flags.index("--session-id") + 1] == "local-a1"
         directory = Path(os.environ["PI_CODING_AGENT_DIR"])

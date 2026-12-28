@@ -1,5 +1,6 @@
 """Synthetic disk survey, publication restart and diagnostics retries."""
 from collections import deque
+from contextlib import closing
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -56,8 +57,12 @@ class Handler(BaseHTTPRequestHandler):
             server.posts.append((key, parse_qs(endpoint.query), data))
             if server.statuses:
                 status = server.statuses.popleft()
-        elif endpoint.path == "/api/v2/attempts/run/diagnostics":
-            server.diagnostics.append(json.loads(data))
+        elif endpoint.path.startswith("/api/v2/attempts/") and endpoint.path.endswith("/diagnostics"):
+            body = json.loads(data)
+            server.diagnostics.append(body)
+            server.diagnostic_ids.append(endpoint.path.split("/")[-2])
+            if server.on_diagnostic:
+                server.on_diagnostic(body)
             if server.statuses:
                 status = server.statuses.popleft()
         else:
@@ -416,11 +421,60 @@ def diagnostics(run, fixture, hub, db):
     assert db.execute("SELECT sum(uploaded) FROM attempt_failed_tools").fetchone() == (2,)
 
 
+def diagnostic_revisions(root, run, hub, db):
+    # The hub simulates a producer appending data between POST and receipt.
+    hub.diagnostics.clear()
+    db.execute("UPDATE attempt_stderr SET tail='second',revision=2 WHERE attempt_id='run'")
+    db.execute("INSERT INTO attempt_failed_tools(attempt_id,item_id,detail) VALUES('run','three',?)",
+               (json.dumps(dict(item_id="three")),))
+    db.commit()
+
+    def append(body):
+        with closing(sqlite3.connect(root / "runner.sqlite")) as producer, producer:
+            if "tail" in body:
+                producer.execute("UPDATE attempt_stderr SET tail='third',revision=3 WHERE attempt_id='run'")
+            else:
+                producer.execute("INSERT INTO attempt_failed_tools(attempt_id,item_id,detail) VALUES('run','four',?)",
+                                 (json.dumps(dict(item_id="four")),))
+
+    hub.on_diagnostic = append
+    assert run("diagnostics")["diagnostics"] == 2
+    hub.on_diagnostic = None
+    assert hub.diagnostics == [{"tail": "second"}, {"failed_tools": [{"item_id": "three"}]}]
+    assert db.execute("SELECT revision,uploaded FROM attempt_stderr").fetchone() == (3, 2)
+    assert db.execute("SELECT item_id FROM attempt_failed_tools WHERE uploaded=0").fetchall() == [("four",)]
+    hub.statuses.extend([408, 503, 200, 403])
+    assert run("diagnostics")["diagnostics"] == 0
+    assert run("diagnostics")["diagnostics"] == 2
+    assert run("diagnostics")["diagnostics"] == 0
+    assert hub.diagnostics[2:] == [{"tail": "third"}, {"failed_tools": [{"item_id": "four"}]}] * 2
+    assert db.execute("SELECT revision,uploaded FROM attempt_stderr").fetchone() == (3, 3)
+    assert db.execute("SELECT sum(uploaded) FROM attempt_failed_tools").fetchone() == (4,)
+
+    # Two independent caps of ten attempts per maintenance tick. A failed
+    # tool batch stays together even at the tenth attempt.
+    names = [f"run-{i:02d}" for i in range(12)]
+    db.executemany("INSERT INTO attempt_stderr(attempt_id,tail) VALUES(?,?)", [(n, n) for n in names])
+    db.executemany("INSERT INTO attempt_failed_tools(attempt_id,item_id,detail) VALUES(?,?,?)",
+                   [(name, item, json.dumps(dict(item_id=item))) for name in names for item in ("one", "two")])
+    db.commit()
+    hub.diagnostic_ids.clear()
+    hub.diagnostics.clear()
+    for batch in (names[:10], names[10:]):
+        offset = len(hub.diagnostics)
+        assert run("diagnostics")["diagnostics"] == 2 * len(batch)
+        assert hub.diagnostic_ids[offset:] == batch + batch
+        assert hub.diagnostics[offset:] == [{"tail": name} for name in batch] + [
+            {"failed_tools": [{"item_id": "one"}, {"item_id": "two"}]} for _ in batch]
+    assert run("diagnostics")["diagnostics"] == 0 and len(hub.diagnostics) == 24
+
+
 def main(binary):
     with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as work, \
             HTTPServer(("127.0.0.1", 0), Handler) as hub:
         hub.dates, hub.posts, hub.statuses, hub.diagnostics, hub.beats = [], [], deque(), [], []
         hub.load, hub.faults = [], []
+        hub.diagnostic_ids, hub.on_diagnostic = [], None
         hub.imports, hub.queries = [], 0
         thread = threading.Thread(target=hub.serve_forever, daemon=True)
         thread.start()
@@ -441,6 +495,11 @@ def main(binary):
 
         fixture()
         try:
+            for args in ((), ("unknown",), ("clean", "extra")):
+                proc = subprocess.run([binary, "maintenance", *args], cwd=root, capture_output=True,
+                                      env={"HOME": work, "PATH": "/usr/bin:/bin"}, timeout=5)
+                assert proc.returncode == 2 and not proc.stdout and b"maintenance" in proc.stderr
+                assert not (root / "runner.sqlite").exists()
             imports(run, fixture, hub)
             health(run, fixture, hub)
             retirement(root, run, fixture)
@@ -451,6 +510,7 @@ def main(binary):
             try:
                 publication(root, run, hub, db, fixture)
                 diagnostics(run, fixture, hub, db)
+                diagnostic_revisions(root, run, hub, db)
                 assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
             finally:
                 db.close()

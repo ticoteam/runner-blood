@@ -83,13 +83,22 @@ priv fn profile(args: Vec<str>, config: std.json.Value) -> (u8, str) needs { std
     }
     if action != "login" || args.len() != 4 { return invalid("expected profile add, list or login") }
     let runtime = arg(args, 3)
-    if runtime != "codex" && runtime != "claude" { return invalid("unsupported profile runtime") }
+    let manifest = runner.catalog.manifest(runtime)
+    if text(manifest, "runtime") != runtime || !yes(field(manifest, "capabilities"), "subscription_profiles") {
+        return invalid("unsupported profile runtime")
+    }
     let entry = field(profiles, name)
     if !entry.is_object() { return invalid("no such profile") }
     if first != name { return invalid("only the default profile can sign in") }
     if yes(entry, "share_operator") { return invalid("operator sign-in is unavailable in fixtures") }
     if text(entry, "dir") != "profiles/$name" { return invalid("unknown profile directory") }
-    let states = runner.accounts.states(field(field(config, "synthetic"), "accounts"))
+    let fixture = field(config, "synthetic")
+    let installed = field(fixture, "installed")
+    let command = text(manifest, "executable")
+    let found = field(installed, runtime).as_bool() ?? true
+    if runtime == "claude" { found = field(installed, "claude-code").as_bool() ?? found }
+    if !found { return invalid("$command is not on PATH") }
+    let states = runner.accounts.states(field(fixture, "accounts"))
     let observed = runner.accounts.status(states, runtime, name, "")
     let result = if observed.is_empty() { login_status(runtime, config) } else { observed.clone() }
     let code: u8 = if result == "ready" { 0 } else { 1 }

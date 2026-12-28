@@ -63,7 +63,8 @@ priv fn repo_rows(source: std.json.Value) -> str {
             let entry = items[i]
             let name = text(entry, "full_name")
             let parts = name.split("/")
-            if parts.len() == 2 && identifier(parts[0]) && identifier(parts[1]) {
+            if parts.len() == 2 && identifier(parts[0]) && !parts[0].contains(".") &&
+               !parts[0].contains("_") && identifier(parts[1]) {
                 let state = if yes(entry, "present") { "ready" } else { "cloning" }
                 let size = number(entry, "size_mb")
                 rows.push("{\"full_name\":\"$name\",\"state\":\"$state\",\"last_fetch\":null,\"size_mb\":$size}")
@@ -118,32 +119,88 @@ pub fn readiness(config: std.json.Value, assignments: std.json.Value) -> std.jso
     runner.catalog.readiness(assignments)
 }
 
-pub fn doctor(config: std.json.Value, assignments: std.json.Value, repositories: std.json.Value) -> (u8, str) {
+// Keep the last non-archived row per bot before negotiating the shared login.
+// One older assignment still requires legacy selection for the entire report.
+priv fn doctor_entries(config: std.json.Value, assignments: std.json.Value, negotiated: bool) -> (std.json.Value, bool) {
+    let entries = if assignments.is_array() { assignments.clone() } else { field(assignments, "assignments") }
+    let names: Vec<str> = []
+    let by_bot: Map<str, std.json.Value> = []
+    if entries is .List(items) {
+        for entry in items {
+            let bot = text(entry, "bot")
+            if text(entry, "state") == "archived" || !identifier(bot) { continue }
+            if !by_bot.contains(bot) { names.push(bot.clone()) }
+            by_bot.insert(bot, entry.clone())
+        }
+    }
+    names.sort()
+    let use_default = negotiated
+    for bot in names {
+        if !yes(by_bot.lookup(bot) ?? .Null, "computer_logins_v1") { use_default = false; break }
+    }
+    let fixture = replace(field(config, "synthetic"), "computer_logins", .Bool(use_default))
+    let current = replace(config, "synthetic", fixture)
+    let rows: Vec<std.json.Value> = []
+    for bot in names { rows.push(by_bot.lookup(bot) ?? .Null) }
+    (candidates(current, json(std.json.encode(rows))), use_default)
+}
+
+priv fn doctor_check(config: std.json.Value, entry: std.json.Value, row: std.json.Value, own: bool) -> std.json.Value {
+    let cfg = field(entry, "config")
+    let harness = text(cfg, "harness")
+    let profile = text(selection(config, entry, own), "name")
+    let item = replace(row, "profile", .Str(profile.clone()))
+    let reasons: Vec<str> = []
+    let requested = text(entry, "profile")
+    if !own && !requested.is_empty() {
+        let caps = field(runner.catalog.manifest(runner.catalog.resolve(cfg)), "capabilities")
+        if !yes(caps, "subscription_profiles") { reasons.push("The requested subscription does not cover this runtime") }
+        if profile.is_empty() { reasons.push("The requested subscription is not on this computer") }
+    }
+    if identifier(harness) && runner.catalog.resolve(cfg).is_empty() {
+        reasons.push("This runner does not run the $harness harness")
+    }
+    if !reasons.is_empty() {
+        if field(row, "problems") is .List(existing) {
+            for problem in existing {
+                if problem is .Str(message) { reasons.push(message.clone()) }
+            }
+        }
+        item = replace(item, "ready", .Bool(false))
+        item = replace(item, "problems", json(std.json.encode(reasons)))
+    }
+    item
+}
+
+pub fn doctor(config: std.json.Value, assignments: std.json.Value, repositories: std.json.Value,
+              negotiated: bool, build: str) -> (u8, str) {
     let id = text(config, "runner_id")
     if !identifier(id) { return invalid("missing runner id") }
-    let observed = candidates(config, assignments)
+    let (observed, own) = doctor_entries(config, assignments, negotiated)
     let report = runner.catalog.readiness(observed)
     let bots = field(report, "bots")
+    let checked = std.json.object()
     let checks: Vec<str> = []
     let status: u8 = 0
     if observed is .List(items) {
         for i in 0..items.len() {
             let entry = items[i]
             let bot = text(entry, "bot")
-            let row = field(bots, bot)
+            let row = doctor_check(config, entry, field(bots, bot), own)
+            checked.push(bot, row)
             if !yes(row, "ready") { status = 1 }
             let cfg = field(entry, "config")
             let harness = text(cfg, "harness")
+            let runtime = text(cfg, "runtime")
             let item = replace(row, "bot", .Str(bot.clone()))
-            if identifier(harness) && runner.catalog.resolve(cfg).is_empty() {
-                let error = "This runner does not run the $harness harness"
-                let problems: Vec<str> = [error]
-                item = replace(item, "problems", json(std.json.encode(problems)))
-            }
+            let name = if identifier(harness) { harness.clone() } else if identifier(runtime) { runtime.clone() } else { "" }
+            item = replace(item, "harness", .Str(name))
             checks.push(item.encode())
         }
     }
-    let out = replace(report, "engine", json(r#"{"name":"blood","build":"development"}"#))
+    let out = replace(report, "bots", checked.finish())
+    let engine = replace(json(r#"{"name":"blood"}"#), "build", .Str(build.clone()))
+    out = replace(out, "engine", engine)
     let (on, _) = lock(config)
     if on { out = replace(out, "screen", availability(field(config, "synthetic"))) }
     let readiness = out.encode()

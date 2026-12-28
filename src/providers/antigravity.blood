@@ -1,6 +1,10 @@
 namespace runner.providers;
 
 priv fn acp_start(mut s: Session, mut b: Batch) {
+    if !acp_level(fallback(s.effort, "high")) {
+        failure(mut s, mut b, "Unsupported Antigravity effort", "")
+        return
+    }
     if s.warm && !s.session_id.is_empty() {
         acp_first_prompt(mut s, mut b)
     } else {
@@ -122,12 +126,9 @@ priv fn acp_update(mut s: Session, mut b: Batch, u: std.json.Value) {
             s.state.acp_notice = text
             return
         }
-        if !s.state.acp_notice.is_empty() {
-            if text.trim().is_empty() { s.state.acp_notice.push(text); return }
-            let quoted = s.state.acp_notice.clone()
-            s.state.acp_notice = ""
-            text = "$quoted$text"
-        }
+        if !s.state.acp_notice.is_empty() && text.trim().is_empty() { s.state.acp_notice.push(text); return }
+        let quoted = s.state.acp_notice.clone()
+        s.state.acp_notice = ""
         acp_commit(mut s, mut b)
         let id = field(u, "messageId")
         let moved = !id.is_empty() && !s.state.message_id.is_empty() && s.state.message_id != id
@@ -135,10 +136,14 @@ priv fn acp_update(mut s: Session, mut b: Batch, u: std.json.Value) {
         if moved { s.state.reply = "" }
         let split = s.state.break_line || moved
         if split && !s.state.reply.is_empty() { s.state.reply.push("\n\n") }
-        s.state.reply.push(text)
-        if split && s.state.receipt { delta(s, mut b, "\n\n$text", "text") }
-        else { delta(s, mut b, text, "text") }
-        s.state.receipt = true
+        for piece in [quoted, text] {
+            if piece.is_empty() { continue }
+            s.state.reply.push(piece)
+            if split && s.state.receipt { delta(s, mut b, "\n\n$piece", "text") }
+            else { delta(s, mut b, piece, "text") }
+            split = false
+            s.state.receipt = true
+        }
         s.state.break_line = false
     } else if kind == "agent_thought_chunk" {
         acp_commit(mut s, mut b)
@@ -156,11 +161,11 @@ priv fn acp_update(mut s: Session, mut b: Batch, u: std.json.Value) {
                     break
                 }
             }
-        } else if id != "null" && !s.state.running_tools.contains(id) {
+        } else if id != "null" && (kind == "tool_call" || !status.is_empty()) && !s.state.running_tools.contains(id) {
             s.state.running_tools.push(id.clone())
         }
         if id != "null" && s.state.seen.contains(id) { return }
-        let tool = fallback(field(u, "kind"), "other")
+        let tool = fallback(field(u, "kind"), "tool")
         emit(s, mut b, "tool", ",\"tool\":${q(tool)},\"status\":\"started\",\"item_id\":$id")
         s.state.seen.push(id)
         s.state.reply = ""
@@ -172,24 +177,45 @@ priv fn acp_update(mut s: Session, mut b: Batch, u: std.json.Value) {
 
 priv fn acp_setup(mut s: Session, mut b: Batch, result: std.json.Value) {
     let options = value(result, "configOptions")
-    let desired = fallback(s.model, "gemini-4-neon")
     let level = fallback(s.effort, "high")
+    let desired = acp_base(fallback(s.model, "gemini-4-neon"), level)
+    let legacy = "$desired-$level"
     let key = ""
     let target = ""
     let found_model = false
     let found_effort = false
+    let level_in_model = false
     for i in 0..options.len() {
         let option = item(options, i)
         let name = field(option, "id")
         let current = field(option, "currentValue")
         if name == "model" { found_model = true }
         if name == "thinking_level" || field(option, "category") == "thought_level" { found_effort = true }
-        if name == "model" && current != desired {
-            key = name
-            target = desired.clone()
-            break
+        if name == "model" {
+            let choices = acp_choices(option)
+            let wanted = desired.clone()
+            if value(option, "options").is_array() && !choices.contains(desired) {
+                if !choices.contains(legacy) {
+                    failure(mut s, mut b, "Antigravity model is unavailable for this Google account", "")
+                    return
+                }
+                wanted = legacy.clone()
+            } else if choices.is_empty() && current == legacy { wanted = legacy.clone() }
+            if current != wanted {
+                key = name
+                target = wanted
+                break
+            }
+            level_in_model = current == legacy
         }
         if (name == "thinking_level" || field(option, "category") == "thought_level") && current != level {
+            if value(option, "options").is_array() && !acp_choices(option).contains(level) {
+                if s.state.bare_resume {
+                    failure(mut s, mut b, "Antigravity did not confirm the requested effort", "")
+                    return
+                }
+                continue
+            }
             key = name
             target = level.clone()
         }
@@ -198,10 +224,11 @@ priv fn acp_setup(mut s: Session, mut b: Batch, result: std.json.Value) {
         s.state.bare_resume = true
         key = "model"
         target = desired.clone()
-    } else if s.state.bare_resume && (!found_model || !found_effort || key == "model") {
+    } else if s.state.bare_resume && (!found_model || (!found_effort && !level_in_model) || key == "model") {
         failure(mut s, mut b, "Antigravity resumed without its model list and did not confirm the model and effort", "")
         return
     }
+    if level_in_model { key = "" }
     if !key.is_empty() {
         let tag = "configured:$key"
         if s.state.seen.contains(tag) {

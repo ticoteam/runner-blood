@@ -66,9 +66,19 @@ test "ACP commits a new conversation on work or success and excludes a quota not
     let blocked = receive(mut s, r#"{"id":2,"result":{"stopReason":"end_turn"}}"#)
     assert !s.confirmed && blocked.events[0].contains("turn_failed") && blocked.events[0].contains("2025-10-09T10:53:20Z")
     let more = receive(mut quoted, r#"{"method":"session/update","params":{"sessionId":"new","update":{"sessionUpdate":"agent_message_chunk","content":{"text":" is an example."}}}}"#)
-    assert quoted.confirmed && more.events[1].contains("Resets in 2h. is an example.")
+    assert quoted.confirmed && more.events.len() == 3
+    assert more.events[1].contains("Resets in 2h.") && more.events[2].contains(" is an example.")
+    assert quoted.state.reply.contains("Resets in 2h. is an example.")
     assert !acp_notice("⚠ This quota reached the limit") && !acp_notice("⚠ Weekly quota reached.\nA second line.")
     assert acp_notice("⚠ 5-hour third-party usage limit reached.")
+    assert acp_notice("\n⚠ Weekly quota reached. Resets in 2h30m0s.\n")
+    assert acp_notice("⚠ Individual quota reached. Resets in 30h12m5s.")
+    assert acp_notice("⚠ You have exhausted your capacity on this model.")
+    assert acp_notice("⚠ Your AI credits balance is too low to continue.")
+    assert !acp_notice("Individual quota reached. Resets in 2h.")
+    assert !acp_notice("The limit says:\n⚠ Individual quota reached. Resets in 2h.")
+    let long = std.text.repeat("x", 2048)
+    assert !acp_notice("⚠ Individual quota reached. $long")
 }
 
 test "ACP counts numeric strings booleans and positive fractions across steer answers" {
