@@ -4,6 +4,10 @@ namespace runner
 // a synthetic page. A single character may be part of a typed secret, so only
 // the effect label is queued. The parsed key lives no longer than this call.
 priv const BROWSER_TEXT_LIMIT: u64 = 50000
+priv const BROWSER_SCROLL_LIMIT: f64 = 20000.0
+// The reference's window size.
+priv const BROWSER_WIDTH: f64 = 1440.0
+priv const BROWSER_HEIGHT: f64 = 900.0
 
 priv struct BrowserKey {
     name: str = ""
@@ -19,6 +23,15 @@ priv struct BrowserKey {
 priv struct BrowserGesture {
     kind: str = ""
     target: u64 = 0
+    // An element's own click leaves focus where it was.
+    unfocused: bool = false
+}
+
+priv struct BrowserArea {
+    left: f64
+    top: f64
+    width: f64
+    height: f64
 }
 
 priv fn browser_named_key(alias: str) -> BrowserKey {
@@ -147,24 +160,93 @@ priv fn browser_numbered(node: std.json.Value) -> bool {
         !field(node, "frame").is_str() && identifier(string(node, "role"))
 }
 
-// A node may give the page pixels it covers as "box": [x, y, width, height].
-// The last match is drawn on top. A box under one pixel cannot be hit.
+// A node may give the page pixels it covers as "box": [x, y, width, height], or
+// several as "boxes" when it wraps over lines. Pixels count from the page's top.
+// A box under one pixel is not drawn, so nothing can aim at it.
+priv fn browser_areas(node: std.json.Value) -> Vec<BrowserArea> {
+    let given = rows(field(node, "boxes"))
+    if field(node, "box").is_array() { given.push(field(node, "box")) }
+    let drawn: Vec<BrowserArea> = []
+    for raw in given {
+        let area = rows(raw)
+        if area.len() != 4 { continue }
+        let width = area[2].as_f64() ?? 0.0
+        let height = area[3].as_f64() ?? 0.0
+        if width < 1.0 || height < 1.0 { continue }
+        drawn.push(BrowserArea { left: area[0].as_f64() ?? -1.0, top: area[1].as_f64() ?? -1.0, width, height })
+    }
+    drawn
+}
+
+// The element drawn last at a page point is on top.
 priv fn browser_hit(source: std.json.Value, x: f64, y: f64) -> u64 {
     let found: u64 = 0
     let n: u64 = 0
     for node in rows(field(source, "nodes")) {
         if !browser_numbered(node) { continue }
         n += 1
-        let area = rows(field(node, "box"))
-        if area.len() != 4 { continue }
-        let left = area[0].as_f64() ?? -1.0
-        let top = area[1].as_f64() ?? -1.0
-        let width = area[2].as_f64() ?? 0.0
-        let height = area[3].as_f64() ?? 0.0
-        if width < 1.0 || height < 1.0 { continue }
-        if x >= left && x < left + width && y >= top && y < top + height { found = n }
+        for area in browser_areas(node) {
+            if x >= area.left && x < area.left + area.width && y >= area.top && y < area.top + area.height { found = n }
+        }
     }
     found
+}
+
+// A click on a reference lands in the middle of its first drawn box, so an
+// element covering that point takes it. One with nothing drawn gets its own
+// click, which moves no focus. A node without boxes is always reachable.
+priv fn browser_aim(source: std.json.Value, target: u64) -> BrowserGesture {
+    let node = browser_element(source, target)
+    if !field(node, "box").is_array() && !field(node, "boxes").is_array() {
+        return BrowserGesture { kind: "click", target }
+    }
+    let areas = browser_areas(node)
+    if areas.is_empty() { return BrowserGesture { kind: "click", target, unfocused: true } }
+    let first = areas[0].clone()
+    let hit = browser_hit(source, first.left + first.width / 2.0, first.top + first.height / 2.0)
+    BrowserGesture { kind: "click", target: hit }
+}
+
+// Keep a scroll position on the page. The page is as tall as its "height", the
+// window or its lowest box, whichever is greatest.
+priv fn browser_scroll_limit(source: std.json.Value, position: f64) -> f64 {
+    let bottom = field(source, "height").as_f64() ?? 0.0
+    for node in rows(field(source, "nodes")) {
+        if !browser_numbered(node) { continue }
+        for area in browser_areas(node) { if area.top + area.height > bottom { bottom = area.top + area.height } }
+    }
+    let last = bottom - BROWSER_HEIGHT
+    if last <= 0.0 || position <= 0.0 { return 0.0 }
+    if position > last { last } else { position }
+}
+
+// One command moves at most 20,000 pixels, whatever the page's length.
+priv fn browser_scrolled(source: std.json.Value, position: f64, dy: f64) -> f64 {
+    let distance = dy
+    if distance > BROWSER_SCROLL_LIMIT { distance = BROWSER_SCROLL_LIMIT }
+    if distance < 0.0 - BROWSER_SCROLL_LIMIT { distance = 0.0 - BROWSER_SCROLL_LIMIT }
+    browser_scroll_limit(source, position + distance)
+}
+
+// Bring an element into the window: centered when it was out of sight, or by
+// its nearest edge when part of it already showed.
+priv fn browser_reveal(source: std.json.Value, target: u64, position: f64) -> f64 {
+    let areas = browser_areas(browser_element(source, target))
+    if areas.is_empty() { return position }
+    let top = areas[0].top
+    let bottom = top + areas[0].height
+    for area in areas {
+        if area.top < top { top = area.top }
+        if area.top + area.height > bottom { bottom = area.top + area.height }
+    }
+    let end = position + BROWSER_HEIGHT
+    if (top >= position && bottom <= end) || (top <= position && bottom >= end) { return position }
+    if bottom <= position || top >= end {
+        return browser_scroll_limit(source, (top + bottom - BROWSER_HEIGHT) / 2.0)
+    }
+    let above = top < position
+    let tall = bottom - top > BROWSER_HEIGHT
+    browser_scroll_limit(source, if above != tall { top } else { bottom - BROWSER_HEIGHT })
 }
 
 // Cleared fields no longer show the value their page came with.
@@ -205,7 +287,7 @@ priv fn browser_key_gesture(view: BrowserOutline, effect: str, selected: bool) -
         return BrowserGesture {}
     }
     if (part.role == "button" && (effect == "enter" || effect == "space")) ||
-        (part.role == "link" && effect == "enter") {
+        (part.role == "link" && effect == "enter") || (outline_toggles(part.role) && effect == "space") {
         return BrowserGesture { kind: "click", target: at }
     }
     BrowserGesture {}
@@ -277,4 +359,44 @@ test "focus wraps past disabled elements and points hit the topmost box" {
     assert browser_hit(page, 200.0, 5.0) == 0 && browser_hit(page, 10.0, 20.0) == 0
     let off = browser_outline("", "https://form.invalid", json(r#"{"nodes":[{"role":"button","disabled":true}]}"#), [], 0)
     assert browser_next_focus(off, false) == 0
+}
+
+test "a reference click aims at the middle of the first drawn box" {
+    let page = json(r#"{"nodes":[{"role":"button","label":"Plain"},{"role":"button","label":"Drawn","box":[10,10,20,10]},{"role":"button","label":"Covered","box":[100,0,100,20]},{"role":"button","label":"Cover","box":[140,0,20,20]},{"role":"button","label":"Point","box":[5,5,0,0]},{"role":"link","label":"Wrapped","boxes":[[0,40,0,20],[300,40,50,20],[0,60,80,20]]}]}"#)
+    assert browser_aim(page, 1).target == 1 && !browser_aim(page, 1).unfocused
+    assert browser_aim(page, 2).target == 2 && browser_hit(page, 20.0, 15.0) == 2
+    assert browser_aim(page, 3).target == 4 && browser_hit(page, 110.0, 10.0) == 3
+    assert browser_aim(page, 5).target == 5 && browser_aim(page, 5).unfocused
+    assert browser_aim(page, 6).target == 6 && !browser_aim(page, 6).unfocused
+    assert browser_hit(page, 325.0, 50.0) == 6 && browser_hit(page, 40.0, 70.0) == 6 && browser_hit(page, 40.0, 50.0) == 0
+}
+
+test "scrolling is limited per command and by the page" {
+    let page = json(r#"{"height":50000,"nodes":[]}"#)
+    assert browser_scrolled(page, 0.0, 600.0) == 600.0 && browser_scrolled(page, 0.0, 20000.0) == 20000.0
+    assert browser_scrolled(page, 0.0, 20001.0) == 20000.0 && browser_scrolled(page, 0.0, 100000.0) == 20000.0
+    assert browser_scrolled(page, 45000.0, -100000.0) == 25000.0 && browser_scrolled(page, 100.0, -600.0) == 0.0
+    assert browser_scrolled(page, 40000.0, 20000.0) == 49100.0
+    assert browser_scrolled(json(r#"{"nodes":[]}"#), 0.0, 600.0) == 0.0
+    let grown = json(r#"{"height":1000,"nodes":[{"role":"button","box":[0,1980,10,20]}]}"#)
+    assert browser_scrolled(grown, 0.0, 5000.0) == 1100.0
+}
+
+test "an element out of sight is centered and a partial one moves to its edge" {
+    let page = json(r#"{"height":5000,"nodes":[{"role":"button","box":[0,100,10,100]},{"role":"button","box":[0,2000,10,100]},{"role":"button","box":[0,4950,10,50]},{"role":"button"}]}"#)
+    assert browser_reveal(page, 1, 0.0) == 0.0 && browser_reveal(page, 1, 150.0) == 100.0
+    assert browser_reveal(page, 2, 0.0) == 1600.0 && browser_reveal(page, 2, 1150.0) == 1200.0
+    assert browser_reveal(page, 3, 0.0) == 4100.0 && browser_reveal(page, 1, 4100.0) == 0.0
+    assert browser_reveal(page, 4, 70.0) == 70.0
+}
+
+test "space toggles the focused checkbox and other keys leave it" {
+    for role in ["checkbox", "radio", "switch"] {
+        let page = json("{\"nodes\":[{\"role\":\"$role\",\"focused\":true}]}")
+        let view = browser_outline("", "https://form.invalid", page, [], 0)
+        assert browser_key_gesture(view, "space", false).kind == "click"
+        for effect in ["enter", "text", "erase", "quiet"] {
+            assert browser_key_gesture(view, effect, false).kind.is_empty()
+        }
+    }
 }

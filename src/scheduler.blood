@@ -384,6 +384,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let limit = capacity
     let claims_clock = ClaimClock {}
     let beat_at: u64 = 0
+    let prune_at: u64 = 0
     let stop_at: u64 = 0
     let immediate = false
     let negotiation = Negotiation { browser: browsers.chrome, unavailable: unavailable_actions(config), device: runner.commands.device_id(config) ?? "" }
@@ -484,6 +485,11 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if at >= stop_at + limit { return 1 }
         }
         if parked_tick(mut pool, mut scratch, at / 1000) { beat_at = 0 }
+        if at >= prune_at {
+            runner.lifecycle.prune(mut pool.keeper, at / 1000, false)
+            retire(mut pool)
+            prune_at = at + 15000000
+        }
         if at >= beat_at && stop_at == 0 {
             let soon = false
             // A live stream wakes full synchronization on change. Between
@@ -557,7 +563,6 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     for id in rows(field(reply.body, "end_kept")) {
                         if id is .Str(name) { runner.lifecycle.end_attempt(mut pool.keeper, name) }
                     }
-                    runner.lifecycle.prune(mut pool.keeper, at / 1000, false)
                     retire(mut pool)
                     mutating = false
                 }

@@ -74,6 +74,62 @@ def acquire_without_housekeeping():
             assert state["keeper"]["stops"] == ([] if age < 120000 else [old])
 
 
+def park(name, now=0, **release):
+    """Events that run one attempt on its own thread and offer its host back."""
+    return [dict(op="acquire", attempt=name, thread=name, now_ms=now),
+            dict(op="complete", attempt=name),
+            dict(op="release", attempt=name, **release),
+            dict(op="finish", attempt=name)]
+
+
+def retained_owners():
+    frames = exercise(
+        *park("a1", background=True), *park("a2", background=True), *park("a3"),
+        dict(op="acquire", attempt="a5", thread="a2"), dict(op="complete", attempt="a5"),
+        dict(op="release", attempt="a5", background=True), dict(op="finish", attempt="a5"),
+        dict(op="end_attempt", attempt="a1"), dict(op="end_attempt", attempt="a2"),
+        dict(op="acquire", attempt="a6", thread="a1"),
+    )
+    # Work is unnamed until its attempt settles.
+    assert frames[2]["working"] == [] and frames[3]["working"] == ["a1"]
+    assert frames[11]["working"] == ["a1", "a2"]
+    one, two, quiet = [row["id"] for row in frames[11]["keeper"]["kept"]]
+    assert frames[12]["result"] == "reused" and frames[12]["working"] == ["a1"]
+    assert frames[14]["working"] == ["a1"] and frames[15]["working"] == ["a1", "a5"]
+    for frame in frames[16:]:
+        assert frame["keeper"]["stops"] == [one] and frame["working"] == ["a5"]
+        assert {row["id"] for row in frame["keeper"]["kept"]} == {two, quiet}
+    assert frames[-1]["result"] == "fresh"
+    assert frames[-1]["attempts"][-1]["host"]["id"] not in (one, two, quiet)
+
+
+def uncleared_token():
+    frames = exercise(*park("a1", credential_ok=False, background=True), dict(op="finish"),
+                      dict(op="close"), dict(op="acquire", attempt="a2", thread="a1"))
+    old = frames[0]["attempts"][0]["host"]["id"]
+    assert frames[2]["result"] == "stopping" and frames[2]["keeper"]["stops"] == []
+    for frame in frames[2:]:
+        assert frame["keeper"]["kept"] == [] and frame["working"] == []
+    for frame in frames[3:]:
+        assert frame["keeper"]["stops"] == [old]
+    assert frames[-1]["result"] == "fresh"
+    assert frames[-1]["attempts"][-1]["host"]["id"] != old
+
+
+def capacity_and_close():
+    # Nothing serves the stop queue here, so it is the whole stop history.
+    frames = exercise(
+        dict(op="settings", limit=1), *park("a", 1), *park("b", 2), dict(op="end_attempt", attempt="b"),
+        *park("c", 3), dict(op="close"), *park("d", 4), *park("e", 5), dict(op="close"), dict(op="close"),
+    )
+    ids = [row["host"]["id"] for row in frames[-1]["attempts"]]
+    assert len(set(ids)) == 5
+    for at, kept, stopped in ((4, [0], 0), (8, [1], 1), (9, [], 2), (13, [2], 2), (14, [], 3),
+                              (18, [3], 3), (22, [4], 4), (23, [], 5), (24, [], 5)):
+        assert [row["id"] for row in frames[at]["keeper"]["kept"]] == [ids[i] for i in kept]
+        assert frames[at]["keeper"]["stops"] == ids[:stopped]
+
+
 def updates():
     poll = dict(op="poll", desired="0.3.47")
     reply = dict(op="reply")
@@ -500,7 +556,8 @@ def loopback():
 
 
 if __name__ == "__main__":
-    for test in (handoff, concurrent, acquire_without_housekeeping, updates, update_deadlines, incomplete_drains, deferred_heartbeat,
+    for test in (handoff, concurrent, acquire_without_housekeeping, retained_owners,
+                 uncleared_token, capacity_and_close, updates, update_deadlines, incomplete_drains, deferred_heartbeat,
                  deferral_reports, persistent_hold, persistent_deferral, graceful_drain, loopback):
         test()
         print("PASS", test.__name__)

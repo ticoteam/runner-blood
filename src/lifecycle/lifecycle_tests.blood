@@ -207,3 +207,89 @@ test "a completed command ages out at the next idle period and busy work has a h
     prune(mut k, 605000 + 120000 * 121, false)
     assert k.kept.is_empty() && take_stops(mut k) == [busy]
 }
+
+test "intermittent work shares one pin limit until the host is parked again" {
+    let k = Keeper {}
+    let id = keep(mut k, "one", 0, true)
+    prune(mut k, 120000, false)
+    assert k.kept.len() == 1 && k.kept[0].pinned_ms == 120000
+    assert background_finished(mut k, id) && !background_finished(mut k, id)
+    assert background_started(mut k, id) && !background_started(mut k, id)
+    assert k.kept[0].pinned_ms == 120000
+    prune(mut k, 14519999, false)
+    assert k.kept.len() == 1 && k.stops.is_empty()
+    // The last check also restarts the idle period.
+    prune(mut k, 14639998, false)
+    assert k.kept.len() == 1
+    prune(mut k, 14639999, false)
+    assert k.kept.is_empty() && take_stops(mut k) == [id]
+    let again = keep(mut k, "one", 14640000, true)
+    assert again != id && k.kept[0].pinned_ms == 0
+}
+
+test "a stopped background owner is queued before its thread gets a fresh host" {
+    let k = Keeper {}
+    let one = keep(mut k, "one", 0, true)
+    let two = keep(mut k, "two", 0, true)
+    assert synced(mut k, "one") && synced(mut k, "two")
+    end_attempt(mut k, "one")
+    assert k.stops == [one] && working(k) == ["two"]
+    // A repeated request and the next acquisition add no second stop.
+    end_attempt(mut k, "one")
+    let next = acquire(mut k, "one", "next", "codex", 1, true)
+    assert !next.reused && next.id != one && next.id != two
+    assert take_stops(mut k) == [one] && take_stops(mut k).is_empty()
+    assert k.kept.len() == 1 && k.kept[0].id == two && working(k) == ["two"]
+}
+
+test "a host whose token cannot be cleared is stopped once and displaces nothing" {
+    let k = Keeper {}
+    let failed = acquire(mut k, "thread", "failed", "codex", 0, true)
+    let kept = keep(mut k, "thread", 1, false)
+    complete_turn(mut failed)
+    assert release(mut k, mut failed, false, 2, false, true) == "stopping"
+    assert failed.stamp == 0 && k.stops.is_empty()
+    assert k.kept.len() == 1 && k.kept[0].id == kept
+    // A later successful clear cannot revive a refused host.
+    assert release(mut k, mut failed, false, 3, true, true) == "stopping"
+    finish_release(mut k, mut failed, false)
+    finish_release(mut k, mut failed, false)
+    assert take_stops(mut k) == [failed.id]
+    assert !synced(mut k, "failed") && working(k).is_empty()
+    assert k.kept.len() == 1 && k.kept[0].id == kept
+}
+
+test "an unserved stop keeps its handle out of reuse until the caller takes it" {
+    let k = Keeper {}
+    let old = keep(mut k, "thread", 0, true)
+    output_closed(mut k, old)
+    assert k.kept.is_empty() && k.stops == [old]
+    output_closed(mut k, old)
+    end_attempt(mut k, "thread")
+    prune(mut k, 14520000, false)
+    assert !background_started(mut k, old) && k.stops == [old]
+    let next = acquire(mut k, "thread", "next", "codex", 14520000, true)
+    assert !next.reused && next.id != old
+    assert take_stops(mut k) == [old] && k.stops.is_empty()
+}
+
+test "shutdown retains an earlier eviction and stops every host once" {
+    let k = Keeper { limit: 1 }
+    let a = keep(mut k, "a", 0, false)
+    let b = keep(mut k, "b", 1, false)
+    assert k.kept.len() == 1 && k.kept[0].id == b
+    assert take_stops(mut k) == [a]
+    end_attempt(mut k, "b")
+    assert k.kept.is_empty() && take_stops(mut k) == [b]
+    let c = keep(mut k, "c", 2, false)
+    prune(mut k, 3, true)
+    assert k.kept.is_empty() && take_stops(mut k) == [c]
+    // The caller has not served d's eviction when shutdown begins.
+    let d = keep(mut k, "d", 4, true)
+    let e = keep(mut k, "e", 5, false)
+    assert k.stops == [d] && k.kept.len() == 1
+    prune(mut k, 6, true)
+    prune(mut k, 7, true)
+    assert k.kept.is_empty() && take_stops(mut k) == [d, e]
+    assert take_stops(mut k).is_empty()
+}

@@ -19,6 +19,7 @@ priv struct BrowserWork {
     keep: Vec<str> = []
     x: f64 = -1.0
     y: f64 = -1.0
+    dy: f64 = 600.0
     has_value: bool = false
     on_site: bool = false
     // An upload's content, then a download's bytes on their way to the hub.
@@ -45,6 +46,8 @@ priv struct BrowserPage {
     focus: u64 = 0
     filled: Vec<u64> = []
     cleared: Vec<u64> = []
+    checks: Vec<BrowserCheck> = []
+    scroll: f64 = 0.0
     selected: bool = false
     trail: Vec<str> = []
     chosen: Vec<BrowserChoice> = []
@@ -92,6 +95,7 @@ priv fn browser_source(h: BrowserHost, page: str) -> std.json.Value {
 priv fn browser_view(h: BrowserHost, i: u64) -> BrowserOutline {
     let page = h.pages[i].page.clone()
     let source = browser_attached(browser_cleared(browser_source(h, page), h.pages[i].cleared), h.pages[i].chosen)
+    source = browser_checked(source, h.pages[i].checks)
     browser_outline(string(source, "title"), "https://${page}.invalid", source, h.pages[i].filled, h.pages[i].focus)
 }
 
@@ -148,6 +152,7 @@ priv fn browser_work(row: std.json.Value, now: u64) -> BrowserWork {
         task.x = field(args, "x").as_f64() ?? -1.0
         task.y = field(args, "y").as_f64() ?? -1.0
     }
+    if verb == "scroll" || verb == "input_scroll" { task.dy = field(args, "dy").as_f64() ?? 600.0 }
     if verb == "upload" {
         if browser_decode(string(args, "data")) is .Some(data) {
             task.decoded = true
@@ -270,7 +275,10 @@ priv fn browser_run(mut h: BrowserHost, task: BrowserWork, now: u64) -> str {
     let element = ""
     let key = ""
     let view = browser_view(h, i)
+    let source = browser_source(h, h.pages[i].page)
     let gesture = BrowserGesture {}
+    // The element this command brings into the window, if any.
+    let shown: u64 = 0
     if verb == "type" || verb == "fill" || verb == "click" {
         let target = task.target
         if verb == "fill" && !task.has_target {
@@ -282,7 +290,13 @@ priv fn browser_run(mut h: BrowserHost, task: BrowserWork, now: u64) -> str {
             return browser_error("stale_ref", "Read the page again.")
         }
         let part = view.elements[target - 1].clone()
-        if verb == "click" { gesture = BrowserGesture { kind: "click", target } }
+        if verb == "click" {
+            shown = target
+            gesture = browser_aim(source, target)
+            if gesture.target == 0 || gesture.target > view.elements.len() {
+                gesture = BrowserGesture { kind: "blur", target: NO_FOCUS }
+            }
+        }
         else {
             if !outline_text_field(part) || part.locked {
                 return browser_error("no_field", "That element does not take text.")
@@ -300,7 +314,11 @@ priv fn browser_run(mut h: BrowserHost, task: BrowserWork, now: u64) -> str {
         if !task.blank { gesture = browser_key_gesture(view, "text", false) }
         browser_handles(mut h, i, now)
     } else if verb == "input_click" {
-        let hit = browser_hit(browser_source(h, h.pages[i].page), task.x, task.y)
+        // The point is in the window, which may be scrolled down the page.
+        let hit: u64 = 0
+        if task.x < BROWSER_WIDTH && task.y < BROWSER_HEIGHT {
+            hit = browser_hit(source, task.x, task.y + h.pages[i].scroll)
+        }
         if hit == 0 || hit > view.elements.len() { gesture = BrowserGesture { kind: "blur", target: NO_FOCUS } }
         else { gesture = BrowserGesture { kind: "click", target: hit } }
         browser_handles(mut h, i, now)
@@ -310,11 +328,12 @@ priv fn browser_run(mut h: BrowserHost, task: BrowserWork, now: u64) -> str {
         action = "open"
         url = "fixture://${h.pages[i].trail[last]}"
     }
+    if gesture.kind == "focus" || gesture.kind == "insert" || gesture.kind == "clear" { shown = gesture.target }
     let submits = browser_submits(h.pages[i], view)
     if gesture.kind == "click" && view.elements[gesture.target - 1].disabled { gesture = BrowserGesture {} }
     let download: std.json.Value = .Null
     if gesture.kind == "click" {
-        download = field(browser_element(browser_source(h, h.pages[i].page), gesture.target), "download")
+        download = field(browser_element(source, gesture.target), "download")
     }
     let acts = verb == "type" || verb == "fill" || verb == "click" || verb == "press" ||
         verb == "input_key" || verb == "input_type" || verb == "input_click"
@@ -368,17 +387,24 @@ priv fn browser_run(mut h: BrowserHost, task: BrowserWork, now: u64) -> str {
         h.pages[i].filled = []
         h.pages[i].cleared = []
         h.pages[i].chosen = []
+        h.pages[i].checks = []
+        h.pages[i].scroll = 0.0
         h.pages[i].selected = false
-    } else if !front && verb != "scroll" && verb != "input_scroll" {
+    } else if verb == "scroll" || verb == "input_scroll" {
+        h.pages[i].scroll = browser_scrolled(source, h.pages[i].scroll, task.dy)
+    } else if !front {
+        if shown != 0 { h.pages[i].scroll = browser_reveal(source, shown, h.pages[i].scroll) }
         let target = gesture.target
         h.pages[i].selected = gesture.kind == "select"
-        if target != 0 { h.pages[i].focus = target }
+        if target != 0 && !gesture.unfocused { h.pages[i].focus = target }
         if gesture.kind == "insert" {
             browser_forget(mut h.pages[i].cleared, target)
             if !h.pages[i].filled.contains(target) { h.pages[i].filled.push(target) }
         } else if gesture.kind == "clear" {
             browser_forget(mut h.pages[i].filled, target)
             if !h.pages[i].cleared.contains(target) { h.pages[i].cleared.push(target) }
+        } else if gesture.kind == "click" {
+            browser_toggle(mut h.pages[i].checks, source, target)
         }
     }
     h.pages[i].page = page.clone()
@@ -624,4 +650,20 @@ test "select then erase empties a field and an empty form does not submit" {
     assert flag(browser_try(mut h, "press", r#"{"key":"z"}"#), "ok")
     assert string(browser_try(mut h, "press", r#"{"key":"Control+Enter"}"#), "url") == "https://form.invalid"
     assert string(browser_try(mut h, "press", r#"{"key":"Shift+Enter"}"#), "url") == "https://result.invalid"
+}
+
+test "scroll distance defaults to 600 and moves the window clicks land in" {
+    let h = browser_host(json(r#"{"synthetic":{"browser":{"chrome":true,"pages":{"form":{"title":"Long","height":50000,"nodes":[{"role":"checkbox","label":"Near","box":[0,1400,20,20]},{"role":"checkbox","label":"Far","box":[0,20000,20,20]}]}}}}}"#))
+    assert flag(browser_try(mut h, "open", r#"{"url":"https://form.invalid"}"#), "ok")
+    assert flag(browser_try(mut h, "scroll", "{}"), "ok") && h.pages[0].scroll == 600.0
+    assert flag(browser_try(mut h, "input_click", r#"{"x":5,"y":805}"#), "ok")
+    assert h.pages[0].checks.len() == 1 && h.pages[0].checks[0].target == 1 && h.pages[0].checks[0].checked
+    assert flag(browser_try(mut h, "input_scroll", r#"{"dy":-100000}"#), "ok") && h.pages[0].scroll == 0.0
+    // Below the window's edge there is nothing to hit.
+    assert flag(browser_try(mut h, "input_click", r#"{"x":5,"y":1405}"#), "ok") && h.pages[0].checks[0].checked
+    assert flag(browser_try(mut h, "read", "{}"), "ok")
+    assert flag(browser_try(mut h, "click", r#"{"ref":"e2"}"#), "ok")
+    assert h.pages[0].scroll == 19560.0 && h.pages[0].checks.len() == 2
+    assert flag(browser_try(mut h, "open", r#"{"url":"https://form.invalid"}"#), "ok")
+    assert h.pages[0].scroll == 0.0 && h.pages[0].checks.is_empty()
 }

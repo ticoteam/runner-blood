@@ -179,11 +179,12 @@ pub fn synced(mut k: Keeper, attempt: str) -> bool {
     false
 }
 
+// The four-hour limit covers the whole stay. Work that stops and restarts
+// while parked must not begin a new limit, only a new parking does.
 pub fn background_finished(mut k: Keeper, id: u64) -> bool {
     for entry in mut k.kept {
         if entry.id != id || !entry.background { continue }
         entry.background = false
-        entry.pinned_ms = 0
         return true
     }
     false
@@ -195,7 +196,6 @@ pub fn background_started(mut k: Keeper, id: u64) -> bool {
     for entry in mut k.kept {
         if entry.id != id || entry.background { continue }
         entry.background = true
-        entry.pinned_ms = 0
         return true
     }
     false

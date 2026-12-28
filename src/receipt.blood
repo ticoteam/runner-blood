@@ -101,6 +101,25 @@ priv fn reported_failure(event: std.json.Value) -> std.json.Value {
     failure.finish()
 }
 
+// A held login with no fallback ends on its hold before the turn starts.
+// Match the cases where held_result marks the failed turn as limited.
+priv fn ended_on_limit(t: Turn) -> bool {
+    if t.outcome != "failed" { return false }
+    if held_primary(t.attempt) && !t.admitted { return t.text.contains("login held") }
+    t.fallback_reason == "limit"
+}
+
+// The provider can refuse a turn without saying when the login works again.
+// An earlier turn or an account read may already know. This turn's readings
+// replace the remembered ones per window, and the latest spent window decides.
+// Only the login of the last harness that ran counts.
+priv fn remembered_reset(t: Turn, windows: Windows, now: u64) -> str {
+    let known = Windows {}
+    for reading in windows.entries { store_reading(mut known, reading) }
+    for reading in t.windows.entries { store_reading(mut known, reading) }
+    window_reset(known, usage_runtime(t.provider.harness), source_profile(t.attempt), now)
+}
+
 priv fn receipt_details(t: Turn, windows: Windows) -> str needs { std.sys.Clock } {
     let fields = snapshot(t.reporting)
     fields.push(session_report(t))
@@ -129,14 +148,12 @@ priv fn receipt_details(t: Turn, windows: Windows) -> str needs { std.sys.Clock 
     if flag(features, "run_failure") && failure.is_object() {
         fields.push(",\"failure\":${failure.encode()}")
     }
-    if t.fallback_reason == "limit" {
-        if !flag(features, "limit_resets_at") || held_primary(t.attempt) { return fields }
+    if ended_on_limit(t) {
+        if !flag(features, "limit_resets_at") { return fields }
         let reset = string(t.failure, "resets_at")
-        if reset.is_empty() && usage_runtime(t.provider.harness) == "codex" {
+        if reset.is_empty() {
             let now = (std.time.wall_ns() / 1000000000).to_u64()
-            let profile = source_profile(t.attempt)
-            reset = window_reset(t.windows, "codex", profile, now)
-            if reset.is_empty() { reset = window_reset(windows, "codex", profile, now) }
+            reset = remembered_reset(t, windows, now)
         }
         if !reset.is_empty() && (try std.time.parse_rfc3339(reset)) is .Ok(_) {
             fields.push(",\"limit_resets_at\":${std.json.encode(reset)}")
@@ -153,4 +170,49 @@ test "structured turn failures carry typed fields without provider diagnostics" 
     assert !report.encode().contains("hidden")
     assert reported_failure(json(r#"{"class":"future_error"}"#)).is_null()
     assert field(reported_failure(json(r#"{"class":"usage_limit","code":"not a code"}"#)), "code").is_null()
+}
+
+test "a limited turn takes the latest spent reset of the login it last ran on" {
+    let week = json(r#"{"window_minutes":10080,"used_percent":100,"resets_at":"1970-01-03T00:00:00+00:00"}"#)
+    let refused = json(r#"{"window_minutes":300,"used_percent":null,"status":"rejected","resets_at":"1970-01-02T00:00:00+00:00"}"#)
+    let renewed = json(r#"{"window_minutes":10080,"used_percent":40,"resets_at":"1970-01-05T00:00:00+00:00"}"#)
+    for host in ["claude-code", "antigravity", "codex"] {
+        let runtime = usage_runtime(host)
+        let plan = json("{\"config\":{\"harness\":\"$host\",\"billing\":\"subscription\"}}")
+        let t = Turn { id: "a1", bot: "fixture", conversation: "bot", lease: runner.lifecycle.lease(0, 60000),
+            provider: runner.providers.Session { harness: host.clone() }, attempt: plan.clone() }
+        let windows = Windows {}
+        assert remembered_reset(t, windows, 100).is_empty()
+        observe_window(mut windows, plan, runtime, "a0", week, 100)
+        assert remembered_reset(t, windows, 100).starts_with("1970-01-03")
+        assert remembered_reset(t, windows, 172800).is_empty()
+        // Both windows are spent, so the turn's own earlier reset is not enough.
+        observe_window(mut t.windows, plan, runtime, "a1", refused, 100)
+        assert remembered_reset(t, Windows {}, 100).starts_with("1970-01-02")
+        assert remembered_reset(t, windows, 100).starts_with("1970-01-03")
+        // A fresh reading of the same window replaces the remembered one.
+        observe_window(mut t.windows, plan, runtime, "a1", renewed, 100)
+        assert remembered_reset(t, windows, 100).starts_with("1970-01-02")
+        t.windows = Windows {}
+        t.attempt = json("{\"profile\":\"work\",\"config\":{\"harness\":\"$host\",\"billing\":\"subscription\"}}")
+        assert remembered_reset(t, windows, 100).is_empty()
+        t.attempt = plan.clone()
+        t.provider.harness = "pi"
+        assert remembered_reset(t, windows, 100).is_empty()
+    }
+}
+
+test "a held login ends on its limit only where the result says so" {
+    let t = Turn { id: "a1", bot: "fixture", conversation: "bot", lease: runner.lifecycle.lease(0, 60000),
+        provider: runner.providers.Session { harness: "codex" }, outcome: "failed",
+        attempt: json(r#"{"config":{"harness":"codex","primary_held":"2099-01-01T00:00:00Z"}}"#) }
+    assert !ended_on_limit(t) && !held_result(t).contains("\"limited\":true")
+    t.text = "codex login held (usage limit), and no fallback is ready on this computer"
+    assert ended_on_limit(t) && held_result(t).contains("\"limited\":true")
+    t.admitted = true
+    assert !ended_on_limit(t) && !held_result(t).contains("\"limited\":true")
+    t.fallback_reason = "limit"
+    assert ended_on_limit(t) && held_result(t).contains("\"limited\":true")
+    t.outcome = "interrupted"
+    assert !ended_on_limit(t) && !held_result(t).contains("\"limited\":true")
 }

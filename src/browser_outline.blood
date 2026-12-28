@@ -20,6 +20,12 @@ priv struct BrowserOutline {
     elements: Vec<OutlineElement> = []
 }
 
+// What a click left in a checkbox, radio button or switch since navigation.
+priv struct BrowserCheck {
+    target: u64
+    checked: bool
+}
+
 priv struct OutlineDraft {
     lines: Vec<str> = []
     size: u64 = 0
@@ -128,6 +134,62 @@ priv fn outline_ref(raw: str) -> u64 {
 
 priv fn outline_text_field(e: OutlineElement) -> bool {
     e.role == "textbox" || (e.role == "combobox" && !e.kind.is_empty())
+}
+
+// Controls whose own click changes their state. A menu item's state belongs to
+// page script, so it keeps what the page says.
+priv fn outline_toggles(role: str) -> bool {
+    role == "checkbox" || role == "switch" || role == "radio"
+}
+
+priv fn browser_check(mut checks: Vec<BrowserCheck>, target: u64, checked: bool) {
+    for i in 0..checks.len() {
+        if checks[i].target == target {
+            checks[i].checked = checked
+            return
+        }
+    }
+    checks.push(BrowserCheck { target, checked })
+}
+
+// A radio button stays on when clicked again and turns off the others that
+// share its nonempty `name`.
+priv fn browser_toggle(mut checks: Vec<BrowserCheck>, source: std.json.Value, target: u64) {
+    let node = browser_element(source, target)
+    let role = string(node, "role")
+    if !outline_toggles(role) { return }
+    if role != "radio" {
+        let checked = flag(node, "checked")
+        for check in checks { if check.target == target { checked = check.checked } }
+        browser_check(mut checks, target, !checked)
+        return
+    }
+    let group = string(node, "name")
+    let n: u64 = 0
+    for other in rows(field(source, "nodes")) {
+        if !browser_numbered(other) { continue }
+        n += 1
+        if n == target { browser_check(mut checks, n, true) }
+        else if !group.is_empty() && string(other, "role") == "radio" && string(other, "name") == group {
+            browser_check(mut checks, n, false)
+        }
+    }
+}
+
+priv fn browser_checked(source: std.json.Value, checks: Vec<BrowserCheck>) -> std.json.Value {
+    if checks.is_empty() { return source.clone() }
+    let nodes: Vec<std.json.Value> = []
+    let n: u64 = 0
+    for node in rows(field(source, "nodes")) {
+        let state = ""
+        if browser_numbered(node) {
+            n += 1
+            for check in checks { if check.target == n { state = if check.checked { "true" } else { "false" } } }
+        }
+        if state.is_empty() { nodes.push(node.clone()) }
+        else { nodes.push(command_row(node, "checked", json(state))) }
+    }
+    command_row(source, "nodes", json(std.json.encode(nodes)))
 }
 
 priv fn outline_secret(node: std.json.Value, kind: str) -> bool {
@@ -303,6 +365,19 @@ test "sign in outline numbers elements in order and folds repeated labels" {
     ]
     assert view.text == std.text.join(expected, "\n")
     assert view.elements.len() == 6 && view.elements[4].disabled
+}
+
+test "toggles flip a checkbox and move a radio group's choice" {
+    let page = json(r#"{"nodes":[{"text":"Plan"},{"role":"checkbox","label":"Keep","checked":true},{"role":"radio","label":"A","name":"plan","checked":true},{"role":"radio","label":"B","name":"plan"},{"role":"radio","label":"C","name":"other","checked":true},{"role":"switch","label":"Dark"},{"role":"menuitemcheckbox","label":"Wrap"},{"role":"button","label":"Go"}]}"#)
+    let checks: Vec<BrowserCheck> = []
+    for target in [1u64, 3, 5, 6, 7, 8] { browser_toggle(mut checks, page, target) }
+    let text = browser_outline("", "https://form.invalid", browser_checked(page, checks), [], 0).text
+    assert text.contains("\"Keep\" (unchecked)") && text.contains("\"Dark\" (checked)")
+    assert text.contains("\"A\" (unchecked)\n[e3] radio \"B\" (checked)\n[e4] radio \"C\" (checked)")
+    assert text.contains("\"Wrap\" (unchecked)") && text.contains("[e7] button \"Go\"")
+    for target in [1u64, 3, 5] { browser_toggle(mut checks, page, target) }
+    text = browser_outline("", "https://form.invalid", browser_checked(page, checks), [], 0).text
+    assert text.contains("\"Keep\" (checked)") && text.contains("\"B\" (checked)") && text.contains("\"Dark\" (unchecked)")
 }
 
 test "long outline is cut with a note and an empty page says so" {
