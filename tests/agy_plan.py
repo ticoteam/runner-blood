@@ -3,7 +3,9 @@ from contextlib import closing, contextmanager
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
+import time
 
 sys.dont_write_bytecode = True
 import integration  # noqa: E402
@@ -102,6 +104,9 @@ def run_series():
             assert result["outcome"] == "completed" and result["text"] == f"synthetic reply {count}", i
         assert hub.starts["a2"] == hub.starts["a3"] == hub.starts["a4"] == hub.starts["a6"] == THREAD
         assert (hub.root / "subscription-fixture/conversation-fixture" / THREAD).read_text() == "5"
+        # One append per planned turn, across three plan homes and a restart.
+        assert (hub.root / "subscription-fixture/temp-fixture/left").read_text() == "xxxxx"
+        assert not list((hub.root / ".agy-scratch").iterdir())
         with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:
             sessions = dict(db.execute("SELECT conversation,thread FROM sessions WHERE runtime='antigravity'"))
             assert sessions["bot:subscriptions"] == THREAD and sessions["bot"] != THREAD
@@ -125,16 +130,118 @@ def refused():
         integration.run(hub)
         assert not stages(hub.root) and len(hub.completions) == len(plans)
         assert all(result["outcome"] == "failed" for result in hub.completions.values())
-    with fixture([dict(subscriptions=[PLAN])]) as hub:
-        folder = hub.root / "subscription-fixture"
-        folder.mkdir(mode=0o700)
-        outside = hub.root / "separate"
-        outside.mkdir(mode=0o700)
-        (folder / "conversation-fixture").symlink_to(outside, target_is_directory=True)
-        hub.pending.append("unsafe")
+    for name, shape in (("conversation", "link"), ("temp", "link"), ("temp", "open"), ("temp", "file")):
+        with fixture([dict(subscriptions=[PLAN])]) as hub:
+            folder = hub.root / "subscription-fixture"
+            folder.mkdir(mode=0o700)
+            outside = hub.root / "separate"
+            outside.mkdir(mode=0o700)
+            target = folder / f"{name}-fixture"
+            if shape == "link":
+                target.symlink_to(outside, target_is_directory=True)
+            elif shape == "open":
+                target.mkdir()
+                target.chmod(0o755)
+            else:
+                target.write_text("keep")
+            hub.pending.append("unsafe")
+            integration.run(hub)
+            assert not stages(hub.root) and not list(outside.iterdir())
+            assert hub.completions["a1"]["outcome"] == "failed", (name, shape)
+            assert target.is_symlink() if shape == "link" else target.exists()
+
+
+def killed_check(case):
+    """Kill the runner during a check, then require the next start to clear only what it recorded."""
+    with integration.fixture(mode="resume") as hub:
+        root = hub.root
+        options = root / "runner.json"
+        config = json.loads(options.read_text())
+        config.update(computer_logins_v1=True, idle_exit_ms=500, synthetic={
+            "installed": {"antigravity": True}, "accounts": {"operations": []},
+            "account_offers": {"turn_homes": True, "logins": {
+                "probe": dict(accepted=True, acp_check=True, acp_timeout_ms=10000)}},
+        })
+        options.write_text(json.dumps(config))
+        original = hub.handle
+        offers = [dict(id="probe", runtime="antigravity", kind="connect", subscription_kind="antigravity_login")]
+        states = []
+
+        def handle(path, data, key):
+            if path == "runners/assignments":
+                return 200, [dict(bot="fixture", runner_id="test", config=CONFIG, computer_logins_v1=True)]
+            if path == "runner-logins":
+                return 200, {"logins": list(offers)}
+            if path == "runner-logins/probe/report":
+                states.append(data["state"])
+                if data["state"] == "failed":
+                    offers.clear()
+                return 200, {"state": data["state"]}
+            assert path != "runner-logins/probe/subscription"
+            return original(path, data, key)
+
+        hub.handle = handle
+        (root / "agy-check-hangs").touch()
+        with subprocess.Popen([integration.RUNNER, "run"], **hub.options) as child:
+            try:
+                deadline = time.monotonic() + 10
+                while not stages(root):
+                    assert child.poll() is None and time.monotonic() < deadline
+                    time.sleep(.01)
+            finally:
+                child.kill()
+                child.wait()
+        offers.clear()
+        scratch = root / ".agy-scratch"
+        folder, = root.glob(".page-*")
+        record, = scratch.iterdir()
+        assert scratch.stat().st_mode & 0o777 == 0o700
+        assert record.name == "check-" + folder.name[6:]
+        assert record.read_text().startswith(folder.name + ":")
+        assert record.read_text().endswith(f":{folder.stat().st_ino}")
+
+        # Never recorded, so never removed. A record with no folder is spent.
+        stranger = root / (".page-" + "b" * 64)
+        stranger.mkdir(mode=0o700)
+        (stranger / "keep").write_text("theirs")
+        notes = scratch / "notes"
+        notes.write_text("keep")
+        spent = scratch / ("check-" + "c" * 64)
+        spent.write_text(".page-" + "c" * 64 + ":1:2")
+        aside = root / "aside"
+        if case in ("replaced", "linked"):
+            folder.rename(aside)
+            if case == "linked":
+                folder.symlink_to(aside, target_is_directory=True)
+            else:
+                folder.mkdir(mode=0o700)
+                (folder / "keep").write_text("theirs")
+        elif case == "misnamed":
+            info = stranger.stat()
+            record.write_text(f"{stranger.name}:{info.st_dev}:{info.st_ino}")
+        elif case == "root":
+            scratch.rename(aside)
+            scratch.symlink_to(aside, target_is_directory=True)
+
         integration.run(hub)
-        assert not stages(hub.root) and not list(outside.iterdir())
-        assert hub.completions["a1"]["outcome"] == "failed"
+        assert (stranger / "keep").read_text() == "theirs" and notes.read_text() == "keep"
+        assert spent.exists() == (case == "root")
+        assert record.exists() == (case != "killed")
+        if case == "killed":
+            assert not folder.exists()
+        elif case == "replaced":
+            assert (folder / "keep").read_text() == "theirs"
+            assert (aside / "runtime/blob").read_text() == "unpacked"
+        else:
+            assert (folder / "runtime/blob").read_text() == "unpacked"
+        if case == "root":
+            # A linked record root also refuses a new check before it starts.
+            before = stages(root)
+            offers.append(dict(id="probe", runtime="antigravity", kind="connect",
+                               subscription_kind="antigravity_login"))
+            integration.run(hub)
+            assert states[-1] == "failed" and stages(root) == before
+            assert set(root.glob(".page-*")) == {folder, stranger}
 
 
 for disabled in ("installed", "check", "homes"):
@@ -144,4 +251,7 @@ for disabled in ("installed", "check", "homes"):
 run_series()
 fallback()
 refused()
+for case in ("killed", "replaced", "linked", "misnamed", "root"):
+    killed_check(case)
 print("PASS synthetic ACP plan gates, process reuse, conversation continuity, fallback and refusal")
+print("PASS private temporary folder, check scratch records and startup clearing")

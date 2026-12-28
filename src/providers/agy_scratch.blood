@@ -1,0 +1,126 @@
+namespace runner
+
+// A sign-in check runs in a disposable page folder. A record outside that
+// folder binds its exact name, device and inode, so the next runner can clear
+// what a killed check left. The exclusive runner guard on this root means any
+// record found at startup has no live owner. A folder without a matching
+// record is never touched. `base` is "." outside the tests.
+priv fn agy_scratch_name(home: PageScratch) -> str {
+    if home.identity.is_empty() || home.path.len() != 70 || !home.path.starts_with(".page-") { return "" }
+    let hash = home.path[6..70].clone()
+    "check-$hash"
+}
+
+priv fn agy_scratch_bound(base: str, name: str) -> PageScratch needs { std.sys.Fs } {
+    if name.len() != 70 || !name.starts_with("check-") { return PageScratch {} }
+    let root = std.path.join(base, ".agy-scratch")
+    if page_identity(root).is_empty() { return PageScratch {} }
+    let record = std.path.join(root, name)
+    let before = std.sys.Fs.lstat(record) catch { _ => return PageScratch {} }
+    if before.kind != .File || before.nlink != 1 || before.len > 160 { return PageScratch {} }
+    let line = std.sys.Fs.read_text(record) catch { _ => return PageScratch {} }
+    let after = std.sys.Fs.lstat(record) catch { _ => return PageScratch {} }
+    if after.kind != .File || after.inode != before.inode || after.dev != before.dev || after.nlink != 1 ||
+        line.len() != before.len { return PageScratch {} }
+    let home = claude_binding(line)
+    if agy_scratch_name(home) != name { return PageScratch {} }
+    home
+}
+
+// Record the folder before anything starts in it. The caller launches nothing
+// unless this returns true.
+priv fn agy_scratch_hold(base: str, home: PageScratch) -> bool needs { std.sys.Fs } {
+    let name = agy_scratch_name(home)
+    if name.is_empty() || page_identity(std.path.join(base, home.path)) != home.identity { return false }
+    let root = std.path.join(base, ".agy-scratch")
+    if (try std.sys.Fs.lstat(root)) is .Err(_) {
+        std.sys.Fs.create_dir_mode(root, 448) catch { _ => return false }
+    }
+    if page_identity(root).is_empty() { return false }
+    let record = std.path.join(root, name)
+    if (try std.sys.Fs.lstat(record)) is .Ok(_) { return false }
+    std.sys.Fs.write_durable(record, "${home.path}:${home.identity}", .Stable) catch { _ => return false }
+    let bound = agy_scratch_bound(base, name)
+    bound.path == home.path && bound.identity == home.identity
+}
+
+// Call after the check's process group has been reaped. The record goes last.
+// A failed removal keeps it for the next start.
+priv fn agy_scratch_close(base: str, home: PageScratch) needs { std.sys.Fs } {
+    if home.identity.is_empty() { return }
+    let folder = std.path.join(base, home.path)
+    if page_identity(folder) == home.identity {
+        std.sys.Fs.remove_tree(folder) catch { _ => return }
+    }
+    let name = agy_scratch_name(home)
+    let bound = agy_scratch_bound(base, name)
+    if bound.identity != home.identity || bound.path != home.path { return }
+    let _ = try std.sys.Fs.remove(std.path.join(std.path.join(base, ".agy-scratch"), name))
+}
+
+// Only for runner startup, under the exclusive guard and before any check.
+// A replaced or linked folder stays, and so does the record that names it.
+priv fn agy_scratch_sweep(base: str) -> u64 needs { std.sys.Fs } {
+    let root = std.path.join(base, ".agy-scratch")
+    if page_identity(root).is_empty() { return 0 }
+    let entries = std.sys.Fs.list(root) catch { _ => return 0 }
+    let cleared: u64 = 0
+    for entry in entries {
+        let home = agy_scratch_bound(base, entry.name)
+        if home.identity.is_empty() { continue }
+        let folder = std.path.join(base, home.path)
+        let present = (try std.sys.Fs.lstat(folder)) is .Ok(_)
+        if present && page_identity(folder) != home.identity { continue }
+        agy_scratch_close(base, home)
+        if present && page_identity(folder).is_empty() { cleared += 1 }
+    }
+    cleared
+}
+
+test "Antigravity check scratch is held by record and only its own folder is cleared" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path().clone()
+        let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let folder = std.path.join(base, ".page-$hash")
+        let record = std.path.join(base, ".agy-scratch/check-$hash")
+        assert agy_scratch_sweep(base) == 0
+        std.sys.Fs.create_dir_mode(folder, 448)?
+        let home = PageScratch { path: ".page-$hash", identity: page_identity(folder) }
+        assert !agy_scratch_hold(base, PageScratch { path: ".page-$hash", identity: "0:0" })
+        // A folder with no record is not the sweep's to remove.
+        assert agy_scratch_sweep(base) == 0 && !page_identity(folder).is_empty()
+        assert agy_scratch_hold(base, home) && !agy_scratch_hold(base, home)
+        std.sys.Fs.create_dir_mode("$folder/runtime", 448)?
+        std.sys.Fs.write_durable("$folder/runtime/blob", "unpacked", .Stable)?
+        assert agy_scratch_sweep(base) == 1
+        assert (try std.sys.Fs.lstat(folder)) is .Err(_)
+        assert (try std.sys.Fs.lstat(record)) is .Err(_)
+        // A record outlives its folder only until the next start.
+        std.sys.Fs.write_durable(record, "${home.path}:${home.identity}", .Stable)?
+        assert agy_scratch_sweep(base) == 0
+        assert (try std.sys.Fs.lstat(record)) is .Err(_)
+    }
+}
+
+test "Antigravity check scratch keeps a folder its record does not identify" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path().clone()
+        let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let other = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+        let folder = std.path.join(base, ".page-$hash")
+        let record = std.path.join(base, ".agy-scratch/check-$hash")
+        std.sys.Fs.create_dir_mode(folder, 448)?
+        let home = PageScratch { path: ".page-$hash", identity: page_identity(folder) }
+        assert agy_scratch_hold(base, home)
+        for line in ["${home.path}:0:0", ".page-$other:${home.identity}", "../${home.path}:${home.identity}", home.path.clone(), ""] {
+            std.sys.Fs.write_durable(record, line, .Stable)?
+            assert agy_scratch_sweep(base) == 0
+            assert page_identity(folder) == home.identity
+            assert (try std.sys.Fs.lstat(record)) is .Ok(_)
+        }
+    }
+}

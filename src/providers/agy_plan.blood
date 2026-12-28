@@ -43,6 +43,19 @@ priv fn agy_plan_store(bot: str) -> bool needs { std.sys.Fs } {
     true
 }
 
+// The process and every shell it starts share one private temporary folder per
+// bot. It outlives the process and a plan switch. Its contents belong to the
+// bot's commands, so the runner neither reads nor clears them.
+priv fn agy_plan_temp(bot: str) -> bool needs { std.sys.Fs } {
+    if !identifier(bot) { return false }
+    let folder = "subscription-fixture/temp-$bot"
+    if (try std.sys.Fs.lstat(folder)) is .Err(_) {
+        std.sys.Fs.create_dir_mode(folder, 448) catch { _ => return false }
+    }
+    // This also requires a private parent on the same device.
+    !home_owner(folder).is_empty()
+}
+
 priv fn agy_plan_prepare(mut t: Turn) -> bool needs { std.sys.Fs } {
     if t.provider.harness != "antigravity" || t.plan_home.is_empty() { return true }
     let plan = agy_plan_row(t.attempt)
@@ -53,7 +66,7 @@ priv fn agy_plan_prepare(mut t: Turn) -> bool needs { std.sys.Fs } {
     if plan.is_null() || root.is_empty() || root.contains("\n") || root.contains("\r") ||
         parts.len() != 2 || parts[0] != "subscription-fixture" || !parts[1].starts_with("turn-") ||
         !parts[1].ends_with("-antigravity-$id-$revision") || t.plan_root != "$root/${t.plan_home}" ||
-        !agy_plan_store(t.bot) {
+        !agy_plan_store(t.bot) || !agy_plan_temp(t.bot) {
         return refuse_account(mut t, "The synthetic Antigravity plan is unavailable")
     }
     let owner = home_owner(t.plan_home)
@@ -71,6 +84,7 @@ priv fn agy_plan_environment(mut settings: Vec<str>, t: Turn) {
     let root = t.plan_root[0..t.plan_root.len()-t.plan_home.len()]
     settings.push("GEMINI_HOME=${t.plan_root}")
     settings.push("TICO_SYNTHETIC_CONVERSATIONS=${root}subscription-fixture/conversation-${t.bot}")
+    settings.push("TMPDIR=${root}subscription-fixture/temp-${t.bot}")
     settings.push("AGY_CLI_DISABLE_AUTO_UPDATE=true")
     settings.push("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1")
     settings.push("AGY_ACP_FORCE_FILE_STORAGE=1")

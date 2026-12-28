@@ -13,9 +13,7 @@ priv struct AcpConnect {
 
 priv fn close_connect(mut probe: AcpConnect) needs { Local, std.sys.Fs } {
     if probe.child is .Some(c) { let _ = Local.reap(c) }
-    if !probe.home.identity.is_empty() && page_identity(probe.home.path) == probe.home.identity {
-        let _ = try std.sys.Fs.remove_tree(probe.home.path)
-    }
+    agy_scratch_close(".", probe.home)
     probe = AcpConnect {}
 }
 
@@ -48,6 +46,7 @@ priv fn open_connect(mut probe: AcpConnect, id: str, fixture: std.json.Value, no
     let identity = page_identity(path)
     if identity.is_empty() { return false }
     probe.home = PageScratch { path: path.clone(), identity }
+    if !agy_scratch_hold(".", probe.home) { return false }
     probe.id = id.clone()
     let timeout = number(fixture, "acp_timeout_ms", 300000)
     probe.deadline = now + std.num.min(300000u64, std.num.max(100u64, timeout))
