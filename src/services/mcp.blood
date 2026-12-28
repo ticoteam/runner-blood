@@ -427,8 +427,8 @@ test "server names replace each unsafe character and Codex never writes over a t
     let servers = std.json.Value.parse(r#"{"linear":{"url":"a"},"new":{"url":"b"},"tico":{"url":"c"}}"#) ?? .Null
     let merged = codex_tables(servers, ["linear", "bot_linear", "tico"])
     assert merged.len() == 5
-    for name in ["linear", "bot_linear", "bot_linear_2", "new", "bot_tico"] { assert merged.get(name).is_some() }
+    for name in ["linear", "bot_linear", "bot_linear_2", "new", "bot_tico"] { assert (merged.get(name) ?? .Null) != .Null }
     let entry = merged.get("bot_linear_2") ?? .Null
     assert (entry.get("url") ?? .Null).as_str() == .Some("a")
-    assert merged.get("tico") is .None
+    assert (merged.get("tico") ?? .Null) == .Null
 }

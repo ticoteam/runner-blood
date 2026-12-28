@@ -111,7 +111,12 @@ test "Codex plan cache requires its own private file and reads exact millisecond
         let home = PageScratch { path: path.clone(), identity: page_identity(path) }
         assert codex_job_cached(home) == 0
         let body = r#"{"fetched_at":"2026-11-28T10:00:00.250Z","models":[]}"#
-        std.sys.Fs.write_durable("$path/models_cache.json", body, .Stable)?
+        let file = std.path.join(path, "models_cache.json")
+        std.sys.write_text(file, body)?
+        let stat = std.sys.Fs.lstat(file)?
+        assert (stat.mode & 63u16) == 0
+        assert !home.identity.is_empty()
+        assert stat.nlink == 1 && stat.len == body.len()
         assert codex_job_cached(home) == 1795860000250
     }
 }

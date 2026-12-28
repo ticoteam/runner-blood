@@ -31,9 +31,13 @@ def run_peer(hub, chrome, idle_ms, refresh=False, pages=None):
     if refresh:
         config["synthetic"]["account_offers"] = {"refreshes": {}}
     path.write_text(json.dumps(config))
-    hub.handle_error = lambda *args: hub.errors.append("browser hub request failed")
+    def failure(*args):
+        exc = sys.exc_info()[1]
+        category = str(exc) if str(exc) in ("browser canary reached request", "repeated report") else type(exc).__name__
+        hub.errors.append(category)
+    hub.handle_error = failure
     result = subprocess.run([RUNNER, "run"], **hub.options, capture_output=True, timeout=35)
-    require(result.returncode == 0 and not hub.errors, "browser peer failed")
+    require(result.returncode == 0 and not hub.errors, f"browser peer exit {result.returncode}, hub errors {hub.errors[:2]}")
     require(CANARY.encode() not in result.stdout + result.stderr, "command value reached output")
 
 
