@@ -227,9 +227,19 @@ uint64_t dev_request(uint64_t port, const char *path, size_t pn, const char *bod
 
 void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, size_t bn,
                  const char *key, size_t kn) {
-    size_t limit = pn >= 7 && !memcmp(path + pn - 7, "/inputs", 7) ? 2000000 : 65536;
+    static const char poll[] = "runner-browser-commands?wait=25";
+    static const char prefix[] = "runner-browser-commands/";
+    int browser_poll = pn == sizeof poll - 1 && !memcmp(path, poll, pn);
+    int browser_report = pn > sizeof prefix - 1 + 7 && !memcmp(path, prefix, sizeof prefix - 1)
+                         && !memcmp(path + pn - 7, "/report", 7);
+    size_t limit = browser_poll || (pn >= 7 && !memcmp(path + pn - 7, "/inputs", 7)) ? 2000000 : 65536;
     struct transfer *t = prepare(port, path, pn, body, bn, key, kn, limit);
     if (!t) return NULL;
+    if ((browser_poll || browser_report) &&
+        curl_easy_setopt(t->easy, CURLOPT_TIMEOUT_MS, browser_poll ? 40000L : 30000L)) {
+        dev_drop(t);
+        return NULL;
+    }
     t->multi = curl_multi_init();
     if (!t->multi || curl_multi_add_handle(t->multi, t->easy) != CURLM_OK) {
         dev_drop(t);

@@ -41,6 +41,9 @@ jobs:
         id: wire
         if: "!cancelled() && steps.reference.outcome == 'success'"
         run: python3 ci/meter.py wire python3 tests/wire_contract.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"
+      - name: Synthetic browser command loop and gated readiness
+        if: ${{ !cancelled() && steps.wire.outcome == 'success' }}
+        run: python3 ci/meter.py browser python3 tests/browser.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"
       - name: SQLite compatibility
         id: storage
         if: "!cancelled() && steps.build.outcome == 'success'"

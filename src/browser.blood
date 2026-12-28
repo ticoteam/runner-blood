@@ -1,0 +1,322 @@
+namespace runner
+
+// Synthetic browser peer. No page URL becomes a request target. Project each
+// command before queueing so a stalled report cannot retain typed text or values.
+priv struct BrowserWork {
+    id: str
+    profile: str
+    verb: str
+    deadline: u64
+    url: str = ""
+    target: str = ""
+    key: str = ""
+    submit: bool = false
+    has_value: bool = false
+    valid_field: bool = false
+    on_site: bool = false
+    report: str = ""
+    transfer: Flight = Flight {}
+    tries: u64 = 0
+    retry_at: u64 = 0
+}
+
+priv struct BrowserPage {
+    profile: str
+    used: u64
+    page: str = "form"
+    input: str = ""
+    button: str = ""
+}
+
+priv struct BrowserHost {
+    enabled: bool
+    chrome: bool
+    world: runner.services.World
+    show: bool = false
+    setup: Flight = Flight {}
+    config_at: u64 = 0
+    poll: Flight = Flight {}
+    poll_at: u64 = 0
+    delay_ms: u64 = 1000
+    queue: Vec<BrowserWork> = []
+    pages: Vec<BrowserPage> = []
+}
+
+priv fn browser_host(config: std.json.Value) -> BrowserHost {
+    let opts = field(field(config, "synthetic"), "browser")
+    BrowserHost { enabled: opts.is_object(), chrome: flag(opts, "chrome"), world: runner.services.empty() }
+}
+
+priv fn browser_readiness(h: BrowserHost, ready: std.json.Value) -> std.json.Value {
+    if !h.show { return ready.clone() }
+    let chrome = h.chrome
+    let open = h.pages.len()
+    let version = if chrome { "\"fixture\"" } else { "null" }
+    command_row(ready, "browser", json("{\"chrome\":$chrome,\"version\":$version,\"open\":$open}"))
+}
+
+priv fn browser_deadline(row: std.json.Value, now: u64) -> u64 {
+    let remaining = field(row, "expires_in").as_f64() ?? 30.0
+    if remaining <= 0.25 { return now }
+    if remaining >= 30.0 { return now + 29750 }
+    now + (remaining * 1000.0).to_u64() - 250
+}
+
+priv fn browser_work(row: std.json.Value, now: u64) -> BrowserWork {
+    let profile = string(row, "profile")
+    let verb = string(row, "verb")
+    let args = field(row, "args")
+    let task = BrowserWork {
+        id: string(row, "id"),
+        profile: if runner.services.browser_profile(profile) { profile.clone() } else { "" },
+        verb: if identifier(verb) { verb.clone() } else { "" },
+        deadline: browser_deadline(row, now),
+        has_value: !string(row, "value").is_empty()
+    }
+    if verb == "open" {
+        let url = string(args, "url")
+        if url == "https://form.invalid" { task.url = "fixture://form" }
+        if url == "https://result.invalid" { task.url = "fixture://result" }
+    }
+    let target = string(args, "ref")
+    if target == "e1" || target == "e2" { task.target = target.clone() }
+    else if !target.is_empty() { task.target = "unknown" }
+    let key = string(args, "key")
+    if key == "Enter" || key == "Tab" || key == "Escape" { task.key = key.clone() }
+    task.submit = verb == "type" && flag(args, "submit")
+    if verb == "fill" {
+        let name = string(args, "field")
+        task.valid_field = name == "username" || name == "password" || name == "code"
+        for site in rows(field(row, "sites")) {
+            if site is .Str(value) { if value == "form.invalid" { task.on_site = true } }
+        }
+    }
+    task
+}
+
+priv fn browser_error(code: str, message: str) -> str {
+    "{\"ok\":false,\"signed_in\":null,\"error\":\"$code\",\"text\":${std.json.encode(message)}}"
+}
+
+priv fn browser_close(mut h: BrowserHost, i: u64, now: u64) {
+    let _ = runner.services.browser_action(mut h.world, now, h.pages[i].profile, "close", "", "", "", false, false)
+    let _ = h.pages.try_remove(i)
+}
+
+priv fn browser_expire(mut h: BrowserHost, now: u64) {
+    let i: u64 = 0
+    while i < h.pages.len() {
+        if now >= h.pages[i].used + 900000 { browser_close(mut h, i, now) }
+        else { i += 1 }
+    }
+}
+
+priv fn browser_run(mut h: BrowserHost, task: BrowserWork, now: u64) -> str {
+    if task.profile.is_empty() { return browser_error("bad_request", "Invalid browser profile.") }
+    if now >= task.deadline { return browser_error("browser_timeout", "This browser command expired.") }
+    let verb = task.verb.clone()
+    let ok = "{\"ok\":true,\"signed_in\":null}"
+    if verb == "copy" {
+        if !task.has_value { return browser_error("no_value", "This account has no such value.") }
+        return browser_error("no_clipboard", "No clipboard is available in the fixture.")
+    }
+    let i: u64 = 0
+    while i < h.pages.len() && h.pages[i].profile != task.profile { i += 1 }
+    if verb == "close" {
+        if i < h.pages.len() { browser_close(mut h, i, now) }
+        return ok
+    }
+    if verb == "open" && task.url.is_empty() {
+        return browser_error("bad_request", "Use a synthetic browser page.")
+    }
+    if i == h.pages.len() {
+        if verb != "open" { return browser_error("session_lost", "Open the website again.") }
+        if i >= 8 {
+            let oldest: u64 = 0
+            for j in 1..i { if h.pages[j].used < h.pages[oldest].used { oldest = j } }
+            browser_close(mut h, oldest, now)
+            i = h.pages.len()
+        }
+        h.pages.push(BrowserPage { profile: task.profile.clone(), used: now })
+    }
+    let element = ""
+    if task.target == "e1" { element = h.pages[i].input.clone() }
+    if task.target == "e2" { element = h.pages[i].button.clone() }
+    if verb == "fill" {
+        if !task.valid_field { return browser_error("bad_request", "Unknown login field.") }
+        if !task.has_value { return browser_error("no_value", "This account has no such value.") }
+        if !task.on_site || h.pages[i].page != "form" {
+            return browser_error("not_on_site", "Open the account website before filling.")
+        }
+        if task.target.is_empty() {
+            let snapshot = json(runner.services.browser_action(mut h.world, now, task.profile,
+                "read", "", "", "", false, false))
+            element = string(snapshot, "field")
+            h.pages[i].input = element.clone()
+            h.pages[i].button = string(snapshot, "button")
+        }
+    }
+    h.pages[i].used = now
+    let answer = json(runner.services.browser_action(mut h.world, now, task.profile, verb,
+        task.url, element, task.key, task.has_value, task.submit))
+    if number(answer, "status", 0) != 200 {
+        if string(answer, "error") == "stale_element" { return browser_error("stale_ref", "Read the page again.") }
+        return browser_error("bad_request", "Unsupported browser action in this fixture.")
+    }
+    let page = string(answer, "page")
+    let extra = ""
+    if verb == "read" {
+        h.pages[i].input = string(answer, "field")
+        h.pages[i].button = string(answer, "button")
+        let outline = if page == "form" {
+            "Form — https://form.invalid\n[e1] textbox \"Password\"\n[e2] button \"Submit\""
+        } else { "Result — https://result.invalid\n[e2] button \"Back\"" }
+        extra = ",\"text\":${std.json.encode(outline)}"
+    } else if verb == "open" || verb == "back" || page != h.pages[i].page {
+        h.pages[i].input = ""
+        h.pages[i].button = ""
+    }
+    h.pages[i].page = page.clone()
+    let title = if page == "form" { "Form" } else { "Result" }
+    "{\"ok\":true,\"signed_in\":null,\"title\":\"$title\",\"url\":\"https://${page}.invalid\"$extra}"
+}
+
+
+priv fn browser_http(mut f: Flight, port: u64, path: str, body: str, key: str, now: u64,
+                     mut scratch: std.bytes.Bytes) -> Option<Reply> needs { Local } {
+    if f.handle is .None {
+        f.started = now
+        f.handle = Local.submit(port, path, body, key)
+    }
+    let .Some(handle) = f.handle else { return .Some(Reply {}) }
+    let packed = Local.progress(handle, mut scratch.slice_mut(0, 2000000))
+    if packed == std.u64.MAX { return .None }
+    abandon(mut f)
+    .Some(decode_reply(packed, scratch))
+}
+
+priv fn browser_received(mut h: BrowserHost, answer: Reply, now: u64) {
+    if answer.status == 404 { h.poll_at = now + 300000; return }
+    let commands = field(answer.body, "commands")
+    if !success(answer) || !commands.is_array() {
+        h.poll_at = now + h.delay_ms
+        h.delay_ms = std.num.min<u64>(60000, h.delay_ms * 2)
+        return
+    }
+    h.delay_ms = 1000
+    let batch = rows(commands)
+    let accepted: u64 = 0
+    if batch.len() <= 64 {
+        for row in batch {
+            if !identifier(string(row, "id")) { continue }
+            h.queue.push(browser_work(row, now))
+            accepted += 1
+        }
+    }
+    h.poll_at = now
+    if accepted == 0 && now < h.poll.started + 2000 { h.poll_at += 5000 }
+}
+
+// Preserve the result until its final HTTP response. A retry cannot rerun a
+// click. Only the head of each profile's queue may start or report this tick.
+priv fn browser_reports(mut h: BrowserHost, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
+    let seen: Set<str> = []
+    let i: u64 = 0
+    while i < h.queue.len() {
+        if !seen.insert(h.queue[i].profile.clone()) || now < h.queue[i].retry_at {
+            i += 1
+            continue
+        }
+        if h.queue[i].report.is_empty() {
+            let task = h.queue[i].clone()
+            let answer = browser_run(mut h, task, now)
+            h.queue[i].report = answer
+        }
+        let id = h.queue[i].id.clone()
+        let report = h.queue[i].report.clone()
+        let reply = browser_http(mut h.queue[i].transfer, port, "runner-browser-commands/$id/report",
+            report, "browser-report-$id", now, mut scratch)
+        if reply is .Some(r) {
+            if !retryable(r) || h.queue[i].tries >= 2 {
+                let _ = h.queue.try_remove(i)
+                continue
+            }
+            h.queue[i].tries += 1
+            h.queue[i].retry_at = now + 250 * h.queue[i].tries
+        }
+        i += 1
+    }
+}
+
+priv fn browser_tick(mut h: BrowserHost, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
+    if !h.enabled { return false }
+    let show = h.show
+    let count = h.pages.len()
+    if now >= h.config_at {
+        if browser_http(mut h.setup, port, "config", "", "", now, mut scratch) is .Some(config) {
+            if success(config) { h.show = flag(config.body, "readiness_browser") }
+            h.config_at = now + 60000
+        }
+    }
+    if h.chrome {
+        browser_expire(mut h, now)
+        if now >= h.poll_at && h.queue.len() < 64 {
+            let response = browser_http(mut h.poll, port, "runner-browser-commands?wait=25", "", "", now, mut scratch)
+            if response is .Some(answer) { browser_received(mut h, answer, now) }
+        }
+        browser_reports(mut h, port, now, mut scratch)
+    }
+    show != h.show || (h.show && count != h.pages.len())
+}
+
+priv fn browser_shutdown(mut h: BrowserHost) needs { Local } {
+    if !h.enabled { return }
+    h.enabled = false
+    h.chrome = false
+    h.show = false
+    abandon(mut h.setup)
+    abandon(mut h.poll)
+    for i in 0..h.queue.len() { abandon(mut h.queue[i].transfer) }
+    h.queue = []
+    h.pages = []
+    h.world = runner.services.empty()
+}
+
+test "browser deadline includes the reply margin and bounds old server commands" {
+    assert browser_deadline(json("{}"), 100) == 29850
+    assert browser_deadline(json(r#"{"expires_in":31}"#), 100) == 29850
+    assert browser_deadline(json(r#"{"expires_in":0.25}"#), 100) == 100
+    assert browser_deadline(json(r#"{"expires_in":1.25}"#), 100) == 1100
+}
+
+test "browser fast empty poll and transient failures back off separately from old hubs" {
+    let h = browser_host(json("{}"))
+    browser_received(mut h, Reply {}, 100)
+    assert h.poll_at == 1100
+    browser_received(mut h, Reply { status: 503 }, 1100)
+    assert h.poll_at == 3100
+    h.poll.started = 3100
+    browser_received(mut h, Reply { status: 200, body: json(r#"{"commands":[]}"#) }, 3110)
+    assert h.poll_at == 8110 && h.delay_ms == 1000
+    browser_received(mut h, Reply { status: 404 }, 8110)
+    assert h.poll_at == 308110
+}
+
+test "ninth browser profile evicts the least recently used page and idle pages expire" {
+    let h = browser_host(json("{}"))
+    for i in 1..9 {
+        let open = BrowserWork { id: "open", profile: "p$i", deadline: 1000, verb: "open", url: "fixture://form" }
+        assert flag(json(browser_run(mut h, open, i)), "ok")
+    }
+    let read = BrowserWork { id: "read", profile: "p1", deadline: 1000, verb: "read" }
+    assert flag(json(browser_run(mut h, read, 10)), "ok")
+    let extra = BrowserWork { id: "last", profile: "p9", deadline: 1000, verb: "open", url: "fixture://result" }
+    assert flag(json(browser_run(mut h, extra, 11)), "ok")
+    assert h.pages.len() == 8 && runner.services.count(h.world) == 8
+    read.profile = "p2"
+    assert string(json(browser_run(mut h, read, 12)), "error") == "session_lost"
+    browser_expire(mut h, 900010)
+    assert h.pages.len() == 1 && h.pages[0].profile == "p9"
+    browser_expire(mut h, 900011)
+    assert h.pages.is_empty() && runner.services.count(h.world) == 0
+}

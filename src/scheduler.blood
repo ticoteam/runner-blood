@@ -199,6 +199,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let jobs = JobPool {}
     defer jobs_shutdown(mut jobs)
     let job_poll_at: u64 = 0
+    let browsers = browser_host(config)
+    defer browser_shutdown(mut browsers)
     let feed = Feed {}
     defer disconnect(mut feed)
     let pool = Pool {}
@@ -214,7 +216,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let claim_at: u64 = 0
     let beat_at: u64 = 0
     let stop_at: u64 = 0
-    let negotiation = Negotiation { device: runner.commands.device_id(config) ?? "" }
+    let negotiation = Negotiation { browser: browsers.chrome, device: runner.commands.device_id(config) ?? "" }
     let idle_since = now_us()
     let idle_ms = std.num.min<u64>(number(config, "idle_exit_ms", 0), 86400000)
     let retry_delay = upload_retry_us(config)
@@ -244,11 +246,14 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             feed.voice.clear()
             feed.wake_all = false
         }
+        if !bridge.closing && stop_at == 0 {
+            if browser_tick(mut browsers, port, at / 1000, mut scratch) { beat_at = 0 }
+        } else { browser_shutdown(mut browsers) }
         if at >= job_poll_at {
             jobs_tick(mut jobs, port, .Null, at / 1000, bridge.closing || stop_at != 0)
             job_poll_at = at + 250000
         }
-        if !active.is_empty() || !jobs.active.is_empty() || jobs.rewrites.busy || !jobs.after.is_empty() { idle_since = at }
+        if !active.is_empty() || !browsers.queue.is_empty() || !jobs.active.is_empty() || jobs.rewrites.busy || !jobs.after.is_empty() { idle_since = at }
         if recovering && at >= revisit && stop_at == 0 {
             recovering = !recover(db, port, active)?
             revisit = now_us() + 1000000
@@ -270,7 +275,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let running = jobs_running(jobs)
                 let summary = maintenance_readiness(runner.commands.readiness(runner.commands.reload_profiles(config), assignments.body), report)
                 let prepared = bridge_readiness(bridge, bot_command_readiness(summary, assignments.body))
-                let ready = usage_readiness(mut windows, prepared, config, assignments.body)
+                let usage = usage_readiness(mut windows, prepared, config, assignments.body)
+                let ready = browser_readiness(browsers, usage)
                 if flag(field(config, "synthetic"), "observe_bridge") {
                     let _ = try std.sys.Fs.write_durable("bridge.json", bridge_snapshot(bridge), .Stable)
                 }

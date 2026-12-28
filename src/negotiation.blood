@@ -4,6 +4,7 @@ priv struct Negotiation {
     device: str = ""
     held: Map<str, u64> = []
     managed: bool = false
+    browser: bool = false
     heartbeat_posts: u64 = 0
     unanswered: str = ""
     body: str = ""
@@ -66,6 +67,10 @@ priv fn negotiate(mut n: Negotiation, detail: str, sent: Vec<str>, at: u64, capa
             n.held.insert("isolated", until)
             changed = true
         }
+        if (name == "readiness.StructuredReadiness.browser" || name == "readiness.browser") && offers(n, "browser", at) {
+            n.held.insert("browser", until)
+            changed = true
+        }
         if (name == "device_id" || name == "compute_running") && offers(n, name, at) {
             n.held.insert(name.clone(), until)
             changed = true
@@ -94,12 +99,14 @@ priv fn heartbeat(mut n: Negotiation, mut book: Instructions, port: u64, capacit
         for name in ["fresh_session_v1", "threads_v1", "turns_at_once_v1", "task_goals_v1", "session_roots_v1", "task_lanes_v2", "harness_allocation_v1"] {
             if offers(n, name, at) { sent.push(name.clone()) }
         }
+        if n.browser && offers(n, "browser_v1", at) { sent.push("browser_v1") }
         let size = if offers(n, "capacity", at) { capacity } else { std.num.min<u64>(32, capacity) }
         let jobs = if offers(n, "compute_running", at) { ",\"compute_running\":$running" } else { "" }
         let info = std.json.object()
         if readiness is .Object { keys, values } {
             for i in 0..keys.len() {
                 if keys[i] == "compute" || (keys[i] == "isolated" && !offers(n, "isolated", at)) { continue }
+                if keys[i] == "browser" && !offers(n, "browser", at) { continue }
                 info.push(keys[i], values[i])
             }
         }
