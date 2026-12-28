@@ -180,3 +180,56 @@ test "repeated request lists are bounded independently from token totals" {
     assert number(report, "input_tokens", 1) == 0 && number(report, "cached_tokens", 0) == 2002
     assert string(report, "model") == "selected"
 }
+
+test "usage clamps reads to the whole prompt and omits an unavailable request list" {
+    let s = Spend { host: "claude-code", runtime: "claude", model: "m", effort: "", profile: "", billing: "api" }
+    add_spend(mut s, json(r#"{"usage":{"input":8,"cached":5,"output":3}}"#))
+    add_spend(mut s, json(r#"{"usage":{"input":7,"cached":21,"output":"2"}}"#))
+    let report = priced([s], json(r#"{"usage_requests":true,"usage_cache_writes":true}"#))
+    assert number(report, "input_tokens", 1) == 0 && number(report, "cached_tokens", 0) == 15
+    assert number(report, "output_tokens", 0) == 5 && number(report, "cache_write_tokens", 1) == 0
+    assert !report.encode().contains("requests")
+}
+
+test "cache TTL splits survive zero writes and older feature sets fold costs into input" {
+    let s = Spend { host: "claude-code", runtime: "claude", model: "m", effort: "", profile: "", billing: "subscription" }
+    let writes = json(r#"{"usage_cache_writes":true}"#)
+    let ttl = json(r#"{"usage_cache_writes":true,"usage_cache_write_1h":true}"#)
+    add_spend(mut s, json(r#"{"usage":{"input":50,"cached":4,"output":3,"cache_write":40,"cache_write_1h":40}}"#))
+    add_spend(mut s, json(r#"{"usage":{"input":35,"cached":20,"output":2,"cache_write":"5","cache_write_1h":"5"}}"#))
+    add_spend(mut s, json(r#"{"usage":{"input":20,"cache_write":0}}"#))
+    let split = priced([s.clone()], ttl)
+    assert number(split, "cache_write_tokens", 0) == 45 && number(split, "cache_write_1h_tokens", 0) == 45
+    let simple = priced([s.clone()], writes)
+    assert number(simple, "input_tokens", 0) == 36 && number(simple, "cached_tokens", 0) == 24
+    assert number(simple, "output_tokens", 0) == 5 && number(simple, "cache_write_tokens", 0) == 45
+    assert !simple.encode().contains("cache_write_1h_tokens")
+    let old = priced([s.clone()], .Null)
+    assert number(old, "input_tokens", 0) == 81 && !old.encode().contains("cache_write")
+    add_spend(mut s, json(r#"{"usage":{"input":100,"cache_write":60}}"#))
+    let partial = priced([s], ttl)
+    assert number(partial, "cache_write_tokens", 0) == 105 && !partial.encode().contains("cache_write_1h_tokens")
+}
+
+test "model calls preserve order and price on every generation of hub" {
+    let s = Spend { host: "claude-code", runtime: "claude", model: "m", effort: "", profile: "", billing: "api" }
+    add_spend(mut s, json(r#"{"usage":{"input":145,"cached":120,"output":6,"requests":[[10,20,3,1],[20,100,"4",0],[5,0,1]]}}"#))
+    add_spend(mut s, json(r#"{"usage":{"input":5,"output":1}}"#))
+    let marked = json(r#"{"usage_requests":true,"usage_request_main":true}"#)
+    let ordinary = json(r#"{"usage_requests":true}"#)
+    for hub in [marked.clone(), ordinary.clone(), json("{}")] {
+        let report = priced([s.clone()], hub)
+        let parts = rows(field(report, "segments"))
+        let requests = field(parts[0], "requests")
+        if flag(hub, "usage_request_main") { assert requests.encode() == "[[10,20,3,1],[20,100,4,0],[5,0,1]]" }
+        else if flag(hub, "usage_requests") { assert requests.encode() == "[[10,20,3],[20,100,4],[5,0,1]]" }
+        else { assert !parts[0].encode().contains("requests") }
+        assert number(report, "input_tokens", 0) == 30 && number(report, "cached_tokens", 0) == 120
+        assert number(report, "output_tokens", 0) == 7
+    }
+    let repeated = json(r#"{"usage":{"input":1,"requests":[[1,0,0],[1,0,0]]}}"#)
+    for i in 0..1000 { add_spend(mut s, repeated) }
+    let report = priced([s], marked)
+    let parts = rows(field(report, "segments"))
+    assert field(parts[0], "requests").len() == 2000
+}

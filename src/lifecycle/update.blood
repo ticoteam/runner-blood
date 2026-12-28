@@ -72,6 +72,7 @@ pub fn behind(have: str, want: str) -> bool {
 pub struct Updater {
     pub kind: str = "docker"
     pub status: str = "healthy"
+    pub error: str = ""
     pub target: str = ""
     pub launches: u64 = 0
     pub response: u64 = 200
@@ -89,6 +90,11 @@ pub struct Follower {
     pub installed: str = ""
     pub target: str = ""
     pub state: str = "idle"
+    pub error: str = ""
+    pub observed_error: str = ""
+    pub hold: str = ""
+    pub hold_unreadable: bool = false
+    pub reporting: bool = false
     pub pending: bool = false
     pub running: bool = false
     pub pending_since: u64 = 0
@@ -119,6 +125,15 @@ priv fn alive(u: Updater) -> bool {
     u.status == "pulling" || u.status == "restarting" || u.status == "running"
 }
 
+priv fn release_name(target: str) -> str {
+    std.text.strip_prefix(target, "v") ?? target.clone()
+}
+
+priv fn settled(target: str, u: Updater) -> bool {
+    !target.is_empty() && release_name(u.target) == release_name(target) &&
+        (u.status == "healthy" || u.status == "rolled_back" || u.status == "failed")
+}
+
 // A saved native retry time belongs to one target. Even a "waiting"
 // status must leave jobs open while its explicit delay is in force.
 priv fn retry_deadline(u: Updater, desired: str) -> Option<u64> {
@@ -130,6 +145,8 @@ priv fn retry_deadline(u: Updater, desired: str) -> Option<u64> {
 }
 
 priv fn observe(f: Follower, u: Updater, desired: str, now: u64) -> str {
+    if f.hold_unreadable || (!f.hold.is_empty() && !settled(f.hold, u)) { return "updating" }
+    if u.kind == "docker" && u.status == "uncertain" { return "updating" }
     if alive(u) || u.held { return "updating" }
     if !behind(f.installed, desired) { return "idle" }
     if u.pinned { return "pinned" }
@@ -160,8 +177,22 @@ pub fn poll_start(mut f: Follower, u: Updater, desired: str, now_ms: u64) -> boo
     f.polls += 1
     f.observed_epoch = f.epoch
     f.requested = desired.clone()
+    if u.kind == "docker" && (u.status == "restarting" || u.status == "uncertain") {
+        if u.target.is_empty() { f.hold_unreadable = true }
+        else { f.hold = u.target.clone() }
+    }
     f.verdict = observe(f, u, desired, now_ms)
     f.delayed = now_ms < (retry_deadline(u, desired) ?? 0)
+    f.observed_error = ""
+    if f.verdict == "updating" && u.status == "unreachable" {
+        f.observed_error = "The updater does not answer"
+    } else if f.verdict == "updating" && f.hold_unreadable {
+        f.observed_error = "The saved update hold cannot be read"
+    } else if f.target == desired && now_ms < f.retry_ms && !u.fixed {
+        f.observed_error = f.error.clone()
+    } else if f.delayed || f.verdict == u.status || f.verdict == "updating" {
+        f.observed_error = u.error.clone()
+    }
     true
 }
 
@@ -186,8 +217,10 @@ pub fn poll_end(mut f: Follower, now_ms: u64) -> bool {
     if f.verdict == "waiting" && (!f.pending || f.target != f.requested) { f.pending_since = now_ms }
     f.target = f.requested.clone()
     f.state = f.verdict.clone()
+    f.error = f.observed_error.clone()
     f.pending = f.state == "waiting" && !f.delayed
     f.running = f.state == "updating"
+    if !f.running { f.hold = "" }
     if !f.pending { f.pending_since = 0 }
     true
 }
@@ -204,6 +237,9 @@ priv fn postpone(mut f: Follower, now: u64, cause: u64, transient: bool) {
     f.pending_since = 0
     f.running = false
     f.state = if f.repeats >= 3 || elapsed(now, f.first_failure) >= 7200000 { "blocked" } else { "deferred" }
+    let minutes = delays[f.delays - 1] / 60000
+    let reason = if transient { "The drain did not finish" } else { "The simulated updater could not start" }
+    f.error = "$reason. Retrying in $minutes minutes"
     f.epoch += 1
 }
 
@@ -234,6 +270,7 @@ pub fn check_claim(mut f: Follower, mut u: Updater, active: bool, now_ms: u64) -
     f.pending_since = 0
     f.running = true
     f.state = "updating"
+    f.error = ""
     f.epoch += 1
     u.launches += 1
     u.target = f.target.clone()
@@ -241,6 +278,7 @@ pub fn check_claim(mut f: Follower, mut u: Updater, active: bool, now_ms: u64) -
     if (u.response >= 200 && u.response < 300) || (u.kind == "docker" && u.response == 409) {
         u.status = "restarting"
         u.held = u.kind == "docker"
+        if u.held { f.hold = u.target.clone() }
         return "launch"
     }
     if u.kind == "docker" {

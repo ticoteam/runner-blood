@@ -209,6 +209,23 @@ def claude(frame):
     observe(word)
     emit(type="system", subtype="init", session_id=session)
     charge = {}
+    if word == "/compact":
+        assert "--resume" in flags and "--fork-session" not in flags
+        emit(type="stream_event", event={"type": "content_block_delta",
+             "delta": {"type": "text_delta", "text": "internal-summary"}})
+        emit(type="assistant", message={"id": "summary", "content": [{"type": "text", "text": "internal-summary"}]})
+        emit(type="system", subtype="compact_boundary")
+        emit(type="result", subtype="success", result="internal-summary", total_cost_usd=0.375,
+             modelUsage={"fixture": {"inputTokens": 12, "cacheReadInputTokens": 2, "outputTokens": 3}},
+             usage={"input_tokens": 0, "output_tokens": 0})
+        return
+    if word in ("context-first", "context-main", "context-last"):
+        step = ("context-first", "context-main", "context-last").index(word) + 1
+        assert ("--resume" in flags) == (step != 1)
+        summary = int(step > 1)
+        charge.update(total_cost_usd=0.25 * step + 0.125 * summary,
+                      modelUsage={"fixture": {"inputTokens": 8 * step + 4 * summary,
+                                              "cacheReadInputTokens": 2 * step, "outputTokens": 2 * step + summary}})
     if word in ("parent", "branch", "return"):
         # The branch and the return both start from the parent's total.
         # Distinct prices detect either losing or overwriting that baseline.
@@ -345,6 +362,14 @@ def acp(frame):
 
 def pi(frame):
     global thinking
+    if frame["type"] == "compact":
+        assert flags[flags.index("--session-id") + 1] == "local-a1"
+        assert set(frame) == {"type", "id"}
+        observe("compact")
+        emit(type="response", id=frame["id"], success=True, command="compact")
+        emit(type="compaction_end", reason="manual", result={"summary": "internal-summary",
+             "estimatedTokensAfter": 5, "usage": {"input": 4, "output": 1}})
+        return
     if frame["type"] == "set_thinking_level":
         assert thinking == "high" and frame == {"type": "set_thinking_level", "level": "max"}
         thinking = frame["level"]
@@ -352,6 +377,14 @@ def pi(frame):
         return
     assert frame["type"] == "prompt"
     word = frame["message"]
+    if word in ("context-first", "context-main", "context-last"):
+        assert flags[flags.index("--session-id") + 1] == "local-a1"
+        observe(word)
+        emit(type="response", id=frame["id"], success=True, command="prompt")
+        emit(type="message_end", message={"role": "assistant", "content": word, "stopReason": "stop",
+                                          "usage": {"input": 8, "cacheRead": 2, "output": 2}})
+        emit(type="agent_settled")
+        return
     if word.startswith("thinking-"):
         assert flags[flags.index("--session-id") + 1] == "local-a1"
         assert thinking == ("high" if word == "thinking-1" else "max")

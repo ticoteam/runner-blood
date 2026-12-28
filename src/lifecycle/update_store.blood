@@ -1,0 +1,191 @@
+namespace runner.lifecycle
+
+// Only the synthetic loopback runner calls this boundary. Holds survive a
+// process restart. A native delay may expire while the runner is absent.
+priv const UPDATE_HOLD: str = "fixture-update-hold.json"
+priv const UPDATE_DELAY: str = "fixture-update-status.json"
+
+@derive(std.Json)
+priv struct UpdateHold {
+    target: str
+}
+
+@derive(std.Json)
+priv struct UpdateDelay {
+    target: str
+    state: str
+    error: str
+    at_ms: u64
+    not_before_ms: u64
+    deferrals: u64
+    repeats: u64 = 0
+    cause: u64 = 0
+}
+
+@derive(std.Json)
+priv struct UpdateObservation {
+    kind: str = "docker"
+    desired: str = ""
+    target: str = ""
+    status: str = ""
+    error: str = ""
+    message: str = ""
+    response: u64 = 200
+    fixed: bool = false
+    pinned: bool = false
+    runner_drain: bool = true
+    planned_drain: bool = false
+    timeout_ms: u64 = 1800000
+    not_before_ms: Option<u64> = .None
+    retry_in_ms: Option<u64> = .None
+}
+
+priv fn update_wall() -> u64 needs { std.sys.Clock } {
+    std.time.wall_ns().to_u64() / 1000000
+}
+
+priv fn update_label(raw: str) -> str {
+    let i = std.num.min<u64>(300, raw.len())
+    while !raw.is_char_boundary(i) { i -= 1 }
+    raw[0..i].clone()
+}
+
+// None means absent. An unreadable or linked hold must keep claims closed.
+priv fn read_update(path: str) -> Option<str> needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(meta) {
+        if meta.kind != .File || meta.nlink != 1 || meta.len > 4096 { return .Some("") }
+        return .Some(std.sys.Fs.read_text(path) ?? "")
+    }
+    if std.sys.Fs.exists(path) ?? true { return .Some("") }
+    .None
+}
+
+priv fn store_update(path: str, data: str) -> bool needs { std.sys.Fs } {
+    if read_update(path) is .Some(previous) {
+        if previous.is_empty() { return false }
+        if previous == data { return true }
+    }
+    (try std.sys.Fs.write_durable(path, data, .Stable)) is .Ok(_)
+}
+
+priv fn valid_update_target(target: str) -> bool {
+    target.len() <= 100 && version(target).is_some()
+}
+
+pub fn restore_update(mut f: Follower, mut u: Updater, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if read_update(UPDATE_HOLD) is .Some(raw) {
+        f.reporting = true
+        f.state = "updating"
+        f.running = true
+        u.status = "unreachable"
+        u.held = true
+        let hold = std.json.decode<UpdateHold>(raw) ?? UpdateHold { target: "" }
+        if !valid_update_target(hold.target) {
+            f.hold_unreadable = true
+            f.error = "The saved update hold cannot be read"
+            return
+        }
+        f.hold = hold.target.clone()
+        f.target = release_name(hold.target)
+        f.error = "Waiting for the updater to report its outcome"
+        return
+    }
+    let .Some(raw) = read_update(UPDATE_DELAY) else { return }
+    let saved = std.json.decode<UpdateDelay>(raw) catch { _ => return }
+    if !valid_update_target(saved.target) || (saved.state != "idle" && saved.state != "blocked") ||
+        saved.deferrals < 1 || saved.deferrals > 5 || saved.not_before_ms < saved.at_ms ||
+        saved.not_before_ms - saved.at_ms > 3600000 { return }
+    let remaining = std.num.min<u64>(elapsed(saved.not_before_ms, update_wall()), saved.not_before_ms - saved.at_ms)
+    f.target = saved.target.clone()
+    f.state = saved.state.clone()
+    f.error = update_label(saved.error)
+    f.delays = saved.deferrals
+    f.repeats = std.num.min<u64>(saved.repeats, 3)
+    f.cause = saved.cause
+    f.first_failure = now
+    f.retry_ms = later(now, remaining)
+    f.reporting = remaining > 0
+    u.kind = "service"
+}
+
+pub fn persist_update(mut f: Follower, u: Updater, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if !f.reporting || f.hold_unreadable { return }
+    if !f.hold.is_empty() {
+        let record = UpdateHold { target: f.hold.clone() }
+        if !store_update(UPDATE_HOLD, std.json.encode(record)) {
+            f.error = "The update hold could not be saved"
+        }
+        return
+    }
+    if u.kind == "docker" || f.delays == 0 || f.retry_ms <= now { return }
+    let at = update_wall()
+    let saved = UpdateDelay {
+        target: f.target.clone(), state: if f.state == "blocked" { "blocked" } else { "idle" },
+        error: f.error.clone(), at_ms: at, not_before_ms: later(at, f.retry_ms - now),
+        deferrals: f.delays, repeats: f.repeats, cause: f.cause,
+    }
+    if !store_update(UPDATE_DELAY, std.json.encode(saved)) {
+        f.error = "The update retry could not be saved"
+    }
+}
+
+// The claim barrier is removed only after the terminal answer for the held
+// target and successful removal of its durable record.
+priv fn clear_update_hold(target: str) -> bool needs { std.sys.Fs } {
+    let .Some(raw) = read_update(UPDATE_HOLD) else { return true }
+    let saved = std.json.decode<UpdateHold>(raw) catch { _ => return false }
+    if saved.target != target { return false }
+    (try std.sys.Fs.remove(UPDATE_HOLD)) is .Ok(_)
+}
+
+pub fn observe_update_event(mut f: Follower, mut u: Updater, event: std.json.Value, now: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock } {
+    let report = std.json.decode<UpdateObservation>(event.encode()) catch { _ => return false }
+    if !report.desired.is_empty() && !valid_update_target(report.desired) { return false }
+    if !report.target.is_empty() && !valid_update_target(report.target) { return false }
+    if f.hold_unreadable { return false }
+    f.reporting = true
+    u.kind = if report.kind == "service" { "service" } else { "docker" }
+    u.pinned = report.pinned
+    u.fixed = report.fixed
+    u.response = report.response
+    f.timeout_ms = std.num.min<u64>(report.timeout_ms, 86400000)
+    f.runner_drain = report.runner_drain
+    f.planned_drain = report.planned_drain
+    let exit = false
+    if !report.status.is_empty() {
+        u.status = report.status.clone()
+        u.status_ms = now
+        u.target = report.target.clone()
+        u.error = update_label(if report.error.is_empty() { report.message.clone() } else { report.error.clone() })
+        u.not_before_ms = report.not_before_ms
+        if report.retry_in_ms is .Some(delay) { u.not_before_ms = .Some(later(now, delay)) }
+        if alive(u) || u.status == "uncertain" { u.held = true }
+        if !f.hold.is_empty() && settled(f.hold, u) {
+            if u.kind != "docker" || !clear_update_hold(f.hold) {
+                f.error = "The saved update hold could not be cleared"
+                return false
+            }
+            f.hold = ""
+        }
+        if f.hold.is_empty() && (u.status == "healthy" || u.status == "rolled_back" || u.status == "failed") {
+            u.held = false
+            if u.status == "healthy" && f.running && release_name(f.target) == release_name(u.target) {
+                f.installed = release_name(u.target)
+                exit = true
+            }
+        }
+    }
+    let _ = poll_start(mut f, u, report.desired, now)
+    let _ = poll_end(mut f, now)
+    if !f.hold.is_empty() { persist_update(mut f, u, now) }
+    exit
+}
+
+pub fn update_fields(f: Follower) -> str {
+    if !f.reporting { return "" }
+    let state = if f.state == "deferred" { "idle" } else { f.state.clone() }
+    let target = std.json.encode(f.target)
+    let error = std.json.encode(update_label(f.error))
+    ",\"update\":{\"state\":${std.json.encode(state)},\"target\":$target,\"error\":$error}"
+}

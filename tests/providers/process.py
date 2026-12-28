@@ -190,6 +190,59 @@ def claim_sequence(hub, harness, settings):
     hub.handle = handle
 
 
+def compact_session(harness):
+    prompts = ["context-first", "context-main", "context-last"]
+    with integration.fixture(prompts, mode="resume") as hub:
+        path = hub.root / "runner.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "synthetic": {"follow": True}}))
+        claim_sequence(hub, harness, {"a1": {}, "a2": {"config": {"harness": harness, "compact_first": True}}, "a3": {}})
+        previous = hub.handle
+
+        def handle(path, data, key):
+            if path == f"runners/desired?kind={integration.KIND}":
+                return 200, {"version": "0.5.4", "features": {"run_session": True}}
+            return previous(path, data, key)
+
+        hub.handle = handle
+        integration.run(hub)
+        saved = "local-a1" if harness == "pi" else session
+        assert hub.starts == {"a1": "local-a1", "a2": saved, "a3": saved}
+        with sqlite3.connect(hub.root / "runner.sqlite") as db:
+            assert db.execute("SELECT thread FROM sessions").fetchall() == [(saved,)]
+        for i, text in enumerate(prompts, 1):
+            aid = f"a{i}"
+            outcome = hub.completions[aid]
+            assert outcome["outcome"] == "completed" and outcome["text"] == text
+            assert outcome["session"] == {"kind": "new" if i == 1 else "resumed",
+                                          "why": ["none_saved", "compacted", None][i-1], "detail": None}
+            assert (outcome["tokens_in"], outcome["tokens_out"]) == ((14, 3) if i == 2 else (10, 2))
+            billed = outcome["usage"]
+            assert (billed["input_tokens"], billed["cached_tokens"], billed["output_tokens"]) == (
+                (12, 2, 3) if i == 2 else (8, 2, 2))
+            rows = hub.events[aid].values()
+            tokens = [e["payload"] for e in rows if e["kind"] == "tokens"]
+            assert [t["usage"]["input"] for t in tokens] == ([4, 10] if i == 2 else [10])
+            if harness == "claude-code":
+                assert [t["cost_usd"] for t in tokens] == ([0.125, 0.25] if i == 2 else [0.25])
+            notices = [e["payload"]["text"] for e in rows if e["kind"] == "diagnostic"]
+            assert sum("Compacting the saved session" in note for note in notices) == int(i == 2)
+        assert "internal-summary" not in json.dumps(hub.events)
+        log = [line.split() for line in (hub.root / "synthetic-process-events").read_text().splitlines()]
+        stages = [stage for _, stage in log]
+        if harness == "pi":
+            assert stages == ["spawn", prompts[0], "compact", prompts[1], prompts[2]], stages
+            assert len({pid for pid, _ in log}) == 1
+        else:
+            assert stages == ["spawn", "new", prompts[0], "spawn", "resume", "/compact",
+                              "spawn", "resume", prompts[1], "spawn", "resume", prompts[2]], stages
+            assert len({pid for pid, _ in log}) == 4
+        print("PASS", harness, "one-shot compaction, separate usage and session reporting", flush=True)
+
+
+compact_session("pi")
+compact_session("claude-code")
+
+
 def resident_claude():
     with integration.fixture(["resident-1", "resident-2", "resident-3"], mode="resume") as hub:
         claim_sequence(hub, "claude-code", {f"a{i}": {} for i in range(1, 5)})

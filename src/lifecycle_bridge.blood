@@ -310,37 +310,13 @@ priv fn bridge_snapshot(b: Bridge) -> str {
     "{\"update\":\"$state\",\"launches\":$launches,\"closed\":$fenced,\"retired\":$retired,\"completed\":$completed,\"errors\":$errors,\"repositories\":$repositories,\"checkouts\":$checkouts,\"services\":$services,\"screen\":$screen,\"backlog\":$backlog}"
 }
 
-priv fn bridge_update(mut b: Bridge, event: std.json.Value, now: u64) {
-    let desired = string(event, "desired")
-    let status = string(event, "status")
-    b.updater.kind = if string(event, "kind") == "service" { "service" } else { "docker" }
-    b.updater.pinned = flag(event, "pinned")
-    b.updater.fixed = flag(event, "fixed")
-    b.updater.response = number(event, "response", 200)
-    b.follow.timeout_ms = std.num.min<u64>(number(event, "timeout_ms", 1800000), 86400000)
-    if !status.is_empty() {
-        b.updater.status = status.clone()
-        b.updater.status_ms = now
-        b.updater.not_before_ms = field(event, "not_before_ms").as_u64()
-        if field(event, "retry_in_ms").as_u64() is .Some(delay) {
-            b.updater.not_before_ms = .Some(now + std.num.min<u64>(delay, std.u64.MAX - now))
-        }
-        b.updater.target = string(event, "target")
-        if status == "running" || status == "restarting" || status == "pulling" { b.updater.held = true }
-        if status == "healthy" || status == "failed" || status == "rolled_back" {
-            b.updater.held = false
-            if status == "healthy" && b.follow.running && b.follow.target == b.updater.target {
-                b.follow.installed = b.updater.target.clone()
-                b.exit = true
-            }
-        }
-    }
-    let _ = runner.lifecycle.poll_start(mut b.follow, b.updater, desired, now)
-    let _ = runner.lifecycle.poll_end(mut b.follow, now)
+priv fn bridge_update(mut b: Bridge, event: std.json.Value, now: u64)
+    needs { std.sys.Fs, std.sys.Clock } {
+    if runner.lifecycle.observe_update_event(mut b.follow, mut b.updater, event, now) { b.exit = true }
 }
 
 priv fn bridge_reply(mut b: Bridge, answer: std.json.Value, sent_ms: u64)
-    needs { Local, std.sys.Fs, std.sys.Process } {
+    needs { Local, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let screen = field(answer, "fixture_screen")
     if screen.is_object() {
         b.reporting = true
@@ -359,7 +335,9 @@ priv fn bridge_reply(mut b: Bridge, answer: std.json.Value, sent_ms: u64)
         bridge_update(mut b, event, sent_ms)
         b.drain.limit_ms = std.num.min<u64>(number(event, "drain_timeout_ms", 0), 86400000)
     }
-    let action = if runner.lifecycle.draining(b.follow) { "begin" } else { "end" }
+    let legacy_window = b.follow.pending && !b.follow.runner_drain && !b.follow.running &&
+        sent_ms < b.follow.pending_since + 1200000
+    let action = if !legacy_window && runner.lifecycle.draining(b.follow) { "begin" } else { "end" }
     let _ = runner.lifecycle.drain(mut b.drain, action, "", sent_ms)
     b.closing = b.exit || runner.lifecycle.claims_closed(b.drain, sent_ms)
     if !b.closing && !flag(answer, "restart") && field(answer, "worktree_actions") is .List(_) {
@@ -368,7 +346,7 @@ priv fn bridge_reply(mut b: Bridge, answer: std.json.Value, sent_ms: u64)
 }
 
 priv fn bridge_ready(mut b: Bridge, mut pool: Pool, mut active: Vec<Turn>, jobs: JobPool, now: u64) -> bool
-    needs { Local } {
+    needs { Local, std.sys.Fs, std.sys.Clock } {
     if b.drain.burst && now >= b.drain.cutoff { b.exit = true }
     if b.drain.fenced && active.is_empty() && !jobs_hold_restart(jobs) { b.exit = true }
     if runner.lifecycle.claims_closed(b.drain, now) {
@@ -397,7 +375,10 @@ priv fn bridge_ready(mut b: Bridge, mut pool: Pool, mut active: Vec<Turn>, jobs:
         }
         let result = runner.lifecycle.check_claim(mut b.follow, mut b.updater, busy, now)
         if result == "deferring" { let _ = runner.lifecycle.drain_end(mut b.follow, now) }
-        if !runner.lifecycle.draining(b.follow) {
+        runner.lifecycle.persist_update(mut b.follow, b.updater, now)
+        if result == "launch" || result == "blocked" {
+            let _ = runner.lifecycle.drain(mut b.drain, "begin", "", now)
+        } else if !runner.lifecycle.draining(b.follow) {
             let _ = runner.lifecycle.drain(mut b.drain, "end", "", now)
         }
     }
