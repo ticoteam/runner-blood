@@ -275,6 +275,35 @@ def repositories(root):
     assert (base / "new.txt").read_text() == "synthetic change"
 
 
+def policy(root):
+    (root / "repos/x").mkdir(parents=True)
+    (root / "real").mkdir()
+    (root / "link").symlink_to(root / "real")
+    cases = {
+        "../out": "Use a worktree inside the team workspace",
+        "/abs": "Use a worktree inside the team workspace",
+        "repos/x/y": "Worktree must stay outside repos",
+        "Repos/x/y": "Worktree must stay outside repos",
+        "link": "Use a worktree inside the team workspace",
+        "link/inner": "Worktree path must not contain symlinks",
+    }
+    for path, reason in cases.items():
+        request(root, path=path, link_id="abcdefgh")
+        assert invoke(root, "policy", "0123456789", refused=True)["error"]["detail"] == reason
+    builds = {"web/node_modules/x.js", "a/.terraform/providers/p", "app/.build/arm64-apple-macosx/debug/App.o",
+              "app/.swiftpm/xcode/package.xcworkspace/x", "ios/DerivedData/Build/Products/x",
+              "app/gen/schemas/desktop-schema.json"}
+    other = {"src/main.rs", "main.rs", "app/gen/handwritten.rs", "gen/main.go",
+             "app/gen/android/keystore.properties", "app/gen/apple/ExportOptions.plist"}
+    sensitive = {".env.local", "server.pem", "directory/credentials.test"}
+    for entry in sorted(builds | other | sensitive):
+        request(root, path="work/product", entry=entry, link_id="abcdefgh")
+        assert invoke(root, "policy", "0123456789") == {
+            "branch": "wip/01234567-abcdef", "build_file": entry in builds, "sensitive": entry in sensitive,
+        }
+    assert not (root / "work").exists() and not list((root / "real").iterdir())
+
+
 def placement(root):
     old = invoke(root, "sync")["head"]
     base = root / "repos/fixture__project"
@@ -291,12 +320,19 @@ def placement(root):
     git(base, "switch", "-c", "local", old)
     assert invoke(root, "place", "gen1")["head"] == new
     assert git(base, "rev-parse", "HEAD") == old
+    git(base, *identity, "commit", "--allow-empty", "-qm", "local-only")
+    divergent = git(base, "rev-parse", "HEAD")
+    assert invoke(root, "place", "gen1") == updated and not updated["kept_reason"]
+    kept = invoke(root, "place", "gen2")
+    assert kept["kept_reason"] == "it has commits GitHub does not, and GitHub has commits it does not"
+    assert git(base, "rev-parse", "HEAD") == divergent
+    git(base, "switch", "-c", "edits", old)
     (base / "fixture.txt").write_text("pending local edits")
-    dirty = invoke(root, "place", "gen2")
+    dirty = invoke(root, "place", "edits")
     assert dirty["detail"] == "uncommitted changes"
     git(base, *identity, "commit", "-am", "Diverge")
     local = git(base, "rev-parse", "HEAD")
-    assert invoke(root, "place", "gen2") == dirty
+    assert invoke(root, "place", "edits") == dirty
     kept = invoke(root, "place", "gen3")
     assert kept["detail"] == "diverged" and kept["state"] == "kept"
     assert git(base, "rev-parse", "HEAD") == local
@@ -574,7 +610,7 @@ def watcher(root):
 if __name__ == "__main__":
     from burst_recovery import burst_recovery
 
-    for test in (add_and_restore, attach_and_groups, recovery, interrupted_move, safety, repositories, preserve_metadata, locked_metadata, freshness, watcher, placement, session_space, publish, burst_checkout):
+    for test in (add_and_restore, attach_and_groups, recovery, interrupted_move, safety, policy, repositories, preserve_metadata, locked_metadata, freshness, watcher, placement, session_space, publish, burst_checkout):
         with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as tmp:
             workspace = Path(tmp)
             (workspace / ".synthetic").touch()

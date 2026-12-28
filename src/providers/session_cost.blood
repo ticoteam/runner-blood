@@ -17,13 +17,16 @@ priv fn profile_identity(attempt: std.json.Value) -> str {
 }
 
 priv fn cost_key(t: Turn, session: str) -> str {
-    if t.provider.harness != "claude-code" || ephemeral(t.attempt) || !identifier(session) { return "" }
+    if t.provider.harness != "claude-code" || !identifier(session) { return "" }
     let parts: Vec<str> = [t.bot.clone(), profile_identity(t.attempt), turn_checkout(t.attempt), session.clone()]
     "claude-cost:${std.json.encode(parts)}"
 }
 
 priv fn load_cost(db: runner.storage.Db, mut t: Turn)
     needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    // Forks are ephemeral, but source_allowed has already validated their
+    // parent. Read only that parent's balance and never persist a child.
+    if ephemeral(t.attempt) && (t.provider.fork_from.is_empty() || !t.provider.session_id.is_empty()) { return }
     let session = empty_or(t.provider.session_id, t.provider.fork_from)
     let key = cost_key(t, session)
     if key.is_empty() { return }
@@ -39,7 +42,7 @@ priv fn load_cost(db: runner.storage.Db, mut t: Turn)
 
 priv fn save_cost(db: runner.storage.Db, t: Turn)
     needs { runner.storage.SQLite } fails { runner.storage.Error } {
-    if t.lease.lost || t.lease.stopped || !t.provider.confirmed || t.outcome != "completed" { return }
+    if ephemeral(t.attempt) || t.lease.lost || t.lease.stopped || !t.provider.confirmed || t.outcome != "completed" { return }
     let key = cost_key(t, t.provider.session_id)
     if key.is_empty() { return }
     let _ = db.repo_rules(key, .Some(t.provider.previous_usage.encode()))?

@@ -1,0 +1,83 @@
+namespace runner.worktrees
+
+priv fn lowercase_name(text: str) -> str {
+    let name = ""
+    for c in text.chars() {
+        if c >= 'A' && c <= 'Z' { name.push(std.text.from_scalar(c + 32)) }
+        else { name.push(std.text.from_scalar(c)) }
+    }
+    name
+}
+
+// This check can veto a path. It never authorizes a checkout. Actions also
+// require an exact match with turn_path and a repository assignment.
+priv fn check_location(path: str) needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let outside = "Use a worktree inside the team workspace"
+    if path.is_empty() || path.starts_with("/") { fail Refusal { detail: outside } }
+    if path.len() > 1000 { fail Refusal { detail: "Invalid worktree path" } }
+    let parts = path.split("/")
+    if lowercase_name(parts[0]) == "repos" { fail Refusal { detail: "Worktree must stay outside repos" } }
+    let prefix = ""
+    let existing = true
+    for part in parts {
+        if !valid_part(part, false) { fail Refusal { detail: outside } }
+        if !existing { continue }
+        if !prefix.is_empty() { prefix.push("/") }
+        prefix.push(part)
+        if (try std.sys.Fs.lstat(prefix)) is .Ok(info) {
+            if info.kind == .Symlink && prefix != path {
+                fail Refusal { detail: "Worktree path must not contain symlinks" }
+            }
+            if info.kind != .Dir { fail Refusal { detail: outside } }
+        } else {
+            if std.sys.Fs.exists(prefix)? { fail Refusal { detail: outside } }
+            existing = false
+        }
+    }
+}
+
+priv fn generated_output(path: str) -> bool {
+    let names: Vec<str> = [
+        "target", "out", "build", "dist", "coverage", "ci-results", ".cache",
+        ".gradle", ".build", ".swiftpm", "DerivedData", ".DS_Store", ".vscode", ".idea",
+        "node_modules", ".parcel-cache", ".next", ".turbo", "api.d.ts",
+        ".venv", "venv", ".tox", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache",
+        ".basedpyright", "ruff-baseline.toml",
+    ]
+    let prev = ""
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        if names.contains(part) || part.ends_with(".pyc") || part.ends_with(".egg-info") { return true }
+        if prev == ".terraform" && (part == "providers" || part == "plugin-cache") { return true }
+        if prev == "gen" && part == "schemas" { return true }
+        prev = part.clone()
+    }
+    false
+}
+
+priv fn sensitive_file(path: str) -> bool {
+    if path.is_empty() { return false }
+    let parts = path.split("/")
+    let name = lowercase_name(parts[parts.len()-1])
+    name.starts_with(".env") || name.starts_with("id_rsa") || name.starts_with("credentials")
+        || name.ends_with(".pem") || name.ends_with(".key") || name.ends_with(".p12")
+}
+
+priv fn wip_name(task: str, id: str) -> str {
+    if !valid_part(task, false) || !valid_part(id, false) { return "" }
+    let prefix = task[0..std.num.min<u64>(8, task.len())].clone()
+    let suffix = id[0..std.num.min<u64>(6, id.len())].clone()
+    let name = "$prefix-$suffix"
+    if !valid_part(name, false) { return "" }
+    "wip/$name"
+}
+
+priv fn policy(task: str) -> str needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let request = options()?
+    check_location(request.path)?
+    let branch = wip_name(task, request.link_id)
+    if branch.is_empty() { fail Refusal { detail: "invalid link" } }
+    let generated = generated_output(request.entry)
+    let sensitive = sensitive_file(request.entry)
+    "{\"branch\":\"$branch\",\"build_file\":$generated,\"sensitive\":$sensitive}"
+}

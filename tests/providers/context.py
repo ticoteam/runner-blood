@@ -18,8 +18,111 @@ def check(action, bot="fixture", **kwargs):
     return json.loads(proc.stdout)
 
 
+def catalog(action, **fields):
+    proc = subprocess.run(
+        [runner, "catalog"], cwd=home, input=json.dumps({"action": action, **fields}),
+        capture_output=True, text=True, timeout=10, env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+    )
+    assert proc.returncode == 0, (action, proc.returncode)
+    return json.loads(proc.stdout)
+
+
+def fallback_choices():
+    company = dict(harness="codex", runtime="codex", model="synthetic-large")
+    gateway = dict(harness="pi", runtime="pi", model="tico-fixture")
+    paid = dict(harness="pi", runtime="pi", model="personal")
+    base = dict(runtime="claude", harness="claude-code", model="main", compact_at=160,
+                reasoning_effort="high", fallback_models=[gateway, company])
+
+    def pick(used=(), **changes):
+        return catalog("fallback", config={**base, **changes}, used=used)
+
+    assert pick()["harness"] == "codex"
+    assert pick(["codex"]) is None
+    assert pick(fallback_models=[paid, company])["harness"] == "codex"
+    assert pick(fallback_models=[paid, company], bot_key=True)["harness"] == "pi"
+    assert pick(fallback_models=[dict(company, harness="pi"), company])["harness"] == "codex"
+    for change in ({}, paid):
+        cfg = {**change, "gateway_ready": True}
+        used = [change.get("runtime", "claude")]
+        for slot, model in (("codex", "synthetic-large"), ("tico-gateway", "tico-fixture")):
+            hop = pick(used, **cfg)
+            assert hop["model"] == model and hop["compact_at"] == 160 and hop["default"]
+            used.append(slot)
+        assert pick(used, **cfg) is None
+    assert pick(["codex"], **gateway, gateway_ready=True) is None
+    for override, expected in (("tico-team", "tico-team"), ("", "tico-fixture"), ("other", "tico-fixture")):
+        hop = pick(["codex"], gateway_ready=True, gateway_fallback=override)
+        assert hop["harness"] == "pi" and hop["model"] == expected and hop["default"]
+    for invalid in ({"harness": "codex"}, {"model": "small"}):
+        assert pick(fallback=invalid, fallback_models=[]) is None
+    candidate = dict(harness="codex", model="small")
+    inherited = pick(fallback=candidate)
+    assert inherited["compact_at"] == 160 and inherited["reasoning_effort"] == "high"
+    preferred = {**candidate, "compact_at": 65, "effort": "low"}
+    chosen = pick(fallback=preferred)
+    assert chosen["compact_at"] == 65 and chosen["reasoning_effort"] == "low" and not chosen["default"]
+    assert pick(["codex"], fallback=preferred, gateway_ready=True)["compact_at"] == 160
+    rejected = {**candidate, "rejected": True}
+    assert pick(fallback=rejected, fallback_models=[]) is None
+    subscribed = pick(fallback={**rejected, "subscribed": True}, fallback_models=[])
+    assert subscribed["harness"] == subscribed["runtime"] == "codex"
+    held = dict(login_holds=[{"runtime": "codex", "at": 100}], gateway_ready=True)
+    assert pick(now_s=1899, **held)["model"] == "tico-fixture"
+    assert pick(now_s=1899, profile="independent", **held)["model"] == "synthetic-large"
+    assert pick(now_s=1900, **held)["model"] == "synthetic-large"
+
+
+def prompt_boundaries():
+    def render(refs=None, **fields):
+        msg = dict(id="ask", from_actor="human:requester", body="synthetic", refs=refs or {})
+        return catalog("prompt", attempt={"bot": "writer", "message": msg, **fields})
+
+    finance = "Current finance brief"
+    assert finance not in render() and finance not in render(finance={"lines": []})
+    assert finance + "\nfirst\nsecond" in render(finance={"lines": ["first", "second"]})
+    assert "Page provided" not in render({"page": {}})
+    assert "Page provided" in render({"page": {"path": "#/docs", "title": "Docs"}})
+    title = 'docs" quoted "name'
+    item = dict(kind="doc", id="fixture", body="private-body")
+    quoted = render({"from_page": {"page": title, "label": "Docs", "item": item}})
+    line = next(line for line in quoted.splitlines() if "as quoted data" in line)
+    assert json.loads(line[line.index("{"):]) == dict(page=title, label="Docs", item=dict(kind="doc", id="fixture"))
+    assert "private-body" not in quoted
+    restarted = dict(_replaced=True, task={"checkpoint": "current"})
+    for cfg in ({}, {"stateless": False}, {"stateless": True}):
+        text = render(config=cfg, **restarted)
+        assert "Read the task chat" in text and "current" in text and "state.md" not in text
+        assert ("memory/" not in text) == bool(cfg.get("stateless"))
+    history = [
+        dict(id="seen", body="already-read"), dict(id="cursor", body="checkpoint-message"),
+        dict(id="public", body="open-message"), dict(id="private", body="hidden-message", audience_limited=True),
+    ]
+    text = render(history=history, after="cursor", resumed=True)
+    assert "open-message" in text
+    assert all(word not in text for word in ("already-read", "checkpoint-message", "hidden-message"))
+
+
+def readiness_boundaries():
+    for state in ("missing", "ready"):
+        entry = dict(bot="fixture", config={"runtime": "antigravity"}, probe={"authenticated": state})
+        bot = catalog("readiness", assignments=[entry])["bots"]["fixture"]
+        assert bot["sign_in"] == state and bot["ready"] == (state == "ready")
+    plain = [{"slug": "current"}]
+    for listed in (plain, [*plain, {"slug": "older", "legacy": True}]):
+        for models, legacy in ((False, False), (False, True), (True, False), (True, True)):
+            assignment = dict(bot="fixture", config={"runtime": "claude"}, probe={"listed_models": listed},
+                              readiness_listed_models=models, readiness_listed_legacy=legacy)
+            observed = catalog("readiness", assignments=[assignment])["runtimes"]["claude"]
+            allowed = models and (listed == plain or legacy)
+            assert observed.get("listed_models") == (listed if allowed else None)
+
+
 with tempfile.TemporaryDirectory(prefix="blood-runner-context-", dir="/tmp") as temp:
     home = Path(temp)
+    fallback_choices()
+    prompt_boundaries()
+    readiness_boundaries()
     (home / ".synthetic").touch()
     root = home / "instructions" / "fixture"
     root.mkdir(parents=True)
@@ -116,4 +219,4 @@ with tempfile.TemporaryDirectory(prefix="blood-runner-context-", dir="/tmp") as 
         fork = {"fork_thread": "parent", "config": {"harness": host}}
         assert check("source", attempt=fork, previous="parent")["accepted"]
         assert not check("source", attempt=fork, previous="unrelated")["accepted"]
-print("PASS symlink handling, checkout identity, product templates, stale playbooks, score parity and source guards")
+print("PASS fallback choices, prompt boundaries, context files, stale playbooks, scores and source guards")

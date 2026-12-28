@@ -61,6 +61,12 @@ def codex(frame):
     method = frame["method"]
     params = frame["params"]
     assert frame["jsonrpc"] == "2.0"
+    if method in ("thread/start", "thread/resume", "turn/start"):
+        assert params["approvalsReviewer"] == "user"
+        assert params["approvalPolicy"] == {"granular": {
+            "mcp_elicitations": True, "request_permissions": False, "rules": False,
+            "sandbox_approval": False, "skill_approval": False,
+        }}
     if method == "initialize":
         assert flags == ["app-server", "-c", "thread_unload_delay_secs=0"]
         rpc(frame)
