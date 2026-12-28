@@ -2,7 +2,7 @@ name: Optimized platform checks
 on:
   push:
     branches: [mchusma/runner-blood]
-    paths: ['.github/workflows/platform.yml', 'ci/bootstrap.sh', 'src/worktrees/**', 'src/jobs/**', 'tests/jobs.py', 'tests/jobs_reminders.py', 'tests/jobs_push.py', 'tests/providers/replay.py', 'src/**/*.c', 'tests/providers/acp_detached.py', 'tests/keeper_process.py', 'tests/agy_identity.py', 'src/providers/acp_*.blood', 'tests/providers/fake-provider', 'tests/closed_wal.py', 'tests/burst_recovery.py']
+    paths: ['.github/workflows/platform.yml', 'ci/bootstrap.sh', 'src/worktrees/**', 'src/jobs/**', 'tests/jobs.py', 'tests/jobs_reminders.py', 'tests/jobs_push.py', 'tests/providers/replay.py', 'src/**/*.c', 'tests/providers/acp_detached.py', 'tests/keeper_process.py', 'tests/agy_identity.py', 'tests/agy_tools.py', 'src/services/team_tool.blood', 'src/providers/acp_*.blood', 'tests/providers/fake-provider', 'tests/closed_wal.py', 'tests/burst_recovery.py']
 permissions:
   contents: read
 jobs:
@@ -20,6 +20,9 @@ jobs:
       - run: bash ci/bootstrap.sh
       - id: compile
         run: blood build --release runner.main -o "$RUNNER_TEMP/runner"
+      - name: Exercise the same leased ACP tool in two turns
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/agy_tools.py "$RUNNER_TEMP/runner"
       - name: Check parked process group cleanup on the platform
         if: "!cancelled() && steps.compile.outcome == 'success'"
         run: |

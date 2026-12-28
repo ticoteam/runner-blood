@@ -29,6 +29,10 @@ jobs:
         run: python3 ci/meter.py startup env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$RUNNER_TEMP/runner" --version
       - name: Idle runner resource sample
         run: python3 ci/idle.py "$RUNNER_TEMP/runner"
+      - name: Verify local Antigravity threads and remote conversation identity
+        id: agy_identity
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py agy_identity python3 tests/agy_identity.py "$RUNNER_TEMP/runner"
       - name: List and invoke the synthetic team tool through a leased ACP peer
         id: agy_tools
         if: "!cancelled() && steps.build.outcome == 'success'"
@@ -49,10 +53,6 @@ jobs:
         id: agy_cancel
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py agy_cancel python3 tests/agy_cancel.py "$RUNNER_TEMP/runner"
-      - name: Verify local Antigravity threads and remote conversation identity
-        id: agy_identity
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py agy_identity python3 tests/agy_identity.py "$RUNNER_TEMP/runner"
       - name: Observe process group locks across keeper replacement and eviction
         id: keeper_process
         if: "!cancelled() && steps.build.outcome == 'success'"

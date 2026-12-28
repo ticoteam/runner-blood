@@ -90,6 +90,21 @@ for raw in sys.stdin:
             send(id=row["id"], result=dict(stopReason="end_turn", usage=dict(inputTokens=2, outputTokens=1)))
         else:
             send(id=row["id"], error=dict(code=-32603, message="Internal error"))
+        if plan.get("die_parked") and method == "session/prompt":
+            import signal
+            import time
+            word = params["prompt"][0]["text"].splitlines()[-1]
+            with open("identity-prompts", "a") as log:
+                print(os.getpid(), word, file=log)
+            if word == "one":
+                until = time.monotonic() + 5
+                while not Path("settled").exists():
+                    assert time.monotonic() < until
+                    time.sleep(0.01)
+                fd = int(os.environ["HUB_TOKEN"].rsplit("/", 1)[1])
+                assert os.pread(fd, 160, 0) == b""
+                Path("blank").touch()
+                os.kill(os.getpid(), signal.SIGKILL)
         # The keeper fixture leaves a helper holding stdout after the peer exits.
         if plan.get("leave_helper"):
             import fcntl
@@ -265,6 +280,53 @@ def exercise(name, method):
             thread = started
 
 
+def killed_parked():
+    import os
+    with integration.fixture(["one"], mode="resume") as hub:
+        root = hub.root
+        hub.options.update(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        (root / "fake-provider").write_text(PEER)
+        settings = root / "runner.json"
+        settings.write_text(json.dumps({**json.loads(settings.read_text()), "idle_exit_ms": 2600}))
+        plan = dict(open="session/resume", prompt="answer", effort=None, lost=False,
+                    new=FIRST, reply="one", die_parked=True)
+        (root / "identity-plan").write_text(json.dumps(plan))
+        original = hub.handle
+        prompts = root / "identity-prompts"
+
+        def handle(path, data, key):
+            if path == "runners/assignments":
+                return 200, [dict(bot="fixture", runner_id="test", config=CONFIG)]
+            if path == "jobs/claim" and hub.claims == 1 and (root / "blank").exists() and not hub.pending:
+                pid = int(prompts.read_text().split()[0])
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    (root / "identity-plan").write_text(json.dumps(dict(plan, reply="two")))
+                    hub.pending.append("two")
+            status, body = original(path, data, key)
+            if path == "jobs/claim" and body["attempt"]:
+                body["attempt"]["config"] = CONFIG
+            if path == "attempts/a1/complete":
+                (root / "settled").touch()
+            return status, body
+
+        hub.handle = handle
+        integration.run(hub)
+        lines = [line.split() for line in prompts.read_text().splitlines()]
+        assert [line[1] for line in lines] == ["one", "two"] and lines[0][0] != lines[1][0]
+        assert hub.starts["a1"] == hub.starts["a2"]
+        assert pairing(root, hub.starts["a2"]) == ([FIRST], 0)
+        calls = [json.loads(line) for line in (root / "identity-journal").read_text().splitlines()]
+        assert [name for name, _ in calls].count("initialize") == 2
+        assert [row for row in calls if row[0].startswith("session/")] == [
+            ["session/new", None], ["session/prompt", FIRST],
+            ["session/resume", FIRST], ["session/prompt", FIRST]]
+        assert hub.completions["a2"]["outcome"] == "completed"
+        assert [e["payload"]["text"] for e in hub.events["a2"].values()
+                if e["kind"] == "message" and e["payload"].get("final")] == ["two"]
+
+
 def missing_pair():
     # Model an interrupted start or an imported row without a conversation.
     with integration.fixture(mode="resume") as hub:
@@ -324,6 +386,13 @@ def main():
             print(f"FAIL {label} " + json.dumps(dict(fixture_completed=False)), flush=True)
         else:
             print(f"PASS {label}", flush=True)
+    try:
+        killed_parked()
+    except Exception:
+        print("FAIL synthetic Antigravity lost parked peer", flush=True)
+        failed = True
+    else:
+        print("PASS synthetic Antigravity lost parked peer", flush=True)
     try:
         missing_pair()
     except Exception:

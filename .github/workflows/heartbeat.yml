@@ -18,6 +18,9 @@ jobs:
         run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
       - name: Check native tests before the focused regressions
         run: python3 ci/meter.py unit blood test
+      - name: Verify local Antigravity threads and remote conversation identity
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py agy_identity python3 tests/agy_identity.py "$RUNNER_TEMP/runner"
       - name: List and invoke the synthetic team tool through a leased ACP peer
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py agy_tools python3 tests/agy_tools.py "$RUNNER_TEMP/runner"
@@ -33,9 +36,6 @@ jobs:
       - name: Confirm Antigravity cancellation before keeping a stopped turn
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py agy_cancel python3 tests/agy_cancel.py "$RUNNER_TEMP/runner"
-      - name: Verify local Antigravity threads and remote conversation identity
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py agy_identity python3 tests/agy_identity.py "$RUNNER_TEMP/runner"
       - name: Observe process group locks across keeper replacement and eviction
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py keeper_process python3 tests/keeper_process.py "$RUNNER_TEMP/runner"
