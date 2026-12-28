@@ -118,7 +118,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     defer clean(mut active)
     let load = runner.pace.Load {}
     let scratch = std.bytes.Bytes.zeroed(65536)
-    let capacity = std.num.max<u64>(number(config, "turns_at_once", 1), 1)
+    let capacity = std.num.clamp<u64>(number(config, "turns_at_once", 1), 1, 256)
     let limit = capacity
     let claim_at: u64 = 0
     let beat_at: u64 = 0
@@ -186,7 +186,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             } else { i += 1 }
         }
         if !worked {
-            let delay: u64 = if active.is_empty() { 25 } else { 2 }
+            let delay: i64 = if active.is_empty() { 25 } else { 2 }
             std.sys.Clock.sleep(std.time.millis(delay))
         }
     }

@@ -1,11 +1,14 @@
-"""Black-box lifecycle tests. No external services, clocks or user files."""
+"""Black-box lifecycle tests with synthetic child processes and a loopback updater."""
 
 import json
 import os
 import subprocess
 import sys
 import tempfile
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Thread
 
 
 def exercise(*events):
@@ -79,7 +82,90 @@ def updates():
     assert frames[-1]["follower"]["delays"] == 0
 
 
+def graceful_drain():
+    frames = exercise(
+        dict(op="drain", action="start"),
+        dict(op="drain", action="register", attempt="a2"),
+        dict(op="drain", action="begin", limit_ms=1000),
+        dict(op="claim"),
+        dict(op="drain", action="due", attempt="a2"),
+        dict(op="drain", action="due", now_ms=1000),
+        dict(op="drain", action="shutdown"),
+        dict(op="drain", action="end"),
+        dict(op="claim"),
+    )
+    assert frames[3]["result"] == frames[-1]["result"] == "blocked"
+    assert frames[-1]["drain"]["turns"] == {"a1": "yielded", "a2": "returned"}
+    assert frames[-1]["drain"]["handed_back"] == 2
+
+
+class Updater(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path != "/status":
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(self.server.status).encode())
+
+    def do_POST(self):
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path != "/update" or payload != {"version": "0.3.47"}:
+            self.send_error(400)
+            return
+        self.server.launches += 1
+        self.server.status = {"status": "restarting", "target": "v0.3.47"}
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+
+def loopback():
+    # The test owns the transport. The Blood CLI owns the decisions. A frozen
+    # status read comes back after the launch it must not undo.
+    with HTTPServer(("127.0.0.1", 0), Updater) as server:
+        server.launches = 0
+        server.status = {"status": "healthy", "target": "v0.3.46"}
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+
+        def call(method, path, payload=None):
+            conn = HTTPConnection(*server.server_address, timeout=5)
+            try:
+                conn.request(method, path, body=None if payload is None else json.dumps(payload))
+                response = conn.getresponse()
+                assert response.status == 200
+                return json.loads(response.read())
+            finally:
+                conn.close()
+
+        try:
+            status = call("GET", "/status")
+            events = [
+                dict(op="settings", installed="0.3.46"),
+                dict(op="status", **status), dict(op="poll", desired="0.3.47"), dict(op="reply"),
+                dict(op="status", **call("GET", "/status")),
+                dict(op="poll", desired="0.3.47"), dict(op="claim"),
+            ]
+            launch = exercise(*events)[-1]
+            assert launch["result"] == "launch"
+            call("POST", "/update", {"version": launch["follower"]["target"]})
+            frames = exercise(
+                *events, dict(op="reply"), dict(op="claim"),
+                dict(op="status", **call("GET", "/status")),
+                dict(op="poll", desired="0.3.47"), dict(op="reply"), dict(op="claim"),
+            )
+            assert frames[len(events) + 1]["result"] == frames[-1]["result"] == "blocked"
+            assert frames[-1]["updater"]["launches"] == server.launches == 1
+        finally:
+            server.shutdown()
+            worker.join()
+
+
 if __name__ == "__main__":
-    for test in (handoff, concurrent, updates):
+    for test in (handoff, concurrent, updates, graceful_drain, loopback):
         test()
         print("PASS", test.__name__)

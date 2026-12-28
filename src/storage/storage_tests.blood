@@ -16,6 +16,13 @@ test "write reservation rolls back a broken batch, snapshots are bounded, ack ne
         ]
         assert (try db.append_batch("a", bad)) is .Err(_)
         assert db.snapshot("a")? == 0
+        exec(db, "CREATE TRIGGER reject_event BEFORE INSERT ON events WHEN NEW.kind='refused' BEGIN SELECT raise(ABORT,'synthetic failure'); END", [])?
+        let refused = [
+            Row { kind: "delta", payload: "{}" },
+            Row { kind: "refused", payload: "{}" },
+        ]
+        assert (try db.append_batch("a", refused)) is .Err(_)
+        assert db.snapshot("a")? == 0
         let rows: Vec<Row> = []
         for i in 0..150 { rows.push(Row { kind: "delta", payload: "$i" }) }
         assert db.append_batch("a", rows.view_of())? == 150
@@ -71,11 +78,13 @@ test "epoch clears primary and side sessions only and a stale forget preserves r
         db.save_session("b", "chat", "pi", "other")?
         assert db.epoch_moved("a", "cid", "chat", 4)?
         assert !db.epoch_moved("a", "cid", "chat", 4)?
+        assert !db.epoch_moved("a", "cid", "missing", 3)?
         assert db.session("a", "chat", "pi")? is .None
         assert db.session("a", "chat#side:model", "codex")? is .None
         assert db.session("a", "chat2", "pi")? == .Some("untouched")
         assert db.session("b", "chat", "pi")? == .Some("other")
         db.save_session("a", "chat", "pi", "new")?
+        assert !db.epoch_moved("a", "cid", "chat", 4)?
         db.forget_session("a", "chat", "pi", "old")?
         db.fence_session("a", "chat", .Some(0))?
         assert db.session("a", "chat", "pi")? == .Some("new")
@@ -101,11 +110,17 @@ test "diagnostic revisions, retention and forgotten file stamps" {
         assert tails.len() == 1 && tails[0].revision == 2
         db.stderr_sent("a", 2)?
         assert db.pending_stderr(.Some("a"))?.is_empty()
+        exec(db, "UPDATE attempt_stderr SET updated=datetime('now','-8 days')", [])?
+        db.stderr("next", "new")?
+        assert scalar(db, "SELECT count(*) FROM attempt_stderr", [])? == .Some("1")
         for n in 0..22 { db.failed_tool("a", "{\"item_id\":\"call-$n\"}")? }
         let kept = db.pending_failed_tools(.Some("a"))?
         assert kept.len() == 20 && kept[0].item == "call-2"
         db.failed_tools_sent("a", ["call-2"])?
         assert db.pending_failed_tools(.None)?.len() == 19
+        exec(db, "UPDATE attempt_failed_tools SET updated=datetime('now','-8 days')", [])?
+        db.failed_tool("b", r#"{"item_id":"kept"}"#)?
+        assert db.pending_failed_tools(.None)?.len() == 1
         let files = [Stamp { path: "sample", stamp: "one" }]
         assert db.unreported("a", files)?.len() == 1
         assert db.unreported("a", files)?.is_empty()

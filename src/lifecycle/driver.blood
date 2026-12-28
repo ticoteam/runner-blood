@@ -28,6 +28,10 @@ priv struct Event {
     timeout_ms: u64 = 1800000
     limit: u64 = 8
     id: u64 = 0
+    action: str = ""
+    confirmed_ms: u64 = 0
+    fenced: bool = false
+    limit_ms: u64 = 0
 }
 
 @derive(std.Json)
@@ -142,6 +146,7 @@ pub fn run(command: str, input: str) -> str {
     let attempts: Vec<Attempt> = []
     let f = Follower {}
     let u = Updater {}
+    let d = Drain {}
     let now: u64 = 0
     let out = ""
     for line in input.lines() {
@@ -157,13 +162,24 @@ pub fn run(command: str, input: str) -> str {
             continue
         }
         now = std.num.max(now, e.now_ms)
-        let result = apply(mut k, mut attempts, mut f, mut u, e, now)
+        let result = if e.op == "drain" {
+            if e.action == "begin" && !d.updating { d.limit_ms = e.limit_ms }
+            drain(mut d, e.action, e.attempt, now)
+        } else if e.op == "burst" {
+            confirm_burst(mut d, now, e.confirmed_ms, e.duration_ms, e.fenced)
+            if claims_closed(d, now) { "closed" } else { "open" }
+        } else if (e.op == "claim" || e.op == "acquire") && claims_closed(d, now) {
+            "blocked"
+        } else {
+            apply(mut k, mut attempts, mut f, mut u, e, now)
+        }
         let sessions = std.json.encode(k)
         let turns = std.json.encode(attempts)
         let update = std.json.encode(f)
         let endpoint = std.json.encode(u)
         let jobs = std.json.encode(working(k))
-        out.push("{\"result\":\"$result\",\"keeper\":$sessions,\"attempts\":$turns,\"follower\":$update,\"updater\":$endpoint,\"working\":$jobs}\n")
+        let progress = std.json.encode(d)
+        out.push("{\"result\":\"$result\",\"keeper\":$sessions,\"attempts\":$turns,\"follower\":$update,\"updater\":$endpoint,\"working\":$jobs,\"drain\":$progress}\n")
     }
     out
 }
