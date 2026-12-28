@@ -206,8 +206,21 @@ def private_home(row, unified, revision):
     (_, text), = row["files"].values()
     assert json.loads(text) == dict(fixture=True, unified=unified, revision=revision)
     assert not set(UNUSED) & row["env"].keys()
-    assert row["env"] == ENV, (len(row["env"]), len(ENV),
-                               all(row["env"].get(k) == v for k, v in ENV.items()))
+    # The system Python launcher on macOS adds variables after exec.
+    # Measure its additions with the same binary and a clean fixed input,
+    # never by copying the worker's environment or logging its contents.
+    expected = ENV
+    if sys.platform == "darwin":
+        import tempfile
+        with tempfile.TemporaryDirectory() as home:
+            code = ("import os,json; print(json.dumps({k:v for k,v in os.environ.items() "
+                    "if k != '__CF_USER_TEXT_ENCODING'}))")
+            expected = json.loads(subprocess.check_output(
+                ["/usr/bin/python3", "-B", "-c", code], cwd=home, env=ENV))
+        assert not set(UNUSED) & expected.keys()
+        print("Apple system Python extra field count", len(expected) - len(ENV))
+    assert all(row["env"].get(k) == v for k, v in ENV.items())
+    assert row["env"] == expected, (len(row["env"]), len(expected), row["env"].keys() == expected.keys())
 
 
 def readings():

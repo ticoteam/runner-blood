@@ -146,6 +146,7 @@ def trial(n, row):
             row[field] = getattr(after, "ru_"+field) - getattr(before, "ru_"+field)
         assert started == completed == Counter(aids) and hub.claims == n and in_flight(hub.root) == 0
         total = 0
+        pieces = 0
         with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:
             for aid in aids:
                 answer = hub.completions[aid]
@@ -155,9 +156,13 @@ def trial(n, row):
                 events = [dict(seq=i, kind=k, payload=json.loads(p)) for i, k, p in records]
                 assert phase == "synced" and answer == json.loads(body) and ack == len(events) == answer["last_seq"]
                 assert events == list(hub.events[aid].values())
-                assert [e["payload"]["text"] for e in events if e["kind"] == "delta"] == ["done-", aid, "-ok"]
+                # Three writes per child, same barrier and payload as the
+                # frozen cohorts. A delayed child may span a gather deadline.
+                text = [e["payload"]["text"] for e in events if e["kind"] == "delta"]
+                assert text in (["done-", aid + "-ok"], ["done-", aid, "-ok"])
+                pieces += len(text)
                 total += len(events)
-        row.update(events=total, exact=True)
+        row.update(events=total, delta_rows=pieces, emitted_fragments=3*n, exact=True)
 
 
 if __name__ == "__main__":

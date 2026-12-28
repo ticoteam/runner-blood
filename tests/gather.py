@@ -294,6 +294,9 @@ def timing():
             spans += sizes[:-1]
         delay = {name: figures(list(measured[name].values())) for name in ("first", "lone", "span", "joined", "control")}
         hub_ms = figures([(arrived[aid] - at) * 1000 for aid, at in measured["tool_at"].items()])
+        samples = [{field: round(measured[field][f"a{i}"], 3) for field in ("first", "lone", "joined", "control")}
+                   for i in range(1, ROUNDS + 1)]
+        print("gather per round ms", json.dumps(samples))
         print("gather timing ms", json.dumps(dict(delay, tool_at_hub=hub_ms, stream_span=figures(spans)), sort_keys=True))
         print("gather rows", json.dumps(dict(pieces=len(PIECES), piece_rows=middle, fragments=len(STREAM) + 1,
                                              stream_rows=stream_rows)), flush=True)

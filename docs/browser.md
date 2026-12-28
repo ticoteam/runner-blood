@@ -52,7 +52,7 @@ Backspace without a selection has no effect. Arrow keys, Escape and scrolling
 do not move a cursor or scroll a real page. The simulator uses supplied labels
 and visibility. It
 does not reproduce Chrome, profiles on disk, proxies, account routing,
-arbitrary pages, file or image transfers, native pointer or text injection, or
+arbitrary pages, native pointer or text injection, or
 clipboard access. Copy reports `no_clipboard` when given a value.
 Profiles use the fixture's safe identifier subset. Report IDs are limited
 to safe path segments up to 160 bytes. Batches over 64 are discarded and
@@ -74,3 +74,13 @@ Real browser behavior remains outside this fixture.
 At [5d2f10f](https://github.com/ticoteam/runner-blood/actions/runs/52345858224/job/161900655308) the [managed child test](../tests/browser_endpoint.py) passed seven cases on GitHub-hosted Ubuntu x64. A synthetic turn with a named browser exit and `fixture_browser_child` receives one side of an anonymous socket pair. It cannot choose the network peer. The runner validates the request, asks its configured numeric loopback hub for a one-use grant, verifies the WebSocket upgrade and pumps binary data. The fake child sends 10,496 bytes including data coalesced with the CONNECT request. The relay returns 9,984 bytes across multiple frames. Both sides compare every byte, including non-UTF-8 data. Ping, pong, close, a pending grant beside another completed turn and rewritten plain HTTP are exercised. Refusal by the hub or relay produces a named 502. Invalid host, port and headers never reach the grant endpoint.
 
 Only CONNECT to fixture.invalid on port 443 and a bodyless GET for that host on port 80 are accepted. The runner does not resolve names, listen on a browser port or dial a destination. The connection belongs to the launched child and cannot be parked. The fixture supports one connection per child, final frames up to 65,535 bytes and a limited header set. Multi-connection browser lifetime, real browser launch, the remote exit service, routing and general HTTP remain gaps. The browser exit capability stays withheld.
+
+## Files in the synthetic page model
+
+[The browser file step](https://github.com/ticoteam/runner-blood/actions/runs/52357486113/job/161940619560) passed at ef99cd1. The [managed driver](../tests/browser_files.py) supplies a file input, links with completed and pending downloads and a list of possible page pictures. These are in-memory values. The peer does not read from disk or take a screenshot of a real page.
+
+* An upload accepts canonical base64 and strips folders and unsafe characters from the name. A link can return the bytes of that upload. The test scans the temporary fixture to check that the marker did not reach a file.
+* A download sends binary data, including a zero-length file, to the command's file endpoint before reporting success. A transient failure repeats the key and bytes. A report retry cannot resend the file. A 408 or 413 fails the transfer. Delayed downloads do not block other profiles.
+* A screenshot picks the first supplied picture within the encoded size limit. It does not test masking of actual pixels.
+
+The peer tests size decisions at 50 MB for downloads, 25 MB for uploads and 5 MB for encoded pictures. The two-million-byte command poll cannot currently carry an upload near the 25 MB boundary. That boundary and the full twenty-second download wait have unit coverage only. Retry delays are deterministic. Real Chrome behavior, popup adoption, typed-value scrubbing of filenames and complete URL and title reporting on errors remain open.
