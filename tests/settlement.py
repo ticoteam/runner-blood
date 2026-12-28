@@ -2,6 +2,7 @@
 from contextlib import closing
 import json
 import sqlite3
+import threading
 
 from integration import fixture, run
 
@@ -92,7 +93,27 @@ def final_lease():
             assert dict(db.execute("SELECT id,phase FROM attempts")) == {"a1": "synced", "a2": "historical"}
 
 
+def concurrent_inputs():
+    with fixture(["wait", "wait"]) as hub:
+        normal = hub.handle
+        observed = {aid: threading.Event() for aid in ("a1", "a2")}
+
+        def handle(path, data, key):
+            if path.endswith("/inputs"):
+                aid = path.split("/")[1]
+                observed[aid].set()
+                other = "a2" if aid == "a1" else "a1"
+                assert observed[other].wait(1.8), "input requests serialized"
+                return 200, {"stop": True}
+            return normal(path, data, key)
+
+        hub.handle = handle
+        run(hub)
+        assert set(hub.completions) == set(observed)
+        assert all(row["outcome"] == "interrupted" for row in hub.completions.values())
+
+
 def settlement():
-    for scenario in refusal, recovery, final_lease:
+    for scenario in refusal, recovery, concurrent_inputs, final_lease:
         scenario()
         print("PASS", scenario.__name__, flush=True)

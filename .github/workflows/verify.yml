@@ -27,6 +27,20 @@ jobs:
         run: python3 ci/meter.py startup env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$RUNNER_TEMP/runner" --version
       - name: Idle runner resource sample
         run: python3 ci/idle.py "$RUNNER_TEMP/runner"
+      - name: Fetch the pinned public reference without checking out code
+        id: reference
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: |
+          git init -q --bare "$RUNNER_TEMP/reference"
+          git -C "$RUNNER_TEMP/reference" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+      - name: Offline pinned replay comparisons
+        id: pinned
+        if: "!cancelled() && steps.reference.outcome == 'success'"
+        run: python3 ci/meter.py pinned python3 tests/providers/pinned.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"
+      - name: Validate actual traffic against the pinned runner wire contract
+        id: wire
+        if: "!cancelled() && steps.reference.outcome == 'success'"
+        run: python3 ci/meter.py wire python3 tests/wire_contract.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"
       - name: SQLite compatibility
         id: storage
         if: "!cancelled() && steps.build.outcome == 'success'"
@@ -115,16 +129,6 @@ jobs:
         id: benchmark
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py benchmark python3 tests/storage_benchmark.py "$RUNNER_TEMP/runner" --turns 1 --modes simulated accelerated --rounds 1
-      - name: Fetch the pinned public reference without checking out code
-        id: reference
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: |
-          git init -q --bare "$RUNNER_TEMP/reference"
-          git -C "$RUNNER_TEMP/reference" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git c4cf6bd11319fd042c6d2156ad8bdc991ba35327
-      - name: Offline pinned replay comparisons
-        id: pinned
-        if: "!cancelled() && steps.reference.outcome == 'success'"
-        run: python3 ci/meter.py pinned python3 tests/providers/pinned.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"
       - name: Map reference contracts and test declarations
         if: "!cancelled() && steps.reference.outcome == 'success'"
         run: |

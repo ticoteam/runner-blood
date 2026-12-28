@@ -1,20 +1,37 @@
 namespace runner
 
-priv fn renew_lease(port: u64, mut t: Turn, now: u64) needs { Local } {
+// The lease and poll each own one request independent of event delivery.
+// Never block one turn's renewal on another turn's input response.
+priv fn renew_lease(port: u64, mut t: Turn, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
     let action = runner.lifecycle.tick(mut t.lease, now)
-    if action != "renew" { return }
-    let answer = request(port, "attempts/${t.id}/renew", "{}", "")
+    if t.lease.lost { return }
+    if action == "renew" && t.renewal.handle.is_none() {
+        t.renewal.started = now
+        t.renewal.handle = Local.submit(port, "attempts/${t.id}/renew", "{}", "")
+    }
+    let .Some(handle) = t.renewal.handle else { return }
+    let packed = Local.progress(handle, mut scratch.slice_mut(0, 65536))
+    if packed == std.u64.MAX { return }
+    abandon(mut t.renewal)
+    let answer = decode_reply(packed, scratch)
     let result = if retryable(answer) { "retry" }
         else if !success(answer) { "lost" }
         else if flag(answer.body, "stop") { "stop" } else { "ok" }
     let duration = std.num.min<u64>(number(answer.body, "lease_seconds", 60), 86400)
-    runner.lifecycle.renew(mut t.lease, now, duration * 1000, result, string(answer.body, "stop_reason"))
+    runner.lifecycle.renew(mut t.lease, t.renewal.started, duration * 1000, result, string(answer.body, "stop_reason"))
 }
 
-priv fn inputs(db: runner.storage.Db, port: u64, mut t: Turn)
+priv fn inputs(db: runner.storage.Db, port: u64, mut t: Turn, mut scratch: std.bytes.Bytes)
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     let id = t.id.clone()
-    let answer = request(port, "attempts/$id/inputs", "{}", "")
+    if t.polling.handle.is_none() {
+        t.polling.handle = Local.submit(port, "attempts/$id/inputs", "{}", "")
+    }
+    let .Some(handle) = t.polling.handle else { return }
+    let packed = Local.progress(handle, mut scratch.slice_mut(0, 2000000))
+    if packed == std.u64.MAX { return }
+    abandon(mut t.polling)
+    let answer = decode_reply(packed, scratch)
     if !success(answer) { return }
     if flag(answer.body, "stop") { runner.lifecycle.interrupt(mut t.lease, "Stopped"); return }
     for message in rows(field(answer.body, "messages")) {
@@ -49,7 +66,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     let at = now_us()
     let now = at / 1000
     let worked = false
-    renew_lease(port, mut t, now)
+    renew_lease(port, mut t, now, mut scratch)
     if t.lease.lost {
         abandon(mut t.flight)
         close_child(mut t)
@@ -74,9 +91,9 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             apply_batch(db, mut t, stop)?
         }
         if t.interrupt_ms != 0 && now >= t.interrupt_ms + 10000 { t.outcome = "interrupted" }
-        if t.admitted && !t.lease.stopped && now >= t.poll_ms {
-            t.poll_ms = now + 1000
-            if t.voice.call.is_empty() { inputs(db, port, mut t)? }
+        if t.admitted && !t.lease.stopped && (now >= t.poll_ms || t.polling.handle.is_some()) {
+            if t.polling.handle.is_none() { t.poll_ms = now + 1000 }
+            if t.voice.call.is_empty() { inputs(db, port, mut t, mut scratch)? }
             else { poll_call(db, port, mut t, now)? }
         }
         let timer = runner.providers.tick(mut t.provider, now)
@@ -88,6 +105,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
         t.ack_at = now + 1000
     }
     if !t.outcome.is_empty() && t.completion.is_empty() {
+        abandon(mut t.polling)
         if t.voice.call.is_empty() {
             if t.admitted && (!burst_turn(t.attempt) || runner.worktrees.burst_ready(string(t.attempt, "burst_repository"))) && retry_provider(db, mut pool, mut t, now)? { return true }
             save_cost(db, t)?
@@ -112,7 +130,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     }
     if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
     if t.done { return true }
-    if t.accepted == 0 && !t.need_ack && !t.completion.is_empty() && t.queue.pending.is_empty() && at >= t.retry {
+    if t.renewal.handle.is_none() && t.accepted == 0 && !t.need_ack && !t.completion.is_empty() && t.queue.pending.is_empty() && at >= t.retry {
         // Capture is optional and never part of a durable receipt.
         if t.capture.enabled {
             let stream = capture_finish(t.capture)
@@ -137,7 +155,12 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
 }
 
 priv fn clean(mut active: Vec<Turn>) needs { Local } {
-    for t in mut active { abandon(mut t.flight); close_child(mut t) }
+    for t in mut active {
+        abandon(mut t.flight)
+        abandon(mut t.polling)
+        abandon(mut t.renewal)
+        close_child(mut t)
+    }
 }
 
 priv fn upload_retry_us(config: std.json.Value) -> Option<u64> {
@@ -180,7 +203,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let recovering = !recover(db, port, active)?
     let revisit = now_us() + 1000000
     let load = runner.pace.Load {}
-    let scratch = std.bytes.Bytes.zeroed(65536)
+    let scratch = std.bytes.Bytes.zeroed(2000000)
     let capacity = runner.commands.capacity(config)
     let limit = runner.commands.turn_limit(field(config, "turns_at_once").as_u64(), capacity)
     let claim_at: u64 = 0
@@ -306,6 +329,12 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if advance(db, port, mut bridge, mut pressure, mut pool, mut active[i], allowed, stop_at != 0 || bridge.closing, mut load, mut scratch)? { worked = true }
             if waiting && active[i].admitted { running += 1 }
             if active[i].done {
+                abandon(mut active[i].polling)
+                abandon(mut active[i].renewal)
+                if !active[i].synced {
+                    runner.lifecycle.end_attempt(mut pool.keeper, active[i].id)
+                    retire(mut pool)
+                }
                 let ms = now_us() / 1000 - active[i].claimed_ms
                 let bot = std.json.encode(active[i].bot)
                 let host = std.json.encode(active[i].provider.harness)

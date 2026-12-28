@@ -227,7 +227,8 @@ uint64_t dev_request(uint64_t port, const char *path, size_t pn, const char *bod
 
 void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, size_t bn,
                  const char *key, size_t kn) {
-    struct transfer *t = prepare(port, path, pn, body, bn, key, kn, 65536);
+    size_t limit = pn >= 7 && !memcmp(path + pn - 7, "/inputs", 7) ? 2000000 : 65536;
+    struct transfer *t = prepare(port, path, pn, body, bn, key, kn, limit);
     if (!t) return NULL;
     t->multi = curl_multi_init();
     if (!t->multi || curl_multi_add_handle(t->multi, t->easy) != CURLM_OK) {

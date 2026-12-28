@@ -1,0 +1,65 @@
+#!/usr/bin/python3
+"""Only process and frame stages are recorded, never input text."""
+import json
+import os
+import sys
+
+assert os.environ["TICO_SYNTHETIC"] == "1"
+host = sys.argv[1]
+assert host in ("pi", "codex")
+
+
+def stage(action):
+    with open("stages", "a", encoding="ascii") as output:
+        print(host, action, file=output)
+
+
+def emit(**data):
+    print(json.dumps(data), flush=True)
+
+
+stage("spawn")
+session = "56902169-0455-4859-9238-000000000012"
+turn = "wire-turn"
+for line in sys.stdin:
+    frame = json.loads(line)
+    stage("frame")
+    if host == "pi":
+        if frame["type"] == "abort":
+            emit(type="agent_settled", aborted=True)
+            break
+        assert frame["type"] == "prompt"
+        stage("prompt")
+        emit(type="response", id=frame["id"], success=True, command="prompt")
+        if "wait-for-renew" in frame["message"]:
+            continue
+        if "limited-primary" in frame["message"]:
+            emit(type="message_end", message={"role": "assistant", "content": [], "stopReason": "error",
+                                              "errorMessage": "429 Rate limit exceeded",
+                                              "usage": {"input": 3, "output": 1}})
+        else:
+            assert "fallback pi model synthetic-fallback" in frame["message"]
+            emit(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": "handled"})
+            emit(type="message_end", message={"role": "assistant", "content": [{"type": "text", "text": "handled"}],
+                                              "usage": {"input": 10, "output": 2}})
+        emit(type="agent_settled")
+        continue
+    method = frame["method"]
+    if method == "initialize":
+        emit(jsonrpc="2.0", id=frame["id"], result={})
+    elif method == "initialized":
+        continue
+    elif method == "thread/start":
+        emit(jsonrpc="2.0", id=frame["id"], result={"thread": {"id": session}})
+    else:
+        assert method == "turn/start" and frame["params"]["threadId"] == session
+        stage("prompt")
+        route = {"threadId": session, "turnId": turn}
+        emit(jsonrpc="2.0", id=frame["id"], result={"turn": {"id": turn}})
+        emit(method="turn/started", params={"threadId": session, "turn": {"id": turn}})
+        emit(method="item/agentMessage/delta", params={**route, "delta": "handled"})
+        emit(method="item/completed", params={**route, "item": {
+            "id": "reply", "type": "agentMessage", "text": "handled", "phase": "final_answer"}})
+        usage = {"inputTokens": 10, "outputTokens": 2, "totalTokens": 12}
+        emit(method="thread/tokenUsage/updated", params={**route, "tokenUsage": {"total": usage, "last": usage}})
+        emit(method="turn/completed", params={"threadId": session, "turn": {"id": turn, "status": "completed"}})
