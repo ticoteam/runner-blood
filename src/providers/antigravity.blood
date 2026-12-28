@@ -86,6 +86,15 @@ priv fn acp_permission(mut s: Session, mut b: Batch, id: str, method: str, param
     } else if method == "session/elicitation" || method == "elicitation/create" {
         result = r#"{"action":"cancel"}"#
         ask = field(params, "message")
+        let properties = value(value(params, "requestedSchema"), "properties")
+        if properties is .Object { keys, values } {
+            let titles: Vec<str> = []
+            for entry in values {
+                let title = field(entry, "title").trim()
+                if !title.is_empty() { titles.push(title) }
+            }
+            if !titles.is_empty() { ask = std.text.join(titles, " ") }
+        }
     } else {
         b.frames.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"unsupported client request\"}}")
         return
@@ -293,6 +302,8 @@ priv fn acp_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
     let stage = s.stage.clone()
     if stage == "initialize" {
         let capabilities = value(result, "agentCapabilities")
+        s.resume_method = ""
+        s.can_steer = false
         s.accepts_folders = value(value(capabilities, "sessionCapabilities"), "additionalDirectories").is_object()
         if value(value(capabilities, "sessionCapabilities"), "resume").is_object() { s.resume_method = "session/resume" }
         else if flag(capabilities, "loadSession") { s.resume_method = "session/load" }

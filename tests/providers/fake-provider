@@ -158,9 +158,11 @@ def codex(frame):
             emit(method="account/rateLimits/updated", params={"rateLimits": {
                 "planType": "pro", "primary": {"usedPercent": 32}, "secondary": {"usedPercent": 5},
             }})
-            emit(method="account/rateLimits/updated", params={"rateLimits": {"primary": {"usedPercent": 33}}})
             emit(method="account/rateLimits/updated", params={"rateLimits": {
-                "limitId": "other", "primary": {"usedPercent": 99},
+                "primary": {"usedPercent": 33}, "secondary": {"windowDurationMins": 10080},
+            }})
+            emit(method="account/rateLimits/updated", params={"rateLimits": {
+                "limitId": "other", "primary": {"usedPercent": 100}, "secondary": {"usedPercent": 100},
             }})
         emit(method="item/agentMessage/delta", params={**route, "delta": word})
         emit(method="item/completed", params={**route, "item": {
@@ -195,6 +197,13 @@ def claude(frame):
     observe(word)
     emit(type="system", subtype="init", session_id=session)
     charge = {}
+    if word in ("parent", "branch", "return"):
+        # The branch and the return both start from the parent's total.
+        # Distinct prices detect either losing or overwriting that baseline.
+        step = 1 if word == "parent" else 2
+        charge.update(total_cost_usd={"parent": 0.5, "branch": 0.625, "return": 0.75}[word],
+                      modelUsage={"fixture": {"inputTokens": 8 * step, "cacheReadInputTokens": 2 * step,
+                                              "outputTokens": 2 * step}})
     if word.startswith("resident-"):
         step = int(word.split("-")[1])
         lease = os.environ["HUB_TOKEN"]

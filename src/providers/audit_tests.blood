@@ -1,0 +1,113 @@
+namespace runner.providers
+
+test "ACP renegotiates the resume method for every cold start" {
+    for capability in ["both", "load", "invalid", "absent"] {
+        let s = Session { harness: "antigravity", session_id: "saved", resume_method: "session/resume" }
+        let _ = start(mut s, "request")
+        let options = match capability {
+            "both" => r#"{"loadSession":true,"sessionCapabilities":{"resume":{}}}"#,
+            "load" => r#"{"loadSession":true}"#,
+            "invalid" => r#"{"loadSession":"true"}"#,
+            _ => "{}",
+        }
+        let _ = receive(mut s, "{\"id\":1,\"result\":{\"agentCapabilities\":$options}}")
+        let open = receive(mut s, r#"{"id":2,"result":{}}"#)
+        assert open.frames.len() == 1
+        let frame = std.json.Value.parse(open.frames[0])?
+        if capability == "both" || capability == "load" {
+            let expected = if capability == "both" { "session/resume" } else { "session/load" }
+            assert field(frame, "method") == expected && s.resume_method == expected
+            assert field(value(frame, "params"), "sessionId") == "saved"
+        } else {
+            assert field(frame, "method") == "session/new" && s.resume_method.is_empty()
+            assert value(value(frame, "params"), "sessionId").is_null()
+        }
+    }
+}
+
+test "ACP selects one usable permission only for this session and cancels questions" {
+    let s = Session { harness: "antigravity", session_id: "saved", warm: true }
+    let _ = start(mut s, "request")
+    let granted = receive(mut s, r#"{"method":"session/request_permission","id":10,"params":{"sessionId":"saved","toolCall":{"toolCallId":"ordinary","title":"Command"},"options":[{"kind":"allow_always","optionId":"all"},{"kind":"allow_once","optionId":"single"}]}}"#)
+    assert granted.frames[0] == r#"{"jsonrpc":"2.0","id":10,"result":{"outcome":{"outcome":"selected","optionId":"single"}}}"#
+    assert granted.events.is_empty()
+    for params in [
+        r#"{"sessionId":"other","options":[{"kind":"allow_once","optionId":"single"}]}"#,
+        r#"{"sessionId":"saved","options":[{"kind":"allow_once","optionId":""}]}"#,
+        r#"{"sessionId":"saved","options":[{"kind":"reject_once","optionId":"no"}]}"#,
+        r#"{"sessionId":"saved","options":[{"kind":"allow_always","optionId":"all"},{"kind":"reject_once","optionId":"no"}]}"#,
+    ] {
+        let denied = receive(mut s, "{\"method\":\"session/request_permission\",\"id\":11,\"params\":$params}")
+        assert denied.frames[0] == r#"{"jsonrpc":"2.0","id":11,"result":{"outcome":{"outcome":"cancelled"}}}"#
+    }
+    let unknown = receive(mut s, r#"{"method":"fs/read_text_file","id":"fs","params":{}}"#)
+    assert unknown.frames[0] == r#"{"jsonrpc":"2.0","id":"fs","error":{"code":-32601,"message":"unsupported client request"}}"#
+    let ask = receive(mut s, r#"{"method":"session/request_permission","id":12,"params":{"sessionId":"saved","toolCall":{"toolCallId":"interaction_color","title":"Color?"},"options":[{"kind":"allow_once","optionId":"one","name":"red"},{"kind":"allow_always","optionId":"two","name":"blue"}]}}"#)
+    assert ask.frames[0].contains("cancelled") && ask.events[0].contains("Color? (choices: red, blue)")
+    let form = receive(mut s, r#"{"method":"elicitation/create","id":13,"params":{"sessionId":"saved","message":"form","requestedSchema":{"properties":{"a":{"title":"What?"},"b":{"title":"When?"}}}}}"#)
+    assert form.frames[0] == r#"{"jsonrpc":"2.0","id":13,"result":{"action":"cancel"}}"#
+    assert form.events[0].contains("What? When?")
+    let plain = receive(mut s, r#"{"method":"session/elicitation","id":14,"params":{"sessionId":"saved","message":"Where?"}}"#)
+    assert plain.frames[0].contains("cancel") && plain.events[0].contains("Where?")
+}
+
+test "Pi replays a steer only if Pi had not consumed it when the agent settled" {
+    for consumed in [false, true] {
+        let s = Session { harness: "pi", thread_id: "saved" }
+        let begin = start(mut s, "first")
+        assert begin.frames.len() == 1 && begin.frames[0].contains(r#""message":"first""#)
+        let _ = receive(mut s, r#"{"type":"response","id":"1","success":true}"#)
+        let send = steer_input(mut s, "follow-up", "second")
+        assert send.frames[0] == r#"{"type":"steer","id":"2","message":"second"}"#
+        let receipt = receive(mut s, r#"{"type":"response","id":"2","success":true}"#)
+        assert receipt.accepted_inputs.contains("follow-up")
+        let _ = receive(mut s, r#"{"type":"queue_update","steering":["second"]}"#)
+        if consumed {
+            let _ = receive(mut s, r#"{"type":"queue_update","steering":[]}"#)
+        } else {
+            let retry = receive(mut s, r#"{"type":"agent_settled"}"#)
+            assert retry.frames.len() == 2 && retry.events.is_empty() && s.active
+            assert retry.frames[0] == r#"{"type":"clear_queue"}"#
+            assert retry.frames[1] == r#"{"type":"prompt","id":"3","message":"second"}"#
+            let _ = receive(mut s, r#"{"type":"response","id":"3","success":true}"#)
+        }
+        let ended = receive(mut s, r#"{"type":"agent_settled"}"#)
+        assert ended.frames.is_empty() && !s.active
+        let completions: u64 = 0
+        for event in ended.events {
+            if event.contains("turn_completed") { completions += 1 }
+        }
+        assert completions == 1 && !steer(mut s, "late").accepted
+    }
+}
+
+test "Codex repeats a plan reading dropped by the compaction consumer" {
+    let s = Session { harness: "codex", session_id: "saved", confirmed: true, warm: true }
+    let _ = compact_before(mut s, "full context")
+    let monthly = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","secondary":{"usedPercent":100,"windowDurationMins":10080}}}}"#
+    let first = receive(mut s, monthly)
+    assert first.events.len() == 1 && first.events[0].contains("rate_limits")
+    assert receive(mut s, monthly).events.is_empty()
+    let _ = receive(mut s, r#"{"id":1,"result":{}}"#)
+    let _ = receive(mut s, r#"{"method":"thread/compacted","params":{"threadId":"saved"}}"#)
+    let _ = receive(mut s, r#"{"id":2,"result":{"turn":{"id":"new"}}}"#)
+    let _ = receive(mut s, r#"{"method":"turn/started","params":{"threadId":"saved","turn":{"id":"new"}}}"#)
+    let again = receive(mut s, monthly)
+    assert !s.compacting && again.events.len() == 1 && again.events[0] == first.events[0]
+}
+
+test "Codex starts the retry without the failed turn's missing command" {
+    let s = commanding()
+    let _ = receive(mut s, r#"{"method":"error","params":{"threadId":"t","turnId":"u","error":{"message":"disconnected"}}}"#)
+    let failed = receive(mut s, r#"{"id":1,"result":{"data":[]}}"#)
+    assert failed.events.len() == 2 && failed.events[0].contains("named") && failed.events[0].contains("interrupted")
+    assert failed.events[1].contains("turn_failed") && s.commands.is_empty()
+    s.warm = true
+    let retry = start(mut s, "try again")
+    assert retry.frames.len() == 1 && retry.frames[0].contains("turn/start")
+    let _ = receive(mut s, r#"{"id":2,"result":{"turn":{"id":"v"}}}"#)
+    let _ = receive(mut s, r#"{"method":"turn/started","params":{"threadId":"t","turn":{"id":"v"}}}"#)
+    let done = receive(mut s, r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"v","status":"completed"}}}"#)
+    assert done.frames.is_empty() && done.events.len() == 1 && done.events[0].contains("turn_completed")
+    assert !s.active && s.commands.is_empty()
+}

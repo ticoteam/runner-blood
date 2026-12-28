@@ -94,7 +94,10 @@ test "native thread roots isolate audience and follow the parent on replies" {
 test "disposable pages and stateless chats never lend a primary session" {
     let a = json(r#"{"id":"a","make_page":{"task":{}}}"#)
     assert ephemeral(a) && conversation_key(a) == "make-page:a"
-    assert ephemeral(json(r#"{"config":{"session":"bot","stateless":true}}"#))
+    assert !ephemeral(json(r#"{"conversation":{"id":"ordinary"}}"#))
+    assert ephemeral(json(r#"{"config":{"stateless":true}}"#))
+    let chat = json(r#"{"config":{"session":"bot","stateless":true}}"#)
+    assert ephemeral(chat) && conversation_key(chat) == "bot"
     let task = json(r#"{"config":{"session":"bot","stateless":true},"task":{"id":"task"}}"#)
     assert !ephemeral(task) && conversation_key(task) == "task:task"
 }

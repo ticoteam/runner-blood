@@ -395,6 +395,11 @@ def fork_session(harness):
         assert [hub.completions[f"a{i}"]["text"] for i in (1, 2, 3)] == ["parent", "branch", "return"]
         assert hub.starts == {"a1": "local-a1", "a2": "local-a2", "a3": session}
         assert hub.completions["a4"]["outcome"] == "failed"
+        if harness == "claude-code":
+            for aid, price in (("a1", 0.5), ("a2", 0.125), ("a3", 0.25)):
+                tokens = [e["payload"] for e in hub.events[aid].values() if e["kind"] == "tokens"]
+                assert [row["cost_usd"] for row in tokens] == [price], aid
+                assert tokens[0]["usage"]["input"] == 10 and tokens[0]["usage"]["output"] == 2, aid
         stages = [line.split()[1] for line in (hub.root / "synthetic-process-events").read_text().splitlines()]
         assert stages == ["spawn", "new", "parent", "spawn", "fork", "branch", "spawn", "resume", "return"], stages
         with sqlite3.connect(hub.root / "runner.sqlite") as db:

@@ -39,6 +39,9 @@ priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value) ->
     if path.is_empty() || path != string(row, "path") || b.repositories.lookup(bot) != .Some(name.clone()) {
         return refused
     }
+    if action is .Null {
+        return command_row(json(runner.worktrees.inspection(name, task)), "link_id", .Str(id.clone())).encode()
+    }
     let op = worktree_op(row, action)
     if op.is_empty() { return "{\"link_id\":\"$id\",\"state\":\"skipped\"}" }
     for busy in b.tasks.values_view() {
@@ -51,31 +54,41 @@ priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value) ->
     }
     let result = json(runner.worktrees.run(op, name, task))
     if string(result, "checkout_state") != "ready" { return refused }
-    let state = if string(result, "state") == "retired" { "removed" } else { "present" }
-    let head = field(result, "head").encode()
-    let dirty = flag(result, "dirty")
-    "{\"link_id\":\"$id\",\"state\":\"$state\",\"checkout_state\":\"ready\",\"last_commit\":$head,\"dirty\":$dirty,\"error\":null}"
+    let report = json(runner.worktrees.inspection(name, task))
+    if field(report, "error") is .Null { report = command_row(report, "error", .Null) }
+    command_row(report, "link_id", .Str(id.clone())).encode()
 }
 
-priv fn worktree_actions(mut b: Bridge, actions: Vec<std.json.Value>)
+priv fn worktree_actions(mut b: Bridge, actions: Vec<std.json.Value>, stamp: bool)
     needs { Local, std.sys.Fs, std.sys.Process } {
     b.reports = ""
-    if b.port == 0 || actions.is_empty() || b.repositories.is_empty() { return }
+    if b.port == 0 || b.repositories.is_empty() { return }
     let listing = get(b.port, "runners/me/worktrees")
     if !success(listing) { b.failures += 1; return }
     let links = rows(field(listing.body, "worktrees"))
     if actions.len() > 32 || links.len() > 256 { b.failures += 1; return }
     let reports: Vec<str> = []
-    let seen: Set<str> = []
+    let queued: Map<str, std.json.Value> = []
     for action in actions {
         let id = string(action, "link_id")
-        if !identifier(id) || !seen.insert(id.clone()) { continue }
-        let matches = 0u64
-        let row: std.json.Value = .Null
-        for item in links {
-            if string(item, "id") == id { matches += 1; row = item.clone() }
+        if identifier(id) && queued.lookup(id).is_none() { queued.insert(id.clone(), action.clone()) }
+    }
+    let seen: Set<str> = []
+    let ambiguous: Set<str> = []
+    for row in links {
+        let id = string(row, "id")
+        if !seen.insert(id.clone()) { ambiguous.insert(id.clone()) }
+    }
+    for row in links {
+        let id = string(row, "id")
+        if !identifier(id) || ambiguous.contains(id) { continue }
+        let action = queued.lookup(id) ?? .Null
+        let report = json(action_report(b, row, action))
+        let updated = field(row, "updated")
+        if stamp && updated.is_str() && string(row, "updated").len() <= 40 {
+            report = command_row(report, "record_updated", updated)
         }
-        if matches == 1 { reports.push(action_report(b, row, action)) }
+        reports.push(report.encode())
     }
     let body = std.text.join(reports, ",")
     b.reports = ",\"worktrees\":[$body]"
