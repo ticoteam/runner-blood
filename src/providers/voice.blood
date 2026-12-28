@@ -18,6 +18,9 @@ priv struct Voice {
     ready: bool = false
     restart: bool = false
     closing: bool = false
+    starting: bool = false
+    pushed: bool = false
+    poll_phase: str = ""
 }
 
 priv fn meeting(a: std.json.Value) -> std.json.Value {
@@ -162,8 +165,7 @@ priv fn prime_call(db: runner.storage.Db, mut t: Turn, raw: str)
     apply_batch(db, mut t, batch)?
 }
 
-priv fn begin_call(db: runner.storage.Db, port: u64, mut t: Turn) -> bool
-    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+priv fn begin_call(mut t: Turn) -> bool {
     let record = meeting(t.attempt)
     let call = string(record, "voice_call")
     if call.is_empty() { return false }
@@ -174,12 +176,15 @@ priv fn begin_call(db: runner.storage.Db, port: u64, mut t: Turn) -> bool
         return true
     }
     t.voice.notes = string(record, "notes_stamp")
-    let reply = request(port, "attempts/${t.id}/inputs?voice=busy", "{}", "")
-    let state = field(reply.body, "call_voice")
-    if !success(reply) {
-        t.outcome = "failed"
-        t.text = "Unable to fetch the call state"
-    } else if state.is_null() || flag(state, "closed") {
+    t.voice.starting = true
+    t.poll_ms = 0
+    true
+}
+
+priv fn start_voice(db: runner.storage.Db, mut t: Turn, state: std.json.Value)
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    t.voice.starting = false
+    if state.is_null() || flag(state, "closed") {
         end_call(db, mut t)?
     } else if t.provider.harness == "codex" && !t.provider.session_id.is_empty() {
         t.voice.ready = true
@@ -189,7 +194,6 @@ priv fn begin_call(db: runner.storage.Db, port: u64, mut t: Turn) -> bool
         let raw = string(field(t.attempt, "message"), "body")
         prime_call(db, mut t, raw)?
     }
-    true
 }
 
 priv fn restart_call(db: runner.storage.Db, mut t: Turn, state: std.json.Value, now: u64)
@@ -239,20 +243,40 @@ priv fn restart_call(db: runner.storage.Db, mut t: Turn, state: std.json.Value, 
     prime_call(db, mut t, primer)?
 }
 
-priv fn poll_call(db: runner.storage.Db, port: u64, mut t: Turn, now: u64)
+priv fn call_hints(mut t: Turn, feed: Feed, accepted: Option<str>, at_ms: u64) {
+    if t.voice.call.is_empty() { return }
+    let pushed = accepted == .Some(feed.release.clone()) && feed.live && at_ms < feed.heard + 25000
+    if pushed != t.voice.pushed || feed.voice.contains("${t.id}|${t.voice.call}") { t.poll_ms = 0 }
+    t.voice.pushed = pushed
+}
+
+priv fn call_interval(v: Voice) -> u64 {
+    if v.pushed { 3000 } else { 400 }
+}
+
+priv fn poll_call(db: runner.storage.Db, port: u64, mut t: Turn, now: u64, mut scratch: std.bytes.Bytes)
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
-    t.poll_ms = now + 400
     if t.voice.cancel_until != 0 {
-        if now < t.voice.cancel_until { return }
+        if now < t.voice.cancel_until { t.poll_ms = t.voice.cancel_until; return }
         if t.voice.closing {
             end_call(db, mut t)?
             return
         }
         t.voice.restart = true
     }
-    let phase = if t.voice.restart { "restart" } else if t.provider.active || !t.voice.ready { "busy" } else { "ready" }
-    let before = now_us()
-    let reply = request(port, "attempts/${t.id}/inputs?voice=$phase", "{}", "")
+    if t.polling.handle.is_none() {
+        let phase = if t.voice.restart { "restart" } else if t.provider.active || !t.voice.ready { "busy" } else { "ready" }
+        t.voice.poll_phase = phase.clone()
+        t.poll_ms = now + call_interval(t.voice)
+        t.polling.started = now_us()
+        t.polling.handle = Local.submit(port, "attempts/${t.id}/inputs?voice=$phase", "{}", "")
+    }
+    let .Some(handle) = t.polling.handle else { return }
+    let packed = Local.progress(handle, mut scratch.slice_mut(0, 2000000))
+    if packed == std.u64.MAX { return }
+    let before = t.polling.started
+    abandon(mut t.polling)
+    let reply = decode_reply(packed, scratch)
     if !success(reply) {
         if !retryable(reply) {
             t.outcome = "failed"
@@ -265,7 +289,13 @@ priv fn poll_call(db: runner.storage.Db, port: u64, mut t: Turn, now: u64)
     let id = string(turn, "id")
     let closed = state.is_null() || flag(state, "closed") || flag(reply.body, "stop")
     if closed { t.voice.closing = true }
+    if t.voice.starting {
+        if closed { end_call(db, mut t)? }
+        else { start_voice(db, mut t, state)? }
+        return
+    }
     if t.voice.restart && !closed {
+        if t.voice.poll_phase != "restart" { t.poll_ms = 0; return }
         restart_call(db, mut t, state, now)?
         return
     }
@@ -281,6 +311,9 @@ priv fn poll_call(db: runner.storage.Db, port: u64, mut t: Turn, now: u64)
         end_call(db, mut t)?
         return
     }
+    // A prompt can finish while its busy poll is in flight. A busy
+    // response must never claim or deliver the next question.
+    if t.voice.poll_phase != "ready" { t.poll_ms = 0; return }
     if id.is_empty() || id == t.voice.previous { return }
     let prompt = call_question(mut t.voice, turn)
     t.voice.previous = id.clone()

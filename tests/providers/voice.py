@@ -3,6 +3,7 @@ from pathlib import Path
 import hashlib
 import sqlite3
 import sys
+from threading import Event
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -82,3 +83,97 @@ def call(host, restart=False):
 for harness in ("codex", "claude-code"):
     call(harness)
 call("claude-code", restart=True)
+
+
+def meeting(attempt, job, name):
+    attempt.update(bot="fixture", config={"harness": "codex"}, job_id=job, run_header="synthetic-header")
+    attempt["message"].update(sender_id="keeper", refs={"live_meeting": {
+        "voice_call": name, "notes_stamp": hashlib.sha256(b"synthetic-notes").hexdigest(),
+    }})
+
+
+def rejoin():
+    # A transport refusal ends this attempt after its completed primer.
+    # A different job must start cold. The original job resumes exactly once.
+    with integration.fixture(["brief\n\nwarmup"], mode="resume") as hub:
+        original = hub.handle
+        answered = False
+
+        def handle(path, data, key):
+            nonlocal answered
+            if path == "jobs/claim":
+                status, payload = original(path, data, key)
+                a = payload["attempt"]
+                if a:
+                    meeting(a, "other" if a["id"] == "a2" else "meeting", "call")
+                return status, payload
+            if "/inputs?voice=" in path:
+                aid = path.split("/")[1]
+                ready = path.endswith("=ready")
+                if aid == "a1" and ready:
+                    return 403, {"code": "refused"}
+                if aid == "a2" or answered:
+                    return 200, {"call_voice": {"closed": True}}
+                state = {"closed": False}
+                if aid == "a3" and (ready or hub.starts.get("a3")):
+                    state["turn"] = {"id": "joined", "notes": "synthetic-notes", "text": "first"}
+                return 200, {"call_voice": state}
+            status, payload = original(path, data, key)
+            if path == "attempts/a3/events":
+                answered |= any(r["kind"] == "message" and r["payload"]["final"] for r in data["events"])
+            return status, payload
+
+        hub.handle = handle
+        for i in range(1, 4):
+            if i > 1:
+                hub.pending.append("brief\n\nwarmup")
+            integration.run(hub)
+            with sqlite3.connect(hub.root / "runner.sqlite") as db:
+                rows = list(db.execute("SELECT conversation,thread FROM sessions"))
+            assert rows == ([("call-voice:call:meeting:bot", "synthetic-call")] if i < 3 else [])
+        assert hub.starts == {"a1": "local-a1", "a2": "local-a2", "a3": "synthetic-call"}
+        assert hub.completions["a1"]["outcome"] == "failed"
+        assert hub.completions["a3"]["outcome"] == "completed" and answered
+        answers = [r["payload"] for r in hub.events["a3"].values() if r["kind"] == "message"]
+        assert [(m["voice_turn"], m["text"]) for m in answers] == [("joined", "first answer")]
+        log = [line.split()[1] for line in (hub.root / "call-steps").read_text().splitlines()]
+        assert [word for word in log if word != "spawn"] == ["primer", "resume", "first"]
+        print("PASS Codex completed primer scoped by call and job survives restart", flush=True)
+
+
+def parallel_polls():
+    with integration.fixture(["brief\n\nwarmup"]) as hub:
+        original = hub.handle
+        completed = Event()
+        delayed = Event()
+
+        def handle(path, data, key):
+            if path == "jobs/claim":
+                status, payload = original(path, data, key)
+                a = payload["attempt"]
+                if a:
+                    meeting(a, a["id"], "parallel-" + a["id"])
+                    a["bot"] = "caller-" + a["id"]
+                return status, payload
+            if path == "attempts/a1/inputs?voice=busy":
+                assert not delayed.is_set()
+                delayed.set()
+                hub.pending.append("brief\n\nwarmup")
+                assert completed.wait(5), "a blocked voice read stopped a different attempt"
+                return 200, {"call_voice": {"closed": True}}
+            if path == "attempts/a2/inputs?voice=busy":
+                return 200, {"call_voice": {"closed": True}}
+            status, reply = original(path, data, key)
+            if path == "attempts/a2/complete":
+                completed.set()
+            return status, reply
+
+        hub.handle = handle
+        integration.run(hub)
+        assert delayed.is_set() and list(hub.completions) == ["a2", "a1"]
+        assert all(c["outcome"] == "completed" for c in hub.completions.values())
+        print("PASS delayed voice input leaves the other caller free to finish", flush=True)
+
+
+rejoin()
+parallel_polls()

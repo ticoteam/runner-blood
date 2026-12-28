@@ -1,0 +1,140 @@
+namespace runner
+
+// Separate transfer slots let a delayed usage read coexist with login reports,
+// browser commands, renewals and the event queue.
+priv struct AccountHost {
+    enabled: bool
+    logins: bool
+    refreshes: std.json.Value
+    model: runner.accounts.Managed
+    sessions: Vec<runner.accounts.Session> = []
+    started: u64 = 0
+    next_poll: u64 = 0
+    next_refresh: u64 = 0
+    usage_id: str = ""
+    usage_body: str = ""
+    poll: Flight = Flight {}
+    post: Flight = Flight {}
+    usage: Flight = Flight {}
+}
+
+priv fn account_host(config: std.json.Value) -> AccountHost {
+    let opts = field(field(config, "synthetic"), "account_offers")
+    AccountHost { enabled: opts.is_object(), logins: field(opts, "logins").is_object(),
+        refreshes: field(opts, "refreshes"), model: runner.accounts.managed(config) }
+}
+
+priv fn account_config(host: AccountHost, config: std.json.Value, computer: bool) -> std.json.Value {
+    if !host.enabled { return config.clone() }
+    let fixture = command_row(field(config, "synthetic"), "accounts", runner.accounts.projected(host.model))
+    command_row(config, "synthetic", command_row(fixture, "computer_logins", .Bool(computer)))
+}
+
+priv fn account_busy(host: AccountHost) -> bool {
+    host.enabled && (!host.sessions.is_empty() || !host.usage_body.is_empty() ||
+                     host.poll.handle.is_some() || host.usage.handle.is_some())
+}
+
+priv fn account_shutdown(mut host: AccountHost) needs { Local } {
+    host.enabled = false
+    abandon(mut host.poll)
+    abandon(mut host.post)
+    abandon(mut host.usage)
+    host.sessions = []
+    host.usage_body = ""
+}
+
+priv fn receive_offers(mut host: AccountHost, work: std.json.Value, seconds: u64) {
+    let batch = rows(field(work, "logins"))
+    let ids: Vec<str> = []
+    let wanted: Map<str,std.json.Value> = []
+    for row in batch {
+        let id = string(row, "id")
+        if !identifier(id) { continue }
+        if !wanted.contains(id) {
+            if ids.len() >= 64 { continue }
+            ids.push(id.clone())
+        }
+        wanted.insert(id, row.clone())
+    }
+    let i: u64 = 0
+    while i < host.sessions.len() {
+        let s = host.sessions[i].clone()
+        if wanted.contains(s.id) {
+            let _ = wanted.remove(s.id)
+        } else if s.save || s.state == "starting" || s.state == "finishing" {
+            runner.accounts.withdraw(mut host.model, s, seconds)
+            let _ = host.sessions.try_remove(i)
+            continue
+        }
+        i += 1
+    }
+    ids.sort()
+    for id in ids {
+        if host.sessions.len() >= 64 { break }
+        let .Some(row) = wanted.lookup(id) else { continue }
+        let s = runner.accounts.offered(mut host.model, row, seconds)
+        host.sessions.push(move s)
+    }
+}
+
+priv fn account_logins(mut host: AccountHost, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
+    let seconds = (now - host.started) / 1000
+    if now >= host.next_poll && host.post.handle.is_none() {
+        let response = browser_http(mut host.poll, port, "runner-logins", "", "", now, mut scratch)
+        let .Some(r) = response else { return false }
+        host.next_poll = now + 2000
+        if success(r) && field(r.body, "logins").is_array() { receive_offers(mut host, r.body, seconds) }
+    }
+    if host.sessions.is_empty() || now < host.sessions[0].due { return false }
+    let s = host.sessions[0].clone()
+    let id = s.id.clone()
+    let path = if s.save { "runner-logins/$id/subscription" } else { "runner-logins/$id/report" }
+    let key = if s.save { "connect:$id" } else { "" }
+    let body = if s.save { r#"{"value":"fixture"}"# } else { runner.accounts.report_body(s) }
+    let response = browser_http(mut host.post, port, path, body, key, now, mut scratch)
+    let .Some(r) = response else { return false }
+    let _ = host.sessions.try_remove(0)
+    let status = if !success(r) && r.status >= 200 && r.status < 300 { 0 } else { r.status }
+    let beat = runner.accounts.delivered(mut host.model, mut s, status, string(r.body, "state"), seconds)
+    if !s.state.is_empty() || s.save {
+        if !success(r) { s.due = now + 250 }
+        host.sessions.push(move s)
+    }
+    beat
+}
+
+priv fn account_usage(mut host: AccountHost, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
+    if now < host.next_refresh { return }
+    let id = host.usage_id.clone()
+    let path = if id.is_empty() { "runner-subscription-refreshes" } else { "runner-subscription-refreshes/$id/report" }
+    let response = browser_http(mut host.usage, port, path, host.usage_body, "", now, mut scratch)
+    let .Some(r) = response else { return }
+    if !id.is_empty() {
+        if !success(r) && r.status != 404 && r.status != 409 && r.status != 422 {
+            host.next_refresh = now + 250
+            return
+        }
+        host.usage_id = ""
+        host.usage_body = ""
+    }
+    host.next_refresh = now + 15000
+    if !id.is_empty() || !success(r) { return }
+    let work = rows(field(r.body, "refreshes"))
+    if work.is_empty() { return }
+    let candidate = string(work[0], "id")
+    if !identifier(candidate) { return }
+    let body = runner.accounts.refresh_report(host.model, host.refreshes, work[0])
+    if body.is_empty() { return }
+    host.usage_id = candidate
+    host.usage_body = body
+    host.next_refresh = now
+}
+
+priv fn account_tick(mut host: AccountHost, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
+    if !host.enabled { return false }
+    if host.started == 0 { host.started = now }
+    if host.refreshes.is_object() { account_usage(mut host, port, now, mut scratch) }
+    if !host.logins { return false }
+    account_logins(mut host, port, now, mut scratch)
+}
