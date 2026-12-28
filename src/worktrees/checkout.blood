@@ -271,10 +271,14 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
     if link.checkout_state == "initializing" && action == "add" && !entry_exists(path)? {
         let root = std.sys.Fs.resolve(".")?
         let target = git(base, ["rev-parse", "--verify", "refs/heads/main"])?
-        if link.branch != branch || link.checkout_target != target {
+        if link.branch != branch || (!scoped && link.checkout_target != target) {
             fail Refusal { detail: "checkout target changed during initialization" }
         }
-        let _ = git(base, ["worktree", "add", "--quiet", "-b", branch, "$root/$path", target])?
+        if scoped && link.session {
+            session_add(base, path, branch, target, marker, mut link)?
+        } else {
+            let _ = git(base, ["worktree", "add", "--quiet", "-b", branch, "$root/$path", target])?
+        }
     }
     verify(base, path, mut link)?
     if action == "cleanup" { guard_cleanup(base, path)? }

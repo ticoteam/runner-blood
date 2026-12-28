@@ -1,0 +1,107 @@
+namespace runner.worktrees
+
+// Use the local task branch after an earlier checkout has gone away. Reject
+// symbolic refs and prefixes rather than reading or writing their targets.
+priv fn local_branch(base: str, branch: str) -> str needs { std.sys.Process } fails { Refusal } {
+    let name = "refs/heads/$branch"
+    let ref = git(base, ["for-each-ref", "--format=%(refname) %(objectname) [%(symref)]", name.clone()])?
+    if ref.is_empty() { return "" }
+    let head = git(base, ["rev-parse", "--verify", "$name^{commit}"])?
+    if !object_id(head) || ref != "$name $head []" { fail Refusal { detail: "ambiguous session branch" } }
+    head
+}
+
+// A failed checkout has no reliable index. Compare every file actually
+// written with the original commit. Missing files are expected. Keep
+// additional files, edited bytes, unsafe entries and uncertain ownership.
+priv fn unfinished_files(path: str, target: str) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let files = ParkedFiles {}
+    parked_files(path, "", 0, mut files)?
+    if !files.tracked.is_empty() {
+        let args: Vec<str> = ["hash-object", "--no-filters", "--"]
+        for file in files.tracked { args.push(file.clone()) }
+        let blobs = git(path, args)?.split("\n")
+        let tree = git(path, ["ls-tree", "-r", target.clone()])?.split("\n")
+        if blobs.len() != files.tracked.len() { fail Refusal { detail: "partial file scan" } }
+        for i in 0..blobs.len() {
+            let file = files.tracked[i].clone()
+            let mode = if files.executable.contains(file) { "100755" } else { "100644" }
+            let blob = blobs[i].clone()
+            if !object_id(blob) || !tree.contains("$mode blob $blob\t$file") {
+                fail Refusal { detail: "interrupted checkout has edits" }
+            }
+        }
+    }
+    files.stamps.sort()
+    std.text.join(files.stamps, "\n")
+}
+
+priv fn undo_add(base: str, path: str, branch: str, target: str, owner: str, created: bool)
+    needs { std.sys.Process, std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let root = std.sys.Fs.resolve(".")?
+    if entry_exists(path)? {
+        let metadata = linked_metadata(base, path)?
+        let stamp = unfinished_files(path, target)?
+        // Only this invocation's --lock registration may be dismantled.
+        // Git can leave index.lock while its reset child is writing files.
+        for item in std.sys.Fs.list(metadata)? {
+            if item.name == "index.lock" {
+                let lock = std.sys.Fs.lstat("$metadata/index.lock")?
+                if lock.kind != .File || lock.nlink != 1 { fail Refusal { detail: "foreign index lock" } }
+            } else if item.name != "locked" && item.name != "gitdir" && item.name != "commondir" &&
+                item.name != "HEAD" && item.name != "logs" && item.name != "refs" {
+                fail Refusal { detail: "unexpected checkout metadata" }
+            }
+        }
+        if lane_owner(path)? != owner || linked_metadata(base, path)? != metadata ||
+            read("$metadata/locked")?.trim() != "session-$owner" ||
+            read("$metadata/HEAD")?.trim() != "ref: refs/heads/$branch" ||
+            unfinished_files(path, target)? != stamp {
+            fail Refusal { detail: "interrupted checkout ownership changed" }
+        }
+        let _ = git(base, ["worktree", "remove", "--force", "--force", "$root/$path"])?
+    }
+    for line in git(base, ["worktree", "list", "--porcelain"])?.lines() {
+        if line == "worktree $root/$path" || line == "branch refs/heads/$branch" {
+            fail Refusal { detail: "session remains registered" }
+        }
+    }
+    if created && local_branch(base, branch)? == target {
+        let _ = git(base, ["update-ref", "--no-deref", "-d", "refs/heads/$branch", target.clone()])?
+    }
+}
+
+priv fn session_add(base: str, path: str, branch: str, main: str, marker: str, mut link: Link)
+    needs { std.sys.Process, std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let root = std.sys.Fs.resolve(".")?
+    let previous = local_branch(base, branch)?
+    let target = if previous.is_empty() { main.clone() } else { previous.clone() }
+    if link.checkout_target != main && link.checkout_target != target {
+        fail Refusal { detail: "session target changed" }
+    }
+    for line in git(base, ["worktree", "list", "--porcelain"])?.lines() {
+        if line == "worktree $root/$path" || line == "branch refs/heads/$branch" {
+            fail Refusal { detail: "session already registered" }
+        }
+    }
+    link.checkout_target = target.clone()
+    save(marker, link)?
+    if previous.is_empty() {
+        let _ = git(base, ["update-ref", "--no-deref", "refs/heads/$branch", target.clone(), ""])?
+    }
+    std.sys.Fs.create_dir_mode(path, 448)?
+    let owner = lane_owner(path)?
+    let _ = git(base, ["worktree", "add", "--quiet", "--lock", "--reason", "session-$owner",
+        "$root/$path", branch.clone()]) catch {
+        _ => {
+            undo_add(base, path, branch, target, owner, previous.is_empty())?
+            fail Refusal { detail: "session checkout interrupted" }
+        }
+    }
+    let metadata = linked_metadata(base, path)?
+    if lane_owner(path)? != owner || read("$metadata/locked")?.trim() != "session-$owner" {
+        fail Refusal { detail: "checkout owner changed" }
+    }
+    let _ = git(base, ["worktree", "unlock", "$root/$path"])?
+}

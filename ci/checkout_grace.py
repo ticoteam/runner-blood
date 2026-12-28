@@ -12,7 +12,7 @@ assert target.resolve(strict=True) == target and target.stat().st_nlink == 1
 assert not target.samefile(relative)
 source = target.read_text()
 assert source == relative.read_text()
-needle = '        let _ = git(base, ["worktree", "add", "--quiet", "-b", branch, "$root/$path", target])?'
+needle = '        if scoped && link.session {'
 assert source.count(needle) == 1
 
 program = r"""

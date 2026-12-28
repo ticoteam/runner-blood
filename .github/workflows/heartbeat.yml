@@ -2,7 +2,7 @@ name: Mixed heartbeat compatibility
 on:
   push:
     branches: [mchusma/runner-blood]
-    paths: ['.github/workflows/heartbeat.yml', 'src/heartbeat_fields.blood', 'src/readiness_rows.blood', 'src/negotiation.blood', 'src/worktrees/inspection.blood', 'tests/worktrees.py', 'src/worktrees/scratch.blood', 'src/worktrees/checkout.blood', 'ci/late_edit.py', 'tests/reclaim_late.py', 'src/worktrees/reclaim.blood', 'ci/checkout_grace.py', 'tests/checkout_grace.py', 'tests/cutoff.py', 'tests/fake-cutoff', 'tests/turn_poll.py', 'tests/lease_output.py', 'src/providers/claude*.blood', 'tests/sessions.py', 'tests/reply_links.py', 'src/catalog/links.blood', 'src/catalog/synthetic_billing.blood', 'src/spend.blood', 'tests/admission.py', 'src/admission.blood', 'tests/agy_tools.py', 'tests/fallback_history.py', 'tests/agy_wake.py', 'tests/agy_commit.py', 'tests/agy_cancel.py', 'tests/keeper_process.py', 'tests/agy_identity.py', 'tests/receipt_changes.py', 'tests/capture_limits.py', 'tests/pi_lifecycle.py', 'tests/browser_endpoint.py', 'tests/replay_controls.py', 'tests/session_copies.py', 'tests/codex_login.py', 'tests/events_catchup.py', 'tests/lane_priority.py', 'tests/plan_rotation.py', 'tests/claude_login.py', 'tests/agy_plan.py', 'tests/account_fence.py', 'tests/low_sessions.py', 'tests/events_reconnect.py', 'tests/departed_managed.py', 'tests/reclaim.py', 'tests/departed_data.py', 'tests/departed.py', 'tests/merge_keep.py', 'tests/release_session.py', 'tests/codex_resume.py', 'tests/session_save.py', 'tests/side_session.py', 'tests/agent_rules.py', 'tests/codex_kept.py', 'tests/preparation.py', 'tests/fallback_guard.py', 'tests/receipt.py', 'tests/returned.py', 'tests/perf.py', 'src/perf*.blood', 'tests/acp_errors.py', 'tests/drain_poll.py', 'tests/heartbeat_floor.py', 'tests/claude_progress.py', 'src/providers/codex_context.blood', 'tests/codex_context.py']
+    paths: ['.github/workflows/heartbeat.yml', 'src/heartbeat_fields.blood', 'src/readiness_rows.blood', 'src/negotiation.blood', 'src/worktrees/inspection.blood', 'tests/worktrees.py', 'src/worktrees/scratch.blood', 'src/worktrees/checkout.blood', 'ci/late_edit.py', 'tests/reclaim_late.py', 'src/worktrees/reclaim.blood', 'ci/checkout_grace.py', 'ci/checkout_timeout.py', 'src/worktrees/session_add.blood', 'tests/checkout_timeout.py', 'tests/checkout_grace.py', 'tests/cutoff.py', 'tests/fake-cutoff', 'tests/turn_poll.py', 'tests/lease_output.py', 'src/providers/claude*.blood', 'tests/sessions.py', 'tests/reply_links.py', 'src/catalog/links.blood', 'src/catalog/synthetic_billing.blood', 'src/spend.blood', 'tests/admission.py', 'src/admission.blood', 'tests/agy_tools.py', 'tests/fallback_history.py', 'tests/agy_wake.py', 'tests/agy_commit.py', 'tests/agy_cancel.py', 'tests/keeper_process.py', 'tests/agy_identity.py', 'tests/receipt_changes.py', 'tests/capture_limits.py', 'tests/pi_lifecycle.py', 'tests/browser_endpoint.py', 'tests/replay_controls.py', 'tests/session_copies.py', 'tests/codex_login.py', 'tests/events_catchup.py', 'tests/lane_priority.py', 'tests/plan_rotation.py', 'tests/claude_login.py', 'tests/agy_plan.py', 'tests/account_fence.py', 'tests/low_sessions.py', 'tests/events_reconnect.py', 'tests/departed_managed.py', 'tests/reclaim.py', 'tests/departed_data.py', 'tests/departed.py', 'tests/merge_keep.py', 'tests/release_session.py', 'tests/codex_resume.py', 'tests/session_save.py', 'tests/side_session.py', 'tests/agent_rules.py', 'tests/codex_kept.py', 'tests/preparation.py', 'tests/fallback_guard.py', 'tests/receipt.py', 'tests/returned.py', 'tests/perf.py', 'src/perf*.blood', 'tests/acp_errors.py', 'tests/drain_poll.py', 'tests/heartbeat_floor.py', 'tests/claude_progress.py', 'src/providers/codex_context.blood', 'tests/codex_context.py']
 permissions:
   contents: read
 jobs:
@@ -18,6 +18,23 @@ jobs:
         run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
       - name: Check native tests before the focused regressions
         run: python3 ci/meter.py unit blood test
+      - name: Build isolated Git timing regressions
+        run: |
+          python3 ci/late_edit.py
+          python3 ci/checkout_grace.py
+          python3 ci/checkout_timeout.py
+          meter="$PWD/ci/meter.py"
+          cd "$RUNNER_TEMP/late-edit"
+          python3 "$meter" late-build blood build --dev runner.main -o "$RUNNER_TEMP/edited"
+      - name: Interrupt a real Git checkout after registration
+        run: python3 ci/meter.py checkout-timeout python3 tests/checkout_timeout.py "$RUNNER_TEMP/edited"
+      - name: Preserve late tracked edits through managed worktree cleanup
+        run: |
+          PYTHONPATH=tests python3 ci/meter.py late-edit python3 -c 'import worktrees; worktrees.action_backoff(late=True)' "$RUNNER_TEMP/edited"
+      - name: Preserve an equal-size edit between actual reclamation checks
+        run: python3 ci/meter.py reclaim-late python3 tests/reclaim_late.py "$RUNNER_TEMP/edited"
+      - name: Release a start reservation during synchronous Git preparation
+        run: python3 ci/meter.py checkout-grace python3 tests/checkout_grace.py "$RUNNER_TEMP/edited"
       - name: Verify local Antigravity threads and remote conversation identity
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py agy_identity python3 tests/agy_identity.py "$RUNNER_TEMP/runner"
@@ -125,20 +142,6 @@ jobs:
       - name: Preserve task sessions across provider fallback
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py side_session python3 tests/side_session.py "$RUNNER_TEMP/runner"
-      - name: Build isolated Git timing regressions
-        run: |
-          python3 ci/late_edit.py
-          python3 ci/checkout_grace.py
-          meter="$PWD/ci/meter.py"
-          cd "$RUNNER_TEMP/late-edit"
-          python3 "$meter" late-build blood build --dev runner.main -o "$RUNNER_TEMP/edited"
-      - name: Preserve late tracked edits through managed worktree cleanup
-        run: |
-          PYTHONPATH=tests python3 ci/meter.py late-edit python3 -c 'import worktrees; worktrees.action_backoff(late=True)' "$RUNNER_TEMP/edited"
-      - name: Preserve an equal-size edit between actual reclamation checks
-        run: python3 ci/meter.py reclaim-late python3 tests/reclaim_late.py "$RUNNER_TEMP/edited"
-      - name: Release a start reservation during synchronous Git preparation
-        run: python3 ci/meter.py checkout-grace python3 tests/checkout_grace.py "$RUNNER_TEMP/edited"
       - name: Compare legacy and current Codex context frames
         run: python3 ci/meter.py codexcontext python3 tests/codex_context.py "$RUNNER_TEMP/runner"
       - name: Check managed Claude tool progress and activity timing
