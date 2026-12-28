@@ -327,6 +327,209 @@ def cleanup(root, run, fixture):
         assert run("all")["cleanup"]["due"] is due
 
 
+def cleanup_sets(root, run, fixture):
+    gib = 1024 ** 3
+    scratch = root / "scratch"
+    home, data, temp = [scratch / f"fixture-{name}" for name in ("home", "data", "temp")]
+    entries = []
+
+    def make(folder, name, age=48, units=1):
+        kinds = {home: "home_cache", data: "orphaned_bot_data", temp: "tmp"}
+        entries.append(dict(kind=kinds[folder], name=name))
+        path = folder / name
+        path.mkdir(parents=True, exist_ok=True)
+        child = path / "fixture-cache.tmp"
+        child.write_bytes(b"x" * (4096 * units))
+        when = time.time() - 3600 * age
+        for item in (child, path):
+            os.utime(item, (when, when))
+        return path
+
+    def phase(**changes):
+        fixture(scratch_sets=entries, **changes)
+        return run("clean")["cleanup"]
+
+    # Only the specified synthetic cache locations are disposable, even with
+    # matching filenames elsewhere and after a hold starts during review.
+    fixture(scratch=[], free_bytes=gib, total_bytes=100 * gib)
+    caches = [make(home, name, 1, 2**n) for n, name in enumerate(
+        [".cache/pip", ".npm/_cacache", ".cargo/registry/cache"])]
+    kept = [make(home, name) for name in [
+        ".cargo/bin", ".cargo/config.toml", ".cache/ms-playwright", ".cache/other-tool", ".docker/buildx"]]
+    assert phase()["removed"] == 0
+    holds = ["scratch/fixture-home/.cache/pip/fixture-cache.tmp"]
+    arriving = ["scratch/fixture-home/.npm/_cacache/fixture-cache.tmp"]
+    late = phase(scratch_held=holds, arriving_held=arriving)
+    assert late["removed"] == 1 and late["classes"][0]["kind"] == "home_cache"
+    assert late["blockers"][0]["cause"] == "in_use" and late["blockers"][0]["count"] == 2
+    assert caches[0].exists() and caches[1].exists() and not caches[2].exists()
+    assert phase(scratch_held=[], arriving_held=[])["removed"] == 2
+    assert all(not path.exists() for path in caches) and all(path.exists() for path in kept)
+    linked = home / ".cache/pip"
+    linked.symlink_to(kept[0])
+    assert phase()["removed"] == 0 and (kept[0] / "fixture-cache.tmp").exists() and linked.is_symlink()
+    linked.unlink()
+    actual = scratch / "fixture-actual"
+    home.rename(actual)
+    home.symlink_to(actual)
+    (actual / ".cache/pip").mkdir()
+    (actual / ".cache/pip/fixture-cache.tmp").write_bytes(b"preserved")
+    assert phase()["removed"] == 0 and (actual / ".cache/pip/fixture-cache.tmp").exists()
+    home.unlink()
+    (actual / ".cache/pip/fixture-cache.tmp").unlink()
+    (actual / ".cache/pip").rmdir()
+    actual.rename(home)
+
+    entries.clear()
+    active = make(data, "bot-active.data")
+    recent = make(data, "bot-recent.data", 1)
+    moved = make(data, "bot-moved.data")
+    legacy = make(data, "emp-old.data", 48, 8)
+    held = make(data, "bot-held.data")
+    secret = make(data, "bot-secret.data")
+    (secret / "auth.json").touch()
+    unknown = make(data, "custom.data")
+    source = make(data, "bot-source.data")
+    (source / "work.txt").write_text("preserve")
+    assert phase()["removed"] == 0
+    assigned = ["bot-active"]
+    held_paths = ["scratch/fixture-data/bot-held.data/fixture-cache.tmp"]
+    assert phase(assigned_dirs=assigned, arriving_dirs=["bot-moved", "emp-old"],
+                 scratch_held=held_paths)["removed"] == 0
+    assert moved.exists() and legacy.exists()
+    orphaned = phase(arriving_dirs=[])
+    assert orphaned["removed"] == 2 and not moved.exists() and not legacy.exists()
+    assert orphaned["classes"][0]["kind"] == "orphaned_bot_data"
+    assert orphaned["freed_bytes"] >= 9 * 4096
+    assert all(path.exists() for path in [active, recent, held, secret, unknown, source])
+
+    entries.clear()
+    daily_caches = [make(home, name, age=1) for name in [".cache/pip", ".npm/_cacache", ".cargo/registry/cache"]]
+    old = make(temp, "old-build")
+    dormant = make(data, "bot-moved.data")
+    task = scratch / "fixture-closed.tmp"
+    task.write_text("closed")
+    os.utime(task, (1, 1))
+    fixture(scratch=[dict(name=task.name, task_folder="done")], scratch_held=[])
+    assert phase(free_bytes=50 * gib)["removed"] == 0 and old.exists()
+    assert phase(free_bytes=20 * gib, arriving_held=None)["removed"] == 0
+    result = phase(arriving_held=["scratch/fixture-home/.cargo/registry/cache/fixture-cache.tmp"])
+    assert [(c["kind"], c["count"]) for c in result["classes"]] == [("tmp", 1), ("home_cache", 2)]
+    assert not old.exists() and daily_caches[2].exists() and dormant.exists() and task.exists()
+    assert not daily_caches[0].exists() and not daily_caches[1].exists()
+    for name in [".cache/pip", ".npm/_cacache"]:
+        make(home, name, age=1)
+    assert phase(arriving_held=[])["classes"][0]["count"] == 3
+    assert task.exists() and dormant.exists()
+    fixture(scratch=[])
+    entries.clear()
+
+    # The fixture never reads protected content. Additional entries keep
+    # the whole directory, including its explicitly disposable payload.
+    profile = make(temp, "old-profile")
+    (profile / "Default").mkdir()
+    for leaf in ["Default/Cookies", "Default/Login Data", "Local State"]:
+        (profile / leaf).touch()
+    guarded = [profile]
+    for i, name in enumerate(["api-token.txt", "priv.pem", "tls.key", "notes/token.txt"]):
+        path = make(temp, f"loose-{i}")
+        (path / name).parent.mkdir(exist_ok=True)
+        (path / name).touch()
+        guarded.append(path)
+    for prefix in ["agy-", "claude-models-", "claude-reap-", "config-read-", "credentials-",
+                   "empty-hooks-", "make-page-", "merge-attributes-", "personal-", "plan-models-",
+                   "plan-usage-", "screen-", "trust-", "turn-chrome-", "turn-screen-",
+                   "git-trust-", "sudoers."]:
+        guarded.append(make(temp, f"tico-{prefix}old"))
+    assert phase(free_bytes=gib)["removed"] == 0
+    assert all((folder / "fixture-cache.tmp").is_file() for folder in guarded)
+    assert (profile / "Default/Cookies").exists()
+    for i, name in enumerate(["api-token.txt", "priv.pem", "tls.key", "notes/token.txt"]):
+        assert (temp / f"loose-{i}" / name).exists()
+
+    def volumes(devices):
+        names = ["workspace", "home", "tmp", "tmp", "docker"]
+        values = [dict(name=name, device=dev, free_before_bytes=dev, free_after_bytes=dev+1)
+                  for name, dev in zip(names, devices)]
+        rows = phase(disk_volumes=values)["volumes"]
+        assert len(rows) <= 4 and len(rows) == len(set(row["name"] for row in rows))
+        return [(row["name"], row["free_before_bytes"], row["free_after_bytes"]) for row in rows]
+
+    assert volumes([1, 2, 3, 4, 5]) == [("workspace", 1, 2), ("home", 2, 3), ("tmp", 3, 4), ("docker", 5, 6)]
+    assert volumes([1, 1, 1, 4, 4]) == [("workspace", 1, 2), ("tmp", 4, 5)]
+    fixture(total_bytes=0, free_bytes=0, scratch_sets=[], disk_volumes=[])
+
+
+def managed_disk():
+    from integration import fixture, run
+
+    with fixture([], "stream-events") as hub:
+        cfg = hub.root / "runner.json"
+        data = json.loads(cfg.read_text())
+        scratch = hub.root / "scratch"
+        scratch.mkdir()
+        blocked = []
+        for i, flags in enumerate([{}, {"busy": True}, {"held": True}, {"protected": True},
+                                    {"task_folder": "unknown"}, {}, {}]):
+            path = scratch / f"fixture-managed-{i}.tmp"
+            path.write_bytes(b"x" * (8192 if i else 4096))
+            if i != 5:
+                os.utime(path, (1, 1))
+            if i == 6:
+                os.link(path, scratch / "shared")
+            blocked.append(dict(name=path.name, **flags))
+        blocked.append(dict(name="../unsafe"))
+        blocked.append(dict(name="fixture-token.tmp"))
+        data["synthetic"] = dict(total_bytes=100 * 1024**3, free_bytes=1024**3,
+                                 scratch=blocked, disk_details=True)
+        cfg.write_text(json.dumps(data))
+        normal = hub.handle
+        first, detailed, rollback = (threading.Event() for _ in range(3))
+        reports, queries = [], []
+
+        def stream(_, out):
+            assert detailed.wait(6)
+            out.write(b'event: runner\nid: 1\ndata: {"kind":"config"}\n\n')
+            out.flush()
+            assert rollback.wait(5)
+            hub.release.wait(10)
+
+        def handle(path, body, key):
+            if path == "config":
+                assert not body and not key and first.wait(4)
+                queries.append(path)
+                return 200, {"readiness_disk_cleanup_details": True if len(queries) == 1 else "true"}
+            status, response = normal(path, body, key)
+            if path == "runners/heartbeat":
+                assert "browser" not in body["readiness"]
+                report = body["readiness"]["disk_cleanup"]
+                reports.append(report)
+                if "volumes" in report:
+                    assert len(report["volumes"]) == 1 and report["volumes"][0]["name"] == "workspace"
+                    assert report["classes"][0]["reclaimed_bytes"] == report["freed_bytes"] > 0
+                    assert len(report["blocked"]) == 5
+                    top = report["blocked"][0]
+                    assert top["kind"] == "tmp" and top["cause"] == "in_use"
+                    assert top["count"] == 3 and top["bytes"] > 0
+                    order = [(row["bytes"], row["count"]) for row in report["blocked"]]
+                    assert order == sorted(order, reverse=True)
+                    detailed.set()
+                else:
+                    assert "blocked" not in report and "reclaimed_bytes" not in report["classes"][0]
+                    if detailed.is_set():
+                        assert report == reports[0]
+                        rollback.set()
+                    first.set()
+            return status, response
+
+        hub.stream, hub.handle = stream, handle
+        run(hub)
+        assert rollback.is_set() and len(queries) == 2
+        assert len({r["at"] for r in reports}) == 1 and all(r["still_low"] for r in reports)
+        assert not (scratch / "fixture-managed-0.tmp").exists()
+        assert all((scratch / f"fixture-managed-{i}.tmp").is_file() for i in range(1, 7))
+
+
 def publication(root, run, hub, db, fixture):
     reports = root / "publish/demo/reports"
     reports.mkdir(parents=True)
@@ -647,6 +850,7 @@ def main(binary):
             instructions(root, run, fixture, hub)
             space(root, run)
             cleanup(root, run, fixture)
+            cleanup_sets(root, run, fixture)
             db = sqlite3.connect(root / "runner.sqlite")
             try:
                 publication(root, run, hub, db, fixture)
@@ -664,3 +868,4 @@ def main(binary):
 
 if __name__ == "__main__":
     main(Path(sys.argv[1]).resolve(strict=True))
+    managed_disk()

@@ -32,6 +32,9 @@ priv struct BrowserHost {
     enabled: bool
     chrome: bool
     world: runner.services.World
+    browser: bool = false
+    disk: bool = false
+    details: bool = false
     show: bool = false
     setup: Flight = Flight {}
     config_at: u64 = 0
@@ -44,7 +47,9 @@ priv struct BrowserHost {
 
 priv fn browser_host(config: std.json.Value) -> BrowserHost {
     let opts = field(field(config, "synthetic"), "browser")
-    BrowserHost { enabled: opts.is_object(), chrome: flag(opts, "chrome"), world: runner.services.empty() }
+    let disk = flag(field(config, "synthetic"), "disk_details")
+    BrowserHost { enabled: opts.is_object() || disk, chrome: flag(opts, "chrome"), world: runner.services.empty(),
+                  browser: opts.is_object(), disk }
 }
 
 priv fn browser_readiness(h: BrowserHost, ready: std.json.Value) -> std.json.Value {
@@ -251,10 +256,14 @@ priv fn browser_reports(mut h: BrowserHost, port: u64, now: u64, mut scratch: st
 priv fn browser_tick(mut h: BrowserHost, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
     if !h.enabled { return false }
     let show = h.show
+    let details = h.details
     let count = h.pages.len()
     if now >= h.config_at {
         if browser_http(mut h.setup, port, "config", "", "", now, mut scratch) is .Some(config) {
-            if success(config) { h.show = flag(config.body, "readiness_browser") }
+            if success(config) {
+                h.show = h.browser && flag(config.body, "readiness_browser")
+                h.details = flag(config.body, "readiness_disk_cleanup_details")
+            }
             h.config_at = now + 60000
         }
     }
@@ -266,7 +275,7 @@ priv fn browser_tick(mut h: BrowserHost, port: u64, now: u64, mut scratch: std.b
         }
         browser_reports(mut h, port, now, mut scratch)
     }
-    show != h.show || (h.show && count != h.pages.len())
+    details != h.details || show != h.show || (h.show && count != h.pages.len())
 }
 
 priv fn browser_shutdown(mut h: BrowserHost) needs { Local } {

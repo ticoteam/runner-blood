@@ -125,60 +125,69 @@ priv fn scratch_cleanup(fixture: std.json.Value, scheduled: bool) -> std.json.Va
     let free = number(fixture, "free_bytes", total)
     let low = std.num.min<u64>(total / 4, std.num.clamp<u64>(total / 100 * 15, 10 * gib, 40 * gib))
     let sweep = total / 100 * 35
-    let removed: u64 = 0
-    let blocked: u64 = 0
-    let freed: u64 = 0
-    let tasks: u64 = 0
-    let task_size: u64 = 0
+    let tally = Sweep {}
     let now = std.time.wall_ns() / 1_000_000_000
     let age: i64 = if free < low { 4 * 3600 } else { 24 * 3600 }
     let states = folder_states(fixture)
     let due = free < sweep && (!scheduled || reserve_sweep(now.to_u64(), free < low))
     if due && (try std.sys.Fs.lstat("scratch")) is .Ok(root) {
-        if root.kind is .Dir {
+        let workspace = try std.sys.Fs.lstat(".")
+        let local_root = false
+        if workspace is .Ok(info) { local_root = info.dev == root.dev }
+        if local_root && root.kind is .Dir && scratch_private(".") && scratch_private("scratch") {
             for candidate in rows(field(fixture, "scratch")) {
                 let name = string(candidate, "name")
                 let task = string(candidate, "task_folder")
+                let kind = if task.is_empty() { "tmp" } else { "finished_task_cache" }
                 if !task.is_empty() && (free >= low || (states.get(task) ?? 0) != 1) {
-                    blocked += 1
+                    disk_note(mut tally, kind, "in_use", 0)
                     continue
                 }
-                if !session_slug(name) || !name.ends_with(".tmp") || !name.starts_with("fixture-") ||
-                    flag(candidate, "busy") || flag(candidate, "held") || flag(candidate, "protected") {
-                    blocked += 1
+                if !session_slug(name) || !name.ends_with(".tmp") || !name.starts_with("fixture-") {
+                    disk_note(mut tally, kind, "unreadable", 0)
                     continue
                 }
+                if scratch_sensitive(name) { disk_note(mut tally, kind, "credential_name", 0); continue }
                 let path = "scratch/$name"
                 let stat = std.sys.Fs.lstat(path) catch { _ => continue }
-                if !(stat.kind is .File) || stat.nlink != 1 || stat.dev != root.dev ||
-                    stat.modified.ns / 1_000_000_000 > now - age {
-                    blocked += 1
+                if !(stat.kind is .File) || stat.nlink != 1 || stat.dev != root.dev {
+                    disk_note(mut tally, kind, "live_file", 0)
                     continue
                 }
                 let bytes = Local.allocated(path)
-                let latest = std.sys.Fs.lstat(path) catch { _ => continue }
-                if bytes < 0 || stat.inode != latest.inode || stat.changed != latest.changed || stat.dev != latest.dev {
-                    blocked += 1
+                if bytes < 0 { disk_note(mut tally, kind, "unreadable", 0); continue }
+                if flag(candidate, "busy") || flag(candidate, "held") || flag(candidate, "protected") {
+                    disk_note(mut tally, kind, "in_use", bytes.to_u64())
                     continue
                 }
-                std.sys.Fs.remove(path) catch { _ => { blocked += 1; continue } }
-                removed += 1
-                let size = std.num.min<u64>(bytes.to_u64(), std.u64.MAX - freed)
-                freed += size
-                if !task.is_empty() { tasks += 1; task_size += size }
+                if stat.modified.ns / 1_000_000_000 >= now - age {
+                    disk_note(mut tally, kind, "recent", bytes.to_u64())
+                    continue
+                }
+                let latest = std.sys.Fs.lstat(path) catch { _ => continue }
+                if stat.inode != latest.inode || stat.changed != latest.changed || stat.dev != latest.dev {
+                    disk_note(mut tally, kind, "changed", bytes.to_u64())
+                    continue
+                }
+                std.sys.Fs.remove(path) catch { _ => { disk_note(mut tally, kind, "unreadable", 0); continue } }
+                disk_note(mut tally, kind, "", bytes.to_u64())
             }
+            scratch_sets(mut tally, fixture, now, free < low)
         }
     }
+    let freed = tally.freed
+    let removed = tally.removed
+    let blocked = tally.blocked
     let after = free + std.num.min<u64>(freed, std.u64.MAX - free)
     let stamp = std.time.Timestamp { ns: now * 1_000_000_000 }
     let at = std.time.format_rfc3339(stamp).replace("Z", "+00:00")
-    let classes: Vec<str> = []
-    if removed > tasks { classes.push("{\"kind\":\"tmp\",\"count\":${removed - tasks},\"bytes\":${freed - task_size}}") }
-    if tasks > 0 { classes.push("{\"kind\":\"finished_task_cache\",\"count\":$tasks,\"bytes\":$task_size}") }
-    let rows = std.text.join(classes, ",")
+    let classes = disk_classes(tally)
+    let blockers = disk_blocked(tally)
+    let volumes = disk_volumes(fixture, free, after)
     json("""
         {"low_mark":$low,"sweep_mark":$sweep,"removed":$removed,"blocked":$blocked,"bytes":$freed,
          "at":"$at","free_before_bytes":$free,"free_after_bytes":$after,"low_bytes":$low,
-         "freed_bytes":$freed,"classes":[$rows],"still_low":${after < low},"due":$due}
+         "freed_bytes":$freed,"classes":$classes,"still_low":${after < low},"due":$due,
+         "blockers":$blockers,"volumes":$volumes}
         """)
 }

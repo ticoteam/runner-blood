@@ -110,26 +110,21 @@ priv fn accept_instructions(mut book: Instructions) -> bool {
     !book.sent.is_empty() && (book.more || book.sent.len() < book.changes.len())
 }
 
-priv fn maintenance_readiness(ready: std.json.Value, raw: str) -> std.json.Value {
+priv fn maintenance_readiness(ready: std.json.Value, raw: str, mut disk: DiskReport, detailed: bool) -> std.json.Value {
     let report = json(raw)
     let sessions = field(report, "session_worktrees")
     let cleanup = field(report, "cleanup")
+    if flag(cleanup, "due") { disk.last = cleanup.clone() }
     let out = std.json.object()
     if ready is .Object { keys, values } {
         for i in 0..keys.len() {
             if keys[i] == "session_worktrees" && sessions.is_object() { continue }
-            if keys[i] == "disk_cleanup" && flag(cleanup, "due") { continue }
+            if keys[i] == "disk_cleanup" && disk.last.is_object() { continue }
             out.push(keys[i], values[i])
         }
     }
     if sessions.is_object() { out.push("session_worktrees", sessions.clone()) }
-    if flag(cleanup, "due") {
-        let details = std.json.object()
-        for key in ["at", "free_before_bytes", "free_after_bytes", "freed_bytes", "low_bytes", "classes", "still_low"] {
-            details.push(key, field(cleanup, key))
-        }
-        out.push("disk_cleanup", details.finish())
-    }
+    if disk.last.is_object() { out.push("disk_cleanup", disk_readiness(disk.last, detailed)) }
     out.finish()
 }
 

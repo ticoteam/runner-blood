@@ -239,6 +239,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let job_poll_at: u64 = 0
     let accounts = account_host(config)
     defer account_shutdown(mut accounts)
+    let disk = DiskReport {}
     let browsers = browser_host(config)
     defer browser_shutdown(mut browsers)
     let feed = Feed {}
@@ -290,6 +291,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 if feed.wake_all || feed.bots.contains(t.bot) { t.poll_ms = 0 }
                 call_hints(mut t, feed, voice_release, at / 1000)
             }
+            if browsers.disk && feed.wake.contains("config") { browsers.config_at = 0 }
             feed.wake.clear()
             feed.bots.clear()
             feed.voice.clear()
@@ -332,7 +334,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 negotiation.computer_logins = computer_logins(config, assignments.body)
                 let running = jobs_running(jobs)
                 latest_profiles = runner.commands.reload_profiles(latest_profiles)
-                let summary = maintenance_readiness(runner.commands.readiness(account_config(accounts, latest_profiles, negotiation.computer_logins), assignments.body), report)
+                let summary = maintenance_readiness(runner.commands.readiness(account_config(accounts, latest_profiles, negotiation.computer_logins), assignments.body), report, mut disk, browsers.details)
                 let prepared = bridge_readiness(bridge, bot_command_readiness(summary, assignments.body))
                 let usage = usage_readiness(mut windows, prepared, config, assignments.body)
                 let ready = screen_readiness(bridge, browser_readiness(browsers, usage))
