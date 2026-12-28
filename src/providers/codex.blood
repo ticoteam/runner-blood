@@ -48,7 +48,7 @@ priv fn codex_send(mut s: Session, mut b: Batch) {
 priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
     if s.pending == 0 || count(m, "id") != s.pending { return }
     let err = value(m, "error")
-    if !err.is_null() {
+    if !err.is_null() && s.stage != "skills/extraRoots/set" {
         if s.stage == "thread/goal/set" && s.state.goal_action == "pause" {
             s.state.goal_action = "clear"
             let _ = codex_goal(mut s, mut b)
@@ -63,6 +63,13 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
     if stage != "thread/compact/start" { s.deadline = 0 }
     if stage == "initialize" {
         b.frames.push(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
+        if !s.skills.is_empty() {
+            let root = q("${s.skills}/.claude/skills")
+            rpc(mut s, mut b, "skills/extraRoots/set", "{\"extraRoots\":[$root]}")
+            return
+        }
+    }
+    if stage == "initialize" || stage == "skills/extraRoots/set" {
         let config = "\"features.memories\":false,\"model_auto_compact_token_limit\":250000"
         if !s.effort.is_empty() { config.push(",\"model_reasoning_effort\":${q(s.effort)}") }
         let params = "{\"cwd\":${q(s.cwd)},$POLICY,\"sandbox\":\"danger-full-access\",\"config\":{$config}"
@@ -138,6 +145,7 @@ priv fn codex_item(mut s: Session, mut b: Batch, entry: std.json.Value, done: bo
             let phase = field(entry, "phase")
             let more = ",\"item_id\":${q(id)}"
             if phase == "commentary" { more.push(",\"progress\":true") }
+            s.state.reply = field(entry, "text")
             report(s, mut b, field(entry, "text"), phase == "final_answer", more)
         }
         return

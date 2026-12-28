@@ -259,3 +259,89 @@ test "ACP confirms a concurrent steer only when the corresponding request return
     let done = receive(mut s, r#"{"id":2,"result":{"stopReason":"end_turn"}}"#)
     assert done.accepted_inputs.contains("extra") && !s.active
 }
+
+test "ACP asks for model and effort after an unlisted resume and requires confirmation" {
+    let s = Session { harness: "antigravity", session_id: "saved", active: true, stage: "session/resume",
+        pending: 3, serial: 3, prompt: "go", model: "small", effort: "medium" }
+    let confirm_model = receive(mut s, r#"{"id":3,"result":{}}"#)
+    assert confirm_model.frames[0].contains("session/set_config_option") && confirm_model.frames[0].contains("small")
+    let unknown = s.clone()
+    let partial = s.clone()
+    let negative = s.clone()
+    let absent = receive(mut unknown, r#"{"id":4,"result":{}}"#)
+    assert !unknown.active && absent.frames.is_empty() && absent.events[0].contains("model list")
+    let incomplete = receive(mut partial, r#"{"id":4,"result":{"configOptions":[{"id":"model","currentValue":"small"}]}}"#)
+    assert !partial.active && incomplete.frames.is_empty()
+    let denied = receive(mut negative, r#"{"id":4,"error":{"message":"refused model"}}"#)
+    assert !negative.active && denied.frames.is_empty() && denied.events[0].contains("refused model")
+    let effort = receive(mut s, r#"{"id":4,"result":{"configOptions":[{"id":"model","currentValue":"small"},{"id":"thinking_level","currentValue":"high"}]}}"#)
+    assert effort.frames[0].contains("thinking_level") && effort.frames[0].contains("medium")
+    let drift = s.clone()
+    let changed = receive(mut drift, r#"{"id":5,"result":{"configOptions":[{"id":"model","currentValue":"wrong"},{"id":"thinking_level","currentValue":"medium"}]}}"#)
+    assert !drift.active && changed.frames.is_empty()
+    let prompt = receive(mut s, r#"{"id":5,"result":{"configOptions":[{"id":"model","currentValue":"small"},{"id":"thinking_level","currentValue":"medium"}]}}"#)
+    assert s.active && prompt.frames[0].contains("session/prompt") && prompt.frames[0].contains("go")
+}
+
+test "ACP tool activity delays the silence watchdog and separates the final answer" {
+    let s = Session { harness: "antigravity", session_id: "saved", warm: true }
+    let _ = start(mut s, "question")
+    assert !steer(mut s, "not supported").accepted
+    let _ = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"prior"}}}}"#)
+    let command = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"tool_call_update","toolCallId":"c","status":"in_progress"}}}"#)
+    assert command.events[0].contains("started") && s.state.reply.is_empty()
+    let long = tick(mut s, 900001)
+    assert !long.terminate && s.active
+    let _ = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"tool_call_update","toolCallId":"c","status":"completed"}}}"#)
+    let quiet = s.clone()
+    let timeout = tick(mut quiet, 1800001)
+    assert timeout.terminate && !quiet.active && timeout.events[0].contains("turn_failed")
+    let _ = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"after"}}}}"#)
+    let end = receive(mut s, r#"{"id":1,"result":{"stopReason":"end_turn"}}"#)
+    assert end.events[0].contains("after") && !end.events[0].contains("prior")
+}
+
+test "Pi compaction needs a successful result, not an aborted or failed response" {
+    let s = Session { harness: "pi", thread_id: "tid" }
+    let control = start(mut s, "/compact")
+    assert control.frames[0].contains(r#""type":"compact""#)
+    let stopped = s.clone()
+    let failed = s.clone()
+    let _ = receive(mut stopped, r#"{"type":"compaction_end","reason":"manual","aborted":true,"result":{}}"#)
+    assert !stopped.compacted && !stopped.active
+    let _ = receive(mut failed, r#"{"type":"compaction_end","reason":"manual","errorMessage":"failed"}"#)
+    assert !failed.compacted && !failed.active
+    let _ = receive(mut s, r#"{"type":"compaction_end","reason":"manual","result":{"estimatedTokensAfter":97}}"#)
+    assert s.compacted && s.confirmed && !s.active && s.context_tokens == 97
+}
+
+test "CLI stderr stays out of turn failures" {
+    let s = Session { harness: "claude-code", active: true }
+    let result = exited(mut s, 13, "private synthetic detail")
+    assert result.events[0].contains("exit code 13") && !result.events[0].contains("private synthetic detail")
+}
+
+test "skills use harness-specific roots and a refused Codex root does not end the turn" {
+    let folder = "skill-sessions/example"
+    let root = "$folder/.claude/skills"
+    let claude = Session { harness: "claude-code", skills: folder.clone() }
+    assert arguments(claude).contains("--add-dir") && arguments(claude).contains(folder)
+    let pi = Session { harness: "pi", skills: folder.clone() }
+    assert arguments(pi).contains("--skill") && arguments(pi).contains(root)
+    let s = Session { harness: "codex", skills: folder.clone() }
+    let _ = start(mut s, "task")
+    let set = receive(mut s, r#"{"id":1,"result":{}}"#)
+    assert set.frames.len() == 2 && set.frames[1].contains("skills/extraRoots/set") && set.frames[1].contains(root)
+    let refused = receive(mut s, r#"{"id":2,"error":{"message":"not available"}}"#)
+    assert refused.frames.len() == 1 && refused.frames[0].contains("thread/start")
+    assert !refused.frames[0].contains(folder) && s.active
+    let a = Session { harness: "antigravity", skills: folder.clone() }
+    let _ = start(mut a, "task")
+    let other = a.clone()
+    let _ = receive(mut a, r#"{"id":1,"result":{"agentCapabilities":{"sessionCapabilities":{"additionalDirectories":{}}}}}"#)
+    let yes = receive(mut a, r#"{"id":2,"result":{}}"#)
+    assert yes.frames[0].contains("additionalDirectories") && yes.frames[0].contains(folder)
+    let _ = receive(mut other, r#"{"id":1,"result":{}}"#)
+    let omitted = receive(mut other, r#"{"id":2,"result":{}}"#)
+    assert !omitted.frames[0].contains("additionalDirectories") && !omitted.frames[0].contains(folder)
+}

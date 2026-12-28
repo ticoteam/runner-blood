@@ -7,6 +7,7 @@ import sys
 assert os.environ["TICO_SYNTHETIC"] == "1"
 host = sys.argv[1]
 assert host in {"codex", "claude-code"}
+restart = os.path.isfile("exercise-restart")
 session = "synthetic-call"
 turn = ""
 n = 0
@@ -24,7 +25,10 @@ def log(stage):
 
 def inspect_prompt(text):
     if text.endswith("warmup"):
-        assert text.endswith("brief\n\nsynthetic-header\n\nwarmup")
+        if text.startswith("recap"):
+            assert restart and text == "recap\n\nsynthetic-header\n\nwarmup"
+        else:
+            assert text.endswith("brief\n\nsynthetic-header\n\nwarmup")
         if host == "codex":
             assert "one or two short spoken sentences" in text
         log("primer")
@@ -86,6 +90,8 @@ for raw in sys.stdin:
         if m["type"] == "control_request":
             assert pending and m["request"]["subtype"] == "interrupt"
             log("interrupt")
+            if restart:
+                continue
             pending = False
             send(type="result", subtype="success", result="", stop_reason="interrupted")
             continue
@@ -97,6 +103,8 @@ for raw in sys.stdin:
         if text == "stall":
             pending = True
             continue
-        send(type="assistant", message={"id": text, "content": [{"type": "text", "text": text + " answer"}]})
+        count = 24 if text == "first" and restart else 4
+        send(type="assistant", message={"id": text, "usage": {"input_tokens": count, "output_tokens": 1},
+                                       "content": [{"type": "text", "text": text + " answer"}]})
         send(type="result", subtype="success", result=text + " answer", stop_reason="end_turn",
-             usage={"input_tokens": 4, "output_tokens": 1})
+             usage={"input_tokens": count, "output_tokens": 1})

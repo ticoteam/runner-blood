@@ -1,6 +1,10 @@
 /* POSIX and libcurl bindings for the development transport. No environment
  * credentials, remote hosts, redirects, PATH-based provider lookup or shell. */
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include <curl/curl.h>
 #include <errno.h>
 #include <fcntl.h>

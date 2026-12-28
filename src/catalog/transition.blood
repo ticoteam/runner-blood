@@ -16,7 +16,7 @@ priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: 
     if !t.provider.state.resume_failure.is_empty() && t.tried.is_empty() {
         let provider = runner.providers.Session {
             harness: t.provider.harness.clone(), model: t.provider.model.clone(), effort: t.provider.effort.clone(),
-            thread_id: "fresh-${t.id}", turn_id: t.id.clone(), now_ms: now,
+            thread_id: "fresh-${t.id}", turn_id: t.id.clone(), now_ms: now, skills: t.provider.skills.clone(),
         }
         let cursor = db.cursor(t.provider.session_id, .None)? ?? ""
         let prompt = runner.catalog.replacement_prompt(t.attempt, cursor)
@@ -41,7 +41,7 @@ priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: 
     let provider = runner.providers.Session {
         harness: host.clone(), model: model.clone(), effort: string(next, "reasoning_effort"),
         thread_id: empty_or(saved, "side-${t.id}-${t.tried.len()}"), session_id: saved.clone(),
-        turn_id: t.id.clone(), now_ms: now,
+        turn_id: t.id.clone(), now_ms: now, skills: t.provider.skills.clone(),
     }
     let prompt = runner.catalog.fallback_prompt(t.attempt, next, t.fallback_reason, !saved.is_empty())
     let note = "Switching to $host model $model after ${t.fallback_reason}"

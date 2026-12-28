@@ -74,6 +74,18 @@ priv fn acp_update(mut s: Session, mut b: Batch, u: std.json.Value) {
     } else if kind == "agent_thought_chunk" { delta(s, mut b, text, "thought") }
     else if kind == "tool_call" || kind == "tool_call_update" {
         let id = value(u, "toolCallId").encode()
+        let status = field(u, "status")
+        let finished = status == "completed" || status == "failed" || status == "cancelled"
+        if finished {
+            for i in 0..s.state.running_tools.len() {
+                if s.state.running_tools[i] == id {
+                    let _ = s.state.running_tools.try_remove(i)
+                    break
+                }
+            }
+        } else if id != "null" && !s.state.running_tools.contains(id) {
+            s.state.running_tools.push(id.clone())
+        }
         if id != "null" && s.state.seen.contains(id) { return }
         let tool = fallback(field(u, "kind"), "other")
         emit(s, mut b, "tool", ",\"tool\":${q(tool)},\"status\":\"started\",\"item_id\":$id")
@@ -91,10 +103,14 @@ priv fn acp_setup(mut s: Session, mut b: Batch, result: std.json.Value) {
     let level = fallback(s.effort, "high")
     let key = ""
     let target = ""
+    let found_model = false
+    let found_effort = false
     for i in 0..options.len() {
         let option = item(options, i)
         let name = field(option, "id")
         let current = field(option, "currentValue")
+        if name == "model" { found_model = true }
+        if name == "thinking_level" || field(option, "category") == "thought_level" { found_effort = true }
         if name == "model" && current != desired {
             key = name
             target = desired.clone()
@@ -104,6 +120,14 @@ priv fn acp_setup(mut s: Session, mut b: Batch, result: std.json.Value) {
             key = name
             target = level.clone()
         }
+    }
+    if !found_model && (s.stage == "session/resume" || s.stage == "session/load") {
+        s.state.bare_resume = true
+        key = "model"
+        target = desired.clone()
+    } else if s.state.bare_resume && (!found_model || !found_effort || key == "model") {
+        failure(mut s, mut b, "Antigravity resumed without its model list and did not confirm the model and effort", "")
+        return
     }
     if !key.is_empty() {
         let tag = "configured:$key"
@@ -182,6 +206,7 @@ priv fn acp_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
     let stage = s.stage.clone()
     if stage == "initialize" {
         let capabilities = value(result, "agentCapabilities")
+        s.accepts_folders = value(value(capabilities, "sessionCapabilities"), "additionalDirectories").is_object()
         if value(value(capabilities, "sessionCapabilities"), "resume").is_object() { s.resume_method = "session/resume" }
         else if flag(capabilities, "loadSession") { s.resume_method = "session/load" }
         let version = field(value(result, "agentInfo"), "version").replace("agy_acp_server_", "").replace("v", "").split(".")
@@ -193,6 +218,7 @@ priv fn acp_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
         rpc(mut s, mut b, "authenticate", r#"{"methodId":"oauth-personal"}"#)
     } else if stage == "authenticate" {
         let config = "\"cwd\":${q(s.cwd)},\"mcpServers\":[]"
+        if s.accepts_folders && !s.skills.is_empty() { config.push(",\"additionalDirectories\":[${q(s.skills)}]") }
         if s.session_id.is_empty() { rpc(mut s, mut b, "session/new", "{$config}") }
         else if !s.resume_method.is_empty() {
             let resume = s.resume_method.clone()

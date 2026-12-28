@@ -1,6 +1,10 @@
 /* SQLite's transient binding and variable-length columns need an ABI that
  * works with Blood's borrowed slices. No SQL or runner policy crosses here. */
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include <fcntl.h>
 #include <limits.h>
 #include <stdint.h>

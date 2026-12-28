@@ -1,5 +1,40 @@
 namespace runner.pace
 
+test "control events flush previous text and the queue keeps only the unacknowledged suffix" {
+    let load = Load { turns: 30 }
+    for kind in ["status", "tool", "message", "error", "diagnostic", "goal"] {
+        let q = Queue {}
+        q.push(1, "delta", 5, 0)
+        q.sent(1, 0)
+        for seq in 2..27 { q.push(seq.to_i64(), "delta", 40, 5_000) }
+        q.push(27, "tokens", 20, 5_000)
+        assert !q.due(load, 10_000)
+        q.push(28, kind, 10, 20_000)
+        assert q.due(load, 20_000)
+        assert q.pending[0].seq == 2 && q.pending[26].seq == 28 && q.pending[26].urgent
+        let total: u64 = 0
+        for mark in q.pending { total += mark.bytes }
+        assert total == 1030
+        q.sent(25, 30_000)
+        assert q.pending.len() == 3 && q.pending[0].seq == 26 && q.pending[0].at == 5_000
+        let left: u64 = 0
+        for mark in q.pending { left += mark.bytes }
+        assert left == 70 && q.due(load, 30_000)
+        q.sent(28, 40_000)
+        assert q.pending.is_empty() && !q.due(load, 50_000)
+    }
+}
+
+test "a high latency sample eventually decays to the floor" {
+    let load = Load {}
+    load.observe(400_000)
+    assert load.window() == 1_000_000
+    load.observe(0)
+    assert load.latency_us == 300_000
+    for i in 0..20 { load.observe(4000) }
+    assert load.window() == 50_000
+}
+
 test "active stream count and latency both influence the window" {
     let load = Load {}
     assert load.window() == 50_000

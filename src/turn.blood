@@ -191,7 +191,7 @@ priv fn claim_turn(db: runner.storage.Db, attempt: std.json.Value, replayed: boo
 
 // Waits release the scheduler. Other leases, uploads and child pipes keep moving.
 priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, stamp: u64)
-    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    needs { Local, std.sys.Fs, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     let id = t.id.clone()
     let thread = t.provider.thread_id.clone()
     let runtime = t.provider.harness.clone()
@@ -230,6 +230,7 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     t.poll_ms = stamp + 250
     if now_us() / 1000 >= t.lease.deadline_ms { return }
     db.phase(id, "running")?
+    t.provider.skills = stage_skills(port, t.id, t.bot)
     let arguments = runtime.clone()
     for a in runner.providers.arguments(t.provider) {
         if a.contains("\n") { fail runner.storage.Error.Invalid }

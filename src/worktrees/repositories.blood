@@ -7,18 +7,18 @@ priv const BARE: str = "[core]\n\trepositoryformatversion = 0\n\tbare = true\n"
 priv fn refresh_mirror(key: str, bundle: str, expected: str)
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
     let mirror = "mirrors/$key.git"
-    let fresh = !std.sys.Fs.exists(mirror)?
+    let fresh = !entry_exists(mirror)?
     if fresh {
         directory(mirror)?
         let _ = git(mirror, ["init", "--bare", "--quiet", "--template=", "--initial-branch=main"])?
         std.sys.write_text("$mirror/config", BARE)?
         std.sys.write_text("$mirror/tico-managed", key)?
     }
-    if std.sys.Fs.stat(mirror)?.kind != .Dir || read("$mirror/tico-managed")? != key || read("$mirror/config")? != BARE {
+    if std.sys.Fs.lstat(mirror)?.kind != .Dir || read("$mirror/tico-managed")? != key || read("$mirror/config")? != BARE {
         fail Refusal { detail: "mirror is not managed" }
     }
     git_metadata(mirror, 0)?
-    if std.sys.Fs.exists("$mirror/worktrees")? { fail Refusal { detail: "mirror has registered worktrees" } }
+    if entry_exists("$mirror/worktrees")? { fail Refusal { detail: "mirror has registered worktrees" } }
     let refs = git(mirror, ["for-each-ref", "--format=%(refname)"])?
     if !refs.is_empty() && refs != "refs/heads/main" {
         fail Refusal { detail: "unpublished mirror refs preserved" }
@@ -59,7 +59,7 @@ priv fn repository_note(name: str, base: str, revision: str)
     let row = Repository { full_name: name.clone(), path: base.clone(), head: revision.clone(), dirty, worktrees: count }
     let path = "repositories.json"
     let records: Map<str, Repository> = []
-    if std.sys.Fs.exists(path)? {
+    if entry_exists(path)? {
         records = std.json.decode<Map<str, Repository>>(read(path)?) catch {
             _ => fail Refusal { detail: "repository inventory unreadable" }
         }
@@ -94,7 +94,7 @@ priv struct Request {
 
 priv fn options() -> Request needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
     let path = ".repository-request.json"
-    if !std.sys.Fs.exists(path)? { return Request {} }
+    if !entry_exists(path)? { return Request {} }
     std.json.decode<Request>(read(path)?) catch { _ => fail Refusal { detail: "invalid repository request" } }
 }
 
@@ -130,7 +130,7 @@ priv fn fetch_core(base: str, key: str, turn: str, opts: Request) -> str
     let path = "mirrors/$key.fetch.json"
     let mode = "foreground"
     let cache = Freshness { turn: turn.clone(), fetched_ms: opts.now_ms, tracked: head.clone() }
-    if !opts.hint && !opts.pushed && std.sys.Fs.exists(path)? {
+    if !opts.hint && !opts.pushed && entry_exists(path)? {
         let old = std.json.decode<Freshness>(read(path)?) catch {
             _ => fail Refusal { detail: "invalid freshness cache" }
         }

@@ -1,0 +1,204 @@
+namespace runner
+
+// Installed skills come only from the loopback hub. No file in a bundle is executed.
+priv struct SkillFile {
+    path: str
+    content: str
+}
+
+priv struct SkillBundle {
+    name: str
+    sha: str
+    files: Vec<SkillFile>
+}
+
+priv fn skill_name(name: str) -> bool {
+    let bytes: [u8] = name
+    if bytes.is_empty() || bytes.len() > 80 { return false }
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { continue }
+        if i == 0 || (c != '.' && c != '_' && c != '-') { return false }
+    }
+    true
+}
+
+priv fn skill_hash(sha: str) -> bool {
+    if sha.len() != 64 { return false }
+    let bytes: [u8] = sha
+    for c in bytes {
+        if (c < 'a' || c > 'f') && (c < '0' || c > '9') { return false }
+    }
+    true
+}
+
+priv fn count_chars(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += 1 }
+    n
+}
+
+priv fn bundle_path(path: str) -> bool {
+    if path.is_empty() || path.contains("\\") || path.contains("\0") || count_chars(path) > 200 { return false }
+    for segment in path.split("/") {
+        if segment.is_empty() || segment == "." || segment == ".." { return false }
+    }
+    true
+}
+
+priv fn parse_skill(v: std.json.Value) -> Vec<SkillFile> {
+    if !v.is_array() || v.len() > 100 { return [] }
+    let files: Vec<SkillFile> = []
+    let total: u64 = 0
+    let entry = false
+    for row in rows(v) {
+        let path = string(row, "path")
+        if !bundle_path(path) || !field(row, "content").is_str() { return [] }
+        let content = string(row, "content")
+        total += count_chars(content)
+        if total > 90000 || content.contains("\0") { return [] }
+        for f in files {
+            if f.path == path || f.path.starts_with("$path/") || path.starts_with("${f.path}/") { return [] }
+        }
+        if path == "SKILL.md" { entry = true }
+        files.push(SkillFile { path, content })
+    }
+    if !entry { return [] }
+    files.sort_by { a, b => a.path.cmp(b.path) }
+    files
+}
+
+priv fn skill_json(files: Vec<SkillFile>) -> str {
+    let data: Vec<str> = []
+    for f in files {
+        let path = std.json.encode(f.path)
+        let body = std.json.encode(f.content)
+        data.push("{\"content\":$body,\"path\":$path}")
+    }
+    let combined = std.text.join(data, ",")
+    "[$combined]"
+}
+
+priv fn skill_dir(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(meta) { return meta.kind is .Dir }
+    std.sys.Fs.create_dir_mode(path, 448) catch { _ => return false }
+    true
+}
+
+priv fn bundle_data(port: u64, sha: str) -> Vec<SkillFile> needs { Local, std.sys.Fs } {
+    let cache = "skill-bundles/$sha.json"
+    let cache_ok = skill_dir("skill-bundles")
+    if cache_ok && (try std.sys.Fs.lstat(cache)) is .Ok(stat) {
+        if stat.kind is .File && stat.nlink == 1 && stat.len <= 1000000 {
+            let previous = std.sys.Fs.read_text(cache) ?? ""
+            if digest_bytes(previous) == sha { return parse_skill(json(previous)) }
+        } else { cache_ok = false }
+    }
+    let answer = request(port, "skills/bundles/$sha", "", "")
+    if !success(answer) { return [] }
+    let files = parse_skill(field(answer.body, "files"))
+    if files.is_empty() { return [] }
+    let bytes = skill_json(files)
+    if digest_bytes(bytes) != sha { return [] }
+    if cache_ok { let _ = try std.sys.Fs.write_durable(cache, bytes, .Stable) }
+    files
+}
+
+// A reused folder must contain precisely the requested regular files and directories.
+priv fn materialize(root: str, plan: Vec<SkillFile>) -> bool needs { std.sys.Fs } {
+    let fresh = !((try std.sys.Fs.lstat(root)) is .Ok(_))
+    if !skill_dir(root) { return false }
+    let paths: Set<str> = Set.new()
+    let dirs: Vec<str> = [root.clone()]
+    for f in plan {
+        let path = root.clone()
+        let pieces = f.path.split("/")
+        for i in 0..pieces.len() {
+            path = std.path.join(path, pieces[i])
+            if i + 1 < pieces.len() {
+                if paths.insert(path.clone()) {
+                    if !skill_dir(path) { return false }
+                    dirs.push(path.clone())
+                }
+            } else {
+                if !paths.insert(path.clone()) { return false }
+                if fresh {
+                    if (try std.sys.Fs.lstat(path)) is .Ok(_) { return false }
+                    std.sys.Fs.write_durable(path, f.content, .Stable) catch { _ => return false }
+                }
+                let stat = std.sys.Fs.lstat(path) catch { _ => return false }
+                if !(stat.kind is .File) || stat.nlink != 1 || stat.len != f.content.len() || (stat.mode & 73u16) != 0 { return false }
+                let actual = std.sys.Fs.read_text(path) catch { _ => return false }
+                if actual != f.content { return false }
+            }
+        }
+    }
+    for dir in dirs {
+        let entries = std.sys.Fs.list(dir) catch { _ => return false }
+        for entry in entries {
+            if !(entry.kind is .Dir) && !(entry.kind is .File) { return false }
+            if !paths.contains(std.path.join(dir, entry.name)) { return false }
+        }
+    }
+    true
+}
+
+priv fn stage_skills(port: u64, aid: str, bot: str) -> str needs { Local, std.sys.Fs, std.sys.Clock } {
+    if !identifier(aid) || aid.starts_with(".") || !identifier(bot) || bot.starts_with(".") { return "" }
+    let limit = now_us() + 30000000
+    let listing = request(port, "attempts/$aid/skills", "", "")
+    if !success(listing) { return "" }
+    let bundles: Vec<SkillBundle> = []
+    let names: Set<str> = Set.new()
+    let pairs: Vec<str> = []
+    for row in rows(field(listing.body, "skills")) {
+        let name = string(row, "name")
+        let sha = string(row, "sha256")
+        if !skill_name(name) || !skill_hash(sha) || !names.insert(name.clone()) { continue }
+        if now_us() >= limit { return "" }
+        let files = bundle_data(port, sha)
+        if !files.is_empty() {
+            pairs.push("$name:$sha")
+            bundles.push(SkillBundle { name, sha, files })
+        }
+        if names.len() >= 100 { break }
+    }
+    if bundles.is_empty() || !skill_dir("skill-sessions") { return "" }
+    pairs.sort()
+    let hash = digest_bytes(std.text.join(pairs, "\n"))
+    let folder = "skill-sessions/$bot-${hash[..16]}"
+    let plan: Vec<SkillFile> = [SkillFile { path: ".agents/skills.json", content: r#"{"entries": [{"path": ".claude/skills"}]}"# }]
+    let staged: Vec<str> = []
+    for b in bundles {
+        let name = b.name.clone()
+        let sha = b.sha.clone()
+        staged.push("{\"name\":\"$name\",\"sha256\":\"$sha\"}")
+        for f in b.files {
+            plan.push(SkillFile { path: ".claude/skills/$name/${f.path}", content: f.content.clone() })
+        }
+    }
+    if !materialize(folder, plan) || now_us() >= limit { return "" }
+    let entries = std.text.join(staged, ",")
+    let receipt = "{\"staged\":[$entries]}"
+    let key = digest_bytes(receipt)
+    let _ = request(port, "attempts/$aid/skills/receipt", receipt, "skills-receipt:$aid:${key[..16]}")
+    folder
+}
+
+test "bundle paths and payloads fit the company skill contract" {
+    assert skill_name("review-check") && !skill_name(".local") && !skill_name("A")
+    assert !skill_hash(std.text.repeat("X", 64))
+    for path in ["", "/", "/abs", "sub/", "a//b", "a/./b", "a/../b", "..", "a\\b", "x\0y"] {
+        assert !bundle_path(path)
+    }
+    assert !bundle_path(std.text.repeat("a", 201))
+    assert bundle_path(std.text.repeat("é", 200))
+    assert parse_skill(json(r#"[{"path":"SKILL.md","content":"a"},{"path":"SKILL.md","content":"b"}]"#)).is_empty()
+    assert parse_skill(json(r#"[{"path":"missing","content":"a"}]"#)).is_empty()
+    assert parse_skill(json(r#"[{"path":"SKILL.md","content":"a"},{"path":"SKILL.md/d","content":"b"}]"#)).is_empty()
+    assert parse_skill(json(r#"[{"path":"SKILL.md","content":false}]"#)).is_empty()
+    let long = std.text.repeat("z", 90001)
+    assert parse_skill(json("[{\"path\":\"SKILL.md\",\"content\":\"$long\"}]")).is_empty()
+    let valid = parse_skill(json(r#"[{"path":"notes/a","content":"x"},{"path":"SKILL.md","content":"✓"}]"#))
+    assert skill_json(valid) == r#"[{"content":"✓","path":"SKILL.md"},{"content":"x","path":"notes/a"}]"#
+}

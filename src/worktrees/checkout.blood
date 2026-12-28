@@ -29,7 +29,7 @@ priv fn save(marker: str, link: Link) needs { std.sys.Fs } fails { std.sys.IoErr
 priv fn group_id(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
     let file = "turn-groups.json"
     let groups: Map<str, u64> = []
-    if std.sys.Fs.exists(file)? {
+    if entry_exists(file)? {
         let text = read(file)?
         groups = std.json.decode<Map<str, u64>>(text) catch {
             _ => fail Refusal { detail: "cannot recover group map" }
@@ -78,7 +78,7 @@ priv fn setup(marker: str, mut link: Link) needs { std.sys.Fs, std.sys.Process }
     let missing = git(link.path, ["ls-files", "--deleted"])?
     let fixture = std.path.join(link.path, "fixture.txt")
     let refused = std.path.join(link.path, ".fixture-setup-fail")
-    if !missing.is_empty() || std.sys.Fs.exists(refused)? || !std.sys.Fs.exists(fixture)? || std.sys.Fs.stat(fixture)?.kind != .File {
+    if !missing.is_empty() || entry_exists(refused)? || !entry_exists(fixture)? || std.sys.Fs.lstat(fixture)?.kind != .File {
         link.checkout_state = "setup_failed"
         save(marker, link)?
         fail Refusal { detail: "setup failed, retry setup explicitly" }
@@ -102,7 +102,7 @@ priv fn backup(path: str, mut link: Link) needs { std.sys.Process } fails { Refu
 }
 
 priv fn relocate(base: str, old: str, new: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
-    if std.sys.Fs.exists(new)? { fail Refusal { detail: "destination already exists" } }
+    if entry_exists(new)? { fail Refusal { detail: "destination already exists" } }
     let root = std.sys.Fs.resolve(".")?
     let _ = git(base, ["worktree", "move", "$root/$old", "$root/$new"])?
     linked(base, new)?
@@ -148,7 +148,7 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
         link_id: identity.clone(), task_id: task.clone(), repo: name.clone(),
         path: path.clone(), branch: branch.clone(), expected_base: base.clone(),
     }
-    if std.sys.Fs.exists(marker)? {
+    if entry_exists(marker)? {
         let text = read(marker)?
         link = std.json.decode<Link>(text) catch { _ => fail Refusal { detail: "unreadable checkout proof" } }
         if link.repo != name || link.path != path || link.task_id != task || link.expected_base != base || link.link_id != identity {
@@ -162,7 +162,7 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
         link.state = "present"
         link.setup_pending = false
     } else if action == "add" {
-        if std.sys.Fs.exists(path)? || std.sys.Fs.exists(retired)? {
+        if entry_exists(path)? || entry_exists(retired)? {
             fail Refusal { detail: "existing checkout has no proof" }
         }
         link.checkout_target = git(base, ["rev-parse", "--verify", "refs/heads/main"])?
@@ -172,7 +172,7 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
     }
     if link.state == "retired" || link.state == "retiring" {
         if action != "restore" && action != "cleanup" { fail Refusal { detail: "checkout is retired" } }
-        if std.sys.Fs.exists(retired)? {
+        if entry_exists(retired)? {
             verify(base, retired, mut link)?
             if action == "cleanup" {
                 link.state = "retired"
@@ -183,7 +183,7 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
         }
         link.state = "present"
     }
-    if link.checkout_state == "initializing" && action == "add" && !std.sys.Fs.exists(path)? {
+    if link.checkout_state == "initializing" && action == "add" && !entry_exists(path)? {
         let root = std.sys.Fs.resolve(".")?
         let target = git(base, ["rev-parse", "--verify", "refs/heads/main"])?
         if link.branch != branch || link.checkout_target != target {
@@ -237,10 +237,10 @@ pub fn lend(name: str, task: str) -> bool needs { std.sys.Fs, std.sys.Process } 
 // still be running in this process. CLI grants remain explicitly managed.
 pub fn recover_grants() -> bool needs { std.sys.Fs, std.sys.Process } {
     let state = "tasks/.checkout-state"
-    if !(std.sys.Fs.exists("tasks") ?? true) { return true }
+    if !(entry_exists("tasks") ?? true) { return true }
     let root = std.sys.Fs.lstat("tasks") catch { _ => return false }
     if root.kind != .Dir { return false }
-    if !(std.sys.Fs.exists(state) ?? true) { return true }
+    if !(entry_exists(state) ?? true) { return true }
     let parent = std.sys.Fs.lstat(state) catch { _ => return false }
     if parent.kind != .Dir { return false }
     let tasks = std.sys.Fs.list(state) catch { _ => return false }

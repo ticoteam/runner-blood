@@ -10,6 +10,7 @@ import subprocess
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
+    "skills": "tests/providers/skills.py",
     "admission": "tests/admission.py",
     "bridge": "tests/bridge.py",
     "voice": "tests/providers/voice.py",
@@ -64,6 +65,15 @@ MODELS = {
     "src/follow/tests/fv_trace.rs": "RunnerUpdateDrain",
 }
 MAPPING = [
+    ("src/(isolation|turn_sweep|turn_users|sandbox|turn_limits)", "src/isolation", "isolation", "logical identity and cgroup policy, live limits only on owned test children"),
+    ("src/lanes", "src/negotiation.blood", "admission", "subset of capability and heartbeat fallbacks"),
+    ("src/claude_login", "src/accounts", "accounts", "synthetic identities, no interactive vendor flow"),
+    ("src/company_skills", "src/catalog/skills.blood", "skills", "loopback bundles, receipts and staging"),
+    ("src/redact", "src/maintenance/diagnostics.blood", "maintenance", "bounded diagnostic filters"),
+    ("src/goals", "src/providers/goals.blood", "process", "synthetic goal commands and task revision"),
+    ("src/lines", "src/turn.blood", "integration", "stream and partial frame assembly"),
+    ("src/perf", "src/commands/record.blood", "commands", "synthetic flight recorder timings"),
+    ("src/regular_file", "src/host.c", "unit", "guarded fixtures only"),
     ("src/(accounts|agy_usage|signin|codex_plans|subscription_refresh|login_tests)", "src/accounts", "accounts", "synthetic account metadata only"),
     ("src/(browser|mcp|gateway_relay|tool_relay|model_exit|relays)", "src/services", "services", "synthetic service contracts only"),
     ("src/(disk_clean|session_sizes|files_publish|run_diagnostics)", "src/maintenance", "maintenance", "guarded synthetic maintenance and publication"),

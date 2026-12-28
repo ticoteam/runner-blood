@@ -91,9 +91,35 @@ priv fn session_usage(cached: bool) -> std.json.Value needs { Local, std.sys.Fs,
     report
 }
 
+priv fn sweep_due(previous: u64, now: u64, low: bool) -> bool {
+    let every: u64 = if low { 1800 } else { 86400 }
+    previous == 0 || (now >= previous && now - previous >= every)
+}
+
+priv fn reserve_sweep(now: u64, low: bool) -> bool needs { std.sys.Fs } {
+    let path = if low { ".low-disk-sweep" } else { ".daily-sweep" }
+    if (try std.sys.Fs.lstat(path)) is .Ok(stat) {
+        if !(stat.kind is .File) || stat.nlink != 1 || stat.len > 32 { return false }
+        let saved = std.sys.Fs.read_text(path) catch { _ => return false }
+        let previous = json(saved).as_u64() ?? 0
+        if !sweep_due(previous, now, low) { return false }
+    }
+    (try std.sys.Fs.write_durable(path, "$now", .Stable)) is .Ok(_)
+}
+
+test "low-space and daily sweeps keep independent intervals" {
+    let before: u64 = 1800000000
+    assert sweep_due(0, before, false)
+    assert !sweep_due(before, before - 1, true)
+    assert !sweep_due(before, before + 1799, true)
+    assert sweep_due(before, before + 1800, true)
+    assert !sweep_due(before, before + 86399, false)
+    assert sweep_due(before, before + 86400, false)
+}
+
 // Only regular synthetic scratch files explicitly named in the fixture may
 // be removed. Held, changed, linked and unclassified files stay in place.
-priv fn scratch_cleanup(fixture: std.json.Value) -> std.json.Value needs { Local, std.sys.Fs, std.sys.Clock } {
+priv fn scratch_cleanup(fixture: std.json.Value, scheduled: bool) -> std.json.Value needs { Local, std.sys.Fs, std.sys.Clock } {
     let gib: u64 = 1073741824
     let total = number(fixture, "total_bytes", 0)
     let free = number(fixture, "free_bytes", total)
@@ -102,10 +128,13 @@ priv fn scratch_cleanup(fixture: std.json.Value) -> std.json.Value needs { Local
     let removed: u64 = 0
     let blocked: u64 = 0
     let freed: u64 = 0
+    let tasks: u64 = 0
+    let task_size: u64 = 0
     let now = std.time.wall_ns() / 1_000_000_000
     let age: i64 = if free < low { 4 * 3600 } else { 24 * 3600 }
     let states = folder_states(fixture)
-    if free < sweep && (try std.sys.Fs.lstat("scratch")) is .Ok(root) {
+    let due = free < sweep && (!scheduled || reserve_sweep(now.to_u64(), free < low))
+    if due && (try std.sys.Fs.lstat("scratch")) is .Ok(root) {
         if root.kind is .Dir {
             for candidate in rows(field(fixture, "scratch")) {
                 let name = string(candidate, "name")
@@ -134,9 +163,22 @@ priv fn scratch_cleanup(fixture: std.json.Value) -> std.json.Value needs { Local
                 }
                 std.sys.Fs.remove(path) catch { _ => { blocked += 1; continue } }
                 removed += 1
-                freed += std.num.min<u64>(bytes.to_u64(), std.u64.MAX - freed)
+                let size = std.num.min<u64>(bytes.to_u64(), std.u64.MAX - freed)
+                freed += size
+                if !task.is_empty() { tasks += 1; task_size += size }
             }
         }
     }
-    json("{\"low_mark\":$low,\"sweep_mark\":$sweep,\"removed\":$removed,\"blocked\":$blocked,\"bytes\":$freed}")
+    let after = free + std.num.min<u64>(freed, std.u64.MAX - free)
+    let stamp = std.time.Timestamp { ns: now * 1_000_000_000 }
+    let at = std.time.format_rfc3339(stamp).replace("Z", "+00:00")
+    let classes: Vec<str> = []
+    if removed > tasks { classes.push("{\"kind\":\"tmp\",\"count\":${removed - tasks},\"bytes\":${freed - task_size}}") }
+    if tasks > 0 { classes.push("{\"kind\":\"finished_task_cache\",\"count\":$tasks,\"bytes\":$task_size}") }
+    let rows = std.text.join(classes, ",")
+    json("""
+        {"low_mark":$low,"sweep_mark":$sweep,"removed":$removed,"blocked":$blocked,"bytes":$freed,
+         "at":"$at","free_before_bytes":$free,"free_after_bytes":$after,"low_bytes":$low,
+         "freed_bytes":$freed,"classes":[$rows],"still_low":${after < low},"due":$due}
+        """)
 }

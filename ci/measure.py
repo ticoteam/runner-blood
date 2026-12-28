@@ -33,7 +33,11 @@ def timed(phase, args, *, env=None, cwd=ROOT, sample="shared", data=None):
     record(sample=sample, phase=phase, seconds=elapsed, code=proc.returncode)
     if proc.returncode:
         # No raw child environment, arguments, machine paths or fixture contents.
+        import re
         print(f"Failed {phase} in {sample}")
+        for path, line in re.findall(r'File "([^"]+)", line (\d+)', proc.stderr.decode(errors="replace")):
+            if Path(path).name in {Path(arg).name for arg in args if str(arg).endswith(".py")}:
+                print(f"Failure location {Path(path).name} line {line}")
         sys.exit(1)
     return proc.stdout.decode()
 
@@ -60,7 +64,7 @@ def sample(state):
     result = step("unit", "blood", "test")
     record(sample=state, phase="test_report", counts=[x for x in result.splitlines() if x.startswith("ok listed=")])
     for case in ("storage", "lifecycle", "worktrees", "providers/replay", "providers/process", "integration",
-                 "catalog", "commands", "jobs", "maintenance", "services", "providers/fallback", "isolation", "accounts", "admission", "bridge", "providers/voice"):
+                 "catalog", "commands", "jobs", "maintenance", "services", "providers/fallback", "isolation", "accounts", "admission", "bridge", "providers/voice", "providers/skills"):
         path = f"tests/{case}.py"
         if (folder / path).exists():
             step(case, "python3", path, binary)

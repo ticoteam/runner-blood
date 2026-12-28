@@ -125,6 +125,8 @@ class Hub(ThreadingHTTPServer):
             # is before the start acknowledgement, all others after admission.
             self.active_reads.append((action, in_flight(self.root)))
             assert self.active_reads[-1][1] == 1
+        if action == "skills":
+            return 404, {}
         if action == "started":
             assert key == f"started:{aid}"
             self.starts[aid] = data["thread_id"]

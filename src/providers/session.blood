@@ -10,6 +10,8 @@ pub struct Session {
     pub model: str = "",
     pub effort: str = "",
     pub home: str = ".",
+    pub skills: str = "",
+    pub accepts_folders: bool = false,
     pub active: bool = false,
     pub warm: bool = false,
     pub compacting: bool = false,
@@ -44,6 +46,8 @@ pub struct Batch {
 }
 
 pub struct TurnState {
+    pub running_tools: Vec<str> = [],
+    pub bare_resume: bool = false,
     pub inputs: Vec<Steering> = [],
     pub resumed: bool = false,
     pub steered: bool = false,
@@ -206,10 +210,24 @@ priv fn rpc(mut s: Session, mut b: Batch, method: str, params: str) {
 }
 
 pub fn arguments(s: Session) -> Vec<str> {
-    if claude(s) { return claude_args(s) }
+    if claude(s) {
+        let args = claude_args(s)
+        if !s.skills.is_empty() {
+            args.push("--add-dir")
+            args.push(s.skills.clone())
+        }
+        return args
+    }
     if s.harness == "codex" { return ["app-server", "-c", "thread_unload_delay_secs=0"] }
     if s.harness == "antigravity" { return ["acp", "--gemini-dir", s.home.clone(), "--app-data-dir", "antigravity-cli"] }
-    if s.harness == "pi" { return pi_args(s) }
+    if s.harness == "pi" {
+        let args = pi_args(s)
+        if !s.skills.is_empty() {
+            args.push("--skill")
+            args.push("${s.skills}/.claude/skills")
+        }
+        return args
+    }
     []
 }
 

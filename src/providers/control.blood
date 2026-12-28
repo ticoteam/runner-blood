@@ -68,6 +68,7 @@ pub fn tick(mut s: Session, now_ms: u64) -> Batch {
         s.interrupted = false
         failure(mut s, mut b, problem, "")
     } else if s.deadline != 0 && now_ms >= s.deadline {
+        if s.harness == "antigravity" && s.stage == "session/prompt" && !s.interrupted && !s.state.running_tools.is_empty() { return b }
         if s.stage == "clear_queue" { pi_abort(mut s, mut b) }
         else {
             b.terminate = true
@@ -84,7 +85,6 @@ pub fn exited(mut s: Session, code: i64, stderr: str) -> Batch {
     if s.active {
         if claude(s) { claude_tokens(s, mut b) }
         let reason = "Process exited (exit code $code)"
-        if !stderr.trim().is_empty() { reason.push(": ${stderr.trim()}") }
         if !s.state.problem.is_empty() { reason = s.state.problem.clone() }
         failure(mut s, mut b, reason, ",\"exit_code\":$code,\"process_exit\":true")
     }

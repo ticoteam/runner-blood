@@ -91,7 +91,10 @@ def cleanup(root, run, fixture):
         os.utime(path, (when, when))
     entries.append(dict(name="../runner.sqlite"))
     fixture(total_bytes=100 * gib, free_bytes=20 * gib, scratch=entries)
-    assert run("clean")["cleanup"]["removed"] == 1
+    first = run("clean")["cleanup"]
+    assert first["removed"] == 1 and not first["still_low"]
+    assert first["classes"] == [dict(kind="tmp", count=1, bytes=first["freed_bytes"])]
+    assert first["free_after_bytes"] == first["free_before_bytes"] + first["freed_bytes"]
     assert (folder / "fixture-six.tmp").exists() and not (folder / "fixture-old.tmp").exists()
     fixture(free_bytes=gib)
     assert run("clean")["cleanup"]["removed"] == 1
@@ -99,7 +102,7 @@ def cleanup(root, run, fixture):
     for name in ["fresh", "busy", "held", "link"]:
         assert (folder / f"fixture-{name}.tmp").exists()
     assert (root / "runner.sqlite").is_file()
-    tasks = ["done", "open", "unlisted", "live", "person", "veto"]
+    tasks = ["done", "open", "unlisted", "live", "person", "veto", "reviewed", "locked"]
     links = [dict(path=f"tasks/{task}/repo", owner="bot:one", task_id=task,
                   task_status="doing" if task == "open" else "done",
                   state="removed" if task == "open" else "present")
@@ -107,6 +110,7 @@ def cleanup(root, run, fixture):
     links.append(dict(path="tasks/person/owned", owner="person"))
     links.append(dict(path="tasks/veto/retained", owner="bot:two",
                       task_status="closed", detail_json={"cleanup_gave_up": True}))
+    links.append(dict(path="tasks/locked/step", owner="bot:one", task_status="done", hub_step=True))
     files = []
     for task in tasks:
         path = folder / f"fixture-{task}.tmp"
@@ -115,10 +119,16 @@ def cleanup(root, run, fixture):
         os.utime(path, (when, when))
         files.append(dict(name=path.name, task_folder=task))
     live = [dict(bot="bot:one", lane="task:parent", task={"id": "live"})]
-    fixture(scratch=files, worktrees=links, live_turns=live)
-    assert run("clean")["cleanup"]["removed"] == 1
+    fixture(scratch=files, worktrees=links, live_turns=live,
+            arriving_turns=[dict(bot="bot:qa", lane="task:reviewed")])
+    task_report = run("clean")["cleanup"]
+    assert task_report["removed"] == 1 and task_report["still_low"]
+    assert task_report["classes"] == [dict(kind="finished_task_cache", count=1, bytes=task_report["freed_bytes"])]
     for task in tasks:
         assert (folder / f"fixture-{task}.tmp").exists() == (task != "done")
+    for free, due in [(50, False), (20, True), (20, False), (10, True), (10, False), (20, False)]:
+        fixture(free_bytes=free * gib)
+        assert run("all")["cleanup"]["due"] is due
 
 
 def publication(root, run, hub, db):

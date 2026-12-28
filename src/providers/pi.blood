@@ -167,7 +167,7 @@ priv fn pi_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
         "compaction_end" => {
             let result = value(m, "result")
             let error = field(m, "errorMessage")
-            s.compacted = result.is_object() || error.contains("Already compacted")
+            s.compacted = !flag(m, "aborted") && (result.is_object() || error.contains("Already compacted"))
             if s.compacting && field(m, "reason") == "manual" {
                 if s.compacted {
                     let tid = s.thread_id.clone()

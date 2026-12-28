@@ -8,11 +8,11 @@ priv fn folder_rank(link: std.json.Value, active: Vec<std.json.Value>) -> u64 {
     let id = string(link, "task_id")
     let bot = owner[4..owner.len()]
     for turn in active {
-        if string(turn, "bot") != owner && string(turn, "bot") != bot { continue }
         let lane = string(turn, "lane")
-        if lane == "main" || lane == "task:$id" || string(field(turn, "task"), "id") == id { return 4 }
+        if !id.is_empty() && (lane == "task:$id" || string(field(turn, "task"), "id") == id) { return 4 }
+        if lane == "main" && (string(turn, "bot") == owner || string(turn, "bot") == bot) { return 4 }
     }
-    if flag(link, "held") || flag(link, "busy") { return 4 }
+    if flag(link, "held") || flag(link, "busy") || flag(link, "hub_step") { return 4 }
     let detail = field(link, "detail_json")
     if detail is .Str(raw) { detail = json(raw) }
     let status = string(link, "task_status")
@@ -25,10 +25,11 @@ priv fn folder_rank(link: std.json.Value, active: Vec<std.json.Value>) -> u64 {
 priv fn folder_states(fixture: std.json.Value) -> Map<str,u64> {
     let ranks: Map<str,u64> = Map.new()
     let active = rows(field(fixture, "live_turns"))
+    let arriving = rows(field(fixture, "arriving_turns"))
     for link in rows(field(fixture, "worktrees")) {
         let parts = string(link, "path").split("/")
         if parts.len() < 3 || parts[0] != "tasks" || !session_slug(parts[1]) { continue }
-        let rank = folder_rank(link, active)
+        let rank = std.num.max<u64>(folder_rank(link, active), folder_rank(link, arriving))
         let old = ranks.get(parts[1]) ?? 0
         if rank > old { ranks.insert(parts[1].clone(), rank) }
     }
