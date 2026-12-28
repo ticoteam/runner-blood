@@ -34,11 +34,14 @@ def sweep(hub, answers, expected, *, fail_page=None, **fields):
     settings["synthetic"] = dict(low_sessions=spec)
     config.write_text(json.dumps(settings))
     pages = []
+    keys = set()
     names = sorted(expected)
     previous = hub.handle
 
     def handle(path, data, key):
-        assert path == "runners/me/session-tasks" and not key
+        assert path == "runners/me/session-tasks"
+        assert key and key not in keys
+        keys.add(key)
         start = 500 * len(pages)
         tasks = names[start:start + 500]
         assert data == {"sessions": [{"bot": "qa", "task": t} for t in tasks]} and tasks
@@ -55,9 +58,9 @@ def sweep(hub, answers, expected, *, fail_page=None, **fields):
                                 env=ENV, timeout=90, capture_output=True, check=True)
     finally:
         hub.handle = previous
-    assert not hub.errors
+    assert not hub.errors, len(hub.errors)
     report = json.loads(result.stdout)
-    assert report["batches"] == pages
+    assert report["batches"] == pages, (report["batches"], pages)
     return report
 
 
