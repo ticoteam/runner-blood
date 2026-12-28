@@ -1,0 +1,67 @@
+namespace runner.pace
+
+test "active stream count and latency both influence the window" {
+    let load = Load {}
+    assert load.window() == 50_000
+    load.turns = 10
+    assert load.window() == 500_000
+    load.observe(200_000)
+    assert load.window() == 800_000
+    load.observe(0)
+    assert load.window() == 600_000
+    load.turns = std.u64.MAX
+    assert load.window() == 1_000_000
+    load.observe(std.u64.MAX)
+    load.observe(std.u64.MAX)
+    assert load.window() == 1_000_000
+}
+
+test "a failed upload keeps its rows and urgent traffic respects retry" {
+    let q = Queue {}
+    let load = Load { turns: 30 }
+    assert !q.due(load, 0)
+    q.push(1, "status", 2, 1)
+    assert q.due(load, 1)
+    q.sent(1, 10)
+    q.push(2, "tokens", 10, 12)
+    assert !q.due(load, 12)
+    q.push(3, "delta", 1, 13)
+    assert q.due(load, 13)
+    q.failed(14)
+    q.push(4, "tool", 5, 15)
+    assert !q.due(load, 1_000_013)
+    assert q.due(load, 1_000_014)
+    q.sent(3, 1_000_015)
+    assert q.shown && q.pending.len() == 1 && q.due(load, 1_000_015)
+    q.sent(4, 1_000_016)
+    assert q.active(2_000_015) && !q.active(2_000_016)
+}
+
+test "delta thresholds cover an old in-flight row, byte budget and full batch" {
+    let load = Load { turns: 20 }
+    let q = Queue {}
+    q.push(1, "delta", 1, 0)
+    q.push(2, "delta", 1, 20)
+    q.sent(1, 900_000)
+    assert !q.due(load, 1_000_019)
+    assert q.due(load, 1_000_020)
+    q.sent(2, 1_000_030)
+    q.push(3, "delta", 65_535, 1_000_031)
+    assert !q.due(load, 1_000_031)
+    q.push(4, "tokens", 1, 1_000_032)
+    assert q.due(load, 1_000_032)
+    q.sent(4, 1_000_040)
+    for i in 5..104 { q.push(i.to_i64(), "delta", 1, 1_000_041) }
+    assert !q.due(load, 1_000_041)
+    q.push(104, "delta", 1, 1_000_042)
+    assert q.due(load, 1_000_042)
+}
+
+test "two thousand deltas, four tool pairs, final message and usage" {
+    let steps = workload()
+    assert steps.len() == 2012
+    assert steps[1].row.payload.contains("00000")
+    assert steps[401].row.kind == "tool"
+    assert steps[2008].row.payload.contains("01999")
+    assert steps[2011].at == 20_090_000
+}

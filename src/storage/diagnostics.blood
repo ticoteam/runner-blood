@@ -1,0 +1,71 @@
+namespace runner.storage
+
+pub struct Tail {
+    pub aid: str
+    pub text: str
+    pub revision: i64
+}
+
+pub struct Failure {
+    pub aid: str
+    pub item: str
+    pub detail: str
+}
+
+pub fn Db.stderr(db: Db, aid: str, tail: str) needs { SQLite } fails { Error } {
+    exec(db, "DELETE FROM attempt_stderr WHERE updated < datetime('now','-7 days')", [])?
+    exec(db, """
+        INSERT INTO attempt_stderr(attempt_id,tail) VALUES(?,?)
+        ON CONFLICT(attempt_id) DO UPDATE SET revision=revision+1,tail=excluded.tail,
+          updated=CURRENT_TIMESTAMP WHERE excluded.tail<>tail
+        """, [aid.clone(), tail.clone()])?
+}
+
+pub fn Db.pending_stderr(db: Db, aid: Option<str>) -> Vec<Tail> needs { SQLite } fails { Error } {
+    let rows = query(db, "SELECT attempt_id,tail,revision FROM attempt_stderr WHERE revision>uploaded AND (?1='' OR attempt_id=?1) ORDER BY updated,attempt_id LIMIT 100", [aid.clone() ?? ""])?
+    let result: Vec<Tail> = []
+    for row in rows {
+        result.push(Tail { aid: row[0].clone(), text: row[1].clone(), revision: number(row[2])? })
+    }
+    result
+}
+
+pub fn Db.stderr_sent(db: Db, aid: str, revision: i64) needs { SQLite } fails { Error } {
+    exec(db, "UPDATE attempt_stderr SET uploaded=max(uploaded,min(revision,CAST(? AS INTEGER))) WHERE attempt_id=?", ["$revision", aid.clone()])?
+}
+
+pub fn Db.failed_tool(db: Db, aid: str, detail: str) needs { SQLite } fails { Error } {
+    let value = std.json.Value.parse(detail) catch { _ => fail Error.Invalid }
+    let entry = value.get("item_id") ?? .Null
+    let .Str(item) = entry else { fail Error.Invalid }
+    exec(db, "BEGIN IMMEDIATE", [])?
+    errdefer rollback(db)
+    exec(db, "DELETE FROM attempt_failed_tools WHERE updated < datetime('now','-7 days')", [])?
+    exec(db, """
+        INSERT INTO attempt_failed_tools(attempt_id,item_id,detail) VALUES(?,?,?)
+        ON CONFLICT(attempt_id,item_id) DO UPDATE SET detail=excluded.detail,uploaded=0,updated=CURRENT_TIMESTAMP
+        """, [aid.clone(), item.clone(), detail.clone()])?
+    exec(db, """
+        DELETE FROM attempt_failed_tools WHERE rowid IN
+          (SELECT rowid FROM attempt_failed_tools WHERE attempt_id=? ORDER BY rowid DESC LIMIT -1 OFFSET 20)
+        """, [aid.clone()])?
+    exec(db, "COMMIT", [])?
+}
+
+pub fn Db.pending_failed_tools(db: Db, aid: Option<str>) -> Vec<Failure> needs { SQLite } fails { Error } {
+    let rows = query(db, "SELECT attempt_id,item_id,detail FROM attempt_failed_tools WHERE uploaded=0 AND (?1='' OR attempt_id=?1) ORDER BY attempt_id,rowid LIMIT 200", [aid.clone() ?? ""])?
+    let result: Vec<Failure> = []
+    for row in rows {
+        result.push(Failure { aid: row[0].clone(), item: row[1].clone(), detail: row[2].clone() })
+    }
+    result
+}
+
+pub fn Db.failed_tools_sent(db: Db, aid: str, items: [str]) needs { SQLite } fails { Error } {
+    exec(db, "BEGIN IMMEDIATE", [])?
+    errdefer rollback(db)
+    for item in items {
+        exec(db, "UPDATE attempt_failed_tools SET uploaded=1 WHERE attempt_id=? AND item_id=?", [aid.clone(), item.clone()])?
+    }
+    exec(db, "COMMIT", [])?
+}

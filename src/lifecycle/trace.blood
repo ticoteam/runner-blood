@@ -1,0 +1,178 @@
+namespace runner.lifecycle
+
+// The schedules choose only inputs and observation points. Outcomes and IDs
+// come from the keeper, lease, follower and simulated process table.
+priv fn record(mut trace: str, action: str, state: str) {
+    if action.is_empty() {
+        trace.push("{\"state\":$state}\n")
+    } else {
+        trace.push("{\"action\":\"$action\",\"state\":$state}\n")
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct HostState {
+    pc1: str
+    turn1: str
+    lost: bool
+    parked: str = "none"
+    parked_by: str = "none"
+    a2: str = "idle"
+    killed: Vec<str> = []
+    foreign_evicted: bool = false
+}
+
+priv struct Lane {
+    keeper: Keeper = Keeper {}
+    first: Host
+    second: Host
+    owner: Lease
+    trace: str = ""
+}
+
+priv fn observe_host(mut lane: Lane, action: str) {
+    let state = HostState {
+        pc1: lane.first.phase.clone(),
+        turn1: lane.first.turn.clone(),
+        lost: lane.owner.lost,
+    }
+    for entry in lane.keeper.kept {
+        let id = entry.id
+        state.parked = "s$id"
+        state.parked_by = entry.attempt.clone()
+    }
+    for id in lane.keeper.stops {
+        state.killed.push("s$id")
+    }
+    let id = lane.second.id
+    if id != 0 {
+        state.a2 = if lane.second.phase == "done" { "released" } else { "s$id" }
+        state.foreign_evicted = lane.second.stamp != 0 && state.parked_by != "a2"
+    }
+    record(mut lane.trace, action, std.json.encode(state))
+}
+
+priv fn next_attempt(mut lane: Lane) {
+    lane.second = acquire(mut lane.keeper, "thread", "a2", "codex", 20000, true)
+    let action = if lane.second.reused { "Take2" } else { "Fresh2" }
+    observe_host(mut lane, action)
+    complete_turn(mut lane.second)
+    let phase = release(mut lane.keeper, mut lane.second, false, 21000, true, false)
+    if phase != "releasing" { return }
+    finish_release(mut lane.keeper, mut lane.second, false)
+    observe_host(mut lane, "Park2")
+}
+
+priv fn host_trace(name: str) -> str {
+    let k = Keeper {}
+    let first = acquire(mut k, "thread", "a1", "codex", 0, true)
+    let lane = Lane {
+        keeper: k,
+        first,
+        second: Host { id: 0, thread: "", attempt: "", inputs: "" },
+        owner: lease(0, 60000),
+    }
+    let interrupted = name == "interrupt-ends" || name == "interrupt-timeout"
+    if !interrupted && name != "turn-running" { complete_turn(mut lane.first) }
+    observe_host(mut lane, "")
+    let now: u64 = 0
+    if name == "lost-before-release" {
+        renew(mut lane.owner, now, 0, "lost", "")
+        observe_host(mut lane, "Lose")
+    }
+    if interrupted {
+        interrupt(mut lane.owner, "stop")
+        acknowledge_interrupt(mut lane.first)
+        observe_host(mut lane, "Interrupt1")
+        let waiting = release(mut lane.keeper, mut lane.first, lane.owner.lost, now, true, false)
+        if waiting != "waiting" { return "interrupt wait failed" }
+        if name == "interrupt-ends" {
+            now = 500
+            complete_turn(mut lane.first)
+        } else {
+            now = 15000
+        }
+    }
+    let phase = release(mut lane.keeper, mut lane.first, lane.owner.lost, now, true, false)
+    let action = if lane.first.turn == "running" { "Refuse1" } else if lane.first.turn == "interrupted" { "GiveUp1" } else { "Park1" }
+    observe_host(mut lane, action)
+    if name == "lost-after-park" || name == "lost-kept" {
+        renew(mut lane.owner, now, 0, "lost", "")
+        observe_host(mut lane, "LoseKept")
+    }
+    if name == "lost-after-park" { next_attempt(mut lane) }
+    finish_release(mut lane.keeper, mut lane.first, lane.owner.lost)
+    observe_host(mut lane, if phase == "stopping" { "Stop1" } else { "ReleaseIf" })
+    if name != "lost-after-park" { next_attempt(mut lane) }
+    lane.trace
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct UpdateState {
+    pending: bool
+    running: bool
+    state: str
+    decides: u64
+    dpc: str
+    bpc: str
+    launches: u64
+    updater_alive: bool
+    claimed_while_updating: bool
+}
+
+priv fn observe_update(mut trace: str, action: str, f: Follower, u: Updater) {
+    let state = UpdateState {
+        pending: f.pending, running: f.running, state: f.state.clone(), decides: f.polls,
+        dpc: if f.polling { "awaiting" } else { "idle" },
+        bpc: if f.deferring { "deferring" } else { "idle" },
+        launches: u.launches, updater_alive: alive(u),
+        claimed_while_updating: f.claimed_while_updating,
+    }
+    record(mut trace, action, std.json.encode(state))
+}
+
+priv fn update_trace(name: str) -> str {
+    let f = Follower { installed: "0.3.46" }
+    let u = Updater { target: "v0.3.46" }
+    let steps = "idle poll reply idle idle poll reply idle"
+    if name == "decide-race" { steps = "poll reply poll idle reply idle poll reply idle" }
+    if name == "drain" {
+        u.kind = "linux"
+        steps = "poll reply active deferred idle"
+    }
+    let trace = ""
+    observe_update(mut trace, "", f, u)
+    let now: u64 = 0
+    for op in steps.split(" ") {
+        let action = ""
+        if op == "poll" {
+            if !poll_start(mut f, u, "0.3.47", now) { return "poll already running" }
+            action = "DecideStart"
+        } else if op == "reply" {
+            if !poll_end(mut f, now) { return "unexpected reply" }
+            action = "DecideEnd"
+        } else if op == "active" {
+            now = 1801000
+            if check_claim(mut f, mut u, true, now) != "deferring" { return "drain did not start" }
+            action = "DrainStart"
+        } else if op == "deferred" {
+            if drain_end(mut f, now) != "claim" { return "claims stayed closed" }
+            action = "DrainEnd"
+        } else {
+            let verdict = check_claim(mut f, mut u, false, now)
+            if verdict == "invalid" { return "claim check failed" }
+            action = "IdleCheck"
+        }
+        observe_update(mut trace, action, f, u)
+    }
+    trace
+}
+
+priv fn schedule(name: str) -> str {
+    if name == "normal" || name == "decide-race" || name == "drain" { return update_trace(name) }
+    let names: Vec<str> = ["handoff", "lost-before-release", "lost-kept", "lost-after-park", "turn-running", "interrupt-ends", "interrupt-timeout"]
+    if names.contains(name) { return host_trace(name) }
+    "{\"error\":\"unknown schedule\"}\n"
+}

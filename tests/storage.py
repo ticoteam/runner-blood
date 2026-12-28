@@ -1,0 +1,80 @@
+"""Python SQLite interchange, unacknowledged restart and bounded retention."""
+import json
+from pathlib import Path
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+
+
+def run():
+    binary = Path(sys.argv[1]).resolve()
+    with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as scratch:
+        root = Path(scratch)
+        (root / ".synthetic").touch()
+        path = root / "runner.sqlite"
+        db = sqlite3.connect(path)
+        db.executescript("""
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE attempts(id TEXT PRIMARY KEY,payload TEXT NOT NULL,
+                phase TEXT NOT NULL,completion TEXT,ack INTEGER NOT NULL DEFAULT 0);
+            CREATE INDEX attempts_unfinished ON attempts(1)
+                WHERE phase NOT IN ('synced','historical');
+            CREATE TABLE session_sizes(thread TEXT PRIMARY KEY,turns INTEGER NOT NULL,last_input INTEGER NOT NULL);
+            INSERT INTO session_sizes VALUES('old-thread',90,24000);
+            INSERT INTO attempts VALUES('keeper','{}','historical',NULL,0);
+        """)
+        db.executemany("INSERT INTO attempts VALUES(?,'{}','synced',NULL,0)",
+                       [(f"old-{n}",) for n in range(230)])
+        db.commit()
+        db.close()
+
+        def invoke():
+            proc = subprocess.run([binary, "storage-fixture"], cwd=root, check=True,
+                                  stdout=subprocess.PIPE, timeout=30)
+            return json.loads(proc.stdout)
+
+        original = invoke()
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        db = sqlite3.connect(path)
+        assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert db.execute("SELECT ack FROM attempts WHERE id='synthetic'").fetchone() == (0,)
+        assert len(original["events"]) == 100
+        # Keep the Python reader open across recovery and verify a refreshed snapshot.
+        resumed = invoke()
+        assert resumed["key"] == "events:synthetic:1:100"
+        assert resumed["replay"] == original
+        received = {}
+        for part in [original, resumed["replay"], resumed["tail"]]:
+            for event in part["events"]:
+                seq = event["seq"]
+                if seq in received:
+                    assert received[seq] == event
+                else:
+                    assert seq == len(received) + 1
+                    received[seq] = event
+        assert list(received.values()) == [
+            {"seq": i + 1, "kind": "delta", "payload": {"text": i}} for i in range(150)
+        ]
+        assert invoke() == {"events": []}
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert db.execute("SELECT * FROM session_sizes").fetchall() == [("old-thread", 90, 24000)]
+        assert db.execute("SELECT * FROM sessions").fetchall() == [("sample", "main", "claude", "thread-a")]
+        assert db.execute("SELECT * FROM inputs").fetchall() == [("synthetic", "request", "accepted")]
+        payload, phase, completion, ack = db.execute(
+            "SELECT payload,phase,completion,ack FROM attempts WHERE id='synthetic'"
+        ).fetchone()
+        assert json.loads(payload) == {"id": "synthetic", "bot": "sample"}
+        assert (phase, ack) == ("synced", 150)
+        assert json.loads(completion) == dict(last_seq=150, outcome="interrupted",
+                                              text="Runner restarted during execution")
+        assert db.execute("SELECT count(*) FROM attempts WHERE id LIKE 'old-%'").fetchone() == (227,)
+        assert db.execute("SELECT phase FROM attempts WHERE id='keeper'").fetchone() == ("historical",)
+        assert db.execute("SELECT count(*) FROM sqlite_master WHERE type='table'").fetchone() == (14,)
+        assert db.execute("PRAGMA index_xinfo(attempts_unfinished)").fetchone()[1] == -2
+        db.close()
+
+
+if __name__ == "__main__":
+    run()

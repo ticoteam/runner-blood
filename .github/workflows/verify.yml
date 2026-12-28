@@ -18,8 +18,17 @@ jobs:
       - name: Check
         run: blood check
       - name: Debug build
+        id: build
         run: blood build --dev runner.main -o "$RUNNER_TEMP/runner"
       - name: Unit tests
         run: blood test
       - name: Identify binary
         run: env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$RUNNER_TEMP/runner" --version
+      - name: SQLite compatibility
+        run: python3 tests/storage.py "$RUNNER_TEMP/runner"
+      - name: EveryState models, traces and broken controls
+        if: '!cancelled() && steps.build.outcome == ''success'''
+        run: python3 verification/check.py "$RUNNER_TEMP/runner"
+      - name: Lifecycle scenarios
+        if: '!cancelled() && steps.build.outcome == ''success'''
+        run: python3 tests/lifecycle.py "$RUNNER_TEMP/runner"

@@ -1,0 +1,102 @@
+namespace runner.storage
+
+pub struct Row {
+    pub kind: str
+    pub payload: str
+}
+
+pub struct Event {
+    pub seq: i64
+    pub kind: str
+    pub payload: str
+}
+
+pub struct Batch {
+    pub rows: Vec<Event>
+    pub key: str
+    pub body: str
+    pub last: i64
+}
+
+pub fn Db.snapshot(db: Db, aid: str) -> i64 needs { SQLite } fails { Error } {
+    let .Some(s) = scalar(db, "SELECT coalesce(max(seq),0) FROM events WHERE attempt_id=?", [aid.clone()])? else { fail Error.Missing }
+    number(s)?
+}
+
+// A writer reserves the next contiguous range before reading its base.
+// The caller observes the new high-water mark only after COMMIT succeeds.
+pub fn Db.append_batch(db: Db, aid: str, rows: [Row]) -> i64 needs { SQLite } fails { Error } {
+    if rows.len() == 0 { return db.snapshot(aid)? }
+    exec(db, "BEGIN IMMEDIATE", [])?
+    errdefer rollback(db)
+    let seq = db.snapshot(aid)?
+    if seq < 0 || std.i64.MAX - seq < rows.len().to_i64() { fail Error.Invalid }
+    for row in rows {
+        if (try std.json.Value.parse(row.payload)) is .Err(_) { fail Error.Invalid }
+        seq += 1
+        exec(db, "INSERT INTO events VALUES(?,?,?,?)", [aid.clone(), "$seq", row.kind.clone(), row.payload.clone()])?
+    }
+    exec(db, "COMMIT", [])?
+    seq
+}
+
+pub fn Db.append(db: Db, aid: str, kind: str, payload: str) -> i64 needs { SQLite } fails { Error } {
+    db.append_batch(aid, [Row { kind: kind.clone(), payload: payload.clone() }])?
+}
+
+pub fn Db.pending_after(db: Db, aid: str, acked: i64) -> Vec<Event> needs { SQLite } fails { Error } {
+    let rows = read_events(db, """
+        SELECT e.seq,e.kind,e.payload FROM events e JOIN attempts a ON a.id=e.attempt_id
+        WHERE e.attempt_id=? AND e.seq>max(a.ack,CAST(? AS INTEGER))
+        ORDER BY e.seq LIMIT 100
+        """, [aid.clone(), "$acked"])?
+    let result: Vec<Event> = []
+    for row in rows {
+        let payload = if (try std.json.Value.parse(row[2])) is .Ok(_) { row[2].clone() } else { "null" }
+        result.push(Event { seq: number(row[0])?, kind: row[1].clone(), payload })
+    }
+    result
+}
+
+pub fn Db.pending(db: Db, aid: str) -> Vec<Event> needs { SQLite } fails { Error } {
+    db.pending_after(aid, 0)?
+}
+
+pub fn Db.ack(db: Db, aid: str, seq: i64) needs { SQLite } fails { Error } {
+    if seq < 0 || seq > db.snapshot(aid)? { fail Error.Invalid }
+    exec(db, "UPDATE attempts SET ack=max(ack,CAST(? AS INTEGER)) WHERE id=?", ["$seq", aid.clone()])?
+}
+
+pub fn Db.batch_limit(db: Db, aid: str, through: i64, cap: u64, strip_planned_drain: bool) -> Batch needs { SQLite } fails { Error } {
+    if cap == 0 { fail Error.Invalid }
+    let available = db.pending(aid)?
+    let rows: Vec<Event> = []
+    let body = "{\"events\":["
+    let last: i64 = 0
+    for row in available {
+        if row.seq > through || rows.len() == cap { break }
+        let kind = std.json.encode(row.kind)
+        let payload = if strip_planned_drain { without(row.payload, "planned_drain")? } else { row.payload.clone() }
+        let seq = row.seq
+        let wire = "{\"seq\":$seq,\"kind\":$kind,\"payload\":$payload}"
+        if !rows.is_empty() {
+            if body.len() + wire.len() + 3 > 1_800_000 { break }
+            body.push(",")
+        }
+        body.push(wire)
+        last = seq
+        rows.push(Event { seq, kind: row.kind.clone(), payload })
+    }
+    body.push("]}")
+    let key = if rows.is_empty() {
+        ""
+    } else {
+        let first = rows[0].seq
+        "events:$aid:$first:$last"
+    }
+    Batch { rows, key, body, last }
+}
+
+pub fn Db.batch(db: Db, aid: str, through: i64) -> Batch needs { SQLite } fails { Error } {
+    db.batch_limit(aid, through, 100, false)?
+}

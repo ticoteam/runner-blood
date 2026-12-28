@@ -1,0 +1,93 @@
+namespace runner.lifecycle
+
+// All clock arguments use monotonic milliseconds. A late reply never adds
+// transport time to its lease. The caller owns scheduling and the hub client.
+priv fn later(now: u64, delay: u64) -> u64 {
+    if delay > std.u64.MAX - now { std.u64.MAX } else { now + delay }
+}
+
+priv fn elapsed(now: u64, since: u64) -> u64 {
+    if now > since { now - since } else { 0 }
+}
+
+@derive(std.Json)
+pub struct Lease {
+    pub lost: bool = false
+    pub stopped: bool = false
+    pub reason: str = ""
+    pub deadline_ms: u64
+    pub renew_ms: u64
+    pub done: bool = false
+}
+
+pub fn lease(now_ms: u64, duration_ms: u64) -> Lease {
+    Lease {
+        deadline_ms: later(now_ms, elapsed(duration_ms, 15000)),
+        renew_ms: later(now_ms, 10000),
+    }
+}
+
+pub fn interrupt(mut l: Lease, reason: str) {
+    if l.done || l.lost { return }
+    l.stopped = true
+    if !reason.is_empty() { l.reason = reason.clone() }
+}
+
+pub fn renew(mut l: Lease, sent_ms: u64, duration_ms: u64, result: str, reason: str) {
+    if l.done || l.lost { return }
+    l.renew_ms = later(sent_ms, 10000)
+    if result == "retry" { return }
+    if result != "ok" && result != "stop" {
+        l.lost = true
+        return
+    }
+    l.deadline_ms = later(sent_ms, elapsed(duration_ms, 10000))
+    if result == "stop" { interrupt(mut l, reason) }
+}
+
+pub fn tick(mut l: Lease, now_ms: u64) -> str {
+    if l.done { return "done" }
+    if now_ms >= l.deadline_ms { l.lost = true }
+    if l.lost { return "lost" }
+    if l.stopped { return "interrupt" }
+    if now_ms >= l.renew_ms {
+        l.renew_ms = later(now_ms, 10000)
+        return "renew"
+    }
+    "continue"
+}
+
+test "lease schedules independently of uploads and counts roundtrip against deadline" {
+    let l = lease(1000, 60000)
+    assert l.deadline_ms == 46000
+    assert tick(mut l, 10999) == "continue"
+    assert tick(mut l, 11000) == "renew"
+    renew(mut l, 11000, 90000, "ok", "")
+    assert l.deadline_ms == 91000
+    renew(mut l, 21000, 0, "retry", "")
+    assert !l.lost && l.deadline_ms == 91000
+    assert tick(mut l, 91000) == "lost"
+    renew(mut l, 92000, 60000, "ok", "")
+    assert l.lost
+}
+
+test "stop reason survives repeated stop and definite refusal ends renewals" {
+    let l = lease(0, 60000)
+    renew(mut l, 10000, 60000, "stop", "quarantined")
+    interrupt(mut l, "")
+    assert l.reason == "quarantined" && !l.lost
+    assert tick(mut l, 10001) == "interrupt"
+    let refused = lease(0, 60000)
+    renew(mut refused, 10000, 60000, "lost", "")
+    assert tick(mut refused, 10001) == "lost"
+    assert !refused.stopped
+    refused.done = true
+    assert tick(mut refused, 20000) == "done"
+}
+
+test "short leases and very large durations saturate" {
+    let short = lease(0, 500)
+    assert tick(mut short, 0) == "lost"
+    let long = lease(20000, std.u64.MAX)
+    assert long.deadline_ms == std.u64.MAX
+}

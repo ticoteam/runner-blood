@@ -22,3 +22,30 @@ code is linked into this binary.
 
 All unreported outcomes and usage breakdowns remain unknown. Full parity,
 timing and resource measurements are pending. The baseline is not frozen.
+
+## 11:19 UTC · First native build
+
+[First attempt](https://github.com/ticoteam/runner-blood/actions/runs/52283918030)
+failed because I assumed a Stdio.println method. The diagnostic named write_out and
+warned it adds no newline. I added an explicit newline and propagated write failures.
+[Retry](https://github.com/ticoteam/runner-blood/actions/runs/52283996568)
+built the debug executable at 11:19:30 and passed 2 wire tests by 11:19:34.
+The turnaround was about a minute, including edits and queue time. Compiler
+bootstrap took 7 seconds by workflow timestamps. These are development timings.
+
+## 11:22 UTC · Integration decisions
+
+The storage agent identified an expression-index write limitation in bsqlite.
+We chose system SQLite and a C slice binding to retain the original partial
+index and WAL compatibility. Tests now cover a Python-created index and
+cross-process recovery. The lifecycle agent supplied independent state machines
+and an EveryState harness verifying the pinned model blobs. The provider agent
+is separating protocol state from child I/O. I added POSIX pipe and libcurl
+bindings for isolated child process groups and loopback requests. C adapter
+costs belong in end-to-end measurements. Current HTTP calls are synchronous,
+so delayed responses can hold up concurrent leases. Address this before
+claiming liveness. No baseline freeze or full parity yet.
+
+The goal meter read 333,261 tokens at 312 seconds. Per-agent accounting,
+cache split, exact cost and cumulative model time remain unknown at this point.
+The coordinator is measuring the original Rust baseline separately.

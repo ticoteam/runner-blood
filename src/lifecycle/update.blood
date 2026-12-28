@@ -1,0 +1,248 @@
+namespace runner.lifecycle
+
+priv struct Version {
+    parts: Vec<u64> = []
+    pre: Vec<str> = []
+}
+
+priv fn decimal(text: str) -> Option<u64> {
+    let n = std.num.parse_u64(text) catch { _ => return .None }
+    .Some(n)
+}
+
+priv fn version(value: str) -> Option<Version> {
+    let text = value.trim()
+    let start: u64 = 0
+    while start < text.len() && text.byte(start) == 'v' { start += 1 }
+    let end = text.find("-") ?? text.len()
+    let fields = text[start..end].split(".")
+    if fields.len() != 3 { return .None }
+    let v = Version {}
+    for f in fields {
+        if f.is_empty() { return .None }
+        for c in f.chars() {
+            if c < '0' || c > '9' { return .None }
+        }
+        let n = decimal(f)?
+        v.parts.push(n)
+    }
+    if end < text.len() {
+        let suffix = text[end + 1..text.len()]
+        if suffix.is_empty() { return .None }
+        for c in suffix.chars() {
+            if c >= '0' && c <= '9' { continue }
+            if c >= 'a' && c <= 'z' { continue }
+            if c >= 'A' && c <= 'Z' { continue }
+            if c != '.' && c != '-' { return .None }
+        }
+        v.pre = suffix.split(".")
+    }
+    .Some(v)
+}
+
+pub fn behind(have: str, want: str) -> bool {
+    let .Some(b) = version(want) else { return false }
+    let .Some(a) = version(have) else { return true }
+    for i in 0..3 {
+        if a.parts[i] != b.parts[i] { return a.parts[i] < b.parts[i] }
+    }
+    if a.pre.is_empty() { return false }
+    if b.pre.is_empty() { return true }
+    for i in 0..std.num.min(a.pre.len(), b.pre.len()) {
+        if a.pre[i] == b.pre[i] { continue }
+        let left = decimal(a.pre[i])
+        let right = decimal(b.pre[i])
+        if left is .Some(x) {
+            if right is .Some(y) {
+                if x == y { continue }
+                return x < y
+            }
+            return true
+        }
+        if right.is_some() { return false }
+        return a.pre[i] < b.pre[i]
+    }
+    a.pre.len() < b.pre.len()
+}
+
+// Only the simulated updater can be addressed. GET /status observes its
+// state, POST /update changes it. A reply may wait across other transitions.
+@derive(std.Json)
+pub struct Updater {
+    pub kind: str = "docker"
+    pub status: str = "healthy"
+    pub target: str = ""
+    pub launches: u64 = 0
+    pub response: u64 = 200
+    pub supervised: bool = true
+    pub available: bool = true
+    pub pinned: bool = false
+    pub held: bool = false
+    pub fixed: bool = false
+    pub status_ms: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Follower {
+    pub installed: str = ""
+    pub target: str = ""
+    pub state: str = "idle"
+    pub pending: bool = false
+    pub running: bool = false
+    pub pending_since: u64 = 0
+    pub epoch: u64 = 0
+    pub polling: bool = false
+    pub observed_epoch: u64 = 0
+    pub verdict: str = ""
+    pub requested: str = ""
+    pub polls: u64 = 0
+    pub deferring: bool = false
+    pub drain_target: str = ""
+    pub retry_ms: u64 = 0
+    pub delays: u64 = 0
+    pub repeats: u64 = 0
+    pub cause: u64 = 0
+    pub first_failure: u64 = 0
+    pub runner_drain: bool = true
+    pub planned_drain: bool = false
+    pub timeout_ms: u64 = 1800000
+    pub main_busy: bool = false
+    pub restart_due: bool = false
+    pub active: bool = false
+    pub claimed_while_updating: bool = false
+}
+
+priv fn alive(u: Updater) -> bool {
+    u.status == "pulling" || u.status == "restarting" || u.status == "running"
+}
+
+priv fn observe(f: Follower, u: Updater, desired: str, now: u64) -> str {
+    if alive(u) || u.held { return "updating" }
+    if !behind(f.installed, desired) { return "idle" }
+    if u.pinned { return "pinned" }
+    if u.kind != "docker" && !u.supervised { return "blocked" }
+    if !u.available { return "blocked" }
+    if u.status == "unreachable" { return "failed" }
+    if f.target == desired && now < f.retry_ms && !u.fixed { return f.state.clone() }
+    if u.target != desired && u.target != "v$desired" { return "waiting" }
+    let age = elapsed(now, u.status_ms)
+    if u.kind == "docker" && u.status == "healthy" { return "failed" }
+    if u.status == "updating" {
+        if age < 900000 { return "updating" }
+        return "failed"
+    }
+    if u.status == "blocked" && !f.active && age >= 600000 { return "waiting" }
+    if u.status == "failed" || u.status == "rolled_back" || u.status == "blocked" {
+        if !u.fixed && (u.kind == "docker" || age < 21600000) { return u.status.clone() }
+    }
+    "waiting"
+}
+
+pub fn poll_start(mut f: Follower, u: Updater, desired: str, now_ms: u64) -> bool {
+    if f.polling { return false }
+    f.polling = true
+    f.polls += 1
+    f.observed_epoch = f.epoch
+    f.requested = desired.clone()
+    f.verdict = observe(f, u, desired, now_ms)
+    true
+}
+
+pub fn poll_end(mut f: Follower, now_ms: u64) -> bool {
+    if !f.polling { return false }
+    f.polling = false
+    if f.observed_epoch != f.epoch {
+        // A stale observation can close claims for a newly noticed restart.
+        // It cannot reopen them or reinstall a pending launch.
+        if f.verdict == "updating" {
+            f.running = true
+            f.pending = false
+            f.state = "updating"
+        }
+        return true
+    }
+    if f.target != f.requested {
+        f.delays = 0
+        f.repeats = 0
+        f.retry_ms = 0
+    }
+    if f.verdict == "waiting" && !f.pending { f.pending_since = now_ms }
+    f.target = f.requested.clone()
+    f.state = f.verdict.clone()
+    f.pending = f.state == "waiting"
+    f.running = f.state == "updating"
+    if !f.pending { f.pending_since = 0 }
+    true
+}
+
+priv fn postpone(mut f: Follower, now: u64, cause: u64, transient: bool) {
+    let delays: Vec<u64> = [120000, 300000, 900000, 1800000, 3600000]
+    f.delays = std.num.min(f.delays + 1, delays.len())
+    f.retry_ms = later(now, delays[f.delays - 1])
+    if f.repeats == 0 || transient { f.first_failure = now }
+    if f.cause != cause || transient { f.repeats = 0 }
+    if !transient { f.repeats += 1 }
+    f.cause = cause
+    f.pending = false
+    f.pending_since = 0
+    f.running = false
+    f.state = if f.repeats >= 3 || elapsed(now, f.first_failure) >= 7200000 { "blocked" } else { "deferred" }
+    f.epoch += 1
+}
+
+pub fn draining(f: Follower) -> bool {
+    f.pending || f.running || f.restart_due
+}
+
+pub fn check_claim(mut f: Follower, mut u: Updater, active: bool, now_ms: u64) -> str {
+    f.active = active
+    if f.deferring || f.running || (f.restart_due && f.runner_drain) { return "blocked" }
+    if !f.pending {
+        if alive(u) { f.claimed_while_updating = true }
+        return "claim"
+    }
+    if active {
+        let age = elapsed(now_ms, f.pending_since)
+        let limit = if f.runner_drain { f.timeout_ms } else { std.num.max(f.timeout_ms, 1800000) }
+        if u.kind != "docker" && !f.planned_drain && f.timeout_ms > 0 && age >= limit {
+            f.deferring = true
+            f.drain_target = f.target.clone()
+            return "deferring"
+        }
+        if f.runner_drain || age >= 1200000 { return "blocked" }
+        return "claim"
+    }
+    if f.main_busy { return "blocked" }
+    f.pending = false
+    f.pending_since = 0
+    f.running = true
+    f.state = "updating"
+    f.epoch += 1
+    u.launches += 1
+    u.target = f.target.clone()
+    u.status_ms = now_ms
+    if (u.response >= 200 && u.response < 300) || (u.kind == "docker" && u.response == 409) {
+        u.status = "restarting"
+        u.held = u.kind == "docker"
+        return "launch"
+    }
+    if u.kind == "docker" {
+        f.running = false
+        f.state = "failed"
+        f.retry_ms = later(now_ms, 21600000)
+    } else {
+        postpone(mut f, now_ms, u.response, false)
+    }
+    u.status = "unstarted"
+    "claim"
+}
+
+pub fn drain_end(mut f: Follower, now_ms: u64) -> str {
+    if !f.deferring { return "invalid" }
+    f.deferring = false
+    if f.running || !f.pending || f.target != f.drain_target {
+        return if draining(f) { "blocked" } else { "claim" }
+    }
+    postpone(mut f, now_ms, 0, true)
+    "claim"
+}

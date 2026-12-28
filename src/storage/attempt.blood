@@ -1,0 +1,119 @@
+namespace runner.storage
+
+pub struct Attempt {
+    pub id: str
+    pub payload: str
+    pub phase: str
+    pub completion: Option<str>
+}
+
+pub fn Attempt.start_confirmed(attempt: Attempt) -> bool { attempt.phase != "claimed" }
+
+// Consume every occurrence of the decoded key, including escaped names.
+priv fn without(json: str, name: str) -> str fails { Error } {
+    let value = std.json.Value.parse(json) catch { _ => fail Error.Invalid }
+    let .Object { keys, values } = value else { return json.clone() }
+    let result = "{"
+    for i in 0..keys.len() {
+        if keys[i] == name { continue }
+        if result.len() > 1 { result.push(",") }
+        result.push(std.json.encode(keys[i]))
+        result.push(":")
+        result.push(values[i].encode())
+    }
+    result.push("}")
+    result
+}
+
+pub fn Db.record(db: Db, aid: str, attempt_json: str) needs { SQLite } fails { Error } {
+    let receipt = without(attempt_json, "attempt_credential")?
+    if aid.is_empty() || !receipt.starts_with("{") { fail Error.Invalid }
+    exec(db, "INSERT OR IGNORE INTO attempts(id,payload,phase) VALUES(?,?,'claimed')", [aid.clone(), receipt])?
+}
+
+priv fn list_attempts(db: Db, select_one: bool, aid: str) -> Vec<Attempt> needs { SQLite } fails { Error } {
+    let sql = "SELECT id,payload,phase,coalesce(completion,'') FROM attempts WHERE phase NOT IN ('synced','historical')"
+    let rows = if select_one {
+        query(db, "$sql AND id=?", [aid.clone()])?
+    } else {
+        query(db, "$sql ORDER BY rowid", [])?
+    }
+    let result: Vec<Attempt> = []
+    for row in rows {
+        let completion: Option<str> = if row[3].is_empty() { .None } else { .Some(row[3].clone()) }
+        result.push(Attempt { id: row[0].clone(), payload: row[1].clone(), phase: row[2].clone(), completion })
+    }
+    result
+}
+
+pub fn Db.unfinished(db: Db) -> Vec<Attempt> needs { SQLite } fails { Error } {
+    list_attempts(db, false, "")?
+}
+
+pub fn Db.unfinished_attempt(db: Db, aid: str) -> Option<Attempt> needs { SQLite } fails { Error } {
+    let rows = list_attempts(db, true, aid)?
+    rows.get_cloned(0)
+}
+
+priv fn prune(db: Db) needs { SQLite } fails { Error } {
+    exec(db, "BEGIN IMMEDIATE", [])?
+    errdefer rollback(db)
+    let old = query(db, "SELECT id FROM attempts WHERE phase='synced' AND rowid <= (SELECT max(rowid)-200 FROM attempts) ORDER BY rowid LIMIT 3", [])?
+    for row in old {
+        exec(db, "DELETE FROM events WHERE attempt_id=?", [row[0].clone()])?
+        exec(db, "DELETE FROM inputs WHERE attempt_id=?", [row[0].clone()])?
+        exec(db, "DELETE FROM attempts WHERE id=?", [row[0].clone()])?
+    }
+    exec(db, "COMMIT", [])?
+}
+
+pub fn Db.phase(db: Db, aid: str, phase: str) needs { SQLite } fails { Error } {
+    exec(db, "UPDATE attempts SET phase=? WHERE id=?", [phase.clone(), aid.clone()])?
+    if phase == "synced" { let _ = try prune(db) }
+}
+
+pub fn Db.input_phase(db: Db, aid: str, mid: str, phase: Option<str>) -> Option<str> needs { SQLite } fails { Error } {
+    if phase is .Some(p) {
+        exec(db, "INSERT OR REPLACE INTO inputs VALUES(?,?,?)", [aid.clone(), mid.clone(), p.clone()])?
+    }
+    scalar(db, "SELECT phase FROM inputs WHERE attempt_id=? AND message_id=?", [aid.clone(), mid.clone()])?
+}
+
+priv fn save_result(db: Db, aid: str, completion: str) -> str needs { SQLite } fails { Error } {
+    let seq = db.snapshot(aid)?
+    let base = without(completion, "last_seq")?
+    if !base.starts_with("{") { fail Error.Invalid }
+    let done = base[0..base.len()-1].to_owned()
+    if base.len() > 2 { done.push(",") }
+    done.push("\"last_seq\":$seq}")
+    exec(db, "UPDATE attempts SET phase='uploading',completion=? WHERE id=?", [done.clone(), aid.clone()])?
+    done
+}
+
+pub fn Db.finish(db: Db, aid: str, completion: str) -> str needs { SQLite } fails { Error } {
+    exec(db, "BEGIN IMMEDIATE", [])?
+    errdefer rollback(db)
+    let result = save_result(db, aid, completion)?
+    exec(db, "COMMIT", [])?
+    result
+}
+
+// Listing and finalization can race. Re-read under a write reservation and
+// preserve both a late result and a terminal phase.
+pub fn Db.recovery(db: Db, aid: str, text: str, burst_unpublished: bool) -> Option<str> needs { SQLite } fails { Error } {
+    exec(db, "BEGIN IMMEDIATE", [])?
+    errdefer rollback(db)
+    let result: Option<str> = .None
+    if db.unfinished_attempt(aid)? is .Some(row) {
+        if row.completion is .Some(saved) {
+            result = .Some(saved.clone())
+        } else {
+            let extra = if burst_unpublished { r#","burst_checkout":"unpublished""# } else { "" }
+            let quoted = std.json.encode(text)
+            let body = "{\"outcome\":\"interrupted\",\"text\":$quoted$extra}"
+            result = .Some(save_result(db, aid, body)?)
+        }
+    }
+    exec(db, "COMMIT", [])?
+    result
+}
