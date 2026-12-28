@@ -159,3 +159,23 @@ All four passed with the same dispositions as above, one process, one input
 acknowledgment, one interrupt and one durable completion. None needed the
 2,000 ms HTTP timeout. A [second worker at 3c01414](https://github.com/ticoteam/runner-blood/actions/runs/52334604541/job/161862083055)
 observed 127.17–130.03 ms to interrupt and 631.40–633.56 ms to completion.
+
+### Reservation waits during preparation
+
+[2ad0b5f on Ubuntu](https://github.com/ticoteam/runner-blood/actions/runs/52336636186/job/161869012471)
+passed six managed cases. A short same-lane wait retained the hub's grant.
+Three longer waits returned it after 1,511.71, 1,510.74 and 1,509.86 ms.
+The independent turn could take the freed slot while the original lane
+owner was still running. One fresh request was refused as busy and then
+granted. A separate stop interrupted the waiting turn. Another drain
+interrupted the new grant request.
+
+Two more checks held the response through shutdown, first with an initial
+request and then after a start refusal. Respectively zero and one synthetic
+Codex children were allocated. Neither got a prompt. Both exits recorded
+zero running and one handed back. Each SQLite completion matched the hub's
+only receipt, with all events acknowledged. The pin uses a Pi test host.
+Codex exercises this runner's early allocation path. The cases use the real
+1.5 second grace and disposable checkouts. A long synchronous Git operation
+that has already begun can still delay the return. The lane tests do not
+bound its duration.
