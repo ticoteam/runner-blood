@@ -1,0 +1,77 @@
+namespace runner
+
+// Only an explicit, successfully decoded local observation permits parking.
+// In particular an empty list is meaningful, a missing list is unknown.
+priv fn still_assigned(names: std.json.Value, owners: std.json.Value, bot: str, repo: str) -> bool {
+    if !names.is_array() { return true }
+    for name in rows(names) {
+        let .Str(other) = name else { return true }
+        if !session_slug(other) || other == bot || string(owners, other) == repo { return true }
+    }
+    false
+}
+
+priv fn recent_observation(input: std.json.Value, key: str, previous: std.json.Value) -> std.json.Value {
+    if (try input.get(key)) is .Ok(value) { return value.clone() }
+    previous.clone()
+}
+
+priv fn protected_path(spec: std.json.Value, path: str) -> bool {
+    let held = field(spec, "held")
+    scratch_contains(path, held) || scratch_contains(path, recent_observation(spec, "arriving_held", held))
+}
+
+priv fn departed_sweep(spec: std.json.Value, initial: std.json.Value, latest: std.json.Value) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let owners = field(spec, "repositories")
+    let now = std.time.wall_ns() / 1_000_000_000
+    let plan: Vec<runner.worktrees.Departed> = []
+    let parked_data: Vec<str> = []
+    let reviewed_data: Vec<str> = []
+    if owners is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let bot = keys[i].clone()
+            let repo = values[i].as_str() ?? ""
+            if !session_slug(bot) || !repo.starts_with("fixture/") || still_assigned(initial, owners, bot, repo) { continue }
+            runner.worktrees.discover_departed(mut plan, bot, repo, now)
+        }
+    }
+    plan.sort_by { a, b =>
+        if a.changed != b.changed { a.changed.cmp(b.changed) }
+        else { a.path.cmp(b.path) }
+    }
+    let candidates: Vec<str> = []
+    for row in plan { candidates.push(row.path.clone()) }
+    let parked: Vec<str> = []
+    let reclaimed: Vec<str> = []
+    let freed: u64 = 0
+    let batches: Vec<u64> = []
+    let enough = number(spec, "enough", std.u64.MAX)
+    let count: u64 = 0
+    for row in plan {
+        if parked.len() + reclaimed.len() >= enough { break }
+        let key = row.name.replace("/", "__")
+        if still_assigned(latest, owners, row.bot, row.name) || protected_path(spec, row.path) ||
+            protected_path(spec, "repos/$key") { continue }
+        if !runner.worktrees.park_departed(row, now) { continue }
+        parked.push(row.path.clone())
+        count += 1
+        if count == 10 { batches.push(count); count = 0 }
+    }
+    if count != 0 { batches.push(count) }
+    let report = std.json.object()
+    report.push("candidates", json(std.json.encode(candidates)))
+    report.push("batches", json(std.json.encode(batches)))
+    report.push("parked", json(std.json.encode(parked)))
+    report.push("reclaimed", json(std.json.encode(reclaimed)))
+    report.push("parked_data", json(std.json.encode(parked_data)))
+    report.push("reviewed_data", json(std.json.encode(reviewed_data)))
+    report.push("freed_bytes", std.json.Value.from_u64(freed))
+    report.finish().encode()
+}
+
+priv fn departed_fixture(spec: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let answer = if flag(spec, "wake") { field(spec, "refreshed") } else { field(spec, "assigned") }
+    let latest = recent_observation(spec, "returned", answer)
+    departed_sweep(spec, answer, latest)
+}
