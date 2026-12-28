@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 
 
@@ -14,8 +15,22 @@ SECOND = {"X-Other": "${FIXTURE_B}"}
 BASIC = {"X-Basic": "Basic ${FIXTURE_B}"}
 EXTRA = "https://fixture.invalid/extra"
 TOOLS = "https://fixture.invalid/tools"
+SSE = "https://fixture.invalid/sse"
 PUBLISHED = "https://tico.invalid/api/v2/tool-proxy/"
 RELAY = "https://fixture.invalid/api/v2/tool-proxy/"
+OMITTED = "MCP server not passed"
+# Manifest wording at the pinned revision.
+REASONS = {
+    "codex": "Codex cannot use it: it takes http servers, not sse",
+    "pi": "pi (multi-provider) cannot use it: it takes http servers, not sse",
+    "antigravity": "Antigravity cannot use it: agy takes no http or sse MCP servers over ACP (its initialize offers "
+                   "none), and Tico does not touch the config file in the operator's home (the operator's own servers "
+                   "would reach every bot)",
+}
+
+
+def bearer(name):
+    return {"Authorization": "Bearer ${%s}" % name}
 
 
 def choices():
@@ -24,20 +39,27 @@ def choices():
     return dict(
         tools=[
             first, dict(first, service="duplicate"),
-            dict(first, service="held", env="FIXTURE_HELD", mcp=dict(url=MCP)),
-            dict(first, service="missing", env="FIXTURE_NONE", mcp=dict(url=MCP)),
+            dict(first, service="Held", env="FIXTURE_HELD", mcp=dict(url=MCP, headers=bearer("FIXTURE_HELD"))),
+            dict(first, service="missing", env="FIXTURE_NONE", mcp=dict(url=MCP, headers=bearer("FIXTURE_NONE"))),
+            # No header carries this variable, so the server needs no grant.
+            dict(service="open", env="FIXTURE_NONE", mcp=dict(url=TOOLS)),
             dict(first, service="invalid", mcp=dict(url="https://fixture.invalid/extra", headers=SECOND)),
             dict(first, service="command", mcp=dict(url="https://fixture.invalid/extra", command="ignored")),
             dict(first, service="external", mcp=dict(url="https://outside.invalid/mcp")),
             dict(first, service="literal", mcp=dict(url="https://fixture.invalid/extra",
                                                    headers={"X-Value": "discard-me"})),
             docs,
+            # Only SSE reaches this one, declared twice and reported once.
+            dict(service="Events", mcp=dict(url=SSE, transport="sse")),
+            dict(service="again", mcp=dict(url=SSE, transport="sse")),
         ],
         mcp_servers=[
             dict(name="duplicate", env="FIXTURE_A", url=MCP, headers=AUTH),
             dict(name="Tico", env="FIXTURE_B", url=MCP, headers=SECOND),
             dict(name="Docs", env="FIXTURE_A", url=DOCS, transport="http", headers=AUTH),
-            dict(name="blocked", env="FIXTURE_UNRESOLVED", url="https://fixture.invalid/tools"),
+            dict(name="Stream", env="FIXTURE_B", url=SSE, transport="sse", headers=SECOND),
+            dict(name="blocked", tool="Blocked Tool", env="FIXTURE_UNRESOLVED", url=TOOLS),
+            dict(name="literal", env="FIXTURE_A", url=EXTRA, headers={"X-Value": "discard-me"}),
         ],
     )
 
@@ -49,7 +71,7 @@ def merge_choices():
         proxied_tools=[
             dict(env="FIXTURE_A", url=RELAY + "linear", base="https://fixture.invalid/"),
             # This base shares only the first letters of the docs path.
-            dict(env="FIXTURE_B", url=RELAY + "partial", base="https://fixture.invalid/do"),
+            dict(name="Partial App", env="FIXTURE_B", url=RELAY + "partial", base="https://fixture.invalid/do"),
         ],
         codex_stubs=["linear", "bot_linear", "tico"],
         tools=[
@@ -81,16 +103,19 @@ def expected(host, case="base"):
     if host == "codex":
         return {"tico_2": dict(url=MCP, bearer_token_env_var="FIXTURE_A"),
                 "tico_3": dict(url=MCP, env_http_headers={"X-Other": "FIXTURE_B"}),
-                "docs": dict(url=DOCS, bearer_token_env_var="FIXTURE_A")}
+                "docs": dict(url=DOCS, bearer_token_env_var="FIXTURE_A"), "open": dict(url=TOOLS)}
     if host == "antigravity":
         # ACP can encode remote servers but this pinned harness has no
         # enabled MCP transports. Even a fallback gets an empty list.
         return []
     common = dict(type="http") if host == "claude-code" else dict(exposure="deferred")
     docs = dict(type="sse") if host == "claude-code" else common
-    return {"tico_2": dict(url=MCP, headers=AUTH, **common),
-            "tico_3": dict(url=MCP, headers=SECOND, **common),
-            "docs": dict(url=DOCS, headers=AUTH, **docs)}
+    servers = {"tico_2": dict(url=MCP, headers=AUTH, **common),
+               "tico_3": dict(url=MCP, headers=SECOND, **common),
+               "docs": dict(url=DOCS, headers=AUTH, **docs), "open": dict(url=TOOLS, **common)}
+    if host == "claude-code":
+        servers.update(events=dict(url=SSE, type="sse"), stream=dict(url=SSE, type="sse", headers=SECOND))
+    return servers
 
 
 def merged(host):
@@ -108,6 +133,35 @@ def merged(host):
     common = dict(type="http") if host == "claude-code" else dict(exposure="deferred")
     return {name: dict(url=url, **common, **(dict(headers=headers) if headers else {}))
             for name, url, headers in rows}
+
+
+def omissions(host, case="base"):
+    """Turn diagnostics in order: missing grants and relays, then what the harness cannot take."""
+    if case == "merge":
+        lines = [f"partial: {OMITTED}. Tico holds its key, so it is reached through Tico, and its address {DOCS} is not "
+                 "under Partial App's API address https://fixture.invalid/do. Set that address to the MCP server's in "
+                 "Library > Apps > Partial App"]
+        # The relayed grant is the declared linear server, so it adds no line.
+        refused = ["linear", "acme.docs", "google-drive", "linear", "acme-docs"] if host == "antigravity" else []
+    else:
+        lines = [f"held: {OMITTED}, FIXTURE_HELD is not granted to this bot",
+                 f"missing: {OMITTED}, FIXTURE_NONE is not granted to this bot"]
+        # Docs is declared over SSE and granted over HTTP. Codex and Pi pass
+        # the grant and say nothing about the declaration.
+        refused = {"claude-code": [], "antigravity": ["tico", "open", "docs", "events", "tico", "stream"]}.get(
+            host, ["events", "stream"])
+    return lines + [f"{name}: {OMITTED}. {REASONS[host]}" for name in refused]
+
+
+def rejections(case):
+    """Grants refused before a harness is chosen, in the runner's own log."""
+    lines = {"base": [f"Blocked Tool: {OMITTED}, its key did not reach this turn",
+                      f"literal: {OMITTED}. mcp.headers.X-Value holds a value this fixture does not pass"],
+             "merge": [f"unrouted: {OMITTED}, its address is not Tico's tool proxy",
+                       f"outside: {OMITTED}. mcp.url is not an address this fixture passes",
+                       f"sneaky: {OMITTED}. mcp.headers.X-Key uses ${{HOME}}, but only the entry's own env variable "
+                       "(${FIXTURE_A}) may be a placeholder"]}[case]
+    return [f"Tico runner: fixture: {line}" for line in lines]
 
 
 def peer():
@@ -245,7 +299,9 @@ def exercise(host, fallback=False, case="base"):
             return status, body
 
         hub.handle = handle
-        integration.run(hub)
+        result = subprocess.run([integration.RUNNER, "run"], **hub.options, check=True, timeout=35,
+                                capture_output=True, text=True)
+        assert not hub.errors and hub.heartbeat
         assert len(hub.completions) == count
         for row in hub.completions.values():
             assert row["outcome"] == "completed" and row["text"] == "checked"
@@ -255,6 +311,16 @@ def exercise(host, fallback=False, case="base"):
         elif count == 2:
             expected_rows.append(f"{host} a2")
         assert (root / "observed").read_text().splitlines() == expected_rows
+        said = {aid: [row["payload"]["text"] for _, row in sorted(rows.items())
+                      if row["kind"] == "diagnostic" and OMITTED in row["payload"].get("text", "")]
+                for aid, rows in hub.events.items()}
+        wanted = omissions(host, case) + (omissions("antigravity", case) if fallback else [])
+        assert said.get("a1", []) == wanted, said
+        # The second turn declares nothing. A fallback does not repeat the log.
+        assert not said.get("a2"), said
+        logged = [line for line in result.stderr.splitlines() if OMITTED in line]
+        assert logged == rejections(case), logged
+        assert "discard-me" not in result.stdout + result.stderr + json.dumps(hub.events)
         files = list(root.glob("pi-agents/*/mcp.json"))
         assert len(files) == (1 if host == "pi" else 0)
         if host == "pi":
@@ -272,4 +338,4 @@ if __name__ == "__main__":
             exercise(runtime, case="merge")
         exercise("codex", fallback=True)
         exercise("codex", fallback=True, case="merge")
-        print("managed MCP launch, merge, relay, removal, isolation and fallback checks passed")
+        print("managed MCP launch, merge, relay, omission, removal, isolation and fallback checks passed")

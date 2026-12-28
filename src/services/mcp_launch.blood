@@ -2,15 +2,40 @@ namespace runner
 
 // Recompute for every allocation, including a fallback to a harness that
 // supports a different set of transports. Pages have no tool grants.
-priv fn launch_mcp(attempt: std.json.Value, harness: str) -> str {
+priv fn launch_choice(attempt: std.json.Value, harness: str) -> runner.services.LaunchChoice {
     let opts = field(attempt, "fixture_mcp")
-    if !opts.is_object() || page_request(attempt) { return "" }
-    let caps = field(runner.catalog.manifest(harness), "capabilities")
+    if !opts.is_object() || page_request(attempt) { return runner.services.LaunchChoice {} }
+    let row = runner.catalog.manifest(harness)
+    let caps = field(row, "capabilities")
     let supported: Vec<str> = []
     for entry in rows(field(caps, "mcp_transports")) {
         if entry is .Str(kind) { supported.push(kind.clone()) }
     }
-    runner.services.launch_servers(usage_runtime(harness), opts, fixture_grants(attempt), supported)
+    runner.services.launch_servers(usage_runtime(harness), empty_or(string(row, "name"), harness), opts,
+        fixture_grants(attempt), supported, string(caps, "mcp_unsupported"))
+}
+
+priv fn launch_mcp(attempt: std.json.Value, harness: str) -> str {
+    let choice = launch_choice(attempt, harness)
+    choice.servers.clone()
+}
+
+// One diagnostic for each server this harness was not given. Call once for
+// the turn's harness and once for each model or harness it falls back to.
+priv fn record_mcp_problems(db: runner.storage.Db, mut t: Turn, choice: runner.services.LaunchChoice)
+    needs { runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let events: Vec<str> = []
+    for line in choice.problems {
+        let text = std.json.encode(line)
+        events.push("{\"kind\":\"diagnostic\",\"text\":$text}")
+    }
+    if !events.is_empty() { record_events(db, mut t, events, now_us())? }
+}
+
+// A refused grant is no fault of the harness. The reference writes it to the
+// runner's log when it reads the grants, so a fallback does not repeat it.
+priv fn log_mcp_rejections(bot: str, choice: runner.services.LaunchChoice) needs { std.sys.Stdio } {
+    for line in choice.rejected { std.sys.Stdio.eprintln("Tico runner: $bot: $line") }
 }
 
 priv fn mcp_document(servers: str) -> str { "{\"mcpServers\":$servers}" }
@@ -40,4 +65,29 @@ test "a Codex stub does not reach another harness and an unreadable relay row pa
     assert pi.len() == 1 && !field(pi, "read").is_null()
     let options = command_row(field(one, "fixture_mcp"), "proxied_tools", json(r#"[{"env":"FIXTURE_OPS"}]"#))
     assert launch_mcp(command_row(one, "fixture_mcp", options), "codex").is_empty()
+}
+
+test "each harness names the servers it was not given once and in its own words" {
+    let one = json(r#"{"fixture_grants":[{"env":"FIXTURE_OPS","source":"synthetic","revision":7}],"fixture_mcp":{"tools":[{"service":"Notion","env":"FIXTURE_NONE","mcp":{"url":"https://fixture.invalid/mcp","headers":{"Authorization":"Bearer ${FIXTURE_NONE}"}}},{"service":"docs","mcp":{"url":"https://fixture.invalid/sse","transport":"sse"}},{"service":"docs","mcp":{"url":"https://fixture.invalid/sse","transport":"sse"}},{"service":"open","env":"FIXTURE_NONE","mcp":{"url":"https://fixture.invalid/extra"}}]}}"#)
+    let missing = "notion: MCP server not passed, FIXTURE_NONE is not granted to this bot"
+    let claude = launch_choice(one, "claude-code")
+    assert claude.problems.len() == 1 && claude.problems[0] == missing
+    let codex = launch_choice(one, "codex")
+    assert codex.problems.len() == 2 && codex.problems[0] == missing
+    assert codex.problems[1] == "docs: MCP server not passed. Codex cannot use it: it takes http servers, not sse"
+    // The variable is not in a header, so nothing about this server is missing.
+    assert !field(json(codex.servers), "open").is_null()
+    let agy = launch_choice(one, "antigravity")
+    assert agy.servers.is_empty() && agy.problems.len() == 3
+    assert agy.problems[1].starts_with("docs: MCP server not passed. Antigravity cannot use it: agy takes no http or sse")
+    let page = command_row(one, "make_page", json(r#"{"task":{"id":"example"}}"#))
+    assert launch_choice(page, "antigravity").problems.is_empty()
+}
+
+test "a refused grant goes to the runner log and leaves the turn without a line" {
+    let one = json(r#"{"fixture_grants":[{"env":"FIXTURE_OPS","source":"synthetic"}],"fixture_mcp":{"mcp_servers":[{"name":"missing","tool":"Acme Missing","env":"FIXTURE_NONE","url":"https://fixture.invalid/mcp"},{"name":"literal","env":"FIXTURE_OPS","url":"https://fixture.invalid/mcp","headers":{"X-Value":"discard-me"}}]}}"#)
+    let choice = launch_choice(one, "codex")
+    assert choice.servers.is_empty() && choice.problems.is_empty() && choice.rejected.len() == 2
+    assert choice.rejected[0] == "Acme Missing: MCP server not passed, its key did not reach this turn"
+    assert choice.rejected[1].contains("mcp.headers.X-Value") && !choice.rejected[1].contains("discard-me")
 }

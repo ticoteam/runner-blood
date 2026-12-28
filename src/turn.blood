@@ -385,7 +385,7 @@ priv fn bind_lane(db: runner.storage.Db, mut t: Turn, config: std.json.Value)
 // Allocate a process independently from sending the first provider frame.
 // A retry of the start acknowledgement must retain the same allocation.
 priv fn launch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, stamp: u64)
-    needs { Local, std.sys.Fs, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    needs { Local, std.sys.Fs, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
     let runtime = t.provider.harness.clone()
     t.port = port
     if !account_authorized(mut t, runtime) { return }
@@ -413,6 +413,9 @@ priv fn launch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Tur
         t.fallback_reason = "unavailable"
         return
     }
+    let choice = launch_choice(t.attempt, runtime)
+    log_mcp_rejections(t.bot, choice)
+    record_mcp_problems(db, mut t, choice)?
     capture_start(mut t.capture, t.attempt, runtime, stamp)
     if t.timing.warm.is_none() { t.timing.warm = .Some(t.provider.warm) }
     t.timing.mark("harness_spawned", now_us() / 1000)
@@ -420,7 +423,7 @@ priv fn launch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Tur
 
 // Waits release the scheduler. Other leases, uploads and child pipes keep moving.
 priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, stamp: u64, mut drain: runner.lifecycle.Drain)
-    needs { Local, std.sys.Fs, std.sys.Process, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    needs { Local, std.sys.Fs, std.sys.Process, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
     let id = t.id.clone()
     let thread = t.provider.thread_id.clone()
     let runtime = t.provider.harness.clone()
@@ -508,7 +511,7 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
 }
 
 priv fn dispatch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, stamp: u64)
-    needs { Local, std.sys.Fs, std.sys.Process, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    needs { Local, std.sys.Fs, std.sys.Process, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
     let thread = t.provider.thread_id.clone()
     let room = personal_room(t.attempt)
     if !room.is_empty() && !runner.worktrees.room_current(room) {

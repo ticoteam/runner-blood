@@ -166,6 +166,10 @@ priv fn switch_host(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64
     let note = std.json.encode(diagnostic)
     let event = "{\"kind\":\"diagnostic\",\"text\":$note}"
     record_events(db, mut t, [event], now_us())?
+    if !replacement {
+        let choice = launch_choice(t.attempt, provider.harness)
+        record_mcp_problems(db, mut t, choice)?
+    }
     let batch = if replacement { start_attempt(db, mut t, prompt)? } else { runner.providers.start(mut t.provider, prompt) }
     if replacement {
         t.provider.session_reason = if reason == "compact_failed" || reason == "not_found" { reason } else { "resume_failed" }
