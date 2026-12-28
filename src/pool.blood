@@ -35,11 +35,33 @@ priv fn retire(mut pool: Pool) needs { Local } {
     }
 }
 
-priv fn close_pool(mut pool: Pool) needs { Local, std.sys.Fs } {
-    for child in mut pool.children {
-        abandon(mut child.late.watch.flight)
-        let _ = Local.reap(child.child)
+priv fn close_pool(mut pool: Pool) needs { Local, std.sys.Fs, std.sys.Clock } {
+    // Parked children have already lost their attempt lease. Give app-servers
+    // one shared shutdown window, only when the scheduler itself is leaving.
+    let closing: Set<u64> = []
+    for saved in mut pool.children {
+        abandon(mut saved.late.watch.flight)
+        if saved.session.harness == "codex" && Local.lease(saved.child, "") == 0 {
+            Local.signal_child(saved.child, 0)
+            Local.signal_child(saved.child, 1)
+            let _ = closing.insert(saved.handle)
+        }
     }
+    if !closing.is_empty() {
+        let until = now_us() + 500000
+        let scratch = std.bytes.Bytes.zeroed(16384)
+        while !closing.is_empty() && now_us() < until {
+            let progress = false
+            for saved in pool.children {
+                if !closing.contains(saved.handle) { continue }
+                let count = Local.read(saved.child, mut scratch.slice_mut(0, 16384))
+                if count < 0 { let _ = closing.remove(saved.handle) }
+                if count > 0 { progress = true }
+            }
+            if !progress && !closing.is_empty() { std.sys.Clock.sleep(std.time.millis(2)) }
+        }
+    }
+    for saved in mut pool.children { let _ = Local.reap(saved.child) }
     for slot in pool.homes { retire_home(slot) }
     pool.children.clear()
 }

@@ -83,8 +83,43 @@ def fake_claude():
           delta=dict(type="text_delta", text="late-output")))), flush=True)
 
 
+def fake_codex():
+    import signal
+    from threading import Event
+
+    assert os.environ["TICO_SYNTHETIC"] == "1" and Path(".synthetic").is_file()
+    stopped = Event()
+    signal.signal(signal.SIGTERM, lambda *_: stopped.set())
+
+    def send(**frame):
+        print(json.dumps(dict(jsonrpc="2.0", **frame)), flush=True)
+
+    with open(os.environ["HUB_TOKEN"][10:], "rb") as lease:
+        assert os.pread(lease.fileno(), 256, 0) == b"a1"
+        for raw in sys.stdin:
+            row = json.loads(raw)
+            method = row["method"]
+            if method == "initialized":
+                continue
+            if method == "turn/start":
+                send(id=row["id"], result=dict(turn=dict(id="turn")))
+                send(method="turn/started", params=dict(threadId="saved", turn=dict(id="turn")))
+                send(method="turn/completed", params=dict(threadId="saved", turn=dict(id="turn", status="completed")))
+            elif method == "thread/start":
+                send(id=row["id"], result=dict(thread=dict(id="saved")))
+            else:
+                assert method == "initialize"
+                send(id=row["id"], result={})
+        assert stopped.wait(2) and not os.pread(lease.fileno(), 256, 0)
+        # Prove the runner drains more than one pipe buffer before reaping.
+        print("x" * 131072, flush=True)
+        Path("codex-closed").touch()
+
+
 if Path(__file__).name == "fake-provider":
-    if sys.argv[1] == "claude-code":
+    if sys.argv[1] == "codex":
+        fake_codex()
+    elif sys.argv[1] == "claude-code":
         fake_claude()
     else:
         fake_pi()
@@ -287,6 +322,24 @@ def codex():
     peer(spec, [*rows, incoming(method="ignored"), CLOSE, TERM, EXIT], expected, reject=True)
 
 
+def managed_codex():
+    integration.FAKE = Path(__file__)
+    with integration.fixture(["park"], "resume") as hub:
+        original = hub.handle
+
+        def handle(path, data, key):
+            status, result = original(path, data, key)
+            if path == "jobs/claim" and result["attempt"]:
+                result["attempt"]["config"] = dict(harness="codex", runtime="codex")
+            return status, result
+
+        hub.handle = handle
+        integration.run(hub)
+        assert hub.completions["a1"]["outcome"] == "completed"
+        assert (hub.root / "codex-closed").is_file()
+        print("PASS parked Codex observed EOF, TERM, empty lease and shutdown drain", flush=True)
+
+
 def managed_claude():
     integration.FAKE = Path(__file__)
     with integration.fixture(["drain"]) as hub:
@@ -333,6 +386,7 @@ claude_silent()
 claude_drain()
 pi()
 codex()
+managed_codex()
 managed_abort()
 managed_claude()
 print("PASS synthetic resident Claude, blocked interrupt, background drain, resumed Codex, Pi warm effort, strict controls and managed clear timeout")
