@@ -151,6 +151,11 @@ priv fn claude_system(mut s: Session, mut b: Batch, m: std.json.Value) {
     let task = field(m, "task_id")
     if kind == "init" {
         let sid = fallback(field(m, "session_id"), s.thread_id)
+        if s.require_existing && (field(m, "session_id").is_empty() || sid != s.session_id) {
+            b.terminate = true
+            failure(mut s, mut b, "Claude Code did not confirm the required session", "")
+            return
+        }
         if (s.state.after_compact.is_some() || s.compacted_before) &&
             !s.session_id.is_empty() && sid != s.session_id {
             b.terminate = true
@@ -251,7 +256,13 @@ priv fn claude_finish(mut s: Session, mut b: Batch, result: std.json.Value) {
     if s.interrupted { complete(mut s, mut b, "interrupted", "") }
     else if failed || !s.state.problem.is_empty() {
         let error = fallback(s.state.problem, fallback(body, fallback(s.state.reply, "Claude Code failed")))
+        if body.is_empty() && value(result, "errors").is_array() &&
+            lower(value(result, "errors").encode()).contains("no conversation found") {
+            error = "No conversation found for the saved Claude Code session"
+        }
         failure(mut s, mut b, error, "")
+    } else if s.require_existing && !s.confirmed {
+        failure(mut s, mut b, "Claude Code did not confirm the required session", "")
     } else {
         if !body.is_empty() { s.state.reply = body }
         complete(mut s, mut b, "completed", ",\"stop_reason\":$stop")

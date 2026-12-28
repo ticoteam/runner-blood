@@ -285,6 +285,25 @@ def claude(frame):
         return
     assert frame["type"] == "user" and frame["uuid"] and "--replay-user-messages" in flags
     word = frame["message"]["content"][0]["text"]
+    if "capacity-primary-" in word:
+        marker = word.split("capacity-primary-")[-1].split()[0]
+        observe(marker)
+        if marker == "action":
+            assert "--resume" not in flags
+            emit(type="system", subtype="init", session_id=session)
+            emit(type="assistant", message={"id": "action", "content": [{"type": "text", "text": "saved"}]})
+            emit(type="result", subtype="error_during_execution", is_error=True, result="Selected model is at capacity.")
+        else:
+            assert flags[flags.index("--resume") + 1] == session
+            if marker == "missing":
+                emit(type="result", is_error=True, num_turns=0, errors=["No conversation found with session ID: fixture"])
+            elif marker == "different":
+                emit(type="system", subtype="init", session_id=replacement)
+            else:
+                assert marker == "continued"
+                emit(type="system", subtype="init", session_id=session)
+                emit(type="result", subtype="success", result="finished")
+        return
     if word == "/goal clear":
         observe("clear")
         emit(type="assistant", message={"id": "echo", "content": [{"type": "text", "text": "clear echo"}]})
@@ -419,6 +438,9 @@ def acp(frame):
             assert params["sessionId"] in (session, replacement)
             session = params["sessionId"]
             observe("resume")
+            if os.path.exists("synthetic-acp-mismatch"):
+                rpc(frame, sessionId=replacement)
+                return
             if os.path.exists("synthetic-acp-options"):
                 assert acp_guard is None
                 # Keep the lock for the life of this peer. Another peer can
@@ -471,6 +493,23 @@ def acp(frame):
     elif method == "session/prompt":
         assert params["sessionId"] == session
         word = params["prompt"][0]["text"]
+        if "capacity-side-" in word:
+            marker = word.split("capacity-side-")[-1].split()[0]
+            assert session != replacement
+            if marker == "action":
+                assert "fallback antigravity model gemini-4-neon" in word
+            if marker in ("action", "again"):
+                observe(marker)
+                for event, status in (("tool_call", "running"), ("tool_call_update", "completed")):
+                    emit(jsonrpc="2.0", method="session/update", params={"sessionId": session, "update": {
+                        "sessionUpdate": event, "toolCallId": "saved", "kind": "execute", "status": status,
+                    }})
+                emit(jsonrpc="2.0", id=frame["id"], error={"code": 429,
+                     "message": "Selected model is at capacity. RESOURCE_EXHAUSTED",
+                     "data": {"details": [{"retryDelay": "1s"}]}})
+                return
+            assert marker == "continued"
+            word = "finished"
         if session == replacement:
             assert "lacks the old transcript" in word and "fixture-history" in word
             word = "restored"

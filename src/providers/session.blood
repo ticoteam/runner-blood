@@ -202,6 +202,14 @@ priv fn complete(mut s: Session, mut b: Batch, status: str, extra: str) {
     end(mut s, mut b)
 }
 
+priv fn temporary_capacity(text: str) -> bool {
+    let message = lower(text)
+    if any_word(message, ["quota", "billing", "credit", "usage limit", "usage_limit_reached",
+        "spending limit", "spend limit", "session limit", "weekly limit", "monthly limit", "resets ",
+        "reset ", "cloudflare", "http 413", "status 413"]) { return false }
+    any_word(message, ["model is at capacity", "no capacity available", "overloaded", "code 503", "status 503", "http 503"])
+}
+
 priv fn limited(text: str) -> bool {
     let normalized = lower(text)
     if any_word(normalized, ["cloudflare_error", "/cloudflare-5xx-errors/", "http 413", "status 413", "payload too large"]) ||
@@ -240,6 +248,9 @@ priv fn failure(mut s: Session, mut b: Batch, reason: str, extra: str) {
         if claude(s) {
             fields.push(",\"auth_retry\":false")
             if auth { fields.push(",\"auth_rejected\":true,\"class\":\"permission_error\",\"code\":\"authentication_failed\",\"retryable\":false") }
+            else if quota && !s.state.rate_limited && temporary_capacity(reason) {
+                fields.push(",\"class\":\"usage_limit\",\"capacity\":true")
+            }
             else if quota { fields.push(",\"class\":\"usage_limit\",\"code\":\"api_error_429\",\"retryable\":true") }
         } else if s.harness == "codex" && s.state.rate_limited {
             fields.push(",\"class\":\"usage_limit\",\"code\":\"api_error_429\"")

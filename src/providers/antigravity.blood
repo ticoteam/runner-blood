@@ -45,7 +45,12 @@ priv fn acp_recover(mut s: Session, mut b: Batch) {
 }
 
 priv fn acp_commit(mut s: Session, mut b: Batch) {
-    if !s.state.acp_staged { return }
+    if !s.state.acp_staged {
+        // A resumed conversation already has its saved binding. A tool or
+        // reply proves it ran even when a capacity error replaces end_turn.
+        if !s.session_id.is_empty() { s.confirmed = true }
+        return
+    }
     s.state.acp_staged = false
     let id = s.session_id.clone()
     confirm(mut s, mut b, id)

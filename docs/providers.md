@@ -4,6 +4,8 @@ The [pinned host contracts](https://github.com/ticoteam/tico/tree/c4cf6bd11319fd
 
 ## Verification
 
+The [capacity scenarios](../tests/providers/continuation.py) restart the runner against the same isolated database. The fake Claude process checks the resume argument, and the fake ACP peer checks the exact session and rejects a fresh prompt after a strict resume fails. The second busy ACP response follows another tool call on the resumed thread. These cases cover main-chat session bindings. A named profile, isolated worktree and a computer shutdown before terminal settlement still need the corresponding end-to-end handoff checks.
+
 [Run 52285681699](https://github.com/ticoteam/runner-blood/actions/runs/52285681699) passed the initial eight synthetic trace cases and the native tests on revision `4b0d897`. [Run 52289156095](https://github.com/ticoteam/runner-blood/actions/runs/52289156095) passed expanded replay, process, steering, fallback, voice and context tests on `8ef4d9e`. Later additions to the same files need their own revision-specific result. A protocol trace tests the handler. A process test also exercises the native pipes, lifecycle, storage and loopback hub. The [assertion map](../tests/providers/coverage.json) describes how much each replacement checks. Use the hosted inventory's step status for the observed result.
 
 | Reference family | Blood path | Independent checks and remaining limits |

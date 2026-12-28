@@ -115,7 +115,7 @@ priv fn acp_error(mut s: Session, mut b: Batch, err: std.json.Value, extra: str)
     }
     if code == 429 || any_word(evidence, ["429", "quota_exhausted", "resource_exhausted", "quota exceeded", "quota exhausted"]) {
         s.state.rate_limited = true
-        if evidence.contains("at capacity") {
+        if temporary_capacity(evidence) {
             failure(mut s, mut b, text, "$extra,\"class\":\"usage_limit\",\"code\":\"api_error_529\",\"capacity\":true,\"retryable\":true")
             return
         }
