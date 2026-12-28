@@ -69,7 +69,8 @@ priv fn goal_update(s: Session, mut b: Batch, goal: std.json.Value) {
     if status.is_empty() { return }
     let note = field(goal, "note")
     if note.is_empty() && status == "stopped" { note = original }
-    let objective = value(goal, "objective").encode()
+    if status == "met" && note.is_empty() { note = waiting_on(s.state.reply) }
+    let objective = clean_objective(value(goal, "objective")).encode()
     routed(mut b, s.thread_id, "", "goal", ",\"status\":${q(status)},\"objective\":$objective,\"note\":${q(note)}")
 }
 
@@ -83,7 +84,11 @@ priv fn claude_goal(s: Session, mut b: Batch, m: std.json.Value) -> bool {
     } else if flag(detail, "failed") { status = "stopped" }
     else if flag(detail, "met") { status = "met" }
     let note = field(detail, "reason")
-    let objective = value(detail, "condition").encode()
+    if status == "met" {
+        let waiting = fallback(waiting_on(s.state.reply), waiting_on(note))
+        if !waiting.is_empty() { note = waiting }
+    }
+    let objective = clean_objective(value(detail, "condition")).encode()
     let fields = ",\"status\":${q(status)},\"note\":${q(note)},\"objective\":$objective"
     if status == "active" && value(detail, "sentinel").is_null() {
         let record_id = value(m, "uuid").encode()

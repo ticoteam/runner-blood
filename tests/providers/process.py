@@ -71,7 +71,10 @@ def context_turns():
                     attempt["message"].update(id=f"m{i}", from_actor="human:reader")
                     attempt.update(
                         bot="fixture", config={"harness": "codex"}, run_header=f"context-pass-{i}",
-                        task={"id": "stable", "description": "task-details" if i < 3 else "updated-details",
+                        chat_goal={"id": "g", "status": "active", "updated_at": "v1" if i < 3 else "v2",
+                                   "objective": "original-objective" if i < 3 else "new-objective"},
+                        task={"id": "stable", "goal": {"goal_id": "g"},
+                              "description": "task-details" if i < 3 else "updated-details",
                               "updated_at": i, "checkpoint": "checkpoint-content"},
                         learned={"strategy": "standing-policy" if i < 3 else "new-policy"},
                         pipeline_notes={"pipeline": "pipeline-rules", "stage": "stage-rules"} if i < 3 else {},
@@ -92,7 +95,61 @@ def context_turns():
         hub.handle = handle
         integration.run(hub)
         assert [hub.completions[f"a{i}"]["text"] for i in (1, 2, 3)] == ["one", "two", "three"]
+        journal = (hub.root / "synthetic-process-events").read_text().splitlines()
+        assert [line.split()[1] for line in journal] == [
+            "spawn", "new", "original-objective", "one", "two", "new-objective", "three",
+        ]
+        for aid, count in [("a1", 1), ("a2", 0), ("a3", 1)]:
+            assert sum(e["kind"] == "goal" for e in hub.events[aid].values()) == count
         print("PASS prompt cursor, changed standing/task data and retirement of stage and pipeline notes", flush=True)
 
 
 context_turns()
+
+
+def missing_resume(continuation):
+    with integration.fixture(["begin"]) as hub:
+        original = hub.handle
+
+        def handle(path, data, key):
+            if path == "runners/assignments":
+                return 200, [{"bot": "fixture", "runner_id": "test", "config": {"harness": "codex"}}]
+            status, payload = original(path, data, key)
+            if path == "jobs/claim" and payload["attempt"]:
+                attempt = payload["attempt"]
+                i = int(attempt["id"][1:])
+                attempt["message"].update(id=f"m{i}")
+                attempt.update(
+                    bot="fixture", config={"harness": "codex", "stateless": True},
+                    task={"id": "context", "checkpoint": "task-checkpoint"},
+                    learned={"strategy": "saved-policy"}, run_header=f"recover-pass-{i}",
+                    history=[
+                        {"id": "old", "body": "too-old"}, {"id": "m1", "body": "begin"},
+                        {"id": "mine", "from_actor": "bot:fixture", "same_session": True, "body": "own-message"},
+                        {"id": "limited", "body": "limited-body", "audience_limited": True},
+                        {"id": "m2", "body": "next"},
+                    ],
+                )
+                if i == 2 and continuation:
+                    attempt["continue_thread"] = session
+            return status, payload
+
+        hub.handle = handle
+        integration.run(hub)
+        assert hub.completions["a1"]["text"] == "one"
+        (hub.root / "synthetic-expired").touch()
+        hub.pending.append("next")
+        integration.run(hub)
+        assert hub.starts["a2"] == session and len(hub.starts) == 2
+        stages = [line.split()[1] for line in (hub.root / "synthetic-process-events").read_text().splitlines()]
+        expected = ["spawn", "new", "one", "spawn", "resume"]
+        if continuation:
+            assert stages == expected and hub.completions["a2"]["outcome"] == "failed"
+        else:
+            assert stages == expected + ["spawn", "new", "restored"]
+            assert hub.completions["a2"]["text"] == "restored"
+        print("PASS missing saved conversation", "continuation stopped" if continuation else "restored", flush=True)
+
+
+missing_resume(False)
+missing_resume(True)

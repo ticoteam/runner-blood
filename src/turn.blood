@@ -68,7 +68,7 @@ priv fn record_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: 
         }
         if kind == "thread_confirmed" {
             let thread = empty_or(t.provider.session_id, t.provider.thread_id)
-            if !thread.is_empty() && !t.conversation.is_empty() {
+            if !ephemeral(t.attempt) && !thread.is_empty() && !t.conversation.is_empty() {
                 db.save_session(t.bot, t.conversation, t.provider.harness, thread)?
             }
             continue
@@ -156,14 +156,12 @@ priv fn launch(db: runner.storage.Db, port: u64, mut pool: Pool, attempt: std.js
     if !identifier(id) || !identifier(bot) { fail runner.storage.Error.Invalid }
     db.record(id, attempt.encode())?
     let cfg = field(attempt, "config")
-    let message = field(attempt, "message")
-    let conv = empty_or(string(field(attempt, "task"), "id"), empty_or(string(message, "conversation_id"), "main"))
+    let conv = conversation_key(attempt)
     let runtime = empty_or(runner.catalog.resolve(cfg), harness(attempt))
     let stamp = now_us() / 1000
     let duration = std.num.min<u64>(number(attempt, "lease_seconds", 60), 86400) * 1000
-    let _ = db.epoch_moved(bot, conv, conv, number(attempt, "session_epoch", 0).to_i64())?
-    let previous = db.session(bot, conv, runtime)? ?? ""
-    let session_id = empty_or(string(attempt, "continue_thread"), previous)
+    let previous = previous_thread(db, attempt, bot, conv, runtime)?
+    let session_id = if ephemeral(attempt) { "" } else { empty_or(string(attempt, "continue_thread"), previous) }
     let thread = empty_or(session_id, "local-$id")
     let provider = runner.providers.Session {
         harness: runtime.clone(), thread_id: thread.clone(), turn_id: id.clone(), session_id,
@@ -196,7 +194,7 @@ priv fn launch(db: runner.storage.Db, port: u64, mut pool: Pool, attempt: std.js
     if t.child is .None { t.outcome = "failed"; t.text = "Fake provider unavailable"; return t }
     errdefer close_child(mut t)
     let prompt = runner.catalog.prepare(db, attempt, thread, !t.provider.session_id.is_empty())?
-    let batch = runner.providers.start(mut t.provider, prompt)
+    let batch = start_attempt(db, mut t, prompt)?
     apply_batch(db, mut t, batch)?
     t
 }

@@ -29,6 +29,7 @@ for harness, host, executable, version, check in (
     assert (manifest["host"], manifest["executable"], manifest.get("minimum")) == (host, executable, version)
     assert manifest["capabilities"]["sign_in_status"]["check"] == check
     assert manifest["capabilities"]["steer"] and manifest["capabilities"]["persistent_session"]
+    assert bool(manifest["install"].get("read_only")) == (harness == "antigravity")
 
 assert run("manifest", harness="unknown") is None
 for latest, state, predicted in (("0.139.9", "old", False), ("0.140.0", "ok", False),
@@ -74,6 +75,30 @@ named = run("fallback", config={**cfg, "fallback": {
     "harness": "antigravity", "model": "gemini-4-neon", "compact_at": 50,
 }})
 assert named["compact_at"] == 50 and named["reasoning_effort"] == "high" and not named["default"]
+simple = {k: v for k, v in cfg.items() if k != "fallback_models"}
+for incomplete in ({"harness": "claude"}, {"model": "c"}):
+    assert run("fallback", config={**simple, "fallback": incomplete}) is None
+refused = {"harness": "claude", "model": "c", "rejected": True}
+assert run("fallback", config={**simple, "fallback": refused}) is None
+paid = run("fallback", config={**simple, "fallback": {**refused, "subscribed": True}})
+assert paid["runtime"] == "claude" and paid["compact_at"] == 100
+primary = {"harness": "codex", "model": "b"}
+assert run("fallback", config={**cfg, "fallback": primary})["runtime"] == "claude"
+wrong = {"runtime": "claude", "harness": "antigravity", "model": "wrong"}
+key_only = {"runtime": "pi", "model": "key-only"}
+assert run("fallback", config={**cfg, "fallback_models": [wrong, key_only]}) is None
+assert run("fallback", config={**cfg, "fallback_models": [wrong, {**key_only, "bot_key": True}]})["model"] == "key-only"
+gateway = {"runtime": "pi", "model": "tico-default"}
+chain = {**cfg, "fallback": {"harness": "antigravity", "model": "neon"}, "gateway_ready": True,
+         "gateway_fallback": "tico-personal", "fallback_models": [gateway, *cfg["fallback_models"]]}
+used = []
+for runtime, model in [("antigravity", "neon"), ("claude", "c"), ("tico-gateway", "tico-personal")]:
+    assert run("fallback", config=chain, used=used)["model"] == model
+    used.append(runtime)
+assert run("fallback", config=chain, used=used) is None
+pi = {"runtime": "pi", "model": "key-only", "gateway_ready": True, "fallback_models": [gateway]}
+assert run("fallback", config=pi)["model"] == "tico-default"
+assert run("fallback", config={**pi, "model": "tico-main"}) is None
 
 assert run("prompt", attempt={"message": {"body": "bare"}}) == "bare"
 attempt = {
@@ -100,4 +125,23 @@ assert "remembered" not in resumed and "earlier" not in resumed
 private = run("prompt", attempt={**attempt, "bot": "assistant", "conversation": {"scope": "personal"},
                                  "learned": {"personal": "preference"}, "_fallback": True})
 assert "earlier" not in private and "preference" not in private
+checkpoint = run("prompt", attempt={**attempt, "resumed": True, "config": {"task_model": {"model": "task"}}})
+assert "remembered" in checkpoint
+page = run("prompt", attempt={**attempt, "make_page": {"task": {"name": "report-page"}}})
+assert "temporary page directory" in page and "requester's rights" in page and page.endswith("synthetic header")
+own = {"from_actor": "bot:writer", "refs": {"run": "previous"}}
+history = [{"id": "big", "body": "too-old" + "x" * 65000}, {**own, "body": "omit-me", "same_session": True},
+           {**own, "body": "other-session", "same_session": False},
+           {**own, "body": "morning-report", "refs": {"run": "previous", "morning": {"id": "m"}}},
+           {"id": "limited", "body": "restricted", "audience_limited": True}]
+normal = run("prompt", attempt={**attempt, "resumed": True, "history": history})
+assert "omit-me" not in normal and normal.index("other-session") < normal.index("morning-report")
+replay = run("prompt", attempt={**attempt, "_fallback": True, "history": history})
+assert "too-old" not in replay and "restricted" not in replay
+assert replay.index("omit-me") < replay.index("other-session") < replay.index("morning-report")
+metadata = {kind: [{"id": f"{kind}-{i}", "title": "label", "body": "unseen"} for i in range(11)]
+            for kind in ("pages", "meetings")}
+bounded = run("prompt", attempt={**attempt, "task_context": metadata})
+assert all(f"{kind}-{i}" in bounded for kind in metadata for i in range(10))
+assert "unseen" not in bounded and "pages-10" not in bounded and "meetings-10" not in bounded
 print("Catalog manifests, simulated updates, readiness, fallback and context checks passed")

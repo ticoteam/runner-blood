@@ -4,6 +4,7 @@ pub fn steer(mut s: Session, text: str) -> Batch {
     let b = Batch {}
     if !s.active || s.interrupted || s.compacting || text.is_empty() { return Batch { accepted: false } }
     if s.harness == "antigravity" && s.can_steer && s.stage == "session/prompt" {
+        s.state.steered = true
         acp_prompt(mut s, mut b, text)
         return b
     }
@@ -15,6 +16,7 @@ pub fn steer(mut s: Session, text: str) -> Batch {
         s.last_input = "${s.turn_id}-${s.serial}"
         b.frames.push("{\"jsonrpc\":\"2.0\",\"id\":${s.serial},\"method\":\"turn/steer\",\"params\":{\"threadId\":${q(s.thread_id)},\"expectedTurnId\":${q(s.turn_id)},\"clientUserMessageId\":${q(s.last_input)},\"input\":[{\"type\":\"text\",\"text\":${q(text)}}]}}")
     } else { b.accepted = false }
+    if b.accepted { s.state.steered = true }
     b
 }
 

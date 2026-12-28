@@ -33,8 +33,8 @@ def invoke(root, action, task="task-1", *, name=NAME, refused=False):
         [RUNNER, "worktree", action, name, task], env=env, cwd=root,
         capture_output=True, text=True, timeout=30,
     )
-    assert result.returncode == int(refused), (action, result.returncode)
     row = json.loads(result.stdout)
+    assert result.returncode == int(refused), (action, result.returncode, row.get("error"))
     assert ("error" in row) == refused, action
     return row
 

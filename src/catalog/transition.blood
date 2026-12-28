@@ -4,7 +4,7 @@ namespace runner
 // Do not resend any work a provider might have begun outside this runner.
 priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64) -> bool
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
-    if t.outcome != "failed" || t.fallback_reason.is_empty() || t.lease.stopped || t.lease.lost ||
+    if t.outcome != "failed" || t.lease.stopped || t.lease.lost || t.provider.state.steered ||
         t.tools_ran || !t.deltas.is_empty() || t.provider.compacting || t.provider.interrupted ||
         !t.provider.state.reply.is_empty() || now >= t.lease.deadline_ms { return false }
     let cfg = field(t.attempt, "config")
@@ -12,7 +12,19 @@ priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: 
     let refs = field(msg, "refs")
     if flag(refs, "voice") || flag(t.attempt, "voice_reply") || flag(t.attempt, "native_control") ||
         !string(t.attempt, "continue_thread").is_empty() || !field(t.attempt, "paid_by").is_null() ||
-        string(msg, "body").starts_with("/review") { return false }
+        string(msg, "body").starts_with("/review") || !string(refs, "goal_action").is_empty() { return false }
+    if !t.provider.state.resume_failure.is_empty() && t.tried.is_empty() {
+        let provider = runner.providers.Session {
+            harness: t.provider.harness.clone(), model: t.provider.model.clone(), effort: t.provider.effort.clone(),
+            thread_id: "fresh-${t.id}", turn_id: t.id.clone(), now_ms: now,
+        }
+        let cursor = db.cursor(t.provider.session_id, .None)? ?? ""
+        let prompt = runner.catalog.replacement_prompt(t.attempt, cursor)
+        let previous = t.conversation.clone()
+        let reason = t.provider.state.resume_failure.clone()
+        return switch_host(db, mut pool, mut t, now, provider, previous, prompt, "Started a new session after $reason", true)?
+    }
+    if t.fallback_reason.is_empty() { return false }
     let named = field(cfg, "fallback")
     if t.fallback_reason != "limit" && string(named, "harness").is_empty() { return false }
     let previous = runner.catalog.slot(t.provider.harness, t.provider.model)
@@ -31,31 +43,37 @@ priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: 
         thread_id: empty_or(saved, "side-${t.id}-${t.tried.len()}"), session_id: saved.clone(),
         turn_id: t.id.clone(), now_ms: now,
     }
-    let argv = host.clone()
+    let prompt = runner.catalog.fallback_prompt(t.attempt, next, t.fallback_reason, !saved.is_empty())
+    let note = "Switching to $host model $model after ${t.fallback_reason}"
+    switch_host(db, mut pool, mut t, now, provider, side, prompt, note, false)?
+}
+
+priv fn switch_host(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64, provider: runner.providers.Session,
+                    conversation: str, prompt: str, diagnostic: str, replacement: bool) -> bool
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let argv = provider.harness.clone()
     for arg in runner.providers.arguments(provider) {
         if arg.contains("\n") || arg.contains("\0") { return false }
         argv.push("\n")
         argv.push(arg)
     }
-    let prompt = runner.catalog.fallback_prompt(t.attempt, next, t.fallback_reason, !saved.is_empty())
     close_child(mut t)
     t.host = .None
     t.partial.clear()
-    let reason = t.fallback_reason.clone()
     t.fallback_reason = ""
     t.spent_in += t.provider.state.usage.input
     t.spent_out += t.provider.state.usage.output
-    t.provider = provider
-    t.conversation = side
+    t.provider = provider.clone()
+    t.conversation = conversation.clone()
     borrow_child(mut pool, mut t, argv, now)
     if t.child is .None { return false }
     t.text = ""
     t.outcome = ""
     t.poll_ms = now + 250
-    let note = std.json.encode("Switching to $host model $model after $reason")
+    let note = std.json.encode(diagnostic)
     let event = "{\"kind\":\"diagnostic\",\"text\":$note}"
     record_events(db, mut t, [event], now_us())?
-    let batch = runner.providers.start(mut t.provider, prompt)
+    let batch = if replacement { start_attempt(db, mut t, prompt)? } else { runner.providers.start(mut t.provider, prompt) }
     apply_batch(db, mut t, batch)?
     true
 }
@@ -78,7 +96,40 @@ priv fn remember_context(db: runner.storage.Db, t: Turn)
         }
     }
     let command = string(field(t.attempt, "message"), "body")
+    let action = string(field(field(t.attempt, "message"), "refs"), "goal_action")
+    if !side && (t.provider.harness == "codex" || t.provider.harness == "claude-code") {
+        let revision = if !action.is_empty() { "" } else { task_goal_revision(t.attempt) }
+        let _ = db.repo_rules("goal:$thread", .Some(revision))?
+    }
     let reset = side || t.provider.compacted || t.provider.compacting || command.starts_with("/review") ||
-        command.starts_with("/goal") || field(t.attempt, "make_page").is_object()
+        command.starts_with("/goal") || !action.is_empty() || field(t.attempt, "make_page").is_object()
     runner.catalog.remember(db, t.attempt, thread, t.provider.context_tokens, reset)?
+}
+
+priv fn task_goal_revision(a: std.json.Value) -> str {
+    let goal = field(a, "chat_goal")
+    let id = string(goal, "id")
+    let related = field(field(a, "task"), "goal")
+    if string(goal, "status") != "active" || id.is_empty() || string(related, "goal_id") != id { return "" }
+    let stamp = field(goal, "updated_at").encode()
+    "$id@$stamp"
+}
+
+priv fn start_attempt(db: runner.storage.Db, mut t: Turn, prompt: str) -> runner.providers.Batch
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    let refs = field(field(t.attempt, "message"), "refs")
+    let action = string(refs, "goal_action")
+    if !action.is_empty() {
+        return runner.providers.start_goal(mut t.provider, prompt, action, string(refs, "goal_objective"))
+    }
+    let revision = task_goal_revision(t.attempt)
+    if !revision.is_empty() && (t.provider.harness == "codex" || t.provider.harness == "claude-code") {
+        let thread = t.provider.session_id.clone()
+        let previous = db.repo_rules("goal:$thread", .None)? ?? ""
+        if thread.is_empty() || previous != revision {
+            let objective = string(field(t.attempt, "chat_goal"), "objective")
+            return runner.providers.start_goal(mut t.provider, prompt, "task", objective)
+        }
+    }
+    runner.providers.start(mut t.provider, prompt)
 }

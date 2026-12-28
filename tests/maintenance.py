@@ -99,6 +99,26 @@ def cleanup(root, run, fixture):
     for name in ["fresh", "busy", "held", "link"]:
         assert (folder / f"fixture-{name}.tmp").exists()
     assert (root / "runner.sqlite").is_file()
+    tasks = ["done", "open", "unlisted", "live", "person", "veto"]
+    links = [dict(path=f"tasks/{task}/repo", owner="bot:one", task_id=task,
+                  task_status="doing" if task == "open" else "done",
+                  state="removed" if task == "open" else "present")
+             for task in tasks if task != "unlisted"]
+    links.append(dict(path="tasks/person/owned", owner="person"))
+    links.append(dict(path="tasks/veto/retained", owner="bot:two",
+                      task_status="closed", detail_json={"cleanup_gave_up": True}))
+    files = []
+    for task in tasks:
+        path = folder / f"fixture-{task}.tmp"
+        path.write_text("disposable")
+        when = time.time() - 86400
+        os.utime(path, (when, when))
+        files.append(dict(name=path.name, task_folder=task))
+    live = [dict(bot="bot:one", lane="task:parent", task={"id": "live"})]
+    fixture(scratch=files, worktrees=links, live_turns=live)
+    assert run("clean")["cleanup"]["removed"] == 1
+    for task in tasks:
+        assert (folder / f"fixture-{task}.tmp").exists() == (task != "done")
 
 
 def publication(root, run, hub, db):

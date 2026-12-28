@@ -1,0 +1,86 @@
+{
+  "src/hosts/acp.rs": {
+    "responses_requests_and_notifications_are_told_apart": ["providers", "ACP permission request gets a same-id reply while a session update yields a delta and the prompt response ends the turn."],
+    "what_the_agent_asks_is_answered_by_whether_permission_is_given": ["providers", "When offered permanent and one-time permission, the synthetic peer gets only the one-time option."],
+    "a_question_from_the_agent_is_never_approved": ["unit", "ACP question and durable-only permission both emit cancelled even if an answer offers allow_once."],
+    "a_saved_conversation_is_resumed_by_what_the_agent_can_do": ["process", "A restarted ACP peer advertising resume gets session/resume with the original conversation UUID."]
+  },
+  "src/hosts/antigravity.rs": {
+    "the_reply_streams_as_agy_sends_it": ["providers", "ACP text delta precedes the usage, final reply and completion events."],
+    "a_message_mid_turn_steers_agy_with_another_prompt": ["unit", "Two prompt responses arrive out of order. The turn stays active until both land and bills 15 input tokens."],
+    "antigravity_429_quota_and_auth_refusals_emit_structured_failure_codes": ["providers", "Synthetic 429 QUOTA_EXHAUSTED yields a retryable usage_limit with api_error_429. Auth is a separate gap."]
+  },
+  "src/hosts/claude.rs": {
+    "a_resumed_session_records_only_what_this_turn_spent": ["process", "Separate CLI invocations resume the same UUID and each completion carries ten input and two output tokens."],
+    "a_new_session_records_what_it_reports": ["process", "Cold session reports eight input, two cached and two output. Hub gets ten input and two output."],
+    "each_model_request_is_counted_once_with_its_final_output": ["unit", "Duplicate message_start IDs followed by a final message_delta yield one usage row with five output tokens."],
+    "a_step_a_steer_cut_short_keeps_the_tokens_its_stream_reported": ["unit", "Interrupted stream emits a usage row with uncached, cached, output and write counts before completion."],
+    "a_follow_up_is_answered_while_background_work_runs": ["providers", "Synthetic Bash launch accepts a priority-next message before task completion and the final answer."],
+    "an_authentication_failed_turn_is_a_sign_in_to_renew_not_a_retry": ["providers", "Authentication failure yields auth_rejected true, permission_error and retryable false."],
+    "a_stop_asks_claude_to_interrupt_and_the_turn_ends_on_its_answer": ["providers", "Control interrupt sets cancel_queued, exit yields interrupted and idle. The peer exits before a distinct control acknowledgement."],
+    "a_refused_turns_event_gives_the_reset": ["providers", "Five-hour rejection includes an ISO reset timestamp followed by a retryable 429 failure."],
+    "start_goal_turn_delivers_task_prompt_behind_goal_without_pipe_race": ["unit", "One batch contains ordered goal and plain task messages without a priority steer. This checks frame order only."]
+  },
+  "src/hosts/codex.rs": {
+    "a_thread_is_confirmed_by_its_first_turn_not_by_thread_start": ["unit", "Mismatched resumed ID fails without replacing the old thread. Matching resume sends turn/start and turn/started confirms the session."],
+    "threads_and_turns_ask_only_mcp_elicitations": ["providers", "Both thread/start and turn/start must carry exactly the granular policy and user reviewer."],
+    "a_server_request_is_answered_on_its_own_id": ["providers", "A requestUserInput request with string ID e gets an empty answers map on ID e."],
+    "an_mcp_elicitation_is_approved_once_as_t3_does": ["unit", "Selects approve_once over allow_always and suppresses persist. A missing required field cancels."],
+    "a_retry_loop_that_never_recovers_fails_the_turn_ten_minutes_after_its_first_notice": ["providers", "At simulated 600000 ms a retrying turn emits interrupt and a failure containing the original reason."],
+    "model_output_after_a_retry_notice_ends_its_deadline": ["unit", "Duplicate warnings and a child command keep the initial deadline. A root delta clears it."],
+    "an_errors_additional_details_are_its_text": ["providers", "401 and 429 events replace the generic stream error with additionalDetails."]
+  },
+  "src/hosts/pi.rs": {
+    "a_gateway_stream_that_breaks_keeps_its_partial_reply_and_says_so": ["providers", "Timeout after partial output produces a final message with the partial reply and cutoff reason."],
+    "a_stop_clears_pis_queue_before_its_abort_so_no_queued_steer_starts_a_turn": ["unit", "Clear queue precedes abort, which waits until 2000 ms. An unanswered abort escalates after another ten seconds."],
+    "a_message_for_a_running_turn_is_a_steer_and_one_pi_had_not_used_runs_on_in_the_same_turn": ["unit", "Unconsumed queued steer and followup are cleared and prompted together without ending the active turn."]
+  },
+  "src/harness_tools.rs": {
+    "a_host_without_a_rust_adapter_is_refused": ["catalog", "An unknown synthetic harness ID resolves to null."],
+    "shipped_manifests_parse_and_claim_once": ["catalog", "Each compiled manifest resolves to its own runtime, executable, minimum version and sign-in probe type."],
+    "versions_compare_by_numbers": ["catalog", "Five Codex version cases check the lower bound, broken interval and newer release."],
+    "only_antigravity_is_installed_read_only": ["catalog", "Only the Antigravity manifest advertises a read-only installation."],
+    "a_refused_login_reads_failed_on_the_harness_row_and_rejected_only_on_the_runtime": ["catalog", "The failed Claude profile has a failed sign-in row and a rejected runtime summary without changing the healthy bot."],
+    "a_daily_update_skips_a_known_broken_release_and_says_why": ["catalog", "The simulated update marks 0.153.1 broken and decides against it."],
+    "an_installed_release_below_the_minimum_or_known_broken_is_reported": ["catalog", "Version classifier distinguishes old, ok, broken and unreported before simulated installation."]
+  },
+  "src/fallback.rs": {
+    "a_configured_fallback_its_runtime_refused_for_this_bot_is_not_taken": ["catalog", "Named rejected Claude row yields no replacement."],
+    "a_configured_fallback_a_delivered_subscription_covers_is_taken_despite_the_refusal": ["catalog", "Named rejected Claude row with supplied subscription resolves to Claude."],
+    "a_named_fallback_compacts_at_its_own_window_and_any_other_hop_at_the_turns": ["catalog", "Named Antigravity row overrides compact_at to 50. Named Claude without a boundary inherits 100."],
+    "the_fallback_needs_a_harness_and_a_model": ["catalog", "Either missing field leaves no named hop."],
+    "a_named_model_on_the_limited_primary_login_does_not_hide_the_next_company_provider": ["catalog", "A named second Codex model falls through to Claude."],
+    "a_company_row_whose_harness_runs_on_another_runtime_is_skipped_for_the_next": ["catalog", "Claude runtime paired with Antigravity harness is bypassed for key-backed Pi."],
+    "the_default_keeps_an_explicit_fallback_honours_off_and_skips_the_primary": ["catalog", "Explicit choice, off, blocked runtime and skip-primary checks exercise the same configuration."],
+    "a_key_only_provider_is_skipped_unless_the_turn_carries_its_key": ["catalog", "A key-only Pi candidate is skipped then taken with bot_key true."],
+    "the_gateway_row_runs_only_with_the_turn_relay_and_last": ["catalog", "The Gateway is unavailable without gateway_ready and picked last even when listed first."],
+    "the_gateway_hop_runs_the_bots_own_pick_when_the_server_sent_one": ["catalog", "The Gateway row picks tico-personal over tico-default."],
+    "a_gateway_hop_that_hit_its_cap_is_not_chosen_again_for_the_turn": ["catalog", "A used tico-gateway slot exhausts the chain."],
+    "a_turn_whose_every_hop_hits_its_limit_tries_each_place_once_and_ends": ["catalog", "Three rounds of simulated used-slot selection produce three different slots then null."],
+    "a_pi_bot_on_its_own_key_can_end_on_the_gateway_and_a_gateway_bot_never_hops_to_itself": ["catalog", "Key-backed Pi accepts a Gateway replacement but a Gateway primary excludes it."],
+    "a_login_out_of_quota_with_no_reset_is_skipped_for_the_next_fallback_row_until_the_window_passes": ["catalog", "An unstamped reset blocks the login through 1799 seconds and allows it at 1800."],
+    "a_hop_that_hits_its_limit_too_moves_on_to_the_next_row_it_has_not_tried": ["catalog", "Named Antigravity, company Claude and Gateway are selected in order as used slots accumulate."],
+    "a_fallback_replays_the_newest_messages_that_fit_oldest_first_with_its_own_replies": ["catalog", "Old oversize and restricted history are dropped while recent own replies replay chronologically."]
+  },
+  "src/prompt.rs": {
+    "task_context_is_bounded_metadata_for_twenty_sources": ["catalog", "Ten pages and ten meetings retain their IDs but exclude body text and the eleventh row of each list."],
+    "a_resumed_thread_sees_what_was_posted_in_its_name_outside_its_turns": ["catalog", "Morning reports from the same bot remain visible despite run attribution."],
+    "the_servers_word_on_which_own_messages_this_session_wrote_decides": ["catalog", "Explicit same_session flags decide inclusion of two otherwise similar bot messages."],
+    "make_page_prompt_uses_normal_rights_and_request_scratch": ["catalog", "Page task receives temporary-directory and requester-rights instructions."],
+    "a_session_is_not_told_what_some_reader_of_its_thread_may_not_read": ["catalog", "Restricted, future and personal fallback history are excluded."],
+    "resumed_task_models_receive_the_current_checkpoint_without_changing_bot_lane_prompts": ["catalog", "Resumed task-model prompt receives the checkpoint while a normal resumed turn omits it."],
+    "a_make_page_turn_keeps_its_run_header_at_its_tail": ["catalog", "Page prompt ends with the synthetic run header."],
+    "a_turn_reports_each_notes_list_as_given_held_or_retracted": ["process", "Both lists appear on turn one, disappear on turn two, and receive retirement messages on turn three."],
+    "a_resumed_thread_that_holds_its_standing_lines_and_task_gets_one_line_for_each": ["process", "Resumed Codex receives unchanged markers and omits prior policy and task descriptions despite an updated timestamp."],
+    "the_run_header_is_this_turns_own_and_a_resumed_thread_keeps_its_cached_prefix": ["process", "The peer requires the second run ID and footer while the first policy stays omitted."],
+    "a_change_to_the_standing_lines_agent_md_or_the_task_sends_that_part_again": ["process", "Third Codex prompt receives changed policy and task description after a shortened second turn."],
+    "this_turns_own_lines_are_never_taken_for_standing_ones": ["process", "Second Codex turn keeps new history, run ID and trailer even with a cached standing section."]
+  },
+  "src/goals.rs": {
+    "waiting_lines_and_objectives_read_as_python_does": ["unit", "Native waiting hint round-trips, skips a 3990 character objective, parses quoted or styled waits and rejects the placeholder. Complete and blocked become met and paused."],
+    "claude_goal_records_become_goal_events": ["unit", "Creation omits tried, judge includes its UUID and reason, and met and cleared are distinguished."]
+  },
+  "src/continuity.rs": {
+    "only_a_session_well_under_its_compact_at_has_room_for_a_short_prompt": ["unit", "Unknown context and exactly sixty percent require full context. A known estimate just below sixty percent permits shortening."]
+  }
+}

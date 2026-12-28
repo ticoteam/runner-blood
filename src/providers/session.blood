@@ -42,6 +42,11 @@ pub struct Batch {
 }
 
 pub struct TurnState {
+    pub resumed: bool = false,
+    pub steered: bool = false,
+    pub resume_failure: str = "",
+    pub goal_action: str = "",
+    pub objective: str = "",
     pub reply: str = "",
     pub message_id: str = "",
     pub problem: str = "",
@@ -151,6 +156,19 @@ priv fn failure(mut s: Session, mut b: Batch, reason: str, extra: str) {
         complete(mut s, mut b, "interrupted", "")
         return
     }
+    if s.state.resumed && !s.state.steered {
+        let message = lower(reason)
+        let opening = s.stage == "thread/resume" || s.stage == "session/resume" || s.stage == "session/load" ||
+            (claude(s) && !s.confirmed)
+        if opening && any_word(message, ["no rollout found", "no conversation found", "thread not found",
+            "session not found", "no such session", "no such thread", "unknown thread",
+            "invalid session identifier", "does not exist"]) {
+            s.state.resume_failure = "not_found"
+        } else if message.contains("invalid_encrypted_content") ||
+            (message.contains("signature") && any_word(message, ["thinking", "invalid_request"])) {
+            s.state.resume_failure = "transcript_refused"
+        }
+    }
     let quota = limited(reason) || s.state.rate_limited
     let fields = ",\"error\":${q(reason)},\"limit\":$quota$extra"
     if !extra.contains("\"class\"") {
@@ -192,10 +210,14 @@ pub fn arguments(s: Session) -> Vec<str> {
 }
 
 pub fn start(mut s: Session, prompt: str) -> Batch {
+    start_goal(mut s, prompt, "", "")
+}
+
+pub fn start_goal(mut s: Session, prompt: str, action: str, objective: str) -> Batch {
     if s.active { return Batch { accepted: false } }
     let b = Batch {}
     s.active = true
-    s.state = TurnState {}
+    s.state = TurnState { resumed: !s.session_id.is_empty() }
     s.prompt = prompt.clone()
     s.interrupted = false
     s.compacting = prompt == "/compact"
@@ -204,6 +226,18 @@ pub fn start(mut s: Session, prompt: str) -> Batch {
     s.retry_after = 0
     s.deadline = 0
     s.pending = 0
+    if !action.is_empty() {
+        if s.harness != "codex" && !claude(s) {
+            failure(mut s, mut b, "This provider cannot control native goals", "")
+            return b
+        }
+        if action != "pause" && action != "clear" && objective.trim().is_empty() {
+            failure(mut s, mut b, "A goal needs an objective", "")
+            return b
+        }
+        s.state.goal_action = action.clone()
+        s.state.objective = native_objective(objective)
+    }
     if s.harness == "codex" {
         codex_start(mut s, mut b)
     } else if claude(s) {

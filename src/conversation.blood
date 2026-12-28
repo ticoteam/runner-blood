@@ -1,0 +1,100 @@
+namespace runner
+
+priv fn conversation_key(a: std.json.Value) -> str {
+    let id = string(a, "id")
+    if string(a, "lane").starts_with("entity:") { return "relationship-run:$id" }
+    if field(field(a, "make_page"), "task").is_object() { return "make-page:$id" }
+    let cfg = field(a, "config")
+    let task = field(a, "task")
+    let conversation = field(a, "conversation")
+    let task_id = empty_or(string(task, "session_task_id"), string(task, "id"))
+    let root = string(conversation, "root_id")
+    let audience = if string(conversation, "audience_class") == "private" { "private" } else { "public" }
+    let mode = string(cfg, "session")
+    let shared = mode == "bot" && !flag(cfg, "stateless")
+    if !task_id.is_empty() {
+        let restricted = flag(task, "private") || (field(task, "private").as_i64() ?? 0) != 0
+        if !shared || restricted || (!root.is_empty() && audience == "private") { return "task:$task_id" }
+        return "bot"
+    }
+    if !root.is_empty() {
+        if shared && audience == "public" { return "public" }
+        return "root:$root:$audience"
+    }
+    let room = string(conversation, "id")
+    if !room.is_empty() && (mode == "task" || (mode.is_empty() && string(a, "bot") == "botops")) {
+        return "conversation:$room"
+    }
+    "bot"
+}
+
+priv fn ephemeral(a: std.json.Value) -> bool {
+    if flag(a, "fresh_session") || string(a, "lane").starts_with("entity:") { return true }
+    if field(field(a, "make_page"), "task").is_object() { return true }
+    flag(field(a, "config"), "stateless") && string(field(a, "task"), "id").is_empty()
+}
+
+priv fn turn_lane(a: std.json.Value) -> str {
+    let named = string(a, "lane")
+    if !named.is_empty() { return named }
+    let key = conversation_key(a)
+    if key.starts_with("task:") { key } else { "main" }
+}
+
+priv fn previous_thread(db: runner.storage.Db, a: std.json.Value, bot: str, key: str, runtime: str) -> str
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    if ephemeral(a) { return "" }
+    let conv = field(a, "conversation")
+    let root = string(conv, "root_id")
+    let scope = empty_or(root, string(conv, "id"))
+    let epoch = field(a, "session_epoch").as_i64()
+    if key == "bot" || key == "public" {
+        if field(a, "bot_session_epoch").as_i64() is .Some(n) {
+            scope = ""
+            epoch = .Some(n)
+        } else if scope.is_empty() { epoch = .None }
+    } else if scope.is_empty() { epoch = .None }
+    let cleared = false
+    if epoch is .Some(n) { cleared = db.epoch_moved(bot, scope, key, n)? }
+    db.fence_session(bot, key, field(a, "session_fence").as_i64())?
+    let saved = db.session(bot, key, runtime)? ?? ""
+    if !cleared && key.starts_with("root:") && saved.is_empty() && identifier(root) {
+        let before = "conversation:$root"
+        if db.session(bot, before, runtime)? is .Some(old) {
+            db.save_session(bot, key, runtime, old)?
+            db.forget_session(bot, before, runtime, old)?
+            return old.clone()
+        }
+    }
+    saved
+}
+
+priv fn parent_message(a: std.json.Value) -> str {
+    empty_or(string(field(a, "message"), "parent_message_id"), string(field(a, "conversation"), "parent_message_id"))
+}
+
+test "a private task and a public task never share the bot session" {
+    let a = json(r#"{"task":{"id":"one","private":1},"config":{"session":"bot"}}"#)
+    assert conversation_key(a) == "task:one" && turn_lane(a) == "task:one"
+    let b = json(r#"{"task":{"id":"two","private":false},"config":{"session":"bot"}}"#)
+    assert conversation_key(b) == "bot" && turn_lane(b) == "main"
+    assert turn_lane(json(r#"{"lane":"task:original","task":{"id":"next"}}"#)) == "task:original"
+}
+
+test "native thread roots isolate audience and follow the parent on replies" {
+    let a = json(r#"{"conversation":{"root_id":"x","audience_class":"private","parent_message_id":"m"}}"#)
+    assert conversation_key(a) == "root:x:private"
+    assert parent_message(a) == "m"
+    let b = json(r#"{"conversation":{"root_id":"x","parent_message_id":"m"},"message":{"parent_message_id":"n"}}"#)
+    assert conversation_key(b) == "root:x:public" && parent_message(b) == "n"
+    assert conversation_key(json(r#"{"config":{"session":"bot"},"conversation":{"root_id":"x"}}"#)) == "public"
+    assert conversation_key(json(r#"{"config":{"session":"task"},"conversation":{"id":"x"}}"#)) == "conversation:x"
+}
+
+test "disposable pages and stateless chats never lend a primary session" {
+    let a = json(r#"{"id":"a","make_page":{"task":{}}}"#)
+    assert ephemeral(a) && conversation_key(a) == "make-page:a"
+    assert ephemeral(json(r#"{"config":{"session":"bot","stateless":true}}"#))
+    let task = json(r#"{"config":{"session":"bot","stateless":true},"task":{"id":"task"}}"#)
+    assert !ephemeral(task) && conversation_key(task) == "task:task"
+}

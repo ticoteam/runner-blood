@@ -159,3 +159,49 @@ test "Codex review dispatch and provider goal states" {
     let tried = receive(mut c, r#"{"type":"attachment","uuid":"one","attachment":{"type":"goal_status","condition":"tests"}} "#)
     assert tried.events[0].contains(r#""tried":true"#)
 }
+
+test "native goals preserve the human objective and parse waiting lines" {
+    let objective = native_objective("Close the issue")
+    assert objective.contains("Waiting on:") && (clean_objective(.Str(objective)).as_str() ?? "") == "Close the issue"
+    assert waiting_on("Finished.\nWaiting on: **peer review**") == "Waiting on: peer review"
+    assert waiting_on("Reported \\\"Waiting on: a build\\\" earlier") == "Waiting on: a build"
+    assert waiting_on("Waiting on: <what>").is_empty()
+    let long = std.text.repeat("x", 3990)
+    assert native_objective(long) == long
+}
+
+test "Codex sets the task objective then prompts, and clears when pause is unsupported" {
+    let s = Session { harness: "codex", warm: true, confirmed: true, session_id: "session" }
+    let first = start_goal(mut s, "task prompt", "task", "finish")
+    assert first.frames.len() == 1 && first.frames[0].contains("thread/goal/set")
+    assert first.frames[0].contains("finish") && !first.frames[0].contains("task prompt")
+    let ready = receive(mut s, r#"{"id":1,"result":{"goal":{"status":"active"}}}"#)
+    assert ready.events[0].contains("active") && ready.frames[0].contains("turn/start")
+    assert ready.frames[0].contains("task prompt")
+    let result = receive(mut s, r#"{"method":"thread/goal/updated","params":{"goal":{"status":"complete"}}}"#)
+    assert result.events[0].contains(r#""status":"met""#)
+    let blocked = receive(mut s, r#"{"method":"thread/goal/updated","params":{"goal":{"status":"blocked"}}}"#)
+    assert blocked.events[0].contains(r#""status":"paused""#)
+    let p = Session { harness: "codex", warm: true, confirmed: true, session_id: "session" }
+    let pause = start_goal(mut p, "unused", "pause", "")
+    assert pause.frames[0].contains("paused")
+    let clear = receive(mut p, r#"{"id":1,"error":{"message":"unsupported"}}"#)
+    assert clear.frames[0].contains("thread/goal/clear")
+    let done = receive(mut p, r#"{"id":2,"result":{}}"#)
+    assert !p.active && done.frames.is_empty() && done.events[0].contains("cleared")
+}
+
+test "Claude queues the task behind goal setup and reports distinct status records" {
+    let s = Session { harness: "claude-code" }
+    let batch = start_goal(mut s, "next question", "task", "finish")
+    assert batch.frames.len() == 2 && batch.frames[0].contains("/goal finish")
+    assert batch.frames[1].contains("next question") && !batch.frames[1].contains("priority")
+    let init = receive(mut s, r#"{"type":"goal_status","sentinel":false,"condition":"finish"}"#)
+    assert init.events[0].contains("active") && !init.events[0].contains("tried")
+    let tried = receive(mut s, r#"{"type":"attachment","uuid":"two","attachment":{"type":"goal_status","condition":"finish","reason":"pending"}} "#)
+    assert tried.events[0].contains(r#""record":"two""#) && tried.events[0].contains("pending")
+    let met = receive(mut s, r#"{"type":"goal_status","met":true}"#)
+    assert met.events[0].contains(r#""status":"met""#)
+    let cleared = receive(mut s, r#"{"type":"goal_status","sentinel":true,"met":true}"#)
+    assert cleared.events[0].contains("cleared")
+}

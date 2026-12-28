@@ -15,6 +15,7 @@ priv fn codex_start(mut s: Session, mut b: Batch) {
 }
 
 priv fn codex_send(mut s: Session, mut b: Batch) {
+    if codex_goal(mut s, mut b) { return }
     let tid = q(s.thread_id)
     if s.prompt == "/review" || s.prompt.starts_with("/review ") {
         let target = r#"{"type":"uncommittedChanges"}"#
@@ -48,6 +49,11 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
     if s.pending == 0 || count(m, "id") != s.pending { return }
     let err = value(m, "error")
     if !err.is_null() {
+        if s.stage == "thread/goal/set" && s.state.goal_action == "pause" {
+            s.state.goal_action = "clear"
+            let _ = codex_goal(mut s, mut b)
+            return
+        }
         failure(mut s, mut b, fallback(field(err, "message"), "Codex request failed"), "")
         return
     }
@@ -76,6 +82,8 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
         }
         s.thread_id = thread
         codex_send(mut s, mut b)
+    } else if stage == "thread/goal/set" || stage == "thread/goal/clear" {
+        goal_response(mut s, mut b, result)
     } else if stage == "turn/start" || stage == "review/start" {
         let turn = field(value(result, "turn"), "id")
         if turn.is_empty() { failure(mut s, mut b, "turn/start returned no turn id", "") }

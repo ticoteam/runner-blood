@@ -89,3 +89,30 @@ are unavailable. The initial crew started near 11:14 UTC. Provider helpers
 delivered protocol sessions, storage delivered database operations and a
 scheduler benchmark, and lifecycle delivered transition tests and synthetic
 Git worktrees. I integrated the process boundary, hub, scheduler and CI.
+
+## 11:46 UTC · Provider continuity and a worktree regression
+
+[065d271](https://github.com/ticoteam/runner-blood/actions/runs/52286718812)
+passed 41 Blood tests and 17 replay scenarios. All four synthetic CLI peers now
+exercise process interaction, a second turn and restart. A blocked upload
+no longer delays a second turn after changing the host adapter to curl multi.
+The job archive helper was initially missing in an integration commit while
+another agent was editing it. A subsequent compile caught JSON iteration and
+string array typing errors. Indexed access and a typed vector fixed those.
+[3ad3342](https://github.com/ticoteam/runner-blood/actions/runs/52287245042)
+passed the additional fallback and optional service simulations.
+
+The SSE cursor parser needed an explicit Option for two parse failure variants.
+[f9e3d35](https://github.com/ticoteam/runner-blood/actions/runs/52287752824)
+passed 48 native tests and the reconnect and wakeup scenario, but the
+worktree sync failed before adding a checkout. Mirror and repository note
+changes are under investigation. Independent steps run after test failures
+so provider, storage and lifecycle results remain visible. Session selection
+also needed root audience and task privacy in its key. The provider agent
+added native goal revisions, and the storage agent added multi-owner vetoes
+for task folder cleanup. Hosted verification is pending for these changes.
+
+The aggregate goal meter read 1,386,379 tokens at 11:45 UTC. This is a
+cumulative counter. Its cache split, billing and individual attribution
+are unknown. Elapsed time between the first turn and this entry is about
+15 minutes. Agent work overlaps CI, so attributable blocked time is unknown.

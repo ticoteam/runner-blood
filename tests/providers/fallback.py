@@ -29,12 +29,12 @@ def run_case(body, should_switch, *, disabled=False):
         stages = [line.split()[1] for line in (hub.root / "synthetic-process-events").read_text().splitlines()]
         with sqlite3.connect(hub.root / "runner.sqlite") as db:
             sessions = set(db.execute("SELECT conversation, runtime FROM sessions"))
-        assert ("main", "pi") in sessions
+        assert ("bot", "pi") in sessions
         if should_switch:
             assert stages == ["spawn", "primary", "spawn", "new", "handled"], stages
             assert result["text"] == "handled" and result["outcome"] == "completed"
             assert result["tokens_in"] == 13 and result["tokens_out"] == 3
-            assert ("main#side:substitute", "codex") in sessions
+            assert ("bot#side:substitute", "codex") in sessions
             events = list(hub.events["a1"].values())
             assert len([e for e in events if e["kind"] == "diagnostic"]) == 1
             assert [e["seq"] for e in events] == list(range(1, len(events) + 1))

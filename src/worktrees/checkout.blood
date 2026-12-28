@@ -119,7 +119,10 @@ priv fn execute(action: str, name: str, task: str) -> str needs { std.sys.Fs, st
     directory("mirrors")?
     if action == "sync" || action == "add" {
         let revision = synchronize(base, name, key)?
-        repository_note(name, base, revision)?
+        repository_note(name, base, revision) catch {
+            Refusal { detail } => fail Refusal { detail: "repository_note $detail" },
+            std.sys.IoError { .. } => fail Refusal { detail: "repository_note io" },
+        }
         if action == "sync" {
             return "{\"repo\":\"$name\",\"head\":\"$revision\",\"state\":\"ready\"}"
         }

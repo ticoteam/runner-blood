@@ -24,13 +24,14 @@ priv fn refresh_mirror(key: str, bundle: str, expected: str)
         fail Refusal { detail: "unpublished mirror refs preserved" }
     }
     if !fresh && refs.is_empty() { fail Refusal { detail: "incomplete mirror preserved" } }
-    let previous = if fresh { "" } else { git(mirror, ["rev-parse", "--verify", "refs/heads/main"])? }
-    if previous == expected {
-        let _ = git(mirror, ["cat-file", "-e", "$expected^{commit}"])?
-        return
+    let previous = if fresh { "0000000000000000000000000000000000000000" } else { git(mirror, ["rev-parse", "--verify", "refs/heads/main"])? }
+    if previous != expected {
+        let _ = git(mirror, ["bundle", "unbundle", bundle.clone()])?
     }
-    let _ = git(mirror, ["bundle", "unbundle", bundle.clone()])?
-    let _ = git(mirror, ["cat-file", "-e", "$expected^{commit}"])?
+    if git(mirror, ["cat-file", "-t", expected.clone()])? != "commit" {
+        fail Refusal { detail: "invalid mirror commit" }
+    }
+    if previous == expected { return }
     if !fresh {
         let _ = git(mirror, ["merge-base", "--is-ancestor", previous.clone(), expected.clone()])?
     }

@@ -89,3 +89,23 @@ pub fn remember(db: runner.storage.Db, a: std.json.Value, thread: str, tokens: u
     let _ = db.repo_rules("pipeline:$thread", .Some(current.pipeline))?
     let _ = db.repo_rules("stage:$thread", .Some(current.stage))?
 }
+
+test "resumed prompts require known headroom below sixty percent" {
+    assert !space(0, 20, 100)
+    assert space(54, 20, 100)
+    assert !space(55, 20, 100)
+    assert !space(80, 0, 100)
+}
+
+pub fn replacement_prompt(attempt: std.json.Value, cursor: str) -> str {
+    let rebuilt = std.json.object()
+    let omit: Vec<str> = ["resumed", "after", "_replaced"]
+    if attempt is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !omit.contains(keys[i]) { rebuilt.push(keys[i], values[i]) }
+        }
+    }
+    rebuilt.push("_replaced", .Bool(true))
+    rebuilt.push("after", .Str(filled(text(attempt, "after"), cursor)))
+    prompt(rebuilt.finish())
+}

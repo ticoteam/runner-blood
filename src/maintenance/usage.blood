@@ -57,8 +57,16 @@ priv fn scan_space() -> Option<Vec<BotSpace>> needs { Local, std.sys.Fs } {
     .Some(result)
 }
 
-priv fn session_usage() -> std.json.Value needs { Local, std.sys.Fs, std.sys.Clock } {
+priv fn session_usage(cached: bool) -> std.json.Value needs { Local, std.sys.Fs, std.sys.Clock } {
     let cache = ".session-usage.json"
+    if cached && (try std.sys.Fs.lstat(cache)) is .Ok(meta) {
+        let now = std.time.wall_ns()
+        if meta.kind is .File && meta.nlink == 1 && meta.len <= 65536 &&
+            meta.modified.ns <= now && meta.modified.ns >= now - 1_800_000_000_000 {
+            let previous = json(std.sys.Fs.read_text(cache) ?? "")
+            if field(previous, "bots").is_object() { return previous }
+        }
+    }
     let .Some(groups) = scan_space() else {
         let stat = std.sys.Fs.lstat(cache) catch { _ => return .Null }
         if !(stat.kind is .File) || stat.nlink != 1 || stat.len > 65536 { return .Null }
@@ -96,10 +104,16 @@ priv fn scratch_cleanup(fixture: std.json.Value) -> std.json.Value needs { Local
     let freed: u64 = 0
     let now = std.time.wall_ns() / 1_000_000_000
     let age: i64 = if free < low { 4 * 3600 } else { 24 * 3600 }
+    let states = folder_states(fixture)
     if free < sweep && (try std.sys.Fs.lstat("scratch")) is .Ok(root) {
         if root.kind is .Dir {
             for candidate in rows(field(fixture, "scratch")) {
                 let name = string(candidate, "name")
+                let task = string(candidate, "task_folder")
+                if !task.is_empty() && (free >= low || (states.get(task) ?? 0) != 1) {
+                    blocked += 1
+                    continue
+                }
                 if !session_slug(name) || !name.ends_with(".tmp") || !name.starts_with("fixture-") ||
                     flag(candidate, "busy") || flag(candidate, "held") || flag(candidate, "protected") {
                     blocked += 1

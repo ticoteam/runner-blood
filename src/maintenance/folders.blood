@@ -1,0 +1,59 @@
+namespace runner
+
+// Any owner can veto retirement of the whole folder. A removed link on a
+// reopened task remains an open task. A subtask can run in a parent's lane.
+priv fn folder_rank(link: std.json.Value, active: Vec<std.json.Value>) -> u64 {
+    let owner = string(link, "owner")
+    if !owner.starts_with("bot:") || owner.len() == 4 { return 3 }
+    let id = string(link, "task_id")
+    let bot = owner[4..owner.len()]
+    for turn in active {
+        if string(turn, "bot") != owner && string(turn, "bot") != bot { continue }
+        let lane = string(turn, "lane")
+        if lane == "main" || lane == "task:$id" || string(field(turn, "task"), "id") == id { return 4 }
+    }
+    if flag(link, "held") || flag(link, "busy") { return 4 }
+    let detail = field(link, "detail_json")
+    if detail is .Str(raw) { detail = json(raw) }
+    let status = string(link, "task_status")
+    if status != "done" && status != "closed" && status != "declined" && string(link, "bot_state") != "archived" &&
+        !flag(detail, "delete_requested") && !flag(detail, "left_behind") { return 2 }
+    if flag(detail, "cleanup_gave_up") || !string(detail, "error").is_empty() { return 3 }
+    1
+}
+
+priv fn folder_states(fixture: std.json.Value) -> Map<str,u64> {
+    let ranks: Map<str,u64> = Map.new()
+    let active = rows(field(fixture, "live_turns"))
+    for link in rows(field(fixture, "worktrees")) {
+        let parts = string(link, "path").split("/")
+        if parts.len() < 3 || parts[0] != "tasks" || !session_slug(parts[1]) { continue }
+        let rank = folder_rank(link, active)
+        let old = ranks.get(parts[1]) ?? 0
+        if rank > old { ranks.insert(parts[1].clone(), rank) }
+    }
+    ranks
+}
+
+test "a shared folder takes the strongest owner veto" {
+    let data = json("""
+        {"worktrees":[
+          {"path":"tasks/a/r","owner":"bot:a","task_id":"a","task_status":"done"},
+          {"path":"tasks/a/s","owner":"bot:b","task_status":"closed"},
+          {"path":"tasks/b/r","owner":"bot:b","task_status":"closed"},
+          {"path":"tasks/b/s","owner":"bot:b","state":"removed","task_status":"doing"},
+          {"path":"tasks/c/r","owner":"bot:b","task_status":"doing"},
+          {"path":"tasks/c/s","owner":"person"},
+          {"path":"tasks/d/s","owner":"person"},
+          {"path":"tasks/d/r","owner":"bot:a","task_id":"d","task_status":"done"},
+          {"path":"tasks/e/r","owner":"bot:b","task_status":"closed","detail_json":{"cleanup_gave_up":true}}],
+         "live_turns":[{"bot":"bot:a","lane":"task:parent","task":{"id":"d"}}]}
+        """)
+    let ranks = folder_states(data)
+    assert ranks.get("a")? == 1
+    assert ranks.get("b")? == 2
+    assert ranks.get("c")? == 3
+    assert ranks.get("d")? == 4
+    assert ranks.get("e")? == 3
+    assert !ranks.contains("unlisted")
+}

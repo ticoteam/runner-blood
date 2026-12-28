@@ -48,6 +48,14 @@ priv fn claude_start(mut s: Session, mut b: Batch) {
     emit(s, mut b, "status", fields)
     s.serial += 1
     let text = s.prompt.clone()
+    let action = s.state.goal_action.clone()
+    if !action.is_empty() {
+        let objective = s.state.objective.clone()
+        let command = if action == "pause" || action == "clear" { "/goal clear" } else { "/goal $objective" }
+        claude_send(mut s, mut b, command, false)
+        if action != "task" { return }
+        s.serial += 1
+    }
     claude_send(mut s, mut b, text, false)
 }
 

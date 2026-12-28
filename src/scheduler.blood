@@ -66,14 +66,16 @@ priv fn advance(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, m
         if retry_provider(db, mut pool, mut t, now)? { return true }
         park_child(mut pool, mut t, now)
         if t.lease.stopped { t.outcome = "interrupted" }
-        if t.provider.confirmed && !t.provider.session_id.is_empty() {
+        if !ephemeral(t.attempt) && t.provider.confirmed && !t.provider.session_id.is_empty() {
             db.save_session(t.bot, t.conversation, t.provider.harness, t.provider.session_id)?
         }
-        remember_context(db, t)?
+        if !ephemeral(t.attempt) { remember_context(db, t)? }
         let text = std.json.encode(empty_or(t.text, t.deltas))
         let input_count = t.spent_in + t.provider.state.usage.input
         let output_count = t.spent_out + t.provider.state.usage.output
-        let body = "{\"outcome\":\"${t.outcome}\",\"text\":$text,\"tokens_in\":$input_count,\"tokens_out\":$output_count}"
+        let parent = parent_message(t.attempt)
+        let extra = if parent.is_empty() { "" } else { ",\"parent_message_id\":${std.json.encode(parent)}" }
+        let body = "{\"outcome\":\"${t.outcome}\",\"text\":$text,\"tokens_in\":$input_count,\"tokens_out\":$output_count$extra}"
         t.completion = db.finish(t.id, body)?
         worked = true
     }

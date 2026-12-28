@@ -73,13 +73,18 @@ pub fn fallback(config: std.json.Value, used: Vec<str>) -> std.json.Value {
     if !text(named, "harness").is_empty() {
         let preferred = candidate(config, named, used, true)
         if !preferred.is_null() { return preferred }
-        if resolve(named) != resolve(config) && !yes(named, "rejected") { return .Null }
+        let bucket = slot(resolve(named), text(named, "model"))
+        if resolve(named) != resolve(config) && !yes(named, "rejected") && !used.contains(bucket) { return .Null }
     }
     let defaults = child(config, "fallback_models")
     if defaults.is_array() {
-        for i in 0..defaults.len() {
-            let next = candidate(config, at(defaults, i), used, false)
-            if !next.is_null() { return next }
+        for gateway in [false, true] {
+            for i in 0..defaults.len() {
+                let row = at(defaults, i)
+                if text(row, "model").starts_with("tico-") != gateway { continue }
+                let next = candidate(config, row, used, false)
+                if !next.is_null() { return next }
+            }
         }
     }
     .Null
