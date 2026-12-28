@@ -15,6 +15,7 @@ The reference uses a partial expression index on a constant to enumerate unfinis
 | Delete up to three old synced runs outside the 200-row window | tests/storage.py | Startup vacuum runs above half free pages. Space reclamation and lock contention need separate evidence. |
 | Primary and side session invalidation, identity-checked forget, machine fence, cursor and digest | src/storage/storage_tests.blood | Provider-specific resume decisions also depend on the host. |
 | Input phases, stderr revisions, 20 retained failures per attempt, seven-day cleanup, returning file stamps | tests/storage.py and src/storage/storage_tests.blood | Diagnostic delivery to the hub needs further evidence. |
+| Import cursor, per-source phases with optional meeting IDs, pending calls ordered by last check | tests/storage.py and src/storage/imports.blood | The fixture interleaves Python SQL writes with three Blood processes. Live importer APIs and transcript downloads remain outside the experiment. |
 | Retry, first visible text, urgent rows, byte and count thresholds, maximum wait, idle expiry, load smoothing | src/pace/queue_tests.blood | Fairness under blocked HTTP or slow disk remains unproved. |
 | Workload shape and ordered equality | src/pace/queue_tests.blood and tests/storage_benchmark.py | Timing uses a synthetic shared writer in one process. |
 

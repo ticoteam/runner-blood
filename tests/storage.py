@@ -44,6 +44,16 @@ def run():
         assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
         assert db.execute("SELECT ack FROM attempts WHERE id='synthetic'").fetchone() == (0,)
         assert len(original["events"]) == 100
+        assert db.execute("SELECT * FROM import_cursors").fetchall() == [("zoom", "page-1")]
+        assert db.execute("SELECT * FROM imports ORDER BY source").fetchall() == [
+            ("google-meet", "call-1", "pending", None), ("zoom", "call-1", "created", "meeting-1")]
+        assert db.execute("SELECT * FROM close_transcript_pending ORDER BY last_checked").fetchall() == [
+            ("call", "call-1", "2026-01-01", "2026-01-01"),
+            ("meeting", "call-1", "2026-01-02", "2026-01-02")]
+        db.execute("INSERT INTO import_cursors VALUES('granola', 'python-page')")
+        db.execute("INSERT INTO imports VALUES('granola','call-1','done','python-meeting')")
+        db.execute("INSERT INTO close_transcript_pending VALUES('call','py','2026-01-05','2026-01-06')")
+        db.commit()
         # Keep the Python reader open across recovery and verify a refreshed snapshot.
         resumed = invoke()
         assert resumed["key"] == "events:synthetic:1:100"
@@ -61,6 +71,13 @@ def run():
             {"seq": i + 1, "kind": "delta", "payload": {"text": i}} for i in range(150)
         ]
         assert invoke() == {"events": []}
+        assert db.execute("SELECT * FROM import_cursors ORDER BY source").fetchall() == [
+            ("granola", "python-page"), ("zoom", "page-2")]
+        assert db.execute("SELECT * FROM imports ORDER BY source").fetchall() == [
+            ("google-meet", "call-1", "pending", None), ("granola", "call-1", "done", "python-meeting"),
+            ("zoom", "call-1", "uploaded", "meeting-1")]
+        assert db.execute("SELECT * FROM close_transcript_pending ORDER BY last_checked").fetchall() == [
+            ("call", "call-1", "2026-01-01", "2026-01-04"), ("call", "py", "2026-01-05", "2026-01-06")]
         assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         assert db.execute("SELECT * FROM session_sizes").fetchall() == [("old-thread", 90, 24000)]
         assert db.execute("SELECT * FROM sessions ORDER BY bot").fetchall() == [

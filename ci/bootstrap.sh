@@ -2,26 +2,38 @@
 set -euo pipefail
 test "${GITHUB_ACTIONS:-}" = true
 test "$RUNNER_ENVIRONMENT" = github-hosted
-test "$RUNNER_OS-$RUNNER_ARCH" = Linux-X64
+case "$RUNNER_OS-$RUNNER_ARCH" in
+  Linux-X64) arch=linux-x86_64; digest=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 ;;
+  Linux-ARM64) arch=linux-arm64; digest=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249 ;;
+  macOS-ARM64) arch=macos-arm64; digest=d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566 ;;
+  *) exit 1 ;;
+esac
+stamp() { python3 -c 'import time; print(time.monotonic_ns())'; }
 mkdir -p "$RUNNER_TEMP/compiler"
 cd "$RUNNER_TEMP/compiler"
-begin=$(date +%s%N)
-archive=blood-0.0.25-linux-x86_64.tar.gz
+begin=$(stamp)
+archive=blood-0.0.25-$arch.tar.gz
 curl --fail --silent --show-error --location --retry 3 --proto '=https' \
   "https://github.com/anomalyco/blood/releases/download/v0.0.25/$archive" -o "$archive"
-echo "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84  $archive" | sha256sum --check
+echo "$digest  $archive" | shasum -a 256 --check
 tar -xzf "$archive"
 binary=$(find . -type f -name blood -perm -100 -print -quit)
 test -n "$binary"
 "$binary" --version
 dirname "$(realpath "$binary")" >> "$GITHUB_PATH"
-boot=$(date +%s%N)
+boot=$(stamp)
 clang --version | head -1
+if [[ "$RUNNER_OS" == macOS ]]; then
+  export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+  echo "SDKROOT=$SDKROOT" >> "$GITHUB_ENV"
+  sqlite3 -version
+  exit 0
+fi
 pkg-config --modversion sqlite3
 if ! pkg-config --exists libcurl || ! printf '#include <curl/curl.h>\n' | clang -E -x c - >/dev/null 2>&1; then
   sudo apt-get -qq update
   sudo apt-get -qq install --no-install-recommends -y libcurl4-openssl-dev
 fi
 pkg-config --modversion libcurl
-ready=$(date +%s%N)
+ready=$(stamp)
 printf '{"bootstrap_ns":%d,"native_dependencies_ns":%d}\n' "$((boot-begin))" "$((ready-boot))" > "$RUNNER_TEMP/setup.json"

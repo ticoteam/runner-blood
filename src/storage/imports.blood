@@ -1,0 +1,109 @@
+// Synthetic importer and Close state. SQL semantics follow Tico's
+// runner_support/state.py at c4cf6bd113 under Apache-2.0.
+namespace runner.storage
+
+pub fn Db.import_cursor(db: Db, source: str, cursor: Option<str>) -> Option<str> needs { SQLite } fails { Error } {
+    if cursor is .Some(value) {
+        exec(db, "INSERT OR REPLACE INTO import_cursors VALUES(?,?)", [source.clone(), value.clone()])?
+        return .Some(value.clone())
+    }
+    scalar(db, "SELECT cursor FROM import_cursors WHERE source=?", [source.clone()])?
+}
+
+pub fn Db.import_phase(db: Db, source: str, external_id: str, phase: Option<str>, meeting_id: Option<str>) -> Option<str>
+    needs { SQLite } fails { Error } {
+    let value = phase ?? ""
+    if value.is_empty() {
+        return scalar(db, "SELECT phase FROM imports WHERE source=? AND external_id=?", [source.clone(), external_id.clone()])?
+    }
+    if meeting_id is .Some(meeting) {
+        exec(db, """
+            INSERT INTO imports(source,external_id,phase,meeting_id) VALUES(?,?,?,?)
+            ON CONFLICT(source,external_id) DO UPDATE SET phase=excluded.phase,meeting_id=excluded.meeting_id
+            """, [source.clone(), external_id.clone(), value.clone(), meeting.clone()])?
+    } else {
+        exec(db, """
+            INSERT INTO imports(source,external_id,phase) VALUES(?,?,?)
+            ON CONFLICT(source,external_id) DO UPDATE SET phase=excluded.phase
+            """, [source.clone(), external_id.clone(), value.clone()])?
+    }
+    .Some(value.clone())
+}
+
+@derive(std.Json)
+pub struct PendingCall {
+    pub resource_type: str
+    pub external_id: str
+    pub created: str
+    pub last_checked: str
+}
+
+priv fn cancel_update(db: Db, updating: bool) needs { SQLite } {
+    if updating { rollback(db) }
+}
+
+// A single lookup returns a vector with zero or one row. Supplying only
+// one part of the key always lists, even if a caller set the remove flag.
+pub fn Db.close_pending(db: Db, resource_type: str, external_id: str, created: Option<str>, checked: Option<str>,
+                        remove: bool, limit: u64) -> Vec<PendingCall> needs { SQLite } fails { Error } {
+    let single = !resource_type.is_empty() && !external_id.is_empty()
+    let key = [resource_type.clone(), external_id.clone()]
+    if single && remove {
+        exec(db, "DELETE FROM close_transcript_pending WHERE resource_type=? AND external_id=?", key)?
+        return []
+    }
+    let updating = single && created.is_some()
+    if updating { exec(db, "BEGIN IMMEDIATE", [])? }
+    errdefer cancel_update(db, updating)
+    if single {
+        if created is .Some(start) {
+            let last = checked ?? ""
+            let at = if last.is_empty() { start.clone() } else { last.clone() }
+            exec(db, """
+                INSERT INTO close_transcript_pending(resource_type,external_id,created,last_checked) VALUES(?,?,?,?)
+                ON CONFLICT(resource_type,external_id) DO UPDATE SET last_checked=excluded.last_checked
+                """, [resource_type.clone(), external_id.clone(), start.clone(), at])?
+        }
+    }
+    let columns = "SELECT resource_type,external_id,created,last_checked FROM close_transcript_pending"
+    let rows = if single {
+        query(db, "$columns WHERE resource_type=? AND external_id=?", key)?
+    } else {
+        let bound = std.num.min<u64>(limit, 9223372036854775807)
+        query(db, "$columns ORDER BY last_checked,rowid LIMIT ?", ["$bound"])?
+    }
+    if updating { exec(db, "COMMIT", [])? }
+    let result: Vec<PendingCall> = []
+    for row in rows {
+        result.push(PendingCall {
+            resource_type: row[0].clone(), external_id: row[1].clone(),
+            created: row[2].clone(), last_checked: row[3].clone(),
+        })
+    }
+    result
+}
+
+test "a missing update field never replaces an earlier importer value" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        assert db.import_cursor("one", .None)? is .None
+        assert db.import_cursor("one", .Some(""))? == .Some("")
+        assert db.import_phase("two", "a", .None, .None)? is .None
+        let _ = db.import_phase("two", "a", .Some("pending"), .Some("m"))?
+        assert db.import_phase("two", "a", .Some(""), .Some("ignored"))? == .Some("pending")
+        let _ = db.import_phase("two", "a", .Some("done"), .None)?
+        assert scalar(db, "SELECT meeting_id FROM imports", [])? == .Some("m")
+        let _ = db.import_phase("two", "a", .Some("done"), .Some(""))?
+        assert scalar(db, "SELECT meeting_id FROM imports", [])? == .Some("")
+        let _ = db.close_pending("call", "a", .Some("01"), .Some(""), false, 0)?
+        let retained = db.close_pending("call", "a", .None, .Some("02"), false, 0)?
+        assert retained.len() == 1 && retained[0].created == "01" && retained[0].last_checked == "01"
+        assert db.close_pending("", "a", .None, .None, true, 0)?.is_empty()
+        assert db.close_pending("", "", .None, .None, false, 1)?.len() == 1
+        assert db.close_pending("call", "a", .Some("03"), .None, true, 1)?.is_empty()
+        assert db.close_pending("", "", .None, .None, false, 1)?.is_empty()
+    }
+}

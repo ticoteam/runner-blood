@@ -12,6 +12,11 @@ pub fn fixture(path: str) -> str needs { SQLite } fails { Error } {
         db.phase(aid, "running")?
         let _ = db.input_phase(aid, "request", .Some("accepted"))?
         db.save_session("sample", "main", "claude", "thread-a")?
+        let _ = db.import_cursor("zoom", .Some("page-1"))?
+        let _ = db.import_phase("zoom", "call-1", .Some("created"), .Some("meeting-1"))?
+        let _ = db.import_phase("google-meet", "call-1", .Some("pending"), .None)?
+        let _ = db.close_pending("call", "call-1", .Some("2026-01-01"), .None, false, 100)?
+        let _ = db.close_pending("meeting", "call-1", .Some("2026-01-02"), .None, false, 100)?
         let rows: Vec<Row> = []
         for n in 0..150 {
             rows.push(Row { kind: "delta", payload: "{\"text\":$n}" })
@@ -22,6 +27,16 @@ pub fn fixture(path: str) -> str needs { SQLite } fails { Error } {
     }
     let saved = db.recovery(aid, "Runner restarted during execution", false)?
     if saved.is_none() { return r#"{"events":[]}"# }
+    if db.import_cursor("zoom", .None)? != .Some("page-1") ||
+        db.import_phase("zoom", "call-1", .None, .None)? != .Some("created") { fail Error.Invalid }
+    let oldest = db.close_pending("", "", .None, .None, false, 1)?
+    if oldest.len() != 1 || oldest[0].resource_type != "call" || oldest[0].last_checked != "2026-01-01" { fail Error.Invalid }
+    let _ = db.import_phase("zoom", "call-1", .Some("uploaded"), .None)?
+    let _ = db.import_cursor("zoom", .Some("page-2"))?
+    let _ = db.close_pending("call", "call-1", .Some("2026-01-03"), .Some("2026-01-04"), false, 100)?
+    let next = db.close_pending("", "", .None, .None, false, 1)?
+    if next.len() != 1 || next[0].resource_type != "meeting" { fail Error.Invalid }
+    let _ = db.close_pending("meeting", "call-1", .None, .None, true, 100)?
     let snapshot = db.snapshot(aid)?
     let resend = db.batch(aid, snapshot)?
     db.ack(aid, resend.last)?
