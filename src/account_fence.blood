@@ -52,12 +52,15 @@ priv fn activate_offer(port: u64, runtime: str, expected: str) -> std.json.Value
     if !success(r) || !flag(r.body, "subscription_activated") { return .Null }
     for row in rows(field(r.body, "subscriptions")) {
         if string(row, "runtime") != runtime || string(row, "id") != expected { continue }
-        if string(row, "delivery") == "model_exit" || flag(row, "activate") || !field(row, "value").is_null() ||
+        if !home_metadata(row, false) || string(row, "delivery") == "model_exit" || flag(row, "activate") ||
             number(row, "revision", 0) == 0 { return .Null }
         let out = std.json.object()
         out.push("id", .Str(expected.clone()))
         out.push("runtime", .Str(runtime.clone()))
         out.push("revision", field(row, "revision"))
+        for key in ["kind", "source", "auth_mode"] {
+            if field(row, key) is .Str(value) { out.push(key.clone(), .Str(value.clone())) }
+        }
         out.push("billing", .Str(if string(row, "billing") == "api" { "api" } else { "subscription" }))
         return out.finish()
     }

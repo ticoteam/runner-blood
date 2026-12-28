@@ -25,10 +25,44 @@ priv fn without(json: str, name: str) -> str fails { Error } {
     result
 }
 
+// Claims arrive before payer validation. Keep recovery coordinates and
+// typed scheduling metadata only, even if an invalid claim contains nested
+// values, duplicate names or escaped keys. No claim body goes into SQLite.
+priv fn claim_receipt(attempt_json: str) -> str fails { Error } {
+    let claim = std.json.Value.parse(attempt_json) catch { _ => fail Error.Invalid }
+    if !claim.is_object() { fail Error.Invalid }
+    let out = std.json.object()
+    for key in ["id", "bot", "burst_repository", "fixture_repository"] {
+        if (claim.get(key) ?? .Null) is .Str(value) {
+            if value.len() <= 512 { out.push(key, .Str(value.clone())) }
+        }
+    }
+    for key in ["lease_seconds", "start_reservation_seconds", "bot_session_epoch", "session_epoch", "session_fence"] {
+        if (claim.get(key) ?? .Null).as_u64() is .Some(n) { out.push(key, std.json.Value.from_u64(n)) }
+    }
+    for key in ["start_reserved", "fresh_session", "worktree", "attempt_credential_required"] {
+        if (claim.get(key) ?? .Null) is .Bool(value) { out.push(key, .Bool(value)) }
+    }
+    out.finish().encode()
+}
+
 pub fn Db.record(db: Db, aid: str, attempt_json: str) needs { SQLite } fails { Error } {
-    let receipt = without(attempt_json, "attempt_credential")?
-    if aid.is_empty() || !receipt.starts_with("{") { fail Error.Invalid }
+    let receipt = claim_receipt(attempt_json)?
+    if aid.is_empty() { fail Error.Invalid }
     exec(db, "INSERT OR IGNORE INTO attempts(id,payload,phase) VALUES(?,?,'claimed')", [aid.clone(), receipt])?
+}
+
+test "claim recovery retains burst keys without subscription or credential bodies" {
+    let raw = r#"{"id":"a","bot":"ops","burst_repository":"fixture/repo","fixture_repository":"fixture/repo","start_reserved":true,"session_epoch":8,"attempt_\u0063redential":"discard","subscriptions":[{"value":"discard"}],"subscr\u0069ptions":{"token":"discard"},"config":{"nested":"discard"},"lease_seconds":{"data":"discard"},"fresh_session":"discard"}"#
+    let receipt = claim_receipt(raw)?
+    assert !receipt.contains("discard")
+    let fields = std.json.Value.parse(receipt) ?? .Null
+    assert (fields.get("id") ?? .Null) is .Str("a")
+    assert (fields.get("bot") ?? .Null) is .Str("ops")
+    assert (fields.get("burst_repository") ?? .Null) is .Str("fixture/repo")
+    assert (fields.get("fixture_repository") ?? .Null) is .Str("fixture/repo")
+    assert (fields.get("start_reserved") ?? .Null) is .Bool(true)
+    assert (fields.get("session_epoch") ?? .Null).as_u64() == .Some(8)
 }
 
 priv fn list_attempts(db: Db, select_one: bool, aid: str) -> Vec<Attempt> needs { SQLite } fails { Error } {

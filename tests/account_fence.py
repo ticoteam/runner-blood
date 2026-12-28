@@ -89,6 +89,8 @@ def activation():
         ((200, dict(subscription_activated=True, subscriptions=[dict(actual, id="wrong")])), False),
         ((200, dict(subscription_activated=True, subscriptions=[dict(actual, runtime="codex")])), False),
         ((200, dict(subscription_activated=True, subscriptions=[dict(actual, delivery="model_exit")])), False),
+        ((200, dict(subscription_activated=True, subscriptions=[dict(actual, token="discard")])), False),
+        ((200, dict(subscription_activated=True, subscriptions=[dict(actual, data={"bad": True})])), False),
         ((409, {}), False),
         ((200, dict(subscription_activated=True, subscriptions=[dict(actual, id="skip"), actual])), True),
     ):

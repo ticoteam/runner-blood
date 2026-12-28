@@ -1,5 +1,7 @@
 """Synthetic integer-only plan send-back from a real child and transport."""
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 import sys
 
@@ -78,9 +80,6 @@ print("PASS changed plan report, retained revision, refusal, unavailable hub, at
 
 
 def shell_case():
-    import sqlite3
-    from contextlib import closing
-
     with fixture(["pi", "wrong", "pi", "absent"], mode="resume") as hub:
         config = hub.root / "runner.json"
         config.write_text(json.dumps(dict(json.loads(config.read_text()),
@@ -129,3 +128,144 @@ with open("slots", "a") as out:
 
 
 shell_case()
+
+
+def rejected_metadata():
+    plan = dict(id="plan", runtime="codex", revision=2, kind="codex_login", source="agent")
+    sentinel = "discard-synthetic-field"
+    cases = [dict(subscriptions=[dict(plan, **{field: sentinel})]) for field in ("value", "token", "data", "file")]
+    cases += [
+        dict(subscriptions=[plan, dict(runtime="pi", id="other", revision=3, extra={"data": sentinel})]),
+        dict(subscriptions=[plan], attempt_credential_required=True, attempt_credential=dict(plan, data=sentinel)),
+        dict(subscriptions=[plan], attempt_credential=dict(shell=dict(plan, data=sentinel))),
+        dict(subscriptions={"unsupported": sentinel}),
+    ]
+    with fixture(["invalid"] * len(cases), mode="resume") as hub:
+        cfg = hub.root / "runner.json"
+        cfg.write_text(json.dumps(dict(json.loads(cfg.read_text()), synthetic=dict(account_offers=dict(turn_homes=True)))))
+        (hub.root / "fake-provider").write_text(
+            "#!/usr/bin/python3\nfrom pathlib import Path\nPath('unexpected-child').touch()\n")
+        normal = hub.handle
+
+        def handle(route, data, key):
+            assert sentinel not in json.dumps(data)
+            assert route != "runner-model-subscription-refresh"
+            status, body = normal(route, data, key)
+            if route == "jobs/claim" and body["attempt"]:
+                claim = body["attempt"]
+                claim.update(cases[int(claim["id"][1:]) - 1], token=sentinel,
+                             config=dict(harness="codex", runtime="codex", unused=sentinel))
+            return status, body
+
+        hub.handle = handle
+        run(hub)
+        assert not (hub.root / "unexpected-child").exists()
+        assert len(hub.completions) == len(cases) and all(
+            row["outcome"] == "failed" for row in hub.completions.values())
+        with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:
+            receipts = db.execute("SELECT id,payload FROM attempts").fetchall()
+            assert len(receipts) == len(cases)
+            for aid, encoded in receipts:
+                receipt = json.loads(encoded)
+                assert receipt["id"] == aid and receipt["bot"]
+                assert not {"token", "subscriptions", "attempt_credential", "config"} & receipt.keys()
+            assert sentinel not in "\n".join(db.iterdump())
+        assert not list((hub.root / "subscription-fixture").glob("*"))
+
+
+PAIR = r'''
+folder = Path(os.environ["TICO_FIXTURE_HOME"])
+base = Path.cwd() / "subscription-fixture"
+assert folder.parent == base and not folder.is_symlink()
+assert folder.stat().st_mode & 0o077 == 0
+kind = Path("pair-kind").read_text()
+shell = os.environ.get("TICO_FIXTURE_SHELL_HOME")
+first = not Path("prior-payer").exists()
+if provider == "codex":
+    assert not shell
+    codex = folder
+elif kind == "paired":
+    codex = Path(shell)
+    assert codex != folder and codex.parent == base
+else:
+    assert not shell
+    codex = None
+if provider != "codex":
+    assert (folder / "revision.json").read_text() == "4"
+if first:
+    Path("prior-payer").write_text(folder.name)
+    assert codex and (codex / "revision.json").read_text() == "2"
+    Path("prior-codex").write_text(codex.name)
+    if kind == "paired":
+        (codex / "revision.json").write_text("6")
+else:
+    old = base / Path("prior-payer").read_text()
+    if not codex or provider == "codex":
+        assert not old.exists()
+    if codex:
+        assert codex.name == Path("prior-codex").read_text()
+        assert (codex / "revision.json").read_text() == "6"
+        (codex / "revision.json").write_text("9")
+with open("paired-launches", "a") as observed:
+    print(provider, file=observed)
+if provider == "pi":
+    for raw in sys.stdin:
+        row = json.loads(raw)
+        assert row["type"] == "prompt"
+        print(json.dumps(dict(type="response", command="prompt", id=row["id"], success=True)))
+        print(json.dumps(dict(type="message_end", message=dict(role="assistant", content=[], stopReason="error",
+                                                              errorMessage="429 Rate limit exceeded"))))
+        print('{"type":"agent_settled"}', flush=True)
+    sys.exit(0)
+'''
+
+
+def paired(primary, kind):
+    target = "antigravity" if primary == "codex" else "codex"
+    model = "gemini-4-neon" if target == "antigravity" else "substitute"
+    word = "offer-fallback" if primary == "codex" else "limited-primary"
+    with fixture([word], mode="resume") as hub:
+        cfg = hub.root / "runner.json"
+        cfg.write_text(json.dumps(dict(json.loads(cfg.read_text()), synthetic=dict(account_offers=dict(turn_homes=True)))))
+        peer = Path(__file__).with_name("providers").joinpath("fake-offers").read_text()
+        marker = 'assert provider in {"codex", "antigravity"}'
+        assert peer.count(marker) == 1
+        (hub.root / "fake-provider").write_text(peer.replace(marker, PAIR))
+        (hub.root / "pair-kind").write_text(kind)
+        codex = dict(runtime="codex", kind="codex_login", billing="subscription", revision=2, id="paired")
+        if kind == "api":
+            codex.update(kind="openai_key", billing="api")
+        elif kind == "external":
+            codex.update(auth_mode="chatgptAuthTokens")
+        other = dict(runtime="antigravity" if primary == "codex" else "pi", id="other", revision=4)
+        normal = hub.handle
+        reports = []
+
+        def handle(route, data, key):
+            if route == "runner-model-subscription-refresh":
+                assert key == "subscription:a1:paired"
+                assert data == dict(attempt="a1", subscription="paired", revision=2, value="fixture-9")
+                reports.append(data)
+                return 200, {"stored": True, "revision": 10}
+            status, body = normal(route, data, key)
+            if route == "jobs/claim" and body["attempt"]:
+                config = dict(runtime=primary, harness=primary, model="synthetic-primary",
+                              fallback=dict(harness=target, model=model))
+                body["attempt"].update(config=config, fresh_session=True, subscriptions=[codex, other])
+            return status, body
+
+        hub.handle = handle
+        run(hub)
+        assert (hub.root / "paired-launches").read_text().splitlines() == [primary, target]
+        assert hub.completions["a1"]["outcome"] == "completed" and hub.completions["a1"]["fallback"] == target
+        assert len(reports) == (1 if kind == "paired" else 0)
+        assert not list((hub.root / "subscription-fixture").glob("turn-*"))
+        assert not list((hub.root / "subscription-fixture").glob("shell-*"))
+
+
+rejected_metadata()
+paired("pi", "paired")
+paired("codex", "paired")
+paired("codex", "api")
+paired("codex", "external")
+print("PASS durable claim projection and isolated two-way Codex shell fallback")
