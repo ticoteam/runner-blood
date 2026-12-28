@@ -72,6 +72,12 @@ priv fn prepare_start(mut bridge: Bridge, mut pressure: Pressure, port: u64, mut
         return false
     }
     t.prepared = bridge_prepare(mut bridge, t.attempt, at)
+    if t.prepared && !prepare_browser_exit(mut bridge, port, t.attempt, at) {
+        t.prepared = false
+        t.outcome = "failed"
+        t.text = "Browser exit unavailable for this turn"
+        return false
+    }
     if !t.prepared {
         t.outcome = "failed"
         t.text = "Fixture preparation failed"
@@ -96,4 +102,28 @@ test "pressure thresholds are independent and a macOS reading does not hold a pr
     assert !pressure_reason(mut p, json(r#"{"memory":70,"psi":10}"#), true).is_empty()
     assert !pressure_reason(mut p, json(r#"{"psi":5}"#), true).is_empty()
     assert pressure_reason(mut p, json(r#"{"psi":4.99}"#), true).is_empty()
+}
+
+// Fake browsers can request only a fixed test destination. No website,
+// local proxy listener or external relay is used by the development runner.
+priv fn prepare_browser_exit(mut b: Bridge, port: u64, attempt: std.json.Value, at: u64) -> bool needs { Local } {
+    let bot = string(attempt, "bot")
+    let generation = runner.services.browser_route(mut b.services, bot, attempt, at)
+    if field(attempt, "browser_exit").is_object() && generation == 0 { return false }
+    let probe = field(attempt, "fixture_browser_request")
+    if probe.is_null() { return true }
+    if generation == 0 || string(probe, "host") != "fixture.invalid" { return false }
+    let target = number(probe, "port", 0)
+    if target != 443 && target != 80 { return false }
+    let encoded = std.json.encode(bot)
+    let payload = "{\"bot\":$encoded,\"host\":\"fixture.invalid\",\"port\":$target}"
+    let answer = request(port, "runners/me/browser-exit/tunnels", payload, "")
+    if !success(answer) {
+        if failure_field(answer, "code") == "browser_exit_none" ||
+            failure_field(answer, "detail") == "This bot is not on this computer" {
+            runner.services.retire_route(mut b.services, bot, generation)
+        }
+        return false
+    }
+    runner.services.accept_browser_grant(mut b.services, answer.body, target)
 }

@@ -116,3 +116,62 @@ priv fn proxy_step(mut w: World, e: Event) -> str {
     }
     proxy_access(mut w.proxies[slot], e)
 }
+
+// Scope the in-memory browser route to a bot. Explicit null clears its
+// binding, while a watcher's omitted field leaves the binding untouched.
+pub fn browser_route(mut w: World, bot: str, attempt: std.json.Value, at: u64) -> u64 {
+    let turn = Event { op: "proxy", verb: "turn", bot: bot.clone(), meta: attempt.clone() }
+    w.now = std.num.max<u64>(w.now, at)
+    let answer = std.json.Value.parse(proxy_step(mut w, turn)) ?? .Null
+    (answer.get("generation") ?? .Null).as_u64() ?? 0
+}
+
+pub fn retire_route(mut w: World, bot: str, generation: u64) {
+    let event = Event { op: "proxy", verb: "drop", bot: bot.clone(), wire_id: generation }
+    let _ = proxy_step(mut w, event)
+}
+
+pub fn keep_routes(mut w: World, listed: std.json.Value, at: u64) {
+    let .List(items) = listed else { return }
+    let bots: Vec<str> = []
+    for i in 0..items.len() {
+        let .Str(bot) = items[i] else { return }
+        if !safe_identifier(bot) { return }
+        bots.push(bot.clone())
+    }
+    let stamp = std.json.object()
+    stamp.push("asked_ms", std.json.Value.from_u64(at))
+    let command = Event { op: "proxy", verb: "keep", held: bots, meta: stamp.finish() }
+    let _ = proxy_step(mut w, command)
+}
+
+pub fn accept_browser_grant(mut w: World, reply: std.json.Value, port: u64) -> bool {
+    let frame = std.json.object()
+    frame.push("op", .Str("open"))
+    frame.push("id", reply.get("tunnel_id") ?? .Null)
+    frame.push("ticket", reply.get("ticket") ?? .Null)
+    frame.push("host", .Str("fixture.invalid"))
+    frame.push("port", std.json.Value.from_u64(port))
+    let event = Event { op: "tunnel", meta: frame.finish() }
+    open_tunnel(mut w, event).starts_with("{\"status\":200,")
+}
+
+test "browser routes obey omission, explicit clearing and the heartbeat request boundary" {
+    let w = empty()
+    let named = std.json.Value.parse(r#"{"browser_exit":{"name":"fixture"}}"#)?
+    let clear = std.json.Value.parse(r#"{"browser_exit":null}"#)?
+    let first = browser_route(mut w, "ops", named, 10)
+    assert first > 0 && browser_route(mut w, "ops", .Null, 11) == first
+    assert browser_route(mut w, "two", .Null, 11) == 0
+    let none = std.json.Value.parse("[]")?
+    keep_routes(mut w, none, 10)
+    assert browser_route(mut w, "ops", .Null, 12) == first
+    keep_routes(mut w, none, 11)
+    assert browser_route(mut w, "ops", .Null, 13) == 0
+    let next = browser_route(mut w, "ops", named, 14)
+    assert next > first
+    retire_route(mut w, "ops", first)
+    assert browser_route(mut w, "ops", .Null, 14) == next
+    assert browser_route(mut w, "ops", clear, 15) == 0
+    assert browser_route(mut w, "ops", .Null, 16) == 0
+}

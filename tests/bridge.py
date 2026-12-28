@@ -264,6 +264,49 @@ def memory_lanes():
         assert (separate / "memory/draft.md").read_text() == "stateless"
 
 
+def browser_routes():
+    with fixture(["route" + str(i) for i in range(1, 10)], "resume") as hub:
+        original = hub.handle
+        probes = []
+
+        def handle(path, data, key):
+            if path == "runners/me/browser-exit/tunnels":
+                assert not key
+                assert data == dict(bot="fixture", host="fixture.invalid", port=80 if hub.claims == 2 else 443)
+                probes.append(hub.claims)
+                if hub.claims == 5:
+                    return 403, {"error": {"code": "browser_exit_none"}}
+                if hub.claims == 7:
+                    return 200, {"tunnel_id": "bad/id", "ticket": "a" * 64}
+                ticket = "a" if hub.claims in (1, 8) else "b"
+                return 200, {"tunnel_id": "sample", "ticket": ticket * 64}
+            status, answer = original(path, data, key)
+            if path == "runners/heartbeat":
+                assert "browser_exit_v1" in data["capabilities"]
+            if path == "jobs/claim" and answer.get("attempt"):
+                a = answer["attempt"]
+                n = hub.claims
+                a["fixture_browser_request"] = dict(host="fixture.invalid", port=80 if n == 2 else 443)
+                if n in (1, 5, 7, 8, 9):
+                    a["browser_exit"] = {"name": "synthetic"}
+                if n == 3:
+                    a["browser_exit"] = None
+                if n == 9:
+                    a["fixture_browser_request"]["host"] = "other.invalid"
+            return status, answer
+
+        hub.handle = handle
+        run(hub)
+        assert probes == [1, 2, 5, 7, 8]
+        assert set(hub.starts) == {"a1", "a2"}
+        assert len(hub.completions) == 9
+        for i in range(1, 10):
+            row = hub.completions[f"a{i}"]
+            assert row["outcome"] == ("completed" if i <= 2 else "failed")
+            if i > 2:
+                assert row["text"] == "Browser exit unavailable for this turn"
+
+
 def worktree_actions():
     with fixture([], "stream-events") as hub:
         # The last observed report requests a restart. Give slow hosted Git
@@ -491,6 +534,6 @@ def importer_recovery():
 
 
 if __name__ == "__main__":
-    for scenario in update_recovery, during_turn, checkout, memory_lanes, worktree_actions, burst, inbox_queue, importer_recovery, afterwatch, capture:
+    for scenario in update_recovery, during_turn, checkout, memory_lanes, browser_routes, worktree_actions, burst, inbox_queue, importer_recovery, afterwatch, capture:
         scenario()
         print("bridge", scenario.__name__, "passed", flush=True)
