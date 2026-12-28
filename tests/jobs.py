@@ -381,6 +381,18 @@ def corrupt_files():
 def simulated_placement():
     with machine("fixture:hold") as (root, hub, run):
         hub.job.update(docker=True, disk_gb=0.000001)
+
+        # Empty directories can consume zero allocated blocks on macOS.
+        # Put the same real, non-sparse payload in the held job on each OS.
+        def allocate(_):
+            path = root / "jobs" / ID / "work" / "fixture-data"
+            with path.open("xb") as output:
+                output.write(bytes(range(256)) * 64)
+                output.flush()
+                os.fsync(output.fileno())
+            assert path.stat().st_blocks * 512 > 1074
+
+        hub.on_start = allocate
         frames = run(tick(fixture_container=True, fixture_residue=1), tick(10, fixture_residue=0),
                      tick(100, fixture_disk_pressure=True))
         assert not frames[0]["compute_running"] and frames[0]["readiness"]["compute"]["residue"] == 1
@@ -388,6 +400,12 @@ def simulated_placement():
         assert not frames[1]["readiness"]["compute"]["fixture_available"]
         assert frames[2]["readiness"]["compute"]["fixture_available"]
         assert hub.ends[-1][1]["failure_kind"] == "disk_quota"
+        assert not (root / "jobs" / ID).exists()
+
+        hub.job.update(disk_gb=2, assigned_at="second")
+        run(tick(stamp="second", fixture_container=True), tick(100, stamp="second", fixture_disk_pressure=True))
+        assert len(hub.ends) == 2
+        assert hub.ends[-1][1]["failure_kind"] == "host_disk_pressure"
         assert not (root / "jobs" / ID).exists()
 
 
