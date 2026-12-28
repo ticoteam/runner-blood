@@ -114,3 +114,31 @@ Each table gives five-trial medians and ranges. Memory is in KiB at the barrier.
 | 1 | 51.368 (51.258–71.674) | 1.425 (1.405–1.497) | 0.475 (0.472–0.495) | 0.074 (0.073–0.077) |
 | 10 | 136.539 (116.119–432.213) | 3.849 (3.620–6.055) | 0.611 (0.594–0.913) | 0.429 (0.292–0.444) |
 | 30 | 315.830 (306.015–325.215) | 9.527 (9.335–10.019) | 0.902 (0.884–1.482) | 0.918 (0.569–0.928) |
+
+## Joining the first read
+
+[Run 52360217377](https://github.com/ticoteam/runner-blood/actions/runs/52360217377/job/161949957016) at 97ec916 ran on an AMD EPYC 7763 with a 5,831,640-byte optimized binary. Both CPU model and source changed. The [15 observations](evidence/overlap4/) include 205 concurrent or single-child attempts across the three loads. Each delivered its three original fragments in one text row. The driver also accepts complete fragments in separate rows across read boundaries. Starts, successful completions and durable text matched exactly. Units and sampling are unchanged from the preceding tables.
+
+| Children | Runner RSS | Child RSS sum | Hub RSS |
+|---:|---:|---:|---:|
+| 1 | 20036 (19984–20132) | 10928 (10916–10932) | 23228 (23192–23260) |
+| 10 | 20476 (20364–20508) | 109324 (109252–109384) | 23176 (22760–23304) |
+| 30 | 30352 (26448–30568) | 327956 (327904–328112) | 23948 (22880–24124) |
+
+| Children | Runner PSS | Child PSS sum | Hub PSS |
+|---:|---:|---:|---:|
+| 1 | 12005 (11983–12023) | 5272 (5269–5272) | 13040 (12993–13069) |
+| 10 | 12384 (12338–12408) | 48185 (48179–48192) | 12551 (12147–12679) |
+| 30 | 22277 (18387–22447) | 139297 (139272–139327) | 13134 (12058–13316) |
+
+| Children | Runner CPU s | Child CPU sum s | Hub CPU s | Tree CPU s |
+|---:|---:|---:|---:|---:|
+| 1 | 0.010 (0.010–0.020) | 0.010 (0.010–0.010) | 0.011 (0.011–0.012) | 0.043 (0.041–0.048) |
+| 10 | 0.070 (0.070–0.080) | 0.260 (0.260–0.270) | 0.050 (0.050–0.051) | 0.354 (0.347–0.363) |
+| 30 | 0.220 (0.210–0.230) | 0.860 (0.860–0.870) | 0.159 (0.158–0.161) | 1.104 (1.099–1.114) |
+
+| Children | Ready ms | Sampling ms | Wall s | Tree mean cores |
+|---:|---:|---:|---:|---:|
+| 1 | 56.583 (56.399–61.448) | 1.437 (1.362–1.491) | 0.483 (0.478–0.490) | 0.089 (0.086–0.097) |
+| 10 | 145.752 (144.586–151.017) | 4.124 (4.045–4.226) | 0.633 (0.628–0.638) | 0.563 (0.549–0.569) |
+| 30 | 384.280 (373.712–398.804) | 10.944 (10.470–11.242) | 0.971 (0.962–1.007) | 1.139 (1.105–1.145) |

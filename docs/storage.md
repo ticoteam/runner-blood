@@ -168,3 +168,18 @@ one start and one completion.
 This isolates failure of a session write. The durable event and completion
 tables remain writable. A full disk, a lost database connection or corruption
 affecting all tables is outside the evidence.
+
+## Managed provider text before upload pacing
+
+The [gather driver](../tests/gather.py) runs a real synthetic Pi process. It writes into the provider pipe and polls the temporary SQLite database through an independent read-only connection. The observation includes polling and host scheduling. It measures visibility after commit. The tool arrival reading ends at the loopback server. The [2,000-delta benchmark](loopback.md) starts with preformed rows and stays separate.
+
+| Revision | First text ms | Lone later text ms | Four writes ms | Text flushed by tool ms | Tool to hub ms |
+|---|---:|---:|---:|---:|---:|
+| [8cd97b9](https://github.com/ticoteam/runner-blood/actions/runs/52358807964/job/161945113821) | 2.44 (2.37–493.66) | 53.15 (52.72–53.81) | 53.40 (52.77–53.96) | 5.42 (2.39–5.58) | 6.10 (4.61–6.57) |
+| [a06bd7d](https://github.com/ticoteam/runner-blood/actions/runs/52359205288/job/161946485171) | 1.26 (1.25–1.95) | 53.09 (50.83–54.72) | 53.00 (52.62–53.37) | 4.61 (2.35–5.19) | 3.38 (1.76–5.46) |
+
+Each cell gives the median and range over six rounds on hosted Ubuntu x64. The runner source was unchanged. The second driver prints individual rounds. The first trial's 493.66 ms maximum remains unexplained. The first output bypasses the timer. Neither the 50 ms wait nor the 2 ms scheduler sleep bounds overall elapsed time. The whole gather step took 8.62 and 5.93 s with 0.55 and 0.52 CPU seconds and maximum single-process RSS of 24,688 and 24,808 KiB respectively, including the driver and peers.
+
+In each run all six sets of four distinct reads yielded one text row. Three UTF-8 boundary trials each yielded lengths 9, 16,384, 16,384, 2, 20,000 and 1 bytes. One oversized source fragment stays intact. The cap applies to joining. The nine Claude voice fragments stayed separate. A tool, settlement and exit each flushed pending text. After SIGKILL with two rows acknowledged and one committed joined row awaiting an acknowledgement, reopening the same database replayed that row under the original key without launching another child. A crash before commit can lose buffered text. These trials cover recovery from committed data only.
+
+[97ec916](https://github.com/ticoteam/runner-blood/actions/runs/52360216954/job/161949955068) also joins adjacent fragments already in the first pipe read. It commits them before returning to the scheduler. All three single-write tests with four frames produced one row in 1.50–1.81 ms, median 1.79 ms. Across six separate first writes the median until an empty pipe was observed was 1.16 ms, and the median until the row was visible was 1.80 ms. All six later groups of four separate writes joined at a median of 53.08 ms. Pipe occupancy is sampled on Linux, so the empty reading includes polling delay. The first batch is bounded by one 65,536-byte read. The implementation can split already queued data spanning multiple reads. The pin drains a channel of parsed events, which can group those differently.
