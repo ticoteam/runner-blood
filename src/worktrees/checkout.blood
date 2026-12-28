@@ -280,7 +280,10 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
         link.granted = action == "grant"
         link.turn_grant = scoped && link.granted
     } else if action == "backup" || action == "cleanup" {
-        if action == "cleanup" && entry_exists(retired)? {
+        // Only automatic session eviction stages a separate draft snapshot.
+        // A hub retirement must persist its recovery proof before attempting
+        // the move, even when the destination is already occupied.
+        if action == "cleanup" && scoped && link.session && entry_exists(retired)? {
             fail Refusal { detail: "destination already exists" }
         }
         backup(path, mut link)?
