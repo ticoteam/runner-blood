@@ -18,6 +18,8 @@ priv struct Login {
     last_refresh: u64 = 0
     flow: Flow = Flow {}
     probes: u64 = 0
+    heartbeats: u64 = 0
+    marked_out: bool = false
 }
 
 priv fn limited(value: str) -> str {
@@ -63,6 +65,13 @@ priv fn report(login: Login, flags: std.json.Value, now: u64, state: str, refuse
     out.push("login_id", std.json.Value.from_u64(login.flow.id))
     out.push("login_state", .Str(login.flow.phase.clone()))
     out.push("probe_requests", std.json.Value.from_u64(login.probes))
+    out.push("heartbeat_requests", std.json.Value.from_u64(login.heartbeats))
+    out.push("marked_signed_out", .Bool(login.marked_out))
+    out.push("save_attempts", std.json.Value.from_u64(login.flow.saves))
+    out.push("pending_report", .Str(wire_state(login.flow)))
+    out.push("include_trace", .Bool(wants_trace(login.flow)))
+    out.push("hint", .Str(login.flow.hint.clone()))
+    out.push("hint_count", std.json.Value.from_u64(login.flow.hints))
     out.push("signed_in", .Bool(login.signed_in))
     out.push("rejected", .Bool(refused || login.rejected_until > now))
     out.push("checked_at", stamp(login.checked))
@@ -84,7 +93,11 @@ priv fn change(mut login: Login, runtime: str, event: std.json.Value, now: u64) 
         return "stale"
     }
     if op == "login" || op == "logout" {
+        // An independent local account change invalidates any staged report.
+        let previous = login.flow.id
+        login.flow = Flow { id: previous }
         apply_identity(mut login, runtime, op == "login", reply)
+        login.flow.dirty = false
         return "ok"
     }
     if op == "start_read" {

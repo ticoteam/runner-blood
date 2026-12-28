@@ -9,6 +9,7 @@ priv struct Ledger {
     revisions: Map<str,u64> = Map.new()
     owners: Map<str,str> = Map.new()
     references: Map<str,u64> = Map.new()
+    registered: Set<str> = []
 }
 
 priv fn reply(state: str) -> std.json.Value {
@@ -61,8 +62,8 @@ priv fn step(mut ledger: Ledger, event: std.json.Value, now: u64) -> std.json.Va
     let original = get(event, "runtime").as_str() ?? "codex"
     let runtime = if original == "antigravity" { "agy" } else { original.clone() }
     let name = text(event, "profile")
-    let profile = if name.is_empty() { "home" } else { name.clone() }
-    if !safe_label(profile) || (runtime != "codex" && runtime != "claude" && runtime != "agy" && runtime != "pi") {
+    let profile = name.clone()
+    if (!profile.is_empty() && !safe_label(profile)) || (runtime != "codex" && runtime != "claude" && runtime != "agy" && runtime != "pi") {
         return reply("invalid")
     }
     let sub = text(event, "subscription_id")
@@ -75,9 +76,30 @@ priv fn step(mut ledger: Ledger, event: std.json.Value, now: u64) -> std.json.Va
     if !bot.is_empty() && !safe_label(bot) { return reply("invalid") }
     let account = ledger.logins.lookup(key) ?? Login {}
     expire(mut account, runtime, now)
+    let named = !name.is_empty()
+    let other = if runtime == "codex" { "claude" } else { "codex" }
+    let sibling = "$other:$profile"
     let state = "ok"
-    if action == "remove" {
-        if !safe_label(sub) { state = "invalid" }
+    if named && action == "begin_login" && (text(event, "action") == "remove" || text(event, "action") == "sign_out") {
+        let removing = text(event, "action") == "remove"
+        let peer = ledger.logins.lookup(sibling) ?? Login {}
+        expire(mut peer, other, now)
+        if !ledger.registered.contains(profile) { state = "missing_profile" }
+        else if peer.flow.active && (removing || peer.flow.action == "remove") { state = "busy" }
+        else if removing && ((ledger.references.lookup(key) ?? 0) > 0 || (ledger.references.lookup(sibling) ?? 0) > 0) {
+            state = "busy"
+        }
+    }
+    if state != "ok" { return report(account, get(event, "flags"), now, state, false) }
+    if action == "ack_login" && account.flow.active && account.flow.action == "remove" &&
+        account.flow.id == count(event, "login_id") && text(event, "server_state") == "finishing" &&
+        count(event, "status") >= 200 && count(event, "status") < 300 &&
+        ((ledger.references.lookup(key) ?? 0) > 0 || (ledger.references.lookup(sibling) ?? 0) > 0) {
+        complete(mut account, "cancelled")
+        state = "cancelled"
+    } else if action == "remove" {
+        if named { state = "confirmation_required" }
+        else if !safe_label(sub) { state = "invalid" }
         else if (ledger.references.lookup("$runtime:$sub") ?? 0) > 0 { state = "busy" }
         else if !yes(event, "verified") { state = "unverified" }
         else { apply_identity(mut account, runtime, false, .Null) }
@@ -91,6 +113,17 @@ priv fn step(mut ledger: Ledger, event: std.json.Value, now: u64) -> std.json.Va
         ledger.refusals.insert(slot.clone(), now + 300)
     } else {
         state = change(mut account, runtime, event, now)
+    }
+    if named && state == "ok" && (action == "login" || action == "logout") {
+        let _ = ledger.registered.insert(profile.clone())
+    }
+    if state == "removed" {
+        let verified = yes(event, "other_signed_out")
+        if ledger.logins.lookup(sibling) is .Some(peer) {
+            verified = !peer.signed_in && !peer.flow.active && peer.generation > 0
+        }
+        if verified { let _ = ledger.registered.remove(profile) }
+        else { state = "retained" }
     }
     let refused = (ledger.refusals.get(slot) ?? 0) > now
     let result = report(account, get(event, "flags"), now, state, refused)
@@ -145,8 +178,7 @@ pub fn states(source: std.json.Value) -> Map<str,str> {
 
 pub fn status(states: Map<str,str>, runtime: str, profile: str, bot: str) -> str {
     let provider = if runtime == "antigravity" { "agy" } else { runtime.clone() }
-    let name = if profile.is_empty() { "home" } else { profile.clone() }
-    if !safe_label(provider) || !safe_label(name) || bot.contains(":") { return "" }
-    let key = "$provider:$name"
+    if !safe_label(provider) || (!profile.is_empty() && !safe_label(profile)) || bot.contains(":") { return "" }
+    let key = "$provider:$profile"
     states.lookup("$key:$bot") ?? (states.lookup(key) ?? "")
 }

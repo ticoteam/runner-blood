@@ -1,0 +1,65 @@
+namespace runner.accounts
+
+// Model the two replies separately. A Connect save owns no secret here.
+// Reports can be retried without repeating the local account change.
+priv fn wire_state(flow: Flow) -> str {
+    if !flow.dirty { return "" }
+    match flow.phase {
+        "ready" => "signed_in",
+        "connected" => "done",
+        "expired" => "failed",
+        "retry" => "waiting",
+        "saving" => "waiting",
+        _ => flow.phase.clone(),
+    }
+}
+
+priv fn wants_trace(flow: Flow) -> bool {
+    flow.action == "connect" && wire_state(flow) == "failed" && !flow.trace_refused
+}
+
+priv fn save_connection(mut login: Login, event: std.json.Value) -> str {
+    if login.flow.phase != "saving" { return "stale" }
+    login.flow.saves += 1
+    let status = count(event, "status")
+    if status == 0 || status == 408 || status == 429 || status >= 500 { return "retry" }
+    let answer = text(event, "server_state")
+    if status >= 200 && status < 300 {
+        if answer == "done" { complete(mut login, "connected"); return "ok" }
+        if answer == "cancelled" { complete(mut login, "cancelled"); return "cancelled" }
+    }
+    complete(mut login, "failed")
+    "failed"
+}
+
+priv fn acknowledge(mut login: Login, event: std.json.Value) -> str {
+    if !login.flow.dirty { return "stale" }
+    let status = count(event, "status")
+    if status < 200 || status >= 300 {
+        if status == 422 && wants_trace(login.flow) { login.flow.trace_refused = true }
+        return "retry"
+    }
+    let answer = text(event, "server_state")
+    login.flow.dirty = false
+    if !login.flow.active {
+        login.heartbeats += 1
+        return "ok"
+    }
+    if answer == "cancelled" || answer == "expired" || answer == "failed" {
+        complete(mut login, "cancelled")
+        return "cancelled"
+    }
+    if login.flow.phase != "finishing" || answer != "finishing" { return "ok" }
+    if !yes(event, "verified") {
+        complete(mut login, "failed")
+        return "unverified"
+    }
+    if login.flow.action == "remove" {
+        commit_identity(mut login, false, Identity {})
+        login.flow.phase = "done"
+        return "removed"
+    }
+    let replacement = login.flow.pending.clone()
+    commit_identity(mut login, true, replacement)
+    "ok"
+}

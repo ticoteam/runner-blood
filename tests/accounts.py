@@ -135,27 +135,22 @@ def flows(run):
     start = dict(op="begin_login", action="connect")
     seen = dict(op="observe", login_id=1)
     verdict = dict(op="verdict", login_id=1, accepted=True)
-    replacement = dict(account=dict(type="chatgpt", email="other@example.invalid"))
     rows = run([
         LOGIN, start, start, dict(seen, state="prompt"),
         dict(seen, state="oauth_error"), dict(seen, state="unrelated", retry_prompt=True),
         dict(seen, state="oauth_error", retry_prompt=True, reason="rejected"),
-        dict(seen, state="oauth_error", retry_prompt=True, reason="network"),
-        dict(verdict, reply=replacement), dict(start, action="switch"),
-        dict(verdict, reply=replacement), dict(verdict, login_id=2, accepted=False),
-        dict(start, action="switch"), dict(verdict, login_id=3, reply=replacement),
-        dict(start, action="sign_out"), dict(verdict, login_id=4),
+        verdict, dict(start, action="connect"),
+        dict(seen, login_id=2, state="oauth_error", retry_prompt=True, reason="network"),
+        dict(start, action="connect"), dict(seen, login_id=3, state="oauth_error", retry_prompt=True),
     ])
     assert rows[2]["state"] == "busy"
     assert all(row["login_state"] == "waiting" for row in rows[3:6])
-    assert rows[6]["state"] == "oauth_code_rejected" and rows[7]["state"] == "oauth_network_error"
-    assert rows[8]["login_state"] == "connected" and rows[8]["account"]["email"] == EMAIL
-    assert rows[10]["state"] == "stale"
-    assert rows[11]["account"]["email"] == EMAIL and rows[11]["probe_requests"] == 3
-    assert rows[13]["account"]["email"] == "other@example.invalid"
-    assert rows[15]["account"] is None and rows[15]["probe_requests"] == 5
-    rows = run([start, dict(op="report", now=NOW + 30), verdict], runtime="antigravity")
-    assert rows[1]["login_state"] == "unreachable" and rows[2]["state"] == "stale"
+    assert rows[6]["state"] == "oauth_code_rejected" and rows[7]["state"] == "stale"
+    assert rows[9]["state"] == "oauth_network_error" and rows[11]["state"] == "oauth_error"
+    assert all(rows[i]["login_state"] == "failed" and rows[i]["account"]["email"] == EMAIL for i in (6, 9, 11))
+    for reason in ("provider_refused", "account_on_hold", "cli_stopped"):
+        failed = run([start, dict(seen, state="stopped", reason=reason)])[-1]
+        assert failed["state"] == reason and failed["login_state"] == "failed"
     rows = run([start, dict(op="report", now=NOW + 900), verdict])
     assert rows[1]["login_state"] == "expired" and rows[2]["state"] == "stale"
     remove = dict(op="remove", subscription_id="a", verified=True)
@@ -163,6 +158,120 @@ def flows(run):
     rows = run([LOGIN, held, remove, dict(held, op="release"), dict(remove, verified=False), remove])
     assert rows[2]["state"] == "busy" and rows[4]["state"] == "unverified"
     assert rows[4]["signed_in"] and not rows[5]["signed_in"]
+
+
+def connect_results(run):
+    start = dict(op="begin_login", action="connect")
+    verdict = dict(op="verdict", login_id=1, accepted=True, reply={"ignored": "SENTINEL"})
+    save = dict(op="save", login_id=1, status=200, server_state="done")
+    ack = dict(op="ack_login", login_id=1, status=200)
+    rows = run([LOGIN, WEEK, start, verdict, dict(save, status=503), dict(save, status=429), save,
+                save, dict(ack, status=503), ack, ack])
+    assert [rows[i]["state"] for i in (4, 5, 6, 7)] == ["retry", "retry", "ok", "stale"]
+    assert all(rows[i]["login_state"] == "saving" for i in (3, 4, 5))
+    assert rows[6]["login_state"] == "connected" and rows[6]["save_attempts"] == 3
+    assert all(r["generation"] == 1 and r["account"] == rows[0]["account"] and "weekly" in r for r in rows[1:])
+    assert rows[8]["pending_report"] == "done" and not rows[8]["heartbeat_requests"]
+    assert rows[9]["pending_report"] == "" and rows[9]["heartbeat_requests"] == 1
+    assert rows[10]["state"] == "stale" and rows[10]["heartbeat_requests"] == 1
+    rows = run([LOGIN, start, verdict, dict(save, status=400), dict(ack, status=422), ack])
+    assert rows[3]["include_trace"] and rows[3]["pending_report"] == "failed"
+    assert rows[4]["state"] == "retry" and rows[4]["pending_report"] == "failed" and not rows[4]["include_trace"]
+    assert rows[5]["probe_requests"] == 2 and rows[5]["heartbeat_requests"] == 1
+    rows = run([start, verdict, dict(save, status=0), dict(op="cancel", login_id=1), save])
+    assert rows[3]["login_state"] == "cancelled" and not rows[3]["pending_report"]
+    assert rows[4]["state"] == "stale" and rows[4]["save_attempts"] == 1
+
+
+def agy_hints(run):
+    start = dict(op="begin_login", action="connect")
+    seen = dict(op="observe", login_id=1)
+    at = lambda age: dict(op="report", now=NOW + age)
+    done = dict(op="verdict", login_id=1, accepted=True)
+    rows = run([start, at(30), at(90), at(91), at(92), dict(seen, state="printed", now=NOW + 100),
+                at(130), at(131), at(200), dict(seen, state="prompt"), at(299), done,
+                dict(op="save", login_id=1, status=200, server_state="done")], runtime="antigravity")
+    assert [r["hint_count"] for r in rows[:9]] == [0, 0, 0, 1, 1, 1, 1, 2, 2]
+    assert rows[3]["hint"] == "not_started" and rows[7]["hint"] == "no_link"
+    assert all(r["login_state"] == "starting" and r["probe_requests"] == 0 for r in rows[:9])
+    assert rows[10]["login_state"] == "waiting" and not rows[10]["hint"]
+    assert rows[12]["login_state"] == "connected" and rows[12]["probe_requests"] == 1
+    rows = run([start, dict(seen, state="prompt"), at(300), done], runtime="antigravity")
+    assert rows[2]["login_state"] == "expired" and rows[2]["pending_report"] == "failed"
+    assert rows[3]["state"] == "stale"
+    rows = run([dict(start, action="sign_in"), at(300), at(900)], runtime="antigravity")
+    assert rows[1]["login_state"] == "starting" and rows[2]["login_state"] == "expired"
+
+
+def switch_results(run):
+    start = dict(op="begin_login", action="switch")
+    stage = dict(op="verdict", login_id=1, accepted=True, reply=dict(account=dict(type="chatgpt", email="next@example.invalid")))
+    confirm = dict(op="ack_login", login_id=1, status=200, server_state="finishing", verified=True)
+    before = [LOGIN, WEEK, start, stage]
+    rows = run([*before, dict(confirm, status=503), confirm, dict(confirm, server_state="done")])
+    assert rows[3]["pending_report"] == rows[4]["pending_report"] == "finishing"
+    assert all(r["account"]["email"] == EMAIL and r["generation"] == 1 and "weekly" in r for r in rows[1:5])
+    assert rows[5]["account"]["email"] == "next@example.invalid" and rows[5]["generation"] == 2
+    assert rows[5]["pending_report"] == "signed_in" and "weekly" not in rows[5]
+    assert rows[6]["heartbeat_requests"] == 1 and rows[6]["probe_requests"] == 2
+    for event, state in [(dict(confirm, server_state=s), "cancelled") for s in ("failed", "expired", "cancelled")] + [
+            (dict(op="cancel", login_id=1), "cancelled"), (dict(confirm, verified=False), "failed"),
+            (dict(op="report", now=NOW + 31), "failed")]:
+        row = run([*before, event])[-1]
+        assert row["login_state"] == state and row["probe_requests"] == 2
+        assert row["account"]["email"] == EMAIL and row["generation"] == 1 and "weekly" in row
+    rows = run([LOGIN, start, dict(stage, accepted=False), start, stage, dict(stage, login_id=2),
+                dict(confirm, login_id=2, now=NOW+30)])
+    assert rows[2]["login_state"] == "failed" and rows[2]["account"]["email"] == EMAIL
+    assert rows[4]["state"] == "stale" and rows[6]["account"]["email"] == "next@example.invalid"
+    rows = run([*before, dict(op="logout"), confirm])
+    assert rows[-1]["state"] == "stale" and not rows[-1]["signed_in"] and not rows[-1]["account"]
+    for op, problem in [(dict(start, platform="darwin", runtime="claude"), "keychain"),
+                        (dict(start, runtime="pi"), "unsupported_runtime"),
+                        (dict(start, action="other"), "invalid")]:
+        assert run([op])[0]["state"] == problem
+    for kind in ("switch", "connect", "sign_in"):
+        row = run([dict(start, profile="named", action=kind)])[0]
+        assert row["state"] == "computer_only" and row["login_state"] == "failed"
+
+
+def sign_out(run):
+    begin = dict(op="begin_login", action="sign_out")
+    done = dict(op="verdict", login_id=1, accepted=True)
+    initial = run([dict(op="begin_login"), dict(done, reply=CHAT)])
+    assert initial[1]["signed_in"] and initial[1]["pending_report"] == "signed_in"
+    rows = run([LOGIN, WEEK, begin, dict(done, accepted=False), begin, dict(done, login_id=2),
+                dict(begin, action="use_shared_key")])
+    assert rows[2]["marked_signed_out"] and not rows[3]["marked_signed_out"]
+    assert rows[3]["login_state"] == "failed" and rows[3]["signed_in"] and "weekly" in rows[3]
+    assert rows[3]["probe_requests"] == rows[2]["probe_requests"] + 1
+    assert rows[5]["pending_report"] == "signed_out" and rows[5]["marked_signed_out"]
+    assert not rows[5]["signed_in"] and rows[5]["account"] is None and "weekly" not in rows[5]
+    assert rows[5]["probe_requests"] == rows[4]["probe_requests"] + 1
+    assert rows[6]["login_state"] == "done" and not rows[6]["marked_signed_out"]
+    rows = run([LOGIN, begin, dict(done, accepted=False, unverified=True)])
+    assert rows[2]["login_state"] == "failed" and rows[2]["marked_signed_out"]
+
+
+def remove_profile(run):
+    own = dict(LOGIN, profile="work")
+    claude = dict(op="login", profile="work", runtime="claude", reply=dict(loggedIn=True, email=EMAIL))
+    begin = dict(op="begin_login", action="remove", profile="work")
+    confirm = dict(op="ack_login", login_id=1, status=200, server_state="finishing", verified=True, profile="work")
+    rows = run([own, claude, begin, dict(begin, runtime="claude", action="sign_out"),
+                dict(confirm, server_state="failed"), begin, dict(confirm, login_id=2),
+                dict(claude, op="report"), dict(claude, op="logout"), begin, dict(confirm, login_id=3), begin])
+    assert rows[2]["pending_report"] == "finishing" and rows[3]["state"] == "busy"
+    assert rows[4]["login_state"] == "cancelled" and rows[4]["signed_in"]
+    assert rows[6]["state"] == "retained" and not rows[6]["signed_in"] and rows[7]["signed_in"]
+    assert rows[10]["state"] == "removed" and rows[11]["state"] == "missing_profile"
+    assert run([own, begin, dict(confirm, verified=False)])[-1]["signed_in"]
+    assert run([own, begin, confirm])[-1]["state"] == "retained"
+    assert run([own, dict(begin, default_profile=True)])[-1]["state"] == "default_profile"
+    assert run([own, dict(begin, share_operator=True)])[-1]["state"] == "shared_profile"
+    lock = dict(op="hold", subscription_id="work", host="worker", revision=1)
+    rows = run([own, lock, begin, dict(lock, op="release"), begin, lock, confirm])
+    assert rows[2]["state"] == "busy" and rows[-1]["state"] == "cancelled" and rows[-1]["signed_in"]
 
 
 def subscription_homes(binary, root):
@@ -244,6 +353,8 @@ def owners(run):
     rows = run([dict(LOGIN, profile="one"), dict(LOGIN, profile="two"),
                 dict(op="logout", profile="one"), dict(op="report", profile="two")])
     assert not rows[-2]["signed_in"] and rows[-1]["signed_in"]
+    rows = run([LOGIN, dict(op="logout", profile="home"), dict(op="report")])
+    assert not rows[1]["signed_in"] and rows[2]["signed_in"] and rows[2]["account"]["email"] == EMAIL
 
 
 if __name__ == "__main__":
@@ -252,7 +363,7 @@ if __name__ == "__main__":
         (Path(work) / ".synthetic").touch()
 
         def run(operations, runtime="codex"):
-            payload = dict(operations=[dict(runtime=runtime, **op) for op in operations])
+            payload = dict(operations=[{"runtime": runtime, **op} for op in operations])
             result = subprocess.run([binary, "accounts"], cwd=work, input=json.dumps(payload),
                                     capture_output=True, text=True, check=True, timeout=10)
             assert "SENTINEL" not in result.stdout + result.stderr
@@ -264,5 +375,10 @@ if __name__ == "__main__":
         limits(run)
         gemini(run)
         flows(run)
+        connect_results(run)
+        agy_hints(run)
+        switch_results(run)
+        sign_out(run)
+        remove_profile(run)
         owners(run)
         subscription_homes(binary, Path(work))

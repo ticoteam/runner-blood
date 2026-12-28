@@ -9,15 +9,27 @@ priv struct Flow {
     generation: u64 = 0
     phase: str = "idle"
     active: bool = false
+    printed_at: u64 = 0
+    hint: str = ""
+    hints: u64 = 0
+    confirming: u64 = 0
+    pending: Identity = Identity {}
+    saves: u64 = 0
+    dirty: bool = false
+    trace_refused: bool = false
+    own: bool = true
 }
 
 priv fn complete(mut login: Login, phase: str) {
     login.flow.phase = phase.clone()
     login.flow.active = false
+    login.flow.pending = Identity {}
+    login.flow.dirty = login.flow.id > 0 && phase != "cancelled"
+    login.flow.hint = ""
     login.probes += 1
 }
 
-priv fn apply_identity(mut login: Login, runtime: str, signed_in: bool, reply: std.json.Value) {
+priv fn commit_identity(mut login: Login, signed_in: bool, account: Identity) {
     login.generation += 1
     login.reading = false
     login.checked = 0
@@ -25,51 +37,125 @@ priv fn apply_identity(mut login: Login, runtime: str, signed_in: bool, reply: s
     login.last_refresh = 0
     login.rejected_until = 0
     login.signed_in = signed_in
-    login.identity = if signed_in { identity(runtime, reply) } else { Identity {} }
+    login.identity = if signed_in { account.clone() } else { Identity {} }
+    if signed_in { login.marked_out = false }
     complete(mut login, if signed_in { "ready" } else { "signed_out" })
+}
+
+priv fn apply_identity(mut login: Login, runtime: str, signed_in: bool, reply: std.json.Value) {
+    commit_identity(mut login, signed_in, identity(runtime, reply))
+}
+
+priv fn finish_pending(mut login: Login, now: u64) {
+    login.flow.phase = "finishing"
+    login.flow.confirming = now
+    login.flow.dirty = true
 }
 
 priv fn expire(mut login: Login, runtime: str, now: u64) {
     if !login.flow.active || now < login.flow.started { return }
-    let elapsed = now - login.flow.started
-    if elapsed >= 900 { complete(mut login, "expired") }
-    else if elapsed >= 30 && runtime == "agy" && login.flow.phase == "starting" {
-        complete(mut login, "unreachable")
+    if login.flow.phase == "finishing" {
+        if now > login.flow.confirming && now - login.flow.confirming > 30 { complete(mut login, "failed") }
+        return
     }
+    if login.flow.phase == "saving" { return }
+    let elapsed = now - login.flow.started
+    let connect = runtime == "agy" && login.flow.action == "connect"
+    if elapsed >= 900 || (connect && elapsed >= 300) {
+        complete(mut login, "expired")
+        return
+    }
+    if !connect || login.flow.phase != "starting" { return }
+    let hint = ""
+    if login.flow.printed_at == 0 && elapsed > 90 { hint = "not_started" }
+    if login.flow.printed_at != 0 && now > login.flow.printed_at && now - login.flow.printed_at > 30 { hint = "no_link" }
+    if !hint.is_empty() && hint != login.flow.hint {
+        login.flow.hint = hint
+        login.flow.hints += 1
+        login.flow.dirty = true
+    }
+}
+
+priv fn begin(mut login: Login, runtime: str, event: std.json.Value, now: u64) -> str {
+    if login.flow.active { return "busy" }
+    let action = text(event, "action")
+    if action.is_empty() { action = "sign_in" }
+    let own = text(event, "profile").is_empty()
+    let id = login.flow.id + 1
+    login.flow = Flow { id, action: action.clone(), started: now, phase: "starting",
+                        active: true, generation: login.generation, dirty: true, own }
+    let problem = ""
+    if !own && (action == "sign_in" || action == "switch" || action == "connect") { problem = "computer_only" }
+    else if runtime == "pi" { problem = "unsupported_runtime" }
+    else if !own && yes(event, "share_operator") { problem = "shared_profile" }
+    else if action == "switch" && runtime == "claude" && text(event, "platform") == "darwin" { problem = "keychain" }
+    else if action == "remove" && (own || yes(event, "default_profile")) { problem = "default_profile" }
+    else if action == "remove" && runtime == "agy" { problem = "unsupported_runtime" }
+    else if action != "connect" && action != "switch" && action != "sign_out" && action != "sign_in" &&
+            action != "use_shared_key" && action != "remove" { problem = "invalid" }
+    if !problem.is_empty() { complete(mut login, "failed"); return problem }
+    if action == "use_shared_key" {
+        login.marked_out = false
+        complete(mut login, "done")
+        return "ok"
+    }
+    if action == "remove" { finish_pending(mut login, now) }
+    if action == "sign_out" && own { login.marked_out = true }
+    "started"
 }
 
 priv fn transition(mut login: Login, runtime: str, event: std.json.Value, now: u64) -> str {
     let op = text(event, "op")
-    if op == "begin_login" {
-        if login.flow.active { return "busy" }
-        let action = text(event, "action")
-        if action != "connect" && action != "switch" && action != "sign_out" && action != "sign_in" { return "invalid" }
-        let id = login.flow.id + 1
-        login.flow = Flow { id, action: action.clone(), started: now, phase: "starting", active: true, generation: login.generation }
-        return "started"
-    }
-    if op != "observe" && op != "verdict" && op != "cancel" { return "invalid" }
-    if !login.flow.active || login.flow.id != count(event, "login_id") { return "stale" }
+    if op == "begin_login" { return begin(mut login, runtime, event, now) }
+    if op != "observe" && op != "verdict" && op != "cancel" && op != "ack_login" && op != "save" { return "invalid" }
+    if login.flow.id == 0 || login.flow.id != count(event, "login_id") { return "stale" }
+    if !login.flow.active && op != "ack_login" { return "stale" }
+    if !login.flow.active { return acknowledge(mut login, event) }
     if login.flow.generation != login.generation { complete(mut login, "cancelled"); return "stale" }
     if op == "cancel" { complete(mut login, "cancelled"); return "ok" }
+    if op == "ack_login" { return acknowledge(mut login, event) }
+    if op == "save" { return save_connection(mut login, event) }
+    if login.flow.phase == "finishing" || login.flow.phase == "saving" { return "waiting" }
     if op == "observe" {
         let state = text(event, "state")
-        if state == "prompt" { login.flow.phase = "waiting"; return "ok" }
+        if state == "printed" && login.flow.printed_at == 0 {
+            login.flow.printed_at = now
+            return "ok"
+        }
+        if state == "prompt" {
+            login.flow.phase = "waiting"
+            login.flow.hint = ""
+            login.flow.dirty = true
+            return "ok"
+        }
         if state == "oauth_error" && yes(event, "retry_prompt") {
-            login.flow.phase = "retry"
+            login.flow.dirty = true
+            if login.flow.action == "connect" { complete(mut login, "failed") }
+            else { login.flow.phase = "retry" }
             let reason = text(event, "reason")
             if reason == "network" { return "oauth_network_error" }
             if reason == "rejected" { return "oauth_code_rejected" }
             return "oauth_error"
         }
+        if state == "stopped" {
+            let reason = text(event, "reason")
+            complete(mut login, "failed")
+            if reason == "provider_refused" || reason == "account_on_hold" { return reason }
+            return "cli_stopped"
+        }
         return "waiting"
     }
     if !yes(event, "accepted") {
+        if login.flow.action == "sign_out" && login.flow.own && !yes(event, "unverified") { login.marked_out = false }
         complete(mut login, "failed")
         return "failed"
     }
     if login.flow.action == "connect" {
-        complete(mut login, "connected")
+        login.flow.phase = "saving"
+        login.flow.hint = ""
+    } else if login.flow.action == "switch" {
+        login.flow.pending = identity(runtime, get(event, "reply"))
+        finish_pending(mut login, now)
     } else {
         let signed = login.flow.action != "sign_out"
         apply_identity(mut login, runtime, signed, get(event, "reply"))
