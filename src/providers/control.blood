@@ -56,6 +56,9 @@ pub fn interrupt(mut s: Session) -> Batch {
     if s.state.awaiting_goal {
         b.terminate = true
         complete(mut s, mut b, "interrupted", "")
+    } else if claude(s) && s.state.claude_wait.closed {
+        // Nothing can be written now. The exit or the deadline ends the turn.
+        b.terminate = true
     } else if claude(s) {
         b.frames.push("{\"type\":\"control_request\",\"request_id\":\"${s.serial}\",\"request\":{\"subtype\":\"interrupt\",\"cancel_queued\":true}}")
     } else if s.harness == "pi" {
@@ -148,7 +151,11 @@ pub fn exited(mut s: Session, code: i64, stderr: str) -> Batch {
             finish_settlement(mut s, mut b, false)
             return b
         }
-        if claude(s) { claude_tokens(mut s, mut b) }
+        if claude(s) {
+            claude_tokens(mut s, mut b)
+            claude_drained(mut s, mut b, code)
+            if !s.active { return b }
+        }
         if s.harness == "antigravity" && (stderr.starts_with("Error: RESOURCE_EXHAUSTED") ||
             stderr.starts_with("Error: UNAUTHENTICATED") || stderr.starts_with("RESOURCE_EXHAUSTED (code 429)")) {
             let err = std.json.object()

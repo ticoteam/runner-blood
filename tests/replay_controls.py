@@ -84,10 +84,11 @@ def outgoing(**values):
     return dict(dir="out", frame=values)
 
 
-def peer(spec, rows, turns, *, reject=False):
+def peer(spec, rows, turns, *, reject=False, clock=False, stop=True):
     stats = {}
     answer = dict(turns=turns, after=[])
-    ok = pinned.compare_pipe(integration.RUNNER, spec, rows, answer, False, stats, strict_controls=True)
+    ok = pinned.compare_pipe(integration.RUNNER, spec, rows, answer, False, stats,
+                             strict_controls=True, clock=clock)
     assert not stats.get("pipe_event_diff") and not stats.get("pipe_frame_diff"), stats
     assert ok != reject and bool(stats["pipe_control_diff"]) == reject, stats
     if not reject:
@@ -95,8 +96,11 @@ def peer(spec, rows, turns, *, reject=False):
         assert not stats["pipe_control_extra"] and not stats["pipe_control_missing"]
         # Run the whole turn list independently. Remove the control
         # expectations, asking only for shutdown before the final exit.
-        data = [row for row in rows[:-1] if row["dir"] not in ("close", "signal")]
-        body = {"input": spec, "transcript": [*data, {"dir": "stop"}, EXIT]}
+        # A blocked peer says only that it waits, in place of the first one.
+        marks = [i for i, row in enumerate(rows) if row["dir"] in ("close", "signal")]
+        data = [{"dir": "wait"} if i in marks else row for i, row in enumerate(rows[:-1])
+                if i not in marks or (clock and i == marks[0])]
+        body = {"input": spec, "transcript": [*data, *([{"dir": "stop"}] if stop else []), EXIT]}
         with tempfile.TemporaryDirectory() as home:
             run = subprocess.run([integration.RUNNER, "provider-replay"], input=json.dumps(body),
                                  text=True, capture_output=True, check=True, timeout=10, cwd=home,
@@ -106,9 +110,10 @@ def peer(spec, rows, turns, *, reject=False):
         frames = [pinned.frame(spec["harness"], row["frame"]) for row in data if row["dir"] == "out"]
         assert pinned.equal(frames, result["frames"], wildcard=True)
         assert result["processes"] == [1] * len(frames) and not result["writes_after_close"]
-        wanted = [r.get("signal", "close") for r in rows if r["dir"] in ("close", "signal")]
-        position = sum(r["dir"] in ("in", "tick") for r in data)
-        assert result["controls"] == wanted and result["control_offsets"] == [position] * len(wanted)
+        assert result["controls"] == [rows[i].get("signal", "close") for i in marks]
+        assert result["control_offsets"] == [
+            sum(r["dir"] in ("in", "tick") for r in rows[:i]) for i in marks]
+    return stats
 
 
 def claude():
@@ -138,6 +143,71 @@ def claude():
         outgoing(type="control_request", request_id="fixture", request={"subtype": "interrupt", "cancel_queued": True}),
         dict(dir="tick", now_ms=9999), dict(dir="tick", now_ms=10000), CLOSE, TERM, EXIT]
     peer(dict(harness="claude", turns=[stop]), interrupted, [[expected[0][0], ACTION, INTERRUPTED, IDLE]])
+
+
+def claude_silent():
+    # The tool never yields and nobody answers the interrupt. The trace has no
+    # clock rows. The peer can only say that it is blocked.
+    spec = dict(harness="claude", turns=[dict(prompt="hold", actions=[{"after_events": 2, "interrupt": True}])])
+    opening = [SPAWN, outgoing(type="user", uuid="fixture", message={
+        "role": "user", "content": [{"type": "text", "text": "hold"}]}),
+        incoming(type="system", subtype="init", session_id="fixture"),
+        incoming(type="user", isReplay=True, uuid="fixture", session_id="fixture"),
+        incoming(type="assistant", message={"id": "m", "content": [{"type": "text", "text": "Holding."}]}),
+        outgoing(type="control_request", request_id="fixture", request={"subtype": "interrupt", "cancel_queued": True})]
+    late = incoming(type="system", subtype="status")
+    turn = [[dict(ACTIVE, tool_events=True, warm=False, warm_miss="not_reused"),
+             dict(kind="message", text="Holding.", final=False, item_id="m"), ACTION, INTERRUPTED, IDLE]]
+    rows = [*opening, CLOSE, TERM, late, EXIT]
+    assert peer(spec, rows, turn, clock=True)["pipe_waits"] == 1
+    # Without a clock the same delay must stay visible.
+    plain = peer(spec, rows, turn, reject=True)
+    assert "pipe_waits" not in plain and plain["pipe_control_late"] == 1 and plain["pipe_control_missing"] == 1
+    # Time cannot justify a close recorded before the answer that caused it.
+    answer = incoming(type="control_response", response={"subtype": "success", "request_id": "fixture"})
+    early = peer(spec, [*opening, CLOSE, answer, EXIT], turn, clock=True, reject=True)
+    assert early["pipe_control_extra"] == 1
+    peer(spec, [*opening, answer, CLOSE, EXIT], turn, clock=True)
+
+
+def claude_drain():
+    # The steered answer is in before the last background task leaves. Input
+    # closes on that empty list, while the final words are still to come.
+    def said(text, uuid, **extra):
+        return outgoing(type="user", uuid=uuid, message={
+            "role": "user", "content": [{"type": "text", "text": text}]}, **extra)
+
+    def listed(*tasks):
+        return incoming(type="system", subtype="background_tasks_changed", tasks=list(tasks))
+
+    def result(text):
+        return incoming(type="result", subtype="success", result=text, stop_reason="end_turn")
+
+    spec = dict(harness="claude", turns=[dict(prompt="watch", actions=[{"after_events": 2, "steer": "count"}])])
+    before = [SPAWN, said("watch", "one"), incoming(type="system", subtype="init", session_id="fixture"),
+              incoming(type="user", isReplay=True, uuid="one", session_id="fixture"),
+              incoming(type="assistant", message={"id": "m", "content": [
+                  {"type": "tool_use", "id": "w", "name": "Monitor", "input": {}}]}),
+              said("count", "two", priority="next"),
+              listed({"task_id": "t", "tool_use_id": "w"}), result("Watching."),
+              incoming(type="user", isReplay=True, uuid="two", session_id="fixture"), result("Four.")]
+    after = [incoming(type="system", subtype="task_notification", task_id="t", tool_use_id="w", status="completed"),
+             result("Finished.")]
+    tool = dict(kind="tool", tool="Monitor", item_id="w", parent_id=None, background=True)
+    head = [dict(ACTIVE, tool_events=True, warm=False, warm_miss="not_reused"),
+            dict(tool, status="started", summary=""), {"act": "steer", "ok": True}]
+
+    def tail(text):
+        return [dict(kind="message", final=True, text=text), dict(DONE, stop_reason="end_turn"), IDLE]
+
+    full = [[*head, dict(tool, status="completed"), *tail("Finished.")]]
+    peer(spec, [*before, listed(), CLOSE, *after, EXIT], full)
+    peer(spec, [*before, listed(), *after, CLOSE, EXIT], full, reject=True)
+    # A blocked peer with no deadline behind it gains nothing by waiting.
+    early = peer(spec, [*before, CLOSE, listed(), *after, EXIT], full, clock=True, reject=True)
+    assert early["pipe_waits"] == 1 and early["pipe_control_late"] == 1
+    # A clean exit without more words leaves the steered answer standing.
+    peer(spec, [*before, listed(), CLOSE, EXIT], [[*head, *tail("Four.")]], stop=False)
 
 
 def pi():
@@ -207,7 +277,9 @@ def managed_abort():
 
 
 claude()
+claude_silent()
+claude_drain()
 pi()
 codex()
 managed_abort()
-print("PASS synthetic resident Claude, resumed Codex, Pi warm effort, strict controls and managed clear timeout")
+print("PASS synthetic resident Claude, blocked interrupt, background drain, resumed Codex, Pi warm effort, strict controls and managed clear timeout")

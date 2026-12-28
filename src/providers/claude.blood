@@ -29,6 +29,10 @@ priv fn claude_args(s: Session) -> Vec<str> {
 }
 
 priv fn claude_send(mut s: Session, mut b: Batch, text: str, follow: bool) {
+    if s.state.claude_wait.closed {
+        b.accepted = false
+        return
+    }
     let seq = "${s.serial}"
     let zeros = std.text.repeat("0", 12 - std.num.min(seq.len(), 12))
     s.last_input = "00000000-0000-4000-8000-$zeros$seq"

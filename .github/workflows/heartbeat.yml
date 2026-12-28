@@ -18,6 +18,14 @@ jobs:
         run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
       - name: Check native tests before the focused regressions
         run: python3 ci/meter.py unit blood test
+      - name: Verify resident replay, strict process controls and a managed Pi abort
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py replay_controls python3 tests/replay_controls.py "$RUNNER_TEMP/runner"
+      - name: Compare the ten public fixtures offline
+        run: |
+          git init -q --bare "$RUNNER_TEMP/reference"
+          git -C "$RUNNER_TEMP/reference" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+          python3 ci/meter.py pinned python3 tests/providers/pinned.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"
       - name: Verify Antigravity plan handoff and fake process isolation
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py agy_plan python3 tests/agy_plan.py "$RUNNER_TEMP/runner"
@@ -36,9 +44,6 @@ jobs:
       - name: Check managed repo rules and private checkout lifetimes
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py session_copies python3 tests/session_copies.py "$RUNNER_TEMP/runner"
-      - name: Verify resident replay, strict process controls and a managed Pi abort
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py replay_controls python3 tests/replay_controls.py "$RUNNER_TEMP/runner"
       - name: Report changed synthetic Codex plans and honor server acknowledgements
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py plan_rotation python3 tests/plan_rotation.py "$RUNNER_TEMP/runner"
@@ -134,11 +139,6 @@ jobs:
         run: python3 ci/meter.py sessions python3 tests/sessions.py "$RUNNER_TEMP/runner"
       - name: Check reply links and billing signals
         run: python3 ci/meter.py replylinks python3 tests/reply_links.py "$RUNNER_TEMP/runner"
-      - name: Compare the ten public fixtures offline
-        run: |
-          git init -q --bare "$RUNNER_TEMP/reference"
-          git -C "$RUNNER_TEMP/reference" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git c4cf6bd11319fd042c6d2156ad8bdc991ba35327
-          python3 ci/meter.py pinned python3 tests/providers/pinned.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"
       - name: Run independent synthetic replays
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py replay python3 tests/providers/replay.py "$RUNNER_TEMP/runner"

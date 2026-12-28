@@ -59,6 +59,11 @@ priv fn pipe_step(mut p: PipeReplay, row: std.json.Value) -> str {
         p.log.inputs += 1
         let elapsed = tick(mut p.session, at)
         collect(mut p.log, mut p.session, elapsed, "")
+    } else if direction == "wait" {
+        // The peer is blocked. It says neither what it expects nor when.
+        if !p.session.active { return "" }
+        let waited = replay_wait(mut p.session)
+        collect(mut p.log, mut p.session, waited, "")
     } else if direction == "stop" {
         if p.session.active || p.stopping || p.next != p.turns.len() { return "" }
         p.stopping = true
@@ -122,4 +127,21 @@ test "interactive replay accepts no expectations and cannot finish an active tur
     assert pipe_step(mut peer, rejected).is_empty()
     assert pipe_step(mut peer, spawn).is_empty()
     assert pipe_step(mut peer, ending).is_empty()
+}
+
+test "a blocked peer advances only a deadline the session already has" {
+    let peer = PipeReplay {}
+    let spec = std.json.Value.parse(r#"{"dir":"start","spec":{"harness":"claude","turns":[{"prompt":"fixture","actions":[]}]}}"#) ?? .Null
+    let spawn = std.json.Value.parse(r#"{"dir":"spawn"}"#) ?? .Null
+    let blocked = std.json.Value.parse(r#"{"dir":"wait"}"#) ?? .Null
+    assert !pipe_step(mut peer, spec).is_empty()
+    assert pipe_step(mut peer, blocked).is_empty()
+    assert !pipe_step(mut peer, spawn).is_empty()
+    let idle = std.json.Value.parse(pipe_step(mut peer, blocked)) ?? .Null
+    assert flag(idle, "active") && value(idle, "controls").len() == 0 && peer.session.now_ms == 0
+    let _ = interrupt(mut peer.session)
+    let ended = std.json.Value.parse(pipe_step(mut peer, blocked)) ?? .Null
+    assert !flag(ended, "active") && value(ended, "controls").len() == 2 && peer.session.now_ms == 10000
+    assert peer.log.inputs == 0
+    assert pipe_step(mut peer, blocked).is_empty()
 }

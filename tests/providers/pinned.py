@@ -114,7 +114,7 @@ def exchange(child, message):
     return json.loads(line)
 
 
-def drive_peer(child, spec, stream, expected, fallback, stats, *, strict_controls=False):
+def drive_peer(child, spec, stream, expected, fallback, stats, *, strict_controls=False, clock=False):
     host = spec["harness"]
     queue = deque()
     aliases = {}
@@ -140,6 +140,13 @@ def drive_peer(child, spec, stream, expected, fallback, stats, *, strict_control
             if control not in ("close", "TERM"):
                 raise ValueError
             generated.append((process, control, inputs))
+
+    def blocked(control):
+        # The peer cannot continue before this control, so only time can pass.
+        # Say no more than that. The host decides whether a deadline exists.
+        if clock and active and not any(g[:2] == (process, control) for g in generated):
+            stats["pipe_waits"] += 1
+            step({"dir": "wait"})
 
     for row in stream:
         kind = row["dir"]
@@ -187,6 +194,7 @@ def drive_peer(child, spec, stream, expected, fallback, stats, *, strict_control
             inputs += 1
             step({"dir": "tick", "now_ms": row["now_ms"]})
         elif kind == "close":
+            blocked("close")
             if queue:
                 return False
             barriers.append((process, "close", inputs))
@@ -194,6 +202,7 @@ def drive_peer(child, spec, stream, expected, fallback, stats, *, strict_control
         elif kind == "signal":
             if row.get("signal") != "TERM":
                 return False
+            blocked("TERM")
             barriers.append((process, "TERM", inputs))
         elif kind == "exit":
             if queue:
@@ -233,9 +242,11 @@ def drive_peer(child, spec, stream, expected, fallback, stats, *, strict_control
                 (strict_controls and stats["pipe_control_diff"]))
 
 
-def compare_pipe(binary, spec, stream, expected, fallback, stats, *, strict_controls=False):
+def compare_pipe(binary, spec, stream, expected, fallback, stats, *, strict_controls=False, clock=False):
     stats.update(pipe_steps=0, pipe_reads=0, pipe_echoes=0, pipe_controls=0,
                  pipe_blocked_reads=0, pipe_frame_diff=0)
+    if clock:
+        stats["pipe_waits"] = 0
     with tempfile.TemporaryDirectory() as home, subprocess.Popen(
         [binary, "provider-pipe"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, cwd=home, env={"HOME": home, "PATH": "/usr/bin:/bin"},
@@ -243,7 +254,8 @@ def compare_pipe(binary, spec, stream, expected, fallback, stats, *, strict_cont
         timer = Timer(45, child.kill)
         timer.start()
         try:
-            return drive_peer(child, spec, stream, expected, fallback, stats, strict_controls=strict_controls)
+            return drive_peer(child, spec, stream, expected, fallback, stats,
+                              strict_controls=strict_controls, clock=clock)
         finally:
             timer.cancel()
             timer.join()
@@ -336,6 +348,18 @@ def compare(binary, reference, host, name, stats):
                         [e for turn in turns for e in turn] + actual["after"], stats)
     peer = compare_pipe(binary, spec, stream, expected, bool(echoes - uuids), stats)
     stats["pipe_failures"] = int(not peer)
+    # Every number above comes from the original comparison, without a clock.
+    # A blocked peer may let time pass in this second run. Its exact control
+    # result is reported on its own and never replaces the original.
+    timed = {}
+    try:
+        exact = compare_pipe(binary, spec, stream, expected, bool(echoes - uuids), timed,
+                             strict_controls=True, clock=True)
+    except Exception:
+        exact = False
+        timed["pipe_errors"] = 1
+    stats.update({key.replace("pipe_", "clock_", 1): count for key, count in timed.items()})
+    stats["clock_failures"] = int(not exact)
     return peer and not any(contract.values()) and not any(causal.values())
 
 

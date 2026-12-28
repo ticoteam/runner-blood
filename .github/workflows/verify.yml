@@ -27,6 +27,20 @@ jobs:
         run: python3 ci/meter.py startup env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$RUNNER_TEMP/runner" --version
       - name: Idle runner resource sample
         run: python3 ci/idle.py "$RUNNER_TEMP/runner"
+      - name: Verify resident replay, strict process controls and a managed Pi abort
+        id: replay_controls
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py replay_controls python3 tests/replay_controls.py "$RUNNER_TEMP/runner"
+      - name: Fetch the pinned public reference without checking out code
+        id: reference
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: |
+          git init -q --bare "$RUNNER_TEMP/reference"
+          git -C "$RUNNER_TEMP/reference" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+      - name: Offline pinned replay comparisons
+        id: pinned
+        if: "!cancelled() && steps.reference.outcome == 'success'"
+        run: python3 ci/meter.py pinned python3 tests/providers/pinned.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"
       - name: Verify Antigravity plan handoff and fake process isolation
         id: agy_plan
         if: "!cancelled() && steps.build.outcome == 'success'"
@@ -51,10 +65,6 @@ jobs:
         id: session_copies
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py session_copies python3 tests/session_copies.py "$RUNNER_TEMP/runner"
-      - name: Verify resident replay, strict process controls and a managed Pi abort
-        id: replay_controls
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py replay_controls python3 tests/replay_controls.py "$RUNNER_TEMP/runner"
       - name: Report changed synthetic Codex plans and honor server acknowledgements
         id: plan_rotation
         if: "!cancelled() && steps.build.outcome == 'success'"
@@ -194,16 +204,6 @@ jobs:
       - name: Browser grant WebSocket exchange
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py channel python3 tests/channel.py "$RUNNER_TEMP/runner"
-      - name: Fetch the pinned public reference without checking out code
-        id: reference
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: |
-          git init -q --bare "$RUNNER_TEMP/reference"
-          git -C "$RUNNER_TEMP/reference" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git c4cf6bd11319fd042c6d2156ad8bdc991ba35327
-      - name: Offline pinned replay comparisons
-        id: pinned
-        if: "!cancelled() && steps.reference.outcome == 'success'"
-        run: python3 ci/meter.py pinned python3 tests/providers/pinned.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"
       - name: Validate actual traffic against the pinned runner wire contract
         id: wire
         if: "!cancelled() && steps.reference.outcome == 'success'"

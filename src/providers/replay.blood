@@ -125,6 +125,21 @@ priv fn replay_input(log: Recorder, row: std.json.Value) -> str {
     message.finish().encode()
 }
 
+// A blocked peer has no more output until the host acts, so only time can
+// pass. Advance to the session's own next deadline. With no deadline nothing
+// happens, and a missing control stays missing.
+priv fn replay_wait(mut s: Session) -> Batch {
+    let next = s.deadline
+    if !s.interrupted {
+        for at in [s.retry_after, s.state.claude_wait.unread_until, s.state.compact_until] {
+            if at != 0 && (next == 0 || at < next) { next = at }
+        }
+    }
+    if next == 0 { return Batch {} }
+    if next < s.now_ms { next = s.now_ms }
+    tick(mut s, next)
+}
+
 priv fn dispatch_actions(mut record_log: Recorder, mut s: Session) {
     while record_log.next < record_log.actions.len() {
         let action = item(record_log.actions, record_log.next)
@@ -255,6 +270,10 @@ pub fn replay(input: str, transcript: str) -> str {
         } else if direction == "stop" {
             if s.active || index != turns.len() || log.exited { return "" }
             replay_stop(mut log, s)
+        } else if direction == "wait" {
+            if !s.active { return "" }
+            let waited = replay_wait(mut s)
+            collect(mut log, mut s, waited, transcript)
         } else if direction == "tick" && s.active {
             let elapsed = tick(mut s, count(row, "now_ms"))
             collect(mut log, mut s, elapsed, transcript)
