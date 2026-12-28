@@ -1,0 +1,62 @@
+namespace runner.commands
+
+// A test vector supplied by the caller is the only input. No host identity
+// source or environment variable is read by this fixture.
+priv fn hex_digit(byte: u8) -> Option<u8> {
+    if byte >= '0' && byte <= '9' { return .Some(byte - '0') }
+    if byte >= 'a' && byte <= 'f' { return .Some(byte - 'a' + 10) }
+    if byte >= 'A' && byte <= 'F' { return .Some(byte - 'A' + 10) }
+    .None
+}
+
+priv fn device_digest(raw: str) -> Option<str> {
+    let value = raw.trim()
+    if value.len() != 32 && value.len() != 36 { return .None }
+    let salt: [u8] = "tico:device-id:v1"
+    let input = std.bytes.Bytes.new()
+    for byte in salt { input.push_byte(byte) }
+    input.push_byte(0)
+    let high: u8 = 0
+    let n: u64 = 0
+    let zero = true
+    let full = true
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        if value.len() == 36 && (i == 8 || i == 13 || i == 18 || i == 23) {
+            if byte != '-' { return .None }
+            continue
+        }
+        let .Some(digit) = hex_digit(byte) else { return .None }
+        if digit != 0 { zero = false }
+        if digit != 15 { full = false }
+        if n % 2 == 0 { high = digit * 16 }
+        else { input.push_byte(high + digit) }
+        n += 1
+    }
+    if zero || full || n != 32 { return .None }
+    .Some(std.enc.hex_32(std.crypto.sha256(input.view_of())))
+}
+
+pub fn device_id(config: std.json.Value) -> Option<str> {
+    if text(field(config, "synthetic"), "kind") == "docker" { return .None }
+    let device = field(field(config, "synthetic"), "device")
+    if field(device, "ioreg") is .Str(sample) {
+        for line in sample.lines() {
+            let pair = line.split("=")
+            if pair.len() != 2 || pair[0].trim() != "\"IOPlatformUUID\"" { continue }
+            let raw = pair[1].trim()
+            if raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") {
+                if device_digest(raw[1..raw.len()-1]) is .Some(digest) { return .Some(digest.clone()) }
+            }
+        }
+        return .None
+    }
+    device_digest(text(device, "uuid"))
+}
+
+priv fn device_report(config: std.json.Value) -> (u8, str) {
+    let report = std.json.object()
+    if device_id(config) is .Some(value) { report.push("device_id", .Str(value.clone())) }
+    else { report.push("device_id", .Null) }
+    (0, report.finish().encode())
+}

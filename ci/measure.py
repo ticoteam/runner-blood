@@ -67,7 +67,7 @@ def sample(state):
     result = step("unit", "blood", "test")
     record(sample=state, phase="test_report", counts=[x for x in result.splitlines() if x.startswith("ok listed=")])
     for case in ("storage", "lifecycle", "worktrees", "providers/replay", "providers/process", "integration",
-                 "catalog", "commands", "jobs", "maintenance", "services", "providers/fallback", "isolation", "accounts", "admission", "bridge", "providers/voice", "providers/skills"):
+                 "catalog", "commands", "jobs", "maintenance", "services", "providers/fallback", "isolation", "accounts", "admission", "bridge", "providers/voice", "providers/skills", "providers/context", "closed_wal"):
         path = f"tests/{case}.py"
         if (folder / path).exists():
             step(case, "python3", path, binary)

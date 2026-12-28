@@ -120,7 +120,8 @@ priv fn stream_tick(mut f: Feed, port: u64, at: u64, mut buf: std.bytes.Bytes) n
     if at < f.retry { return }
     if f.stream is .None {
         let prefix = if f.cursor.is_empty() { "" } else { "after=${f.cursor}&" }
-        let path = "runners/me/events?${prefix}kind=linux"
+        let kind = if Local.darwin() == 1 { "mac" } else { "linux" }
+        let path = "runners/me/events?${prefix}kind=$kind"
         f.stream = Local.stream(port, path)
         f.connected = at
         f.heard = at

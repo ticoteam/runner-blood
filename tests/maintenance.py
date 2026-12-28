@@ -282,6 +282,33 @@ def publication(root, run, hub, db, fixture):
     assert hub.posts[-1][1]["sync"] == ["failed"] and hub.posts[-1][2] == b""
     assert "commit" not in hub.posts[-2][1] and float(hub.posts[-2][1]["modified"][0]) > 1757000000
     assert db.execute("SELECT count(*) FROM file_outbox WHERE phase='failed'").fetchone() == (1,)
+    selected = reports.parent / "selected"
+    selected.mkdir()
+    fixture(files={"publish": ["selected"]}, manifest={"files": {"publish": ["reports"]}})
+    for name in [".gitignore", ".editorconfig", ".launch.srt", "captions.srt", "Makefile", "prod.env.md"]:
+        (selected / name).write_text("test")
+    (selected / "fit.py").write_text("#!/usr/bin/env python3\n")
+    (selected / "cities.csv").write_text("MZ,Maputo\n")
+    private = selected / ".ignored"
+    private.mkdir()
+    (private / "skip.txt").write_text("test")
+    (selected / "empty.md").touch()
+    with (selected / "large.md").open("wb") as stream:
+        stream.truncate(26 * 1024 * 1024)
+    (selected / "stub.bin").write_bytes(bytes.fromhex("cffaedfe"))
+    (selected / "link.md").symlink_to(document)
+    os.link(document, selected / "hard.md")
+    for name in [".env", ".env.md", "certificate.pem", "private.key", "api_keys.csv", "tool.exe."]:
+        (selected / name).write_text("dummy")
+    assert run("scan")["scan"] == dict(queued=8, dated=0, refused=11)
+    refused = dict(db.execute("SELECT rel,reason FROM file_refused WHERE rel LIKE 'selected/%'"))
+    assert refused["selected/empty.md"] == "empty" and refused["selected/large.md"] == "over 25 MiB"
+    assert refused["selected/.env.md"] == refused["selected/api_keys.csv"] == "sensitive name"
+    assert refused["selected/hard.md"] == "hard link" and refused["selected/link.md"] == "symbolic link"
+    assert refused["selected/stub.bin"] == "program or unsafe content"
+    assert all("ignored" not in r["path"] for r in hub.dates[-1]["files"])
+    assert run("drain")["uploaded"] == 8
+    assert not run("pending")["pending"]
 
 
 def diagnostics(run, fixture, hub, db):

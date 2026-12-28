@@ -34,6 +34,12 @@ def codex(frame):
         rpc(frame)
     elif method == "initialized":
         assert not params
+    elif method == "thread/fork":
+        assert params["threadId"] == session
+        assert params["config"]["model_reasoning_effort"] == "high"
+        session = replacement
+        observe("fork")
+        rpc(frame, thread={"id": session})
     elif method in ("thread/start", "thread/resume"):
         if method == "thread/resume":
             assert params["threadId"] == session and params["excludeTurns"]
@@ -64,6 +70,20 @@ def codex(frame):
                 assert "limited-body" not in word and "too-old" not in word
                 assert all(key in word for key in ("saved-policy", "task-checkpoint", "own-message"))
                 word = "restored"
+        if "source request" in word:
+            assert "fallback codex model substitute" in word
+            assert params["model"] == "substitute"
+            emit(method="item/agentMessage/delta", params={**route, "delta": "partial"})
+            emit(method="turn/completed", params={"threadId": session, "turn": {
+                "id": turn, "status": "failed",
+                "error": {"message": "usage limit reached", "codexErrorInfo": "usageLimitExceeded"},
+            }})
+            observe("limited")
+            return
+        if "source resume" in word:
+            assert params["model"] == "substitute"
+            assert params["collaborationMode"]["settings"]["reasoning_effort"] == "high"
+            word = "continued"
         if "fallback codex model substitute" in word:
             assert "fallback first" in word
             assert "private text" not in word
@@ -106,10 +126,17 @@ def codex(frame):
 
 
 def claude(frame):
+    global session
     assert frame["type"] == "user" and frame["uuid"] and "--replay-user-messages" in flags
     if "--resume" in flags:
         assert flags[flags.index("--resume") + 1] == session
-        observe("resume")
+        if "--fork-session" in flags:
+            session = flags[flags.index("--session-id") + 1]
+            assert session == "local-a2" and flags[flags.index("--effort") + 1] == "high"
+            observe("fork")
+        else:
+            assert "--session-id" not in flags
+            observe("resume")
     else:
         assert "--session-id" in flags
         observe("new")

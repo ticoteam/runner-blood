@@ -91,6 +91,50 @@ def main(binary):
         update(profiles=registered)
         assert obj("profile", "remove", "foreign") == {"removed": False}
         assert folder.is_dir() and "foreign" not in obj("profile", "list")["profiles"]
+        obj("profile", "add", "recover")
+        previous = json.loads(config.read_text())["profiles"]
+        update(profiles={k: v for k, v in previous.items() if k != "recover"})
+        previous["unsafe"] = dict(dir="profiles/unsafe")
+        previous["foreign"] = dict(dir="../elsewhere")
+        fixture(previous_registration=dict(profiles=previous, bot_profiles={"ops": "recover", "new": "recover"},
+                                           default_profile="recover", runner_id="old", url="https://example.invalid"))
+        assert obj("config", "restore") == dict(restored=1)
+        assert obj("config", "restore") == dict(restored=0)
+        restored = json.loads(config.read_text())
+        assert restored["default_profile"] == "test-1" and restored["runner_id"] == "test"
+        assert set(restored["profiles"]) == {"test-1", "other", "recover"}
+        assert restored["bot_profiles"] == {"ops": "other", "new": "recover"}
+        assert restored["url"] == data["url"] and restored["future"] == sentinel
+
+        uid = "0123456789abcdef0123456789abcdef"
+        expected_id = hashlib.sha256(b"tico:device-id:v1\0" + bytes.fromhex(uid)).hexdigest()
+        for raw in [uid, uid.upper() + "\n", "01234567-89AB-CDEF-0123-456789ABCDEF"]:
+            fixture(device=dict(uuid=raw))
+            assert obj("config", "device")["device_id"] == expected_id
+        fixture(device=dict(uuid="1" + uid[1:]))
+        assert obj("config", "device")["device_id"] not in (None, expected_id)
+        for raw in ["", "uninitialized", "0" * 32, "f" * 32, "x" * 32]:
+            fixture(device=dict(uuid=raw))
+            assert obj("config", "device")["device_id"] is None
+        serial = f'"IOPlatformSerialNumber" = "{uid}"'
+        fixture(device=dict(ioreg=serial))
+        assert obj("config", "device")["device_id"] is None
+        fixture(device=dict(ioreg=serial + f'\n"IOPlatformUUID" = "{uid}"'))
+        assert obj("config", "device")["device_id"] == expected_id
+        fixture(kind="docker")
+        assert obj("config", "device")["device_id"] is None
+        fixture(kind="fixture", migration=dict(pending=True, runtime="claude", own=["OWN", "HUB_TOKEN"],
+                process=["SEARCH_KEY"], shared=["CERT", "SHARED", "OPENAI_API_KEY", "OWN"], files=["CERT"],
+                declared=[{"env": "SEARCH_KEY"}], team=["ANTHROPIC_API_KEY"]))
+        assert obj("config", "grants") == [
+            dict(env="OWN", kind="api_key", source="own"),
+            dict(env="SEARCH_KEY", kind="api_key", source="process"),
+            dict(env="CERT", kind="file", source="shared"),
+            dict(env="SHARED", kind="api_key", source="shared"),
+            dict(env="ANTHROPIC_API_KEY", kind="api_key", source="team"),
+        ]
+        fixture(migration=dict(pending=False, own=["OWN"]))
+        assert obj("config", "grants") == []
         (root / "profiles/unsafe").symlink_to(folder)
         run("profile", "add", "unsafe", expected=2)
         fixture(logins={"antigravity": {"state": "starting", "elapsed_s": 30},

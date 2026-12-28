@@ -434,3 +434,43 @@ test "Claude compact-first keeps stdin available through the next prompt" {
     let done = receive(mut s, r#"{"type":"result","subtype":"success","result":"answer"}"#)
     assert done.close && !s.active
 }
+
+test "Codex keeps the chosen effort across new threads, resumes and forks" {
+    for mode in ["start", "resume", "fork"] {
+        let parent = if mode == "fork" { "old" } else { "" }
+        let saved = if mode == "resume" { "old" } else { "" }
+        let s = Session { harness: "codex", effort: "xhigh", model: "test-model", fork_from: parent, session_id: saved }
+        let _ = start(mut s, "task")
+        let init = receive(mut s, r#"{"id":1,"result":{}}"#)
+        let frame = std.json.Value.parse(init.frames[1])?
+        assert field(frame, "method") == "thread/$mode"
+        let params = value(frame, "params")
+        assert field(value(params, "config"), "model_reasoning_effort") == "xhigh"
+        assert field(params, "model") == "test-model"
+        if mode != "start" { assert field(params, "threadId") == "old" }
+        if mode == "fork" {
+            let copy_session = s.clone()
+            let wrong = receive(mut copy_session, r#"{"id":2,"result":{"thread":{"id":"old"}}}"#)
+            assert wrong.frames.is_empty() && wrong.events[0].contains("turn_failed")
+        }
+        let chosen = if mode == "resume" { "old" } else { "new" }
+        let turn = receive(mut s, "{\"id\":2,\"result\":{\"thread\":{\"id\":\"$chosen\"}}}")
+        assert turn.frames[0].contains("turn/start") && s.thread_id == chosen && s.fork_from.is_empty()
+    }
+}
+
+test "Claude forks once and resumes the child without naming its parent" {
+    let s = Session { harness: "claude-code", thread_id: "child", fork_from: "parent" }
+    let argv = arguments(s)
+    assert argv.contains("--resume") && argv.contains("parent") && argv.contains("--fork-session")
+    assert argv.contains("--session-id") && argv.contains("child")
+    let _ = start(mut s, "task")
+    let copy_session = s.clone()
+    let wrong = receive(mut copy_session, r#"{"type":"system","subtype":"init","session_id":"parent"}"#)
+    assert wrong.events[0].contains("turn_failed") && !copy_session.confirmed
+    let _ = receive(mut s, r#"{"type":"system","subtype":"init","session_id":"child"}"#)
+    assert s.confirmed && s.fork_from.is_empty() && s.session_id == "child"
+    let next = arguments(s)
+    assert next.contains("--resume") && next.contains("child")
+    assert !next.contains("--fork-session") && !next.contains("parent") && !next.contains("--session-id")
+}

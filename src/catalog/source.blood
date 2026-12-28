@@ -27,7 +27,7 @@ priv fn source_key(a: std.json.Value, previous: str) -> str {
     source_scope(a)
 }
 
-priv fn source_epoch(a: std.json.Value, saved: std.json.Value) -> bool {
+priv fn source_revision(a: std.json.Value) -> std.json.Value {
     let conversation = field(a, "conversation")
     let room = empty_or(string(conversation, "root_id"), string(conversation, "id"))
     let epoch = field(a, "session_epoch").as_i64()
@@ -36,15 +36,9 @@ priv fn source_epoch(a: std.json.Value, saved: std.json.Value) -> bool {
             epoch = .Some(n)
             room = ""
         } else if room.is_empty() { epoch = .None }
-    }
-    let pair = field(saved, "epoch")
-    if epoch is .Some(current) {
-        if !pair.is_array() || pair.len() != 2 { return false }
-        let name = pair.at(0) ?? .Null
-        let revision = pair.at(1) ?? .Null
-        return name.as_str() == .Some(room) && revision.as_i64() == .Some(current)
-    }
-    pair.is_null()
+    } else if room.is_empty() { epoch = .None }
+    if epoch is .Some(current) { return json("[${std.json.encode(room)},$current]") }
+    .Null
 }
 
 priv fn source_fields(a: std.json.Value, saved: std.json.Value) -> bool {
@@ -57,7 +51,7 @@ priv fn source_fields(a: std.json.Value, saved: std.json.Value) -> bool {
     if host.is_empty() || (host != runtime && !(host == "claude-code" && runtime == "claude")) { return false }
     if !identifier(string(saved, "thread_id")) || string(saved, "profile") != source_profile(a) { return false }
     if !string(a, "fork_thread").is_empty() || ephemeral(a) || !string(meeting(a), "voice_call").is_empty() { return false }
-    source_epoch(a, saved)
+    source_revision(a).encode() == field(saved, "epoch").encode()
 }
 
 priv fn resume_source(raw: std.json.Value) -> std.json.Value {
@@ -105,4 +99,64 @@ priv fn valid_source(a: std.json.Value, previous: str, replayed: bool) -> bool {
         return identifier(fork) && fork == previous && (runtime == "codex" || runtime == "claude-code")
     }
     identifier(thread) && thread == previous && !ephemeral(a)
+}
+
+// Recompute the signed-off fields in a fixed order. A hub message cannot pick
+// another model, room, or epoch using a valid thread name from the same job.
+priv fn source_identity(a: std.json.Value, thread: str, host: str, model: str, effort: str) -> str {
+    let source = std.json.object()
+    let runtime = if host == "claude-code" { "claude" } else { host.clone() }
+    source.push("thread_id", .Str(thread.clone()))
+    source.push("runtime", .Str(runtime))
+    source.push("harness", .Str(host.clone()))
+    source.push("model", .Str(model.clone()))
+    source.push("reasoning_effort", .Str(effort.clone()))
+    source.push("profile", .Str(source_profile(a)))
+    source.push("epoch", source_revision(a))
+    source.finish().encode()
+}
+
+priv fn source_binding(a: std.json.Value, bot: str) -> str {
+    "saved:$bot:${source_scope(a)}:${conversation_key(a)}"
+}
+
+priv fn source_allowed(db: runner.storage.Db, a: std.json.Value, previous: str, replayed: bool) -> bool
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    if !valid_source(a, previous, replayed) { return false }
+    let saved = field(a, "source_continuation")
+    if saved.is_null() { return true }
+    let host = runner.catalog.resolve(saved)
+    let expected = source_identity(a, previous, host, string(saved, "model"), string(saved, "reasoning_effort"))
+    let pinned = db.repo_rules(source_binding(a, string(a, "bot")), .None)? ?? ""
+    expected == pinned
+}
+
+priv fn save_source(db: runner.storage.Db, t: Turn) -> str
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    if t.fallback_reason != "limit" || !t.admitted || !t.provider.confirmed || t.lease.lost || t.lease.stopped ||
+        !t.voice.call.is_empty() || ephemeral(t.attempt) || !identifier(t.provider.session_id) { return "" }
+    let scope = source_scope(t.attempt)
+    if scope.is_empty() { return "" }
+    let pinned = field(t.attempt, "source_continuation").is_object()
+    if !pinned {
+        if t.tried.is_empty() || !t.conversation.contains("#side:") { return "" }
+        if !t.tools_ran && t.deltas.is_empty() && t.provider.state.reply.is_empty() { return "" }
+        let lower_error = t.text.replace("Capacity", "capacity")
+        if lower_error.contains("capacity") || lower_error.contains("overloaded") { return "" }
+    }
+    let thread = t.provider.session_id.clone()
+    let host = t.provider.harness.clone()
+    let source = source_identity(t.attempt, thread, host, t.provider.model, t.provider.effort)
+    if !pinned {
+        let epoch = source_revision(t.attempt)
+        if epoch.is_array() {
+            let name = epoch.at(0) ?? .Null
+            let revision = epoch.at(1) ?? .Null
+            let _ = db.epoch_moved(t.bot, name.as_str() ?? "", scope, revision.as_i64() ?? 0)?
+        }
+        db.fence_session(t.bot, scope, field(t.attempt, "session_fence").as_i64())?
+        let _ = db.repo_rules(source_binding(t.attempt, t.bot), .Some(source.clone()))?
+        db.save_session(t.bot, scope, host, thread)?
+    }
+    ",\"limited\":true,\"source_continuation\":$source"
 }

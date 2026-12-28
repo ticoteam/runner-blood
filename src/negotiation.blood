@@ -1,6 +1,7 @@
 namespace runner
 
 priv struct Negotiation {
+    device: str = ""
     held: Map<str, u64> = []
     managed: bool = false
     heartbeat_posts: u64 = 0
@@ -40,7 +41,7 @@ priv fn claim_next(mut n: Negotiation, port: u64, active: Vec<Turn>, at: u64) ->
     }
     let answer = request(port, "jobs/claim", n.body, n.unanswered)
     if answer.status == 422 && n.body.contains("\"busy_lanes\"") {
-        if string(answer.body, "detail").contains("start_places") { n.managed = false }
+        if failure_field(answer, "detail").contains("start_places") { n.managed = false }
         else { n.held.insert("busy_lanes", at + 600000000) }
         n.replay = false
         n.body = claims(active, false, false)
@@ -61,7 +62,11 @@ priv fn negotiate(mut n: Negotiation, detail: str, sent: Vec<str>, at: u64, capa
             n.held.insert("capacity", until)
             changed = true
         }
-        if name == "compute_running" && offers(n, name, at) {
+        if (name == "readiness.StructuredReadiness.isolated" || name == "readiness.isolated") && offers(n, "isolated", at) {
+            n.held.insert("isolated", until)
+            changed = true
+        }
+        if (name == "device_id" || name == "compute_running") && offers(n, name, at) {
             n.held.insert(name.clone(), until)
             changed = true
         }
@@ -79,8 +84,9 @@ priv fn negotiate(mut n: Negotiation, detail: str, sent: Vec<str>, at: u64, capa
     changed
 }
 
-priv fn heartbeat(mut n: Negotiation, mut book: Instructions, port: u64, capacity: u64, ready: str, running: str, extra: str, at: u64) -> Reply needs { Local } {
+priv fn heartbeat(mut n: Negotiation, mut book: Instructions, port: u64, capacity: u64, readiness: std.json.Value, compute: str, running: str, extra: str, at: u64) -> Reply needs { Local } {
     let answer = Reply {}
+    let platform = if Local.darwin() == 1 { "darwin" } else { "linux" }
     n.heartbeat_posts = 0
     for _ in 0..20 {
         n.heartbeat_posts += 1
@@ -90,12 +96,23 @@ priv fn heartbeat(mut n: Negotiation, mut book: Instructions, port: u64, capacit
         }
         let size = if offers(n, "capacity", at) { capacity } else { std.num.min<u64>(32, capacity) }
         let jobs = if offers(n, "compute_running", at) { ",\"compute_running\":$running" } else { "" }
-        let base = "{\"version\":\"0.5.4\",\"platform\":\"linux\",\"capacity\":$size,\"readiness\":$ready,\"capabilities\":${std.json.encode(sent)}$jobs$extra}"
+        let info = std.json.object()
+        if readiness is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if keys[i] == "compute" || (keys[i] == "isolated" && !offers(n, "isolated", at)) { continue }
+                info.push(keys[i], values[i])
+            }
+        }
+        if !jobs.is_empty() { info.push("compute", json(compute)) }
+        let ready = info.finish().encode()
+        let device = if n.device.is_empty() || !offers(n, "device_id", at) { "" }
+            else { ",\"device_id\":${std.json.encode(n.device)}" }
+        let base = "{\"version\":\"0.5.4\",\"platform\":\"$platform\",\"capacity\":$size,\"readiness\":$ready,\"capabilities\":${std.json.encode(sent)}$device$jobs$extra}"
         let beat = instruction_body(mut book, base)
         answer = request(port, "runners/heartbeat", beat, "")
         if success(answer) { n.managed = flag(answer.body, "start_places"); break }
         if answer.status == 413 && shrink_instructions(mut book) { continue }
-        if answer.status != 422 || !negotiate(mut n, string(answer.body, "detail"), sent, at, capacity) { break }
+        if answer.status != 422 || !negotiate(mut n, failure_field(answer, "detail"), sent, at, capacity) { break }
     }
     answer
 }

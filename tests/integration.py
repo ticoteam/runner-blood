@@ -12,6 +12,8 @@ import tempfile
 import threading
 import time
 
+PLATFORM = "darwin" if sys.platform == "darwin" else "linux"
+KIND = "mac" if PLATFORM == "darwin" else PLATFORM
 RUNNER = Path(sys.argv[1]).resolve()
 FAKE = Path(__file__).with_name("fake-provider")
 
@@ -84,11 +86,11 @@ class Hub(ThreadingHTTPServer):
     def stream(self, path, out):
         self.connections.append(path)
         if len(self.connections) == 1:
-            assert path.endswith("?kind=linux")
+            assert path.endswith(f"?kind={KIND}")
             out.write(b'event: ready\r\ndata: {"seq":2}\r\n\r\n')
             out.write(b'event: runner\nid: 3\ndata: {"kind":"capacity"}\n\n')
             return
-        assert path.endswith("?after=3&kind=linux")
+        assert path.endswith(f"?after=3&kind={KIND}")
         out.write(b'event: ready\ndata: {"seq":3,"after":3}\n\n')
         self.pending.append("event-driven")
         out.write(b'event: runner\nid: 4\ndata: {"ki')
@@ -111,7 +113,7 @@ class Hub(ThreadingHTTPServer):
             assert data == {"bot": "other", "expected_generation": 5}
             return 200, {}
         if path == "runners/heartbeat":
-            assert data["version"] == "0.5.4" and data["platform"] == "linux"
+            assert data["version"] == "0.5.4" and data["platform"] == PLATFORM
             self.heartbeat += 1
             return 200, {"turns_at_once": 3}
         if path == "jobs/claim":

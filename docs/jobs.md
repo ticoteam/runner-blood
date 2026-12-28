@@ -17,7 +17,7 @@ The lead agent reported the hosted run at `065d271` passed the initial scenarios
 
 ## Remaining differences
 
-The job table is a serialized heartbeat consumer. Report timing depends on caller ticks. Crash recovery reads saved assignment records when listed again, with accepted tombstones retained to prevent duplicate execution. Production private checkout, arbitrary job archives, general command execution, dedicated OS users, cgroup or Docker probes, OOM accounting, disk usage measurement and side-service business logic remain unverified. Readiness explicitly declines protected plain and Docker placements. A synthetic disk-pressure flag chooses one running job per tick. The side workers only exercise their lifecycle. No real imports occur. Status of jobs tests must be taken from the corresponding hosted run.
+The job table is a serialized heartbeat consumer. Report timing depends on caller ticks. Crash recovery reads saved assignment records when listed again, with accepted tombstones retained to prevent duplicate execution. Authenticated private checkout, arbitrary job archives, general command execution, dedicated OS users, cgroup or Docker probes, OOM accounting and full side-service business logic remain unverified. Readiness explicitly declines protected plain and Docker placements. A synthetic disk-pressure flag chooses one running job per tick. The side workers use synthetic batches only. No real imports occur. Status of jobs tests must be taken from the corresponding hosted run.
 
 ## Scheduler and recovery extensions
 
@@ -32,3 +32,13 @@ A boolean `inbox_rewrites` on a heartbeat wakes a serial drain. The login pollin
 Only the test-owned `fake-rewriter` executable can run. The fixture receives a replacement environment and private stdin, and tests require synthetic markers for each subscription shape. The runner checks Claude CLI flags and JSON results, Codex sandbox policy and terminal agent messages, and Antigravity model selection, reply kind and end reason. Malformed replies, unknown jobs, denied agency, oversized text and unsuccessful exits yield null. `tests/jobs.py` checks the protocol and limits. `tests/bridge.py` exercises a full heartbeat-driven request.
 
 These are fixed request and response sequences. Codex and ACP fixture thread and session IDs are deterministic, with no interactive client negotiation. Unsupported message interleavings fail closed. Authentication, persistent subscriptions, real credential binding, model quality, token refresh, actual Docker isolation and vendor CLI compatibility are unproved.
+
+## Background wake notifications
+
+The completed synthetic attempt may carry a `fixture_background` command. The scheduler starts one fixed success, failure or waiting workload in a separate child group, tracks its deadline and posts a keyed `background-done` when the child finishes. A late synthetic reply instead uses `late-reply`, scrubbing its text and questions before saving or posting. Retryable errors wait ten seconds, with a six-attempt limit for late replies. The scripted worker accepts the same attempt shape in `fixture_watches`.
+
+`background.json` records a scrubbed description and completion fields. Process IDs stay in memory. After restart a previous child cannot be signaled from disk. If the turn needed redaction or the older record has no redaction setting, the restored worker withholds the output. The CLI test checks retry timing, deadlines, release, known-mask replacement, legacy descriptions and output suppression. The scheduler test checks delivery after the original turn completes. This path does not reattach to arbitrary legacy processes, inspect a user session or load real secrets.
+
+## Resource pressure
+
+The `fixture_disk_pressure` flag measures allocated filesystem blocks inside each running job directory. The largest overage against a requested disk allowance has priority, followed by simulated container placements and then the largest folder. One victim remains selected through receipt delivery. `fixture_container` permits at most one synthetic placement if `fixture_residue` is zero. These placements use the same fixed POSIX child as a plain fixture. Real Docker and privileged plain-job readiness remain false. No container, image, engine or compose service runs. See `simulated_placement` and the single-victim unit test.

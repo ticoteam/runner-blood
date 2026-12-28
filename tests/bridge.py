@@ -218,6 +218,28 @@ def inbox_queue():
         assert not (hub.root / "jobs/inbox").exists()
 
 
+def capture():
+    with fixture(["synthetic-private", "ordinary"]) as hub:
+        normal = hub.handle
+
+        def handle(path, data, key):
+            status, body = normal(path, data, key)
+            if path == "jobs/claim" and body.get("attempt"):
+                enabled = body["attempt"]["id"] == "a1"
+                body["attempt"]["config"]["capture_stream"] = "on" if enabled else "off"
+            return status, body
+
+        hub.handle = handle
+        run(hub)
+        stream = hub.completions["a1"]["capture"]
+        assert stream["provider"] == "pi" and stream["truncated"] is False
+        assert "synthetic-private" not in stream["frames"] and "[redacted]" in stream["frames"]
+        frames = [json.loads(line) for line in stream["frames"].splitlines()]
+        assert frames[0]["dir"] == "start" and {"out", "in"} <= {row["dir"] for row in frames}
+        assert all(isinstance(row["frame"], dict) for row in frames[1:])
+        assert "capture" not in hub.completions["a2"]
+
+
 def afterwatch():
     with fixture(["one", "two"]) as hub:
         normal = hub.handle
@@ -293,6 +315,6 @@ def importer_recovery():
 
 
 if __name__ == "__main__":
-    for scenario in update_recovery, during_turn, checkout, burst, inbox_queue, importer_recovery, afterwatch:
+    for scenario in update_recovery, during_turn, checkout, burst, inbox_queue, importer_recovery, afterwatch, capture:
         scenario()
         print("bridge", scenario.__name__, "passed", flush=True)

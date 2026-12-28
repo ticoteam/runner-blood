@@ -1,0 +1,123 @@
+namespace runner
+
+// Capture only the synthetic harness stream, with no filesystem or transport
+// capability. Keep the first provider name across fallback attachments.
+priv struct Capture {
+    enabled: bool = false
+    provider: str = ""
+    attached: str = ""
+    started: u64 = 0
+    frames: str = ""
+    charged: u64 = 0
+    dropped: u64 = 0
+    limit: u64 = 5000000
+}
+
+priv fn capture_text(raw: str) -> str {
+    diagnostic_line(raw, ["synthetic-private", "fixture-\"-private", "fixture-\\\"-private"])
+}
+
+priv fn capture_json(value: std.json.Value, depth: u64) -> str {
+    if depth > 48 { return "\"[depth limit]\"" }
+    if value is .Str(text) { return std.json.encode(capture_text(text)) }
+    if value is .List(entries) {
+        let cells: Vec<str> = []
+        for entry in entries { cells.push(capture_json(entry, depth + 1)) }
+        let body = std.text.join(cells, ",")
+        return "[$body]"
+    }
+    if value is .Object { keys, values } {
+        let pairs: Vec<str> = []
+        for i in 0..keys.len() {
+            let key = keys[i].clone()
+            if capture_text(key) != key { continue }
+            let name = std.json.encode(key)
+            let body = if key == "authorization" || key == "Authorization" || key == "credentials" || key == "headers" {
+                "\"[redacted]\""
+            } else { capture_json(values[i], depth + 1) }
+            pairs.push("$name:$body")
+        }
+        let content = std.text.join(pairs, ",")
+        return "{$content}"
+    }
+    value.encode()
+}
+
+priv fn capture_append(mut c: Capture, row: str, now: u64, size: u64) {
+    let cost = std.num.max<u64>(row.len(), size)
+    if c.charged + cost <= c.limit {
+        c.frames.push(row)
+        c.charged += cost
+        return
+    }
+    c.dropped += cost
+    let marker = "{\"dir\":\"skipped\",\"ms\":$now,\"bytes\":$cost}\n"
+    if c.frames.len() + marker.len() <= c.limit + 100000 {
+        c.frames.push(marker)
+        c.charged += marker.len()
+    }
+}
+
+priv fn capture_start(mut c: Capture, attempt: std.json.Value, provider: str, at: u64) {
+    if string(field(attempt, "config"), "capture_stream") != "on" || !identifier(provider) { return }
+    if !c.enabled {
+        c.enabled = true
+        c.provider = provider.clone()
+        c.started = at
+    }
+    if c.attached == provider { return }
+    c.attached = provider.clone()
+    let now = job_elapsed(at, c.started)
+    capture_append(mut c, "{\"dir\":\"start\",\"provider\":\"$provider\",\"ms\":$now}\n", now, 0)
+}
+
+priv fn capture_frame(mut c: Capture, direction: str, line: str, at: u64) {
+    if !c.enabled || (direction != "in" && direction != "out") { return }
+    let raw = line.trim()
+    if raw.is_empty() { return }
+    let now = job_elapsed(at, c.started)
+    if c.charged + raw.len() > c.limit {
+        capture_append(mut c, "", now, raw.len())
+        return
+    }
+    let frame = if (try std.json.decode<std.json.Value>(raw)) is .Ok(value) {
+        capture_json(value, 0)
+    } else { std.json.encode(capture_text(raw)) }
+    capture_append(mut c, "{\"dir\":\"$direction\",\"ms\":$now,\"frame\":$frame}\n", now, raw.len())
+}
+
+priv fn capture_finish(c: Capture) -> str {
+    if !c.enabled || c.frames.is_empty() { return "" }
+    let frames = std.json.encode(c.frames)
+    let provider = c.provider.clone()
+    let dropped = c.dropped
+    let truncated = dropped > 0
+    ",\"capture\":{\"provider\":\"$provider\",\"frames\":$frames,\"truncated\":$truncated,\"dropped_bytes\":$dropped}"
+}
+
+test "captured directions preserve JSON structure and redact nested escaped and raw values" {
+    let c = Capture {}
+    let input = json(r#"{"config":{"capture_stream":"on"}}"#)
+    capture_start(mut c, input, "pi", 10)
+    capture_frame(mut c, "out", r#"{"type":"user","text":"synthetic-private"}"#, 11)
+    capture_frame(mut c, "in", r#"{"nested":[{"answer":"fixture-\"-private"}]}"#, 12)
+    capture_frame(mut c, "in", "not JSON synthetic-private", 12)
+    capture_frame(mut c, "in", "   ", 13)
+    let lines = c.frames.lines()
+    assert lines.len() == 4 && !c.frames.contains("private")
+    assert string(json(lines[1]), "dir") == "out"
+    assert string(field(json(lines[1]), "frame"), "type") == "user"
+    assert string(json(lines[3]), "frame") == "not JSON [redacted]"
+    assert capture_finish(c).contains("truncated") && c.dropped == 0
+}
+
+test "skipped oversized frames still leave room for later terminal frames" {
+    let c = Capture { limit: 200 }
+    let input = json(r#"{"config":{"capture_stream":"on"}}"#)
+    capture_start(mut c, input, "codex", 1)
+    let big = "01234567890123456789"
+    for i in 0..15 { big.push("1234567890123456789") }
+    capture_frame(mut c, "in", big, 2)
+    capture_frame(mut c, "in", r#"{"method":"turn/completed"}"#, 3)
+    assert c.dropped == big.len() && c.frames.contains("skipped") && c.frames.contains("turn/completed")
+}

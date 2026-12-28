@@ -18,7 +18,7 @@ def check(action, bot="fixture", **kwargs):
     return json.loads(proc.stdout)
 
 
-with tempfile.TemporaryDirectory(prefix="context-fixture-", dir="/tmp") as temp:
+with tempfile.TemporaryDirectory(prefix="blood-runner-context-", dir="/tmp") as temp:
     home = Path(temp)
     (home / ".synthetic").touch()
     root = home / "instructions" / "fixture"

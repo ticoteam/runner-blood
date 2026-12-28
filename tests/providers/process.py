@@ -1,5 +1,6 @@
 """End-to-end synthetic providers, warm handoff and restart from a saved session."""
 from pathlib import Path
+import sqlite3
 import sys
 
 sys.dont_write_bytecode = True
@@ -153,3 +154,77 @@ def missing_resume(continuation):
 
 missing_resume(False)
 missing_resume(True)
+
+
+def claim_sequence(hub, harness, settings):
+    original = hub.handle
+
+    def handle(path, data, key):
+        if path == "runners/assignments":
+            return 200, [{"bot": "fixture", "runner_id": "test", "config": {"harness": harness}}]
+        status, payload = original(path, data, key)
+        if path == "jobs/claim" and payload["attempt"]:
+            attempt = payload["attempt"]
+            attempt.update(bot="fixture", config={"harness": harness})
+            attempt.update(settings[attempt["id"]])
+        return status, payload
+
+    hub.handle = handle
+
+
+def fork_session(harness):
+    with integration.fixture(["parent"]) as hub:
+        settings = {
+            "a1": {}, "a2": {"config": {"harness": harness, "reasoning_effort": "high"}, "fork_thread": session},
+            "a3": {}, "a4": {"fork_thread": "not-saved"},
+        }
+        claim_sequence(hub, harness, settings)
+        integration.run(hub)
+        for word in ("branch", "return", "refused"):
+            hub.pending.append(word)
+            integration.run(hub)
+        assert [hub.completions[f"a{i}"]["text"] for i in (1, 2, 3)] == ["parent", "branch", "return"]
+        assert hub.starts == {"a1": "local-a1", "a2": "local-a2", "a3": session}
+        assert hub.completions["a4"]["outcome"] == "failed"
+        stages = [line.split()[1] for line in (hub.root / "synthetic-process-events").read_text().splitlines()]
+        assert stages == ["spawn", "new", "parent", "spawn", "fork", "branch", "spawn", "resume", "return"], stages
+        with sqlite3.connect(hub.root / "runner.sqlite") as db:
+            assert list(db.execute("SELECT conversation, thread FROM sessions")) == [("bot", session)]
+        print("PASS", harness, "fork leaves parent intact and unknown parents are refused", flush=True)
+
+
+def source_session():
+    with integration.fixture(["source request"]) as hub:
+        cfg = {"harness": "pi", "fallback": {"harness": "codex", "model": "substitute", "reasoning_effort": "high"}}
+        settings = {"a1": {"job_id": "j1", "config": cfg, "bot_session_epoch": 3}}
+        claim_sequence(hub, "pi", settings)
+        integration.run(hub)
+        limited = hub.completions["a1"]
+        assert limited["outcome"] == "failed" and limited["limited"], limited
+        source = limited["source_continuation"]
+        assert source == {"thread_id": session, "runtime": "codex", "harness": "codex", "model": "substitute",
+                          "reasoning_effort": "high", "profile": "", "epoch": ["", 3]}
+        with sqlite3.connect(hub.root / "runner.sqlite") as db:
+            entries = dict(db.execute("SELECT conversation, thread FROM sessions WHERE runtime='codex'"))
+            assert entries == {"source:j1": session, "bot#side:substitute": session}
+            assert db.execute("SELECT count(*) FROM sessions WHERE runtime='pi' AND conversation='bot'").fetchone() == (1,)
+        resume = {"job_id": "j1", "bot_session_epoch": 3, "source_continuation": source,
+                  "config": {"harness": "pi", "model": "wrong", "primary_held": True, "task_model_fallback": True}}
+        for index, overrides in enumerate(({"job_id": "other"}, {"bot_session_epoch": 4},
+                                            {"source_continuation": {**source, "model": "wrong"}}, {}), 2):
+            aid = f"a{index}"
+            settings[aid] = {**resume, **overrides, "_source_verified": True, "_source_refused": False}
+            hub.pending.append("source resume")
+            integration.run(hub)
+            if overrides:
+                assert hub.completions[aid]["outcome"] == "failed" and aid not in hub.starts
+            else:
+                assert hub.completions[aid]["text"] == "continued" and hub.starts[aid] == session
+        stages = [line.split()[1] for line in (hub.root / "synthetic-process-events").read_text().splitlines()]
+        assert stages == ["spawn", "primary", "spawn", "new", "limited", "spawn", "resume", "continued"], stages
+        print("PASS interrupted fallback pins job, epoch, provider, model and effort across restarts", flush=True)
+
+
+fork_session("codex")
+fork_session("claude-code")
+source_session()

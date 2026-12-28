@@ -9,6 +9,35 @@ import time
 from integration import fixture, run, RUNNER
 
 
+def optional_fields():
+    with fixture() as hub:
+        path = hub.root / "runner.json"
+        config = json.loads(path.read_text())
+        config["synthetic"] = {"device": {"uuid": "12345678-1234-1234-1234-123456789abc"}}
+        path.write_text(json.dumps(config))
+        original = hub.handle
+        beats = []
+
+        def handle(endpoint, data, key):
+            if endpoint == "runners/heartbeat":
+                beats.append(data)
+                assert "compute" in data["readiness"]
+                if len(beats) == 1:
+                    assert len(data["device_id"]) == 64
+                    return 422, {"error": {"code": "validation", "detail": "body.device_id: Extra inputs are not permitted"}}
+                assert "device_id" not in data
+                if len(beats) == 2:
+                    assert "isolated" in data["readiness"]
+                    return 422, {"error": {"detail": "body.readiness.StructuredReadiness.isolated: Extra inputs are not permitted; body.readiness.dict[constrained-str,bool].bots: Input should be a valid boolean"}}
+                assert "isolated" not in data["readiness"]
+                assert data["capabilities"] == beats[0]["capabilities"]
+            return original(endpoint, data, key)
+
+        hub.handle = handle
+        run(hub)
+        assert len(beats) == 3
+
+
 def fallback():
     with fixture(["first", "second"]) as hub:
         original = hub.handle
@@ -137,6 +166,7 @@ def input_recovery():
 
 
 if __name__ == "__main__":
+    optional_fields()
     fallback()
     wait()
     replay(False)

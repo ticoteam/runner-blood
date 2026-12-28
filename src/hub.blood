@@ -1,6 +1,7 @@
 namespace runner
 
 priv extern service Local {
+    fn darwin() -> i32 = "dev_darwin"
     fn elapsed_us() -> u64 = "dev_elapsed_us"
     fn allocated(path: [u8]) -> i64 = "dev_allocated"
     fn guard(exclusive: i32) -> i32 = "dev_guard"
@@ -21,6 +22,10 @@ priv extern service Local {
 priv struct Reply {
     status: u64 = 0
     body: std.json.Value = .Null
+}
+
+priv fn failure_field(r: Reply, key: str) -> str {
+    empty_or(string(field(r.body, "error"), key), string(r.body, key))
 }
 
 priv fn success(r: Reply) -> bool { r.status >= 200 && r.status < 300 && !(r.body is .Null) }

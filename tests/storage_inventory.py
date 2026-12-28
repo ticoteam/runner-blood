@@ -66,6 +66,9 @@ MODELS = {
     "src/follow/tests/fv_trace.rs": "RunnerUpdateDrain",
 }
 MAPPING = [
+    ("src/(credential_migration|device_id)", "src/commands", "commands", "fixture-only device digest and metadata migration"),
+    ("src/capture", "src/capture.blood", "bridge", "bounded, opt-in synthetic frame capture"),
+    ("src/bot_files", "src/catalog/bot_files.blood", "botcontext", "temporary guarded Markdown files"),
     ("src/mail_retire", "src/maintenance/mail.blood", "maintenance", "guarded retirement and operator exclusions, legacy data migration omitted"),
     ("src/instructions", "src/maintenance/instructions.blood", "maintenance", "bounded heartbeat, fixture standing sections"),
     ("src/(product_files|playbook|source_resume)", "src/catalog", "botcontext", "guarded fixture files, ranking and source session validation"),
