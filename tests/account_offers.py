@@ -190,6 +190,25 @@ def plan_usage():
     refresh(dict(runtime="codex", profile=""), fixtures, dict(state="unavailable"), 404)
 
 
+def idle_logins():
+    with fixture() as hub:
+        configure(hub, [], logins={})
+        config = hub.root / "runner.json"
+        config.write_text(json.dumps(dict(json.loads(config.read_text()), idle_exit_ms=2700)))
+        normal = hub.handle
+        reads = []
+
+        def handle(path, data, key):
+            if path == "runner-logins":
+                reads.append(path)
+                return 200, {"logins": []}
+            return normal(path, data, key)
+
+        hub.handle = handle
+        run(hub)
+        assert len(reads) == 2
+
+
 def in_flight_hints():
     with fixture([], "stream-events") as hub:
         configure(hub, [], logins={}, refreshes={})
@@ -241,4 +260,5 @@ if __name__ == "__main__":
     connect()
     plan_usage()
     in_flight_hints()
+    idle_logins()
     print("managed synthetic login, selection, report, cancellation and plan usage checks passed")

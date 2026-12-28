@@ -38,8 +38,13 @@ priv fn account_config(host: AccountHost, config: std.json.Value, computer: bool
 }
 
 priv fn account_busy(host: AccountHost) -> bool {
-    host.enabled && (!host.sessions.is_empty() || !host.usage_body.is_empty() ||
-                     host.poll.handle.is_some() || host.usage.handle.is_some())
+    host.enabled && (!host.sessions.is_empty() || !host.usage_body.is_empty())
+}
+
+// An empty periodic lookup may finish before idle exit. It must never
+// reset the idle clock or a two-second poll can keep a quiet runner alive.
+priv fn account_reading(host: AccountHost) -> bool {
+    host.enabled && (host.poll.handle.is_some() || host.usage.handle.is_some())
 }
 
 priv fn account_shutdown(mut host: AccountHost) needs { Local, std.sys.Fs } {
