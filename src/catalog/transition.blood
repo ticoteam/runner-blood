@@ -119,7 +119,7 @@ priv fn remember_context(db: runner.storage.Db, t: Turn)
     }
     let command = string(field(t.attempt, "message"), "body")
     let action = string(field(field(t.attempt, "message"), "refs"), "goal_action")
-    if !side && (t.provider.harness == "codex" || t.provider.harness == "claude-code") {
+    if !side && !t.provider.goal_refused && (t.provider.harness == "codex" || t.provider.harness == "claude-code") {
         let revision = if !action.is_empty() { "" } else { task_goal_revision(t.attempt) }
         let _ = db.repo_rules("goal:$thread", .Some(revision))?
     }
@@ -129,6 +129,7 @@ priv fn remember_context(db: runner.storage.Db, t: Turn)
 }
 
 priv fn task_goal_revision(a: std.json.Value) -> str {
+    if !field(field(field(a, "message"), "refs"), "command").is_null() { return "" }
     let goal = field(a, "chat_goal")
     let id = string(goal, "id")
     let related = field(field(a, "task"), "goal")
@@ -138,9 +139,10 @@ priv fn task_goal_revision(a: std.json.Value) -> str {
 }
 
 priv fn start_attempt(db: runner.storage.Db, mut t: Turn, prompt: str) -> runner.providers.Batch
-    needs { runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     t.provider.wall_seconds = (std.time.wall_ns() / 1_000_000_000).to_u64()
     t.provider.observed_ms = t.provider.now_ms
+    if prepare_goal(mut t) is .Some(batch) { return batch }
     let refs = field(field(t.attempt, "message"), "refs")
     let action = string(refs, "goal_action")
     if !action.is_empty() {

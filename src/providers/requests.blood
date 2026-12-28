@@ -57,21 +57,30 @@ priv fn elicitation(params: std.json.Value) -> str {
     "{\"action\":\"accept\",\"content\":${answers.encode()}}"
 }
 
-priv fn goal_update(s: Session, mut b: Batch, goal: std.json.Value) {
+priv fn goal_update(mut s: Session, mut b: Batch, goal: std.json.Value) {
     let original = field(goal, "status")
     let status: str = match original {
         "complete" | "completed" | "met" => "met",
         "blocked" | "paused" => "paused",
         "usageLimited" | "budgetLimited" | "budget_limited" | "stopped" => "stopped",
         "active" => "active",
+        "cleared" => "cleared",
         _ => "",
     }
     if status.is_empty() { return }
     let note = field(goal, "note")
     if note.is_empty() && status == "stopped" { note = original }
-    if status == "met" && note.is_empty() { note = waiting_on(s.state.reply) }
+    if status == "met" || status == "paused" {
+        let waiting = fallback(waiting_on(s.state.reply), waiting_on(note))
+        if !waiting.is_empty() { status = "paused"; note = waiting }
+    }
+    s.state.active_goal = s.goal_run && status == "active"
     let objective = clean_objective(value(goal, "objective")).encode()
     routed(mut b, s.thread_id, "", "goal", ",\"status\":${q(status)},\"objective\":$objective,\"note\":${q(note)}")
+    if s.state.awaiting_goal && !s.state.active_goal {
+        s.state.awaiting_goal = false
+        complete(mut s, mut b, "completed", "")
+    }
 }
 
 priv fn claude_goal(s: Session, mut b: Batch, m: std.json.Value) -> bool {
@@ -86,7 +95,7 @@ priv fn claude_goal(s: Session, mut b: Batch, m: std.json.Value) -> bool {
     let note = field(detail, "reason")
     if status == "met" {
         let waiting = fallback(waiting_on(s.state.reply), waiting_on(note))
-        if !waiting.is_empty() { note = waiting }
+        if !waiting.is_empty() { status = "paused"; note = waiting }
     }
     let objective = clean_objective(value(detail, "condition")).encode()
     let fields = ",\"status\":${q(status)},\"note\":${q(note)},\"objective\":$objective"

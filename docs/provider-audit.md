@@ -16,6 +16,7 @@ The initial pass withdrew 53 direct mappings and revised 39 entries to point to 
 | `process` | `unconfirmed_acp` and the synthetic ACP peer | A failed model or effort confirmation receives no prompt. The next peer acquires the previous process's exclusive fixture lock, resumes the same ID, and accepts only confirmed settings. |
 | `process` | `compact_session`, `compact_codex` | Three-turn Claude and Pi fixtures check saved IDs, actual process counts, diagnostic, separate summary usage, and the negotiated session marker on only the compacted turn. A fourth Codex turn checks persistence after a refused compaction. |
 | `process` | `launch_windows`, `context_headroom` | The peer verifies the configured window, restarts after a change, and reuses equal limits. Pi checks both local configuration files. Claude sends only total result usage on this trace, so shortening requires accounting for its preceding result. |
+| `process` | `tests/providers/goals.py` | The Claude peer now receives a native goal and ordinary task on one pipe with distinct UUIDs, restoring the ordered-write mapping. Codex starts once under a managed refusal. Additional cases cover obsolete goal controls, unavailable checks, native continuation, a legacy peer and waiting for review. |
 | `unit` | `src/catalog/continuity.blood`, `src/providers/context_limits.blood` | Default and explicit settings, prompt contribution to headroom, Pi reserve bounds and RPC timeout. |
 | `botcontext` | `tests/providers/context.py`, `fallback_choices` | Synthetic grants, independent profiles, held logins, per-hop effort and compaction, attempted slots, Gateway priority and model overrides. |
 | `botcontext` | `tests/providers/context.py`, `prompt_boundaries` | Quoted page fields, empty references, finance omission, recovery prompts and the history cursor with restricted audience. |
@@ -43,7 +44,6 @@ Names are the pinned reference test names. Each row describes why this audit lea
 | `a_kept_claude_that_names_another_session_fails_the_turn_and_goes` | The protocol rejects a different session and requests termination. Child exit is unobserved. |
 | `a_step_a_steer_cut_short_keeps_the_tokens_its_stream_reported` | Abrupt exit preserves one stream. A zero-usage intermediate result followed by a separate steered request is a different path. |
 | `a_stop_asks_claude_to_interrupt_and_the_turn_ends_on_its_answer` | The synthetic peer exits before a separate interrupt acknowledgement and final result. Signal absence needs a process assertion. |
-| `start_goal_turn_delivers_task_prompt_behind_goal_without_pipe_race` | The batch orders both frames. No process test exercises the write race. |
 | `a_stop_claude_does_not_answer_closes_and_kills_it_after_the_grace` | A simulated grace deadline emits close and termination instructions. Delivery and child exit are unobserved. |
 | `only_claudes_own_notice_is_a_limit` | Ordinary prose and a structured refusal are covered. Identical quota wording across synthetic and model replies remains untested. |
 

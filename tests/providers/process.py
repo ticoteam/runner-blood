@@ -8,6 +8,7 @@ import time
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import integration  # noqa: E402
+import goals  # noqa: E402
 
 integration.FAKE = Path(__file__).with_name("fake-provider")
 session = "56902169-0455-4859-9238-000000000012"
@@ -102,8 +103,11 @@ def context_turns():
         assert [line.split()[1] for line in journal] == [
             "spawn", "new", "original-objective", "one", "two", "new-objective", "three",
         ]
-        for aid, count in [("a1", 1), ("a2", 0), ("a3", 1)]:
-            assert sum(e["kind"] == "goal" for e in hub.events[aid].values()) == count
+        for aid in ("a1", "a2", "a3"):
+            goals = [e["payload"] for e in hub.events[aid].values() if e["kind"] == "goal"]
+            assert [row["status"] for row in goals] == (["met"] if aid == "a2" else ["active", "met"])
+            assert all(row["goal_id"] == "g" and row["revision"] == ("v2" if aid == "a3" else "v1")
+                       for row in goals)
         print("PASS prompt cursor, changed standing/task data and retirement of stage and pipeline notes", flush=True)
 
 
@@ -647,3 +651,4 @@ fork_session("codex")
 fork_session("claude-code")
 source_session(False)
 source_session(True)
+goals.exercise(integration, claim_sequence)

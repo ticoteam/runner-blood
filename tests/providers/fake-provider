@@ -113,13 +113,47 @@ def codex(frame):
             rpc(frame)
             emit(method="thread/compacted", params={"threadId": session})
     elif method == "thread/goal/set":
+        if params["status"] == "paused":
+            assert params == {"threadId": session, "status": "paused"}
+            observe("pause")
+            emit(jsonrpc="2.0", id=frame["id"], error={"message": "unsupported"})
+            return
         assert params["status"] == "active" and params["threadId"] == session
         assert "Waiting on:" in params["objective"]
         observe(params["objective"].split()[0])
+        if params["objective"].startswith("legacy-goal "):
+            emit(jsonrpc="2.0", id=frame["id"], error={"code": -32601, "message": "method not found"})
+            return
         rpc(frame, goal={"status": "active", "objective": params["objective"]})
+    elif method == "thread/goal/clear":
+        assert params == {"threadId": session}
+        observe("clear")
+        rpc(frame)
     elif method == "turn/start":
         assert params["threadId"] == session
         word = params["input"][0]["text"]
+        if word.endswith("managed-goal-task"):
+            observe("declined")
+            emit(jsonrpc="2.0", id=frame["id"], error={
+                "message": "invalid value for 'approval_policy': value is not in the allowed set"})
+            return
+        if word.endswith("legacy-goal-task"):
+            word = "prompt-only"
+        if word.endswith("codex-goal-task"):
+            observe("task")
+            rpc(frame, turn={"id": "first"})
+            for turn, answer in (("first", "progress"), ("second", "done")):
+                route = {"threadId": session, "turnId": turn}
+                emit(method="turn/started", params={"threadId": session, "turn": {"id": turn}})
+                emit(method="item/completed", params={**route, "item": {
+                    "id": turn, "type": "agentMessage", "phase": "final_answer", "text": answer,
+                }})
+                if turn == "second":
+                    emit(method="thread/goal/updated", params={"threadId": session, "goal": {"status": "complete"}})
+                emit(method="turn/completed", params={"threadId": session, "turn": {"id": turn, "status": "completed"}})
+                if turn == "first":
+                    emit(method="thread/goal/updated", params={"threadId": "other", "goal": {"status": "complete"}})
+            return
         if word.startswith("window-codex-"):
             assert codex_window == (250000 if word.endswith("-1") else 160000)
         if "window-hop" in word:
@@ -163,7 +197,8 @@ def codex(frame):
             assert "fallback first" in word
             assert "private text" not in word
             word = "handled"
-        if "context-pass-" in word:
+        context_goal = "context-pass-" in word
+        if context_goal:
             assert "restricted-secret" not in word
             if word.endswith("context-pass-1"):
                 assert all(key in word for key in ("standing-policy", "task-details", "stage-rules",
@@ -211,6 +246,8 @@ def codex(frame):
             "last": {"inputTokens": 10, "outputTokens": 2, "totalTokens": 12},
         }})
         emit(method="turn/completed", params={"threadId": session, "turn": {"id": turn, "status": "completed"}})
+        if context_goal:
+            emit(method="thread/goal/updated", params={"threadId": session, "goal": {"status": "complete"}})
     else:
         raise AssertionError(method)
 
@@ -218,6 +255,24 @@ def codex(frame):
 def claude(frame):
     global session
     assert frame["type"] == "user" and frame["uuid"] and "--replay-user-messages" in flags
+    word = frame["message"]["content"][0]["text"]
+    if word.startswith("/goal release-window "):
+        assert "Waiting on:" in word and "priority" not in frame and "claude-goal-task" not in word
+        observe("goal-command")
+        inputs.add(frame["uuid"])
+        emit(type="system", subtype="init", session_id=session)
+        emit(type="user", isReplay=True, uuid=frame["uuid"], message=frame["message"], session_id=session)
+        emit(type="goal_status", sentinel=False, condition=word[len("/goal "):])
+        return
+    if word.endswith("claude-goal-task"):
+        assert inputs and frame["uuid"] not in inputs and "priority" not in frame
+        observe("task")
+        emit(type="user", isReplay=True, uuid=frame["uuid"], message=frame["message"], session_id=session)
+        emit(type="attachment", uuid="judge", attachment={"type": "goal_status", "reason": "pending"})
+        emit(type="assistant", message={"id": "msg", "content": [{"type": "text", "text": "Waiting on: **review**"}]})
+        emit(type="goal_status", met=True, reason="done")
+        emit(type="result", subtype="success", result="answer")
+        return
     if "--resume" in flags:
         assert flags[flags.index("--resume") + 1] == session
         if "--fork-session" in flags:
@@ -230,7 +285,6 @@ def claude(frame):
     else:
         assert "--session-id" in flags
         observe("new")
-    word = frame["message"]["content"][0]["text"]
     if "headroom-turn-" in word:
         label = word.splitlines()[-1]
         initial = label == "headroom-turn-1"

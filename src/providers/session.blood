@@ -25,6 +25,8 @@ pub struct Session {
     pub reopen_prompt: Option<str> = .None,
     pub session_reason: str = "",
     pub session_detail: str = "",
+    pub goal_run: bool = false,
+    pub goal_refused: bool = false,
     pub began_resumed: bool = false,
     pub confirmed: bool = false,
     pub context_tokens: u64 = 0,
@@ -80,6 +82,10 @@ pub struct TurnState {
     pub resume_failure: str = "",
     pub resume_request: str = "",
     pub goal_action: str = "",
+    pub active_goal: bool = false,
+    pub awaiting_goal: bool = false,
+    pub goal_records: Vec<str> = [],
+    pub goal_steps: u64 = 0,
     pub objective: str = "",
     pub reply: str = "",
     pub message_id: str = "",
@@ -174,6 +180,11 @@ priv fn complete(mut s: Session, mut b: Batch, status: str, extra: str) {
     if !s.active { return }
     if status == "completed" && !s.interrupted && s.state.after_compact.is_some() {
         s.state.compact_ready = true
+        return
+    }
+    if s.harness == "codex" && s.state.active_goal && status == "completed" && !s.interrupted && !s.compacting {
+        s.state.awaiting_goal = true
+        s.deadline = 0
         return
     }
     if status == "completed" && s.harness != "codex" && !s.compacting {
@@ -316,6 +327,7 @@ pub fn start_goal(mut s: Session, prompt: str, action: str, objective: str) -> B
     let b = Batch {}
     s.active = true
     s.state = TurnState { resumed: !s.session_id.is_empty() }
+    s.state.active_goal = s.goal_run && action != "pause" && action != "clear"
     s.began_resumed = s.state.resumed
     s.compacted_before = false
     s.reopen_prompt = .None

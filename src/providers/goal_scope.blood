@@ -1,0 +1,38 @@
+namespace runner
+
+// A goal command may have been superseded since this attempt was queued.
+// Verify it against the loopback hub before sending anything to the child.
+priv fn prepare_goal(mut t: Turn) -> Option<runner.providers.Batch> needs { Local } {
+    let goal = field(t.attempt, "chat_goal")
+    let refs = field(field(t.attempt, "message"), "refs")
+    let action = string(refs, "goal_action")
+    t.provider.goal_run = string(goal, "status") == "active" && !string(goal, "id").is_empty()
+    t.provider.goal_refused = false
+    if action.is_empty() { return .None }
+    let reply = get(t.port, "attempts/${t.id}/goal")
+    if !success(reply) {
+        t.provider.goal_refused = true
+        return .Some(runner.providers.Batch { events: [r#"{"kind":"turn_failed","error":"Could not verify the current goal","limit":false}"#] })
+    }
+    let current = field(reply.body, "goal")
+    if !current.is_object() || string(current, "id").is_empty() ||
+        string(current, "id") != string(refs, "goal_id") || field(current, "updated_at").is_null() ||
+        field(current, "updated_at").encode() != field(refs, "goal_revision").encode() {
+        t.provider.goal_run = false
+        t.provider.goal_refused = true
+        return .Some(runner.providers.Batch { events: [r#"{"kind":"turn_completed","status":"completed"}"#] })
+    }
+    .None
+}
+
+priv fn scoped_goal(t: Turn, event: std.json.Value) -> std.json.Value {
+    let goal = field(t.attempt, "chat_goal")
+    if string(goal, "id").is_empty() || t.provider.goal_refused { return .Null }
+    let row = std.json.object()
+    for name in ["kind", "thread_id", "turn_id", "status", "objective", "note"] {
+        if !field(event, name).is_null() { row.push(name, field(event, name)) }
+    }
+    row.push("goal_id", field(goal, "id"))
+    row.push("revision", field(goal, "updated_at"))
+    row.finish()
+}

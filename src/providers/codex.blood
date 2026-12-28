@@ -60,6 +60,16 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
             return
         }
         let reason = fallback(field(err, "message"), "Codex request failed")
+        // A task can still be delivered in the prompt if this app-server lacks the
+        // native goal method. A rejected turn/start is never retried here.
+        if s.stage == "thread/goal/set" && s.state.goal_action == "task" &&
+            (value(err, "code").encode() == "-32601" || any_word(lower(reason), ["unsupported", "method not found"])) {
+            s.state.goal_action = ""
+            s.state.active_goal = false
+            s.goal_refused = true
+            codex_send(mut s, mut b)
+            return
+        }
         if s.stage == "thread/resume" && !s.interrupted {
             let missing = any_word(lower(reason), ["no rollout found", "thread not found", "no such thread", "unknown thread", "does not exist"])
             if !missing && !s.state.resume_request.is_empty() {
@@ -271,6 +281,13 @@ priv fn codex_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
     if child && method != "item/started" && method != "item/completed" { return }
     if method == "turn/started" {
         if tid.is_empty() || (s.state.receipt && s.turn_id == tid) { return }
+        if s.state.awaiting_goal {
+            if thread != s.thread_id || tid == s.turn_id { return }
+            refuse_inputs(mut s, mut b)
+            s.state.awaiting_goal = false
+            s.state.goal_steps += 1
+            s.state.reply = ""
+        }
         s.thread_id = thread.clone()
         s.turn_id = tid
         s.state.receipt = true
@@ -321,8 +338,15 @@ priv fn codex_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
             s.compacted = true
             if s.compacting { complete(mut s, mut b, "completed", "") }
         },
-        "thread/goal/cleared" => { routed(mut b, thread, "", "goal", ",\"status\":\"cleared\",\"note\":\"\"") },
-        "thread/goal/updated" => { goal_update(s, mut b, value(p, "goal")) },
+        "thread/goal/cleared" => {
+            s.state.active_goal = false
+            routed(mut b, thread, "", "goal", ",\"status\":\"cleared\",\"note\":\"\"")
+            if s.state.awaiting_goal {
+                s.state.awaiting_goal = false
+                complete(mut s, mut b, "completed", "")
+            }
+        },
+        "thread/goal/updated" => { goal_update(mut s, mut b, value(p, "goal")) },
         _ => {},
     }
 }

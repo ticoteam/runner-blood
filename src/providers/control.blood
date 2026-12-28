@@ -6,7 +6,7 @@ pub fn steer(mut s: Session, text: str) -> Batch {
 
 pub fn steer_input(mut s: Session, id: str, text: str) -> Batch {
     let b = Batch {}
-    if !s.active || s.interrupted || s.compacting || text.is_empty() || s.state.rate_limited { return Batch { accepted: false } }
+    if !s.active || s.interrupted || s.compacting || s.state.awaiting_goal || text.is_empty() || s.state.rate_limited { return Batch { accepted: false } }
     if !id.is_empty() {
         for request in s.state.inputs {
             if request.id == id { return Batch { accepted: false } }
@@ -40,7 +40,10 @@ pub fn interrupt(mut s: Session) -> Batch {
     refuse_inputs(mut s, mut b)
     s.deadline = s.now_ms + 10000
     s.serial += 1
-    if claude(s) {
+    if s.state.awaiting_goal {
+        b.terminate = true
+        complete(mut s, mut b, "interrupted", "")
+    } else if claude(s) {
         b.frames.push("{\"type\":\"control_request\",\"request_id\":\"${s.serial}\",\"request\":{\"subtype\":\"interrupt\",\"cancel_queued\":true}}")
     } else if s.harness == "pi" {
         s.stage = "clear_queue"
