@@ -27,6 +27,10 @@ jobs:
         run: python3 ci/meter.py startup env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$RUNNER_TEMP/runner" --version
       - name: Idle runner resource sample
         run: python3 ci/idle.py "$RUNNER_TEMP/runner"
+      - name: Check managed repo rules and private checkout lifetimes
+        id: session_copies
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py session_copies python3 tests/session_copies.py "$RUNNER_TEMP/runner"
       - name: Exercise synthetic Claude refresh, rotation and usage during concurrent turns
         id: claude_login
         if: "!cancelled() && steps.build.outcome == 'success'"
@@ -51,10 +55,6 @@ jobs:
         id: lane_priority
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py lane_priority python3 tests/lane_priority.py "$RUNNER_TEMP/runner"
-      - name: Check managed repo rules and private checkout lifetimes
-        id: session_copies
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py session_copies python3 tests/session_copies.py "$RUNNER_TEMP/runner"
       - name: Check Codex context boundaries and compatibility
         id: codexcontext
         if: "!cancelled() && steps.build.outcome == 'success'"

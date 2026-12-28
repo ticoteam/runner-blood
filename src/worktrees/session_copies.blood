@@ -78,7 +78,11 @@ pub fn recorded_rooms() -> Map<str, str> needs { std.sys.Fs } {
         let key = record.name.clone()
         if record.kind != .File || !room_key(key) { continue }
         let stamp = read("personal-copies/$key") catch { _ => continue }
-        if stamp.contains(":") && stamp.len() <= 63 { result.insert(key, stamp) }
+        let parts = stamp.split(":")
+        if parts.len() != 2 { continue }
+        let device = std.num.parse_u64(parts[0]) catch { _ => continue }
+        let inode = std.num.parse_u64(parts[1]) catch { _ => continue }
+        if inode > 0 && stamp == "$device:$inode" { result.insert(key, stamp) }
     }
     result
 }
@@ -180,15 +184,124 @@ priv fn stage_room(key: str, repo: str) -> str
     owner
 }
 
-// A private ref fetch transfers Git objects to a new repository with no
-// remote, alternates or hard links. The provider never runs in this stage.
+// The bare cache lives outside the shared checkout. A room may see objects
+// reachable from public heads and tags, never the shared index, another
+// room's files, or local recovery and draft refs.
+priv const REFRESHING: str = "[core]\n\trepositoryformatversion = 0\n\tbare = true\n[tico]\n\trefreshing = true\n"
+
+priv fn cache_identity(source: str, base: str, owner: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    let seal = std.sys.Fs.lstat(".synthetic")?
+    let parent = std.sys.Fs.lstat("personal-sources")?
+    if seal.kind != .File || seal.nlink != 1 || parent.kind != .Dir || (parent.mode & 63u16) != 0 ||
+        parent.dev != seal.dev || std.sys.Fs.lstat(source)?.dev != seal.dev ||
+        lane_owner(source)? != owner || read("$source.owner")? != "$base:$owner" {
+        fail Refusal { detail: "private source changed" }
+    }
+    git_metadata(source, 0)?
+    let cfg = read("$source/config")?
+    if (cfg != BARE && cfg != REFRESHING) || read("$source/HEAD")?.trim() != "ref: refs/heads/main" {
+        fail Refusal { detail: "private source is not managed" }
+    }
+    for leaf in ["worktrees", "modules", "shallow", "info/grafts", "objects/info/http-alternates"] {
+        if entry_exists("$source/$leaf")? { fail Refusal { detail: "private source needs review" } }
+    }
+}
+
+priv fn visible_refs(path: str) -> str needs { std.sys.Process } fails { Refusal } {
+    git(path, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags"])?
+}
+
+priv fn source_manifest(path: str) -> str needs { std.sys.Process } fails { Refusal } {
+    let refs = visible_refs(path)?
+    if git(path, ["for-each-ref", "--format=%(refname) %(objectname)"])? != refs {
+        fail Refusal { detail: "unexpected private source refs" }
+    }
+    std.enc.hex_32(std.crypto.sha256(refs))
+}
+
+priv fn refresh_room_source(base: str, source: str, head: str) -> str
+    needs { std.sys.Process, std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let root = std.sys.Fs.resolve(".")?
+    directory("personal-sources")?
+    let owned = "$source.owner"
+    let manifest = "$source.manifest"
+    if !entry_exists(source)? {
+        if entry_exists(owned)? || entry_exists(manifest)? { return "" }
+        std.sys.Fs.create_dir_mode(source, 448)?
+        let identity = lane_owner(source)?
+        let _ = git(source, ["init", "--bare", "--quiet", "--template=", "--initial-branch=main"])?
+        std.sys.write_text("$source/config", BARE)?
+        if lane_owner(source)? != identity { return "" }
+        std.sys.Fs.write_durable(owned, "$base:$identity", .Stable)?
+        std.sys.Fs.write_durable(manifest, source_manifest(source)?, .Stable)?
+    }
+    let owner = lane_owner(source)?
+    cache_identity(source, base, owner)?
+    let previous = source_manifest(source)?
+    let current = std.enc.hex_32(std.crypto.sha256(visible_refs(base)?))
+    let interrupted = read("$source/config")? == REFRESHING
+    let initial = read(manifest)?
+    if initial != previous && !(interrupted && previous == current) { return "" }
+    // A previous successful refresh must not mask missing source objects.
+    let _ = git(base, ["fsck", "--connectivity-only", "--no-reflogs", "--no-dangling"])?
+    cache_identity(source, base, owner)?
+    if read(manifest)? != initial || source_manifest(source)? != previous { return "" }
+    std.sys.Fs.write_durable("$source/config", REFRESHING, .Stable)?
+    cache_identity(source, base, owner)?
+    let _ = git_call(source, ["fetch", "--quiet", "--prune", "--no-write-fetch-head", "--no-tags",
+        "$root/$base", "+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"], true)?
+    cache_identity(source, base, owner)?
+    if source_manifest(source)? != current || git(source, ["rev-parse", "--verify", "HEAD"])? != head { return "" }
+    let inspect: Vec<str> = ["fsck", "--full", "--no-reflogs", "--unreachable"]
+    if interrupted || !git(source, inspect.clone())?.is_empty() {
+        // Only the sealed, derived cache can be repacked. Never run either
+        // command on the source checkout or on a provider's working tree.
+        cache_identity(source, base, owner)?
+        if read(manifest)? != initial || source_manifest(source)? != current { return "" }
+        let _ = git(source, ["repack", "-a", "-d", "-q"])?
+        cache_identity(source, base, owner)?
+        if read(manifest)? != initial || source_manifest(source)? != current { return "" }
+        let _ = git(source, ["prune", "--expire=now"])?
+    }
+    if !git(source, inspect)?.is_empty() || source_manifest(source)? != current ||
+        std.enc.hex_32(std.crypto.sha256(visible_refs(base)?)) != current { return "" }
+    cache_identity(source, base, owner)?
+    if read(manifest)? != initial { return "" }
+    std.sys.Fs.write_durable(manifest, current, .Stable)?
+    std.sys.Fs.write_durable("$source/config", BARE, .Stable)?
+    owner
+}
+
 priv fn transfer_room(path: str, base: str, head: str, owner: str) -> bool
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
     let root = std.sys.Fs.resolve(".")?
-    let _ = git(path, ["init", "--quiet", "--template=", "--initial-branch=staging"])?
-    let _ = git_call(path, ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "$root/$base",
-        "refs/heads/main:refs/heads/main"], true)?
-    let _ = git(path, ["checkout", "--quiet", "main"])?
+    let key = std.text.strip_prefix(base, "repos/") ?? ""
+    if !valid_part(key, false) { return false }
+    let source = "personal-sources/$key.git"
+    let cached = refresh_room_source(base, source, head) catch { _ => "" }
+    if lane_owner(path)? != owner { return false }
+    if !cached.is_empty() {
+        cache_identity(source, base, cached)?
+        let expected = source_manifest(source)?
+        if read("$source.manifest")? != expected { return false }
+        let _ = git_call(base, ["clone", "--quiet", "--template=", "--no-hardlinks",
+            "$root/$source", "$root/$path"], true)?
+        cache_identity(source, base, cached)?
+        if lane_owner(path)? != owner || source_manifest(source)? != expected ||
+            read("$source.manifest")? != expected || std.enc.hex_32(std.crypto.sha256(visible_refs(base)?)) != expected {
+            return false
+        }
+        git_metadata("$path/.git", 0)?
+        let _ = git(path, ["remote", "remove", "origin"])?
+    } else {
+        // A damaged or unavailable cache confers no authority. Fetch the
+        // room's own objects directly using the same guarded local source.
+        let _ = git(path, ["init", "--quiet", "--template=", "--initial-branch=staging"])?
+        let _ = git_call(path, ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "$root/$base",
+            "refs/heads/main:refs/heads/main", "refs/tags/*:refs/tags/*"], true)?
+        let _ = git(path, ["checkout", "--quiet", "main"])?
+    }
     git_metadata("$path/.git", 0)?
     if lane_owner(path)? != owner || git(path, ["rev-parse", "--verify", "HEAD"])? != head ||
         !git(path, ["remote"])?.is_empty() || git(base, ["rev-parse", "--verify", "refs/heads/main"])? != head {

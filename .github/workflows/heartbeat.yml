@@ -18,6 +18,9 @@ jobs:
         run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
       - name: Check native tests before the focused regressions
         run: python3 ci/meter.py unit blood test
+      - name: Check managed repo rules and private checkout lifetimes
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py session_copies python3 tests/session_copies.py "$RUNNER_TEMP/runner"
       - name: Exercise synthetic Claude refresh, rotation and usage during concurrent turns
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py claude_login python3 tests/claude_login.py "$RUNNER_TEMP/runner"
@@ -36,9 +39,6 @@ jobs:
       - name: Verify human checkout priority and parent plus child worktree protection
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py lane_priority python3 tests/lane_priority.py "$RUNNER_TEMP/runner"
-      - name: Check managed repo rules and private checkout lifetimes
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py session_copies python3 tests/session_copies.py "$RUNNER_TEMP/runner"
       - name: Validate plan revisions at child launch and fallback
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py account_fence python3 tests/account_fence.py "$RUNNER_TEMP/runner"
