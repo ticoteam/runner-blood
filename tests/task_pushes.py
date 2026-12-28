@@ -102,6 +102,8 @@ def exercise(case):
         enabled = initial
         flags, listings, lost = [], [], []
         restarted = False
+        resume_flags = 0
+        accepted = []
         hub.completion_bytes = []
         original = hub.handle
 
@@ -141,8 +143,13 @@ def exercise(case):
                 # accepted retry. A slow discovery cannot weaken this test.
                 if case == "lost" and (not lost or flags.count(False) < 2):
                     return 503, {}
-                if case == "restart" and not restarted:
+                if case == "restart" and (not restarted or len(flags) < resume_flags + 2):
                     return 503, {}
+            if path == "attempts/a1/complete":
+                # The fixture records the receipt even if its reply is lost.
+                # Count only the response we actually allow to acknowledge it.
+                assert status == 200
+                accepted.append(len(hub.completion_bytes))
             return status, answer
 
         def lost_reply(path):
@@ -182,12 +189,16 @@ def exercise(case):
                         indexed_state(root, hub.completion_bytes[0], pending=True)
                         commit_and_push(root, mine, "after-crash")
                         copies = len(hub.completion_bytes)
+                        resume_flags = len(flags)
                         restarted = True
                         integration.run(hub)
                         assert len(hub.completion_bytes) > copies
                     else:
                         assert process.wait(timeout=25) == 0
                 finally:
+                    print(case, "discovery", len(flags), "enabled", sum(flags),
+                          "listings", len(listings), "started", len(hub.starts),
+                          "completions", len(hub.completion_bytes), "accepted", len(accepted), flush=True)
                     if process.poll() is None:
                         process.terminate()
             assert len(hub.starts) == 1 and (mine / "launches").read_text() == "started\n"
@@ -200,6 +211,7 @@ def exercise(case):
         else:
             assert result["pushes"] == [dict(path=MINE, count=2)], case
         indexed_state(root, hub.completion_bytes[0], pending=False)
+        assert accepted == [len(hub.completion_bytes)], case
         assert len(set(hub.completion_bytes)) == 1
         if case not in ("lost", "restart"):
             assert len(hub.completion_bytes) == 1
@@ -212,4 +224,5 @@ def exercise(case):
 
 if __name__ == "__main__":
     for scenario in ("empty", "sibling", "lost", "restart", "listed", "unavailable", "cutoff", "disable", "enable", "hostless"):
+        print("Checking managed push attribution", scenario, flush=True)
         exercise(scenario)
