@@ -20,7 +20,10 @@ jobs:
       - run: bash ci/bootstrap.sh
       - id: compile
         run: blood build --release runner.main -o "$RUNNER_TEMP/runner"
+      - name: Recover usage scratch and preserve changed turn homes
+        run: python3 tests/agy_usage.py "$RUNNER_TEMP/runner"
       - name: Read after clean WAL close with system Python
+        if: "!cancelled() && steps.compile.outcome == 'success'"
         run: /usr/bin/python3 tests/closed_wal.py "$RUNNER_TEMP/runner"
       - name: Read after clean WAL close with default Python
         if: "!cancelled() && steps.compile.outcome == 'success'"

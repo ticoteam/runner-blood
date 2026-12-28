@@ -278,7 +278,9 @@ void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, s
     int browser_poll = pn == sizeof poll - 1 && !memcmp(path, poll, pn);
     int browser_report = pn > sizeof prefix - 1 + 7 && !memcmp(path, prefix, sizeof prefix - 1)
                          && !memcmp(path + pn - 7, "/report", 7);
-    size_t limit = browser_poll || (pn >= 7 && !memcmp(path + pn - 7, "/inputs", 7)) ? 2000000 : 65536;
+    static const char desired[] = "runners/desired?";
+    int discovery = pn >= sizeof desired - 1 && !memcmp(path, desired, sizeof desired - 1);
+    size_t limit = browser_poll || discovery || (pn >= 7 && !memcmp(path + pn - 7, "/inputs", 7)) ? 2000000 : 65536;
     struct transfer *t = prepare(port, path, pn, body, bn, key, kn, limit);
     if (!t) return NULL;
     if ((browser_poll || browser_report) &&

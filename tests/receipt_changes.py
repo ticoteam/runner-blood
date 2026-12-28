@@ -97,8 +97,8 @@ class Discovery:
             self.reply, self.asked = reply, 0
 
     def applied(self):
-        # Discovery is synchronous in the runner. A second request proves the
-        # answer to the first one was taken.
+        # Only one discovery can be in flight. A second request proves
+        # the first has settled.
         return self.asked >= 2
 
     def settle(self, reply):
@@ -115,7 +115,7 @@ def until(child, ready, what):
         time.sleep(0.01)
 
 
-def check(name, first, during, later, *, reset, failure, restart=False, default_interval=False):
+def check(name, first, during, later, *, reset, failure, restart=False, default_interval=False, stall=False):
     with integration.fixture(["exhausted"], "resume") as hub:
         config = dict(harness="codex", runtime="codex", model="synthetic-primary",
                       billing="subscription", fallback=dict(off=True))
@@ -127,10 +127,15 @@ def check(name, first, during, later, *, reset, failure, restart=False, default_
         hub.completion_bytes = []
         discovery = Discovery(first)
         accept = threading.Event()
+        blocked, release = threading.Event(), threading.Event()
         original = hub.handle
 
         def handle(route, data, key):
             if route == f"runners/desired?kind={integration.KIND}":
+                if stall and (hub.root / "opened").exists() and not release.is_set():
+                    assert not blocked.is_set(), "overlapping discovery requests"
+                    blocked.set()
+                    assert release.wait(5), "discovery gate was never released"
                 return discovery.answer()
             if route == "runners/assignments":
                 return 200, [dict(bot="fixture", runner_id="test", config=config)]
@@ -161,7 +166,16 @@ def check(name, first, during, later, *, reset, failure, restart=False, default_
                     for reply in during:
                         discovery.settle(reply)
                 assert not copies, "completed before the provider ended"
+                if stall:
+                    until(child, blocked.is_set, "a pending discovery while the turn was open")
+                    started = time.monotonic()
                 (hub.root / "finish").touch()
+                if stall:
+                    until(child, lambda: bool(copies), "a completion during the unanswered discovery")
+                    elapsed = time.monotonic() - started
+                    release.set()
+                    assert elapsed < 1.75, "completion waited for the two-second HTTP timeout"
+                    print(f"First completion arrived during discovery after {elapsed:.3f}s", flush=True)
                 # The first copy changes the discovery reply again.
                 until(child, lambda: len(copies) >= 2, "the result was sent again")
                 if default_interval:
@@ -189,6 +203,7 @@ def check(name, first, during, later, *, reset, failure, restart=False, default_
                         time.sleep(0.01)
                     assert child.wait(timeout=15) == 0
             finally:
+                release.set()
                 if child.poll() is None:
                     child.kill()
         assert not hub.errors, hub.errors
@@ -215,6 +230,8 @@ def check(name, first, during, later, *, reset, failure, restart=False, default_
 
 def main():
     both, neither = dict(reset=True, failure=True), dict(reset=False, failure=False)
+    check("finish during unanswered discovery", ON, [], OFF, stall=True, **both)
+    check("large accepted reply", OFF, [(200, dict(ON[1], padding="x" * 80000))], OFF, **both)
     check("enabled then disabled", ON, [OFF], ON, **neither)
     check("disabled then enabled", OFF, [ON], OFF, **both)
     check("enabled, disabled, enabled", ON, [OFF, ON], OFF, **both)

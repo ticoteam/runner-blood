@@ -21,12 +21,21 @@ priv fn accept_features(mut r: Reporting, reply: Reply) {
     if success(reply) { r.features = field(reply.body, "features") }
 }
 
-priv fn discover(mut r: Reporting, port: u64, config: std.json.Value, at: u64) needs { Local } {
+priv fn discover(mut r: Reporting, mut pending: Flight, port: u64, config: std.json.Value, at: u64,
+                 mut scratch: std.bytes.Bytes) needs { Local } {
     let synthetic = field(config, "synthetic")
-    if !flag(synthetic, "follow") || at < r.next { return }
-    r.next = at + follow_us(synthetic)
+    if !flag(synthetic, "follow") || (pending.handle.is_none() && at < r.next) { return }
     let kind = if Local.darwin() == 1 { "mac" } else { "linux" }
-    accept_features(mut r, get(port, "runners/desired?kind=$kind"))
+    let route = "runners/desired?kind=$kind"
+    // The initial answer gates admission. Later reads may be slow while
+    // active turns need to interrupt, publish output or commit a result.
+    if r.next == 0 {
+        accept_features(mut r, get(port, route))
+    } else {
+        let .Some(reply) = browser_http(mut pending, port, route, "", "", at / 1000, mut scratch) else { return }
+        accept_features(mut r, reply)
+    }
+    r.next = at + follow_us(synthetic)
     // Synthetic observations only. The runner never scans the host's processes.
     r.sample = field(synthetic, "load_sample")
 }

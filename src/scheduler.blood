@@ -328,6 +328,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let book = Instructions {}
     let windows = Windows {}
     let reporting = Reporting {}
+    let discovery = Flight {}
+    defer abandon(mut discovery)
     let perf = Perf {}
     defer abandon(mut perf.upload)
     let _ = runner.accounts.clean_homes()
@@ -403,7 +405,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         if stop_at == 0 {
             // Send fault locations even if capability discovery stalls.
             health_tick(mut health, port, config, at / 1000)
-            discover(mut reporting, port, config, at)
+            discover(mut reporting, mut discovery, port, config, at, mut scratch)
             stream_tick(mut feed, port, at / 1000, mut scratch)
             bridge_hint(mut bridge, mut feed)
             jobs_feed(mut jobs, feed, at / 1000)
