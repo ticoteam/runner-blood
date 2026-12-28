@@ -142,7 +142,9 @@ def exercise(enabled):
         hub.handle = answer
         integration.run(hub)
         assert seen == ([("org?person=Alice&team=Design", "fixture-tool:a1"),
-                         ("org", "fixture-tool:a2")] if enabled else [])
+                         ("org", "fixture-tool:a2")] if enabled else []), (
+                             enabled, len(seen), hub.claims, len(hub.completions),
+                             (root / "peer-error").read_text() if (root / "peer-error").is_file() else "no peer error")
         records = (root / "observed").read_text().splitlines()
         assert len({line.rsplit(" ", 1)[0] for line in records}) == 1
         assert len(records) == len(hub.completions) == (2 if enabled else 1)
@@ -156,7 +158,14 @@ def exercise(enabled):
 
 if __name__ == "__main__":
     if os.environ.get("TICO_SYNTHETIC") == "1":
-        peer()
+        try:
+            peer()
+        except Exception as error:
+            import traceback
+            failure = traceback.extract_tb(error.__traceback__)
+            line = next((row.lineno for row in reversed(failure) if row.filename == __file__), 0)
+            Path("peer-error").write_text(f"{type(error).__name__} line={line}")
+            raise
     else:
         sys.dont_write_bytecode = True
         for enabled in (False, True):

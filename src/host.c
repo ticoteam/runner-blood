@@ -588,7 +588,10 @@ int32_t dev_tool_fd(struct child *c) { return c->tool_fd; }
 int32_t dev_self_path(uint8_t *dst, size_t cap) {
 #ifdef __APPLE__
     if (cap < PROC_PIDPATHINFO_MAXSIZE) return 0;
-    int n = proc_pidpath(getpid(), dst, (uint32_t)cap);
+    /* Darwin also rejects buffers larger than PROC_PIDPATHINFO_MAXSIZE. */
+    if (proc_pidpath(getpid(), dst, PROC_PIDPATHINFO_MAXSIZE) <= 0) return 0;
+    size_t n = strnlen((const char *)dst, PROC_PIDPATHINFO_MAXSIZE);
+    if (n == PROC_PIDPATHINFO_MAXSIZE) return 0;
 #else
     ssize_t n = readlink("/proc/self/exe", (char *)dst, cap);
 #endif
