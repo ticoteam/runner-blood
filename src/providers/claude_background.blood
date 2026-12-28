@@ -131,3 +131,23 @@ test "an early result and an empty roster still wait for a follow-up echo and it
         }
     }
 }
+
+test "an empty roster before a shell cannot end that shell but an explicit ambient entry can" {
+    for ambient in [true, false] {
+        let s = Session { harness: "claude-code", active: true }
+        let _ = receive(mut s, r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#)
+        let _ = receive(mut s, r#"{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","name":"Bash","id":"cmd","input":{"run_in_background":true}}]}}"#)
+        if ambient {
+            let _ = receive(mut s, r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"tool_use_id":"cmd","ambient":true}]}"#)
+        }
+        let _ = receive(mut s, r#"{"type":"result","result":"First."}"#)
+        if ambient {
+            assert !s.active && s.state.reply == "First."
+        } else {
+            assert s.active
+            let _ = receive(mut s, r#"{"type":"system","subtype":"task_notification","tool_use_id":"cmd","status":"completed"}"#)
+            let _ = receive(mut s, r#"{"type":"result","result":"Finished."}"#)
+            assert !s.active && s.state.reply == "Finished."
+        }
+    }
+}

@@ -468,7 +468,8 @@ result_block = inbound(type="user", message={"content": [
 after_command = inbound(type="assistant", message={"id": "report", "content": [
     {"type": "text", "text": "SYNTHETIC-17"},
 ]})
-check("claude", [*claude_open, foreground, user("quote the result", priority="next"), result_block, after_command,
+check("claude", [*claude_open, foreground, user("quote the result", priority="next"), result_block,
+                 inbound(type="user", isReplay=True, uuid="<any>"), after_command,
                  inbound(type="result", subtype="success", result="SYNTHETIC-17", stop_reason="end_turn"), end], [[
     claude_start, {**tool, "tool": "Bash"}, steered,
     {"kind": "tool", "tool": "Bash", "item_id": "tool", "parent_id": None, "status": "completed"},
