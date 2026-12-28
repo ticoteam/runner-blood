@@ -38,6 +38,8 @@ class API(BaseHTTPRequestHandler):
         if self.path.endswith("/late-reply") and hasattr(hub, "wake_bytes"):
             hub.wake_bytes.append((self.headers.get("Idempotency-Key"), payload))
         data = json.loads(payload or b"{}")
+        if self.path.endswith("/events") and hasattr(hub, "event_probe"):
+            hub.event_probe(self.path[8:], self.headers.get("Idempotency-Key"), payload, data, time.monotonic_ns())
         assert self.headers.get("Authorization") == "Bearer synthetic"
         assert self.path.startswith("/api/v2/")
         key = self.headers.get("Idempotency-Key")
@@ -58,6 +60,11 @@ class API(BaseHTTPRequestHandler):
                     pass
             return
         status, body = hub.handle(self.path[8:], data, key)
+        if status is None and hasattr(hub, "lost_reply"):
+            self.close_connection = True
+            self.connection.shutdown(1)
+            hub.lost_reply(self.path[8:])
+            return
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
