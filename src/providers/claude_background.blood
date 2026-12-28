@@ -1,0 +1,101 @@
+namespace runner.providers
+
+// A roster can outlive a result, even when no tool call was reported.
+// Keep only the settled answer for the most recent input. Never count its
+// usage twice or close the turn on a roster from before a follow-up.
+pub struct ClaudeWait {
+    pub listed: bool = false,
+    pub held: bool = false,
+    pub answered: bool = false,
+    pub input: str = "",
+    pub body: str = "",
+    pub stop: str = "null",
+}
+
+priv fn claude_roster(mut s: Session, mut b: Batch, tasks: std.json.Value) {
+    if !tasks.is_array() { return }
+    s.state.claude_wait.listed = true
+    s.state.claude_wait.held = false
+    for i in 0..tasks.len() {
+        let task = item(tasks, i)
+        if !flag(task, "ambient") && !flag(task, "awaited") {
+            s.state.claude_wait.held = true
+            return
+        }
+    }
+    if !s.state.claude_wait.answered || s.interrupted || s.state.rate_limited { return }
+    let answer = s.state.claude_wait.clone()
+    s.state.claude_wait.answered = false
+    if s.last_input != answer.input { return }
+    claude_tokens(mut s, mut b)
+    claude_answer(mut s, mut b, answer.body, answer.stop)
+}
+
+priv fn claude_holds(mut s: Session, body: str, stop: str) -> bool {
+    if !s.state.claude_wait.listed {
+        // Older emitters report individual calls and send another result
+        // when the tool finishes, without ever sending a roster.
+        for call in s.state.calls {
+            if call.background && !call.done { return true }
+        }
+        return false
+    }
+    if !s.state.claude_wait.held { return false }
+    let unread = false
+    for id in s.state.awaiting_echo {
+        if id != s.state.first_input { unread = true }
+    }
+    s.state.claude_wait.answered = !unread
+    s.state.claude_wait.input = s.last_input.clone()
+    s.state.claude_wait.body = body.clone()
+    s.state.claude_wait.stop = stop.clone()
+    true
+}
+
+priv fn claude_answer(mut s: Session, mut b: Batch, body: str, stop: str) {
+    if s.require_existing && !s.confirmed {
+        failure(mut s, mut b, "Claude Code did not confirm the required session", "")
+        return
+    }
+    if !body.is_empty() { s.state.reply = body.clone() }
+    complete(mut s, mut b, "completed", ",\"stop_reason\":$stop")
+}
+
+test "a follow-up replaces the held answer and both usage records settle once" {
+    let s = Session { harness: "claude-code", active: true }
+    let held = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a","task_type":"local_agent"}]}"#
+    let clear = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#
+    let first = r#"{"type":"result","result":"Working.","usage":{"input_tokens":1,"output_tokens":1}}"#
+    let second = r#"{"type":"result","result":"Delegated.","usage":{"input_tokens":2,"output_tokens":2}}"#
+    let _ = receive(mut s, held)
+    let _ = receive(mut s, r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"Working."}]}}"#)
+    assert receive(mut s, first).events.is_empty() && s.active
+    let next = steer_input(mut s, "follow", "Who is handling this?")
+    assert next.accepted && next.frames.len() == 1
+    let _ = receive(mut s, r#"{"type":"user","isReplay":true,"message":{"role":"user","content":"Who is handling this?"}}"#)
+    let _ = receive(mut s, r#"{"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"Delegated."}]}}"#)
+    assert receive(mut s, second).events.is_empty() && s.active
+    let done = receive(mut s, clear)
+    assert !s.active && done.events.len() == 4
+    let tokens = std.json.Value.parse(done.events[0]) ?? .Null
+    assert field(tokens, "kind") == "tokens" && count(tokens, "input") == 3 && count(tokens, "output") == 3
+    let last = std.json.Value.parse(done.events[1]) ?? .Null
+    assert field(last, "kind") == "message" && flag(last, "final") && field(last, "text") == "Delegated."
+    assert done.events[2].contains("turn_completed")
+    assert receive(mut s, clear).events.is_empty()
+}
+
+test "an empty Claude roster cannot close an unanswered follow-up or another task's turn" {
+    let s = Session { harness: "claude-code", active: true }
+    let _ = receive(mut s, r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a"}]}"#)
+    let _ = receive(mut s, r#"{"type":"result","result":"Pending."}"#)
+    let _ = receive(mut s, r#"{"type":"system","parent_tool_use_id":"other","subtype":"background_tasks_changed","tasks":[]}"#)
+    assert s.active
+    let next = steer_input(mut s, "follow", "More.")
+    assert next.accepted
+    let _ = receive(mut s, r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#)
+    assert s.active
+    let _ = receive(mut s, r#"{"type":"user","isReplay":true}"#)
+    let _ = receive(mut s, r#"{"type":"result","result":"New."}"#)
+    assert !s.active && s.state.reply == "New."
+}

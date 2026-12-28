@@ -1,50 +1,11 @@
 namespace runner
 
-// Redact before slicing, so a truncated credential cannot lose its prefix.
 priv fn diagnostic_line(raw: str, masks: Vec<str>) -> str {
-    let line = raw.clone()
-    for mask in masks {
-        if !mask.is_empty() { line = line.replace(mask, "[redacted]") }
-    }
-    let bytes: [u8] = line
-    let lower = std.bytes.Bytes.new()
-    let run: u64 = 0
-    for c in bytes {
-        if c < 32 && c != 9 { return "[redacted]" }
-        lower.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
-        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-            c == '-' || c == '_' || c == '+' || c == '=' {
-            run += 1
-            if run >= 32 { return "[redacted]" }
-        } else {
-            run = 0
-        }
-    }
-    let folded = lower.to_str() ?? ""
-    for marker in ["bearer ", "basic ", "sk-", "pk-", "xai-", "gsk-", "ghp_", "github_pat_",
-                   "password", "token", "api_key", "api-key", "api key", "secret"] {
-        if folded.contains(marker) { return "[redacted]" }
-    }
-    if line.len() > 8192 { return "[oversized diagnostic line]" }
-    line
+    runner.providers.diagnostic_line(raw, masks)
 }
 
 priv fn diagnostic_tail(raw: str, masks: Vec<str>, lines: u64, bytes: u64) -> str {
-    let source = raw.lines()
-    let recent: Vec<str> = []
-    let space = bytes
-    for i in 0..std.num.min<u64>(lines, source.len()) {
-        let line = diagnostic_line(source[source.len()-1-i], masks)
-        if line.len() + 1 > space { break }
-        space -= line.len() + 1
-        recent.push(move line)
-    }
-    let result = ""
-    for i in 0..recent.len() {
-        if i != 0 { result.push("\n") }
-        result.push(recent[recent.len()-1-i])
-    }
-    result
+    runner.providers.diagnostic_tail(raw, masks, lines, bytes)
 }
 
 priv fn process_reason(code: i64) -> str {

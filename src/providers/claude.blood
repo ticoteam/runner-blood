@@ -99,6 +99,7 @@ priv fn tool_begin(mut s: Session, mut b: Batch, block: std.json.Value, parent: 
     let call = Call {
         id: id.clone(), name: name.clone(), parent: parent.clone(), agent: field(input, "subagent_type"),
         model: field(input, "model"), background: flag(input, "run_in_background") || name == "Monitor", early: early,
+        diagnostic: if early { "" } else { claude_command(name, input) },
     }
     let summary = ""
     let command = field(input, "command")
@@ -124,7 +125,7 @@ priv fn tool_begin(mut s: Session, mut b: Batch, block: std.json.Value, parent: 
     tool_event(s, mut b, call, "started", extra, .Null)
 }
 
-priv fn tool_change(mut s: Session, mut b: Batch, id: str, task: str, status: str, notification: bool, usage: std.json.Value) {
+priv fn tool_change(mut s: Session, mut b: Batch, id: str, task: str, status: str, notification: bool, terminal: std.json.Value) {
     let changed: Option<Call> = .None
     for call in mut s.state.calls {
         if call.done { continue }
@@ -141,9 +142,14 @@ priv fn tool_change(mut s: Session, mut b: Batch, id: str, task: str, status: st
             call.done = true
         }
         changed = .Some(call.clone())
+        if call.done { call.diagnostic = "" }
         break
     }
-    if changed is .Some(snapshot) { tool_event(s, mut b, snapshot, status, "", usage) }
+    if changed is .Some(snapshot) {
+        let usage = if notification { value(terminal, "usage") } else { .Null }
+        tool_event(s, mut b, snapshot, status, "", usage)
+        if status == "failed" { claude_diagnostic(mut b, snapshot, terminal, notification) }
+    }
 }
 
 priv fn claude_system(mut s: Session, mut b: Batch, m: std.json.Value) {
@@ -171,6 +177,8 @@ priv fn claude_system(mut s: Session, mut b: Batch, m: std.json.Value) {
         confirm(mut s, mut b, sid)
     } else if kind == "compact_boundary" || kind == "microcompact_boundary" {
         s.compacted = true
+    } else if kind == "background_tasks_changed" && field(m, "parent_tool_use_id").is_empty() {
+        claude_roster(mut s, mut b, value(m, "tasks"))
     } else if kind == "task_started" || kind == "task_updated" {
         let background = flag(m, "is_backgrounded") || flag(value(m, "patch"), "is_backgrounded")
         let status = if background { "backgrounded" } else { "" }
@@ -181,7 +189,7 @@ priv fn claude_system(mut s: Session, mut b: Batch, m: std.json.Value) {
             "failed" | "error" => "failed",
             _ => "interrupted",
         }
-        tool_change(mut s, mut b, id, task, status, true, value(m, "usage"))
+        tool_change(mut s, mut b, id, task, status, true, m)
     }
 }
 
@@ -212,6 +220,14 @@ priv fn claude_message(mut s: Session, mut b: Batch, m: std.json.Value, parent: 
             }
         }
     }
+    let launches = false
+    if !assistant && field(value(m, "tool_use_result"), "status") == "async_launched" {
+        let results: u64 = 0
+        for i in 0..content.len() {
+            if field(item(content, i), "type") == "tool_result" { results += 1 }
+        }
+        launches = results == 1
+    }
     for i in 0..content.len() {
         let block = item(content, i)
         let kind = field(block, "type")
@@ -220,9 +236,9 @@ priv fn claude_message(mut s: Session, mut b: Batch, m: std.json.Value, parent: 
             tool_begin(mut s, mut b, block, parent, false)
         } else if !assistant && kind == "tool_result" {
             let status = if flag(block, "is_error") { "failed" }
-                else if field(value(m, "tool_use_result"), "status") == "async_launched" { "backgrounded" }
+                else if launches { "backgrounded" }
                 else { "completed" }
-            tool_change(mut s, mut b, field(block, "tool_use_id"), "", status, false, .Null)
+            tool_change(mut s, mut b, field(block, "tool_use_id"), "", status, false, block)
         } else if assistant && kind == "text" && parent.is_empty() {
             let text = field(block, "text")
             let key = "$id:$i:$text"
@@ -248,13 +264,9 @@ priv fn claude_message(mut s: Session, mut b: Batch, m: std.json.Value, parent: 
 priv fn claude_finish(mut s: Session, mut b: Batch, result: std.json.Value) {
     claude_settle(mut s, result)
     let failed = flag(result, "is_error") || field(result, "subtype").starts_with("error")
-    if !failed && !s.interrupted {
-        for call in s.state.calls {
-            if call.background && !call.done { return }
-        }
-    }
     let body = field(result, "result")
     let stop = value(result, "stop_reason").encode()
+    if !failed && !s.interrupted && s.state.problem.is_empty() && claude_holds(mut s, body, stop) { return }
     claude_tokens(mut s, mut b)
     if s.interrupted { complete(mut s, mut b, "interrupted", "") }
     else if failed || !s.state.problem.is_empty() {
@@ -274,11 +286,8 @@ priv fn claude_finish(mut s: Session, mut b: Batch, result: std.json.Value) {
             }
         }
         claude_failure(mut s, mut b, result, error)
-    } else if s.require_existing && !s.confirmed {
-        failure(mut s, mut b, "Claude Code did not confirm the required session", "")
     } else {
-        if !body.is_empty() { s.state.reply = body }
-        complete(mut s, mut b, "completed", ",\"stop_reason\":$stop")
+        claude_answer(mut s, mut b, body, stop)
     }
 }
 
