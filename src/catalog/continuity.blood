@@ -88,10 +88,11 @@ priv fn shortened(a: std.json.Value, held: Held, mut notes: Map<str, str>, mut r
 }
 
 pub fn prepare(db: runner.storage.Db, attempt: std.json.Value, thread: str, resumed: bool, harness: str,
-    mut notes: Map<str, str>, mut restore: str) -> str
+    mut notes: Map<str, str>, mut restore: str, mut prefix: str) -> str
     needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    let omitted: Vec<str> = []
     if !resumed || thread.is_empty() || child(child(attempt, "make_page"), "task").is_object() {
-        return prompt(attempt)
+        return compose_parts(attempt, Held {}, mut omitted, mut prefix)
     }
     let cursor = db.cursor(thread, .None)? ?? ""
     let interrupted = db.cursor("interrupted:$thread", .None)? == .Some("1")
@@ -114,7 +115,7 @@ pub fn prepare(db: runner.storage.Db, attempt: std.json.Value, thread: str, resu
     if tokens > 0 { let _ = db.cursor("context:$thread", .Some(""))? }
     let threshold = requested_window(child(child(a, "config"), "compact_at"))
     if interrupted || !can_hold(a, harness) || !space(tokens, prompt(a).len(), threshold) {
-        return render(a, Held { interruption: interrupted })
+        return compose_parts(a, Held { interruption: interrupted }, mut omitted, mut prefix)
     }
     let held = Held {
         standing: db.repo_rules("standing:$thread", .None)? ?? "",

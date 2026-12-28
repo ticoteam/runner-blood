@@ -32,8 +32,15 @@ priv fn codex_send(mut s: Session, mut b: Batch) {
         s.deadline = s.now_ms + 540000
         return
     }
+    let extra = ""
+    if s.keeps_context && !s.instructions.is_empty() && s.prompt.starts_with("${s.instructions}\n\n") {
+        extra = instruction_context(s.instructions)
+        let cut = s.instructions.len() + 2
+        s.prompt = s.prompt[cut..].clone()
+    }
     let input = if s.prompt.is_empty() { "[]" } else { "[{\"type\":\"text\",\"text\":${q(s.prompt)}}]" }
     let params = "{\"threadId\":$tid,\"input\":$input,$POLICY,\"summary\":\"auto\",\"sandboxPolicy\":{\"type\":\"dangerFullAccess\"}"
+    if !extra.is_empty() { params.push(",\"additionalContext\":$extra") }
     if !s.cwd.is_empty() { params.push(",\"cwd\":${q(s.cwd)}") }
     if !s.effort.is_empty() { params.push(",\"effort\":${q(s.effort)}") }
     if !s.model.is_empty() {
@@ -98,6 +105,7 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
     s.pending = 0
     if stage != "thread/compact/start" { s.deadline = 0 }
     if stage == "initialize" {
+        s.keeps_context = retains_instructions(field(result, "userAgent"))
         b.frames.push(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
         if !s.skills.is_empty() {
             let root = q("${s.skills}/.claude/skills")

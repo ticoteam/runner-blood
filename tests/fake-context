@@ -1,0 +1,38 @@
+#!/usr/bin/python3
+"""Inspect Codex application context only in the disposable fixture."""
+import json
+import os
+from pathlib import Path
+import sys
+
+assert os.environ["TICO_SYNTHETIC"] == "1" and Path(".synthetic").is_file()
+assert sys.argv[1] == "codex"
+thread, turn = "synthetic-thread", "synthetic-turn"
+
+
+def emit(**row):
+    print(json.dumps(dict(jsonrpc="2.0", **row)), flush=True)
+
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    method = frame["method"]
+    if method == "initialized":
+        continue
+    seq = frame["id"]
+    if method == "initialize":
+        emit(id=seq, result=json.loads(Path("context-peer").read_text()))
+    elif method == "thread/start":
+        emit(id=seq, result={"thread": {"id": thread}})
+    elif method == "turn/start":
+        params = frame["params"]
+        assert params["threadId"] == thread
+        Path("context-frame").write_text(json.dumps(params))
+        emit(id=seq, result={"turn": {"id": turn}})
+        emit(method="turn/started", params={"threadId": thread, "turn": {"id": turn}})
+        emit(method="item/completed", params={"threadId": thread, "turnId": turn,
+             "item": {"type": "agentMessage", "id": "answer", "text": "done", "phase": "final_answer"}})
+        emit(method="turn/completed", params={"threadId": thread, "turn": {"id": turn, "status": "completed"}})
+    else:
+        assert method in ("skills/extraRoots/set", "thread/goal/set", "thread/goal/get")
+        emit(id=seq, result={})

@@ -69,12 +69,13 @@ priv fn provider_prompt(db: runner.storage.Db, enriched: std.json.Value, mut t: 
     needs { runner.storage.SQLite } fails { runner.storage.Error } {
     t.notes_held = []
     t.provider.prompt_restore = ""
+    t.provider.instructions = ""
     let resumed = !t.provider.session_id.is_empty()
     if held_primary(t.attempt) && t.conversation.contains("#side:") {
         let config = runner.catalog.fallback(field(t.attempt, "config"), t.tried)
         return runner.catalog.fallback_prompt(enriched, config, "limit", resumed)
     }
-    runner.catalog.prepare(db, enriched, thread, resumed, t.provider.harness, mut t.notes_held, mut t.provider.prompt_restore)?
+    runner.catalog.prepare(db, enriched, thread, resumed, t.provider.harness, mut t.notes_held, mut t.provider.prompt_restore, mut t.provider.instructions)?
 }
 
 priv fn held_result(t: Turn) -> str {

@@ -165,6 +165,11 @@ priv fn render(attempt: std.json.Value, held: Held) -> str {
 // The recovery payload is assembled as sections are skipped. It never needs
 // to parse the delivered text or to infer which parts are the current turn.
 priv fn compose(attempt: std.json.Value, held: Held, mut omitted: Vec<str>) -> str {
+    let prefix = ""
+    compose_parts(attempt, held, mut omitted, mut prefix)
+}
+
+priv fn compose_parts(attempt: std.json.Value, held: Held, mut omitted: Vec<str>, mut prefix: str) -> str {
     let msg = child(attempt, "message")
     let body = text(msg, "body")
     let conversation = child(attempt, "conversation")
@@ -263,7 +268,11 @@ priv fn compose(attempt: std.json.Value, held: Held, mut omitted: Vec<str>) -> s
     if retained {
         lines.push("Your role and standing instructions remain unchanged.")
         omitted.push(std.text.join(standing, "\n\n"))
-    } else { lines.push(std.text.join(standing, "\n\n")) }
+    } else {
+        let instructions = std.text.join(standing, "\n\n")
+        if lines.is_empty() { prefix = instructions.clone() }
+        lines.push(instructions)
+    }
     if !turn.is_empty() { lines.push(std.text.join(turn, "\n\n")) }
     page_context(mut lines, msg, assistant)
     if child(attempt, "updates").is_object() {

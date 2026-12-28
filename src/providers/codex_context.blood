@@ -1,0 +1,72 @@
+namespace runner.providers;
+
+// A server without an explicit supported version can silently discard this
+// field when compacting. Keep the role in regular input for such peers.
+priv fn retains_instructions(agent: str) -> bool {
+    let slash = agent.find("/") catch { _ => return false }
+    let rest = agent[slash+1..].trim()
+    let bytes: [u8] = rest
+    let n: u64 = 0
+    while n < bytes.len() && bytes[n] > 32 { n += 1 }
+    let parts = rest[..n].replace("-", ".").split(".")
+    if parts.len() < 2 { return false }
+    let major = std.num.parse_u64(parts[0]) catch { _ => return false }
+    let minor = std.num.parse_u64(parts[1]) catch { _ => return false }
+    major > 0 || minor >= 171
+}
+
+priv fn instruction_pieces(text: str) -> Vec<str> {
+    let pieces: Vec<str> = []
+    let bytes: [u8] = text
+    let start: u64 = 0
+    while text.len() - start > 4000 {
+        let end = text.floor_char_boundary(start + 4000)
+        let paragraph: u64 = 0
+        let line: u64 = 0
+        for i in start..end {
+            if bytes[i] == 10 {
+                if i > start && line == i { paragraph = i + 1 }
+                line = i + 1
+            }
+        }
+        let stop = if paragraph > 0 { paragraph } else if line > 0 { line } else { end }
+        pieces.push(text[start..stop].clone())
+        start = stop
+    }
+    if start < text.len() { pieces.push(text[start..].clone()) }
+    pieces
+}
+
+priv fn instruction_context(text: str) -> str {
+    let pieces = instruction_pieces(text)
+    let size = "${pieces.len()}"
+    let width = std.num.max<u64>(2, size.len())
+    let obj = std.json.object()
+    for i in 0..pieces.len() {
+        let number = "${i + 1}"
+        let pad = std.text.repeat("0", width - number.len())
+        let entry = std.json.object()
+        entry.push("kind", .Str("application"))
+        entry.push("value", .Str(pieces[i]))
+        obj.push("tico_instructions_$pad$number", entry.finish())
+    }
+    obj.finish().encode()
+}
+
+test "Codex instruction capability depends on a complete major and minor" {
+    for agent in ["", "client/1", "client/x.171", "client/1.x", "0.173", "client/0.170.99"] {
+        assert !retains_instructions(agent)
+    }
+    for agent in ["client/0.171.0-beta", "client/  1.0", "client/0.172 (Ubuntu)"] {
+        assert retains_instructions(agent)
+    }
+}
+
+test "Codex instruction partitions preserve paragraph and line endings and UTF-8" {
+    let tail = std.text.repeat("é", 2500)
+    let chunks = instruction_pieces("title\n\nbody\nx$tail")
+    assert chunks.len() == 4 && chunks[0] == "title\n\n" && chunks[1] == "body\n"
+    assert chunks[2].len() == 3999
+    assert std.text.join(chunks, "") == "title\n\nbody\nx$tail"
+    assert instruction_pieces(std.text.repeat("x", 4000)).len() == 1
+}
