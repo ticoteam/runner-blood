@@ -135,7 +135,8 @@ def exercise(case):
                     a["worktrees"] = []
                 if case == "hostless":
                     a["worktrees"] = [dict(path=THEIRS)]
-                    a["fixture_services"] = [dict(op="relay", scope="bad", service="tool", verb="lend")]
+                    # Gateway requires isolation. A tool lease accepts any valid scope.
+                    a["fixture_services"] = [dict(op="relay", scope="task", service="gateway", verb="lend")]
             if path == "attempts/a1/complete" and case in ("lost", "restart"):
                 if len(hub.completion_bytes) == 1:
                     return None, {}
@@ -167,6 +168,7 @@ def exercise(case):
             commit_and_push(root, root / THEIRS, "no-host", age=-3600)
             integration.run(hub)
             assert not hub.starts and not listings
+            assert not (mine / "launches").exists()
         else:
             with subprocess.Popen([integration.RUNNER, "run"], **hub.options) as process:
                 try:
