@@ -122,7 +122,7 @@ def exercise(case):
         assert head != original
         shared = git(tree, "merge-base", original, head)
         assert shared == (original if case == "forward" else git(tree, "rev-parse", "HEAD^"))
-        if case not in ("amended", "forward"):
+        if case not in ("amended", "forward", "missing-blob", "retry"):
             for filename in ("two.txt", "notes.local.md", "schema.d.ts", "node_modules/pkg/index.js",
                              "ci-results/junit.xml"):
                 file = tree / filename
@@ -134,6 +134,20 @@ def exercise(case):
             (tree / "draft").write_text("unstaged")
         if case == "collision":
             git(bare, "update-ref", WIP, original)
+        if case in ("retry", "missing-blob"):
+            # The ref and commit exist in both controls. Only one has the
+            # blob for the amended file. No alternate or linked objects.
+            objects = root / "repos" / KEY / ".git/objects"
+            for name in ("HEAD", "HEAD^{tree}", "HEAD:one.txt"):
+                if case == "missing-blob" and name == "HEAD:one.txt":
+                    continue
+                oid = git(tree, "rev-parse", name)
+                source = objects / oid[:2] / oid[2:]
+                target = bare / "objects" / oid[:2] / oid[2:]
+                target.parent.mkdir(exist_ok=True)
+                assert not target.exists()
+                target.write_bytes(source.read_bytes())
+            git(bare, "update-ref", WIP, head)
         if case == "hook":
             (bare / "hooks").mkdir(exist_ok=True)
             (bare / "hooks/post-receive").write_text("untrusted")
@@ -150,7 +164,7 @@ def exercise(case):
 
         result = sweep()
         assert result["candidates"] == ([] if case == "own" else [relative]), case
-        if case in ("gone", "collision", "own", "hook"):
+        if case in ("gone", "collision", "own", "hook", "missing-blob"):
             assert result["parked"] == [] and sweep()["parked"] == [], case
             assert git(bare, "show-ref") == refs and git(tree, "rev-parse", "HEAD") == head
             assert snapshot(tree) == before and not (root / "retired" / TASK / KEY).exists()
@@ -192,6 +206,6 @@ if __name__ == "__main__":
     for departed in (False, True):
         managed(departed)
         print("PASS managed closed task, departed", departed, flush=True)
-    for scenario in ("amended", "gone", "collision", "own", "hook", "forward", "loose"):
+    for scenario in ("amended", "gone", "collision", "own", "hook", "forward", "loose", "retry", "missing-blob"):
         exercise(scenario)
         print("PASS synthetic departed publication", scenario, flush=True)

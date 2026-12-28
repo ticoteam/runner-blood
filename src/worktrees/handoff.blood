@@ -92,10 +92,14 @@ priv fn save_departed(link: Link, key: str)
         }
         if (!previous.is_empty() && previous != saved) ||
             (previous.is_empty() && !send_commit(path, key, saved, wip)?) ||
+            local_branch(handoff_target(key)?, wip)? != saved ||
             git(bare, ["rev-parse", "--verify", "$saved^{tree}"])? != tree {
             fail Refusal { detail: "WIP copy refused" }
         }
     }
+    // A ref can survive an interrupted disk copy without all its objects.
+    // Check the destination in isolation, including an idempotent retry.
+    let _ = git(handoff_target(key)?, ["fsck", "--connectivity-only", "--no-reflogs", "--no-dangling"])?
     let expected = if sent { head.clone() } else { published.clone() }
     if local_branch(handoff_target(key)?, branch)? != expected || local_branch(path, branch)? != head ||
         git(path, ["symbolic-ref", "--short", "HEAD"])? != branch || visible_tree(path, head, key)? != tree {
