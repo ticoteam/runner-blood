@@ -1,0 +1,42 @@
+name: C4 serial and isolated driver groups
+on:
+  push:
+    branches: [mchusma/runner-blood]
+    paths: ['.github/workflows/grouped.yml']
+permissions:
+  contents: read
+jobs:
+  pair:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-blood'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [serial, A, B, C, D]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          ref: c0b76300d2fae10f223e3b88831762f2908ddd67
+          path: checkpoint
+      - name: Install the pinned development compiler in this job
+        working-directory: checkpoint
+        run: python3 ../ci/meter.py setup python3 ../ci/tree_sample.py setup bash ci/bootstrap.sh
+      - name: Cold and pre-edit restored passes
+        working-directory: checkpoint
+        env:
+          ROUND: "1"
+          C4_TRIAL: ${{ matrix.group }}
+        run: python3 ../ci/meter.py pair python3 ../ci/tree_sample.py pair python3 ../ci/measure.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: "!cancelled()"
+        with:
+          name: trial-${{ matrix.group }}
+          path: |
+            ${{ runner.temp }}/timings/
+            ${{ runner.temp }}/resources.jsonl
+            ${{ runner.temp }}/samples.jsonl
+          if-no-files-found: error

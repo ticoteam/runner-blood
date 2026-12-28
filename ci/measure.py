@@ -87,6 +87,11 @@ def sample(state):
         drivers += ("channel", "providers/pinned", "wire_contract", "capability_offers", "browser",
                     "jobs_reminders", "account_offers", "providers/acp_connect", "account_fence",
                     "screen_poll", "mcp_launch")
+    if os.environ.get("C4_TRIAL"):
+        from grouping import group
+        assert CHECKPOINT
+        drivers = group(drivers, os.environ["C4_TRIAL"])
+        record(sample=state, phase="assignment", group=os.environ["C4_TRIAL"], drivers=drivers)
     for case in drivers:
         path = f"tests/{case}.py"
         if (folder / path).exists():
