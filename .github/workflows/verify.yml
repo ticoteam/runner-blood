@@ -77,6 +77,14 @@ jobs:
         id: maintenance
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 tests/maintenance.py "$RUNNER_TEMP/runner"
+      - name: Synthetic account windows
+        id: accounts
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 tests/accounts.py "$RUNNER_TEMP/runner"
+      - name: Process and file isolation
+        id: isolation
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 tests/isolation.py "$RUNNER_TEMP/runner"
       - name: Verify stream workload shape
         id: benchmark
         if: "!cancelled() && steps.build.outcome == 'success'"
@@ -91,7 +99,7 @@ jobs:
             --models '${{ steps.models.outcome }}' --providers '${{ steps.providers.outcome }}' \
             --lifecycle '${{ steps.lifecycle.outcome }}' --worktrees '${{ steps.worktrees.outcome }}' \
             --process '${{ steps.process.outcome }}' --maintenance '${{ steps.maintenance.outcome }}' --fallback '${{ steps.fallback.outcome }}' --services '${{ steps.services.outcome }}' \
-            --catalog '${{ steps.catalog.outcome }}' --jobs '${{ steps.jobs.outcome }}' --commands '${{ steps.commands.outcome }}' --benchmark '${{ steps.benchmark.outcome }}' --integration '${{ steps.integration.outcome }}'
+            --accounts '${{ steps.accounts.outcome }}' --isolation '${{ steps.isolation.outcome }}' --catalog '${{ steps.catalog.outcome }}' --jobs '${{ steps.jobs.outcome }}' --commands '${{ steps.commands.outcome }}' --benchmark '${{ steps.benchmark.outcome }}' --integration '${{ steps.integration.outcome }}'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: "!cancelled() && steps.build.outcome == 'success'"
         with:

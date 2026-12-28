@@ -205,3 +205,57 @@ test "Claude queues the task behind goal setup and reports distinct status recor
     let cleared = receive(mut s, r#"{"type":"goal_status","sentinel":true,"met":true}"#)
     assert cleared.events[0].contains("cleared")
 }
+
+test "Codex steer is confirmed only once and only by the root user item" {
+    let s = Session { harness: "codex", active: true, thread_id: "root", turn_id: "turn" }
+    let write = steer_input(mut s, "mid", "go")
+    assert write.accepted && write.accepted_inputs.is_empty() && write.frames[0].contains(r#""clientUserMessageId":"mid""#)
+    assert !steer_input(mut s, "mid", "go").accepted
+    assert receive(mut s, r#"{"id":1,"result":{}}"#).accepted_inputs.is_empty()
+    let child = receive(mut s, r#"{"method":"item/started","params":{"threadId":"child","turnId":"turn","item":{"type":"userMessage","clientId":"mid"}}}"#)
+    assert child.accepted_inputs.is_empty()
+    let echo = r#"{"method":"item/started","params":{"threadId":"root","turnId":"turn","item":{"type":"userMessage","clientId":"mid"}}}"#
+    assert receive(mut s, echo).accepted_inputs.contains("mid")
+    assert receive(mut s, echo).accepted_inputs.is_empty()
+    let _ = steer_input(mut s, "late", "again")
+    let stale = receive(mut s, r#"{"id":2,"error":{"message":"no active turn to steer"}}"#)
+    assert stale.refused_inputs.contains("late") && s.active && stale.events.is_empty()
+}
+
+test "Pi steering ties every response to its request and refuses unread input on interrupt" {
+    let s = Session { harness: "pi", active: true }
+    let _ = steer_input(mut s, "earlier", "first")
+    let _ = steer_input(mut s, "later", "second")
+    let receipt = receive(mut s, r#"{"type":"response","command":"steer","id":"2","success":true}"#)
+    assert receipt.accepted_inputs.len() == 1 && receipt.accepted_inputs[0] == "later"
+    let stop = interrupt(mut s)
+    assert stop.refused_inputs.len() == 1 && stop.refused_inputs[0] == "earlier"
+    assert !steer_input(mut s, "ignored", "second").accepted
+    let late = receive(mut s, r#"{"type":"response","command":"steer","id":"1","success":true}"#)
+    assert late.accepted_inputs.is_empty() && late.frames.is_empty()
+}
+
+test "Claude steers move the main agents into the background before the message" {
+    let s = Session { harness: "claude-code", active: true, session_id: "saved" }
+    let _ = receive(mut s, r#"{"type":"assistant","message":{"id":"a","content":[{"type":"tool_use","name":"Agent","id":"agent","input":{}}]}}"#)
+    let steer = steer_input(mut s, "one", "next")
+    assert steer.frames.len() == 2 && steer.frames[0].contains("background_tasks")
+    assert steer.frames[1].contains(r#""priority":"next""#)
+    let missing = receive(mut s, r#"{"type":"user","uuid":"other"}"#)
+    assert missing.accepted_inputs.is_empty()
+    let id = q(s.last_input)
+    let echoed = receive(mut s, "{\"type\":\"user\",\"session_id\":\"saved\",\"uuid\":$id}")
+    assert echoed.accepted_inputs.contains("one")
+    s.state.rate_limited = true
+    assert !steer_input(mut s, "two", "late").accepted
+}
+
+test "ACP confirms a concurrent steer only when the corresponding request returns" {
+    let s = Session { harness: "antigravity", session_id: "s", warm: true, can_steer: true }
+    let _ = start(mut s, "initial")
+    let _ = steer_input(mut s, "extra", "second")
+    let root = receive(mut s, r#"{"id":1,"result":{"stopReason":"end_turn"}}"#)
+    assert root.accepted_inputs.is_empty() && s.active
+    let done = receive(mut s, r#"{"id":2,"result":{"stopReason":"end_turn"}}"#)
+    assert done.accepted_inputs.contains("extra") && !s.active
+}

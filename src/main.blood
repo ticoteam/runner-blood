@@ -13,7 +13,7 @@ priv fn input() -> str needs { std.sys.Stdio } {
 
 priv fn arg(args: Vec<str>, index: u64) -> str { args.get_cloned(index) ?? "" }
 
-priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.storage.SQLite, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.isolation.Probe, runner.storage.SQLite, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let command = arg(args, 0)
     if command == "--version" || command == "-V" {
         return if output("tico-runner 0.5.4 (Blood development)") { 0 } else { 1 }
@@ -32,13 +32,15 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.storage
         return if !report.is_empty() && output(report) { 0 } else { 1 }
     }
     if command == "--help" || command == "-h" {
-        return if output("tico-runner [--config runner.json] run|status|doctor|adopt|profile|flight|screen|worktree|git-credential\nFixtures: config|login|jobs|services|maintenance|storage-fixture|bench|catalog|provider-replay|fv-trace|lifecycle\nDevelopment fixtures only. Enrollment and installation disabled.") { 0 } else { 1 }
+        return if output("tico-runner [--config runner.json] run|status|doctor|adopt|profile|flight|screen|worktree|git-credential\nFixtures: accounts|isolation|config|login|jobs|services|maintenance|storage-fixture|bench|catalog|provider-replay|fv-trace|lifecycle\nDevelopment fixtures only. Enrollment and installation disabled.") { 0 } else { 1 }
     }
-    let lock = if command == "run" || command == "worktree" || command == "jobs" || command == "maintenance" { 1i32 } else { 0i32 }
+    let lock = if command == "run" || command == "isolation" || command == "worktree" || command == "jobs" || command == "maintenance" { 1i32 } else { 0i32 }
     if Local.guard(lock) != 1 {
         std.sys.Stdio.eprintln("Requires an exclusive synthetic fixture in a private temporary directory.")
         return 2
     }
+    if command == "accounts" { return if output(runner.accounts.run(input())) { 0 } else { 1 } }
+    if command == "isolation" { return if output(runner.isolation.run(input())) { 0 } else { 1 } }
     if command == "jobs" { return if output(jobs_script(input())) { 0 } else { 1 } }
     if command == "worktree" {
         let task = if arg(args, 3) == "--task" { arg(args, 4) } else { arg(args, 3) }
@@ -92,5 +94,5 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
             i += 1
         } else { args.push(a.clone()) }
     }
-    provide { Local, JobProcess, runner.storage.SQLite } { dispatch(args) }
+    provide { Local, JobProcess, runner.isolation.Probe, runner.storage.SQLite } { dispatch(args) }
 }

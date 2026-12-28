@@ -18,7 +18,7 @@ def exercise(harness):
             if path == "runners/assignments":
                 return 200, [{"bot": "fixture", "runner_id": "test", "config": {"harness": harness}}]
             if path == "jobs/claim":
-                if "fixture" in data["busy_bots"]:
+                if "fixture" in data["busy_bots"] or any(lane.startswith("fixture|") for lane in data.get("busy_lanes", [])):
                     return 200, {"attempt": None}
                 status, payload = original(path, data, key)
                 if payload["attempt"]:
@@ -62,7 +62,7 @@ def context_turns():
             if path == "runners/assignments":
                 return 200, [{"bot": "fixture", "runner_id": "test", "config": {"harness": "codex"}}]
             if path == "jobs/claim":
-                if "fixture" in data["busy_bots"]:
+                if "fixture" in data["busy_bots"] or any(lane.startswith("fixture|") for lane in data.get("busy_lanes", [])):
                     return 200, {"attempt": None}
                 status, payload = original(path, data, key)
                 attempt = payload["attempt"]

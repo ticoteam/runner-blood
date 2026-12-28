@@ -1,0 +1,174 @@
+namespace runner.isolation
+
+pub extern service Probe {
+    fn slot(id: u64, clean: i32) -> i32 = "dev_isolation_slot"
+    fn limits() -> i32 = "dev_isolation_limits"
+    fn cleanup() -> i32 = "dev_isolation_cleanup"
+}
+
+@derive(std.Json)
+priv struct Input {
+    op: str
+    platform: str = "linux"
+    cloud: bool = false
+    supervisor: u64 = 1000
+    uid: u64 = 0
+    gid: u64 = 0
+    ids: str = ""
+    attempt: str = ""
+    processes: Vec<Member> = []
+    keep: Vec<u64> = []
+    keep_trees: Vec<u64> = []
+    groups: Vec<u64> = []
+    ram: u64 = 0
+    cores: u64 = 0
+    pid: u64 = 0
+    memory: str = ""
+    cpu: str = ""
+    stem: str = ""
+    job: bool = false
+    cgroup: str = ""
+    max_memory: str = ""
+    max_swap: str = ""
+    max_pids: str = ""
+    events: str = ""
+    runtime: str = ""
+    flags: str = ""
+    restart_code: str = ""
+    idle_secs: str = ""
+    now: u64 = 0
+    activity: str = "idle"
+}
+
+priv struct World {
+    first: u64 = 0
+    last: u64 = 0
+    holders: Map<u64, str> = []
+    quarantine: Set<u64> = []
+    timing: bool = false
+    since: u64 = 0
+}
+
+priv fn error(code: str) -> str {
+    "{\"error\":\"$code\"}"
+}
+
+priv fn pool(mut w: World, e: Input) -> str needs { Probe } {
+    if w.first > 0 { return error("already_started") }
+    let parts = e.ids.split("-")
+    if parts.len() != 2 || e.platform != "linux" { return error("unavailable") }
+    let low = decimal(parts[0], 0)
+    let high = decimal(parts[1], 0)
+    if low < 10100 || high > 10163 || low > high || (e.supervisor >= low && e.supervisor <= high) {
+        return error("invalid_pool")
+    }
+    w.first = low
+    w.last = high
+    let count: u64 = 0
+    for id in low..(high + 1) {
+        if Probe.slot(id, 1) == 1 {
+            count += 1
+        } else {
+            let _ = w.quarantine.insert(id)
+        }
+    }
+    "{\"available\":$count}"
+}
+
+priv fn lease(mut w: World, e: Input) -> str needs { Probe } {
+    if w.first == 0 || e.attempt.is_empty() { return error("missing_pool_or_owner") }
+    if e.op == "release" {
+        let id = e.uid
+        if w.holders.lookup(id) != .Some(e.attempt.clone()) { return error("stale_lease") }
+        for p in e.processes {
+            if p.uid == id && !p.zombie { return error("in_use") }
+        }
+        let _ = w.holders.remove(id)
+        if Probe.slot(id, 1) != 1 {
+            let _ = w.quarantine.insert(id)
+            return error("cleanup_failed")
+        }
+        return "{\"released\":$id}"
+    }
+    for id in w.first..(w.last + 1) {
+        if w.holders.lookup(id) == .Some(e.attempt.clone()) { return "{\"uid\":$id}" }
+    }
+    for id in w.first..(w.last + 1) {
+        if w.quarantine.contains(id) || w.holders.contains(id) { continue }
+        if Probe.slot(id, 0) != 1 {
+            let _ = w.quarantine.insert(id)
+            continue
+        }
+        w.holders.insert(id, e.attempt.clone())
+        return "{\"uid\":$id}"
+    }
+    error("exhausted")
+}
+
+priv fn systemd_fixture() -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat("systemd-fixture") catch { _ => return false }
+    info.kind == .Dir
+}
+
+priv fn sandbox(mut w: World, e: Input) -> str needs { std.sys.Fs } {
+    let after = decimal(e.idle_secs, 0)
+    if e.activity == "busy" || after == 0 {
+        w.timing = false
+    } else if !w.timing {
+        w.since = e.now
+        w.timing = true
+    }
+    let due = w.timing && e.activity == "idle" && e.now >= w.since && e.now - w.since >= after
+    let code = decimal(e.restart_code, 0)
+    if code > 125 || due { code = 0 }
+    let booted = e.platform == "linux" && systemd_fixture()
+    let flags = e.flags.clone()
+    if fold(e.runtime.trim()) == "gvisor" {
+        let tokens = flags.replace("\t", " ").replace("\n", " ").replace("\r", " ").split(" ")
+        if !tokens.contains("--no-sandbox") {
+            if !flags.is_empty() { flags.push(" ") }
+            flags.push("--no-sandbox")
+        }
+    }
+    let value = std.json.encode(flags)
+    "{\"due\":$due,\"code\":$code,\"systemd\":$booted,\"flags\":$value}"
+}
+
+priv fn step(mut w: World, e: Input) -> str needs { std.sys.Fs, Probe } {
+    if e.op == "identity" {
+        if e.uid == 0 || e.uid == e.supervisor || e.uid > 4294967295 || e.gid > 4294967295 {
+            return "{\"enabled\":false}"
+        }
+        let uid = e.uid
+        let gid = if e.gid == 0 { uid } else { e.gid }
+        return "{\"enabled\":true,\"uid\":$uid,\"gid\":$gid}"
+    }
+    if e.op == "pool" { return pool(mut w, e) }
+    if e.op == "take" || e.op == "release" { return lease(mut w, e) }
+    if e.op == "sweep" { return sweep(e) }
+    if e.op == "limits" { return limits(e) }
+    if e.op == "sandbox" { return sandbox(mut w, e) }
+    if e.op == "probe" {
+        let limited = Probe.limits() == 1
+        let cleaned = Probe.cleanup() == 1
+        return "{\"limits\":$limited,\"cleanup\":$cleaned}"
+    }
+    error("unknown_operation")
+}
+
+pub fn run(input: str) -> str needs { std.sys.Fs, Probe } {
+    let world = World {}
+    let out = ""
+    for line in input.lines() {
+        if line.trim().is_empty() { continue }
+        let e = std.json.decode<Input>(line) catch {
+            _ => {
+                out.push("{\"error\":\"invalid_command\"}\n")
+                continue
+            }
+        }
+        out.push(step(mut world, e))
+        out.push("\n")
+    }
+    out
+}

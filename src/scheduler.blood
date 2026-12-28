@@ -21,20 +21,30 @@ priv fn inputs(db: runner.storage.Db, port: u64, mut t: Turn)
         let mid = string(message, "id")
         if !identifier(mid) { continue }
         let phase = db.input_phase(id, mid, .None)? ?? ""
-        if phase == "acked" { continue }
+        if phase == "acked" || phase == "refused" { continue }
         if phase != "accepted" {
-            let batch = runner.providers.steer(mut t.provider, string(message, "body"))
+            let batch = runner.providers.steer_input(mut t.provider, mid, string(message, "body"))
             if !batch.accepted { continue }
             apply_batch(db, mut t, batch)?
             if !t.outcome.is_empty() { break }
-            let _ = db.input_phase(id, mid, .Some("accepted"))?
-        }
-        let ack = request(port, "attempts/$id/inputs/$mid/ack", "{}", "input-ack:$id:$mid")
-        if success(ack) { let _ = db.input_phase(id, mid, .Some("acked"))? }
+        } else { t.need_ack = true }
     }
 }
 
-priv fn advance(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, mut load: runner.pace.Load, mut scratch: std.bytes.Bytes) -> bool
+priv fn acknowledge(db: runner.storage.Db, port: u64, id: str) -> bool
+    needs { Local, runner.storage.SQLite } fails { runner.storage.Error } {
+    let done = true
+    for mid in db.pending_acks(id)? {
+        if !identifier(mid) { fail runner.storage.Error.Invalid }
+        let ack = request(port, "attempts/$id/inputs/$mid/ack", "{}", "input-ack:$id:$mid")
+        if success(ack) { let _ = db.input_phase(id, mid, .Some("acked"))? }
+        else if retryable(ack) { done = false }
+        else { let _ = db.input_phase(id, mid, .Some("refused"))? }
+    }
+    done
+}
+
+priv fn advance(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, can_start: bool, closing: bool, mut load: runner.pace.Load, mut scratch: std.bytes.Bytes) -> bool
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     let at = now_us()
     let now = at / 1000
@@ -48,19 +58,32 @@ priv fn advance(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, m
             t.done = true
             return true
         }
-        if t.lease.stopped && t.interrupt_ms == 0 {
+        if !t.admitted {
+            if (closing || t.lease.stopped) && !t.uncertain_start {
+                t.outcome = "interrupted"
+                t.text = "Turn returned before start"
+            } else if (can_start || t.uncertain_start) && now >= t.start_at {
+                admit(db, port, mut pool, mut t, now)?
+                return true
+            } else { return false }
+        }
+        if t.admitted && t.lease.stopped && t.interrupt_ms == 0 {
             t.interrupt_ms = now
             let stop = runner.providers.interrupt(mut t.provider)
             apply_batch(db, mut t, stop)?
         }
         if t.interrupt_ms != 0 && now >= t.interrupt_ms + 10000 { t.outcome = "interrupted" }
-        if !t.lease.stopped && now >= t.poll_ms {
+        if t.admitted && !t.lease.stopped && now >= t.poll_ms {
             t.poll_ms = now + 1000
             inputs(db, port, mut t)?
         }
         let timer = runner.providers.tick(mut t.provider, now)
         apply_batch(db, mut t, timer)?
         if t.queue.pending.len() < 1000 { worked = pump(db, mut t, mut scratch)? }
+    }
+    if t.need_ack && now >= t.ack_at {
+        t.need_ack = !acknowledge(db, port, t.id)?
+        t.ack_at = now + 1000
     }
     if !t.outcome.is_empty() && t.completion.is_empty() {
         if retry_provider(db, mut pool, mut t, now)? { return true }
@@ -81,7 +104,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, m
     }
     if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
     if t.done { return true }
-    if !t.completion.is_empty() && t.queue.pending.is_empty() && at >= t.retry {
+    if !t.need_ack && !t.completion.is_empty() && t.queue.pending.is_empty() && at >= t.retry {
         t.done = deliver(db, port, t.id, t.completion)?
         t.retry = at + 1000000
         worked = true
@@ -118,8 +141,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let claim_at: u64 = 0
     let beat_at: u64 = 0
     let stop_at: u64 = 0
-    let key = ""
-    let body = ""
+    let negotiation = Negotiation {}
     let idle_since = now_us()
     let idle_ms = std.num.min<u64>(number(config, "idle_exit_ms", 0), 86400000)
     let idle_claims: u64 = 0
@@ -147,8 +169,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             job_poll_at = at + 250000
         }
         if !active.is_empty() || !jobs.active.is_empty() { idle_since = at }
-        if idle_ms > 0 && at >= idle_since + idle_ms * 1000 && active.is_empty() { return 0 }
-        if stop_at != 0 && active.is_empty() && !jobs_hold_restart(jobs) { return 0 }
+        if idle_ms > 0 && at >= idle_since + idle_ms * 1000 && active.is_empty() && !outstanding(negotiation, at) { return 0 }
+        if stop_at != 0 && active.is_empty() && !jobs_hold_restart(jobs) && !outstanding(negotiation, at) { return 0 }
         if stop_at != 0 && at >= stop_at {
             for t in mut active { runner.lifecycle.interrupt(mut t.lease, "Runner stopping") }
             if at >= stop_at + 12000000 { return 1 }
@@ -159,8 +181,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let _ = try maintenance_tick(db, port, config, "all")
                 let running = jobs_running(jobs)
                 let ready = runner.catalog.readiness(assignments.body).encode()
-                let beat = "{\"version\":\"0.5.4\",\"platform\":\"linux\",\"capacity\":$capacity,\"readiness\":$ready,\"compute_running\":$running}"
-                let reply = request(port, "runners/heartbeat", beat, "")
+                let reply = heartbeat(mut negotiation, port, capacity, ready, running, at)
                 if success(reply) {
                     limit = runner.commands.turn_limit(field(reply.body, "turns_at_once").as_u64(), capacity)
                     jobs_tick(mut jobs, port, reply.body, at / 1000, flag(reply.body, "restart"))
@@ -178,15 +199,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             beat_at = at + (if mutating { 1000000 } else if feed.live { 60000000 } else { 10000000 })
         }
         let worked = false
-        if stop_at == 0 && !mutating && active.len() < limit && at >= claim_at {
-            if key.is_empty() {
-                let bots: Vec<str> = []
-                for t in active { bots.push(t.bot.clone()) }
-                body = "{\"busy_bots\":${std.json.encode(bots)},\"next_run\":true}"
-                key = "claim:$at"
-            }
-            let reply = request(port, "jobs/claim", body, key)
-            if !retryable(reply) { key = "" }
+        let max_claims = if negotiation.managed { limit * 2 } else { limit }
+        let retry = outstanding(negotiation, at)
+        if (retry || (stop_at == 0 && !mutating && active.len() < max_claims)) && at >= claim_at {
+            let reply = claim_next(mut negotiation, port, active, at)
             let attempt = field(reply.body, "attempt")
             idle_claims = std.num.min<u64>(idle_claims + 1, 3)
             claim_at = at + (if feed.live && success(reply) { 300000000 } else if idle_claims == 1 { 500000 } else if idle_claims == 2 { 1000000 } else { 2000000 })
@@ -194,18 +210,22 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let id = string(attempt, "id")
                 let duplicate = false
                 for t in active { if t.id == id { duplicate = true } }
-                if !duplicate {
+                if !duplicate && !db.seen(id)? {
                     idle_claims = 0
-                    active.push(launch(db, port, mut pool, attempt)?)
+                    active.push(claim_turn(db, attempt, negotiation.replay)?)
                     claim_at = 0
                     worked = true
                 }
             }
         }
+        let running: u64 = 0
+        for t in active { if t.admitted && t.outcome.is_empty() { running += 1 } }
         load.turns = active.len()
         let i: u64 = 0
         while i < active.len() {
-            if advance(db, port, mut pool, mut active[i], mut load, mut scratch)? { worked = true }
+            let waiting = !active[i].admitted
+            if advance(db, port, mut pool, mut active[i], running < limit, stop_at != 0, mut load, mut scratch)? { worked = true }
+            if waiting && active[i].admitted { running += 1 }
             if active[i].done {
                 let _ = active.try_remove(i)
                 claim_at = 0

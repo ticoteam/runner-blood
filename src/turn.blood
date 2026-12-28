@@ -25,6 +25,13 @@ priv struct Turn {
     batch_end: i64 = 0
     poll_ms: u64 = 0
     interrupt_ms: u64 = 0
+    need_ack: bool = false
+    ack_at: u64 = 0
+    admitted: bool = false
+    start_at: u64 = 0
+    reserved_until: u64 = 0
+    wait_count: u64 = 0
+    uncertain_start: bool = false
     done: bool = false
 }
 
@@ -112,6 +119,10 @@ priv fn apply_batch(db: runner.storage.Db, mut t: Turn, batch: runner.providers.
         if batch.close { Local.signal_child(c, 0) }
         if batch.terminate { Local.signal_child(c, 1) }
     }
+    for mid in batch.accepted_inputs {
+        let _ = db.input_phase(t.id, mid, .Some("accepted"))?
+        t.need_ack = true
+    }
     record_events(db, mut t, batch.events, now_us())?
 }
 
@@ -149,7 +160,7 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
     true
 }
 
-priv fn launch(db: runner.storage.Db, port: u64, mut pool: Pool, attempt: std.json.Value) -> Turn
+priv fn claim_turn(db: runner.storage.Db, attempt: std.json.Value, replayed: bool) -> Turn
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     let id = string(attempt, "id")
     let bot = string(attempt, "bot")
@@ -168,20 +179,50 @@ priv fn launch(db: runner.storage.Db, port: u64, mut pool: Pool, attempt: std.js
         model: string(cfg, "model"), effort: string(cfg, "effort"), now_ms: stamp,
     }
     let t = Turn { attempt: attempt.clone(), id: id.clone(), bot, conversation: conv, provider, lease: runner.lifecycle.lease(stamp, duration), poll_ms: stamp + 250 }
-    if runner.lifecycle.tick(mut t.lease, stamp) == "lost" {
-        t.outcome = "interrupted"
-        return t
-    }
-    if !(field(attempt, "start_reservation_seconds") is .Null) {
+    if flag(attempt, "start_reserved") && !replayed { t.reserved_until = stamp + 30000 }
+    t
+}
+
+// Waits release the scheduler. Other leases, uploads and child pipes keep moving.
+priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, stamp: u64)
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let id = t.id.clone()
+    let thread = t.provider.thread_id.clone()
+    let runtime = t.provider.harness.clone()
+    if !t.uncertain_start && stamp >= t.reserved_until && !(field(t.attempt, "start_reservation_seconds") is .Null) {
         let answer = request(port, "attempts/$id/start-place", "{}", "")
-        if !success(answer) || !flag(answer.body, "reserved") || flag(answer.body, "stop") {
-            t.outcome = "interrupted"
-            return t
+        if retryable(answer) || (success(answer) && !flag(answer.body, "stop") && !flag(answer.body, "reserved")) {
+            t.start_at = stamp + 1000
+            return
         }
+        if !success(answer) || flag(answer.body, "stop") {
+            t.outcome = "interrupted"
+            t.text = "Start place refused"
+            return
+        }
+        t.reserved_until = stamp + 30000
     }
+    if now_us() / 1000 >= t.lease.deadline_ms { return }
+    let key = if t.wait_count == 0 { "started:$id" } else { "started:$id:${t.wait_count}" }
     let body = "{\"thread_id\":${std.json.encode(thread)}}"
-    let started = request(port, "attempts/$id/started", body, "started:$id")
-    if !success(started) { t.outcome = "interrupted"; return t }
+    let started = request(port, "attempts/$id/started", body, key)
+    t.uncertain_start = retryable(started)
+    if t.uncertain_start { t.start_at = stamp + 1000; return }
+    if string(started.body, "code") == "start_wait" && t.wait_count < 4 {
+        let waits: Vec<u64> = [1000, 2000, 4000, 8000]
+        t.start_at = stamp + waits[t.wait_count]
+        t.wait_count += 1
+        t.reserved_until = 0
+        return
+    }
+    if !success(started) || flag(started.body, "stop") {
+        t.text = "Start refused"
+        t.outcome = "interrupted"
+        return
+    }
+    t.admitted = true
+    t.poll_ms = stamp + 250
+    if now_us() / 1000 >= t.lease.deadline_ms { return }
     db.phase(id, "running")?
     let arguments = runtime.clone()
     for a in runner.providers.arguments(t.provider) {
@@ -191,10 +232,9 @@ priv fn launch(db: runner.storage.Db, port: u64, mut pool: Pool, attempt: std.js
     }
     if !identifier(runtime) { fail runner.storage.Error.Invalid }
     borrow_child(mut pool, mut t, arguments, stamp)
-    if t.child is .None { t.outcome = "failed"; t.text = "Fake provider unavailable"; return t }
+    if t.child is .None { t.outcome = "failed"; t.text = "Fake provider unavailable"; return }
     errdefer close_child(mut t)
-    let prompt = runner.catalog.prepare(db, attempt, thread, !t.provider.session_id.is_empty())?
+    let prompt = runner.catalog.prepare(db, t.attempt, thread, !t.provider.session_id.is_empty())?
     let batch = start_attempt(db, mut t, prompt)?
     apply_batch(db, mut t, batch)?
-    t
 }

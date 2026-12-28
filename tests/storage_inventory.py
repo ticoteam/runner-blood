@@ -10,6 +10,8 @@ import subprocess
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
+    "isolation": "tests/isolation.py",
+    "accounts": "tests/accounts.py",
     "unit": "src/storage/storage_tests.blood and src/pace/queue_tests.blood",
     "storage": "tests/storage.py",
     "lifecycle": "tests/lifecycle.py",

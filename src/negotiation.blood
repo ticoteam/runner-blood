@@ -1,0 +1,107 @@
+namespace runner
+
+priv struct Negotiation {
+    held: Map<str, u64> = []
+    managed: bool = false
+    unanswered: str = ""
+    body: str = ""
+    sent_at: u64 = 0
+    replay: bool = false
+}
+
+priv fn offers(n: Negotiation, name: str, at: u64) -> bool {
+    (n.held.get(name) ?? 0) <= at
+}
+
+priv fn claims(active: Vec<Turn>, lanes: bool, managed: bool) -> str {
+    let checked: Vec<str> = []
+    for t in active {
+        let name = if lanes { "${t.bot}|${turn_lane(t.attempt)}" } else { t.bot.clone() }
+        if !checked.contains(name) { checked.push(move name) }
+    }
+    checked.sort()
+    let busy = std.json.encode(checked)
+    if !lanes { return "{\"next_run\":true,\"busy_bots\":$busy}" }
+    let places = if managed { ",\"start_places\":true" } else { "" }
+    "{\"next_run\":true,\"busy_bots\":[],\"busy_lanes\":$busy$places}"
+}
+
+priv fn outstanding(n: Negotiation, at: u64) -> bool {
+    !n.unanswered.is_empty() && at < n.sent_at + 60000000
+}
+
+priv fn claim_next(mut n: Negotiation, port: u64, active: Vec<Turn>, at: u64) -> Reply needs { Local } {
+    n.replay = outstanding(n, at)
+    if !n.replay {
+        n.body = claims(active, offers(n, "busy_lanes", at), n.managed)
+        n.sent_at = at
+        n.unanswered = "claim:$at"
+    }
+    let answer = request(port, "jobs/claim", n.body, n.unanswered)
+    if answer.status == 422 && n.body.contains("\"busy_lanes\"") {
+        if string(answer.body, "detail").contains("start_places") { n.managed = false }
+        else { n.held.insert("busy_lanes", at + 600000000) }
+        n.replay = false
+        n.body = claims(active, false, false)
+        n.unanswered = "claim:$at:legacy"
+        n.sent_at = at
+        answer = request(port, "jobs/claim", n.body, n.unanswered)
+    }
+    if !retryable(answer) { n.unanswered = "" }
+    answer
+}
+
+priv fn negotiate(mut n: Negotiation, detail: str, sent: Vec<str>, at: u64, capacity: u64) -> bool {
+    let changed = false
+    let until = at + 600000000
+    for part in detail.split("; ") {
+        let name = part.split(":")[0].replace("body.", "").replace("[", ".").replace("]", "")
+        if name == "capacity" && capacity > 32 && offers(n, "capacity", at) {
+            n.held.insert("capacity", until)
+            changed = true
+        }
+        if name == "compute_running" && offers(n, name, at) {
+            n.held.insert(name.clone(), until)
+            changed = true
+        }
+        if !name.starts_with("capabilities.") { continue }
+        let index = std.num.parse_u64(name[13..]) ?? sent.len()
+        if index < sent.len() {
+            n.held.insert(sent[index].clone(), until)
+            changed = true
+        }
+    }
+    if !changed && !sent.is_empty() && detail.starts_with("capabilities:") {
+        n.held.insert(sent[sent.len()-1].clone(), until)
+        changed = true
+    }
+    changed
+}
+
+priv fn heartbeat(mut n: Negotiation, port: u64, capacity: u64, ready: str, running: str, at: u64) -> Reply needs { Local } {
+    let answer = Reply {}
+    for _ in 0..20 {
+        let sent: Vec<str> = []
+        for name in ["fresh_session_v1", "threads_v1", "turns_at_once_v1", "task_goals_v1", "session_roots_v1", "task_lanes_v2"] {
+            if offers(n, name, at) { sent.push(name.clone()) }
+        }
+        let size = if offers(n, "capacity", at) { capacity } else { std.num.min<u64>(32, capacity) }
+        let jobs = if offers(n, "compute_running", at) { ",\"compute_running\":$running" } else { "" }
+        let beat = "{\"version\":\"0.5.4\",\"platform\":\"linux\",\"capacity\":$size,\"readiness\":$ready,\"capabilities\":${std.json.encode(sent)}$jobs}"
+        answer = request(port, "runners/heartbeat", beat, "")
+        if success(answer) { n.managed = flag(answer.body, "start_places"); break }
+        if answer.status != 422 || !negotiate(mut n, string(answer.body, "detail"), sent, at, capacity) { break }
+    }
+    answer
+}
+
+test "capability holds use the positions of the original request and expire" {
+    let n = Negotiation {}
+    let sent: Vec<str> = ["one", "two", "three"]
+    assert negotiate(mut n, "body.capabilities[0]: extra; capabilities.2: extra", sent, 10, 32)
+    assert !offers(n, "one", 11) && offers(n, "two", 11) && !offers(n, "three", 11)
+    assert offers(n, "one", 600000010)
+    assert !negotiate(mut n, "ready.capabilities.1: extra", sent, 19, 32)
+    assert !negotiate(mut n, "capacity: old", sent, 19, 32)
+    assert negotiate(mut n, "capacity: old", sent, 19, 64)
+}

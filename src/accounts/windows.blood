@@ -1,0 +1,192 @@
+namespace runner.accounts
+
+priv fn get(value: std.json.Value, key: str) -> std.json.Value { value.get(key) ?? .Null }
+priv fn text(value: std.json.Value, key: str) -> str { get(value, key).as_str() ?? "" }
+priv fn yes(value: std.json.Value, key: str) -> bool { get(value, key).as_bool() ?? false }
+priv fn count(value: std.json.Value, key: str) -> u64 { get(value, key).as_u64() ?? 0 }
+priv fn decode(raw: str) -> std.json.Value { std.json.Value.parse(raw) ?? .Null }
+
+priv fn stamp(seconds: u64) -> std.json.Value {
+    if seconds == 0 || seconds > 9_000_000_000 { return .Null }
+    let value = std.time.Timestamp { ns: seconds.to_i64() * 1_000_000_000 }
+    .Str(std.time.format_rfc3339(value).replace("Z", "+00:00"))
+}
+
+priv fn epoch(value: std.json.Value) -> u64 {
+    if value is .Str(raw) {
+        let ts = std.time.parse_rfc3339(raw) catch { _ => return 0 }
+        if ts.ns <= 0 { return 0 }
+        return ts.ns.to_u64() / 1_000_000_000
+    }
+    let seconds = value.as_f64() ?? 0.0
+    if seconds <= 0.0 || seconds > 9_000_000_000.0 { return 0 }
+    seconds.to_u64()
+}
+
+priv fn safe_label(name: str) -> bool {
+    if name.is_empty() || name.len() > 31 { return false }
+    let data: [u8] = name
+    let lower = std.bytes.Bytes.new()
+    for c in data {
+        if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || c == '_' || c == '-' || c == '.' || c == ' ' || c == '+' {
+            lower.push_byte(c)
+        } else if c >= 'A' && c <= 'Z' {
+            lower.push_byte(c + 32)
+        } else { return false }
+    }
+    let folded = lower.to_str() ?? ""
+    for prefix in ["ghp_", "sk-", "sk_", "gho_", "ghs_", "ghu_", "github_pat_", "xoxa-", "xoxb-", "xoxp-", "bearer ", "eyj"] {
+        if folded.contains(prefix) { return false }
+    }
+    true
+}
+
+priv struct Window {
+    used: std.json.Value = .Null
+    reset: u64 = 0
+    reported: u64 = 0
+    status: str = ""
+    origin: str = ""
+    subscription: str = ""
+    attempt: str = ""
+}
+
+priv struct Windows {
+    weekly: Option<Window> = .None
+    five: Option<Window> = .None
+    model: Option<Window> = .None
+}
+
+priv fn report_window(window: Window, flags: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("used_percent", window.used)
+    out.push("resets_at", stamp(window.reset))
+    out.push("reported_at", stamp(window.reported))
+    out.push("status", if window.status.is_empty() { .Null } else { .Str(window.status.clone()) })
+    if yes(flags, "sources") {
+        out.push("origin", if window.origin.is_empty() { .Null } else { .Str(window.origin.clone()) })
+        out.push("subscription_id", if window.subscription.is_empty() { .Null } else { .Str(window.subscription.clone()) })
+        if yes(flags, "attempts") && !window.attempt.is_empty() { out.push("attempt_id", .Str(window.attempt.clone())) }
+    }
+    out.finish()
+}
+
+priv fn latest_reset(readings: Windows, now: u64) -> u64 {
+    let reset: u64 = 0
+    for slot in [readings.weekly.clone(), readings.five.clone()] {
+        if slot is .Some(w) {
+            let spent = w.status == "rejected" || (w.used.as_f64() ?? 0.0) >= 100.0
+            if spent && w.reset > now && w.reset - now <= 691200 { reset = std.num.max<u64>(reset, w.reset) }
+        }
+    }
+    reset
+}
+
+priv fn reading(value: std.json.Value, reset: u64, now: u64) -> Option<Window> {
+    let p = value.as_f64() ?? -1.0
+    if !value.is_null() && (p < 0.0 || p > 100.0) { return .None }
+    .Some(Window { used: value.clone(), reset, reported: now })
+}
+
+priv fn remember(mut windows: Windows, event: std.json.Value, now: u64) -> bool {
+    let date = get(event, "resets_at")
+    let reset = epoch(date)
+    if !date.is_null() && reset == 0 { return false }
+    let .Some(raw) = reading(get(event, "used_percent"), reset, now) else { return false }
+    let w = raw.clone()
+    let status = text(event, "status")
+    if status == "allowed" || status == "allowed_warning" || status == "rejected" { w.status = status.clone() }
+    let origin = text(event, "origin")
+    if origin == "login" { w.origin = "login" }
+    let subscription = text(event, "subscription_id")
+    if origin == "subscription" && safe_label(subscription) {
+        w.origin = "subscription"
+        w.subscription = subscription.clone()
+        let attempt = text(event, "attempt_id")
+        if safe_label(attempt) { w.attempt = attempt.clone() }
+    }
+    let minutes = count(event, "window_minutes")
+    if minutes == 10080 { windows.weekly = .Some(w.clone()); return true }
+    if minutes == 300 { windows.five = .Some(w.clone()); return true }
+    if minutes == 0 && text(event, "scope") == "model" { windows.model = .Some(w.clone()); return true }
+    false
+}
+
+priv fn codex(mut windows: Windows, reply: std.json.Value, now: u64) -> str {
+    let grouped = get(reply, "rateLimitsByLimitId")
+    let bucket = if grouped.is_object() { get(grouped, "codex") } else { get(reply, "rateLimits") }
+    if !bucket.is_object() || (!get(bucket, "limitId").is_null() && text(bucket, "limitId") != "codex") { return "unavailable" }
+    let week: Option<Window> = .None
+    let five: Option<Window> = .None
+    let matched: u64 = 0
+    for key in ["primary", "secondary"] {
+        let row = get(bucket, key)
+        let period = count(row, "windowDurationMins")
+        if period == 10080 { matched += 1 }
+        let reset = epoch(get(row, "resetsAt"))
+        let used = get(row, "usedPercent")
+        if !used.is_number() || reset == 0 { continue }
+        let .Some(value) = reading(used, reset, now) else { continue }
+        let w = value.clone()
+        if (used.as_f64() ?? 0.0) >= 100.0 { w.status = "rejected" }
+        if period == 10080 && reset > now && reset - now <= 691200 { week = .Some(w.clone()) }
+        if period == 300 { five = .Some(w.clone()) }
+    }
+    if matched != 1 { return "unavailable" }
+    if week.is_none() { return "failed" }
+    windows.weekly = week
+    if five.is_some() { windows.five = five }
+    "succeeded"
+}
+
+priv fn claude(mut windows: Windows, events: std.json.Value, now: u64) -> str {
+    let .List(items) = events else { return "failed" }
+    let result = "failed"
+    for i in 0..items.len() {
+        if text(items[i], "type") != "rate_limit_event" { continue }
+        let info = get(items[i], "rate_limit_info")
+        let unified = get(info, "unifiedWindows")
+        for period in ["five_hour", "seven_day"] {
+            let value = if text(info, "rateLimitType") == period && get(unified, period).is_null() { info.clone() } else { get(unified, period) }
+            let used = get(value, "utilization").as_f64() ?? -1.0
+            let reset = epoch(get(value, "resetsAt"))
+            if used < 0.0 || used > 1.0 || reset == 0 { continue }
+            let w = reading(std.json.Value.from_f64(used * 100.0), reset, now)
+            if period == "seven_day" { windows.weekly = w.clone(); result = "succeeded" }
+            else { windows.five = w.clone() }
+        }
+    }
+    result
+}
+
+priv fn more_used(old: Option<Window>, n: u64) -> bool {
+    let .Some(w) = old else { return true }
+    n > (w.used.as_u64() ?? 0)
+}
+
+priv fn agy(mut windows: Windows, reply: std.json.Value, now: u64) -> str {
+    let command = get(reply, "command")
+    if text(reply, "status") != "SUCCESS" || text(command, "name") != "usage" { return "failed" }
+    let .List(groups) = get(get(command, "data"), "groups") else { return "failed" }
+    let recent = Windows {}
+    for i in 0..groups.len() {
+        let name = text(groups[i], "name").trim()
+        let .List(buckets) = get(groups[i], "buckets") else { continue }
+        for j in 0..buckets.len() {
+            let bucket = buckets[j]
+            if yes(bucket, "disabled") { continue }
+            if !name.starts_with("Gemini") && !name.starts_with("gemini") && !text(bucket, "id").starts_with("gemini-") { continue }
+            let left = get(bucket, "remaining_fraction").as_f64() ?? -1.0
+            if left < 0.0 || left > 1.0 { continue }
+            let used = ((1.0 - left) * 100.0 + 0.5).to_u64()
+            let w = reading(std.json.Value.from_u64(used), epoch(get(bucket, "reset_time")), now)
+            let period = text(bucket, "window")
+            if period == "5h" && more_used(recent.five, used) { recent.five = w.clone() }
+            if period == "weekly" && more_used(recent.weekly, used) { recent.weekly = w.clone() }
+        }
+    }
+    if recent.weekly.is_none() && recent.five.is_none() { return "unavailable" }
+    if recent.weekly.is_some() { windows.weekly = recent.weekly.clone() }
+    if recent.five.is_some() { windows.five = recent.five.clone() }
+    "succeeded"
+}

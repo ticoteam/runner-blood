@@ -1,0 +1,137 @@
+namespace runner.accounts
+
+priv struct Identity {
+    email: str = ""
+    kind: str = ""
+    org: str = ""
+    plan: str = ""
+}
+
+priv struct Login {
+    signed_in: bool = false
+    identity: Identity = Identity {}
+    windows: Windows = Windows {}
+    generation: u64 = 0
+    checked: u64 = 0
+    reading: bool = false
+    rejected_until: u64 = 0
+    last_refresh: u64 = 0
+}
+
+priv fn limited(value: str) -> str {
+    if safe_label(value) { value.clone() } else { "" }
+}
+
+priv fn identity(runtime: str, reply: std.json.Value) -> Identity {
+    let result = Identity {}
+    let profile = if runtime == "codex" { get(reply, "account") } else { reply.clone() }
+    if runtime == "codex" {
+        let kind = text(profile, "type")
+        if kind == "apiKey" { return Identity { kind: "api_key" } }
+        if kind != "chatgpt" { return result }
+        result.kind = "subscription"
+        result.plan = limited(text(profile, "planType"))
+    } else {
+        if !yes(profile, "loggedIn") { return result }
+        if text(profile, "authMethod") == "api_key" { return Identity { kind: "api_key" } }
+        result.plan = limited(text(profile, "subscriptionType"))
+        result.org = limited(text(profile, "orgName"))
+    }
+    let address = text(profile, "email").split("@")
+    if address.len() == 2 && address[1] == "example.invalid" && safe_label(address[0]) {
+        result.email = text(profile, "email")
+    }
+    result
+}
+
+priv fn show_account(info: Identity) -> std.json.Value {
+    if info.email.is_empty() && info.kind.is_empty() && info.org.is_empty() && info.plan.is_empty() { return .Null }
+    let out = std.json.object()
+    if !info.email.is_empty() { out.push("email", .Str(info.email.clone())) }
+    if !info.kind.is_empty() { out.push("kind", .Str(info.kind.clone())) }
+    if !info.org.is_empty() { out.push("org", .Str(info.org.clone())) }
+    if !info.plan.is_empty() { out.push("plan", .Str(info.plan.clone())) }
+    out.finish()
+}
+
+priv fn report(login: Login, flags: std.json.Value, now: u64, state: str, refused: bool) -> std.json.Value {
+    let out = std.json.object()
+    out.push("state", .Str(state.clone()))
+    out.push("generation", std.json.Value.from_u64(login.generation))
+    out.push("signed_in", .Bool(login.signed_in))
+    out.push("rejected", .Bool(refused || login.rejected_until > now))
+    out.push("checked_at", stamp(login.checked))
+    out.push("account", show_account(login.identity))
+    if login.windows.weekly is .Some(w) { out.push("weekly", report_window(w, flags)) }
+    if login.windows.five is .Some(w) { out.push("five_hour", report_window(w, flags)) }
+    if yes(flags, "models") {
+        if login.windows.model is .Some(w) { out.push("model", report_window(w, flags)) }
+    }
+    out.push("limits_reset", stamp(latest_reset(login.windows, now)))
+    out.finish()
+}
+
+priv fn change(mut login: Login, runtime: str, event: std.json.Value, now: u64) -> str {
+    let op = text(event, "op")
+    let reply = get(event, "reply")
+    if op == "report" { return "ok" }
+    if !get(event, "generation").is_null() && get(event, "generation").as_u64() != .Some(login.generation) {
+        return "stale"
+    }
+    if op == "login" || op == "logout" {
+        login.generation += 1
+        login.reading = false
+        login.checked = 0
+        login.windows = Windows {}
+        login.last_refresh = 0
+        login.rejected_until = 0
+        login.signed_in = op == "login"
+        login.identity = if op == "login" { identity(runtime, reply) } else { Identity {} }
+        return "ok"
+    }
+    if op == "start_read" {
+        if login.reading { return "busy" }
+        if login.checked != 0 && now < login.checked + 600 { return "throttled" }
+        login.reading = true
+        return "started"
+    }
+    if op == "read" {
+        if !login.reading || get(event, "generation").is_null() { return "stale" }
+        login.reading = false
+        login.checked = now
+        if yes(event, "failed") || !reply.is_object() { return "failed" }
+        let info = identity(runtime, reply)
+        let signed = if runtime == "codex" { !info.kind.is_empty() } else { yes(reply, "loggedIn") }
+        if login.signed_in != signed || info.kind != login.identity.kind || info.email != login.identity.email {
+            login.generation += 1
+            login.windows = Windows {}
+            login.rejected_until = 0
+            login.last_refresh = 0
+        }
+        login.signed_in = signed
+        login.identity = info
+        return "ok"
+    }
+    if op == "reject" { login.rejected_until = now + 300; return "ok" }
+    if op == "plan" {
+        let plan = text(event, "plan")
+        if !safe_label(plan) { return "invalid" }
+        login.identity.plan = plan
+        return "ok"
+    }
+    if op == "usage" {
+        if !remember(mut login.windows, event, now) { return "invalid" }
+        return "ok"
+    }
+    if op == "refresh" {
+        if runtime == "codex" { return codex(mut login.windows, reply, now) }
+        if runtime == "claude" { return claude(mut login.windows, reply, now) }
+        if runtime == "agy" {
+            if login.last_refresh != 0 && now < login.last_refresh + 600 { return "throttled" }
+            login.last_refresh = now
+            return agy(mut login.windows, reply, now)
+        }
+        return "unavailable"
+    }
+    "invalid"
+}

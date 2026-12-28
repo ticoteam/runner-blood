@@ -28,15 +28,15 @@ priv fn claude_send(mut s: Session, mut b: Batch, text: str, follow: bool) {
     let zeros = std.text.repeat("0", 12 - std.num.min(seq.len(), 12))
     s.last_input = "00000000-0000-4000-8000-$zeros$seq"
     let priority = if follow { ",\"priority\":\"next\"" } else { "" }
-    b.frames.push("{\"type\":\"user\",\"uuid\":${q(s.last_input)},\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${q(text)}}]}$priority}")
     if follow {
         for call in s.state.calls {
-            if !call.done && !call.background && (call.name == "Agent" || call.name == "Task") {
+            if !call.done && !call.background && call.parent.is_empty() && (call.name == "Agent" || call.name == "Task") {
                 s.serial += 1
                 b.frames.push("{\"type\":\"control_request\",\"request_id\":\"${s.serial}\",\"request\":{\"subtype\":\"background_tasks\",\"tool_use_id\":${q(call.id)}}}")
             }
         }
     }
+    b.frames.push("{\"type\":\"user\",\"uuid\":${q(s.last_input)},\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${q(text)}}]}$priority}")
 }
 
 priv fn claude_start(mut s: Session, mut b: Batch) {

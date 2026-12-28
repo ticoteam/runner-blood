@@ -1,0 +1,57 @@
+namespace runner.providers
+
+// Queueing a write, receipt by the CLI, and consumption of a steer are distinct.
+pub struct Steering {
+    pub id: str
+    pub sequence: u64
+    pub client: str = ""
+}
+
+priv fn refuse_inputs(mut s: Session, mut b: Batch) {
+    for entry in s.state.inputs { b.refused_inputs.push(entry.id.clone()) }
+    s.state.inputs.clear()
+}
+
+priv fn input_receipt(mut s: Session, mut b: Batch, m: std.json.Value) {
+    if s.state.inputs.is_empty() || s.interrupted { return }
+    let sequence: u64 = 0
+    let client = ""
+    let ok = false
+    if s.harness == "codex" {
+        let method = field(m, "method")
+        if method == "item/started" || method == "item/completed" {
+            let params = value(m, "params")
+            let row = value(params, "item")
+            if field(params, "threadId") != s.thread_id || field(params, "turnId") != s.turn_id ||
+                field(row, "type") != "userMessage" { return }
+            client = field(row, "clientId")
+            ok = true
+        } else if method.is_empty() && !value(m, "error").is_null() {
+            sequence = count(m, "id")
+        }
+    } else if claude(s) {
+        if field(m, "type") != "user" || !field(m, "parent_tool_use_id").is_empty() { return }
+        let sid = field(m, "session_id")
+        if !sid.is_empty() && !s.session_id.is_empty() && sid != s.session_id { return }
+        client = field(m, "uuid")
+        ok = true
+    } else if s.harness == "pi" {
+        if field(m, "type") != "response" { return }
+        sequence = std.num.parse_u64(field(m, "id")) ?? 0
+        ok = flag(m, "success")
+    } else if s.harness == "antigravity" && field(m, "method").is_empty() {
+        sequence = count(m, "id")
+        ok = value(m, "result").is_object() && value(m, "error").is_null() &&
+            field(value(m, "result"), "stopReason") != "cancelled"
+    }
+    if sequence == 0 && client.is_empty() { return }
+    for i in 0..s.state.inputs.len() {
+        let request = s.state.inputs[i].clone()
+        if (!client.is_empty() && client == request.client) || (sequence > 0 && sequence == request.sequence) {
+            let _ = s.state.inputs.try_remove(i)
+            if ok { b.accepted_inputs.push(request.id.clone()) }
+            else { b.refused_inputs.push(request.id.clone()) }
+            return
+        }
+    }
+}

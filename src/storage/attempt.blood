@@ -50,6 +50,48 @@ pub fn Db.unfinished(db: Db) -> Vec<Attempt> needs { SQLite } fails { Error } {
     list_attempts(db, false, "")?
 }
 
+pub fn Db.seen(db: Db, aid: str) -> bool needs { SQLite } fails { Error } {
+    let result = scalar(db, "SELECT 1 FROM attempts WHERE id=?", [aid.clone()])?
+    result.is_some()
+}
+
+pub fn Db.pending_acks(db: Db, aid: str) -> Vec<str> needs { SQLite } fails { Error } {
+    let ids: Vec<str> = []
+    for row in query(db, "SELECT message_id FROM inputs WHERE attempt_id=? AND phase='accepted' ORDER BY rowid", [aid.clone()])? {
+        ids.push(row[0].clone())
+    }
+    ids
+}
+
+test "receipt survives settlement and input acknowledgements stay scoped and ordered" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "runner.sqlite")
+        let db = open(path)?
+        defer Db.close(move db)
+        assert !db.seen("one")?
+        db.record("one", "{}")?
+        db.record("two", "{}")?
+        assert db.seen("one")?
+        let _ = db.input_phase("one", "z", .Some("accepted"))?
+        let _ = db.input_phase("one", "b", .Some("accepted"))?
+        let _ = db.input_phase("two", "z", .Some("accepted"))?
+        let _ = db.input_phase("one", "a", .Some("accepted"))?
+        let _ = db.input_phase("one", "b", .Some("acked"))?
+        db.phase("one", "synced")?
+        db.phase("two", "historical")?
+        let other = open(path)?
+        defer Db.close(move other)
+        assert other.seen("one")? && other.seen("two")?
+        assert other.unfinished()?.is_empty()
+        let ids = other.pending_acks("one")?
+        assert ids.len() == 2 && ids[0] == "z" && ids[1] == "a"
+        assert other.pending_acks("two")?.len() == 1
+        assert other.pending_acks("unknown")?.is_empty()
+    }
+}
+
 pub fn Db.unfinished_attempt(db: Db, aid: str) -> Option<Attempt> needs { SQLite } fails { Error } {
     let rows = list_attempts(db, true, aid)?
     rows.get_cloned(0)

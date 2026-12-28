@@ -56,6 +56,7 @@ priv fn recover(db: runner.storage.Db, port: u64) -> bool
     let done = true
     for row in db.unfinished()? {
         if !identifier(row.id) { fail runner.storage.Error.Invalid }
+        if !acknowledge(db, port, row.id)? { done = false; continue }
         let burst = !string(json(row.payload), "burst_repository").is_empty()
         if db.recovery(row.id, "Runner restarted during execution", burst)? is .Some(saved) {
             if !deliver(db, port, row.id, saved)? { done = false }

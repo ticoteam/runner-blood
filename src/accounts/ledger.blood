@@ -1,0 +1,143 @@
+namespace runner.accounts
+
+// This fixture stores only the revision number of each subscription.
+// A host may own one plan at a time. It has to release it before switching.
+priv struct Ledger {
+    logins: Map<str,Login> = Map.new()
+    grants: Map<str,u64> = Map.new()
+    refusals: Map<str,u64> = Map.new()
+    revisions: Map<str,u64> = Map.new()
+    owners: Map<str,str> = Map.new()
+    references: Map<str,u64> = Map.new()
+}
+
+priv fn reply(state: str) -> std.json.Value {
+    let result = std.json.object()
+    result.push("state", .Str(state.clone()))
+    result.finish()
+}
+
+priv fn plan_action(mut ledger: Ledger, event: std.json.Value, runtime: str, subscription: str) -> std.json.Value {
+    let action = text(event, "op")
+    let host = text(event, "host")
+    if !safe_label(host) || !safe_label(subscription) { return reply("invalid") }
+    let key = "$runtime:$subscription"
+    let slot = "$runtime:$host"
+    let revision = count(event, "revision")
+    let known = ledger.revisions.get(key) ?? 0
+    let held = ledger.references.get(key) ?? 0
+    let owner = ledger.owners.get(slot) ?? ""
+    let state = "ok"
+    if action == "hold" {
+        if !owner.is_empty() && owner != key { return reply("busy") }
+        if revision == 0 && known == 0 { return reply("unavailable") }
+        if owner.is_empty() {
+            ledger.owners.insert(slot.clone(), key.clone())
+            ledger.references.insert(key.clone(), held + 1)
+        }
+        if revision > known { ledger.revisions.insert(key.clone(), revision) }
+    } else if owner != key {
+        return reply("unowned")
+    } else if action == "release" {
+        let _ = ledger.owners.remove(slot)
+        ledger.references.insert(key.clone(), held - 1)
+        if held == 1 { let _ = ledger.revisions.remove(key) }
+    } else if action == "wait" {
+        state = if revision < known { "changed" } else { "waiting" }
+    } else if action == "publish" {
+        if yes(event, "refused") { state = "refused" }
+        else if revision <= known { state = "stale" }
+        else { ledger.revisions.insert(key.clone(), revision) }
+    } else { return reply("invalid") }
+    let out = std.json.object()
+    out.push("state", .Str(state))
+    out.push("holders", std.json.Value.from_u64(ledger.references.get(key) ?? 0))
+    out.push("revision", std.json.Value.from_u64(ledger.revisions.get(key) ?? 0))
+    out.finish()
+}
+
+priv fn step(mut ledger: Ledger, event: std.json.Value, now: u64) -> std.json.Value {
+    let action = text(event, "op")
+    let original = get(event, "runtime").as_str() ?? "codex"
+    let runtime = if original == "antigravity" { "agy" } else { original.clone() }
+    let profile = get(event, "profile").as_str() ?? "home"
+    if !safe_label(profile) || (runtime != "codex" && runtime != "claude" && runtime != "agy" && runtime != "pi") {
+        return reply("invalid")
+    }
+    let sub = text(event, "subscription_id")
+    if action == "hold" || action == "release" || action == "wait" || action == "publish" {
+        return plan_action(mut ledger, event, runtime, sub)
+    }
+    let key = "$runtime:$profile"
+    let bot = text(event, "bot")
+    let slot = "$key:$bot"
+    if !bot.is_empty() && !safe_label(bot) { return reply("invalid") }
+    let account = ledger.logins.lookup(key) ?? Login {}
+    let state = "ok"
+    if action == "grants" && !bot.is_empty() && runtime == "pi" {
+        let revision = count(event, "revision")
+        if revision != (ledger.grants.get(slot) ?? 0) {
+            let _ = ledger.refusals.remove(slot)
+            ledger.grants.insert(slot.clone(), revision)
+        }
+    } else if action == "reject" && !bot.is_empty() && runtime == "pi" {
+        ledger.refusals.insert(slot.clone(), now + 300)
+    } else {
+        state = change(mut account, runtime, event, now)
+    }
+    let refused = (ledger.refusals.get(slot) ?? 0) > now
+    let result = report(account, get(event, "flags"), now, state, refused)
+    ledger.logins.insert(key.clone(), move account)
+    result
+}
+
+priv fn apply(mut ledger: Ledger, source: std.json.Value, mut results: Vec<std.json.Value>, collect: bool) -> u64 {
+    let .List(events) = get(source, "operations") else { return 0 }
+    if events.len() > 4096 { return 0 }
+    let now: u64 = 0
+    for i in 0..events.len() {
+        let event = events[i]
+        let fallback: u64 = if now == 0 { 1800000000 } else { now }
+        let at = get(event, "now").as_u64() ?? fallback
+        if at < now || at == 0 || at > 9_000_000_000 {
+            if collect { results.push(reply("invalid")) }
+            continue
+        }
+        now = at
+        let row = step(mut ledger, event, now)
+        if collect { results.push(move row) }
+    }
+    now
+}
+
+pub fn run(input: str) -> str {
+    let ledger = Ledger {}
+    let results: Vec<std.json.Value> = []
+    let _ = apply(mut ledger, decode(input), mut results, true)
+    std.json.encode(results)
+}
+
+// The scheduler and doctor receive only status words, never the accounts.
+pub fn states(source: std.json.Value) -> Map<str,str> {
+    let ledger = Ledger {}
+    let results: Vec<std.json.Value> = []
+    let now = apply(mut ledger, source, mut results, false)
+    let out: Map<str,str> = []
+    for key in ledger.logins.keys_view() {
+        let .Some(login) = ledger.logins.lookup(key) else { continue }
+        let state = if login.rejected_until > now { "rejected" } else if login.signed_in { "ready" } else { "signed_out" }
+        out.insert(key.clone(), state)
+    }
+    for key in ledger.refusals.keys_view() {
+        if (ledger.refusals.lookup(key) ?? 0) > now { out.insert(key.clone(), "rejected") }
+    }
+    out
+}
+
+pub fn status(states: Map<str,str>, runtime: str, profile: str, bot: str) -> str {
+    let provider = if runtime == "antigravity" { "agy" } else { runtime.clone() }
+    let name = if profile.is_empty() { "home" } else { profile.clone() }
+    if !safe_label(provider) || !safe_label(name) || bot.contains(":") { return "" }
+    let key = "$provider:$name"
+    states.lookup("$key:$bot") ?? (states.lookup(key) ?? "")
+}
