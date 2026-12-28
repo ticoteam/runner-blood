@@ -271,3 +271,22 @@ storage and burst coverage took about 216, 165 and 165 agent-seconds
 respectively. Those intervals overlap. At 12:40:55 the goal meter showed
 3,521,037 tokens and 5,222 seconds. This is a goal meter reading, separate
 from the coordinator's worker-level token reconciliation.
+
+## 12:42–12:57 UTC · Cohort C, after the retry change
+
+| UTC | Revision and hosted run | Evidence |
+|---|---|---|
+| 12:43–12:44 | f091b48 through [7854f6c](https://github.com/ticoteam/runner-blood/actions/runs/52297686363) | A first-use cost reset fixed the extra Claude compaction event. All ten recordings passed. Blood required items_view on a Set after 6baa524. Interrupt and repeated termination checks passed. All five [B3 pairs](paired.md) completed with untouched pre-edit caches. |
+| 12:46 | [8589f75](https://github.com/ticoteam/runner-blood/actions/runs/52297927745) | Resident Claude sessions and manifest tests passed. The [macOS job](https://github.com/ticoteam/runner-blood/actions/runs/52297927766) failed in burst publication. |
+| 12:48–12:49 | 3f36df9 through [c8e9e4c](https://github.com/ticoteam/runner-blood/actions/runs/52298351148) | Moved test observations out of the heartbeat. Managed Codex reports actual child allocation before admission. Added named and default fallback distinctions and terminal reconciliation. |
+| 12:49 | [3534806](https://github.com/ticoteam/runner-blood/actions/runs/52298442556) | Excluded synchronous publication from the idle period. This did not fix the macOS failure. New diagnostics showed all eight claims and unpublished work on the first one. |
+| 12:50–12:51 | 40ca95a through [8f39b2a](https://github.com/ticoteam/runner-blood/actions/runs/52298784524) | Tightened causal replay ordering. All ten public replays, 21 wire fixtures, eight actual core routes, independent in-flight renewals and concurrent input waits passed. The upgraded ledger verifies 440 of 1,561 mapped test declarations. Git publication, some acknowledgements, maintenance and completion can still block other turns. |
+| 12:54 | [ce04a38](https://github.com/ticoteam/runner-blood/actions/runs/52299228108) | On macOS the isolated default Python created a cache in the working directory. Disabling bytecode writes in the fake provider prevented it. The original clean publication assertions passed on all three platforms. About eleven elapsed minutes from the initial failure to this rerun, overlapping other work. |
+| 12:55 | [3f23d05](https://github.com/ticoteam/runner-blood/actions/runs/52297524209) | Reviewed all 80 [paired HTTP rounds](variance.md). Earlier first-text changes did not repeat consistently. |
+| 12:56 | [6b1a1cb](https://github.com/ticoteam/runner-blood/actions/runs/52299412164) | Added an actual Codex provider-to-heartbeat check for plan usage with partial snapshots. |
+
+Further agent intervals include signal review at 12:40:54–12:43:09,
+lifecycle work at 12:40:49–12:45:56 and wire checks at 12:45:25–12:52:49.
+These elapsed intervals overlap. The goal meter reached 4,032,983 tokens
+after 6,006 s at 12:53:58 UTC. The [retry breakdown](retry.md) is separately
+reconciled. No cost or model-only time is inferred from elapsed time.

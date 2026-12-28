@@ -115,3 +115,5 @@ from schedule despite 5.944 ms from emission. The emitters share one
 loop with SQLite and libcurl, unlike the reference's separate emitter.
 Worker and storage variability preclude attributing these changes to a
 specific revision. Both series are retained.
+
+[Four-worker paired validation](variance.md) found no consistent first-text improvement across revisions. At one turn control p95 is the maximum of ten events.

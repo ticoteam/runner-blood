@@ -24,4 +24,10 @@ The optional flags `--unit`, `--storage`, `--models`, `--lifecycle`, `--provider
 
 ## Review limits
 
-The inventory is a coverage ledger. It cannot establish complete parity for a module. Provider transcripts still require whole-frame comparison under the reference normalization rules. Synthetic scheduler checks do not prove OS process behavior. Installation, real accounts, real updater effects and live credentials are outside this experiment. Fresh installs skip the obsolete mail data migration. Upgrades requiring that migration and any unverified active cleanup behavior remain explicit gaps.
+The inventory is a coverage ledger. It cannot establish complete parity for a module. The ten pinned recordings are checked offline in both directions with [replay normalization](providers.md). [Synthetic contract checks](wire.md) separately exercise actual HTTP and stream traffic. These tests leave unobserved variants open. Synthetic scheduler checks do not prove OS process behavior. Installation, real accounts, real updater effects and live credentials are outside this experiment. Fresh installs skip the obsolete mail data migration. Upgrades requiring that migration and any unverified active cleanup behavior remain explicit gaps.
+
+## Deliberate exclusions
+
+* At the pin, `src/upload_pace.rs:152–155` marks FIXED as test-only and `src/upload_pace/streamed.rs:435` uses it as a comparison. The 50 ms constant policy is available in the benchmark only. The scheduler uses adaptive delivery.
+* `src/main.rs:614` still calls `mail_retire::once`. The scope comments in `src/mail_retire.rs:1–6` describe first-start retirement of data held by the former mail job. No old mail data is imported or used in this fresh development runner. Existing installations needing migration are unsupported. [Fixture cleanup](../src/maintenance/mail.blood) retains operator exclusions and idempotence. [Maintenance checks](../tests/maintenance.py) cover the two-pass and symlink behaviors at lines 226 and 264.
+* The installation script and two certificates in the reference ledger remain outside the executable comparison. No installer runs. The TLS suite uses independent temporary certificate material. The upstream ignore file is repository metadata.
