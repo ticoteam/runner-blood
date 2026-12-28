@@ -1,0 +1,141 @@
+#!/usr/bin/python3
+"""Synthetic stream-json messages only. Tool input is inert fixture text."""
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+
+assert os.environ["TICO_SYNTHETIC"] == "1" and sys.argv[1] == "claude-code"
+assert json.loads(sys.argv[sys.argv.index("--settings") + 1])["showThinkingSummaries"] is True
+session = "local-a1"
+model = "claude-opus-5-5"
+
+
+def emit(kind, **kwargs):
+    print(json.dumps(dict(type=kind, **kwargs)), flush=True)
+
+
+def wait_for(marker):
+    # The loopback hub creates the marker only after the early event reaches
+    # it. A runner buffering until full tool input cannot pass this barrier.
+    deadline = time.monotonic() + 6
+    path = Path("observed-" + marker)
+    while not path.exists():
+        assert time.monotonic() < deadline, "event missing before next input"
+        time.sleep(0.025)
+
+
+def block(piece, mid="m", parent=None):
+    emit("assistant", parent_tool_use_id=parent, message=dict(model=model, id=mid, content=[piece]))
+
+
+def thinking(words, mid="m", parent=None):
+    block(dict(type="thinking", thinking=words, signature="hidden-signature"), mid, parent)
+
+
+def stream(kind, **kwargs):
+    emit("stream_event", event=dict(type=kind, **kwargs))
+
+
+def early(item, name):
+    stream("content_block_start", content_block=dict(type="tool_use", id=item, name=name, input={}))
+
+
+def whole(item, name, mid="m", **args):
+    block(dict(type="tool_use", id=item, name=name, input=args), mid)
+
+
+def end(item):
+    emit("user", message=dict(content=[dict(type="tool_result", tool_use_id=item, content="ok")]))
+
+
+def introduction(case):
+    parent = "worker" if case == "child" else None
+    if case != "first":
+        thinking("", parent=parent)
+    thinking("   " if case == "blank" else "Checking the files.", parent=parent)
+    if case == "text":
+        block(dict(type="text", text="Finished."))
+        return
+    whole("check", "Bash", "other" if case == "different" else "m", command="ls")
+    end("check")
+
+
+def previous_message():
+    stream("message_start", message=dict(id="m", model=model))
+    thinking("")
+    thinking("Writing notes.")
+    early("write", "Write")
+    wait_for("intro")
+    whole("write", "Write", content="hidden-content")
+    thinking("", "second")
+    thinking("hidden-stale", "second")
+    stream("message_start", message=dict(id="third", model=model))
+    early("next", "Write")
+    end("write")
+    end("next")
+
+
+def refinements():
+    early("write", "Write")
+    wait_for("write")
+    for _ in range(2):
+        whole("write", "Write", file_path="/w/notes.md", content="hidden-content")
+    early("list", "mcp__tico__task_list")
+    wait_for("list")
+    whole("list", "mcp__tico__task_list", q="hidden-query", path="hidden-path")
+    end("list")
+    early("shell", "Bash")
+    # An observable barrier between a shell's first and complete frames.
+    stream("content_block_start", content_block=dict(type="thinking"))
+    wait_for("shell")
+    whole("shell", "Bash", command="gh pr merge 4")
+    end("shell")
+    end("write")
+
+
+def promoted():
+    early("promoted", "Read")
+    emit("system", subtype="task_started", task_id="job", tool_use_id="promoted")
+    emit("system", subtype="task_updated", task_id="job", patch=dict(is_backgrounded=True))
+    whole("promoted", "Read", file_path="notes.md")
+    end("promoted")
+    emit("system", subtype="task_notification", task_id="job", status="failed", summary="Synthetic failure")
+    emit("system", subtype="task_notification", task_id="job", status="completed")
+
+
+def cadence():
+    stream("content_block_start", index=0, content_block=dict(type="thinking", thinking=""))
+    wait_for("first")
+    chunk = dict(type="thinking_delta", thinking="hidden-delta")
+    frame = dict(type="stream_event", event=dict(type="content_block_delta", index=0, delta=chunk))
+    sys.stdout.write((json.dumps(frame) + "\n") * 1000)
+    early("boundary", "Read")
+    end("boundary")
+    stream("content_block_start", index=2, content_block=dict(type="thinking", thinking=""))
+    wait_for("second")
+    stream("content_block_delta", index=2, delta=chunk)
+    time.sleep(10.25)
+    stream("content_block_delta", index=2, delta=chunk)
+
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    assert frame["type"] == "user"
+    scenario = frame["message"]["content"][0]["text"].split("scenario=")[-1].split()[0]
+    model = scenario if scenario.startswith("claude-") else "claude-opus-5-5"
+    emit("system", subtype="init", session_id=session)
+    emit("user", uuid=frame["uuid"], message=frame["message"], isReplay=True, session_id=session)
+    if scenario == "cadence":
+        cadence()
+    elif scenario == "intro":
+        previous_message()
+    elif scenario == "refine":
+        refinements()
+    elif scenario == "promoted":
+        promoted()
+    else:
+        introduction(scenario)
+    emit("result", subtype="success", result="", stop_reason="end_turn")

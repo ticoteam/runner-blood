@@ -93,12 +93,9 @@ priv fn tool_event(s: Session, mut b: Batch, call: Call, status: str, extra: str
 priv fn tool_begin(mut s: Session, mut b: Batch, block: std.json.Value, parent: str, early: bool) {
     let id = field(block, "id")
     let name = field(block, "name")
-    if id.is_empty() || name.is_empty() { return }
+    if id.is_empty() || (early && name.is_empty()) { return }
+    if name.is_empty() { name = "tool" }
     if early && (name == "Bash" || name == "Skill" || name == "Agent" || name == "Task" || name == "Monitor") { return }
-    if early && parent.is_empty() {
-        consume_claude_progress(mut s, mut b)
-        s.state.reply = ""
-    }
     let input = value(block, "input")
     let call = Call {
         id: id.clone(), name: name.clone(), parent: parent.clone(), agent: field(input, "subagent_type"),
@@ -108,20 +105,34 @@ priv fn tool_begin(mut s: Session, mut b: Batch, block: std.json.Value, parent: 
     let summary = ""
     let command = field(input, "command")
     if !early && name != "Skill" && !name.starts_with("mcp__") {
-        let path = fallback(field(input, "file_path"), fallback(field(input, "notebook_path"), field(input, "path")))
+        let path = ""
+        for key in ["file_path", "notebook_path", "path"] {
+            let candidate = field(input, key)
+            if !candidate.trim().is_empty() { path = candidate; break }
+        }
         summary = summary_text(fallback(path, program(command)))
     }
+    let requested_background = call.background
     let update = false
     for old in mut s.state.calls {
         if old.id != id { continue }
         if !old.early || early || old.done { return }
+        // A task may start and move into the background before its input
+        // finishes streaming. Its launch result cannot finish that task.
+        call.task = old.task.clone()
+        call.background = requested_background || old.background
         old = call.clone()
         update = true
     }
-    if update && summary.is_empty() && !call.background { return }
+    if update && summary.is_empty() && !requested_background { return }
+    if early && parent.is_empty() {
+        consume_claude_progress(mut s, mut b)
+        s.state.reply = ""
+    }
     if !update { s.state.calls.push(call.clone()) }
+    call.background = requested_background
     let extra = ",\"summary\":${q(summary)}"
-    if name == "Bash" && !command.is_empty() && s.mode != "legacy" { extra.push(shell_fields(command)) }
+    if name == "Bash" && value(input, "command").is_str() && s.mode != "legacy" { extra.push(shell_fields(command)) }
     if name == "Skill" && skill_name(field(input, "skill")) {
         let skill = field(input, "skill")
         extra.push(",\"skill\":${q(skill)}")
