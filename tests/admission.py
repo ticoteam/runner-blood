@@ -277,6 +277,10 @@ def delayed_grant():
                 waiting.set()
                 assert release.wait(1.8), "pending reservation blocked a human start"
                 return 200, {"reserved": True}
+            if path == "jobs/claim" and hub.claims == 2 and not waiting.is_set() and not hub.starts:
+                # A loopback claim can beat the grant's TCP handshake.
+                # Offer the human only once this server has the grant.
+                return 200, {"attempt": None}
             status, answer = original(path, data, key)
             if path == "runners/heartbeat":
                 answer.update(turns_at_once=2, start_places=True)
@@ -288,7 +292,7 @@ def delayed_grant():
                 if attempt["id"] == "a3":
                     attempt["message"]["from_actor"] = "human:test"
             if path == "attempts/a3/started":
-                assert waiting.wait(1)
+                assert waiting.is_set()
                 observed.append((list(hub.starts), in_flight(hub.root)))
                 release.set()
             return status, answer
@@ -416,6 +420,33 @@ def legacy_pressure():
         assert delays["a1"] >= 1.95
         assert hub.completions["a1"]["text"] == "held" and hub.completions["a2"]["text"] == "unknown"
 
+    with fixture(["stop before recovery"]) as hub:
+        original = hub.handle
+        occupied = threading.Event()
+
+        def handle(path, data, key):
+            assert not path.endswith("/start-place")
+            status, answer = original(path, data, key)
+            if path == "jobs/claim":
+                if answer["attempt"]:
+                    answer["attempt"]["fixture_pressure"] = [dict(memory=98, platform="linux")] * 8
+                elif hub.claims and in_flight(hub.root) == 1:
+                    occupied.set()
+            return status, answer
+
+        hub.handle = handle
+        with subprocess.Popen([RUNNER, "run"], **hub.options) as child:
+            try:
+                assert occupied.wait(4)
+                child.send_signal(signal.SIGINT)
+                assert child.wait(timeout=4) == 0
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+        assert not hub.starts and not (hub.root / "launches").exists()
+        assert hub.completions["a1"]["outcome"] == "interrupted"
+
 
 def draining_start():
     # SIGTERM occurs between the keyed /started and the reply. A committed
@@ -461,6 +492,37 @@ def draining_start():
                 assert result["outcome"] == "interrupted" and result["yielded"]
                 assert len(notices) == 1 and notices[0]["planned_drain"] is True
                 assert not (hub.root / "launches").exists()
+
+
+def burst_start_fence():
+    with fixture(["fenced", "still queued"]) as hub:
+        original = hub.handle
+        attempts, posted = [], []
+
+        def handle(path, data, key):
+            if path == "attempts/a1/started":
+                attempts.append(key)
+                return 409, {"error": {"code": "burst_draining"}}
+            if path.endswith("/complete"):
+                posted.append(data)
+            status, answer = original(path, data, key)
+            if path == "runners/heartbeat":
+                answer.update(start_places=True, turns_at_once=1,
+                              burst_lease=dict(confirmed_at_ms=1, run_seconds=180, draining=False))
+            if path == "jobs/claim" and answer["attempt"]:
+                answer["attempt"].update(start_reserved=True, start_reservation_seconds=180)
+            return status, answer
+
+        hub.handle = handle
+        run(hub)
+        assert attempts == ["started:a1"] and not hub.starts
+        assert hub.claims == 1 and list(hub.pending) == ["still queued"]
+        assert posted == [hub.completions["a1"]]
+        assert posted[0]["outcome"] == "interrupted" and posted[0]["yielded"] is True
+        assert posted[0]["text"] == "" and posted[0]["tokens_in"] == posted[0]["tokens_out"] == 0
+        assert [event["payload"]["planned_drain"] for event in hub.events["a1"].values()
+                if event["kind"] == "status" and "planned_drain" in event["payload"]] == [True]
+        assert not (hub.root / "launches").exists()
 
 
 def offer_peer(hub):
@@ -1034,6 +1096,7 @@ def reservations():
     legacy_pressure()
     malformed_grants()
     draining_start()
+    burst_start_fence()
     already_allocated()
     held_fallback()
     pressure()
