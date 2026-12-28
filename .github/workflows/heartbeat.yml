@@ -18,23 +18,6 @@ jobs:
         run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
       - name: Check native tests before the focused regressions
         run: python3 ci/meter.py unit blood test
-      - name: Build isolated Git timing regressions
-        run: |
-          python3 ci/late_edit.py
-          python3 ci/checkout_grace.py
-          python3 ci/checkout_timeout.py
-          meter="$PWD/ci/meter.py"
-          cd "$RUNNER_TEMP/late-edit"
-          python3 "$meter" late-build blood build --dev runner.main -o "$RUNNER_TEMP/edited"
-      - name: Interrupt a real Git checkout after registration
-        run: python3 ci/meter.py checkout-timeout python3 tests/checkout_timeout.py "$RUNNER_TEMP/edited"
-      - name: Preserve late tracked edits through managed worktree cleanup
-        run: |
-          PYTHONPATH=tests python3 ci/meter.py late-edit python3 -c 'import worktrees; worktrees.action_backoff(late=True)' "$RUNNER_TEMP/edited"
-      - name: Preserve an equal-size edit between actual reclamation checks
-        run: python3 ci/meter.py reclaim-late python3 tests/reclaim_late.py "$RUNNER_TEMP/edited"
-      - name: Release a start reservation during synchronous Git preparation
-        run: python3 ci/meter.py checkout-grace python3 tests/checkout_grace.py "$RUNNER_TEMP/edited"
       - name: Verify local Antigravity threads and remote conversation identity
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py agy_identity python3 tests/agy_identity.py "$RUNNER_TEMP/runner"
@@ -189,5 +172,36 @@ jobs:
         if: "!cancelled()"
         with:
           name: resources
+          path: ${{ runner.temp }}/resources.jsonl
+          if-no-files-found: error
+  checkout:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-blood'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: python3 ci/meter.py bootstrap bash ci/bootstrap.sh
+      - name: Build isolated Git timing regressions
+        run: |
+          python3 ci/late_edit.py
+          python3 ci/checkout_grace.py
+          python3 ci/checkout_timeout.py
+          meter="$PWD/ci/meter.py"
+          cd "$RUNNER_TEMP/late-edit"
+          python3 "$meter" late-build blood build --dev runner.main -o "$RUNNER_TEMP/edited"
+      - name: Interrupt a real Git checkout after registration
+        run: python3 ci/meter.py checkout-timeout python3 tests/checkout_timeout.py "$RUNNER_TEMP/edited"
+      - name: Preserve late tracked edits through managed worktree cleanup
+        run: |
+          PYTHONPATH=tests python3 ci/meter.py late-edit python3 -c 'import worktrees; worktrees.action_backoff(late=True)' "$RUNNER_TEMP/edited"
+      - name: Preserve an equal-size edit between actual reclamation checks
+        run: python3 ci/meter.py reclaim-late python3 tests/reclaim_late.py "$RUNNER_TEMP/edited"
+      - name: Release a start reservation during synchronous Git preparation
+        run: python3 ci/meter.py checkout-grace python3 tests/checkout_grace.py "$RUNNER_TEMP/edited"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: "!cancelled()"
+        with:
+          name: checkout-resources
           path: ${{ runner.temp }}/resources.jsonl
           if-no-files-found: error
