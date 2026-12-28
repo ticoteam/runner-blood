@@ -5,6 +5,7 @@ import fcntl
 import os
 import sys
 import time
+from pathlib import Path
 
 assert os.environ["TICO_SYNTHETIC"] == "1"
 host = sys.argv[1]
@@ -16,6 +17,7 @@ thinking = flags[flags.index("--thinking") + 1] if "--thinking" in flags else No
 pending_command = ""
 acp_guard = None
 acp_case = ""
+codex_window = 0
 
 
 def emit(**fields):
@@ -60,7 +62,7 @@ def background_list(frame):
 
 
 def codex(frame):
-    global session, pending_command
+    global session, pending_command, codex_window
     method = frame["method"]
     params = frame["params"]
     assert frame["jsonrpc"] == "2.0"
@@ -84,6 +86,7 @@ def codex(frame):
         observe("fork")
         rpc(frame, thread={"id": session})
     elif method in ("thread/start", "thread/resume"):
+        codex_window = params["config"]["model_auto_compact_token_limit"]
         if method == "thread/resume":
             assert params["threadId"] == session and params["excludeTurns"]
             observe("resume")
@@ -106,6 +109,11 @@ def codex(frame):
     elif method == "turn/start":
         assert params["threadId"] == session
         word = params["input"][0]["text"]
+        if word.startswith("window-codex-"):
+            assert codex_window == (250000 if word.endswith("-1") else 160000)
+        if "window-hop" in word:
+            assert params["model"] == "substitute" and codex_window == 95000
+            word = "selected-limit"
         if "recover-pass" in word:
             if word.endswith("recover-pass-1"):
                 assert "lacks the old transcript" not in word
@@ -209,6 +217,11 @@ def claude(frame):
     observe(word)
     emit(type="system", subtype="init", session_id=session)
     charge = {}
+    if word.startswith("window-claude-"):
+        index = int(word.rsplit("-", 1)[1])
+        value = ["400000", "150000", "150000", None, None, None, None][index - 1]
+        assert os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") == value
+        emit(type="user", isReplay=True, uuid=frame["uuid"], message=frame["message"], session_id=session)
     if word == "/compact":
         assert "--resume" in flags and "--fork-session" not in flags
         emit(type="stream_event", event={"type": "content_block_delta",
@@ -377,6 +390,29 @@ def pi(frame):
         return
     assert frame["type"] == "prompt"
     word = frame["message"]
+    if word.startswith("window-pi-"):
+        assert flags[flags.index("--session-id") + 1] == "local-a1"
+        directory = Path(os.environ["PI_CODING_AGENT_DIR"])
+        settings = json.loads((directory / "settings.json").read_text())
+        if word.endswith("-4"):
+            assert flags[flags.index("--provider") + 1] == "openrouter"
+            assert settings == {} and not (directory / "models.json").exists()
+        else:
+            assert flags[flags.index("--provider") + 1] == "tico"
+            assert settings["compaction"]["reserveTokens"] == (250000 if word.endswith("-1") else 400000)
+            assert settings["retry"]["enabled"] is False and settings["shellCommandPrefix"] == "unset TICOAI_GATEWAY_KEY"
+            config = json.loads((directory / "models.json").read_text())["providers"]["tico"]
+            assert config["baseUrl"].startswith("http://127.0.0.1:") and config["apiKey"] == "$TICOAI_GATEWAY_KEY"
+            choices = {row["id"]: row for row in config["models"]}
+            for name, window, limit in (("medium", 1000000, 128000), ("low", 200000, 64000), ("high", 200000, 32000)):
+                row = choices[f"tico-{name}-1.0"]
+                assert row["contextWindow"] == window and row["maxTokens"] == limit
+                assert row["input"] == (["text", "image"] if name == "medium" else ["text"])
+        observe(word)
+        emit(type="response", id=frame["id"], success=True, command="prompt")
+        emit(type="message_end", message={"role": "assistant", "content": word, "stopReason": "stop"})
+        emit(type="agent_settled")
+        return
     if word in ("context-first", "context-main", "context-last"):
         assert flags[flags.index("--session-id") + 1] == "local-a1"
         observe(word)

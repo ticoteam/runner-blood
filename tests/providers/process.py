@@ -243,6 +243,44 @@ compact_session("pi")
 compact_session("claude-code")
 
 
+def launch_windows():
+    limits = {"tico-medium-1.0": {"contextWindow": 1000000, "maxTokens": 128000},
+              "tico-low-1.0": {"maxTokens": 64000}}
+    inputs = {"tico-medium-1.0": ["image", "pdf"]}
+    for harness, windows in (("pi", [750000, 600000, 600000, 150000]),
+                             ("codex", [None, 160000, 160000]),
+                             ("claude-code", [400000, "150000", 150000, None, 0, "", "auto"])):
+        name = harness.split("-")[0]
+        prompts = [f"window-{name}-{n+1}" for n in range(len(windows))]
+        with integration.fixture(prompts, mode="resume") as hub:
+            attempts = {}
+            for index, limit in enumerate(windows, 1):
+                cfg = {"harness": harness, "compact_at": limit}
+                if harness == "pi":
+                    cfg.update(model="kimi-k3" if index == 4 else "tico-medium-1.0",
+                               gateway_limits=limits, gateway_inputs=inputs)
+                attempts[f"a{index}"] = {"config": cfg}
+            claim_sequence(hub, harness, attempts)
+            integration.run(hub)
+            rows = [line.split() for line in (hub.root / "synthetic-process-events").read_text().splitlines()]
+            calls = [(pid, stage) for pid, stage in rows if stage.startswith("window-")]
+            assert [s for _, s in calls] == prompts, harness
+            assert calls[0][0] != calls[1][0] and calls[1][0] == calls[2][0], harness
+            for index, expected in enumerate(prompts, 1):
+                result = hub.completions[f"a{index}"]
+                assert result["outcome"] == "completed" and result["text"] == expected
+                assert "session" not in result
+    with integration.fixture(["window-hop"], mode="resume") as hub:
+        hop = {"harness": "codex", "model": "substitute", "compact_at": 95000}
+        claim_sequence(hub, "pi", {"a1": {"config": {"harness": "pi", "compact_at": 210000, "fallback": hop}}})
+        integration.run(hub)
+        assert hub.completions["a1"]["text"] == "selected-limit" and hub.completions["a1"]["fallback"] == "codex"
+    print("PASS Claude, Pi and Codex context windows, warm reuse and fallback override", flush=True)
+
+
+launch_windows()
+
+
 def resident_claude():
     with integration.fixture(["resident-1", "resident-2", "resident-3"], mode="resume") as hub:
         claim_sequence(hub, "claude-code", {f"a{i}": {} for i in range(1, 5)})
