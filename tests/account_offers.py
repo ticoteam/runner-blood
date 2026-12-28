@@ -136,7 +136,7 @@ def connect():
     assert len(saves) == 2 and saves[0] == saves[1] and saves[0][0] == "full"
     failed = reports["rejected"]
     assert states(failed) == ["starting", "failed", "failed"]
-    assert failed[1].pop("trace") == dict(category="fixture", phases=[], screen=[])
+    assert failed[1].pop("trace") == dict(category="", phases=[], screen="")
     assert failed[1] == failed[2] and all(ready(beats))
 
 

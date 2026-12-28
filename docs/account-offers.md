@@ -1,0 +1,41 @@
+# Managed account offers
+
+Review of the public runner at `c4cf6bd11319fd042c6d2156ad8bdc991ba35327`, 2026-12-28. The offer list comes from
+`runner-rs/src/lanes.rs`. A wire offer or its rollback test in `src/capabilities.blood` does not demonstrate
+that a claimed turn implements the corresponding behavior. The evidence
+below names test cases for hosted verification. All observations use
+synthetic data and private loopback hubs.
+
+| Offer | Pinned behavior | Blood path and direct checks | Remaining gap and recommended gate |
+| --- | --- | --- | --- |
+| `model_sign_out_v1` | `login.rs` records the computer's sign-out and runs the selected CLI. | `account_bridge.blood` polls `runner-logins`. `accounts/managed.blood` drives `flow.blood`, retries a report and triggers readiness. `account_offers.py::sign_out` checks deduplication, retry and the transition to missing. | Fixture verdicts and in-memory effects only. Require the login fixture. |
+| `model_remove_v1` | `login.rs` requires a named profile, a finishing acknowledgement and verification before removing it. | `account_offers.py::confirmation` exercises refusal and acceptance, with `accounts.py::remove_profile` testing sibling retention and active holds separately. | No persistent deletion. Require the login fixture. |
+| `model_connect_v1` | `login.rs::send_captured` separately posts a subscription with a stable Connect key. | `account_offers.py::connect` checks one retried save, the terminal report, failed Connect trace refusal and concurrent work. | Only a constant marker is sent. Require the login fixture. |
+| `claude_login_v1` | `claude_login.rs` and `model_subscriptions.rs` handle Claude's per-turn login, refresh and usage. | `account_offers.py::connect` accepts an explicit synthetic full-login outcome. `accounts.py::subscription_homes` exercises independent revision slots. | Missing managed file delivery, refresh and rotation. Withhold for full execution. |
+| `model_subscriptions_v1` | `env.rs` and `model_subscriptions.rs` select and install the current runtime's subscription, release it and send updated logins back. | `providers/session_cost.blood::profile_identity` and `pool.blood` bind synthetic processes. `providers/offers.py::plans` changes Claude plan twice while resuming the same thread. `providers/windows.blood` tests active-plan attribution. | No managed materialization or send-back. Limit to metadata fixtures. |
+| `model_subscription_activation_v1` | `execute/turn.rs` and `model_subscriptions.rs::activate` retrieve a pending fallback just before launch, requiring explicit activation and matching id and runtime. | `account_fence.blood` queries `credential-runtime?subscription_runtime=…` on selection. `account_fence.py::activation` checks no premature request, missing confirmation, wrong plan/runtime, exit routing, conflict and successful Antigravity fallback. | Synthetic positive revision replaces the delivered login. Limit to metadata fixtures. |
+| `attempt_credentials_v1` | `env.rs::attempt_subscription` matches the first agent payer and `environment_from` checks an optional Codex shell. | `account_fence.py::payer` checks the four matching fields, source, order, omitted payer and shell mismatch. `storage/attempt.blood` strips the attempt credential before recording. | Only non-secret metadata reaches the fixture. Limit to metadata fixtures. |
+| `model_exit_v1` | `env.rs::model_exit_entry` finds `subscriptions[].delivery`. `runner.rs` negotiates sharing and `model_exit.rs` routes the turn. | `account_fence.py::routed` covers both nested and direct markers. `catalog/held.blood`, `pool.blood` and `providers/windows.blood` exclude direct execution, reuse or attribution. | No managed relay. Refuse routed claims and withhold the offer. |
+| `model_exit_claude_v1` | `env.rs` selects Claude's isolated proxy configuration. | `account_fence.py::routed` blocks a Claude claim. `services.py::model_requests` and `model_transport` exercise route and transport decisions separately. | No forwarding. Withhold the offer. |
+| `model_exit_codex_v1` | `env.rs` selects Codex routing and excludes competing configuration. | `account_fence.py::routed` blocks Codex even when the primary is held. `services.py::model_requests` checks response and compact routes separately. | No forwarding. Withhold the offer. |
+| `antigravity_plan_v1` | `model_subscriptions.rs` handles Connect, install and Antigravity turn homes. | `account_offers.py::connect` covers a failed Connect. `account_fence.py::activation` launches the fake ACP peer after matching metadata. | Managed per-turn installation and refresh absent. Withhold for full execution. |
+| `plan_usage_v1` | `subscription_refresh.rs::poll` reads one request, reports a plan week or a profile week and retains retryable reports. | `accounts/refresh.blood` parses local observations. `account_offers.py::plan_usage` checks the first work item, last valid Claude week, Codex saturation, missing source, no default profile, retained 503 and terminal 404/409/422. | No provider probe. Require the refresh fixture. |
+| `computer_logins_v1` | `runner.rs::computer_logins_for` requires the server feature and all candidate bots to agree. | `capabilities.blood` and `commands/selection.blood` select the login for the readiness probe. `account_offers.py::shared_login_selection` contrasts unanimous and mixed assignments with conflicting account states. | Server support is a synthetic configuration flag. Retain the joint condition and require probe data. |
+
+## Fixture boundaries
+
+`synthetic.account_offers.logins` maps work ids to local outcomes.
+`synthetic.accounts.operations` seeds the ledger. Polling ignores unsafe
+path components and handles up to 64 sessions. A server response never
+provides an executable, sign-in URL, code or CLI output. A successful
+finishing report must receive explicit confirmation. An unconfirmed
+response cancels immediately in this fixture. The reference also has a
+confirmation deadline. No interactive prompt or live keychain is tested.
+
+`synthetic.account_offers.refreshes` supplies `plans` by subscription id
+and `profiles` by registered name. Refreshes have a separate asynchronous
+transfer from the login queue. The fixture clock starts at the last seeded
+operation or Unix second 1800000000. The tests use short retry delays.
+No real account, plan, relay or external vendor is contacted. The reference
+uses an attempt-scoped client for activation. Here the only client is the
+numeric loopback fixture client.

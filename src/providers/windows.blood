@@ -40,6 +40,7 @@ priv fn turn_plan(a: std.json.Value, runtime: str) -> std.json.Value {
 
 priv fn usage_origin(a: std.json.Value, runtime: str) -> str {
     if runtime != "claude" && runtime != "codex" && runtime != "antigravity" { return "" }
+    if routed_account(a) { return "" }
     let plan = turn_plan(a, runtime)
     if plan.is_object() {
         let id = string(plan, "id")
@@ -47,7 +48,7 @@ priv fn usage_origin(a: std.json.Value, runtime: str) -> str {
         return "subscription"
     }
     let cfg = field(a, "config")
-    if flag(a, "attempt_credential_required") || !field(a, "paid_by").is_null() || field(a, "model_exit").is_object() ||
+    if flag(a, "attempt_credential_required") || !field(a, "paid_by").is_null() ||
         flag(a, "bot_key") || flag(cfg, "bot_key") || usage_runtime(harness(a)) != runtime { return "" }
     let billing = empty_or(string(a, "billing"), string(cfg, "billing"))
     if billing == "subscription" { return "login" }
