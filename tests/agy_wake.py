@@ -72,6 +72,24 @@ def ask():
 
 def late():
     until("go")
+    if case == "burst":
+        import fcntl
+        import struct
+        import termios
+        fcntl.fcntl(1, fcntl.F_SETPIPE_SZ, 1 << 20)
+        say("Tests passed with synthetic-")
+        frame = dict(jsonrpc="2.0", method="session/update", params=dict(
+            sessionId="another-conversation", update=dict(sessionUpdate="agent_message_chunk",
+            content=dict(type="text", text="elsewhere " * 90))))
+        write((json.dumps(frame) + "\n") * 512)
+        say("private")
+        ask()
+        (root / "spoken").touch()
+        until("claiming")
+        unread, = struct.unpack("i", fcntl.ioctl(1, termios.FIONREAD, bytes(4)))
+        note("queued", unread)
+        (root / "counted").touch()
+        return
     if case in ("after", "sending"):
         say("Tests passed.")
         update("usage_update", used=2)
@@ -130,6 +148,7 @@ CASES = {
     # The hub refuses the wake until the next turn holds the process. The wake still arrives, and only there.
     "sending": ("two", 1, 1),
     "cut": (CUT, 0, 1),
+    "burst": (CUT, 0, 1),
     # A line cut in half cannot cross into the next turn. Its process is replaced and the text is kept.
     "partial": (CUT, 0, 2),
     # Control: without late replies the same text goes nowhere.
@@ -184,6 +203,12 @@ def exercise(case):
                 (root / "woken").touch()
                 return 200, dict(woke=True)
             if path == "jobs/claim" and (root / "spoken").exists():
+                if case == "burst" and "two" not in queued:
+                    import time
+                    (root / "claiming").touch()
+                    until = time.monotonic() + 2
+                    while not (root / "counted").exists() and time.monotonic() < until:
+                        time.sleep(0.002)
                 queue("two")
             status, body = original(path, data, key)
             if path == "jobs/claim" and body["attempt"]:
@@ -223,7 +248,10 @@ def exercise(case):
             one_wake_request=len(set(posts)) == wakes
             and all(post[:2] == ("attempts/a1/late-reply", "late-reply:a1") for post in posts),
             refused_wake_was_retried=case != "sending" or len(posts) >= 2,
-            late_permission_refused=answers == (["cancelled"] if case in ("after", "off") else []),
+            late_permission_refused=answers == (["cancelled"] if case in ("after", "off", "burst") else []),
+            pending_at_claim=case != "burst" or any(row[1] == "queued" and row[2] > 65536 for row in seen),
+            final_event=[row["payload"]["text"] for row in hub.events["a2"].values()
+                         if row["kind"] == "message" and row["payload"].get("final")] == [reply],
             expected_processes=len({row[0] for row in seen}) == peers,
             same_conversation=opens == ["session/new"] + ["session/resume"] * (peers - 1),
             same_thread=len(hub.starts) == 3 and len(set(hub.starts.values())) == 1,
@@ -237,6 +265,9 @@ def main():
     failed = False
     for case in CASES:
         label = f"synthetic Antigravity late text {case}"
+        if case == "burst" and sys.platform != "linux":
+            print("SKIP Linux pipe sizing", flush=True)
+            continue
         try:
             exercise(case)
         except Mismatch as error:

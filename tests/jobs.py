@@ -56,10 +56,12 @@ class Hub(BaseHTTPRequestHandler):
             self.send(self.server.poll, self.server.poll_status)
         elif self.path == "/api/v2/runner-inbox-rewrites/claim":
             self.server.claims += 1
+            self.server.claim_times.append(time.monotonic())
             assert data == {}
             self.send({"job": self.server.pending.pop(0) if self.server.pending else None})
         elif self.path == "/api/v2/runner-inbox-rewrites/complete":
             self.server.receipts.append(data)
+            self.server.receipt_times.append(time.monotonic())
             self.send({})
         elif self.path.endswith(("/background-done", "/late-reply")):
             self.server.notifications.append((self.path, self.headers.get("Idempotency-Key"), data))
@@ -99,6 +101,7 @@ def machine(command):
             hub.job = dict(id=ID, command=command, assigned_at="assignment-1", hours=1, memory_gb=0.25)
             hub.jobs, hub.lookups, hub.on_start, hub.on_end = {JOB: hub.job}, [], None, None
             hub.claims, hub.poll, hub.pending, hub.receipts = 0, {}, [], []
+            hub.claim_times, hub.receipt_times = [], []
             hub.polls, hub.poll_status = [], 200
             hub.notifications = []
             hub.woke, hub.wake_status, hub.on_wake = True, 200, None
@@ -644,13 +647,22 @@ def rewrites():
             dict(rewrite("claude"), id="non-json", source="not-json"),
         ]
         hub.pending = list(cases)
+        replied = None
         began = time.monotonic()
         try:
             frames = run(dict(fixture_poll_inbox=True), *steps(450))
+            replied = len(frames)
+        except subprocess.TimeoutExpired as error:
+            # A lower bound when the runner buffers stdout. No raw output.
+            replied = sum(bool(line.strip()) for line in (error.stdout or b"").split(b"\n")[:-1])
+            raise
         finally:
+            claimed = [round(at - began, 3) for at in hub.claim_times]
+            settled = [round(at - began, 3) for at in hub.receipt_times]
             print(f"rewrite queue elapsed_s={time.monotonic()-began:.3f} "
                   f"claims={hub.claims} pending={len(hub.pending)} receipts={len(hub.receipts)} "
-                  f"expected={len(cases)}", flush=True)
+                  f"expected={len(cases)} frames_seen={replied} "
+                  f"claim_s={claimed} receipt_s={settled}", flush=True)
         assert [r["id"] for r in hub.receipts] == [item["id"] for item in cases]
         failures = [i for i, row in enumerate(hub.receipts[:5]) if not isinstance(row["result"], str)]
         exits = [row["rewrite_exit"] for row in frames if row["rewrite_exit"] is not None]

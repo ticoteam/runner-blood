@@ -37,7 +37,9 @@ priv fn acp_wake(t: Turn) -> AcpWake {
 priv fn acp_due(mut late: AcpWake, at: u64, wait: u64) {
     let due = at + wait
     if late.asked.is_empty() || late.due == 0 || late.due > due { late.due = due }
-    late.until = at + 1800000
+    // One hold per stay, anchored to the first words or request. The send
+    // deadline may move as speech continues. The lifetime must not.
+    if late.until == 0 { late.until = at + 1800000 }
 }
 
 // Bound stored data even without usage. A marker may straddle the bound, so
@@ -115,7 +117,9 @@ priv fn acp_take(mut saved: ParkedChild, at: u64) -> str needs { Local } {
     saved.session.now_ms = at
     let scratch = std.bytes.Bytes.zeroed(4096)
     let rounds: u64 = 0
-    while rounds < 16 && !saved.late.broken {
+    // Drain up to one full Linux pipe (1 MiB on hosted workers). If it
+    // never pauses the next lease must get a clean process.
+    while rounds < 256 && !saved.late.broken {
         if !parked_read(mut saved, mut scratch) { saved.late.broken = true }
         if !saved.read_ready { break }
         rounds += 1
@@ -168,7 +172,7 @@ priv fn acp_send(mut late: AcpWake, at: u64) needs { Local, std.sys.Fs, runner.s
     if result != "waiting" {
         late.finished = true
         late.watch.body = ""
-        late.until = if result == "woke" { at + 1800000 } else { 0 }
+        if result != "woke" { late.until = 0 }
     }
 }
 
@@ -192,13 +196,23 @@ test "ACP assembles one scrubbed wake with the earliest outstanding permission d
     acp_late_ask(mut late, json(r#"{"toolCall":{"title":"deploy synthetic-private"}}"#), 100)
     acp_late_ask(mut late, json("{}"), 120)
     acp_late_update(mut late, second, 140)
-    assert late.due == 2100 && late.until == 1800140
+    assert late.due == 2100 && late.until == 1800030
     let body = acp_wake_body(late)
     assert body == r#"{"text":"done [redacted]","asked":["deploy [redacted]","an action it gave no name"]}"#
     late.submitted = true
     acp_late_update(mut late, first, 240)
     acp_late_ask(mut late, json("{}"), 300)
     assert acp_wake_body(late) == body && late.due == 2100
+}
+
+test "the wake and its quiet period share the original half hour" {
+    let late = AcpWake { enabled: true }
+    acp_due(mut late, 500, 20000)
+    assert late.until == 1800500
+    acp_due(mut late, 1800000, 2000)
+    assert late.due == 1802000 && late.until == 1800500
+    acp_due(mut late, 1803000, 20000)
+    assert late.due == 1823000 && late.until == 1800500
 }
 
 test "ACP hands text after a wake to one turn and never repeats the wake" {

@@ -213,9 +213,12 @@ priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs {
             if pool.children.try_remove(i) is .Some(saved) {
                 let probe = std.bytes.Bytes.zeroed(1)
                 let after = acp_take(mut saved, at_ms)
+                let acp = saved.session.harness == "antigravity"
                 if !saved.late.broken && saved.partial.len() == 0 && Local.exited(saved.child) == 0 &&
                     (!saved.session.resident || Local.alone(saved.child) == 1) &&
-                    Local.read(saved.child, mut probe.slice_mut(0, 1)) == 0 && Local.lease(saved.child, t.id) == 0 {
+                    ((acp && !saved.read_ready) ||
+                        (!acp && Local.read(saved.child, mut probe.slice_mut(0, 1)) == 0)) &&
+                    Local.lease(saved.child, t.id) == 0 {
                     t.child = .Some(saved.child)
                     let requested = t.provider.effort.clone()
                     let wanted = t.provider.skills.clone()
