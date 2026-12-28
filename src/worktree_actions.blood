@@ -19,10 +19,16 @@ test "worktree failures wait five minutes initially and at most six hours" {
     assert worktree_wait(8) == 21600000000 && worktree_wait(100) == 21600000000
 }
 
+// A moved task stays open on its new computer. The destination is an
+// identifier, never a Git remote or a path. Keep the old Boolean fixture.
+priv fn moved_checkout(detail: std.json.Value) -> bool {
+    flag(detail, "left_behind") || identifier(string(detail, "left_behind"))
+}
+
 priv fn action_closed(row: std.json.Value, detail: std.json.Value) -> bool {
     let status = string(row, "task_status")
     flag(row, "task_closed") || status == "done" || status == "closed" || status == "declined" || string(row, "bot_state") == "archived"
-        || flag(detail, "delete_requested") || flag(detail, "left_behind")
+        || flag(detail, "delete_requested") || moved_checkout(detail)
 }
 
 // Compare each queued request with the current listing. A retry generation
@@ -44,6 +50,16 @@ priv fn worktree_op(row: std.json.Value, action: std.json.Value) -> str {
         if kind == "restore" || kind == "backup" { return kind }
     }
     ""
+}
+
+test "an open task can move away without closing at its new computer" {
+    let action = json(r#"{"action":"remove"}"#)
+    let row = json(r#"{"task_status":"open","detail_json":"{\"left_behind\":\"r2\"}"}"#)
+    assert worktree_op(row, action) == "cleanup"
+    assert moved_checkout(json(r#"{"left_behind":true}"#))
+    assert !moved_checkout(json(r#"{"left_behind":false}"#))
+    assert !moved_checkout(json(r#"{"left_behind":"../r2"}"#))
+    assert worktree_op(json(r#"{"task_status":"open","detail_json":"{}"}"#), action).is_empty()
 }
 
 priv fn demoted_checkout(row: std.json.Value, detail: std.json.Value) -> bool {
@@ -117,7 +133,7 @@ priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value, mu
     }
     let info = field(row, "detail_json")
     if info is .Str(text) { info = json(text) }
-    let departed = flag(info, "left_behind")
+    let departed = moved_checkout(info)
     let result = if op == "cleanup" && departed && !b.handoff {
         json(r#"{"error":{"detail":"handoff unavailable"}}"#)
     } else if op == "cleanup" && action_closed(row, info) {

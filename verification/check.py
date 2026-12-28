@@ -45,9 +45,15 @@ FIELDS = {
 }
 
 
-def fetch(root, source):
+def fetch(root, source, reference=None):
     for name, expected in BLOBS.items():
-        if source:
+        if reference is not None:
+            # The verification job already fetched this exact tree for
+            # replay. Read only the six model blobs, never check it out.
+            data = subprocess.check_output(
+                ["git", "-C", reference, "cat-file", "blob", f"{REV}:formal/{name}"], timeout=30,
+            )
+        elif source:
             data = (source / name).read_bytes()
         else:
             url = f"https://raw.githubusercontent.com/ticoteam/tico/{REV}/formal/{name}"
@@ -116,11 +122,14 @@ def conform(root, binary, model, schedule, expected):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--formal", type=Path, help="read pinned model files from this directory")
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--formal", type=Path, help="read pinned model files from this directory")
+    inputs.add_argument("--reference", type=Path, help="read pinned model blobs from this Git repository")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        fetch(root, args.formal)
+        fetch(root, args.formal, args.reference)
+        print(f"Validated {len(BLOBS)} pinned model inputs", flush=True)
         for model, schedules in SCHEDULES.items():
             invariants(root, model)
             for schedule, actions in schedules.items():

@@ -10,6 +10,7 @@ import subprocess
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
+    "task_pushes": "tests/task_pushes.py",
     "cleanup_overlap": "tests/cleanup_overlap.py",
     "agy_cold": "tests/agy_cold.py",
     "departed_handoff": "tests/departed_handoff.py",
@@ -284,6 +285,10 @@ def inventory(args):
                 impl, step = "src/admission.blood", "lane_priority"
             if path == "src/sessions.rs" and line in (4262, 4284):
                 impl, step = "src/maintenance", "low_sessions"
+            if path == "src/gittests.rs" and name == "a_turn_counts_only_its_own_tasks_pushes":
+                impl, step, gap = "src/worktrees/pushes.blood", "task_pushes", (
+                    "Managed claim, listing, sibling push, external fetch, cutoff and lost completion. "
+                    "File-backed origin only. A configured upstream of another name is outside fixture policy")
             if path == "src/gittests.rs" and line == 5564:
                 impl, step, gap = "src/worktrees/session_add.blood", "worktrees", (
                     "Separate checkout_timeout.py in the hosted checkout job exercises interrupted registration, "

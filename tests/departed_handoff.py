@@ -35,16 +35,16 @@ def destination(root):
     return bare
 
 
-def managed(departed):
+def managed(case):
     from integration import fixture, run
 
     with fixture([], "stream-events") as hub:
         cfg = hub.root / "runner.json"
-        cfg.write_text(json.dumps(dict(json.loads(cfg.read_text()), synthetic=dict(departed=dict(handoff=True)))))
+        cfg.write_text(json.dumps(dict(json.loads(cfg.read_text()), synthetic=dict(departed=dict(handoff=case != "disabled")))))
         relative = open_session(hub.root, "ops", TASK)
         tree = hub.root / relative
         bare = destination(hub.root)
-        (tree / ".gitignore").write_text("*.local.md\n")
+        (tree / ".gitignore").write_text("schema.d.ts\nci-results/\n*.local.md\nnode_modules/\n")
         (tree / "one.txt").write_text("original")
         git(tree, "add", ".gitignore", "one.txt")
         git(tree, *USER, "commit", "-qm", "initial")
@@ -55,9 +55,29 @@ def managed(departed):
         git(tree, *USER, "commit", "-qam", "amended", "--amend")
         head = git(tree, "rev-parse", "HEAD")
         (tree / "notes.local.md").write_text("my note")
-        listing = dict(id="old", owner="bot:fixture", repo="fixture/ops", task_id=TASK,
-                       path=relative, branch=BRANCH, task_status="done", task_closed=True,
-                       detail_json=dict(left_behind=departed))
+        assert head != first and git(tree, "merge-base", first, head) == git(tree, "rev-parse", "HEAD^")
+        if case in ("gone", "own", "disabled"):
+            for filename in ("two.txt", "schema.d.ts", "node_modules/pkg/index.js", "ci-results/junit.xml"):
+                file = tree / filename
+                file.parent.mkdir(exist_ok=True, parents=True)
+                file.write_bytes(b"preserve " + filename.encode() + b"\0\n")
+            (tree / "draft").write_text("staged")
+            git(tree, "add", "draft")
+            (tree / "draft").write_text("unstaged")
+        if case == "gone":
+            bare = bare.rename(hub.root / "unavailable")
+        before = snapshot(tree)
+        proof = json.loads((hub.root / "tasks/.checkout-state" / TASK / f"{KEY}.json").read_text())
+        detail = {k: proof[k] for k in ("expected_head", "checkout_target", "expected_base", "checkout_state")}
+        if case in ("moved", "gone", "disabled"):
+            detail["left_behind"] = "r2"
+        listing = dict(id="old", owner="bot:ops", repo="fixture/ops", full_name="fixture/ops", task_id=TASK,
+                       path=relative, branch=BRANCH, state="present", task_status="open",
+                       detail_json=json.dumps(detail))
+        if case == "own":
+            listing.update(task_status="done", task_closed=True)
+        elif case == "boolean":
+            listing.update(task_status="done", task_closed=True, detail_json=dict(left_behind=True))
         requested = threading.Event()
         observations = []
         original = hub.handle
@@ -74,7 +94,7 @@ def managed(departed):
                 return 200, {"worktrees": [listing]}
             status, reply = original(route, data, key)
             if route == "runners/assignments":
-                reply[0]["fixture_repository"] = "fixture/ops"
+                reply[0].update(bot="ops", fixture_repository="fixture/ops")
             if route == "runners/heartbeat":
                 if not requested.is_set():
                     reply["worktree_actions"] = [dict(link_id="old", action="remove")]
@@ -89,14 +109,23 @@ def managed(departed):
         report = observations[0]
         assert git(bare, "rev-parse", REF) == first
         parked = hub.root / "retired" / TASK / KEY
-        if departed:
+        if case in ("moved", "boolean"):
             assert report["state"] == "removed" and not tree.exists()
             assert git(bare, "rev-parse", WIP) == head
+            assert git(bare, "show", WIP + ":one.txt") == "amended"
             assert (parked / "notes.local.md").read_text() == "my note"
+            assert "notes.local.md" not in git(bare, "ls-tree", "-r", "--name-only", WIP).splitlines()
         else:
-            assert report["error"] == "kept: ignored files" and not parked.exists()
+            if case == "open":
+                assert report["state"] == "skipped"
+            elif case == "own":
+                assert report["error"] == "kept: ignored files"
+            else:
+                assert report["error"] == "Worktree action failed; history kept"
+            assert not parked.exists() and snapshot(tree) == before
             assert git(tree, "rev-parse", "HEAD") == head
-            assert (tree / "notes.local.md").read_text() == "my note"
+            if case in ("gone", "own", "disabled"):
+                assert git(tree, "show", ":draft") == "staged"
             assert not git(bare, "for-each-ref", "--format=%(objectname)", WIP)
 
 
@@ -203,9 +232,9 @@ def exercise(case):
 
 
 if __name__ == "__main__":
-    for departed in (False, True):
-        managed(departed)
-        print("PASS managed closed task, departed", departed, flush=True)
+    for scenario in ("moved", "gone", "disabled", "own", "open", "boolean"):
+        managed(scenario)
+        print("PASS managed task handoff", scenario, flush=True)
     for scenario in ("amended", "gone", "collision", "own", "hook", "forward", "loose", "retry", "missing-blob"):
         exercise(scenario)
         print("PASS synthetic departed publication", scenario, flush=True)

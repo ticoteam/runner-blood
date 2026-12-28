@@ -238,20 +238,28 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             t.continues = false
             t.fallback_reason = ""
         }
-        if t.voice.call.is_empty() {
-            if !t.reap.started {
-                settle_login(mut harnesses.holds, harnesses.profiles, t, windows, std.time.wall_ns().to_u64())
-                if t.admitted && !routed_account(t.attempt) && (!burst_turn(t.attempt) || runner.worktrees.burst_ready(string(t.attempt, "burst_repository"))) && retry_provider(db, mut pool, mut t, now)? { return true }
-            }
-            if !await_reap(db, mut pool, mut t, now)? {
-                if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
-                return worked
-            }
-            save_cost(db, t)?
-            park_child(mut pool, mut t, now)
-        } else { close_child(mut t) }
-        close_page(mut t)
-        notice_rotation(mut pool, mut t)
+        // Only the final host reaches this listing. While it is in flight,
+        // keep draining uploads and renewing the lease without parking twice.
+        if t.push_listing.handle.is_none() {
+            if t.voice.call.is_empty() {
+                if !t.reap.started {
+                    settle_login(mut harnesses.holds, harnesses.profiles, t, windows, std.time.wall_ns().to_u64())
+                    if t.admitted && !routed_account(t.attempt) && (!burst_turn(t.attempt) || runner.worktrees.burst_ready(string(t.attempt, "burst_repository"))) && retry_provider(db, mut pool, mut t, now)? { return true }
+                }
+                if !await_reap(db, mut pool, mut t, now)? {
+                    if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
+                    return worked
+                }
+                save_cost(db, t)?
+                park_child(mut pool, mut t, now)
+            } else { close_child(mut t) }
+            close_page(mut t)
+            notice_rotation(mut pool, mut t)
+        }
+        let .Some(pushes) = push_report(mut t, port, now, mut scratch) else {
+            if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
+            return worked
+        }
         if t.lease.stopped { t.outcome = "interrupted" }
         let burst = bridge_settle(mut bridge, mut t)
         if !t.lease.lost && !t.continuation_lost && t.voice.call.is_empty() && !ephemeral(t.attempt) && t.provider.confirmed && !t.provider.session_id.is_empty() {
@@ -280,6 +288,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
         let source = save_source(db, t)?
         t.timing.mark("finished", now_us() / 1000)
         source.push(receipt_details(t, windows))
+        source.push(pushes)
         if t.yielded { source.push(",\"yielded\":true") }
         if t.continues && t.outcome == "failed" { source.push(",\"continues\":true") }
         source.push(held_result(t))
@@ -307,6 +316,7 @@ priv fn clean(mut active: Vec<Turn>) needs { Local, std.sys.Fs } {
         abandon(mut t.polling)
         abandon(mut t.renewal)
         abandon(mut t.settlement)
+        abandon(mut t.push_listing)
         abandon(mut t.confirmation)
         abandon(mut t.channel.transfer)
         abandon(mut t.rotation.poll)
@@ -657,6 +667,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 abandon(mut active[i].polling)
                 abandon(mut active[i].renewal)
                 abandon(mut active[i].settlement)
+                abandon(mut active[i].push_listing)
                 abandon(mut active[i].confirmation)
                 abandon(mut active[i].channel.transfer)
                 abandon(mut active[i].rotation.poll)

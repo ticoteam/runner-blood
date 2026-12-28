@@ -1,0 +1,36 @@
+namespace runner
+
+// A listing can add worktrees created after claim. An unavailable listing
+// does not invalidate the links on the claim itself.
+priv fn push_paths(attempt: std.json.Value, bot: str, task: str, listing: Reply) -> Vec<str> {
+    let paths: Vec<str> = []
+    for row in rows(field(attempt, "worktrees")) { paths.push(string(row, "path")) }
+    if success(listing) {
+        for row in rows(field(listing.body, "worktrees")) {
+            if string(row, "task_id") == task && string(row, "owner") == "bot:$bot" {
+                paths.push(string(row, "path"))
+            }
+        }
+    }
+    paths
+}
+
+priv fn push_report(mut t: Turn, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> Option<str>
+    needs { Local, std.sys.Fs } {
+    let task = string(field(t.attempt, "task"), "id")
+    if task.is_empty() || t.host.is_none() || !flag(t.reporting.features, "run_pushes") {
+        abandon(mut t.push_listing)
+        return .Some("")
+    }
+    let .Some(reply) = browser_http(mut t.push_listing, port, "runners/me/worktrees", "", "", now, mut scratch) else { return .None }
+    let paths = push_paths(t.attempt, t.bot, task, reply)
+    .Some(runner.worktrees.pushes(paths, t.claimed_wall.to_u64()))
+}
+
+test "worktrees added during a turn must match its bot and task" {
+    let claim = json(r#"{"worktrees":[{"path":"first"}]}"#)
+    let listing = Reply { status: 200, body: json(r#"{"worktrees":[{"path":"other","task_id":"t","owner":"bot:b"},{"path":"wrong","task_id":"q","owner":"bot:a"},{"path":"new","task_id":"t","owner":"bot:a"}]}"#) }
+    let paths = push_paths(claim, "a", "t", listing)
+    assert paths.len() == 2 && paths[0] == "first" && paths[1] == "new"
+    assert push_paths(claim, "a", "t", Reply { status: 503 }).len() == 1
+}

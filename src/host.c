@@ -298,10 +298,14 @@ void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, s
                          && !memcmp(path + pn - 7, "/report", 7);
     static const char desired[] = "runners/desired?";
     int discovery = pn >= sizeof desired - 1 && !memcmp(path, desired, sizeof desired - 1);
+    /* The async turn report needs the same listing capacity as worktree
+     * actions. Several hundred link details can exceed the small reply cap. */
+    static const char worktrees[] = "runners/me/worktrees";
+    int listing = pn == sizeof worktrees - 1 && !memcmp(path, worktrees, pn);
     /* One 25 MB binary upload requires over 33 MB of base64 plus JSON.
      * Only the single browser poll may carry a response of this size. */
     size_t limit = browser_poll ? 36000000 :
-        (discovery || (pn >= 7 && !memcmp(path + pn - 7, "/inputs", 7)) ? 2000000 : 65536);
+        (discovery || listing || (pn >= 7 && !memcmp(path + pn - 7, "/inputs", 7)) ? 2000000 : 65536);
     struct transfer *t = prepare(port, path, pn, body, bn, key, kn, limit);
     if (!t) return NULL;
     if ((browser_poll || browser_report || browser_file(path, pn)) &&
