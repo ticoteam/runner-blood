@@ -51,6 +51,8 @@ priv struct HarnessHost {
     // A config answer has carried `fallback_models`. From then on the last
     // good answer decides them, not the attempt.
     offers: bool = false
+    server_holds: bool = false
+    profiles: std.json.Value = .Null
     // Held logins from every good config answer, each kept until its reset.
     holds: Vec<HarnessHold> = []
     // Runtime rows of the last readiness report.
@@ -78,6 +80,7 @@ priv fn harness_host(config: std.json.Value) -> HarnessHost needs { std.sys.Fs }
     let fixture = field(config, "synthetic")
     HarnessHost {
         enabled: field(fixture, "harnesses").is_object(),
+        profiles: field(config, "profiles"),
         gateway: flag(fixture, "runs_gateway"),
         tools: runner.commands.harness_tools(config),
     }
@@ -283,10 +286,19 @@ priv fn harness_hold(mut holds: Vec<HarnessHold>, config: std.json.Value, now: u
     }
 }
 
+// This is a grouping key for synthetic observations. Sharing a quota does
+// not grant access to any login or change a process environment.
+priv fn login_profile(profiles: std.json.Value, name: str, runtime: str) -> str {
+    if name.is_empty() || flag(field(profiles, name), "share_operator") { return "" }
+    let caps = field(runner.catalog.manifest(runtime), "capabilities")
+    if string(caps, "profile_home").is_empty() { return "" }
+    name.clone()
+}
+
 // Apply each segment once, before a switch replaces its provider and before
 // the completion request can be delayed or replayed. Only the login used
 // here can consume or restore that login's quota.
-priv fn settle_login(mut holds: Vec<HarnessHold>, t: Turn, windows: Windows, now: u64) {
+priv fn settle_login(mut holds: Vec<HarnessHold>, profiles: std.json.Value, t: Turn, windows: Windows, now: u64) {
     if !t.admitted || t.lease.lost || t.lease.stopped || !t.voice.call.is_empty() { return }
     let limited = t.outcome == "failed" && t.fallback_reason == "limit" && !busy_model(t.failure)
     if !limited && t.outcome != "completed" { return }
@@ -310,22 +322,23 @@ priv fn settle_login(mut holds: Vec<HarnessHold>, t: Turn, windows: Windows, now
         }
     }
     if flag(chosen, "subscribed") || flag(chosen, "bot_key") { return }
-    let profile = source_profile(t.attempt)
+    let profile = login_profile(profiles, source_profile(t.attempt), runtime)
     harness_release(mut holds, runtime, profile)
     if !limited { return }
     let seconds = now / 1000000000
     let until = harness_reset(string(t.failure, "resets_at"))
-    if until == 0 { until = harness_reset(window_reset(t.windows, runtime, profile, seconds)) }
+    if until <= now { until = harness_reset(window_reset(t.windows, runtime, profile, seconds)) }
     if until == 0 { until = harness_reset(window_reset(windows, runtime, profile, seconds)) }
     if until == 0 { until = now + 1800000000000 }
     if until > now { holds.push(HarnessHold { runtime, profile, until }) }
 }
 
 // The next sign-in on a signed-out login may be someone else's.
-priv fn harness_signed_out(mut holds: Vec<HarnessHold>, roster: std.json.Value) {
+priv fn harness_signed_out(mut holds: Vec<HarnessHold>, profiles: std.json.Value, roster: std.json.Value) {
     for entry in harness_entries(roster) {
         if string(field(entry, "probe"), "authenticated") != "missing" { continue }
-        harness_release(mut holds, usage_runtime(runner.catalog.resolve(field(entry, "config"))), source_profile(entry))
+        let runtime = usage_runtime(runner.catalog.resolve(field(entry, "config")))
+        harness_release(mut holds, runtime, login_profile(profiles, source_profile(entry), runtime))
     }
 }
 
@@ -345,6 +358,7 @@ priv fn harness_reads(mut host: HarnessHost, port: u64, now: u64, pushed: bool, 
                 host.config = r.body.clone()
                 host.stale = true
                 if field(r.body, "fallback_models").is_array() { host.offers = true }
+                if field(r.body, "login_holds").is_array() { host.server_holds = true }
                 harness_hold(mut host.holds, r.body, std.time.wall_ns().to_u64())
             }
             // A refused first read still leaves the bots' own harnesses to
@@ -489,7 +503,7 @@ priv fn harness_assignments(host: HarnessHost, assignments: std.json.Value) -> s
 priv fn harness_remember(mut host: HarnessHost, ready: std.json.Value) {
     if !host.enabled { return }
     host.runtimes = field(ready, "runtimes")
-    harness_signed_out(mut host.holds, host.roster)
+    harness_signed_out(mut host.holds, host.profiles, host.roster)
 }
 
 // Whether a company fallback may run on this harness now: not turned off here,
@@ -567,7 +581,9 @@ priv fn harness_select(host: HarnessHost, mut t: Turn) needs { std.sys.Clock } {
         if i < fixed || free { marked.push(offered[i].clone()); continue }
         let id = runner.catalog.resolve(offered[i])
         // Pi signs in with each bot's own key, so no shared login of it is held.
-        let spent = id != "pi" && harness_spent(host.holds, usage_runtime(id), login, wall)
+        let runtime = usage_runtime(id)
+        let spent = id != "pi" && !host.holds.is_empty() &&
+            harness_spent(host.holds, runtime, login_profile(host.profiles, login, runtime), wall)
         let fit = !spent && (!host.enabled || harness_fit(host, id, login))
         marked.push(harness_mark(offered[i], fit))
     }
@@ -581,6 +597,27 @@ priv fn harness_select(host: HarnessHost, mut t: Turn) needs { std.sys.Clock } {
 priv fn harness_readiness(host: HarnessHost, ready: std.json.Value) -> std.json.Value {
     if !host.enabled { return ready.clone() }
     let out = command_row(ready, "harnesses", runner.commands.harness_rows(host.tools, field(ready, "runtimes")))
+    if host.server_holds {
+        let runtimes = field(ready, "runtimes")
+        let original = runtimes.clone()
+        if original is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let runtime = keys[i].clone()
+                let profiles = field(values[i], "profiles")
+                if profiles is .Object { keys, values } {
+                    if runtime == "pi" { continue }
+                    let marked = std.json.object()
+                    for j in 0..keys.len() {
+                        let shared = !keys[j].is_empty() && login_profile(host.profiles, keys[j], runtime).is_empty()
+                        if shared { marked.push(keys[j], command_row(values[j], "shared_login", .Bool(true))) }
+                        else { marked.push(keys[j], values[j]) }
+                    }
+                    runtimes = command_row(runtimes, runtime, command_row(field(runtimes, runtime), "profiles", marked.finish()))
+                }
+            }
+        }
+        out = command_row(out, "runtimes", runtimes)
+    }
     let bots = std.json.object()
     if field(ready, "bots") is .Object { keys, values } {
         for i in 0..keys.len() {
@@ -670,7 +707,7 @@ test "a signed-out login loses its hold and a ready one keeps it" {
     let holds: Vec<HarnessHold> = []
     let noon = harness_reset("2026-10-14T12:00:00Z")
     harness_hold(mut holds, json(r#"{"login_holds":[{"runtime":"claude","profile":"work","until":"2026-10-14T12:00:00Z"},{"runtime":"codex","until":"2026-10-14T12:00:00Z"}]}"#), noon - 1)
-    harness_signed_out(mut holds, json(r#"[{"config":{"runtime":"codex"},"probe":{"authenticated":"ready"}},{"config":{"runtime":"claude"},"profile":"work","probe":{"authenticated":"missing"}}]"#))
+    harness_signed_out(mut holds, .Null, json(r#"[{"config":{"runtime":"codex"},"probe":{"authenticated":"ready"}},{"config":{"runtime":"claude"},"profile":"work","probe":{"authenticated":"missing"}}]"#))
     assert holds.len() == 1 && harness_spent(holds, "codex", "", noon - 1)
 }
 
@@ -680,22 +717,54 @@ test "local login limits follow provider resets or thirty minutes but exclude ca
         provider: runner.providers.Session { harness: "codex" }, admitted: true, outcome: "failed",
         fallback_reason: "limit", failure: json(r#"{"limit":true}"#) }
     let now = harness_reset("2026-10-14T12:00:00Z")
-    settle_login(mut holds, t, Windows {}, now)
+    settle_login(mut holds, .Null, t, Windows {}, now)
     assert harness_spent(holds, "codex", "", now + 1799999999999)
     assert !harness_spent(holds, "codex", "", now + 1800000000000)
     t.failure = json(r#"{"limit":true,"resets_at":"2026-10-14T12:01:00Z"}"#)
-    settle_login(mut holds, t, Windows {}, now)
+    settle_login(mut holds, .Null, t, Windows {}, now)
     assert holds.len() == 1 && harness_spent(holds, "codex", "", now + 59999999999)
     assert !harness_spent(holds, "codex", "", now + 60000000000)
     t.outcome = "completed"
-    settle_login(mut holds, t, Windows {}, now)
+    settle_login(mut holds, .Null, t, Windows {}, now)
     assert holds.is_empty()
     t.outcome = "failed"
     t.failure = json(r#"{"limit":true,"class":"provider_error","capacity":true}"#)
-    settle_login(mut holds, t, Windows {}, now)
+    settle_login(mut holds, .Null, t, Windows {}, now)
     assert holds.is_empty()
     t.failure = json(r#"{"limit":true}"#)
     t.provider.harness = "pi"
-    settle_login(mut holds, t, Windows {}, now)
+    settle_login(mut holds, .Null, t, Windows {}, now)
+    assert holds.is_empty()
+}
+
+test "computer quota is shared only where the named profile shares that login" {
+    let profiles = json(r#"{"shared":{"share_operator":true},"work":{"share_operator":false}}"#)
+    let shared = login_profile(profiles, "shared", "codex")
+    let work = login_profile(profiles, "work", "codex")
+    assert shared.is_empty() && work == "work" && login_profile(profiles, "", "codex").is_empty()
+    let t = Turn { id: "a", bot: "fixture", conversation: "bot", lease: runner.lifecycle.lease(0, 60000),
+        provider: runner.providers.Session { harness: "codex" }, admitted: true, outcome: "failed",
+        fallback_reason: "limit", failure: json(r#"{"limit":true}"#) }
+    let holds: Vec<HarnessHold> = []
+    let now = harness_reset("2026-10-14T12:00:00Z")
+    settle_login(mut holds, profiles, t, Windows {}, now)
+    assert harness_spent(holds, "codex", shared, now) && !harness_spent(holds, "codex", work, now)
+    holds.clear()
+    t.attempt = json(r#"{"profile":"shared"}"#)
+    settle_login(mut holds, profiles, t, Windows {}, now)
+    assert harness_spent(holds, "codex", "", now)
+    t.outcome = "completed"
+    settle_login(mut holds, profiles, t, Windows {}, now)
+    assert holds.is_empty()
+    t.outcome = "failed"
+    t.attempt = json(r#"{"profile":"work"}"#)
+    settle_login(mut holds, profiles, t, Windows {}, now)
+    assert !harness_spent(holds, "codex", shared, now) && harness_spent(holds, "codex", work, now)
+    t.provider.harness = "pi"
+    settle_login(mut holds, profiles, t, Windows {}, now)
+    assert !harness_spent(holds, "pi", "", now) && !harness_spent(holds, "pi", work, now)
+    t.provider.harness = "codex"
+    t.outcome = "completed"
+    settle_login(mut holds, profiles, t, Windows {}, now)
     assert holds.is_empty()
 }

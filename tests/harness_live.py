@@ -562,6 +562,27 @@ def local_limits():
                                   "codex", "pi", "codex", "antigravity"], prompted(case)
 
 
+def shared_readiness():
+    for negotiated in (False, True):
+        with relay(HERE) as case:
+            path = case.hub.root / "runner.json"
+            config = json.loads(path.read_text())
+            config["profiles"] = {name: dict(dir="profiles/" + name, share_operator=name == "shared")
+                                  for name in ("shared", "work")}
+            path.write_text(json.dumps(config))
+            case.assignments = [dict(bot=name, profile=name, config=peers.CODEX,
+                                     probe=dict(authenticated="ready", installed=True)) for name in config["profiles"]]
+            if negotiated:
+                case.config = dict(login_holds=[])
+            run(case.hub)
+            rows = [b["runtimes"]["codex"]["profiles"] for b in case.beats]
+            assert all("shared_login" not in r["work"] for r in rows)
+            if negotiated:
+                assert rows[-1]["shared"].get("shared_login") is True
+            else:
+                assert all("shared_login" not in r["shared"] for r in rows)
+
+
 def held_until_reset():
     # One config read, two turns. The second starts once the reset has passed.
     with relay(HERE, ["before", "after"]) as case:
@@ -711,7 +732,7 @@ def main():
     for case in (disabled, update_waits_for_the_turn, answers_and_pins, one_worker, daily_update,
                  failed_install, owner_choices, company_defaults, late_off, failed_config, kept_config,
                  restart_during_update, company_fallbacks, held_logins,
-                 local_limits, held_until_reset, held_through_errors, refused_login, pushed_actions):
+                 local_limits, shared_readiness, held_until_reset, held_through_errors, refused_login, pushed_actions):
         try:
             case()
         except Exception:

@@ -104,7 +104,7 @@ priv fn inputs(db: runner.storage.Db, port: u64, mut t: Turn, mut scratch: std.b
     }
 }
 
-priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressure: Pressure, mut pool: Pool, mut t: Turn, windows: Windows, mut holds: Vec<HarnessHold>, can_start: bool, closing: bool, mut load: runner.pace.Load, mut scratch: std.bytes.Bytes) -> bool
+priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressure: Pressure, mut pool: Pool, mut t: Turn, windows: Windows, mut harnesses: HarnessHost, can_start: bool, closing: bool, mut load: runner.pace.Load, mut scratch: std.bytes.Bytes) -> bool
     needs { Local, std.sys.Process, std.sys.Fs, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
     let at = now_us()
     let now = at / 1000
@@ -238,7 +238,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             t.fallback_reason = ""
         }
         if t.voice.call.is_empty() {
-            settle_login(mut holds, t, windows, std.time.wall_ns().to_u64())
+            settle_login(mut harnesses.holds, harnesses.profiles, t, windows, std.time.wall_ns().to_u64())
             if t.admitted && !routed_account(t.attempt) && (!burst_turn(t.attempt) || runner.worktrees.burst_ready(string(t.attempt, "burst_repository"))) && retry_provider(db, mut pool, mut t, now)? { return true }
             save_cost(db, t)?
             park_child(mut pool, mut t, now)
@@ -518,6 +518,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 negotiation.computer_logins = computer_logins(config, assignments.body)
                 let running = jobs_running(jobs)
                 latest_profiles = runner.commands.reload_profiles(latest_profiles)
+                harnesses.profiles = field(latest_profiles, "profiles")
                 let summary = maintenance_readiness(runner.commands.readiness(account_config(accounts, latest_profiles, negotiation.computer_logins), harness_assignments(harnesses, assignments.body)), report, mut disk, browsers.details)
                 let prepared = bridge_readiness(bridge, bot_command_readiness(summary, assignments.body))
                 let usage = usage_readiness(mut windows, prepared, config, assignments.body)
@@ -626,7 +627,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let reminder = still_running(jobs, active[i].bot, active[i].conversation)
                 active[i].background_reminder = reminder
             }
-            if advance(db, port, mut bridge, mut pressure, mut pool, mut active[i], windows, mut harnesses.holds, allowed, stop_at != 0 || bridge.closing, mut load, mut scratch)? { worked = true }
+            if advance(db, port, mut bridge, mut pressure, mut pool, mut active[i], windows, mut harnesses, allowed, stop_at != 0 || bridge.closing, mut load, mut scratch)? { worked = true }
             if merge_windows(mut windows, mut active[i].windows) { beat_at = 0 }
             let retained = holds_place(active[i])
             if !held && retained { running += 1 }
