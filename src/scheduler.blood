@@ -3,7 +3,6 @@ namespace runner
 // The lease and poll each own one request independent of event delivery.
 // Never block one turn's renewal on another turn's input response.
 priv fn renew_lease(port: u64, mut t: Turn, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
-    if t.settlement.handle.is_some() && !t.capturing { return }
     let action = runner.lifecycle.tick(mut t.lease, now)
     if t.lease.lost { return }
     if action == "renew" && t.renewal.handle.is_none() {
@@ -54,6 +53,12 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     let at = now_us()
     let now = at / 1000
     let worked = false
+    // A submitted completion still belongs to a live lease. Collect a
+    // terminal reply first, then renew even while the reply is pending.
+    if t.settlement.handle.is_some() && !t.capturing {
+        if settle_turn(db, port, mut t, at, mut scratch)? { worked = true }
+        if t.done { return true }
+    }
     renew_lease(port, mut t, now, mut scratch)
     if t.lease.lost {
         abandon(mut t.flight)
@@ -131,7 +136,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     }
     if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
     if t.done { return true }
-    if t.renewal.handle.is_none() && t.accepted == 0 && !t.need_ack && !t.completion.is_empty() && t.queue.pending.is_empty() && at >= t.retry {
+    if (t.settlement.handle.is_none() || t.capturing) && t.renewal.handle.is_none() && t.accepted == 0 && !t.need_ack && !t.completion.is_empty() && t.queue.pending.is_empty() && at >= t.retry {
         if settle_turn(db, port, mut t, at, mut scratch)? { worked = true }
     }
     worked

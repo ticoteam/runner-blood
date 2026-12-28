@@ -32,7 +32,10 @@ class API(BaseHTTPRequestHandler):
 
     def do_GET(self):
         hub = self.server
-        data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        payload = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.path.endswith("/complete") and hasattr(hub, "completion_bytes"):
+            hub.completion_bytes.append((self.headers.get("Idempotency-Key"), payload))
+        data = json.loads(payload or b"{}")
         assert self.headers.get("Authorization") == "Bearer synthetic"
         assert self.path.startswith("/api/v2/")
         key = self.headers.get("Idempotency-Key")

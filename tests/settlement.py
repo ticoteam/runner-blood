@@ -3,6 +3,7 @@ from contextlib import closing
 import json
 import sqlite3
 import threading
+import time
 
 from integration import fixture, run
 
@@ -143,6 +144,49 @@ def final_lease():
             assert dict(db.execute("SELECT id,phase FROM attempts")) == {"a1": "synced", "a2": "historical"}
 
 
+def pending_completion_lease():
+    # The transport deadline is 2s. Hold all replies until the real 10s
+    # renewal, then accept only the current request. The prior attempts
+    # never reached storage, unlike the lost-response replay fixture.
+    with fixture(["finished"]) as hub:
+        config = hub.root / "runner.json"
+        config.write_text(json.dumps({**json.loads(config.read_text()), "idle_exit_ms": 11000}))
+        normal = hub.handle
+        hub.completion_bytes = []
+        posted, renewed, accepted = [], [], []
+        release = threading.Event()
+
+        def handle(path, data, key):
+            if path == "attempts/a1/complete":
+                assert data["outcome"] == "completed" and data["text"] == "finished"
+                assert data["last_seq"] == len(hub.events["a1"]) > 0
+                arrival = time.monotonic()
+                posted.append(arrival)
+                if not release.wait(13) or arrival != posted[-1]:
+                    return 503, {}
+                accepted.append(time.monotonic())
+            elif path == "attempts/a1/renew":
+                renewed.append(time.monotonic())
+                assert not accepted and not hub.completions
+                assert posted and 0 <= renewed[-1] - posted[-1] < 2, "renewal missed the open completion"
+                with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:
+                    assert db.execute("SELECT phase FROM attempts WHERE id='a1'").fetchone() == ("uploading",)
+                release.set()
+            return normal(path, data, key)
+
+        hub.handle = handle
+        run(hub)
+        assert len(renewed) == len(accepted) == 1 and list(hub.completions) == ["a1"]
+        assert posted[0] < posted[-1] <= renewed[0] <= accepted[0]
+        assert time.monotonic() - accepted[0] >= 10, "observe a full renewal interval after acceptance"
+        assert len(posted) == len(hub.completion_bytes) and len(set(hub.completion_bytes)) == 1
+        assert hub.completion_bytes[0][0] == "complete:a1"
+        with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:
+            assert db.execute("SELECT phase FROM attempts WHERE id='a1'").fetchone() == ("synced",)
+        print("Pending completion posts", len(posted), "renewals", len(renewed),
+              "accepted", len(accepted), "subsequent renewals", 0, flush=True)
+
+
 def concurrent_inputs():
     with fixture(["wait", "wait"]) as hub:
         normal = hub.handle
@@ -200,6 +244,6 @@ def concurrent_settlement():
 
 
 def settlement():
-    for scenario in refusal, recovery, delayed_recovery, concurrent_inputs, concurrent_settlement, final_lease:
+    for scenario in refusal, recovery, delayed_recovery, concurrent_inputs, concurrent_settlement, final_lease, pending_completion_lease:
         scenario()
         print("PASS", scenario.__name__, flush=True)

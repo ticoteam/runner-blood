@@ -111,7 +111,7 @@ priv fn registration_request(port: u64, path: str, body: str, operation: str, fa
         let reply = request(port, path, body, key)
         let temporary = reply.status == 0 || reply.status == 429 || (reply.status >= 500 && reply.status < 600)
         if !temporary || attempt >= waits.len() { return reply }
-        let pause = waits[attempt] + Local.elapsed_us() % 200
+        let pause = (waits[attempt] + Local.elapsed_us() % 200).to_i64()
         std.sys.Clock.sleep(std.time.millis(if fast { pause / 100 } else { pause }))
     }
     Reply {}
