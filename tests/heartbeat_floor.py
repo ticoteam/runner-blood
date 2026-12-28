@@ -182,13 +182,64 @@ def capacity_reset(malformed):
         hub.handle, hub.stream = handle, stream
         run(hub)
         count = 4 if malformed else 3
-        assert beats == [3] * count
-        assert claims[:4] == [1, count, count, count] and all(x == count for x in claims[4:])
-        assert polls[:2] == [1, 1] and full.is_set()
-        assert snapshots == [(0, 0, 0), (1, 1, 0)] + [(1, 1, 1)] * (count - 2) + [(4, 4, 1)]
+        assert beats == [3] * count, (malformed, beats, snapshots, claims, polls)
+        assert claims[:4] == [1, count, count, count] and all(x == count for x in claims[4:]), (claims, snapshots)
+        assert polls[:2] == [1, 1] and full.is_set(), (polls, snapshots)
+        assert snapshots == [(0, 0, 0), (1, 1, 0)] + [(1, 1, 1)] * (count - 2) + [(4, 4, 1)], snapshots
         assert len(hub.completions) == 4 and all(x["outcome"] == "interrupted" for x in hub.completions.values())
 
 
+def live_refresh():
+    with fixture((), "stream-events") as hub:
+        config = hub.root / "runner.json"
+        settings = json.loads(config.read_text())
+        settings.update(idle_exit_ms=3200, synthetic={"short_readiness_interval": True})
+        config.write_text(json.dumps(settings))
+        directory = hub.root / "instructions" / "fixture"
+        directory.mkdir(parents=True)
+        rules = directory / "AGENTS.md"
+        rules.write_text("before")
+        original = hub.handle
+        first, ready, accepted = threading.Event(), threading.Event(), threading.Event()
+        posts, reads = [], []
+
+        def stream(path, output):
+            assert first.wait(5)
+            send(output, 1, "ready")
+            assert ready.wait(5)
+            time.sleep(.65)
+            # Three shortened local passes have nothing new to publish.
+            assert len(posts) == len(reads) == 2, (len(posts), len(reads))
+            rules.write_text("after-change")
+            assert accepted.wait(2)
+            time.sleep(.45)
+            assert len(posts) == 4 and len(reads) == 2, (len(posts), len(reads))
+            send(output, 2, "capacity")
+            hub.release.wait(6)
+
+        def handle(path, data, key):
+            if path == "runners/assignments":
+                reads.append(time.monotonic())
+            if path == "runners/heartbeat":
+                posts.append(data["agent_instructions"])
+                if len(posts) == 1:
+                    first.set()
+                if len(posts) == 2:
+                    ready.set()
+                if len(posts) == 3:
+                    return 503, {}
+                if len(posts) == 4:
+                    accepted.set()
+            return original(path, data, key)
+
+        hub.stream, hub.handle = stream, handle
+        run(hub)
+        assert posts == [{"fixture": "before"}, {}, {"fixture": "after-change"},
+                         {"fixture": "after-change"}, {}], len(posts)
+        print("PASS quiet live readiness, changed file retried, explicit capacity wake", flush=True)
+
+
+live_refresh()
 floor()
 capacity_reset(False)
 capacity_reset(True)

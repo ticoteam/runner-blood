@@ -344,6 +344,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let stop_at: u64 = 0
     let immediate = false
     let negotiation = Negotiation { browser: browsers.chrome, unavailable: unavailable_actions(config), device: runner.commands.device_id(config) ?? "" }
+    if flag(field(config, "synthetic"), "short_readiness_interval") { negotiation.clock.interval = 200000 }
     let idle_since = now_us()
     let idle_ms = std.num.min<u64>(number(config, "idle_exit_ms", 0), 86400000)
     let retry_delay = upload_retry_us(config)
@@ -426,12 +427,24 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         if parked_tick(mut pool, mut scratch, at / 1000) { beat_at = 0 }
         if at >= beat_at && stop_at == 0 {
             let soon = false
-            let assignments = get(port, "runners/assignments")
+            // A live stream wakes full synchronization on change. Between
+            // those hints, refresh local readiness from the last assignment
+            // answer. A fresh full pass is due at least every five minutes.
+            let periodic = beat_at != 0 && feed.live && !mutating && !bridge.closing &&
+                at < negotiation.clock.fetched + 300000000 && !negotiation.clock.snapshot.is_null()
+            negotiation.clock.periodic = periodic
+            let assignments = if periodic { Reply { status: 200, body: negotiation.clock.snapshot.clone() } }
+                else { get(port, "runners/assignments") }
             if success(assignments) {
-                let report = maintenance_tick(db, port, config, "all") catch { _ => "" }
-                let _ = credential_imports(port, config, assignments.body)
+                if !periodic {
+                    negotiation.clock.snapshot = assignments.body.clone()
+                    negotiation.clock.fetched = at
+                    negotiation.clock.report = maintenance_tick(db, port, config, "all") catch { _ => "" }
+                    let _ = credential_imports(port, config, assignments.body)
+                    bridge_assign(mut bridge, assignments.body, at / 1000)
+                }
+                let report = negotiation.clock.report.clone()
                 prepare_instructions(mut book, config, assignments.body)
-                bridge_assign(mut bridge, assignments.body, at / 1000)
                 negotiation.compute = Local.darwin() == 0
                 negotiation.plain = flag(field(config, "synthetic"), "plain_probe")
                 negotiation.burst = bridge.drain.burst
@@ -455,7 +468,9 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let ms = (now_us() - at) / 1000
                 let ok = success(reply)
                 let fields = json("{\"ms\":$ms,\"ok\":$ok,\"status\":${reply.status},\"tries\":${negotiation.heartbeat_posts}}")
-                let _ = runner.commands.record(config, "runner.heartbeat", fields)
+                if negotiation.heartbeat_posts > 0 {
+                    let _ = runner.commands.record(config, "runner.heartbeat", fields)
+                }
                 if ok {
                     if prepared_burst(field(ready, "bots")) { claim_wake(mut claims_clock, at, feed.live) }
                     jobs.relay_accepted = offers(negotiation, "relay_hints_v1", at)
@@ -479,7 +494,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     mutating = false
                 }
             }
-            beat_at = at + (if soon { 0 } else if mutating { 1000000 } else if feed.live { 60000000 } else { 10000000 })
+            beat_at = if soon { 0 } else if mutating { at + 1000000 }
+                else if feed.live { at + negotiation.clock.interval } else { at + 10000000 }
         }
         if stop_at == 0 { perf_tick(mut perf, port, config, reporting.enabled, active.len(), at / 1000, mut scratch) }
         let worked = false
