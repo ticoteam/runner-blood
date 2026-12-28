@@ -212,7 +212,13 @@ priv fn store_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: u
         }
     }
     if writes.is_empty() { return }
-    let last = db.append_batch(t.id, writes.view_of())?
+    let last = if t.provider.acp_tail_sent {
+        db.append_handoff(t.id, writes.view_of(), t.provider.thread_id, t.provider.acp_tail_record)?
+    } else { db.append_batch(t.id, writes.view_of())? }
+    if t.provider.acp_tail_sent {
+        t.provider.acp_tail_sent = false
+        t.provider.acp_tail_record = ""
+    }
     let seq = last - writes.len().to_i64()
     for row in writes {
         seq += 1
@@ -258,7 +264,10 @@ priv fn apply_batch(db: runner.storage.Db, mut t: Turn, incoming: runner.provide
         let _ = db.input_phase(t.id, mid, .Some("accepted"))?
         t.need_ack = true
     }
-    record_events(db, mut t, batch.events, now_us())?
+    if t.provider.acp_tail_sent {
+        // Keep the prefix on the prompt boundary even after a fallback.
+        store_events(db, mut t, batch.events, now_us())?
+    } else { record_events(db, mut t, batch.events, now_us())? }
 }
 
 priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -> bool
@@ -413,7 +422,7 @@ priv fn launch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Tur
     t.timing.mark("skills_ready", now_us() / 1000)
     load_cost(db, mut t)?
     if string(field(t.attempt, "config"), "fixture_spawn_failure") != runtime {
-        borrow_child(mut pool, mut t, arguments, stamp)
+        borrow_child(db, mut pool, mut t, arguments, stamp)?
     }
     if t.child.is_none() {
         t.outcome = "failed"

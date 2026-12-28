@@ -94,8 +94,8 @@ def late():
             until("answered")
         (root / "spoken").touch()
         return
-    if case in ("cold", "exited", "inflight"):
-        if case == "inflight":
+    if case in ("cold", "exited", "inflight", "post_exit"):
+        if case in ("inflight", "post_exit"):
             say("In the first wake.")
             update("usage_update", used=2)
             until("woken")
@@ -105,7 +105,7 @@ def late():
         # No usage update or terminal frame for these words.
         write('{"jsonrpc":"2.0","method":"session/')
         (root / "spoken").touch()
-        if case == "exited":
+        if case in ("exited", "post_exit"):
             os._exit(0)
         return
     if case == "burst":

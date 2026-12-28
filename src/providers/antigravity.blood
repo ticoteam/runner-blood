@@ -45,6 +45,7 @@ priv fn acp_open(mut s: Session, mut b: Batch, fresh: bool) {
     if fresh {
         // A replacement conversation cannot inherit the old peer's tail.
         s.acp_after = ""
+        s.acp_tail_record = ""
         rpc(mut s, mut b, "session/new", "{$config}")
     } else {
         let resume = s.resume_method.clone()
@@ -87,6 +88,7 @@ priv fn acp_prompt(mut s: Session, mut b: Batch, text: str) {
     if !s.acp_after.is_empty() {
         let after = s.acp_after.clone()
         s.acp_after = ""
+        s.acp_tail_sent = !s.acp_tail_record.is_empty()
         s.state.reply = after.clone()
         s.state.receipt = true
         s.state.break_line = true

@@ -13,6 +13,7 @@ priv struct AcpWake {
     defer_asks: bool = false
     enabled: bool = false
     roster: bool = false
+    lane: str = ""
     synced: bool = false
     port: u64 = 0
     said: Heard = Heard {}
@@ -32,7 +33,7 @@ priv fn acp_wake(t: Turn) -> AcpWake {
         !flag(field(t.attempt, "fixture_background"), "late")
     let roster = acp_bound_snapshot(t)
     let row = WatchRecord { aid: t.id.clone(), bot: t.bot.clone(), session: t.provider.session_id.clone(), secrets: false }
-    AcpWake { enabled, roster, port: t.port, watch: Watch { record: row, late: true } }
+    AcpWake { enabled, roster, lane: t.conversation.clone(), port: t.port, watch: Watch { record: row, late: true } }
 }
 
 priv fn acp_due(mut late: AcpWake, at: u64, wait: u64) {

@@ -23,6 +23,7 @@ priv struct Pool {
     keeper: runner.lifecycle.Keeper = runner.lifecycle.Keeper {}
     children: Vec<ParkedChild> = []
     wakes: Vec<AcpWake> = []
+    tails: Vec<AcpTail> = []
     poll_at: u64 = 0
     inspect_at: u64 = 0
     last_working: Vec<str> = []
@@ -50,6 +51,7 @@ priv fn retire(mut pool: Pool) needs { Local } {
                     if old.late.enabled {
                         let last = old.session.now_ms
                         acp_drain(mut old, last)
+                        keep_acp_tail(mut pool, old)
                     }
                     detach_wake(mut pool, mut old.late)
                     let _ = Local.reap(old.child)
@@ -155,6 +157,7 @@ priv fn parked_read(mut saved: ParkedChild, mut scratch: std.bytes.Bytes) -> boo
 
 priv fn parked_tick(db: runner.storage.Db, mut pool: Pool, mut scratch: std.bytes.Bytes, at_ms: u64) -> bool
     needs { Local, std.sys.Fs, runner.storage.SQLite } fails { runner.storage.Error } {
+    if !pool.tails.is_empty() { flush_acp_tails(db, mut pool)? }
     if pool.children.is_empty() && pool.last_working.is_empty() && pool.wakes.is_empty() { return false }
     if at_ms >= pool.poll_at {
         pool.poll_at = at_ms + 25
@@ -201,7 +204,8 @@ priv fn parked_tick(db: runner.storage.Db, mut pool: Pool, mut scratch: std.byte
     true
 }
 
-priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs { Local, std.sys.Fs } {
+priv fn borrow_child(db: runner.storage.Db, mut pool: Pool, mut t: Turn, argv: str, at_ms: u64)
+    needs { Local, std.sys.Fs, runner.storage.SQLite } fails { runner.storage.Error } {
     t.provider.mcp = launch_mcp(t.attempt, t.provider.harness)
     display_settings(mut t)
     if page_request(t.attempt) {
@@ -228,18 +232,6 @@ priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs {
     if team { parts.push("team_tool") }
     let fingerprint = std.json.encode(parts)
     let host = runner.lifecycle.acquire(mut pool.keeper, t.provider.thread_id, t.id, fingerprint, at_ms, true)
-    if !host.reused && t.provider.acp_managed && !t.provider.acp_conversation.is_empty() {
-        // Once submitted, the old wake cannot change. Only its subsequent
-        // text may accompany a cold resume of the same conversation.
-        for saved in mut pool.children {
-            if saved.late.submitted && saved.late.watch.record.bot == t.bot &&
-                saved.late.watch.record.session == t.provider.thread_id &&
-                saved.session.acp_conversation == t.provider.acp_conversation {
-                t.provider.acp_after = acp_take(mut saved, at_ms)
-                break
-            }
-        }
-    }
     retire(mut pool)
     if host.reused {
         for i in 0..pool.children.len() {
@@ -277,6 +269,8 @@ priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs {
             break
         }
     }
+    if !pool.tails.is_empty() { flush_acp_tails(db, mut pool)? }
+    if !host.reused { load_acp_tail(db, mut t)? }
     t.host = .Some(host)
     if t.child is .None {
         t.child = Local.spawn(managed_argv(argv, t.provider), turn_checkout(t.attempt), settings, t.id)

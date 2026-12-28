@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 
 sys.dont_write_bytecode = True
 import integration
@@ -25,12 +26,15 @@ def exercise(case):
         wake, completion, resume = threading.Event(), threading.Event(), threading.Event()
         accepted, leaks, starts = {}, [], []
         tail = "Before replacement [redacted]"
-        expected = "In the first wake." if case == "inflight" else tail
-        reply = tail + "\n\ntwo" if case == "inflight" else "two"
+        submitted = case in ("inflight", "post_exit")
+        expected = "In the first wake." if submitted else tail
+        reply = tail + "\n\ntwo" if submitted else "two"
 
-        def outbox():
+        claim = case != "post_exit"
+
+        def outbox(pattern="acp-wake:*"):
             with closing(sqlite3.connect((root / "runner.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
-                return db.execute("SELECT thread,digest FROM session_repo_rules WHERE thread GLOB 'acp-wake:*'").fetchall()
+                return db.execute("SELECT thread,digest FROM session_repo_rules WHERE thread GLOB ?", (pattern,)).fetchall()
 
         def handle(path, data, key):
             sent = json.dumps(data)
@@ -48,7 +52,7 @@ def exercise(case):
                     wake.set()
                     return 503, {}
                 return 200, {"woke": True}
-            if path == "jobs/claim" and hub.claims == 1 and (root / "spoken").exists() and not hub.pending:
+            if claim and path == "jobs/claim" and hub.claims == 1 and (root / "spoken").exists() and not hub.pending:
                 (root / "changed").touch()
                 hub.pending.append("two")
             if path == "attempts/a2/complete" and not resume.is_set():
@@ -66,6 +70,24 @@ def exercise(case):
             return [json.loads(line)[1] for line in (root / "wake-journal").read_text().splitlines()]
 
         hub.handle = handle
+        if not claim:
+            # The first process has exited after adding words to an already
+            # submitted wake. Crash before another claim can take those words.
+            with subprocess.Popen([integration.RUNNER, "run"], **hub.options) as first:
+                try:
+                    assert wake.wait(9)
+                    end = time.monotonic() + 4
+                    while not outbox("acp-tail:*"):
+                        assert first.poll() is None and time.monotonic() < end
+                        time.sleep(.01)
+                    [(key, body)] = outbox("acp-tail:*")
+                    assert key == "acp-tail:" + hub.starts["a1"] and json.loads(body)[-1] == tail
+                    assert MARKER not in body and hub.claims == 1
+                finally:
+                    if first.poll() is None:
+                        first.kill()
+                    first.wait(timeout=5)
+            claim = True
         with subprocess.Popen([integration.RUNNER, "run"], **hub.options) as process:
             try:
                 assert completion.wait(12), "second completion"
@@ -73,7 +95,7 @@ def exercise(case):
                 assert outbox() == [("acp-wake:a1", hub.wake_bytes[0][1].decode())], "frozen bytes"
                 assert calls().count("initialize") == 2 and calls().count("session/resume") == 1, "cold resume"
                 assert calls().count("session/prompt") == 2, "prompt count"
-                assert "a2" not in hub.completions
+                assert "a2" not in hub.completions and outbox("acp-tail:*") == []
             finally:
                 if process.poll() is None:
                     process.kill()
@@ -100,7 +122,7 @@ def exercise(case):
 
 
 if __name__ == "__main__":
-    for mode in ("cold", "exited", "inflight"):
+    for mode in ("post_exit", "cold", "exited", "inflight"):
         try:
             exercise(mode)
         except Exception as exc:
