@@ -160,10 +160,14 @@ def checkout():
                     a["fixture_repository"] = name
                 if a["id"] == "a1":
                     a["fixture_services"] = services
+                    a["fixture_publish"] = True
                 if a["id"] == "a3":
                     a["fixture_services"] = [dict(op="relay", scope="bad", service="gateway", verb="lend")]
             if path == "attempts/a1/started":
                 assert json.loads(marker.read_text())["granted"]
+                notes = hub.root / "tasks/a1/fixture__project/memory"
+                notes.mkdir()
+                (notes / "lesson.md").write_text("local lesson")
             return status, response
 
         hub.handle = handle
@@ -174,6 +178,7 @@ def checkout():
         assert not json.loads(marker.read_text())["granted"]
         assert (hub.root / "tasks/a1/fixture__project/fixture.txt").is_file()
         assert (hub.root / "tasks/a1/fixture__project/launches").read_text() == "started\n"
+        assert git(hub.root / "mirrors/fixture__project.git", "show", "main:memory/lesson.md") == "local lesson"
         assert not (hub.root / "launches").exists()
         assert json.loads((hub.root / "mirrors/fixture__project.placement.json").read_text())["generation"] == "7"
         assert not (hub.root / "tasks/a2").exists()
@@ -246,6 +251,10 @@ def memory_lanes():
 
 def worktree_actions():
     with fixture([], "stream-events") as hub:
+        # The last observed report requests a restart. Give slow hosted Git
+        # processes enough time to produce all reports before idle shutdown.
+        config = hub.root / "runner.json"
+        config.write_text(json.dumps(dict(json.loads(config.read_text()), idle_exit_ms=15000)))
         normal = hub.handle
         name = "fixture/project"
         path = "tasks/team/fixture__project"

@@ -35,7 +35,9 @@ The independent [Codex](../tests/providers/traces/codex-control) and [Claude](..
 
 ### Replay provenance
 
-The [pinned inventory](https://github.com/ticoteam/tico/tree/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/tests/fixtures) contains ten process replay triples. A field-only read of each public input reported `source.real = true`. Five also contain `source.edited`. All local replacement inputs are independently authored and declare `source.real = false`. No original transcript, prompt or output is imported. Exact recording equality and the ignored live recorder remain untested.
+The [pinned inventory](https://github.com/ticoteam/tico/tree/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/tests/fixtures) contains ten process replay triples. A field-only read of each public input reported `source.real = true`. Five also contain `source.edited`. All local replacement inputs are independently authored and declare `source.real = false`.
+
+The separate [pinned comparator](../tests/providers/pinned.py) reads those ten public triples into memory from the trusted hosted worker's bare reference checkout at the fixed revision. It passes the scenario and transcript over stdin to the Blood driver and retains expected events in Python. It checks exact turn boundaries, event order, post-turn events, normalized writes, input offsets, closure and signal positions, and Claude echo matching. The worker prints fixed scenario labels, pass or fail and numeric counts only. No original recording is committed, no live provider is invoked, and recording new sessions is disabled. Run the trusted hosted workflow to obtain revision-specific results. The table below describes the independent suite.
 
 | Pinned case | Source metadata | Independent assertion |
 | --- | --- | --- |

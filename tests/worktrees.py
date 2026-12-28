@@ -107,6 +107,42 @@ def recovery(root):
     assert (path / "fixture.txt").exists()
 
 
+def interrupted_move(root):
+    proof = root / "tasks/.checkout-state/task-1/fixture__project.json"
+    tree = root / invoke(root, "add")["path"]
+    stage = proof.with_name(proof.name + ".next-0")
+    stage.write_text('{"incomplete"')
+    (tree / "draft").write_text("kept")
+    marker = invoke(root, "backup")
+    marker["state"] = "retiring"
+    proof.write_text(json.dumps(marker))
+    parked = root / "retired/task-1/fixture__project"
+    assert invoke(root, "cleanup")["state"] == "retired"
+    assert not tree.exists() and (parked / "draft").read_text() == "kept"
+    proof.write_text(json.dumps(marker))
+    assert invoke(root, "cleanup")["state"] == "retired"
+    for replacement in ("file", "link", "directory"):
+        if replacement == "file":
+            tree.write_text("unrelated")
+        elif replacement == "link":
+            tree.symlink_to("unrelated")
+        else:
+            tree.mkdir()
+        identity = tree.lstat().st_ino
+        invoke(root, "restore", refused=True)
+        assert tree.lstat().st_ino == identity and (parked / "draft").read_text() == "kept"
+        assert json.loads(proof.read_text())["state"] == "retired"
+        if replacement == "directory":
+            tree.rmdir()
+        else:
+            tree.unlink()
+    original = proof.read_text()
+    assert invoke(root, "restore")["state"] == "present"
+    proof.write_text(original)
+    assert invoke(root, "restore")["state"] == "present"
+    assert stage.read_text() == '{"incomplete"' and (tree / "draft").read_text() == "kept"
+
+
 def safety(root):
     for invalid in ("../escape", "a/.git", "one/two/three", "https://invalid.example/repo"):
         invoke(root, "add", name=invalid, refused=True)
@@ -263,6 +299,46 @@ def session_space(root):
     assert not first.exists(), "ordinary retirement must remain explicit"
 
 
+def publish(root):
+    identity = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid")
+    base = root / "repos/fixture__project"
+    mirror = root / "mirrors/fixture__project.git"
+    branches = {}
+    for task, leaf in [("first", "note"), ("second", "other"), ("conflict", "note")]:
+        lane = root / invoke(root, "session", task)["path"]
+        (lane / "memory").mkdir()
+        (lane / "memory" / leaf).write_text(task)
+        git(lane, "add", "memory")
+        git(lane, *identity, "commit", "-q", "-m", task)
+        branches[task] = git(lane, "rev-parse", "HEAD")
+    old = git(base, "rev-parse", "main")
+    (base / "fixture.txt").write_text("staged")
+    git(base, "add", "fixture.txt")
+    refused = invoke(root, "publish", "first", refused=True)
+    assert refused["error"]["detail"] == "uncommitted base changes"
+    assert git(base, "show", ":fixture.txt") == "staged"
+    assert git(base, "rev-parse", "main") == old
+    pending = invoke(root, "inspect", "first")
+    assert pending["publish_base"] == old and pending["publish_target"] == branches["first"]
+    invoke(root, "cleanup", "first", refused=True)
+    # Resume after the local fast-forward but before refreshing the mirror.
+    git(base, "restore", "--source=HEAD", "--worktree", "--staged", "fixture.txt")
+    git(base, "merge", "--ff-only", branches["first"])
+    assert git(mirror, "rev-parse", "main") == old
+    done = invoke(root, "publish", "first")
+    assert done["published"] == branches["first"] and not done["publish_target"]
+    assert git(mirror, "rev-parse", "main") == branches["first"]
+    merged = invoke(root, "publish", "second")["published"]
+    assert git(base, "show", "--no-patch", "--format=%P", merged).split() == [branches["first"], branches["second"]]
+    assert git(mirror, "show", "main:memory/note") == "first"
+    assert git(mirror, "show", "main:memory/other") == "second"
+    assert invoke(root, "publish", "second")["published"] == merged
+    invoke(root, "publish", "conflict", refused=True)
+    assert git(base, "rev-parse", "main") == git(mirror, "rev-parse", "main") == merged
+    assert git(base, "status", "--porcelain") == ""
+    assert invoke(root, "inspect", "conflict")["head"] == branches["conflict"]
+
+
 def freshness(root):
     first = invoke(root, "sync")["head"]
     base = root / "repos/fixture__project"
@@ -319,7 +395,7 @@ def watcher(root):
 
 
 if __name__ == "__main__":
-    for test in (add_and_restore, attach_and_groups, recovery, safety, repositories, preserve_metadata, locked_metadata, freshness, watcher, placement, session_space):
+    for test in (add_and_restore, attach_and_groups, recovery, interrupted_move, safety, repositories, preserve_metadata, locked_metadata, freshness, watcher, placement, session_space, publish):
         with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as tmp:
             workspace = Path(tmp)
             (workspace / ".synthetic").touch()

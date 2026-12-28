@@ -1,0 +1,87 @@
+namespace runner.worktrees
+
+priv fn object_id(id: str) -> bool {
+    if id.len() != 40 { return false }
+    let bytes: [u8] = id
+    for c in bytes { if !std.enc.is_lower_hex_byte(c) { return false } }
+    true
+}
+
+priv fn memory_delta(base: str, from: str, tip: str)
+    needs { std.sys.Process } fails { Refusal } {
+    let paths = git(base, ["diff", "--no-renames", "--name-only", from.clone(), tip.clone(), "--"])?
+    for path in paths.lines() {
+        if !path.is_empty() && !path.starts_with("memory/") && !path.starts_with("knowledge/") {
+            fail Refusal { detail: "non-memory changes kept on task branch" }
+        }
+    }
+    let entries = git(base, ["ls-tree", "-r", tip.clone()])?
+    for row in entries.lines() {
+        if !row.starts_with("100644 blob ") { fail Refusal { detail: "unsupported publication entry" } }
+    }
+}
+
+// A clean merge is computed in the object store. Conflicts never populate
+// the primary checkout's index or working tree.
+priv fn candidate(base: str, main: str, tip: str) -> str needs { std.sys.Process } fails { Refusal } {
+    let shared = git(base, ["merge-base", main.clone(), tip.clone()])?
+    if shared == tip { return main.clone() }
+    memory_delta(base, shared, tip)?
+    if shared == main { return tip.clone() }
+    let tree = git(base, ["merge-tree", "--write-tree", main.clone(), tip.clone()])?
+    if !object_id(tree) { fail Refusal { detail: "merge refused" } }
+    git(base, ["commit-tree", tree, "-p", main.clone(), "-p", tip.clone(), "-m", "Merge synthetic task memory"])?
+}
+
+priv fn publish(name: str, base: str, key: str, marker: str, mut link: Link)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    if git(base, ["symbolic-ref", "--short", "HEAD"])? != "main" {
+        fail Refusal { detail: "main checkout changed" }
+    }
+    let main = git(base, ["rev-parse", "--verify", "refs/heads/main"])?
+    let mirror = source_tip(key)?
+    if link.publish_target.is_empty() {
+        if main != mirror { fail Refusal { detail: "mirror changed" } }
+        let target = candidate(base, main, link.head)?
+        if target == main {
+            link.published = main.clone()
+            return
+        }
+        if !object_id(target) { fail Refusal { detail: "invalid merge result" } }
+        link.publish_base = main.clone()
+        link.publish_head = link.head.clone()
+        link.publish_target = target
+        save(marker, link)?
+    }
+    let old = link.publish_base.clone()
+    let target = link.publish_target.clone()
+    if !object_id(old) || !object_id(target) || link.publish_head != link.head ||
+        (main != old && main != target) || (mirror != old && mirror != target) {
+        fail Refusal { detail: "publication changed during recovery" }
+    }
+    let _ = git(base, ["merge-base", "--is-ancestor", old.clone(), target.clone()])?
+    let _ = git(base, ["merge-base", "--is-ancestor", link.head.clone(), target.clone()])?
+    memory_delta(base, old, target)?
+    if main == old {
+        if !git(base, ["status", "--porcelain", "--untracked-files=no"])?.is_empty() {
+            fail Refusal { detail: "uncommitted base changes" }
+        }
+        let _ = git(base, ["merge", "--ff-only", "--no-overwrite-ignore", "--quiet", target.clone()])?
+    }
+    if git(base, ["rev-parse", "--verify", "HEAD"])? != target {
+        fail Refusal { detail: "main no longer matches publication" }
+    }
+    if synchronize(base, name, key)? != target || source_tip(key)? != target {
+        fail Refusal { detail: "publication verification failed" }
+    }
+    repository_note(name, base, target)?
+    link.published = target
+    link.publish_base = ""
+    link.publish_head = ""
+    link.publish_target = ""
+}
+
+pub fn publish_memory(name: str, task: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let _ = execute("publish", name, task, true) catch { _ => return false }
+    true
+}

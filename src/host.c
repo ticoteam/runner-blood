@@ -97,6 +97,17 @@ int32_t dev_guard(int32_t exclusive) {
     return 1;
 }
 
+/* Only the fixture's own private root can select a CA. Never relax peer or
+ * host verification. Selection happens once before any transfer exists. */
+static int tls_mode;
+int32_t dev_trust(int32_t mode) {
+    if (mode == 2 && !local_file("fixture-system.pem")) return 0;
+    if (mode == 3 && !local_file("fixture-bundle.pem")) return 0;
+    if (mode < 0 || mode > 3) return 0;
+    tls_mode = mode;
+    return 1;
+}
+
 struct sink { uint8_t *p; size_t n, cap; };
 static size_t receive(void *data, size_t sz, size_t count, void *ctx) {
     struct sink *s = ctx;
@@ -150,13 +161,19 @@ static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
     if (!add_header(t, binary ? "Content-Type: application/octet-stream" : "Content-Type: application/json") ||
         !add_header(t, "Authorization: Bearer synthetic")) goto fail;
     char url[1100], header[544];
-    snprintf(url, sizeof url, "http://127.0.0.1:%u/api/v2/%.*s", (unsigned)port, (int)pn, path);
+    snprintf(url, sizeof url, "%s://127.0.0.1:%u/api/v2/%.*s", tls_mode ? "https" : "http", (unsigned)port, (int)pn, path);
     if (kn) {
         snprintf(header, sizeof header, "Idempotency-Key: %.*s", (int)kn, key);
         if (!add_header(t, header)) goto fail;
     }
 #define SET(opt, val) if (curl_easy_setopt(t->easy, CURLOPT_##opt, val) != CURLE_OK) goto fail
     SET(URL, url);
+    if (tls_mode) {
+        SET(SSL_VERIFYPEER, 1L);
+        SET(SSL_VERIFYHOST, 2L);
+        if (tls_mode == 2) SET(CAINFO, "fixture-system.pem");
+        if (tls_mode == 3) SET(CAINFO, "fixture-bundle.pem");
+    }
     SET(PROXY, "");
     SET(NOPROXY, "*");
     SET(NOSIGNAL, 1L);

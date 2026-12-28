@@ -64,6 +64,8 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.isolati
     let config = json(std.sys.Fs.read_text("runner.json") ?? "")
     let .Some(port) = hub_port(string(config, "url")) else { return 2 }
     if string(config, "token") != "synthetic" || !identifier(string(config, "runner_id")) { return 2 }
+    let trust = trust_mode(config)
+    if Local.trust(trust) == 0 { return 2 }
     if command == "bench-http" {
         let turns = std.num.parse_u64(arg(args, 1)) ?? 0
         let policy = arg(args, 2)

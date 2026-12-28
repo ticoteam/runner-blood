@@ -44,7 +44,8 @@ priv fn identifier(s: str) -> bool {
 // A development hub always lives on a numeric loopback port. A URL supplied by
 // an assignment can never select a transport destination.
 priv fn hub_port(origin: str) -> Option<u64> {
-    let tail = std.text.strip_prefix(origin, "http://127.0.0.1:") ?? ""
+    let prefix = if origin.starts_with("https:") { "https://127.0.0.1:" } else { "http://127.0.0.1:" }
+    let tail = std.text.strip_prefix(origin, prefix) ?? ""
     let n = std.num.parse_u64(tail) ?? 0
     if n < 1024 || n > 65535 || tail != "$n" { return .None }
     .Some(n)
@@ -54,7 +55,8 @@ test "reject paths and non-loopback origins before transport" {
     assert identifier("att-3.2_ok")
     assert !identifier("..") && !identifier("a/b") && !identifier("x%2Fy")
     assert hub_port("http://127.0.0.1:8765") == .Some(8765)
-    for url in ["http://localhost:1234", "http://127.0.0.1:5000/", "http://127.0.0.1:8000@remote", "http://127.0.0.1:65536"] {
+    assert hub_port("https://127.0.0.1:8765") == .Some(8765)
+    for url in ["https://localhost:1234", "https://127.0.0.1:6000@other.invalid", "http://localhost:1234", "http://127.0.0.1:5000/", "http://127.0.0.1:8000@remote", "http://127.0.0.1:65536"] {
         assert hub_port(url) is .None
     }
 }

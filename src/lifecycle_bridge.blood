@@ -21,6 +21,7 @@ priv struct Bridge {
     tasks: Map<str, str> = []
     lanes: Map<str, str> = []
     memory: Set<str> = []
+    publishing: Set<str> = []
     follow: runner.lifecycle.Follower = runner.lifecycle.Follower { installed: "0.5.4" }
     updater: runner.lifecycle.Updater = runner.lifecycle.Updater {}
     drain: runner.lifecycle.Drain = runner.lifecycle.Drain {}
@@ -136,6 +137,7 @@ priv fn bridge_prepare(mut b: Bridge, attempt: std.json.Value, now: u64) -> bool
         b.checkouts.insert(id.clone(), name.clone())
         let config = field(attempt, "config")
         if !flag(config, "stateless") && !flag(config, "memory_pass") { let _ = b.memory.insert(id.clone()) }
+        if flag(attempt, "fixture_publish") { let _ = b.publishing.insert(id.clone()) }
     }
     if flag(attempt, "fixture_turn_display") && !runner.services.turn_screen(mut b.services, id, bot) {
         b.failures += 1
@@ -159,7 +161,10 @@ priv fn bridge_finish(mut b: Bridge, id: str, completed: bool) needs { std.sys.F
     runner.services.release(mut b.services, id)
     if b.checkouts.lookup(id) is .Some(name) {
         let task = b.tasks.lookup(id) ?? id.clone()
-        if completed && b.memory.contains(id) && !runner.worktrees.finish_memory(name, task, id) { b.failures += 1 }
+        if completed && b.memory.contains(id) {
+            if !runner.worktrees.finish_memory(name, task, id) { b.failures += 1 }
+            else if b.publishing.contains(id) && !runner.worktrees.publish_memory(name, task) { b.failures += 1 }
+        }
         let result = json(runner.worktrees.run("revoke", name, task))
         if string(result, "checkout_state") != "ready" || flag(result, "granted") { b.failures += 1 }
         let _ = b.checkouts.remove(id)
@@ -168,6 +173,7 @@ priv fn bridge_finish(mut b: Bridge, id: str, completed: bool) needs { std.sys.F
     let _ = b.owners.remove(id)
     let _ = b.lanes.remove(id)
     let _ = b.memory.remove(id)
+    let _ = b.publishing.remove(id)
     b.completed += 1
 }
 

@@ -10,6 +10,7 @@ import subprocess
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
+    "trust": "tests/trust.py",
     "pinned": "tests/providers/pinned.py",
     "botcontext": "tests/providers/context.py",
     "skills": "tests/providers/skills.py",
@@ -37,6 +38,9 @@ STEPS = {
 # These cases have a specific behavioral assertion in the replacement suite.
 # A matching module or fixture path alone must never mark a test verified.
 CASES = {
+    "src/tls.rs": {
+        "no_system_store_falls_back_to_the_bundled_list": ("trust", "A missing OS store selects the test bundle, while a bad chain never triggers fallback"),
+    },
     "src/config.rs": {
         "an_old_setups_four_turns_become_auto_once_and_a_chosen_number_stays": ("commands", "config migrate, then explicit four"),
         "unknown_keys_survive_a_round_trip_and_the_file_stays_private": ("commands", "preserve sentinel and mode 0600"),
@@ -67,6 +71,7 @@ MODELS = {
     "src/follow/tests/fv_trace.rs": "RunnerUpdateDrain",
 }
 MAPPING = [
+    ("src/tls", "src/trust.blood", "trust", "temporary trusted roots and loopback HTTPS, OS store detection simulated"),
     ("tests/fixtures/(REPLAY|replay_proxy)", "tests/providers/replay.py", "providers", "regenerated synthetic fixtures only"),
     ("tests/fixtures/held_fallback", "src/catalog/held.blood", "fallback", "synthetic unstarted hold trace"),
     ("tests/fixtures/recovery-shell", "src/delivery.blood", "integration", "recovery on synthetic rows, exact fixture untested"),

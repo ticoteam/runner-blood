@@ -186,13 +186,15 @@ class Hub(ThreadingHTTPServer):
 
 
 @contextmanager
-def fixture(prompts=(), mode="normal"):
+def fixture(prompts=(), mode="normal", *, tls=None):
     with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as scratch:
         root = Path(scratch)
         (root / ".synthetic").touch()
         shutil.copy(FAKE, root / "fake-provider")
         (root / "fake-provider").chmod(0o700)
         hub = Hub(prompts, mode)
+        if tls:
+            hub.socket = tls.wrap_socket(hub.socket, server_side=True)
         thread = threading.Thread(target=hub.serve_forever, kwargs={"poll_interval": 0.05})
         thread.start()
         (root / "runner.json").write_text(json.dumps({

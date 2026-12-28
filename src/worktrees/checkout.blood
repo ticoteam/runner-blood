@@ -22,10 +22,23 @@ priv struct Link {
     turn_grant: bool = false
     session: bool = false
     evicted: bool = false
+    publish_base: str = ""
+    publish_head: str = ""
+    publish_target: str = ""
+    published: str = ""
 }
 
-priv fn save(marker: str, link: Link) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.write_text(marker, std.json.encode(link))?
+priv fn save(marker: str, link: Link) needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    // Never truncate the last completed proof. A stopped write can leave a
+    // staging file, which has no authority and is preserved for inspection.
+    for i in 0..8 {
+        let next = "$marker.next-$i"
+        if entry_exists(next)? { continue }
+        std.sys.write_text(next, std.json.encode(link))?
+        std.sys.Fs.rename(next, marker)?
+        return
+    }
+    fail Refusal { detail: "checkout proof staging exhausted" }
 }
 
 priv fn group_id(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
@@ -120,7 +133,7 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
     if name.len() > 72 || !valid_name(name) || (action != "sync" && !valid_part(task, false)) {
         fail Refusal { detail: "invalid repository or task" }
     }
-    let actions: Vec<str> = ["sync", "add", "attach", "setup", "inspect", "backup", "cleanup", "restore", "grant", "revoke", "fetch", "report", "watch", "place", "fetchrepo"]
+    let actions: Vec<str> = ["sync", "add", "attach", "setup", "inspect", "backup", "cleanup", "restore", "grant", "revoke", "fetch", "report", "watch", "place", "fetchrepo", "publish"]
     if !actions.contains(action) { fail Refusal { detail: "unknown worktree operation" } }
     let key = name.replace("/", "__")
     let base = "repos/$key"
@@ -183,14 +196,24 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
     }
     if link.state == "retired" || link.state == "retiring" {
         if action != "restore" && action != "cleanup" { fail Refusal { detail: "checkout is retired" } }
+        let saved = link.head.clone()
+        let expected_ref = "refs/tico/recovery/$task/$saved"
+        if !object_id(saved) || link.backup != expected_ref ||
+            git(base, ["rev-parse", "--verify", expected_ref])? != saved {
+            fail Refusal { detail: "retirement proof changed" }
+        }
         if entry_exists(retired)? {
             verify(base, retired, mut link)?
+            if link.head != saved { fail Refusal { detail: "parked checkout changed" } }
             if action == "cleanup" {
                 link.state = "retired"
                 save(marker, link)?
                 return std.json.encode(link)
             }
             relocate(base, retired, path)?
+        } else {
+            verify(base, path, mut link)?
+            if link.head != saved { fail Refusal { detail: "moved checkout changed" } }
         }
         link.state = "present"
         link.evicted = false
@@ -212,6 +235,13 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
         setup(marker, mut link)?
     } else if link.checkout_state != "ready" && action != "inspect" {
         fail Refusal { detail: "setup incomplete, retry setup explicitly" }
+    } else if action == "publish" || (action == "add" && !link.publish_target.is_empty()) {
+        if link.granted && (!scoped || !link.turn_grant) {
+            fail Refusal { detail: "checkout in use" }
+        }
+        publish(name, base, key, marker, mut link)?
+    } else if !link.publish_target.is_empty() && action != "revoke" && action != "inspect" {
+        fail Refusal { detail: "publication incomplete" }
     } else if action == "grant" || action == "revoke" {
         if scoped && action == "grant" && link.granted && !link.turn_grant {
             fail Refusal { detail: "checkout grant already managed manually" }
