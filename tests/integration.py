@@ -280,6 +280,45 @@ def stalled_ack():
         print("PASS HTTP 413 prefix split, partial acknowledgement and locked receipt writer", flush=True)
 
 
+def upload_retries(delay_ms=None):
+    with fixture(["stream"], "retry") as hub:
+        normal = hub.handle
+        arrivals = []
+        if delay_ms is not None:
+            path = hub.root / "runner.json"
+            config = json.loads(path.read_text())
+            config["upload_retry_ms"] = delay_ms
+            path.write_text(json.dumps(config))
+
+        def handle(path, data, key):
+            if path != "attempts/a1/events":
+                return normal(path, data, key)
+            if len(arrivals) < 3:
+                arrivals.append(time.monotonic_ns())
+            # The hub accepts the first prefix but replies 503. In the custom
+            # case also send an invalid ack on the second copy of that prefix.
+            response = normal(path, data, key)
+            if delay_ms is not None and len(hub.posts["a1"]) == 2:
+                return 200, {"ack_seq": 0}
+            return response
+
+        hub.handle = handle
+        run(hub)
+        attempts = 2 if delay_ms is None else 3
+        posts = hub.posts["a1"]
+        assert posts[:attempts] == [posts[0]] * attempts
+        gaps = [(arrivals[i] - arrivals[i-1]) / 1e6 for i in range(1, attempts)]
+        # Include HTTP and scheduler overhead. A hard-coded second must fail
+        # the short-delay case even if the runner otherwise recovers.
+        lower, upper = (1000, 4000) if delay_ms is None else (delay_ms, 950)
+        assert all(lower <= ms < upper for ms in gaps), (delay_ms, gaps)
+        assert hub.completions["a1"]["outcome"] == "completed"
+        text = [r["payload"]["text"] for r in hub.events["a1"].values() if r["kind"] == "delta"]
+        assert text == [f"λ{i}" for i in range(1200)]
+        print("PASS backpressure, ambiguous upload, ordered UTF-8, upload_retry_ms",
+              delay_ms if delay_ms is not None else "default", "elapsed_ms", gaps, flush=True)
+
+
 def main():
     stalled_ack()
     with fixture() as hub:
@@ -331,13 +370,8 @@ def main():
         run(hub)
         assert list(hub.completions) == ["a2", "a1"]
         print("PASS one blocked upload does not hold up another turn", flush=True)
-    with fixture(["stream"], "retry") as hub:
-        run(hub)
-        assert hub.posts["a1"][0] == hub.posts["a1"][1]
-        assert hub.completions["a1"]["outcome"] == "completed"
-        text = [r["payload"]["text"] for r in hub.events["a1"].values() if r["kind"] == "delta"]
-        assert text == [f"λ{i}" for i in range(1200)]
-        print("PASS backpressure, retry after ambiguous upload, ordered UTF-8", flush=True)
+    upload_retries()
+    upload_retries(125)
     with fixture(["wait"], "restart") as hub:
         with subprocess.Popen([RUNNER, "run"], **hub.options) as child:
             try:

@@ -36,6 +36,7 @@ pub struct Queue {
     pub pending: Vec<Mark> = []
     pub shown: bool = false
     pub posted: Option<u64> = .None
+    pub retry_delay_us: u64 = 1_000_000
     pub retry_at: u64 = 0
 }
 
@@ -79,7 +80,7 @@ pub fn Queue.due(queue: Queue, load: Load, now_us: u64) -> bool {
 }
 
 pub fn Queue.failed(mut queue: Queue, now_us: u64) {
-    queue.retry_at = later(now_us, 1_000_000)
+    queue.retry_at = later(now_us, queue.retry_delay_us)
 }
 
 pub fn Queue.sent(mut queue: Queue, ack_seq: i64, now_us: u64) {

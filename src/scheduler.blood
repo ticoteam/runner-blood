@@ -123,6 +123,21 @@ priv fn clean(mut active: Vec<Turn>) needs { Local } {
     for t in mut active { abandon(mut t.flight); close_child(mut t) }
 }
 
+priv fn upload_retry_us(config: std.json.Value) -> Option<u64> {
+    let ms = number(config, "upload_retry_ms", 0)
+    if ms == 0 || ms > 60_000 { return .None }
+    .Some(ms * 1000)
+}
+
+test "only bounded positive integer milliseconds override the queue default" {
+    assert upload_retry_us(json(r#"{"upload_retry_ms":1}"#)) == .Some(1000)
+    assert upload_retry_us(json(r#"{"upload_retry_ms":60000}"#)) == .Some(60_000_000)
+    assert upload_retry_us(json("{}")) is .None
+    for raw in ["0", "-1", "1.5", "60001", "18446744073709551615", "null", "true", "\"75\""] {
+        assert upload_retry_us(json("{\"upload_retry_ms\":$raw}")) is .None
+    }
+}
+
 priv fn run_loop(port: u64, config: std.json.Value) -> u8
     needs { Local, JobProcess, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.storage.SQLite } fails { runner.storage.Error } {
     let db = runner.storage.open("runner.sqlite")?
@@ -159,6 +174,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let negotiation = Negotiation { device: runner.commands.device_id(config) ?? "" }
     let idle_since = now_us()
     let idle_ms = std.num.min<u64>(number(config, "idle_exit_ms", 0), 86400000)
+    let retry_delay = upload_retry_us(config)
     let idle_claims: u64 = 0
     let mutating = true
     loop {
@@ -246,6 +262,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 if !duplicate && !db.seen(id)? {
                     idle_claims = 0
                     let turn = claim_turn(db, attempt, negotiation.replay)?
+                    if retry_delay is .Some(us) { turn.queue.retry_delay_us = us }
                     turn.secure = string(config, "url").starts_with("https://")
                     active.push(move turn)
                     claim_at = 0

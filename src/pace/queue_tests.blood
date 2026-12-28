@@ -72,6 +72,26 @@ test "a failed upload keeps its rows and urgent traffic respects retry" {
     assert q.active(2_000_015) && !q.active(2_000_016)
 }
 
+test "custom retries rearm from each failure without changing other pacing clocks" {
+    let q = Queue { retry_delay_us: 125_000 }
+    let load = Load {}
+    q.push(1, "delta", 8, 0)
+    q.failed(20)
+    q.push(2, "status", 4, 30)
+    assert !q.due(load, 125_019) && q.due(load, 125_020)
+    q.failed(130_000)
+    assert !q.due(load, 254_999) && q.due(load, 255_000)
+    assert q.pending.len() == 2 && q.pending[0].seq == 1
+    q.sent(1, 255_001)
+    assert q.retry_at == 0 && q.due(load, 255_001)
+    q.sent(2, 255_002)
+    assert q.active(1_255_001) && !q.active(1_255_002)
+    q.push(3, "delta", 8, 255_003)
+    assert !q.due(load, 305_001) && q.due(load, 305_002)
+    q.failed(std.u64.MAX - 1)
+    assert !q.due(load, std.u64.MAX - 1) && q.due(load, std.u64.MAX)
+}
+
 test "delta thresholds cover an old in-flight row, byte budget and full batch" {
     let load = Load { turns: 20 }
     let q = Queue {}
