@@ -18,9 +18,13 @@ priv fn digest(raw: str) -> str {
 
 priv fn snapshot(a: std.json.Value) -> Held {
     let stable = std.json.object()
-    for key in ["bot", "config", "names", "conversation", "principal", "learned", "onboarding", "_repo_rules", "finance", "cloud_machine", "systemd", "_proxied_tools"] {
+    for key in ["bot", "names", "conversation", "principal", "learned", "onboarding", "_repo_rules", "finance", "cloud_machine", "systemd", "_proxied_tools", "_agent_hash"] {
         stable.push(key, child(a, key))
     }
+    // A one-shot summary controls this turn's reuse eligibility. It doesn't
+    // change the instructions that the resumed session was given afterward.
+    stable.push("config", without(child(a, "config"), ["compact_first"]))
+    let unreadable = child(a, "_agent_hash").is_str() && text(a, "_agent_hash").is_empty()
     let m = child(a, "message")
     stable.push("author", child(m, "from_actor"))
     stable.push("assistant", child(child(m, "refs"), "assistant"))
@@ -31,7 +35,7 @@ priv fn snapshot(a: std.json.Value) -> Held {
         "checkpoint", "checkpoint_at", "checkpoint_by", "checkpoint_blocked"])
     let notes = child(a, "pipeline_notes")
     Held {
-        standing: digest(stable.finish().encode()),
+        standing: if unreadable { "" } else { digest(stable.finish().encode()) },
         task: if task.is_object() { digest(metadata.encode()) } else { "" },
         pipeline: digest(text(notes, "pipeline")),
         stage: digest(text(notes, "stage")),

@@ -22,7 +22,13 @@ def exercise(case):
         original = hub.handle
         hub.RequestHandlerClass = CancelledGrant
         resume = hub.root / "restart-resume"
-        starts, posts, claims = [], [], []
+        starts, posts, claims, replacements = [], [], [], []
+
+        def release_if_ready():
+            # Freeing the local place can race delivery of the asynchronous
+            # return POST. Keep the first owner until both are observed.
+            if replacements and posts and (case != "stop" or settled.is_set()):
+                resume.touch()
         asking, settled = threading.Event(), threading.Event()
         if case == "drain":
             enable_drain(hub)
@@ -32,9 +38,9 @@ def exercise(case):
             if path.endswith("/started"):
                 starts.append(path.split("/")[1])
                 if path == "attempts/a3/started" and case != "short":
-                    assert posts and "a1" not in hub.completions
-                    if case != "stop":
-                        resume.touch()
+                    assert "a1" not in hub.completions
+                    replacements.append(now)
+                    release_if_ready()
                 if path == "attempts/a2/started":
                     assert "a1" in hub.completions
                     assert case == "short" or (case == "busy" and len(posts) == 3)
@@ -43,8 +49,9 @@ def exercise(case):
                 posts.append((data, now))
                 if len(posts) == 1:
                     assert data == {"waiting": "pre-start requirements"}
-                    assert not resume.exists() and starts == ["a1"]
-                    assert in_flight(hub.root) == 3
+                    assert not resume.exists() and "a2" not in starts
+                    assert in_flight(hub.root) >= 2
+                    release_if_ready()
                     return 200, {"reserved": False, "stop": case == "stop"}
                 assert data == {} and "a1" in hub.completions
                 if case == "drain":
@@ -68,7 +75,7 @@ def exercise(case):
                 settled.set()
                 if case == "stop":
                     assert "a1" not in hub.completions
-                    resume.touch()
+                    release_if_ready()
             return status, answer
 
         hub.handle = handle
@@ -88,6 +95,7 @@ def exercise(case):
         wait_ms = round((posts[0][1] - claims[1]) * 1000, 2) if posts else None
         if posts:
             assert 1498 <= wait_ms < 4000, (case, wait_ms)
+            assert len(replacements) == 1 and replacements[0] - claims[1] >= 1.498, case
         result = hub.completions["a2"]
         if case in ("stop", "drain"):
             assert starts == ["a1", "a3"] and result["outcome"] == "interrupted"

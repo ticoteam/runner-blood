@@ -10,6 +10,8 @@ import subprocess
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
+    "side_session": "tests/side_session.py",
+    "agent_rules": "tests/agent_rules.py",
     "codex_kept": "tests/codex_kept.py",
     "preparation": "tests/preparation.py",
     "fallbackguard": "tests/fallback_guard.py",

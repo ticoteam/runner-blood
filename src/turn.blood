@@ -360,6 +360,7 @@ priv fn bind_lane(db: runner.storage.Db, mut t: Turn)
         return
     }
     choose_held(db, mut t)?
+    if task_side(t.attempt) { bind_task_side(db, mut t)? }
     bypass_refused(db, mut t)?
 }
 
@@ -508,6 +509,7 @@ priv fn dispatch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: T
     }
     errdefer close_child(mut t)
     if begin_call(mut t) { return }
+    if !page_request(t.attempt) { t.attempt = with_instruction_hash(t.attempt) }
     let enriched = if page_request(t.attempt) { t.attempt.clone() } else { bot_context(t.attempt) }
     let prompt = if t.refused_thread.is_empty() { provider_prompt(db, enriched, mut t, thread)? }
         else { refusal_prompt(db, enriched, t.refused_thread)? }

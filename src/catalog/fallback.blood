@@ -30,7 +30,14 @@ priv fn candidate(config: std.json.Value, row: std.json.Value, used: Vec<str>, n
     let host = runtime(id)
     let model = text(row, "model").trim()
     let bucket = slot(id, model)
-    if id.is_empty() || model.is_empty() || used.contains(bucket) { return .Null }
+    // A named Pi model on the bot's own provider is independent of a
+    // shared login. Permit this first model change only. Gateway slots,
+    // automatic choices and attempts to revisit a slot stay separate.
+    let primary = text(config, "model").trim()
+    let own_pi = named && id == "pi" && resolve(config) == "pi" && bucket == "pi" &&
+        !primary.is_empty() && !primary.starts_with("tico-") && primary != model &&
+        (used.is_empty() || (used.len() == 1 && used[0] == "pi"))
+    if id.is_empty() || model.is_empty() || (used.contains(bucket) && !own_pi) { return .Null }
     if named && text(row, "harness").trim().is_empty() { return .Null }
     if !named && runtime(text(row, "runtime")) != host { return .Null }
     if has(child(config, "blocked_fallback_runtimes"), host) { return .Null }
@@ -41,8 +48,8 @@ priv fn candidate(config: std.json.Value, row: std.json.Value, used: Vec<str>, n
         let pick = text(config, "gateway_fallback")
         if !named && pick.starts_with("tico-") { model = pick }
     } else {
-        if slot(resolve(config), text(config, "model")) == bucket { return .Null }
-        if id == "pi" && !yes(row, "bot_key") && !yes(config, "bot_key") { return .Null }
+        if !own_pi && slot(resolve(config), text(config, "model")) == bucket { return .Null }
+        if id == "pi" && !own_pi && !yes(row, "bot_key") && !yes(config, "bot_key") { return .Null }
     }
     let effort = filled(text(config, "reasoning_effort"), text(config, "effort"))
     let compact = child(config, "compact_at")

@@ -1,0 +1,24 @@
+namespace runner
+
+// Keep the task lane and its epoch intact. Only the session stored under
+// that lane changes when the hub selects a fallback model for a task.
+priv fn task_side(a: std.json.Value) -> bool {
+    let cfg = field(a, "config")
+    flag(cfg, "task_model_fallback") && !held_primary(a) &&
+        runner.catalog.task_session_key(a).starts_with("task:") &&
+        field(a, "source_continuation").is_null() && string(a, "continue_thread").is_empty() &&
+        string(a, "fork_thread").is_empty() && !ephemeral(a)
+}
+
+priv fn bind_task_side(db: runner.storage.Db, mut t: Turn)
+    needs { runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let runtime = t.provider.harness.clone()
+    let side = side_key(t.attempt, t.conversation, t.provider.model, runtime)
+    let saved = if flag(field(t.attempt, "config"), "compact_first") { "" }
+        else { db.session(t.bot, side, runtime)? ?? "" }
+    let id = t.id.clone()
+    t.conversation = side
+    t.provider.session_id = saved.clone()
+    t.provider.thread_id = empty_or(saved, "side-$id-1")
+    record_events(db, mut t, [r#"{"kind":"diagnostic","text":"This turn uses the task model's side session. The primary session stays available."}"#], now_us())?
+}

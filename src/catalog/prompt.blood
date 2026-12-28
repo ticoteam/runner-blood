@@ -95,7 +95,8 @@ priv fn history(mut lines: Vec<str>, attempt: std.json.Value, private_room: bool
             stop = i
             break
         }
-        if (!replaying || yes(attempt, "_replaced")) && !after.is_empty() && id == after { start = i + 1 }
+        if (!replaying || yes(attempt, "_replaced") || yes(attempt, "_side_session")) &&
+            !after.is_empty() && id == after { start = i + 1 }
     }
     let remaining: u64 = 64000
     let blocks: Vec<str> = []
@@ -179,7 +180,7 @@ priv fn compose_parts(attempt: std.json.Value, held: Held, mut omitted: Vec<str>
     if !body.is_empty() && !has_context(attempt) && !held.interruption && !yes(attempt, "_side_ran") &&
         !yes(attempt, "_replaced") && text(attempt, "run_header").is_empty() { return body }
     let current = snapshot(attempt)
-    let retained = held.room && held.standing == current.standing
+    let retained = held.room && !current.standing.is_empty() && held.standing == current.standing
     let cfg = child(attempt, "config")
     let bot = text(attempt, "bot")
     let names = child(attempt, "names")
@@ -305,7 +306,8 @@ priv fn compose_parts(attempt: std.json.Value, held: Held, mut omitted: Vec<str>
         } else { lines.push(std.text.join(assigned, "\n\n")) }
         let task_model = visible(child(cfg, "task_model")) && task_session_key(attempt).starts_with("task:")
         let checkpoint = text(task, "checkpoint")
-        if !checkpoint.is_empty() && (!yes(attempt, "resumed") || yes(attempt, "_side_ran") || task_model) {
+        if !checkpoint.is_empty() && (!yes(attempt, "resumed") || yes(attempt, "_side_ran") ||
+            yes(attempt, "_side_session") || task_model) {
             let stamp = filled(text(task, "checkpoint_at"), "None")
             lines.push("Progress at the last checkpoint ($stamp)\n$checkpoint")
         }
@@ -318,7 +320,13 @@ priv fn compose_parts(attempt: std.json.Value, held: Held, mut omitted: Vec<str>
         lines.push("The saved session was unavailable. This new session lacks the old transcript. $read")
     }
     if held.interruption { lines.push("Your previous turn was interrupted. Check which actions completed before continuing.") }
-    if yes(attempt, "_side_ran") {
+    if yes(attempt, "_side_session") {
+        if yes(attempt, "resumed") {
+            lines.push("You are resuming the task's side session. Check the latest checkpoint and intervening replies before continuing.")
+        } else {
+            lines.push("This is a fresh fallback thread for the task. Check the latest checkpoint and the supplied conversation before continuing.")
+        }
+    } else if yes(attempt, "_side_ran") {
         lines.push("Another session may have handled intervening turns. Check its replies and the latest task before acting.")
     }
     history(mut lines, attempt, personal, authorized)

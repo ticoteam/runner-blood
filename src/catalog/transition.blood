@@ -84,7 +84,11 @@ priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: 
         thread_id: empty_or(saved, "side-${t.id}-${t.tried.len()}"), session_id: saved.clone(),
         turn_id: t.id.clone(), now_ms: now, skills: t.provider.skills.clone(),
     }
-    let prompt = runner.catalog.fallback_prompt(t.attempt, next, t.fallback_reason, !saved.is_empty())
+    t.notes_held = []
+    let prompt = if runner.catalog.task_session_key(t.attempt).starts_with("task:") {
+        runner.catalog.prepare_side(db, t.attempt, next, t.fallback_reason, provider.thread_id,
+            !saved.is_empty(), host, mut t.notes_held, mut provider.prompt_restore, mut provider.instructions)?
+    } else { runner.catalog.fallback_prompt(t.attempt, next, t.fallback_reason, !saved.is_empty()) }
     let note = "Switching to $host model $model after ${t.fallback_reason}"
     switch_host(db, mut pool, mut t, now, provider, side, prompt, note, false)?
 }
@@ -185,7 +189,8 @@ priv fn remember_context(db: runner.storage.Db, t: Turn)
         let revision = if !action.is_empty() { "" } else { task_goal_revision(t.attempt) }
         let _ = db.repo_rules("goal:$thread", .Some(revision))?
     }
-    let reset = side || t.provider.compacted || t.provider.compacting || command.starts_with("/review") ||
+    let reset = (side && !runner.catalog.task_session_key(t.attempt).starts_with("task:")) ||
+        t.provider.compacted || t.provider.compacting || command.starts_with("/review") ||
         command.starts_with("/goal") || !action.is_empty() || field(t.attempt, "make_page").is_object()
     runner.catalog.remember(db, t.attempt, thread, t.provider.context_tokens, reset)?
 }

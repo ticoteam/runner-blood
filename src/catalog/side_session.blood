@@ -1,0 +1,30 @@
+namespace runner.catalog
+
+// Rebuild the prompt for the selected model. The primary session's
+// cursor cannot tell us which messages this side session has seen.
+pub fn prepare_side(db: runner.storage.Db, attempt: std.json.Value, config: std.json.Value, reason: str,
+    thread: str, resumed: bool, host: str, mut notes: Map<str, str>, mut restore: str, mut prefix: str) -> str
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    let rebuilt = std.json.object()
+    let omit: Vec<str> = ["config", "after", "resumed", "_side_session", "_side_ran",
+        "_fallback", "run_header", "continue_thread"]
+    if attempt is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !omit.contains(keys[i]) { rebuilt.push(keys[i], values[i]) }
+        }
+    }
+    rebuilt.push("config", config)
+    rebuilt.push("_side_session", .Bool(true))
+    rebuilt.push("_fallback", .Bool(true))
+    let body = prepare(db, rebuilt.finish(), thread, resumed, host, mut notes, mut restore, mut prefix)?
+    if reason != "task" {
+        let primary = child(attempt, "config")
+        let from = filled(text(primary, "model"), resolve(primary))
+        let model = text(config, "model")
+        let cause = if reason == "limit" { "hit its usage limit" } else { "was unavailable" }
+        body.push("\n\n$from $cause. This turn uses the fallback $host model $model. Name $model when you describe which model performed this work.")
+    }
+    let header = text(attempt, "run_header")
+    if !header.trim().is_empty() { body.push("\n\n$header") }
+    body
+}

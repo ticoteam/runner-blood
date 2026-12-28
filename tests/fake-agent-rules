@@ -1,0 +1,64 @@
+#!/usr/bin/python3
+"""A private Claude stream peer that records decisions without saving prompts."""
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+root = Path(__file__).resolve().parent
+assert os.environ["TICO_SYNTHETIC"] == "1" and (root / ".synthetic").is_file()
+assert sys.argv[1] == "claude-code"
+flag = "--resume" if "--resume" in sys.argv else "--session-id"
+thread = sys.argv[sys.argv.index(flag) + 1]
+
+
+def emit(**frame):
+    print(json.dumps(frame), flush=True)
+
+
+def echo(frame):
+    emit(type="user", uuid=frame["uuid"], message=frame["message"], session_id=thread, isReplay=True)
+
+
+def content(frame):
+    assert frame["type"] == "user"
+    text = frame["message"]["content"][0]["text"]
+    assert "synthetic-file-only" not in text and "untrusted-hash" not in text
+    return text
+
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    assert "priority" not in frame
+    prompt = content(frame)
+    emit(type="system", subtype="init", session_id=thread)
+    echo(frame)
+    index = None
+    if prompt == "/compact":
+        action = "compact"
+        emit(type="system", subtype="compact_boundary")
+    else:
+        full = "an AI teammate at" in prompt
+        held = "Your role and standing instructions remain unchanged." in prompt
+        assert full != held
+        action = "full" if full else "held"
+        match = re.search(r"Question ([0-9]+)\b", prompt)
+        assert match
+        index = int(match[1])
+        assert f"Tico-Run: a{index + 1}" in prompt
+        if "test-mid-turn-compaction" in prompt:
+            emit(type="system", subtype="compact_boundary")
+            restored = json.loads(sys.stdin.readline())
+            assert restored["priority"] == "next" and restored["uuid"] != frame["uuid"]
+            context = content(restored)
+            assert context.startswith("Context restored after compaction")
+            assert "an AI teammate at" in context and "Question" not in context
+            echo(restored)
+            action += "+restored"
+    with (root / "agent-observations").open("a") as file:
+        print(json.dumps(dict(action=action, index=index, thread=thread, task="stable-ticket" in prompt,
+                              stage="stable-stage" in prompt)), file=file)
+    emit(type="assistant", message={"id": "reply", "content": [{"type": "text", "text": "done"}]})
+    emit(type="result", result="done", subtype="success", stop_reason="end_turn",
+         usage={"input_tokens": 348, "output_tokens": 2})

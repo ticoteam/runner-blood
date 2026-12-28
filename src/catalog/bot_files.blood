@@ -71,6 +71,34 @@ priv fn product_candidate(bot: str, cfg: std.json.Value) -> bool {
     bot == "assistant" || bot == "botops" || bot == "librarian" || !string(cfg, "template").is_empty()
 }
 
+// A fixture without an instructions tree has only built-in standing rules.
+// Once a tree is provided we need a successful read of the preferred file.
+// A symlink (including a broken one) is never a reason to try another file.
+priv fn instruction_hash(bot: str) -> str needs { std.sys.Fs } {
+    let tree = std.sys.Fs.lstat("instructions") catch { _ => return "builtin" }
+    if !(tree.kind is .Dir) { return "" }
+    let preferred = bot_path(bot, "AGENTS.md", false)
+    if preferred.is_empty() { return "" }
+    let file = if (try std.sys.Fs.lstat(preferred)) is .Ok(_) { "AGENTS.md" } else { "AGENT.md" }
+    let .Some(content) = bot_read(bot, file) else { return "" }
+    std.enc.hex_32(std.crypto.sha256(content))
+}
+
+// Capture once at prompt creation. A file changed by the child during this
+// turn must invalidate the *next* prompt. Never trust a hash from a claim.
+priv fn with_instruction_hash(attempt: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let hash = instruction_hash(string(attempt, "bot"))
+    if hash == "builtin" && field(attempt, "_agent_hash").is_null() { return attempt.clone() }
+    let out = std.json.object()
+    if attempt is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "_agent_hash" { out.push(keys[i], values[i]) }
+        }
+    }
+    if hash != "builtin" { out.push("_agent_hash", .Str(hash)) }
+    out.finish()
+}
+
 priv fn bot_context(attempt: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
     let bot = string(attempt, "bot")
     let note = playbook_note(bot, attempt)
