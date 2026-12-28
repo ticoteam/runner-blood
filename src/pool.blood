@@ -3,6 +3,7 @@ namespace runner
 // The keeper's monotonically allocated handles are independent of OS process
 // identifiers. Only this table owns a detached child between attempts.
 priv struct ParkedChild {
+    plan_home: str = ""
     handle: u64
     child: std.ffi.MutPtr<u8>
     session: runner.providers.Session
@@ -11,6 +12,8 @@ priv struct ParkedChild {
 }
 
 priv struct Pool {
+    turn_homes: bool = false
+    homes: Vec<TurnHome> = []
     keeper: runner.lifecycle.Keeper = runner.lifecycle.Keeper {}
     children: Vec<ParkedChild> = []
     poll_at: u64 = 0
@@ -31,11 +34,12 @@ priv fn retire(mut pool: Pool) needs { Local } {
     }
 }
 
-priv fn close_pool(mut pool: Pool) needs { Local } {
+priv fn close_pool(mut pool: Pool) needs { Local, std.sys.Fs } {
     for child in mut pool.children {
         abandon(mut child.late.watch.flight)
         let _ = Local.reap(child.child)
     }
+    for slot in pool.homes { retire_home(slot) }
     pool.children.clear()
 }
 
@@ -198,7 +202,7 @@ priv fn park_child(mut pool: Pool, mut t: Turn, at_ms: u64) needs { Local } {
         let retained = t.provider.clone()
         retained.acp_restore = ""
         let late = acp_wake(t)
-        pool.children.push(ParkedChild { handle: host.id, child: c, session: move retained, late })
+        pool.children.push(ParkedChild { plan_home: t.plan_home.clone(), handle: host.id, child: c, session: move retained, late })
         t.child = .None
     } else { close_child(mut t) }
     runner.lifecycle.finish_release(mut pool.keeper, mut host, t.lease.lost)

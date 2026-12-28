@@ -38,6 +38,7 @@ priv fn turn_settings(t: Turn) -> str {
         "GIT_AUTHOR_NAME=$bot", "GIT_AUTHOR_EMAIL=$bot@bots.tico.invalid",
         "GIT_COMMITTER_NAME=$bot", "GIT_COMMITTER_EMAIL=$bot@bots.tico.invalid",
     ]
+    if !t.plan_root.is_empty() { settings.push("TICO_FIXTURE_HOME=${t.plan_root}") }
     if field(t.attempt, "hub_mcp") is .Bool(false) { settings.push("HUB_MCP=off") }
     if t.provider.harness == "claude-code" && t.provider.compact_at > 0 {
         settings.push("CLAUDE_CODE_AUTO_COMPACT_WINDOW=${t.provider.compact_at}")
@@ -45,6 +46,7 @@ priv fn turn_settings(t: Turn) -> str {
     if t.provider.harness == "pi" && !t.provider.pi_settings.is_empty() {
         settings.push("PI_CODING_AGENT_DIR=${t.provider.pi_settings}")
     }
+    agy_plan_environment(mut settings, t)
     let repo = string(t.attempt, "github_repository")
     let parts = repo.split("/")
     if parts.len() == 2 && identifier(parts[0]) && identifier(parts[1]) { settings.push("GH_REPO=$repo") }

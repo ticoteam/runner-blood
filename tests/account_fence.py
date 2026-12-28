@@ -1,13 +1,20 @@
 """Synthetic payer matching and delayed subscription activation from managed claims."""
+import json
 from pathlib import Path
 
 import integration
 
 
-def exercise(cases, reply=None):
+def exercise(cases, reply=None, *, homes=False):
     # Each case owns one attempt. No provider sees a credential or reads a real home.
     prompts = [word for word, changes in cases]
     with integration.fixture(prompts, mode="resume") as hub:
+        if homes:
+            config = hub.root / "runner.json"
+            settings = json.loads(config.read_text())
+            settings["synthetic"] = {"account_offers": {"turn_homes": True}}
+            config.write_text(json.dumps(settings))
+            (hub.root / "check-turn-homes").touch()
         original = hub.handle
         sequence = []
 
@@ -32,6 +39,12 @@ def exercise(cases, reply=None):
         hub.handle = handle
         integration.run(hub)
         assert len(hub.completions) == len(cases)
+        if homes:
+            parent = hub.root / "subscription-fixture"
+            assert not list(parent.glob("turn-*"))
+            observations = hub.root / "home-launches"
+            seen = observations.read_text().splitlines() if observations.exists() else []
+            sequence += ["observed-" + row for row in seen]
         return sequence, [hub.completions[f"a{i+1}"] for i in range(len(cases))]
 
 
@@ -88,8 +101,28 @@ def activation():
             assert rows[0]["text"] == "Automatic fallback subscription could not be activated"
 
 
+def materialized():
+    one = dict(runtime="codex", id="one", kind="login", revision=2)
+    plan = dict(one, source="agent")
+    case = dict(subscriptions=[plan], attempt_credential_required=True, attempt_credential=one)
+    bad = [dict(subscriptions=[dict(plan, revision=0)]), dict(subscriptions=[plan, plan]),
+           dict(subscriptions=[dict(plan, id="../bad")]), dict(subscriptions=[dict(plan, value="fixture")])]
+    calls, rows = exercise([("ordinary", req) for req in [*bad, case]], homes=True)
+    assert all(r["outcome"] == "failed" for r in rows[:-1]) and rows[-1]["outcome"] == "completed"
+    assert [c for c in calls if c.startswith("observed-")] == ["observed-codex-2"]
+    target = dict(runtime="antigravity", id="next")
+    settings = dict(config=dict(harness="codex", fallback=dict(harness="antigravity", model="gemini-4-neon")),
+                    subscriptions=[plan, dict(target, activate=True)])
+    activated = dict(subscription_activated=True, subscriptions=[dict(target, revision=4)])
+    calls, rows = exercise([("offer-fallback", settings)], (200, activated), homes=True)
+    assert calls.count("activate") == 1 and rows[0]["outcome"] == "completed"
+    assert [c for c in calls if c.startswith("observed-")] == ["observed-codex-2", "observed-antigravity-4"]
+    print("PASS isolated plan revisions and cleanup after actual fallback")
+
+
 if __name__ == "__main__":
     integration.FAKE = Path(__file__).with_name("providers") / "fake-offers"
+    materialized()
     payer()
     routed()
     activation()

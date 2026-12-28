@@ -8,6 +8,18 @@ import sys
 assert os.environ["TICO_SYNTHETIC"] == "1"
 provider = sys.argv[1]
 assert provider in {"codex", "antigravity"}
+if Path("check-turn-homes").exists():
+    home = Path(os.environ["TICO_FIXTURE_HOME"])
+    assert home.is_absolute() and home.parent == Path.cwd() / "subscription-fixture"
+    assert not home.is_symlink() and home.stat().st_mode & 0o077 == 0
+    marker = home / "revision.json"
+    assert not marker.is_symlink() and marker.stat().st_nlink == 1
+    revision = int(marker.read_text())
+    assert revision == (2 if provider == "codex" else 4)
+    if provider == "antigravity":
+        assert sys.argv[sys.argv.index("--gemini-dir") + 1] == os.environ["GEMINI_HOME"] == str(home)
+    with open("home-launches", "a") as log:
+        print(f"{provider}-{revision}", file=log)
 page = Path(".tico-make-page-attempt")
 session = ""
 

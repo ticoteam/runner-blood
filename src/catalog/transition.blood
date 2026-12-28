@@ -132,12 +132,6 @@ test "a missing runtime leaves the selected harness in charge and Claude aliases
 priv fn switch_host(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64, provider: runner.providers.Session,
                     conversation: str, prompt: str, diagnostic: str, replacement: bool) -> bool
     needs { Local, std.sys.Fs, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
-    let argv = provider.harness.clone()
-    for arg in runner.providers.arguments(provider) {
-        if arg.contains("\n") || arg.contains("\0") { return false }
-        argv.push("\n")
-        argv.push(arg)
-    }
     close_child(mut t)
     if !account_authorized(mut t, provider.harness) { return false }
     t.host = .None
@@ -150,6 +144,16 @@ priv fn switch_host(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64
     let detail = replacement_detail(t.text, reason)
     if !replacement { t.new_segment = true }
     t.provider = provider.clone()
+    if !materialize_plan(mut pool, mut t, provider.harness) {
+        return refuse_account(mut t, "The selected subscription could not be prepared")
+    }
+    if !agy_plan_prepare(mut t) { return false }
+    let argv = provider.harness.clone()
+    for arg in runner.providers.arguments(t.provider) {
+        if arg.contains("\n") || arg.contains("\0") { return false }
+        argv.push("\n")
+        argv.push(arg)
+    }
     t.conversation = conversation.clone()
     load_cost(db, mut t)?
     borrow_child(mut pool, mut t, argv, now)

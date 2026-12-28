@@ -330,7 +330,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let feed = Feed {}
     let voice_release: Option<str> = .None
     defer disconnect(mut feed)
-    let pool = Pool {}
+    let options = field(field(config, "synthetic"), "account_offers")
+    let pool = Pool { turn_homes: flag(options, "turn_homes") }
     let goal_counts: Map<str, u64> = []
     defer close_pool(mut pool)
     let active: Vec<Turn> = []
@@ -602,6 +603,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 claim_wake(mut claims_clock, now_us(), false)
             } else { i += 1 }
         }
+        if !pool.homes.is_empty() { unused_homes(mut pool, active) }
         if !worked {
             let delay: i64 = if active.is_empty() { 25 } else { 2 }
             std.sys.Clock.sleep(std.time.millis(delay))

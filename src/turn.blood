@@ -1,6 +1,8 @@
 namespace runner
 
 priv struct Turn {
+    plan_home: str = ""
+    plan_root: str = ""
     reporting: Reporting = Reporting {}
     claimed_wall: f64 = 0.0
     start_body: str = ""
@@ -375,6 +377,11 @@ priv fn launch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Tur
     let runtime = t.provider.harness.clone()
     t.port = port
     if !account_authorized(mut t, runtime) { return }
+    if !materialize_plan(mut pool, mut t, runtime) {
+        let _ = refuse_account(mut t, "The selected subscription could not be prepared")
+        return
+    }
+    if !agy_plan_prepare(mut t) { return }
     if !page_request(t.attempt) { t.provider.skills = stage_skills(port, t.id, t.bot) }
     let arguments = runtime.clone()
     for a in runner.providers.arguments(t.provider) {
