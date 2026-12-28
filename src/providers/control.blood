@@ -58,6 +58,7 @@ pub fn interrupt(mut s: Session) -> Batch {
         complete(mut s, mut b, "interrupted", "")
     } else if claude(s) && s.state.claude_wait.closed {
         // Nothing can be written now. The exit or the deadline ends the turn.
+        s.state.claude_wait.terminating = true
         b.terminate = true
     } else if claude(s) {
         b.frames.push("{\"type\":\"control_request\",\"request_id\":\"${s.serial}\",\"request\":{\"subtype\":\"interrupt\",\"cancel_queued\":true}}")
@@ -115,6 +116,16 @@ pub fn tick(mut s: Session, now_ms: u64) -> Batch {
         s.interrupted = false
         failure(mut s, mut b, problem, "")
     } else if s.deadline != 0 && now_ms >= s.deadline {
+        if claude(s) && s.interrupted && !s.state.claude_wait.terminating {
+            // TERM may flush the tail of a tool call. Leave the reader active
+            // until the process exits, a result arrives, or the kill deadline.
+            s.state.claude_wait.terminating = true
+            s.state.claude_wait.closed = true
+            s.deadline = now_ms + 10000
+            b.close = true
+            b.terminate = true
+            return b
+        }
         if s.harness == "antigravity" && s.stage == "session/holding" {
             acp_release(mut s, mut b)
             return b

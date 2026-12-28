@@ -57,8 +57,37 @@ def fake_pi():
             send(type="agent_settled")
 
 
+def fake_claude():
+    import signal
+    from threading import Event
+
+    assert os.environ["TICO_SYNTHETIC"] == "1" and Path(".synthetic").is_file()
+    stopped = Event()
+    signal.signal(signal.SIGTERM, lambda *_: stopped.set())
+    start = json.loads(sys.stdin.readline())
+    assert start["type"] == "user"
+    thread = sys.argv[sys.argv.index("--session-id") + 1]
+    print(json.dumps(dict(type="system", subtype="init", session_id=thread)))
+    print(json.dumps(dict(type="user", uuid=start["uuid"], isReplay=True, session_id=thread)), flush=True)
+    Path("ready").touch()
+    request = json.loads(sys.stdin.readline())
+    assert request["request"]["subtype"] == "interrupt"
+    began = time.monotonic()
+    assert stopped.wait(16) and sys.stdin.read() == ""
+    elapsed = time.monotonic() - began
+    assert elapsed >= 9.5
+    # Output is produced only after both stdin EOF and TERM.
+    time.sleep(.05)
+    Path("term-time").write_text(str(elapsed))
+    print(json.dumps(dict(type="stream_event", event=dict(type="content_block_delta",
+          delta=dict(type="text_delta", text="late-output")))), flush=True)
+
+
 if Path(__file__).name == "fake-provider":
-    fake_pi()
+    if sys.argv[1] == "claude-code":
+        fake_claude()
+    else:
+        fake_pi()
     sys.exit(0)
 
 import integration  # noqa: E402
@@ -143,7 +172,7 @@ def claude():
         "role": "user", "content": [{"type": "text", "text": "cancel"}]}),
         outgoing(type="control_request", request_id="fixture", request={"subtype": "interrupt", "cancel_queued": True}),
         dict(dir="tick", now_ms=9999), dict(dir="tick", now_ms=10000), CLOSE, TERM, EXIT]
-    peer(dict(harness="claude", turns=[stop]), interrupted, [[expected[0][0], ACTION, INTERRUPTED, IDLE]])
+    peer(dict(harness="claude", turns=[stop]), interrupted, [[expected[0][0], ACTION, INTERRUPTED, IDLE]], stop=False)
 
 
 def claude_silent():
@@ -160,7 +189,7 @@ def claude_silent():
     turn = [[dict(ACTIVE, tool_events=True, warm=False, warm_miss="not_reused"),
              dict(kind="message", text="Holding.", final=False, item_id="m"), ACTION, INTERRUPTED, IDLE]]
     rows = [*opening, CLOSE, TERM, late, EXIT]
-    assert peer(spec, rows, turn, clock=True)["pipe_waits"] == 1
+    assert peer(spec, rows, turn, clock=True, stop=False)["pipe_waits"] == 1
     # Without a clock the same delay must stay visible.
     plain = peer(spec, rows, turn, reject=True)
     assert "pipe_waits" not in plain and plain["pipe_control_late"] == 1 and plain["pipe_control_missing"] == 1
@@ -168,7 +197,7 @@ def claude_silent():
     answer = incoming(type="control_response", response={"subtype": "success", "request_id": "fixture"})
     early = peer(spec, [*opening, CLOSE, answer, EXIT], turn, clock=True, reject=True)
     assert early["pipe_control_extra"] == 1
-    peer(spec, [*opening, answer, CLOSE, EXIT], turn, clock=True)
+    peer(spec, [*opening, answer, CLOSE, EXIT], turn, clock=True, stop=False)
 
 
 def claude_drain():
@@ -257,6 +286,27 @@ def codex():
     peer(spec, [*rows, incoming(method="ignored"), TERM, CLOSE, EXIT], expected, reject=True)
 
 
+def managed_claude():
+    integration.FAKE = Path(__file__)
+    with integration.fixture(["drain"]) as hub:
+        original = hub.handle
+
+        def handle(path, data, key):
+            if path == "attempts/a1/inputs":
+                return 200, {"stop": (hub.root / "ready").exists()}
+            status, result = original(path, data, key)
+            if path == "jobs/claim" and result["attempt"]:
+                result["attempt"]["config"] = dict(harness="claude-code", runtime="claude")
+            return status, result
+
+        hub.handle = handle
+        integration.run(hub)
+        assert hub.completions["a1"]["outcome"] == "interrupted"
+        elapsed = float((hub.root / "term-time").read_text())
+        assert [e["payload"]["text"] for e in hub.events["a1"].values() if e["kind"] == "delta"] == ["late-output"]
+        print(f"PASS managed Claude read after TERM, grace {elapsed:.3f}s", flush=True)
+
+
 def managed_abort():
     integration.FAKE = Path(__file__)
     with integration.fixture(["first", "cancel", "resume"], "resume") as hub:
@@ -283,4 +333,5 @@ claude_drain()
 pi()
 codex()
 managed_abort()
+managed_claude()
 print("PASS synthetic resident Claude, blocked interrupt, background drain, resumed Codex, Pi warm effort, strict controls and managed clear timeout")
