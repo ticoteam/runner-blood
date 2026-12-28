@@ -131,22 +131,36 @@ def compare(binary, reference, host, name, stats):
     actual = json.loads(run.stdout)
     turns = actual["turns"]
     events = expected["turns"]
-    errors = {
+    # The reference checks exact event arrays (including actions and after),
+    # ordered writes, and the UUID matching mode. The fake in hosts/replay.rs
+    # can consume a buffered write after delivering a group of responses.
+    # Its close and signal entries are synchronization for the fake process.
+    # Keep cross-direction positions as an independent, stricter measurement.
+    contract = {
+        "schema_diff": int(expected.keys() != {"turns", "after"}),
         "turn_diff": abs(len(turns)-len(events)),
         "event_diff": sum(difference(a, b) for a, b in zip(events, turns)),
         "after_diff": difference(expected["after"], actual["after"]),
         "frame_diff": difference(writes, actual["frames"], True),
-        "offset_diff": difference(offsets, actual["offsets"]),
-        "control_diff": difference(controls, list(zip(actual["controls"], actual["control_offsets"], strict=True))),
         "echo_diff": int(host == "claude" and bool(echoes - uuids) != actual["echo_by_order"]),
+    }
+    actual_controls = list(zip(actual["controls"], actual["control_offsets"], strict=True))
+    scheduling = {
+        "offset_diff": difference(offsets, actual["offsets"]),
+        "control_diff": difference(controls, actual_controls),
+        "earlier_writes": sum(got < want for want, got in zip(offsets, actual["offsets"])),
+        "later_writes": sum(got > want for want, got in zip(offsets, actual["offsets"])),
+        "control_order_diff": difference([c[0] for c in controls], actual["controls"]),
     }
     stats.update(produced_events=sum(map(len, turns)), produced_frames=len(actual["frames"]),
                  produced_after=len(actual["after"]), produced_controls=len(actual["controls"]))
-    stats.update(errors)
-    if errors["event_diff"] or errors["after_diff"]:
+    stats.update(contract)
+    stats.update(scheduling)
+    stats["strict_failures"] = int(any(contract.values()) or any(scheduling.values()))
+    if contract["event_diff"] or contract["after_diff"]:
         mismatch_counts([e for turn in events for e in turn] + expected["after"],
                         [e for turn in turns for e in turn] + actual["after"], stats)
-    return not any(errors.values())
+    return not any(contract.values())
 
 
 def main():

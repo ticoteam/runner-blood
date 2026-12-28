@@ -194,7 +194,10 @@ def fixture(prompts=(), mode="normal", *, tls=None):
         (root / "fake-provider").chmod(0o700)
         hub = Hub(prompts, mode)
         if tls:
-            hub.socket = tls.wrap_socket(hub.socket, server_side=True)
+            # Complete handshakes in the request threads. The runner opens
+            # an event stream and can issue a blocking heartbeat while its
+            # stream handshake still needs another scheduler iteration.
+            hub.socket = tls.wrap_socket(hub.socket, server_side=True, do_handshake_on_connect=False)
         thread = threading.Thread(target=hub.serve_forever, kwargs={"poll_interval": 0.05})
         thread.start()
         (root / "runner.json").write_text(json.dumps({
