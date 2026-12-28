@@ -456,3 +456,30 @@ The prompt, Git and first Claude batches took approximately 769, 524 and
 Intervals overlap. The aggregate goal meter reported 9,904,527 tokens at
 15:39:07 UTC with 15,914 elapsed seconds. Per-category usage and actual
 billing are unavailable from this meter.
+
+### Developer experience at the four-hour checkpoint
+
+I found Blood's ownership diagnostics useful when I connected the prompt
+cache to completion reporting. [The compiler](https://github.com/ticoteam/runner-blood/actions/runs/52326600990)
+identified the argument kept by the map and suggested cloning it. I could
+keep the cached status without retaining any note text.
+
+I lost about two minutes across overlapping hosted checks on ownership and
+error types. I assumed that `try std.num.parse_i64(...)` always gave me a
+single result I could match with `.Ok`. [Blood reported two possible
+failures](https://github.com/ticoteam/runner-blood/actions/runs/52326757589/job/161835145197).
+For an optional exit code I wanted either failure to mean unknown. Giving
+the expression an explicit `Option<i64>` and matching `.Some` expressed
+that in [a020cfd](https://github.com/ticoteam/runner-blood/commit/a020cfd).
+
+I split the work by ownership. One agent followed prompt and context
+behavior, another handled Claude events and a third handled Git freshness
+and mirror checks. I reviewed their changes together, integrated the shared
+turn and scheduler fields, and ran verification centrally. I found a bad
+test assumption in our own admission fixture. It expected a message
+header without the colon the [reference specifies](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/prompt.rs#L845).
+The [focused run](https://github.com/ticoteam/runner-blood/actions/runs/52327429690)
+passed that correction and still failed Claude replay. Waiting for the
+combined job's log delayed diagnosis, so I moved the failing checks into a
+shorter hosted job. Both the header mismatch and log delay came from our
+test and CI setup.
