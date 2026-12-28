@@ -46,7 +46,9 @@ def pushed_checkout():
                         state = json.loads(cache.read_text())
                     except json.JSONDecodeError:
                         state = {}
-                    if state.get("turn") == "push-hint":
+                    # The invalidation record precedes the ref movements.
+                    # Wait for a committed observation of this push.
+                    if state.get("turn") == "push-hint" and state.get("stale") is False:
                         break
                 assert time.monotonic() < deadline, "push was deferred until another turn"
                 time.sleep(.01)
@@ -83,7 +85,7 @@ def pushed_checkout():
                     answer["attempt"].update(chat=True, fixture_repository="fixture/push")
             elif path == "attempts/a1/started":
                 state = json.loads(cache.read_text())
-                assert state["turn"] == "a1" and state["tracked"] == revisions[1]
+                assert state["turn"] == "a1" and state["tracked"] == revisions[1] and state["stale"] is False
                 assert not state.get("behind")
                 assert (hub.root / "tasks/a1/fixture__push/fixture.txt").read_text() == "second"
             elif path == "attempts/a1/complete":

@@ -64,3 +64,21 @@ When a synthetic attempt has `config.capture_stream` set to `on`, the runner sen
 The [pinned keeper test at line 814](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/keeper.rs#L814) exercises both periodic pruning and acquisition without housekeeping. At the 8f39b2a checkpoint the ledger overstated this link. `acquire_without_housekeeping` now acquires the same thread with a new attempt immediately after parking. The 119,999 ms control requires reuse and no stop. At 120,000 and 121,000 ms it requires a fresh host and exactly one stop of the prior identity, including after a late end request and pruning. A second native test checks both stale and matching release stamps for identical thread and attempt values.
 
 Four earlier keeper links return to partial. The pin checks unnamed background sessions and distinct busy owners at line 673, actual drop after token clearing fails at 803, completed background work between periodic checks at 902, and shutdown waiting for an evicted stuck process at 945. The existing direct checks address only parts of those behaviors. A host stop recorded by the logical keeper does not prove process exit.
+
+### Managed restart and active-turn polling
+
+At [c0b7630](https://github.com/ticoteam/runner-blood/actions/runs/52323746720)
+the explicit fixture supervisor permits restart during a durable hold once
+main preparation is idle. The unsupervised case does not exit for that
+request. The tests cover the legacy twenty-minute claim window, the newer
+drain request, refusal of the restart field and live profile refresh. No
+service manager or updater is installed by the test.
+
+The [turn polling fixture](https://github.com/ticoteam/runner-blood/actions/runs/52326951352/job/161835815073)
+counts matched goal and input requests on the loopback HTTP server.
+A connected event stream suppresses further reads until a work notice
+for the active bot, a reset, a failed read or a recovery deadline.
+The deadline defaults to 15 seconds with 20 percent jitter. The fixture
+uses 1.5 seconds for missed-notice recovery. Twenty notices in two seconds
+remain bounded by the one-second step. A disconnected stream reverts to
+per-step checks. Voice polling follows its own clock.

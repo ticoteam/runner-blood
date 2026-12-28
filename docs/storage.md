@@ -68,7 +68,7 @@ The pinned [lease module](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd04
 describes a loss of finished results after renewal stalled. Three separate
 [settlement tests](../tests/settlement.py) distinguish the paths.
 
-* `final_lease` delays event uploads after output ends. One attempt renews successfully and one loses its lease. The rejected attempt becomes historical.
+* `final_lease` delays event uploads after output ends. One attempt renews successfully and one loses its lease. From 0f8df7c the hub also explicitly refuses further uploads for the lost attempt. This refusal makes the durable result historical.
 * `pending_completion_lease` holds the completion unaccepted after receiving all events. It requires a renewal while a request is open, compares every raw request body and key, accepts once and observes another eleven seconds. Earlier requests time out before acceptance. The stored-response-loss cases remain separate.
 * `contended_append_lease` waits for an actual fake CLI child, locks its SQLite database seven seconds after claim, then has that child flush a new delta. At renewal the hub probes the lock with a second writer, checks the running phase and checks that no delta has committed. The test then releases the lock and compares wire, hub and disk rows plus the exact completion.
 
@@ -122,3 +122,32 @@ unlock, once each in the POST, the hub and the database. Five durable
 events matched and one result was accepted. The debug worker observed
 99 ms from unlock to delivery. The [process study](overlap.md) includes
 a second cohort with this shared worker.
+
+### Input receipts and output after lease loss
+
+In the [managed interruption checks](https://github.com/ticoteam/runner-blood/actions/runs/52324352533/job/161826859962),
+the runner persists a Codex follow-up as steered before the fixture sends
+SIGINT or lets the drain expire. The child receives one interrupt. An input
+reported as read in response to that interrupt becomes accepted and gets
+one acknowledgement. A steer that remains unread is saved as carried with
+its ID in the completion's undelivered list. The database updates the
+remaining steered entries in the same transaction as the completion.
+[The expanded suite](https://github.com/ticoteam/runner-blood/actions/runs/52325018478)
+also checks death after steering, an early read and a normal turn ending
+before a second turn takes the input on the same child.
+
+In [the lease check step](https://github.com/ticoteam/runner-blood/actions/runs/52327719344/job/161838451365)
+the hub accepted exact output from two existing synthetic Pi children after
+a stale input response and a refused renewal respectively. A third child
+received a quarantine stop, with its reason in the event stream. The
+unfinished case reached the ten-second read limit before submitting a
+failed receipt. That job failed later on an independent Claude replay.
+The case controls output availability with fixture files and a short delay.
+It does not suspend the operating system or model actual sleep recovery.
+
+A lost lease prevents new inputs, provider writes, automatic overload
+retries and host reuse. Event uploads and completion can still be accepted.
+The refusal tests distinguish a rejected event batch from a rejected
+completion. Earlier revisions stopped at loss and skipped those requests.
+Pre-admission loss still ends locally. Provider-specific recovery while
+streaming voice, compaction or concurrent interruption needs further checks.
