@@ -1,0 +1,115 @@
+namespace runner.storage
+
+test "write reservation rolls back a broken batch, snapshots are bounded, ack never rewinds" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        db.record("a", r#"{"id":"a","attempt_\u0063redential":"discard"}"#)?
+        let list = db.unfinished()?
+        assert list.len() == 1 && !list[0].start_confirmed()
+        assert !list[0].payload.contains("discard")
+        let bad = [
+            Row { kind: "tokens", payload: "{}" },
+            Row { kind: "tool", payload: "{" },
+        ]
+        assert (try db.append_batch("a", bad)) is .Err(_)
+        assert db.snapshot("a")? == 0
+        let rows: Vec<Row> = []
+        for i in 0..150 { rows.push(Row { kind: "delta", payload: "$i" }) }
+        assert db.append_batch("a", rows.view_of())? == 150
+        let sent = db.batch("a", 150)?
+        assert sent.rows.len() == 100 && sent.key == "events:a:1:100"
+        assert db.batch_limit("a", 150, 50, false)?.last == 50
+        assert db.append("a", "status", r#"{"planned_drain":true,"ok":1}"#)? == 151
+        db.ack("a", 100)?
+        db.ack("a", 40)?
+        assert (try db.ack("a", 152)) is .Err(_)
+        assert db.pending_after("a", 130)?[0].seq == 131
+        let rest = db.batch("a", 150)?
+        assert rest.rows.len() == 50 && rest.last == 150
+        db.ack("a", 150)?
+        let compat = db.batch_limit("a", 151, 100, true)?
+        assert !compat.body.contains("planned_drain") && compat.body.contains("ok")
+        assert db.batch("a", 151)?.body.contains("planned_drain")
+    }
+}
+
+test "a late result survives another connection's recovery and history is not retried" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "runner.sqlite")
+        let db = open(path)?
+        defer Db.close(move db)
+        db.record("run", "{}")?
+        assert db.unfinished()?.len() == 1
+        let other = open(path)?
+        defer Db.close(move other)
+        let saved = other.finish("run", r#"{"outcome":"completed","last_seq":99}"#)?
+        assert saved.contains("\"last_seq\":0")
+        assert db.recovery("run", "stopped", true)? == .Some(saved)
+        other.phase("run", "historical")?
+        assert db.recovery("run", "stopped", false)? is .None
+        assert db.unfinished()?.is_empty()
+        db.record("new", "{}")?
+        let interrupted = db.recovery("new", "stopped", true)? ?? ""
+        assert interrupted.contains("unpublished")
+    }
+}
+
+test "epoch clears primary and side sessions only and a stale forget preserves replacement" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        db.save_session("a", "chat", "pi", "old")?
+        db.save_session("a", "chat#side:model", "codex", "side")?
+        db.save_session("a", "chat2", "pi", "untouched")?
+        db.save_session("b", "chat", "pi", "other")?
+        assert db.epoch_moved("a", "cid", "chat", 4)?
+        assert !db.epoch_moved("a", "cid", "chat", 4)?
+        assert db.session("a", "chat", "pi")? is .None
+        assert db.session("a", "chat#side:model", "codex")? is .None
+        assert db.session("a", "chat2", "pi")? == .Some("untouched")
+        assert db.session("b", "chat", "pi")? == .Some("other")
+        db.save_session("a", "chat", "pi", "new")?
+        db.forget_session("a", "chat", "pi", "old")?
+        db.fence_session("a", "chat", .Some(0))?
+        assert db.session("a", "chat", "pi")? == .Some("new")
+        db.fence_session("a", "chat", .Some(1))?
+        assert db.session("a", "chat", "pi")? is .None
+        assert db.repo_rules("t", .Some("d"))? == .Some("d")
+        assert db.cursor("t", .Some("m"))? == .Some("m")
+        assert db.cursor("t", .None)? == .Some("m")
+    }
+}
+
+test "diagnostic revisions, retention and forgotten file stamps" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        db.stderr("a", "once")?
+        db.stderr("a", "once")?
+        db.stderr("a", "twice")?
+        db.stderr_sent("a", 1)?
+        let tails = db.pending_stderr(.None)?
+        assert tails.len() == 1 && tails[0].revision == 2
+        db.stderr_sent("a", 2)?
+        assert db.pending_stderr(.Some("a"))?.is_empty()
+        for n in 0..22 { db.failed_tool("a", "{\"item_id\":\"call-$n\"}")? }
+        let kept = db.pending_failed_tools(.Some("a"))?
+        assert kept.len() == 20 && kept[0].item == "call-2"
+        db.failed_tools_sent("a", ["call-2"])?
+        assert db.pending_failed_tools(.None)?.len() == 19
+        let files = [Stamp { path: "sample", stamp: "one" }]
+        assert db.unreported("a", files)?.len() == 1
+        assert db.unreported("a", files)?.is_empty()
+        assert db.unreported("a", [])?.is_empty()
+        assert db.unreported("a", files)?.len() == 1
+    }
+}

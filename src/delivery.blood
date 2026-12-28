@@ -1,0 +1,65 @@
+namespace runner
+
+priv fn now_us() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000 }
+
+// Restrict an upload to the committed prefix visible when the send began.
+// A partial ack leaves exactly the suffix available for a new idempotency key.
+priv fn send_prefix(db: runner.storage.Db, port: u64, id: str, through: i64) -> i64
+    needs { Local, runner.storage.SQLite } fails { runner.storage.Error } {
+    let limit: u64 = 100
+    let strip = false
+    loop {
+        let batch = db.batch_limit(id, through, limit, strip)?
+        if batch.rows.is_empty() { return through }
+        let answer = request(port, "attempts/$id/events", batch.body, batch.key)
+        if answer.status == 413 && batch.rows.len() > 1 {
+            limit = batch.rows.len() / 2
+            continue
+        }
+        if !strip && answer.status == 422 && string(answer.body, "detail").contains("planned_drain") {
+            strip = true
+            continue
+        }
+        if answer.retry() { return 0 }
+        if !answer.ok() { return -1 }
+        let ack = number(answer.body, "ack_seq", 0)
+        if ack < batch.rows[0].seq.to_u64() || ack > batch.last.to_u64() { return 0 }
+        db.ack(id, ack.to_i64())?
+        return ack.to_i64()
+    }
+}
+
+priv fn deliver(db: runner.storage.Db, port: u64, id: str, result: str) -> bool
+    needs { Local, runner.storage.SQLite } fails { runner.storage.Error } {
+    let through = db.snapshot(id)?
+    while through > 0 {
+        let n = send_prefix(db, port, id, through)?
+        if n < 0 {
+            db.phase(id, "historical")?
+            return true
+        }
+        if n == 0 { return false }
+        if n == through { break }
+    }
+    let answer = request(port, "attempts/$id/complete", result, "complete:$id")
+    if answer.retry() { return false }
+    if answer.ok() {
+        db.phase(id, "synced")?
+    } else {
+        db.phase(id, "historical")?
+    }
+    true
+}
+
+priv fn recover(db: runner.storage.Db, port: u64) -> bool
+    needs { Local, runner.storage.SQLite } fails { runner.storage.Error } {
+    let done = true
+    for row in db.unfinished()? {
+        if !identifier(row.id) { fail runner.storage.Error.Invalid }
+        let burst = !string(json(row.payload), "burst_repository").is_empty()
+        if db.recovery(row.id, "Runner restarted during execution", burst)? is .Some(saved) {
+            if !deliver(db, port, row.id, saved)? { done = false }
+        }
+    }
+    done
+}
