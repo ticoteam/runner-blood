@@ -63,3 +63,7 @@ The fixture exercises portions of `mcp.rs` tests
 credential retrieval, actual hub MCP server, live tool calls, reachability
 or vendor process is involved. Hosted verification runs
 `python3 tests/mcp_launch.py RUNNER`.
+
+## Leased Antigravity team tool
+
+[The managed stdio case](https://github.com/ticoteam/runner-blood/actions/runs/52371498749) passed on Ubuntu x64, Ubuntu ARM and macOS ARM, including the macOS executable path correction. With `synthetic.team_tool` enabled, the fake peer starts the runner's stdio tool process. It lists and invokes `tico_team_show` through an inherited read-only anonymous descriptor and the local hub. The same process observes the first attempt, a blank parked marker and the second attempt. Unsupported methods, invalid filters and a parked call must fail without forwarding the request. This is one synthetic tool. It does not establish support for arbitrary tools, accounts or a live Tico service. The overall macOS job at this revision separately failed the rewrite queue deadline.

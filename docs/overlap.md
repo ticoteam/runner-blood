@@ -142,3 +142,22 @@ Each table gives five-trial medians and ranges. Memory is in KiB at the barrier.
 | 1 | 56.583 (56.399–61.448) | 1.437 (1.362–1.491) | 0.483 (0.478–0.490) | 0.089 (0.086–0.097) |
 | 10 | 145.752 (144.586–151.017) | 4.124 (4.045–4.226) | 0.633 (0.628–0.638) | 0.563 (0.549–0.569) |
 | 30 | 384.280 (373.712–398.804) | 10.944 (10.470–11.242) | 0.971 (0.962–1.007) | 1.139 (1.105–1.145) |
+
+## Managed Pi under upload pressure
+
+[5506568](https://github.com/ticoteam/runner-blood/actions/runs/52375127293) passed 30 actual elapsed trials. Each Ubuntu x64 job built a 5,973,120-byte optimized runner. For a given concurrency level the same worker ran five pairs, alternating which arm ran first. The [driver](../tests/managed_pressure.py) released all fake Pi children at a common monotonic deadline. Each wrote 200 numbered fragments at 10 ms intervals and a tool start and end after fragment 100. The delayed arm held each upload response for 250 ms and returned one 503 per attempt after storing the first text batch. Every turn started and completed exactly once. Retried sequences matched. The SQLite and hub rows, tool boundaries, completion and final acknowledgement agreed.
+
+Values are medians of five trial medians, except the last column which is the maximum across all observations. Uploads include retries. Timings start just before the peer constructs and emits the frame. SQLite times end at first visibility to a read-only observer. They bound commit latency from above. Hub times end on handler entry after JSON decoding and before the response delay.
+
+| Turns | Hub | Uploads per turn | First text at hub ms | Tool visible in SQLite ms | Tool at hub ms | Slowest tool at hub ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Normal | 37 | 2.27 | 5.20 | 3.37 | 412.54 |
+| 1 | Delayed | 5 | 33.47 | 11.97 | 541.91 | 677.44 |
+| 10 | Normal | 6 | 8.51 | 9.08 | 14.71 | 19.53 |
+| 10 | Delayed | 5 | 16.95 | 8.01 | 528.41 | 544.24 |
+| 30 | Normal | 4 | 25.96 | 78.07 | 88.04 | 131.32 |
+| 30 | Delayed | 5 | 24.26 | 24.44 | 558.00 | 2186.68 |
+
+[Trial data](evidence/managed-pressure.csv) include the observer gap, launch barrier RSS, CPU by role and worst observed frame emission time. The observer waits 4 ms between queries but once went 263 ms between observations. Polling can see an event after the hub sees it. The longest delayed trial lasted 7.98 seconds. These observations do not isolate network delay from scheduling or interpreter cost. Timings have no pass threshold.
+
+This is a separate stress test. The frozen 2,000-delta HTTP workload generates ready rows on the upload loop. It excludes provider admission, child scheduling, parsing, gathering and pipe backpressure. A stalled emitter can append several due rows in one transaction and a scheduled input barrier can force a batch end. Scheduled-to-ingress delay includes stalls that emission-to-ingress latency misses. Use the frozen series for pacing comparisons and this series for managed behavior.
