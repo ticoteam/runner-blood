@@ -356,6 +356,7 @@ def reservation_release():
     with fixture(["never", "replacement"]) as hub:
         original = hub.handle
         requests, occupants = [], []
+        request_ids = set()
         replacement = threading.Event()
         answers = [
             {"reserved": False},
@@ -367,7 +368,9 @@ def reservation_release():
 
         def handle(path, data, key):
             if path.endswith("/start-place"):
-                assert path == "attempts/a1/start-place" and not key
+                assert path == "attempts/a1/start-place"
+                assert key and key.startswith("dev:") and key not in request_ids
+                request_ids.add(key)
                 requests.append(data)
                 index = len(requests) - 1
                 if index == 0:
@@ -551,13 +554,15 @@ def held_fallback():
         original = hub.handle
         posts = {"a1": [], "a2": [], "a3": []}
         times = []
+        request_ids = set()
 
         def handle(path, data, key):
             if path.endswith(("/started", "/start-place")):
                 aid = path.split("/")[1]
                 history = posts[aid]
                 if path.endswith("/start-place"):
-                    assert not key and not data
+                    assert data == {} and key and key.startswith("dev:") and key not in request_ids
+                    request_ids.add(key)
                     history.append("ask")
                     if aid == "a3" and len(history) == 3:
                         return 200, {"reserved": False, "waiting": "computer busy: memory"}
