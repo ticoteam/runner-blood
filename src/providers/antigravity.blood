@@ -72,6 +72,14 @@ priv fn acp_prompt(mut s: Session, mut b: Batch, text: str) {
     rpc(mut s, mut b, "session/prompt", params)
     s.state.open.push(s.serial)
     s.deadline = s.now_ms + 900000
+    if !s.acp_after.is_empty() {
+        let after = s.acp_after.clone()
+        s.acp_after = ""
+        s.state.reply = after.clone()
+        s.state.receipt = true
+        s.state.break_line = true
+        delta(s, mut b, after, "text")
+    }
 }
 
 priv fn acp_permission(mut s: Session, mut b: Batch, id: str, method: str, params: std.json.Value) {

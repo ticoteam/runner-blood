@@ -8,6 +8,7 @@ priv struct ParkedChild {
     child: std.ffi.MutPtr<u8>
     session: runner.providers.Session
     partial: std.bytes.Bytes = std.bytes.Bytes.new()
+    read_ready: bool = false
     late: AcpWake = AcpWake {}
 }
 
@@ -17,9 +18,19 @@ priv struct Pool {
     kept: Map<str, Revision> = []
     keeper: runner.lifecycle.Keeper = runner.lifecycle.Keeper {}
     children: Vec<ParkedChild> = []
+    wakes: Vec<AcpWake> = []
     poll_at: u64 = 0
     inspect_at: u64 = 0
     last_working: Vec<str> = []
+}
+
+// A submitted wake belongs to the previous turn. Retain just its delivery
+// state, never a raw child handle that may already have been retired.
+priv fn detach_wake(mut pool: Pool, mut late: AcpWake) needs { Local } {
+    if acp_sending(late) {
+        pool.wakes.push(late.clone())
+        late = AcpWake {}
+    } else { abandon(mut late.watch.flight) }
 }
 
 priv fn retire(mut pool: Pool) needs { Local } {
@@ -27,7 +38,7 @@ priv fn retire(mut pool: Pool) needs { Local } {
         for i in 0..pool.children.len() {
             if pool.children[i].handle == id {
                 if pool.children.try_remove(i) is .Some(old) {
-                    abandon(mut old.late.watch.flight)
+                    detach_wake(mut pool, mut old.late)
                     let _ = Local.reap(old.child)
                 }
                 break
@@ -64,6 +75,8 @@ priv fn close_pool(mut pool: Pool) needs { Local, std.sys.Fs, std.sys.Clock } {
     }
     for saved in mut pool.children { let _ = Local.reap(saved.child) }
     for slot in pool.homes { retire_home(slot) }
+    for wake in mut pool.wakes { abandon(mut wake.watch.flight) }
+    pool.wakes.clear()
     pool.children.clear()
 }
 
@@ -104,6 +117,7 @@ priv fn parked_notice(mut saved: ParkedChild, line: str) -> bool needs { Local }
 // lines stay with the parked host and cannot cross a lease transfer.
 priv fn parked_read(mut saved: ParkedChild, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
     let n = Local.read(saved.child, mut scratch.slice_mut(0, 4096))
+    saved.read_ready = n > 0
     if n <= 0 { return n == 0 }
     let bytes = scratch.view_of()
     let start: u64 = 0
@@ -123,7 +137,7 @@ priv fn parked_read(mut saved: ParkedChild, mut scratch: std.bytes.Bytes) -> boo
 
 priv fn parked_tick(mut pool: Pool, mut scratch: std.bytes.Bytes, at_ms: u64) -> bool
     needs { Local, std.sys.Fs, runner.storage.SQLite } {
-    if pool.children.is_empty() && pool.last_working.is_empty() { return false }
+    if pool.children.is_empty() && pool.last_working.is_empty() && pool.wakes.is_empty() { return false }
     if at_ms >= pool.poll_at {
         pool.poll_at = at_ms + 25
         let inspect = at_ms >= pool.inspect_at
@@ -152,6 +166,12 @@ priv fn parked_tick(mut pool: Pool, mut scratch: std.bytes.Bytes, at_ms: u64) ->
             } else if saved.session.commands.is_empty() {
                 let _ = runner.lifecycle.background_finished(mut pool.keeper, saved.handle)
             }
+        }
+        for wake in mut pool.wakes { acp_send(mut wake, at_ms) }
+        let i = pool.wakes.len()
+        while i > 0 {
+            i -= 1
+            if pool.wakes[i].finished { let _ = pool.wakes.try_remove(i) }
         }
         retire(mut pool)
     }
@@ -192,8 +212,8 @@ priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs {
             if pool.children[i].handle != host.id { continue }
             if pool.children.try_remove(i) is .Some(saved) {
                 let probe = std.bytes.Bytes.zeroed(1)
-                abandon(mut saved.late.watch.flight)
-                if saved.late.due == 0 && saved.partial.len() == 0 && Local.exited(saved.child) == 0 &&
+                let after = acp_take(mut saved, at_ms)
+                if !saved.late.broken && saved.partial.len() == 0 && Local.exited(saved.child) == 0 &&
                     (!saved.session.resident || Local.alone(saved.child) == 1) &&
                     Local.read(saved.child, mut probe.slice_mut(0, 1)) == 0 && Local.lease(saved.child, t.id) == 0 {
                     t.child = .Some(saved.child)
@@ -209,6 +229,8 @@ priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs {
                 } else {
                     let _ = Local.reap(saved.child)
                 }
+                t.provider.acp_after = after
+                detach_wake(mut pool, mut saved.late)
             }
             break
         }

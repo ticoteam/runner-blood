@@ -67,5 +67,5 @@ def exercise(integration, claim_sequence, session):
         bound(hub, hub.starts["a1"], session)
         assert "foreign-output" not in str(hub.events) and "synthetic-private" not in str(hub.events)
         journal = (hub.root / "synthetic-process-events").read_text().splitlines()
-        assert [line.split()[1] for line in journal] == ["spawn", "new", "acp-wake", "refused", "spawn", "resume", "followup"]
+        assert [line.split()[1] for line in journal] == ["spawn", "new", "acp-wake", "refused", "followup"]
     print("PASS ACP child roster, parked wake, scrubbed permission and safe handoff", flush=True)
