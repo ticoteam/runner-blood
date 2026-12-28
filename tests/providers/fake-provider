@@ -224,6 +224,18 @@ def acp(frame):
         if os.path.exists("synthetic-acp-refusal"):
             emit(jsonrpc="2.0", id=frame["id"], error={"message": "refused before starting"})
             return
+        if word == "wait-command":
+            def update(event, **fields):
+                emit(jsonrpc="2.0", method="session/update", params={"sessionId": session,
+                     "update": {"sessionUpdate": event, **fields}})
+
+            update("tool_call", toolCallId="run", kind="execute")
+            rpc(frame, stopReason="end_turn", usage={"inputTokens": 5, "outputTokens": 2})
+            time.sleep(0.04)
+            update("tool_call_update", toolCallId="run", status="completed")
+            update("agent_message_chunk", content={"type": "text", "text": "finished"})
+            update("usage_update", used=7)
+            return
         emit(jsonrpc="2.0", method="session/update", params={"sessionId": session, "update": {
             "sessionUpdate": "agent_message_chunk", "messageId": word, "content": {"type": "text", "text": word},
         }})

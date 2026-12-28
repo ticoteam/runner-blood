@@ -59,7 +59,9 @@ priv fn acp_prompt(mut s: Session, mut b: Batch, text: str) {
 }
 
 priv fn acp_permission(mut s: Session, mut b: Batch, id: str, method: str, params: std.json.Value) {
-    let own = field(params, "sessionId") == s.session_id && s.stage == "session/prompt" && !s.interrupted
+    let own = field(params, "sessionId") == s.session_id &&
+        (s.stage == "session/prompt" || s.stage == "session/holding") && !s.interrupted
+    if own && s.stage == "session/holding" { acp_wait(mut s) }
     let result: str = r#"{"outcome":{"outcome":"cancelled"}}"#
     let ask = ""
     if method == "session/request_permission" {
@@ -207,6 +209,13 @@ priv fn acp_finish(mut s: Session, mut b: Batch, result: std.json.Value) {
     s.state.usage.read += usage_count(usage, "cachedReadTokens")
     s.state.usage.output += usage_count(usage, "outputTokens")
     if !s.state.open.is_empty() && (stop == "end_turn" || stop.is_empty()) { return }
+    if s.stage == "session/prompt" && stop == "end_turn" && !s.interrupted &&
+        !s.state.acp_work.is_empty() && s.state.acp_notice.is_empty() {
+        s.stage = "session/holding"
+        s.pending = 0
+        acp_wait(mut s)
+        return
+    }
     let read = s.state.usage.read
     let input = s.state.usage.input
     let output = s.state.usage.output
@@ -249,8 +258,11 @@ priv fn acp_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
     let params = value(m, "params")
     if !method.is_empty() {
         if !value(m, "id").is_null() { acp_permission(mut s, mut b, value(m, "id").encode(), method, params) }
-        else if method == "session/update" && s.stage == "session/prompt" && field(params, "sessionId") == s.session_id {
-            acp_update(mut s, mut b, value(params, "update"))
+        else if method == "session/update" && (s.stage == "session/prompt" || s.stage == "session/holding") &&
+            field(params, "sessionId") == s.session_id {
+            let update = value(params, "update")
+            acp_update(mut s, mut b, update)
+            acp_track(mut s, mut b, update)
         }
         return
     }

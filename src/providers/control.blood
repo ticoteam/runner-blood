@@ -47,8 +47,9 @@ pub fn interrupt(mut s: Session) -> Batch {
         s.deadline = s.now_ms + 2000
         s.pending = s.serial
         b.frames.push("{\"type\":\"clear_queue\",\"id\":\"${s.serial}\"}")
-    } else if s.harness == "antigravity" && s.stage == "session/prompt" {
+    } else if s.harness == "antigravity" && (s.stage == "session/prompt" || s.stage == "session/holding") {
         b.frames.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${q(s.session_id)}}}")
+        if s.stage == "session/holding" { acp_release(mut s, mut b) }
     } else if s.harness == "codex" && !s.turn_id.is_empty() && s.pending == 0 {
         b.frames.push("{\"jsonrpc\":\"2.0\",\"id\":${s.serial},\"method\":\"turn/interrupt\",\"params\":{\"turnId\":${q(s.turn_id)},\"threadId\":${q(s.thread_id)}}}")
     } else {
@@ -68,6 +69,10 @@ pub fn tick(mut s: Session, now_ms: u64) -> Batch {
         s.interrupted = false
         failure(mut s, mut b, problem, "")
     } else if s.deadline != 0 && now_ms >= s.deadline {
+        if s.harness == "antigravity" && s.stage == "session/holding" {
+            acp_release(mut s, mut b)
+            return b
+        }
         if s.harness == "antigravity" && (s.stage == "session/resume" || s.stage == "session/load") && !s.interrupted {
             acp_recover(mut s, mut b)
             return b

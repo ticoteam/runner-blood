@@ -278,6 +278,20 @@ def replacement_acp():
 replacement_acp()
 
 
+def late_command():
+    with integration.fixture(["wait-command"], mode="resume") as hub:
+        claim_sequence(hub, "antigravity", {"a1": {}})
+        integration.run(hub)
+        result = hub.completions["a1"]
+        assert result["text"] == "finished" and result["outcome"] == "completed"
+        assert result["tokens_in"] == 5 and result["tokens_out"] == 2
+        assert [e["kind"] for e in hub.events["a1"].values()].count("tokens") == 1
+        print("PASS Antigravity command completion and reply after prompt settlement", flush=True)
+
+
+late_command()
+
+
 def fork_session(harness):
     with integration.fixture(["parent"]) as hub:
         settings = {
