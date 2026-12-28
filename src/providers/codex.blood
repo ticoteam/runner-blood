@@ -1,0 +1,270 @@
+namespace runner.providers;
+
+priv const POLICY: str = r#""approvalPolicy":{"granular":{"mcp_elicitations":true,"request_permissions":false,"rules":false,"sandbox_approval":false,"skill_approval":false}},"approvalsReviewer":"user""#
+
+priv fn codex_start(mut s: Session, mut b: Batch) {
+    if s.warm && s.confirmed && !s.session_id.is_empty() {
+        s.thread_id = s.session_id.clone()
+        codex_send(mut s, mut b)
+    } else {
+        s.serial = 0
+        s.previous_usage = .Null
+        rpc(mut s, mut b, "initialize", r#"{"clientInfo":{"name":"tico-keeper","title":"Tico keeper","version":"0.1"},"capabilities":{"experimentalApi":true,"optOutNotificationMethods":["turn/diff/updated"]}}"#)
+        s.deadline = s.now_ms + 60000
+    }
+}
+
+priv fn codex_send(mut s: Session, mut b: Batch) {
+    let tid = q(s.thread_id)
+    if s.compacting {
+        rpc(mut s, mut b, "thread/compact/start", "{\"threadId\":$tid}")
+        s.deadline = s.now_ms + 540000
+        return
+    }
+    let input = if s.prompt.is_empty() { "[]" } else { "[{\"type\":\"text\",\"text\":${q(s.prompt)}}]" }
+    let params = "{\"threadId\":$tid,\"input\":$input,$POLICY,\"summary\":\"auto\",\"sandboxPolicy\":{\"type\":\"dangerFullAccess\"}"
+    if !s.cwd.is_empty() { params.push(",\"cwd\":${q(s.cwd)}") }
+    if !s.effort.is_empty() { params.push(",\"effort\":${q(s.effort)}") }
+    if !s.model.is_empty() {
+        let model = q(s.model)
+        let settings = "\"model\":$model"
+        if !s.effort.is_empty() { settings.push(",\"reasoning_effort\":${q(s.effort)}") }
+        params.push(",\"model\":$model,\"collaborationMode\":{\"mode\":\"default\",\"settings\":{$settings}}")
+    }
+    params.push("}")
+    rpc(mut s, mut b, "turn/start", params)
+}
+
+priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
+    if s.pending == 0 || count(m, "id") != s.pending { return }
+    let err = value(m, "error")
+    if !err.is_null() {
+        failure(mut s, mut b, fallback(field(err, "message"), "Codex request failed"), "")
+        return
+    }
+    let result = value(m, "result")
+    let stage = s.stage.clone()
+    s.pending = 0
+    if stage != "thread/compact/start" { s.deadline = 0 }
+    if stage == "initialize" {
+        b.frames.push(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
+        let config = "\"features.memories\":false,\"model_auto_compact_token_limit\":250000"
+        if !s.effort.is_empty() { config.push(",\"model_reasoning_effort\":${q(s.effort)}") }
+        let params = "{\"cwd\":${q(s.cwd)},$POLICY,\"sandbox\":\"danger-full-access\",\"config\":{$config}"
+        if !s.model.is_empty() { params.push(",\"model\":${q(s.model)}") }
+        if !s.session_id.is_empty() {
+            params.push(",\"threadId\":${q(s.session_id)},\"excludeTurns\":true}")
+            rpc(mut s, mut b, "thread/resume", params)
+        } else {
+            params.push("}")
+            rpc(mut s, mut b, "thread/start", params)
+        }
+    } else if stage == "thread/start" || stage == "thread/resume" {
+        let thread = field(value(result, "thread"), "id")
+        if thread.is_empty() || (!s.session_id.is_empty() && thread != s.session_id) {
+            failure(mut s, mut b, "Codex did not confirm the requested thread", "")
+            return
+        }
+        s.thread_id = thread
+        codex_send(mut s, mut b)
+    } else if stage == "turn/start" {
+        let turn = field(value(result, "turn"), "id")
+        if turn.is_empty() { failure(mut s, mut b, "turn/start returned no turn id", "") }
+        else { s.turn_id = turn }
+    }
+}
+
+priv fn codex_answer(mut b: Batch, method: str, id: str) {
+    let result: str = match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => r#"{"decision":"decline"}"#,
+        "item/permissions/requestApproval" => r#"{"permissions":{},"scope":"turn"}"#,
+        "execCommandApproval" | "applyPatchApproval" => r#"{"decision":{"denied":{"rejection":"No approval is available."}}}"#,
+        "mcpServer/elicitation/request" => r#"{"action":"cancel","content":null,"_meta":null}"#,
+        "item/tool/requestUserInput" => r#"{"answers":{}}"#,
+        "item/tool/call" => r#"{"contentItems":[{"type":"inputText","text":"Tico registered no dynamic tools."}],"success":false}"#,
+        _ => "",
+    }
+    if result.is_empty() {
+        let message = q("the runner does not answer $method")
+        b.frames.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":$message}}")
+    } else { b.frames.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}") }
+}
+
+priv fn codex_error(mut s: Session, mut b: Batch, err: std.json.Value, retry: bool) {
+    let text = fallback(field(err, "additionalDetails").trim(), field(err, "message"))
+    if text.is_empty() { text = if err.is_null() { "the turn failed" } else { err.encode().replace(":", ": ") } }
+    let info = value(err, "codexErrorInfo")
+    let name = info.as_str() ?? ""
+    let status = count(value(info, "httpConnectionFailed"), "httpStatusCode")
+    if info is .Object { keys, values } {
+        if keys.len() > 0 { status = count(values[0], "httpStatusCode") }
+    }
+    if retry {
+        if s.retry_after == 0 { s.retry_after = s.now_ms + 600000 }
+        s.state.problem = text.clone()
+        emit(s, mut b, "error", ",\"error\":${q(text)},\"limit\":${limited(text)}")
+    } else {
+        if name == "usageLimitExceeded" || name == "rateLimitExceeded" || status == 429 { s.state.rate_limited = true }
+        if field(err, "type") == "insufficient_quota" || field(value(err, "error"), "type") == "insufficient_quota" {
+            if !text.contains("insufficient_quota") { text.push(" (insufficient_quota)") }
+        }
+        let extra = if status == 401 || name == "unauthorized" { ",\"code\":\"api_error_401\",\"class\":\"permission_error\"" } else { "" }
+        failure(mut s, mut b, text, extra)
+    }
+}
+
+priv fn codex_item(mut s: Session, mut b: Batch, entry: std.json.Value, done: bool, parent: str) {
+    let kind = field(entry, "type")
+    let id = field(entry, "id")
+    if kind == "agentMessage" {
+        if done && parent.is_empty() {
+            let phase = field(entry, "phase")
+            let more = ",\"item_id\":${q(id)}"
+            if phase == "commentary" { more.push(",\"progress\":true") }
+            report(s, mut b, field(entry, "text"), phase == "final_answer", more)
+        }
+        return
+    }
+    if kind == "contextCompaction" {
+        if done {
+            s.compacted = true
+            if s.compacting { complete(mut s, mut b, "completed", "") }
+        }
+        return
+    }
+    if kind == "userMessage" && parent.is_empty() && field(entry, "clientId") == s.last_input { s.state.receipt = true }
+    let skip: Vec<str> = ["", "userMessage", "hookPrompt", "plan", "reasoning", "enteredReviewMode", "exitedReviewMode", "sleep"]
+    if skip.contains(kind) { return }
+    let name = kind.clone()
+    let summary = ""
+    let extra = ""
+    let status = if done { field(entry, "status") } else { "started" }
+    if done && status != "failed" && status != "declined" && status != "interrupted" { status = "completed" }
+    match kind {
+        "commandExecution" => {
+            name = "shell"
+            let line = field(entry, "command")
+            summary = program(line)
+            if !line.is_empty() && s.mode != "legacy" { extra = shell_fields(line) }
+        },
+        "fileChange" => {
+            name = "apply_patch"
+            let entries = value(entry, "changes")
+            let paths: Vec<str> = []
+            for i in 0..entries.len() { paths.push(field(item(entries, i), "path")) }
+            summary = std.text.join(paths, " ")
+        },
+        "mcpToolCall" => {
+            let server = field(entry, "server")
+            let tool = field(entry, "tool")
+            name = "mcp__${server}__$tool"
+        },
+        "functionCallOutput" => {
+            let ns = field(entry, "namespace")
+            name = fallback(field(entry, "name"), kind)
+            if !ns.is_empty() { name = "${ns}__$name" }
+        },
+        "dynamicToolCall" | "collabAgentToolCall" => {
+            name = fallback(field(entry, "tool"), kind)
+            let ids = value(entry, "receiverThreadIds")
+            for i in 0..ids.len() {
+                let child = item(ids, i).as_str() ?? ""
+                if !child.is_empty() && child != s.thread_id { s.state.children.push(child) }
+            }
+        },
+        "imageView" => {
+            name = "view_image"
+            summary = field(entry, "path")
+        },
+        "webSearch" => { name = "web_search" },
+        "subAgentActivity" => {
+            let child = field(entry, "agentThreadId")
+            if child.is_empty() { return }
+            s.state.children.push(child.clone())
+            status = field(entry, "kind")
+            name = "subagent"
+            id = "agent:$child"
+            extra = agent_fields(child, parent, field(entry, "agentPath"), field(entry, "model"), status, .Null)
+        },
+        _ => {},
+    }
+    let key = "$id:$status"
+    if s.state.seen.contains(key) { return }
+    s.state.seen.push(key)
+    if !done && kind != "subAgentActivity" { extra.push(",\"summary\":${q(summary)}") }
+    emit(s, mut b, "tool", ",\"tool\":${q(name)},\"item_id\":${q(id)},\"status\":${q(status)},\"parent_id\":${optional(parent)}$extra")
+}
+
+priv fn codex_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
+    let method = field(m, "method")
+    let p = value(m, "params")
+    if !value(m, "id").is_null() {
+        if method.is_empty() { codex_response(mut s, mut b, m) }
+        else { codex_answer(mut b, method, value(m, "id").encode()) }
+        return
+    }
+    let thread = field(p, "threadId")
+    let turn = value(p, "turn")
+    let tid = fallback(field(turn, "id"), field(p, "turnId"))
+    if method == "thread/started" {
+        let info = value(p, "thread")
+        let source = value(value(value(info, "source"), "subAgent"), "thread_spawn")
+        let parent = fallback(field(info, "parentThreadId"), field(source, "parent_thread_id"))
+        if !parent.is_empty() && (parent == s.thread_id || s.state.children.contains(parent)) {
+            s.state.children.push(field(info, "id"))
+        }
+        return
+    }
+    let child = s.state.children.contains(thread)
+    if !thread.is_empty() && !s.thread_id.is_empty() && thread != s.thread_id && !child && s.mode != "legacy" { return }
+    if child && method != "item/started" && method != "item/completed" { return }
+    if method == "turn/started" {
+        if tid.is_empty() || (s.state.receipt && s.turn_id == tid) { return }
+        s.thread_id = thread.clone()
+        s.turn_id = tid
+        s.state.receipt = true
+        emit(s, mut b, "status", ",\"state\":\"active\",\"tool_events\":true")
+        if !s.confirmed { confirm(mut s, mut b, thread) }
+        return
+    }
+    if !child && !tid.is_empty() && !s.turn_id.is_empty() && tid != s.turn_id { return }
+    let entry = value(p, "item")
+    let kind = field(entry, "type")
+    if !child && ((method == "item/started" && kind != "userMessage" && kind != "subAgentActivity" && kind != "contextCompaction") ||
+        method == "item/agentMessage/delta" || method == "item/plan/delta" || method.starts_with("item/reasoning/")) {
+        s.retry_after = 0
+        s.state.problem = ""
+    }
+    match method {
+        "item/agentMessage/delta" => { delta(s, mut b, field(p, "delta"), "") },
+        "item/started" | "item/completed" => {
+            let parent = if child { thread.clone() } else { "" }
+            codex_item(mut s, mut b, entry, method == "item/completed", parent)
+        },
+        "thread/status/changed" => {
+            let state = field(value(p, "status"), "type")
+            routed(mut b, thread, "", "status", ",\"state\":${q(state)}")
+        },
+        "thread/tokenUsage/updated" => { codex_tokens(mut s, mut b, value(p, "tokenUsage")) },
+        "account/rateLimits/updated" => { limits(mut s, mut b, value(p, "rateLimits")) },
+        "turn/completed" => {
+            let status = fallback(field(turn, "status"), "completed")
+            if status == "failed" { codex_error(mut s, mut b, value(turn, "error"), false) }
+            else { complete(mut s, mut b, status, "") }
+        },
+        "error" => { codex_error(mut s, mut b, value(p, "error"), flag(p, "willRetry") || tid.is_empty()) },
+        "thread/compacted" => {
+            s.compacted = true
+            if s.compacting { complete(mut s, mut b, "completed", "") }
+        },
+        "thread/goal/cleared" => { routed(mut b, thread, "", "goal", ",\"status\":\"cleared\",\"note\":\"\"") },
+        "thread/goal/updated" => {
+            let goal = value(p, "goal")
+            let status = field(goal, "status")
+            let note = field(goal, "note")
+            let objective = value(goal, "objective").encode()
+            routed(mut b, thread, "", "goal", ",\"status\":${q(status)},\"objective\":$objective,\"note\":${q(note)}")
+        },
+        _ => {},
+    }
+}

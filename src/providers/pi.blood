@@ -1,0 +1,217 @@
+namespace runner.providers;
+
+priv fn pi_args(s: Session) -> Vec<str> {
+    let model: str = match s.model {
+        "" | "default" | "deepseek-v4.1-flash" => "deepseek/deepseek-v4.1-flash",
+        "deepseek-v4-pro" => "deepseek/deepseek-v4-pro",
+        "kimi-k3" | "kimi-k2.7-code" => "moonshotai/${s.model}",
+        "llama-4-maverick" => "meta-llama/llama-4-maverick",
+        "mistral-medium-3.5" => "mistralai/mistral-medium-3-5",
+        "devstral-2512" => "mistralai/devstral-2512",
+        "minimax-m3.1-flash" => "minimax/minimax-m3.1-flash",
+        _ => s.model.clone(),
+    }
+    let effort: str = match s.effort { "high" => "high", "xhigh" | "max" => "max", _ => "low" }
+    let service = if model.starts_with("tico-") { "tico" } else { "openrouter" }
+    ["--mode", "rpc", "--provider", service, "--model", model, "--thinking", effort,
+        "--tools", "read,bash,edit,write,grep,find,ls,tool_search",
+        "--session-id", s.thread_id.clone(), "--session-dir", s.home.clone(), "--approve"]
+}
+
+priv fn pi_prompt(mut s: Session, mut b: Batch, text: str) {
+    s.serial += 1
+    s.pending = s.serial
+    s.deadline = s.now_ms + 120000
+    s.stage = if s.compacting { "compact" } else { "prompt" }
+    let body = if s.compacting { "" } else { ",\"message\":${q(text)}" }
+    b.frames.push("{\"type\":${q(s.stage)},\"id\":\"${s.serial}\"$body}")
+}
+
+priv fn pi_abort(mut s: Session, mut b: Batch) {
+    s.stage = "abort"
+    s.pending = 0
+    s.deadline = s.now_ms + 10000
+    b.frames.push(r#"{"type":"abort"}"#)
+}
+
+priv fn first(u: std.json.Value, keys: Vec<str>) -> u64 {
+    for key in keys {
+        let n = count(u, key)
+        if n > 0 { return n }
+    }
+    0
+}
+
+priv fn pi_tokens(mut s: Session, mut b: Batch, u: std.json.Value, settled: bool) {
+    if !u.is_object() { return }
+    let input = first(u, ["input", "input_tokens", "inputTokens", "prompt_tokens", "promptTokens"])
+    let output = first(u, ["output", "output_tokens", "outputTokens", "completion_tokens", "completionTokens"])
+    let total = first(u, ["total", "totalTokens", "total_tokens"])
+    if total == 0 { total = input + output }
+    if total == 0 && (!settled || !s.state.problem.is_empty()) { return }
+    let fields = ",\"input\":$input,\"output\":$output,\"total\":$total"
+    if settled {
+        let read = first(u, ["cacheRead", "cache_read", "cachedTokens"])
+        let write = first(u, ["cacheWrite", "cache_write"])
+        let all = input + read + write
+        fields.push(",\"usage\":{\"input\":$all,\"cached\":$read,\"cache_write\":$write,\"output\":$output,\"requests\":[[${input + write},$read,$output]]}")
+        s.context_tokens = all + output
+    }
+    emit(s, mut b, "tokens", fields)
+}
+
+priv fn pi_reply(message: std.json.Value) -> str {
+    if message.is_str() { return message.as_str() ?? "" }
+    let role = field(message, "role")
+    if !role.is_empty() && role != "assistant" { return "" }
+    let content = value(message, "content")
+    let answer = content.as_str() ?? ""
+    for i in 0..content.len() {
+        let part = item(content, i)
+        let kind = field(part, "type")
+        if kind == "toolCall" { answer = "" }
+        if kind == "text" || kind.is_empty() {
+            let t = part.as_str() ?? field(part, "text")
+            if !t.trim().is_empty() { answer = t }
+        }
+    }
+    answer
+}
+
+priv fn pi_gateway(mut s: Session, text: str) -> str {
+    let from = text.find("{") ?? text.len()
+    let body = std.json.Value.parse(text[from..]) ?? .Null
+    let source = if value(body, "error").is_object() { value(body, "error") } else { body.clone() }
+    let code = field(source, "code")
+    if text.starts_with("429") && (code == "out_of_credit" || code == "cap_reached" || code == "rate_limited") {
+        s.state.rate_limited = true
+        s.state.notes.push(",\"class\":\"usage_limit\",\"code\":\"api_error_429\"")
+    } else if text.starts_with("401") && (code == "revoked_key" || code == "unknown_key") {
+        s.state.notes.push(",\"class\":\"permission_error\",\"code\":\"api_error_401\"")
+    }
+    match code {
+        "cap_reached" => "Gateway cap reached: this gateway key has used its monthly spend limit (cap_reached)",
+        "out_of_credit" => "Tico models are paused: this company is out of credit. Your bots use their other models until credit is added (out_of_credit)",
+        "unknown_key" | "revoked_key" => "Tico AI Gateway: key not recognised (api key invalid: $code)",
+        "rate_limited" => "Tico AI Gateway: rate limited; retrying after the Gateway's requested wait (rate_limited)",
+        "upstream_unavailable" => "Tico AI Gateway is unavailable, try again (upstream_unavailable)",
+        _ => fallback(field(source, "message"), text),
+    }
+}
+
+priv fn pi_finish(mut s: Session, mut b: Batch, aborted: bool) {
+    if s.interrupted { complete(mut s, mut b, "interrupted", "") }
+    else if aborted || !s.state.problem.is_empty() {
+        let reason = fallback(s.state.problem, "pi stopped the turn before it ended")
+        let fields = s.state.notes.get_cloned(0) ?? ""
+        failure(mut s, mut b, reason, fields)
+    } else { complete(mut s, mut b, "completed", "") }
+}
+
+priv fn pi_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
+    let kind = field(m, "type")
+    let id = field(m, "id")
+    let message = value(m, "message")
+    match kind {
+        "response" => {
+            if s.pending == 0 || id != "${s.pending}" { return }
+            if s.stage == "clear_queue" {
+                pi_abort(mut s, mut b)
+                return
+            }
+            s.pending = 0
+            s.deadline = 0
+            if !flag(m, "success") {
+                let error = fallback(field(m, "error"), "pi refused the ${s.stage}")
+                failure(mut s, mut b, error, "")
+            } else if field(value(m, "data"), "disposition") == "handled" { pi_finish(mut s, mut b, false) }
+            else if !s.compacting {
+                let tid = s.thread_id.clone()
+                confirm(mut s, mut b, tid)
+            }
+        },
+        "session" => {
+            if s.mode == "legacy" && !id.is_empty() { confirm(mut s, mut b, id) }
+        },
+        "extension_ui_request" => {
+            let method = field(m, "method")
+            if method == "select" || method == "input" || method == "editor" || method == "confirm" {
+                let name = value(m, "id").encode()
+                b.frames.push("{\"type\":\"extension_ui_response\",\"id\":$name,\"cancelled\":true}")
+            }
+        },
+        "queue_update" => {
+            s.state.queue.clear()
+            let keys: Vec<str> = ["steering", "followUp"]
+            for key in keys {
+                let list = value(m, key)
+                for i in 0..list.len() {
+                    let text = item(list, i).as_str() ?? ""
+                    if !text.is_empty() { s.state.queue.push(text) }
+                }
+            }
+        },
+        "agent_end" | "agent_settled" => {
+            if kind == "agent_end" && s.mode != "legacy" { return }
+            if !s.interrupted && !flag(m, "aborted") && !s.state.queue.is_empty() {
+                let next = std.text.join(s.state.queue, "\n\n")
+                s.state.queue.clear()
+                b.frames.push(r#"{"type":"clear_queue"}"#)
+                pi_prompt(mut s, mut b, next)
+            } else { pi_finish(mut s, mut b, flag(m, "aborted")) }
+        },
+        "compaction_end" => {
+            let result = value(m, "result")
+            let error = field(m, "errorMessage")
+            s.compacted = result.is_object() || error.contains("Already compacted")
+            if s.compacting && field(m, "reason") == "manual" {
+                if s.compacted {
+                    let tid = s.thread_id.clone()
+                    confirm(mut s, mut b, tid)
+                    pi_tokens(mut s, mut b, value(result, "usage"), true)
+                    s.context_tokens = count(result, "estimatedTokensAfter")
+                } else { s.state.problem = fallback(error, "pi could not compact the session") }
+                pi_finish(mut s, mut b, flag(m, "aborted"))
+            }
+        },
+        "message_update" => {
+            let ev = value(m, "assistantMessageEvent")
+            if field(ev, "type") == "text_delta" { delta(s, mut b, field(ev, "delta"), "text") }
+            pi_tokens(mut s, mut b, value(m, "usage"), false)
+        },
+        "message_end" | "turn_end" => {
+            let text = pi_reply(message)
+            if kind == "turn_end" {
+                if !text.is_empty() && !s.state.cut_off { s.state.reply = text }
+                return
+            }
+            if field(message, "role") == "assistant" {
+                let error = field(message, "errorMessage")
+                if field(message, "stopReason") == "error" && !error.is_empty() {
+                    if field(message, "provider") == "tico" {
+                        let reason = pi_gateway(mut s, error)
+                        if !text.trim().is_empty() {
+                            s.state.cut_off = true
+                            text.push("\n\n(The Tico AI Gateway cut this reply off: $reason)")
+                        } else { s.state.problem = reason }
+                    } else { s.state.problem = error }
+                }
+                if !s.state.cut_off { pi_tokens(mut s, mut b, value(message, "usage"), true) }
+            }
+            if !text.is_empty() {
+                report(s, mut b, text, false, "")
+                s.state.reply = text
+            }
+        },
+        "tool_execution_start" | "tool_execution_end" => {
+            if kind == "tool_execution_start" { s.state.reply = "" }
+            let tool = q(field(m, "toolName"))
+            emit(s, mut b, "tool", ",\"name\":$tool,\"tool\":$tool,\"phase\":${q(kind)}")
+        },
+        "error" => {
+            let error = value(m, "error")
+            s.state.problem = error.as_str() ?? fallback(field(error, "message"), fallback(field(m, "message"), "pi error"))
+        },
+        _ => {},
+    }
+}

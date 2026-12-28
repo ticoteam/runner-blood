@@ -1,0 +1,76 @@
+namespace runner.providers;
+
+pub fn steer(mut s: Session, text: str) -> Batch {
+    let b = Batch {}
+    if !s.active || s.interrupted || s.compacting || text.is_empty() { return Batch { accepted: false } }
+    if s.harness == "antigravity" && s.can_steer && s.stage == "session/prompt" {
+        acp_prompt(mut s, mut b, text)
+        return b
+    }
+    s.serial += 1
+    if claude(s) { claude_send(mut s, mut b, text, true) }
+    else if s.harness == "pi" {
+        b.frames.push("{\"type\":\"steer\",\"id\":\"${s.serial}\",\"message\":${q(text)}}")
+    } else if s.harness == "codex" && !s.turn_id.is_empty() && s.pending == 0 {
+        s.last_input = "${s.turn_id}-${s.serial}"
+        b.frames.push("{\"jsonrpc\":\"2.0\",\"id\":${s.serial},\"method\":\"turn/steer\",\"params\":{\"threadId\":${q(s.thread_id)},\"expectedTurnId\":${q(s.turn_id)},\"clientUserMessageId\":${q(s.last_input)},\"input\":[{\"type\":\"text\",\"text\":${q(text)}}]}}")
+    } else { b.accepted = false }
+    b
+}
+
+pub fn interrupt(mut s: Session) -> Batch {
+    if !s.active || s.interrupted { return Batch { accepted: false } }
+    let b = Batch {}
+    s.interrupted = true
+    s.deadline = s.now_ms + 10000
+    s.serial += 1
+    if claude(s) {
+        b.frames.push("{\"type\":\"control_request\",\"request_id\":\"${s.serial}\",\"request\":{\"subtype\":\"interrupt\",\"cancel_queued\":true}}")
+    } else if s.harness == "pi" {
+        s.stage = "clear_queue"
+        s.deadline = s.now_ms + 2000
+        s.pending = s.serial
+        b.frames.push("{\"type\":\"clear_queue\",\"id\":\"${s.serial}\"}")
+    } else if s.harness == "antigravity" && s.stage == "session/prompt" {
+        b.frames.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${q(s.session_id)}}}")
+    } else if s.harness == "codex" && !s.turn_id.is_empty() && s.pending == 0 {
+        b.frames.push("{\"jsonrpc\":\"2.0\",\"id\":${s.serial},\"method\":\"turn/interrupt\",\"params\":{\"turnId\":${q(s.turn_id)},\"threadId\":${q(s.thread_id)}}}")
+    } else {
+        b.terminate = true
+        complete(mut s, mut b, "interrupted", "")
+    }
+    b
+}
+
+pub fn tick(mut s: Session, now_ms: u64) -> Batch {
+    s.now_ms = now_ms
+    let b = Batch {}
+    if !s.active { return b }
+    if s.retry_after != 0 && now_ms >= s.retry_after && !s.interrupted {
+        let problem = s.state.problem.clone()
+        b = interrupt(mut s)
+        s.interrupted = false
+        failure(mut s, mut b, problem, "")
+    } else if s.deadline != 0 && now_ms >= s.deadline {
+        if s.stage == "clear_queue" { pi_abort(mut s, mut b) }
+        else {
+            b.terminate = true
+            let reason = fallback(s.state.problem, "Provider timed out")
+            failure(mut s, mut b, reason, "")
+        }
+    }
+    b
+}
+
+pub fn exited(mut s: Session, code: i64, stderr: str) -> Batch {
+    let b = Batch {}
+    s.warm = false
+    if s.active {
+        if claude(s) { claude_tokens(s, mut b) }
+        let reason = "Process exited (exit code $code)"
+        if !stderr.trim().is_empty() { reason.push(": ${stderr.trim()}") }
+        if !s.state.problem.is_empty() { reason = s.state.problem.clone() }
+        failure(mut s, mut b, reason, ",\"exit_code\":$code,\"process_exit\":true")
+    }
+    b
+}
