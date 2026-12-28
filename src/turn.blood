@@ -403,9 +403,26 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     if now_us() / 1000 >= t.lease.deadline_ms { return }
     let key = if t.wait_count == 0 { "started:$id" } else { "started:$id:${t.wait_count}" }
     if runtime == "codex" && !t.continuation_lost && !burst_turn(t.attempt) && !held_primary(t.attempt) &&
-        !field(t.attempt, "start_reservation_seconds").is_null() && t.child.is_none() {
-        launch_host(db, port, mut pool, mut t, stamp)?
-        if t.child.is_none() || now_us() / 1000 >= t.lease.deadline_ms { return }
+        t.child.is_none() {
+        let allocate = !field(t.attempt, "start_reservation_seconds").is_null()
+        // Claim a kept child before acknowledging even an older hub. A dead
+        // child can be replaced here. Once claimed, its exit belongs to this
+        // turn and dispatch must not send the same message to another child.
+        if !allocate && !t.provider.session_id.is_empty() && !allocation_samples(t).is_array() {
+            for saved in pool.children {
+                if saved.session.harness == runtime && saved.session.session_id == t.provider.session_id {
+                    allocate = true
+                    break
+                }
+            }
+        }
+        if allocate {
+            launch_host(db, port, mut pool, mut t, stamp)?
+            // A refused start never enters start_goal, which normally clears
+            // the preceding turn's usage. Keep the session baseline only.
+            if t.provider.warm { t.provider.state = runner.providers.TurnState {} }
+            if t.child.is_none() || now_us() / 1000 >= t.lease.deadline_ms { return }
+        }
     }
     let allocation = if t.child.is_some() { ",\"harness_allocated\":true" } else { "" }
     if !t.uncertain_start {

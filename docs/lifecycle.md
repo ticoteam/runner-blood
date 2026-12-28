@@ -137,3 +137,25 @@ Codex steer receipts keep the original longer interrupt window so a late
 read can still be acknowledged. The measurements above cover an earlier
 accepted input. The [separate cutoff cases](../tests/cutoff.py) cover late
 and missing reads. These tests do not launch an updater.
+
+### Starting the clock at update receipt
+
+[02c8eb6](https://github.com/ticoteam/runner-blood/actions/runs/52333988844/job/161859983331)
+failed a combined timing assertion for the normal case. The output did
+not distinguish the two bounds. Source review showed that time already
+spent waiting for the heartbeat response could shorten the grace period.
+[6a8f947](https://github.com/ticoteam/runner-blood/actions/runs/52334331528/job/161861166655)
+starts the budget when the runner receives the update. The synthetic hub
+now delays the response by 80 ms. The test records the two bounds separately.
+
+| Case | Interrupt from reply ms | Completion from reply ms | Completion from blocked request ms |
+| --- | ---: | ---: | ---: |
+| Normal | 128.66 | 631.17 | 717.27 |
+| Fallback | 126.56 | 631.22 | 716.92 |
+| Stateless | 127.83 | 633.02 | 718.61 |
+| Fresh | 126.62 | 632.49 | 718.39 |
+
+All four passed with the same dispositions as above, one process, one input
+acknowledgment, one interrupt and one durable completion. None needed the
+2,000 ms HTTP timeout. A [second worker at 3c01414](https://github.com/ticoteam/runner-blood/actions/runs/52334604541/job/161862083055)
+observed 127.17–130.03 ms to interrupt and 631.40–633.56 ms to completion.

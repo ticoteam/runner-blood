@@ -1,0 +1,70 @@
+#!/usr/bin/python3
+"""A synthetic Codex child that can stop at a deterministic turn boundary."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+
+assert os.environ["TICO_SYNTHETIC"] == "1" and sys.argv[1:3] == ["codex", "app-server"]
+case = Path("codex-case").read_text()
+thread = "th-kept"
+first = False
+
+
+def record(method, **data):
+    with open("codex-methods", "a") as log:
+        print(json.dumps(dict(pid=os.getpid(), method=method, **data)), file=log)
+
+
+def send(**frame):
+    print(json.dumps(frame), flush=True)
+
+
+record("spawn")
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method = msg["method"]
+    params = msg.get("params", {})
+    if method == "initialize":
+        send(id=msg["id"], result={})
+    elif method == "initialized":
+        continue
+    elif method in ("thread/start", "thread/resume"):
+        first = method == "thread/start"
+        if first:
+            lifetime = open("kept-alive", "w")
+            fcntl.flock(lifetime, fcntl.LOCK_EX)
+        else:
+            assert params["threadId"] == thread
+        record(method, model=params["model"], effort=params["config"]["model_reasoning_effort"])
+        send(id=msg["id"], result=dict(thread=dict(id=thread)))
+    elif method == "turn/start":
+        assert params["threadId"] == thread
+        text = params["input"][0]["text"]
+        index = next(i for i in (1, 0) if "Question " + str(i) in text)
+        record(method, question=index, model=params["model"], effort=params["effort"])
+        if case == "during" and index == 1:
+            os._exit(17)
+        turn = "turn-" + str(index)
+        send(id=msg["id"], result=dict(turn=dict(id=turn)))
+        send(method="turn/started", params=dict(threadId=thread, turn=dict(id=turn)))
+        item = dict(id="reply-" + turn, type="agentMessage", phase="final_answer", text="Answer " + str(index))
+        send(method="item/completed", params=dict(threadId=thread, turnId=turn, item=item))
+        last = dict(inputTokens=10, outputTokens=2, totalTokens=12)
+        total = {name: count * (index + 1) for name, count in last.items()}
+        send(method="thread/tokenUsage/updated", params=dict(threadId=thread, turnId=turn,
+             tokenUsage=dict(total=total, last=last)))
+        send(method="turn/completed", params=dict(threadId=thread, turn=dict(id=turn, status="completed")))
+        if case == "exit":
+            os._exit(17)
+        if first and case in ("between", "ack", "reserved-ack"):
+            deadline = time.monotonic() + 15
+            while not Path("end-child").exists():
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            os._exit(17)
+    else:
+        raise AssertionError("unexpected Codex method")
