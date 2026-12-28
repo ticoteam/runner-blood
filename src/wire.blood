@@ -1,0 +1,69 @@
+namespace runner
+
+priv fn json(s: str) -> std.json.Value {
+    std.json.decode<std.json.Value>(s) ?? .Null
+}
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn string(v: std.json.Value, key: str) -> str {
+    if field(v, key) is .Str(s) { return s.clone() }
+    ""
+}
+
+priv fn number(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    if field(v, key) is .Number(n) { return std.num.parse_u64(n.text) ?? fallback }
+    fallback
+}
+
+priv fn flag(v: std.json.Value, key: str) -> bool {
+    if field(v, key) is .Bool(b) { return b }
+    false
+}
+
+priv fn rows(v: std.json.Value) -> Vec<std.json.Value> {
+    let result: Vec<std.json.Value> = []
+    if v is .List(items) {
+        for i in 0..items.len() { result.push(items[i].clone()) }
+    }
+    result
+}
+
+priv fn identifier(s: str) -> bool {
+    if s.is_empty() || s.len() > 160 || s == "." || s == ".." { return false }
+    let bytes: [u8] = s
+    for c in bytes {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { continue }
+        if c != '-' && c != '_' && c != '.' { return false }
+    }
+    true
+}
+
+// A development hub always lives on a numeric loopback port. A URL supplied by
+// an assignment can never select a transport destination.
+priv fn hub_port(origin: str) -> Option<u64> {
+    let tail = std.text.strip_prefix(origin, "http://127.0.0.1:") ?? ""
+    let n = std.num.parse_u64(tail) ?? 0
+    if n < 1024 || n > 65535 || tail != "$n" { return .None }
+    .Some(n)
+}
+
+test "reject paths and non-loopback origins before transport" {
+    assert identifier("att-3.2_ok")
+    assert !identifier("..") && !identifier("a/b") && !identifier("x%2Fy")
+    assert hub_port("http://127.0.0.1:8765") == .Some(8765)
+    for url in ["http://localhost:1234", "http://127.0.0.1:5000/", "http://127.0.0.1:8000@remote", "http://127.0.0.1:65536"] {
+        assert hub_port(url) is .None
+    }
+}
+
+test "protocol ignores additions and distinguishes invalid ack from zero" {
+    let response = json(r#"{"ack_seq":0,"future":true,"items":[{"bot":"a"}]}"#)
+    assert flag(response, "future")
+    assert number(response, "ack_seq", 9) == 0
+    assert number(json(r#"{"ack_seq":-1}"#), "ack_seq", 9) == 9
+    let items = rows(field(response, "items"))
+    assert items.len() == 1 && string(items[0], "bot") == "a"
+}

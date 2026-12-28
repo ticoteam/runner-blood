@@ -1,0 +1,25 @@
+name: Blood verification
+on:
+  push:
+    branches: [mchusma/runner-blood]
+    paths-ignore: ['docs/**', '*.md']
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-blood'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify compiler and dependencies
+        run: bash ci/bootstrap.sh
+      - name: Check
+        run: blood check
+      - name: Debug build
+        run: blood build --dev runner.main -o "$RUNNER_TEMP/runner"
+      - name: Unit tests
+        run: blood test
+      - name: Identify binary
+        run: env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$RUNNER_TEMP/runner" --version

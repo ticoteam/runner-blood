@@ -1,0 +1,110 @@
+namespace runner.storage
+
+pub extern service SQLite {
+    priv fn connect(path: [u8], readonly: i32) -> Option<std.ffi.MutPtr<u8>> = "blood_store_open"
+    priv fn disconnect(db: std.ffi.MutPtr<u8>) = "blood_store_close"
+    priv fn prepare(db: std.ffi.MutPtr<u8>, sql: [u8]) -> Option<std.ffi.MutPtr<u8>> = "blood_store_prepare"
+    priv fn bind(stmt: std.ffi.MutPtr<u8>, slot: i32, text: [u8]) -> i32 = "blood_store_bind"
+    priv fn step(stmt: std.ffi.MutPtr<u8>) -> i32 = "blood_store_step"
+    priv fn finalize(stmt: std.ffi.MutPtr<u8>) = "blood_store_finalize"
+    priv fn columns(stmt: std.ffi.MutPtr<u8>) -> i32 = "blood_store_columns"
+    priv fn column(stmt: std.ffi.MutPtr<u8>, index: i32, mut dest: [u8]) -> i32 = "blood_store_column"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Open
+    Prepare
+    Sql(i32)
+    Invalid
+    Missing
+}
+
+pub linear struct Db {
+    priv writer: std.ffi.MutPtr<u8>
+    priv reader: std.ffi.MutPtr<u8>
+}
+
+pub fn Db.close(move db: Db) needs { SQLite } {
+    let Db { writer, reader } = move db
+    SQLite.disconnect(reader)
+    SQLite.disconnect(writer)
+}
+
+// SQL queries that can encounter NULL select a discriminator or coalesce it
+// explicitly. Unexpected NULL and malformed text must not turn into an ack.
+priv fn field(stmt: std.ffi.MutPtr<u8>, index: i32) -> str needs { SQLite } fails { Error } {
+    let buf = std.bytes.Bytes.new()
+    let size = SQLite.column(stmt, index, mut buf.slice_mut(0, 0))
+    if size < 0 { fail Error.Invalid }
+    if size == 0 { return "" }
+    let n = size.to_u64()
+    let data = std.bytes.Bytes.zeroed(n)
+    if SQLite.column(stmt, index, mut data.slice_mut(0, n)) != size { fail Error.Invalid }
+    data.to_str() catch { _ => fail Error.Invalid }
+}
+
+priv fn run(conn: std.ffi.MutPtr<u8>, sql: str, args: [str]) -> Vec<Vec<str>> needs { SQLite } fails { Error } {
+    let .Some(stmt) = SQLite.prepare(conn, sql) else { fail Error.Prepare }
+    defer SQLite.finalize(stmt)
+    for i in 0..args.len() {
+        let rc = SQLite.bind(stmt, (i + 1).to_i32(), args[i])
+        if rc != 0 { fail Error.Sql(rc) }
+    }
+    let columns = SQLite.columns(stmt).to_u64()
+    let rows: Vec<Vec<str>> = []
+    loop {
+        let code = SQLite.step(stmt)
+        if code == 101 { break }
+        if code != 100 { fail Error.Sql(code) }
+        let cells: Vec<str> = []
+        for i in 0..columns { cells.push(field(stmt, i.to_i32())?) }
+        rows.push(move cells)
+    }
+    rows
+}
+
+priv fn query(db: Db, sql: str, args: [str]) -> Vec<Vec<str>> needs { SQLite } fails { Error } {
+    run(db.writer, sql, args)?
+}
+
+priv fn read_events(db: Db, sql: str, args: [str]) -> Vec<Vec<str>> needs { SQLite } fails { Error } {
+    run(db.reader, sql, args)?
+}
+
+priv fn exec(db: Db, sql: str, args: [str]) needs { SQLite } fails { Error } {
+    let _ = query(db, sql, args)?
+}
+
+priv fn number(s: str) -> i64 fails { Error } {
+    std.num.parse_i64(s) catch { _ => fail Error.Invalid }
+}
+
+priv fn scalar(db: Db, sql: str, args: [str]) -> Option<str> needs { SQLite } fails { Error } {
+    let rows = query(db, sql, args)?
+    if rows.is_empty() { return .None }
+    .Some(rows[0][0].clone())
+}
+
+priv fn rollback(db: Db) needs { SQLite } {
+    let _ = try exec(db, "ROLLBACK", [])
+}
+
+pub fn open(path: str) -> Db needs { SQLite } fails { Error } {
+    let .Some(writer) = SQLite.connect(path, 0) else { fail Error.Open }
+    errdefer SQLite.disconnect(writer)
+    let _ = run(writer, "PRAGMA busy_timeout=10000", [])?
+    let journal = run(writer, "PRAGMA journal_mode=WAL", [])?
+    if journal.is_empty() || journal[0][0] != "wal" { fail Error.Open }
+    let _ = run(writer, "PRAGMA synchronous=FULL", [])?
+    for statement in schema() { let _ = run(writer, statement, [])? }
+    let free = run(writer, "PRAGMA freelist_count", [])?
+    let pages = run(writer, "PRAGMA page_count", [])?
+    if number(free[0][0])? > number(pages[0][0])? / 2 {
+        let _ = try run(writer, "VACUUM", [])
+    }
+    let .Some(reader) = SQLite.connect(path, 1) else { fail Error.Open }
+    errdefer SQLite.disconnect(reader)
+    let _ = run(reader, "PRAGMA busy_timeout=10000", [])?
+    Db { writer, reader }
+}
