@@ -37,13 +37,13 @@ priv fn perf_stat(line: str, tick: u64, page: u64) -> Option<PerfProc> {
     let close = line.len()
     while close > open && line.byte(close-1) != ')' { close -= 1 }
     if close <= open + 1 { return .None }
-    let pid = perf_uint(line[..open].trim()) catch { _ => return .None }
+    let .Some(pid) = perf_uint(line[..open].trim()) else { return .None }
     let fields = perf_words(line[close..])
     if pid > 4294967295u64 || fields.len() < 22 || perf_uint(fields[1]).is_none() { return .None }
-    let user = perf_uint(fields[11]) catch { _ => return .None }
-    let kernel = perf_uint(fields[12]) catch { _ => return .None }
-    let start = perf_uint(fields[19]) catch { _ => return .None }
-    let pages = perf_uint(fields[21]) catch { _ => return .None }
+    let .Some(user) = perf_uint(fields[11]) else { return .None }
+    let .Some(kernel) = perf_uint(fields[12]) else { return .None }
+    let .Some(start) = perf_uint(fields[19]) else { return .None }
+    let .Some(pages) = perf_uint(fields[21]) else { return .None }
     if page == 0 || pages > std.u64.MAX / page { return .None }
     let ms = (user + kernel) * 1000 / std.num.max<u64>(tick, 1)
     .Some(PerfProc { pid, ms, start, rss: pages * page, name: line[open+1..close-1].clone() })
@@ -54,7 +54,8 @@ priv fn perf_cpu_time(clock: str) -> Option<u64> {
     if parts.is_empty() || parts.len() > 2 { return .None }
     let days: u64 = 0
     if parts.len() == 2 {
-        days = perf_uint(parts[0]) catch { _ => return .None }
+        let .Some(n) = perf_uint(parts[0]) else { return .None }
+        days = n
         if days > 1000000 { return .None }
     }
     let seconds = 0.0
@@ -71,11 +72,11 @@ priv fn perf_cpu_time(clock: str) -> Option<u64> {
 priv fn perf_ps(line: str) -> Option<PerfProc> {
     let parts = perf_words(line)
     if parts.len() < 5 { return .None }
-    let pid = perf_uint(parts[0]) catch { _ => return .None }
-    let parent = perf_uint(parts[1]) catch { _ => return .None }
+    let .Some(pid) = perf_uint(parts[0]) else { return .None }
+    let .Some(parent) = perf_uint(parts[1]) else { return .None }
     if pid > 4294967295u64 || parent > 4294967295u64 { return .None }
-    let kb = perf_uint(parts[2]) catch { _ => return .None }
-    let ms = perf_cpu_time(parts[3]) catch { _ => return .None }
+    let .Some(kb) = perf_uint(parts[2]) else { return .None }
+    let .Some(ms) = perf_cpu_time(parts[3]) else { return .None }
     let name = parts[4].clone()
     for i in 5..parts.len() {
         if parts[i].starts_with("-") || parts[i].contains("=") { return .None }
