@@ -13,6 +13,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - name: Validate evidence links before running the suite
+        run: python3 ci/meter.py evidence_links python3 tests/storage_inventory.py --check-links
       - name: Verify compiler and dependencies
         run: python3 ci/meter.py bootstrap bash ci/bootstrap.sh
       - name: Check
@@ -237,6 +239,7 @@ jobs:
         if: "!cancelled() && steps.reference.outcome == 'success'"
         run: python3 ci/meter.py offers python3 tests/capability_offers.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"
       - name: Synthetic browser command loop and gated readiness
+        id: browser
         if: ${{ !cancelled() && steps.wire.outcome == 'success' }}
         run: python3 ci/meter.py browser python3 tests/browser.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"
       - name: SQLite compatibility
@@ -327,6 +330,7 @@ jobs:
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py admission python3 tests/admission.py "$RUNNER_TEMP/runner"
       - name: Managed synthetic MCP provider settings
+        id: mcp_launch
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py mcp-launch python3 tests/mcp_launch.py "$RUNNER_TEMP/runner"
       - name: Company skill staging, receipts and isolation
@@ -350,6 +354,7 @@ jobs:
         run: |
           python3 ci/meter.py inventory python3 tests/storage_inventory.py "$RUNNER_TEMP/reference" --out "$RUNNER_TEMP/evidence" \
             --unit '${{ steps.unit.outcome }}' --storage '${{ steps.storage.outcome }}' \
+            --browser '${{ steps.browser.outcome }}' --mcp_launch '${{ steps.mcp_launch.outcome }}' \
             --wire '${{ steps.wire.outcome }}' --pinned '${{ steps.pinned.outcome }}' --models '${{ steps.models.outcome }}' --providers '${{ steps.providers.outcome }}' \
             --lifecycle '${{ steps.lifecycle.outcome }}' --worktrees '${{ steps.worktrees.outcome }}' \
             --process '${{ steps.process.outcome }}' --maintenance '${{ steps.maintenance.outcome }}' --fallback '${{ steps.fallback.outcome }}' --services '${{ steps.services.outcome }}' \

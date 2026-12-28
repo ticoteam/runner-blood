@@ -10,6 +10,8 @@ import subprocess
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
+    "browser": "tests/browser.py",
+    "mcp_launch": "tests/mcp_launch.py",
     "receipt_changes": "tests/receipt_changes.py",
     "harness_live": "tests/harness_live.py",
     "codex_retry": "tests/codex_retry.py",
@@ -282,8 +284,9 @@ def inventory(args):
 
 def main():
     cli = argparse.ArgumentParser()
-    cli.add_argument("checkout", type=Path)
-    cli.add_argument("--out", type=Path, required=True)
+    cli.add_argument("checkout", type=Path, nargs="?")
+    cli.add_argument("--check-links", action="store_true")
+    cli.add_argument("--out", type=Path)
     for step in STEPS:
         cli.add_argument("--" + step, default="unknown")
     args = cli.parse_args()
@@ -293,6 +296,16 @@ def main():
                 if step not in STEPS or not explanation:
                     raise ValueError(f"Unrecognized evidence for {module} {case}")
                 CASES.setdefault(module, {})[case] = (step, explanation)
+    if args.check_links:
+        workflow = Path(".github/workflows/verify.yml").read_text()
+        ids = set(re.findall(r"^ +(?:- )?id: (\w+)$", workflow, re.MULTILINE))
+        for step in STEPS:
+            if step not in ids or f"--{step} '${{{{ steps.{step}.outcome }}}}'" not in workflow:
+                raise ValueError(f"Missing verification result for {step}")
+        print(f"Registered {len(STEPS)} evidence sources")
+        return
+    if args.checkout is None or args.out is None:
+        cli.error("checkout and --out are required for the inventory")
     rows = list(inventory(args))
     totals = Counter((row[0], row[5]) for row in rows)
     if not any(kind == "test" for kind, _ in totals):
