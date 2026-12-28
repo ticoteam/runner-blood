@@ -162,7 +162,9 @@ def pending_completion_lease():
                 assert data["last_seq"] == len(hub.events["a1"]) > 0
                 arrival = time.monotonic()
                 posted.append(arrival)
-                if not release.wait(13) or arrival != posted[-1] or time.monotonic() - arrival >= 2:
+                # The client's two-second clock starts before ingress.
+                # Never accept a timed-out request at the deadline edge.
+                if not release.wait(13) or arrival != posted[-1] or time.monotonic() - arrival >= 1.8:
                     return 503, {}
                 accepted.append(time.monotonic())
             elif path == "attempts/a1/renew":
@@ -176,6 +178,7 @@ def pending_completion_lease():
 
         hub.handle = handle
         run(hub)
+        print("Lease observations", len(renewed), "acceptances", len(accepted), flush=True)
         assert len(renewed) == len(accepted) == 1 and list(hub.completions) == ["a1"]
         outstanding = renewed[0] - max(t for t in posted if t <= renewed[0])
         print("Completion posts", len(posted), "renewal after most recent POST (s)", round(outstanding, 4),
