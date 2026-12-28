@@ -30,6 +30,8 @@ fake vendor peers, independent database assertions and measurements.
 
 ## Review and verification
 
+Start with the [managed recovery results](docs/review-results.md), [five CI pairs](docs/recovery-ci.md) and [remaining gaps](docs/review.md#largest-remaining-limits). The timed builds and the follow-up verification use distinct revisions.
+
 | Area | Evidence and limits |
 |---|---|
 | Reference and omissions | [Method](docs/reference.md), [assertion audit](docs/lifecycle-audit.md), [update states](docs/update-audit.md), [runner](docs/runner-audit.md), [providers](docs/provider-audit.md), [per-file and test ledger](docs/evidence/reference.csv), [comparison requirements](COMPARISON.md) |
