@@ -18,8 +18,8 @@ priv fn refresh_mirror(key: str, bundle: str, expected: str)
         fail Refusal { detail: "mirror is not managed" }
     }
     git_metadata(mirror, 0)?
-    if read("$mirror/config")? != BARE { fail Refusal { detail: "repository format cannot be read safely" } }
     if entry_exists("$mirror/worktrees")? { fail Refusal { detail: "mirror has registered worktrees" } }
+    if read("$mirror/config")? != BARE { fail Refusal { detail: "repository format cannot be read safely" } }
     let refs = git(mirror, ["for-each-ref", "--format=%(refname)"])?
     if !refs.is_empty() && refs != "refs/heads/main" {
         fail Refusal { detail: "unpublished mirror refs preserved" }
@@ -47,9 +47,15 @@ priv struct Repository {
     state: str = "ready"
     dirty: bool = false
     worktrees: u64 = 0
+    orphan_review: str = "not_checked"
 }
 
 priv fn repository_note(name: str, base: str, revision: str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    record_repository(name, base, revision, false)?
+}
+
+priv fn record_repository(name: str, base: str, revision: str, inspect_orphan: bool)
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
     let dirty = !git(base, ["status", "--porcelain"])?.is_empty()
     let registered = git(base, ["worktree", "list", "--porcelain"])?
@@ -58,6 +64,9 @@ priv fn repository_note(name: str, base: str, revision: str)
         if line.starts_with("worktree ") { count += 1 }
     }
     let row = Repository { full_name: name.clone(), path: base.clone(), head: revision.clone(), dirty, worktrees: count }
+    if inspect_orphan {
+        row.orphan_review = review_orphan(base, name.replace("/", "__"), row) catch { _ => "unverified" }
+    }
     let path = "repositories.json"
     let records: Map<str, Repository> = []
     if entry_exists(path)? {
@@ -72,7 +81,7 @@ priv fn repository_note(name: str, base: str, revision: str)
 priv fn repository_report(name: str, base: str) -> str
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
     let revision = git(base, ["rev-parse", "--verify", "refs/heads/main"])?
-    repository_note(name, base, revision)?
+    record_repository(name, base, revision, true)?
     let all = std.json.decode<Map<str, Repository>>(read("repositories.json")?) catch {
         _ => fail Refusal { detail: "repository inventory unreadable" }
     }
@@ -89,6 +98,7 @@ priv struct Request {
     free_bytes: u64 = 5368709120
     now_ms: u64 = 0
     chat: bool = false
+    read_first: bool = false
     hint: bool = false
     pushed: bool = false
     checkout: bool = false
@@ -111,6 +121,7 @@ priv struct Freshness {
     fetched_ms: u64
     tracked: str
     behind: str = ""
+    stale: bool = false
 }
 
 priv fn fetch(base: str, key: str, turn: str) -> str
@@ -131,46 +142,104 @@ pub fn fetch_at(name: str, turn: str, at: u64, chat: bool, pushed: bool) -> bool
     true
 }
 
+priv fn tracked_ref(base: str, name: str) -> str needs { std.sys.Process } {
+    git(base, ["show-ref", "--hash", "--verify", name.clone()]) catch { _ => "" }
+}
+
+// Reuse a deferred ref only in its recorded repository and only when it
+// fast-forwards the current tracking ref. A newer foreground fetch can win.
+priv fn promote_fetch(base: str, old: Freshness, tracked: str, deferred: str) -> str needs { std.sys.Process } {
+    if !object_id(tracked) { return "" }
+    if old.behind.is_empty() {
+        if old.tracked == tracked { return tracked.clone() }
+        return ""
+    }
+    if deferred != old.behind { return "" }
+    if deferred == tracked { return tracked.clone() }
+    if (try git(base, ["merge-base", "--is-ancestor", deferred.clone(), tracked.clone()])) is .Ok(_) {
+        return tracked.clone()
+    }
+    if (try git(base, ["merge-base", "--is-ancestor", tracked.clone(), deferred.clone()])) is .Ok(_) {
+        return deferred.clone()
+    }
+    ""
+}
+
+priv fn remember_fetch(path: str, cache: Freshness) needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    for i in 0..8 {
+        let staged = "$path.next-$i"
+        if entry_exists(staged)? { continue }
+        std.sys.Fs.write_durable(staged, std.json.encode(cache), .Stable)?
+        std.sys.Fs.rename(staged, path)?
+        return
+    }
+    fail Refusal { detail: "freshness staging exhausted" }
+}
+
 priv fn fetch_core(base: str, key: str, turn: str, opts: Request) -> str
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
-    let head = git(base, ["rev-parse", "--verify", "refs/heads/main"])?
     let path = "mirrors/$key.fetch.json"
+    let live = "refs/remotes/origin/main"
+    let parked = "refs/tico/fetched/origin/main"
+    let tracked = tracked_ref(base, live)
+    let deferred = tracked_ref(base, parked)
+    let chat = opts.chat && !turn.is_empty() && !opts.read_first
     let mode = "foreground"
-    let cache = Freshness { turn: turn.clone(), fetched_ms: opts.now_ms, tracked: head.clone() }
-    // Forced refreshes can skip stale contents, but every write still needs
-    // the same single-link file check as a cache hit.
-    let cached = entry_exists(path)?
-    if !opts.hint && !opts.pushed && cached {
+    let cache = Freshness { turn: turn.clone(), fetched_ms: opts.now_ms, tracked: tracked.clone() }
+    let prior = ""
+    if entry_exists(path)? {
         let old = std.json.decode<Freshness>(read(path)?) catch {
             _ => fail Refusal { detail: "invalid freshness cache" }
         }
-        if !object_id(old.tracked) || (!old.behind.is_empty() && !object_id(old.behind)) {
+        if (!old.stale && !object_id(old.tracked)) || (!old.behind.is_empty() && !object_id(old.behind)) {
             fail Refusal { detail: "invalid cached revision" }
         }
-        if old.fetched_ms <= opts.now_ms {
+        prior = old.behind.clone()
+        if !opts.hint && !opts.pushed && !turn.is_empty() && !old.stale && old.fetched_ms <= opts.now_ms {
             let age = opts.now_ms - old.fetched_ms
-            if age < 15000 && old.turn == turn {
+            if age < 15000 && old.turn == turn && tracked == old.tracked {
                 mode = "fresh"
                 cache = old
-            } else if opts.chat && age < 300000 {
-                mode = "background"
-                cache.tracked = if old.behind.is_empty() { old.tracked.clone() } else { old.behind.clone() }
-                cache.behind = head.clone()
+            } else if chat && age < 300000 {
+                let selected = promote_fetch(base, old, tracked, deferred)
+                if !selected.is_empty() { mode = "background"; cache.tracked = selected }
             }
         }
     }
     if opts.pushed { mode = "pushed" }
-    if opts.checkout { advance_view(base, cache.tracked, head)? }
-    if mode != "fresh" {
-        if mode == "background" || mode == "pushed" {
-            let _ = git(base, ["merge-base", "--is-ancestor", cache.tracked.clone(), head.clone()])?
-            let _ = git(base, ["update-ref", "refs/tico/fetched/origin/main", head])?
+    if mode == "fresh" {
+        if opts.checkout { advance_view(base, cache.tracked)? }
+    } else {
+        // A failure between ref movement and view advancement must never
+        // count as a successful refresh for the next attempt.
+        cache.stale = true
+        cache.behind = prior.clone()
+        remember_fetch(path, cache)?
+        let tip = tracked_ref(base, "refs/heads/main")
+        if mode != "background" {
+            if !object_id(tip) { fail Refusal { detail: "local upstream unavailable" } }
+            cache.tracked = tip.clone()
+            if !prior.is_empty() && deferred == prior && mode == "foreground" {
+                let _ = git(base, ["update-ref", "-d", parked.clone(), prior])?
+            }
         }
-        let _ = git(base, ["update-ref", "refs/remotes/origin/main", cache.tracked.clone()])?
-        std.sys.write_text(path, std.json.encode(cache))?
+        if tracked != cache.tracked {
+            let _ = git(base, ["update-ref", live, cache.tracked.clone(), tracked])?
+        }
+        if opts.checkout { advance_view(base, cache.tracked)? }
+        cache.behind = ""
+        if mode == "background" || mode == "pushed" {
+            // The current chat keeps its selected view even when the local
+            // producer disappeared or rewrote history since the last turn.
+            if object_id(tip) && (try git(base, ["update-ref", parked, tip.clone(), deferred])) is .Ok(_) {
+                if mode == "background" { cache.behind = tip.clone() }
+                cache.stale = false
+            } else if mode == "pushed" { fail Refusal { detail: "push refresh failed" } }
+        } else { cache.stale = false }
+        remember_fetch(path, cache)?
     }
     let state = std.json.encode(cache)
-    "{\"mode\":\"$mode\",\"state\":$state}"
+    "{\"mode\":\"$mode\",\"chat\":$chat,\"state\":$state}"
 }
 
 // A job may refer to a commit published on a managed synthetic mirror's main

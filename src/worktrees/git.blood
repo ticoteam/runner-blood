@@ -89,6 +89,11 @@ priv fn git_index(cwd: str, args: Vec<str>, local_snapshot: bool, index: str) ->
 
 priv fn git_metadata(root: str, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
     if depth > 16 { fail Refusal { detail: "git metadata nesting limit" } }
+    // Only linked worktree records below the common Git directory may
+    // redirect to it. The managed root itself must be self-contained.
+    if depth == 0 && entry_exists("$root/commondir")? {
+        fail Refusal { detail: "redirected git metadata" }
+    }
     let items = std.sys.Fs.list(root)?
     for item in items {
         let path = std.path.join(root, item.name)

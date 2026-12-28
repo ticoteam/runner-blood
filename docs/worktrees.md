@@ -4,10 +4,10 @@ The development CLI accepts `worktree <action> <owner/repository> <task>`. Use a
 
 | Action | Local effect | Coverage in tests/worktrees.py |
 | --- | --- | --- |
-| sync | Initialize a managed base from one synthetic file, verify a Git bundle of main, import into a managed bare mirror, advance main only if it is a fast-forward | add_and_restore, repositories, preserve_metadata |
+| sync | Initialize a managed base from one synthetic file, verify a Git bundle of main, import into a managed bare mirror, advance main only if it is a fast-forward | add_and_restore, repositories, preserve_metadata, repository_guards |
 | policy | Check a proposed relative path, classify a file name and compute a work-in-progress branch without creating a checkout | policy |
-| report | Recheck dirty state, revision and registration count, then refresh repositories.json | repositories |
-| fetch | Use the local main ref as a synthetic upstream, writing separate tracked and behind refs | freshness, fetch_view |
+| report | Recheck dirty state, revision, registration count and local evidence of unpublished work, then refresh repositories.json | repositories, orphan_review |
+| fetch | Use the local main ref as a synthetic upstream, writing separate tracked and behind refs | freshness, fetch_view, fetch_history |
 | fetchrepo | Fetch main from the validated local fixture mirror into a staged repository, verify the result, then publish it with a rename into a vacant destination | placement, staged_clone |
 | place | Record a generation and fast-forward a clean returning branch once, preserving dirty and divergent checkouts | placement |
 | watch | Read synthetic watcher output through a bounded child process, split events from the log, commit watcher state only after acceptance | watcher |
@@ -72,7 +72,11 @@ After closing the final link to an idle task with no active turns on the runner,
 
 For `policy`, set `path`, `link_id` and `entry` in `.repository-request.json`. The path check rejects traversal, absolute paths, symlinks and the reserved repositories root. Passing this check never authorizes access. Each worktree operation still derives the exact destination from its validated repository and task.
 
-For `fetch`, the task argument identifies a turn. The optional workspace file `.repository-request.json` sets `now_ms`, `chat`, `hint` and `pushed`. A second synchronization within 15 seconds of the same turn can use its cached revision. A chat within 300 seconds of a recent synchronization can consume an earlier result and stage the newest one under `refs/tico/fetched/origin/main`. The test first changes main in the synthetic base. It then checks that the background result leaves the current tracking ref and FETCH_HEAD alone. Both operations are synchronous in the fixture. A push hint forces a foreground refresh.
+For `report`, the `orphan_review` field records a Git observation on one managed synthetic base. It distinguishes pending metadata, other refs, a stash, linked worktrees, dirty or ignored files, hidden index entries, a different mirror tip and a failed inspection. A successful `main_mirrored` result means the two main refs agree and these checks found no warning. Ordinary sync and publication reset the observation to `not_checked`. The test compares the original index and refs before and after each report. This inspection cannot establish ownership, inactivity, age or remote durability. There is no recursive scan of departed bot folders or removal of checkouts. Locks, special metadata files and redirected Git roots can block the entire report.
+
+For `fetch`, the optional task argument identifies a turn. Omitting it forces a refresh. The optional workspace file `.repository-request.json` sets `now_ms`, `chat`, `read_first`, `hint` and `pushed`. A second synchronization within 15 seconds of the same turn can use its cached revision. A sibling read with `read_first` suppresses chat behavior while preserving the turn. A chat within 300 seconds of a recent synchronization can consume an earlier result and stage the newest one under `refs/tico/fetched/origin/main`. The fixture makes both operations synchronously with local refs, leaving FETCH_HEAD alone. A push hint forces a foreground refresh.
+
+The runner writes an invalidation record before moving refs. A failed foreground fetch leaves the turn eligible for retry. A failed background read lets the current chat finish and forces the next chat to fetch first. When the producer rewrites history, the next foreground fetch updates origin/main and drops the recorded private ref before attempting to fast-forward the view. The `fetch_history` scenario checks rejection of a divergent view and keeps both lines of history under separate local branches. Simultaneous network fetches and remote pushes remain outside this fixture.
 
 With `checkout` set to true in the CLI request, the runner fast-forwards a clean `fixture-view` branch to the selected revision. The `fetch_view` case writes changes from a separate worktree on main and checks file visibility on the first chat, next chat, following chat, task, placement change and cache expiry. Other branches cannot be advanced by this option.
 

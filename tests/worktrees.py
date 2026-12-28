@@ -1517,6 +1517,177 @@ def freshness(root):
     assert invoke(root, "fetch", "later")["mode"] == "foreground"
 
 
+def fetch_history(root):
+    invoke(root, "sync")
+    base = root / "repos/fixture__project"
+    git(base, "switch", "-c", "fixture-view")
+    producer = root / "producer"
+    git(base, "worktree", "add", str(producer), "main")
+    remote = "refs/remotes/origin/main"
+    behind = "refs/tico/fetched/origin/main"
+    fetch_head = base / ".git/FETCH_HEAD"
+    fetch_head.write_text("previous fetch\n")
+
+    def advance(name):
+        (producer / name).write_text(name)
+        git(producer, "add", "--", name)
+        git(producer, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "commit", "-qm", "Synthetic publication")
+        return git(producer, "rev-parse", "HEAD")
+
+    def fetch(turn, now, refused=False, **opts):
+        request(root, checkout=True, now_ms=now, **opts)
+        return invoke(root, "fetch", turn, refused=refused)
+
+    assert fetch("a1", 0)["mode"] == "foreground"
+    advance("late.md")
+    assert fetch("a1", 14999)["mode"] == "fresh" and not (base / "late.md").exists()
+    assert fetch("a1", 15000)["mode"] == "foreground" and (base / "late.md").is_file()
+    advance("later.md")
+    assert fetch("a2", 15001)["mode"] == "foreground" and (base / "later.md").is_file()
+    advance("outside.md")
+    assert fetch(None, 15002)["mode"] == "foreground" and (base / "outside.md").is_file()
+    advance("outside-again.md")
+    assert fetch(None, 15003, chat=True)["mode"] == "foreground" and (base / "outside-again.md").is_file()
+
+    advance("mine.md")
+    assert fetch("p1", 15004, pushed=True)["mode"] == "pushed"
+    advance("after-push.md")
+    assert fetch("p1", 15005)["mode"] == "fresh" and not (base / "after-push.md").exists()
+    git(producer, "branch", "-m", "unavailable")
+    fetch("p2", 15006, refused=True)
+    git(producer, "branch", "-m", "main")
+    assert fetch("p2", 15007)["mode"] == "foreground" and (base / "after-push.md").is_file()
+
+    # A sibling read fetches first but keeps the same turn stamp.
+    advance("sibling.md")
+    sibling = fetch("r1", 15008, chat=True, read_first=True)
+    assert sibling["state"]["turn"] == "r1" and not sibling["chat"]
+    assert sibling["mode"] == "foreground" and (base / "sibling.md").is_file()
+    resumed = fetch("r1", 15009, chat=True)
+    assert resumed["mode"] == "fresh" and resumed["chat"] and resumed["state"]["turn"] == "r1"
+
+    # Stage a divergent publication under a new main. Both lines of
+    # synthetic history stay intact under local branch names.
+    fetch(None, 15010, pushed=True)
+    late = advance("arrived.md")
+    chat = fetch("c1", 15011, chat=True)
+    assert chat["chat"] and chat["mode"] == "background" and not (base / "arrived.md").exists()
+    git(producer, "branch", "-m", "old-main")
+    git(producer, "switch", "-c", "main", "HEAD^")
+    rewritten = advance("rewritten.md")
+    assert fetch("c2", 15012, chat=True)["mode"] == "background"
+    assert git(base, "rev-parse", behind) == rewritten and git(base, "rev-parse", "HEAD") == late
+    fetch("c3", 15013, refused=True, chat=True)
+    assert git(base, "rev-parse", remote) == rewritten and git(base, "rev-parse", "HEAD") == late
+    assert not git(base, "for-each-ref", "--format=%(refname)", behind)
+    assert (base / "arrived.md").is_file() and not (base / "rewritten.md").exists()
+
+    git(base, "branch", "-m", "old-view")
+    git(base, "switch", "--no-track", "-c", "fixture-view", remote)
+    assert fetch("rejoin", 15014, chat=True)["mode"] == "foreground"
+    git(producer, "branch", "-m", "unavailable")
+    failed = fetch("c4", 15015, chat=True)
+    assert failed["mode"] == "background" and failed["state"]["stale"]
+    git(producer, "branch", "-m", "main")
+    advance("recovered.md")
+    assert fetch("c5", 15016, chat=True)["mode"] == "foreground" and (base / "recovered.md").is_file()
+    assert fetch_head.read_text() == "previous fetch\n"
+
+
+def orphan_review(root):
+    identity = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid")
+
+    def inspect(name, reason):
+        base = root / "repos" / name.replace("/", "__")
+        index = base / ".git/index"
+        before = index.read_bytes(), git(base, "show-ref")
+        report = invoke(root, "report", name=name)
+        assert report["orphan_review"] == reason, (reason, report["orphan_review"])
+        assert json.loads((root / "repositories.json").read_text())[name] == report
+        assert (index.read_bytes(), git(base, "show-ref")) == before
+        return report
+
+    invoke(root, "sync")
+    base = root / "repos/fixture__project"
+    inspect(NAME, "main_mirrored")
+    git(base, *identity, "commit", "--allow-empty", "-qm", "local only")
+    inspect(NAME, "different_main")
+    invoke(root, "sync")
+    inspect(NAME, "main_mirrored")
+    git(base, "update-index", "--assume-unchanged", "fixture.txt")
+    (base / "fixture.txt").write_text("hidden draft")
+    assert not inspect(NAME, "hidden_index")["dirty"]
+    assert (base / "fixture.txt").read_text() == "hidden draft"
+    git(base, "update-index", "--no-assume-unchanged", "fixture.txt")
+    assert inspect(NAME, "local_changes")["dirty"]
+    git(base, *identity, "stash", "push", "-q", "-m", "saved")
+    inspect(NAME, "stash")
+    assert git(base, "show", "refs/stash:fixture.txt") == "hidden draft"
+
+    name = "fixture/other"
+    invoke(root, "sync", name=name)
+    other = root / "repos/fixture__other"
+    (other / "notes").write_text("unsaved")
+    assert inspect(name, "local_changes")["dirty"]
+    info = other / ".git/info"
+    info.mkdir(exist_ok=True)
+    (info / "exclude").write_text("notes\n")
+    assert not inspect(name, "ignored_files")["dirty"]
+    assert (other / "notes").read_text() == "unsaved"
+    git(other, "switch", "-c", "side")
+    git(other, *identity, "commit", "--allow-empty", "-qm", "side draft")
+    side = git(other, "rev-parse", "HEAD")
+    git(other, "switch", "main")
+    inspect(name, "other_refs")
+    assert git(other, "rev-parse", "side") == side
+    linked = root / "another"
+    git(other, "worktree", "add", "--detach", str(linked), "main")
+    (linked / "draft").write_text("keep")
+    inspect(name, "linked_worktree")
+    assert (linked / "draft").read_text() == "keep"
+
+    name = "fixture/missing"
+    invoke(root, "sync", name=name)
+    mirror = root / "mirrors/fixture__missing.git"
+    (mirror / "commondir").write_text("invalid\n")
+    inspect(name, "unverified")
+    (root / "repos/fixture__missing/.git/commondir").write_text("invalid\n")
+    assert invoke(root, "report", name=name, refused=True)["error"]["detail"] == "redirected git metadata"
+
+
+def repository_guards(root):
+    initial = invoke(root, "sync")["head"]
+    base = root / "repos/fixture__project"
+    mirror = root / "mirrors/fixture__project.git"
+    info = base / ".git/objects/info"
+    info.mkdir(exist_ok=True)
+    for i, target in enumerate([base / ".git/tico-managed", info / "alternates", mirror / "HEAD", mirror / "packed-refs"]):
+        saved = root / f"saved-{i}"
+        if target.exists():
+            target.rename(saved)
+        os.mkfifo(target)
+        identity = target.lstat().st_ino
+        invoke(root, "sync", refused=True)
+        assert target.is_fifo() and target.lstat().st_ino == identity
+        target.unlink()
+        if saved.exists():
+            saved.rename(target)
+        assert invoke(root, "sync")["head"] == initial
+    alias = root / "repos/fixture__alias"
+    alias.symlink_to(base)
+    invoke(root, "sync", name="fixture/alias", refused=True)
+    assert alias.is_symlink() and "fixture/alias" not in json.loads((root / "repositories.json").read_text())
+
+    task = root / "registered"
+    git(mirror, "worktree", "add", "--detach", str(task), "main")
+    (task / "draft").write_text("unpublished")
+    (mirror / "config").write_text("[broken\n")
+    assert invoke(root, "sync", refused=True)["error"]["detail"] == "mirror has registered worktrees"
+    assert (task / "draft").read_text() == "unpublished"
+    assert (task / ".git").is_file() and (mirror / "config").read_text() == "[broken\n"
+
+
 def fetch_view(root):
     invoke(root, "sync")
     base = root / "repos/fixture__project"
@@ -1616,7 +1787,7 @@ if __name__ == "__main__":
     for test in (add_and_restore, attach_and_groups, recovery, interrupted_move, safety, policy, repositories,
                  preserve_metadata, locked_metadata, freshness, fetch_view, watcher, placement, staged_clone,
                  session_space, replaced_session, manifest_guards, publish, burst_checkout,
-                 group_recovery, session_parking, session_receipts):
+                 group_recovery, session_parking, session_receipts, repository_guards, fetch_history, orphan_review):
         with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as tmp:
             workspace = Path(tmp)
             (workspace / ".synthetic").touch()

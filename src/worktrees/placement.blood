@@ -106,11 +106,10 @@ priv fn fetch_repository(base: str, name: str, key: str) -> str
 
 // The CLI fixture may have a separate producer on main. Only a dedicated
 // view branch can advance to the revision chosen by the turn's fetch.
-priv fn advance_view(base: str, tracked: str, source: str) needs { std.sys.Process } fails { Refusal } {
+priv fn advance_view(base: str, tracked: str) needs { std.sys.Process } fails { Refusal } {
     if !object_id(tracked) || git(base, ["symbolic-ref", "HEAD"])? != "refs/heads/fixture-view" {
         fail Refusal { detail: "missing fixture view" }
     }
-    let _ = git(base, ["merge-base", "--is-ancestor", tracked.clone(), source.clone()])?
     let before = git(base, ["rev-parse", "--verify", "HEAD"])?
     if before == tracked { return }
     let _ = git(base, ["merge-base", "--is-ancestor", before, tracked.clone()])?

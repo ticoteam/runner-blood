@@ -134,7 +134,8 @@ pub fn turn_path(name: str, task: str) -> str {
 }
 
 priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
-    if name.len() > 72 || !valid_name(name) || (action != "sync" && !valid_part(task, false)) {
+    if name.len() > 72 || !valid_name(name) ||
+        (action != "sync" && !(action == "fetch" && task.is_empty()) && !valid_part(task, false)) {
         fail Refusal { detail: "invalid repository or task" }
     }
     if action == "policy" { return policy(task)? }
