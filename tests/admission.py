@@ -686,7 +686,7 @@ def acknowledged_fallback():
                         samples.append(dict(memory=79 if held else 98, platform="linux" if held else "darwin"))
                     answer["attempt"].update(config=cfg, start_reservation_seconds=180, fresh_session=True,
                                              fixture_fallback_pressure=samples)
-                elif path == "jobs/claim" and starts:
+                elif path == "jobs/claim" and starts and time.monotonic() - starts[0][1] >= .3:
                     with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:
                         if db.execute("SELECT phase FROM attempts").fetchone() == ("running",):
                             pending.set()
@@ -717,6 +717,30 @@ def acknowledged_fallback():
                     assert skills[0] - starts[0][1] >= 1.95
                 else:
                     assert float(marker.read_text()) - skills[0] >= 1.95
+
+
+def acknowledged_expiry():
+    with fixture(["expired"], mode="lost") as hub:
+        original = hub.handle
+        starts = []
+
+        def handle(path, data, key):
+            assert not path.endswith(("/start-place", "/skills", "/inputs"))
+            if path.endswith("/started"):
+                starts.append(key)
+            status, answer = original(path, data, key)
+            if path == "jobs/claim" and answer["attempt"]:
+                # A 16 second claim has one second left after the runner's
+                # 15 second safety margin, before any renewal is authorized.
+                answer["attempt"].update(lease_seconds=16, start_reserved=True, start_reservation_seconds=180,
+                    fixture_after_ack_pressure=[dict(memory=98, platform="linux")] * 4)
+            return status, answer
+
+        hub.handle = handle
+        run(hub)
+        assert starts == ["started:a1"] and not (hub.root / "launches").exists()
+        assert hub.loss_result["outcome"] == "failed"
+        assert hub.loss_result["text"] == "Computer lost or heartbeat stopped (execution lease expired)"
 
 
 def already_allocated():
@@ -752,6 +776,33 @@ def already_allocated():
         assert all(body["harness_allocated"] is True for _, body in starts)
         assert starts[0][1]["thread_id"] == starts[1][1]["thread_id"]
         assert hub.completions["a1"]["text"] == "codex-a1"
+
+    # The original process really allocated before its limit error.
+    # Closing it to switch providers must not un-start this turn.
+    with fixture(["offer-fallback"]) as hub:
+        offer_peer(hub)
+        original = hub.handle
+        starts = []
+
+        def handle(path, data, key):
+            assert not path.endswith("/start-place")
+            if path.endswith("/started"):
+                starts.append((key, data.get("harness_allocated")))
+            status, answer = original(path, data, key)
+            if path == "jobs/claim" and answer["attempt"]:
+                fallback = dict(harness="antigravity", model="gemini-4-neon")
+                answer["attempt"].update(start_reserved=True, start_reservation_seconds=180,
+                    config=dict(harness="codex", fallback=fallback),
+                    fixture_fallback_pressure=[dict(memory=98, platform="linux")] * 8)
+            return status, answer
+
+        hub.handle = handle
+        began = time.monotonic()
+        run(hub)
+        assert time.monotonic() - began < 6
+        assert starts == [("started:a1", True)]
+        assert hub.completions["a1"]["fallback"] == "antigravity"
+        assert hub.completions["a1"]["text"] == "antigravity-a1"
 
 
 def malformed_grants():
@@ -1233,6 +1284,7 @@ def reservations():
     already_allocated()
     acknowledged_capacity()
     acknowledged_fallback()
+    acknowledged_expiry()
     held_fallback()
     pressure()
     pressure_and_lease()
