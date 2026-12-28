@@ -92,15 +92,13 @@ priv fn collect_frames(mut record_log: Recorder, s: Session, b: Batch) {
 }
 
 // The replay driver's final host.stop() runs only after the last requested
-// turn. A Codex app-server is signalled before its input is dropped. Claude
-// closes its prompt stream first, unless it already finished by closing it.
+// turn. Record what the peer observes. The pinned Codex stopper queues
+// termination asynchronously (hosts/mod.rs), so dropping stdin can reach
+// the peer first. Match that order by closing stdin before TERM.
 priv fn replay_stop(mut log: Recorder, s: Session) {
     if log.exited || log.closed { return }
     if s.harness == "pi" {
         collect_frames(mut log, s, Batch { terminate: true })
-    } else if s.harness == "codex" {
-        collect_frames(mut log, s, Batch { terminate: true })
-        collect_frames(mut log, s, Batch { close: true })
     } else {
         collect_frames(mut log, s, Batch { close: true, terminate: true })
     }

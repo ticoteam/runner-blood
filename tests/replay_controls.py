@@ -282,8 +282,9 @@ def codex():
             incoming(method="turn/completed", params={"threadId": "saved", "turn": {"id": turn, "status": "completed"}})])
         route = {"thread_id": "saved", "turn_id": turn}
         expected.append([dict(ACTIVE, **route, tool_events=True), dict(DONE, **route)])
-    peer(spec, [*rows, TERM, CLOSE, EXIT], expected)
-    peer(spec, [*rows, incoming(method="ignored"), TERM, CLOSE, EXIT], expected, reject=True)
+    peer(spec, [*rows, CLOSE, TERM, EXIT], expected)
+    peer(spec, [*rows, TERM, CLOSE, EXIT], expected, reject=True)
+    peer(spec, [*rows, incoming(method="ignored"), CLOSE, TERM, EXIT], expected, reject=True)
 
 
 def managed_claude():

@@ -360,7 +360,7 @@ def compare(binary, reference, host, name, stats):
         timed["pipe_errors"] = 1
     stats.update({key.replace("pipe_", "clock_", 1): count for key, count in timed.items()})
     stats["clock_failures"] = int(not exact)
-    return peer and not any(contract.values()) and not any(causal.values())
+    return peer and exact and not any(contract.values()) and not any(causal.values())
 
 
 def main():
