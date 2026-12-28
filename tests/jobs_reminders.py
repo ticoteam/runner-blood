@@ -243,6 +243,8 @@ def managed_login_hint():
         normal = hub.handle
         first, caught = Event(), Event()
         polls, claims, completions, offers = [], [], [], []
+        account_gets = []
+        live = [dict(subscription=f"fixture-member-{i}", revision=i) for i in range(51)]
 
         def stream(_, out):
             assert first.wait(6)
@@ -254,17 +256,20 @@ def managed_login_hint():
             hub.release.wait(15)
 
         def handle(path, data, key):
+            if path == "runner-logins":
+                assert not data and not key
+                account_gets.append(path)
+                return 200, {"logins": [], "inbox_rewrites": True}
             if path == "runner-claude-logins":
-                polls.append(path)
-                if len(polls) == 1:
-                    first.set()
-                    return 200, {"inbox_rewrites": False}
+                assert key and data == {"live": live[:50] if len(polls) % 2 == 0 else live[50:]}
+                polls.append(data)
                 if len(polls) == 2:
+                    first.set()
+                if len(polls) == 4:
                     caught.set()
-                    return 200, {"inbox_rewrites": "true"}
-                return 200, {"inbox_rewrites": True}
+                return 200, {"inbox_rewrites": [False, True, "true", True, True, False][len(polls)-1]}
             if path == "runner-inbox-rewrites/claim":
-                assert data == {} and len(polls) == 3
+                assert data == {} and len(polls) == 6
                 claims.append(path)
                 return 200, {"job": rewrite("claude") if len(claims) == 1 else None}
             if path == "runner-inbox-rewrites/complete":
@@ -290,11 +295,13 @@ def managed_login_hint():
             return status, answer
 
         config = hub.root / "runner.json"
-        config.write_text(json.dumps(dict(json.loads(config.read_text()), synthetic={"plain_probe": True})))
+        accounts = dict(logins={}, claude_logins={"live": live})
+        config.write_text(json.dumps(dict(json.loads(config.read_text()), synthetic={"plain_probe": True, "account_offers": accounts})))
         hub.stream, hub.handle = stream, handle
         run(hub)
-        assert len(offers) >= 3 and len(polls) == 3 and len(claims) == 2
+        assert account_gets and len(offers) >= 3 and len(polls) == 6 and len(claims) == 2
         assert len(completions) == 1 and completions[0]["id"] == "claude-ok"
+        assert isinstance(completions[0]["result"], str)
         assert json.loads(completions[0]["result"]) == {"ask": "Continue?"}
 
 

@@ -6,7 +6,6 @@ import hashlib
 import io
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -46,14 +45,16 @@ class Hub(BaseHTTPRequestHandler):
                 self.send({"importers": [dict(source=name) for name in names]}, status)
             else:
                 self.send({"importers": [{"source": "zoom"}, {"source": "unsupported"}]})
-        elif self.path == "/api/v2/runner-claude-logins":
-            self.send(self.server.poll)
         else:
             self.send({}, 404)
 
     def do_POST(self):
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if self.path == "/api/v2/runner-inbox-rewrites/claim":
+        if self.path == "/api/v2/runner-claude-logins":
+            assert data == {"live": []} and self.headers.get("Idempotency-Key")
+            self.server.polls.append(data)
+            self.send(self.server.poll, self.server.poll_status)
+        elif self.path == "/api/v2/runner-inbox-rewrites/claim":
             self.server.claims += 1
             assert data == {}
             self.send({"job": self.server.pending.pop(0) if self.server.pending else None})
@@ -98,6 +99,7 @@ def machine(command):
             hub.job = dict(id=ID, command=command, assigned_at="assignment-1", hours=1, memory_gb=0.25)
             hub.jobs, hub.lookups, hub.on_start, hub.on_end = {JOB: hub.job}, [], None, None
             hub.claims, hub.poll, hub.pending, hub.receipts = 0, {}, [], []
+            hub.polls, hub.poll_status = [], 200
             hub.notifications = []
             hub.woke, hub.wake_status, hub.on_wake = True, 200, None
             hub.starts, hub.ends, hub.crashes = [], [], []
@@ -578,7 +580,13 @@ def steps(count, delta=10):
 
 def fake_rewriter(root):
     script = root / "fake-rewriter"
-    shutil.copy(Path(__file__).with_name("fake-rewriter"), script)
+    # Use the hosted test interpreter directly. A platform launcher may
+    # augment the deliberately tiny environment before the fixture sees it.
+    interpreter = Path(sys.executable).resolve(strict=True)
+    assert interpreter.is_file() and not any(ch.isspace() for ch in str(interpreter))
+    header, body = Path(__file__).with_name("fake-rewriter").read_bytes().split(b"\n", 1)
+    assert header == b"#!/usr/bin/python3 -I"
+    script.write_bytes(b"#!" + os.fsencode(interpreter) + b" -IB\n" + body)
     script.chmod(0o700)
 
 
@@ -589,7 +597,16 @@ def rewrites():
             hub.poll = {"inbox_rewrites": trigger}
             run(dict(fixture_poll_inbox=True), *steps(12))
             assert hub.claims == 0
+        assert len(hub.polls) == 4
         hub.poll = {"inbox_rewrites": True}
+        for status in (404, 405, 422):
+            hub.polls, hub.poll_status = [], status
+            frames = run(dict(fixture_poll_inbox=True, now_ms=0), *steps(20),
+                         dict(fixture_poll_inbox=True, now_ms=599999),
+                         *[dict(wait_ms=5, now_ms=600500+i) for i in range(20)])
+            assert not frames[21]["inbox_busy"] and frames[22]["inbox_busy"]
+            assert len(hub.polls) == 2 and hub.claims == 0
+        hub.poll_status = 200
         cases = [
             rewrite("claude"), rewrite("claude", "other", "claude-haiku-5-5"),
             rewrite("claude", "default", "claude-opus-5"), rewrite("codex"), rewrite("antigravity"),
@@ -602,6 +619,9 @@ def rewrites():
         hub.pending = list(cases)
         frames = run(dict(fixture_poll_inbox=True), *steps(450))
         assert [r["id"] for r in hub.receipts] == [item["id"] for item in cases]
+        failures = [i for i, row in enumerate(hub.receipts[:5]) if not isinstance(row["result"], str)]
+        exits = [row["rewrite_exit"] for row in frames if row["rewrite_exit"] is not None]
+        assert not failures, ("rewrite case indices", failures, "child exits", exits)
         assert all(json.loads(r["result"]) == {"ask": "Continue?"} for r in hub.receipts[:5])
         assert all(r["result"] is None for r in hub.receipts[5:])
         assert frames[0]["holds_restart"] and not frames[-1]["inbox_busy"]

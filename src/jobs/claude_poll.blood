@@ -1,0 +1,93 @@
+namespace runner
+
+// This poll carries only synthetic identifiers and revisions. Enrollment,
+// login actions, refresh tokens and usage reports have no inputs here.
+@derive(std.Json)
+priv struct FixturePlan {
+    subscription: str
+    revision: i64
+}
+
+priv fn plan_chunk(plans: Vec<FixturePlan>) -> str {
+    let body = std.json.encode(plans)
+    "{\"live\":$body}"
+}
+
+priv fn plan_bodies(opts: std.json.Value) -> Vec<str> {
+    if !(opts is .Bool(true)) && !opts.is_object() { return [] }
+    let live = field(opts, "live")
+    if !(live is .List) && !(live is .Null) { return [] }
+    let items = rows(live)
+    if items.len() > 500 { return [] }
+    let result: Vec<str> = []
+    let plans: Vec<FixturePlan> = []
+    for item in items {
+        let id = string(item, "subscription")
+        let .Some(revision) = field(item, "revision").as_i64() else { return [] }
+        if !id.starts_with("fixture-") || !identifier(id) || revision < 0 { return [] }
+        plans.push(FixturePlan { subscription: id, revision })
+        if plans.len() == 50 {
+            result.push(plan_chunk(plans))
+            plans.clear()
+        }
+    }
+    if result.is_empty() || !plans.is_empty() { result.push(plan_chunk(plans)) }
+    result
+}
+
+priv fn configure_rewrites(mut pool: JobPool, config: std.json.Value) {
+    let offers = field(field(config, "synthetic"), "account_offers")
+    let batches = plan_bodies(field(offers, "claude_logins"))
+    if batches.is_empty() { return }
+    pool.rewrites.poll_bodies = batches
+    pool.rewrites.poll_managed = true
+    pool.rewrites.poll_hints = true
+    pool.rewrites.poll_pending = true
+}
+
+priv fn rewrite_poll_due(mut w: Rewrite, event: std.json.Value, now: u64) -> bool {
+    if w.poll_managed {
+        let interval: u64 = if w.poll_live { 300000 } else { 60000 }
+        if job_elapsed(now, w.poll_at) >= interval { w.poll_pending = true }
+    } else if field(event, "fixture_poll_inbox") is .Bool(enabled) {
+        w.poll_hints = enabled
+        w.poll_pending = enabled
+    }
+    w.poll_pending && now >= w.poll_resume
+}
+
+// Only the first answer can request a rewrite. The remaining batches carry
+// plan metadata, and a failure there cannot retract an earlier wake.
+priv fn rewrite_poll_answer(mut w: Rewrite, port: u64, reply: Reply, now: u64) needs { Local } {
+    if w.poll_index == 0 {
+        if reply.status == 404 || reply.status == 405 || reply.status == 422 {
+            w.poll_resume = now + 600000
+        }
+        w.poll_trigger = success(reply) && flag(reply.body, "inbox_rewrites")
+    }
+    w.poll_index += 1
+    if success(reply) && w.poll_index < w.poll_bodies.len() {
+        let body = w.poll_bodies[w.poll_index].clone()
+        rewrite_send(mut w, port, "poll", body)
+        return
+    }
+    if !w.poll_trigger { w.busy = false; return }
+    w.again = false
+    w.began = now
+    rewrite_send(mut w, port, "claim", "{}")
+}
+
+test "Claude plan polling accepts only fixture metadata and honors the missing-route window" {
+    assert plan_bodies(.Bool(true)) == [r#"{"live":[]}"#]
+    assert plan_bodies(json(r#"{"live":[{"subscription":"other","revision":1}]}"#)).is_empty()
+    let w = Rewrite { poll_managed: true, poll_at: 1 }
+    assert !rewrite_poll_due(mut w, .Null, 60000)
+    assert rewrite_poll_due(mut w, .Null, 60001)
+    w.poll_pending = false
+    w.poll_live = true
+    assert !rewrite_poll_due(mut w, .Null, 300000)
+    assert rewrite_poll_due(mut w, .Null, 300001)
+    w.poll_resume = 900001
+    assert !rewrite_poll_due(mut w, .Null, 900000)
+    assert rewrite_poll_due(mut w, .Null, 900001)
+}

@@ -7,6 +7,14 @@ priv struct Rewrite {
     again: bool = false
     poll_hints: bool = false
     poll_pending: bool = false
+    poll_managed: bool = false
+    poll_bodies: Vec<str> = [r#"{"live":[]}"#]
+    poll_at: u64 = 0
+    poll_live: bool = false
+    poll_resume: u64 = 0
+    poll_index: u64 = 0
+    poll_trigger: bool = false
+    child_exit: Option<i32> = .None
     count: u64 = 0
     began: u64 = 0
     child: i32 = 0
@@ -140,20 +148,22 @@ priv fn rewrite_complete(mut w: Rewrite, port: u64, result: str) needs { Local, 
 
 priv fn rewrite_tick(mut w: Rewrite, port: u64, event: std.json.Value, now: u64, closing: bool)
     needs { Local, JobProcess, std.sys.Fs } {
+    w.child_exit = .None
     if !closing && flag(event, "inbox_rewrites") { w.again = true }
-    if field(event, "fixture_poll_inbox") is .Bool(enabled) {
-        w.poll_hints = enabled
-        w.poll_pending = enabled
-    }
+    let poll = rewrite_poll_due(mut w, event, now)
     if closing { w.again = false; w.poll_pending = false }
     if !w.busy {
-        if closing || (!w.again && !w.poll_pending) { return }
+        if closing || (!w.again && !poll) { return }
         w.busy = true
         w.count = 0
         w.began = now
         if !w.again {
             w.poll_pending = false
-            rewrite_send(mut w, port, "poll", "")
+            w.poll_at = now
+            w.poll_index = 0
+            w.poll_trigger = false
+            let body = w.poll_bodies[0].clone()
+            rewrite_send(mut w, port, "poll", body)
             return
         }
         w.again = false
@@ -163,6 +173,7 @@ priv fn rewrite_tick(mut w: Rewrite, port: u64, event: std.json.Value, now: u64,
     if w.child > 0 {
         let code = JobProcess.poll(w.child, 0)
         if code == -1000 && job_elapsed(now, w.child_at) < 25000 { return }
+        w.child_exit = .Some(code)
         if code != -1000 { w.child = 0 }
         let result = if code == 0 { rewrite_result(w) } else { "null" }
         rewrite_complete(mut w, port, result)
@@ -174,6 +185,11 @@ priv fn rewrite_tick(mut w: Rewrite, port: u64, event: std.json.Value, now: u64,
     if packed == std.u64.MAX { return }
     abandon(mut w.flight)
     let answer = decode_reply(packed, buf)
+    if w.action == "poll" {
+        if closing { w.busy = false; return }
+        rewrite_poll_answer(mut w, port, answer, now)
+        return
+    }
     if !success(answer) { w.busy = false; return }
     if w.action == "claim" {
         let job = field(answer.body, "job")
@@ -184,8 +200,7 @@ priv fn rewrite_tick(mut w: Rewrite, port: u64, event: std.json.Value, now: u64,
         if closing || !rewrite_start(mut w, job, now) { rewrite_complete(mut w, port, "null") }
         return
     }
-    if closing || (w.action == "poll" && !flag(answer.body, "inbox_rewrites")) ||
-        w.count >= 24 || job_elapsed(now, w.began) >= 80000 {
+    if closing || w.count >= 24 || job_elapsed(now, w.began) >= 80000 {
         w.busy = false
         return
     }
