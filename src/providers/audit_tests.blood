@@ -127,6 +127,11 @@ test "Claude steers background only the foreground root agent" {
     let _ = receive(mut s, r#"{"type":"system","subtype":"task_updated","tool_use_id":"worker","patch":{"is_backgrounded":true}}"#)
     let _ = receive(mut s, r#"{"type":"system","subtype":"task_notification","tool_use_id":"already","status":"completed"}"#)
     let _ = receive(mut s, r#"{"type":"system","subtype":"task_notification","tool_use_id":"worker","status":"completed"}"#)
+    let first = receive(mut s, r#"{"type":"result","result":"before the steer","subtype":"success"}"#)
+    assert first.events.is_empty() && s.active
+    let uuid = value(message, "uuid").encode()
+    let read = receive(mut s, "{\"type\":\"user\",\"isReplay\":true,\"uuid\":$uuid}")
+    assert read.accepted_inputs.contains("follow-up")
     let answer = receive(mut s, r#"{"type":"result","result":"finished","subtype":"success"}"#)
     assert !s.active && answer.events[1].contains("turn_completed")
 }

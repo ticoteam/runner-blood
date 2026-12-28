@@ -42,13 +42,12 @@ priv fn claude_holds(mut s: Session, body: str, stop: str) -> bool {
             return true
         }
     }
-    if !s.state.claude_wait.listed {
-        // Older emitters report individual calls and send another result
-        // when the tool finishes, without ever sending a roster.
-        for call in s.state.calls {
-            if call.background && !call.done { return true }
-        }
-        return false
+    // A task list can predate the launch, and the tool notification can
+    // outlive the roster. Do not use an earlier result as the answer while
+    // a background agent still has a completion to report.
+    for call in s.state.calls {
+        if call.background && !call.done && (!s.state.claude_wait.listed ||
+            call.name == "Agent" || call.name == "Task") { return true }
     }
     if !s.state.claude_wait.held { return false }
     s.state.claude_wait.answered = true
