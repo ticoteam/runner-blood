@@ -21,7 +21,7 @@ test "worktree failures wait five minutes initially and at most six hours" {
 
 priv fn action_closed(row: std.json.Value, detail: std.json.Value) -> bool {
     let status = string(row, "task_status")
-    status == "done" || status == "closed" || status == "declined" || string(row, "bot_state") == "archived"
+    flag(row, "task_closed") || status == "done" || status == "closed" || status == "declined" || string(row, "bot_state") == "archived"
         || flag(detail, "delete_requested") || flag(detail, "left_behind")
 }
 
@@ -115,7 +115,14 @@ priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value, mu
     if worktree_busy(b, bot, task, op == "cleanup") {
         return "{\"link_id\":\"$id\",\"state\":\"busy\"}"
     }
-    let result = json(runner.worktrees.run(op, name, task))
+    let info = field(row, "detail_json")
+    if info is .Str(text) { info = json(text) }
+    let departed = flag(info, "left_behind")
+    let result = if op == "cleanup" && departed && !b.handoff {
+        json(r#"{"error":{"detail":"handoff unavailable"}}"#)
+    } else if op == "cleanup" && action_closed(row, info) {
+        json(runner.worktrees.retire_listed(name, task, departed))
+    } else { json(runner.worktrees.run(op, name, task)) }
     let detail = string(field(result, "error"), "detail")
     if detail.contains("git lock present") || detail == "worktree update awaiting acknowledgement" {
         return "{\"link_id\":\"$id\",\"state\":\"busy\"}"
@@ -128,6 +135,7 @@ priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value, mu
         previous.failures = std.num.min<u64>(8, previous.failures + 1)
         previous.until_us = Local.elapsed_us() + worktree_wait(previous.failures)
         previous.problem = "Worktree action failed; history kept"
+        if detail == "kept: ignored files" { previous.problem = detail.clone() }
         if op == "cleanup" && detail == runner.worktrees.merge_refusal(false) {
             previous.problem = runner.worktrees.merge_refusal(flag(action, "release"))
         }

@@ -153,10 +153,24 @@ pub fn turn_path(name: str, task: str) -> str {
 }
 
 priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
-    execute_checkout(action, name, task, scoped, false)?
+    execute_checkout(action, name, task, scoped, .LocalOnly)?
 }
 
-priv fn execute_checkout(action: str, name: str, task: str, scoped: bool, handoff: bool) -> str
+priv enum Retirement {
+    LocalOnly
+    DepartedTask
+    ClosedTask
+}
+
+pub fn retire_listed(name: str, task: str, departed: bool) -> str needs { std.sys.Fs, std.sys.Process } {
+    let policy: Retirement = if departed { .DepartedTask } else { .ClosedTask }
+    execute_checkout("cleanup", name, task, false, policy) catch {
+        Refusal { detail } => "{\"error\":{\"detail\":\"$detail\"}}",
+        std.sys.IoError { .. } => "{\"error\":{\"detail\":\"local checkout unavailable\"}}",
+    }
+}
+
+priv fn execute_checkout(action: str, name: str, task: str, scoped: bool, retirement: Retirement) -> str
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
     if name.len() > 72 || !valid_name(name) ||
         (action != "sync" && !(action == "fetch" && task.is_empty()) && !valid_part(task, false)) {
@@ -327,7 +341,11 @@ priv fn execute_checkout(action: str, name: str, task: str, scoped: bool, handof
         if action == "cleanup" && scoped && link.session && entry_exists(retired)? {
             fail Refusal { detail: "destination already exists" }
         }
-        if handoff { save_departed(link, key)? }
+        if retirement is .ClosedTask &&
+            !git(path, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])?.is_empty() {
+            fail Refusal { detail: "kept: ignored files" }
+        }
+        if retirement is .DepartedTask { save_departed(link, key)? }
         backup(path, mut link)?
         if action == "cleanup" {
             link.parking_owner = lane_owner(path)?

@@ -59,7 +59,8 @@ pub fn park_departed(row: Departed, now: i64, handoff: bool) -> bool needs { std
     let again = inactive(row.bot, row.name, row.task, now) catch { _ => return false }
     let .Some(current) = again else { return false }
     if current.owner != row.owner || current.changed != row.changed || current.path != row.path { return false }
-    let result = execute_checkout("cleanup", row.name, row.task, true, handoff) catch { _ => return false }
+    let policy: Retirement = if handoff { .DepartedTask } else { .LocalOnly }
+    let result = execute_checkout("cleanup", row.name, row.task, true, policy) catch { _ => return false }
     let proof = std.json.decode<Link>(result) catch { _ => return false }
     proof.evicted && proof.state == "retired" && proof.parking_owner == row.owner && !proof.backup.is_empty()
 }

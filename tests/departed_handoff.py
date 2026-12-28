@@ -1,5 +1,7 @@
 """Real Git refs in two disposable local repositories, with no configured remote."""
+import json
 from pathlib import Path
+import threading
 import sys
 
 sys.dont_write_bytecode = True
@@ -23,18 +25,88 @@ def copy(source, target, ref, bundle):
     git(target, "bundle", "unbundle", str(bundle))
 
 
+def destination(root):
+    bare = root / "handoffs" / f"{KEY}.git"
+    bare.mkdir(parents=True)
+    git(bare, "init", "--bare", "--quiet", "--template=", "--initial-branch=main")
+    (bare / "config").write_text("[core]\n\trepositoryformatversion = 0\n\tbare = true\n")
+    st = bare.stat()
+    Path(f"{bare}.owner").write_text(f"{KEY}:{st.st_dev}:{st.st_ino}")
+    return bare
+
+
+def managed(departed):
+    from integration import fixture, run
+
+    with fixture([], "stream-events") as hub:
+        cfg = hub.root / "runner.json"
+        cfg.write_text(json.dumps(dict(json.loads(cfg.read_text()), synthetic=dict(departed=dict(handoff=True)))))
+        relative = open_session(hub.root, "ops", TASK)
+        tree = hub.root / relative
+        bare = destination(hub.root)
+        (tree / ".gitignore").write_text("*.local.md\n")
+        (tree / "one.txt").write_text("original")
+        git(tree, "add", ".gitignore", "one.txt")
+        git(tree, *USER, "commit", "-qm", "initial")
+        first = git(tree, "rev-parse", "HEAD")
+        copy(tree, bare, REF, hub.root / "initial.bundle")
+        git(bare, "update-ref", REF, first)
+        (tree / "one.txt").write_text("amended")
+        git(tree, *USER, "commit", "-qam", "amended", "--amend")
+        head = git(tree, "rev-parse", "HEAD")
+        (tree / "notes.local.md").write_text("my note")
+        listing = dict(id="old", owner="bot:fixture", repo="fixture/ops", task_id=TASK,
+                       path=relative, branch=BRANCH, task_status="done", task_closed=True,
+                       detail_json=dict(left_behind=departed))
+        requested = threading.Event()
+        observations = []
+        original = hub.handle
+
+        def stream(path, out):
+            if requested.wait(10):
+                out.write(b'event: runner\nid: 1\ndata: {"kind":"worktrees"}\n\n')
+                out.flush()
+            hub.release.wait(10)
+
+        def handle(route, data, key):
+            if route == "runners/me/worktrees":
+                requested.set()
+                return 200, {"worktrees": [listing]}
+            status, reply = original(route, data, key)
+            if route == "runners/assignments":
+                reply[0]["fixture_repository"] = "fixture/ops"
+            if route == "runners/heartbeat":
+                if not requested.is_set():
+                    reply["worktree_actions"] = [dict(link_id="old", action="remove")]
+                else:
+                    observations.extend(data["worktrees"])
+                    reply["restart"] = True
+            return status, reply
+
+        hub.handle, hub.stream = handle, stream
+        run(hub)
+        assert len(observations) == 1
+        report = observations[0]
+        assert git(bare, "rev-parse", REF) == first
+        parked = hub.root / "retired" / TASK / KEY
+        if departed:
+            assert report["state"] == "removed" and not tree.exists()
+            assert git(bare, "rev-parse", WIP) == head
+            assert (parked / "notes.local.md").read_text() == "my note"
+        else:
+            assert report["error"] == "kept: ignored files" and not parked.exists()
+            assert git(tree, "rev-parse", "HEAD") == head
+            assert (tree / "notes.local.md").read_text() == "my note"
+            assert not git(bare, "for-each-ref", "--format=%(objectname)", WIP)
+
+
 def exercise(case):
     with disposable() as (root, listener):
         relative = open_session(root, "ops", TASK)
         tree = root / relative
         assert git(tree, "symbolic-ref", "HEAD") == REF
         assert not git(tree, "remote")
-        bare = root / "handoffs" / f"{KEY}.git"
-        bare.mkdir(parents=True)
-        git(bare, "init", "--bare", "--quiet", "--template=", "--initial-branch=main")
-        (bare / "config").write_text("[core]\n\trepositoryformatversion = 0\n\tbare = true\n")
-        st = bare.stat()
-        Path(f"{bare}.owner").write_text(f"{KEY}:{st.st_dev}:{st.st_ino}")
+        bare = destination(root)
         (tree / "one.txt").write_bytes(b"first\n")
         (tree / ".gitignore").write_text("schema.d.ts\nci-results/\n*.local.md\nnode_modules/\n")
         git(tree, "add", ".gitignore", "one.txt")
@@ -117,6 +189,9 @@ def exercise(case):
 
 
 if __name__ == "__main__":
+    for departed in (False, True):
+        managed(departed)
+        print("PASS managed closed task, departed", departed, flush=True)
     for scenario in ("amended", "gone", "collision", "own", "hook", "forward", "loose"):
         exercise(scenario)
         print("PASS synthetic departed publication", scenario, flush=True)
