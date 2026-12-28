@@ -100,6 +100,7 @@ MODELS = {
     "src/follow/tests/fv_trace.rs": "RunnerUpdateDrain",
 }
 MAPPING = [
+    ("harnesses/antigravity-install-v1[.]sh$", "src/catalog/agy_archive.blood", "unit", "synthetic platform, digest and member declarations only, no archive extraction or installation"),
     ("[.]gitignore$", ".gitignore", "", "Blood build output directories replace Cargo target"),
     ("tests/fixtures/model-exit-(ca|server)[.]pem$", "tests/trust.py", "trust", "ephemeral loopback TLS identities, model exit route unverified"),
     ("src/tls", "src/trust.blood", "trust", "temporary trusted roots and loopback HTTPS, OS store detection simulated"),

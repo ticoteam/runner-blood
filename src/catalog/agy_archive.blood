@@ -1,0 +1,172 @@
+namespace runner.catalog
+
+// Offline interpretation of the platform and archive metadata contract in
+// Tico runner-rs/harnesses/antigravity-install-v1.sh at c4cf6bd11319fd04
+// (Apache-2.0). Every observation comes from the fixture. No host probes,
+// file access, decompression, command execution or network effects.
+priv struct AgyTarget {
+    manifest_name: str
+    archive: str
+}
+
+priv fn agy_target(request: std.json.Value) -> Option<AgyTarget> {
+    let system = text(request, "system")
+    if system != "Linux" && system != "Darwin" { return .None }
+    let machine = text(request, "machine")
+    let intel = machine == "x86_64" || machine == "amd64"
+    if !intel && machine != "arm64" && machine != "aarch64" { return .None }
+    let linux = system == "Linux"
+    let musl = linux && (yes(request, "musl_x86_64") || yes(request, "musl_aarch64"))
+    let os = if linux { "linux" } else { "darwin" }
+    let cli = if linux { "linux" } else { "mac" }
+    let target = if intel { "amd64" } else { "arm64" }
+    let cpu = if intel { "x64" } else { "arm64" }
+    let folder = if intel { "x64" } else { "arm" }
+    let dash = if musl { "-musl" } else { "" }
+    let suffix = if musl { "_musl" } else { "" }
+    .Some(AgyTarget {
+        manifest_name: "${os}_$target$suffix.json",
+        archive: "$os-$folder$dash/cli_${cli}_$cpu$suffix.tar.gz",
+    })
+}
+
+priv fn agy_digits(raw: str) -> bool {
+    if raw.is_empty() { return false }
+    let bytes: [u8] = raw
+    for c in bytes {
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+priv fn agy_digest(raw: str) -> bool {
+    if raw.len() != 128 { return false }
+    let bytes: [u8] = raw
+    for c in bytes {
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn agy_rejected(reason: str) -> std.json.Value {
+    let result = std.json.object()
+    result.push("simulation", .Bool(true))
+    result.push("installed", .Bool(false))
+    result.push("accepted", .Bool(false))
+    result.push("reason", .Str(reason.clone()))
+    result.finish()
+}
+
+// The observed digest and member list describe a hypothetical archive.
+// Matching the strings does not authenticate an artifact or authorize use.
+priv fn agy_archive(request: std.json.Value) -> std.json.Value {
+    if !yes(request, "synthetic") { return agy_rejected("fixture_required") }
+    if !yes(request, "prefix_set") { return agy_rejected("prefix_required") }
+    let .Some(target) = agy_target(request) else { return agy_rejected("platform") }
+    let entry = manifest("antigravity")
+    let install = child(entry, "install")
+    let metadata = child(request, "manifest")
+    let release = text(metadata, "version")
+    let numbers = release.split(".")
+    if numbers.len() != 3 { return agy_rejected("version") }
+    for part in numbers {
+        if !agy_digits(part) { return agy_rejected("version") }
+    }
+    let hash = status_lower(text(metadata, "sha512"))
+    if !agy_digest(hash) { return agy_rejected("sha512") }
+    let prefix = "https://storage.googleapis.com/antigravity-public/antigravity-cli/$release-"
+    let .Some(relative) = std.text.strip_prefix(text(metadata, "url"), prefix) else { return agy_rejected("release_bucket") }
+    let parts = relative.split("/")
+    if parts.len() != 3 || !agy_digits(parts[0]) || relative != "${parts[0]}/${target.archive}" {
+        return agy_rejected("archive_path")
+    }
+    if hash != text(request, "observed_sha512") { return agy_rejected("digest_mismatch") }
+    let members = child(request, "members")
+    if !members.is_array() || members.len() != 1 || text(at(members, 0), "name") != "antigravity" {
+        return agy_rejected("contents")
+    }
+    if text(at(members, 0), "kind") != "file" { return agy_rejected("member_type") }
+    let out = std.json.object()
+    out.push("simulation", .Bool(true))
+    out.push("installed", .Bool(false))
+    out.push("accepted", .Bool(true))
+    out.push("version", .Str(release))
+    out.push("build", .Str(parts[0].clone()))
+    let url = text(install, "latest_url").replace("linux_amd64.json", target.manifest_name)
+    out.push("manifest_url", .Str(url))
+    out.push("manifest_timeout_s", std.json.Value.from_u64(60))
+    out.push("download_timeout_s", std.json.Value.from_u64(600))
+    out.push("https_only", .Bool(true))
+    out.push("prefix_env", child(install, "prefix_env"))
+    out.push("bin_relative", child(entry, "bin_relative"))
+    out.push("mode", .Str("0755"))
+    out.finish()
+}
+
+test "Antigravity platform names distinguish the updater, archive folder and CLI" {
+    let cases: Vec<Vec<str>> = [
+        ["Linux", "x86_64", "", "linux_amd64", "linux-x64/cli_linux_x64.tar.gz"],
+        ["Linux", "amd64", "musl_aarch64", "linux_amd64_musl", "linux-x64-musl/cli_linux_x64_musl.tar.gz"],
+        ["Linux", "arm64", "", "linux_arm64", "linux-arm/cli_linux_arm64.tar.gz"],
+        ["Linux", "aarch64", "musl_x86_64", "linux_arm64_musl", "linux-arm-musl/cli_linux_arm64_musl.tar.gz"],
+        ["Darwin", "x86_64", "musl_x86_64", "darwin_amd64", "darwin-x64/cli_mac_x64.tar.gz"],
+        ["Darwin", "arm64", "", "darwin_arm64", "darwin-arm/cli_mac_arm64.tar.gz"],
+    ]
+    for row in cases {
+        let input = std.json.object()
+        input.push("system", .Str(row[0].clone()))
+        input.push("machine", .Str(row[1].clone()))
+        if !row[2].is_empty() { input.push(row[2], .Bool(true)) }
+        let target = agy_target(input.finish())
+        assert target.is_some()
+        if target is .Some(plan) {
+            assert plan.manifest_name == "${row[3]}.json" && plan.archive == row[4]
+        }
+    }
+    for input in [r#"{"system":"Windows","machine":"amd64"}"#, r#"{"system":"Linux","machine":"x64"}"#,
+        r#"{"system":"Darwin","machine":"arm"}"#, r#"{"system":"linux","machine":"x86_64"}"#] {
+        assert agy_target(decode(input)).is_none()
+    }
+}
+
+test "catalog simulates a pinned Antigravity manifest with one regular executable" {
+    let upper = std.text.repeat("aB01", 32)
+    let lower = std.text.repeat("ab01", 32)
+    let member = r#"{"name":"antigravity","kind":"file"}"#
+    let request = r#"{"action":"agy_archive","synthetic":true,"prefix_set":true,"system":"Linux","machine":"arm64","musl_aarch64":true,"manifest":{"version":"2.0.5","url":"https://storage.googleapis.com/antigravity-public/antigravity-cli/2.0.5-0042/linux-arm-musl/cli_linux_arm64_musl.tar.gz","sha512":"EXPECTED"},"observed_sha512":"OBSERVED","members":[MEMBER]}"#
+    let input = request.replace("EXPECTED", upper).replace("OBSERVED", lower).replace("MEMBER", member)
+    let plan = decode(run(input))
+    assert yes(plan, "simulation") && yes(plan, "accepted") && child(plan, "installed") is .Bool(false)
+    let url = text(plan, "manifest_url")
+    assert url.starts_with("https://") && url.ends_with("/manifests/linux_arm64_musl.json")
+    assert text(plan, "version") == "2.0.5" && text(plan, "build") == "0042"
+    assert yes(plan, "https_only") && child(plan, "manifest_timeout_s").as_u64() == .Some(60)
+    assert child(plan, "download_timeout_s").as_u64() == .Some(600)
+    assert text(plan, "prefix_env") == "AGY_PREFIX" && text(plan, "bin_relative") == "bin/agy"
+    assert text(plan, "mode") == "0755" && !plan.encode().contains(lower)
+    let invalid: Vec<Vec<str>> = [
+        [r#""synthetic":true"#, r#""synthetic":false"#, "fixture_required"],
+        [r#""prefix_set":true"#, r#""prefix_set":false"#, "prefix_required"],
+        ["Linux", "Windows", "platform"],
+        ["2.0.5", "2.0", "version"], ["2.0.5", "2.0.5-rc", "version"],
+        ["2.0.5", "2..5", "version"], ["2.0.5", "v2.0.5", "version"],
+        [upper.clone(), std.text.repeat("F", 127), "sha512"],
+        [upper.clone(), std.text.repeat("F", 129), "sha512"],
+        [upper.clone(), std.text.repeat("G", 128), "sha512"],
+        [lower.clone(), std.text.repeat("0", 128), "digest_mismatch"],
+        ["https:", "http:", "release_bucket"], ["googleapis.com/", "googleapis.com.invalid/", "release_bucket"],
+        ["2.0.5-", "2.0.6-", "release_bucket"], ["0042", "", "archive_path"],
+        ["0042", "4a", "archive_path"], ["0042", "4/..", "archive_path"],
+        ["linux-arm-musl", "linux-arm", "archive_path"], ["cli_linux_arm64", "cli_linux_x64", "archive_path"],
+        ["tar.gz", "tar.gz?query", "archive_path"], ["tar.gz", "tar.gz#extra", "archive_path"],
+        [member.clone(), "", "contents"], [member.clone(), "$member,$member", "contents"],
+        [member.clone(), r#"{"name":"./antigravity","kind":"file"}"#, "contents"],
+        [member.clone(), r#"{"name":"antigravity","kind":"symlink"}"#, "member_type"],
+        [member.clone(), r#"{"name":"antigravity","kind":"directory"}"#, "member_type"],
+    ]
+    for row in invalid {
+        let refused = decode(run(input.replace(row[0], row[1])))
+        assert child(refused, "accepted") is .Bool(false) && child(refused, "installed") is .Bool(false)
+        assert text(refused, "reason") == row[2] && !refused.encode().contains("https:")
+    }
+}

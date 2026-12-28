@@ -61,20 +61,28 @@ priv fn departed_sweep(spec: std.json.Value, initial: std.json.Value, latest: st
     let freed: u64 = 0
     let batches: Vec<u64> = []
     let enough = number(spec, "enough", std.u64.MAX)
-    let count: u64 = 0
-    for row in plan {
-        if flag(spec, "review_only") || parked.len() + reclaimed.len() >= enough { break }
-        if still_assigned(latest, owners, row.bot, row.name) || !free_session_path(spec, row) { continue }
-        if !runner.worktrees.park_departed(row, now) { continue }
-        let released = if flag(spec, "reclaim") { runner.worktrees.reclaim_parked(row.name, row.task) } else { 0u64 }
-        if released > 0 {
-            freed += released
-            reclaimed.push(row.path.clone())
-        } else { parked.push(row.path.clone()) }
-        count += 1
-        if count == 10 { batches.push(count); count = 0 }
+    let goal = number(spec, "needed_bytes", std.u64.MAX)
+    let cursor: u64 = 0
+    // Parking can retire an inactive lane, but only actual removal advances
+    // the byte goal. Check stop conditions between individual Git operations.
+    while !flag(spec, "review_only") && cursor < plan.len() && freed < goal {
+        let count: u64 = 0
+        let checked = std.time.wall_ns() / 1_000_000_000
+        while cursor < plan.len() && count < 10 && freed < goal && parked.len() + reclaimed.len() < enough {
+            let row = plan[cursor].clone()
+            cursor += 1
+            if still_assigned(latest, owners, row.bot, row.name) || !free_session_path(spec, row) { continue }
+            if !runner.worktrees.park_departed(row, checked) { continue }
+            let released = if flag(spec, "reclaim") { runner.worktrees.reclaim_parked(row.name, row.task) } else { 0u64 }
+            if released > 0 {
+                freed += released
+                reclaimed.push(row.path.clone())
+            } else { parked.push(row.path.clone()) }
+            count += 1
+        }
+        if count != 0 { batches.push(count) }
+        if count < 10 { break }
     }
-    if count != 0 { batches.push(count) }
     let report = std.json.object()
     report.push("candidates", json(std.json.encode(candidates)))
     report.push("batches", json(std.json.encode(batches)))

@@ -128,3 +128,27 @@ def exercise(root, listener):
 
 with disposable() as workspace:
     exercise(*workspace)
+
+
+# A parked copy in the first batch must not satisfy a disk-space request.
+# Stop within the second batch, even though a further clean tree is eligible.
+with disposable() as (root, listener):
+    names = [f"goal{i:02}" for i in range(13)]
+    paths = [open_session(root, "qa", task) for task in names]
+    (root / paths[0] / "local").write_bytes(b"unsaved")
+    for i, path in enumerate(paths):
+        age_session(root, path, 1000 + i)
+    goal = sum(allocated(root / path) for path in paths[1:-1])
+    options = dict(repositories={"qa": REPOS["qa"]}, assigned=[], held=[], reclaim=True)
+    zero = sweep_sessions(root, listener, needed_bytes=0, **options)
+    assert not zero["batches"] and not zero["freed_bytes"]
+    report = sweep_sessions(root, listener, needed_bytes=goal, **options)
+    assert report["candidates"] == paths and report["batches"] == [10, 2]
+    assert report["parked"] == [paths[0]] and report["reclaimed"] == paths[1:-1]
+    assert report["freed_bytes"] == goal
+    assert (root / paths[-1] / ".git").is_file()
+    for task, relative in zip(names[1:-1], paths[1:-1]):
+        assert not (root / relative).exists() and not (root / "retired" / task / "fixture__qa").exists()
+    restored = root / open_session(root, "qa", names[0])
+    assert (restored / "local").read_bytes() == b"unsaved"
+    print("PASS byte goal reached across two batches, 11 removed, 1 parked, 1 still eligible, bytes", goal)
