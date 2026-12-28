@@ -483,3 +483,9 @@ passed that correction and still failed Claude replay. Waiting for the
 combined job's log delayed diagnosis, so I moved the failing checks into a
 shorter hosted job. Both the header mismatch and log delay came from our
 test and CI setup.
+
+### 2026-12-28 UTC, C4 results and follow-up
+
+* 15:40–15:43. [13237d6](https://github.com/ticoteam/runner-blood/actions/runs/52328268263) isolated the single native failure to a synthetic steer with no read echo. [d90e4e2](https://github.com/ticoteam/runner-blood/actions/runs/52328501202) passed 224 native tests, including the added echo and the prompt worker's cache and header assertions. That worker spent approximately 444 overlapping seconds. The Claude replay still ended with 14 of 33 events. Protecting unread steers and pending agent calls alone was insufficient.
+* 15:43–15:46. [d4cb451](https://github.com/ticoteam/runner-blood/commit/d4cb451) addresses a test race. The push probe could see the new invalidation record before the Git refs moved. It now waits for a committed cache entry and still requires the second publication before admission. [f5561ab](https://github.com/ticoteam/runner-blood/actions/runs/52328983762/job/161842841225) passed all ten pinned cases after preserving pending background tools unless expressly ambient or awaited. The same job failed the separate foreground steer trace, which also lacked an echo. [73325e2](https://github.com/ticoteam/runner-blood/actions/runs/52329237444) added that echo without changing expected events.
+* 15:47:07. [C4](checkpoint-ci.md) finished successfully, five cold and five restored samples, 495 measured commands with exit codes, 201 native tests per leg and no failed phases. The aggregate goal meter reported 10,054,940 tokens at 15:47:36 UTC, with 16,423 elapsed seconds. The full task remains open.

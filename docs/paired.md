@@ -1,5 +1,7 @@
 # Paired hosted CI timings
 
+[The C4 development checkpoint](checkpoint-ci.md) reports a separate five-pair series on the expanded suite. The earlier cohorts below are frozen.
+
 ## Cohort A, repeated warm edit
 
 [Run 52291778396](https://github.com/ticoteam/runner-blood/actions/runs/52291778396)
