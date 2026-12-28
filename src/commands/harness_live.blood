@@ -53,8 +53,6 @@ priv struct HarnessHost {
     offers: bool = false
     // Held logins from every good config answer, each kept until its reset.
     holds: Vec<HarnessHold> = []
-    // Completed turns that already ended their login's hold.
-    credited: Set<str> = []
     // Runtime rows of the last readiness report.
     runtimes: std.json.Value = .Null
     roster: std.json.Value = .Null
@@ -285,18 +283,42 @@ priv fn harness_hold(mut holds: Vec<HarnessHold>, config: std.json.Value, now: u
     }
 }
 
-// A turn that completed on a login ends its hold, once per turn. A hold read
-// while that turn's result is still on its way stands.
-priv fn harness_credit(mut host: HarnessHost, active: Vec<Turn>) {
-    let credited: Set<str> = []
-    for t in active {
-        if t.done || t.outcome != "completed" || t.completion.is_empty() { continue }
-        if !host.credited.contains(t.id) {
-            harness_release(mut host.holds, usage_runtime(t.provider.harness), source_profile(t.attempt))
+// Apply each segment once, before a switch replaces its provider and before
+// the completion request can be delayed or replayed. Only the login used
+// here can consume or restore that login's quota.
+priv fn settle_login(mut holds: Vec<HarnessHold>, t: Turn, windows: Windows, now: u64) {
+    if !t.admitted || t.lease.lost || t.lease.stopped || !t.voice.call.is_empty() { return }
+    let limited = t.outcome == "failed" && t.fallback_reason == "limit" && !busy_model(t.failure)
+    if !limited && t.outcome != "completed" { return }
+    let runtime = usage_runtime(t.provider.harness)
+    if runtime == "pi" || runtime.is_empty() || t.provider.model.starts_with("tico-") ||
+        routed_account(t.attempt) || turn_plan(t.attempt, runtime).is_object() ||
+        flag(t.attempt, "attempt_credential_required") || !field(t.attempt, "paid_by").is_null() { return }
+    let cfg = field(t.attempt, "config")
+    let chosen = cfg.clone()
+    if !t.tried.is_empty() {
+        let named = field(cfg, "fallback")
+        if runner.catalog.resolve(named) == t.provider.harness && string(named, "model") == t.provider.model {
+            chosen = named.clone()
+        } else {
+            for row in rows(field(cfg, "fallback_models")) {
+                if runner.catalog.resolve(row) == t.provider.harness && string(row, "model") == t.provider.model {
+                    chosen = row.clone()
+                    break
+                }
+            }
         }
-        let _ = credited.insert(t.id.clone())
     }
-    host.credited = credited
+    if flag(chosen, "subscribed") || flag(chosen, "bot_key") { return }
+    let profile = source_profile(t.attempt)
+    harness_release(mut holds, runtime, profile)
+    if !limited { return }
+    let seconds = now / 1000000000
+    let until = harness_reset(string(t.failure, "resets_at"))
+    if until == 0 { until = harness_reset(window_reset(t.windows, runtime, profile, seconds)) }
+    if until == 0 { until = harness_reset(window_reset(windows, runtime, profile, seconds)) }
+    if until == 0 { until = now + 1800000000000 }
+    if until > now { holds.push(HarnessHold { runtime, profile, until }) }
 }
 
 // The next sign-in on a signed-out login may be someone else's.
@@ -415,8 +437,6 @@ priv fn harness_tick(mut host: HarnessHost, port: u64, now: u64, assignments: st
         host.fetched = fetched
         harness_roster(mut host, assignments)
     }
-    // Before the reads, so a hold that arrives now is not ended by an older turn.
-    harness_credit(mut host, active)
     harness_reads(mut host, port, now, pushed, mut scratch)
     // With the stream up the assignments are already here, so even a failed
     // first config read settles what the bots need.
@@ -526,9 +546,10 @@ priv fn harness_fixed(offered: Vec<std.json.Value>, current: str) -> u64 {
 // bot's own named fallback is never touched: neither "off" nor a held login
 // applies to it.
 priv fn harness_select(host: HarnessHost, mut t: Turn) needs { std.sys.Clock } {
-    if !host.enabled || t.done { return }
+    if t.done { return }
     let config = field(t.attempt, "config")
     let before = field(config, "fallback_models")
+    if !host.enabled && !before.is_array() { return }
     let hop = !t.tried.is_empty()
     let source = before.clone()
     if host.offers && !hop { source = field(host.config, "fallback_models") }
@@ -547,7 +568,7 @@ priv fn harness_select(host: HarnessHost, mut t: Turn) needs { std.sys.Clock } {
         let id = runner.catalog.resolve(offered[i])
         // Pi signs in with each bot's own key, so no shared login of it is held.
         let spent = id != "pi" && harness_spent(host.holds, usage_runtime(id), login, wall)
-        let fit = !spent && harness_fit(host, id, string(config, "profile"))
+        let fit = !spent && (!host.enabled || harness_fit(host, id, login))
         marked.push(harness_mark(offered[i], fit))
     }
     let after = json(std.json.encode(marked))
@@ -651,4 +672,30 @@ test "a signed-out login loses its hold and a ready one keeps it" {
     harness_hold(mut holds, json(r#"{"login_holds":[{"runtime":"claude","profile":"work","until":"2026-10-14T12:00:00Z"},{"runtime":"codex","until":"2026-10-14T12:00:00Z"}]}"#), noon - 1)
     harness_signed_out(mut holds, json(r#"[{"config":{"runtime":"codex"},"probe":{"authenticated":"ready"}},{"config":{"runtime":"claude"},"profile":"work","probe":{"authenticated":"missing"}}]"#))
     assert holds.len() == 1 && harness_spent(holds, "codex", "", noon - 1)
+}
+
+test "local login limits follow provider resets or thirty minutes but exclude capacity and private keys" {
+    let holds: Vec<HarnessHold> = []
+    let t = Turn { id: "a", bot: "fixture", conversation: "bot", lease: runner.lifecycle.lease(0, 60000),
+        provider: runner.providers.Session { harness: "codex" }, admitted: true, outcome: "failed",
+        fallback_reason: "limit", failure: json(r#"{"limit":true}"#) }
+    let now = harness_reset("2026-10-14T12:00:00Z")
+    settle_login(mut holds, t, Windows {}, now)
+    assert harness_spent(holds, "codex", "", now + 1799999999999)
+    assert !harness_spent(holds, "codex", "", now + 1800000000000)
+    t.failure = json(r#"{"limit":true,"resets_at":"2026-10-14T12:01:00Z"}"#)
+    settle_login(mut holds, t, Windows {}, now)
+    assert holds.len() == 1 && harness_spent(holds, "codex", "", now + 59999999999)
+    assert !harness_spent(holds, "codex", "", now + 60000000000)
+    t.outcome = "completed"
+    settle_login(mut holds, t, Windows {}, now)
+    assert holds.is_empty()
+    t.outcome = "failed"
+    t.failure = json(r#"{"limit":true,"class":"provider_error","capacity":true}"#)
+    settle_login(mut holds, t, Windows {}, now)
+    assert holds.is_empty()
+    t.failure = json(r#"{"limit":true}"#)
+    t.provider.harness = "pi"
+    settle_login(mut holds, t, Windows {}, now)
+    assert holds.is_empty()
 }

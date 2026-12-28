@@ -537,6 +537,31 @@ def held_logins():
             assert result["outcome"] == ("completed" if target else "failed"), (name, result)
 
 
+def local_limits():
+    # No relay or saved holds. Two different bots use the same local login.
+    # A successful primary on it restores the company's first choice.
+    limited = dict(peers.PI, fallback_models=[peers.CODEX, peers.AGY])
+    jobs = [dict(peers.CODEX, fallback_models=[peers.AGY]), limited, peers.OTHER, limited]
+    with fixture(["work"] * len(jobs), mode="resume") as hub:
+        case = Relay(hub)
+        peer(case, peers.PI["model"], peers.CODEX["model"])
+        original = case.original
+
+        def handle(path, data, key):
+            status, answer = original(path, data, key)
+            if path == "jobs/claim" and answer["attempt"]:
+                answer["attempt"].update(config=jobs[hub.claims - 1], bot=f"person-{hub.claims}")
+            return status, answer
+
+        case.original = handle
+        run(hub)
+        results = [hub.completions[f"a{i}"] for i in range(1, 5)]
+        assert [r.get("fallback") for r in results] == ["antigravity", "antigravity", None, "antigravity"]
+        assert [r["outcome"] for r in results] == ["completed"] * 4
+        assert prompted(case) == ["codex", "antigravity", "pi", "antigravity",
+                                  "codex", "pi", "codex", "antigravity"], prompted(case)
+
+
 def held_until_reset():
     # One config read, two turns. The second starts once the reset has passed.
     with relay(HERE, ["before", "after"]) as case:
@@ -686,7 +711,7 @@ def main():
     for case in (disabled, update_waits_for_the_turn, answers_and_pins, one_worker, daily_update,
                  failed_install, owner_choices, company_defaults, late_off, failed_config, kept_config,
                  restart_during_update, company_fallbacks, held_logins,
-                 held_until_reset, held_through_errors, refused_login, pushed_actions):
+                 local_limits, held_until_reset, held_through_errors, refused_login, pushed_actions):
         try:
             case()
         except Exception:
