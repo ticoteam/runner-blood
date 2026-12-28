@@ -67,7 +67,10 @@ def exercise(case, state):
         (base / "index.txt").write_text("keep this stage")
         git(base, "add", "index.txt")
         before = refs(peer)
-        local = refs(base)
+        # Admission creates a separate task worktree from main. Permit
+        # exactly that new ref while pinning every pre-existing branch.
+        local = dict(row.split() for row in refs(base).splitlines())
+        local[f"refs/heads/task/a1/{KEY}"] = local["refs/heads/main"]
         index = git(base, "ls-files", "--stage")
         head = (base / ".git/HEAD").read_bytes()
         settings = root / "runner.json"
@@ -77,7 +80,6 @@ def exercise(case, state):
         grants, starts = [], []
 
         def handle(path, data, key):
-            nonlocal local
             if path == "attempts/a1/start-place":
                 if data.get("waiting"):
                     return 200, {}
@@ -88,7 +90,7 @@ def exercise(case, state):
                 if case == "moved":
                     new = git(base, *USER, "commit-tree", "main^{tree}", "-p", main, "-m", "external")
                     git(base, "update-ref", "refs/heads/local", new, main)
-                    local = refs(base)
+                    local["refs/heads/local"] = new
                 return 200, dict(stop=case == "denied", reserved=case != "denied")
             if path == "attempts/a1/started":
                 starts.append(refs(peer))
@@ -120,7 +122,8 @@ def exercise(case, state):
         else:
             assert bindings() == previous
         assert starts == ([] if case == "denied" else [expected]), case
-        assert refs(peer) == expected and refs(base) == local
+        assert refs(peer) == expected
+        assert dict(row.split() for row in refs(base).splitlines()) == local
         assert git(base, "ls-files", "--stage") == index
         assert (base / "loose.txt").read_text() == "keep this draft"
         assert (base / "index.txt").read_text() == "keep this stage"
