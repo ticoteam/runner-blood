@@ -359,3 +359,17 @@ priv fn prepare_browser_exit(mut b: Bridge, port: u64, attempt: std.json.Value, 
     if !runner.services.accept_browser_grant(mut b.services, answer.body, target) { return false }
     !flag(probe, "exchange") || begin_channel(mut ch, port, answer.body, at)
 }
+
+// A claim-time grant is sufficient for an already tracked branch. A new
+// history push needs its own positive start-place reply after preparation.
+priv fn prepare_history(bridge: Bridge, mut t: Turn) needs { std.sys.Fs, std.sys.Process } {
+    let name = bridge.history_repository.clone()
+    if name.is_empty() || !t.history.state.is_empty() || t.uncertain_start ||
+        bridge.checkouts.lookup(t.id) != .Some(name.clone()) { return }
+    t.history = runner.worktrees.initial_history(name)
+    if t.history.state == "pending" {
+        if field(t.attempt, "start_reservation_seconds").is_null() {
+            t.history.state = "failed"
+        } else { t.reserved_until = 0 }
+    }
+}

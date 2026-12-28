@@ -165,7 +165,13 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
                 return false
             } else if (can_start || t.uncertain_start) && now >= t.start_at {
                 if !prepare_start(mut bridge, mut pressure, port, mut t, now) { return true }
+                prepare_history(bridge, mut t)
                 if !ensure_place(port, mut t, mut scratch) { return true }
+                if t.history.state == "pending" {
+                    t.history.state = runner.worktrees.publish_initial(bridge.history_repository, t.history)
+                    // Recheck stop, drain and lease after synchronous Git.
+                    return true
+                }
                 admit(db, port, mut pool, mut t, now, mut bridge.drain)?
                 return true
             } else { return false }
@@ -360,7 +366,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let _ = agy_scratch_sweep(".")
     let _ = retire_mail(config)
     let _ = try maintenance_tick(db, port, config, "drain")
-    let bridge = Bridge { port, handoff: flag(field(field(config, "synthetic"), "departed"), "handoff") }
+    let bridge = Bridge { port, handoff: flag(field(field(config, "synthetic"), "departed"), "handoff"),
+        history_repository: string(field(config, "synthetic"), "history_repository") }
     let screens = screen_host(config)
     defer abandon(mut screens.listing)
     defer bridge_shutdown(mut bridge)
@@ -692,6 +699,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 // the actual display release even if that hint ran first.
                 if flag(active[i].attempt, "fixture_turn_display") { beat_at = 0 }
                 bridge_finish(mut bridge, active[i].id, active[i].synced && active[i].outcome == "completed")
+                if !active[i].history.state.is_empty() && flag(field(config, "synthetic"), "observe_bridge") {
+                    bridge.last_publication = active[i].history.state.clone()
+                    let _ = try std.sys.Fs.write_durable("bridge.json", bridge_snapshot(bridge), .Stable)
+                }
                 let _ = active.try_remove(i)
                 // Synchronous publication time does not count as idle time.
                 idle_since = now_us()

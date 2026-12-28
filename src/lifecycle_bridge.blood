@@ -40,6 +40,8 @@ priv fn turn_checkout(attempt: std.json.Value) -> str {
 priv struct Bridge {
     port: u64 = 0
     handoff: bool = false
+    history_repository: str = ""
+    last_publication: str = ""
     reports: str = ""
     worktree_retry: Map<str, WorktreeRetry> = []
     owners: Map<str, str> = []
@@ -387,7 +389,8 @@ priv fn bridge_snapshot(b: Bridge) -> str {
     let services = runner.services.count(b.services)
     let screen = runner.services.screen_report(b.services)
     let backlog = b.backlog.len()
-    "{\"update\":\"$state\",\"launches\":$launches,\"closed\":$fenced,\"retired\":$retired,\"completed\":$completed,\"errors\":$errors,\"repositories\":$repositories,\"checkouts\":$checkouts,\"services\":$services,\"screen\":$screen,\"backlog\":$backlog}"
+    let publication = if b.last_publication.is_empty() { "" } else { ",\"publication\":${std.json.encode(b.last_publication)}" }
+    "{\"update\":\"$state\",\"launches\":$launches,\"closed\":$fenced,\"retired\":$retired,\"completed\":$completed,\"errors\":$errors,\"repositories\":$repositories,\"checkouts\":$checkouts,\"services\":$services,\"screen\":$screen,\"backlog\":$backlog$publication}"
 }
 
 priv fn bridge_update(mut b: Bridge, event: std.json.Value, now: u64)

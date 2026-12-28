@@ -10,6 +10,7 @@ import subprocess
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
+    "initial_history": "tests/initial_history.py",
     "task_pushes": "tests/task_pushes.py",
     "cleanup_overlap": "tests/cleanup_overlap.py",
     "agy_cold": "tests/agy_cold.py",
@@ -285,6 +286,10 @@ def inventory(args):
                 impl, step = "src/admission.blood", "lane_priority"
             if path == "src/sessions.rs" and line in (4262, 4284):
                 impl, step = "src/maintenance", "low_sessions"
+            if path == "src/gittests.rs" and line == 4233:
+                impl, step, gap = "src/worktrees/history.blood", "initial_history", (
+                    "Managed tracked, local, detached and unborn branches with a fixed local peer. "
+                    "Command-scoped upstream, simple branch names and serialized Git only")
             if path == "src/gittests.rs" and name == "a_turn_counts_only_its_own_tasks_pushes":
                 impl, step, gap = "src/worktrees/pushes.blood", "task_pushes", (
                     "Managed claim, listing, sibling push, external fetch, cutoff and lost completion. "
