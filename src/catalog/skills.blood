@@ -136,8 +136,85 @@ priv fn materialize(root: str, plan: Vec<SkillFile>) -> bool needs { std.sys.Fs 
     true
 }
 
+// Remove a staged entry without following a link that replaced it.
+priv fn discard_skills(path: str) -> bool needs { std.sys.Fs } {
+    let entry = std.sys.Fs.lstat(path) catch { _ => return true }
+    if entry.kind is .Dir { return (try std.sys.Fs.remove_tree(path)) is .Ok(_) }
+    (try std.sys.Fs.remove(path)) is .Ok(_)
+}
+
+// Only the stager's digest names and their temporary counterparts are eligible.
+priv fn skill_stage_name(name: str) -> bool {
+    let leaf = name.clone()
+    if name.starts_with(".") {
+        if name.len() < 23 || (!name.ends_with(".old") && !name.ends_with(".new")) { return false }
+        leaf = name[1..name.len()-4].clone()
+    }
+    if leaf.len() < 18 || leaf.byte(leaf.len()-17) != '-' || leaf.starts_with(".") { return false }
+    let split = leaf.len()-17
+    if !identifier(leaf[..split]) { return false }
+    for i in split+1..leaf.len() {
+        let c = leaf.byte(i)
+        if (c < 'a' || c > 'f') && (c < '0' || c > '9') { return false }
+    }
+    true
+}
+priv fn prune_skills(base: str, keep: str, now: i64) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(base) catch { _ => return }
+    for entry in entries {
+        if entry.name == keep || !skill_stage_name(entry.name) { continue }
+        let path = std.path.join(base, entry.name)
+        let found = std.sys.Fs.lstat(path) catch { _ => continue }
+        if entry.name.starts_with(".") || (now > 172_800_000_000_000 && found.modified.ns < now - 172_800_000_000_000) {
+            let _ = discard_skills(path)
+        }
+    }
+}
+
+// Keep an intact folder. Anything edited, linked or half written is replaced
+// by a complete copy under the same name, so a retained process sees one path.
+priv fn place_skills(base: str, leaf: str, plan: Vec<SkillFile>, now: i64) -> bool needs { std.sys.Fs } {
+    let folder = std.path.join(base, leaf)
+    if (try std.sys.Fs.lstat(folder)) is .Ok(found) {
+        if materialize(folder, plan) {
+            // Adding and removing an entry dates the folder for prune_skills.
+            if now - found.modified.ns > 3_600_000_000_000 {
+                let mark = std.path.join(folder, ".used")
+                let _ = try std.sys.Fs.write_durable(mark, "", .Stable)
+                let _ = discard_skills(mark)
+            }
+            return true
+        }
+    }
+    let fresh = std.path.join(base, ".$leaf.new")
+    let aside = std.path.join(base, ".$leaf.old")
+    if !discard_skills(fresh) || !discard_skills(aside) { return false }
+    if !materialize(fresh, plan) {
+        let _ = discard_skills(fresh)
+        return false
+    }
+    if (try std.sys.Fs.lstat(folder)) is .Ok(_) {
+        std.sys.Fs.rename(folder, aside) catch { _ => {
+            let _ = discard_skills(fresh)
+            return false
+        } }
+    }
+    std.sys.Fs.rename(fresh, folder) catch { _ => {
+        let _ = discard_skills(fresh)
+        return false
+    } }
+    let _ = discard_skills(aside)
+    true
+}
+
+// A process started in a checkout cannot use a path relative to the runner.
+priv fn skill_folder(folder: str, checkout: str) -> str needs { std.sys.Fs } {
+    if folder.is_empty() || checkout.is_empty() { return folder.clone() }
+    std.sys.Fs.resolve(folder) catch { _ => "" }
+}
+
 priv fn stage_skills(port: u64, aid: str, bot: str) -> str needs { Local, std.sys.Fs, std.sys.Clock } {
-    if !identifier(aid) || aid.starts_with(".") || !identifier(bot) || bot.starts_with(".") { return "" }
+    if !identifier(aid) || aid.starts_with(".") || bot.is_empty() { return "" }
     let limit = now_us() + 30000000
     let listing = request(port, "attempts/$aid/skills", "", "")
     if !success(listing) { return "" }
@@ -159,7 +236,12 @@ priv fn stage_skills(port: u64, aid: str, bot: str) -> str needs { Local, std.sy
     if bundles.is_empty() || !skill_dir("skill-sessions") { return "" }
     pairs.sort()
     let hash = digest_bytes(std.text.join(pairs, "\n"))
-    let folder = "skill-sessions/$bot-${hash[..16]}"
+    // A bot ID that is unsafe as a file name is named by its digest.
+    let safe = identifier(bot) && !bot.starts_with(".")
+    let named = digest_bytes(bot)
+    let owner = if safe { bot.clone() } else { named[..16].clone() }
+    let leaf = "$owner-${hash[..16]}"
+    let folder = "skill-sessions/$leaf"
     let plan: Vec<SkillFile> = [SkillFile { path: ".agents/skills.json", content: r#"{"entries": [{"path": ".claude/skills"}]}"# }]
     let staged: Vec<str> = []
     for b in bundles {
@@ -170,7 +252,9 @@ priv fn stage_skills(port: u64, aid: str, bot: str) -> str needs { Local, std.sy
             plan.push(SkillFile { path: ".claude/skills/$name/${f.path}", content: f.content.clone() })
         }
     }
-    if !materialize(folder, plan) || now_us() >= limit { return "" }
+    let now = std.time.wall_ns()
+    prune_skills("skill-sessions", leaf, now)
+    if !place_skills("skill-sessions", leaf, plan, now) || now_us() >= limit { return "" }
     let entries = std.text.join(staged, ",")
     let receipt = "{\"staged\":[$entries]}"
     let key = digest_bytes(receipt)
@@ -194,4 +278,35 @@ test "bundle paths and payloads fit the company skill contract" {
     assert parse_skill(json("[{\"path\":\"SKILL.md\",\"content\":\"$long\"}]")).is_empty()
     let valid = parse_skill(json(r#"[{"path":"notes/a","content":"x"},{"path":"SKILL.md","content":"✓"}]"#))
     assert skill_json(valid) == r#"[{"content":"✓","path":"SKILL.md"},{"content":"x","path":"notes/a"}]"#
+}
+
+test "a changed staged folder is replaced under its own name and old ones are pruned" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = std.path.join(dir.path(), "sessions")
+        assert skill_dir(base)
+        let plan: Vec<SkillFile> = [SkillFile { path: ".claude/skills/brief/SKILL.md", content: "inert" }]
+        assert place_skills(base, "ops-1111111111111111", plan, 0)
+        let file = "$base/ops-1111111111111111/.claude/skills/brief/SKILL.md"
+        let first = std.sys.Fs.lstat("$base/ops-1111111111111111")?
+        assert place_skills(base, "ops-1111111111111111", plan, 0)
+        let same = std.sys.Fs.lstat("$base/ops-1111111111111111")?
+        assert first.inode == same.inode
+        std.sys.Fs.write_durable(file, "edited", .Stable)?
+        std.sys.Fs.create_dir_mode("$base/.ops-1111111111111111.new", 448)?
+        assert place_skills(base, "ops-1111111111111111", plan, 0)
+        assert (std.sys.Fs.read_text(file)?) == "inert"
+        assert (std.sys.Fs.list(base)?).len() == 1
+        assert place_skills(base, "ops-2222222222222222", plan, 0)
+        std.sys.Fs.create_dir_mode("$base/.ops-3333333333333333.old", 448)?
+        prune_skills(base, "ops-2222222222222222", same.modified.ns)
+        assert (std.sys.Fs.list(base)?).len() == 2
+        prune_skills(base, "ops-2222222222222222", same.modified.ns + 200_000_000_000_000)
+        let left = std.sys.Fs.list(base)?
+        assert left.len() == 1 && left[0].name == "ops-2222222222222222"
+        assert skill_folder("skill-sessions/ops-2222222222222222", "") == "skill-sessions/ops-2222222222222222"
+        assert skill_folder("", "tasks/example").is_empty()
+        assert skill_folder(base, "tasks/example").starts_with("/")
+    }
 }

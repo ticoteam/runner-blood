@@ -5,6 +5,10 @@ priv const POLICY: str = r#""approvalPolicy":{"granular":{"mcp_elicitations":tru
 priv fn codex_start(mut s: Session, mut b: Batch) {
     if s.warm && s.confirmed && !s.session_id.is_empty() {
         s.thread_id = s.session_id.clone()
+        if skill_roots(s.told_skills, s.skills) is .Some(params) {
+            rpc(mut s, mut b, "skills/extraRoots/set", params)
+            return
+        }
         codex_send(mut s, mut b)
     } else {
         s.serial = 0
@@ -117,9 +121,16 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
     if stage == "initialize" {
         s.keeps_context = retains_instructions(field(result, "userAgent"))
         b.frames.push(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
-        if !s.skills.is_empty() {
-            let root = q("${s.skills}/.claude/skills")
-            rpc(mut s, mut b, "skills/extraRoots/set", "{\"extraRoots\":[$root]}")
+        s.told_skills = ""
+        if skill_roots(s.told_skills, s.skills) is .Some(params) {
+            rpc(mut s, mut b, "skills/extraRoots/set", params)
+            return
+        }
+    }
+    if stage == "skills/extraRoots/set" {
+        if err.is_null() { s.told_skills = s.skills.clone() }
+        if s.warm && s.confirmed && !s.session_id.is_empty() {
+            codex_send(mut s, mut b)
             return
         }
     }
