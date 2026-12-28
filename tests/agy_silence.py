@@ -36,8 +36,8 @@ def send(**body):
     print(json.dumps(dict(jsonrpc="2.0", **body)), flush=True)
 
 
-def update(kind, **fields):
-    send(method="session/update", params=dict(sessionId=sid, update=dict(sessionUpdate=kind, **fields)))
+def update(event, **fields):
+    send(method="session/update", params=dict(sessionId=sid, update=dict(sessionUpdate=event, **fields)))
 
 
 def say(text):
@@ -155,5 +155,13 @@ def exercise(case):
 
 
 if __name__ == "__main__":
+    failures = []
     for name in ("silent", "metadata", "failed", "child", "tool", "progress", "log"):
-        exercise(name)
+        try:
+            exercise(name)
+        except Exception as error:
+            import traceback
+            print("FAIL synthetic ACP inactivity", name, type(error).__name__,
+                  traceback.extract_tb(error.__traceback__)[-1].lineno, flush=True)
+            failures.append(name)
+    assert not failures, failures
