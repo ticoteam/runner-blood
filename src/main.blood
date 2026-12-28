@@ -28,7 +28,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, runner.storage.SQLite, std
         return if !report.is_empty() && output(report) { 0 } else { 1 }
     }
     if command == "--help" || command == "-h" {
-        return if output("tico-runner [--config runner.json] status|adopt|fv-trace|lifecycle\nDevelopment fixtures only. Enrollment and installation disabled.") { 0 } else { 1 }
+        return if output("tico-runner [--config runner.json] run|status|adopt|worktree|provider-replay|fv-trace|lifecycle\nDevelopment fixtures only. Enrollment and installation disabled.") { 0 } else { 1 }
     }
     let lock = if command == "run" || command == "worktree" { 1i32 } else { 0i32 }
     if Local.guard(lock) != 1 {
@@ -54,6 +54,9 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, runner.storage.SQLite, std
     let config = json(std.sys.Fs.read_text("runner.json") ?? "")
     let .Some(port) = hub_port(string(config, "url")) else { return 2 }
     if string(config, "token") != "synthetic" || !identifier(string(config, "runner_id")) { return 2 }
+    if command == "run" {
+        return run_loop(port, config) catch { e => { std.sys.Stdio.eprintln("$e"); 1 } }
+    }
     if command == "status" { return status(port) }
     if command == "adopt" { return adopt(port, config, args) }
     2

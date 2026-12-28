@@ -43,6 +43,11 @@ priv fn record_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: 
     for raw in events {
         let event = json(raw)
         let kind = string(event, "kind")
+        if kind == "turn_failed" {
+            t.outcome = "failed"
+            t.text = string(event, "error")
+            continue
+        }
         if kind == "turn_completed" {
             let status = string(event, "status")
             t.outcome = match status {
@@ -59,7 +64,7 @@ priv fn record_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: 
             continue
         }
         if kind == "message" && (flag(event, "final") || t.text.is_empty()) { t.text = string(event, "text") }
-        if kind == "delta" { t.deltas.push(string(event, "text")) }
+        if kind == "delta" && string(event, "delta_kind") != "thought" { t.deltas.push(string(event, "text")) }
         if kind == "error" { t.text = string(event, "error") }
         match kind {
             "delta" | "message" | "tokens" | "status" | "error" | "tool" | "diagnostic" | "goal" => {

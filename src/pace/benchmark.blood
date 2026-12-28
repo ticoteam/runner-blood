@@ -133,10 +133,14 @@ priv struct Summary {
     events: u64
     deltas: u64
     uploads: u64
+    first_count: u64
+    control_count: u64
+    input_count: u64
     uploads_per_turn: f64
     first_p50_us: u64
     first_p95_us: u64
     control_p95_us: u64
+    first_from_commit_p50_us: u64
     first_from_commit_p95_us: u64
     control_from_commit_p95_us: u64
     upload_p95_us: u64
@@ -229,10 +233,12 @@ pub fn benchmark(turns: u64, fixed: bool, mode: str) -> str needs { runner.stora
     if stats.first.len() != turns || stats.controls.len() != 10 * turns { fail runner.storage.Error.Invalid }
     let report = Summary {
         mode: mode.clone(), fixed, turns, events, deltas: turns * 2000, uploads: count,
+        first_count: stats.first.len(), control_count: stats.controls.len(), input_count: stats.polls.len(),
         uploads_per_turn: count.to_f64() / turns.to_f64(),
         first_p50_us: percentile(mut stats.first, 50),
         first_p95_us: percentile(mut stats.first, 95),
         control_p95_us: percentile(mut stats.controls, 95),
+        first_from_commit_p50_us: percentile(mut stats.written_first, 50),
         first_from_commit_p95_us: percentile(mut stats.written_first, 95),
         control_from_commit_p95_us: percentile(mut stats.written_controls, 95),
         upload_p95_us: percentile(mut stats.uploads, 95),

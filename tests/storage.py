@@ -21,6 +21,9 @@ def run():
                 phase TEXT NOT NULL,completion TEXT,ack INTEGER NOT NULL DEFAULT 0);
             CREATE INDEX attempts_unfinished ON attempts(1)
                 WHERE phase NOT IN ('synced','historical');
+            CREATE TABLE sessions(bot TEXT NOT NULL,conversation TEXT NOT NULL,
+                runtime TEXT NOT NULL,thread TEXT NOT NULL,PRIMARY KEY(bot,conversation,runtime));
+            INSERT INTO sessions VALUES('legacy','main','codex','old-thread');
             CREATE TABLE session_sizes(thread TEXT PRIMARY KEY,turns INTEGER NOT NULL,last_input INTEGER NOT NULL);
             INSERT INTO session_sizes VALUES('old-thread',90,24000);
             INSERT INTO attempts VALUES('keeper','{}','historical',NULL,0);
@@ -60,7 +63,10 @@ def run():
         assert invoke() == {"events": []}
         assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         assert db.execute("SELECT * FROM session_sizes").fetchall() == [("old-thread", 90, 24000)]
-        assert db.execute("SELECT * FROM sessions").fetchall() == [("sample", "main", "claude", "thread-a")]
+        assert db.execute("SELECT * FROM sessions ORDER BY bot").fetchall() == [
+            ("legacy", "main", "codex", "old-thread"),
+            ("sample", "main", "claude", "thread-a"),
+        ]
         assert db.execute("SELECT * FROM inputs").fetchall() == [("synthetic", "request", "accepted")]
         payload, phase, completion, ack = db.execute(
             "SELECT payload,phase,completion,ack FROM attempts WHERE id='synthetic'"
@@ -71,7 +77,11 @@ def run():
                                               text="Runner restarted during execution")
         assert db.execute("SELECT count(*) FROM attempts WHERE id LIKE 'old-%'").fetchone() == (227,)
         assert db.execute("SELECT phase FROM attempts WHERE id='keeper'").fetchone() == ("historical",)
-        assert db.execute("SELECT count(*) FROM sqlite_master WHERE type='table'").fetchone() == (14,)
+        assert {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} == {
+            "attempts", "attempt_stderr", "attempt_failed_tools", "events", "sessions",
+            "inputs", "session_epochs", "session_cursors", "session_repo_rules", "session_sizes",
+            "import_cursors", "imports", "left_out_reported", "close_transcript_pending",
+        }
         assert db.execute("PRAGMA index_xinfo(attempts_unfinished)").fetchone()[1] == -2
         db.close()
 

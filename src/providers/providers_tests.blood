@@ -1,0 +1,132 @@
+namespace runner.providers;
+
+test "Codex resumed process confirms the provider thread before reuse" {
+    let s = Session { harness: "codex", thread_id: "local", session_id: "before", turn_id: "local-turn" }
+    assert start(mut s, "task").frames.len() == 1
+    let config = receive(mut s, r#"{"id":1,"result":{}}"#)
+    assert config.frames.len() == 2 && config.frames[1].contains("thread/resume")
+    let wrong = receive(mut s, r#"{"id":2,"result":{"thread":{"id":"other"}}}"#)
+    assert wrong.frames.is_empty() && wrong.events[0].contains("turn_failed")
+    assert !s.active && !s.confirmed && s.session_id == "before"
+    let _ = start(mut s, "task")
+    let _ = receive(mut s, r#"{"id":1,"result":{}}"#)
+    let response = receive(mut s, r#"{"id":2,"result":{"thread":{"id":"before"}}}"#)
+    assert response.frames.len() == 1 && response.frames[0].contains("turn/start")
+    let _ = receive(mut s, r#"{"id":3,"result":{"turn":{"id":"accepted"}}}"#)
+    let begin = receive(mut s, r#"{"method":"turn/started","params":{"threadId":"before","turn":{"id":"accepted"}}}"#)
+    assert begin.events.len() == 2 && s.confirmed
+    let _ = receive(mut s, r#"{"method":"turn/completed","params":{"threadId":"before","turn":{"id":"accepted","status":"completed"}}}"#)
+    s.warm = true
+    let again = start(mut s, "new")
+    assert again.frames.len() == 1 && again.frames[0].contains("turn/start")
+}
+
+test "Codex retry budget survives retry notices and child activity" {
+    let s = Session { harness: "codex", thread_id: "root", turn_id: "turn", active: true, now_ms: 10 }
+    let warning = r#"{"method":"error","params":{"threadId":"root","turnId":"turn","willRetry":true,"error":{"message":"retry"}}}"#
+    let _ = receive(mut s, warning)
+    let _ = tick(mut s, 550000)
+    let _ = receive(mut s, warning)
+    let child = receive(mut s, r#"{"method":"item/started","params":{"threadId":"root","turnId":"turn","item":{"type":"subAgentActivity","agentThreadId":"child","kind":"started"}}}"#)
+    assert s.retry_after == 600010 && child.events[0].contains("agent:child")
+    let called = receive(mut s, r#"{"method":"item/started","params":{"threadId":"child","turnId":"other","item":{"id":"c","type":"commandExecution","command":"cat file"}}}"#)
+    assert called.events[0].contains(r#""parent_id":"child""#)
+    assert s.retry_after == 600010
+    let _ = receive(mut s, r#"{"method":"item/agentMessage/delta","params":{"threadId":"root","turnId":"turn","delta":"ok"}}"#)
+    assert tick(mut s, 600011).frames.is_empty() && s.active
+}
+
+test "token snapshots count only positive increments" {
+    let s = Session { harness: "codex", active: true }
+    let line = r#"{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":{"inputTokens":20,"outputTokens":5,"totalTokens":25},"last":{"inputTokens":3,"outputTokens":1,"totalTokens":4}}}}"#
+    let first_batch = receive(mut s, line)
+    let second_batch = receive(mut s, line)
+    let first_event = std.json.Value.parse(first_batch.events[0])?
+    let second_event = std.json.Value.parse(second_batch.events[0])?
+    assert count(value(first_event, "usage"), "input") == 3
+    assert count(value(second_event, "usage"), "input") == 0
+    assert count(second_event, "total") == 25 && s.context_tokens == 4
+}
+
+test "Claude background shell ends only on its own task notification" {
+    let s = Session { harness: "claude-code", thread_id: "T", turn_id: "U" }
+    let _ = start(mut s, "question")
+    let _ = receive(mut s, r#"{"type":"system","subtype":"init","session_id":"S"}"#)
+    let launch = receive(mut s, r#"{"type":"assistant","message":{"id":"a","content":[{"type":"tool_use","name":"Bash","id":"c","input":{"command":"sleep 1","run_in_background":true}}]}}"#)
+    assert launch.events.len() == 1 && launch.events[0].contains("background")
+    let result = receive(mut s, r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c"}]}}"#)
+    assert result.events.is_empty()
+    let suspended = receive(mut s, r#"{"type":"result","result":"running","is_error":false}"#)
+    assert s.active && suspended.events.is_empty()
+    let finished = receive(mut s, r#"{"type":"system","subtype":"task_notification","tool_use_id":"c","status":"completed"}"#)
+    assert finished.events.len() == 1 && finished.events[0].contains("completed")
+    let terminal = receive(mut s, r#"{"type":"result","result":"done","stop_reason":"end_turn"}"#)
+    assert terminal.events.len() == 3 && terminal.close && s.session_id == "S"
+    assert arguments(s).contains("--resume")
+}
+
+test "Claude stream counts retries once and links message delta to stream" {
+    let s = Session { harness: "claude", active: true }
+    let line = r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m","usage":{"input_tokens":3,"cache_creation_input_tokens":7,"cache_read_input_tokens":14,"output_tokens":1}}}}"#
+    let _ = receive(mut s, line)
+    let _ = receive(mut s, line)
+    let _ = receive(mut s, r#"{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":5}}}"#)
+    let _ = interrupt(mut s)
+    let final_batch = exited(mut s, -15, "")
+    assert final_batch.events[0].contains("[[10,14,5,1]]")
+    assert final_batch.events[1].contains("interrupted")
+    assert !s.active
+}
+
+test "Claude usage windows report unknown utilization as null" {
+    let s = Session { harness: "claude", active: true }
+    let line = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour","resetsAt":1760000000,"unifiedWindows":{"five_hour":{"utilization":0.34},"seven_day":{"utilization":1.1}}}}"#
+    let batch = receive(mut s, line)
+    assert batch.events.len() == 2 && batch.events[0].contains("2025-10-09T08:53:20+00:00")
+    assert batch.events[1].contains(r#""used_percent":null"#)
+    assert receive(mut s, line).events.is_empty()
+}
+
+test "Pi clears queued steering before abort and escalates only after grace" {
+    let s = Session { harness: "pi" }
+    let _ = start(mut s, "question")
+    let stop = interrupt(mut s)
+    assert stop.frames[0].contains("clear_queue")
+    assert tick(mut s, 1999).frames.is_empty()
+    assert tick(mut s, 2000).frames[0].contains("abort")
+    let late = tick(mut s, 12000)
+    assert late.terminate && late.events[0].contains("interrupted")
+    assert exited(mut s, -15, "").events.is_empty()
+}
+
+test "Pi runs unread steer in the same turn after settlement" {
+    let s = Session { harness: "pi" }
+    let _ = start(mut s, "question")
+    let _ = receive(mut s, r#"{"type":"response","id":"1","success":true}"#)
+    let _ = receive(mut s, r#"{"type":"queue_update","steering":["first"],"followUp":["last"]}"#)
+    let more = receive(mut s, r#"{"type":"agent_settled","aborted":false}"#)
+    assert more.frames.len() == 2 && more.frames[0].contains("clear_queue")
+    assert more.frames[1].contains(r"first\n\nlast") && s.active
+}
+
+test "ACP rejects durable permission and cancels questions without choosing an answer" {
+    let s = Session { harness: "antigravity", session_id: "saved", warm: true }
+    let _ = start(mut s, "question")
+    let deny = receive(mut s, r#"{"method":"session/request_permission","id":2,"params":{"sessionId":"saved","options":[{"optionId":"always","kind":"allow_always"}]}}"#)
+    assert deny.frames[0].contains("cancelled")
+    let ask = receive(mut s, r#"{"method":"session/request_permission","id":3,"params":{"sessionId":"saved","toolCall":{"toolCallId":"interaction_1","title":"Which?"},"options":[{"optionId":"a","kind":"allow_once","name":"A"}]}}"#)
+    assert ask.frames[0].contains("cancelled") && ask.events[0].contains("Which?")
+    let stop = interrupt(mut s)
+    assert stop.frames[0].contains("session/cancel")
+}
+
+test "ACP concurrent steers wait for all prompt replies" {
+    let s = Session { harness: "antigravity", session_id: "saved", warm: true, can_steer: true }
+    let _ = start(mut s, "one")
+    let next = steer(mut s, "two")
+    assert next.frames[0].contains("two")
+    let _ = receive(mut s, r#"{"id":2,"result":{"stopReason":"end_turn","usage":{"inputTokens":7}}}"#)
+    assert s.active
+    let final_batch = receive(mut s, r#"{"id":1,"result":{"stopReason":"end_turn","usage":{"inputTokens":8}}}"#)
+    assert !s.active && final_batch.events[0].contains(r#""input":15"#)
+}

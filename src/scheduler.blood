@@ -1,0 +1,193 @@
+namespace runner
+
+priv fn renew_lease(port: u64, mut t: Turn, now: u64) needs { Local } {
+    let action = runner.lifecycle.tick(mut t.lease, now)
+    if action != "renew" { return }
+    let answer = request(port, "attempts/${t.id}/renew", "{}", "")
+    let result = if retryable(answer) { "retry" }
+        else if !success(answer) { "lost" }
+        else if flag(answer.body, "stop") { "stop" } else { "ok" }
+    let duration = std.num.min<u64>(number(answer.body, "lease_seconds", 60), 86400)
+    runner.lifecycle.renew(mut t.lease, now, duration * 1000, result, string(answer.body, "stop_reason"))
+}
+
+priv fn inputs(db: runner.storage.Db, port: u64, mut t: Turn)
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let id = t.id.clone()
+    let answer = request(port, "attempts/$id/inputs", "{}", "")
+    if !success(answer) { return }
+    if flag(answer.body, "stop") { runner.lifecycle.interrupt(mut t.lease, "Stopped"); return }
+    for message in rows(field(answer.body, "messages")) {
+        let mid = string(message, "id")
+        if !identifier(mid) { continue }
+        let phase = db.input_phase(id, mid, .None)? ?? ""
+        if phase == "acked" { continue }
+        if phase != "accepted" {
+            let batch = runner.providers.steer(mut t.provider, string(message, "body"))
+            if !batch.accepted { continue }
+            apply_batch(db, mut t, batch)?
+            if !t.outcome.is_empty() { break }
+            let _ = db.input_phase(id, mid, .Some("accepted"))?
+        }
+        let ack = request(port, "attempts/$id/inputs/$mid/ack", "{}", "input-ack:$id:$mid")
+        if success(ack) { let _ = db.input_phase(id, mid, .Some("acked"))? }
+    }
+}
+
+priv fn advance(db: runner.storage.Db, port: u64, mut t: Turn, mut load: runner.pace.Load, mut scratch: std.bytes.Bytes) -> bool
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let at = now_us()
+    let now = at / 1000
+    let worked = false
+    if t.outcome.is_empty() {
+        renew_lease(port, mut t, now)
+        if t.lease.lost {
+            close_child(mut t)
+            db.phase(t.id, "historical")?
+            t.done = true
+            return true
+        }
+        if t.lease.stopped && t.interrupt_ms == 0 {
+            t.interrupt_ms = now
+            let stop = runner.providers.interrupt(mut t.provider)
+            apply_batch(db, mut t, stop)?
+        }
+        if t.interrupt_ms != 0 && now >= t.interrupt_ms + 10000 { t.outcome = "interrupted" }
+        if !t.lease.stopped && now >= t.poll_ms {
+            t.poll_ms = now + 1000
+            inputs(db, port, mut t)?
+        }
+        let timer = runner.providers.tick(mut t.provider, now)
+        apply_batch(db, mut t, timer)?
+        if t.queue.pending.len() < 1000 { worked = pump(db, mut t, mut scratch)? }
+    }
+    if !t.outcome.is_empty() && t.completion.is_empty() {
+        close_child(mut t)
+        if t.lease.stopped { t.outcome = "interrupted" }
+        if t.provider.confirmed && !t.provider.session_id.is_empty() {
+            db.save_session(t.bot, t.conversation, t.provider.harness, t.provider.session_id)?
+        }
+        let text = std.json.encode(empty_or(t.text, t.deltas))
+        let input_count = t.provider.state.usage.input
+        let output_count = t.provider.state.usage.output
+        let body = "{\"outcome\":\"${t.outcome}\",\"text\":$text,\"tokens_in\":$input_count,\"tokens_out\":$output_count}"
+        t.completion = db.finish(t.id, body)?
+        worked = true
+    }
+    if t.queue.due(load, at) || (!t.completion.is_empty() && !t.queue.pending.is_empty() && at >= t.queue.retry_at) {
+        if t.batch_end == 0 { t.batch_end = db.snapshot(t.id)? }
+        let start = now_us()
+        let ack = send_prefix(db, port, t.id, t.batch_end)?
+        let sent = now_us()
+        if ack < 0 {
+            close_child(mut t)
+            db.phase(t.id, "historical")?
+            t.done = true
+            return true
+        }
+        if ack == 0 {
+            t.queue.failed(sent)
+        } else {
+            load.observe(sent - start)
+            t.queue.sent(ack, sent)
+            t.batch_end = 0
+        }
+        worked = true
+    }
+    if !t.completion.is_empty() && t.queue.pending.is_empty() && at >= t.retry {
+        t.done = deliver(db, port, t.id, t.completion)?
+        t.retry = at + 1000000
+        worked = true
+    }
+    worked
+}
+
+priv fn clean(mut active: Vec<Turn>) needs { Local } {
+    for t in mut active { close_child(mut t) }
+}
+
+priv fn run_loop(port: u64, config: std.json.Value) -> u8
+    needs { Local, std.sys.Clock, runner.storage.SQLite } fails { runner.storage.Error } {
+    let db = runner.storage.open("runner.sqlite")?
+    defer runner.storage.Db.close(move db)
+    while !recover(db, port)? {
+        if Local.stopping() != 0 { return 1 }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+    let active: Vec<Turn> = []
+    defer clean(mut active)
+    let load = runner.pace.Load {}
+    let scratch = std.bytes.Bytes.zeroed(65536)
+    let capacity = std.num.max<u64>(number(config, "turns_at_once", 1), 1)
+    let limit = capacity
+    let claim_at: u64 = 0
+    let beat_at: u64 = 0
+    let stop_at: u64 = 0
+    let key = ""
+    let body = ""
+    let idle_since = now_us()
+    let idle_ms = std.num.min<u64>(number(config, "idle_exit_ms", 0), 86400000)
+    let mutating = true
+    loop {
+        let at = now_us()
+        if Local.stopping() != 0 && stop_at == 0 { stop_at = at + 30000000 }
+        if !active.is_empty() { idle_since = at }
+        if idle_ms > 0 && at >= idle_since + idle_ms * 1000 && active.is_empty() { return 0 }
+        if stop_at != 0 && active.is_empty() { return 0 }
+        if stop_at != 0 && at >= stop_at {
+            for t in mut active { runner.lifecycle.interrupt(mut t.lease, "Runner stopping") }
+            if at >= stop_at + 12000000 { return 1 }
+        }
+        if at >= beat_at && stop_at == 0 {
+            let assignments = get(port, "runners/assignments")
+            if success(assignments) {
+                let beat = "{\"version\":\"0.5.4\",\"platform\":\"linux\",\"capacity\":$capacity}"
+                let reply = request(port, "runners/heartbeat", beat, "")
+                if success(reply) {
+                    limit = std.num.min<u64>(capacity, number(reply.body, "turns_at_once", capacity))
+                    if flag(reply.body, "restart") || flag(field(reply.body, "burst_lease"), "draining") {
+                        stop_at = at + 30000000
+                    }
+                    mutating = false
+                }
+            }
+            beat_at = at + (if mutating { 1000000 } else { 10000000 })
+        }
+        let worked = false
+        if stop_at == 0 && !mutating && active.len() < limit && at >= claim_at {
+            if key.is_empty() {
+                let bots: Vec<str> = []
+                for t in active { bots.push(t.bot.clone()) }
+                body = "{\"busy_bots\":${std.json.encode(bots)},\"next_run\":true}"
+                key = "claim:$at"
+            }
+            let reply = request(port, "jobs/claim", body, key)
+            if !retryable(reply) { key = "" }
+            let attempt = field(reply.body, "attempt")
+            claim_at = at + 250000
+            if success(reply) && attempt.is_object() {
+                let id = string(attempt, "id")
+                let duplicate = false
+                for t in active { if t.id == id { duplicate = true } }
+                if !duplicate {
+                    active.push(launch(db, port, attempt)?)
+                    claim_at = 0
+                    worked = true
+                }
+            }
+        }
+        load.turns = active.len()
+        let i: u64 = 0
+        while i < active.len() {
+            if advance(db, port, mut active[i], mut load, mut scratch)? { worked = true }
+            if active[i].done {
+                let _ = active.try_remove(i)
+                claim_at = 0
+            } else { i += 1 }
+        }
+        if !worked {
+            let delay: u64 = if active.is_empty() { 25 } else { 2 }
+            std.sys.Clock.sleep(std.time.millis(delay))
+        }
+    }
+}
