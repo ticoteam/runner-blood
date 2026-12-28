@@ -13,7 +13,7 @@ priv struct BrowserEndpoint {
     deadline: u64 = 0
 }
 
-priv fn browser_error(mut ch: Channel, status: u64) needs { Local } {
+priv fn endpoint_error(mut ch: Channel, status: u64) needs { Local } {
     abandon(mut ch.transfer)
     let words = match status {
         400 => "Bad request",
@@ -175,13 +175,13 @@ priv fn drive_endpoint(mut ch: Channel, mut bridge: Bridge, port: u64, bot: str,
     }
     if now >= ch.endpoint.deadline {
         ch.endpoint.deadline = now + 1000
-        browser_error(mut ch, 502)
+        endpoint_error(mut ch, 502)
         return
     }
     if ch.stage == "head" {
         let status = child_request(mut ch.endpoint, child)
         if status == 0 { return }
-        if status != 200 { browser_error(mut ch, status); return }
+        if status != 200 { endpoint_error(mut ch, status); return }
         ch.endpoint.deadline = now + 25000
         ch.stage = "grant"
     }
@@ -194,11 +194,11 @@ priv fn drive_endpoint(mut ch: Channel, mut bridge: Bridge, port: u64, bot: str,
             if failure_field(answer, "code") == "browser_exit_none" {
                 runner.services.retire_route(mut bridge.services, bot, ch.endpoint.generation)
             }
-            browser_error(mut ch, 502)
+            endpoint_error(mut ch, 502)
             return
         }
-        if !begin_channel(mut ch, port, answer.body, now) { browser_error(mut ch, 502) }
+        if !begin_channel(mut ch, port, answer.body, now) { endpoint_error(mut ch, 502) }
         return
     }
-    if channel_step(mut ch, now) < 0 { browser_error(mut ch, 502) }
+    if channel_step(mut ch, now) < 0 { endpoint_error(mut ch, 502) }
 }
