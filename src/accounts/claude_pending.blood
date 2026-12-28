@@ -2,9 +2,11 @@ namespace runner
 
 // One line binds a launched refresh to its scratch folder. The folder never
 // supplies a login. Its only meaningful entry is an empty file, "rotated",
-// which the fake peer creates once both synthetic values have changed.
+// which the fake peer creates once its synthetic login has rotated: both
+// values for Claude, either one for Codex. The name keeps providers apart.
 priv fn claude_working(job: ClaudeJob) -> str {
-    ".claude-pending/${job.plan}.${job.id}.${job.revision}.working"
+    let suffix = if job.codex { ".codex" } else { "" }
+    ".claude-pending/${job.plan}.${job.id}.${job.revision}.working$suffix"
 }
 
 priv fn claude_binding(line: str) -> PageScratch {
@@ -74,17 +76,19 @@ priv fn claude_resume(mut host: ClaudeLogins, now: u64) -> bool needs { std.sys.
     let entries = std.sys.Fs.list(".claude-pending") catch { _ => return false }
     for entry in entries {
         let fields = entry.name.split(".")
-        if fields.len() != 4 || fields[3] != "working" || !claude_label(fields[0]) || !claude_label(fields[1]) { continue }
+        let codex = fields.len() == 5 && fields[4] == "codex"
+        if (!codex && fields.len() != 4) || fields[3] != "working" ||
+            !claude_label(fields[0]) || !claude_label(fields[1]) { continue }
         let revision = std.num.parse_u64(fields[2]) ?? 0
         if revision == 0 || "$revision" != fields[2] { continue }
-        let job = ClaudeJob { plan: fields[0].clone(), id: fields[1].clone(), revision }
+        let job = ClaudeJob { plan: fields[0].clone(), id: fields[1].clone(), revision, codex }
         let home = claude_bound(job)
         if home.identity.is_empty() { continue }
         let state = claude_scratch(home)
         if host.done.contains(job.id) {
             let same = false
             for kept in host.jobs {
-                if kept.id == job.id && kept.plan == job.plan && kept.revision == revision && !kept.codex { same = true }
+                if kept.id == job.id && kept.plan == job.plan && kept.revision == revision && kept.codex == codex { same = true }
             }
             if !same { continue }
         } else {
@@ -99,6 +103,13 @@ priv fn claude_resume(mut host: ClaudeLogins, now: u64) -> bool needs { std.sys.
         claude_settle(job, home)
     }
     true
+}
+
+test "Codex and Claude working lines have separate names" {
+    let job = ClaudeJob { plan: "plan", id: "lease", revision: 3 }
+    assert claude_working(job) == ".claude-pending/plan.lease.3.working"
+    job.codex = true
+    assert claude_working(job) == ".claude-pending/plan.lease.3.working.codex"
 }
 
 test "Claude working line names one scratch folder and its numeric identity" {

@@ -114,7 +114,7 @@ def exchange(child, message):
     return json.loads(line)
 
 
-def drive_peer(child, spec, stream, expected, fallback, stats, *, strict_controls=False, clock=False):
+def drive_peer(child, spec, stream, expected, fallback, stats, *, strict_controls=False, clock=False, quiet=False):
     host = spec["harness"]
     queue = deque()
     aliases = {}
@@ -150,6 +150,12 @@ def drive_peer(child, spec, stream, expected, fallback, stats, *, strict_control
 
     for row in stream:
         kind = row["dir"]
+        # In the quiet-period schedule, the fake CLI can finish a burst of
+        # queued output before the driver stops the host. No input is sent
+        # to the host describing the barrier, the kind or the expected reply.
+        if quiet and kind != "in" and not active and not stopped and turns == len(spec["turns"]):
+            step({"dir": "stop"})
+            stopped = True
         if kind == "spawn":
             if queue or active:
                 return False
@@ -215,7 +221,7 @@ def drive_peer(child, spec, stream, expected, fallback, stats, *, strict_control
         # Like the reference driver, stop the host after the final turn. Do
         # not send the recorded control kind or time to the host. Late provider
         # events can still arrive while the process drains.
-        if not active and not stopped and turns == len(spec["turns"]) and kind != "exit":
+        if not quiet and not active and not stopped and turns == len(spec["turns"]) and kind != "exit":
             step({"dir": "stop"})
             stopped = True
     if queue or active or turns != len(spec["turns"]):
@@ -242,7 +248,7 @@ def drive_peer(child, spec, stream, expected, fallback, stats, *, strict_control
                 (strict_controls and stats["pipe_control_diff"]))
 
 
-def compare_pipe(binary, spec, stream, expected, fallback, stats, *, strict_controls=False, clock=False):
+def compare_pipe(binary, spec, stream, expected, fallback, stats, *, strict_controls=False, clock=False, quiet=False):
     stats.update(pipe_steps=0, pipe_reads=0, pipe_echoes=0, pipe_controls=0,
                  pipe_blocked_reads=0, pipe_frame_diff=0)
     if clock:
@@ -255,7 +261,7 @@ def compare_pipe(binary, spec, stream, expected, fallback, stats, *, strict_cont
         timer.start()
         try:
             return drive_peer(child, spec, stream, expected, fallback, stats,
-                              strict_controls=strict_controls, clock=clock)
+                              strict_controls=strict_controls, clock=clock, quiet=quiet)
         finally:
             timer.cancel()
             timer.join()
@@ -360,7 +366,18 @@ def compare(binary, reference, host, name, stats):
         timed["pipe_errors"] = 1
     stats.update({key.replace("pipe_", "clock_", 1): count for key, count in timed.items()})
     stats["clock_failures"] = int(not exact)
-    return peer and exact and not any(contract.values()) and not any(causal.values())
+    # Retain the immediate-stop result. Early controls are possible while
+    # CLI output is buffered, but reversed, extra, missing and late controls
+    # are not. Separately require exact positions with queued output drained.
+    drained = {}
+    drain_ok = compare_pipe(binary, spec, stream, expected, bool(echoes - uuids), drained,
+                            strict_controls=True, clock=True, quiet=True)
+    stats["quiet_control_diff"] = drained.get("pipe_control_diff", -1)
+    stats["quiet_failures"] = int(not drain_ok)
+    ordered = all(timed.get("pipe_" + field) == 0 for field in (
+        "control_order_diff", "control_late", "control_missing", "control_extra",
+        "event_diff", "echo_diff", "frame_diff", "blocked_reads"))
+    return peer and ordered and drain_ok and not any(contract.values()) and not any(causal.values())
 
 
 def main():

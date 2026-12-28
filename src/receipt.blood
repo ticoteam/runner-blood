@@ -1,7 +1,9 @@
 namespace runner
 
 // Development followers discover accepted fields only from the local hub.
-// A transient discovery failure retains the previous successful response.
+// Only a successful reply replaces the accepted fields. A missing route
+// withdraws the desired release, which this follower does not track, and
+// says nothing about the fields an earlier reply offered.
 priv struct Reporting {
     enabled: bool = false
     features: std.json.Value = .Null
@@ -10,16 +12,45 @@ priv struct Reporting {
     next: u64 = 0
 }
 
+// A fixture can shorten the poll. The default stays one minute.
+priv fn follow_us(synthetic: std.json.Value) -> u64 {
+    std.num.clamp<u64>(number(synthetic, "follow_ms", 60000), 25, 60000) * 1000
+}
+
+priv fn accept_features(mut r: Reporting, reply: Reply) {
+    if success(reply) { r.features = field(reply.body, "features") }
+}
+
 priv fn discover(mut r: Reporting, port: u64, config: std.json.Value, at: u64) needs { Local } {
     let synthetic = field(config, "synthetic")
     if !flag(synthetic, "follow") || at < r.next { return }
-    r.next = at + 60000000
+    r.next = at + follow_us(synthetic)
     let kind = if Local.darwin() == 1 { "mac" } else { "linux" }
-    let reply = get(port, "runners/desired?kind=$kind")
-    if success(reply) { r.features = field(reply.body, "features") }
-    else if reply.status == 404 || reply.status == 405 { r.features = .Null }
+    accept_features(mut r, get(port, "runners/desired?kind=$kind"))
     // Synthetic observations only. The runner never scans the host's processes.
     r.sample = field(synthetic, "load_sample")
+}
+
+test "only a successful discovery replaces the accepted fields" {
+    let r = Reporting {}
+    for status in [404u64, 405, 503, 0] {
+        accept_features(mut r, Reply { status })
+        assert !flag(r.features, "limit_resets_at")
+    }
+    accept_features(mut r, Reply { status: 200, body: json(r#"{"features":{"limit_resets_at":true}}"#) })
+    for status in [404u64, 405, 503, 0] {
+        accept_features(mut r, Reply { status, body: json("{}") })
+        assert flag(r.features, "limit_resets_at")
+    }
+    accept_features(mut r, Reply { status: 200, body: json(r#"{"version":"0.5.4"}"#) })
+    assert !flag(r.features, "limit_resets_at")
+}
+
+test "the discovery interval defaults to one minute" {
+    assert follow_us(.Null) == 60000000 && follow_us(json(r#"{"follow":true}"#)) == 60000000
+    assert follow_us(json(r#"{"follow_ms":100}"#)) == 100000
+    assert follow_us(json(r#"{"follow_ms":0}"#)) == 25000
+    assert follow_us(json(r#"{"follow_ms":900000}"#)) == 60000000
 }
 
 priv fn reading_percent(sample: std.json.Value, key: str, maximum: f64) -> std.json.Value {

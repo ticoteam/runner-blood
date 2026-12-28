@@ -1,10 +1,15 @@
 """Synthetic plan probes, distinct from any active Codex turn."""
 from datetime import datetime, timezone
 import json
+import os
+import signal
+import subprocess
 import sys
+import threading
+import time
 
 sys.dont_write_bytecode = True
-from integration import fixture, run  # noqa: E402
+from integration import RUNNER, fixture, run  # noqa: E402
 
 
 CLI = r'''#!/usr/bin/python3
@@ -12,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 
 root = Path(__file__).resolve().parent
 here = Path.cwd()
@@ -21,7 +27,7 @@ assert os.environ["CODEX_HOME"] == os.environ["HOME"] == "."
 assert "TICO_FIXTURE_HOME" not in os.environ and not list(here.iterdir())
 assert os.environ["CODEX_INTERNAL_ORIGINATOR_OVERRIDE"] == "tico-keeper"
 case = os.environ["TICO_SYNTHETIC_CASE"]
-refresh = case in ("access", "refresh", "wrong", "spent", "partial", "unchanged")
+refresh = case in ("access", "refresh", "wrong", "spent", "partial", "unchanged", "proved", "unproved")
 store = "file" if refresh else "ephemeral"
 assert sys.argv[1:] == [
     "codex", "app-server", "--listen", "stdio://", "-c", f'cli_auth_credentials_store="{store}"',
@@ -55,12 +61,23 @@ answer(1)
 receive(0, "initialized")
 if refresh:
     receive(3, "account/read", refreshToken=True)
+    working = root / ".claude-pending" / f"plan.{case}.3.working.codex"
+    assert not working.is_symlink() and working.stat().st_nlink == 1 and working.stat().st_mode & 0o777 == 0o600
+    folder, _, inode = working.read_text().split(":")
+    assert folder == here.name and int(inode) == here.stat().st_ino
 else:
     receive(2, "account/login/start", type="chatgptAuthTokens", fixture=True)
     answer(2, type="chatgptAuthTokens")
     receive(3, "account/rateLimits/read")
 with (root / "probes").open("a") as record:
     print(case, file=record)
+if case in ("proved", "unproved"):
+    # Rotated or not, the answer never arrives.
+    if case == "proved":
+        os.close(os.open("rotated", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    (root / "launched").touch()
+    time.sleep(6)
+    sys.exit(0)
 if refresh:
     answer(3, account=None if case == "spent" else {}, account_matches=case != "wrong",
            access_changed=case in ("access", "wrong", "partial"), refresh_changed=case == "refresh",
@@ -152,14 +169,18 @@ def weekly_report(case):
     return row
 
 
+def configure(hub, modes):
+    (hub.root / "fake-provider").write_text(CLI)
+    config = hub.root / "runner.json"
+    opts = dict(turn_homes=True, claude_login=dict(codex=modes))
+    config.write_text(json.dumps(dict(json.loads(config.read_text()), synthetic=dict(account_offers=opts))))
+
+
 def batch(refreshes, usage):
     with fixture() as hub:
-        (hub.root / "fake-provider").write_text(CLI)
         modes = dict(refreshes={k: dict(enabled=True, refreshable=k != "absent") for k in refreshes},
                      usage={k: dict(enabled=True, now=1795860000, spawned_ms=1795860000250) for k in usage})
-        config = hub.root / "runner.json"
-        opts = dict(turn_homes=True, claude_login=dict(codex=modes))
-        config.write_text(json.dumps(dict(json.loads(config.read_text()), synthetic=dict(account_offers=opts))))
+        configure(hub, modes)
         jobs = dict(refreshes=[dict(subscription="plan", lease=k, revision=3, provider="codex") for k in refreshes],
                     usage=[dict(subscription="plan", id=k, provider="codex", models=k != "plain",
                                 display_names=k in ("named", "display")) for k in usage])
@@ -205,9 +226,176 @@ def batch(refreshes, usage):
         assert not list(hub.root.glob(".page-*")) and not list((hub.root / ".claude-pending").iterdir())
 
 
+def leased(name):
+    return dict(subscription="plan", lease=name, revision=3, provider="codex")
+
+
+def private_result(root, name):
+    record = root / ".claude-pending" / name
+    assert record.is_file() and not record.is_symlink() and record.stat().st_nlink == 1
+    assert record.stat().st_mode & 0o777 == 0o600 and record.read_bytes() == b"1"
+    return record
+
+
+def probe_names(hub):
+    return (hub.root / "probes").read_text().splitlines()
+
+
+def restart():
+    """Kill the runner with a durable result unacknowledged, then replay it once."""
+    with fixture() as hub:
+        configure(hub, dict(refreshes=dict(access=dict(enabled=True, refreshable=True))))
+        normal = hub.handle
+        delivered, stopped = threading.Event(), threading.Event()
+        calls = []
+
+        def handle(path, data, key):
+            if path == "runner-claude-logins":
+                calls.append("ask")
+                return 200, dict(refreshes=[leased("access")])
+            if path == "runner-claude-logins/plan/refreshed":
+                assert key and data == dict(lease="access", revision=3, state="succeeded", value="fixture")
+                calls.append("sent")
+                private_result(hub.root, "plan.access.3.succeeded.codex")
+                if not stopped.is_set():
+                    delivered.set()
+                    return 503, {}
+                return 200, dict(stored=True, revision=4)
+            return normal(path, data, key)
+
+        hub.handle = handle
+        with subprocess.Popen([RUNNER, "run"], **hub.options) as child:
+            try:
+                assert delivered.wait(6)
+                child.send_signal(signal.SIGKILL)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                child.wait()
+        assert calls[0] == "ask" and set(calls[1:]) == {"sent"}
+        marker = private_result(hub.root, "plan.access.3.succeeded.codex")
+        sibling = hub.root / "unmanaged"
+        sibling.write_text("1")
+        sibling.chmod(0o600)
+        soft = marker.with_name("plan.fake.3.succeeded.codex")
+        soft.symlink_to(sibling)
+        hard = marker.with_name("plan.linked.3.failed.codex")
+        os.link(sibling, hard)
+        stopped.set()
+        calls.clear()
+        run(hub)
+        assert calls == ["sent", "ask"] and probe_names(hub) == ["access"]
+        assert set(marker.parent.iterdir()) == {soft, hard}
+        assert sibling.read_text() == "1" and sibling.stat().st_nlink == 2
+
+
+def interrupted(name, state, *, alter=None, stop=signal.SIGKILL, keeps=False, bound=True):
+    """Stop the runner before any result, then require one replay and no second app-server."""
+    with fixture() as hub:
+        configure(hub, dict(refreshes={name: dict(enabled=True, refreshable=True)}))
+        normal = hub.handle
+        calls = []
+        offers = [leased(name)]
+
+        def handle(path, data, key):
+            if path == "runner-claude-logins":
+                calls.append("ask")
+                return 200, dict(refreshes=list(offers))
+            if path == "runner-claude-logins/plan/refreshed":
+                expected = dict(lease=name, revision=3, state=state)
+                if state == "succeeded":
+                    expected["value"] = "fixture"
+                assert key and data == expected
+                private_result(hub.root, f"plan.{name}.3.{state}.codex")
+                calls.append("sent")
+                return 200, dict(stored=True, revision=4)
+            return normal(path, data, key)
+
+        hub.handle = handle
+        with subprocess.Popen([RUNNER, "run"], **hub.options) as child:
+            try:
+                deadline = time.monotonic() + 6
+                while not (hub.root / "launched").exists():
+                    assert child.poll() is None and time.monotonic() < deadline
+                    time.sleep(.01)
+                child.send_signal(stop)
+                child.wait(timeout=6)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                child.wait()
+        assert calls == ["ask"] and probe_names(hub) == [name]
+        folder = hub.root / ".claude-pending"
+        working = folder / f"plan.{name}.3.working.codex"
+        assert list(folder.iterdir()) == [working]
+        scratch, = hub.root.glob(".page-*")
+        assert [item.name for item in scratch.iterdir()] == (["rotated"] if name == "proved" else [])
+        line = working.read_text()
+        if alter:
+            alter(hub.root, working, scratch)
+        before = sorted(item.name for item in scratch.iterdir())
+        calls.clear()
+        run(hub)
+        # An unverified marker is never replayed. It only blocks a relaunch.
+        assert calls == (["sent", "ask"] if bound else ["ask", "sent", "ask"])
+        assert probe_names(hub) == [name]
+        assert list(folder.iterdir()) == ([] if bound else [working])
+        assert bound or working.read_text() == line
+        assert list(hub.root.glob(".page-*")) == ([scratch] if keeps else [])
+        if keeps:
+            assert sorted(item.name for item in scratch.iterdir()) == before
+        offers.clear()
+        calls.clear()
+        run(hub)
+        assert calls == ["ask"] and probe_names(hub) == [name]
+
+
+def refusals():
+    def linked_proof(root, working, scratch):
+        target = root / "elsewhere"
+        target.touch(mode=0o600)
+        (scratch / "rotated").unlink()
+        (scratch / "rotated").symlink_to(target)
+
+    def shared_proof(root, working, scratch):
+        os.link(scratch / "rotated", root / "elsewhere")
+
+    def login_file(root, working, scratch):
+        (scratch / "auth.json").write_text("synthetic, never read")
+
+    def replaced(root, working, scratch):
+        scratch.rename(root / "original")
+        scratch.mkdir(mode=0o700)
+        (scratch / "rotated").touch(mode=0o600)
+
+    def linked_marker(root, working, scratch):
+        target = root / "marker"
+        working.rename(target)
+        working.symlink_to(target)
+
+    def shared_marker(root, working, scratch):
+        os.link(working, root / "marker")
+
+    def result_first(root, working, scratch):
+        kept = working.with_name("plan.proved.3.rejected.codex")
+        kept.write_text("1")
+        kept.chmod(0o600)
+
+    for alter in (linked_proof, shared_proof, login_file, replaced):
+        interrupted("proved", "failed", alter=alter, keeps=True)
+    for alter in (linked_marker, shared_marker):
+        interrupted("proved", "failed", alter=alter, keeps=True, bound=False)
+    interrupted("proved", "rejected", alter=result_first)
+
+
 batch(dict(access="succeeded", refresh="succeeded", wrong="failed", spent="rejected"),
       dict(named=4, plain=0, asked=4, empty=2))
 batch(dict(absent="rejected", partial="failed", unchanged="failed"),
       dict(overflow=2, broken=2, endless=20, invalid=2))
 batch({}, dict(cached=1, stale=1, display=2, legacy=2))
-print("PASS isolated Codex plan refresh, usage, catalog paging, replacement, omissions and cached fallback")
+restart()
+interrupted("proved", "succeeded")
+interrupted("unproved", "failed")
+interrupted("proved", "succeeded", stop=signal.SIGINT)
+refusals()
+print("PASS isolated Codex plan refresh, usage, catalog paging, replacement, omissions, cached fallback, private result replay and interrupted refresh recovery")

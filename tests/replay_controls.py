@@ -148,11 +148,11 @@ def outgoing(**values):
     return dict(dir="out", frame=values)
 
 
-def peer(spec, rows, turns, *, reject=False, clock=False, stop=True):
+def peer(spec, rows, turns, *, reject=False, clock=False, stop=True, quiet=False):
     stats = {}
     answer = dict(turns=turns, after=[])
     ok = pinned.compare_pipe(integration.RUNNER, spec, rows, answer, False, stats,
-                             strict_controls=True, clock=clock)
+                             strict_controls=True, clock=clock, quiet=quiet)
     assert not stats.get("pipe_event_diff") and not stats.get("pipe_frame_diff"), stats
     assert ok != reject and bool(stats["pipe_control_diff"]) == reject, stats
     if not reject:
@@ -319,7 +319,11 @@ def codex():
         expected.append([dict(ACTIVE, **route, tool_events=True), dict(DONE, **route)])
     peer(spec, [*rows, CLOSE, TERM, EXIT], expected)
     peer(spec, [*rows, TERM, CLOSE, EXIT], expected, reject=True)
-    peer(spec, [*rows, incoming(method="ignored"), CLOSE, TERM, EXIT], expected, reject=True)
+    trailing = incoming(method="ignored")
+    peer(spec, [*rows, trailing, CLOSE, TERM, EXIT], expected, reject=True)
+    peer(spec, [*rows, trailing, CLOSE, TERM, EXIT], expected, clock=True, quiet=True)
+    peer(spec, [*rows, trailing, TERM, CLOSE, EXIT], expected, clock=True, quiet=True, reject=True)
+    peer(spec, [*rows, CLOSE, trailing, TERM, EXIT], expected, clock=True, quiet=True, reject=True)
 
 
 def managed_codex():
