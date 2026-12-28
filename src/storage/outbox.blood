@@ -68,8 +68,26 @@ pub fn Db.ack(db: Db, aid: str, seq: i64) needs { SQLite } fails { Error } {
 }
 
 pub fn Db.batch_limit(db: Db, aid: str, through: i64, cap: u64, strip_planned_drain: bool) -> Batch needs { SQLite } fails { Error } {
-    if cap == 0 { fail Error.Invalid }
-    let available = db.pending(aid)?
+    db.batch_after(aid, 0, through, cap, strip_planned_drain)?
+}
+
+// One pending high water mark per turn is sufficient. On contention keep
+// sending from that mark, but leave the previous durable receipt for replay.
+pub fn Db.try_ack(db: Db, aid: str, seq: i64) -> bool needs { SQLite } fails { Error } {
+    let _ = run(db.writer, "PRAGMA busy_timeout=0", [])?
+    let result = try db.ack(aid, seq)
+    let _ = run(db.writer, "PRAGMA busy_timeout=10000", [])?
+    if result is .Err(problem) {
+        if problem == Error.Sql(5) { return false }
+        fail problem
+    }
+    true
+}
+
+pub fn Db.batch_after(db: Db, aid: str, accepted: i64, through: i64, cap: u64, strip_planned_drain: bool) -> Batch
+    needs { SQLite } fails { Error } {
+    if cap == 0 || accepted < 0 { fail Error.Invalid }
+    let available = db.pending_after(aid, accepted)?
     let rows: Vec<Event> = []
     let body = "{\"events\":["
     let last: i64 = 0

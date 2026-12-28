@@ -216,7 +216,67 @@ def run(hub):
     assert not hub.errors and hub.heartbeat
 
 
+def stalled_ack():
+    with fixture(["stalled"]) as hub:
+        normal = hub.handle
+        calls = []
+        write_lock = threading.Event()
+        progressed = threading.Event()
+        failures = []
+
+        def stall():
+            with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:
+                db.execute("BEGIN IMMEDIATE")
+                write_lock.set()
+                if not progressed.wait(2):
+                    failures.append("next upload waited for the receipt writer")
+                db.rollback()
+
+        def handle(path, data, key):
+            if not path.endswith("/events"):
+                return normal(path, data, key)
+            events = data["events"]
+            start, last = events[0]["seq"], events[-1]["seq"]
+            assert key == f"events:a1:{start}:{last}"
+            if not calls and len(events) < 4:
+                return normal(path, data, key)
+            calls.append((start, last))
+            if len(calls) == 1:
+                return 413, {}
+            if len(calls) == 2:
+                a, b = calls[0]
+                assert start == a and len(events) == (b - a + 1) // 2
+                # Ensure the producer has completed before contending with
+                # only the ack writer. The next prefix is already durable.
+                with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:
+                    end = time.monotonic() + 5
+                    while not db.execute("SELECT completion FROM attempts").fetchone()[0]:
+                        assert time.monotonic() < end
+                        time.sleep(0.01)
+                threading.Thread(target=stall).start()
+                assert write_lock.wait(2)
+                normal(path, data, key)
+                return 200, {"ack_seq": start}
+            if len(calls) == 3:
+                assert start == calls[1][0] + 1
+                with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:
+                    assert db.execute("SELECT ack FROM attempts").fetchone()[0] < start - 1
+                progressed.set()
+            return normal(path, data, key)
+
+        hub.handle = handle
+        run(hub)
+        assert progressed.is_set() and not failures
+        with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:
+            saved = db.execute("SELECT seq,kind,payload FROM events ORDER BY seq").fetchall()
+            assert db.execute("SELECT phase,ack FROM attempts").fetchone() == ("synced", len(saved))
+        assert list(hub.events["a1"].values()) == [
+            dict(seq=seq, kind=kind, payload=json.loads(payload)) for seq, kind, payload in saved]
+        print("PASS HTTP 413 prefix split, partial acknowledgement and locked receipt writer", flush=True)
+
+
 def main():
+    stalled_ack()
     with fixture() as hub:
         status = subprocess.check_output([RUNNER, "--config", "runner.json", "status"], **hub.options)
         assert json.loads(status)["eligible"][0]["generation"] == 5

@@ -18,13 +18,17 @@ priv fn abandon(mut f: Flight) needs { Local } {
 priv fn upload(db: runner.storage.Db, port: u64, mut t: Turn, mut load: runner.pace.Load, mut buf: std.bytes.Bytes) -> bool
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     let at = now_us()
+    if t.accepted > 0 && at >= t.flush_after {
+        if db.try_ack(t.id, t.accepted)? { t.accepted = 0 }
+        else { t.flush_after = at + 10000 }
+    }
     if t.flight.handle is .None {
         if t.queue.pending.is_empty() || at < t.queue.retry_at { return false }
         if t.batch_end == 0 {
             if t.voice.call.is_empty() && t.completion.is_empty() && !t.queue.due(load, at) { return false }
             t.batch_end = db.snapshot(t.id)?
         }
-        let batch = db.batch_limit(t.id, t.batch_end, t.flight.limit, t.flight.stripped)?
+        let batch = db.batch_after(t.id, t.accepted, t.batch_end, t.flight.limit, t.flight.stripped)?
         if batch.rows.is_empty() { fail runner.storage.Error.Invalid }
         let id = t.id.clone()
         let handle = Local.submit(port, "attempts/$id/events", batch.body, batch.key)
@@ -60,7 +64,11 @@ priv fn upload(db: runner.storage.Db, port: u64, mut t: Turn, mut load: runner.p
         return true
     }
     load.observe(at - t.flight.started)
-    db.ack(t.id, ack.to_i64())?
+    if db.try_ack(t.id, ack.to_i64())? { t.accepted = 0 }
+    else {
+        t.accepted = ack.to_i64()
+        t.flush_after = at + 10000
+    }
     t.queue.sent(ack.to_i64(), at)
     t.flight = Flight {}
     if ack == t.batch_end.to_u64() { t.batch_end = 0 }

@@ -109,7 +109,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, c
     }
     if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
     if t.done { return true }
-    if !t.need_ack && !t.completion.is_empty() && t.queue.pending.is_empty() && at >= t.retry {
+    if t.accepted == 0 && !t.need_ack && !t.completion.is_empty() && t.queue.pending.is_empty() && at >= t.retry {
         t.done = deliver(db, port, t.id, t.completion)?
         t.retry = at + 1000000
         worked = true

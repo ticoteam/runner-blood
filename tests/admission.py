@@ -10,7 +10,7 @@ from integration import fixture, run, RUNNER
 
 
 def optional_fields():
-    with fixture() as hub:
+    with fixture(["legacy"]) as hub:
         path = hub.root / "runner.json"
         config = json.loads(path.read_text())
         config["synthetic"] = {"device": {"uuid": "12345678-1234-1234-1234-123456789abc"}}
@@ -35,7 +35,7 @@ def optional_fields():
 
         hub.handle = handle
         run(hub)
-        assert len(beats) == 3
+        assert len(beats) == 3 and hub.completions["a1"]["text"] == "legacy"
 
 
 def fallback():

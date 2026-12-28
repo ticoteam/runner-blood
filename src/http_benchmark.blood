@@ -101,7 +101,7 @@ priv fn http_benchmark(port: u64, turns: u64, fixed: bool) -> str
             if lane.emitted < steps.len() && lane.start + steps[lane.emitted].at <= now {
                 emit_steps(db, mut lane, steps.view_of(), mut stamps)?
             }
-            let done = lane.emitted == steps.len() && lane.turn.queue.pending.is_empty()
+            let done = lane.emitted == steps.len() && lane.turn.queue.pending.is_empty() && lane.turn.accepted == 0
             if !done && lane.poll.handle.is_none() && lane.barrier == 0 && now >= lane.next_poll {
                 lane.barrier = lane.emitted.to_i64()
             }
@@ -116,7 +116,7 @@ priv fn http_benchmark(port: u64, turns: u64, fixed: bool) -> str
                     if allow { lane.turn.batch_end = lane.emitted.to_i64() }
                 }
             }
-            if !fixed || lane.turn.batch_end != 0 || lane.turn.flight.handle.is_some() {
+            if !fixed || lane.turn.accepted > 0 || lane.turn.batch_end != 0 || lane.turn.flight.handle.is_some() {
                 let _ = upload(db, port, mut lane.turn, mut load, mut scratch)?
             }
             poll_bench(mut lane, port, mut scratch)?
