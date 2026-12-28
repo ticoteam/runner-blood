@@ -282,7 +282,8 @@ def browser_routes():
                 return 200, {"tunnel_id": "sample", "ticket": ticket * 64}
             status, answer = original(path, data, key)
             if path == "runners/heartbeat":
-                assert "browser_exit_v1" in data["capabilities"]
+                # No forwarding relay is available, even when testing ticket admission.
+                assert "browser_exit_v1" not in data["capabilities"]
             if path == "jobs/claim" and answer.get("attempt"):
                 a = answer["attempt"]
                 n = hub.claims

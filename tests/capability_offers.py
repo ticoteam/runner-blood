@@ -38,6 +38,16 @@ def pinned(reference):
     return base, conditional
 
 
+# Independent of the Blood offer filter. Preserve the order of the pin,
+# including conditional offers, and verify the exact difference on the wire.
+WITHHELD = {
+    "claude_login_v1", "model_subscriptions_v1", "attempt_credentials_v1",
+    "model_subscription_activation_v1", "model_exit_v1", "model_exit_claude_v1",
+    "model_exit_codex_v1", "antigravity_plan_v1", "antigravity_acp_v1", "browser_exit_v1",
+}
+LOGIN = {"model_sign_out_v1", "model_remove_v1", "model_connect_v1"}
+
+
 def exercise(reference, contract, case):
     base, (screen, browser, usage, logins, plain, burst) = pinned(reference)
     capable = case == "all"
@@ -47,6 +57,8 @@ def exercise(reference, contract, case):
         cfg = json.loads(path.read_text())
         cfg.update(idle_exit_ms=5000, computer_logins_v1=login, synthetic={
             "plain_probe": capable, "browser": {"chrome": capable}})
+        if capable:
+            cfg["synthetic"]["account_offers"] = {"logins": {}, "refreshes": {}}
         path.write_text(json.dumps(cfg))
         posted = []
         first = threading.Event()
@@ -59,6 +71,10 @@ def exercise(reference, contract, case):
             hub.release.wait(8)
 
         def handle(path, data, key):
+            if path == "runner-logins":
+                return 200, {"logins": []}
+            if path == "runner-subscription-refreshes":
+                return 200, {"refreshes": []}
             if path == "config":
                 return 200, {}
             if path.startswith("runner-browser-commands?"):
@@ -96,6 +112,9 @@ def exercise(reference, contract, case):
                 if index:
                     expected.append(burst)
             missing, extra = set(expected) - set(observed), set(observed) - set(expected)
+            gated = WITHHELD if capable else WITHHELD | LOGIN | {usage}
+            assert missing == gated and not extra
+            expected = [name for name in expected if name not in gated]
             print(case, index + 1, "offers", len(observed), "missing", sorted(missing), "extra", sorted(extra),
                   "order", observed == expected, flush=True)
             assert observed == expected

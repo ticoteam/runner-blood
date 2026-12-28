@@ -22,10 +22,12 @@ def command(name, verb, profile="primary", *, expires=30, sites=("form.invalid",
                 sites=list(sites), profile=profile, where="central", expires_in=expires)
 
 
-def run_peer(hub, chrome, idle_ms):
+def run_peer(hub, chrome, idle_ms, refresh=False):
     path = hub.root / "runner.json"
     config = json.loads(path.read_text())
     config.update(synthetic={"browser": {"chrome": chrome}}, idle_exit_ms=idle_ms)
+    if refresh:
+        config["synthetic"]["account_offers"] = {"refreshes": {}}
     path.write_text(json.dumps(config))
     hub.handle_error = lambda *args: hub.errors.append("browser hub request failed")
     result = subprocess.run([RUNNER, "run"], **hub.options, capture_output=True, timeout=35)
@@ -140,6 +142,8 @@ def gates(contract, chrome, readiness, refuse=False):
         refused = []
 
         def handle(path, data, key):
+            if path == "runner-subscription-refreshes":
+                return 200, {"refreshes": []}
             if path == "runners/assignments":
                 return 200, [{"bot": "fixture", "runner_id": "test", "config": {"harness": "codex"},
                               "profile": "work", "current_account": {"email": "fixture@example.invalid"}}]
@@ -184,7 +188,7 @@ def gates(contract, chrome, readiness, refuse=False):
             return original(path, data, key)
 
         hub.handle = handle
-        run_peer(hub, chrome, 900)
+        run_peer(hub, chrome, 900, refresh=True)
         require(len(config) == 1 and len(polls) == int(chrome), "availability or 404 cooldown")
         require(beats and ("browser_v1" in beats[0]["capabilities"]) == chrome, "availability gating")
         last = beats[-1]

@@ -418,7 +418,8 @@ def negotiate_capabilities(contract, name, schema, indexed, maximum=None):
     with fixture([], "stream-events") as hub:
         path = hub.root / "runner.json"
         config = json.loads(path.read_text())
-        config.update(computer_logins_v1=True, idle_exit_ms=1200, synthetic={"plain_probe": True})
+        config.update(computer_logins_v1=True, idle_exit_ms=1200, synthetic={"plain_probe": True,
+                      "account_offers": {"logins": {}, "refreshes": {}}})
         path.write_text(json.dumps(config))
         normal = hub.handle
         posted, accepted = [], []
@@ -431,6 +432,10 @@ def negotiate_capabilities(contract, name, schema, indexed, maximum=None):
             hub.release.wait(5)
 
         def handle(path, data, key):
+            if path == "runner-logins":
+                return 200, {"logins": []}
+            if path == "runner-subscription-refreshes":
+                return 200, {"refreshes": []}
             if path == "runners/assignments":
                 status, rows = normal(path, data, key)
                 rows[0]["computer_logins_v1"] = True
@@ -457,10 +462,10 @@ def negotiate_capabilities(contract, name, schema, indexed, maximum=None):
         sent = posted[0]
         require(len(sent) == len(set(sent)), "duplicate offer")
         require({"computer_logins_v1", "plan_usage_v1", "model_sign_out_v1", "model_remove_v1",
-                 "model_subscription_activation_v1", "source_continue_v1", "capacity_continue_v1",
+                 "model_connect_v1", "source_continue_v1", "capacity_continue_v1",
                  "compute_jobs_v1", "compute_jobs_v2", "inbox_rewrites_v1", "inbox_rewrites_v2"} <= set(sent),
                 "missing core capabilities")
-        require(not {"burst_lease_v1", "browser_v1", "screen_v1"}.intersection(sent), "unavailable facility")
+        require(not {"model_subscription_activation_v1", "burst_lease_v1", "browser_v1", "screen_v1"}.intersection(sent), "unavailable facility")
         if name != "current":
             current = set(contract.servers["current"]["items"]["enum"])
             require(known <= current, "current schema refuses a retained capability")
