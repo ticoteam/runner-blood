@@ -8,7 +8,7 @@ import tempfile
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 
 
 def exercise(*events):
@@ -115,14 +115,17 @@ def update_deadlines():
         ("blocked", [0, 599, 601, 21599, 21601], 600),
     ):
         for seconds in ages:
+            due = due_after is not None and seconds >= due_after
             records = exercise(configured, dict(op="status", status=state, target=target),
                                dict(op="poll", desired=target, now_ms=1000 * seconds), reply,
-                               dict(claim, active=True))
-            due = due_after is not None and seconds >= due_after
+                               dict(claim, active=True), dict(claim, active=due))
             assert records[-1]["follower"]["pending"] == due, (state, seconds)
-            assert records[-1]["result"] == ("blocked" if due or state == "updating" else "claim")
+            assert all(r["result"] == ("blocked" if due or state == "updating" else "claim")
+                       for r in records[-2:])
+            assert records[-1]["follower"]["running"] == (state == "updating")
             if not due:
                 assert records[-1]["follower"]["state"] == state
+                assert records[-1]["follower"]["pending_since"] == 0
 
     for state in ("idle", "waiting", "busy", "blocked"):
         for deadline in (120000, 900000, 3600000):
@@ -139,6 +142,12 @@ def update_deadlines():
         # A deferral never blocks a later target.
         changed = exercise(configured, status, dict(before, desired="0.3.48"), reply, claim)
         assert changed[-1]["result"] == "launch"
+    for state, age in (("idle", 121), ("blocked", 901), ("idle", 3601)):
+        records = exercise(configured, dict(op="status", status=state, target=target,
+                                            not_before_ms=(age - 1) * 1000),
+                           dict(op="poll", desired=target, now_ms=age * 1000), reply,
+                           dict(claim, active=True))
+        assert records[-1]["follower"]["pending"] and records[-1]["result"] == "blocked"
 
 
 def deferred_heartbeat():
@@ -196,6 +205,165 @@ def incomplete_drains():
     assert swapped[5]["result"] == "blocked" and swapped[6]["result"] == "deferring"
     no_limit = exercise(dict(configured, timeout_ms=0), poll, reply, dict(busy, now_ms=86400000), claim)
     assert no_limit[-2]["result"] == "blocked" and no_limit[-1]["result"] == "launch"
+    legacy = exercise(dict(configured, timeout_ms=0, runner_drain=False), poll, reply,
+                      dict(busy, now_ms=1199999), dict(busy, now_ms=1200000),
+                      dict(busy, now_ms=21600000), claim)
+    assert [r["result"] for r in legacy[3:]] == ["claim", "blocked", "blocked", "launch"]
+    for frame in [*legacy, *no_limit]:
+        assert frame["follower"]["retry_ms"] == 0 and frame["follower"]["delays"] == 0
+    planned = exercise(dict(configured, planned_drain=True), poll, reply, dict(busy, now_ms=5000))
+    assert planned[-1]["result"] == "blocked" and not planned[-1]["follower"]["deferring"]
+
+
+def deferral_reports():
+    from integration import fixture, run
+
+    with fixture(mode="stream-events") as hub:
+        normal = hub.handle
+        statuses = ["failed", "blocked", "rolled_back", "idle", "waiting", "busy"]
+        reports = []
+        advance = Event()
+
+        def stream(path, out):
+            for i in range(len(statuses)):
+                assert advance.wait(5)
+                advance.clear()
+                out.write(f'event: runner\nid: {i+1}\ndata: {{"kind":"capacity"}}\n\n'.encode())
+                out.flush()
+            hub.release.wait(10)
+
+        def handle(path, data, key):
+            code, reply = normal(path, data, key)
+            if path == "runners/heartbeat":
+                if hub.heartbeat > 1:
+                    reports.append(data.get("update"))
+                if len(reports) < len(statuses):
+                    state = statuses[len(reports)]
+                    reply["fixture_update"] = dict(kind="service", desired="0.6.0", target="0.6.0",
+                                                   status=state, error="test cause", retry_in_ms=120000)
+                    advance.set()
+                else:
+                    reply["restart"] = True
+            return code, reply
+
+        hub.stream = stream
+        hub.handle = handle
+        run(hub)
+        assert reports == [dict(state=s, target="0.6.0", error="test cause") for s in statuses]
+
+
+def persistent_hold():
+    from integration import fixture, run
+
+    with fixture() as hub:
+        normal = hub.handle
+        saved = hub.root / "fixture-update-hold.json"
+        target = "v0.5.4"
+
+        def process(status, to, held):
+            reports, claims = [], []
+
+            def handle(path, data, key):
+                code, reply = normal(path, data, key)
+                if path == "runners/heartbeat":
+                    reports.append(data.get("update"))
+                    reply["fixture_update"] = dict(kind="docker", status=status, desired="0.5.4",
+                                                   target=to, message="Synthetic switch uncertain")
+                    if held and len(reports) >= 2:
+                        reply["restart"] = True
+                if path == "jobs/claim":
+                    claims.append(path)
+                return code, reply
+
+            hub.handle = handle
+            run(hub)
+            if held:
+                assert not claims and len(reports) == 2
+                assert reports[1]["state"] == "updating"
+                assert json.loads(saved.read_text()) == {"target": target}
+            else:
+                assert claims and not saved.exists()
+            return reports
+
+        assert process("uncertain", target, True)[1]["error"] == "Synthetic switch uncertain"
+        unreachable = process("unreachable", "", True)
+        assert unreachable[0]["state"] == "updating" and "does not answer" in unreachable[1]["error"]
+        process("idle", "", True)
+        process("healthy", "v0.5.3", True)
+        hub.pending.append("released after rollback")
+        process("rolled_back", target, False)
+        assert hub.completions["a1"]["text"] == "released after rollback"
+        process("unreachable", "", False)
+
+
+def persistent_deferral():
+    from integration import fixture, run
+
+    with fixture() as hub:
+        normal = hub.handle
+        saved = hub.root / "fixture-update-status.json"
+
+        def defer(target):
+            hub.mode = "stream-events"
+            hub.pending.append("wait")
+            began, finished = Event(), Event()
+            aid = f"a{hub.claims + 1}"
+
+            def stream(path, out):
+                assert began.wait(5)
+                out.write(b'event: runner\nid: 1\ndata: {"kind":"capacity"}\n\n')
+                out.flush()
+                finished.wait(10)
+
+            def handle(path, data, key):
+                code, reply = normal(path, data, key)
+                if path == f"attempts/{aid}/started":
+                    began.set()
+                if path == "runners/heartbeat" and began.is_set():
+                    reply["fixture_update"] = dict(kind="service", desired=target, timeout_ms=30)
+                if path == f"attempts/{aid}/inputs" and saved.is_file():
+                    state = json.loads(saved.read_text())
+                    if state["target"] == target and state["at_ms"] > 0:
+                        reply["stop"] = True
+                return code, reply
+
+            hub.stream = stream
+            hub.handle = handle
+            try:
+                run(hub)
+            finally:
+                finished.set()
+            assert hub.completions[aid]["outcome"] == "interrupted"
+            return json.loads(saved.read_text())
+
+        for n, seconds in enumerate((120, 300, 900, 1800, 3600, 3600), 1):
+            record = defer("0.6.0")
+            assert record["target"] == "0.6.0" and record["state"] == "idle"
+            assert record["not_before_ms"] - record["at_ms"] == seconds * 1000
+            assert record["deferrals"] == min(n, 5)
+            # A second process must restore the delay without relaunching.
+            hub.mode = "normal"
+            reports, claims = [], []
+
+            def restored(path, data, key):
+                code, reply = normal(path, data, key)
+                if path == "runners/heartbeat":
+                    reports.append(data.get("update"))
+                    reply["fixture_update"] = dict(kind="service", desired="0.6.0")
+                if path == "jobs/claim":
+                    claims.append(path)
+                return code, reply
+
+            hub.handle = restored
+            run(hub)
+            assert claims and reports == [dict(state="idle", target="0.6.0", error=record["error"])]
+            if n < 6:
+                # Move this fixture's record into the past, preserving the delay.
+                record.update(at_ms=0, not_before_ms=seconds * 1000)
+                saved.write_text(json.dumps(record))
+        replacement = defer("0.6.1")
+        assert replacement["deferrals"] == 1
+        assert replacement["not_before_ms"] - replacement["at_ms"] == 120000
 
 
 def graceful_drain():
@@ -326,6 +494,6 @@ def loopback():
 
 if __name__ == "__main__":
     for test in (handoff, concurrent, acquire_without_housekeeping, updates, update_deadlines, incomplete_drains, deferred_heartbeat,
-                 graceful_drain, loopback):
+                 deferral_reports, persistent_hold, persistent_deferral, graceful_drain, loopback):
         test()
         print("PASS", test.__name__)
