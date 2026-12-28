@@ -120,6 +120,30 @@ test "epoch clears primary and side sessions only and a stale forget preserves r
     }
 }
 
+test "an ACP refusal preserves the thread and cursor and releases only its own conversation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        db.save_acp("bot", "chat", "local", "remote", .None)?
+        let _ = db.cursor("local", .Some("message"))?
+        assert !db.release_acp("bot", "chat", "local", "previous", "history", "restore")?
+        assert !db.release_acp("bot", "other", "local", "remote", "history", "restore")?
+        assert db.repo_rules("restore", .None)? is .None
+        exec(db, "CREATE TRIGGER deny_restore BEFORE INSERT ON session_repo_rules WHEN NEW.thread='restore' BEGIN SELECT RAISE(ABORT,'synthetic'); END", [])?
+        assert (try db.release_acp("bot", "chat", "local", "remote", "history", "restore")) is .Err(_)
+        assert db.repo_rules("acp-conversation:local", .None)? == .Some("remote")
+        assert db.repo_rules("history", .None)? is .None
+        exec(db, "DROP TRIGGER deny_restore", [])?
+        assert db.release_acp("bot", "chat", "local", "remote", "history", "restore")?
+        assert db.session("bot", "chat", "antigravity")? == .Some("local")
+        assert db.repo_rules("acp-conversation:local", .None)? is .None
+        assert db.repo_rules("restore", .None)? == .Some("owed")
+        assert db.cursor("local", .None)? == .Some("message")
+    }
+}
+
 test "diagnostic revisions, retention and forgotten file stamps" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
         let dir = std.r#test.TempDir.new()?

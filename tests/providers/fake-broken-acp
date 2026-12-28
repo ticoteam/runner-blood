@@ -41,8 +41,10 @@ for raw in sys.stdin:
         assert params == {"methodId": "oauth-personal"}
     elif method in ("session/new", "session/resume"):
         assert aid in ("a1", "a3", "a4", "a5")
-        assert (method == "session/new") == (aid == "a3")
+        assert (method == "session/new") == (aid == "a3" or (mode == "refused" and aid == "a4"))
         conversation = old if aid == "a1" else new
+        if mode == "refused" and aid == "a3":
+            conversation = "00000000-0000-4000-8000-000000000003"
         if method == "session/resume":
             assert params["sessionId"] == conversation
         result = dict(sessionId=conversation, configOptions=[
@@ -53,15 +55,23 @@ for raw in sys.stdin:
         assert params["sessionId"] == conversation
         text = params["prompt"][0]["text"]
         if aid == "a1":
+            if mode == "superseded":
+                with closing(sqlite3.connect("runner.sqlite")) as db, db:
+                    changed = db.execute("UPDATE session_repo_rules SET digest=? "
+                                         "WHERE thread LIKE 'acp-conversation:%' AND digest=?", (new, old))
+                    assert changed.rowcount == 1
             append_failure()
             if mode == "silent":
                 continue
         else:
-            restoring = aid == "a3" or (aid == "a4" and mode == "partial")
+            restoring = aid == "a3" or (aid == "a4" and mode in ("partial", "refused"))
             assert ("lacks the old transcript" in text) == restoring
             if restoring:
                 assert "before-cursor" in text and "own-reply" in text and "recent" in text
                 assert "private-filtered" not in text
+            if mode == "refused" and aid == "a3":
+                send(id=frame["id"], error={"code": -32603, "message": "Internal error"})
+                continue
             send(method="session/update", params=dict(sessionId=new, update={
                 "sessionUpdate": "agent_message_chunk", "content": dict(type="text", text="answer")}))
             if mode == "partial" and aid == "a3":

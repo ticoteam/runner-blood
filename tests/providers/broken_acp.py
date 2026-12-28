@@ -14,19 +14,25 @@ BROKEN = ("Antigravity's saved conversation can no longer be sent to the model. 
           "The next message starts a new Antigravity conversation with this thread's context")
 
 
-def record(hub):
+def record(hub, remote, *, restore=False, history=False):
     with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:
         sessions = list(db.execute("SELECT thread FROM sessions WHERE bot='fixture' AND runtime='antigravity'"))
-        history = db.execute("SELECT count(*) FROM session_repo_rules WHERE thread LIKE 'acp-restore:%' "
-                             "AND digest='owed'").fetchone()
-        return sessions, history[0]
+        assert sessions == [(LOCAL,)]
+        assert db.execute("SELECT thread,digest FROM session_repo_rules WHERE thread LIKE 'acp-conversation:%'").fetchall() == (
+            [] if remote is None else [("acp-conversation:" + LOCAL, remote)])
+        for key, owed in (("acp-restore:%", restore), ("acp-history:%", history)):
+            count, = db.execute("SELECT count(*) FROM session_repo_rules WHERE thread LIKE ? AND digest='owed'",
+                                (key,)).fetchone()
+            assert count == int(owed), key
+    if remote:
+        bound(hub, LOCAL, remote)
 
 
 def exercise(integration, claim):
     previous = integration.FAKE
     integration.FAKE = Path(__file__).with_name("fake-broken-acp")
     try:
-        for mode in ("ended", "silent", "malformed", "partial"):
+        for mode in ("ended", "silent", "malformed", "partial", "refused", "superseded"):
             run(integration, claim, mode)
     finally:
         integration.FAKE = previous
@@ -53,32 +59,38 @@ def run(integration, claim, mode):
         claim(hub, "antigravity", {
             "a1": dict(fixture_acp_steps=OLD),
             "a2": dict(require_existing_session=True),
-            "a3": replay, "a4": replay, "a5": {},
+            "a3": replay, "a4": dict(replay, require_existing_session=mode == "partial"), "a5": replay,
         })
         hub.pending.append("first")
         integration.run(hub)
         assert hub.completions["a1"]["outcome"] == "failed" and hub.starts["a1"] == LOCAL, mode
         assert "synthetic-private-step" not in json.dumps([hub.events, hub.completions])
         if mode == "malformed":
-            assert record(hub) == ([(LOCAL,)], 0)
-            bound(hub, LOCAL, OLD)
+            record(hub, OLD)
             return
         assert hub.completions["a1"]["text"] == BROKEN, mode
-        assert record(hub) == ([], 1)
+        if mode == "superseded":
+            record(hub, NEW)
+            return
+        record(hub, None, restore=True)
         hub.pending.append("must-continue")
         integration.run(hub)
         assert hub.completions["a2"]["outcome"] == "failed" and "a2" not in hub.starts
-        assert record(hub) == ([], 1)
+        record(hub, None, restore=True)
         hub.pending.append("try-again")
         integration.run(hub)
-        assert hub.completions["a3"]["outcome"] == ("failed" if mode == "partial" else "completed")
-        fresh = hub.starts["a3"]
-        assert fresh != LOCAL and record(hub) == ([(fresh,)], int(mode == "partial"))
-        bound(hub, fresh, NEW)
-        hub.pending.append("follow-up")
-        integration.run(hub)
-        assert hub.completions["a4"]["outcome"] == "completed" and record(hub) == ([(fresh,)], 0)
-        assert hub.starts["a4"] == fresh
-        bound(hub, fresh, NEW)
+        failed = mode in ("partial", "refused")
+        assert hub.completions["a3"]["outcome"] == ("failed" if failed else "completed")
+        assert hub.starts["a3"] == LOCAL
+        record(hub, None if mode == "refused" else NEW, restore=failed, history=mode == "partial")
+        expected = ["session/resume", "session/new"]
+        if mode == "refused":
+            expected.append("session/new")
+        for number in range(4, 6 if failed else 5):
+            aid = f"a{number}"
+            hub.pending.append("follow-up")
+            integration.run(hub)
+            assert hub.completions[aid]["outcome"] == "completed" and hub.starts[aid] == LOCAL
+            record(hub, NEW)
         calls = (hub.root / "synthetic-step-open").read_text().splitlines()
-        assert calls == ["session/resume", "session/new", "session/resume"]
+        assert calls == expected + ["session/resume"] * (2 if mode == "partial" else 1), mode

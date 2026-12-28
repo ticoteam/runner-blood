@@ -8,15 +8,46 @@ pub fn Db.save_session(db: Db, bot: str, conversation: str, runtime: str, thread
     exec(db, "INSERT OR REPLACE INTO sessions VALUES(?,?,?,?)", [bot.clone(), conversation.clone(), runtime.clone(), thread.clone()])?
 }
 
-// Publish the pair atomically, including when a replacement takes over.
-pub fn Db.save_acp(db: Db, bot: str, conversation: str, thread: str, remote: str)
+pub struct AcpHistory {
+    pub history_key: str
+    pub restore_key: str
+    pub owed: bool
+}
+
+// A replacement and the history it still needs must become visible together.
+pub fn Db.save_acp(db: Db, bot: str, conversation: str, thread: str, remote: str, history: Option<AcpHistory>)
     needs { SQLite } fails { Error } {
     if thread.is_empty() || remote.is_empty() { fail Error.Invalid }
     exec(db, "BEGIN IMMEDIATE", [])?
     errdefer rollback(db)
     db.save_session(bot, conversation, "antigravity", thread)?
     let _ = db.repo_rules("acp-conversation:$thread", .Some(remote.clone()))?
+    if history is .Some(change) {
+        let marker = if change.owed { "owed" } else { "" }
+        let _ = db.repo_rules(change.history_key, .Some(marker))?
+        if !change.owed {
+            exec(db, "UPDATE session_repo_rules SET digest='' WHERE thread=? AND digest='owed'", [change.restore_key.clone()])?
+        }
+    }
     exec(db, "COMMIT", [])?
+}
+
+// Keep the local thread. A delayed rejection cannot unbind a newer conversation.
+pub fn Db.release_acp(db: Db, bot: str, conversation: str, thread: str, remote: str, history_key: str, restore_key: str) -> bool
+    needs { SQLite } fails { Error } {
+    if thread.is_empty() || remote.is_empty() { return false }
+    exec(db, "BEGIN IMMEDIATE", [])?
+    errdefer rollback(db)
+    let key = "acp-conversation:$thread"
+    let matched = db.session(bot, conversation, "antigravity")? == .Some(thread.clone()) &&
+        db.repo_rules(key, .None)? == .Some(remote.clone())
+    if matched {
+        exec(db, "DELETE FROM session_repo_rules WHERE thread=? AND digest=?", [key.clone(), remote.clone()])?
+        let _ = db.repo_rules(history_key, .Some(""))?
+        let _ = db.repo_rules(restore_key, .Some("owed"))?
+    }
+    exec(db, "COMMIT", [])?
+    matched
 }
 
 pub fn Db.forget_session(db: Db, bot: str, conversation: str, runtime: str, thread: str) needs { SQLite } fails { Error } {

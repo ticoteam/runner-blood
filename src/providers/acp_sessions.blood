@@ -1,7 +1,7 @@
 namespace runner
 
-// A corrupt ACP conversation has no usable session ID. Keep only the need
-// for a full prompt, scoped to the same bot, binding and clear/fence epochs.
+// A damaged remote transcript leaves a full prompt due on the local thread.
+// Scope the request to the same bot, binding and clear/fence epochs.
 priv fn acp_restore_key(t: Turn) -> str {
     let scope: Vec<str> = [t.bot.clone(), t.conversation.clone(), source_revision(t.attempt).encode(),
         field(t.attempt, "session_fence").encode()]
@@ -13,31 +13,15 @@ priv fn release_broken_acp(db: runner.storage.Db, t: Turn) -> bool
     let saved = t.provider.session_id.clone()
     if t.lease.stopped || t.lease.lost || ephemeral(t.attempt) || t.conversation.is_empty() ||
         !t.voice.call.is_empty() || saved.is_empty() || !acp_bound_snapshot(t) { return false }
-    let current = db.session(t.bot, t.conversation, "antigravity")? ?? ""
-    if current != saved { return false }
-    // Commit the handoff before dropping the ID. Reopening between the two
-    // statements still bypasses the damaged session.
-    let _ = db.repo_rules(acp_history_key(t), .Some(""))?
-    let _ = db.repo_rules(acp_restore_key(t), .Some("owed"))?
-    db.forget_session(t.bot, t.conversation, "antigravity", saved)?
-    true
+    db.release_acp(t.bot, t.conversation, saved, runner.providers.acp_id(t.provider),
+        acp_history_key(t), acp_restore_key(t))?
 }
 
 priv fn acp_restore_pending(db: runner.storage.Db, mut t: Turn) -> bool
     needs { runner.storage.SQLite } fails { runner.storage.Error } {
     if t.provider.harness != "antigravity" { return false }
     if db.repo_rules(acp_restore_key(t), .None)? != .Some("owed") { return false }
-    if !string(t.attempt, "continue_thread").is_empty() || flag(t.attempt, "require_existing_session") {
-        t.outcome = "failed"
-        t.text = "Antigravity could not resume the required conversation"
-        return true
-    }
     t.provider.acp_owed = true
-    if !t.provider.session_id.is_empty() {
-        if db.repo_rules(acp_history_key(t), .None)? == .Some("owed") { return true }
-    }
-    t.provider.session_id = ""
-    t.provider.thread_id = "local-${t.id}"
     true
 }
 
@@ -62,16 +46,11 @@ priv fn prepare_acp(db: runner.storage.Db, mut t: Turn)
     t.provider.acp_owed = (db.repo_rules(acp_history_key(t), .None)? ?? "") == "owed"
 }
 
-priv fn mark_acp(db: runner.storage.Db, t: Turn, staging: bool)
-    needs { runner.storage.SQLite } fails { runner.storage.Error } {
-    if t.provider.harness != "antigravity" || t.provider.session_id.is_empty() || !t.provider.confirmed ||
-        (!t.provider.state.acp_replaced && !t.provider.acp_owed) { return }
-    if staging {
-        let _ = db.repo_rules(acp_history_key(t), .Some("owed"))?
-    } else if t.outcome == "completed" && !t.lease.stopped && !t.lease.lost && !t.provider.acp_restore.is_empty() {
-        let _ = db.repo_rules(acp_history_key(t), .Some(""))?
-        if db.repo_rules(acp_restore_key(t), .None)? == .Some("owed") {
-            let _ = db.repo_rules(acp_restore_key(t), .Some(""))?
-        }
-    }
+priv fn acp_history_change(t: Turn, staging: bool) -> Option<runner.storage.AcpHistory> {
+    if !t.provider.state.acp_replaced && !t.provider.acp_owed { return .None }
+    let told = !staging && t.outcome == "completed" && !t.lease.stopped && !t.lease.lost &&
+        !t.provider.acp_restore.is_empty()
+    .Some(runner.storage.AcpHistory {
+        history_key: acp_history_key(t), restore_key: acp_restore_key(t), owed: !told,
+    })
 }

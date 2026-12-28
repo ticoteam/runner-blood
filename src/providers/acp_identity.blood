@@ -25,7 +25,9 @@ priv fn bind_acp(db: runner.storage.Db, mut t: Turn) -> bool
     let saved = t.provider.session_id.clone()
     if !saved.is_empty() {
         let remote = db.repo_rules("acp-conversation:$saved", .None)? ?? ""
-        if !remote.is_empty() {
+        // Older releases wrote the restore marker before removing the
+        // broken binding. Only a worked replacement also has history due.
+        if !remote.is_empty() && (!t.provider.acp_owed || db.repo_rules(acp_history_key(t), .None)? == .Some("owed")) {
             t.provider.thread_id = saved
             t.provider.acp_conversation = remote
             return true
@@ -39,6 +41,10 @@ priv fn bind_acp(db: runner.storage.Db, mut t: Turn) -> bool
     }
     t.provider.session_id = ""
     t.provider.acp_conversation = ""
+    if t.provider.acp_owed && !saved.is_empty() {
+        t.provider.thread_id = saved
+        return true
+    }
     t.provider.thread_id = acp_thread()?
     if !ephemeral(t.attempt) && !t.conversation.is_empty() {
         db.save_session(t.bot, t.conversation, "antigravity", t.provider.thread_id)?

@@ -66,7 +66,13 @@ def check(mode):
             with closing(sqlite3.connect(root / "runner.sqlite")) as db, db:
                 db.execute("INSERT OR REPLACE INTO session_cursors VALUES(?,?)", (thread, "prior-message"))
 
-            prepare(mode, SECOND, True)
+                if mode == "atomic":
+                    # Refuse only the history write, after the pair was staged.
+                    db.execute("""CREATE TRIGGER deny_history BEFORE INSERT ON session_repo_rules
+                                  WHEN NEW.thread LIKE 'acp-history:%' AND NEW.digest='owed'
+                                  BEGIN SELECT RAISE(ABORT, 'synthetic refusal'); END""")
+
+            prepare("partial" if mode == "atomic" else mode, SECOND, True)
             hub.pending.append("replacement")
             expected = ([FIRST], 0) if mode == "refuse" else ([SECOND], 1)
             stage = "pending prompt"
@@ -80,7 +86,13 @@ def check(mode):
                         assert delta.wait(5)
                     assert not pending.is_set() and not saved()[1]
                     assert hub.starts["a2"] == thread and [r[2] for r in saved_rows(root)] == [thread]
-                    assert pairing(root, thread) == expected
+                    if mode == "atomic":
+                        stage = "rolled back pairing"
+                        assert pairing(root, thread) == ([FIRST], 0)
+                        with closing(sqlite3.connect(root / "runner.sqlite")) as db, db:
+                            db.execute("DROP TRIGGER deny_history")
+                    else:
+                        assert pairing(root, thread) == expected
                     with closing(sqlite3.connect(db_uri, uri=True)) as db:
                         assert db.execute("SELECT message FROM session_cursors WHERE thread=?", (thread,)).fetchone() == ("prior-message",)
                     stage = "held completion"
@@ -121,4 +133,4 @@ def check(mode):
 
 
 if __name__ == "__main__":
-    sys.exit(not all([check(mode) for mode in ("partial", "refuse", "answer")]))
+    sys.exit(not all([check(mode) for mode in ("partial", "refuse", "answer", "atomic")]))
