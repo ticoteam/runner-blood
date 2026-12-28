@@ -36,6 +36,10 @@ jobs:
         run: python3 ci/meter.py startup env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$RUNNER_TEMP/runner" --version
       - name: Idle runner resource sample
         run: python3 ci/idle.py "$RUNNER_TEMP/runner"
+      - name: Count only task pushes and replay the frozen completion
+        id: task_pushes
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py task_pushes python3 tests/task_pushes.py "$RUNNER_TEMP/runner"
       - name: Measure named Codex teardown under simultaneous Pi output
         id: cleanup_overlap
         if: "!cancelled() && steps.build.outcome == 'success'"
@@ -416,10 +420,6 @@ jobs:
         id: gather
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py gather python3 tests/gather.py "$RUNNER_TEMP/runner"
-      - name: Count only task pushes and replay the frozen completion
-        id: task_pushes
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py task_pushes python3 tests/task_pushes.py "$RUNNER_TEMP/runner"
       - name: Verify stream workload shape
         id: benchmark
         if: "!cancelled() && steps.build.outcome == 'success'"
