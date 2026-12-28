@@ -14,6 +14,11 @@ priv fn claude_args(s: Session) -> Vec<str> {
         argv.push(s.effort.clone())
     }
     if s.session_id.is_empty() {
+        if !s.fork_from.is_empty() {
+            argv.push("--resume")
+            argv.push(s.fork_from.clone())
+            argv.push("--fork-session")
+        }
         argv.push("--session-id")
         argv.push(s.thread_id.clone())
     } else {
@@ -140,6 +145,11 @@ priv fn claude_system(mut s: Session, mut b: Batch, m: std.json.Value) {
     let task = field(m, "task_id")
     if kind == "init" {
         let sid = fallback(field(m, "session_id"), s.thread_id)
+        if !s.fork_from.is_empty() && sid == s.fork_from {
+            failure(mut s, mut b, "Claude did not separate the fork from its source", "")
+            return
+        }
+        s.fork_from = ""
         confirm(mut s, mut b, sid)
     } else if kind == "compact_boundary" || kind == "microcompact_boundary" {
         s.compacted = true

@@ -168,26 +168,35 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
     true
 }
 
-priv fn claim_turn(db: runner.storage.Db, attempt: std.json.Value, replayed: bool) -> Turn
+priv fn claim_turn(db: runner.storage.Db, raw: std.json.Value, replayed: bool) -> Turn
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let attempt = resume_source(raw)
     let id = string(attempt, "id")
     let bot = string(attempt, "bot")
     if !identifier(id) || !identifier(bot) { fail runner.storage.Error.Invalid }
     db.record(id, attempt.encode())?
     let cfg = field(attempt, "config")
-    let conv = voice_key(attempt, conversation_key(attempt))
+    let conv = source_key(attempt, voice_key(attempt, conversation_key(attempt)))
     let runtime = empty_or(runner.catalog.resolve(cfg), harness(attempt))
     let stamp = now_us() / 1000
     let duration = std.num.min<u64>(number(attempt, "lease_seconds", 60), 86400) * 1000
-    let previous = previous_thread(db, attempt, bot, conv, runtime)?
+    let fork = string(attempt, "fork_thread")
+    let previous = if !fork.is_empty() { db.session(bot, conv, runtime)? ?? "" }
+        else { previous_thread(db, attempt, bot, conv, runtime)? }
     let session_id = if ephemeral(attempt) { "" } else { empty_or(string(attempt, "continue_thread"), previous) }
     let thread = empty_or(session_id, "local-$id")
     let provider = runner.providers.Session {
         harness: runtime.clone(), thread_id: thread.clone(), turn_id: id.clone(), session_id,
-        model: string(cfg, "model"), effort: string(cfg, "effort"), now_ms: stamp,
+        fork_from: fork, model: string(cfg, "model"), now_ms: stamp,
+        effort: empty_or(string(cfg, "reasoning_effort"), string(cfg, "effort")),
     }
     let t = Turn { claimed_ms: stamp, attempt: attempt.clone(), id: id.clone(), bot, conversation: conv, provider, lease: runner.lifecycle.lease(stamp, duration), poll_ms: stamp + 250 }
     t.timing.mark("claimed", stamp)
+    if !valid_source(attempt, previous, replayed) {
+        t.outcome = "failed"
+        t.text = "Source session could not be confirmed"
+        return t
+    }
     if flag(attempt, "start_reserved") && !replayed { t.reserved_until = stamp + 30000 }
     t
 }
@@ -248,7 +257,8 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     if t.child is .None { t.outcome = "failed"; t.text = "Fake provider unavailable"; return }
     errdefer close_child(mut t)
     if begin_call(db, port, mut t)? { return }
-    let prompt = runner.catalog.prepare(db, t.attempt, thread, !t.provider.session_id.is_empty())?
+    let enriched = bot_context(t.attempt)
+    let prompt = runner.catalog.prepare(db, enriched, thread, !t.provider.session_id.is_empty())?
     let batch = start_attempt(db, mut t, prompt)?
     apply_batch(db, mut t, batch)?
 }

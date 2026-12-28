@@ -74,19 +74,24 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
         if !s.effort.is_empty() { config.push(",\"model_reasoning_effort\":${q(s.effort)}") }
         let params = "{\"cwd\":${q(s.cwd)},$POLICY,\"sandbox\":\"danger-full-access\",\"config\":{$config}"
         if !s.model.is_empty() { params.push(",\"model\":${q(s.model)}") }
-        if !s.session_id.is_empty() {
+        if !s.fork_from.is_empty() && s.session_id.is_empty() {
+            params.push(",\"threadId\":${q(s.fork_from)}}")
+            rpc(mut s, mut b, "thread/fork", params)
+        } else if !s.session_id.is_empty() {
             params.push(",\"threadId\":${q(s.session_id)},\"excludeTurns\":true}")
             rpc(mut s, mut b, "thread/resume", params)
         } else {
             params.push("}")
             rpc(mut s, mut b, "thread/start", params)
         }
-    } else if stage == "thread/start" || stage == "thread/resume" {
+    } else if stage == "thread/start" || stage == "thread/resume" || stage == "thread/fork" {
         let thread = field(value(result, "thread"), "id")
-        if thread.is_empty() || (!s.session_id.is_empty() && thread != s.session_id) {
+        if thread.is_empty() || (!s.session_id.is_empty() && thread != s.session_id) ||
+            (stage == "thread/fork" && thread == s.fork_from) {
             failure(mut s, mut b, "Codex did not confirm the requested thread", "")
             return
         }
+        s.fork_from = ""
         s.thread_id = thread
         codex_send(mut s, mut b)
     } else if stage == "thread/goal/set" || stage == "thread/goal/clear" {

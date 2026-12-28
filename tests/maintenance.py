@@ -25,7 +25,12 @@ class Handler(BaseHTTPRequestHandler):
         server = self.server
         status = 200
         result = {}
-        if endpoint.path == "/api/v2/files/dates":
+        if endpoint.path == "/api/v2/runners/heartbeat":
+            assert len(data) <= 1_800_000
+            server.beats.append(json.loads(data))
+            if server.statuses:
+                status = server.statuses.popleft()
+        elif endpoint.path == "/api/v2/files/dates":
             body = json.loads(data)
             assert key.startswith("file-dates:demo:")
             assert all(set(file) == {"path", "digest", "modified"} for file in body["files"])
@@ -45,6 +50,103 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.end_headers()
         self.wfile.write(json.dumps(result).encode())
+
+
+def retirement(root, run, fixture):
+    old = root / "retired-mail-fixture"
+    mail = old / "projects/runtime/mail"
+    mail.mkdir(parents=True)
+    for name in ("mail.db", "mail.db-wal", "mail.db-shm", "mail.db-journal", "audit.jsonl"):
+        (mail / name).write_text("synthetic")
+    for folder in ("projects/secrets", "state-old", "state-new"):
+        path = old / folder
+        path.mkdir()
+        for name in ("google-sa.json", "google-oauth.json.new", ".mail-key-carried", "unrelated"):
+            (path / name).write_text("synthetic")
+    target = old / "outside"
+    target.write_text("untouched")
+    link = old / "projects/secrets/google-oauth.json"
+    link.symlink_to(target)
+    (old / "state-link").symlink_to(old / "state-old")
+    fixture(operator_files=["state-old/google-sa.json"])
+    assert run("retire-mail")["removed"] == 15
+    assert run("retire-mail")["removed"] == 0
+    assert not mail.exists() and not link.is_symlink() and target.read_text() == "untouched"
+    for folder in ("projects/secrets", "state-old", "state-new"):
+        path = old / folder
+        assert (path / "unrelated").read_text() == "synthetic"
+        assert (path / "google-sa.json").exists() == (folder == "state-old")
+        assert not (path / "google-oauth.json.new").exists() and not (path / ".mail-key-carried").exists()
+
+
+def instructions(root, run, fixture, hub):
+    base = root / "instructions"
+    base.mkdir()
+    items = []
+    expected = {}
+    for i in range(130):
+        bot = f"demo-{i:03}"
+        items.append(dict(bot=bot, runner_id="test", mail_agent=True))
+        folder = base / bot
+        folder.mkdir()
+        expected[bot] = f"# Test {i}" if i < 129 else ""
+        if i < 129:
+            (folder / ("AGENT.md" if i == 0 else "AGENTS.md")).write_text(expected[bot])
+    (base / "oversize").mkdir()
+    (base / "oversize/AGENTS.md").write_text("x" * 100001)
+    (base / "link").symlink_to(base / "demo-000")
+    fixture(assignments=items + [dict(bot="oversize", runner_id="test"), dict(bot="link", runner_id="test"),
+                                 dict(bot="not-ours", runner_id="other")])
+    hub.statuses.extend([413, 413])
+    assert run("instructions") == dict(accepted=True, more=False, published=130, attempts=5)
+    assert [len(r["agent_instructions"]) for r in hub.beats] == [100, 50, 25, 100, 5]
+    assert all(len(r["mail_agent_instructions"]) == 20 for r in hub.beats)
+    received = {k: v for r in hub.beats[2:] for k, v in r["agent_instructions"].items()}
+    assert received == expected
+    hub.beats.clear()
+    large = items[1:25]
+    for item in large:
+        (base / item["bot"] / "AGENTS.md").write_text("\n" * 50_000)
+    fixture(assignments=large)
+    assert run("instructions")["published"] == len(large)
+    assert len(hub.beats) > 1 and all(len(r["mail_agent_instructions"]) == 5 for r in hub.beats)
+    assert sum(len(r["agent_instructions"]) for r in hub.beats) == len(large)
+    hub.beats.clear()
+    fixture(assignments=items[:1])
+    hub.statuses.extend([413, 413, 413])
+    assert run("instructions") == dict(accepted=False, more=False, published=0, attempts=3)
+    assert [(len(r["agent_instructions"]), len(r["mail_agent_instructions"])) for r in hub.beats] == [
+        (1, 1), (0, 1), (0, 0)]
+    hub.beats.clear()
+    migrated = base / "demo-000/AGENTS.md"
+    legacy = base / "demo-000/AGENT.md"
+    migrated.write_text("Read AGENT.md\n")
+    own = "Our own note about state.md in the archive.\n"
+    legacy.write_text(own + "1. Read `state.md`, then the task.\n2. Read `state.md`.\n"
+                      "3. Rewrite `state.md`.\n4. Record each answer in `state.md`.\n")
+    fixture(assignments=items[:1], app="Tico", refresh_instructions=True)
+    assert run("instructions")["published"] == 1
+    original = migrated.read_text()
+    assert original.startswith(own + "1. Read the task.\n3. Note progress on the task.\n"
+                               "4. Record each answer in `knowledge/`.\n")
+    assert not legacy.exists() and "Tico-Run" in original and "tico tool find" in original
+    assert hub.beats[-1]["agent_instructions"]["demo-000"] == original
+    stamp = migrated.stat().st_mtime_ns
+    run("instructions")
+    assert migrated.read_text() == original and migrated.stat().st_mtime_ns == stamp
+    migrated.write_text(original.replace("Keep replies concise by default", "Reply in about 90 words")
+                        + "\n## Later\n")
+    fixture(assignments=[dict(items[0], stateless=True)], app="Acme")
+    run("instructions")
+    updated = migrated.read_text()
+    assert updated.endswith("<!-- /tico:standing -->\n\n## Later\n")
+    assert "## How you work in Acme" in updated and "## How you work in Tico" not in updated
+    assert "90 words" not in updated and "You keep no memory" in updated and "Tico-Run" not in updated
+    for version in (original, updated):
+        assert version.count("<!-- tico:standing") == 1
+        assert 'tico task comment <id> "@<person> <question>"' in version
+        assert "--kind ok --show page:<id> --version N" in version and "concise by default" in version
+        assert "--on-behalf-of turn" in version and "needs_confirm" in version and "ask them one question" in version
 
 
 def space(root, run):
@@ -202,7 +304,7 @@ def diagnostics(run, fixture, hub, db):
 def main(binary):
     with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as work, \
             HTTPServer(("127.0.0.1", 0), Handler) as hub:
-        hub.dates, hub.posts, hub.statuses, hub.diagnostics = [], [], deque(), []
+        hub.dates, hub.posts, hub.statuses, hub.diagnostics, hub.beats = [], [], deque(), [], []
         thread = threading.Thread(target=hub.serve_forever, daemon=True)
         thread.start()
         root = Path(work)
@@ -222,6 +324,8 @@ def main(binary):
 
         fixture()
         try:
+            retirement(root, run, fixture)
+            instructions(root, run, fixture, hub)
             space(root, run)
             cleanup(root, run, fixture)
             db = sqlite3.connect(root / "runner.sqlite")

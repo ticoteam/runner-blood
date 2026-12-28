@@ -106,7 +106,53 @@ def exits():
     assert [r["status"] for r in results] == [200, 409, 502, 502, 502, 502, 200, 200, 403, 413]
 
 
+def cdp():
+    call = dict(op="cdp", verb="call", wire_id=7, method="Page.navigate", url="fixture://form", session="S1")
+    read = dict(op="cdp", verb="bytes")
+    rows = run(
+        call, dict(call, wire_id=8), dict(read, fragment='{"method":"event"}\0{"id":999}\0{"i'),
+        dict(read, fragment='d":8}\0{"id":7}\0{"id":8}\0'),
+        dict(call, send_error=True), dict(read, fragment='{"id":7}\0'), call,
+        dict(read, now_ms=120000, fragment='{"id":7}\0'), dict(call, verb="close"), call,
+    )
+    assert rows[0]["request"] == dict(id=7, method="Page.navigate", params={"url": "fixture://form"}, sessionId="S1")
+    assert rows[2]["pending"] == 2 and rows[2]["delivered"] == []
+    assert rows[3]["delivered"] == [8, 7] and rows[3]["pending"] == 0
+    assert rows[4]["error"] == "send_failed" and rows[5]["pending"] == 0
+    assert rows[7]["expired"] == [7] and not rows[7]["delivered"]
+    assert rows[8]["pending"] == 0 and rows[9]["error"] == "reader_closed"
+
+
+def screen():
+    configure = dict(op="screen", verb="configure", enabled=True, available=True, displays_supported=True)
+    busy = dict(number=99, owner=1, live=True)
+    stale = dict(number=100, owner=2, live=False)
+    turn = dict(op="screen", verb="reserve", attempt="a", bot="b")
+    session = dict(op="screen", verb="session")
+    report = dict(op="screen", verb="report")
+    rows = run(dict(configure, holders=[busy, stale]), turn, dict(turn, attempt="b"), report,
+               dict(session, display=":121", bot="b", control=True, pushed=True),
+               dict(session, display=":122", bot="other", control=True),
+               dict(turn, verb="release"), dict(turn, attempt="c"), dict(configure, displays_supported=False),
+               report, dict(configure, turn_displays=" OFF "), turn)
+    assert rows[0]["display"] == ":100"
+    assert rows[1]["display"] == rows[7]["display"] == ":121" and rows[2]["display"] == ":122"
+    assert len(rows[3]["displays"]) == 2 and "displays" not in rows[9]
+    assert rows[4]["endpoint"] == "control" and rows[4]["poll_seconds"] == 20
+    assert rows[5]["status"] == 404 and rows[11]["status"] == 409
+    rows = run(configure, session, dict(session, control="true"), dict(session, control=False),
+               dict(session, control=True), dict(configure, display=" :0142 "), dict(configure, display=":0"),
+               dict(configure, display=":99", holders=[busy]), dict(configure, display=":001234"),
+               dict(configure, display="9"), dict(configure, display=":3.0"),
+               dict(configure, holders=[dict(number=n, listening=True) for n in range(99, 121)]))
+    assert [r["endpoint"] for r in rows[1:5]] == ["view", "view", "view", "control"]
+    assert rows[1]["poll_seconds"] == 10 and rows[5]["display"] == ":142" and rows[6]["display"] == ":0"
+    assert rows[7]["error"] == "display_in_use"
+    assert all(r["error"] == "invalid_display" for r in rows[8:11])
+    assert rows[11]["error"] == "displays_exhausted"
+
+
 if __name__ == "__main__":
-    for case in (mcp, browser, relay, exits):
+    for case in (mcp, browser, relay, exits, cdp, screen):
         case()
         print("PASS", case.__name__)

@@ -1,0 +1,144 @@
+namespace runner.services
+
+// Display ownership and session policy use only supplied records. No X11,
+// VNC, input events, sockets, browser or host display information is needed.
+@derive(std.Json)
+priv struct Holder {
+    number: u64
+    owner: u64 = 0
+    live: bool = false
+    listening: bool = false
+}
+
+priv struct Reservation {
+    number: u64
+    attempt: str
+    bot: str
+}
+
+priv struct Displays {
+    configured: bool = false
+    ready: bool = false
+    turns: bool = true
+    supported: bool = false
+    main: u64 = 0
+    holders: Vec<Holder> = []
+    active: Vec<Reservation> = []
+}
+
+priv fn display_number(value: str) -> Option<u64> {
+    let name = value.trim()
+    if !name.starts_with(":") || name.len() < 2 || name.len() > 6 { return .None }
+    let n: u64 = 0
+    for i in 1..name.len() {
+        let c = name.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+priv fn occupied(d: Displays, number: u64) -> bool {
+    for h in d.holders {
+        if h.number == number && ((h.owner != 0 && h.live) || h.listening) { return true }
+    }
+    for t in d.active { if t.number == number { return true } }
+    false
+}
+
+priv fn configure(mut d: Displays, e: Event) -> str {
+    d.configured = true
+    d.ready = false
+    d.supported = e.displays_supported
+    d.holders = e.holders.clone()
+    let off: Vec<str> = ["0", "no", "false", "off"]
+    d.turns = !off.contains(lower(e.turn_displays.trim()))
+    if !e.enabled || !e.available {
+        d.active.clear()
+        return "{\"status\":200,\"available\":false}"
+    }
+    let n: u64 = 99
+    if !e.display.trim().is_empty() {
+        let .Some(requested) = display_number(e.display) else { return rejected("invalid_display", 400) }
+        if occupied(d, requested) { return rejected("display_in_use", 409) }
+        n = requested
+    } else {
+        while n <= 120 && occupied(d, n) { n += 1 }
+        if n > 120 { return rejected("displays_exhausted", 409) }
+    }
+    d.main = n
+    d.ready = true
+    "{\"status\":200,\"available\":true,\"display\":\":$n\",\"width\":1440,\"height\":900}"
+}
+
+priv fn reserve(mut d: Displays, id: str, bot: str) -> Option<u64> {
+    if !d.ready || !d.turns || !safe_identifier(id) || !safe_identifier(bot) { return .None }
+    for t in d.active {
+        if t.attempt == id && t.bot == bot { return .Some(t.number) }
+        if t.attempt == id { return .None }
+    }
+    for n in 121..200 {
+        if n == d.main || occupied(d, n) { continue }
+        d.active.push(Reservation { number: n, attempt: id.clone(), bot: bot.clone() })
+        return .Some(n)
+    }
+    .None
+}
+
+priv fn release_display(mut d: Displays, id: str) {
+    for i in 0..d.active.len() {
+        if d.active[i].attempt == id { let _ = d.active.try_remove(i); return }
+    }
+}
+
+priv fn display_report(d: Displays) -> str {
+    if !d.configured { return "null" }
+    if !d.ready { return "{\"available\":false}" }
+    let extra = ""
+    if d.supported && !d.active.is_empty() {
+        let shown: Vec<str> = []
+        for t in d.active {
+            let bot = t.bot.clone()
+            let n = t.number
+            shown.push("{\"bot\":\"$bot\",\"display\":\":$n\"}")
+        }
+        let list = std.text.join(shown, ",")
+        extra = ",\"displays\":[$list]"
+    }
+    "{\"available\":true,\"width\":1440,\"height\":900$extra}"
+}
+
+priv fn screen(mut d: Displays, e: Event) -> str {
+    if e.verb == "configure" { return configure(mut d, e) }
+    if e.verb == "report" { return display_report(d) }
+    if !d.ready { return rejected("screen_unavailable", 503) }
+    if e.verb == "reserve" {
+        let .Some(n) = reserve(mut d, e.attempt, e.bot) else { return rejected("turn_unavailable", 409) }
+        return "{\"status\":200,\"display\":\":$n\"}"
+    }
+    if e.verb == "release" {
+        release_display(mut d, e.attempt)
+        return "{\"status\":200}"
+    }
+    if e.verb != "session" { return rejected("invalid_verb", 400) }
+    let n = display_number(e.display) ?? d.main
+    let found = n == d.main
+    for t in d.active { if t.number == n && t.bot == e.bot { found = true } }
+    if !found { return rejected("display_unavailable", 404) }
+    let endpoint = if e.control is .Bool(true) { "control" } else { "view" }
+    let poll: u64 = if e.pushed { 20 } else { 10 }
+    "{\"status\":200,\"display\":\":$n\",\"endpoint\":\"$endpoint\",\"poll_seconds\":$poll}"
+}
+
+pub fn configure_screen(mut w: World, raw: str) -> bool {
+    let config = std.json.decode<Event>(raw) catch { _ => return false }
+    if config.op != "screen" || config.verb != "configure" { return false }
+    let _ = configure(mut w.displays, config)
+    w.displays.ready
+}
+
+pub fn screen_report(w: World) -> str { display_report(w.displays) }
+
+pub fn turn_screen(mut w: World, id: str, bot: str) -> bool {
+    reserve(mut w.displays, id, bot).is_some()
+}

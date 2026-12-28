@@ -79,7 +79,7 @@ priv fn negotiate(mut n: Negotiation, detail: str, sent: Vec<str>, at: u64, capa
     changed
 }
 
-priv fn heartbeat(mut n: Negotiation, port: u64, capacity: u64, ready: str, running: str, extra: str, at: u64) -> Reply needs { Local } {
+priv fn heartbeat(mut n: Negotiation, mut book: Instructions, port: u64, capacity: u64, ready: str, running: str, extra: str, at: u64) -> Reply needs { Local } {
     let answer = Reply {}
     n.heartbeat_posts = 0
     for _ in 0..20 {
@@ -90,9 +90,11 @@ priv fn heartbeat(mut n: Negotiation, port: u64, capacity: u64, ready: str, runn
         }
         let size = if offers(n, "capacity", at) { capacity } else { std.num.min<u64>(32, capacity) }
         let jobs = if offers(n, "compute_running", at) { ",\"compute_running\":$running" } else { "" }
-        let beat = "{\"version\":\"0.5.4\",\"platform\":\"linux\",\"capacity\":$size,\"readiness\":$ready,\"capabilities\":${std.json.encode(sent)}$jobs$extra}"
+        let base = "{\"version\":\"0.5.4\",\"platform\":\"linux\",\"capacity\":$size,\"readiness\":$ready,\"capabilities\":${std.json.encode(sent)}$jobs$extra}"
+        let beat = instruction_body(mut book, base)
         answer = request(port, "runners/heartbeat", beat, "")
         if success(answer) { n.managed = flag(answer.body, "start_places"); break }
+        if answer.status == 413 && shrink_instructions(mut book) { continue }
         if answer.status != 422 || !negotiate(mut n, string(answer.body, "detail"), sent, at, capacity) { break }
     }
     answer

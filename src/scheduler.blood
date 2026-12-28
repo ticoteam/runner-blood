@@ -124,6 +124,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let db = runner.storage.open("runner.sqlite")?
     defer runner.storage.Db.close(move db)
     let _ = runner.commands.record(config, "runner.start", .Null)
+    let book = Instructions {}
+    let _ = retire_mail(config)
     let _ = try maintenance_tick(db, port, config, "drain")
     while !recover(db, port)? {
         if Local.stopping() != 0 { return 1 }
@@ -175,7 +177,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             jobs_tick(mut jobs, port, .Null, at / 1000, bridge.closing || stop_at != 0)
             job_poll_at = at + 250000
         }
-        if !active.is_empty() || !jobs.active.is_empty() || jobs.rewrites.busy { idle_since = at }
+        if !active.is_empty() || !jobs.active.is_empty() || jobs.rewrites.busy || !jobs.after.is_empty() { idle_since = at }
         if !bridge.closing && idle_ms > 0 && at >= idle_since + idle_ms * 1000 && active.is_empty() && !outstanding(negotiation, at) { return 0 }
         if stop_at != 0 && active.is_empty() && !jobs.rewrites.busy && !jobs_hold_restart(jobs) && !outstanding(negotiation, at) { return 0 }
         if stop_at != 0 && at >= stop_at {
@@ -183,18 +185,21 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if at >= stop_at + 12000000 { return 1 }
         }
         if at >= beat_at && stop_at == 0 {
+            let soon = false
             let assignments = get(port, "runners/assignments")
             if success(assignments) {
-                let _ = try maintenance_tick(db, port, config, "all")
+                let report = maintenance_tick(db, port, config, "all") catch { _ => "" }
+                prepare_instructions(mut book, config, assignments.body)
                 bridge_assign(mut bridge, assignments.body, at / 1000)
                 let running = jobs_running(jobs)
-                let ready = runner.commands.readiness(runner.commands.reload_profiles(config), assignments.body).encode()
-                let reply = heartbeat(mut negotiation, port, capacity, ready, running, bridge_payload(bridge), at)
+                let ready = maintenance_readiness(runner.commands.readiness(runner.commands.reload_profiles(config), assignments.body), report).encode()
+                let reply = heartbeat(mut negotiation, mut book, port, capacity, ready, running, bridge_payload(bridge), at)
                 let ms = (now_us() - at) / 1000
                 let ok = success(reply)
                 let fields = json("{\"ms\":$ms,\"ok\":$ok,\"status\":${reply.status},\"tries\":${negotiation.heartbeat_posts}}")
                 let _ = runner.commands.record(config, "runner.heartbeat", fields)
                 if ok {
+                    soon = accept_instructions(mut book)
                     limit = runner.commands.turn_limit(field(reply.body, "turns_at_once").as_u64(), capacity)
                     bridge_reply(mut bridge, reply.body, at / 1000)
                     if !bridge.closing { jobs_persist(db, mut jobs, port, reply.body) }
@@ -210,7 +215,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     mutating = false
                 }
             }
-            beat_at = at + (if mutating { 1000000 } else if feed.live { 60000000 } else { 10000000 })
+            beat_at = at + (if soon { 0 } else if mutating { 1000000 } else if feed.live { 60000000 } else { 10000000 })
         }
         let worked = false
         let enabled = bridge_ready(mut bridge, mut pool, mut active, jobs, at / 1000)
@@ -259,6 +264,9 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 active[i].timing.mark("done", now_us() / 1000)
                 let report = active[i].timing.finish(fields)
                 let _ = runner.commands.record(config, "runner.turn", report)
+                if !active[i].lease.lost && active[i].outcome == "completed" {
+                    after_keep(mut jobs, active[i].attempt, at / 1000)
+                }
                 bridge_finish(mut bridge, active[i].id)
                 let _ = active.try_remove(i)
                 claim_at = 0

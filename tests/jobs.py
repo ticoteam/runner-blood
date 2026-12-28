@@ -52,6 +52,9 @@ class Hub(BaseHTTPRequestHandler):
         elif self.path == "/api/v2/runner-inbox-rewrites/complete":
             self.server.receipts.append(data)
             self.send({})
+        elif self.path.endswith(("/background-done", "/late-reply")):
+            self.server.notifications.append((self.path, self.headers.get("Idempotency-Key"), data))
+            self.send({"woke": True}, 503 if self.server.silent else 200)
         elif self.path == JOB:
             item = (self.headers.get("Idempotency-Key"), data)
             if data.get("starting"):
@@ -80,6 +83,7 @@ def machine(command):
         with HTTPServer(("127.0.0.1", 0), Hub) as hub:
             hub.job = dict(id=ID, command=command, assigned_at="assignment-1", hours=1, memory_gb=0.25)
             hub.claims, hub.poll, hub.pending, hub.receipts = 0, {}, [], []
+            hub.notifications = []
             hub.starts, hub.ends, hub.crashes = [], [], []
             hub.refuse_end = hub.silent = False
             hub.queries = 0
@@ -333,7 +337,43 @@ def rewrite_budget():
         assert not hub.pending and [r["id"] for r in hub.receipts] == [str(i) for i in range(55)]
 
 
+def background():
+    with machine("fixture:hold") as (root, hub, run):
+        def keep(aid, **fields):
+            return dict(id=aid, bot="bot", fixture_background=dict(description="Check synthetic-private", **fields))
+
+        command = keep("a", command="fixture:hold", limit_ms=250, secrets=True)
+        late = keep("b", late=True, text="late synthetic-private", asked=["synthetic-private", "continue"])
+        hub.silent = True
+        frames = run(dict(fixture_watches=[command, late]), dict(now_ms=249), dict(now_ms=250))
+        assert [r["watching"] for r in frames] == [2, 2, 2]
+        assert [e[1] for e in hub.notifications] == ["late-reply:b", "background-done:a"]
+        assert hub.notifications[1][2]["commands"][0]["killed"]
+        disk = (root / "background.json").read_text()
+        assert "synthetic-private" not in disk and "pid" not in disk
+        hub.silent = False
+        frames = run(dict(now_ms=300), dict(now_ms=400))
+        assert frames[-1]["watching"] == 0 and frames[-1]["wakes"] == 2
+        assert len(hub.notifications) == 4
+        path, key, report = hub.notifications[2]
+        assert path == "/api/v2/attempts/a/background-done" and key == "background-done:a"
+        assert "withheld" in report["commands"][0]["tail"]
+        assert hub.notifications[3] == hub.notifications[0]
+        assert hub.notifications[3][2]["asked"] == ["[redacted]", "continue"]
+        assert "synthetic-private" not in json.dumps(hub.notifications)
+        ok = keep("c", command="fixture:success")
+        run(dict(fixture_watches=[ok]), dict(now_ms=100, wait_ms=100))
+        report = hub.notifications[-1][2]["commands"][0]
+        assert report["exit"] == 0 and "fixture complete" in report["tail"]
+        assert report["description"] == "Check [redacted]"
+        legacy = dict(aid="old", bot="bot", description="sensitive legacy text")
+        (root / "background.json").write_text(json.dumps([legacy]))
+        run({})
+        report = hub.notifications[-1][2]["commands"][0]
+        assert report["description"] == "A background command" and "withheld" in report["tail"]
+
+
 if __name__ == "__main__":
-    for case in (environment_and_retry, cancel_and_restart, replace_after_crash, limits_and_logs, constraints, files, side_jobs, rewrites, rewrite_budget, job_checkout, simulated_placement):
+    for case in (environment_and_retry, cancel_and_restart, replace_after_crash, limits_and_logs, constraints, files, side_jobs, rewrites, rewrite_budget, job_checkout, simulated_placement, background):
         case()
         print("PASS", case.__name__)

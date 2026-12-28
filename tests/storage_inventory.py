@@ -10,6 +10,7 @@ import subprocess
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
+    "botcontext": "tests/providers/context.py",
     "skills": "tests/providers/skills.py",
     "admission": "tests/admission.py",
     "bridge": "tests/bridge.py",
@@ -65,6 +66,10 @@ MODELS = {
     "src/follow/tests/fv_trace.rs": "RunnerUpdateDrain",
 }
 MAPPING = [
+    ("src/mail_retire", "src/maintenance/mail.blood", "maintenance", "guarded retirement and operator exclusions, legacy data migration omitted"),
+    ("src/instructions", "src/maintenance/instructions.blood", "maintenance", "bounded heartbeat, fixture standing sections"),
+    ("src/(product_files|playbook|source_resume)", "src/catalog", "botcontext", "guarded fixture files, ranking and source session validation"),
+    ("src/(job_repo|job_probes|inbox_rewrites|afterwatch)", "src/jobs", "jobs", "synthetic Git jobs and owned child watchers"),
     ("src/(isolation|turn_sweep|turn_users|sandbox|turn_limits)", "src/isolation", "isolation", "logical identity and cgroup policy, live limits only on owned test children"),
     ("src/lanes", "src/negotiation.blood", "admission", "subset of capability and heartbeat fallbacks"),
     ("src/claude_login", "src/accounts", "accounts", "synthetic identities, no interactive vendor flow"),
@@ -83,7 +88,7 @@ MAPPING = [
     ("src/(jobs|sidejobs)", "src/jobs", "jobs", "synthetic supervisor and side jobs, archive and isolation gaps"),
     ("src/(manifest|harness_tools|readiness|signin|fallback|prompt)|harnesses/.*[.]toml", "src/catalog", "catalog", "synthetic manifest, readiness, fallback and prompts, no executable probes"),
     ("src/state|src/run_diagnostics|src/sessions|src/session_sizes", "src/storage", "unit", "storage and session primitives, upstream integration incomplete"),
-    ("src/upload_pace/streamed", "src/pace/benchmark.blood", "benchmark", "synthetic FIFO service model, no HTTP or independent runtime"),
+    ("src/upload_pace/streamed", "src/pace/benchmark.blood", "benchmark", "shape check only, measured loopback HTTP results separately in docs"),
     ("src/upload_pace", "src/pace/queue.blood", "unit", "monotonic scheduler and retry decisions"),
     ("src/(config|profiles|screen|flight|gitcred|login|commands|readiness)", "src/commands", "commands", "guarded local command subset with synthetic profiles and tools"),
     ("src/(lease|keeper|follow|drain|fv_trace|reap)", "src/lifecycle", "lifecycle", "state machines with simulated leases and update endpoints"),
@@ -93,7 +98,6 @@ MAPPING = [
     ("Cargo|build.rs", "package.blood", "", "native toolchain and manifest differ"),
 ]
 GAPS = [
-    ("src/mail_retire", "obsolete migration omitted on fresh installs, upgrade and cleanup require review"),
     ("src/(signin|login|credential|accounts|device_id|claude_login)", "live accounts and credentials excluded, synthetic equivalence unverified"),
     ("src/(isolation|sandbox|perbot|turn_users|cloud_machine|tls)", "platform or isolation behavior unverified"),
     ("src/(browser|screen|capture|mcp|tool_relay|gateway_relay|relays)", "optional integration unverified"),

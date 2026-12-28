@@ -85,6 +85,7 @@ priv fn jobs_tick(mut pool: JobPool, port: u64, heartbeat: std.json.Value, now_m
     needs { Local, JobProcess, std.sys.Fs, std.sys.Process } {
     pool.closed = closing
     if port < 1024 || port > 65535 { return }
+    after_tick(mut pool, port, heartbeat, now_ms, closing)
     rewrite_tick(mut pool.rewrites, port, heartbeat, now_ms, closing)
     if field(heartbeat, "fixture_container") is .Bool(enabled) { pool.container_fixture = enabled }
     pool.residue = number(heartbeat, "fixture_residue", pool.residue)
@@ -128,6 +129,9 @@ priv fn jobs_tick(mut pool: JobPool, port: u64, heartbeat: std.json.Value, now_m
 }
 
 priv fn jobs_shutdown(mut pool: JobPool) needs { Local, JobProcess, std.sys.Fs } {
+    for watch in mut pool.after {
+        if watch.pid > 0 { let _ = JobProcess.poll(watch.pid, 1); watch.pid = 0 }
+    }
     rewrite_close(mut pool.rewrites)
     for j in mut pool.active { job_end(mut j) }
     pool.active.clear()
@@ -151,7 +155,9 @@ priv fn jobs_script(input_text: str) -> str needs { Local, JobProcess, std.sys.F
         let side = side_report(pool)
         let errors = pool.errors
         let busy = pool.rewrites.busy
-        out.push("{\"compute_running\":$running,\"readiness\":{\"compute\":$ready},\"holds_restart\":$hold,\"side_jobs\":$side,\"inbox_busy\":$busy,\"errors\":$errors}\n")
+        let watches = pool.after.len()
+        let wakes = pool.wakes
+        out.push("{\"compute_running\":$running,\"readiness\":{\"compute\":$ready},\"holds_restart\":$hold,\"side_jobs\":$side,\"inbox_busy\":$busy,\"watching\":$watches,\"wakes\":$wakes,\"errors\":$errors}\n")
     }
     out
 }

@@ -1,0 +1,80 @@
+namespace runner.services
+
+// In-memory framing and reply routing only. The wire never reaches a browser.
+priv struct Pipe {
+    pending: Map<u64, u64> = []
+    partial: std.bytes.Bytes = std.bytes.Bytes.new()
+    closed: bool = false
+}
+
+priv fn incoming(mut p: Pipe, fragment: str, mut delivered: Vec<u64>) -> bool {
+    let bytes: [u8] = fragment
+    for c in bytes {
+        if c != 0 {
+            if p.partial.len() >= 1048576 { return false }
+            p.partial.push_byte(c)
+            continue
+        }
+        let raw = p.partial.to_str() ?? ""
+        p.partial.clear()
+        let frame = std.json.decode<std.json.Value>(raw) catch { _ => continue }
+        let wire = frame.get("id") ?? .Null
+        let .Some(id) = wire.as_u64() else { continue }
+        if p.pending.contains(id) {
+            let _ = p.pending.remove(id)
+            delivered.push(id)
+        }
+    }
+    true
+}
+
+priv fn pipe_step(mut p: Pipe, e: Event, now: u64) -> str {
+    let expired: Vec<u64> = []
+    for id in p.pending.keys_view() {
+        if (p.pending.lookup(id) ?? 0) <= now { expired.push(id) }
+    }
+    expired.sort()
+    for id in expired { let _ = p.pending.remove(id) }
+    if e.verb == "close" {
+        p.closed = true
+        p.partial.clear()
+        p.pending.clear()
+        return "{\"status\":200,\"pending\":0}"
+    }
+    if p.closed { return rejected("reader_closed", 410) }
+    let delivered: Vec<u64> = []
+    let request = "null"
+    if e.verb == "call" {
+        let id = e.wire_id
+        if id == 0 || p.pending.contains(id) || p.pending.len() >= 64 { return rejected("invalid_id", 409) }
+        let method = e.method.clone()
+        let params = "{}"
+        if method == "Page.navigate" {
+            let url = e.url.clone()
+            if url != "fixture://form" && url != "fixture://result" { return rejected("site_not_allowed", 403) }
+            params = "{\"url\":\"$url\"}"
+        } else if method != "Page.getFrameTree" && method != "DOM.getDocument" {
+            return rejected("unavailable_method", 400)
+        }
+        let encoded = std.json.encode(e.session)
+        let session = if e.session.is_empty() { "" } else { ",\"sessionId\":$encoded" }
+        request = "{\"id\":$id,\"method\":\"$method\",\"params\":$params$session}"
+        if now > std.u64.MAX - 120000 { return rejected("invalid_clock", 400) }
+        p.pending.insert(id, now + 120000)
+        if e.send_error {
+            let _ = p.pending.remove(id)
+            return rejected("send_failed", 503)
+        }
+    } else if e.verb == "bytes" {
+        if !incoming(mut p, e.fragment, mut delivered) {
+            p.partial.clear()
+            p.pending.clear()
+            p.closed = true
+            return rejected("frame_too_large", 413)
+        }
+    } else { return rejected("unknown_verb", 400) }
+    let n = p.pending.len()
+    let received = std.json.encode(delivered)
+    let timeouts = std.json.encode(expired)
+    "{\"status\":200,\"request\":$request,\"delivered\":$received,\"expired\":$timeouts,\"pending\":$n}"
+}

@@ -47,6 +47,34 @@ priv fn maintenance_tick(db: runner.storage.Db, port: u64, config: std.json.Valu
     let fixture = field(config, "synthetic")
     let result = std.json.object()
     let all = action == "all"
+    if action == "retire-mail" { result.push("removed", std.json.Value.from_u64(retire_mail(config))) }
+    if action == "instructions" {
+        let book = Instructions {}
+        let assignments = field(fixture, "assignments")
+        let attempts: u64 = 0
+        let again = true
+        let ok = false
+        while again && attempts < 100 {
+            prepare_instructions(mut book, config, assignments)
+            again = false
+            for _ in 0..10 {
+                let body = instruction_body(mut book, r#"{"version":"0.5.4"}"#)
+                let answer = request(port, "runners/heartbeat", body, "")
+                attempts += 1
+                if success(answer) {
+                    ok = true
+                    again = accept_instructions(mut book)
+                    break
+                }
+                ok = false
+                if answer.status != 413 || !shrink_instructions(mut book) { break }
+            }
+        }
+        result.push("accepted", .Bool(ok))
+        result.push("published", std.json.Value.from_u64(book.published.len()))
+        result.push("attempts", std.json.Value.from_u64(attempts))
+        result.push("more", .Bool(again))
+    }
     if action == "pending" {
         let name = string(fixture, "bot")
         let bot = if name.is_empty() { "demo" } else { name.clone() }

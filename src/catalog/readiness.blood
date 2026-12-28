@@ -32,7 +32,11 @@ priv fn observation(entry: std.json.Value, id: str) -> std.json.Value {
     output.push("models", if models.is_array() { models.clone() } else { decode("[]") })
     let listed = child(probe, "listed_models")
     if auth == "ready" && listed.is_array() && listed.len() > 0 && yes(entry, "readiness_listed_models") {
-        output.push("listed_models", listed)
+        let legacy = false
+        for i in 0..listed.len() {
+            if !child(at(listed, i), "legacy").is_null() { legacy = true }
+        }
+        if !legacy || yes(entry, "readiness_listed_legacy") { output.push("listed_models", listed) }
     }
     let controls = if installed { decode(r#"["interrupt","new-session"]"#) } else { decode("[]") }
     output.push("controls", controls)
@@ -68,17 +72,18 @@ priv fn preflight(entry: std.json.Value, status: std.json.Value) -> std.json.Val
     let problems: Vec<str> = []
     let warnings: Vec<str> = []
     let auth = text(status, "authenticated")
-    if !present { problems.push("Missing bot repository or AGENTS.md") }
+    let covered = yes(entry, "subscribed") || visible(child(child(entry, "subscriptions"), runtime(id)))
+    if !present && bot != "relationship-worker" { problems.push("Missing bot repository or AGENTS.md") }
     if host.is_empty() { problems.push("No AI provider is chosen") }
     else if id.is_empty() || runtime(host) != runtime(id) { problems.push("Unsupported runtime or harness") }
     else if !yes(status, "installed") { problems.push(text(status, "detail")) }
-    else if yes(entry, "subscribed") {
-        if auth == "missing" { auth = "ready" }
+    else if covered && auth == "missing" {
+        auth = "ready"
     } else if !text(entry, "data_problem").is_empty() {
         problems.push(text(entry, "data_problem"))
-    } else if id == "pi" && !text(cfg, "model").starts_with("tico-") && child(entry, "bot_key").as_bool() == .Some(false) {
+    } else if id == "pi" && !text(cfg, "model").starts_with("tico-") && !covered && child(entry, "bot_key").as_bool() == .Some(false) {
         auth = "missing"
-        problems.push("Missing bot key grant")
+        problems.push("OpenRouter API key required")
     } else if auth != "ready" { problems.push(text(status, "detail")) }
     if !valid { problems.push("Configuration differs from server") }
     if (child(entry, "instruction_lines").as_u64() ?? 0) > 150 { warnings.push("AGENTS.md exceeds 150 lines") }
@@ -146,6 +151,10 @@ pub fn readiness(assignments: std.json.Value) -> std.json.Value {
     result.push("worktrees", .Bool(true))
     result.push("worktree_waits", .Bool(true))
     result.push("worktree_recovery", .Bool(true))
-    result.push("isolated", .Bool(false))
+    let isolated = yes(assignments, "isolated")
+    result.push("isolated", .Bool(isolated))
+    if !isolated && yes(assignments, "cloud_machine") && yes(assignments, "readiness_trust") {
+        result.push("trust", .Str("cloud_machine"))
+    }
     result.finish()
 }

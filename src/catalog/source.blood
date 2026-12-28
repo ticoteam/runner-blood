@@ -1,0 +1,108 @@
+namespace runner
+
+// Lookup and authorization are separate. The wire object requests a particular
+// source. A locally stored session for the same bot and scope must corroborate it.
+priv fn source_profile(a: std.json.Value) -> str {
+    let profile = field(a, "profile")
+    if profile.is_object() { return string(profile, "name") }
+    empty_or(string(a, "profile"), string(field(a, "config"), "profile"))
+}
+
+priv fn source_scope(a: std.json.Value) -> str {
+    let job = string(a, "job_id")
+    if !identifier(job) { return "" }
+    let scope = "source:$job"
+    let profile = source_profile(a)
+    if !profile.is_empty() {
+        let binding = empty_or(string(field(a, "profile"), "binding"), string(a, "profile_binding"))
+        if !identifier(profile) || !identifier(binding) { return "" }
+        scope.push(":profile:$profile:$binding")
+    }
+    if flag(a, "worktree") { scope.push(":worktree") }
+    scope
+}
+
+priv fn source_key(a: std.json.Value, previous: str) -> str {
+    if !field(a, "source_continuation").is_object() || flag(a, "_source_refused") { return previous.clone() }
+    source_scope(a)
+}
+
+priv fn source_epoch(a: std.json.Value, saved: std.json.Value) -> bool {
+    let conversation = field(a, "conversation")
+    let room = empty_or(string(conversation, "root_id"), string(conversation, "id"))
+    let epoch = field(a, "session_epoch").as_i64()
+    if conversation_key(a) == "bot" || conversation_key(a) == "public" {
+        if field(a, "bot_session_epoch").as_i64() is .Some(n) {
+            epoch = .Some(n)
+            room = ""
+        } else if room.is_empty() { epoch = .None }
+    }
+    let pair = field(saved, "epoch")
+    if epoch is .Some(current) {
+        if !pair.is_array() || pair.len() != 2 { return false }
+        let name = pair.at(0) ?? .Null
+        let revision = pair.at(1) ?? .Null
+        return name.as_str() == .Some(room) && revision.as_i64() == .Some(current)
+    }
+    pair.is_null()
+}
+
+priv fn source_fields(a: std.json.Value, saved: std.json.Value) -> bool {
+    if !saved.is_object() || !field(a, "config").is_object() || source_scope(a).is_empty() { return false }
+    for k in ["thread_id", "runtime", "harness", "model", "reasoning_effort", "profile"] {
+        if !field(saved, k).is_str() { return false }
+    }
+    let host = runner.catalog.resolve(saved)
+    let runtime = string(saved, "runtime")
+    if host.is_empty() || (host != runtime && !(host == "claude-code" && runtime == "claude")) { return false }
+    if !identifier(string(saved, "thread_id")) || string(saved, "profile") != source_profile(a) { return false }
+    if !string(a, "fork_thread").is_empty() || ephemeral(a) || !string(meeting(a), "voice_call").is_empty() { return false }
+    source_epoch(a, saved)
+}
+
+priv fn resume_source(raw: std.json.Value) -> std.json.Value {
+    let saved = field(raw, "source_continuation")
+    let out = std.json.object()
+    if raw is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if key == "_source_refused" || key == "_source_verified" { continue }
+            if !saved.is_null() && (key == "config" || key == "continue_thread") { continue }
+            out.push(key, values[i])
+        }
+    }
+    if saved.is_null() { return out.finish() }
+    let original = field(raw, "config")
+    if !source_fields(raw, saved) {
+        out.push("config", original)
+        out.push("_source_refused", .Bool(true))
+        return out.finish()
+    }
+    let cfg = std.json.object()
+    let replace: Vec<str> = ["runtime", "harness", "model", "reasoning_effort", "effort", "fallback",
+        "primary_held", "task_model_fallback"]
+    if original is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !replace.contains(keys[i]) { cfg.push(keys[i], values[i]) }
+        }
+    }
+    for key in ["runtime", "harness", "model", "reasoning_effort"] { cfg.push(key, field(saved, key)) }
+    cfg.push("effort", field(saved, "reasoning_effort"))
+    cfg.push("fallback", json(r#"{"off":true}"#))
+    out.push("config", cfg.finish())
+    out.push("continue_thread", field(saved, "thread_id"))
+    out.finish()
+}
+
+priv fn valid_source(a: std.json.Value, previous: str, replayed: bool) -> bool {
+    if flag(a, "_source_refused") { return false }
+    let thread = string(a, "continue_thread")
+    let fork = string(a, "fork_thread")
+    if thread.is_empty() && fork.is_empty() { return true }
+    if replayed || previous.is_empty() || (!thread.is_empty() && !fork.is_empty()) { return false }
+    if !fork.is_empty() {
+        let runtime = runner.catalog.resolve(field(a, "config"))
+        return identifier(fork) && fork == previous && (runtime == "codex" || runtime == "claude-code")
+    }
+    identifier(thread) && thread == previous && !ephemeral(a)
+}

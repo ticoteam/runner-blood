@@ -100,6 +100,11 @@ def during_turn():
 
         def handle(path, data, key):
             status, response = normal(path, data, key)
+            if path == "runners/heartbeat" and not started.is_set():
+                response["fixture_screen"] = dict(op="screen", verb="configure", enabled=True,
+                                                  available=True, displays_supported=True)
+            if path == "jobs/claim" and response.get("attempt"):
+                response["attempt"]["fixture_turn_display"] = True
             if path == "attempts/a1/started":
                 started.set()
             if path == "runners/heartbeat" and started.is_set():
@@ -118,6 +123,8 @@ def during_turn():
         hub.handle = handle
         run(hub)
         assert states and states[-1]["launches"] == 1
+        assert states[0]["screen"]["displays"] == [{"bot": "bot1", "display": ":121"}]
+        assert "displays" not in states[-1]["screen"]
         assert hub.completions["a1"]["outcome"] == "interrupted"
 
 
@@ -211,6 +218,35 @@ def inbox_queue():
         assert not (hub.root / "jobs/inbox").exists()
 
 
+def afterwatch():
+    with fixture(["one", "two"]) as hub:
+        normal = hub.handle
+        receipts = {}
+
+        def handle(path, data, key):
+            if path.endswith(("/background-done", "/late-reply")):
+                _, aid, kind = path.split("/")
+                assert aid in hub.completions and key == f"{kind}:{aid}"
+                assert key not in receipts
+                receipts[key] = data
+                return 200, {"woke": True}
+            status, body = normal(path, data, key)
+            if path == "jobs/claim" and body.get("attempt"):
+                attempt = body["attempt"]
+                if attempt["id"] == "a1":
+                    attempt["fixture_background"] = dict(command="fixture:success", description="synthetic-private")
+                else:
+                    attempt["fixture_background"] = dict(late=True, text="ok", asked=["synthetic-private"])
+            return status, body
+
+        hub.handle = handle
+        run(hub)
+        command = receipts["background-done:a1"]["commands"][0]
+        assert command["exit"] == 0 and command["description"] == "[redacted]"
+        assert receipts["late-reply:a2"] == {"text": "ok", "asked": ["[redacted]"]}
+        assert json.loads((hub.root / "background.json").read_text()) == []
+
+
 def importer_recovery():
     with fixture() as hub:
         normal = hub.handle
@@ -257,6 +293,6 @@ def importer_recovery():
 
 
 if __name__ == "__main__":
-    for scenario in update_recovery, during_turn, checkout, burst, inbox_queue, importer_recovery:
+    for scenario in update_recovery, during_turn, checkout, burst, inbox_queue, importer_recovery, afterwatch:
         scenario()
         print("bridge", scenario.__name__, "passed", flush=True)

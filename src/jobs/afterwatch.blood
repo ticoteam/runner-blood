@@ -1,0 +1,180 @@
+namespace runner
+
+// Persist only synthetic receipt data. An OS handle is valid solely in the
+// process that spawned the workload and cannot be reconstructed from disk.
+@derive(std.Json)
+priv struct WatchRecord {
+    aid: str
+    bot: str
+    session: str = ""
+    description: str = ""
+    secrets: Option<bool> = .None
+    late: bool = false
+    text: str = ""
+    asked: Vec<str> = []
+    killed: bool = false
+    exit_code: i32 = -1
+    tries: u64 = 0
+}
+
+priv struct Watch {
+    record: WatchRecord
+    pid: i32 = 0
+    started: u64 = 0
+    limit: u64 = 0
+    retry: u64 = 0
+    restored: bool = false
+}
+
+priv fn watch_folder(id: str) -> str {
+    let key = job_key("background", id, "fixture")
+    "watch-$key"
+}
+
+priv fn watch_scrub(raw: str, limit: u64) -> str {
+    let safe = diagnostic_line(raw, ["synthetic-private"])
+    if safe.len() > limit { return safe[0..safe.floor_char_boundary(limit)].clone() }
+    safe
+}
+
+priv fn watch_save(pool: JobPool) -> bool needs { std.sys.Fs } {
+    let path = "background.json"
+    if (try std.sys.Fs.lstat(path)) is .Ok(meta) {
+        if meta.kind != .File || meta.nlink != 1 { return false }
+    }
+    let safe: Vec<WatchRecord> = []
+    for entry in pool.after { safe.push(entry.record.clone()) }
+    std.sys.write_text(path, std.json.encode(safe)) catch { _ => return false }
+    true
+}
+
+priv fn watch_restore(mut pool: JobPool) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists("background.json") ?? true) { pool.restored = true; return }
+    let saved = std.json.decode<Vec<WatchRecord>>(job_text("background.json")) catch {
+        _ => { pool.errors += 1; return }
+    }
+    if saved.len() > 64 || !job_dir("jobs") { pool.errors += 1; return }
+    let unique: Set<str> = []
+    for old in saved {
+        if !identifier(old.aid) || !identifier(old.bot) || !unique.insert(old.aid.clone()) { continue }
+        let row = old.clone()
+        row.description = if old.secrets is .None { "A background command" } else { watch_scrub(old.description, 300) }
+        if old.late {
+            row.text = watch_scrub(old.text, 2000)
+            row.asked.clear()
+            for question in old.asked { row.asked.push(watch_scrub(question, 300)) }
+        }
+        pool.after.push(Watch { record: row, restored: true })
+    }
+    pool.restored = true
+}
+
+priv fn after_keep(mut pool: JobPool, attempt: std.json.Value, now: u64) needs { JobProcess, std.sys.Fs } {
+    let event = field(attempt, "fixture_background")
+    if !event.is_object() || !pool.restored || pool.after.len() >= 64 { return }
+    let aid = string(attempt, "id")
+    let bot = string(attempt, "bot")
+    if !identifier(aid) || !identifier(bot) { return }
+    for prior in pool.after { if prior.record.aid == aid { return } }
+    let row = WatchRecord {
+        aid: aid.clone(), bot, session: string(attempt, "conversation_id"),
+        description: watch_scrub(string(event, "description"), 300),
+        secrets: .Some(flag(event, "secrets")), late: flag(event, "late"),
+    }
+    let watch = Watch { record: row, started: now }
+    if watch.record.late {
+        watch.record.text = watch_scrub(string(event, "text"), 2000)
+        for item in rows(field(event, "asked")) {
+            if watch.record.asked.len() >= 32 { break }
+            if item is .Str(value) { watch.record.asked.push(watch_scrub(value, 300)) }
+        }
+    } else {
+        let mode = job_mode(string(event, "command"))
+        if mode < 1 || mode > 3 { return }
+        let name = watch_folder(aid)
+        if !job_dir("jobs") || !job_folder(name) { return }
+        watch.limit = std.num.min<u64>(number(event, "limit_ms", 60000), 14400000)
+        watch.pid = JobProcess.start("jobs/$name", mode, 268435456)
+        if watch.pid <= 0 { pool.errors += 1; return }
+    }
+    pool.after.push(watch)
+    if !watch_save(pool) { pool.errors += 1 }
+}
+
+priv fn watch_report(w: Watch) -> str needs { std.sys.Fs } {
+    if w.record.late {
+        let text = std.json.encode(w.record.text)
+        let asked = std.json.encode(w.record.asked)
+        return "{\"text\":$text,\"asked\":$asked}"
+    }
+    let tail = "[output withheld after restart]"
+    if !w.restored || w.record.secrets == .Some(false) {
+        let name = watch_folder(w.record.aid)
+        let folder = "jobs/$name"
+        let tmp = "$folder/tmp"
+        let dir = std.sys.Fs.lstat(folder) catch { _ => return "" }
+        let logs = std.sys.Fs.lstat(tmp) catch { _ => return "" }
+        if dir.kind != .Dir || logs.kind != .Dir { return "" }
+        tail = diagnostic_tail(job_text("$tmp/output.log"), ["synthetic-private"], 100, 2000)
+    }
+    let output = std.json.encode(tail)
+    let description = std.json.encode(w.record.description)
+    let killed = w.record.killed
+    let code = if w.record.exit_code < 0 { "null" } else { std.json.encode(w.record.exit_code) }
+    "{\"commands\":[{\"description\":$description,\"exit\":$code,\"killed\":$killed,\"ci_watch\":null,\"tail\":$output}]}"
+}
+
+priv fn watch_done(mut w: Watch, port: u64, now: u64) -> str needs { Local, JobProcess, std.sys.Fs } {
+    if w.pid > 0 {
+        let code = JobProcess.poll(w.pid, 0)
+        if code == -1000 {
+            if job_elapsed(now, w.started) < w.limit { return "waiting" }
+            code = JobProcess.poll(w.pid, 1)
+            w.record.killed = true
+        }
+        w.record.exit_code = code
+        w.pid = 0
+    }
+    if now < w.retry { return "waiting" }
+    let body = watch_report(w)
+    if body.is_empty() { return "dropped" }
+    let id = w.record.aid.clone()
+    let endpoint = if w.record.late { "late-reply" } else { "background-done" }
+    let result = request(port, "attempts/$id/$endpoint", body, "$endpoint:$id")
+    w.record.tries += 1
+    if retryable(result) && (!w.record.late || w.record.tries < 6) {
+        w.retry = now + 10000
+        return "retry"
+    }
+    if success(result) && flag(result.body, "woke") { return "woke" }
+    "done"
+}
+
+priv fn after_tick(mut pool: JobPool, port: u64, event: std.json.Value, now: u64, closing: bool)
+    needs { Local, JobProcess, std.sys.Fs } {
+    if !pool.restored { watch_restore(mut pool) }
+    if !closing {
+        for attempt in rows(field(event, "fixture_watches")) { after_keep(mut pool, attempt, now) }
+    }
+    let i: u64 = 0
+    while i < pool.after.len() {
+        let state = watch_done(mut pool.after[i], port, now)
+        if state == "retry" || state == "waiting" {
+            if state == "retry" && !watch_save(pool) { pool.errors += 1 }
+            i += 1
+            continue
+        }
+        if state == "woke" { pool.wakes += 1 }
+        if pool.after.try_remove(i) is .Some(watch) {
+            if !watch.record.late && state != "dropped" {
+                let name = watch_folder(watch.record.aid)
+                if (try std.sys.Fs.lstat("jobs/$name")) is .Ok(info) {
+                    if info.kind == .Dir {
+                        std.sys.Fs.remove_tree("jobs/$name") catch { _ => { pool.errors += 1 } }
+                    }
+                }
+            }
+        }
+        if !watch_save(pool) { pool.errors += 1 }
+    }
+}

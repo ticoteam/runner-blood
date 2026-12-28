@@ -32,15 +32,16 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.isolati
         return if !report.is_empty() && output(report) { 0 } else { 1 }
     }
     if command == "--help" || command == "-h" {
-        return if output("tico-runner [--config runner.json] run|status|doctor|adopt|profile|flight|screen|worktree|git-credential\nFixtures: accounts|isolation|config|login|jobs|services|maintenance|storage-fixture|bench|bench-http|catalog|provider-replay|fv-trace|lifecycle\nDevelopment fixtures only. Enrollment and installation disabled.") { 0 } else { 1 }
+        return if output("tico-runner [--config runner.json] run|status|doctor|adopt|profile|flight|screen|worktree|git-credential\nFixtures: accounts|isolation|config|login|jobs|bot-context|services|maintenance|storage-fixture|bench|bench-http|catalog|provider-replay|fv-trace|lifecycle\nDevelopment fixtures only. Enrollment and installation disabled.") { 0 } else { 1 }
     }
-    let lock = if command == "run" || command == "bench-http" || command == "isolation" || command == "worktree" || command == "jobs" || command == "maintenance" { 1i32 } else { 0i32 }
+    let lock = if command == "run" || command == "bench-http" || command == "isolation" || command == "worktree" || command == "jobs" || command == "bot-context" || command == "maintenance" { 1i32 } else { 0i32 }
     if Local.guard(lock) != 1 {
         std.sys.Stdio.eprintln("Requires an exclusive synthetic fixture in a private temporary directory.")
         return 2
     }
     if command == "accounts" { return if output(runner.accounts.run(input())) { 0 } else { 1 } }
     if command == "isolation" { return if output(runner.isolation.run(input())) { 0 } else { 1 } }
+    if command == "bot-context" { return if output(bot_fixture(input())) { 0 } else { 1 } }
     if command == "jobs" { return if output(jobs_script(input())) { 0 } else { 1 } }
     if command == "worktree" {
         let task = if arg(args, 3) == "--task" { arg(args, 4) } else { arg(args, 3) }

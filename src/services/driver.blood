@@ -33,9 +33,26 @@ priv struct Event {
     port: u64 = 443
     address_class: str = ""
     ticket: str = ""
+    fragment: str = ""
+    session: str = ""
+    wire_id: u64 = 0
+    send_error: bool = false
+    name: str = ""
+    quad: Vec<u64> = []
+    display: str = ""
+    turn_displays: str = ""
+    displays_supported: bool = false
+    enabled: bool = false
+    available: bool = false
+    holders: Vec<Holder> = []
+    control: std.json.Value = .Null
+    bot: str = ""
+    pushed: bool = false
 }
 
 pub struct World {
+    priv cdp: Pipe = Pipe {}
+    priv displays: Displays = Displays {}
     priv now: u64 = 0
     priv sessions: Vec<Session> = []
     priv leases: Vec<Grant> = []
@@ -49,6 +66,7 @@ pub fn empty() -> World { World {} }
 pub fn scoped(mut w: World, raw: str, id: str, harness: str, now: u64) -> bool {
     let event = std.json.decode<Event>(raw) catch { _ => return false }
     if !safe_identifier(id) { return false }
+    if event.op == "cdp" || event.op == "screen" { return false }
     event.now_ms = now
     event.runtime = if harness == "claude-code" { "claude" } else { harness.clone() }
     event.attempt = id.clone()
@@ -64,6 +82,7 @@ pub fn scoped(mut w: World, raw: str, id: str, harness: str, now: u64) -> bool {
 }
 
 pub fn release(mut w: World, id: str) {
+    release_display(mut w.displays, id)
     let i: u64 = 0
     while i < w.leases.len() {
         if w.leases[i].attempt == id { let _ = w.leases.try_remove(i) }
@@ -88,6 +107,8 @@ priv fn step(mut w: World, e: Event) -> str {
     if e.now_ms != 0 { w.now = e.now_ms }
     expire(mut w)
     if e.op == "mcp" { return mcp(e) }
+    if e.op == "cdp" { return pipe_step(mut w.cdp, e, w.now) }
+    if e.op == "screen" { return screen(mut w.displays, e) }
     if e.op == "browser" { return browser(mut w, e) }
     if e.op == "exit" { return simulated_exit(mut w, e) }
     if e.op == "relay" { return relay(mut w, e) }

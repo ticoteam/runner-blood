@@ -1,0 +1,115 @@
+// Marker syntax, command forms and template transitions follow the public
+// Tico instructions.rs contract at c4cf6bd113 (Apache-2.0).
+namespace runner
+
+priv fn standing(app: str, stateless: bool) -> str {
+    let memory = if stateless {
+        "You keep no memory. Use the current task, its checkpoint and the rules. Leave memory/ and knowledge/ alone."
+    } else {
+        "Save durable notes under memory/ or knowledge/. End those commits with the trailer `Tico-Run: <run>`."
+    }
+    """
+    <!-- tico:standing (Tico keeps this section the same for every bot and rewrites it; put your own instructions above it) -->
+    ## How you work in $app
+
+    - Finish the authorized work before replying. If blocked, name the obstacle and what you verified. Lead with the result. Keep replies concise by default and include the detail needed for a complete answer.
+    - Use the shared Tico API through `tico` for tasks, messages, approvals and status. Keep team data out of local databases. Use isolated synthetic fixtures for authorized tests. Track work in Tico tasks.
+    - Follow the request, shared policies and approval rules. Work on up to three tasks at once in separate worktrees. Prioritize assigned work and one useful improvement per daily run.
+    - The task owner marks work done. A requester or authorized human can close it. For a person's clear request in their own comment on a task, change that task with `--on-behalf-of turn`. Report success only once it is made. A `needs_confirm` reply leaves a Confirm card pending. If unclear, ask them one question there. If refused, say who can act in the same thread.
+    - Ask a person by @mention in the final reply on your own task or with `tico task comment <id> "@<person> <question>"` elsewhere. Ask them to use Reply. For approval use `tico task ask <id> --to <person> "<one line>" --kind ok --show page:<id> --version N` or the action's bound OK. Send bot requests with `tico message send --needs-action`.
+    - $memory
+    - The final answer is saved in the conversation. Avoid sending it twice. Limit waits in a command to one minute and use a task wakeup for longer waits.
+    - Search only named folders. Keep Git operations in the assigned checkout. HUB_DIR belongs to the installation. Report any missing skill or file.
+    - Use `tico tool find` for repeated or exact work and `tico tool mine` for your tools. Use the authorized compute pool for long jobs.
+    <!-- /tico:standing -->
+    """
+}
+
+priv fn insert_standing(text: str, section: str) -> str {
+    let start = "<!-- tico:standing (Tico keeps this section the same for every bot and rewrites it; put your own instructions above it) -->"
+    let end = "<!-- /tico:standing -->"
+    let parts = text.split(start)
+    let fresh = if section.ends_with("\n") { section.clone() } else { "$section\n" }
+    if parts.len() == 2 {
+        let trailing = parts[1].split(end)
+        if trailing.len() == 2 {
+            let tail = std.text.strip_prefix(trailing[1], "\n") ?? trailing[1].clone()
+            return "${parts[0]}$fresh$tail"
+        }
+    }
+    if text.trim().is_empty() { return fresh }
+    let gap = if text.ends_with("\n\n") { "" } else if text.ends_with("\n") { "\n" } else { "\n\n" }
+    "$text$gap$fresh"
+}
+
+// Replace only fixed legacy template phrases. Preserve unrelated references
+// to state.md, unknown instructions and CRLF outside each changed phrase.
+priv fn retire_steps(text: str) -> str {
+    if !text.contains("state.md") { return text.clone() }
+    let file = "`state.md`"
+    let kept: Vec<str> = []
+    for line in text.split("\n") {
+        let parts = line.trim().split(". ")
+        if parts.len() == 2 && parts[1] == "Read $file." && (try std.num.parse_u64(parts[0])) is .Ok(_) { continue }
+        kept.push(line.clone())
+    }
+    let out = std.text.join(kept, "\n")
+    for name in ["setup", "onboarding"] {
+        out = out.replace("If $file says $name has not finished", "If $name has not finished (Tico marks you Needs setup)")
+    }
+    for verb in ["Record", "record"] {
+        for quantifier in ["each", "every"] {
+            let start = "$verb $quantifier answer in "
+            out = out.replace("$start$file", "$start`knowledge/`")
+        }
+    }
+    out = out.replace("Record the bet's id and statement in $file under Answers", "Record the bet's id and statement in `knowledge/`")
+    for verb in ["Read", "read"] {
+        for separator in [", then ", ", ", " and "] {
+            out = out.replace("$verb $file$separator", "$verb ")
+        }
+    }
+    for gap in [" ", "\n   ", "\r\n   "] {
+        out = out.replace("Rewrite$gap$file", "Note progress on the task")
+        out = out.replace("rewrite$gap$file", "note progress on the task")
+    }
+    out = out.replace("Update $file: current focus, open threads, next step.", "Note progress and the next step on the task.")
+    for verb in ["mention", "name"] {
+        out = out.replace("Never $verb $file, ", "Never $verb ")
+        out = out.replace("Never $verb state.md, ", "Never $verb ")
+    }
+    out = out.replace("Keep state.md, ", "Keep ")
+    out = out.replace("If the owner pauses, $file says", "If the owner pauses, the task says")
+    for label in ["named human", "person", "broker", "owners", "approvers", "readers named", "relations owner", "the id"] {
+        out = out.replace("$label in $file", "$label in `memory/archive/`")
+    }
+    out
+}
+
+priv fn refresh_standing(bot: str, app: str, stateless: bool) -> bool needs { std.sys.Fs } {
+    if !session_slug(bot) || !identifier(app) { return false }
+    let dir = "instructions/$bot"
+    if !mail_dir("instructions") || !mail_dir(dir) { return false }
+    let current = "$dir/AGENTS.md"
+    let legacy = "$dir/AGENT.md"
+    let text = ""
+    let old = ""
+    for path in [current.clone(), legacy.clone()] {
+        let meta = std.sys.Fs.lstat(path) catch { _ => continue }
+        if !(meta.kind is .File) || meta.nlink != 1 || meta.len > 100000 { return false }
+        let data = std.sys.Fs.read_text(path) catch { _ => return false }
+        if path == current { text = data.clone() } else { old = data.clone() }
+    }
+    if text.is_empty() && old.is_empty() { return false }
+    let merged = text.clone()
+    if !old.is_empty() {
+        let pointer = text.trim().lines().len() == 1 && text.len() <= 200 && text.contains("AGENT.md")
+        if text.is_empty() || pointer { merged = old.clone() }
+        else if !text.starts_with(old) { merged = "$old\n\n$text" }
+    }
+    let next = insert_standing(retire_steps(merged), standing(app, stateless))
+    if next.len() > 100000 || next == text { return false }
+    std.sys.Fs.write_durable(current, next, .Stable) catch { _ => return false }
+    if !old.is_empty() { let _ = try std.sys.Fs.remove(legacy) }
+    true
+}
