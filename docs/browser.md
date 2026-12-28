@@ -47,11 +47,16 @@ are fixed and omit command arguments.
 
 The [key and pointer scenarios](../tests/browser_keys.py) cover aliases,
 chords, focus traversal, submit, select-all then erase, pointer coordinates
-using supplied `box` rectangles, and history. No typed strings are retained.
-Backspace without a selection has no effect. Arrow keys, Escape and scrolling
-do not move a cursor or scroll a real page. The simulator uses supplied labels
-and visibility. It
-does not reproduce Chrome, profiles on disk, proxies, account routing,
+using supplied `box` rectangles, and history. [Hosted page controls](https://github.com/ticoteam/runner-blood/actions/runs/52362335978/job/161957207026)
+also cover checkboxes, switches and named radio groups. A click by reference
+targets the center of the first visible rectangle in `boxes`. A covering
+element can take that click. Boxes use page coordinates and raw clicks
+use a 1440 by 900 viewport. Vertical scrolling defaults to 600 pixels,
+clamps each movement to 20,000 and respects page `height`.
+No typed strings are retained. Backspace without a selection has no effect.
+Arrow keys and Escape do not move a cursor. Inner scrolling, rotated shapes
+and restoring scroll position on Back are untested. The simulator uses
+supplied labels and visibility. It does not reproduce Chrome, profiles on disk, proxies, account routing,
 arbitrary pages, native pointer or text injection, or
 clipboard access. Copy reports `no_clipboard` when given a value.
 Profiles use the fixture's safe identifier subset. Report IDs are limited

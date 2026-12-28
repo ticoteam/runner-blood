@@ -63,7 +63,7 @@ When a synthetic attempt has `config.capture_stream` set to `on`, the runner sen
 
 The [pinned keeper test at line 814](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src/keeper.rs#L814) exercises both periodic pruning and acquisition without housekeeping. At the 8f39b2a checkpoint the ledger overstated this link. `acquire_without_housekeeping` now acquires the same thread with a new attempt immediately after parking. The 119,999 ms control requires reuse and no stop. At 120,000 and 121,000 ms it requires a fresh host and exactly one stop of the prior identity, including after a late end request and pruning. A second native test checks both stale and matching release stamps for identical thread and attempt values.
 
-Four earlier keeper links return to partial. The pin checks unnamed background sessions and distinct busy owners at line 673, actual drop after token clearing fails at 803, completed background work between periodic checks at 902, and shutdown waiting for an evicted stuck process at 945. The existing direct checks address only parts of those behaviors. A host stop recorded by the logical keeper does not prove process exit.
+The assertion at keeper.rs line 902 covers completion between periodic checks, idle expiry and the four-hour ceiling. Work that ends and restarts during a single stay now shares the first deadline. The scheduler prunes every 15 seconds even if heartbeat replies stop. The logical keeper alone cannot demonstrate process exit. Check real owner release at line 673, token clearing failure at 803 and outstanding stops at shutdown at 945 separately.
 
 ### Managed restart and active-turn polling
 
@@ -191,3 +191,9 @@ after 1,502.12 ms from claim, then started and completed once after a grant.
 The refusal arrived on a wait sent at 1,502.15 ms, with zero starts and one
 completion. This resolves the return-delay gap above for this operation.
 Other local work can still wait behind synchronous Git.
+
+## Managed keeper process observations
+
+[The initial four cases](https://github.com/ticoteam/runner-blood/actions/runs/52363700517/job/161961922298) used a fake Codex process and a same-group descendant. Each held its own advisory lock. The next peer checked all earlier locks before taking its own. The matching model stayed warm. A changed model got a fresh peer, with neither earlier lock held. A ninth thread evicted the oldest of eight. The named stop spared a later borrower and the quiet group. Orderly idle shutdown left no locks, including those of a peer that reported both EOF and TERM but ignored them.
+
+These observations precede the additional inherited-stdout case. They cannot establish asynchronous stop ordering. Eviction still sends KILL to a process group and waits synchronously for the leader. The runner gives retained Codex processes a shared half second for shutdown. The reference has separate stop and kill deadlines. A released file lock is evidence of resource release and does not establish when the kernel reaps each descendant.

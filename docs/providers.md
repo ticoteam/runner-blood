@@ -151,3 +151,11 @@ returned to the existing fallback thread for a later limit on that model.
 The fixture restarted the runner before returning from a third model and
 before repeating unchanged pipeline and stage notes. These are process and
 SQLite observations on synthetic sessions. They exercise no real account.
+
+## Local and remote Antigravity identity
+
+[The managed restart fixture](../tests/agy_identity.py) reads the local UUID from SQLite while handling `/started`. A separate `acp-conversation:<uuid>` key in `session_repo_rules` binds that thread to the peer after work or successful completion. The runner saves the pair in one transaction. Calls to the provider and lookups in its synthetic activity store use the remote ID. Session cursors, continuation receipts and the pool keep the local one.
+
+[Eleven cases at 73de46a](https://github.com/ticoteam/runner-blood/actions/runs/52363512593/job/161961262718) include both resume and load, changes of model settings across processes, a refusal before output, a refusal after a chunk, and an unpaired row. A rejected replacement leaves the prior binding. A partial replacement keeps the new binding and records outstanding history. The next success clears that debt. A missing binding fails a mandatory continuation and forces a fresh local ID on an ordinary claim. No legacy provider directories are read. Imported or early development rows missing the pairing cannot resume their old conversations. Clearing a session can leave an unused mapping.
+
+[Voice checks at 0abc22a](https://github.com/ticoteam/runner-blood/actions/runs/52361539591/job/161954481275) cover delayed Codex starts, interruption after an unsolicited start notification, and waiting for the outstanding response after completion. The Claude final carries the observed root model. A subagent model and the previous question's model are excluded.
