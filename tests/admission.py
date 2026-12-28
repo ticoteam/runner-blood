@@ -382,7 +382,7 @@ def people_first():
         run(hub)
         assert list(hub.starts) == ["a1", "a3", "a2"]
         assert hub.completions["a3"]["outcome"] == "completed"
-        assert "Current message from human:test\nperson" in hub.completions["a3"]["text"].split("\n\n")
+        assert "Current message from human:test:\nperson" in hub.completions["a3"]["text"].split("\n\n")
         assert hub.completions["a1"]["outcome"] == "interrupted"
 
 

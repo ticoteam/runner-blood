@@ -15,6 +15,8 @@ jobs:
           persist-credentials: false
       - run: python3 ci/meter.py bootstrap bash ci/bootstrap.sh
       - run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
+      - name: Verify the human turn selected from a reserved queue
+        run: PYTHONPATH=tests python3 ci/meter.py priority python3 -c 'import admission; admission.people_first()' "$RUNNER_TEMP/runner"
       - name: Check live and disconnected input polling
         run: python3 ci/meter.py turnpoll python3 -u tests/turn_poll.py "$RUNNER_TEMP/runner"
       - name: Check interrupted Codex follow-ups
@@ -34,6 +36,11 @@ jobs:
       - name: Preserve late tracked edits through managed worktree cleanup
         run: |
           PYTHONPATH=tests python3 ci/meter.py late-edit python3 -c 'import worktrees; worktrees.action_backoff(late=True)' "$RUNNER_TEMP/edited"
+      - name: Compare the ten public fixtures offline
+        run: |
+          git init -q --bare "$RUNNER_TEMP/reference"
+          git -C "$RUNNER_TEMP/reference" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+          python3 ci/meter.py pinned python3 tests/providers/pinned.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: "!cancelled()"
         with:
