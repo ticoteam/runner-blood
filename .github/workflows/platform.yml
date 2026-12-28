@@ -2,7 +2,7 @@ name: Optimized platform checks
 on:
   push:
     branches: [mchusma/runner-blood]
-    paths: ['.github/workflows/platform.yml', 'ci/bootstrap.sh', 'src/worktrees/**', 'src/jobs/supervisor.blood', 'src/**/*.c']
+    paths: ['.github/workflows/platform.yml', 'ci/bootstrap.sh', 'src/worktrees/**', 'src/jobs/supervisor.blood', 'src/**/*.c', 'tests/closed_wal.py']
 permissions:
   contents: read
 jobs:
@@ -20,7 +20,13 @@ jobs:
       - run: bash ci/bootstrap.sh
       - id: compile
         run: blood build --release runner.main -o "$RUNNER_TEMP/runner"
-      - run: python3 tests/storage.py "$RUNNER_TEMP/runner"
+      - name: Read after clean WAL close with system Python
+        run: /usr/bin/python3 tests/closed_wal.py "$RUNNER_TEMP/runner"
+      - name: Read after clean WAL close with default Python
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/closed_wal.py "$RUNNER_TEMP/runner"
+      - if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/storage.py "$RUNNER_TEMP/runner"
       - if: "!cancelled() && steps.compile.outcome == 'success'"
         run: python3 tests/providers/replay.py "$RUNNER_TEMP/runner"
       - if: "!cancelled() && steps.compile.outcome == 'success'"

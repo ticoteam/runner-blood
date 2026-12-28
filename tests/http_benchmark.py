@@ -162,17 +162,23 @@ def metrics(hub, result):
     expected = {(aid, seq) for aid in hub.ids for seq in CONTROLS | {FIRST}}
     check(len(CONTROLS) == 10 and set(hub.arrivals) == expected, "missing hub timestamps")
     first, controls, committed_first, committed_controls = [], [], [], []
-    for lane, seq, emitted, committed in result["stamps"]:
-        check(all(type(x) is int for x in (lane, seq, emitted, committed)) and 0 <= lane < turns,
+    first_delay, control_delay, scheduled_first, scheduled_controls = [], [], [], []
+    origins = set()
+    for lane, seq, due, emitted, committed in result["stamps"]:
+        check(all(type(x) is int for x in (lane, seq, due, emitted, committed)) and 0 <= lane < turns,
               "invalid latency stamp")
         pair = (hub.ids[lane], seq)
         check(pair in expected, "duplicate or unexpected timing stamp")
         expected.remove(pair)
         arrival = hub.arrivals[pair]
-        check(0 < emitted <= committed <= arrival, "timestamps out of order or incompatible monotonic clocks")
+        check(0 < due <= emitted <= committed <= arrival, "timestamps out of order or incompatible monotonic clocks")
+        origins.add(due - 7000 * lane - 10000 * min(seq - 1, 2009))
+        (first_delay if seq == FIRST else control_delay).append(emitted - due)
+        (scheduled_first if seq == FIRST else scheduled_controls).append(arrival - due)
         (first if seq == FIRST else controls).append(arrival - emitted)
         (committed_first if seq == FIRST else committed_controls).append(arrival - committed)
     check(not expected and len(first) == turns and len(controls) == 10 * turns, "missing timing samples")
+    check(len(origins) == 1, "due times differ from expected cadence or stagger")
     elapsed = result["elapsed_us"]
     check(elapsed >= 20_090_000 + (turns - 1) * 7000, "elapsed run ended before scheduled emission")
     events = turns * len(EXPECTED)
@@ -182,6 +188,10 @@ def metrics(hub, result):
                 first_count=len(first), control_count=len(controls),
                 first_p50_us=percentile(first, 50), first_p95_us=percentile(first, 95),
                 control_p95_us=percentile(controls, 95),
+                first_due_to_emit_p95_us=percentile(first_delay, 95),
+                control_due_to_emit_p95_us=percentile(control_delay, 95),
+                first_scheduled_p95_us=percentile(scheduled_first, 95),
+                control_scheduled_p95_us=percentile(scheduled_controls, 95),
                 first_from_commit_p50_us=percentile(committed_first, 50),
                 first_from_commit_p95_us=percentile(committed_first, 95),
                 control_from_commit_p95_us=percentile(committed_controls, 95),
@@ -191,6 +201,8 @@ def metrics(hub, result):
                          polls_by_turn=[hub.polls[aid] for aid in hub.ids],
                          batch_size_histogram=dict(Counter(hub.batch_sizes)),
                          first_us=first, controls_us=controls,
+                         first_due_to_emit_us=first_delay, control_due_to_emit_us=control_delay,
+                         first_scheduled_us=scheduled_first, control_scheduled_us=scheduled_controls,
                          first_from_commit_us=committed_first, controls_from_commit_us=committed_controls))
 
 

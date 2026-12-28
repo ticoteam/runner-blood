@@ -183,3 +183,16 @@ worked in parallel with the lead throughout. The meter provides elapsed time
 and a total, with no billing or cache breakdown. The main source of rework
 was interface coordination during simultaneous edits. Staging by path and
 checking a specific revision helped separate incomplete work.
+
+### 2026-12-28 12:11 UTC
+
+[Hosted verification](https://github.com/ticoteam/runner-blood/actions/runs/52291253658)
+and all [platform jobs](https://github.com/ticoteam/runner-blood/actions/runs/52291253670)
+passed for 60377c8. [Elapsed loopback results](loopback.md) include 30 passing
+rounds, separate runner and hub costs and raw timing samples. A second hosted
+CI comparison started on the same source. Integrated agents' scoped fork
+checks, file handling, heartbeat 413 recovery and after-turn watchers.
+[First check](https://github.com/ticoteam/runner-blood/actions/runs/52291928179)
+found two incorrect assumptions about Blood failures. String search raises
+on a miss and integer parsing has multiple errors. Replaced both with
+explicit defaults in 27ff777. About one minute from push to correction.
