@@ -16,6 +16,10 @@ priv struct Turn {
     fallback_reason: str = ""
     primary_limited: bool = false
     tools_ran: bool = false
+    acted: bool = false
+    overloads: u64 = 0
+    resume_at: u64 = 0
+    continues: bool = false
     spending: Vec<Spend> = []
     new_segment: bool = false
     spent_in: u64 = 0
@@ -100,10 +104,16 @@ priv fn record_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: 
                 interrupt_continuation(mut t)
                 continue
             }
+            if wait_capacity(mut t, event, at / 1000) {
+                let note = "{\"error\":\"Model overloaded, retrying (${t.overloads}/5)\"}"
+                writes.push(runner.storage.Row { kind: "error", payload: note })
+                continue
+            }
             t.outcome = "failed"
             t.failure = event.clone()
             t.text = string(event, "error")
-            if flag(event, "limit") { t.fallback_reason = "limit" }
+            if busy_model(event) { resolve_capacity(mut t) }
+            else if flag(event, "limit") { t.fallback_reason = "limit" }
             else if string(event, "class") == "permission_error" || flag(event, "retryable") { t.fallback_reason = "unavailable" }
             continue
         }
@@ -124,6 +134,7 @@ priv fn record_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: 
             continue
         }
         if kind == "delta" || kind == "message" { t.timing.mark("first_text", at / 1000) }
+        if kind == "message" { t.acted = true }
         if kind == "message" && (flag(event, "final") || t.text.is_empty()) { t.text = string(event, "text") }
         if kind == "delta" && string(event, "delta_kind") != "thought" { t.deltas.push(string(event, "text")) }
         if kind == "tool" { t.tools_ran = true }
@@ -241,7 +252,7 @@ priv fn claim_turn(db: runner.storage.Db, raw: std.json.Value, replayed: bool) -
     t.timing.mark("claimed", stamp)
     if !source_allowed(db, attempt, previous, replayed)? {
         if runtime == "codex" && field(attempt, "source_continuation").is_null() &&
-            identifier(string(attempt, "continue_thread")) && fork.is_empty() && !ephemeral(attempt) {
+            identifier(string(attempt, "continue_thread")) && t.provider.fork_from.is_empty() && !ephemeral(attempt) {
             t.continuation_lost = true
             t.provider.session_id = ""
             t.provider.thread_id = "local-$id"

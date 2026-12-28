@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Offline stdio peers that reject unexpected handshakes, prompts, or resume IDs."""
 import json
+import fcntl
 import os
 import sys
 import time
@@ -13,6 +14,8 @@ replacement = "56902169-0455-4859-9238-000000000013"
 inputs = set()
 thinking = flags[flags.index("--thinking") + 1] if "--thinking" in flags else None
 pending_command = ""
+acp_guard = None
+acp_case = ""
 
 
 def emit(**fields):
@@ -244,7 +247,7 @@ def claude(frame):
 
 
 def acp(frame):
-    global session
+    global session, acp_guard, acp_case
     assert flags[:2] == ["acp", "--gemini-dir"]
     method = frame["method"]
     params = frame["params"]
@@ -258,6 +261,19 @@ def acp(frame):
             assert params["sessionId"] in (session, replacement)
             session = params["sessionId"]
             observe("resume")
+            if os.path.exists("synthetic-acp-options"):
+                assert acp_guard is None
+                # Keep the lock for the life of this peer. Another peer can
+                # resume only after this one exits and releases its descriptor.
+                acp_guard = open("synthetic-acp-options", "r+", encoding="ascii")
+                fcntl.flock(acp_guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acp_case = acp_guard.read()
+                acp_guard.seek(0)
+                acp_guard.truncate()
+                acp_guard.write("max" if acp_case == "max" else "accept")
+                acp_guard.flush()
+                rpc(frame)
+                return
             if os.path.exists("synthetic-acp-lost"):
                 emit(jsonrpc="2.0", id=frame["id"], error={"code": -32603, "message": "session not found"})
                 return
@@ -269,6 +285,31 @@ def acp(frame):
             {"id": "model", "currentValue": "gemini-4-neon"},
             {"id": "thinking_level", "category": "thought_level", "currentValue": "high"},
         ])
+    elif method == "session/set_config_option":
+        assert acp_case and params["sessionId"] == session
+        model = {"id": "model", "currentValue": "gemini-4-neon"}
+        level = {"id": "thinking_level", "currentValue": "high"}
+        if params["configId"] == "model":
+            assert params["value"] == "gemini-4-neon"
+            observe("model")
+            if acp_case == "refuse":
+                emit(jsonrpc="2.0", id=frame["id"], error={"message": "model refused"})
+            elif acp_case == "missing-level":
+                rpc(frame, configOptions=[model])
+            else:
+                rpc(frame, configOptions=[model, level])
+        else:
+            assert params["configId"] == "thinking_level"
+            assert params["value"] == ("max" if acp_case == "max" else "medium")
+            observe("level")
+            if acp_case == "no-options":
+                rpc(frame)
+                return
+            if acp_case == "drift":
+                model["currentValue"] = "wrong"
+            if acp_case != "max":
+                level["currentValue"] = "medium"
+            rpc(frame, configOptions=[model, level])
     elif method == "session/prompt":
         assert params["sessionId"] == session
         word = params["prompt"][0]["text"]

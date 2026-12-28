@@ -71,6 +71,9 @@ priv fn add_spend(mut s: Spend, event: std.json.Value) {
 
 priv fn metered(mut t: Turn, event: std.json.Value) {
     if !field(event, "usage").is_object() { return }
+    if field(field(event, "usage"), "requests") is .List(requests) {
+        t.timing.calls += requests.len()
+    }
     if t.spending.is_empty() || t.new_segment {
         let host = t.provider.harness.clone()
         let runtime = usage_runtime(host)

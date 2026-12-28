@@ -295,6 +295,33 @@ def replacement_acp():
 replacement_acp()
 
 
+def unconfirmed_acp():
+    for variant in ("refuse", "missing-level", "drift", "no-options", "max"):
+        with integration.fixture(["begin"], mode="resume") as hub:
+            cfg = {"harness": "antigravity", "reasoning_effort": "max" if variant == "max" else "medium"}
+            claim_sequence(hub, "antigravity", {"a1": {}, "a2": {"config": cfg}, "a3": {"config": cfg}})
+            integration.run(hub)
+            (hub.root / "synthetic-acp-options").write_text(variant)
+            hub.pending.extend(["refused", "after"])
+            integration.run(hub)
+            assert hub.starts["a2"] == hub.starts["a3"] == session
+            assert hub.completions["a2"]["outcome"] == "failed"
+            assert hub.completions["a3"]["outcome"] == ("failed" if variant == "max" else "completed")
+            rows = [line.split() for line in (hub.root / "synthetic-process-events").read_text().splitlines()]
+            expected = ["spawn", "new", "begin", "spawn", "resume", "model"]
+            if variant not in ("refuse", "missing-level"):
+                expected.append("level")
+            expected.extend(["spawn", "resume", "model", "level"])
+            if variant != "max":
+                expected.append("after")
+            assert [stage for _, stage in rows] == expected, variant
+            assert len({pid for pid, stage in rows if stage == "resume"}) == 2
+    print("PASS ACP model and effort refusal, no prompt, process exit and same-session retry", flush=True)
+
+
+unconfirmed_acp()
+
+
 def late_command():
     with integration.fixture(["wait-command"], mode="resume") as hub:
         claim_sequence(hub, "antigravity", {"a1": {}})

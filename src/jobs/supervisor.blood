@@ -81,6 +81,25 @@ priv fn job_wanted(j: Compute, listed: Vec<std.json.Value>) -> bool {
     false
 }
 
+// An explicit list is authoritative for abandoned private fetches. Polling
+// ticks without a list never imply revocation. A held assignment retains its
+// directory until its process and any report retry have settled.
+priv fn prune_job_checkouts(mut pool: JobPool, listed: Vec<std.json.Value>) needs { std.sys.Fs } {
+    let keep: Set<str> = []
+    for row in listed { let _ = keep.insert(string(row, "id")) }
+    for job in pool.active { let _ = keep.insert(job.id.clone()) }
+    let items = std.sys.Fs.list("compute-jobs") catch { _ => { pool.errors += 1; return } }
+    for item in items {
+        if item.name.len() != 45 || !item.name.ends_with(".checkout") || !item.name.is_char_boundary(36) { continue }
+        let id = item.name[0..36].clone()
+        if !job_id(id) || keep.contains(id) { continue }
+        let path = "compute-jobs/$id.checkout"
+        let stat = std.sys.Fs.lstat(path) catch { _ => continue }
+        if stat.kind != .Dir { continue }
+        std.sys.Fs.remove_tree(path) catch { _ => { pool.errors += 1 } }
+    }
+}
+
 priv fn jobs_tick(mut pool: JobPool, port: u64, heartbeat: std.json.Value, now_ms: u64, closing: bool)
     needs { Local, JobProcess, std.sys.Fs, std.sys.Process } {
     pool.closed = closing
@@ -96,6 +115,7 @@ priv fn jobs_tick(mut pool: JobPool, port: u64, heartbeat: std.json.Value, now_m
         return
     }
     let listed = rows(jobs)
+    if jobs is .List { prune_job_checkouts(mut pool, listed) }
     let known: Set<str> = []
     if flag(heartbeat, "fixture_disk_pressure") && pool.victim.is_empty() {
         for j in mut pool.active {

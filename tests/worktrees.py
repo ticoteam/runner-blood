@@ -348,18 +348,36 @@ def placement(root):
 
 
 def preserve_metadata(root):
-    invoke(root, "sync")
+    first = invoke(root, "sync")["head"]
     mirror = root / "mirrors/fixture__project.git"
+    folders = set(mirror.parent.iterdir())
     original = (mirror / "config").read_text()
     (mirror / "config").write_text("[broken\n")
-    invoke(root, "sync", refused=True)
+    config_lock = mirror / "config.lock"
+    config_lock.write_text("still owned")
+    os.utime(config_lock, (1, 1))
+    detail = invoke(root, "sync", refused=True)["error"]["detail"]
+    assert "minutes old" in detail and "run: rm -- mirrors/fixture__project.git/config.lock" in detail
+    assert config_lock.read_text() == "still owned"
+    config_lock.unlink()
+    detail = invoke(root, "sync", refused=True)["error"]["detail"]
+    assert "repository format cannot be read safely" in detail
     assert (mirror / "config").read_text() == "[broken\n"
+    assert set(mirror.parent.iterdir()) == folders
     (mirror / "config").write_text(original)
+    assert invoke(root, "sync")["head"] == first
     lock = mirror / "refs/heads/main.lock"
     lock.write_text("held")
-    invoke(root, "sync", refused=True)
-    assert lock.read_text() == "held"
+    inode = lock.stat().st_ino
+    os.utime(lock, (1, 1))
+    git(root / "repos/fixture__project", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--allow-empty", "-qm", "advance")
+    detail = invoke(root, "sync", refused=True)["error"]["detail"]
+    assert "minutes old" in detail and str(lock.relative_to(root)) in detail
+    assert lock.read_text() == "held" and inode == lock.stat().st_ino
+    assert git(mirror, "rev-parse", "HEAD") == first and not (mirror / "tico-lock-backups").exists()
     lock.unlink()
+    assert invoke(root, "sync")["head"] != first
     base = root / "repos/fixture__project/.git"
     managed = base / "tico-managed"
     managed.unlink()
@@ -371,16 +389,31 @@ def locked_metadata(root):
     task = invoke(root, "add")
     metadata = root / "repos/fixture__project/.git"
     original = (metadata / "index").read_bytes()
-    linked = Path(git(root / task["path"], "rev-parse", "--absolute-git-dir"))
+    tree = root / task["path"]
+    linked = Path(git(tree, "rev-parse", "--absolute-git-dir"))
+    assert linked.parent == (metadata / "worktrees").resolve()
+    assert Path((linked / "gitdir").read_text().strip()) == (tree / ".git").resolve()
+    assert (linked / (linked / "commondir").read_text().strip()).resolve() == metadata.resolve()
+    assert (metadata / "tico-managed").read_text() == NAME
+    (tree / "draft").write_text("task work\n")
     for lock in (metadata / "config.lock", metadata / "index.lock",
                  metadata / "refs/heads/main.lock", linked / "index.lock"):
         lock.write_text("held")
         inode = lock.stat().st_ino
         os.utime(lock, (1, 1))
-        result = invoke(root, "sync", refused=True)
-        assert "git lock present" in result["error"]["detail"]
-        assert lock.stat().st_ino == inode and lock.read_text() == "held"
-        assert (metadata / "index").read_bytes() == original
+        relative = str(lock.resolve().relative_to(root.resolve()))
+        with lock.open() as holder:
+            for held in (True, False):
+                if not held:
+                    holder.close()
+                for action in ("sync", "inspect"):
+                    detail = invoke(root, action, refused=True)["error"]["detail"]
+                    assert "git lock present" in detail and "minutes old" in detail
+                    assert f"Check no Git is running, then run: rm -- {relative}" in detail
+                    assert lock.stat().st_ino == inode and lock.read_text() == "held"
+                    assert (metadata / "index").read_bytes() == original
+                    assert (tree / "draft").read_text() == "task work\n"
+                    assert not (metadata / "tico-lock-backups").exists()
         lock.unlink()
     proof = root / "tasks/.checkout-state/task-1/fixture__project.json"
     proof.unlink()
@@ -394,7 +427,9 @@ def request(root, **options):
 
 
 def session_space(root):
-    request(root, capacity=2)
+    request(root, capacity=3)
+    active = root / invoke(root, "session", "active")["path"]
+    invoke(root, "grant", "active")
     one = invoke(root, "session", "one")
     first = root / one["path"]
     base = root / "repos/fixture__project"
@@ -415,17 +450,18 @@ def session_space(root):
     (first / "untracked").write_text("other")
     (root / "tasks/abandoned/fixture__project").mkdir(parents=True)
     second = root / invoke(root, "session", "two")["path"]
+    os.utime(active, (0, 0))
     os.utime(first, (1, 1))
     os.utime(second, (2, 2))
     assert first.is_dir()
     invoke(root, "grant", "one")
     invoke(root, "grant", "two")
-    assert invoke(root, "session", "three", refused=True)["error"]["detail"] == "no idle session"
+    assert invoke(root, "session", "three", refused=True)["error"]["detail"] == "no idle session worktree"
     assert first.is_dir() and second.is_dir()
     assert not (root / "tasks/three/fixture__project").exists()
     invoke(root, "revoke", "one")
     invoke(root, "revoke", "two")
-    request(root, capacity=2, free_bytes=4 * 1024**3)
+    request(root, capacity=3, free_bytes=4 * 1024**3)
     refused = invoke(root, "session", "three", refused=True)
     assert refused["tracked"] == "" and "4.0 GB free" in refused["error"]["detail"]
     assert "needs 5 GB" in refused["error"]["detail"]
@@ -434,13 +470,15 @@ def session_space(root):
     kept = invoke(root, "session", "two")
     assert kept["checkout_state"] == "ready" and kept["tracked"] == "origin/main"
     assert git(base, "rev-parse", kept["tracked"]) == kept["expected_head"]
-    request(root, capacity=2, free_bytes=5 * 1024**3 - 1)
+    request(root, capacity=3, free_bytes=5 * 1024**3 - 1)
     invoke(root, "session", "three", refused=True)
     assert first.is_dir() and second.is_dir()
-    request(root, capacity=2, free_bytes=5 * 1024**3)
+    request(root, capacity=3, free_bytes=5 * 1024**3)
     made = invoke(root, "session", "three")
     assert made["checkout_state"] == "ready" and made["tracked"] == "origin/main"
     third = root / made["path"]
+    assert made["path"] == "tasks/three/fixture__project"
+    assert active.is_dir() and invoke(root, "inspect", "active")["granted"]
     assert not first.exists() and second.is_dir() and third.is_dir()
     wip = "refs/tico/session-wip/one"
     assert git(base, "show", f"{wip}^2:draft") == "staged"

@@ -1,0 +1,101 @@
+namespace runner
+
+priv fn busy_model(failure: std.json.Value) -> bool {
+    if !flag(failure, "limit") { return false }
+    if !field(failure, "class").is_null() { return flag(failure, "capacity") }
+    let words = ""
+    for c in string(failure, "error").chars() {
+        if c >= 'A' && c <= 'Z' { words.push(std.text.from_scalar(c + 32)) }
+        else { words.push(std.text.from_scalar(c)) }
+    }
+    for deny in ["quota", "usage limit", "usage_limit", "weekly limit", "session limit", "spend limit",
+        "spending limit", "monthly limit", "credit", "billing", "reset", "cloudflare"] {
+        if words.contains(deny) { return false }
+    }
+    for allow in ["model is at capacity", "no capacity available", "overloaded", "code 503", "status 503", "http 503"] {
+        if words.contains(allow) { return true }
+    }
+    false
+}
+
+priv fn wait_capacity(mut t: Turn, event: std.json.Value, now: u64) -> bool {
+    if !busy_model(event) { return false }
+    let waits: Vec<u64> = [2000, 4000, 8000, 16000, 30000]
+    if t.overloads < waits.len() && t.provider.harness == "codex" && t.provider.confirmed &&
+        !t.provider.interrupted && !t.lease.stopped && !t.lease.lost && !t.provider.compacting &&
+        t.voice.call.is_empty() && t.provider.state.goal_action.is_empty() && !flag(t.attempt, "native_control") {
+        t.resume_at = now + waits[t.overloads]
+        t.overloads += 1
+        t.failure = event.clone()
+        return true
+    }
+    false
+}
+
+// Keep the lease and the same process throughout backoff. No replay of the
+// prompt, no second /started receipt, and no start on a different host.
+priv fn resume_busy(db: runner.storage.Db, mut t: Turn, now: u64)
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    if t.resume_at == 0 { return }
+    if t.lease.stopped || t.lease.lost || t.provider.interrupted {
+        t.resume_at = 0
+        t.outcome = "interrupted"
+        return
+    }
+    if t.child.is_none() || !t.outcome.is_empty() {
+        t.resume_at = 0
+        t.outcome = "failed"
+        t.text = string(t.failure, "error")
+        resolve_capacity(mut t)
+        return
+    }
+    if now < t.resume_at || now >= t.lease.deadline_ms { return }
+    t.resume_at = 0
+    t.spent_in += t.provider.state.usage.input
+    t.spent_out += t.provider.state.usage.output
+    t.text = ""
+    t.deltas = ""
+    t.provider.warm = true
+    t.provider.now_ms = now
+    let batch = runner.providers.start(mut t.provider, "")
+    if !batch.accepted || batch.frames.len() != 1 {
+        t.outcome = "failed"
+        t.text = "Unable to continue the busy thread"
+        return
+    }
+    apply_batch(db, mut t, batch)?
+}
+
+priv fn resolve_capacity(mut t: Turn) {
+    if !busy_model(t.failure) { return }
+    if t.tools_ran || t.acted {
+        t.fallback_reason = ""
+        t.continues = flag(t.reporting.features, "capacity_continue") && !ephemeral(t.attempt) &&
+            t.provider.confirmed && !t.provider.session_id.is_empty() && !t.conversation.contains("#side:")
+    } else { t.fallback_reason = "limit" }
+}
+
+test "capacity retries are bounded and distinct from quota and edge failures" {
+    let event = json(r#"{"limit":true,"error":"Model is at capacity"}"#)
+    let t = Turn { id: "a1", bot: "bot", conversation: "bot", lease: runner.lifecycle.lease(0, 90000),
+        provider: runner.providers.Session { harness: "codex", confirmed: true, session_id: "thread" } }
+    t.reporting.features = json(r#"{"capacity_continue":true}"#)
+    let at = 3u64
+    for delay in [2000u64, 4000, 8000, 16000, 30000] {
+        assert wait_capacity(mut t, event, at)
+        at += delay
+        assert t.resume_at == at
+    }
+    assert !wait_capacity(mut t, event, at)
+    resolve_capacity(mut t)
+    assert !t.continues && t.fallback_reason == "limit"
+    t.tools_ran = true
+    resolve_capacity(mut t)
+    assert t.continues && t.fallback_reason.is_empty()
+    t.reporting.features = .Null
+    resolve_capacity(mut t)
+    assert !t.continues && t.fallback_reason.is_empty()
+    assert !busy_model(json(r#"{"limit":true,"class":"usage_limit","error":"Model is at capacity"}"#))
+    assert !busy_model(json(r#"{"limit":true,"error":"overloaded, quota exhausted"}"#))
+    assert !busy_model(json(r#"{"limit":true,"error":"Error code 502 Cloudflare overloaded"}"#))
+}

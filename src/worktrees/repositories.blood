@@ -14,10 +14,11 @@ priv fn refresh_mirror(key: str, bundle: str, expected: str)
         std.sys.write_text("$mirror/config", BARE)?
         std.sys.write_text("$mirror/tico-managed", key)?
     }
-    if std.sys.Fs.lstat(mirror)?.kind != .Dir || read("$mirror/tico-managed")? != key || read("$mirror/config")? != BARE {
+    if std.sys.Fs.lstat(mirror)?.kind != .Dir || read("$mirror/tico-managed")? != key {
         fail Refusal { detail: "mirror is not managed" }
     }
     git_metadata(mirror, 0)?
+    if read("$mirror/config")? != BARE { fail Refusal { detail: "repository format cannot be read safely" } }
     if entry_exists("$mirror/worktrees")? { fail Refusal { detail: "mirror has registered worktrees" } }
     let refs = git(mirror, ["for-each-ref", "--format=%(refname)"])?
     if !refs.is_empty() && refs != "refs/heads/main" {
@@ -164,7 +165,8 @@ priv fn fetch_core(base: str, key: str, turn: str, opts: Request) -> str
     "{\"mode\":\"$mode\",\"state\":$state}"
 }
 
-// A job may refer only to the verified tip of an existing synthetic mirror.
+// A job may refer to a commit published on a managed synthetic mirror's main
+// branch. A later publication must not change the job's pinned input.
 // No URL, credential, Git command, refspec or path comes from the hub.
 priv fn import_tip(name: str, revision: str, id: str) -> bool
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
@@ -181,7 +183,8 @@ priv fn import_tip(name: str, revision: str, id: str) -> bool
         return false
     }
     git_metadata(mirror, 0)?
-    if git(mirror, ["rev-parse", "--verify", "refs/heads/main"])? != revision { return false }
+    if git(mirror, ["cat-file", "-t", revision.clone()])? != "commit" { return false }
+    if git(mirror, ["merge-base", revision.clone(), "refs/heads/main"])? != revision { return false }
     let root = std.sys.Fs.resolve(".")?
     let _ = git(folder, ["init", "--quiet", "--template=", "--initial-branch=main"])?
     let _ = git_call(folder, ["fetch", "--quiet", "--depth=1", "--no-tags", "--no-write-fetch-head",

@@ -2,7 +2,7 @@
 
 The comparison target is `runner-rs` at `c4cf6bd11319fd042c6d2156ad8bdc991ba35327`. The inventory promotes a mapped test when its named CI step succeeds. Removing a direct mapping leaves the reference test visible in the inventory, with the source module's partial status. The independent test continues to run.
 
-This pass withdrew 55 direct mappings and revised 37 entries to point to more specific assertions or CI steps. It addresses the claims below. A green step covers the listed assertions only. The evidence inventory for a given hosted revision determines which checks actually passed.
+This pass withdrew 53 direct mappings and revised 39 entries to point to more specific assertions or CI steps. It addresses the claims below. A green step covers the listed assertions only. The evidence inventory for a given hosted revision determines which checks actually passed.
 
 ## Added and tightened evidence
 
@@ -13,6 +13,7 @@ This pass withdrew 55 direct mappings and revised 37 entries to point to more sp
 | `unit` | `src/providers/audit_tests.blood` | Claude backgrounds only a root agent, completes under paid overage, reports an assistant-only limit, and leaves price unknown for absent, malformed or regressing starting counters. |
 | `process` | `tests/providers/process.py` and `tests/providers/fake-provider` | A parent spends 0.50. The branch reports a cumulative 0.625 and owes 0.125. A parent resume reports 0.75 and owes 0.25. Each turn sends one usage row. The persisted session still belongs to the parent. |
 | `process` | Same process fixtures | Codex approval policy and reviewer are checked on thread start, turn start and thread resume. A partial weekly reading and a full model-only limit leave both plan percentages intact through heartbeat. |
+| `process` | `unconfirmed_acp` and the synthetic ACP peer | A failed model or effort confirmation receives no prompt. The next peer acquires the previous process's exclusive fixture lock, resumes the same ID, and accepts only confirmed settings. |
 | `botcontext` | `tests/providers/context.py`, `fallback_choices` | Synthetic grants, independent profiles, held logins, per-hop effort and compaction, attempted slots, Gateway priority and model overrides. |
 | `botcontext` | `tests/providers/context.py`, `prompt_boundaries` | Quoted page fields, empty references, finance omission, recovery prompts and the history cursor with restricted audience. |
 | `unit`, `botcontext` | `src/catalog/readiness.blood` and `tests/providers/context.py`, `readiness_boundaries` | A subscription covers a missing or rejected host login. A rejected login retains its preflight status and maps to failed on the bot wire row. Pi grants, Gateway, Antigravity sign-in and model-list gates are checked separately. |
@@ -29,8 +30,6 @@ Names are the pinned reference test names. Each row describes why this audit lea
 | Reference test | Evidence still needed |
 | --- | --- |
 | `a_turn_cut_short_fails_and_a_tool_seen_only_in_an_update_still_ran` | The unit observes a completion-only tool and the output-token limit. Additional stop reasons and tool details still need matching assertions. |
-| `a_refused_model_on_a_conversation_resumed_without_options_ends_its_process` | The unit stops the session without a prompt. It does not observe the process exit. |
-| `a_resumed_conversation_whose_effort_agy_does_not_confirm_is_never_prompted` | Missing options and a drifted model are covered. The other effort-refusal forms and process exit need their own assertions. |
 | `a_prompt_agy_goes_silent_on_fails_and_its_process_goes` | Simulated silence requests termination. No process exit is observed at the watchdog deadline. |
 
 ### `src/hosts/claude.rs`
@@ -109,7 +108,7 @@ Names are the pinned reference test names. Each row describes why this audit lea
 
 | Reference test | Evidence still needed |
 | --- | --- |
-| `a_codex_capacity_continuation_never_replaces_a_missing_or_refused_thread` | The synthetic scenario exercises a missing continuation. The second refusal mode, capacity retry sequence and saved state still need matching assertions. |
+| `a_codex_capacity_continuation_never_replaces_a_missing_or_refused_thread` | The missing, different and refused cases check interruption and saved state. The preceding capacity retry sequence still needs a matching assertion. |
 | `a_fallback_hop_leaves_the_primarys_saved_session_for_its_next_turn` | The primary and fallback records coexist. A later ordinary turn must still demonstrate actual primary reuse. |
 | `codex_voice_streams_interrupts_and_resumes_the_call` | The call handles an interruption and multiple utterances. A separate restart and resumed call still need verification. |
 | `compact_first_compacts_the_resumed_session_and_then_runs_the_turn` | The protocol sends both prompts. The saved-session runner, accounting and prompt restoration need integration coverage. |

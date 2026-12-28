@@ -30,6 +30,7 @@ priv struct Compute {
     id: str
     assigned: str
     pid: i32 = 0
+    launched: bool = false
     restartable: bool = false
     checkout: bool = false
     container: bool = false
@@ -157,14 +158,15 @@ priv fn job_save(j: Compute, accepted: bool) -> bool needs { std.sys.Fs } {
         assigned_at: j.assigned.clone(), receipt: if accepted { "" } else { j.receipt.clone() },
         interrupted: j.interrupted, restartable: j.restartable, checkout: j.checkout, accepted,
     }
-    std.sys.write_text("compute-jobs/$id.json", std.json.encode(record)) catch { _ => return false }
-    true
+    (try std.sys.Fs.write_durable("compute-jobs/$id.json", std.json.encode(record), .Stable)) is .Ok(_)
 }
 
 priv fn job_outcome(mut j: Compute, state: str, code: str, reason: str, kind: str) needs { std.sys.Fs } {
     let log = std.json.encode(job_log(j.id))
     let why = std.json.encode(reason)
-    let archive = if state == "done" { job_output(j.id) } else { "" }
+    // A failed command may still have useful output. A rejected preparation
+    // never owns files left by an earlier assignment.
+    let archive = if j.launched { job_output(j.id) } else { "" }
     let body = "{\"state\":\"$state\",\"exit_code\":$code,\"reason\":$why,\"log\":$log,\"output_base64\":\"$archive\""
     if !j.assigned.is_empty() {
         let at = std.json.encode(j.assigned)
@@ -183,6 +185,9 @@ priv fn job_mode(command: str) -> i32 {
     if command == "fixture:environment" { return 4 }
     if command == "fixture:long-log" { return 5 }
     if command == "fixture:copy" { return 6 }
+    if command == "fixture:environment-failure" { return 11 }
+    if command == "fixture:resume" { return 12 }
+    if command == "fixture:until-release" { return 13 }
     0
 }
 
@@ -262,6 +267,7 @@ priv fn job_launch(mut j: Compute, port: u64, now: u64, closing: bool, fixture_r
     }
     if !job_save(j, false) { return }
     j.pid = JobProcess.start("jobs/$id", mode, memory)
+    j.launched = j.pid > 0
     j.began = now
     j.last_contact = now
     j.last_log = now

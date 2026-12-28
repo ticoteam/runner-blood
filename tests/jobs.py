@@ -33,8 +33,9 @@ class Hub(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path == JOB:
-            self.send(self.server.job)
+        if self.path in self.server.jobs:
+            self.server.lookups.append(self.path)
+            self.send(self.server.jobs[self.path])
         elif self.path == "/api/v2/runners/importers":
             self.server.queries += 1
             self.send({"importers": [{"source": "zoom"}, {"source": "unsupported"}]})
@@ -55,10 +56,12 @@ class Hub(BaseHTTPRequestHandler):
         elif self.path.endswith(("/background-done", "/late-reply")):
             self.server.notifications.append((self.path, self.headers.get("Idempotency-Key"), data))
             self.send({"woke": True}, 503 if self.server.silent else 200)
-        elif self.path == JOB:
+        elif self.path in self.server.jobs:
             item = (self.headers.get("Idempotency-Key"), data)
             if data.get("starting"):
                 self.server.starts.append(item)
+                if self.server.on_start:
+                    self.server.on_start(self.path)
             elif data["state"] != "running":
                 self.server.ends.append(item)
                 if self.server.refuse_end:
@@ -82,6 +85,7 @@ def machine(command):
         (root / ".synthetic").touch()
         with HTTPServer(("127.0.0.1", 0), Hub) as hub:
             hub.job = dict(id=ID, command=command, assigned_at="assignment-1", hours=1, memory_gb=0.25)
+            hub.jobs, hub.lookups, hub.on_start = {JOB: hub.job}, [], None
             hub.claims, hub.poll, hub.pending, hub.receipts = 0, {}, [], []
             hub.notifications = []
             hub.starts, hub.ends, hub.crashes = [], [], []
@@ -94,7 +98,9 @@ def machine(command):
                 lines = [json.dumps(dict(e, port=hub.server_port)) for e in events]
                 result = subprocess.run(
                     [RUNNER, "jobs"], cwd=root, input="\n".join(lines), capture_output=True,
-                    text=True, timeout=15, env={"PATH": os.defpath, "HOME": str(root), "FAKE_PRIVATE": "test"},
+                    text=True, timeout=15, env={"PATH": os.defpath, "HOME": str(root),
+                                              "FAKE_PRIVATE": "test", "CARGO": "fixture",
+                                              "SYNTH_TOKEN_1": "fixture", "SYNTH_REPO_TOKEN": "fixture-marker-812"},
                 )
                 assert result.returncode == 0, result.returncode
                 replies = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
@@ -124,7 +130,7 @@ def environment_and_retry():
         assert hub.starts[0][0] == str(expected)
         body = hub.ends[0][1]
         assert body["state"] == "done" and body["exit_code"] == 0
-        assert "HOME=<job>" in body["log"] and "FAKE_PRIVATE" not in body["log"]
+        assert "HOME=<job>/work" in body["log"].splitlines() and "FAKE_PRIVATE" not in body["log"]
         assert "HUB_TOKEN" not in body["log"] and str(root) not in body["log"]
         assert (root / "jobs" / ID).is_dir()
         hub.refuse_end = False
@@ -132,6 +138,79 @@ def environment_and_retry():
         assert len(hub.starts) == 1 and hub.ends[1] == hub.ends[0]
         assert replies[-1]["compute_running"] == []
         assert not (root / "jobs" / ID).exists()
+
+
+def unassigned_environment():
+    with machine("fixture:environment-failure") as (root, hub, run):
+        del hub.job["assigned_at"]
+        event = {"compute_jobs": [{"id": ID, "stop": False}]}
+        run(event, dict(event, now_ms=300, wait_ms=300))
+        assert [body for _, body in hub.starts] == [{"state": "running", "starting": True}]
+        assert len(hub.ends) == 1
+        report = hub.ends[0][1]
+        assert (report["state"], report["exit_code"]) == ("failed", 3)
+        assert "assigned_at" not in report and "failure_kind" not in report
+        lines = report["log"].splitlines()
+        assert lines[0] == "<job>/work" and "HOME=<job>/work" in lines
+        assert all(name not in report["log"] for name in
+                   ("SYNTH_TOKEN_1", "SYNTH_REPO_TOKEN", "FAKE_PRIVATE", "CARGO", str(root)))
+        with tarfile.open(fileobj=io.BytesIO(base64.b64decode(report["output_base64"])), mode="r:gz") as tar:
+            assert tar.getnames() == ["result.txt"] and tar.extractfile("result.txt").read() == b"hello\n"
+        assert not (root / "jobs" / ID).exists()
+
+
+def interrupted_progress():
+    for restartable in (False, True):
+        with machine("fixture:hold") as (root, hub, run):
+            hub.job["restartable"] = restartable
+            folder = root / "jobs" / ID
+            run(tick())
+            progress = folder / "work/progress"
+            progress.write_text("7")
+            run(tick(), tick(10), tick(20))
+            assert len(hub.starts) == 1 and len(hub.ends) == 1
+            end = hub.ends[0][1]
+            assert (end["state"], end["failure_kind"], end["assigned_at"]) == (
+                "failed", "runner_restart", "assignment-1")
+            assert folder.exists() is restartable
+            if not restartable:
+                continue
+            assert progress.read_text() == "7"
+            hub.job.update(command="fixture:resume", assigned_at="replacement")
+            run(tick(stamp="replacement"), tick(300, stamp="replacement", wait_ms=300),
+                tick(400, stamp="replacement"))
+            assert len(hub.starts) == len(hub.ends) == 2
+            assert hub.starts[1][1] == {"state": "running", "starting": True, "assigned_at": "replacement"}
+            assert hub.ends[1][1]["state"] == "done" and hub.ends[1][1]["log"] == "7"
+            assert not folder.exists()
+
+
+def planned_restart():
+    with machine("fixture:until-release") as (root, hub, run):
+        denied, allowed = (str(uuid.UUID(int=n)) for n in (2, 3))
+        denied_path, allowed_path = (f"/api/v2/runners/compute/{job}" for job in (denied, allowed))
+        hub.jobs[denied_path] = dict(hub.job, id=denied, assigned_at="denied")
+        hub.jobs[allowed_path] = dict(hub.job, id=allowed, assigned_at="allowed",
+                                      command="fixture:hold", restartable=True)
+
+        def release(path):
+            if path == allowed_path:
+                (root / "jobs" / ID / "work/release").touch()
+
+        hub.on_start = release
+        closing = tick(10, closing=True)
+        closing["compute_jobs"].extend([dict(id=denied, assigned_at="denied"),
+                                        dict(id=allowed, assigned_at="allowed")])
+        frames = run(tick(), tick(5, closing=True), closing, dict(closing, wait_ms=300, now_ms=310))
+        assert [f["holds_restart"] for f in frames] == [True, True, True, False]
+        assert denied_path in hub.lookups
+        assert [body["assigned_at"] for _, body in hub.starts] == ["assignment-1", "allowed"]
+        assert not (root / "compute-jobs" / (denied + ".json")).exists()
+        assert not (root / "jobs" / denied).exists()
+        assert len(hub.ends) == 1
+        receipt = hub.ends[0][1]
+        assert (receipt["state"], receipt["exit_code"], receipt["log"]) == ("done", 0, "once\n")
+        assert frames[-1]["compute_running"] == [{"id": allowed, "assigned_at": "allowed"}]
 
 
 def cancel_and_restart():
@@ -230,34 +309,81 @@ def search_pressure():
         assert hub.ends[-1][1]["state"] == "stopped"
 
 
+def abandoned_checkout():
+    with machine("fixture:hold") as (root, hub, run):
+        records = root / "compute-jobs"
+        stage = records / (ID + ".checkout")
+        (stage / "objects").mkdir(parents=True)
+        unrelated = records / "unrelated.checkout"
+        unrelated.mkdir()
+        link = records / (str(uuid.UUID(int=4)) + ".checkout")
+        link.symlink_to(unrelated, target_is_directory=True)
+        run({}, tick(closing=True))
+        assert stage.is_dir() and not hub.starts
+        run({"compute_jobs": []})
+        assert not stage.exists() and unrelated.is_dir() and link.is_symlink()
+        assert not hub.starts and not hub.ends
+
+
 def job_checkout():
-    from worktrees import NAME, git, invoke
+    from worktrees import git, invoke
 
     with machine("fixture:hold") as (root, hub, run):
-        first = invoke(root, "sync")["head"]
-        base = root / "repos/fixture__project"
+        name = "fixture/app.js"
+        first = invoke(root, "sync", name=name)["head"]
+        base = root / "repos/fixture__app.js"
+        mirror = root / "mirrors/fixture__app.js.git"
+        original = (base / "fixture.txt").read_bytes()
         (base / "fixture.txt").write_text("synthetic second revision")
         git(base, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
             "commit", "-am", "Second snapshot")
-        git(base, "branch", "separate")
-        head = invoke(root, "sync")["head"]
+        head = invoke(root, "sync", name=name)["head"]
+        git(mirror, "branch", "fixture-other-branch", head)
         assert first != head
-        hub.job.update(repo=NAME, revision=head, restartable=True)
+        hub.job.update(repo=name, revision=head, restartable=True)
         result = run(tick())
         assert result[0]["compute_running"]
         folder = root / "jobs" / ID / "work"
-        assert (folder / "fixture.txt").read_text() == "synthetic second revision"
-        assert git(folder, "rev-list", "HEAD") == head
-        assert not git(folder, "remote")
-        assert not git(folder, "for-each-ref")
-        assert "synthetic" not in (folder / ".git/config").read_text()
-        assert not (folder / ".git/FETCH_HEAD").exists()
+
+        def inspect(revision, content):
+            assert (folder / "fixture.txt").read_bytes() == content
+            assert (folder / ".git/HEAD").read_text().strip() == revision
+            assert git(folder, "rev-list", "HEAD") == revision
+            assert not git(folder, "remote") and not git(folder, "for-each-ref")
+            assert not (folder / ".git/FETCH_HEAD").exists()
+            excluded = [b"SYNTH_REPO_TOKEN", b"fixture-marker-812", b"fixture-other-branch",
+                        b"[remote", os.fsencode(mirror.resolve())]
+            for path in folder.rglob("*"):
+                assert not path.is_symlink()
+                if path.is_file():
+                    raw = path.read_bytes()
+                    assert not any(marker in raw for marker in excluded), "unexpected checkout metadata"
+
+        inspect(head, b"synthetic second revision")
         run(tick(), tick(20))
         assert hub.ends[-1][1]["failure_kind"] == "runner_restart"
         assert not folder.exists()
         hub.job.update(assigned_at="two", revision=first)
+        run(tick(stamp="two"))
+        inspect(first, original)
         run(tick(stamp="two"), tick(30, stamp="two"))
-        assert len(hub.starts) == 1 and hub.ends[-1][1]["state"] == "failed"
+        assert not folder.exists() and len(hub.starts) == 2
+
+        def refused(stamp, repo, revision):
+            hub.job.update(assigned_at=stamp, repo=repo, revision=revision)
+            before = len(hub.ends)
+            run(tick(stamp=stamp), tick(10, stamp=stamp))
+            assert len(hub.starts) == 2 and len(hub.ends) == before + 1
+            assert hub.ends[-1][1]["state"] == "failed" and not folder.exists()
+
+        refused("missing", name, "0" * 40)
+        refused("malformed", name, "main")
+        for index, bad in enumerate(["fixture", "--upload-pack=x/y", "fixture/../x", "fixture/a b", "../x/y"]):
+            refused(f"bad-{index}", bad, first)
+        git(mirror, "update-ref", "refs/heads/main", first, head)
+        refused("unpublished", name, head)
+        (mirror / "tico-managed").write_text("another-fixture")
+        refused("wrong-owner", name, first)
 
 
 def side_jobs():
@@ -383,6 +509,9 @@ def background():
 
 
 if __name__ == "__main__":
-    for case in (environment_and_retry, cancel_and_restart, replace_after_crash, limits_and_logs, constraints, files, side_jobs, rewrites, rewrite_budget, job_checkout, simulated_placement, background, search_pressure):
+    for case in (environment_and_retry, unassigned_environment, interrupted_progress, planned_restart,
+                 cancel_and_restart, replace_after_crash, limits_and_logs, constraints, files, side_jobs,
+                 rewrites, rewrite_budget, job_checkout, abandoned_checkout, simulated_placement,
+                 background, search_pressure):
         case()
         print("PASS", case.__name__)

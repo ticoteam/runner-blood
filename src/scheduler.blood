@@ -102,6 +102,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
         apply_batch(db, mut t, timer)?
         if t.queue.pending.len() < 1000 { worked = pump(db, mut t, mut scratch)? }
     }
+    resume_busy(db, mut t, now)?
     confirm_inputs(db, port, mut t, now, mut scratch)?
     if !t.outcome.is_empty() && t.completion.is_empty() {
         abandon(mut t.polling)
@@ -132,6 +133,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
         t.timing.mark("finished", now_us() / 1000)
         source.push(receipt_details(t, windows))
         if t.yielded { source.push(",\"yielded\":true") }
+        if t.continues && t.outcome == "failed" { source.push(",\"continues\":true") }
         source.push(held_result(t))
         source.push(burst)
         let parent = parent_message(t.attempt)
