@@ -1,5 +1,21 @@
 namespace runner
 
+priv fn disk_short(total: u64, free: u64) -> bool {
+    total != 0 && free <= total && (free < 8589934592 || free < total / 100 * 8)
+}
+
+priv fn job_over(job: Compute, elapsed: u64) -> str {
+    if elapsed >= job.timeout { return "It reached its limit of ${job.requested_hours} hours" }
+    if job.observed > job.memory {
+        let tenths = (job.observed.to_f64() * 10.0 / 1073741824.0 + 0.5).to_u64()
+        let used = tenths / 10
+        let fraction = tenths % 10
+        let amount = job.requested_gb.clone()
+        return "It used ${used}.${fraction} GB of memory and asked for $amount. Ask for more with --memory"
+    }
+    ""
+}
+
 priv fn job_allocated(path: str, depth: u64) -> u64 needs { Local, std.sys.Fs } {
     if depth > 24 { return 0 }
     let own = Local.allocated(path)

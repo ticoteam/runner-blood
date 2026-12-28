@@ -24,6 +24,7 @@ priv struct WatchRecord {
 priv struct Watch {
     record: WatchRecord
     pids: Vec<i32> = []
+    termination_signal: i32 = 0
     started: u64 = 0
     limit: u64 = 0
     retry: u64 = 0
@@ -194,7 +195,6 @@ priv fn after_keep(mut pool: JobPool, attempt: std.json.Value, now: u64) needs {
         let command = string(item, "command")
         let mode = job_mode(command)
         if command == "fixture:summary" { mode = 14 }
-        if command == "fixture:family" { mode = 15 }
         if mode != 1 && mode != 2 && mode != 3 && mode != 14 && mode != 15 { return }
         modes.push(mode)
         watch.record.commands.push(KeptCommand {

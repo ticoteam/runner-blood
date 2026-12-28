@@ -6,7 +6,8 @@ priv fn job_elapsed(now: u64, start: u64) -> u64 {
 
 priv fn job_end(mut j: Compute) needs { JobProcess } {
     if j.pid > 0 {
-        let _ = JobProcess.poll(j.pid, 1)
+        let code = JobProcess.poll(j.pid, 1)
+        if code < 0 && code > -1000 { j.termination_signal = -code }
         j.pid = 0
     }
 }
@@ -31,12 +32,17 @@ priv fn job_poll(mut j: Compute, port: u64, now: u64, disk_reason: str) needs { 
     }
     if j.pid > 0 {
         let code = JobProcess.poll(j.pid, 0)
+        let excess = job_over(j, job_elapsed(now, j.began))
         if code != -1000 {
             j.pid = 0
             if code == 0 {
                 job_outcome(mut j, "done", "0", "", "")
             } else if code > 0 {
                 job_outcome(mut j, "failed", "$code", "Exit code $code", "")
+            } else if code > -1000 {
+                let caught = -code
+                j.termination_signal = caught
+                job_outcome(mut j, "failed", "null", "Ended by signal $caught", "")
             } else {
                 job_outcome(mut j, "failed", "null", "Process terminated", "")
             }
@@ -49,12 +55,12 @@ priv fn job_poll(mut j: Compute, port: u64, now: u64, disk_reason: str) needs { 
             // workspace until the next authoritative list resolves ownership.
             j.finished = true
             return
+        } else if !excess.is_empty() {
+            job_end(mut j)
+            job_outcome(mut j, "failed", "null", excess, "")
         } else if !disk_reason.is_empty() {
             job_end(mut j)
-            job_outcome(mut j, "failed", "null", "Insufficient disk space", disk_reason)
-        } else if job_elapsed(now, j.began) >= j.timeout {
-            job_end(mut j)
-            job_outcome(mut j, "failed", "null", "Time limit exceeded", "")
+            job_outcome(mut j, "failed", "null", "Its computer ran short of disk space", disk_reason)
         }
     }
     if j.receipt.is_empty() || now < j.retry_after { return }
@@ -120,6 +126,7 @@ priv fn prune_jobs(mut pool: JobPool, listed: Vec<std.json.Value>) needs { JobPr
 priv fn jobs_tick(mut pool: JobPool, port: u64, heartbeat: std.json.Value, now_ms: u64, closing: bool)
     needs { Local, JobProcess, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     pool.closed = closing
+    pool.termination_signal = 0
     if port < 1024 || port > 65535 { return }
     after_tick(mut pool, port, heartbeat, now_ms, closing)
     rewrite_tick(mut pool.rewrites, port, heartbeat, now_ms, closing)
@@ -134,7 +141,8 @@ priv fn jobs_tick(mut pool: JobPool, port: u64, heartbeat: std.json.Value, now_m
     let listed = rows(jobs)
     if jobs is .List { prune_jobs(mut pool, listed) }
     let known: Set<str> = []
-    if flag(heartbeat, "fixture_disk_pressure") && pool.victim.is_empty() {
+    let short = disk_short(number(heartbeat, "fixture_disk_total", 0), number(heartbeat, "fixture_disk_free", std.u64.MAX))
+    if (short || flag(heartbeat, "fixture_disk_pressure")) && pool.victim.is_empty() {
         for j in mut pool.active {
             if j.pid > 0 { j.allocated = job_allocated("jobs/${j.id}", 0) }
         }
@@ -145,6 +153,12 @@ priv fn jobs_tick(mut pool: JobPool, port: u64, heartbeat: std.json.Value, now_m
         let id = pool.active[i].id.clone()
         let _ = known.insert(id.clone())
         if jobs is .List {
+            for item in listed {
+                if string(item, "id") == id {
+                    pool.active[i].observed = number(item, "fixture_memory_bytes", 0)
+                    break
+                }
+            }
             let broad = false
             if flag(heartbeat, "fixture_disk_busy") {
                 for item in listed {
@@ -161,6 +175,10 @@ priv fn jobs_tick(mut pool: JobPool, port: u64, heartbeat: std.json.Value, now_m
         if jobs is .List && !job_wanted(pool.active[i], listed) { pool.active[i].stopped = true }
         let reason = if pool.victim == id { pool.disk_reason.clone() } else { "" }
         job_poll(mut pool.active[i], port, now_ms, reason)
+        if pool.active[i].termination_signal != 0 {
+            pool.termination_signal = pool.active[i].termination_signal
+            pool.active[i].termination_signal = 0
+        }
         if pool.active[i].finished {
             if pool.victim == id { pool.victim = ""; pool.disk_reason = "" }
             let _ = pool.active.try_remove(i)
@@ -210,7 +228,8 @@ priv fn jobs_script(input_text: str) -> str needs { Local, JobProcess, std.sys.F
         let watches = pool.after.len()
         let wakes = pool.wakes
         let reminder = std.json.encode(pool.reminder)
-        out.push("{\"compute_running\":$running,\"readiness\":{\"compute\":$ready},\"holds_restart\":$hold,\"side_jobs\":$side,\"inbox_busy\":$busy,\"watching\":$watches,\"wakes\":$wakes,\"reminder\":$reminder,\"errors\":$errors}\n")
+        let caught = pool.termination_signal
+        out.push("{\"compute_running\":$running,\"readiness\":{\"compute\":$ready},\"holds_restart\":$hold,\"side_jobs\":$side,\"inbox_busy\":$busy,\"watching\":$watches,\"wakes\":$wakes,\"reminder\":$reminder,\"termination_signal\":$caught,\"errors\":$errors}\n")
     }
     out
 }

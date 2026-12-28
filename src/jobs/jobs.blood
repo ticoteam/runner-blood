@@ -13,6 +13,7 @@ priv struct JobPool {
     scripted: bool = false
     watch_dirty: bool = false
     reminder: str = ""
+    termination_signal: i32 = 0
     restored: bool = false
     wakes: u64 = 0
     rewrites: Rewrite = Rewrite {}
@@ -34,6 +35,7 @@ priv struct Compute {
     id: str
     assigned: str
     pid: i32 = 0
+    termination_signal: i32 = 0
     launched: bool = false
     restartable: bool = false
     checkout: bool = false
@@ -45,6 +47,10 @@ priv struct Compute {
     last_contact: u64 = 0
     last_log: u64 = 0
     timeout: u64 = 3600000
+    memory: u64 = 268435456
+    observed: u64 = 0
+    requested_hours: str = "1"
+    requested_gb: str = "0.25"
     receipt: str = ""
     retry_after: u64 = 0
     stored: bool = false
@@ -210,6 +216,8 @@ priv fn job_mode(command: str) -> i32 {
     if command == "fixture:environment-failure" { return 11 }
     if command == "fixture:resume" { return 12 }
     if command == "fixture:until-release" { return 13 }
+    if command == "fixture:family" { return 15 }
+    if command == "fixture:terminate" { return 16 }
     0
 }
 
@@ -263,15 +271,21 @@ priv fn job_launch(mut j: Compute, port: u64, now: u64, closing: bool, fixture_r
     if !job_folder(id) { return }
     j.disk = job_limit(reply.body, "disk_gb", 1073741824.0, std.u64.MAX)
     let mode = job_mode(string(reply.body, "command"))
-    let memory = job_limit(reply.body, "memory_gb", 1073741824.0, 268435456)
+    j.memory = job_limit(reply.body, "memory_gb", 1073741824.0, 268435456)
     j.timeout = job_limit(reply.body, "hours", 3600000.0, 3600000)
+    if field(reply.body, "hours") is .Number(hours) { j.requested_hours = hours.text.clone() }
+    if field(reply.body, "memory_gb") is .Number(gb) { j.requested_gb = gb.text.clone() }
     let repo = string(reply.body, "repo")
     let revision = string(reply.body, "revision")
     j.checkout = !repo.is_empty() || !revision.is_empty()
-    if mode == 0 || memory == 0 || j.timeout == 0 ||
-        (j.checkout && !runner.worktrees.snapshot(repo, revision, id)) ||
-        !job_input(id, string(reply.body, "files_base64"), mode) {
+    if mode == 0 || j.memory == 0 || j.timeout == 0 ||
+        (j.checkout && !runner.worktrees.snapshot(repo, revision, id)) {
         job_outcome(mut j, "failed", "null", "Unsupported synthetic workload", "")
+        return
+    }
+    let problem = job_input(id, string(reply.body, "files_base64"), mode)
+    if !problem.is_empty() {
+        job_outcome(mut j, "failed", "null", problem, "")
         return
     }
     let body = "{\"state\":\"running\",\"starting\":true"
@@ -289,7 +303,7 @@ priv fn job_launch(mut j: Compute, port: u64, now: u64, closing: bool, fixture_r
         return
     }
     if !job_save(j, false) { return }
-    j.pid = JobProcess.start("jobs/$id", mode, memory)
+    j.pid = JobProcess.start("jobs/$id", mode, j.memory)
     j.launched = j.pid > 0
     j.began = now
     j.last_contact = now

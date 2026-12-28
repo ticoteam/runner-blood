@@ -55,6 +55,7 @@ priv fn watch_report(w: Watch) -> str needs { std.sys.Fs } {
 
 priv fn watch_poll(mut w: Watch, now: u64) -> bool needs { JobProcess } {
     let changed = false
+    w.termination_signal = 0
     for i in 0..w.record.commands.len() {
         if w.record.commands[i].ended is .Some(_) { continue }
         // A restored row without a saved exit has an unknown outcome.
@@ -64,8 +65,9 @@ priv fn watch_poll(mut w: Watch, now: u64) -> bool needs { JobProcess } {
             if code == -1000 {
                 if job_elapsed(now, w.started) < w.limit { continue }
                 code = JobProcess.poll(pid, 1)
-                w.record.commands[i].killed = code < 0
+                w.record.commands[i].killed = code < 0 && code > -1000
             }
+            if code < 0 && code > -1000 { w.termination_signal = -code }
             if code >= 0 { w.record.commands[i].exit = .Some(code.to_i64()) }
             w.pids[i] = 0
         }
@@ -130,6 +132,7 @@ priv fn after_tick(mut pool: JobPool, port: u64, event: std.json.Value, now: u64
     } else { "" }
     for w in mut pool.after {
         if watch_poll(mut w, now) { pool.watch_dirty = true }
+        if w.termination_signal != 0 { pool.termination_signal = w.termination_signal }
     }
     // A partial group's finished commands also survive a crash before the
     // last command exits. Never submit a wake before recording the outcomes.

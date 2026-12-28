@@ -20,17 +20,23 @@ priv fn tar_sum(bytes: [u8]) -> u64 {
     sum
 }
 
-priv fn job_input(id: str, encoded: str, mode: i32) -> bool needs { std.sys.Fs } {
-    if mode != 6 { return encoded.is_empty() }
+priv fn job_input(id: str, encoded: str, mode: i32) -> str needs { std.sys.Fs } {
+    if encoded.is_empty() && mode != 6 { return "" }
+    if encoded.len() > 500000 { return "Its files could not be read" }
+    let data = std.enc.base64_decode_vec(encoded, .Standard) catch { _ => return "Its files could not be read" }
+    if !job_unpack(id, data) {
+        return "Its files could not be unpacked: expected one regular input.txt in a bounded gzip tar archive"
+    }
+    ""
+}
+
+priv fn job_unpack(id: str, data: Vec<u8>) -> bool needs { std.sys.Fs } {
     let destination = "jobs/$id/out/result.txt"
-    if std.sys.Fs.exists(destination) ?? true { return false }
+    if (try std.sys.Fs.lstat(destination)) is .Ok(_) { return false }
     let path = "jobs/$id/work/input.txt"
-    if std.sys.Fs.exists(path) ?? false {
-        let info = std.sys.Fs.lstat(path) catch { _ => return false }
+    if (try std.sys.Fs.lstat(path)) is .Ok(info) {
         return info.kind == .File && info.nlink == 1 && info.len <= 262144
     }
-    if encoded.len() > 500000 { return false }
-    let data = std.enc.base64_decode_vec(encoded, .Standard) catch { _ => return false }
     let decoder = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: 524288 })
     let buf: Vec<u8> = []
     let _ = decoder.push_bounded(data, 0, mut buf) catch { _ => return false }
@@ -39,11 +45,16 @@ priv fn job_input(id: str, encoded: str, mode: i32) -> bool needs { std.sys.Fs }
     let bytes = buf.view_of()
     let name = std.text.from_utf8_slice(bytes[0..9]) catch { _ => return false }
     if name != "input.txt" || bytes[9] != 0 || (bytes[156] != '0' && bytes[156] != 0) { return false }
+    for b in bytes[10..100] { if b != 0 { return false } }
+    for b in bytes[345..500] { if b != 0 { return false } }
     if (tar_number(bytes[148..156]) ?? 0) != tar_sum(bytes) { return false }
     let length = tar_number(bytes[124..136]) ?? std.u64.MAX
     if length > 262144 || length > bytes.len() - 1536 { return false }
     for b in bytes[512 + length..bytes.len()] { if b != 0 { return false } }
-    std.sys.Fs.write(path, buf.slice(512, 512 + length)) catch { _ => return false }
+    let stage = "jobs/$id/tmp/input.next"
+    if (try std.sys.Fs.lstat(stage)) is .Ok(_) { return false }
+    std.sys.Fs.write(stage, buf.slice(512, 512 + length)) catch { _ => return false }
+    std.sys.Fs.rename(stage, path) catch { _ => return false }
     true
 }
 

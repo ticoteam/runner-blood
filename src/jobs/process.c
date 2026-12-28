@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -23,6 +24,34 @@
 static void fixture_line(const char *text) {
     size_t size = strlen(text);
     if (write(1, text, size) != (ssize_t)size || write(1, "\n", 1) != 1) _exit(125);
+}
+
+/* A fixed, three-level workload. Every process owns a separate lock.
+ * Only the final worker can announce readiness, after its ancestors have
+ * acquired theirs. No process identity is published to disk or the hub. */
+static void fixture_family(int ready) {
+    const char *locks[] = {"../tmp/leader.lock", "../tmp/child.lock", "../tmp/grandchild.lock"};
+    const char *messages[] = {"leader ready", "child ready", "grandchild ready"};
+    pid_t leader = getpid();
+    for (int depth = 0; depth < 3; ++depth) {
+        if (getpgrp() != leader || getsid(0) != leader) _exit(125);
+        int lock = open(locks[depth], O_CREAT | O_RDWR | O_NOFOLLOW | O_NONBLOCK, 0600);
+        struct stat st;
+        if (lock < 0 || fstat(lock, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+            st.st_uid != geteuid() || flock(lock, LOCK_EX | LOCK_NB)) _exit(125);
+        fixture_line(messages[depth]);
+        if (depth == 2) {
+            if (write(ready, "1", 1) != 1) _exit(125);
+            break;
+        }
+        pid_t child = fork();
+        if (child < 0) _exit(125);
+        if (child > 0) break;
+        close(lock);
+    }
+    close(ready);
+    sleep(15);
+    _exit(124);
 }
 
 /* A job can leave a read-only work directory. Grant the owner access on
@@ -80,18 +109,22 @@ int32_t dev_job_clear(const char *id, size_t n, int32_t checkout) {
  * 6 copy, 7 through 10 fixed rewrite fixtures using a private stdin file,
  * 11 failed environment inspection with output, 12 numeric progress,
  * 13 finish normally after the fixture releases this job,
- * 14 synthetic summary, 15 two processes holding a single lock. */
+ * 14 synthetic summary, 15 three generations, 16 termination by signal. */
 static int32_t start_work(const char *folder, size_t n, int32_t mode, uint64_t memory,
                           char *model, char *system_text) {
-    if (n == 0 || n > 120 || memchr(folder, 0, n) || mode < 1 || mode > 15) return 0;
+    if (n == 0 || n > 120 || memchr(folder, 0, n) || mode < 1 || mode > 16) return 0;
     char path[128];
     memcpy(path, folder, n);
     path[n] = 0;
     if (strncmp(path, "jobs/", 5) || !path[5] || strpbrk(path + 5, "/.")) return 0;
     pid_t parent = getpid();
+    pid_t session = getsid(0);
+    int ready[2];
+    if (session < 0 || pipe(ready)) return 0;
     pid_t pid = fork();
     if (!pid) {
-        if (setpgid(0, 0)) _exit(125);
+        close(ready[0]);
+        if (setsid() != getpid() || getsid(0) == session) _exit(125);
 #ifdef __linux__
         if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(125);
 #else
@@ -100,6 +133,10 @@ static int32_t start_work(const char *folder, size_t n, int32_t mode, uint64_t m
         signal(SIGINT, SIG_DFL);
         signal(SIGTERM, SIG_DFL);
         signal(SIGPIPE, SIG_DFL);
+        if (mode != 15) {
+            if (write(ready[1], "1", 1) != 1) _exit(125);
+            close(ready[1]);
+        } else if (dup2(ready[1], 3) < 0) _exit(125);
         umask(077);
         int dir = open(path, O_DIRECTORY | O_RDONLY | O_NOFOLLOW);
         if (dir < 0 || fchdir(dir)) _exit(125);
@@ -111,12 +148,13 @@ static int32_t start_work(const char *folder, size_t n, int32_t mode, uint64_t m
         int input = open(rewrite ? "source.json" : "/dev/null", O_RDONLY | O_NOFOLLOW);
         int log = open("../tmp/output.log", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
         if (input < 0 || log < 0 || dup2(input, 0) < 0 || dup2(log, 1) < 0 || dup2(log, 2) < 0) _exit(125);
+        int first = mode == 15 ? 4 : 3;
 #if defined(__linux__)
-        if (close_range(3, ~0U, 0)) {
-            for (int i = 3; i < 4096; ++i) close(i);
+        if (close_range(first, ~0U, 0)) {
+            for (int i = first; i < 4096; ++i) close(i);
         }
 #else
-        for (int i = 3; i < 4096; ++i) close(i);
+        for (int i = first; i < 4096; ++i) close(i);
 #endif
         if (memory) {
             struct rlimit limit = {memory, memory};
@@ -168,15 +206,10 @@ static int32_t start_work(const char *folder, size_t n, int32_t mode, uint64_t m
             fixture_line("12 passed");
             _exit(0);
         }
-        if (mode == 15) {
-            /* Both processes hold the log lock until the whole group ends.
-             * A bounded lifetime also protects a fixture whose runner dies. */
-            if (flock(1, LOCK_EX | LOCK_NB)) _exit(125);
-            pid_t worker = fork();
-            if (worker < 0) _exit(125);
-            if (!worker) fixture_line("worker ready");
-            sleep(10);
-            _exit(124);
+        if (mode == 15) fixture_family(3);
+        if (mode == 16) {
+            raise(SIGTERM);
+            _exit(125);
         }
         if (rewrite) {
             char *runner = "../../../fake-rewriter";
@@ -200,8 +233,19 @@ static int32_t start_work(const char *folder, size_t n, int32_t mode, uint64_t m
         execve(argv[0], argv, env);
         _exit(127);
     }
-    if (pid <= 0) return 0;
-    (void)setpgid(pid, pid);
+    close(ready[1]);
+    if (pid <= 0) { close(ready[0]); return 0; }
+    /* Do not expose the handle before the child's process group exists.
+     * No later launch can race an immediate cancellation. */
+    struct pollfd wait = {.fd = ready[0], .events = POLLIN};
+    char byte = 0;
+    int ok = poll(&wait, 1, 2000) > 0 && read(ready[0], &byte, 1) == 1 && byte == '1';
+    close(ready[0]);
+    if (!ok) {
+        if (kill(-pid, SIGKILL)) (void)kill(pid, SIGKILL);
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        return 0;
+    }
     return (int32_t)pid;
 }
 

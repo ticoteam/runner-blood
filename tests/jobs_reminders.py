@@ -88,7 +88,7 @@ def reminders_across_turns():
                 finished, waiting = saved[0]["commands"]
                 if finished.get("exit") == 0:
                     break
-                assert time.monotonic() < deadline, "first command never reached disk"
+                assert time.monotonic() < deadline, ("command exits", finished.get("exit"), waiting.get("exit"))
                 time.sleep(.01)
             assert child.poll() is None
             assert waiting.get("ended") is None and finished.get("ended") is not None

@@ -7,6 +7,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -68,6 +69,8 @@ class Hub(BaseHTTPRequestHandler):
                     self.server.on_start(self.path)
             elif data["state"] != "running":
                 self.server.ends.append(item)
+                if self.server.on_end:
+                    self.server.on_end(data)
                 if self.server.refuse_end:
                     self.send({}, 503)
                     return
@@ -89,7 +92,7 @@ def machine(command):
         (root / ".synthetic").touch()
         with HTTPServer(("127.0.0.1", 0), Hub) as hub:
             hub.job = dict(id=ID, command=command, assigned_at="assignment-1", hours=1, memory_gb=0.25)
-            hub.jobs, hub.lookups, hub.on_start = {JOB: hub.job}, [], None
+            hub.jobs, hub.lookups, hub.on_start, hub.on_end = {JOB: hub.job}, [], None, None
             hub.claims, hub.poll, hub.pending, hub.receipts = 0, {}, [], []
             hub.notifications = []
             hub.woke, hub.wake_status, hub.on_wake = True, 200, None
@@ -140,7 +143,7 @@ def environment_and_retry():
         expected = uuid.UUID(hashlib.sha256(f"start {ID} assignment-1".encode()).hexdigest()[:32])
         assert hub.starts[0][0] == str(expected)
         body = hub.ends[0][1]
-        assert body["state"] == "done" and body["exit_code"] == 0
+        assert body["state"] == "done" and body["exit_code"] == 0, (body["state"], body["exit_code"])
         assert "HOME=<job>/work" in body["log"].splitlines() and "FAKE_PRIVATE" not in body["log"]
         assert "HUB_TOKEN" not in body["log"] and str(root) not in body["log"]
         assert (root / "jobs" / ID).is_dir()
@@ -250,7 +253,7 @@ def limits_and_logs():
     with machine("fixture:hold") as (root, hub, run):
         hub.job["hours"] = 0.001
         run(tick(), tick(4000))
-        assert "Time limit" in hub.ends[-1][1]["reason"]
+        assert hub.ends[-1][1]["reason"] == "It reached its limit of 0.001 hours"
         hub.job.update(assigned_at="two", command="fixture:long-log", hours=1)
         run(tick(stamp="two"), tick(100, stamp="two", wait_ms=100))
         log = hub.ends[-1][1]["log"]
@@ -265,6 +268,35 @@ def limits_and_logs():
         run(tick(stamp="three"), tick(10, stamp="three"))
         assert len(hub.starts) == len(hub.ends) == 3
         assert hub.ends[-1][1]["failure_kind"] == "runner_restart"
+
+
+def budget_limits():
+    gib = 1 << 30
+
+    def observed(now, stamp, memory=0, total=100, free=50):
+        event = tick(now, stamp=stamp, fixture_disk_total=total * gib, fixture_disk_free=free * gib)
+        event["compute_jobs"][0]["fixture_memory_bytes"] = memory * gib
+        return event
+
+    with machine("fixture:hold") as (_, hub, run):
+        hub.job.update(assigned_at="clock", memory_gb=1, hours=1)
+        frames = run(tick(stamp="clock"), observed(60000, "clock", memory=1), observed(3600000, "clock"))
+        assert frames[1]["compute_running"] and not frames[2]["compute_running"]
+        assert hub.ends[-1][1]["reason"] == "It reached its limit of 1 hours"
+        hub.job["assigned_at"] = "memory"
+        frames = run(tick(stamp="memory"), observed(60000, "memory", memory=2))
+        assert not frames[1]["compute_running"]
+        report = hub.ends[-1][1]
+        assert report["state"] == "failed" and "2.0 GB" in report["reason"] and "--memory" in report["reason"]
+        assert "failure_kind" not in report
+        for stamp, total, free in [("bytes", 100, 7), ("percent", 1000, 70)]:
+            hub.job["assigned_at"] = stamp
+            frames = run(tick(stamp=stamp), observed(100, stamp, total=total, free=total * 8 // 100),
+                         observed(200, stamp, total=total, free=free))
+            assert frames[1]["compute_running"] and not frames[2]["compute_running"]
+            report = hub.ends[-1][1]
+            assert report["failure_kind"] == "host_disk_pressure"
+            assert report["reason"] == "Its computer ran short of disk space"
 
 
 def replace_after_crash():
@@ -291,20 +323,52 @@ def constraints():
         assert hub.ends[-1][1]["state"] == "stopped"
 
 
-def files():
-    data = b"synthetic payload\0"
+def archive_for_copy(data=b"synthetic payload\0"):
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode="w:gz", format=tarfile.USTAR_FORMAT) as tar:
         info = tarfile.TarInfo(name="input.txt")
         info.size = len(data)
         tar.addfile(info, io.BytesIO(data))
+    return archive.getvalue()
+
+
+def files():
+    data = b"synthetic payload\0"
     with machine("fixture:copy") as (_, hub, run):
-        hub.job.update(files_base64=base64.b64encode(archive.getvalue()).decode())
+        hub.job.update(files_base64=base64.b64encode(archive_for_copy(data)).decode())
         run(tick(), tick(100, wait_ms=100))
         raw = base64.b64decode(hub.ends[-1][1]["output_base64"])
         with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tar:
             assert tar.getnames() == ["result.txt"]
             assert tar.extractfile("result.txt").read() == data
+
+
+def corrupt_files():
+    with machine("fixture:copy") as (root, hub, run):
+        for stamp, payload, reason in [
+            ("bad-encoding", "%%%", "Its files could not be read"),
+            ("bad-archive", base64.b64encode(b"not a tar").decode(), "Its files could not be unpacked"),
+        ]:
+            hub.job.update(assigned_at=stamp, files_base64=payload)
+            run(tick(stamp=stamp), tick(100, stamp=stamp))
+            report = hub.ends[-1][1]
+            assert report["assigned_at"] == stamp and report["reason"].startswith(reason)
+            assert report["state"] == "failed" and report["exit_code"] is None
+            assert not report["output_base64"] and not (root / "jobs" / ID).exists()
+        assert not hub.starts and len(hub.ends) == 2
+
+    with machine("fixture:copy") as (root, hub, run):
+        # A preexisting single-link input supplied by the synthetic checkout
+        # remains authoritative. No input path can come from an archive.
+        parent = root / "jobs" / ID / "work"
+        parent.mkdir(parents=True)
+        victim = root / "other"
+        victim.write_text("unchanged")
+        (parent / "input.txt").symlink_to(victim)
+        hub.job.update(files_base64=base64.b64encode(archive_for_copy()).decode())
+        run(tick(), tick(100))
+        assert not hub.starts and "unpacked" in hub.ends[-1][1]["reason"]
+        assert victim.read_text() == "unchanged"
 
 
 def simulated_placement():
@@ -678,42 +742,95 @@ def grouped_watches():
         assert [(c["exit"], c["killed"]) for c in recovered] == [(0, False), (1, False), (None, False)]
 
 
+FAMILY_READY = "leader ready\nchild ready\ngrandchild ready\n"
+
+
+def group_locks(directory):
+    held = []
+    for name in ("leader", "child", "grandchild"):
+        with (directory / (name + ".lock")).open("rb") as stream:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                held.append(True)
+            else:
+                held.append(False)
+    return held
+
+
+def stopped_group(directory):
+    assert (directory / "output.log").read_text() == FAMILY_READY
+    deadline = time.monotonic() + 1
+    while True:
+        locks = group_locks(directory)
+        if not any(locks) or time.monotonic() >= deadline:
+            return locks
+        time.sleep(.01)
+
+
+def stop_family():
+    with machine("fixture:family") as (root, hub, run):
+        observations = []
+        directory = root / "jobs" / ID / "tmp"
+        hub.on_end = lambda _: observations.append(stopped_group(directory))
+        frames = run(tick(), tick(1, stop=True))
+        assert observations == [[False, False, False]]
+        assert frames[1]["termination_signal"] == signal.SIGKILL and not frames[1]["compute_running"]
+        assert len(hub.ends) == 1 and hub.ends[0][1]["state"] == "stopped"
+        assert hub.ends[0][1]["log"] == FAMILY_READY and not directory.exists()
+
+
+def independent_session():
+    with machine("fixture:success") as (root, hub, run):
+        # This peer inherits the caller's session. The launcher checks its
+        # new session before confirming any job start, including success.
+        with subprocess.Popen(["/bin/sleep", "15"], cwd=root, env={"PATH": os.defpath}) as peer:
+            try:
+                run(tick(), tick(300, wait_ms=300))
+                assert hub.ends[-1][1]["state"] == "done"
+                assert peer.poll() is None and os.getsid(peer.pid) == os.getsid(0)
+                hub.job.update(assigned_at="two", command="fixture:terminate")
+                frames = run(tick(stamp="two"), tick(300, stamp="two", wait_ms=300))
+                report = hub.ends[-1][1]
+                assert report["state"] == "failed" and report["exit_code"] is None
+                assert report["reason"] == f"Ended by signal {int(signal.SIGTERM)}"
+                assert frames[-1]["termination_signal"] == signal.SIGTERM and peer.poll() is None
+            finally:
+                if peer.poll() is None:
+                    peer.terminate()
+                peer.wait(timeout=3)
+
+
 def watch_groups_stop():
     with machine("fixture:hold") as (root, hub, run):
         observations = []
 
+        def directory(aid):
+            digest = hashlib.sha256(f"background {aid} fixture".encode()).hexdigest()[:32]
+            return root / "jobs" / f"watch-{uuid.UUID(digest)}" / "tmp"
+
         def observe(_):
-            # The inherited lock is released only when both processes die.
-            deadline = time.monotonic() + 2
-            while True:
-                held = []
-                for file in (root / "jobs").glob("watch-*/tmp/output.log"):
-                    with file.open("rb") as stream:
-                        if stream.read() != b"worker ready\n":
-                            continue
-                        try:
-                            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        except BlockingIOError:
-                            held.append(True)
-                        else:
-                            held.append(False)
-                if len(held) == 2 and held.count(True) == 1 or time.monotonic() >= deadline:
-                    observations.append(sorted(held))
-                    return
-                time.sleep(.01)
+            short = stopped_group(directory("short"))
+            other = directory("other")
+            assert (other / "output.log").read_text() == FAMILY_READY
+            observations.append((short, group_locks(other)))
 
         hub.on_wake = observe
         frames = run(dict(fixture_watches=[keep("short", command="fixture:family", limit_ms=500),
                                           keep("other", command="fixture:family", limit_ms=5000)]),
-                     dict(now_ms=500, wait_ms=500))
-        assert [f["watching"] for f in frames] == [2, 1] and observations == [[False, True]]
+                     dict(now_ms=500))
+        assert [f["watching"] for f in frames] == [2, 1]
+        assert frames[1]["termination_signal"] == signal.SIGKILL
+        assert observations == [([False] * 3, [True] * 3)]
         assert len(hub.notifications) == 1 and hub.notifications[0][1] == "background-done:short"
-        assert hub.notifications[0][2]["commands"][0]["killed"] is True
+        command = hub.notifications[0][2]["commands"][0]
+        assert command["killed"] is True and command["tail"] == FAMILY_READY and command["exit"] is None
 
 
 if __name__ == "__main__":
     for case in (environment_and_retry, unassigned_environment, interrupted_progress, planned_restart,
-                 cancel_and_restart, replace_after_crash, limits_and_logs, constraints, files, side_jobs,
+                 cancel_and_restart, replace_after_crash, limits_and_logs, budget_limits, constraints, files, corrupt_files,
+                 stop_family, independent_session, side_jobs,
                  rewrites, rewrite_budget, job_checkout, abandoned_checkout, abandoned_jobs, simulated_placement,
                  background, late_reply, watch_redaction, grouped_watches, watch_groups_stop, search_pressure):
         case()
