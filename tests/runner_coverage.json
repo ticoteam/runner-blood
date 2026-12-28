@@ -1,48 +1,56 @@
 {
   "src/lanes.rs": {
-    "task_turns_get_their_own_lane": [
-      "unit",
-      "Automatic private task and explicit parent lane keys are distinguished from shared main"
-    ],
     "only_a_refusal_of_the_capabilities_themselves_drops_one": [
-      "unit",
-      "Root capability paths remove the original indices. Nested readiness does not remove a capability."
-    ],
-    "the_runner_offers_a_fresh_session_and_an_older_server_drops_only_that": [
       "admission",
-      "Heartbeat loses only fresh_session_v1 and claims normally"
+      "refusal_paths leaves a bot named capabilities alone, filters a mixed nested and indexed refusal, then checks a root index and bare fallback"
     ]
   },
   "src/runner.rs": {
-    "routine_cap_keeps_human_slot_and_starts_person_turn": ["admission", "A person's third claim starts ahead of a waiting routine at capacity two"],
+    "routine_cap_keeps_human_slot_and_starts_person_turn": [
+      "admission",
+      "capacity_matrix checks six managed claims for three places, a reserved human start, legacy saturation, the sole occupied place and paused admission. people_first checks start order and human completion."
+    ],
     "a_new_runner_checks_in_with_a_server_from_before_isolation_reports_and_still_claims_work": [
-      "admission", "Nested 422s suppress only device and isolated fields, then claim and complete a turn"
+      "admission",
+      "optional_fields preserves all bot and runtime readiness fields across the device and isolation refusals and starts claiming only after the third heartbeat"
     ],
     "start_places_are_opt_in_and_a_server_rollback_drops_only_that_protocol": [
       "admission",
-      "Managed starts follow the heartbeat and a named refusal preserves lane claims"
+      "replay checks initial absence and negotiated opt-in. fallback checks the named rollback, one legacy retry and restored lane claims without start_places."
     ],
     "a_claim_whose_answer_was_lost_is_sent_again_with_its_key": [
       "admission",
-      "503 followed by equal key and request plus a replacement start reservation"
+      "replay changes start negotiation via SSE between attempts, checks the original key and body, then requires a fresh key and managed body on the next claim"
     ],
     "draining_replays_a_lost_claim_and_hands_back_the_recovered_lease": [
       "admission",
-      "SIGTERM during uncertain claim replays it once and returns interrupted without launching"
+      "replay sends SIGTERM after an unanswered claim, requires the planned drain event, retries after 422 retaining yielded, then completes yielded without a start"
     ]
   },
   "src/execute/tests.rs": {
-    "memory_pressure_parks_a_granted_start_until_memory_recovers": ["admission", "98, 82 then 79 percent releases and restores the grant"],
-    "an_older_server_can_still_park_a_local_memory_wait": ["admission", "422 retries with the original wait reason before admission"],
-    "macos_memory_never_parks_a_turn_even_with_a_previous_hold": ["unit", "An existing Linux memory hold does not apply to a macOS reading"],
-    "linux_psi_at_10_holds_start_below_85_mem_and_clears_below_5": ["unit", "PSI 10, 5 and 4.99 with independent memory hysteresis"],
+    "memory_pressure_parks_a_granted_start_until_memory_recovers": [
+      "admission",
+      "pressure_and_lease checks a waiting delivery remains active, another routine uses its place, existing work continues, and 98/82/79 yields two waits then a fresh grant"
+    ],
+    "an_older_server_can_still_park_a_local_memory_wait": [
+      "admission",
+      "pressure checks 422 downgrade to pre-start requirements, a released reservation, a fresh grant on recovery, and no start after refusal"
+    ],
+    "macos_memory_never_parks_a_turn_even_with_a_previous_hold": [
+      "admission",
+      "platform_pressure checks a prior Linux hold at 98 percent followed by one unqualified macOS grant at the same pressure"
+    ],
+    "linux_psi_at_10_holds_start_below_85_mem_and_clears_below_5": [
+      "admission",
+      "platform_pressure checks Linux PSI 12/7/4 with memory 70 and a macOS PSI 25 reading. Both waits report the memory percentage and both releases request a normal grant."
+    ],
     "a_private_tasks_turns_on_session_bot_never_share_the_bots_shared_thread": [
-      "unit",
-      "Private task gets task key even on a shared bot"
+      "admission",
+      "task_sessions checks integer and boolean privacy, root and legacy chat, inherited task sessions, stateless tasks, and the saved bot or conversation epoch scope"
     ],
     "a_stateless_chat_is_told_apart_by_its_task_not_its_session_key": [
       "unit",
-      "Stateless chat without task is ephemeral, task retains its session"
+      "The conversation tests distinguish default and shared stateless chats, ordinary chat and persistent task keys even on session bot"
     ]
   }
 }

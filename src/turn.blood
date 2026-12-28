@@ -15,6 +15,8 @@ priv struct Turn {
     fallback_reason: str = ""
     primary_limited: bool = false
     tools_ran: bool = false
+    spending: Vec<Spend> = []
+    new_segment: bool = false
     spent_in: u64 = 0
     spent_out: u64 = 0
     bot: str
@@ -82,6 +84,7 @@ priv fn record_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: 
         let event = json(raw)
         let kind = string(event, "kind")
         if kind == "diagnostic" && record_diagnostic(db, t.id, event, [])? { continue }
+        if kind == "tokens" { metered(mut t, event) }
         if kind == "rate_limits" { remember_window(mut t, event); continue }
         if kind == "turn_failed" {
             t.outcome = "failed"

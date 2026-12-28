@@ -277,6 +277,21 @@ class Turn:
                     "named fallback flags")
         if self.case == "named":
             require((self.receipt["tokens_in"], self.receipt["tokens_out"]) == (13, 3), "fallback totals")
+            usage = self.receipt["usage"]
+            primary, replacement = usage["segments"]
+            require(primary["runtime"] == "pi" and primary["requests"] == [[3, 0, 1]], "primary requests")
+            require(primary["input_tokens"] == 3 and primary["output_tokens"] == 1, "primary spend")
+            require(replacement["runtime"] == "codex" and replacement["model"] == "substitute"
+                    and replacement["input_tokens"] == 10 and replacement["output_tokens"] == 2,
+                    "replacement spend")
+            require(usage == dict(replacement, input_tokens=13, output_tokens=3, segments=[primary, replacement]),
+                    "aggregate spend")
+        elif self.case.startswith("lazy"):
+            only, = self.receipt["usage"]["segments"]
+            require(only["runtime"] == "pi" and "requests" not in only and "cache_write_tokens" not in only,
+                    "unused segment or legacy field")
+        elif self.case in ("quota", "legacy-quota", "renew"):
+            require("usage" not in self.receipt, "empty meter")
         with sqlite3.connect(f"file:{self.hub.root}/runner.sqlite?mode=ro", uri=True) as db:
             phase, ack, saved = db.execute("SELECT phase,ack,completion FROM attempts WHERE id='a1'").fetchone()
         require(phase == "synced" and ack == self.last and decode(saved) == self.receipt, "durable receipt")
@@ -318,6 +333,7 @@ class API(BaseHTTPRequestHandler):
             turn.discovered = True
             if turn.reporting:
                 status, body = 200, {"version": "0.5.4", "features": {
+                    "usage_requests": True, "usage_cache_writes": True,
                     "run_failure": True, "load_snapshot": True, "run_timings": True,
                     "run_timings_turn": turn.case != "named", "limit_resets_at": True}}
             else:

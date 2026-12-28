@@ -57,6 +57,12 @@ priv fn reported_failure(event: std.json.Value) -> std.json.Value {
 priv fn receipt_details(t: Turn, windows: Windows) -> str needs { std.sys.Clock } {
     let fields = snapshot(t.reporting)
     let features = t.reporting.features.clone()
+    let usage = priced(t.spending, features)
+    if usage.is_object() { fields.push(",\"usage\":${usage.encode()}") }
+    let name = source_profile(t.attempt)
+    if t.admitted && !name.is_empty() && identifier(name) && name.len() <= 80 {
+        fields.push(",\"profile_used\":${std.json.encode(name)}")
+    }
     if flag(features, "run_timings") {
         let timing = t.timing.clone()
         if !flag(features, "run_timings_turn") {

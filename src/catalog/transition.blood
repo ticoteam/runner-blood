@@ -24,7 +24,7 @@ priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: 
         let reason = t.provider.state.resume_failure.clone()
         return switch_host(db, mut pool, mut t, now, provider, previous, prompt, "Started a new session after $reason", true)?
     }
-    if t.fallback_reason.is_empty() { return false }
+    if t.fallback_reason.is_empty() || t.spending.len() >= 2 { return false }
     let named = field(cfg, "fallback")
     if t.fallback_reason != "limit" && string(named, "harness").is_empty() { return false }
     let previous = runner.catalog.slot(t.provider.harness, t.provider.model)
@@ -65,6 +65,7 @@ priv fn switch_host(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64
     t.failure = .Null
     t.spent_in += t.provider.state.usage.input
     t.spent_out += t.provider.state.usage.output
+    if !replacement { t.new_segment = true }
     t.provider = provider.clone()
     t.conversation = conversation.clone()
     load_cost(db, mut t)?
