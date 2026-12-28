@@ -51,7 +51,27 @@ def concurrent():
     events.extend([dict(op="prune", now_ms=119999), dict(op="prune", now_ms=120000)])
     frames = exercise(*events)
     assert len(frames[-2]["keeper"]["kept"]) == 30
+    assert frames[-2]["keeper"]["stops"] == []
+    assert frames[-1]["keeper"]["kept"] == []
     assert sorted(frames[-1]["keeper"]["stops"]) == list(range(1, 31))
+
+
+def acquire_without_housekeeping():
+    # No prune or settings event between parking and the second acquire.
+    # The near-boundary control rules out unconditional eviction.
+    for age in (119999, 120000, 121000):
+        frames = exercise(dict(op="acquire"), dict(op="complete"), dict(op="release"), dict(op="finish"),
+                          dict(op="acquire", attempt="a2", now_ms=age),
+                          dict(op="end_attempt", attempt="a1", now_ms=age),
+                          dict(op="prune", now_ms=age))
+        parked, taken = frames[3:5]
+        assert len(parked["keeper"]["kept"]) == 1 and parked["keeper"]["stops"] == []
+        old = parked["keeper"]["kept"][0]["id"]
+        assert taken["keeper"]["kept"] == []
+        assert taken["result"] == ("reused" if age < 120000 else "fresh")
+        assert (taken["attempts"][-1]["host"]["id"] == old) == (age < 120000)
+        for state in frames[4:]:
+            assert state["keeper"]["stops"] == ([] if age < 120000 else [old])
 
 
 def updates():
@@ -262,7 +282,7 @@ def loopback():
 
 
 if __name__ == "__main__":
-    for test in (handoff, concurrent, updates, update_deadlines, incomplete_drains, deferred_heartbeat,
+    for test in (handoff, concurrent, acquire_without_housekeeping, updates, update_deadlines, incomplete_drains, deferred_heartbeat,
                  graceful_drain, loopback):
         test()
         print("PASS", test.__name__)

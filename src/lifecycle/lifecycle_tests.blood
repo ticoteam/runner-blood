@@ -19,6 +19,24 @@ test "stale owner cannot take back a reparked process" {
     assert k.kept.is_empty() && take_stops(mut k) == [first.id]
 }
 
+test "only the current stamp can release a host even if the attempt is reused" {
+    let k = Keeper {}
+    let first = acquire(mut k, "thread", "same", "codex", 0, true)
+    complete_turn(mut first)
+    assert release(mut k, mut first, false, 0, true, false) == "releasing"
+    let next = acquire(mut k, "thread", "same", "codex", 1, true)
+    assert next.reused && next.id == first.id
+    complete_turn(mut next)
+    assert release(mut k, mut next, false, 2, true, false) == "releasing"
+    assert next.stamp != first.stamp
+    finish_release(mut k, mut first, true)
+    assert k.stops.is_empty() && k.kept.len() == 1 && k.kept[0].stamp == next.stamp
+    finish_release(mut k, mut next, true)
+    assert k.kept.is_empty() && take_stops(mut k) == [next.id]
+    finish_release(mut k, mut next, true)
+    assert k.stops.is_empty()
+}
+
 test "interrupt completion and timeout choose different owners" {
     let k = Keeper {}
     let a = acquire(mut k, "t", "a", "codex", 0, true)
