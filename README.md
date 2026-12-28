@@ -38,7 +38,7 @@ fake vendor peers, independent database assertions and measurements.
 | Concurrency and recovery | [Admission scenarios](tests/admission.py), [main loop](tests/integration.py), [lifecycle and EveryState](docs/lifecycle.md) |
 | Persistence and resources | [SQLite and pacing](docs/storage.md), [worktrees](docs/worktrees.md), [maintenance](docs/maintenance.md), [isolation](docs/isolation.md) |
 | Integrations | [Compute and side jobs](docs/jobs.md), [optional services](docs/services.md), [joint scenarios](tests/bridge.py) |
-| Engineering study | [Progress and failures](docs/progress.md), [measurement method and provisional results](docs/measurements.md) |
+| Engineering study | [Progress and failures](docs/progress.md), [elapsed HTTP](docs/loopback.md), [paired CI](docs/paired.md), [modeled workload and resources](docs/measurements.md) |
 
 Use the [hosted verification workflow](.github/workflows/verify.yml) on
 the trusted development branch. It checks the pinned compiler archive,

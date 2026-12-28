@@ -7,8 +7,11 @@ The development CLI accepts `worktree <action> <owner/repository> <task>`. Use a
 | sync | Initialize a managed base from one synthetic file, verify a Git bundle of main, import into a managed bare mirror, advance main only if it is a fast-forward | add_and_restore, repositories, preserve_metadata |
 | report | Recheck dirty state, revision and registration count, then refresh repositories.json | repositories |
 | fetch | Use the local main ref as a synthetic upstream, writing separate tracked and behind refs | freshness |
+| fetchrepo | Fetch main from the validated local fixture mirror into a staged repository, verify the result, then publish it with a rename into a vacant destination | placement |
+| place | Record a generation and fast-forward a clean returning branch once, preserving dirty and divergent checkouts | placement |
 | watch | Read synthetic watcher output through a bounded child process, split events from the log, commit watcher state only after acceptance | watcher |
 | add | Write initialization proof, create a branch and linked checkout, verify identity, run fixture setup, mark ready. A repeated add leaves ready setup unchanged | add_and_restore, recovery |
+| session | Open a task lane or restore it after parking the oldest idle lane when the repository reaches its limit | session_space |
 | attach | Require the expected path, real worktree link, matching common directory, reciprocal Git registration and branch. Adopt that checkout without rerunning setup | attach_and_groups |
 | setup | Mark setup running, check for missing tracked files, verify the fixture and commit tree, record success or failure. Failed or interrupted setup requires an explicit retry | recovery |
 | inspect | Read actual branch, head, dirty status and validated checkout identity | add_and_restore, attach_and_groups |
@@ -19,6 +22,18 @@ The development CLI accepts `worktree <action> <owner/repository> <task>`. Use a
 The `safety` scenario also rejects traversal, symbolic-link roots, unmanaged worktree links and repositories with hooks. Git runs via an absolute executable path with a replacement environment and a 30 s budget. Existing repositories must carry the synthetic marker and the exact local configuration created by this runner. Metadata checks reject links and alternate object directories. These checks assume trusted synthetic inputs and the exclusive application lock. They do not isolate against another process racing filesystem changes.
 
 Use `python3 tests/worktrees.py <binary>` on the hosted runner. Fixtures use local temporary directories and remove only their own data. Test outcomes belong in the centralized CI log.
+
+Git auto-maintenance, auto-GC and optional locks are disabled on runner invocations. The `locked_metadata` scenario checks old config, index and branch locks and a linked checkout's own index lock. It compares the base index and lock identities before and after refusal. A FIFO in place of a checkout proof must also cause refusal. Only the fixed mirror fetch enables Git's local file transport. A failed staging operation can leave a private partial directory requiring inspection before retry.
+
+## Dispatch on the loopback hub
+
+The scheduler accepts one fixture repository per assignment. It skips burst guests and the failed-helper sentinel, and deduplicates the mirror backlog. The helper string is only compared as text. A returning assignment with a generation consults the local mirror before publishing the local tip. A turn can request the assigned checkout using a task ID. Matching active tasks cannot borrow it concurrently.
+
+The scheduler derives the task from an explicit task lane or session root, falling back to a fixture task ID and then to the attempt ID. Same-path aliases share an exclusion rule. A completed turn commits changes under `memory` and `knowledge` on its task branch, with the attempt ID in a `Tico-Run` trailer. The `memory_lanes` bridge case checks the next borrower sees those changes and unrelated staged deletions and edits survive. Stateless and memory-pass turns skip those commits. No rebasing or publication to a shared upstream occurs, and nightly memory-pass edits remain local.
+
+Each repository has up to 30 synthetic session slots. Tests can lower the limit using `capacity` in the CLI options or `fixture_session_cap` on an attempt. Simulated `free_bytes` or `fixture_free_bytes` below 5 GiB blocks creation while an existing lane remains usable. An eviction moves the intact checkout and keeps a committed recovery ref. This preserves the index, working tree and ignored files locally. An ordinary explicit cleanup stays retired until an explicit restore. Parking consumes local storage, so this exercise does not establish space reclamation.
+
+A heartbeat containing nonempty `worktree_actions` triggers a listing request to `runners/me/worktrees` when fixture repositories are assigned. Each unique link must match one row with an authorized owner, repository and exact relative path. The handler skips stale explicit cleanup generations, refuses active lanes, and maps prepare, backup, remove and restore to the local operations above. The next heartbeat returns `worktrees` observations. The `worktree_actions` case in `tests/bridge.py` uses feed hints and checks invalid paths, duplicate actions, stale generations, retirement and restoration of an edited checkout. Processing is synchronous, limited to 32 actions and 256 listed rows, and reports only requested links. Full asynchronous inspection, server-side retry backoff and periodic recovery scans remain open.
 
 ## Repository fixture requests
 

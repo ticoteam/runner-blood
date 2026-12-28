@@ -196,3 +196,58 @@ checks, file handling, heartbeat 413 recovery and after-turn watchers.
 found two incorrect assumptions about Blood failures. String search raises
 on a miss and integer parsing has multiple errors. Replaced both with
 explicit defaults in 27ff777. About one minute from push to correction.
+
+### 2026-12-28 12:20 UTC
+
+Cohort A at [4cb1871](https://github.com/ticoteam/runner-blood/actions/runs/52291778396)
+passed all five pairs by 12:14. The comparison lead identified cached edited
+objects as a confounder. [Pair results](paired.md) label the repeated edit.
+515150d snapshots before any edit, isolates the restored source and home,
+and checks both original and edited versions of both executables.
+
+At [6371cfb](https://github.com/ticoteam/runner-blood/actions/runs/52292332104)
+a second series recorded the wait for the shared emitter. Across 30 more
+rounds the checks passed, with substantial timing variance. The median 30-turn
+adaptive first p95 was 87.316 ms from scheduled time and 67.760 from emission.
+[Full series](loopback.md). At [3ae8d6d](https://github.com/ticoteam/runner-blood/actions/runs/52292707285/job/161719922007)
+the macOS updater read returned the expected counts after every clean close.
+SQLite 3.43.2 failed the separate checkpoint-only copy without WAL or SHM.
+SQLite 3.55.0 passed. Never force an immutable read to bypass live WAL data.
+
+[Verification at 3ae8d6d](https://github.com/ticoteam/runner-blood/actions/runs/52292707083)
+lost a model download to HTTP 503. Added bounded retries with the same pinned
+blob verification. The provider agent traced a missing continuation to the
+fake process referencing its turn before initialization. Catalog additions
+also needed explicit copies of borrowed slices and indexed JSON traversal.
+Several overlapping rechecks delayed a clean integrated result, roughly five
+minutes so far. The durability agent finished at 12:18:40 after 64m06s.
+At 12:20:11 the goal meter read 2,799,247 tokens. This includes concurrent
+work. Billing and category breakdown are unavailable in the goal meter.
+
+### 2026-12-28 12:27 UTC
+
+[f0994b5](https://github.com/ticoteam/runner-blood/actions/runs/52293822361)
+passed the macOS process and WAL checks. Linux rejected realpath under
+the selected feature macros, so bb87a3c obtains the fixed executable path
+from getcwd. Ownership diagnostics on the provider agent's goal parser
+then required an explicit copy of the retained substring. These successive
+checks consumed about two minutes before the next full run.
+
+[42f81d8](https://github.com/ticoteam/runner-blood/actions/runs/52294184506)
+passed 99 native tests and all verification steps. A second SQLite writer
+held BEGIN IMMEDIATE while the first acknowledged prefix was still being
+persisted. The next HTTP prefix arrived before that writer released its lock.
+The runner keeps one in-memory receipt per attempt, retries SQLITE_BUSY and
+requires durable acknowledgement before completion. HTTP 413, partial
+receipts and fake process lease rotation passed. The ledger now has 403
+direct test matches out of 1,561 declarations, with 1,157 partial and one
+missing. This is an integration milestone.
+
+In 207d196 a concurrent staging change introduced a reference to the session
+capacity function just before it was included. 2130f6a adds the corresponding
+files and tests. Incremental coverage includes human start slots, PSI, held
+checkouts and memory commits. A request to use the ten already public replay
+cases as offline inputs clarified how to exercise recorded protocol traffic.
+Keep independent synthetic peers, no account access and no transcript logs.
+The latest compiled held-login branch hit a missing type for a null expression.
+An explicit JSON type makes its intended fallback contract clear.

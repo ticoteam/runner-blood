@@ -54,3 +54,23 @@ control samples. The lock costs 3 ms plus 15 µs per event for uploads and
 second after the preceding reply. The fixed 50 ms policy is benchmark-only.
 [Modeled transport results](measurements.md) use different arrival semantics.
 The original Rust baseline is measured separately by the comparison lead.
+
+## Time waiting for the loop
+
+[Repeat run 52292332104](https://github.com/ticoteam/runner-blood/actions/runs/52292332104)
+at `6371cfb` adds a scheduled timestamp to each measured row and checks the
+cadence and offsets independently. The original five-round series remains above.
+The additional 30 rounds all passed exact equality. Each cell below gives
+median / minimum / maximum round p95 in ms. Wait runs from the due time to
+emission. The next three columns run from emission, commit and scheduled time
+respectively to HTTP ingress. Each series is measured per event. Percentiles
+cannot be added. [Raw samples and resource data](evidence/scheduled/)
+
+| Turns | Policy | First wait | First emitted | First committed | First scheduled | Control wait | Control emitted | Control committed | Control scheduled |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | adaptive | 0.373 / 0.224 / 6.099 | 1.416 / 1.320 / 13.287 | 1.016 / 0.950 / 1.614 | 1.693 / 1.629 / 19.386 | 37.758 / 8.391 / 105.354 | 7.774 / 6.027 / 217.871 | 7.172 / 5.615 / 118.288 | 39.175 / 23.114 / 286.061 |
+| 1 | fixed | 0.192 / 0.006 / 0.543 | 46.553 / 46.302 / 47.168 | 46.259 / 45.851 / 46.724 | 47.096 / 46.308 / 47.238 | 0.534 / 0.429 / 0.546 | 41.738 / 30.450 / 52.733 | 41.595 / 30.314 / 52.551 | 42.242 / 30.960 / 53.166 |
+| 10 | adaptive | 1.555 / 0.567 / 16.099 | 3.108 / 2.077 / 28.997 | 2.585 / 1.669 / 20.739 | 4.611 / 2.644 / 29.358 | 3.616 / 0.559 / 196.269 | 5.949 / 3.200 / 262.244 | 5.777 / 2.446 / 244.473 | 13.824 / 3.534 / 458.551 |
+| 10 | fixed | 15.438 / 1.336 / 112.493 | 73.998 / 56.618 / 123.650 | 73.745 / 56.257 / 123.166 | 75.350 / 56.928 / 166.626 | 100.907 / 1.948 / 131.923 | 107.805 / 58.920 / 163.131 | 107.555 / 58.793 / 127.404 | 119.651 / 59.265 / 178.769 |
+| 30 | adaptive | 19.707 / 15.509 / 110.268 | 67.760 / 50.374 / 160.763 | 67.192 / 49.911 / 78.633 | 87.316 / 63.312 / 171.613 | 4.864 / 4.101 / 12.897 | 33.456 / 30.886 / 67.243 | 33.248 / 30.615 / 67.020 | 37.539 / 33.543 / 68.959 |
+| 30 | fixed | 54.718 / 12.522 / 228.108 | 229.917 / 97.969 / 321.206 | 229.565 / 97.677 / 320.656 | 238.866 / 100.016 / 398.256 | 91.166 / 35.667 / 301.647 | 232.495 / 187.786 / 425.851 | 232.360 / 187.684 / 425.712 | 234.790 / 222.417 / 433.251 |

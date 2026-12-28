@@ -16,6 +16,8 @@ The C probe operates only inside the private temporary workspace and on children
 
 ## Boundaries
 
+The `cloud` fixture validates the synthetic marker in `base/cloud-machine.json`. It checks the parent and file permissions, links, structure and logical user. Foreign ownership is simulated. The `searches` operation classifies broad synthetic search argument lists and selects tracked processes only after two consecutive busy observations. A changed process start time clears eligibility. The cloud and searches scenarios in `tests/isolation.py` exercise these policies.
+
 Slots are directories owned by the test process. Logical IDs never become host identities. Startup recovery is confined to a single known filename in each private slot. Unexpected entries prevent reuse. The supervisor does not change users or groups, adopt arbitrary directory trees, alter a shared checkout, or manage real user sessions. The selection algorithm uses snapshots and defers ambiguous process ancestry. No global process table, environment, command line or live cgroup data is read. No systemd service, privileged helper, real browser, container, cgroup controller or host restart is exercised. The policy results do not confer execution privileges or change a running provider's limits. Other operating systems are represented by fixture fields only.
 
 Run `python3 tests/isolation.py <binary>` on the hosted worker. Hosted run records track results separately.

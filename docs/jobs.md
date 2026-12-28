@@ -41,4 +41,6 @@ The completed synthetic attempt may carry a `fixture_background` command. The sc
 
 ## Resource pressure
 
+While `fixture_disk_busy` is set, the scheduler interprets `fixture_search` on advertised jobs as a synthetic argument list. Two observations of the same active fixture job with a broad search cause a stop. The job's actual child still runs the fixed fixture workload. No search command is executed and no host process is discovered. See `search_pressure` in `tests/jobs.py`.
+
 The `fixture_disk_pressure` flag measures allocated filesystem blocks inside each running job directory. The largest overage against a requested disk allowance has priority, followed by simulated container placements and then the largest folder. One victim remains selected through receipt delivery. `fixture_container` permits at most one synthetic placement if `fixture_residue` is zero. These placements use the same fixed POSIX child as a plain fixture. Real Docker and privileged plain-job readiness remain false. No container, image, engine or compose service runs. See `simulated_placement` and the single-victim unit test.
