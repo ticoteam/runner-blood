@@ -26,13 +26,11 @@ now = file.stat()
 assert now.st_size == old.st_size and now.st_mtime_ns == old.st_mtime_ns
 print("edited")
 """
-for lane, needle in (
-    ("before-check", "            // The mirror lookup can take time."),
-    ("before-move", "            park_extra(path, name, true, mut sweep)?"),
-):
-    assert source.count(needle) == 1
-    inject = '''
-            if name == "LANE" {
+
+
+def writer(condition):
+    return '''
+            if CONDITION {
                 let edit = std.sys.command("/usr/bin/python3")
                 edit.args = ["-I", "-S", "-c", PROGRAM]
                 edit.env = .Some(["HOME=/dev/null", "PATH=/usr/bin:/bin", "LC_ALL=C"])
@@ -41,6 +39,22 @@ for lane, needle in (
                 let written = std.sys.Process.run(edit) catch { _ => fail Refusal { detail: "edit failed" } }
                 if written.stdout.trim() != "edited" { fail Refusal { detail: "edit missing" } }
             }
-'''.replace("LANE", lane).replace("PROGRAM", json.dumps(program))
-    source = source.replace(needle, inject + needle)
+'''.replace("CONDITION", condition).replace("PROGRAM", json.dumps(program))
+
+
+for lane, needle in (
+    ("before-check", "            // The mirror lookup can take time."),
+    ("before-move", "            park_extra(path, name, true, mut sweep)?"),
+):
+    assert source.count(needle) == 1
+    source = source.replace(needle, writer(f'name == "{lane}"') + needle)
 target.write_text(source)
+
+# Exercise actual reclamation separately. The first byte changes only after
+# the full raw-content check and allocation measurement in reclaim_clean.
+target = dest / "src/worktrees/reclaim.blood"
+source = target.read_text()
+needle = "    let allocated = parked_allocated(path)?"
+assert source.count(needle) == 1
+edit = writer('id == "after-proof"')
+target.write_text(source.replace(needle, needle + edit))
