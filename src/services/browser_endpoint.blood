@@ -3,6 +3,7 @@ namespace runner
 // One browser connection inherited by one disposable process. Only a grant
 // for fixture.invalid on the same numeric loopback hub can move any bytes.
 priv struct BrowserEndpoint {
+    model: ModelPipe = ModelPipe {}
     enabled: bool = false
     generation: u64 = 0
     name: str = ""
@@ -15,6 +16,11 @@ priv struct BrowserEndpoint {
 
 priv fn endpoint_error(mut ch: Channel, status: u64) needs { Local } {
     abandon(mut ch.transfer)
+    if !ch.endpoint.model.attempt.is_empty() {
+        model_error(mut ch.endpoint, status)
+        ch.stage = "ending"
+        return
+    }
     let words = match status {
         400 => "Bad request",
         403 => "Destination refused",
@@ -59,11 +65,13 @@ priv fn browser_head(mut ep: BrowserEndpoint, text: str) -> u64 {
     200
 }
 
-priv fn child_request(mut ep: BrowserEndpoint, child: std.ffi.MutPtr<u8>) -> u64 needs { Local } {
-    let buf = std.bytes.Bytes.zeroed(4096)
-    let got = Local.browser_read(child, mut buf.slice_mut(0, 4096))
+priv fn child_request(mut ep: BrowserEndpoint, mut world: runner.services.World, child: std.ffi.MutPtr<u8>) -> u64 needs { Local } {
+    let cap: u64 = if ep.model.total > 0 { 65536 } else { 4096 }
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let got = Local.browser_read(child, mut buf.slice_mut(0, cap))
     if got < 0 { return 400 }
     if got == 0 { return 0 }
+    if ep.model.total > 0 { return model_block(mut ep, buf.view_of()[0..got.to_u64()]) }
     ep.incoming.push_bytes(buf.view_of()[0..got.to_u64()])
     let bytes = ep.incoming.view_of()
     for i in 3..bytes.len {
@@ -74,6 +82,7 @@ priv fn child_request(mut ep: BrowserEndpoint, child: std.ffi.MutPtr<u8>) -> u64
         let rest = std.bytes.Bytes.new()
         rest.push_bytes(bytes[i+1..bytes.len])
         ep.incoming = move rest
+        if !ep.model.attempt.is_empty() { return model_head(mut ep, mut world, head) }
         let code = browser_head(mut ep, head)
         if ep.port == 80 && trailing { return 400 }
         return code
@@ -88,9 +97,17 @@ priv fn pump_server(mut ch: Channel) -> i32 needs { Local } {
     if bytes.len < pos+2 { return 0 }
     let code = bytes[pos]
     let size = bytes[pos+1].to_u64()
-    if size > 126 || (code != 130 && size > 125) { return -1 }
+    if size > 127 || (code != 130 && size > 125) { return -1 }
     let body = pos+2
-    if size == 126 {
+    if size == 127 {
+        if ch.endpoint.model.attempt.is_empty() { return -1 }
+        if bytes.len < pos+10 { return 0 }
+        for i in 0..8 {
+            if bytes[pos+2+i] != (if i == 5 { 1u8 } else { 0u8 }) { return -1 }
+        }
+        size = 65536
+        body += 8
+    } else if size == 126 {
         if bytes.len < pos+4 { return 0 }
         size = 256 * bytes[pos+2].to_u64() + bytes[pos+3].to_u64()
         if size <= 125 { return -1 }
@@ -103,8 +120,23 @@ priv fn pump_server(mut ch: Channel) -> i32 needs { Local } {
     message.push_bytes(bytes[body..body+size])
     ch.input = move rest
     ch.offset = 0
-    if code == 130 { ch.endpoint.reply.push_bytes(message.view_of()) }
+    if code == 130 && !ch.endpoint.model.attempt.is_empty() {
+        model_response(mut ch.endpoint, message.view_of())
+        if ch.endpoint.model.complete { ch.stage = "ending" }
+    } else if code == 129 && !ch.endpoint.model.attempt.is_empty() && !ch.endpoint.model.started {
+        let text = message.to_str() ?? ""
+        ch.endpoint.model.reason = model_reason(string(json(text), "error"))
+        endpoint_error(mut ch, 502)
+    } else if code == 130 { ch.endpoint.reply.push_bytes(message.view_of()) }
     else if code == 136 {
+        if !ch.endpoint.model.attempt.is_empty() {
+            if size >= 2 {
+                let reason = std.text.from_utf8_slice(message.view_of()[2..size]) ?? ""
+                ch.endpoint.model.reason = model_reason(reason)
+            }
+            endpoint_error(mut ch, 502)
+            return 1
+        }
         if size == 1 || !masked(mut ch, 136, "") { return -1 }
         ch.stage = "close"
     } else if code == 137 {
@@ -132,6 +164,10 @@ priv fn endpoint_tick(mut ch: Channel, child: std.ffi.MutPtr<u8>, now: u64) -> b
     if n > 0 {
         ch.input.push_bytes(buf.view_of()[0..n.to_u64()])
         ch.endpoint.deadline = now + 25000
+    }
+    if !ch.endpoint.model.attempt.is_empty() {
+        if !ch.endpoint.model.sent { return upload_model(mut ch) }
+        return true
     }
     if ch.endpoint.incoming.len() > 0 {
         let pending = std.bytes.Bytes.new()
@@ -170,7 +206,12 @@ priv fn drive_endpoint(mut ch: Channel, mut bridge: Bridge, port: u64, bot: str,
     ch.endpoint.reply.clear()
     if ch.stage == "ending" { finish_endpoint(mut ch, child); return }
     if ch.stage == "pump" || ch.stage == "close" {
-        if now >= ch.endpoint.deadline || !endpoint_tick(mut ch, child, now) { finish_endpoint(mut ch, child) }
+        if now >= ch.endpoint.deadline || !endpoint_tick(mut ch, child, now) {
+            if !ch.endpoint.model.attempt.is_empty() {
+                ch.endpoint.deadline = now + 1000
+                endpoint_error(mut ch, 502)
+            } else { finish_endpoint(mut ch, child) }
+        }
         return
     }
     if now >= ch.endpoint.deadline {
@@ -179,11 +220,24 @@ priv fn drive_endpoint(mut ch: Channel, mut bridge: Bridge, port: u64, bot: str,
         return
     }
     if ch.stage == "head" {
-        let status = child_request(mut ch.endpoint, child)
+        let status = child_request(mut ch.endpoint, mut bridge.services, child)
         if status == 0 { return }
         if status != 200 { endpoint_error(mut ch, status); return }
         ch.endpoint.deadline = now + 25000
         ch.stage = "grant"
+    }
+    if ch.stage == "grant" && !ch.endpoint.model.attempt.is_empty() {
+        let id = std.json.encode(ch.endpoint.model.attempt)
+        let generation = ch.endpoint.generation
+        let payload = "{\"kind\":\"model\",\"attempt_id\":$id,\"generation\":$generation}"
+        let .Some(answer) = browser_http(mut ch.transfer, port, "runners/me/browser-exit/tunnels", payload, "", now, mut scratch) else { return }
+        if !success(answer) || !runner.services.accept_model_grant(mut bridge.services, answer.body) {
+            ch.endpoint.model.reason = model_reason(failure_field(answer, "code"))
+            endpoint_error(mut ch, 502)
+            return
+        }
+        if !begin_channel(mut ch, port, answer.body, now) { endpoint_error(mut ch, 502) }
+        return
     }
     if ch.stage == "grant" {
         let encoded = std.json.encode(bot)

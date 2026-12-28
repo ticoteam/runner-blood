@@ -813,7 +813,8 @@ void *dev_spawn(const char *args, size_t n, const char *cwd, size_t cn,
     char *state = NULL;
     for (char *item = strtok_r(vars, "\n", &state); item; item = strtok_r(NULL, "\n", &state)) {
         if (count >= 95 || !strchr(item, '=')) goto fail;
-        if (!strcmp(item, "TICO_SYNTHETIC_BROWSER=1")) {
+        int model = !strcmp(item, "TICO_SYNTHETIC_MODEL=1");
+        if (model || !strcmp(item, "TICO_SYNTHETIC_BROWSER=1")) {
             // A single inherited connection avoids opening a listening port.
             int pair[2];
             if (peer >= 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) goto fail;
@@ -821,7 +822,7 @@ void *dev_spawn(const char *args, size_t n, const char *cwd, size_t cn,
             peer = pair[1];
             if (fcntl(c->browser, F_SETFD, FD_CLOEXEC) < 0 ||
                 fcntl(c->browser, F_SETFL, O_NONBLOCK) < 0) goto fail;
-            snprintf(browser_fd, sizeof browser_fd, "TICO_SYNTHETIC_BROWSER_FD=%d", peer);
+            snprintf(browser_fd, sizeof browser_fd, "TICO_SYNTHETIC_%s_FD=%d", model ? "MODEL" : "BROWSER", peer);
             item = browser_fd;
         }
         env[count++] = item;

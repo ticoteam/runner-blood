@@ -198,6 +198,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
         }
         if t.channel.endpoint.enabled && !t.lease.stopped && !t.lease.lost && t.child is .Some(child) {
             drive_endpoint(mut t.channel, mut bridge, port, t.bot, child, now, mut scratch)
+            model_progress(mut t.channel, mut bridge.services)
         }
         if t.queue.pending.len() < 1000 { worked = pump(db, mut t, mut scratch)? }
     }
@@ -220,8 +221,16 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     confirm_inputs(db, port, mut t, now, mut scratch)?
     if !t.outcome.is_empty() && t.completion.is_empty() {
         abandon(mut t.polling)
+        let plan_failure = t.channel.endpoint.model.failed && t.outcome != "completed" &&
+            !t.lease.stopped && !t.lease.lost && !t.drain_capped
+        if plan_failure {
+            t.outcome = "interrupted"
+            t.yielded = true
+            t.continues = false
+            t.fallback_reason = ""
+        }
         if t.voice.call.is_empty() {
-            if t.admitted && (!burst_turn(t.attempt) || runner.worktrees.burst_ready(string(t.attempt, "burst_repository"))) && retry_provider(db, mut pool, mut t, now)? { return true }
+            if t.admitted && !routed_account(t.attempt) && (!burst_turn(t.attempt) || runner.worktrees.burst_ready(string(t.attempt, "burst_repository"))) && retry_provider(db, mut pool, mut t, now)? { return true }
             save_cost(db, t)?
             park_child(mut pool, mut t, now)
         } else { close_child(mut t) }
@@ -238,7 +247,9 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             record_events(db, mut t, [held], now_us())?
         }
         if t.yielded {
-            let notice = if t.admitted {
+            let notice = if plan_failure {
+                r#"{"kind":"status","yielded":"The plan exit connection was interrupted"}"#
+            } else if t.admitted {
                 r#"{"kind":"status","yielded":"Paused at the computer's drain time limit; work and session saved, queued to continue"}"#
             } else {
                 r#"{"kind":"status","yielded":"Handed back before starting because the computer is draining; queued to continue","planned_drain":true}"#
@@ -552,6 +563,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 if !duplicate && !db.seen(id)? {
                     acquired = true
                     let turn = claim_turn(db, attempt, negotiation.replay)?
+                    turn.channel.model_allowed = flag(field(config, "synthetic"), "model_channel")
                     bridge_claim(mut bridge, turn.attempt)
                     if retry_delay is .Some(us) { turn.queue.retry_delay_us = us }
                     turn.secure = string(config, "url").starts_with("https://")

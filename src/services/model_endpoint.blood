@@ -1,0 +1,123 @@
+namespace runner
+
+// One inherited synthetic request, with no listener or general-purpose URL.
+// Host names on the wire are labels only. The only peer is the fixture hub.
+priv struct ModelPipe {
+    attempt: str = ""
+    runtime: str = ""
+    total: u64 = 0
+    offset: u64 = 0
+    started: bool = false
+    complete: bool = false
+    sent: bool = false
+    released: bool = false
+    settled: bool = false
+    failed: bool = false
+    reason: str = ""
+}
+
+priv fn enable_model(mut t: Turn, runtime: str) -> bool {
+    let a = t.attempt.clone()
+    if !t.channel.model_allowed || t.channel.endpoint.enabled || !field(a, "model_exit").is_null() ||
+        !field(a, "browser_exit").is_null() || !field(a, "fixture_browser_request").is_null() ||
+        flag(a, "fixture_browser_child") || !field(a, "attempt_credential").is_null() ||
+        flag(a, "attempt_credential_required") || !field(a, "paid_by").is_null() ||
+        !t.voice.call.is_empty() || page_request(a) || (runtime != "codex" && runtime != "claude") { return false }
+    let plans = rows(field(a, "subscriptions"))
+    if plans.len() != 1 { return false }
+    let row = plans[0].clone()
+    let generation = number(row, "exit_generation", 0)
+    if generation == 0 || !plan_identifier(string(row, "id")) || string(row, "runtime") != runtime ||
+        string(row, "delivery") != "model_exit" { return false }
+    let .Object { keys, values } = row else { return false }
+    for i in 0..keys.len() {
+        match keys[i] {
+            "id" | "runtime" | "delivery" | "exit_generation" => {}
+            "billing" => { if values[i].as_str() != .Some("subscription") { return false } }
+            _ => return false,
+        }
+    }
+    t.channel.endpoint = BrowserEndpoint { enabled: true, generation,
+        model: ModelPipe { attempt: t.id.clone(), runtime: runtime.clone() } }
+    t.channel.stage = "head"
+    true
+}
+
+priv fn model_reason(code: str) -> str {
+    match code {
+        "model_exit_offline" | "model_exit_stale" | "model_exit_busy" |
+        "model_exit_redirect" | "model_exit_bad_request" => code.clone(),
+        _ => "model_exit_unavailable",
+    }
+}
+
+priv fn model_error(mut ep: BrowserEndpoint, status: u64) {
+    let reason = if status == 400 { "Bad Request" } else { "Bad Gateway" }
+    let code = if status == 400 { "model_exit_bad_request" } else { model_reason(ep.model.reason) }
+    ep.model.reason = code.clone()
+    if ep.model.started { return }
+    let body = "{\"error\":{\"code\":\"$code\"}}"
+    ep.reply.push_bytes("HTTP/1.1 $status $reason\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+}
+
+priv fn model_head(mut ep: BrowserEndpoint, mut world: runner.services.World, head: str) -> u64 {
+    let (status, canonical, length) = runner.services.begin_model(mut world, ep.model.attempt,
+        ep.model.runtime, head, ep.incoming.len())
+    if status != 200 {
+        if status == 502 {
+            ep.model.reason = "model_exit_busy"
+            ep.model.failed = !head.starts_with("POST /v1/messages/count_tokens")
+        }
+        return status
+    }
+    ep.model.total = canonical.len() + length
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(canonical)
+    data.push_bytes(ep.incoming.view_of())
+    ep.incoming = move data
+    if ep.incoming.len() == ep.model.total { 200 } else { 0 }
+}
+
+priv fn model_block(mut ep: BrowserEndpoint, buf: [u8]) -> u64 {
+    if ep.incoming.len() + buf.len > ep.model.total { return 400 }
+    ep.incoming.push_bytes(buf)
+    if ep.incoming.len() == ep.model.total { 200 } else { 0 }
+}
+
+priv fn upload_model(mut ch: Channel) -> bool needs { Local } {
+    let start = ch.endpoint.model.offset
+    let end = std.num.min<u64>(start + 65536, ch.endpoint.incoming.len())
+    let part = std.bytes.Bytes.new()
+    part.push_bytes(ch.endpoint.incoming.view_of()[start..end])
+    ch.endpoint.model.offset = end
+    if start == end {
+        ch.endpoint.model.sent = true
+        ch.endpoint.incoming = std.bytes.Bytes.new()
+    }
+    mask_bytes(mut ch, 130, part.view_of())
+}
+
+priv fn model_response(mut ep: BrowserEndpoint, payload: [u8]) {
+    if payload.len == 5 && payload[0] == '0' && payload[1] == 13 && payload[2] == 10 &&
+        payload[3] == 13 && payload[4] == 10 { ep.model.complete = true }
+    if !ep.model.started && payload.len >= 13 {
+        let status = std.text.from_utf8_slice(payload[0..13]) ?? ""
+        if status == "HTTP/1.1 204 " { ep.model.complete = true }
+    }
+    ep.model.started = true
+    ep.reply.push_bytes(payload)
+}
+
+priv fn model_progress(mut ch: Channel, mut world: runner.services.World) {
+    let id = ch.endpoint.model.attempt.clone()
+    if id.is_empty() || ch.endpoint.model.settled || ch.endpoint.model.total == 0 { return }
+    if ch.endpoint.model.sent && !ch.endpoint.model.released && ch.sent == ch.output.len() {
+        runner.services.model_uploaded(mut world, id)
+        ch.endpoint.model.released = true
+    }
+    if ch.stage == "finished" || ch.stage == "ending" {
+        let failed = runner.services.model_done(mut world, id, ch.endpoint.model.complete, ch.endpoint.model.reason)
+        ch.endpoint.model.failed = failed
+        ch.endpoint.model.settled = true
+    }
+}

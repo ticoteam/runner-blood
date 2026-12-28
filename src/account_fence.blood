@@ -68,8 +68,11 @@ priv fn activate_offer(port: u64, runtime: str, expected: str) -> std.json.Value
 }
 
 priv fn account_authorized(mut t: Turn, host: str) -> bool needs { Local } {
-    if routed_account(t.attempt) { return refuse_account(mut t, "Model exit is unavailable") }
     let runtime = usage_runtime(host)
+    if routed_account(t.attempt) {
+        if enable_model(mut t, runtime) { return true }
+        return refuse_account(mut t, "Model exit is unavailable")
+    }
     if !payer_ready(t.attempt, runtime) {
         return refuse_account(mut t, "The attempt’s provider credential is unavailable")
     }
