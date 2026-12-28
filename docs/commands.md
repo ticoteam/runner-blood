@@ -9,9 +9,9 @@ Run `python3 tests/commands.py "$BINARY"` on a trusted hosted worker. The test u
 | `status` | Return `runner_id`, `assignments` and `eligible`. A failed assignment read exits 1 before requesting eligibility. | HTTP diagnostics omit the response body. |
 | `adopt [--team TEAM] [--bot BOT]...` | Require explicit scope before querying eligibility. Combine selections in eligibility order, skip local bots and send each listed generation with an idempotency key. Unknown arguments and empty selections exit 2. | Only synthetic bots on the loopback server. Output is withheld on a later refusal. Earlier successful assignments remain applied. |
 | `profile add NAME [--share-operator]` and `profile list` | Lowercase names with digits and single hyphens, length cap 80, first default, metadata, Codex and Claude homes, symlink refusal, persistent settings | Relative fixture paths only. Operator sharing records a choice without reading the operator's home. No ownership handoff or repair of external registrations. |
-| `profile login NAME RUNTIME` | Check the manifest's runtime and profile capability, the default profile, operator sharing and explicit synthetic installation failures. Return the injected outcome for a dedicated Codex or Claude profile. | No interactive subprocess, OAuth callback, credential storage or sign-out. |
+| `profile login NAME RUNTIME` | Check the manifest's runtime and profile capability, the default profile, operator sharing and explicit synthetic installation failures. Preserve the simulated CLI exit status for a dedicated Codex or Claude profile. | No interactive subprocess, OAuth callback, credential storage or sign-out. |
 | `screen on`, `off`, `status` | Cloud default, explicit choice, simulated environment precedence, Linux tools and 1440 × 900 readiness | No X server, window manager, VNC listener or input stream starts. |
-| `flight summary [--since 1h] [--dir DIR]` | Explicit directories work without registration. Read current and four rotated files oldest first. Filter numeric and RFC 3339 timestamps, tolerate malformed rows, summarize turns, phase gaps, start-place asks, refresh paths, heartbeats, Git and process peaks. | One fixture directory component, at most 10 MiB per file. Output includes only selected fields. |
+| `flight summary [--since 1h] [--dir DIR]` | Explicit directories work without registration. Read current and four rotated files oldest first. Filter numeric and RFC 3339 timestamps, tolerate malformed rows, summarize turns, phase gaps, start-place asks, refresh paths, heartbeats, Git and process peaks. | Relative fixture paths through ordinary directories only, at most 1,024 path bytes and 10 MiB per file. Output includes only selected fields. |
 | `flight record` | With `synthetic.flight` enabled, write allowed fields from up to 4,096 supplied `flight_rows`. Rotate four private generations before overflow, drop writes on rotation failure and omit Git arguments. | Synchronous fixture writer. No background queue, periodic process sampler or concurrent writers. |
 | `git-credential [--socket PATH] [--bot BOT] [get]` | Other verbs exit before registration and stdin. Ignore other hosts. Match HTTPS and an exact synthetic repository grant. Return a fixed dummy response or a quit signal. | Never opens a socket, runs Git or reads real credentials. No `gh` shim. |
 | `doctor` | Build a readiness report from provider catalog checks. Resolve active assignments and shared login negotiation, report the build ID and identify unavailable subscriptions, unsupported harnesses and unsafe repository names. Return 1 when checks fail. | Uses synthetic observations and loopback replies. No model calls, disk inspection outside the fixture or provider probes. |
@@ -19,7 +19,7 @@ Run `python3 tests/commands.py "$BINARY"` on a trusted hosted worker. The test u
 Two development interfaces expose inputs normally supplied by a running installation.
 
 * `config status` reports the machine, owner and routine limits. The synthetic model uses five turns per CPU and three per GiB, with automatic capacity bounded to 4–64. The owner can pause at zero or request up to 256. `config migrate` changes an unmarked numeric four to automatic once. It preserves unknown registration keys.
-* `login status RUNTIME` reports a simulated state. A pending Antigravity startup without a link reaches its 30-second warning. A session at 900 seconds expires. No typed code, token, terminal transcript or personal identifier is an input.
+* `login status RUNTIME` reports a simulated state. It uses the [account fixture](accounts.md) clock for both an active login and a standalone observation in `synthetic.logins`. Status output contains fixed labels only.
 
 Additional configuration fixtures use only synthetic metadata. `config device` hashes the supplied device test vector, suppressing placeholder and container identifiers. It never queries the machine. `config grants` plans migration from lists of declared variable names, recording the winning source and kind without reading or transmitting any values. `config restore` merges prior profile registrations if the private fixture folder and profile metadata still match. Existing entries, current bot mappings, endpoint and default take precedence. It never performs enrollment.
 
@@ -45,6 +45,9 @@ The hosted commands and maintenance steps determine the outcome on each revision
 | `runner.rs::readiness_candidates`, `readiness.rs::preflight`, `profiles.rs::assignment_profile` | `doctor_candidates` checks last active row per bot, alphabetical order, archived exclusions, the company and assignment handshake, fallback for a mixed server, missing and incompatible subscription failures, owner name filtering and the engine stamp. |
 | `profiles.rs` · `add_and_list_write_the_registration`, `computer_login_selection_waits_for_the_server_handshake_and_survives_rollback` | The profile scenarios inspect metadata, private homes and registration persistence. They test a local override, server request, default, missing profile and a server rollback with a cached handshake. Both shared and dedicated binding digests are checked. |
 | `main.rs:300` | The login cases independently refuse an unknown profile, a non-default profile, a shared default, invalid runtimes and a missing executable. A simulated Claude login succeeds when installed. The missing-executable observation is explicit. Without it the simulated login state decides the outcome. |
+| `main.rs:300–385` | `login_status` checks the simulated login process exits 2, 17 and 255, with the sign-in announcement still on standard output. A missing usable exit status falls back to 1. The fixture never invokes the provider. |
+| `login.rs:665–699,1549–1573,1688,1822–1837` | `login_status` checks silent startup, a delayed first output, the five-minute Connect deadline, the ordinary 15-minute lifetime, the 30-second confirmation wait and a cancelled switch. The CLI and account fixture share the same clock rules. |
+| `main.rs:233–244,451–462` | `flight summary --dir` accepts nested archive directories before registration. Tests exercise a rotated file, missing directory, symlinked parent, linked leaf, a regular file in place of a directory, traversal and an absolute path. |
 | `main.rs:256` | The screen checks exercise cloud defaults, persisted choices, environment overrides in both directions, missing and alternate Linux tools, the macOS reason and the override note. The missing-tools note describes the fixture instead of prescribing installation. |
 | `flight.rs` · `summary_lists_turn_phases_and_slow_calls_in_the_window` | `flight_phases` checks four in-window turns, both refresh paths and medians, one start-place request in two acknowledged turns, slow handoff steps, equal-time ordering, slow heartbeat and Git rows, dropped records and stale exclusion. |
 | `runner.rs:415–469`, `state.rs:276–339` | `tests/maintenance.py` checks opt-in upload, retries after 408, 429 and 503, retirement after 400 and 403, and independent limits of ten tail attempts and ten tool groups per pass. During two POSTs a second SQLite connection replaces the tail and adds another tool. The next pass must retain precisely those unsent records. |
@@ -54,3 +57,20 @@ extra action before opening SQLite. No cleanup or publishing action runs
 on those usage errors. The diagnostic tests inject synthetic records in a
 temporary database. They do not collect stderr from installed applications
 or prove lossless diagnostic capture from a live provider.
+
+## Reading login status
+
+For an Antigravity Connect, set `synthetic.logins.antigravity` to a
+descriptor such as `{"action":"connect","state":"starting","elapsed_s":65,"first_output_s":30}`.
+The status stays `waiting`. A `no_link` hint appears after more than
+30 seconds from first output. Without any output the first hint is
+`not_started` after more than 90 seconds. Connect expires at 300 seconds.
+Other sign-ins expire at 900 seconds. Completed states remain visible.
+For a switch in `finishing`, `finishing_s` measures the wait for confirmation.
+
+Account operations take precedence over standalone observations. During a
+switch the CLI can report `state` as `finishing` and `account_state` as
+`ready` while the previous account remains active. For a standalone
+`profile login`, the observation may specify `exit_code` from 0 through
+255. Without an explicit code, ready succeeds and other states return 1.
+The observations do not model terminal I/O or real sign-in links.

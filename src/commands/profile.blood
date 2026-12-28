@@ -100,8 +100,15 @@ priv fn profile(args: Vec<str>, config: std.json.Value) -> (u8, str) needs { std
     if !found { return invalid("$command is not on PATH") }
     let states = runner.accounts.states(field(fixture, "accounts"))
     let observed = runner.accounts.status(states, runtime, name, "")
+    if observed.is_empty() { observed = runner.accounts.status(states, runtime, "", "") }
     let result = if observed.is_empty() { login_status(runtime, config) } else { observed.clone() }
     let code: u8 = if result == "ready" { 0 } else { 1 }
+    let observation = field(field(fixture, "logins"), runtime)
+    let child_status = field(observation, "exit_code")
+    if observed.is_empty() && !child_status.is_null() {
+        let status = child_status.as_u64() ?? 1
+        code = if status <= 255 { status.to_u8() } else { 1 }
+    }
     (code, "Signing in to $runtime for profile $name in profiles/$name/$runtime\nSynthetic login $result")
 }
 
@@ -110,15 +117,8 @@ priv fn profile(args: Vec<str>, config: std.json.Value) -> (u8, str) needs { std
 priv fn login_status(runtime: str, config: std.json.Value) -> str {
     let fixture = field(config, "synthetic")
     let input = field(field(fixture, "logins"), runtime)
-    let age = number(input, "elapsed_s")
-    if age >= 900 { return "expired" }
-    let state = text(input, "state")
-    if runtime == "antigravity" && age >= 30 && state == "starting" { return "unreachable" }
-    match state {
-        "ready" | "failed" | "missing" | "waiting" | "cancelled" | "signed_out" => state.clone(),
-        "starting" => "waiting",
-        _ => "unknown",
-    }
+    let summary = runner.accounts.timed_login(input, runtime)
+    if summary.phase == "starting" { "waiting" } else { summary.phase.clone() }
 }
 
 priv fn simulate(args: Vec<str>, config: std.json.Value) -> (u8, str) {
@@ -127,10 +127,24 @@ priv fn simulate(args: Vec<str>, config: std.json.Value) -> (u8, str) {
     if runtime != "codex" && runtime != "claude" && runtime != "antigravity" && runtime != "pi" {
         return invalid("unsupported runtime")
     }
-    let states = runner.accounts.states(field(field(config, "synthetic"), "accounts"))
-    let observed = runner.accounts.status(states, runtime, "", "")
-    let state = if observed.is_empty() { login_status(runtime, config) } else { observed.clone() }
-    (0, "{\"runtime\":\"$runtime\",\"state\":\"$state\",\"synthetic\":true}")
+    let fixture = field(config, "synthetic")
+    let accounts = field(fixture, "accounts")
+    let snapshot = runner.accounts.login_summary(accounts, runtime, "")
+    let first = text(config, "default_profile")
+    if snapshot.phase.is_empty() && profile_name(first) {
+        snapshot = runner.accounts.login_summary(accounts, runtime, first)
+    }
+    if snapshot.phase.is_empty() {
+        snapshot = runner.accounts.timed_login(field(field(fixture, "logins"), runtime), runtime)
+    }
+    let state = if snapshot.phase == "starting" { "waiting" } else { snapshot.phase.clone() }
+    let result = std.json.object()
+    result.push("runtime", .Str(runtime.clone()))
+    result.push("state", .Str(state))
+    result.push("synthetic", .Bool(true))
+    if !snapshot.hint.is_empty() { result.push("hint", .Str(snapshot.hint.clone())) }
+    if !snapshot.account.is_empty() { result.push("account_state", .Str(snapshot.account.clone())) }
+    (0, result.finish().encode())
 }
 
 // A non-get invocation has no input or registration dependency.

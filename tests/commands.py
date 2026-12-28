@@ -166,6 +166,55 @@ def flight_phases(state, run):
     path.unlink()
 
 
+def login_status(run, obj, fixture):
+    def check(runtime, **observation):
+        fixture(logins={runtime: observation})
+        return obj("login", "status", runtime)
+
+    # Connect uses a five-minute deadline. Slow startup and missing links
+    # are two hints, never terminal verdicts.
+    waiting = dict(runtime="antigravity", state="waiting", synthetic=True)
+    start = dict(state="starting", action="connect")
+    for age in (0, 30, 90):
+        assert check("antigravity", **start, elapsed_s=age) == waiting
+    assert check("antigravity", **start, elapsed_s=91) == dict(waiting, hint="not_started")
+    assert check("antigravity", **start, elapsed_s=130, first_output_s=100) == waiting
+    assert check("antigravity", **start, elapsed_s=131, first_output_s=100) == dict(waiting, hint="no_link")
+    assert check("antigravity", state="waiting", action="connect", elapsed_s=299, first_output_s=0) == waiting
+    assert check("antigravity", **start, elapsed_s=300) == dict(waiting, state="expired")
+    assert check("antigravity", state="starting", elapsed_s=300) == waiting
+    assert check("antigravity", state="waiting", elapsed_s=900) == dict(waiting, state="expired")
+    assert check("codex", state="ready", elapsed_s=901)["state"] == "ready"
+    assert check("codex", state="finishing", elapsed_s=120, finishing_s=30)["state"] == "finishing"
+    assert check("codex", state="finishing", elapsed_s=120, finishing_s=31)["state"] == "failed"
+    assert check("codex", state="waiting", elapsed_s=900)["state"] == "expired"
+    run("profile", "login", "test-1", "codex", expected=1)
+    for status, expected in [(2, 2), (17, 17), (255, 255), (-1, 1), (256, 1)]:
+        fixture(logins={"codex": dict(state="failed", exit_code=status)})
+        assert "Synthetic login failed" in run("profile", "login", "test-1", "codex", expected=expected)
+    base = 1_800_000_000
+    activity = [dict(op="begin_login", runtime="antigravity", action="connect"),
+                dict(op="observe", runtime="antigravity", state="printed", login_id=1, now=base+5),
+                dict(op="report", runtime="codex", now=base+36)]
+    fixture(accounts=dict(operations=activity))
+    assert obj("login", "status", "antigravity") == dict(waiting, hint="no_link", account_state="signed_out")
+    activity.append(dict(op="report", runtime="codex", now=base+300))
+    fixture(accounts=dict(operations=activity))
+    assert obj("login", "status", "antigravity") == dict(waiting, state="expired", account_state="signed_out")
+    reply = dict(account=dict(type="chatgpt", email="demo@example.invalid"))
+    switch = [dict(op="login", reply=reply), dict(op="begin_login", action="switch"),
+              dict(op="verdict", login_id=1, accepted=True, reply=reply)]
+    fixture(accounts=dict(operations=switch))
+    assert obj("login", "status", "codex") == dict(runtime="codex", state="finishing", synthetic=True, account_state="ready")
+    assert "Synthetic login ready" in run("profile", "login", "test-1", "codex")
+    switch.append(dict(op="ack_login", login_id=1, status=200, server_state="cancelled"))
+    fixture(accounts=dict(operations=switch))
+    assert obj("login", "status", "codex") == dict(runtime="codex", state="cancelled", synthetic=True, account_state="ready")
+    fixture(accounts={}, logins={})
+    run("login", "status", "unknown", expected=2)
+    run("login", "status", "codex", "--extra", expected=2)
+
+
 def main(binary):
     hub_commands(binary)
     with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as work:
@@ -217,7 +266,16 @@ def main(binary):
         assert "Runner starts: 1" in run("flight", "summary", "--since=1h", "--dir", "archive")
         assert "Runner starts: 1" in run("flight", "summary", "--dir=archive")
         (root / "alias").symlink_to(archive)
+        nested = archive / "saved"
+        nested.mkdir()
+        (nested / "flight.ndjson.4").write_text(json.dumps(dict(ts=time.time(), kind="runner.start")))
+        (archive / "shortcut").symlink_to(nested)
+        assert "Runner starts: 1" in run("flight", "summary", "--dir=./archive/saved/", "--since=2d")
+        assert "No flight file" in run("flight", "summary", "--dir", "archive/missing")
         for option in [("--dir", "alias"), ("--dir", ".."), ("--dir", "--since"),
+                       ("--dir", "alias/saved"), ("--dir", "archive/shortcut"),
+                       ("--dir", "archive/flight.ndjson"), ("--dir", "archive/../archive/saved"),
+                       ("--dir", str(nested)),
                        ("--dir", "archive", "--dir", "archive"),
                        ("--since", "1m", "--dir", "archive", "--since", "2m")]:
             run("flight", "summary", *option, expected=2)
@@ -342,11 +400,7 @@ def main(binary):
         assert obj("config", "grants") == []
         (root / "profiles/unsafe").symlink_to(folder)
         run("profile", "add", "unsafe", expected=2)
-        fixture(logins={"antigravity": {"state": "starting", "elapsed_s": 30},
-                        "codex": {"state": "waiting", "elapsed_s": 900}})
-        assert obj("login", "status", "antigravity")["state"] == "unreachable"
-        assert obj("login", "status", "codex")["state"] == "expired"
-        run("profile", "login", "test-1", "codex", expected=1)
+        login_status(run, obj, fixture)
 
         assert obj("screen", "status") == dict(screen="off", set_by="runner config")
         fixture(cloud=True)

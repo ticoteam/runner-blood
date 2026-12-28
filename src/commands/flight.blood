@@ -215,6 +215,24 @@ priv fn summary(mut report: Report, path: str, cutoff: f64) -> str {
     out
 }
 
+// Accept a relative archive tree inside the fixture. Check each prefix
+// before the next lookup so a linked parent cannot redirect the reader.
+priv fn flight_folder(dir: str) -> Option<str> needs { std.sys.Fs } {
+    if dir.is_empty() || dir.len() > 1024 || dir.starts_with("/") { return .None }
+    let path = ""
+    for part in dir.split("/") {
+        if part == "." || part.is_empty() { continue }
+        if !identifier(part) { return .None }
+        if !path.is_empty() { path.push("/") }
+        path.push(part)
+        if (try std.sys.Fs.lstat(path)) is .Ok(stat) {
+            if !(stat.kind is .Dir) { return .None }
+        }
+    }
+    if path.is_empty() { return .Some(".") }
+    .Some(path)
+}
+
 priv fn flight(args: Vec<str>, config: std.json.Value) -> (u8, str) needs { std.sys.Fs, std.sys.Clock } {
     if args.len() == 2 && arg(args, 1) == "record" { return write_records(config) }
     if arg(args, 1) != "summary" { return invalid("expected flight summary") }
@@ -233,10 +251,8 @@ priv fn flight(args: Vec<str>, config: std.json.Value) -> (u8, str) needs { std.
         else { return invalid("unknown or repeated flight option") }
         i += 2
     }
-    if dir != "." && !identifier(dir) { return invalid("expected a fixture directory") }
-    if (try std.sys.Fs.lstat(dir)) is .Ok(stat) {
-        if !(stat.kind is .Dir) { return invalid("expected a fixture directory") }
-    }
+    let .Some(folder) = flight_folder(dir) else { return invalid("expected a fixture directory") }
+    dir = folder
     let .Some(span) = duration(since) else { return invalid("argument --since must be a duration") }
     let cutoff = std.time.wall_ns().to_f64() / 1_000_000_000.0 - span
     let found = false
