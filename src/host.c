@@ -154,6 +154,25 @@ static int add_header(struct transfer *t, const char *line) {
     return 1;
 }
 
+static int link_patch_path(const char *path, size_t n) {
+    if (n < 15 || memcmp(path, "tasks/", 6)) return 0;
+    const char *separator = memchr(path + 6, '/', n - 6);
+    if (!separator || path + n - separator < 8 || memcmp(separator, "/links/", 7)) return 0;
+    const char *start = path + 6;
+    for (int i = 0; i < 2; ++i) {
+        const char *end = i ? path + n : separator;
+        size_t len = (size_t)(end - start);
+        if (!len || len > 160 || (len == 1 && *start == '.') ||
+            (len == 2 && !memcmp(start, "..", 2))) return 0;
+        for (const char *p = start; p < end; ++p) {
+            if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+                  (*p >= '0' && *p <= '9') || *p == '-' || *p == '_' || *p == '.')) return 0;
+        }
+        start = separator + 7;
+    }
+    return 1;
+}
+
 static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
                                 const char *body, size_t bn, const char *key, size_t kn,
                                 size_t cap) {
@@ -200,6 +219,7 @@ static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
     if (bn || binary) {
         SET(POSTFIELDSIZE_LARGE, (curl_off_t)bn);
         SET(COPYPOSTFIELDS, bn ? body : "");
+        if (bn && link_patch_path(path, pn)) SET(CUSTOMREQUEST, "PATCH");
     }
 #undef SET
     return t;

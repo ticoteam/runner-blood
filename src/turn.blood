@@ -203,6 +203,7 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
             if t.capture.enabled { capture_frame(mut t.capture, "in", line, now_us() / 1000) }
             let final_line = runner.providers.receive(mut t.provider, line)
             apply_batch(db, mut t, final_line)?
+            if t.provider.reopen_prompt.is_some() { reopen_compacted(db, mut t)?; return true }
         }
         let result = runner.providers.exited(mut t.provider, exit_code, "")
         apply_batch(db, mut t, result)?
@@ -220,6 +221,7 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
         if t.capture.enabled { capture_frame(mut t.capture, "in", line, now_us() / 1000) }
         let batch = runner.providers.receive(mut t.provider, line)
         apply_batch(db, mut t, batch)?
+        if t.provider.reopen_prompt.is_some() { reopen_compacted(db, mut t)?; return true }
     }
     t.partial.push_bytes(bytes[start..n.to_u64()])
     if t.partial.len() > 4000000 { t.outcome = "failed"; t.text = "Oversized provider frame" }

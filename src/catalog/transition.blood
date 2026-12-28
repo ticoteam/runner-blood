@@ -65,6 +65,7 @@ priv fn switch_host(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64
     t.failure = .Null
     t.spent_in += t.provider.state.usage.input
     t.spent_out += t.provider.state.usage.output
+    let reason = t.provider.state.resume_failure.clone()
     if !replacement { t.new_segment = true }
     t.provider = provider.clone()
     t.conversation = conversation.clone()
@@ -80,6 +81,9 @@ priv fn switch_host(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64
     let event = "{\"kind\":\"diagnostic\",\"text\":$note}"
     record_events(db, mut t, [event], now_us())?
     let batch = if replacement { start_attempt(db, mut t, prompt)? } else { runner.providers.start(mut t.provider, prompt) }
+    if replacement {
+        t.provider.session_reason = if reason == "compact_failed" || reason == "not_found" { reason } else { "resume_failed" }
+    }
     apply_batch(db, mut t, batch)?
     true
 }

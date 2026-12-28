@@ -63,6 +63,11 @@ pub fn tick(mut s: Session, now_ms: u64) -> Batch {
     s.now_ms = now_ms
     let b = Batch {}
     if !s.active { return b }
+    if !s.interrupted && s.state.compact_until != 0 && now_ms >= s.state.compact_until {
+        b.terminate = true
+        failure(mut s, mut b, "Compaction did not finish in time", "")
+        return b
+    }
     if s.retry_after != 0 && now_ms >= s.retry_after && !s.interrupted {
         let problem = s.state.problem.clone()
         b = interrupt(mut s)

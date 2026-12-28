@@ -19,6 +19,10 @@ pub struct Session {
     pub resident: bool = false,
     pub compacting: bool = false,
     pub compacted: bool = false,
+    pub compacted_before: bool = false,
+    pub reopen_prompt: Option<str> = .None,
+    pub session_reason: str = "",
+    pub began_resumed: bool = false,
     pub confirmed: bool = false,
     pub context_tokens: u64 = 0,
     pub serial: u64 = 0,
@@ -58,6 +62,7 @@ pub struct Batch {
 
 pub struct TurnState {
     pub after_compact: Option<str> = .None,
+    pub compact_until: u64 = 0,
     pub compact_ready: bool = false,
     pub running_tools: Vec<str> = [],
     pub bare_resume: bool = false,
@@ -269,6 +274,9 @@ pub fn compact_before(mut s: Session, prompt: str) -> Batch {
     if s.session_id.is_empty() || s.harness == "antigravity" || prompt == "/compact" { return start(mut s, prompt) }
     let batch = start(mut s, "/compact")
     s.state.after_compact = .Some(prompt.clone())
+    s.state.compact_until = s.now_ms + 600000
+    batch.events.clear()
+    emit(s, mut batch, "diagnostic", ",\"text\":\"Compacting the saved session before this turn (the last turn ran out of room).\"")
     batch
 }
 
@@ -277,11 +285,19 @@ priv fn continue_compacted(mut s: Session, mut b: Batch) {
     let next = prompt.clone()
     let previous = s.state.usage.clone()
     s.active = false
+    if claude(s) {
+        // The next prompt belongs to a new process on the same session.
+        // Do not send it down the summary command's stdin.
+        s.reopen_prompt = .Some(next)
+        b.close = true
+        return
+    }
     if s.harness == "codex" {
         s.warm = true
         s.confirmed = true
     }
     let batch = start(mut s, next)
+    s.compacted_before = true
     s.state.usage.input += previous.input
     s.state.usage.output += previous.output
     s.state.usage.write += previous.write
@@ -297,6 +313,10 @@ pub fn start_goal(mut s: Session, prompt: str, action: str, objective: str) -> B
     let b = Batch {}
     s.active = true
     s.state = TurnState { resumed: !s.session_id.is_empty() }
+    s.began_resumed = s.state.resumed
+    s.compacted_before = false
+    s.reopen_prompt = .None
+    s.session_reason = ""
     s.prompt = prompt.clone()
     s.interrupted = false
     s.compacting = prompt == "/compact"
@@ -352,6 +372,18 @@ pub fn receive(mut s: Session, line: str) -> Batch {
     else if claude(s) { claude_frame(mut s, mut b, m) }
     else if s.harness == "pi" { pi_frame(mut s, mut b, m) }
     else if s.harness == "antigravity" { acp_frame(mut s, mut b, m) }
-    if s.state.compact_ready { continue_compacted(mut s, mut b) }
+    if s.state.after_compact.is_some() {
+        // The summary belongs to the meter. No text, tool, or status from
+        // this private command may become an answer to the actual prompt.
+        let kept: Vec<str> = []
+        for raw in b.events {
+            let event = std.json.Value.parse(raw) ?? .Null
+            let kind = field(event, "kind")
+            if kind == "tokens" || kind == "turn_failed" || kind == "turn_completed" ||
+                kind == "thread_confirmed" || kind == "rate_limits" { kept.push(raw.clone()) }
+        }
+        b.events = move kept
+        if s.state.compact_ready { continue_compacted(mut s, mut b) }
+    }
     b
 }

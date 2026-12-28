@@ -426,15 +426,28 @@ test "Pi compact-first charges summary and follow-up to one session" {
     assert !s.active && s.state.usage.input == 7 && s.state.usage.output == 3
 }
 
-test "Claude compact-first keeps stdin available through the next prompt" {
+test "Claude compact-first closes the summary process before reopening the saved session" {
     let s = Session { harness: "claude-code", session_id: "saved" }
     let compact = compact_before(mut s, "after")
     assert compact.frames[0].contains("/compact")
     let _ = receive(mut s, r#"{"type":"system","subtype":"compact_boundary"}"#)
+    let hidden = receive(mut s, r#"{"type":"assistant","message":{"id":"summary","content":[{"type":"text","text":"private"}]}}"#)
+    assert hidden.events.is_empty()
     let resumed = receive(mut s, r#"{"type":"result","subtype":"success"}"#)
-    assert !resumed.close && resumed.frames[0].contains("after") && s.active
-    let done = receive(mut s, r#"{"type":"result","subtype":"success","result":"answer"}"#)
-    assert done.close && !s.active
+    assert resumed.close && resumed.frames.is_empty() && !s.active
+    assert s.reopen_prompt == .Some("after") && s.session_id == "saved"
+    let late = receive(mut s, r#"{"type":"result","subtype":"success","result":"old"}"#)
+    assert late.events.is_empty() && s.reopen_prompt == .Some("after")
+}
+
+test "an acknowledged Pi compaction that stalls has a ten minute outer deadline" {
+    let s = Session { harness: "pi", session_id: "saved", thread_id: "saved", now_ms: 5 }
+    let _ = compact_before(mut s, "held")
+    let _ = receive(mut s, r#"{"type":"response","id":"1","success":true}"#)
+    assert tick(mut s, 600004).events.is_empty() && s.active
+    let failed = tick(mut s, 600005)
+    assert !s.active && failed.terminate && failed.events[0].contains("turn_failed")
+    assert s.state.resume_failure == "compact_failed"
 }
 
 test "Codex keeps the chosen effort across new threads, resumes and forks" {
