@@ -1,0 +1,40 @@
+#!/usr/bin/python3
+"""Synthetic Pi peer. Keep only session IDs, actions and presence checks."""
+import json
+import os
+from pathlib import Path
+import sys
+
+root = Path(__file__).resolve().parent
+assert os.environ["TICO_SYNTHETIC"] == "1" and (root / ".synthetic").is_file()
+with (root / "launches").open("a") as out:
+    print("started", file=out)
+assert sys.argv[1] == "pi"
+thread = sys.argv[sys.argv.index("--session-id") + 1]
+
+
+def emit(**frame):
+    print(json.dumps(frame), flush=True)
+
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    action = frame["type"]
+    if action in ("clear_queue", "set_thinking_level"):
+        continue
+    assert action in ("prompt", "compact")
+    body = frame.get("message", "")
+    with (root / "received").open("a") as out:
+        print(json.dumps(dict(thread=thread, action=action,
+                              pipeline="Notes for Engineering" in body,
+                              stage="Notes for QA" in body,
+                              checkpoint="synthetic-build-report" in body,
+                              restart=any(s in body for s in ("New session:", "Where this task stood",
+                                                              "Progress at the last checkpoint")))), file=out)
+    emit(type="response", success=True, id=frame["id"], command=action)
+    if action == "compact":
+        emit(type="compaction_end", reason="manual", result=dict(estimatedTokensAfter=12))
+        continue
+    emit(type="message_end", message=dict(role="assistant", content=[dict(type="text", text="ok")],
+                                          usage=dict(input=348, output=2, totalTokens=350)))
+    emit(type="agent_settled")

@@ -10,6 +10,7 @@ import subprocess
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
+    "receipt": "tests/receipt.py",
     "returned": "tests/returned.py",
     "perf": "tests/perf.py",
     "acperrors": "tests/acp_errors.py",

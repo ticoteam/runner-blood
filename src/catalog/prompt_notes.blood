@@ -37,8 +37,9 @@ priv fn notes_input(frame: std.json.Value) -> str {
 }
 
 priv fn observe_notes(mut t: Turn, frame: str) {
-    if !flag(t.reporting.features, "run_notes") || !t.admitted || t.host.is_none() ||
+    if !t.admitted || t.host.is_none() ||
         !t.voice.call.is_empty() || !t.provider.state.carried_from.is_empty() { return }
+    if !field(t.attempt, "pipeline_notes").is_object() && t.notes_held.is_empty() { return }
     let sent = json(frame)
     if !t.provider.prompt_restore.is_empty() && string(sent, "type") == "user" && string(sent, "priority") == "next" {
         let parts = rows(field(field(sent, "message"), "content"))

@@ -65,6 +65,9 @@ priv fn receipt_details(t: Turn, windows: Windows) -> str needs { std.sys.Clock 
     let fields = snapshot(t.reporting)
     fields.push(session_report(t))
     let features = t.reporting.features.clone()
+    // A long turn may span a hub upgrade or rollback. Use the capabilities
+    // known at completion, while preserving what actually went to the child.
+    if t.host.is_some() && flag(features, "run_notes") { fields.push(t.notes_report.clone()) }
     let usage = priced(t.spending, features)
     if usage.is_object() { fields.push(",\"usage\":${usage.encode()}") }
     let name = source_profile(t.attempt)
