@@ -107,3 +107,23 @@ The [detached process test](../tests/providers/acp_detached.py) also enables `fi
 ## Evidence boundaries
 
 The provider agent started near 11:14 UTC on 2026-12-28. The first visible time sample was 11:14:27 UTC. The initial combined native tests passed at 11:30:38 UTC. See [the project record](progress.md) for integration times, revisions and worker metadata. Agent-specific usage, cache split, model time and cost are unknown. The initial public Blood documentation matched the JSON Value, object builder and RFC 3339 APIs used here. No Rust adapter is linked. Public field names and required wire messages follow the upstream contract. See the repository LICENSE and NOTICE.
+
+## Managed standing instructions and tool updates
+
+[2ef55e7 passed Ubuntu verification](https://github.com/ticoteam/runner-blood/actions/runs/52331698090).
+The [context driver](../tests/codex_context.py) observes the actual Codex
+turn request. A peer reporting at least 0.171 receives ordered application
+entries. Splitting favors paragraph and line boundaries within 4,000 UTF-8
+bytes. The task and user question stay in the input. Concatenation with
+the remaining input matches the legacy prompt exactly in six cases.
+A separate native test on [549f3f4](https://github.com/ticoteam/runner-blood/actions/runs/52332949367)
+reuses a thread without standing lines and restarts it with an older peer.
+The normal managed prompt path carries this metadata. Custom fallback
+and transcript replacement prompts can still use plain text.
+
+The [Claude progress driver](../tests/claude_progress.py) uses hub receipts
+as barriers before the fake peer releases the rest of a tool call. It checks
+display order, hidden text, model-specific summaries, one thousand private
+deltas, a fresh signal after ten seconds and a task promoted between its first
+and final tool frames. The promotion survives input refinement. The later task
+failure wins over an ordinary tool launch result.

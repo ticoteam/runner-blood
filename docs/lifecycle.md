@@ -82,3 +82,25 @@ The deadline defaults to 15 seconds with 20 percent jitter. The fixture
 uses 1.5 seconds for missed-notice recovery. Twenty notices in two seconds
 remain bounded by the one-second step. A disconnected stream reverts to
 per-step checks. Voice polling follows its own clock.
+
+## Holding and releasing a start place
+
+[2092018](https://github.com/ticoteam/runner-blood/actions/runs/52332084140)
+and [5b7e19f](https://github.com/ticoteam/runner-blood/actions/runs/52332366584)
+passed the managed reservation checks in [admission.py](../tests/admission.py).
+An outstanding release keeps a second request from racing on the same turn.
+Another turn can occupy the local place before that response arrives.
+Unstarted pressure waits release their slot. Once acknowledged, an unallocated
+provider keeps its running slot and lease until recovery, stop or lease loss.
+A running provider switching to a fallback cannot turn that start back into
+an unacknowledged claim. These tests use scripted pressure, synthetic
+providers, a loopback hub and concurrent SQLite reads.
+
+The [older-hub check](../tests/heartbeat_floor.py) captures all three POSTs
+in the same assignment pass. Refusing plan usage drops only that capability.
+An older readiness schema then rejects the browser field. The next fresh
+pass keeps both holds. A separate sequence admits one turn, pauses at zero,
+ignores an invalid response, then admits three simultaneous turns after an
+omitted or null limit. [549f3f4](https://github.com/ticoteam/runner-blood/actions/runs/52332949367)
+also checks that refusing the runtime's own weekly or five-hour window
+retains other account fields. This is distinct from named profile reports.

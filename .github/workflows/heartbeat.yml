@@ -14,7 +14,8 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 ci/meter.py bootstrap bash ci/bootstrap.sh
-      - run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
+      - id: build
+        run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
       - name: Check native tests before the focused regressions
         run: python3 ci/meter.py unit blood test
       - name: Compare legacy and current Codex context frames
@@ -41,7 +42,7 @@ jobs:
           git -C "$RUNNER_TEMP/reference" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git c4cf6bd11319fd042c6d2156ad8bdc991ba35327
           python3 ci/meter.py pinned python3 tests/providers/pinned.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"
       - name: Run independent synthetic replays
-        if: "!cancelled()"
+        if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py replay python3 tests/providers/replay.py "$RUNNER_TEMP/runner"
       - name: Check prompt context and compaction
         run: python3 ci/meter.py notes python3 tests/notes.py "$RUNNER_TEMP/runner"
