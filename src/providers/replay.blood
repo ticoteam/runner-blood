@@ -153,6 +153,9 @@ pub fn replay(input: str, transcript: str) -> str {
             index += 1
             s.turn_id = if s.harness == "codex" { "" } else { "<runner>" }
             s.warm = direction != "spawn"
+            // Replaying a fresh CLI provides no transcript cost-state. Only
+            // successive results on the same pipe can share its running total.
+            if claude(s) && !s.warm { s.previous_usage = .Null }
             let started = start(mut s, field(turn, "prompt"))
             collect(mut log, mut s, started, transcript)
         } else if direction == "out" && claude(s) && field(value(row, "frame"), "type") == "user" {
