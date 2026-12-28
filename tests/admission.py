@@ -322,6 +322,50 @@ def capacity_matrix():
             assert len(hub.starts) == len(hub.completions) == count
 
 
+def same_bot_lanes():
+    with fixture(["hold-one", "hold-two", "after"]) as hub:
+        original = hub.handle
+        provider = hub.root / "fake-provider"
+        script = provider.read_text()
+        assert script.count('if text == "wait":') == 1
+        provider.write_text(script.replace('if text == "wait":', '''
+    for marker in ("hold-one", "hold-two"):
+        if marker in text:
+            open(marker, "x").close()
+            wait_for_marker("release-lanes")
+    if text == "wait":'''))
+        claims, starts = [], []
+        barrier = hub.root / "release-lanes"
+
+        def handle(path, data, key):
+            if path == "jobs/claim":
+                claims.append(data["busy_lanes"])
+            if path.endswith("/started"):
+                starts.append(path.split("/")[1])
+                if path == "attempts/a3/started":
+                    assert barrier.exists() and "a1" in hub.completions
+            if path.endswith("/inputs") and not barrier.exists() and hub.claims == 3:
+                if all((hub.root / name).exists() for name in ("hold-one", "hold-two")):
+                    assert starts == ["a1", "a2"] and not hub.completions
+                    barrier.touch()
+            status, reply = original(path, data, key)
+            if path == "jobs/claim" and reply["attempt"]:
+                # The server races a stale listing and hands out t1 twice.
+                task = "t2" if hub.claims == 2 else "t1"
+                reply["attempt"].update(bot="bot1", task=dict(id=task, private=True))
+            if path == "runners/heartbeat":
+                assert {"task_lanes_v2", "private_lanes_v1", "turns_at_once_v1"} <= set(data["capabilities"])
+            return status, reply
+
+        hub.handle = handle
+        run(hub)
+        assert claims[:3] == [[], ["bot1|task:t1"], ["bot1|task:t1", "bot1|task:t2"]]
+        assert barrier.exists() and starts == ["a1", "a2", "a3"]
+        assert all(hub.completions[f"a{i}"]["outcome"] == "completed" for i in (1, 2, 3))
+        assert hub.starts["a1"] == hub.starts["a3"] != hub.starts["a2"]
+        print("PASS two simultaneous task lanes, duplicate waits for completion and resumes", flush=True)
+
+
 def task_sessions():
     public = dict(id="public", root_id="root", audience_class="public")
     private_room = dict(id="private", root_id="private", audience_class="private")
@@ -553,6 +597,7 @@ if __name__ == "__main__":
     platform_pressure()
     people_first()
     capacity_matrix()
+    same_bot_lanes()
     task_sessions()
     live_empty_hint()
     optional_fields()

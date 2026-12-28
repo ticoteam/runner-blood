@@ -376,7 +376,6 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 if !duplicate && !db.seen(id)? {
                     acquired = true
                     let turn = claim_turn(db, attempt, negotiation.replay)?
-                    load_goal_count(goal_counts, mut turn)
                     if retry_delay is .Some(us) { turn.queue.retry_delay_us = us }
                     turn.secure = string(config, "url").starts_with("https://")
                     arm_renewal(port, mut turn, now_us() / 1000)
@@ -397,7 +396,11 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             reporting.active = active.len()
             active[i].reporting = reporting.clone()
             let waiting = !active[i].admitted
-            let allowed = starts_allowed(active[i].attempt, limit, running)
+            if active[i].awaiting_lane && !lane_occupied(active, i) {
+                bind_lane(db, mut active[i])?
+                load_goal_count(goal_counts, mut active[i])
+            }
+            let allowed = !active[i].awaiting_lane && starts_allowed(active[i].attempt, limit, running)
             if waiting && allowed {
                 let reminder = still_running(jobs, active[i].bot, active[i].conversation)
                 active[i].background_reminder = reminder

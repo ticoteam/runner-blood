@@ -1,6 +1,7 @@
 """A synthetic call uses a single CLI across warmup, speech, interruption and closure."""
 from pathlib import Path
 import hashlib
+import json
 import sqlite3
 import sys
 from threading import Event
@@ -177,3 +178,77 @@ def parallel_polls():
 
 rejoin()
 parallel_polls()
+
+
+def pushed_call():
+    """Keep an utterance open while unrelated and matching SSE hints arrive."""
+    with integration.fixture(["brief\n\nwarmup"], mode="stream-events") as hub:
+        original = hub.handle
+        stalled, sent, observed, close, closed, early = (Event() for _ in range(6))
+        claimed = False
+        frames = []
+
+        def stream(path, out):
+            def send(seq, attempt, call, name):
+                frame = {"seq": seq, "kind": "voice_inputs", name: attempt, "call_id": call, "bots": []}
+                event = f"event: runner\nid: {seq}\ndata: {json.dumps(frame)}\n\n".encode()
+                out.write(event)
+                out.flush()
+                frames.append(seq)
+
+            out.write(b'event: ready\ndata: {"seq":1,"release":"voice-fixture"}\n\n')
+            out.flush()
+            assert stalled.wait(6)
+            sent.set()
+            send(2, "a1", "call", "attempt_id")
+            assert observed.wait(2), "the active call did not read its first hint"
+            send(3, "other", "call", "attempt_id")
+            send(4, "a1", "another", "run_id")
+            # Longer than the ordinary 400 ms poll, shorter than the 3 s
+            # pushed backstop. Matching the second hint must end that wait.
+            early.wait(0.8)
+            close.set()
+            send(5, "a1", "call", "run_id")
+            assert closed.wait(1.7), "the call waited for the backstop after its matching hint"
+            hub.release.wait(8)
+
+        def handle(path, data, key):
+            nonlocal claimed
+            if path.startswith("attempts/a1/inputs?voice="):
+                if close.is_set():
+                    closed.set()
+                    return 200, {"call_voice": {"closed": True}}
+                if observed.is_set():
+                    early.set()
+                if sent.is_set():
+                    observed.set()
+                if path.endswith("=ready"):
+                    claimed = True
+                state = {"closed": False}
+                if claimed:
+                    state["turn"] = {"id": "listen", "notes": "synthetic-notes", "text": "revoke"}
+                return 200, {"call_voice": state}
+            status, payload = original(path, data, key)
+            if path == "jobs/claim" and payload["attempt"]:
+                meeting(payload["attempt"], "meeting", "call")
+            elif path == "runners/heartbeat":
+                assert "voice_inputs_v1" in data["capabilities"]
+            elif path == "attempts/a1/events":
+                for row in data["events"]:
+                    if row["kind"] == "delta" and row["payload"]["text"] == "stall":
+                        assert row["payload"]["voice_turn"] == "listen"
+                        stalled.set()
+            return status, payload
+
+        hub.stream = stream
+        hub.handle = handle
+        integration.run(hub)
+        assert frames == [2, 3, 4, 5] and closed.is_set() and not early.is_set()
+        assert hub.completions["a1"]["outcome"] == "completed"
+        assert not any(row["kind"] == "message" for row in hub.events["a1"].values())
+        assert [row.split()[1] for row in (hub.root / "call-steps").read_text().splitlines()] == [
+            "spawn", "primer", "revoke", "interrupt"]
+    print("PASS pushed voice reads both ID forms, ignores foreign hints and interrupts the active speaker", flush=True)
+
+
+pushed_call()

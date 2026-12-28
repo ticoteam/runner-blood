@@ -13,6 +13,16 @@ priv fn personal(a: std.json.Value) -> bool {
             string(refs, "from").starts_with("human:"))
 }
 
+// Keep claim order within a lane even if the next job already has a grant.
+// The previous owner leaves active only after settlement or terminal loss.
+priv fn lane_occupied(active: Vec<Turn>, index: u64) -> bool {
+    let lane = turn_lane(active[index].attempt)
+    for i in 0..index {
+        if active[i].bot == active[index].bot && turn_lane(active[i].attempt) == lane { return true }
+    }
+    false
+}
+
 priv fn starts_allowed(a: std.json.Value, limit: u64, used: u64) -> bool {
     if used >= limit { return false }
     if limit < 2 || field(a, "start_reservation_seconds").is_null() { return true }
