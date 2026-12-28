@@ -1,0 +1,128 @@
+namespace runner
+
+// The protocol uses Unicode White_Space. Scan UTF-8 without interpreting a
+// URL as a path, decoding escapes or inspecting the referenced file.
+priv fn reply_space(bytes: [u8], i: u64) -> bool {
+    let c = bytes[i]
+    if c < 128 { return c == 32 || (c >= 9 && c <= 13) }
+    if c == 194 && i+1 < bytes.len() { return bytes[i+1] == 133 || bytes[i+1] == 160 }
+    if i+2 >= bytes.len() { return false }
+    let second = bytes[i+1]
+    let third = bytes[i+2]
+    // U+2000 through U+200A, U+2028, U+2029 and U+202F.
+    if c == 226 && second == 128 {
+        return (third >= 128 && third <= 138) || third == 168 || third == 169 || third == 175
+    }
+    // U+1680, U+205F and U+3000.
+    (c == 225 && second == 154 && third == 128) ||
+        (c == 226 && second == 129 && third == 159) ||
+        (c == 227 && second == 128 && third == 128)
+}
+
+priv fn reply_scheme(bytes: [u8], i: u64) -> bool {
+    let scheme = "file://"
+    let prefix: [u8] = scheme
+    if i + prefix.len() > bytes.len() { return false }
+    for j in 0..prefix.len() {
+        if bytes[i+j] != prefix[j] { return false }
+    }
+    true
+}
+
+// Keep a pending label while looking for a target. The first close
+// parenthesis ends a match. Whitespace invalidates only the current target.
+priv fn reply_labels(text: str) -> str {
+    let bytes: [u8] = text
+    let none = bytes.len()
+    let start = none
+    let label = none
+    let close = none
+    let offset: u64 = 0
+    let out = ""
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if label != none {
+            if c == ')' {
+                out.push(text[offset..label])
+                out.push(text[label+1..close])
+                offset = i + 1
+                label = none
+                start = none
+                continue
+            }
+            if reply_space(bytes, i) { label = none }
+        }
+        if c == '[' && start == none { start = i }
+        if c == ']' && start != none {
+            if label == none && i+1 < bytes.len() && bytes[i+1] == '(' && reply_scheme(bytes, i+2) {
+                label = start
+                close = i
+            }
+            start = none
+        }
+    }
+    out.push(text[offset..])
+    out
+}
+
+priv fn scrub_reply(text: str) -> str {
+    if !text.contains("file://") { return text.clone() }
+    let plain = reply_labels(text)
+    let bytes: [u8] = plain
+    let out = ""
+    let offset: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] != 'f' || !reply_scheme(bytes, i) { i += 1; continue }
+        let start = i
+        i += 7
+        let target = i
+        while i < bytes.len() {
+            let c = bytes[i]
+            if c == ')' || c == ']' || c == 96 || c == 39 || c == 34 || reply_space(bytes, i) { break }
+            i += 1
+        }
+        if i != target {
+            out.push(plain[offset..start])
+            out.push("(a file on the runner's Mac)")
+            offset = i
+        }
+    }
+    out.push(plain[offset..])
+    out
+}
+
+priv fn completion_reply(t: Turn) -> str {
+    if t.yielded { return "" }
+    let reply = empty_or(t.text, t.deltas)
+    if t.outcome == "completed" { return scrub_reply(reply) }
+    reply
+}
+
+test "replies lose local links and billing reads only the runtime's own sign-in marker" {
+    let labels = "see [the log](file:///fixture/run.log) and file:///fixture/settings."
+    assert scrub_reply(labels) == "see the log and (a file on the runner's Mac)"
+    assert runner.catalog.billing_for("claude", "Signed in with claude.ai") == "subscription"
+    assert runner.catalog.billing_for("claude", "Signed in with ANTHROPIC_API_KEY") == "api"
+    assert runner.catalog.billing_for("codex", "Signed in with ChatGPT") == "subscription"
+    assert runner.catalog.billing_for("codex", "Signed in with an API key") == "api"
+    assert runner.catalog.billing_for("codex", "Signed in with a different provider") == "api"
+    assert runner.catalog.billing_for("codex", "Not signed in with ChatGPT") == "api"
+}
+
+test "local URL boundaries follow Unicode whitespace and markup delimiters" {
+    let replacement = "(a file on the runner's Mac)"
+    assert scrub_reply("") == ""
+    assert scrub_reply("[file:///example](file://destination)") == replacement
+    assert scrub_reply("[a](file://)[b](file://x)") == "ab"
+    assert scrub_reply("[a](file://bad target)") == "[a]($replacement target)"
+    assert scrub_reply("[left](file://a) [right](file://b)") == "left right"
+    assert scrub_reply("file:// FILE://x file:/example") == "file:// FILE://x file:/example"
+    assert scrub_reply("[web](https://fixture.invalid/notes)") == "[web](https://fixture.invalid/notes)"
+    for split in [" ", "\t", "\n", "\r", ")", "]", "'", "\"", std.text.from_scalar(96),
+                  std.text.from_scalar(160), std.text.from_scalar(5760), std.text.from_scalar(8199),
+                  std.text.from_scalar(8232), std.text.from_scalar(8239), std.text.from_scalar(8287),
+                  std.text.from_scalar(12288)] {
+        assert scrub_reply("file://a${split}ok") == "$replacement${split}ok"
+    }
+}

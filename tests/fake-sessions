@@ -1,0 +1,28 @@
+#!/usr/bin/python3
+"""Echo synthetic thread identity and whether a fixed history marker arrived."""
+import json
+import os
+import sys
+
+assert os.environ["TICO_SYNTHETIC"] == "1"
+assert sys.argv[1] == "pi"
+thread = sys.argv[sys.argv.index("--session-id") + 1]
+
+
+def emit(**data):
+    print(json.dumps(data), flush=True)
+
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    action = frame["type"]
+    emit(type="response", success=True, id=frame["id"], command=action)
+    if action in ("clear_queue", "set_thinking_level"):
+        continue
+    assert action == "prompt"
+    prompt = frame["message"]
+    assert "current-synthetic-request" in prompt
+    result = dict(thread=thread, history="synthetic-before-clear" in prompt)
+    emit(type="message_end", message=dict(role="assistant", content=[dict(type="text", text=json.dumps(result))],
+                                          usage=dict(input=10, output=4, totalTokens=14)))
+    emit(type="agent_settled")

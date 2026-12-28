@@ -69,6 +69,29 @@ priv fn add_spend(mut s: Spend, event: std.json.Value) {
     }
 }
 
+priv fn spending_billing(a: std.json.Value, runtime: str) -> str {
+    if !usage_origin(a, runtime).is_empty() { return "subscription" }
+    let cfg = field(a, "config")
+    if routed_account(a) || turn_plan(a, runtime).is_object() ||
+        flag(a, "attempt_credential_required") || !field(a, "paid_by").is_null() ||
+        flag(a, "bot_key") || flag(cfg, "bot_key") || !field(a, "billing").is_null() ||
+        !field(cfg, "billing").is_null() || usage_runtime(harness(a)) != runtime { return "api" }
+    runner.catalog.synthetic_billing(a, runtime)
+}
+
+test "synthetic sign-in cannot override an explicit meter source or follow a runtime switch" {
+    let base = r#""config":{"harness":"codex"},"probe":{"fixture_status":{"ok":true,"stdout":"Logged in with ChatGPT"}}"#
+    let account = json("{$base}")
+    assert spending_billing(account, "codex") == "subscription"
+    assert spending_billing(account, "claude") == "api"
+    for row in [r#""billing":"api""#, r#""bot_key":true"#, r#""paid_by":"fixture""#,
+                r#""attempt_credential_required":true"#, r#""model_exit":{}"#,
+                r#""subscriptions":[{"runtime":"codex","id":"plan","billing":"api"}]"#] {
+        assert spending_billing(json("{$base,$row}"), "codex") == "api"
+    }
+    assert spending_billing(json(r#"{"config":{"harness":"claude-code"},"billing":"subscription"}"#), "claude") == "subscription"
+}
+
 priv fn metered(mut t: Turn, event: std.json.Value) {
     if !field(event, "usage").is_object() { return }
     if field(field(event, "usage"), "requests") is .List(requests) {
@@ -77,7 +100,7 @@ priv fn metered(mut t: Turn, event: std.json.Value) {
     if t.spending.is_empty() || t.new_segment {
         let host = t.provider.harness.clone()
         let runtime = usage_runtime(host)
-        let billing = if usage_origin(t.attempt, runtime).is_empty() { "api" } else { "subscription" }
+        let billing = spending_billing(t.attempt, runtime)
         t.spending.push(Spend { host, runtime, billing, profile: source_profile(t.attempt),
             model: t.provider.model.clone(), effort: t.provider.effort.clone() })
         t.new_segment = false

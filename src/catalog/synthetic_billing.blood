@@ -1,0 +1,30 @@
+namespace runner.catalog
+
+priv fn mentions_api_key(detail: str) -> bool {
+    let line = status_lower(detail)
+    line.contains("apikey") || line.contains("api key") || line.contains("api_key") || line.contains("api-key")
+}
+
+// Only a positive sign-in carrying this runtime's plan marker indicates a
+// subscription. Do not retain any part of the supplied detail in the meter.
+pub fn billing_for(host: str, detail: str) -> str {
+    let lower = status_lower(detail)
+    if !lower.starts_with("signed in") || mentions_api_key(lower) { return "api" }
+    let caps = child(manifest(canonical(host)), "capabilities")
+    let marker = text(caps, "subscription_marker")
+    if !marker.is_empty() && lower.contains(marker) { return "subscription" }
+    "api"
+}
+
+pub fn synthetic_billing(entry: std.json.Value, host: str) -> str {
+    let evidence = child(child(entry, "probe"), "fixture_status")
+    let id = resolve(child(entry, "config"))
+    if !evidence.is_object() || id.is_empty() || runtime(id) != host { return "api" }
+    let status = observation(entry, id)
+    if text(status, "authenticated") != "ready" { return "api" }
+    // A generic success message from the synthetic probe must not erase a
+    // method that explicitly names an API key.
+    if mentions_api_key(text(child(evidence, "reply"), "authMethod")) ||
+        mentions_api_key(text(evidence, "stdout")) || mentions_api_key(text(evidence, "stderr")) { return "api" }
+    billing_for(host, text(status, "detail"))
+}
