@@ -93,6 +93,11 @@ def child():
         thread = sys.argv[sys.argv.index("--session-id") + 1]
         send(type="system", subtype="init", session_id=thread)
         send(type="user", uuid=frame["uuid"], message=frame["message"], session_id=thread, isReplay=True)
+        if case == "offline":
+            send(type="assistant", message={"id": "tool", "content": [
+                dict(type="tool_use", id="action", name="Bash", input={"command": "true"})]})
+            send(type="user", message={"content": [
+                dict(type="tool_result", tool_use_id="action", content="fixture action complete")]})
         exchange(case)
         if case in GOOD or case == "survived":
             send(type="assistant", message={"id": "reply", "content": [{"type": "text", "text": "done"}]})
@@ -107,7 +112,7 @@ if Path(__file__).name == "fake-provider":
     sys.exit()
 
 import integration  # noqa: E402
-from browser_endpoint import binary  # noqa: E402
+from browser_endpoint import binary, receive  # noqa: E402
 
 
 def exercise(case):
@@ -120,7 +125,8 @@ def exercise(case):
         path.write_text(json.dumps(config))
         runtime = "codex" if case == "codex" else "claude"
         original = hub.handle
-        grants, opened, uploaded = [], [], []
+        grants, opened, uploaded, starts = [], [], [], []
+        goal = dict(id="g1", status="active", objective="Save the fixture receipt", updated_at="rev1")
         ticket = "a" * 64
 
         class Peer(integration.API):
@@ -136,7 +142,8 @@ def exercise(case):
                 status = b'{"ok":true}' if case != "stale" else b'{"error":"model_exit_stale"}'
                 self.wfile.write(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n"
                                  b"Upgrade: websocket\r\nSec-WebSocket-Accept: " + proof + b"\r\n\r\n"
-                                 + bytes([129, len(status)]) + status)
+                                 + b"\x89\x01p\x8a\x00" + bytes([129, len(status)]) + status)
+                assert receive(self) == (138, b"p")
                 if case == "stale":
                     return
                 data = bytearray()
@@ -165,6 +172,10 @@ def exercise(case):
                     self.wfile.write(binary(PART) + (binary(END) if case in GOOD else b"\x88\x00"))
 
         def handle(route, data, key):
+            if route == "attempts/a1/started":
+                starts.append(case)
+            if route == "attempts/a1/goal":
+                return 200, {"goal": goal}
             if route == "runners/me/browser-exit/tunnels":
                 assert key and "a1" in hub.starts and data == dict(kind="model", attempt_id="a1", generation=5)
                 grants.append(case)
@@ -174,6 +185,9 @@ def exercise(case):
             status, reply = original(route, data, key)
             if route == "jobs/claim" and reply["attempt"]:
                 plan = dict(id="plan", runtime=runtime, delivery="model_exit", exit_generation=5)
+                if case == "offline":
+                    plan.update(kind="claude_token", billing="subscription", source="agent", revision=1)
+                    reply["attempt"]["chat_goal"] = goal
                 if case == "unsafe":
                     plan["value"] = "refuse"
                 harness = "codex" if runtime == "codex" else "claude-code"
@@ -189,6 +203,11 @@ def exercise(case):
         assert grants == ([case] if grant else []), case
         assert opened == ([case] if grant and case != "offline" else []), case
         assert uploaded == ([case] if grant and case not in ("offline", "stale") else []), case
+        if case == "offline":
+            assert starts == [case]
+            events = list(hub.events["a1"].values())
+            assert any(e["kind"] == "tool" and e["payload"].get("status") == "completed" for e in events)
+            assert not any(e["kind"] == "goal" and e["payload"].get("status") == "stopped" for e in events)
         result = hub.completions["a1"]
         outcome = "interrupted" if case in FAULTS else "completed" if case in GOOD or case == "survived" else "failed"
         assert result["outcome"] == outcome and bool(result.get("yielded")) == (case in FAULTS), case

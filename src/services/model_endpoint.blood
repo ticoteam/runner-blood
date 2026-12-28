@@ -34,6 +34,12 @@ priv fn enable_model(mut t: Turn, runtime: str) -> bool {
         match keys[i] {
             "id" | "runtime" | "delivery" | "exit_generation" => {}
             "billing" => { if values[i].as_str() != .Some("subscription") { return false } }
+            "source" => { if values[i].as_str() != .Some("agent") { return false } }
+            "revision" => { if number(row, "revision", 0) == 0 { return false } }
+            "kind" => {
+                let expected = if runtime == "claude" { "claude_token" } else { "codex_login" }
+                if values[i].as_str() != .Some(expected) { return false }
+            }
             _ => return false,
         }
     }
