@@ -1,0 +1,280 @@
+namespace runner
+
+// Read a key the way a bot or person writes it, then reduce it to its effect on
+// a synthetic page. A single character may be part of a typed secret, so only
+// the effect label is queued. The parsed key lives no longer than this call.
+priv const BROWSER_TEXT_LIMIT: u64 = 50000
+
+priv struct BrowserKey {
+    name: str = ""
+    code: str = ""
+    vk: u64 = 0
+    text: str = ""
+    alt: bool = false
+    control: bool = false
+    meta: bool = false
+    shift: bool = false
+}
+
+priv struct BrowserGesture {
+    kind: str = ""
+    target: u64 = 0
+}
+
+priv fn browser_named_key(alias: str) -> BrowserKey {
+    if alias == "enter" || alias == "return" { return BrowserKey { name: "Enter", code: "Enter", vk: 13, text: "\r" } }
+    if alias == "tab" { return BrowserKey { name: "Tab", code: "Tab", vk: 9 } }
+    if alias == "escape" || alias == "esc" { return BrowserKey { name: "Escape", code: "Escape", vk: 27 } }
+    if alias == "backspace" { return BrowserKey { name: "Backspace", code: "Backspace", vk: 8 } }
+    if alias == "delete" || alias == "del" { return BrowserKey { name: "Delete", code: "Delete", vk: 46 } }
+    if alias == "arrowup" || alias == "up" { return BrowserKey { name: "ArrowUp", code: "ArrowUp", vk: 38 } }
+    if alias == "arrowdown" || alias == "down" { return BrowserKey { name: "ArrowDown", code: "ArrowDown", vk: 40 } }
+    if alias == "arrowleft" || alias == "left" { return BrowserKey { name: "ArrowLeft", code: "ArrowLeft", vk: 37 } }
+    if alias == "arrowright" || alias == "right" { return BrowserKey { name: "ArrowRight", code: "ArrowRight", vk: 39 } }
+    if alias == "home" { return BrowserKey { name: "Home", code: "Home", vk: 36 } }
+    if alias == "end" { return BrowserKey { name: "End", code: "End", vk: 35 } }
+    if alias == "pageup" { return BrowserKey { name: "PageUp", code: "PageUp", vk: 33 } }
+    if alias == "pagedown" { return BrowserKey { name: "PageDown", code: "PageDown", vk: 34 } }
+    if alias == "space" { return BrowserKey { name: " ", code: "Space", vk: 32, text: " " } }
+    BrowserKey {}
+}
+
+// Letters and digits have a physical key. Other characters carry text alone.
+// Shift raises ASCII letters only. The key's text never leaves this file.
+priv fn browser_character_key(last: str, shift: bool) -> BrowserKey {
+    let key = BrowserKey {}
+    let count: u64 = 0
+    for c in last.chars() {
+        count += 1
+        if count > 1 { return BrowserKey {} }
+        let shown = std.text.from_scalar(c)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+            let upper = if c >= 'a' { c - 32 } else { c }
+            let letter = std.text.from_scalar(upper)
+            key.code = "Key$letter"
+            key.vk = upper.to_u64()
+            if shift { shown = letter }
+        } else if c >= '0' && c <= '9' {
+            key.code = "Digit$shown"
+            key.vk = c.to_u64()
+        }
+        key.name = shown.clone()
+        key.text = shown.clone()
+    }
+    key
+}
+
+priv fn browser_key(raw: str) -> Option<BrowserKey> {
+    let name = "${raw.trim()}"
+    let parts = name.split("+")
+    // A plus sign itself: "+" or "Shift++".
+    let plus = name == "+" || name.ends_with("++")
+    let last = if plus { "+" } else { "${parts[parts.len()-1]}" }
+    let count = if plus { parts.len() } else { parts.len() - 1 }
+    let alt = false
+    let control = false
+    let meta = false
+    let shift = false
+    for i in 0..count {
+        let part = "${parts[i]}"
+        if plus && part.is_empty() { continue }
+        let modifier = outline_lower("${part.trim()}")
+        if modifier == "alt" || modifier == "option" { alt = true }
+        else if modifier == "control" || modifier == "ctrl" { control = true }
+        else if modifier == "meta" || modifier == "cmd" || modifier == "command" { meta = true }
+        else if modifier == "shift" { shift = true }
+        else { return .None }
+    }
+    let key = browser_named_key(outline_lower("${last.trim()}"))
+    if key.name.is_empty() { key = browser_character_key(last, shift) }
+    if key.name.is_empty() { return .None }
+    key.alt = alt
+    key.control = control
+    key.meta = meta
+    key.shift = shift
+    .Some(key)
+}
+
+// Control and Meta turn a character into a shortcut that types nothing.
+priv fn browser_key_types(key: BrowserKey) -> bool {
+    !key.text.is_empty() && !key.control && !key.meta
+}
+
+// The label kept in the queue. Empty means the key has no such name.
+priv fn browser_key_effect(raw: str) -> str {
+    let .Some(key) = browser_key(raw) else { return "" }
+    let plain = !key.alt && !key.control && !key.meta
+    if key.name == "Tab" && plain { return if key.shift { "back_tab" } else { "tab" } }
+    if key.name == "Backspace" || key.name == "Delete" { return "erase" }
+    if key.code == "KeyA" && key.control != key.meta && !key.alt && !key.shift { return "select" }
+    if !browser_key_types(key) { return "quiet" }
+    if key.name == "Enter" { return "enter" }
+    if key.code == "Space" { return "space" }
+    "text"
+}
+
+priv fn browser_long_text(text: str) -> bool {
+    if text.len() <= BROWSER_TEXT_LIMIT { return false }
+    let count: u64 = 0
+    for c in text.chars() {
+        count += 1
+        if count > BROWSER_TEXT_LIMIT { return true }
+    }
+    false
+}
+
+priv fn browser_focused(view: BrowserOutline) -> u64 {
+    let found: u64 = 0
+    for i in 0..view.elements.len() { if view.elements[i].focused { found = i + 1 } }
+    found
+}
+
+// The next enabled element in reading order, wrapping at either end.
+priv fn browser_next_focus(view: BrowserOutline, back: bool) -> u64 {
+    let count = view.elements.len()
+    let at = browser_focused(view)
+    for _ in 0..count {
+        if back { at = if at <= 1 { count } else { at - 1 } }
+        else { at = if at >= count { 1 } else { at + 1 } }
+        if !view.elements[at - 1].disabled { return at }
+    }
+    0
+}
+
+// The nodes that browser_outline numbers.
+priv fn browser_numbered(node: std.json.Value) -> bool {
+    !field(node, "text").is_str() && !field(node, "heading").is_str() &&
+        !field(node, "frame").is_str() && identifier(string(node, "role"))
+}
+
+// A node may give the page pixels it covers as "box": [x, y, width, height].
+// The last match is drawn on top. A box under one pixel cannot be hit.
+priv fn browser_hit(source: std.json.Value, x: f64, y: f64) -> u64 {
+    let found: u64 = 0
+    let n: u64 = 0
+    for node in rows(field(source, "nodes")) {
+        if !browser_numbered(node) { continue }
+        n += 1
+        let area = rows(field(node, "box"))
+        if area.len() != 4 { continue }
+        let left = area[0].as_f64() ?? -1.0
+        let top = area[1].as_f64() ?? -1.0
+        let width = area[2].as_f64() ?? 0.0
+        let height = area[3].as_f64() ?? 0.0
+        if width < 1.0 || height < 1.0 { continue }
+        if x >= left && x < left + width && y >= top && y < top + height { found = n }
+    }
+    found
+}
+
+// Cleared fields no longer show the value their page came with.
+priv fn browser_cleared(source: std.json.Value, cleared: Vec<u64>) -> std.json.Value {
+    if cleared.is_empty() { return source.clone() }
+    let nodes: Vec<std.json.Value> = []
+    let n: u64 = 0
+    for node in rows(field(source, "nodes")) {
+        if browser_numbered(node) {
+            n += 1
+            if cleared.contains(n) {
+                nodes.push(command_row(node, "value", json("\"\"")))
+                continue
+            }
+        }
+        nodes.push(node)
+    }
+    command_row(source, "nodes", json(std.json.encode(nodes)))
+}
+
+// What a key does to the focused element. Nothing focused, or a key the element
+// ignores, still succeeds and leaves the page as it was.
+priv fn browser_key_gesture(view: BrowserOutline, effect: str, selected: bool) -> BrowserGesture {
+    if effect == "tab" || effect == "back_tab" {
+        let next = browser_next_focus(view, effect == "back_tab")
+        return if next == 0 { BrowserGesture {} } else { BrowserGesture { kind: "focus", target: next } }
+    }
+    let at = browser_focused(view)
+    if at == 0 { return BrowserGesture {} }
+    let part = view.elements[at - 1].clone()
+    if part.disabled { return BrowserGesture {} }
+    if outline_text_field(part) {
+        if effect == "enter" { return BrowserGesture { kind: "submit", target: at } }
+        if effect == "select" { return BrowserGesture { kind: "select", target: at } }
+        if part.locked { return BrowserGesture {} }
+        if effect == "text" || effect == "space" { return BrowserGesture { kind: "insert", target: at } }
+        if effect == "erase" && selected { return BrowserGesture { kind: "clear", target: at } }
+        return BrowserGesture {}
+    }
+    if (part.role == "button" && (effect == "enter" || effect == "space")) ||
+        (part.role == "link" && effect == "enter") {
+        return BrowserGesture { kind: "click", target: at }
+    }
+    BrowserGesture {}
+}
+
+test "keys are read the way a bot writes them" {
+    let enter = browser_key("Enter") ?? BrowserKey {}
+    assert enter.name == "Enter" && enter.vk == 13 && enter.text == "\r" && !enter.shift
+    let tab = browser_key("Shift+Tab") ?? BrowserKey {}
+    assert tab.name == "Tab" && tab.shift && !tab.alt && !tab.control && !tab.meta
+    let all = browser_key("Meta+a") ?? BrowserKey {}
+    assert all.code == "KeyA" && all.vk == 65 && all.meta && all.name == "a"
+    for raw in ["+", "Shift++"] {
+        let plus = browser_key(raw) ?? BrowserKey {}
+        assert plus.name == "+" && plus.code.is_empty() && plus.vk == 0
+    }
+    for bad in ["", "Hyper+x", "Enterr", "Shift+", "+Tab", "Shift+ab", "a+b++"] {
+        assert browser_key(bad) is .None
+    }
+}
+
+test "every named key keeps its aliases and virtual key code" {
+    let table = json(r#"[["return","Enter",13],["TAB","Tab",9],["esc","Escape",27],["Backspace","Backspace",8],["del","Delete",46],["Delete","Delete",46],["up","ArrowUp",38],["ArrowDown","ArrowDown",40],["left","ArrowLeft",37],["ArrowRight","ArrowRight",39],["Home","Home",36],["end","End",35],["PageUp","PageUp",33],["pagedown","PageDown",34]]"#)
+    for row in rows(table) {
+        let cells = rows(row)
+        let key = browser_key(cells[0].as_str() ?? "") ?? BrowserKey {}
+        assert key.name == (cells[1].as_str() ?? "none") && key.code == key.name
+        assert key.vk == (cells[2].as_u64() ?? 0)
+    }
+    let space = browser_key("Space") ?? BrowserKey {}
+    assert space.name == " " && space.code == "Space" && space.vk == 32 && space.text == " "
+}
+
+test "modifier aliases combine and shift raises a letter" {
+    let key = browser_key(" Option + ctrl+CMD+shift+b ") ?? BrowserKey {}
+    assert key.alt && key.control && key.meta && key.shift
+    assert key.name == "B" && key.code == "KeyB" && key.vk == 66
+    let digit = browser_key("command+7") ?? BrowserKey {}
+    assert digit.meta && digit.code == "Digit7" && digit.vk == 55 && digit.text == "7"
+}
+
+test "a queued key keeps its effect and never its character" {
+    for raw in ["z", "Z", "Shift+z", "9", "é", "Alt+z", "+"] { assert browser_key_effect(raw) == "text" }
+    for raw in ["Control+z", "Meta+z", "Ctrl+Shift+a", "Ctrl+Enter", "Ctrl+Tab", "Alt+Tab", "Escape", "ArrowDown"] {
+        assert browser_key_effect(raw) == "quiet"
+    }
+    assert browser_key_effect("Tab") == "tab" && browser_key_effect("Shift+Tab") == "back_tab"
+    assert browser_key_effect("Shift+Enter") == "enter" && browser_key_effect("Space") == "space"
+    assert browser_key_effect("Ctrl+a") == "select" && browser_key_effect("Cmd+A") == "select"
+    assert browser_key_effect("Backspace") == "erase" && browser_key_effect("Del") == "erase"
+    assert browser_key_effect("not a key").is_empty()
+}
+
+test "text length is counted in characters at the reference limit" {
+    assert !browser_long_text(std.text.repeat("é", 50000))
+    assert browser_long_text(std.text.repeat("é", 50001))
+    assert browser_long_text(std.text.repeat("x", 50001))
+}
+
+test "focus wraps past disabled elements and points hit the topmost box" {
+    let page = json(r#"{"nodes":[{"text":"intro"},{"role":"textbox","label":"A","box":[0,0,100,20]},{"role":"button","label":"B","disabled":true},{"role":"button","label":"C","box":[50,0,100,20]},{"role":"link","label":"D","box":[200,0,0,20]}]}"#)
+    let none = browser_outline("", "https://form.invalid", page, [], 0)
+    assert browser_next_focus(none, false) == 1 && browser_next_focus(none, true) == 4
+    let first = browser_outline("", "https://form.invalid", page, [], 1)
+    assert browser_next_focus(first, false) == 3 && browser_next_focus(first, true) == 4
+    let last = browser_outline("", "https://form.invalid", page, [], 4)
+    assert browser_next_focus(last, false) == 1
+    assert browser_hit(page, 10.0, 5.0) == 1 && browser_hit(page, 60.0, 5.0) == 3
+    assert browser_hit(page, 200.0, 5.0) == 0 && browser_hit(page, 10.0, 20.0) == 0
+    let off = browser_outline("", "https://form.invalid", json(r#"{"nodes":[{"role":"button","disabled":true}]}"#), [], 0)
+    assert browser_next_focus(off, false) == 0
+}

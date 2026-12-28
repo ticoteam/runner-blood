@@ -13,6 +13,12 @@ priv struct BrowserWork {
     login: str = ""
     key: str = ""
     submit: bool = false
+    blank: bool = false
+    long: bool = false
+    front: bool = false
+    keep: Vec<str> = []
+    x: f64 = -1.0
+    y: f64 = -1.0
     has_value: bool = false
     on_site: bool = false
     report: str = ""
@@ -20,6 +26,9 @@ priv struct BrowserWork {
     tries: u64 = 0
     retry_at: u64 = 0
 }
+
+// `focus` is an element number, zero for the page's own choice, or NO_FOCUS.
+priv const NO_FOCUS: u64 = 18446744073709551615
 
 priv struct BrowserPage {
     profile: str
@@ -30,6 +39,9 @@ priv struct BrowserPage {
     refs: u64 = 0
     focus: u64 = 0
     filled: Vec<u64> = []
+    cleared: Vec<u64> = []
+    selected: bool = false
+    trail: Vec<str> = []
 }
 
 priv struct BrowserHost {
@@ -70,7 +82,7 @@ priv fn browser_source(h: BrowserHost, page: str) -> std.json.Value {
 
 priv fn browser_view(h: BrowserHost, i: u64) -> BrowserOutline {
     let page = h.pages[i].page.clone()
-    let source = browser_source(h, page)
+    let source = browser_cleared(browser_source(h, page), h.pages[i].cleared)
     browser_outline(string(source, "title"), "https://${page}.invalid", source, h.pages[i].filled, h.pages[i].focus)
 }
 
@@ -104,12 +116,29 @@ priv fn browser_work(row: std.json.Value, now: u64) -> BrowserWork {
         let url = string(args, "url")
         if url == "https://form.invalid" { task.url = "fixture://form" }
         if url == "https://result.invalid" { task.url = "fixture://result" }
+        task.front = url.trim().is_empty()
+        if flag(args, "keep") {
+            for site in rows(field(row, "sites")) {
+                if site is .Str(value) {
+                    if value == "form.invalid" { task.keep.push("form") }
+                    if value == "result.invalid" { task.keep.push("result") }
+                }
+            }
+        }
     }
     let target = string(args, "ref")
     task.has_target = !target.is_empty()
     task.target = outline_ref(target)
-    let key = string(args, "key")
-    if key == "Enter" || key == "Tab" || key == "Escape" { task.key = key.clone() }
+    if verb == "press" || verb == "input_key" { task.key = browser_key_effect(string(args, "key")) }
+    if verb == "type" || verb == "input_type" {
+        let text = string(args, "text")
+        task.blank = text.is_empty()
+        task.long = browser_long_text(text)
+    }
+    if verb == "input_click" {
+        task.x = field(args, "x").as_f64() ?? -1.0
+        task.y = field(args, "y").as_f64() ?? -1.0
+    }
     task.submit = verb == "type" && flag(args, "submit")
     if verb == "fill" {
         let name = string(args, "field")
@@ -138,6 +167,33 @@ priv fn browser_expire(mut h: BrowserHost, now: u64) {
     }
 }
 
+// Handles come from a simulator snapshot. Taking a new one keeps the numbers a
+// bot last read, which stay valid until navigation.
+priv fn browser_handles(mut h: BrowserHost, i: u64, now: u64) {
+    let profile = h.pages[i].profile.clone()
+    let snapshot = json(runner.services.browser_action(mut h.world, now, profile,
+        "read", "", "", "", false, false))
+    h.pages[i].input = string(snapshot, "field")
+    h.pages[i].button = string(snapshot, "button")
+}
+
+// The simulator remembers an earlier fill across navigation. The form itself
+// submits only when its own field was filled since the page opened.
+priv fn browser_submits(page: BrowserPage, view: BrowserOutline) -> bool {
+    if page.page != "form" { return true }
+    for n in page.filled {
+        if n <= view.elements.len() && view.elements[n - 1].control == "field" { return true }
+    }
+    false
+}
+
+priv fn browser_forget(mut list: Vec<u64>, n: u64) {
+    let i: u64 = 0
+    while i < list.len() {
+        if list[i] == n { let _ = list.try_remove(i) } else { i += 1 }
+    }
+}
+
 priv fn browser_run(mut h: BrowserHost, task: BrowserWork, now: u64) -> str {
     if task.profile.is_empty() { return browser_error("bad_request", "Invalid browser profile.") }
     if now >= task.deadline { return browser_error("browser_timeout", "This browser command expired.") }
@@ -153,7 +209,9 @@ priv fn browser_run(mut h: BrowserHost, task: BrowserWork, now: u64) -> str {
         if i < h.pages.len() { browser_close(mut h, i, now) }
         return ok
     }
-    if verb == "open" && task.url.is_empty() {
+    let front = verb == "open" && i < h.pages.len() && (task.front || task.keep.contains(h.pages[i].page))
+    let fresh = i == h.pages.len()
+    if verb == "open" && !front && task.url.is_empty() {
         return browser_error("bad_request", "Use a synthetic browser page.")
     }
     if i == h.pages.len() {
@@ -173,45 +231,86 @@ priv fn browser_run(mut h: BrowserHost, task: BrowserWork, now: u64) -> str {
             return browser_error("not_on_site", "Open the account website before filling.")
         }
     }
+    if (verb == "press" || verb == "input_key") && task.key.is_empty() {
+        return browser_error("bad_request", "Unknown key: use a name like Enter, Tab, Escape or ArrowDown.")
+    }
+    if task.long { return browser_error("bad_request", "That text is too long.") }
+    if verb == "input_click" && (task.x < 0.0 || task.x > 10000.0 || task.y < 0.0 || task.y > 10000.0) {
+        return browser_error("bad_request", "That point is off the page.")
+    }
+    if verb == "back" && h.pages[i].trail.is_empty() {
+        return browser_error("no_history", "There is no page to go back to.")
+    }
     let action = verb.clone()
+    let url = task.url.clone()
     let element = ""
-    let key = task.key.clone()
-    let target: u64 = 0
-    let typing = verb == "type" || verb == "fill"
-    if typing || verb == "click" {
-        let view = browser_view(h, i)
-        target = task.target
+    let key = ""
+    let view = browser_view(h, i)
+    let gesture = BrowserGesture {}
+    if verb == "type" || verb == "fill" || verb == "click" {
+        let target = task.target
         if verb == "fill" && !task.has_target {
             // Without a reference, a login value goes to the focused element.
-            for j in 0..view.elements.len() { if view.elements[j].focused { target = j + 1 } }
+            target = browser_focused(view)
             if target == 0 { return browser_error("no_field", "Click the field first or name its ref.") }
-            let snapshot = json(runner.services.browser_action(mut h.world, now, task.profile,
-                "read", "", "", "", false, false))
-            h.pages[i].input = string(snapshot, "field")
-            h.pages[i].button = string(snapshot, "button")
+            browser_handles(mut h, i, now)
         } else if target == 0 || target > h.pages[i].refs || target > view.elements.len() {
             return browser_error("stale_ref", "Read the page again.")
         }
         let part = view.elements[target - 1].clone()
-        if typing {
+        if verb == "click" { gesture = BrowserGesture { kind: "click", target } }
+        else {
             if !outline_text_field(part) || part.locked {
                 return browser_error("no_field", "That element does not take text.")
             }
             if task.login == "password" && part.kind != "password" {
                 return browser_error("not_a_password_field", "That is not a password field.")
             }
-            if part.control == "field" { element = h.pages[i].input.clone() }
-        } else if part.disabled { target = 0 }
-        else if part.control == "button" { element = h.pages[i].button.clone() }
-        // Other elements only take focus. Tab keeps the simulated page alive.
-        if element.is_empty() {
-            action = "press"
-            key = if task.submit { "Enter" } else { "Tab" }
+            gesture = BrowserGesture { kind: if task.blank { "clear" } else { "insert" }, target }
+        }
+    } else if verb == "press" || verb == "input_key" {
+        gesture = browser_key_gesture(view, task.key, h.pages[i].selected)
+        browser_handles(mut h, i, now)
+    } else if verb == "input_type" {
+        // A person's text goes to whatever has focus. Without a field it is lost.
+        if !task.blank { gesture = browser_key_gesture(view, "text", false) }
+        browser_handles(mut h, i, now)
+    } else if verb == "input_click" {
+        let hit = browser_hit(browser_source(h, h.pages[i].page), task.x, task.y)
+        if hit == 0 || hit > view.elements.len() { gesture = BrowserGesture { kind: "blur", target: NO_FOCUS } }
+        else { gesture = BrowserGesture { kind: "click", target: hit } }
+        browser_handles(mut h, i, now)
+    } else if verb == "back" {
+        // Chrome's history only moves toward the start. Replay the page before.
+        let last = h.pages[i].trail.len() - 1
+        action = "open"
+        url = "fixture://${h.pages[i].trail[last]}"
+    }
+    let submits = browser_submits(h.pages[i], view)
+    if gesture.kind == "click" && view.elements[gesture.target - 1].disabled { gesture = BrowserGesture {} }
+    let acts = verb == "type" || verb == "fill" || verb == "click" || verb == "press" ||
+        verb == "input_key" || verb == "input_type" || verb == "input_click"
+    if front || acts {
+        // Tab only keeps the simulated page alive. Focus is tracked here.
+        action = "press"
+        key = "Tab"
+        if gesture.kind == "insert" {
+            if view.elements[gesture.target - 1].control == "field" {
+                action = if verb == "fill" { "fill" } else { "type" }
+                element = h.pages[i].input.clone()
+            } else if task.submit && submits { key = "Enter" }
+        } else if gesture.kind == "clear" {
+            if task.submit && submits && view.elements[gesture.target - 1].control != "field" { key = "Enter" }
+        } else if gesture.kind == "submit" {
+            if submits { key = "Enter" }
+        } else if gesture.kind == "click" && view.elements[gesture.target - 1].control == "button" && submits {
+            action = "click"
+            element = h.pages[i].button.clone()
         }
     }
     h.pages[i].used = now
     let answer = json(runner.services.browser_action(mut h.world, now, task.profile, action,
-        task.url, element, key, task.has_value, task.submit))
+        url, element, key, task.has_value, task.submit))
     if number(answer, "status", 0) != 200 {
         if string(answer, "error") == "stale_element" { return browser_error("stale_ref", "Read the page again.") }
         return browser_error("bad_request", "Unsupported browser action in this fixture.")
@@ -221,18 +320,36 @@ priv fn browser_run(mut h: BrowserHost, task: BrowserWork, now: u64) -> str {
     if verb == "read" {
         h.pages[i].input = string(answer, "field")
         h.pages[i].button = string(answer, "button")
-        let view = browser_view(h, i)
+        view = browser_view(h, i)
         h.pages[i].refs = view.elements.len()
         extra = ",\"text\":${std.json.encode(view.text)}"
-    } else if verb == "open" || verb == "back" || page != h.pages[i].page {
+    } else if (verb == "open" && !front) || verb == "back" || page != h.pages[i].page {
+        if verb == "back" {
+            let last = h.pages[i].trail.len() - 1
+            let _ = h.pages[i].trail.try_remove(last)
+        } else if !fresh && page != h.pages[i].page {
+            let left = h.pages[i].page.clone()
+            h.pages[i].trail.push(left)
+            if h.pages[i].trail.len() > 49 { let _ = h.pages[i].trail.try_remove(0) }
+        }
         h.pages[i].input = ""
         h.pages[i].button = ""
         h.pages[i].refs = 0
         h.pages[i].focus = 0
         h.pages[i].filled = []
-    } else if target != 0 {
-        h.pages[i].focus = target
-        if typing && !h.pages[i].filled.contains(target) { h.pages[i].filled.push(target) }
+        h.pages[i].cleared = []
+        h.pages[i].selected = false
+    } else if !front && verb != "scroll" && verb != "input_scroll" {
+        let target = gesture.target
+        h.pages[i].selected = gesture.kind == "select"
+        if target != 0 { h.pages[i].focus = target }
+        if gesture.kind == "insert" {
+            browser_forget(mut h.pages[i].cleared, target)
+            if !h.pages[i].filled.contains(target) { h.pages[i].filled.push(target) }
+        } else if gesture.kind == "clear" {
+            browser_forget(mut h.pages[i].filled, target)
+            if !h.pages[i].cleared.contains(target) { h.pages[i].cleared.push(target) }
+        }
     }
     h.pages[i].page = page.clone()
     let title = std.json.encode(string(browser_source(h, page), "title"))
@@ -398,4 +515,50 @@ test "references follow the last read and redact typed fields until navigation" 
     assert string(json(browser_run(mut h, act, 7)), "error") == "stale_ref"
     assert flag(json(browser_run(mut h, task, 8)), "ok")
     assert h.pages[0].filled.is_empty() && h.pages[0].refs == 0
+}
+
+priv fn browser_try(mut h: BrowserHost, verb: str, args: str) -> std.json.Value {
+    let row = json("{\"id\":\"x\",\"profile\":\"p\",\"verb\":\"$verb\",\"sites\":[\"form.invalid\"],\"args\":$args}")
+    json(browser_run(mut h, browser_work(row, 1), 2))
+}
+
+test "queued input keeps no typed character text or unknown key name" {
+    let row = json(r#"{"id":"x","profile":"p","verb":"input_key","args":{"key":"q"}}"#)
+    assert browser_work(row, 1).key == "text"
+    let odd = json(r#"{"id":"x","profile":"p","verb":"press","args":{"key":"private words"}}"#)
+    assert browser_work(odd, 1).key.is_empty()
+    let h = browser_host(json("{}"))
+    assert flag(browser_try(mut h, "open", r#"{"url":"https://form.invalid"}"#), "ok")
+    let refused = browser_try(mut h, "press", r#"{"key":"private words"}"#)
+    assert string(refused, "error") == "bad_request" && !string(refused, "text").contains("private")
+}
+
+test "history moves only toward the first page" {
+    let h = browser_host(json("{}"))
+    let form = r#"{"url":"https://form.invalid"}"#
+    let result = r#"{"url":"https://result.invalid"}"#
+    assert flag(browser_try(mut h, "open", form), "ok")
+    assert string(browser_try(mut h, "back", "{}"), "error") == "no_history"
+    assert flag(browser_try(mut h, "open", result), "ok")
+    assert flag(browser_try(mut h, "open", form), "ok")
+    assert string(browser_try(mut h, "back", "{}"), "url") == "https://result.invalid"
+    assert string(browser_try(mut h, "back", "{}"), "url") == "https://form.invalid"
+    assert string(browser_try(mut h, "back", "{}"), "error") == "no_history"
+}
+
+test "select then erase empties a field and an empty form does not submit" {
+    let h = browser_host(json("{}"))
+    assert flag(browser_try(mut h, "open", r#"{"url":"https://form.invalid"}"#), "ok")
+    assert string(browser_try(mut h, "press", r#"{"key":"Enter"}"#), "url") == "https://form.invalid"
+    assert flag(browser_try(mut h, "input_type", r#"{"text":"words"}"#), "ok")
+    assert h.pages[0].filled.contains(1)
+    assert flag(browser_try(mut h, "press", r#"{"key":"Backspace"}"#), "ok")
+    assert h.pages[0].filled.contains(1)
+    assert flag(browser_try(mut h, "press", r#"{"key":"Control+a"}"#), "ok")
+    assert flag(browser_try(mut h, "press", r#"{"key":"Backspace"}"#), "ok")
+    assert h.pages[0].filled.is_empty() && h.pages[0].cleared.contains(1)
+    assert string(browser_try(mut h, "press", r#"{"key":"Enter"}"#), "url") == "https://form.invalid"
+    assert flag(browser_try(mut h, "press", r#"{"key":"z"}"#), "ok")
+    assert string(browser_try(mut h, "press", r#"{"key":"Control+Enter"}"#), "url") == "https://form.invalid"
+    assert string(browser_try(mut h, "press", r#"{"key":"Shift+Enter"}"#), "url") == "https://result.invalid"
 }
