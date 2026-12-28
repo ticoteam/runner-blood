@@ -154,7 +154,7 @@ priv fn reclaim_root(id: str, key: str) -> str needs { std.sys.Fs } fails { Refu
     root
 }
 
-priv fn parked_admin(metadata: str) needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+priv fn checkout_admin(metadata: str, interrupted: bool) needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
     for item in std.sys.Fs.list(metadata)? {
         let name = item.name.clone()
         let path = std.path.join(metadata, name)
@@ -165,8 +165,10 @@ priv fn parked_admin(metadata: str) needs { std.sys.Fs } fails { Refusal, std.sy
                     fail Refusal { detail: "parked metadata needs review" }
                 }
             }
-        } else if item.kind != .File || (name != "HEAD" && name != "ORIG_HEAD" && name != "commondir" &&
-            name != "gitdir" && name != "index") {
+        } else if item.kind != .File || std.sys.Fs.lstat(path)?.nlink != 1 ||
+            (name != "HEAD" && name != "commondir" && name != "gitdir" &&
+                !(interrupted && (name == "index.lock" || name == "locked")) &&
+                !(!interrupted && (name == "index" || name == "ORIG_HEAD"))) {
             fail Refusal { detail: "parked checkout locked or unfinished" }
         }
     }
@@ -183,7 +185,7 @@ priv fn confirm_parked(name: str, id: str, key: str, marker: str, path: str, lin
     }
     managed(base, name)?
     let metadata = linked_metadata(base, path)?
-    parked_admin(metadata)?
+    checkout_admin(metadata, false)?
     let table = group_load()?
     if table.filtered || entry_exists("turn-groups.lost")? || table.ids.lookup(link.path) != .Some(link.group) {
         fail Refusal { detail: "parked checkout group changed" }

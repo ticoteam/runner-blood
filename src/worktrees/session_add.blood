@@ -45,15 +45,7 @@ priv fn undo_add(base: str, path: str, branch: str, target: str, owner: str, cre
         let stamp = unfinished_files(path, target)?
         // Only this invocation's --lock registration may be dismantled.
         // Git can leave index.lock while its reset child is writing files.
-        for item in std.sys.Fs.list(metadata)? {
-            if item.name == "index.lock" {
-                let lock = std.sys.Fs.lstat("$metadata/index.lock")?
-                if lock.kind != .File || lock.nlink != 1 { fail Refusal { detail: "foreign index lock" } }
-            } else if item.name != "locked" && item.name != "gitdir" && item.name != "commondir" &&
-                item.name != "HEAD" && item.name != "logs" && item.name != "refs" {
-                fail Refusal { detail: "unexpected checkout metadata" }
-            }
-        }
+        checkout_admin(metadata, true)?
         if lane_owner(path)? != owner || linked_metadata(base, path)? != metadata ||
             read("$metadata/locked")?.trim() != "session-$owner" ||
             read("$metadata/HEAD")?.trim() != "ref: refs/heads/$branch" ||
@@ -78,7 +70,12 @@ priv fn session_add(base: str, path: str, branch: str, main: str, marker: str, m
     let previous = local_branch(base, branch)?
     let target = if previous.is_empty() { main.clone() } else { previous.clone() }
     if link.checkout_target != main && link.checkout_target != target {
-        fail Refusal { detail: "session target changed" }
+        // An unpublished branch may have advanced while checkout was in
+        // progress. Accept a fast-forward only, never reset or recreate it.
+        if previous.is_empty() || !object_id(link.checkout_target) ||
+            git(base, ["merge-base", link.checkout_target.clone(), target.clone()])? != link.checkout_target {
+            fail Refusal { detail: "session target changed" }
+        }
     }
     for line in git(base, ["worktree", "list", "--porcelain"])?.lines() {
         if line == "worktree $root/$path" || line == "branch refs/heads/$branch" {
