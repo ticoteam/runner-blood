@@ -150,5 +150,6 @@ def exercise(case):
         print("PASS managed browser endpoint", case, flush=True)
 
 
-for scenario in ("connect", "plain", "offline", "refused", "port", "host", "headers"):
-    exercise(scenario)
+if __name__ == "__main__":
+    for scenario in ("connect", "plain", "offline", "refused", "port", "host", "headers"):
+        exercise(scenario)

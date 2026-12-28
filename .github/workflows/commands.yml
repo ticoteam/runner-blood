@@ -2,7 +2,7 @@ name: Browser and MCP behavior
 on:
   push:
     branches: [mchusma/runner-blood]
-    paths: [".github/workflows/commands.yml", "src/browser*.blood", "src/services/mcp*.blood", "tests/capture_limits.py", "src/services/model*.blood", "src/capture.blood", "src/commands/harness*.blood", "tests/commands.py", "tests/browser_keys.py", "tests/browser.py", "tests/mcp_launch.py"]
+    paths: [".github/workflows/commands.yml", "src/browser*.blood", "src/services/mcp*.blood", "tests/capture_limits.py", "src/services/model*.blood", "src/capture.blood", "src/commands/harness*.blood", "tests/commands.py", "tests/browser_keys.py", "tests/model_endpoint.py", "tests/browser.py", "tests/mcp_launch.py"]
 permissions:
   contents: read
 jobs:
@@ -21,6 +21,9 @@ jobs:
       - name: Check synthetic browser focus, history and pointer input
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py browser_keys python3 tests/browser_keys.py "$RUNNER_TEMP/runner"
+      - name: Check the managed synthetic model channel, complete and lost responses
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py model_endpoint python3 tests/model_endpoint.py "$RUNNER_TEMP/runner"
       - name: Doctor and simulated harness versions
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py commands python3 tests/commands.py "$RUNNER_TEMP/runner"
