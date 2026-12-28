@@ -79,6 +79,13 @@ for raw in sys.stdin:
             update = dict(sessionUpdate="agent_message_chunk", messageId="m-1",
                           content=dict(type="text", text=plan.get("reply", "synthetic reply")))
             send(method="session/update", params=dict(sessionId=current, update=update))
+        if plan.get("hold"):
+            import time
+            Path("prompt-pending").touch()
+            until = time.monotonic() + 12
+            while not Path("answer-now").exists():
+                assert time.monotonic() < until
+                time.sleep(0.01)
         if plan["prompt"] == "answer":
             send(id=row["id"], result=dict(stopReason="end_turn", usage=dict(inputTokens=2, outputTokens=1)))
         else:

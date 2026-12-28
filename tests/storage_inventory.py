@@ -10,6 +10,7 @@ import subprocess
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
+    "agy_commit": "tests/agy_commit.py",
     "agy_cancel": "tests/agy_cancel.py",
     "keeper_process": "tests/keeper_process.py",
     "agy_identity": "tests/agy_identity.py",
