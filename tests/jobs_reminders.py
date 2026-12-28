@@ -8,6 +8,7 @@ import time
 
 from integration import PLATFORM, RUNNER, fixture, run
 from jobs import ID, WITHHELD, fake_rewriter, rewrite
+from jobs_push import pushed_checkout
 
 
 @contextmanager
@@ -164,13 +165,13 @@ def managed_importers():
         normal = hub.handle
         config = hub.root / "runner.json"
         config.write_text(json.dumps(dict(json.loads(config.read_text()), synthetic={"plain_probe": True})))
-        first, began, catchup = Event(), Event(), Event()
+        first, began, leased, catchup = Event(), Event(), Event(), Event()
         queries, advertised, claims, endings = [], [], [], []
         job = dict(id=ID, assigned_at="one")
         compute = PLATFORM == "linux"
 
         def stream(_, out):
-            assert first.wait(6)
+            assert first.wait(6) and leased.wait(6)
             if compute:
                 assert began.wait(6)
             out.write(b'event: ready\ndata: {"seq":1}\n\n')
@@ -202,15 +203,25 @@ def managed_importers():
             status, answer = normal(path, data, key)
             if path == "jobs/claim":
                 claims.append(data.get("start_places"))
+                if not leased.is_set():
+                    answer["burst_lease"] = dict(confirmed_at_ms=10, run_seconds=30, draining=False)
+                    leased.set()
             if path == "runners/heartbeat":
                 offered = set(data["capabilities"])
                 assert {"relay_hints_v1", "push_hints_v1", "burst_preparation_v1"} <= offered
-                assert "burst_lease_v1" not in offered
+                assert ("burst_lease_v1" in offered) == leased.is_set()
+                if leased.is_set():
+                    # An older confirmation cannot fence the newer claim lease.
+                    answer["burst_lease"] = dict(confirmed_at_ms=9, run_seconds=1, draining=True)
                 for cap in ("compute_jobs_v1", "compute_jobs_v2"):
                     assert (cap in offered) == compute
-                assert not data["readiness"]["compute"]["plain"]
-                assert not data["readiness"]["compute"]["docker"]
-                advertised.append(data["compute_running"])
+                if compute:
+                    assert not data["readiness"]["compute"]["plain"]
+                    assert not data["readiness"]["compute"]["docker"]
+                    advertised.append(data["compute_running"])
+                else:
+                    assert "compute" not in data["readiness"] and "compute_running" not in data
+                    advertised.append([])
                 answer.update(side_jobs=True, start_places=True)
                 if compute:
                     answer["compute_jobs"] = [dict(job, stop=began.is_set())] if not endings else []
@@ -219,7 +230,7 @@ def managed_importers():
         hub.stream, hub.handle = stream, handle
         run(hub)
         assert claims and all(claims) and len(queries) == 3
-        assert advertised[0] == []
+        assert len(advertised) >= 2 and advertised[0] == []
         if compute:
             assert [job] in advertised and endings == ["stopped"]
         else:
@@ -288,6 +299,7 @@ def managed_login_hint():
 
 
 if __name__ == "__main__":
-    for case in (reminders_across_turns, refused_wake_restart, managed_importers, managed_login_hint):
+    for case in (reminders_across_turns, refused_wake_restart, managed_importers, managed_login_hint,
+                 pushed_checkout):
         case()
         print("PASS", PLATFORM, case.__name__, flush=True)

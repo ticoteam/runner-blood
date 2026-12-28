@@ -36,6 +36,7 @@ priv struct Bridge {
     generations: Map<str, u64> = []
     backlog: Set<str> = []
     pushed: Set<str> = []
+    prefetch: Vec<str> = []
     checkouts: Map<str, str> = []
     guests: Map<str, str> = []
     tickets: Map<str, str> = []
@@ -55,6 +56,9 @@ priv fn bridge_hint(mut b: Bridge, mut feed: Feed) {
     if feed.wake.contains("sync") { b.syncing = true }
     for bot in feed.pushed_bots {
         if b.pushed.len() < 1024 { let _ = b.pushed.insert(bot.clone()) }
+        if b.repositories.lookup(bot).is_some() && !b.prefetch.contains(bot) && b.prefetch.len() < 32 {
+            b.prefetch.push(bot.clone())
+        }
     }
     feed.pushed_bots.clear()
 }
@@ -348,7 +352,7 @@ priv fn bridge_reply(mut b: Bridge, answer: std.json.Value, sent_ms: u64)
 }
 
 priv fn bridge_ready(mut b: Bridge, mut pool: Pool, mut active: Vec<Turn>, jobs: JobPool, now: u64) -> bool
-    needs { Local, std.sys.Fs, std.sys.Clock } {
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if b.drain.burst && now >= b.drain.cutoff { b.exit = true }
     if b.drain.fenced && active.is_empty() && !jobs_hold_restart(jobs) { b.exit = true }
     if runner.lifecycle.claims_closed(b.drain, now) {
@@ -385,5 +389,16 @@ priv fn bridge_ready(mut b: Bridge, mut pool: Pool, mut active: Vec<Turn>, jobs:
         }
     }
     b.closing = b.exit || runner.lifecycle.claims_closed(b.drain, now)
+    // Refresh a single assigned synthetic repository while idle. Preserve
+    // the checkout's foreground fence even if this opportunistic read fails.
+    if !b.closing && active.is_empty() && jobs.active.is_empty() && !jobs.rewrites.busy && !b.prefetch.is_empty() {
+        if b.prefetch.try_remove(0) is .Some(bot) {
+            if b.repositories.lookup(bot) is .Some(name) {
+                if b.pushed.contains(bot) && !runner.worktrees.fetch_at(name, "push-hint", now, true, true) {
+                    b.failures += 1
+                }
+            }
+        }
+    }
     !b.closing
 }
