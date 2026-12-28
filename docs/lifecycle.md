@@ -104,3 +104,36 @@ ignores an invalid response, then admits three simultaneous turns after an
 omitted or null limit. [549f3f4](https://github.com/ticoteam/runner-blood/actions/runs/52332949367)
 also checks that refusing the runtime's own weekly or five-hour window
 retains other account fields. This is distinct from named profile reports.
+
+## A blocked input request during an update
+
+Two Ubuntu x64 workers ran [the managed regression](../tests/drain_poll.py)
+with a 125 ms simulated update limit. Each fake provider emitted partial
+work, consumed a follow-up, and stayed silent after receiving its interrupt.
+The hub received exactly one acknowledgment before keeping the next input
+request unanswered. It released the handler after checking the result.
+The normal HTTP deadline in [host.c](../src/host.c) is 2,000 ms.
+
+| Case | Interrupt ms | Completion ms | Poll to completion ms | Disposition |
+| --- | ---: | ---: | ---: | --- |
+| Pi | 125.53 / 124.81 | 629.09 / 626.83 | 634.43 / 632.67 | Yield, saved thread, no stopped goal |
+| Claude fallback | 122.99 / 122.57 | 626.31 / 919.11 | 631.81 / 924.90 | Hold for review |
+| Stateless Claude | 123.40 / 138.17 | 627.97 / 628.08 | 633.07 / 633.66 | Hold for review |
+| Fresh Claude beside an existing thread | 123.60 / 122.37 | 628.08 / 627.73 | 633.25 / 633.39 | Hold for review, retain older thread |
+
+Each pair gives [9a3b0ec](https://github.com/ticoteam/runner-blood/actions/runs/52333222650/job/161857342820)
+then [05760cc](https://github.com/ticoteam/runner-blood/actions/runs/52333289848/job/161857572828).
+The first two columns start at the hub's first update response construction.
+The scheduler uses the heartbeat pass clock, which can precede that sample
+by a few milliseconds. Completion measures HTTP arrival. Each case compares
+the single accepted body with the synced SQLite row and checks the acked
+input. All eight observations finished before half the client timeout.
+The 919.11 ms fallback observation is retained. Its extra delay is unexplained.
+
+The outstanding poll already used a cancellable transfer. The new behavior
+marks capped turns, adds the pinned review explanation and reaps an
+unresponsive child after a 500 ms post-interrupt grace period. Pending
+Codex steer receipts keep the original longer interrupt window so a late
+read can still be acknowledged. The measurements above cover an earlier
+accepted input. The [separate cutoff cases](../tests/cutoff.py) cover late
+and missing reads. These tests do not launch an updater.

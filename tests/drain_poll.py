@@ -72,6 +72,10 @@ def exercise(case):
                 if any(e["payload"].get("text") == "partial-work" for e in data["events"]):
                     partial.set()
             if route == "runners/heartbeat" and blocked.is_set():
+                if not updates:
+                    # Time upstream of an update notification must not
+                    # consume the active turn's drain budget.
+                    time.sleep(.080)
                 updates.append(time.monotonic())
                 update = dict(desired="0.6.0", drain_timeout_ms=CAP_MS)
                 if json.loads((hub.root / "bridge.json").read_text())["launches"]:
@@ -91,7 +95,9 @@ def exercise(case):
             interrupt = float(history[-1][1])
             duration = (completed - polls[1]) * 1000
             assert still_blocked and polls[1] <= updates[0] <= interrupt <= completed
-            assert (interrupt - updates[0]) * 1000 >= CAP_MS - 20 and duration < HTTP_MS * .8, case
+            elapsed = round((interrupt - updates[0]) * 1000, 2)
+            assert elapsed >= CAP_MS - 2, (case, "early interrupt ms", elapsed)
+            assert duration < HTTP_MS * .8, (case, "poll until receipt ms", round(duration, 2))
             assert result["outcome"] == "interrupted" and not result.get("undelivered")
             assert acks == ["input-ack:a1:m1"]
             with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:

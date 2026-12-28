@@ -335,16 +335,19 @@ priv fn bridge_reply(mut b: Bridge, answer: std.json.Value, sent_ms: u64)
         runner.lifecycle.confirm_burst(mut b.drain, sent_ms, stamp, duration * 1000, flag(burst, "draining"))
         b.reporting = true
     }
+    // The lease budget uses the request clock. An update is only known
+    // once the answer arrives, after maintenance and any network delay.
+    let received = now_us() / 1000
     let event = field(answer, "fixture_update")
     if event.is_object() {
         b.reporting = true
-        bridge_update(mut b, event, sent_ms)
+        bridge_update(mut b, event, received)
         b.drain.limit_ms = std.num.min<u64>(number(event, "drain_timeout_ms", 0), 86400000)
     }
     let legacy_window = b.follow.pending && !b.follow.runner_drain && !b.follow.running &&
-        sent_ms < b.follow.pending_since + 1200000
+        received < b.follow.pending_since + 1200000
     let action = if !legacy_window && runner.lifecycle.draining(b.follow) { "begin" } else { "end" }
-    let _ = runner.lifecycle.drain(mut b.drain, action, "", sent_ms)
+    let _ = runner.lifecycle.drain(mut b.drain, action, "", received)
     b.closing = b.exit || runner.lifecycle.claims_closed(b.drain, sent_ms)
     if !b.closing && !flag(answer, "restart") && field(answer, "worktree_actions") is .List(_) {
         worktree_actions(mut b, rows(field(answer, "worktree_actions")), flag(answer, "worktree_record_stamp"))
