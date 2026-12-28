@@ -1,0 +1,131 @@
+namespace runner.worktrees
+
+// A registered fixture lane always has a fixed relative path. The hub can
+// select a branch only in this private namespace, never a ref expression.
+priv fn turn_branch(branch: str) -> bool {
+    let leaf = std.text.strip_prefix(branch, "tico/") ?? ""
+    valid_part(leaf, false)
+}
+
+priv fn attached_branch(name: str, lane: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    let path = turn_path(name, lane)
+    if path.is_empty() || std.sys.Fs.lstat("repos")?.kind != .Dir { fail Refusal { detail: "invalid checkout" } }
+    check_location(path)?
+    let key = name.replace("/", "__")
+    let base = "repos/$key"
+    managed(base, name)?
+    linked(base, path)?
+    let branch = git(path, ["symbolic-ref", "--short", "HEAD"])?
+    if !turn_branch(branch) { fail Refusal { detail: "unsupported branch" } }
+    branch
+}
+
+pub fn attachment(name: str, lane: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    attached_branch(name, lane) catch { _ => "" }
+}
+
+priv fn fixture_setup(link: Link, mode: str) -> bool needs { std.sys.Process, std.sys.Fs }
+    fails { std.sys.IoError, Refusal } {
+    if mode == "none" { return true }
+    // The two commands below are constants. No executable or argument from
+    // a hub response or repository file is passed to the process service.
+    let child = std.sys.command(if mode == "pass" { "/usr/bin/printf" } else { "/usr/bin/awk" })
+    child.args = if mode == "pass" { ["ok\n"] } else { ["BEGIN { exit 3 }"] }
+    child.cwd = link.path.clone()
+    child.env = .Some(["HOME=/dev/null", "PATH=/usr/bin:/bin", "LC_ALL=C"])
+    child.timeout_ns = 5000000000
+    let output = std.sys.Process.run(child) catch { _ => return false }
+    if mode != "pass" || output.stdout != "ok\n" { return false }
+    let lane = link.task_id.clone()
+    let file = "tasks/$lane/setup-ran"
+    if entry_exists(file)? { return read(file)? == "ok\n" }
+    std.sys.write_text(file, output.stdout)?
+    true
+}
+
+priv fn transition(action: str, name: str, lane: str, registration: str, branch: str, phase: str, mode: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    let path = turn_path(name, lane)
+    if path.is_empty() || !turn_branch(branch) || !valid_part(registration, false) ||
+        std.sys.Fs.lstat("repos")?.kind != .Dir { fail Refusal { detail: "invalid registration" } }
+    let key = name.replace("/", "__")
+    let base = "repos/$key"
+    managed(base, name)?
+    check_location(path)?
+    directory("tasks")?
+    directory("tasks/.checkout-state")?
+    directory("tasks/.checkout-state/$lane")?
+    directory("tasks/$lane")?
+    let marker = "tasks/.checkout-state/$lane/$key.json"
+    let link = Link {
+        link_id: "$lane/$key", task_id: lane.clone(), repo: name.clone(), registered: registration.clone(),
+        path: path.clone(), branch: branch.clone(), expected_base: base.clone(),
+    }
+    if entry_exists(marker)? {
+        link = std.json.decode<Link>(read(marker)?) catch { _ => fail Refusal { detail: "invalid checkout proof" } }
+        if link.link_id != "$lane/$key" || link.registered != registration || link.task_id != lane ||
+            link.repo != name || link.path != path || link.branch != branch || link.expected_base != base ||
+            link.granted || link.session || (link.state != "present" && link.state != "pending") ||
+            !object_id(link.checkout_target) { fail Refusal { detail: "changed registration" } }
+        if link.checkout_state == "ready" {
+            verify(base, path, mut link)?
+            if link.state != "present" || link.setup_pending { fail Refusal { detail: "missing ready proof" } }
+            return std.json.encode(link)
+        }
+    } else {
+        if phase != "queued" { fail Refusal { detail: "missing registration" } }
+        if action == "attach" {
+            if attached_branch(name, lane)? != branch { fail Refusal { detail: "wrong attached branch" } }
+            link.checkout_target = git(path, ["rev-parse", "--verify", "HEAD"])?
+            verify(base, path, mut link)?
+            link.checkout_state = "ready"
+            link.setup_pending = false
+            link.state = "present"
+        } else {
+            if action != "add" || entry_exists(path)? { fail Refusal { detail: "occupied registration" } }
+            link.checkout_target = git(base, ["rev-parse", "--verify", "refs/heads/main"])?
+            link.expected_head = link.checkout_target.clone()
+        }
+        save(marker, link)?
+        return std.json.encode(link)
+    }
+    if link.checkout_state != phase {
+        if phase == "queued" && link.checkout_state != "setup_running" { return std.json.encode(link) }
+        fail Refusal { detail: "checkout phase changed" }
+    }
+    if phase == "initializing" && action == "add" {
+        if !entry_exists(path)? {
+            let root = std.sys.Fs.resolve(".")?
+            if git(base, ["rev-parse", "--verify", "refs/heads/main"])? != link.checkout_target {
+                fail Refusal { detail: "checkout target changed" }
+            }
+            let _ = git(base, ["worktree", "add", "--quiet", "-b", branch.clone(), "$root/$path", link.checkout_target.clone()])?
+        }
+        verify(base, path, mut link)?
+        link.checkout_state = "checkout_ready"
+        save(marker, link)?
+    } else if phase == "checkout_ready" || (phase == "setup_failed" && action == "setup") {
+        verify(base, path, mut link)?
+        begin_setup(marker, mut link)?
+    } else if phase == "setup_running" {
+        verify(base, path, mut link)?
+        if !fixture_setup(link, mode)? {
+            link.checkout_state = "setup_failed"
+            save(marker, link)?
+        } else {
+            finish_setup(marker, mut link) catch {
+                Refusal { detail } => {
+                    if link.checkout_state != "setup_failed" { fail Refusal { detail } }
+                },
+                std.sys.IoError { .. } => fail Refusal { detail: "setup unavailable" },
+            }
+        }
+    } else { fail Refusal { detail: "invalid checkout transition" } }
+    std.json.encode(link)
+}
+
+pub fn registration_step(action: str, name: str, lane: str, registration: str, branch: str, phase: str, mode: str) -> str
+    needs { std.sys.Fs, std.sys.Process } {
+    transition(action, name, lane, registration, branch, phase, mode) catch { _ => "" }
+}

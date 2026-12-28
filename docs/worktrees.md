@@ -7,8 +7,8 @@ The development CLI accepts `worktree <action> <owner/repository> <task>`. Use a
 | sync | Initialize a managed base from one synthetic file, verify a Git bundle of main, import into a managed bare mirror, advance main only if it is a fast-forward | add_and_restore, repositories, preserve_metadata |
 | policy | Check a proposed relative path, classify a file name and compute a work-in-progress branch without creating a checkout | policy |
 | report | Recheck dirty state, revision and registration count, then refresh repositories.json | repositories |
-| fetch | Use the local main ref as a synthetic upstream, writing separate tracked and behind refs | freshness |
-| fetchrepo | Fetch main from the validated local fixture mirror into a staged repository, verify the result, then publish it with a rename into a vacant destination | placement |
+| fetch | Use the local main ref as a synthetic upstream, writing separate tracked and behind refs | freshness, fetch_view |
+| fetchrepo | Fetch main from the validated local fixture mirror into a staged repository, verify the result, then publish it with a rename into a vacant destination | placement, staged_clone |
 | place | Record a generation and fast-forward a clean returning branch once, preserving dirty and divergent checkouts | placement |
 | watch | Read synthetic watcher output through a bounded child process, split events from the log, commit watcher state only after acceptance | watcher |
 | add | Write initialization proof, create a branch and linked checkout, verify identity, run fixture setup, mark ready. A repeated add leaves ready setup unchanged | add_and_restore, recovery |
@@ -25,7 +25,9 @@ The `safety` scenario also rejects traversal, symbolic-link roots, unmanaged wor
 
 Use `python3 tests/worktrees.py <binary>` on the hosted runner. Fixtures use local temporary directories and remove only their own data. Test outcomes belong in the centralized CI log.
 
-Git auto-maintenance, auto-GC and optional locks are disabled on runner invocations. The `locked_metadata` scenario checks old config, index and branch locks and a linked checkout's own index lock. It compares the base index and lock identities before and after refusal. A FIFO in place of a checkout proof must also cause refusal. Only the fixed mirror fetch enables Git's local file transport. A failed staging operation can leave a private partial directory requiring inspection before retry.
+Git auto-maintenance, auto-GC and optional locks are disabled on runner invocations. The `locked_metadata` scenario checks old config, index and branch locks and a linked checkout's own index lock. It compares the base index, draft bytes and lock identities before and after refusal, both with a descriptor held open and after closing it. The CLI provides a relative location and age for recognized regular locks at least 30 minutes old. The runner never deletes them. A FIFO in place of a checkout proof must also cause refusal.
+
+Only the fixed mirror fetch enables Git's local file transport. Missing and empty mirrors fail before creating a staging directory. An interrupted clone can restart with an empty staging folder, optionally containing an empty `.git` folder. Partial files require manual inspection. The placement and empty-mirror diagnostics use the reference wording about GitHub. Their source is always the local synthetic mirror.
 
 ## Dispatch on the loopback hub
 
@@ -51,7 +53,9 @@ For `policy`, set `path`, `link_id` and `entry` in `.repository-request.json`. T
 
 For `fetch`, the task argument identifies a turn. The optional workspace file `.repository-request.json` sets `now_ms`, `chat`, `hint` and `pushed`. A second synchronization within 15 seconds of the same turn can use its cached revision. A chat within 300 seconds of a recent synchronization can consume an earlier result and stage the newest one under `refs/tico/fetched/origin/main`. The test first changes main in the synthetic base. It then checks that the background result leaves the current tracking ref and FETCH_HEAD alone. Both operations are synchronous in the fixture. A push hint forces a foreground refresh.
 
-For `watch`, the task identifies a watcher. The controlled program reads `watcher-<task>.txt` from the synthetic base. Use `every` and `timeout` in seconds, `enabled`, `accepted`, `now_ms` and `fixture_timeout` in the optional request. Rejected reports do not advance the counter. Execution is serialized by the workspace lock. The fixture redacts a known sentinel only. It has no secrets, arbitrary executables, live report endpoint, multi-program scheduling, or transactional rollback of a user program's directory.
+With `checkout` set to true in the CLI request, the runner fast-forwards a clean `fixture-view` branch to the selected revision. The `fetch_view` case writes changes from a separate worktree on main and checks file visibility on the first chat, next chat, following chat, task, placement change and cache expiry. Other branches cannot be advanced by this option.
+
+For `watch`, the task identifies a watcher. The controlled program reads `watcher-<task>.txt` from the synthetic base. Use `every` and `timeout` in seconds, `enabled`, `accepted`, `now_ms` and `fixture_timeout` in the optional request. Rejected reports do not advance the counter. The first 50 valid events have field limits in Unicode scalar values. Only a Boolean true forwards the incident flag. Rejected lines and overflow go to a bounded log. Execution is serialized by the workspace lock. The fixture redacts a known sentinel only. It has no secrets, arbitrary executables, live report endpoint, multi-program scheduling, or transactional rollback of a user program's directory.
 
 ## Scope compared with the pinned runner
 

@@ -3,6 +3,7 @@ namespace runner.worktrees
 @derive(std.Json)
 priv struct Link {
     link_id: str
+    registered: str = ""
     task_id: str
     repo: str
     path: str
@@ -86,11 +87,19 @@ priv fn verify(base: str, path: str, mut link: Link) needs { std.sys.Fs, std.sys
 }
 
 priv fn setup(marker: str, mut link: Link) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    begin_setup(marker, mut link)?
+    finish_setup(marker, mut link)?
+}
+
+priv fn begin_setup(marker: str, mut link: Link) needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
     link.checkout_state = "setup_running"
     link.setup_pending = true
     link.state = "pending"
     link.setup_runs += 1
     save(marker, link)?
+}
+
+priv fn finish_setup(marker: str, mut link: Link) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
     // Synthetic setup only. Never evaluate a command from a task or repository.
     let missing = git(link.path, ["ls-files", "--deleted"])?
     let fixture = std.path.join(link.path, "fixture.txt")

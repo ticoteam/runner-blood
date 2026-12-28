@@ -31,14 +31,125 @@ def git(path, *args):
 def invoke(root, action, task="task-1", *, name=NAME, refused=False):
     # Inherited Git settings must have no effect on a runner-owned command.
     env = dict(ENV, GIT_DIR="not-a-repository", GIT_WORK_TREE="unrelated")
+    args = [RUNNER, "worktree", action, name]
+    if task is not None:
+        args.append(task)
     result = subprocess.run(
-        [RUNNER, "worktree", action, name, task], env=env, cwd=root,
+        args, env=env, cwd=root,
         capture_output=True, text=True, timeout=30,
     )
     row = json.loads(result.stdout)
     assert result.returncode == int(refused), (action, result.returncode, row.get("error"))
     assert ("error" in row) == refused, action
     return row
+
+
+def registration():
+    from integration import API, fixture
+
+    class LinkAPI(API):
+        def do_GET(self):
+            seen.append((self.command, self.path[8:]))
+            super().do_GET()
+
+        do_POST = do_GET
+        do_PATCH = do_GET
+
+    with fixture() as hub:
+        hub.RequestHandlerClass = LinkAPI
+        root = hub.root
+        invoke(root, "sync")
+        config = root / "runner.json"
+        base = root / "repos/fixture__project"
+        task = "task-0007"
+        seen = []
+        patches = []
+
+        def select(lane, branch, key):
+            config.write_text(json.dumps(dict(json.loads(config.read_text()), synthetic={
+                "worktree_turn": dict(repo=NAME, task_id=task, lane=lane),
+            })))
+            return dict(link_id=key, repo=NAME, branch=branch, path=f"tasks/{lane}/fixture__project",
+                        state="pending", checkout_state="queued", setup_pending=True)
+
+        def handle(route, data, key):
+            if route == "tasks/t7":
+                return 200, {"task": {"id": task}}
+            if route == "runners/me/repositories":
+                return 200, dict(configured=True, repositories=[
+                    dict(full_name=NAME, access="write", default_branch="main", setup_command=setup),
+                ])
+            if route == f"tasks/{task}/worktrees":
+                assert data == {"repo": NAME}
+                return 200, record
+            if route == f"tasks/{task}/worktrees/attach":
+                assert data == dict(repo=NAME, path=record["path"], branch="tico/mine")
+                return 200, {key: record[key] for key in ("link_id", "path", "branch", "state")}
+            if route == f"tasks/{task}/links":
+                return 200, dict(links=[dict(kind="worktree", id=record["link_id"], repo=NAME,
+                                            path=record["path"], branch=record["branch"], detail=patches[-1])])
+            if route == f"tasks/{task}/links/{record['link_id']}":
+                assert seen[-1][0] == "PATCH"
+                marker = root / "tasks/.checkout-state" / record["path"].split("/")[1] / "fixture__project.json"
+                proof = json.loads(marker.read_text())
+                assert all(data[field] == proof[field] for field in (
+                    "state", "checkout_state", "setup_pending", "expected_head", "checkout_target", "expected_base",
+                ))
+                patches.append(data)
+                return 200, {}
+            return 404, {}
+
+        hub.handle = handle
+        setup = "echo ok > ../setup-ran"
+        record = select("t7", "tico/added", "link-0007")
+        added = invoke(root, "add", "t7")
+        assert seen[:3] == [("GET", "tasks/t7"), ("GET", "runners/me/repositories"),
+                            ("POST", f"tasks/{task}/worktrees")]
+        assert added["state"] == "present" and added["checkout_state"] == "ready" and not added["setup_pending"]
+        tree = root / record["path"]
+        assert Path(added["workspace_path"]) == tree.resolve()
+        assert git(tree, "symbolic-ref", "--short", "HEAD") == "tico/added"
+        assert (tree.parent / "setup-ran").read_text() == "ok\n"
+        assert [p["state"] + "/" + p["checkout_state"] for p in patches] == [
+            "pending/initializing", "pending/checkout_ready", "pending/setup_running", "present/ready",
+        ]
+        record.update(patches[-1])
+        again = invoke(root, "add", None)
+        assert again["state"] == "present" and again["checkout_state"] == "ready"
+        assert len(patches) == 4 and again["setup_runs"] == 1
+        record["expected_head"] = "0" * 40
+        invoke(root, "add", None, refused=True)
+        assert len(patches) == 4
+
+        record = select("t8", "tico/retry", "link-0008")
+        setup = "exit 3"
+        failed = invoke(root, "add", None, refused=True)
+        assert "setup failed (exit 3)" in failed["error"]["detail"]
+        assert patches[-1]["state"] == "pending" and patches[-1]["checkout_state"] == "setup_failed"
+        tree = root / record["path"]
+        assert (tree / ".git").is_file() and not (tree.parent / "setup-ran").exists()
+        setup = "echo ok > ../setup-ran"
+        done = invoke(root, "setup", None)
+        assert done["state"] == "present" and done["checkout_state"] == "ready" and done["setup_runs"] == 2
+        assert (tree.parent / "setup-ran").read_text() == "ok\n"
+        assert patches[-1]["state"] == "present" and patches[-1]["checkout_state"] == "ready"
+
+        record = select("t9", "tico/mine", "link-0009")
+        setup = ""
+        tree = root / record["path"]
+        tree.parent.mkdir()
+        git(base, "worktree", "add", "-b", "tico/mine", str(tree), "main")
+        attached = invoke(root, "attach", None, name=str(tree.resolve()))
+        assert Path(attached["workspace_path"]) == tree.resolve()
+        assert seen[-2:] == [("POST", f"tasks/{task}/worktrees/attach"), ("PATCH", f"tasks/{task}/links/link-0009")]
+        assert patches[-1]["state"] == "present" and patches[-1]["checkout_state"] == "ready"
+        assert patches[-1]["expected_head"] == git(tree, "rev-parse", "HEAD")
+        proof = json.loads((root / "tasks/.checkout-state/t9/fixture__project.json").read_text())
+        assert proof["registered"] == "link-0009" and proof["checkout_state"] == "ready"
+        record = select("t10", "tico/unsafe", "link-0010")
+        setup = "non-fixture setup"
+        invoke(root, "add", None, refused=True)
+        assert not (root / record["path"]).exists() and seen[-1] == ("GET", "runners/me/repositories")
 
 
 def reporting():
@@ -790,3 +901,5 @@ if __name__ == "__main__":
     print("PASS burst_recovery")
     reporting()
     print("PASS reporting")
+    registration()
+    print("PASS registration")
