@@ -2,7 +2,7 @@ name: Managed Pi upload pressure
 on:
   push:
     branches: [mchusma/runner-blood]
-    paths: ['.github/workflows/pressure.yml', 'tests/managed_pressure.py', 'tests/cleanup_overlap.py', 'ci/review.txt']
+    paths: ['.github/workflows/pressure.yml', 'tests/managed_pressure.py', 'tests/managed_schedule.py', 'tests/cleanup_overlap.py', 'ci/review.txt']
 permissions:
   contents: read
 jobs:
@@ -29,7 +29,14 @@ jobs:
           persist-credentials: false
       - run: python3 ci/meter.py setup bash ci/bootstrap.sh
       - run: python3 ci/meter.py optimized blood build --release runner.main -o "$RUNNER_TEMP/runner"
+      - name: Send the full 2000-delta schedule through live Pi pipes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 ci/meter.py schedule python3 tests/managed_schedule.py "$RUNNER_TEMP/runner" ${{ matrix.turns }} |
+            tee "$RUNNER_TEMP/schedule.jsonl"
       - name: Alternate five pairs on one machine
+        if: "!cancelled()"
         shell: bash
         run: |
           set -euo pipefail
@@ -41,5 +48,6 @@ jobs:
           name: pressure-${{ matrix.turns }}
           path: |
             ${{ runner.temp }}/pressure.jsonl
+            ${{ runner.temp }}/schedule.jsonl
             ${{ runner.temp }}/resources.jsonl
           if-no-files-found: error
