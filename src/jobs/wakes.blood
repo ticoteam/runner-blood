@@ -17,7 +17,7 @@ priv fn watch_tail(w: Watch, index: u64) -> str needs { std.sys.Fs } {
     let name = watch_folder(w.record.aid, index)
     let folder = "jobs/$name"
     let tmp = "$folder/tmp"
-    for path in ["jobs", folder, tmp] {
+    for path in ["jobs", folder, tmp.clone()] {
         let dir = std.sys.Fs.lstat(path) catch { _ => return "" }
         if dir.kind != .Dir { return "" }
     }
@@ -27,12 +27,12 @@ priv fn watch_tail(w: Watch, index: u64) -> str needs { std.sys.Fs } {
     let start: u64 = 0
     for i in 0..raw.len() {
         if raw.byte(i) != 10 { continue }
-        out.push(watch_line(raw[start..i]))
+        out.push(watch_line(raw[start..i].clone()))
         out.push("\n")
         start = i + 1
     }
     if start < raw.len() {
-        out.push(watch_line(raw[start..raw.len()]))
+        out.push(watch_line(raw[start..raw.len()].clone()))
     }
     watch_clip(out, 2000, true)
 }
