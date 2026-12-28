@@ -33,6 +33,7 @@ def run_case(body, should_switch, *, disabled=False):
         if should_switch:
             assert stages == ["spawn", "primary", "spawn", "new", "handled"], stages
             assert result["text"] == "handled" and result["outcome"] == "completed"
+            assert result["fallback"] == "codex" and "primary_limited" not in result and "primary_held" not in result
             assert result["tokens_in"] == 13 and result["tokens_out"] == 3
             assert ("bot#side:substitute", "codex") in sessions
             events = list(hub.events["a1"].values())

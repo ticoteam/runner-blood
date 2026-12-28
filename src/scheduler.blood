@@ -241,7 +241,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let running = jobs_running(jobs)
                 let summary = maintenance_readiness(runner.commands.readiness(runner.commands.reload_profiles(config), assignments.body), report)
                 let ready = bridge_readiness(bridge, bot_command_readiness(summary, assignments.body))
-                let reply = heartbeat(mut negotiation, mut book, port, capacity, ready, jobs_readiness(jobs), running, bridge_payload(bridge), at)
+                if flag(field(config, "synthetic"), "observe_bridge") {
+                    let _ = try std.sys.Fs.write_durable("bridge.json", bridge_snapshot(bridge), .Stable)
+                }
+                let reply = heartbeat(mut negotiation, mut book, port, capacity, ready, jobs_readiness(jobs, false), running, bridge.reports, at)
                 let ms = (now_us() - at) / 1000
                 let ok = success(reply)
                 let fields = json("{\"ms\":$ms,\"ok\":$ok,\"status\":${reply.status},\"tries\":${negotiation.heartbeat_posts}}")

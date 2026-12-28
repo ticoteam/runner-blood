@@ -295,8 +295,7 @@ priv fn bridge_shutdown(mut b: Bridge) needs { std.sys.Fs, std.sys.Process } {
     for id in ids { bridge_finish(mut b, id, false) }
 }
 
-priv fn bridge_payload(b: Bridge) -> str {
-    if !b.reporting { return b.reports.clone() }
+priv fn bridge_snapshot(b: Bridge) -> str {
     let state = b.follow.state.clone()
     let launches = b.updater.launches
     let fenced = b.closing
@@ -308,7 +307,7 @@ priv fn bridge_payload(b: Bridge) -> str {
     let services = runner.services.count(b.services)
     let screen = runner.services.screen_report(b.services)
     let backlog = b.backlog.len()
-    "${b.reports},\"fixture_state\":{\"update\":\"$state\",\"launches\":$launches,\"closed\":$fenced,\"retired\":$retired,\"completed\":$completed,\"errors\":$errors,\"repositories\":$repositories,\"checkouts\":$checkouts,\"services\":$services,\"screen\":$screen,\"backlog\":$backlog}"
+    "{\"update\":\"$state\",\"launches\":$launches,\"closed\":$fenced,\"retired\":$retired,\"completed\":$completed,\"errors\":$errors,\"repositories\":$repositories,\"checkouts\":$checkouts,\"services\":$services,\"screen\":$screen,\"backlog\":$backlog}"
 }
 
 priv fn bridge_update(mut b: Bridge, event: std.json.Value, now: u64) {

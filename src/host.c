@@ -174,6 +174,13 @@ static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
     if (kn) {
         snprintf(header, sizeof header, "Idempotency-Key: %.*s", (int)kn, key);
         if (!add_header(t, header)) goto fail;
+    } else if (bn || binary) {
+        /* Single-threaded transport. Durable retries already have stable
+         * keys from the outbox. Other POSTs get distinct request IDs. */
+        static unsigned long long serial;
+        snprintf(header, sizeof header, "Idempotency-Key: dev:%ld:%llu:%llu",
+                 (long)getpid(), (unsigned long long)dev_elapsed_us(), ++serial);
+        if (!add_header(t, header)) goto fail;
     }
 #define SET(opt, val) if (curl_easy_setopt(t->easy, CURLOPT_##opt, val) != CURLE_OK) goto fail
     SET(URL, url);

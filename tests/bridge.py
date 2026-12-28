@@ -11,6 +11,18 @@ from jobs import fake_rewriter, rewrite
 from worktrees import git
 
 
+def observe_bridge(hub):
+    path = hub.root / "runner.json"
+    config = json.loads(path.read_text())
+    config.setdefault("synthetic", {})["observe_bridge"] = True
+    path.write_text(json.dumps(config))
+
+
+def snapshot(hub, data):
+    assert "fixture_state" not in data
+    return json.loads((hub.root / "bridge.json").read_text())
+
+
 def with_descendant(root):
     # A real child shares only its provider's process group. A lock gives an
     # ownership proof without using an input PID or scanning host processes.
@@ -56,6 +68,7 @@ def assert_descendant_stopped(root):
 
 def update_recovery():
     with fixture(["after rollback"]) as hub:
+        observe_bridge(hub)
         normal = hub.handle
         states = []
         statuses = ["healthy", "unreachable", "rolled_back"]
@@ -65,7 +78,7 @@ def update_recovery():
                 assert len(states) >= 3, "claim before simulated rollback"
             status, response = normal(path, data, key)
             if path == "runners/heartbeat":
-                states.append(data.get("fixture_state"))
+                states.append(snapshot(hub, data))
                 update = {"desired": "0.6.0", "status": statuses[min(len(states), 3) - 1]}
                 if len(states) > 1:
                     update["target"] = "0.6.0"
@@ -84,6 +97,7 @@ def update_recovery():
 def during_turn():
     # A feed hint triggers the next heartbeat after the fake CLI has started.
     with fixture(["wait"], "stream-events") as hub:
+        observe_bridge(hub)
         with_descendant(hub.root)
         normal = hub.handle
         started = threading.Event()
@@ -109,7 +123,7 @@ def during_turn():
             if path == "attempts/a1/started":
                 started.set()
             if path == "runners/heartbeat" and started.is_set():
-                state = data.get("fixture_state", {})
+                state = snapshot(hub, data)
                 states.append(state)
                 update = {"desired": "0.6.0", "drain_timeout_ms": 50}
                 if state.get("launches"):
@@ -131,6 +145,7 @@ def during_turn():
 
 def checkout():
     with fixture(["checkout", "denied", "bad-service"]) as hub:
+        observe_bridge(hub)
         normal = hub.handle
         name = "fixture/project"
         marker = hub.root / "tasks/.checkout-state/a1/fixture__project.json"
@@ -153,7 +168,7 @@ def checkout():
                      "fixture_helper": "!f() { echo 'failed' >&2; echo quit=true; }; f"},
                 ])
             if path == "runners/heartbeat":
-                assert data["fixture_state"]["repositories"] == 2 and data["fixture_state"]["backlog"] == 1
+                assert snapshot(hub, data)["repositories"] == 2 and snapshot(hub, data)["backlog"] == 1
             if path == "jobs/claim" and response["attempt"]:
                 a = response["attempt"]
                 if a["id"] != "a3":

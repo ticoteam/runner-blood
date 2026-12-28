@@ -32,6 +32,7 @@ priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: 
     t.tried.push(previous)
     let next = runner.catalog.fallback(cfg, t.tried)
     if !next.is_object() { return false }
+    if t.tried.len() == 1 && t.fallback_reason == "limit" && flag(next, "default") { t.primary_limited = true }
     let host = runner.catalog.resolve(next)
     let model = string(next, "model")
     if host.is_empty() || model.is_empty() || model.contains("\n") || model.contains("\0") { return false }

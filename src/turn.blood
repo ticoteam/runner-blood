@@ -8,6 +8,7 @@ priv struct Turn {
     attempt: std.json.Value = .Null
     tried: Vec<str> = []
     fallback_reason: str = ""
+    primary_limited: bool = false
     tools_ran: bool = false
     spent_in: u64 = 0
     spent_out: u64 = 0
@@ -97,7 +98,7 @@ priv fn record_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: 
         if kind == "tool" { t.tools_ran = true }
         if kind == "error" { t.text = string(event, "error") }
         match kind {
-            "delta" | "message" | "tokens" | "rate_limits" | "status" | "error" | "tool" | "diagnostic" | "goal" => {
+            "delta" | "message" | "tokens" | "status" | "error" | "tool" | "diagnostic" | "goal" => {
                 let payload = std.json.object()
                 if event is .Object { keys, values } {
                     for i in 0..keys.len() {
@@ -216,6 +217,35 @@ priv fn claim_turn(db: runner.storage.Db, raw: std.json.Value, replayed: bool) -
     t
 }
 
+// Allocate a process independently from sending the first provider frame.
+// A retry of the start acknowledgement must retain the same allocation.
+priv fn launch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, stamp: u64)
+    needs { Local, std.sys.Fs, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let runtime = t.provider.harness.clone()
+    t.port = port
+    t.provider.skills = stage_skills(port, t.id, t.bot)
+    let arguments = runtime.clone()
+    for a in runner.providers.arguments(t.provider) {
+        if a.contains("\n") { fail runner.storage.Error.Invalid }
+        arguments.push("\n")
+        arguments.push(a)
+    }
+    if !identifier(runtime) { fail runner.storage.Error.Invalid }
+    t.timing.mark("skills_ready", now_us() / 1000)
+    load_cost(db, mut t)?
+    if string(field(t.attempt, "config"), "fixture_spawn_failure") != runtime {
+        borrow_child(mut pool, mut t, arguments, stamp)
+    }
+    if t.child.is_none() {
+        t.outcome = "failed"
+        t.text = "Fake provider unavailable"
+        t.fallback_reason = "unavailable"
+        return
+    }
+    capture_start(mut t.capture, t.attempt, runtime, stamp)
+    t.timing.mark("harness_spawned", now_us() / 1000)
+}
+
 // Waits release the scheduler. Other leases, uploads and child pipes keep moving.
 priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, stamp: u64)
     needs { Local, std.sys.Fs, std.sys.Process, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
@@ -223,7 +253,8 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     let thread = t.provider.thread_id.clone()
     let runtime = t.provider.harness.clone()
     if !t.uncertain_start && stamp >= t.reserved_until && !(field(t.attempt, "start_reservation_seconds") is .Null) {
-        let answer = request(port, "attempts/$id/start-place", "{}", "")
+        let place = if t.child.is_some() { r#"{"harness_allocated":true}"# } else { "{}" }
+        let answer = request(port, "attempts/$id/start-place", place, "")
         if retryable(answer) || (success(answer) && !flag(answer.body, "stop") && !flag(answer.body, "reserved")) {
             t.start_at = stamp + 1000
             return
@@ -237,7 +268,13 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     }
     if now_us() / 1000 >= t.lease.deadline_ms { return }
     let key = if t.wait_count == 0 { "started:$id" } else { "started:$id:${t.wait_count}" }
-    let body = "{\"thread_id\":${std.json.encode(thread)}}"
+    if runtime == "codex" && !burst_turn(t.attempt) && !held_primary(t.attempt) &&
+        !field(t.attempt, "start_reservation_seconds").is_null() && t.child.is_none() {
+        launch_host(db, port, mut pool, mut t, stamp)?
+        if t.child.is_none() || now_us() / 1000 >= t.lease.deadline_ms { return }
+    }
+    let allocation = if t.child.is_some() { ",\"harness_allocated\":true" } else { "" }
+    let body = "{\"thread_id\":${std.json.encode(thread)}$allocation}"
     let started = request(port, "attempts/$id/started", body, key)
     t.uncertain_start = retryable(started)
     if t.uncertain_start { t.start_at = stamp + 1000; return }
@@ -264,20 +301,10 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
         t.text = "The prepared Burst checkout is no longer available"
         return
     }
-    t.provider.skills = stage_skills(port, t.id, t.bot)
-    let arguments = runtime.clone()
-    for a in runner.providers.arguments(t.provider) {
-        if a.contains("\n") { fail runner.storage.Error.Invalid }
-        arguments.push("\n")
-        arguments.push(a)
+    if t.child.is_none() {
+        launch_host(db, port, mut pool, mut t, stamp)?
+        if t.child.is_none() { return }
     }
-    if !identifier(runtime) { fail runner.storage.Error.Invalid }
-    t.timing.mark("skills_ready", now_us() / 1000)
-    load_cost(db, mut t)?
-    borrow_child(mut pool, mut t, arguments, stamp)
-    capture_start(mut t.capture, t.attempt, runtime, stamp)
-    t.timing.mark("harness_spawned", now_us() / 1000)
-    if t.child is .None { t.outcome = "failed"; t.text = "Fake provider unavailable"; return }
     errdefer close_child(mut t)
     if begin_call(db, port, mut t)? { return }
     let enriched = bot_context(t.attempt)

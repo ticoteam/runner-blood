@@ -71,11 +71,11 @@ priv fn jobs_running(pool: JobPool) -> str {
     "[$text]"
 }
 
-priv fn jobs_readiness(pool: JobPool) -> str {
+priv fn jobs_readiness(pool: JobPool, diagnostics: bool) -> str {
     let closed = pool.closed
     let residue = pool.residue
-    let available = container_ready(pool)
-    "{\"plain\":false,\"why\":\"synthetic workloads only\",\"docker\":false,\"residue\":$residue,\"fixture_available\":$available,\"closing\":$closed,\"work_bytes\":null,\"docker_bytes\":null}"
+    let extra = if diagnostics { ",\"fixture_available\":${container_ready(pool)}" } else { "" }
+    "{\"plain\":false,\"why\":\"synthetic workloads only\",\"docker\":false,\"residue\":$residue$extra,\"closing\":$closed,\"work_bytes\":null,\"docker_bytes\":null}"
 }
 
 priv fn container_ready(pool: JobPool) -> bool {
