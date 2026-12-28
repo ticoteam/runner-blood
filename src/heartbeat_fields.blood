@@ -6,7 +6,10 @@ priv fn valid_heartbeat_limit(body: std.json.Value) -> bool {
     if !body.is_object() { return false }
     let limit = field(body, "turns_at_once")
     if limit.is_null() { return true }
-    if limit is .Number(n) { return (try std.num.parse_u64(n.text)) is .Some(_) }
+    if limit is .Number(n) {
+        let parsed: Option<u64> = try std.num.parse_u64(n.text)
+        return parsed.is_some()
+    }
     false
 }
 
@@ -31,6 +34,33 @@ priv fn hold_readiness(mut n: Negotiation, sent: std.json.Value, detail: str, at
         }
     }
     false
+}
+
+test "readiness refusal checks the sent path and leaves sibling reports and capabilities available" {
+    let n = Negotiation { browser: true, compute: true }
+    let posted = json(r#"{"schema_version":1,"screen":{},"compute":{},"worktrees":true}"#)
+    assert !hold_readiness(mut n, posted, "body.readiness.browser: Extra inputs", 1)
+    assert !hold_readiness(mut n, posted, "body.readiness.screen_name: Extra inputs", 1)
+    assert !hold_readiness(mut n, posted, "body.readiness.screen: invalid value", 1)
+    assert !hold_readiness(mut n, posted, "body.readiness.schema_version: Extra inputs", 1)
+    assert hold_readiness(mut n, posted, "body.readiness.StructuredReadiness.screen: Extra inputs", 1)
+    assert !offers(n, "readiness.screen", 600000000) && offers(n, "readiness.screen", 600000001)
+    assert hold_readiness(mut n, posted, "body.readiness.worktrees: extra", 1)
+    assert !offers(n, "readiness.worktrees", 2) && offers(n, "worktrees", 2)
+    assert hold_readiness(mut n, posted, "readiness.compute: extra", 1)
+    assert !offers(n, "readiness.compute", 2) && offers(n, "compute_running", 2)
+    assert capabilities(n, 2).contains("compute_jobs_v1")
+}
+
+test "only integer limits, null and absent limits may update capacity" {
+    assert valid_heartbeat_limit(json("{}"))
+    assert !valid_heartbeat_limit(json("[]"))
+    for value in ["0", "1", "256", "null"] {
+        assert valid_heartbeat_limit(json("{\"turns_at_once\":$value}"))
+    }
+    for value in ["-1", "1.5", "true", "\"3\"", "18446744073709551616"] {
+        assert !valid_heartbeat_limit(json("{\"turns_at_once\":$value}"))
+    }
 }
 
 // A field can be rejected on one list without changing the negotiated

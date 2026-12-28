@@ -606,6 +606,119 @@ def held_fallback():
         assert hub.completions["a3"]["outcome"] == "completed"
 
 
+def acknowledged_capacity():
+    # The hub has already started a1, but no child exists yet. The human
+    # may still run. A second routine cannot borrow a1's running place.
+    with fixture(["waiting", "second", "person"]) as hub:
+        original = hub.handle
+        starts, allocation, snapshots = {}, {}, []
+
+        def handle(path, data, key):
+            assert not path.endswith("/start-place")
+            if path.endswith("/started"):
+                aid = path.split("/")[1]
+                assert aid not in starts
+                starts[aid] = time.monotonic()
+                if aid == "a3":
+                    assert not (hub.root / "launches").exists()
+                    with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:
+                        snapshots.append(db.execute("SELECT count(*) FROM attempts WHERE phase='running'").fetchone()[0])
+            if path.endswith("/skills"):
+                allocation[path.split("/")[1]] = time.monotonic()
+            status, answer = original(path, data, key)
+            if path == "runners/heartbeat":
+                answer.update(turns_at_once=2, start_places=True)
+            if path == "jobs/claim" and answer["attempt"]:
+                turn = answer["attempt"]
+                turn.update(start_reserved=True, start_reservation_seconds=180)
+                if turn["id"] == "a1":
+                    turn["fixture_after_ack_pressure"] = [dict(memory=n, platform="linux") for n in (98, 82, 79)]
+                if turn["id"] == "a3":
+                    turn["message"]["from_actor"] = "human:test"
+            return status, answer
+
+        hub.handle = handle
+        run(hub)
+        assert snapshots == [1] and list(starts) == ["a1", "a3", "a2"]
+        assert allocation["a1"] - starts["a1"] >= 1.95
+        assert allocation["a3"] < allocation["a1"] < starts["a2"]
+        assert all(c["outcome"] == "completed" for c in hub.completions.values())
+
+
+def acknowledged_fallback():
+    # Test both a held primary (fallback selected before /started) and
+    # a primary whose first allocation fails after acknowledgement.
+    for held, stopped in [(True, False), (False, False), (True, True)]:
+        with fixture(["ordinary"]) as hub:
+            offer_peer(hub)
+            original = hub.handle
+            asks, starts, skills = [], [], []
+            marker = hub.root / "provider-allocation"
+            script = hub.root / "fake-provider"
+            source = script.read_text()
+            anchor = "provider = sys.argv[1]"
+            assert source.count(anchor) == 1
+            script.write_text(source.replace(anchor, anchor + '\nimport time\n'
+                'with open("provider-allocation", "x") as out:\n'
+                '    out.write(str(time.monotonic()))\n'))
+            pending = threading.Event()
+
+            def handle(path, data, key):
+                if path.endswith("/start-place"):
+                    asks.append(data)
+                    return 200, {"reserved": True}
+                if path.endswith("/started"):
+                    assert "harness_allocated" not in data
+                    starts.append((key, time.monotonic()))
+                if path.endswith("/skills"):
+                    skills.append(time.monotonic())
+                status, answer = original(path, data, key)
+                if path == "runners/heartbeat":
+                    answer.update(turns_at_once=1, start_places=True)
+                if path == "jobs/claim" and answer["attempt"]:
+                    fallback = dict(harness="antigravity", model="gemini-4-neon")
+                    cfg = (dict(harness="codex", primary_held="held", fallback=fallback) if held else
+                           dict(harness="pi", fixture_spawn_failure="pi", fallback=fallback))
+                    samples = [dict(memory=n, platform="linux") for n in (98, 82)]
+                    if stopped:
+                        samples.extend([dict(memory=98, platform="linux")] * 8)
+                    else:
+                        samples.append(dict(memory=79 if held else 98, platform="linux" if held else "darwin"))
+                    answer["attempt"].update(config=cfg, start_reservation_seconds=180, fresh_session=True,
+                                             fixture_fallback_pressure=samples)
+                elif path == "jobs/claim" and starts:
+                    with closing(sqlite3.connect(hub.root / "runner.sqlite")) as db:
+                        if db.execute("SELECT phase FROM attempts").fetchone() == ("running",):
+                            pending.set()
+                return status, answer
+
+            hub.handle = handle
+            if stopped:
+                with subprocess.Popen([RUNNER, "run"], **hub.options) as child:
+                    try:
+                        assert pending.wait(5)
+                        child.send_signal(signal.SIGINT)
+                        assert child.wait(timeout=4) == 0
+                    finally:
+                        if child.poll() is None:
+                            child.kill()
+                            child.wait()
+            else:
+                run(hub)
+            assert asks == [{}] and [key for key, _ in starts] == ["started:a1"]
+            result = hub.completions["a1"]
+            if stopped:
+                assert not skills and not marker.exists()
+                assert result["outcome"] == "interrupted" and not result.get("limited")
+            else:
+                assert result["outcome"] == "completed" and result["text"] == "antigravity-a1"
+                assert len(skills) == 1 and float(marker.read_text()) - starts[0][1] >= 1.95
+                if held:
+                    assert skills[0] - starts[0][1] >= 1.95
+                else:
+                    assert float(marker.read_text()) - skills[0] >= 1.95
+
+
 def already_allocated():
     with fixture(["allocated"]) as hub:
         offer_peer(hub)
@@ -625,12 +738,15 @@ def already_allocated():
             status, answer = original(path, data, key)
             if path == "jobs/claim" and answer["attempt"]:
                 answer["attempt"].update(start_reserved=True, start_reservation_seconds=180,
+                    fixture_after_ack_pressure=[dict(memory=98, platform="linux")] * 8,
                     config=dict(harness="codex"), fixture_pressure=[
                         dict(memory=79, platform="linux"), dict(memory=98, platform="linux")])
             return status, answer
 
         hub.handle = handle
+        began = time.monotonic()
         run(hub)
+        assert time.monotonic() - began < 6
         assert places == [{"harness_allocated": True}]
         assert [key for key, _ in starts] == ["started:a1", "started:a1:1"]
         assert all(body["harness_allocated"] is True for _, body in starts)
@@ -1115,6 +1231,8 @@ def reservations():
     draining_start()
     burst_start_fence()
     already_allocated()
+    acknowledged_capacity()
+    acknowledged_fallback()
     held_fallback()
     pressure()
     pressure_and_lease()

@@ -106,6 +106,61 @@ priv fn pressure_reason(mut p: Pressure, sample: std.json.Value, linux: bool) ->
     "computer busy: memory $pct%"
 }
 
+priv fn read_pressure(mut p: Pressure, reading: std.json.Value) -> str needs { Local } {
+    let linux = match string(reading, "platform") {
+        "linux" => true,
+        "darwin" => false,
+        _ => Local.darwin() == 0,
+    }
+    pressure_reason(mut p, reading, linux)
+}
+
+priv fn allocation_samples(t: Turn) -> std.json.Value {
+    if t.waiting_fallback && field(t.attempt, "fixture_fallback_pressure").is_array() {
+        return field(t.attempt, "fixture_fallback_pressure")
+    }
+    field(t.attempt, "fixture_after_ack_pressure")
+}
+
+// An acknowledged claim is already running from the hub's perspective.
+// Keep its place and lease throughout local pressure. Never re-acknowledge
+// the start or send a pre-start waiting reason for this phase.
+priv fn advance_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut pressure: Pressure, mut t: Turn, now: u64) -> bool
+    needs { Local, std.sys.Fs, std.sys.Process, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    if t.lease.stopped || t.lease.lost || now >= t.lease.deadline_ms {
+        t.awaiting_host = false
+        t.fallback_reason = ""
+        if t.lease.stopped {
+            t.outcome = "interrupted"
+            t.text = "Stopped before provider launch"
+        } else {
+            t.lease.lost = true
+            t.outcome = "failed"
+            t.text = "Computer lost or heartbeat stopped (execution lease expired)"
+        }
+        return true
+    }
+    if now < t.start_at { return false }
+    let readings = allocation_samples(t)
+    if t.child.is_none() && t.allocation_sample < readings.len() {
+        let reading = readings.at(t.allocation_sample) ?? .Null
+        t.allocation_sample += 1
+        if !read_pressure(mut pressure, reading).is_empty() {
+            t.start_at = now + 1000
+            return false
+        }
+    }
+    t.awaiting_host = false
+    if t.waiting_fallback && t.fallback_reason == "unavailable" {
+        // Resume the normal fallback eligibility check. No process was
+        // allocated for the original provider.
+        t.outcome = "failed"
+    } else {
+        dispatch_host(db, port, mut pool, mut t, now)?
+    }
+    true
+}
+
 // Return and grant deliberately share one transfer. A turn may not race
 // a new request against its own unresolved release. Other turns can use
 // the released local slot immediately.
@@ -149,12 +204,7 @@ priv fn prepare_start(mut bridge: Bridge, mut pressure: Pressure, port: u64, mut
     if t.child.is_none() && t.sample < samples.len() && samples.is_array() {
         let reading = samples.at(t.sample) ?? .Null
         t.sample += 1
-        let linux = match string(reading, "platform") {
-            "linux" => true,
-            "darwin" => false,
-            _ => Local.darwin() == 0,
-        }
-        let reason = pressure_reason(mut pressure, reading, linux)
+        let reason = read_pressure(mut pressure, reading)
         if !reason.is_empty() {
             defer_start(port, mut t, reason, at)
             return false
