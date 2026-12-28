@@ -268,7 +268,8 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
         link.parking_owner = ""
         link.reclaim_intent = false
     }
-    if link.checkout_state == "initializing" && action == "add" && !entry_exists(path)? {
+    let fresh_add = link.checkout_state == "initializing" && action == "add" && !entry_exists(path)?
+    if fresh_add {
         let root = std.sys.Fs.resolve(".")?
         let target = git(base, ["rev-parse", "--verify", "refs/heads/main"])?
         if link.branch != branch || (!scoped && link.checkout_target != target) {
@@ -280,7 +281,7 @@ priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { 
             let _ = git(base, ["worktree", "add", "--quiet", "-b", branch, "$root/$path", target])?
         }
     }
-    if link.session && (action == "add" || action == "cleanup" || action == "grant") {
+    if link.session && !fresh_add && (action == "add" || action == "cleanup" || action == "grant") {
         check_session_lock(base, path, link)?
     }
     verify(base, path, mut link)?

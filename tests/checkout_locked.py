@@ -1,5 +1,6 @@
 """A previous checkout has no current writer that can vouch for missing bytes."""
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -84,6 +85,27 @@ def whole():
         assert (root / "retired/one/fixture__project/fixture.txt").is_file()
 
 
+def lost_lock():
+    with lane() as (root, tree, admin):
+        proof = root / "tasks/.checkout-state/one/fixture__project.json"
+        proof.write_text(json.dumps(dict(json.loads(proof.read_text()), checkout_state="initializing")))
+        saved = proof.read_bytes()
+        original = (admin / "index").read_bytes()
+        (admin / "index").unlink()
+        for missing in (True, False):
+            if not missing:
+                (admin / "index").write_bytes(original)
+                (tree / "draft").write_text("preserve")
+            for command in ("session", "cleanup"):
+                answer = invoke(root, command, "one", refused=True)
+                assert "never finished" in answer["error"]["detail"]
+                assert proof.read_bytes() == saved and not (admin / "locked").exists()
+                assert (admin / "index").exists() != missing
+        assert (tree / "draft").read_text() == "preserve"
+        (tree / "draft").unlink()
+        assert invoke(root, "session", "one")["checkout_state"] == "ready"
+
+
 def unsafe():
     with lane() as (root, tree, admin):
         lock = admin / "locked"
@@ -98,5 +120,6 @@ if __name__ == "__main__":
     stopped(False)
     stopped(True)
     whole()
+    lost_lock()
     unsafe()
     print("PASS stale initialization, edits, complete checkout, manual lock and FIFO")

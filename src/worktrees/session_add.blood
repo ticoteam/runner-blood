@@ -108,10 +108,13 @@ priv fn session_add(base: str, path: str, branch: str, main: str, marker: str, m
 priv fn check_session_lock(base: str, path: str, link: Link)
     needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
     let metadata = linked_metadata(base, path)?
-    if !entry_exists("$metadata/locked")? { return }
-    let reason = read("$metadata/locked")?.trim()
+    let locked = entry_exists("$metadata/locked")?
+    // A crash may happen between unlocking and saving checkout_ready.
+    // A missing lock alone cannot prove the entire index reached disk.
+    if !locked && link.checkout_state != "initializing" { return }
+    let reason = if locked { read("$metadata/locked")?.trim() } else { "" }
     let owner = lane_owner(path)?
-    if reason != "initializing" && reason != "session-$owner" {
+    if locked && reason != "initializing" && reason != "session-$owner" {
         fail Refusal { detail: "session locked for review" }
     }
     let problem = "session checkout never finished"
@@ -126,9 +129,11 @@ priv fn check_session_lock(base: str, path: str, link: Link)
     }
     let _ = parked_snapshot(path, head) catch { _ => fail Refusal { detail: problem } }
     if lane_owner(path)? != owner || linked_metadata(base, path)? != metadata ||
-        read("$metadata/locked")?.trim() != reason || entry_exists("$metadata/index.lock")? {
+        entry_exists("$metadata/locked")? != locked || (locked && read("$metadata/locked")?.trim() != reason) ||
+        entry_exists("$metadata/index.lock")? {
         fail Refusal { detail: problem }
     }
+    if !locked { return }
     let root = std.sys.Fs.resolve(".")?
     let _ = git(base, ["worktree", "unlock", "$root/$path"])?
 }
