@@ -1,0 +1,105 @@
+namespace runner.worktrees
+
+// Only the synthetic data checkout and its independent bare mirror are
+// eligible. The caller checks assignment and open-path snapshots. No Git
+// command here updates a ref, fetches or refreshes the index.
+priv fn departed_tree(path: str, depth: u64, cutoff: i64, mut marks: Vec<str>) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > 24 || marks.len() >= 4096 { return false }
+    let meta = std.sys.Fs.lstat(path)?
+    if meta.dev != std.sys.Fs.lstat(".")?.dev || meta.modified.ns < 0 { return false }
+    if cutoff >= 0 && meta.modified.ns > cutoff { return false }
+    marks.push("$path:${meta.inode}:${meta.changed.ns}:${meta.modified.ns}:${meta.len}")
+    if meta.kind == .File { return meta.nlink == 1 && meta.len <= 16777216 }
+    if meta.kind != .Dir { return false }
+    let entries = std.sys.Fs.list(path)?
+    if entries.len() > 512 { return false }
+    for item in entries {
+        let leaf = item.name
+        if leaf != ".git" && leaf != ".gitignore" && !valid_part(leaf, false) { return false }
+        if !departed_tree(std.path.join(path, leaf), depth + 1, cutoff, mut marks)? { return false }
+    }
+    true
+}
+
+priv fn departed_snapshot(data: str, bare: str, cutoff: i64) -> Vec<str>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let volume = std.sys.Fs.lstat(".")?.dev
+    let marks: Vec<str> = []
+    for path in ["scratch", "scratch/fixture-data", data.clone(), "$data/repo", "mirrors", bare.clone()] {
+        let entry = std.sys.Fs.lstat(path)?
+        if entry.kind != .Dir || entry.dev != volume { return [] }
+        marks.push("$path:${entry.inode}")
+    }
+    let entries = std.sys.Fs.list(data)?
+    if entries.len() != 1 || entries[0].name != "repo" { return [] }
+    if !departed_tree(data, 0, cutoff, mut marks)? || !departed_tree(bare, 0, -1, mut marks)? { return [] }
+    marks.sort()
+    marks
+}
+
+priv fn departed_published(name: str, key: str, checkout: str, bare: str) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    managed(checkout, name)?
+    if read("$bare/config")? != BARE || read("$bare/tico-managed")? != key ||
+        read("$bare/HEAD")?.trim() != "ref: refs/heads/main" { return false }
+    git_metadata(bare, 0)?
+    for admin in ["$checkout/.git", bare.clone()] {
+        for file in ["worktrees", "modules", "shallow", "info/grafts", "info/attributes"] {
+            if entry_exists("$admin/$file")? { return false }
+        }
+    }
+    if git(bare, ["for-each-ref", "--format=%(refname)"])? != "refs/heads/main" { return false }
+    let refs = git(checkout, ["worktree", "list", "--porcelain"])?
+    let worktrees: u64 = 0
+    for line in refs.lines() { if line.starts_with("worktree ") { worktrees += 1 } }
+    let head = git(checkout, ["rev-parse", "--verify", "HEAD"])?
+    let dirty = !git(checkout, ["status", "--porcelain", "--untracked-files=all"])?.is_empty()
+    let repo = Repository { full_name: name.clone(), path: checkout.clone(), head, dirty, worktrees }
+    if review_orphan(checkout, key, repo)? != "main_mirrored" { return false }
+    // Matching commit names are insufficient if a tree or blob disappeared
+    // from the local mirror. Refuse extra unreachable work in the checkout.
+    for root in [checkout.clone(), bare.clone()] {
+        if !git(root, ["fsck", "--full", "--strict", "--no-reflogs", "--unreachable"])?.is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_departed_data(bot: str, repo: str, now: i64, park: bool) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    if now < 86400 || now > 9_000_000_000 || !valid_part(bot, false) || repo != "fixture/$bot" { return false }
+    let marker = std.sys.Fs.lstat(".synthetic")?
+    if marker.kind != .File || marker.nlink != 1 { return false }
+    let key = repo.replace("/", "__")
+    let bare = "mirrors/$key.git"
+    let data = "scratch/fixture-data/bot-${bot}.data"
+    let keep = "scratch/fixture-retained"
+    let target = "$keep/bot-${bot}.data"
+    let cutoff = (now - 86400) * 1_000_000_000
+    let before = departed_snapshot(data, bare, cutoff)?
+    if before.is_empty() || !departed_published(repo, key, "$data/repo", bare)? { return false }
+    if !park { return departed_snapshot(data, bare, cutoff)? == before }
+    directory(keep)?
+    let folder = std.sys.Fs.lstat(keep)?
+    if folder.dev != marker.dev || entry_exists(target)? { return false }
+    // Recheck the entire publication proof and the exact local identities,
+    // including locks or metadata introduced during Git's inspection.
+    if departed_snapshot(data, bare, cutoff)? != before || !departed_published(repo, key, "$data/repo", bare)? ||
+        departed_snapshot(data, bare, cutoff)? != before { return false }
+    let latest = std.sys.Fs.lstat(keep)?
+    if latest.kind != .Dir || latest.dev != folder.dev || latest.inode != folder.inode || entry_exists(target)? {
+        return false
+    }
+    std.sys.Fs.rename(data, target)?
+    true
+}
+
+pub fn review_departed_data(bot: str, repo: str, now: i64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    check_departed_data(bot, repo, now, false) catch { _ => false }
+}
+
+pub fn park_departed_data(bot: str, repo: str, now: i64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    check_departed_data(bot, repo, now, true) catch { _ => false }
+}

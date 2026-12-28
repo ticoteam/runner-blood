@@ -33,6 +33,14 @@ priv fn departed_sweep(spec: std.json.Value, initial: std.json.Value, latest: st
             let bot = keys[i].clone()
             let repo = values[i].as_str() ?? ""
             if !session_slug(bot) || !repo.starts_with("fixture/") || still_assigned(initial, owners, bot, repo) { continue }
+            if flag(spec, "data") && !still_assigned(latest, owners, bot, repo) {
+                let data = "scratch/fixture-data/bot-${bot}.data"
+                if !protected_path(spec, data) {
+                    if flag(spec, "review_only") {
+                        if runner.worktrees.review_departed_data(bot, repo, now) { reviewed_data.push(data.clone()) }
+                    } else if runner.worktrees.park_departed_data(bot, repo, now) { parked_data.push(data.clone()) }
+                }
+            }
             runner.worktrees.discover_departed(mut plan, bot, repo, now)
         }
     }
@@ -49,7 +57,7 @@ priv fn departed_sweep(spec: std.json.Value, initial: std.json.Value, latest: st
     let enough = number(spec, "enough", std.u64.MAX)
     let count: u64 = 0
     for row in plan {
-        if parked.len() + reclaimed.len() >= enough { break }
+        if flag(spec, "review_only") || parked.len() + reclaimed.len() >= enough { break }
         let key = row.name.replace("/", "__")
         if still_assigned(latest, owners, row.bot, row.name) || protected_path(spec, row.path) ||
             protected_path(spec, "repos/$key") { continue }
