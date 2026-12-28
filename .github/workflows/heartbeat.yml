@@ -17,6 +17,14 @@ jobs:
       - run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
       - name: Check native tests before the focused regressions
         run: python3 ci/meter.py unit blood test
+      - name: Compare the ten public fixtures offline
+        run: |
+          git init -q --bare "$RUNNER_TEMP/reference"
+          git -C "$RUNNER_TEMP/reference" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git c4cf6bd11319fd042c6d2156ad8bdc991ba35327
+          python3 ci/meter.py pinned python3 tests/providers/pinned.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"
+      - name: Run independent synthetic replays
+        if: "!cancelled()"
+        run: python3 ci/meter.py replay python3 tests/providers/replay.py "$RUNNER_TEMP/runner"
       - name: Check prompt context and compaction
         run: python3 ci/meter.py notes python3 tests/notes.py "$RUNNER_TEMP/runner"
       - name: Verify lease refusal and quarantine
@@ -42,11 +50,6 @@ jobs:
       - name: Preserve late tracked edits through managed worktree cleanup
         run: |
           PYTHONPATH=tests python3 ci/meter.py late-edit python3 -c 'import worktrees; worktrees.action_backoff(late=True)' "$RUNNER_TEMP/edited"
-      - name: Compare the ten public fixtures offline
-        run: |
-          git init -q --bare "$RUNNER_TEMP/reference"
-          git -C "$RUNNER_TEMP/reference" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git c4cf6bd11319fd042c6d2156ad8bdc991ba35327
-          python3 ci/meter.py pinned python3 tests/providers/pinned.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: "!cancelled()"
         with:

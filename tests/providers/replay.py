@@ -157,7 +157,7 @@ assistant = inbound(type="assistant", message={"id": "m", "content": [{"type": "
 check("claude", [
     *claude_open, {"dir": "in", "line": "invalid"},
     inbound(type="stream_event", event={"type": "content_block_delta", "delta": {"type": "text_delta", "text": "hello"}}),
-    user("change", priority="next"), assistant, assistant,
+    user("change", priority="next"), inbound(type="user", isReplay=True, uuid="<any>"), assistant, assistant,
     inbound(type="result", subtype="success", stop_reason="end_turn", result="hello",
             total_cost_usd=0.0, modelUsage={"test": {"inputTokens": 0}}),
     {"dir": "close"}, end, spawn, user("/compact"),
@@ -379,6 +379,7 @@ check("claude", [*claude_open, inbound(type="assistant", message={
     "id": "launch", "content": [{"type": "tool_use", "id": "c", "name": "Bash",
                                  "input": {"command": "sleep 1", "run_in_background": True}}]}),
     user("change", priority="next"), inbound(type="result", subtype="success", result="in progress"),
+    inbound(type="user", isReplay=True, uuid="<any>"),
     inbound(type="system", subtype="task_notification", tool_use_id="c", status="completed"),
     success, end], [[claude_start, {**shell, "status": "started", "summary": "sleep", "outside_actions": [],
                                   "reads_only": False}, {"act": "steer", "ok": True},

@@ -4,7 +4,7 @@ namespace runner.providers
 // Keep only the settled answer for the most recent input. Never count its
 // usage twice or close the turn on a roster from before a follow-up.
 pub struct ClaudeWait {
-    pub listed: bool = false,
+    pub exempt: Vec<str> = [],
     pub held: bool = false,
     pub answered: bool = false,
     pub unread_until: u64 = 0,
@@ -15,16 +15,20 @@ pub struct ClaudeWait {
 
 priv fn claude_roster(mut s: Session, mut b: Batch, tasks: std.json.Value) {
     if !tasks.is_array() { return }
-    s.state.claude_wait.listed = true
+    s.state.claude_wait.exempt.clear()
     s.state.claude_wait.held = false
     for i in 0..tasks.len() {
         let task = item(tasks, i)
         if !flag(task, "ambient") && !flag(task, "awaited") {
             s.state.claude_wait.held = true
-            return
+        } else {
+            for key in ["task_id", "tool_use_id"] {
+                let id = field(task, key)
+                if !id.is_empty() { s.state.claude_wait.exempt.push(id) }
+            }
         }
     }
-    if !s.state.claude_wait.answered || s.interrupted || !s.state.problem.is_empty() { return }
+    if s.state.claude_wait.held || !s.state.claude_wait.answered || s.interrupted || !s.state.problem.is_empty() { return }
     let answer = s.state.claude_wait.clone()
     s.state.claude_wait.answered = false
     if s.last_input != answer.input { return }
@@ -44,10 +48,10 @@ priv fn claude_holds(mut s: Session, body: str, stop: str) -> bool {
     }
     // A task list can predate the launch, and the tool notification can
     // outlive the roster. Do not use an earlier result as the answer while
-    // a background agent still has a completion to report.
+    // an outstanding tool still has a completion to report.
     for call in s.state.calls {
-        if call.background && !call.done && (!s.state.claude_wait.listed ||
-            call.name == "Agent" || call.name == "Task") { return true }
+        if call.background && !call.done && !s.state.claude_wait.exempt.contains(call.id) &&
+            !s.state.claude_wait.exempt.contains(call.task) { return true }
     }
     if !s.state.claude_wait.held { return false }
     s.state.claude_wait.answered = true
