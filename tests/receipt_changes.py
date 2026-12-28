@@ -1,11 +1,12 @@
 #!/usr/bin/python3
 """Change the hub's accepted receipt fields while a limited Codex turn is open,
-then report the resets a Claude login's earlier turns left behind.
+then report the resets a Claude login's earlier turns left behind and the ones
+Codex names only in its refusal.
 
 Run with the runner binary as the only argument. The runner also launches a
 copy of this file as its synthetic Codex or Claude peer.
 """
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -38,16 +39,19 @@ def peer():
                 print("prompt", file=out)
             send(id=frame["id"], result=dict(turn=dict(id=TURN)))
             send(method="turn/started", params=dict(threadId=THREAD, turn=dict(id=TURN)))
-            window = dict(usedPercent=100, windowDurationMins=300, resetsAt=int((root / "reset").read_text()))
-            send(method="account/rateLimits/updated", params=dict(rateLimits=dict(
-                limitId="codex", planType="pro", primary=window)))
+            if (root / "reset").exists():
+                window = dict(usedPercent=100, windowDurationMins=300, resetsAt=int((root / "reset").read_text()))
+                send(method="account/rateLimits/updated", params=dict(rateLimits=dict(
+                    limitId="codex", planType="pro", primary=window)))
+            said = root / "refusal"
+            refusal = said.read_text() if said.exists() else "synthetic plan exhausted"
             (root / "opened").touch()
             deadline = time.monotonic() + 20
             while not (root / "finish").exists():
                 assert time.monotonic() < deadline, "turn was never released"
                 time.sleep(0.01)
             send(method="turn/completed", params=dict(threadId=THREAD, turn=dict(
-                id=TURN, status="failed", error=dict(message="synthetic plan exhausted",
+                id=TURN, status="failed", error=dict(message=refusal,
                                                      codexErrorInfo="usageLimitExceeded"))))
 
 
@@ -355,6 +359,79 @@ def remembered_resets():
                            fallback=dict(harness="claude-code", model="synthetic-fallback")))
 
 
+def named(name, zone, text, expect=None, *, reading=None, features=ON):
+    """Codex refuses its turn. `zone` is a synthetic POSIX rule for the runner."""
+    with integration.fixture(["exhausted"], "resume") as hub:
+        config = dict(harness="codex", runtime="codex", model="synthetic-primary",
+                      billing="subscription", fallback=dict(off=True))
+        path = hub.root / "runner.json"
+        path.write_text(json.dumps(dict(json.loads(path.read_text()), synthetic=dict(follow=True))))
+        hub.options["env"]["TZ"] = zone
+        (hub.root / "refusal").write_text(text)
+        (hub.root / "finish").touch()
+        if reading is not None:
+            (hub.root / "reset").write_text(str(reading))
+        hub.completion_bytes = []
+        original, refusals = hub.handle, []
+
+        def handle(route, data, key):
+            if route == f"runners/desired?kind={integration.KIND}":
+                return features
+            if route == "runners/assignments":
+                return 200, [dict(bot="fixture", runner_id="test", config=config)]
+            if route == "attempts/a1/complete" and not refusals:
+                refusals.append(key)
+                return 503, {}
+            status, answer = original(route, data, key)
+            if route == "jobs/claim" and answer["attempt"]:
+                answer["attempt"].update(config=config, conversation=dict(id="room", kind="chat"))
+            return status, answer
+
+        hub.handle = handle
+        integration.run(hub)
+        assert (hub.root / "prompts").read_text().splitlines() == ["prompt"], f"{name}: prompts"
+        copies = [body for key, body in hub.completion_bytes if key == "complete:a1"]
+        assert len(copies) >= 2 and set(copies) == {copies[0]}, f"{name}: replay changed"
+        receipt = json.loads(copies[0])
+        assert hub.completions == {"a1": receipt}, f"{name}: completions"
+        assert receipt["outcome"] == "failed" and receipt["limited"] is True, f"{name}: limit"
+        assert ("limit_resets_at" in receipt) == (expect is not None), f"{name}: limit_resets_at"
+        if expect is not None:
+            stamp = datetime.fromisoformat(receipt["limit_resets_at"].replace("Z", "+00:00"))
+            assert stamp.tzinfo and stamp.timestamp() == expect, f"{name}: wrong reset"
+        print("PASS named:", name, flush=True)
+
+
+def named_resets():
+    now = datetime.now(timezone.utc)
+    # Keep the runner's local time between 10:30 and 11:30, whatever the hour
+    # of the test, so a time this afternoon is ahead and one at 9 is past.
+    ahead = timedelta(hours=10 - now.hour, minutes=30)
+    west = -int(ahead.total_seconds()) // 60
+    zone = f"SYN{'-' if west < 0 else ''}{abs(west) // 60}:{abs(west) % 60:02}"
+    local = timezone(ahead)
+    # Codex drops the seconds, so the reset is the minute after.
+    today = now.astimezone(local).replace(hour=15, minute=37, second=0, microsecond=0).timestamp() + 60
+    said = "You've hit your usage limit. Upgrade to Pro, or try again at 3:37 PM."
+    named("later today", zone, said, today)
+    year = now.year + 1
+    named("a dated reset", zone, f"You've hit your usage limit. Try again at Feb 3rd, {year} 12:05 AM.",
+          datetime(year, 2, 3, 0, 6, tzinfo=local).timestamp())
+    named("a time already past", zone, "You've hit your usage limit. Try again at 9:00 AM.")
+    named("no time in the text", zone, "You've hit your usage limit. Try again later.")
+    named("a hub without the field", zone, said, features=OFF)
+    reading = int(time.time()) + 2 * HOUR
+    named("a spent reading comes first", zone, said, reading, reading=reading)
+    # The clocks change on the second Sunday of March and first of November.
+    rule = "SYN5SDT,M3.2.0,M11.1.0"
+    march = 14 - datetime(year, 3, 1).weekday()
+    november = 7 - datetime(year, 11, 1).weekday()
+    named("a repeated hour", rule, f"Try again at Nov {november}th, {year} 1:30 AM.",
+          datetime(year, 11, november, 6, 31, tzinfo=timezone.utc).timestamp())
+    named("a skipped hour", rule, f"Try again at Mar {march}th, {year} 2:30 AM.")
+    remembered("another provider's text is not read", [], error="Usage limit. Try again at Feb 3rd, 2099 1:37 PM.")
+
+
 def main():
     both, neither = dict(reset=True, failure=True), dict(reset=False, failure=False)
     check("finish during unanswered discovery", ON, [], OFF, stall=True, **both)
@@ -383,6 +460,7 @@ def main():
     check("restart after disabled", ON, [OFF], ON, restart=True, **neither)
     check("default interval", ON, [OFF], OFF, default_interval=True, **both)
     remembered_resets()
+    named_resets()
 
 
 if __name__ == "__main__":

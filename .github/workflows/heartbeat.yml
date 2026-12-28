@@ -18,6 +18,9 @@ jobs:
         run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
       - name: Check native tests before the focused regressions
         run: python3 ci/meter.py unit blood test
+      - name: Verify negotiated completion fields across a live turn and restart
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py receipt_changes python3 tests/receipt_changes.py "$RUNNER_TEMP/runner"
       - name: Observe process group locks across keeper replacement and eviction
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py keeper_process python3 tests/keeper_process.py "$RUNNER_TEMP/runner"
@@ -27,9 +30,6 @@ jobs:
       - name: Verify local Antigravity threads and remote conversation identity
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py agy_identity python3 tests/agy_identity.py "$RUNNER_TEMP/runner"
-      - name: Verify negotiated completion fields across a live turn and restart
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: python3 ci/meter.py receipt_changes python3 tests/receipt_changes.py "$RUNNER_TEMP/runner"
       - name: Verify resident replay, strict process controls and a managed Pi abort
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py replay_controls python3 tests/replay_controls.py "$RUNNER_TEMP/runner"

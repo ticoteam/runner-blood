@@ -37,6 +37,15 @@ uint64_t dev_elapsed_us(void) {
     return (uint64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
 }
 
+/* Local offset in seconds east of UTC. The caller rejects unknown offsets. */
+int64_t dev_zone_offset(int64_t at) {
+    time_t instant = (time_t)at;
+    struct tm local;
+    tzset();
+    if ((int64_t)instant != at || !localtime_r(&instant, &local)) return INT64_MAX;
+    return local.tm_gmtoff;
+}
+
 int32_t dev_darwin(void) {
 #ifdef __APPLE__
     return 1;

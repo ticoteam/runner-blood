@@ -120,7 +120,19 @@ priv fn remembered_reset(t: Turn, windows: Windows, now: u64) -> str {
     window_reset(known, usage_runtime(t.provider.harness), source_profile(t.attempt), now)
 }
 
-priv fn receipt_details(t: Turn, windows: Windows) -> str needs { std.sys.Clock } {
+// The provider's clock stops at the event that ended the turn.
+priv fn failed_at(t: Turn, now: u64) -> u64 {
+    if t.provider.wall_seconds == 0 { return now }
+    t.provider.wall_seconds + (t.provider.now_ms - std.num.min(t.provider.observed_ms, t.provider.now_ms)) / 1000
+}
+
+// Only Codex's sentence is read here. Other providers' text has its own rules.
+priv fn reset_sentence(t: Turn) -> str {
+    if usage_runtime(t.provider.harness) != "codex" { return "" }
+    string(t.failure, "error")
+}
+
+priv fn receipt_details(t: Turn, windows: Windows) -> str needs { Local, std.sys.Clock } {
     let fields = snapshot(t.reporting)
     fields.push(session_report(t))
     let features = t.reporting.features.clone()
@@ -154,6 +166,7 @@ priv fn receipt_details(t: Turn, windows: Windows) -> str needs { std.sys.Clock 
         if reset.is_empty() {
             let now = (std.time.wall_ns() / 1000000000).to_u64()
             reset = remembered_reset(t, windows, now)
+            if reset.is_empty() { reset = codex_text_reset(reset_sentence(t), failed_at(t, now), now) }
         }
         if !reset.is_empty() && (try std.time.parse_rfc3339(reset)) is .Ok(_) {
             fields.push(",\"limit_resets_at\":${std.json.encode(reset)}")
@@ -200,6 +213,24 @@ test "a limited turn takes the latest spent reset of the login it last ran on" {
         t.provider.harness = "pi"
         assert remembered_reset(t, windows, 100).is_empty()
     }
+}
+
+test "only Codex's failure text is read, on the clock of the failure" {
+    let t = Turn { id: "a1", bot: "fixture", conversation: "bot", lease: runner.lifecycle.lease(0, 60000),
+        provider: runner.providers.Session { harness: "codex" } }
+    assert reset_sentence(t).is_empty() && failed_at(t, 900) == 900
+    t.failure = json(r#"{"error":"Try again at 3:37 PM."}"#)
+    assert reset_sentence(t) == "Try again at 3:37 PM."
+    for host in ["claude-code", "antigravity", "pi"] {
+        t.provider.harness = host.clone()
+        assert reset_sentence(t).is_empty()
+    }
+    t.provider.wall_seconds = 500
+    t.provider.observed_ms = 10000
+    t.provider.now_ms = 73999
+    assert failed_at(t, 900) == 563
+    t.provider.now_ms = 9000
+    assert failed_at(t, 900) == 500
 }
 
 test "a held login ends on its limit only where the result says so" {
