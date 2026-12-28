@@ -1,0 +1,37 @@
+namespace runner
+
+// The input and goal requests share one tick. An event received while
+// that pair is in flight stays latched until the next eligible tick.
+priv struct InputClock {
+    live: bool = false
+    pending: bool = true
+    recovery: u64 = 0
+    interval: u64 = 15000
+}
+
+priv fn ask_turn(mut clock: InputClock, now: u64, id: str) -> bool {
+    if clock.live && !clock.pending && now < clock.recovery { return false }
+    clock.pending = false
+    // Vary the next recovery within +/-20% across attempts and steps.
+    let jitter = clock.interval / 5
+    let width = 2 * jitter + 1
+    let offset = now % width
+    let bytes: [u8] = id
+    for byte in bytes { offset = (offset * 31 + byte.to_u64()) % width }
+    clock.recovery = now + clock.interval - jitter + offset
+    true
+}
+
+test "input notices coalesce and recovery stays in the jitter window" {
+    let clock = InputClock { live: true }
+    assert ask_turn(mut clock, 5000, "test")
+    assert clock.recovery >= 17000 && clock.recovery <= 23000
+    assert !ask_turn(mut clock, 6000, "test")
+    clock.pending = true
+    assert ask_turn(mut clock, 7000, "test")
+    let next = clock.recovery
+    assert !ask_turn(mut clock, next - 1, "test")
+    assert ask_turn(mut clock, next, "test")
+    clock.live = false
+    assert ask_turn(mut clock, next + 1000, "test")
+}

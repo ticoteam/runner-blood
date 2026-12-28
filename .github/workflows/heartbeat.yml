@@ -2,7 +2,7 @@ name: Mixed heartbeat compatibility
 on:
   push:
     branches: [mchusma/runner-blood]
-    paths: ['.github/workflows/heartbeat.yml', 'src/heartbeat_fields.blood', 'src/negotiation.blood', 'src/worktrees/inspection.blood', 'tests/worktrees.py', 'src/worktrees/scratch.blood', 'src/worktrees/checkout.blood', 'ci/late_edit.py', 'tests/cutoff.py', 'tests/fake-cutoff']
+    paths: ['.github/workflows/heartbeat.yml', 'src/heartbeat_fields.blood', 'src/negotiation.blood', 'src/worktrees/inspection.blood', 'tests/worktrees.py', 'src/worktrees/scratch.blood', 'src/worktrees/checkout.blood', 'ci/late_edit.py', 'tests/cutoff.py', 'tests/fake-cutoff', 'tests/turn_poll.py']
 permissions:
   contents: read
 jobs:
@@ -15,6 +15,8 @@ jobs:
           persist-credentials: false
       - run: python3 ci/meter.py bootstrap bash ci/bootstrap.sh
       - run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
+      - name: Check live and disconnected input polling
+        run: python3 ci/meter.py turnpoll python3 -u tests/turn_poll.py "$RUNNER_TEMP/runner"
       - name: Check interrupted Codex follow-ups
         run: python3 ci/meter.py cutoff python3 -u tests/cutoff.py "$RUNNER_TEMP/runner"
       - name: Compare complete retries and fresh offer

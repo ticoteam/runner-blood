@@ -31,7 +31,8 @@ priv fn claude_diagnostic(mut b: Batch, call: Call, terminal: std.json.Value, no
     let prefix = "Exit code "
     if !notification && output.starts_with(prefix) {
         let end = output.find("\n") ?? output.len()
-        if (try std.num.parse_i64(output[prefix.len()..end].trim())) is .Ok(n) { code = "$n" }
+        let parsed: Option<i64> = try std.num.parse_i64(output[prefix.len()..end].trim())
+        if parsed is .Some(n) { code = "$n" }
     }
     let tail = diagnostic_tail(output, [], 40, 4096)
     let id = diagnostic_line(call.id, [])

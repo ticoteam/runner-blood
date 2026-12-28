@@ -53,17 +53,20 @@ priv fn renew_lease(port: u64, mut t: Turn, now: u64, mut scratch: std.bytes.Byt
 
 priv fn inputs(db: runner.storage.Db, port: u64, mut t: Turn, mut scratch: std.bytes.Bytes)
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
-    if !poll_goal(db, port, mut t, mut scratch)? { return }
+    if !poll_goal(db, port, mut t, mut scratch)? {
+        if t.polling.handle.is_none() { t.inputs_clock.pending = true }
+        return
+    }
     let id = t.id.clone()
     if t.polling.handle.is_none() {
         t.polling.handle = Local.submit(port, "attempts/$id/inputs", "{}", "")
     }
-    let .Some(handle) = t.polling.handle else { return }
+    let .Some(handle) = t.polling.handle else { t.inputs_clock.pending = true; return }
     let packed = Local.progress(handle, mut scratch.slice_mut(0, 2000000))
     if packed == std.u64.MAX { return }
     abandon(mut t.polling)
     let answer = decode_reply(packed, scratch)
-    if !success(answer) { return }
+    if !success(answer) { t.inputs_clock.pending = true; return }
     if flag(answer.body, "stop") { runner.lifecycle.interrupt(mut t.lease, "Stopped"); return }
     let carrying = false
     for message in rows(field(answer.body, "messages")) {
@@ -81,7 +84,7 @@ priv fn inputs(db: runner.storage.Db, port: u64, mut t: Turn, mut scratch: std.b
                 continue
             }
             let batch = runner.providers.steer_input(mut t.provider, mid, text)
-            if !batch.accepted { continue }
+            if !batch.accepted { t.inputs_clock.pending = true; continue }
             if t.provider.harness == "codex" { t.followups.insert(mid.clone(), text.clone()) }
             apply_batch(db, mut t, batch)?
             if !t.outcome.is_empty() { break }
@@ -130,8 +133,10 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
         if t.interrupt_ms != 0 && now >= t.interrupt_ms + 10000 { t.outcome = "interrupted" }
         if t.admitted && !t.lease.stopped && (now >= t.poll_ms || t.polling.handle.is_some()) {
             if t.polling.handle.is_none() { t.poll_ms = now + 1000 }
-            if t.voice.call.is_empty() { inputs(db, port, mut t, mut scratch)? }
-            else { poll_call(db, port, mut t, now, mut scratch)? }
+            if !t.voice.call.is_empty() { poll_call(db, port, mut t, now, mut scratch)? }
+            else if t.polling.handle.is_some() || ask_turn(mut t.inputs_clock, now, t.id) {
+                inputs(db, port, mut t, mut scratch)?
+            }
             if t.lease.lost { return true }
         }
         let timer = runner.providers.tick(mut t.provider, now)
@@ -317,7 +322,11 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 if kind != "claim" && kind != "importers" { beat_at = 0 }
             }
             for t in mut active {
-                if feed.wake_all || feed.bots.contains(t.bot) { t.poll_ms = 0 }
+                t.inputs_clock.live = feed.live
+                if feed.wake_all || feed.bots.contains(t.bot) {
+                    t.inputs_clock.pending = true
+                    if !t.voice.call.is_empty() { t.poll_ms = 0 }
+                }
                 call_hints(mut t, feed, voice_release, at / 1000)
             }
             if browsers.disk && feed.wake.contains("config") { browsers.config_at = 0 }
@@ -432,6 +441,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     let turn = claim_turn(db, attempt, negotiation.replay)?
                     if retry_delay is .Some(us) { turn.queue.retry_delay_us = us }
                     turn.secure = string(config, "url").starts_with("https://")
+                    if flag(field(config, "synthetic"), "short_input_recovery") { turn.inputs_clock.interval = 1500 }
                     arm_renewal(port, mut turn, now_us() / 1000)
                     active.push(move turn)
                     let _ = poll_delay(mut claims_clock, true)

@@ -1683,7 +1683,7 @@ def repository_guards(root):
     git(mirror, "worktree", "add", "--detach", str(task), "main")
     (task / "draft").write_text("unpublished")
     (mirror / "config").write_text("[broken\n")
-    assert invoke(root, "sync", refused=True)["error"]["detail"] == "mirror has registered worktrees"
+    assert invoke(root, "sync", refused=True)["error"]["detail"] == "refresh_mirror mirror has registered worktrees"
     assert (task / "draft").read_text() == "unpublished"
     assert (task / ".git").is_file() and (mirror / "config").read_text() == "[broken\n"
 
