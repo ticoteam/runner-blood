@@ -1,13 +1,15 @@
 namespace runner
 
-// Arm one transfer in advance so a synchronous write cannot delay its send.
+// Authorize renewals through the last known lease horizon. Only a reply
+// consumed by Blood can extend it. A blocked writer cannot delay the sends.
 // The monotonic due time is a conservative lower bound on actual transmission.
 priv fn arm_renewal(port: u64, mut t: Turn, now: u64) needs { Local } {
     if t.lease.done || t.lease.stopped || t.lease.lost || t.renewal.handle.is_some() ||
         t.lease.renew_ms >= t.lease.deadline_ms { return }
     let due = std.num.max<u64>(now, t.lease.renew_ms)
+    if now >= t.lease.deadline_ms { return }
     t.renewal.started = due
-    t.renewal.handle = Local.schedule(port, "attempts/${t.id}/renew", "{}", due - now)
+    t.renewal.handle = Local.schedule(port, "attempts/${t.id}/renew", "{}", due - now, 10000, t.lease.deadline_ms - now)
 }
 
 priv fn renew_lease(port: u64, mut t: Turn, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
@@ -27,19 +29,23 @@ priv fn renew_lease(port: u64, mut t: Turn, now: u64, mut scratch: std.bytes.Byt
         t.renewal.started = now
         t.renewal.handle = Local.submit(port, "attempts/${t.id}/renew", "{}", "")
     }
-    if t.renewal.handle is .Some(handle) {
+    while t.renewal.handle.is_some() {
+        let .Some(handle) = t.renewal.handle else { break }
         let packed = Local.progress(handle, mut scratch.slice_mut(0, 65536))
         if packed == std.u64.MAX {
             if now >= t.lease.deadline_ms { t.lease.lost = true }
             return
         }
-        abandon(mut t.renewal)
+        t.renewal.handle = Local.successor(handle)
+        Local.drop_transfer(handle)
         let answer = decode_reply(packed, scratch)
         let result = if retryable(answer) { "retry" }
             else if !success(answer) { "lost" }
             else if flag(answer.body, "stop") { "stop" } else { "ok" }
         let duration = std.num.min<u64>(number(answer.body, "lease_seconds", 60), 86400)
         runner.lifecycle.renew(mut t.lease, t.renewal.started, duration * 1000, result, string(answer.body, "stop_reason"))
+        t.renewal.started = t.lease.renew_ms
+        if t.lease.lost || t.lease.stopped { abandon(mut t.renewal); return }
     }
     if now >= t.lease.deadline_ms { t.lease.lost = true }
     arm_renewal(port, mut t, now)
@@ -199,7 +205,8 @@ test "only bounded positive integer milliseconds override the queue default" {
 
 priv fn run_loop(port: u64, config: std.json.Value) -> u8
     needs { Local, JobProcess, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.storage.SQLite, std.sys.Stdio } fails { runner.storage.Error } {
-    let db = runner.storage.open("runner.sqlite")?
+    let long_wait = flag(field(config, "synthetic"), "extended_writer_wait")
+    let db = runner.storage.open_with_wait("runner.sqlite", long_wait)?
     defer runner.storage.Db.close(move db)
     let _ = runner.commands.record(config, "runner.start", .Null)
     let pressure = Pressure {}

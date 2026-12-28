@@ -23,10 +23,12 @@ pub enum Error {
 pub linear struct Db {
     priv writer: std.ffi.MutPtr<u8>
     priv reader: std.ffi.MutPtr<u8>
+    priv long_wait: bool
 }
 
 pub fn Db.close(move db: Db) needs { SQLite } {
-    let Db { writer, reader } = move db
+    let Db { writer, reader, long_wait } = move db
+    let _ = long_wait
     SQLite.disconnect(reader)
     SQLite.disconnect(writer)
 }
@@ -91,9 +93,17 @@ priv fn rollback(db: Db) needs { SQLite } {
 }
 
 pub fn open(path: str) -> Db needs { SQLite } fails { Error } {
+    open_with_wait(path, false)?
+}
+
+priv fn writer_timeout(long_wait: bool) -> str {
+    if long_wait { "PRAGMA busy_timeout=20000" } else { "PRAGMA busy_timeout=10000" }
+}
+
+pub fn open_with_wait(path: str, long_wait: bool) -> Db needs { SQLite } fails { Error } {
     let .Some(writer) = SQLite.connect(path, 0) else { fail Error.Open }
     errdefer SQLite.disconnect(writer)
-    let _ = run(writer, "PRAGMA busy_timeout=10000", [])?
+    let _ = run(writer, writer_timeout(long_wait), [])?
     let journal = run(writer, "PRAGMA journal_mode=WAL", [])?
     if journal.is_empty() || journal[0][0] != "wal" { fail Error.Open }
     let _ = run(writer, "PRAGMA synchronous=FULL", [])?
@@ -106,5 +116,5 @@ pub fn open(path: str) -> Db needs { SQLite } fails { Error } {
     let .Some(reader) = SQLite.connect(path, 1) else { fail Error.Open }
     errdefer SQLite.disconnect(reader)
     let _ = run(reader, "PRAGMA busy_timeout=10000", [])?
-    Db { writer, reader }
+    Db { writer, reader, long_wait }
 }

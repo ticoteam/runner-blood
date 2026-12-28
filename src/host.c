@@ -129,7 +129,15 @@ static size_t receive(void *data, size_t sz, size_t count, void *ctx) {
 
 /* The reply is owned by the transfer until collect. Requests survive across
  * scheduler iterations only through copies held by libcurl. */
+struct cadence {
+    uint64_t port, period, until, next;
+    size_t pn, bn;
+    char path[1024], body[16];
+    struct transfer *following;
+};
+
 struct transfer {
+    struct cadence *clock;
     CURL *easy;
     CURLM *multi;
     struct curl_slist *headers;
@@ -141,9 +149,7 @@ struct transfer {
 
 static void timer_cancel(struct transfer *);
 
-void dev_drop(struct transfer *t) {
-    if (!t) return;
-    if (t->scheduled) timer_cancel(t);
+static void release_transfer(struct transfer *t) {
     if (t->multi) {
         if (t->easy) curl_multi_remove_handle(t->multi, t->easy);
         curl_multi_cleanup(t->multi);
@@ -151,7 +157,17 @@ void dev_drop(struct transfer *t) {
     if (t->easy) curl_easy_cleanup(t->easy);
     curl_slist_free_all(t->headers);
     free(t->reply.p);
+    free(t->clock);
     free(t);
+}
+
+void dev_drop(struct transfer *t) {
+    while (t) {
+        if (t->scheduled) timer_cancel(t);
+        struct transfer *next = t->clock ? t->clock->following : NULL;
+        release_transfer(t);
+        t = next;
+    }
 }
 
 static int add_header(struct transfer *t, const char *line) {
@@ -285,8 +301,10 @@ static uint64_t perform(struct transfer *t) {
     return 1;
 }
 
-/* Drive one-shot delayed HTTP transfers independently of synchronous local
- * work. The Blood caller selects every route, deadline, response and retry.
+/* Drive delayed HTTP transfers independently of synchronous local work.
+ * Blood selects the route, period and authorization horizon. A response
+ * stays readable until collected. A subsequent request can fire only if
+ * the caller has not yet collected the last one and its deadline permits.
  * Only the private libcurl handle crosses threads. Never keep Blood memory.
  * At most one timer worker exists, and cancellation waits only for a
  * nonblocking curl_multi_perform iteration. */
@@ -316,14 +334,58 @@ static void timer_cancel(struct transfer *t) {
     pthread_mutex_unlock(&timer_lock);
 }
 
+/* Detach any transfer which started before collection. Clearing the timer
+ * under this same lock prevents a duplicate launch during consumption. */
+void *dev_successor(struct transfer *t) {
+    if (!t->scheduled) return NULL;
+    pthread_mutex_lock(&timer_lock);
+    struct transfer *next = t->clock->following;
+    t->clock->following = NULL;
+    t->clock->next = 0;
+    pthread_mutex_unlock(&timer_lock);
+    return next;
+}
+
+static void repeat_transfer(struct cadence *c, uint64_t now) {
+    /* Every repeated POST gets its own key. Creation with an explicit key
+     * never touches the main thread's monotonically increasing serial. */
+    char key[96];
+    static unsigned long long seq;
+    int n = snprintf(key, sizeof key, "timer:%ld:%llu:%llu",
+                     (long)getpid(), (unsigned long long)now, ++seq);
+    struct transfer *t = prepare(c->port, c->path, c->pn, c->body, c->bn, key, (size_t)n, 65536);
+    if (!t) return;
+    t->clock = malloc(sizeof *t->clock);
+    if (!t->clock) { release_transfer(t); return; }
+    *t->clock = *c;
+    t->clock->next = now + c->period;
+    t->due = now;
+    t->result = UINT64_MAX;
+    t->scheduled = 1;
+    t->next = timers;
+    timers = t;
+    c->following = t;
+}
+
 static void *time_transfers(void *unused) {
     (void)unused;
     pthread_mutex_lock(&timer_lock);
     while (timers) {
         uint64_t now = dev_elapsed_us(), wake = UINT64_MAX;
         for (struct transfer *t = timers; t; t = t->next) {
-            if (t->result != UINT64_MAX) continue;
+            struct cadence *c = t->clock;
+            if (t->result != UINT64_MAX) {
+                if (c->next && c->next < c->until && now < c->until) {
+                    if (now >= c->next) {
+                        repeat_transfer(c, now);
+                        c->next = 0;
+                        wake = now;
+                    } else if (c->next < wake) wake = c->next;
+                }
+                continue;
+            }
             if (now >= t->due) {
+                if (now >= c->until) { t->result = 0; c->next = 0; continue; }
                 if (!t->multi) {
                     t->multi = curl_multi_init();
                     if (!t->multi || curl_multi_add_handle(t->multi, t->easy) != CURLM_OK) {
@@ -332,7 +394,13 @@ static void *time_transfers(void *unused) {
                     }
                 }
                 t->result = perform(t);
-                if (t->result != UINT64_MAX) continue;
+                if (t->result != UINT64_MAX) {
+                    long status = 0;
+                    if (t->result == 1) curl_easy_getinfo(t->easy, CURLINFO_RESPONSE_CODE, &status);
+                    if (status >= 300 && status < 500 && status != 408 && status != 429) c->next = 0;
+                    if (c->next && c->next < c->until && c->next < wake) wake = c->next;
+                    continue;
+                }
                 t->due = now + 1000;
             }
             if (t->due < wake) wake = t->due;
@@ -362,11 +430,23 @@ static void *time_transfers(void *unused) {
 }
 
 void *dev_schedule(uint64_t port, const char *path, size_t pn, const char *body, size_t bn,
-                   uint64_t delay_ms) {
+                   uint64_t delay_ms, uint64_t period_ms, uint64_t span_ms) {
+    if (bn > 16 || !period_ms || span_ms > 86400000 || delay_ms > span_ms) return NULL;
     struct transfer *t = prepare(port, path, pn, body, bn, "", 0, 65536);
     if (!t) return NULL;
-    t->due = dev_elapsed_us() + delay_ms * 1000;
+    uint64_t now = dev_elapsed_us();
+    t->due = now + delay_ms * 1000;
     t->result = UINT64_MAX;
+    struct cadence *clock = t->clock = calloc(1, sizeof *clock);
+    if (!clock) { dev_drop(t); return NULL; }
+    clock->port = port;
+    clock->pn = pn;
+    clock->bn = bn;
+    memcpy(clock->path, path, pn);
+    memcpy(clock->body, body, bn);
+    clock->period = period_ms * 1000;
+    clock->until = now + span_ms * 1000;
+    clock->next = t->due + clock->period;
 #ifndef __APPLE__
     pthread_once(&init_event, init_timer_event);
 #endif

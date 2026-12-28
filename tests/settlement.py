@@ -195,10 +195,16 @@ def pending_completion_lease():
               "accepted", len(accepted), "subsequent renewals", 0, flush=True)
 
 
-def contended_append_lease():
+def contended_append_lease(intervals=1):
     # A receipt writer can be delayed after upload. This time the *producer*
     # must append new data before the hub can even see it.
     with fixture(["sqlite-lease"]) as hub:
+        if intervals == 2:
+            # Make a single SQLite lock span two real 10s renewals without
+            # shortening their cadence. The ordinary fixture still uses 10s.
+            config = hub.root / "runner.json"
+            config.write_text(json.dumps({**json.loads(config.read_text()),
+                                         "synthetic": {"extended_writer_wait": True}}))
         normal = hub.handle
         db_path = hub.root / "runner.sqlite"
         hub.completion_bytes = []
@@ -229,7 +235,8 @@ def contended_append_lease():
                     assert probe.execute("SELECT phase FROM attempts WHERE id='a1'").fetchone() == ("running",)
                     assert probe.execute("SELECT seq FROM events WHERE kind='delta'").fetchall() == []
                 renewals.append(arrival)
-                renewed.set()
+                if len(renewals) == intervals:
+                    renewed.set()
             if path == "attempts/a1/events":
                 with closing(sqlite3.connect(db_path)) as probe:
                     for row in data["events"]:
@@ -267,14 +274,17 @@ def contended_append_lease():
                 assert writer.execute("SELECT phase FROM attempts WHERE id='a1'").fetchone() == ("running",)
                 (hub.root / "lease-writer-locked").touch()
                 emitted = observe(flushed, 1.5)
-                during = renewed.wait(6)
+                during = renewed.wait(6 + 10 * (intervals - 1))
                 if during:
                     time.sleep(0.25)
                 unlocking = time.monotonic()
                 writer.rollback()
             runner.result()
 
-        assert during and len(renewals) == len(deltas) == len(accepted) == len(hub.completion_bytes) == 1
+        assert during and len(renewals) == intervals
+        assert len(deltas) == len(accepted) == len(hub.completion_bytes) == 1
+        if intervals == 2:
+            assert 9.5 <= renewals[1] - renewals[0] <= 12 and renewals[1] < unlocking
         assert ready < locked <= emitted < renewals[0] < unlocking <= deltas[0] <= accepted[0]
         assert 9.5 <= renewals[0] - claimed[0] < 13 and deltas[0] - emitted >= 1
         assert hub.claims == 1 and list(hub.completions) == ["a1"]
@@ -290,11 +300,15 @@ def contended_append_lease():
                   for rows in (receipts, copied, saved)]
         assert counts == [1, 1, 1]
         print("SQLite contention (s) lock held", round(unlocking - locked, 3),
-              "renewal from claim", round(renewals[0] - claimed[0], 3),
+              "renewals from claim", [round(t - claimed[0], 3) for t in renewals],
               "delivery from flush", round(deltas[0] - emitted, 3),
               "delivery from unlock", round(deltas[0] - unlocking, 3),
               "renewals while locked", len(renewals), "delta counts POST/hub/SQLite", counts,
               "receipts", len(receipts), "results", len(accepted), flush=True)
+
+
+def two_renewals_during_append():
+    contended_append_lease(2)
 
 
 def concurrent_inputs():
@@ -355,6 +369,6 @@ def concurrent_settlement():
 
 def settlement():
     for scenario in (refusal, recovery, delayed_recovery, concurrent_inputs, concurrent_settlement,
-                     final_lease, pending_completion_lease, contended_append_lease):
+                     final_lease, pending_completion_lease, contended_append_lease, two_renewals_during_append):
         scenario()
         print("PASS", scenario.__name__, flush=True)
