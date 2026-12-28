@@ -94,8 +94,64 @@ def exercise(cut, late):
               "acks", len(acks), "undelivered", len(result.get("undelivered", [])), flush=True)
 
 
+def other_end(mode):
+    with integration.fixture(["one turn"]) as hub:
+        original = hub.handle
+        history = hub.root / "cut-history"
+        db = hub.root / "runner.sqlite"
+        (hub.root / f"cut-{mode}").touch()
+        acks, replies = [], []
+
+        def phase():
+            with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+                return conn.execute("SELECT phase FROM inputs WHERE message_id='m-late'").fetchone()
+
+        def handle(route, data, key):
+            if route == "attempts/a1/inputs":
+                if mode == "early" and acks:
+                    return 200, {"stop": True}
+                return 200, {"messages": [dict(id="m-late", body="Include July.", from_actor="human:fixture")]}
+            if route == "attempts/a1/inputs/m-late/ack":
+                assert not replies and phase() == ("accepted",)
+                assert history.read_text().splitlines()[-1] == ("read" if mode == "early" else "carry")
+                acks.append(key)
+                return 200, {}
+            if route == "attempts/a1/complete":
+                replies.append(data)
+            status, reply = original(route, data, key)
+            if route == "jobs/claim" and reply["attempt"]:
+                reply["attempt"]["config"] = dict(runtime="codex", harness="codex")
+            return status, reply
+
+        hub.handle = handle
+        if mode == "crash":
+            with subprocess.Popen([integration.RUNNER, "run"], **hub.options) as child:
+                try:
+                    deadline = time.monotonic() + 8
+                    while not history.exists() or phase() != ("steered",):
+                        assert child.poll() is None and time.monotonic() < deadline
+                        time.sleep(.01)
+                finally:
+                    child.kill()
+                    child.wait()
+            assert not replies and not acks
+        integration.run(hub)
+        expected = {"early": ["read", "interrupt"], "normal": ["carry"], "crash": []}[mode]
+        assert history.read_text().splitlines() == ["process", "turn", "steer"] + expected
+        assert len(replies) == hub.claims == len(hub.starts) == 1
+        assert replies[0]["outcome"] == ("completed" if mode == "normal" else "interrupted")
+        if mode == "crash":
+            assert phase() == ("carried",) and not acks and replies[0]["undelivered"] == ["m-late"]
+        else:
+            assert acks == ["input-ack:a1:m-late"] and phase() == ("acked",)
+            assert "undelivered" not in replies[0]
+        print("PASS steer", mode, "processes 1 steers 1 acks", len(acks), flush=True)
+
+
 if __name__ == "__main__":
     integration.FAKE = Path(__file__).with_name("fake-cutoff")
     for mode in ("stop", "drain"):
         for read in (False, True):
             exercise(mode, read)
+    for mode in ("normal", "early", "crash"):
+        other_end(mode)

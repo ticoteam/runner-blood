@@ -34,6 +34,15 @@ for line in sys.stdin:
         emit(id=seq, result={"thread": {"id": thread}})
     elif method == "turn/start":
         assert params["threadId"] == thread
+        if message is not None:
+            assert Path("cut-normal").exists()
+            assert "Include July." in params["input"][0]["text"]
+            assert params["input"][0]["text"].count("Include July.") == 1
+            record("carry")
+            emit(id=seq, result={"turn": {"id": "follow-turn"}})
+            emit(method="turn/started", params={"threadId": thread, "turn": {"id": "follow-turn"}})
+            emit(method="turn/completed", params={"threadId": thread, "turn": {"id": "follow-turn", "status": "completed"}})
+            continue
         record("turn")
         emit(id=seq, result={"turn": {"id": turn}})
         emit(method="turn/started", params={"threadId": thread, "turn": {"id": turn}})
@@ -44,7 +53,12 @@ for line in sys.stdin:
         assert params["clientUserMessageId"] == "m-late"
         message = dict(type="userMessage", id="follow", clientId="m-late", content=params["input"])
         record("steer")
+        if Path("cut-early").exists():
+            record("read")
+            emit(method="item/started", params=dict(threadId=thread, turnId=turn, item=message))
         emit(id=seq, result={"turnId": turn})
+        if Path("cut-normal").exists():
+            emit(method="turn/completed", params={"threadId": thread, "turn": {"id": turn, "status": "completed"}})
     elif method == "turn/interrupt":
         assert message and params == {"threadId": thread, "turnId": turn}
         record("interrupt")

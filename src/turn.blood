@@ -6,6 +6,7 @@ priv struct Turn {
     start_body: str = ""
     continuation_lost: bool = false
     refused_thread: str = ""
+    followups: Map<str, str> = []
     failure: std.json.Value = .Null
     windows: Windows = Windows {}
     capture: Capture = Capture {}
@@ -213,6 +214,7 @@ priv fn apply_batch(db: runner.storage.Db, mut t: Turn, incoming: runner.provide
         let _ = db.input_phase(t.id, mid, .Some(phase))?
     }
     for mid in batch.accepted_inputs {
+        let _ = t.followups.remove(mid)
         let _ = db.input_phase(t.id, mid, .Some("accepted"))?
         t.need_ack = true
     }

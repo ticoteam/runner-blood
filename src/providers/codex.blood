@@ -149,7 +149,17 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
     } else if stage == "turn/start" || stage == "review/start" {
         let turn = field(value(result, "turn"), "id")
         if turn.is_empty() { failure(mut s, mut b, "turn/start returned no turn id", "") }
-        else { s.turn_id = turn }
+        else {
+            if !s.state.carrying.is_empty() {
+                if turn == s.state.carried_from || s.interrupted {
+                    failure(mut s, mut b, "Follow-up turn was not confirmed", "")
+                    return
+                }
+                for mid in s.state.carrying { b.accepted_inputs.push(mid.clone()) }
+                s.state.carrying.clear()
+            }
+            s.turn_id = turn
+        }
     }
 }
 

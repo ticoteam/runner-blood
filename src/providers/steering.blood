@@ -65,3 +65,23 @@ priv fn input_receipt(mut s: Session, mut b: Batch, m: std.json.Value) {
         }
     }
 }
+
+// A dropped input on a normally ended turn can still be delivered to
+// the same running thread. Never parse its body as a control command.
+pub fn carry_codex(mut s: Session, ids: Vec<str>, messages: Vec<str>) -> Batch {
+    if s.harness != "codex" || s.active || s.interrupted || !s.confirmed || s.turn_id.is_empty() ||
+        s.thread_id.is_empty() || ids.is_empty() || ids.len() != messages.len() || s.goal_run ||
+        s.compacting || !s.state.carrying.is_empty() { return Batch { accepted: false } }
+    let b = Batch {}
+    s.state.carrying = ids.clone()
+    s.state.carried_from = s.turn_id.clone()
+    s.state.receipt = false
+    s.state.reply = ""
+    s.state.goal_action = ""
+    s.last_input = ""
+    s.active = true
+    let joined = std.text.join(messages, "\n\n")
+    s.prompt = "Follow-up messages:\n$joined"
+    codex_send(mut s, mut b)
+    b
+}
