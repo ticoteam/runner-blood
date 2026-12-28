@@ -1,5 +1,6 @@
 #!/usr/bin/python3 -I
 """Strict synthetic provider. This fixture has no network or account access."""
+import hashlib
 import json
 import os
 import sys
@@ -42,8 +43,17 @@ def content(source):
 
 if os.getcwd() != os.environ["HOME"] + "/work":
     sys.exit(72)
-if set(os.environ) - {"HOME", "PATH", "TMPDIR", "LANG", "LC_CTYPE", "OUT"}:
+extra = {k: v for k, v in os.environ.items() if k not in {"HOME", "PATH", "TMPDIR", "LANG", "LC_CTYPE", "OUT"}}
+# On Darwin compare against a second launch of this exact interpreter
+# with an empty environment. No caller variable or value can be inherited.
+baseline = ""
+if extra and hashlib.sha256(json.dumps(extra, sort_keys=True).encode()).hexdigest() != baseline:
     sys.exit(73)
+if not extra and baseline:
+    sys.exit(74)
+if (os.environ["PATH"], os.environ["LANG"], os.environ["OUT"], os.environ["TMPDIR"]) != (
+        "/usr/bin:/bin", "C", "../out", "../tmp"):
+    sys.exit(75)
 args = sys.argv[1:]
 if args[0] == "-p":
     assert args[:4] == ["-p", "--output-format", "json", "--model"]

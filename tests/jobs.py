@@ -586,6 +586,15 @@ def fake_rewriter(root):
     assert interpreter.is_file() and not any(ch.isspace() for ch in str(interpreter))
     header, body = Path(__file__).with_name("fake-rewriter").read_bytes().split(b"\n", 1)
     assert header == b"#!/usr/bin/python3 -I"
+    if sys.platform == "darwin":
+        # Derive a strict baseline from an isolated control process. Only
+        # the comparison digest enters the disposable copy of the peer.
+        probe = ("import os,json,hashlib; "
+                 "d={k:v for k,v in os.environ.items() if k != 'LC_CTYPE'}; "
+                 "print(hashlib.sha256(json.dumps(d,sort_keys=True).encode()).hexdigest() if d else '')")
+        digest = subprocess.check_output([interpreter, "-IB", "-c", probe], env={}, cwd=root).strip()
+        assert len(digest) in (0, 64) and body.count(b'baseline = ""') == 1
+        body = body.replace(b'baseline = ""', b'baseline = "' + digest + b'"')
     script.write_bytes(b"#!" + os.fsencode(interpreter) + b" -IB\n" + body)
     script.chmod(0o700)
 
