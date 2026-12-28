@@ -2,7 +2,7 @@ name: Optimized platform checks
 on:
   push:
     branches: [mchusma/runner-blood]
-    paths: ['.github/workflows/platform.yml', 'ci/bootstrap.sh', 'src/worktrees/**', 'src/jobs/**', 'tests/jobs.py', 'tests/jobs_reminders.py', 'src/**/*.c', 'tests/providers/acp_detached.py', 'src/providers/acp_*.blood', 'tests/providers/fake-provider', 'tests/closed_wal.py', 'tests/burst_recovery.py']
+    paths: ['.github/workflows/platform.yml', 'ci/bootstrap.sh', 'src/worktrees/**', 'src/jobs/**', 'tests/jobs.py', 'tests/jobs_reminders.py', 'tests/jobs_push.py', 'tests/providers/replay.py', 'src/**/*.c', 'tests/providers/acp_detached.py', 'src/providers/acp_*.blood', 'tests/providers/fake-provider', 'tests/closed_wal.py', 'tests/burst_recovery.py']
 permissions:
   contents: read
 jobs:
@@ -35,6 +35,8 @@ jobs:
         run: python3 tests/worktrees.py "$RUNNER_TEMP/runner"
       - if: "!cancelled() && steps.compile.outcome == 'success'"
         run: python3 tests/integration.py "$RUNNER_TEMP/runner"
+      - if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/lease_output.py "$RUNNER_TEMP/runner"
       - if: "!cancelled() && steps.compile.outcome == 'success'"
         run: python3 tests/jobs.py "$RUNNER_TEMP/runner"
       - if: "!cancelled() && steps.compile.outcome == 'success'"
