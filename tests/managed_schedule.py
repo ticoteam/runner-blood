@@ -76,11 +76,13 @@ def trial(count, record):
         normal = hub.handle
         writer = threading.Lock()
         arrivals, finishes, starts, polls = {}, Counter(), Counter(), []
+        requests = []
         clock = time.monotonic_ns
         begin, cpu = clock(), time.process_time()
 
         def handle(path, data, key):
             at = clock()
+            requests.append(at)
             if path.endswith("/start-place"):
                 return 200, {"reserved": True}
             if path.endswith(("/events", "/inputs")):
@@ -132,7 +134,11 @@ def trial(count, record):
                     proc.terminate()
                     proc.wait(timeout=10)
         duration = (max(arrivals.values())-go)/1e9
-        record.update(hub_driver_cpu_s=time.process_time()-cpu, wall_s=(clock()-begin)/1e9,
+        last = max(arrivals.values())
+        ingress = sorted(stamp for stamp in requests if go <= stamp <= last)
+        gap, stop = max((end-start, end) for start, end in zip(ingress, ingress[1:]))
+        record.update(trial=int(os.environ.get("TRIAL", 1)), max_http_gap_ms=gap/1e6, gap_end_ms=(stop-go)/1e6,
+                      listen_backlog=hub.request_queue_size, hub_driver_cpu_s=time.process_time()-cpu, wall_s=(clock()-begin)/1e9,
                       last_ingress_s=duration, deltas_per_s=count*2000/duration,
                       polls=len(polls), posts=sum(map(len, hub.posts.values())))
         assert starts == finishes == Counter(ids) and hub.claims == count and not hub.errors

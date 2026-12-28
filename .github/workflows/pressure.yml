@@ -33,8 +33,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 ci/meter.py schedule python3 tests/managed_schedule.py "$RUNNER_TEMP/runner" ${{ matrix.turns }} |
-            tee "$RUNNER_TEMP/schedule.jsonl"
+          for trial in 1 2 3 4 5; do
+            TRIAL="$trial" python3 ci/meter.py schedule python3 tests/managed_schedule.py "$RUNNER_TEMP/runner" ${{ matrix.turns }} |
+              tee -a "$RUNNER_TEMP/schedule.jsonl"
+          done
       - name: Alternate five pairs on one machine
         if: "!cancelled()"
         shell: bash
