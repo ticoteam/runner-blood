@@ -599,9 +599,10 @@ def stop_signals():
                         child.kill()
                         child.wait()
             assert_descendant_stopped(hub.root)
-            assert not hub.completions
+            assert hub.completions["a1"]["outcome"] == "interrupted"
             with sqlite3.connect(hub.root / "runner.sqlite") as db:
-                assert db.execute("SELECT phase FROM attempts").fetchall() == [("running",)]
+                phase, saved = db.execute("SELECT phase,completion FROM attempts").fetchone()
+                assert phase == "synced" and json.loads(saved) == hub.completions["a1"]
 
 
 def replay(draining):

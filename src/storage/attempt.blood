@@ -123,10 +123,18 @@ pub fn Db.input_phase(db: Db, aid: str, mid: str, phase: Option<str>) -> Option<
 
 priv fn save_result(db: Db, aid: str, completion: str) -> str needs { SQLite } fails { Error } {
     let seq = db.snapshot(aid)?
+    // Complete the last steer transition and persist its result under the
+    // same write reservation, including crash recovery before finalization.
+    exec(db, "UPDATE inputs SET phase='carried' WHERE attempt_id=? AND phase='steered'", [aid.clone()])?
+    let unread: Vec<str> = []
+    for row in query(db, "SELECT message_id FROM inputs WHERE attempt_id=? AND phase='carried' ORDER BY message_id", [aid.clone()])? {
+        unread.push(row[0].clone())
+    }
     let base = without(completion, "last_seq")?
     if !base.starts_with("{") { fail Error.Invalid }
     let done = base[0..base.len()-1].clone()
     if base.len() > 2 { done.push(",") }
+    if !unread.is_empty() { done.push("\"undelivered\":${std.json.encode(unread)},") }
     done.push("\"last_seq\":$seq}")
     exec(db, "UPDATE attempts SET phase='uploading',completion=? WHERE id=?", [done.clone(), aid.clone()])?
     done

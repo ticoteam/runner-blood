@@ -13,7 +13,7 @@ priv fn refuse_inputs(mut s: Session, mut b: Batch) {
 }
 
 priv fn input_receipt(mut s: Session, mut b: Batch, m: std.json.Value) {
-    if s.state.inputs.is_empty() || s.interrupted { return }
+    if s.state.inputs.is_empty() || (s.interrupted && s.harness != "codex") { return }
     let sequence: u64 = 0
     let client = ""
     let ok = false
@@ -26,8 +26,18 @@ priv fn input_receipt(mut s: Session, mut b: Batch, m: std.json.Value) {
                 field(row, "type") != "userMessage" { return }
             client = field(row, "clientId")
             ok = true
-        } else if method.is_empty() && !value(m, "error").is_null() {
+        } else if method.is_empty() {
             sequence = count(m, "id")
+            if value(m, "error").is_null() {
+                let answer = value(m, "result")
+                if sequence == 0 || !answer.is_object() { return }
+                let turn = field(answer, "turnId")
+                if !turn.is_empty() && turn != s.turn_id { return }
+                for pending in s.state.inputs {
+                    if pending.sequence == sequence { b.steered_inputs.push(pending.id.clone()); break }
+                }
+                return
+            }
         }
     } else if claude(s) {
         if field(m, "type") != "user" || !field(m, "parent_tool_use_id").is_empty() { return }

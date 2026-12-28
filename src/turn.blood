@@ -205,8 +205,12 @@ priv fn apply_batch(db: runner.storage.Db, mut t: Turn, incoming: runner.provide
         if batch.close { Local.signal_child(c, 0) }
         if batch.terminate { Local.signal_child(c, 1) }
     }
+    for mid in batch.steered_inputs {
+        let _ = db.input_phase(t.id, mid, .Some("steered"))?
+    }
     for mid in batch.refused_inputs {
-        let _ = db.input_phase(t.id, mid, .Some("refused"))?
+        let phase = if t.provider.harness == "codex" { "carried" } else { "refused" }
+        let _ = db.input_phase(t.id, mid, .Some(phase))?
     }
     for mid in batch.accepted_inputs {
         let _ = db.input_phase(t.id, mid, .Some("accepted"))?
@@ -250,7 +254,7 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
         if t.capture.enabled { capture_frame(mut t.capture, "in", line, now_us() / 1000) }
         let batch = receive_frame(mut t, line)
         if t.voice.call.is_empty() && !batch.close && !batch.terminate &&
-            batch.frames.is_empty() && batch.accepted_inputs.is_empty() && batch.refused_inputs.is_empty() &&
+            batch.frames.is_empty() && batch.steered_inputs.is_empty() && batch.accepted_inputs.is_empty() && batch.refused_inputs.is_empty() &&
             batch.events.len() == 1 && batch.events[0].starts_with("{\"kind\":\"delta\",") {
             adjacent.push(batch.events[0].clone())
             if adjacent.len() == 32 {

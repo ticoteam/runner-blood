@@ -27,6 +27,10 @@ jobs:
         run: python3 ci/meter.py startup env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$RUNNER_TEMP/runner" --version
       - name: Idle runner resource sample
         run: python3 ci/idle.py "$RUNNER_TEMP/runner"
+      - name: Codex input receipts at immediate stop and drain expiry
+        id: cutoff
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py cutoff python3 tests/cutoff.py "$RUNNER_TEMP/runner"
       - name: Browser grant WebSocket exchange
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py channel python3 tests/channel.py "$RUNNER_TEMP/runner"
@@ -165,7 +169,7 @@ jobs:
             --wire '${{ steps.wire.outcome }}' --pinned '${{ steps.pinned.outcome }}' --models '${{ steps.models.outcome }}' --providers '${{ steps.providers.outcome }}' \
             --lifecycle '${{ steps.lifecycle.outcome }}' --worktrees '${{ steps.worktrees.outcome }}' \
             --process '${{ steps.process.outcome }}' --maintenance '${{ steps.maintenance.outcome }}' --fallback '${{ steps.fallback.outcome }}' --services '${{ steps.services.outcome }}' \
-            --accounts '${{ steps.accounts.outcome }}' --isolation '${{ steps.isolation.outcome }}' --voice '${{ steps.voice.outcome }}' --bridge '${{ steps.bridge.outcome }}' --admission '${{ steps.admission.outcome }}' --skills '${{ steps.skills.outcome }}' --botcontext '${{ steps.botcontext.outcome }}' --trust '${{ steps.trust.outcome }}' --catalog '${{ steps.catalog.outcome }}' --jobs '${{ steps.jobs.outcome }}' --commands '${{ steps.commands.outcome }}' --benchmark '${{ steps.benchmark.outcome }}' --integration '${{ steps.integration.outcome }}'
+            --accounts '${{ steps.accounts.outcome }}' --isolation '${{ steps.isolation.outcome }}' --voice '${{ steps.voice.outcome }}' --bridge '${{ steps.bridge.outcome }}' --admission '${{ steps.admission.outcome }}' --skills '${{ steps.skills.outcome }}' --botcontext '${{ steps.botcontext.outcome }}' --trust '${{ steps.trust.outcome }}' --cutoff '${{ steps.cutoff.outcome }}' --catalog '${{ steps.catalog.outcome }}' --jobs '${{ steps.jobs.outcome }}' --commands '${{ steps.commands.outcome }}' --benchmark '${{ steps.benchmark.outcome }}' --integration '${{ steps.integration.outcome }}'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: "!cancelled() && steps.build.outcome == 'success'"
         with:

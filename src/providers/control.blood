@@ -44,7 +44,9 @@ pub fn interrupt(mut s: Session) -> Batch {
     if !s.active || s.interrupted { return Batch { accepted: false } }
     let b = Batch {}
     s.interrupted = true
-    refuse_inputs(mut s, mut b)
+    // Codex may emit a matching userMessage while answering the interrupt.
+    // Leave its receipts live until the terminal event.
+    if s.harness != "codex" { refuse_inputs(mut s, mut b) }
     s.deadline = s.now_ms + 10000
     s.serial += 1
     if s.state.awaiting_goal {

@@ -70,7 +70,7 @@ priv fn inputs(db: runner.storage.Db, port: u64, mut t: Turn, mut scratch: std.b
         let mid = string(message, "id")
         if !identifier(mid) { continue }
         let phase = db.input_phase(id, mid, .None)? ?? ""
-        if phase == "acked" || phase == "refused" { continue }
+        if phase == "acked" || phase == "refused" || phase == "carried" || phase == "steered" { continue }
         if phase != "accepted" {
             let batch = runner.providers.steer_input(mut t.provider, mid, string(message, "body"))
             if !batch.accepted { continue }
@@ -259,6 +259,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let claims_clock = ClaimClock {}
     let beat_at: u64 = 0
     let stop_at: u64 = 0
+    let immediate = false
     let negotiation = Negotiation { browser: browsers.chrome, unavailable: unavailable_actions(config), device: runner.commands.device_id(config) ?? "" }
     let idle_since = now_us()
     let idle_ms = std.num.min<u64>(number(config, "idle_exit_ms", 0), 86400000)
@@ -271,7 +272,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     loop {
         let at = now_us()
         let signal = Local.stopping()
-        if signal >= 2 || (signal == 1 && !drains) { return 0 }
+        if !immediate && (signal >= 2 || (signal == 1 && !drains)) {
+            immediate = true
+            stop_at = at
+        }
         if signal == 1 && stop_at == 0 { stop_at = at + 840000000 }
         if stop_at == 0 {
             discover(mut reporting, port, config, at)
@@ -315,7 +319,9 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         if recovering.is_empty() && !bridge.closing && !account_reading(accounts) && idle_ms > 0 && at >= idle_since + idle_ms * 1000 && active.is_empty() && !outstanding(negotiation, at) { return 0 }
         if stop_at != 0 && active.is_empty() && !jobs.rewrites.busy && !jobs_hold_restart(jobs) && !outstanding(negotiation, at) { return 0 }
         if stop_at != 0 && at >= stop_at {
-            for t in mut active { runner.lifecycle.interrupt(mut t.lease, "Runner stopping") }
+            for t in mut active {
+                if !t.lease.stopped && t.completion.is_empty() { runner.lifecycle.interrupt(mut t.lease, "Runner stopping") }
+            }
             if at >= stop_at + 12000000 { return 1 }
         }
         if parked_tick(mut pool, mut scratch, at / 1000) { beat_at = 0 }

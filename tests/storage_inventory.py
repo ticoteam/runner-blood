@@ -10,6 +10,7 @@ import subprocess
 
 PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
 STEPS = {
+    "cutoff": "tests/cutoff.py",
     "wire": "tests/wire_contract.py",
     "trust": "tests/trust.py",
     "pinned": "tests/providers/pinned.py",
