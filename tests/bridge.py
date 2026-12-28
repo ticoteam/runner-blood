@@ -8,6 +8,7 @@ import time
 
 from integration import fixture, run
 from jobs import fake_rewriter, rewrite
+from worktrees import git
 
 
 def with_descendant(root):
@@ -188,6 +189,59 @@ def checkout():
         marker.write_text(json.dumps(stale))
         run(hub)
         assert json.loads(marker.read_text())["granted"], "manual grant removed"
+
+
+def memory_lanes():
+    with fixture(["writer", "reader", "stateless"]) as hub:
+        normal = hub.handle
+        name = "fixture/project"
+        lane = hub.root / "tasks/shared/fixture__project"
+        separate = hub.root / "tasks/solo/fixture__project"
+
+        def handle(route, data, key):
+            status, response = normal(route, data, key)
+            if route == "runners/assignments":
+                response.extend(dict(bot=f"bot{i}", runner_id="test", fixture_repository=name) for i in (1, 2, 3))
+            if route == "jobs/claim" and response["attempt"]:
+                a = response["attempt"]
+                a["fixture_repository"] = name
+                if a["id"] == "a1":
+                    a["lane"] = "task:shared"
+                    a["task"] = {"id": "child"}
+                if a["id"] == "a2":
+                    a["task"] = {"session_task_id": "shared", "id": "review"}
+                if a["id"] == "a3":
+                    a["config"]["stateless"] = True
+                    a["task"] = {"id": "solo"}
+            if route == "attempts/a1/started":
+                for folder in ["memory", "knowledge"]:
+                    (lane / folder).mkdir()
+                    (lane / folder / "lesson.md").write_text("only this")
+                git(lane, "rm", "fixture.txt")
+                (lane / "other.txt").write_text("staged")
+                git(lane, "add", "other.txt")
+                (lane / "other.txt").write_text("unsaved")
+            if route == "attempts/a2/started":
+                assert hub.completions["a1"]["outcome"] == "completed"
+                assert git(lane, "show", "--format=%B", "--no-patch") == "Memory from run a1\n\nTico-Run: a1"
+                assert git(lane, "show", "--name-only", "--format=") == "knowledge/lesson.md\nmemory/lesson.md"
+                assert git(lane, "show", ":other.txt") == "staged"
+                assert (lane / "other.txt").read_text() == "unsaved"
+                assert git(lane, "diff", "--cached", "--name-only") == "fixture.txt\nother.txt"
+            if route == "attempts/a3/started":
+                (separate / "memory").mkdir()
+                (separate / "memory/draft.md").write_text("stateless")
+            return status, response
+
+        hub.handle = handle
+        run(hub)
+        assert len(hub.completions) == 3
+        assert all(c["outcome"] == "completed" for c in hub.completions.values())
+        assert (lane / "launches").read_text() == "started\nstarted\n"
+        assert not (hub.root / "tasks/child").exists() and not (hub.root / "tasks/review").exists()
+        assert git(lane, "rev-list", "--count", "HEAD") == "2"
+        assert git(separate, "rev-list", "--count", "HEAD") == "1"
+        assert (separate / "memory/draft.md").read_text() == "stateless"
 
 
 def worktree_actions():
@@ -389,6 +443,6 @@ def importer_recovery():
 
 
 if __name__ == "__main__":
-    for scenario in update_recovery, during_turn, checkout, worktree_actions, burst, inbox_queue, importer_recovery, afterwatch, capture:
+    for scenario in update_recovery, during_turn, checkout, memory_lanes, worktree_actions, burst, inbox_queue, importer_recovery, afterwatch, capture:
         scenario()
         print("bridge", scenario.__name__, "passed", flush=True)

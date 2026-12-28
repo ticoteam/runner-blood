@@ -32,6 +32,7 @@ priv fn claude_send(mut s: Session, mut b: Batch, text: str, follow: bool) {
     let seq = "${s.serial}"
     let zeros = std.text.repeat("0", 12 - std.num.min(seq.len(), 12))
     s.last_input = "00000000-0000-4000-8000-$zeros$seq"
+    s.state.awaiting_echo.push(s.last_input.clone())
     let priority = if follow { ",\"priority\":\"next\"" } else { "" }
     if follow {
         for call in s.state.calls {
@@ -173,7 +174,26 @@ priv fn claude_message(mut s: Session, mut b: Batch, m: std.json.Value, parent: 
     let content = value(message, "content")
     let assistant = field(m, "type") == "assistant"
     if assistant { record(mut s.state.usage, message, parent) }
-    if !assistant && field(m, "uuid") == s.last_input { s.state.receipt = true }
+    if !assistant && parent.is_empty() && !s.state.awaiting_echo.is_empty() {
+        let sid = field(m, "session_id")
+        if sid.is_empty() || s.session_id.is_empty() || sid == s.session_id {
+            let uuid = field(m, "uuid")
+            let match_at: Option<u64> = .None
+            for i in 0..s.state.awaiting_echo.len() {
+                if s.state.awaiting_echo[i] == uuid { match_at = .Some(i); break }
+            }
+            if match_at.is_none() && flag(m, "isReplay") {
+                // A local command may be echoed under the CLI's own ID. This
+                // records consumption only. Steer ACKs still require identity.
+                s.echo_by_order = true
+                match_at = .Some(0)
+            }
+            if match_at is .Some(index) {
+                let _ = s.state.awaiting_echo.try_remove(index)
+                s.state.receipt = true
+            }
+        }
+    }
     for i in 0..content.len() {
         let block = item(content, i)
         let kind = field(block, "type")

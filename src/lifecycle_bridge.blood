@@ -1,6 +1,8 @@
 namespace runner
 
 priv fn checkout_task(attempt: std.json.Value) -> str {
+    let lane = turn_lane(attempt)
+    if lane.starts_with("task:") { return lane[5..lane.len()].clone() }
     empty_or(string(attempt, "task_id"), string(attempt, "id"))
 }
 
@@ -17,6 +19,8 @@ priv struct Bridge {
     reports: str = ""
     owners: Map<str, str> = []
     tasks: Map<str, str> = []
+    lanes: Map<str, str> = []
+    memory: Set<str> = []
     follow: runner.lifecycle.Follower = runner.lifecycle.Follower { installed: "0.5.4" }
     updater: runner.lifecycle.Updater = runner.lifecycle.Updater {}
     drain: runner.lifecycle.Drain = runner.lifecycle.Drain {}
@@ -85,23 +89,36 @@ priv fn bridge_assign(mut b: Bridge, assignments: std.json.Value, now: u64)
     b.syncing = false
 }
 
+priv fn bridge_conflict(b: Bridge, attempt: std.json.Value) -> bool {
+    let task = checkout_task(attempt)
+    let bot = string(attempt, "bot")
+    let name = string(attempt, "fixture_repository")
+    if name.is_empty() || turn_checkout(attempt).is_empty() || b.repositories.lookup(bot) != .Some(name.clone()) {
+        return false
+    }
+    let lane = turn_lane(attempt)
+    for other in b.checkouts.keys_view() {
+        if b.tasks.lookup(other) == .Some(task.clone()) && b.checkouts.lookup(other) == .Some(name.clone()) { return true }
+        if b.owners.lookup(other) == .Some(bot.clone()) && b.lanes.lookup(other) == .Some(lane.clone()) { return true }
+    }
+    false
+}
+
 priv fn bridge_prepare(mut b: Bridge, attempt: std.json.Value, now: u64) -> bool
     needs { std.sys.Fs, std.sys.Process } {
     let id = string(attempt, "id")
     let bot = string(attempt, "bot")
     let task = checkout_task(attempt)
-    if !identifier(id) || !identifier(bot) { return false }
+    if !identifier(id) || !identifier(bot) || bridge_conflict(b, attempt) { return false }
     b.owners.insert(id.clone(), bot.clone())
     b.tasks.insert(id.clone(), task.clone())
+    b.lanes.insert(id.clone(), turn_lane(attempt))
     let _ = runner.lifecycle.drain(mut b.drain, "register", id, now)
     if ephemeral(attempt) { let _ = runner.lifecycle.drain(mut b.drain, "unresumable", id, now) }
     let name = string(attempt, "fixture_repository")
     if !name.is_empty() {
         if b.repositories.lookup(bot) != .Some(name.clone()) { return false }
         if turn_checkout(attempt).is_empty() { return false }
-        for other in b.checkouts.keys_view() {
-            if b.tasks.lookup(other) == .Some(task.clone()) { return false }
-        }
         if b.generations.lookup(bot) is .Some(generation) {
             let placement = json(runner.worktrees.run("place", name, "$generation"))
             let state = string(placement, "state")
@@ -111,10 +128,14 @@ priv fn bridge_prepare(mut b: Bridge, attempt: std.json.Value, now: u64) -> bool
         let chat = flag(attempt, "chat")
         if !runner.worktrees.fetch_at(name, id, now, chat, pushed) { return false }
         let _ = b.pushed.remove(bot)
-        let add = json(runner.worktrees.run("add", name, task))
+        let capacity = number(attempt, "fixture_session_cap", 30)
+        let free = number(attempt, "fixture_free_bytes", 5368709120)
+        let add = json(runner.worktrees.session(name, task, capacity, free))
         if string(add, "checkout_state") != "ready" || string(add, "path") != turn_checkout(attempt) { return false }
         if !runner.worktrees.lend(name, task) { return false }
         b.checkouts.insert(id.clone(), name.clone())
+        let config = field(attempt, "config")
+        if !flag(config, "stateless") && !flag(config, "memory_pass") { let _ = b.memory.insert(id.clone()) }
     }
     if flag(attempt, "fixture_turn_display") && !runner.services.turn_screen(mut b.services, id, bot) {
         b.failures += 1
@@ -133,24 +154,27 @@ priv fn bridge_prepare(mut b: Bridge, attempt: std.json.Value, now: u64) -> bool
     true
 }
 
-priv fn bridge_finish(mut b: Bridge, id: str) needs { std.sys.Fs, std.sys.Process } {
+priv fn bridge_finish(mut b: Bridge, id: str, completed: bool) needs { std.sys.Fs, std.sys.Process } {
     let _ = runner.lifecycle.drain(mut b.drain, "finish", id, 0)
     runner.services.release(mut b.services, id)
     if b.checkouts.lookup(id) is .Some(name) {
         let task = b.tasks.lookup(id) ?? id.clone()
+        if completed && b.memory.contains(id) && !runner.worktrees.finish_memory(name, task, id) { b.failures += 1 }
         let result = json(runner.worktrees.run("revoke", name, task))
         if string(result, "checkout_state") != "ready" || flag(result, "granted") { b.failures += 1 }
         let _ = b.checkouts.remove(id)
     }
     let _ = b.tasks.remove(id)
     let _ = b.owners.remove(id)
+    let _ = b.lanes.remove(id)
+    let _ = b.memory.remove(id)
     b.completed += 1
 }
 
 priv fn bridge_shutdown(mut b: Bridge) needs { std.sys.Fs, std.sys.Process } {
     let ids: Vec<str> = []
     for id in b.checkouts.keys_view() { ids.push(id.clone()) }
-    for id in ids { bridge_finish(mut b, id) }
+    for id in ids { bridge_finish(mut b, id, false) }
 }
 
 priv fn bridge_payload(b: Bridge) -> str {

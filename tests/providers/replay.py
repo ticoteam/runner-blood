@@ -18,11 +18,26 @@ def call(sequence, method, params):
     return outgoing(jsonrpc="2.0", id=sequence, method=method, params=params)
 
 
-def check(harness, rows, expected, *, actions=None, prompts=("question",), closes=0, signals=0, spec=None, after=None, strict=False):
+def normalized_frame(harness, frame):
+    frame = dict(frame)
+    if harness == "claude":
+        if "uuid" in frame:
+            frame["uuid"] = "<any>"
+        if frame["type"] == "control_request":
+            frame["request_id"] = "<any>"
+    elif harness == "codex":
+        if frame.get("method") in ("thread/start", "thread/resume"):
+            frame["params"] = {**frame["params"], "cwd": "<any>", "config": "<any>"}
+        if frame.get("method") == "turn/start" and "cwd" in frame["params"]:
+            frame["params"] = {**frame["params"], "cwd": "<any>"}
+    return frame
+
+
+def check(harness, rows, expected, *, actions=None, prompts=("question",), closes=0, signals=0, spec=None, after=None, strict=True):
     spec = spec or {"harness": harness, "turns": [
         {"prompt": text, "actions": (actions or []) if index == 0 else []} for index, text in enumerate(prompts)
     ]}
-    expected_frames = [row["frame"] for row in rows if row["dir"] == "out"]
+    expected_frames = [normalized_frame(harness, row["frame"]) for row in rows if row["dir"] == "out"]
     body = json.dumps({"input": spec, "transcript": rows})
     with tempfile.TemporaryDirectory() as home:
         run = subprocess.run(
@@ -36,13 +51,24 @@ def check(harness, rows, expected, *, actions=None, prompts=("question",), close
     assert output["frames"] == expected_frames, (harness, "frames", output["frames"])
     if strict:
         boundaries = []
+        controls = []
         seen = 0
         for row in rows:
             if row["dir"] in ("in", "tick"):
                 seen += 1
             if row["dir"] == "out":
                 boundaries.append(seen)
+            if row["dir"] in ("close", "signal"):
+                controls.append((row.get("signal", "close"), seen))
         assert output["offsets"] == boundaries, (harness, "order", output["offsets"])
+        if controls:
+            assert list(zip(output["controls"], output["control_offsets"], strict=True)) == controls, (harness, "controls")
+        if harness == "claude":
+            written = {r["frame"]["uuid"] for r in rows if r["dir"] == "out" and "uuid" in r["frame"]}
+            echoes = [r["frame"] for r in rows if r["dir"] == "in" and r.get("frame", {}).get("isReplay")]
+            by_order = any(f.get("uuid") not in written for f in echoes
+                           if f.get("type") == "user" and not f.get("parent_tool_use_id"))
+            assert output["echo_by_order"] == by_order, (harness, "echo identity", output["echo_by_order"])
     assert output["closes"] == closes and output["signals"] == signals, (harness, "process controls")
     print("passed", harness, len(expected), "turn(s)", len(expected_frames), "frame(s)")
 
@@ -135,7 +161,8 @@ check("claude", [
     actions=[{"after_events": 2, "steer": "change"}], prompts=("question", "/compact"), closes=2)
 
 check("claude", [
-    *claude_open, outgoing(type="control_request", request_id="<any>", request={"subtype": "interrupt", "cancel_queued": True}),
+    *claude_open[:2], outgoing(type="control_request", request_id="<any>", request={"subtype": "interrupt", "cancel_queued": True}),
+    claude_open[2],
     {"dir": "exit", "code": -15},
 ], [[claude_start, {"act": "interrupt", "ok": True}, {**done, "status": "interrupted"}, idle]],
     actions=[{"after_events": 1, "interrupt": True}], closes=1)
@@ -266,14 +293,22 @@ check("antigravity", [*acp_open, inbound(id=15, method="session/request_permissi
 
 # Standalone synthetic fixtures follow the three-file contract. Compare each
 # outbound frame's location between incoming records in addition to contents.
-for name in ("codex-control", "claude-control"):
-    root = pathlib.Path(__file__).with_name("traces") / name
+trace_root = pathlib.Path(__file__).with_name("traces")
+scenarios = {
+    "claude": ["auth-expired", "compaction", "fallback-replay", "interrupt-mid-tool", "steer-during-background",
+               "steer-mid-turn", "subagent", "turn"],
+    "codex": ["auth-rejected", "limit-notice"],
+}
+directories = [trace_root / host / "replay" / name for host in scenarios for name in scenarios[host]]
+assert set(directories) == set(trace_root.glob("*/replay/*"))
+for root in [trace_root / "codex-control", trace_root / "claude-control", *directories]:
     spec = json.loads((root / "input.json").read_text())
     assert not spec["source"]["real"]
     rows = [json.loads(line) for line in (root / "transcript.ndjson").read_text().splitlines()]
     result = json.loads((root / "output.json").read_text())
     opts = dict(spec=spec, after=result["after"], strict=True,
                 closes=sum(r["dir"] == "close" for r in rows), signals=sum(r["dir"] == "signal" for r in rows))
+    print("synthetic", root.relative_to(trace_root), flush=True)
     check(spec["harness"], rows, result["turns"], **opts)
     displaced = list(rows)
     i = next(i for i, row in enumerate(rows) if row["dir"] == "out" and rows[i + 1]["dir"] == "in")

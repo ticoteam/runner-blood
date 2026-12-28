@@ -44,8 +44,8 @@ priv fn acknowledge(db: runner.storage.Db, port: u64, id: str) -> bool
     done
 }
 
-priv fn advance(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, can_start: bool, closing: bool, mut load: runner.pace.Load, mut scratch: std.bytes.Bytes) -> bool
-    needs { Local, std.sys.Fs, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressure: Pressure, mut pool: Pool, mut t: Turn, can_start: bool, closing: bool, mut load: runner.pace.Load, mut scratch: std.bytes.Bytes) -> bool
+    needs { Local, std.sys.Process, std.sys.Fs, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     let at = now_us()
     let now = at / 1000
     let worked = false
@@ -63,6 +63,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, c
                 t.outcome = "interrupted"
                 t.text = "Turn returned before start"
             } else if (can_start || t.uncertain_start) && now >= t.start_at {
+                if !prepare_start(mut bridge, mut pressure, port, mut t, now) { return true }
                 admit(db, port, mut pool, mut t, now)?
                 return true
             } else { return false }
@@ -126,6 +127,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let db = runner.storage.open("runner.sqlite")?
     defer runner.storage.Db.close(move db)
     let _ = runner.commands.record(config, "runner.start", .Null)
+    let pressure = Pressure {}
     let health = Health {}
     let book = Instructions {}
     let _ = runner.accounts.clean_homes()
@@ -243,10 +245,6 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 if !duplicate && !db.seen(id)? {
                     idle_claims = 0
                     let turn = claim_turn(db, attempt, negotiation.replay)?
-                    if stop_at == 0 && !bridge.closing && !bridge_prepare(mut bridge, attempt, at / 1000) {
-                        turn.outcome = "failed"
-                        turn.text = "Fixture preparation failed"
-                    }
                     active.push(move turn)
                     claim_at = 0
                     worked = true
@@ -260,7 +258,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         let i: u64 = 0
         while i < active.len() {
             let waiting = !active[i].admitted
-            if advance(db, port, mut pool, mut active[i], running < limit, stop_at != 0 || bridge.closing, mut load, mut scratch)? { worked = true }
+            let allowed = starts_allowed(active[i].attempt, limit, running)
+            if advance(db, port, mut bridge, mut pressure, mut pool, mut active[i], allowed, stop_at != 0 || bridge.closing, mut load, mut scratch)? { worked = true }
             if waiting && active[i].admitted { running += 1 }
             if active[i].done {
                 let ms = now_us() / 1000 - active[i].claimed_ms
@@ -274,7 +273,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 if !active[i].lease.lost && active[i].outcome == "completed" {
                     after_keep(mut jobs, active[i].attempt, at / 1000)
                 }
-                bridge_finish(mut bridge, active[i].id)
+                bridge_finish(mut bridge, active[i].id, !active[i].lease.lost && active[i].outcome == "completed")
                 let _ = active.try_remove(i)
                 claim_at = 0
             } else { i += 1 }

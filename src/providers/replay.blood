@@ -7,6 +7,10 @@ priv struct Recorder {
     priv frames: Vec<std.json.Value> = [],
     priv frame_offsets: Vec<u64> = [],
     priv inputs: u64 = 0,
+    priv controls: Vec<str> = [],
+    priv control_offsets: Vec<u64> = [],
+    priv generated: Vec<str> = [],
+    priv aliases: Map<str,str> = [],
     priv steer_index: Option<u64> = .None,
     priv actions: std.json.Value = .Null,
     priv next: u64 = 0,
@@ -54,11 +58,35 @@ priv fn normalize(s: Session, m: std.json.Value, frame: bool, transcript: str) -
 priv fn collect_frames(mut record_log: Recorder, s: Session, b: Batch) {
     for line in b.frames {
         let frame = std.json.Value.parse(line) ?? .Null
+        if claude(s) && field(frame, "type") == "user" { record_log.generated.push(field(frame, "uuid")) }
         record_log.frames.push(normalize(s, frame, true, ""))
         record_log.frame_offsets.push(record_log.inputs)
     }
-    if b.close { record_log.closes += 1 }
-    if b.terminate { record_log.signals += 1 }
+    if b.close {
+        record_log.closes += 1
+        record_log.controls.push("close")
+        record_log.control_offsets.push(record_log.inputs)
+    }
+    if b.terminate {
+        record_log.signals += 1
+        record_log.controls.push("TERM")
+        record_log.control_offsets.push(record_log.inputs)
+    }
+}
+
+priv fn replay_input(log: Recorder, row: std.json.Value) -> str {
+    let raw = value(row, "frame")
+    if raw.is_null() { return field(row, "line") }
+    if field(raw, "type") != "user" || !flag(raw, "isReplay") { return raw.encode() }
+    let .Some(mapped) = log.aliases.lookup(field(raw, "uuid")) else { return raw.encode() }
+    let message = std.json.object()
+    if raw is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "uuid" { message.push(keys[i], values[i]) }
+        }
+    }
+    message.push("uuid", .Str(mapped.clone()))
+    message.finish().encode()
 }
 
 priv fn dispatch_actions(mut record_log: Recorder, mut s: Session) {
@@ -127,8 +155,15 @@ pub fn replay(input: str, transcript: str) -> str {
             s.warm = direction != "spawn"
             let started = start(mut s, field(turn, "prompt"))
             collect(mut log, mut s, started, transcript)
+        } else if direction == "out" && claude(s) && field(value(row, "frame"), "type") == "user" {
+            // Bind the input's placeholder to the generated identifier. The
+            // recorded frame cannot provide the content of a provider write.
+            if log.generated.try_remove(0) is .Some(id) {
+                let original = field(value(row, "frame"), "uuid")
+                if !original.is_empty() { log.aliases.insert(original, id.clone()) }
+            }
         } else if direction == "in" && s.active {
-            let text = if value(row, "frame").is_null() { field(row, "line") } else { value(row, "frame").encode() }
+            let text = replay_input(log, row)
             let received = receive(mut s, text)
             collect(mut log, mut s, received, transcript)
         } else if direction == "in" && !s.active && s.harness == "codex" && index == turns.len() {
@@ -151,8 +186,9 @@ pub fn replay(input: str, transcript: str) -> str {
             collect(mut log, mut s, elapsed, transcript)
         } else if direction != "out" && direction != "close" && direction != "exit" && direction != "signal" && direction != "in" { return "" }
     }
-    if s.active || log.turns.len() != turns.len() { return "" }
-    "{\"turns\":${std.json.encode(log.turns)},\"after\":${std.json.encode(log.current)},\"frames\":${std.json.encode(log.frames)},\"offsets\":${std.json.encode(log.frame_offsets)},\"closes\":${log.closes},\"signals\":${log.signals}}"
+    if s.active || log.turns.len() != turns.len() || log.next < log.actions.len() { return "" }
+    let controls = "\"controls\":${std.json.encode(log.controls)},\"control_offsets\":${std.json.encode(log.control_offsets)}"
+    "{\"turns\":${std.json.encode(log.turns)},\"after\":${std.json.encode(log.current)},\"frames\":${std.json.encode(log.frames)},\"offsets\":${std.json.encode(log.frame_offsets)},\"closes\":${log.closes},\"signals\":${log.signals},\"echo_by_order\":${s.echo_by_order},$controls}"
 }
 
 pub fn replay_envelope(body: str) -> str {

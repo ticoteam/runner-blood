@@ -73,6 +73,62 @@ def fallback():
         assert len(beats) == 2 and len(claims) >= 4 and len(hub.completions) == 2
 
 
+def pressure():
+    for stop in (False, True):
+        with fixture(["one"]) as hub:
+            original = hub.handle
+            waits = []
+
+            def handle(path, data, key):
+                if path == "jobs/claim":
+                    status, answer = original(path, data, key)
+                    if answer["attempt"]:
+                        answer["attempt"].update(start_reserved=True, start_reservation_seconds=180,
+                            fixture_pressure=[{"memory": 98}, {"memory": 82}, {"memory": 79}])
+                    return status, answer
+                if path.endswith("/start-place"):
+                    assert not (hub.root / "launches").exists()
+                    waits.append(data)
+                    if len(waits) == 1:
+                        return 422, {"error": {"detail": "waiting"}}
+                    return 200, {"stop": stop, "reserved": not data}
+                return original(path, data, key)
+
+            hub.handle = handle
+            run(hub)
+            assert waits[:2] == [{"waiting": "computer busy: memory 98%"}, {"waiting": "pre-start requirements"}]
+            if stop:
+                assert len(waits) == 2 and not hub.starts
+                assert hub.completions["a1"]["outcome"] == "interrupted"
+            else:
+                assert waits[2:] == [{"waiting": "computer busy: memory 82%"}, {}]
+                assert hub.completions["a1"]["text"] == "one"
+
+
+def people_first():
+    with fixture(["wait", "routine", "person"]) as hub:
+        original = hub.handle
+
+        def handle(path, data, key):
+            status, answer = original(path, data, key)
+            if path == "runners/heartbeat":
+                answer.update(turns_at_once=2, start_places=True)
+            if path == "jobs/claim" and answer["attempt"]:
+                attempt = answer["attempt"]
+                attempt.update(start_reserved=True, start_reservation_seconds=180)
+                if attempt["id"] == "a3":
+                    attempt["message"]["from_actor"] = "human:test"
+            if path == "attempts/a1/inputs" and "a3" in hub.completions:
+                answer["stop"] = True
+            return status, answer
+
+        hub.handle = handle
+        run(hub)
+        assert list(hub.starts) == ["a1", "a3", "a2"]
+        assert hub.completions["a3"]["text"] == "person"
+        assert hub.completions["a1"]["outcome"] == "interrupted"
+
+
 def wait():
     with fixture(["waited", "fast"]) as hub:
         original = hub.handle
@@ -166,6 +222,8 @@ def input_recovery():
 
 
 if __name__ == "__main__":
+    pressure()
+    people_first()
     optional_fields()
     fallback()
     wait()
