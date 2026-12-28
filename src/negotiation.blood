@@ -64,31 +64,17 @@ priv fn claim_next(mut n: Negotiation, port: u64, active: Vec<Turn>, at: u64) ->
     answer
 }
 
-priv fn negotiate(mut n: Negotiation, detail: str, sent: Vec<str>, at: u64, capacity: u64) -> bool {
+priv fn negotiate(mut n: Negotiation, detail: str, sent: Vec<str>, at: u64) -> bool {
     let changed = false
     let until = at + 600000000
     let bare = false
     for part in detail.split("; ") {
-        let name = part.split(":")[0].replace("body.", "").replace("[", ".").replace("]", "")
+        let full = part.split(":")[0].replace("[", ".").replace("]", "")
+        let name = if full.starts_with("body.") { full[5..].clone() } else { full.clone() }
         if name == "capabilities" { bare = true; continue }
-        if name == "capacity" && capacity > 32 && offers(n, "capacity", at) {
-            n.held.insert("capacity", until)
-            changed = true
-        }
-        if (name == "readiness.StructuredReadiness.isolated" || name == "readiness.isolated") && offers(n, "isolated", at) {
-            n.held.insert("isolated", until)
-            changed = true
-        }
-        if (name == "readiness.StructuredReadiness.browser" || name == "readiness.browser") && offers(n, "browser", at) {
-            n.held.insert("browser", until)
-            changed = true
-        }
-        if (name == "device_id" || name == "compute_running") && offers(n, name, at) {
-            n.held.insert(name.clone(), until)
-            changed = true
-        }
         if !name.starts_with("capabilities.") { continue }
-        let index = std.num.parse_u64(name[13..]) ?? sent.len()
+        let index = std.num.parse_u64(name[13..]) catch { _ => continue }
+        bare = true
         if index < sent.len() {
             n.held.insert(sent[index].clone(), until)
             changed = true
@@ -105,14 +91,38 @@ priv fn negotiate(mut n: Negotiation, detail: str, sent: Vec<str>, at: u64, capa
     changed
 }
 
+priv fn capacity_refused(detail: str, current: u64) -> bool {
+    if current <= 32 { return false }
+    for word in detail.replace(";", " ").split(" ") {
+        if word.starts_with("capacity:") || word.starts_with("body.capacity:") { return true }
+    }
+    false
+}
+
+priv fn hold_readiness(mut n: Negotiation, detail: str, at: u64) -> bool {
+    for part in detail.split("; ") {
+        let path = part.split(":")[0]
+        for key in ["isolated", "browser"] {
+            if !offers(n, key, at) { continue }
+            for prefix in ["readiness.", "readiness.StructuredReadiness."] {
+                if path == "$prefix$key" || path == "body.$prefix$key" {
+                    n.held.insert(key.clone(), at + 600000000)
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
 priv fn heartbeat(mut n: Negotiation, mut book: Instructions, port: u64, capacity: u64, readiness: std.json.Value, compute: str, running: str, extra: str, at: u64) -> Reply needs { Local } {
     let answer = Reply {}
     let platform = if Local.darwin() == 1 { "darwin" } else { "linux" }
     n.heartbeat_posts = 0
+    let size = capacity
     for _ in 0..20 {
         n.heartbeat_posts += 1
         let sent = capabilities(n, at)
-        let size = if offers(n, "capacity", at) { capacity } else { std.num.min<u64>(32, capacity) }
         let jobs = if offers(n, "compute_running", at) { ",\"compute_running\":$running" } else { "" }
         let info = std.json.object()
         if readiness is .Object { keys, values } {
@@ -129,7 +139,7 @@ priv fn heartbeat(mut n: Negotiation, mut book: Instructions, port: u64, capacit
             else { ",\"device_id\":${std.json.encode(n.device)}" }
         let profiles = profile_reports(field(readiness, "runtimes"), n)
         let base = "{\"version\":\"0.5.4\",\"platform\":\"$platform\",\"capacity\":$size,\"readiness\":$ready,\"capabilities\":${std.json.encode(sent)}$device$jobs$extra$profiles}"
-        let beat = instruction_body(mut book, base)
+        let beat = filter_reports(n, instruction_body(mut book, base), at)
         answer = request(port, "runners/heartbeat", beat, "")
         if success(answer) {
             n.managed = flag(answer.body, "start_places")
@@ -139,7 +149,15 @@ priv fn heartbeat(mut n: Negotiation, mut book: Instructions, port: u64, capacit
         if answer.status == 413 && shrink_instructions(mut book) { continue }
         if answer.status != 422 { break }
         let detail = failure_field(answer, "detail")
-        if !negotiate(mut n, detail, sent, at, capacity) && !rollback_report(mut n, beat, detail) { break }
+        if negotiate(mut n, detail, sent, at) { continue }
+        let refused = refused_report(json(beat), detail)
+        if !refused.is_empty() && offers(n, refused, at) {
+            n.held.insert(refused, at + 600000000)
+            continue
+        }
+        if capacity_refused(detail, size) { size = 32; continue }
+        if hold_readiness(mut n, detail, at) { continue }
+        if !rollback_report(mut n, beat, detail) { break }
     }
     answer
 }
@@ -147,12 +165,15 @@ priv fn heartbeat(mut n: Negotiation, mut book: Instructions, port: u64, capacit
 test "capability holds use the positions of the original request and expire" {
     let n = Negotiation {}
     let sent: Vec<str> = ["one", "two", "three"]
-    assert negotiate(mut n, "body.capabilities[0]: extra; capabilities.2: extra", sent, 10, 32)
+    assert negotiate(mut n, "body.capabilities[0]: extra; capabilities.2: extra", sent, 10)
     assert !offers(n, "one", 11) && offers(n, "two", 11) && !offers(n, "three", 11)
     assert offers(n, "one", 600000010)
-    assert !negotiate(mut n, "ready.capabilities.1: extra", sent, 19, 32)
-    assert !negotiate(mut n, "capacity: old", sent, 19, 32)
-    assert negotiate(mut n, "capacity: old", sent, 19, 64)
-    assert negotiate(mut n, "body.capabilities: bad", sent, 600000020, 32)
+    assert !negotiate(mut n, "ready.capabilities.1: extra", sent, 19)
+    assert !capacity_refused("capacity: old", 32)
+    assert capacity_refused("capacity: old", 64)
+    assert !capacity_refused("body.readiness.capacity: unavailable", 96)
+    assert capacity_refused("body.worktrees: failed; body.capacity: too high", 96)
+    assert offers(n, "capacity", 20)
+    assert negotiate(mut n, "body.capabilities: bad", sent, 600000020)
     assert offers(n, "two", 600000021) && !offers(n, "three", 600000021)
 }

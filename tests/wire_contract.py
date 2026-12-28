@@ -45,6 +45,7 @@ class Contract:
             definition = blob("releases/" + release + "/requests.json")["$defs"]["Heartbeat"]
             self.servers[release] = definition["properties"]["capabilities"]
         require(len(self.servers) > 1, "missing retained runner schema")
+        self.gated = wire["gated"]
         self.answer = wire["$defs"]
         self.error = wire["error"]
         self.routes = wire["endpoints"]
@@ -460,6 +461,12 @@ def negotiate_capabilities(contract, name, schema, indexed, maximum=None):
                  "compute_jobs_v1", "compute_jobs_v2", "inbox_rewrites_v1", "inbox_rewrites_v2"} <= set(sent),
                 "missing core capabilities")
         require(not {"burst_lease_v1", "browser_v1", "screen_v1"}.intersection(sent), "unavailable facility")
+        if name != "current":
+            current = set(contract.servers["current"]["items"]["enum"])
+            require(known <= current, "current schema refuses a retained capability")
+            for value in (set(sent) | {"burst_lease_v1", "browser_v1", "screen_v1"}) - known:
+                require(f'heartbeat.request.capabilities[]="{value}"' in contract.gated,
+                        "missing rollback guarantee")
         expected = [value for value in sent if value in known]
         if maximum:
             expected = [value for value in expected if value not in ("compute_jobs_v2", "compute_jobs_v1")]

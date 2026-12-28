@@ -1,0 +1,121 @@
+namespace runner
+
+// A field can be rejected on one list without changing the negotiated
+// support for a similarly named field anywhere else in the same heartbeat.
+priv fn report_fields() -> Vec<str> {
+    ["worktrees", "profiles", "repositories", "restart", "device_id", "kept_sessions", "compute_running"]
+}
+
+priv fn reports_key(body: std.json.Value, group: str, key: str) -> bool {
+    for row in rows(field(body, group)) {
+        if group == "profiles" {
+            if field(row, "runtimes") is .Object { keys, values } {
+                for i in 0..keys.len() { if values[i].get(key).is_some() { return true } }
+            }
+        } else if row.get(key).is_some() { return true }
+    }
+    false
+}
+
+priv fn refused_report(body: std.json.Value, detail: str) -> str {
+    let extra = detail.contains("extra") || detail.contains("Extra") || detail.contains("EXTRA")
+    let reason = detail.replace("[", ".").replace("]", "").replace(";", " ").replace(":", " ")
+    if extra {
+        for part in reason.split(" ") {
+            let path = if part.starts_with("body.") { part[5..].clone() } else { part.clone() }
+            if !path.starts_with("profiles.") { continue }
+            let names = path.split(".")
+            if names.len() < 4 { continue }
+            let index: u64 = if names[1] == "runtimes" { 1 } else { 2 }
+            if names.len() <= index + 2 || names[index] != "runtimes" { continue }
+            let name = names[index+2]
+            if (name == "account" || name == "five_hour") && reports_key(body, "profiles", name) {
+                return "profiles.$name"
+            }
+        }
+        if detail.contains("weekly") && reports_key(body, "profiles", "weekly") { return "profiles.weekly" }
+        for name in ["record_updated", "backed_up", "backup_error"] {
+            if detail.contains(name) && reports_key(body, "worktrees", name) { return "worktrees.$name" }
+        }
+    }
+    let first = ""
+    for key in report_fields() {
+        if body.get(key).is_none() { continue }
+        if first.is_empty() { first = key.clone() }
+        for part in reason.split(" ") {
+            if part == key || part == "body.$key" || part.starts_with("$key.") || part.starts_with("body.$key.") {
+                return key.clone()
+            }
+        }
+    }
+    if extra && !detail.contains("body.") && !detail.contains("readiness.") { return first }
+    ""
+}
+
+priv fn report_row(n: Negotiation, row: std.json.Value, group: str, at: u64) -> std.json.Value {
+    if row is .Object { keys, values } {
+        let out = std.json.object()
+        for i in 0..keys.len() {
+            if offers(n, "$group.${keys[i]}", at) { out.push(keys[i], values[i]) }
+        }
+        return out.finish()
+    }
+    row.clone()
+}
+
+priv fn report_list(n: Negotiation, list: std.json.Value, group: str, at: u64) -> std.json.Value {
+    if !list.is_array() { return list.clone() }
+    let result: Vec<std.json.Value> = []
+    for row in rows(list) {
+        if group == "profiles" {
+            let runtimes = field(row, "runtimes")
+            if runtimes is .Object { keys, values } {
+                let clean = std.json.object()
+                for i in 0..keys.len() { clean.push(keys[i], report_row(n, values[i], group, at)) }
+                result.push(window_field(row, "runtimes", clean.finish()))
+            } else { result.push(row.clone()) }
+        } else { result.push(report_row(n, row, group, at)) }
+    }
+    json(std.json.encode(result))
+}
+
+priv fn filter_reports(n: Negotiation, original: str, at: u64) -> str {
+    if n.held.is_empty() { return original.clone() }
+    let body = json(original)
+    let allowed = report_fields()
+    if body is .Object { keys, values } {
+        let out = std.json.object()
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if allowed.contains(key) && !offers(n, key, at) { continue }
+            if key == "profiles" || key == "worktrees" { out.push(key, report_list(n, values[i], key, at)) }
+            else { out.push(key, values[i]) }
+        }
+        return out.finish().encode()
+    }
+    original.clone()
+}
+
+test "hold only refused profile and worktree fields across all rows until expiry" {
+    let body = json(r#"{"worktrees":[{"link_id":"a","backed_up":"sha","backup_error":null,"record_updated":"ts"},{"link_id":"b","backed_up":"b"}],"repositories":[],"profiles":[{"name":"home","runtimes":{"codex":{"signed_in":true,"weekly":{},"account":{},"five_hour":{}},"claude":{"weekly":{}}}}],"readiness":{"worktrees":true}}"#)
+    assert refused_report(body, "body.repositories: Extra inputs") == "repositories"
+    assert refused_report(body, "extra fields not permitted") == "worktrees"
+    assert refused_report(body, "body.readiness.worktrees: Extra inputs").is_empty()
+    assert refused_report(body, "body.profiles[0].runtimes.codex.account: extra") == "profiles.account"
+    assert refused_report(body, "profiles.runtimes.codex.five_hour: extra") == "profiles.five_hour"
+    assert refused_report(body, "body.profiles.0.runtimes.codex.weekly: Extra inputs") == "profiles.weekly"
+    for key in ["backed_up", "backup_error", "record_updated"] {
+        assert refused_report(body, "body.worktrees.0.$key: extra") == "worktrees.$key"
+    }
+    let n = Negotiation {}
+    for key in ["repositories", "profiles.weekly", "worktrees.backed_up"] { n.held.insert(key.clone(), 600000001) }
+    let reduced = json(filter_reports(n, body.encode(), 600000000))
+    assert reduced.get("repositories").is_none() && flag(field(reduced, "readiness"), "worktrees")
+    assert !reports_key(reduced, "profiles", "weekly") && reports_key(reduced, "profiles", "account")
+    assert reports_key(reduced, "profiles", "five_hour") && reports_key(reduced, "profiles", "signed_in")
+    assert !reports_key(reduced, "worktrees", "backed_up") && reports_key(reduced, "worktrees", "record_updated")
+    assert reports_key(reduced, "worktrees", "backup_error")
+    let restored = json(filter_reports(n, body.encode(), 600000001))
+    assert restored.get("repositories").is_some() && reports_key(restored, "profiles", "weekly")
+    assert reports_key(restored, "worktrees", "backed_up")
+}

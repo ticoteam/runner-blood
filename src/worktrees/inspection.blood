@@ -115,6 +115,17 @@ priv fn read_checkout(name: str, task: str, legacy_branch: str, recorded: bool, 
     report.push("repo", .Str(name.clone()))
     report.push("branch", .Str(branch))
     report.push("last_commit", .Str(head))
+    // A proof file alone cannot establish a copy. Verify the exact local
+    // recovery ref before advertising the previously saved commit.
+    let prefix = "refs/tico/recovery/$task/"
+    if !legacy && link.backup.starts_with(prefix) {
+        let saved = link.backup[prefix.len()..].clone()
+        if object_id(saved) {
+            let copied = git(path, ["rev-parse", "--verify", link.backup.clone()]) catch { _ => "" }
+            if copied == saved { report.push("backed_up", .Str(saved)) }
+            else { report.push("backup_error", .Str("Recovery copy is unavailable")) }
+        }
+    }
     report.push("dirty", .Bool(files > 0))
     report.push("dirty_files", std.json.Value.from_u64(files))
     report.push("ahead", std.json.Value.from_u64(ahead))

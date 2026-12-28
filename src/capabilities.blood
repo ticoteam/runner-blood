@@ -64,7 +64,7 @@ test "bare refusals remove the newest offer and every hold expires" {
     for name in newest_capabilities() {
         let sent = capabilities(n, 12)
         assert remaining == sent.len() && sent.contains(name)
-        assert negotiate(mut n, "body.capabilities: unsupported", sent, 12, 32)
+        assert negotiate(mut n, "body.capabilities: unsupported", sent, 12)
         assert !offers(n, name, 13)
         remaining -= 1
     }
@@ -79,4 +79,59 @@ test "bare refusals remove the newest offer and every hold expires" {
     assert computer_logins(config, entries)
     assert !computer_logins(.Null, entries)
     assert !computer_logins(config, json(r#"{"assignments":[{"computer_logins_v1":true},{}]}"#))
+}
+
+priv fn check_drop(names: Vec<str>, index: u64, expected: str) {
+    for detail in ["body.capabilities: bad", "body.capabilities.$index: unknown"] {
+        let n = Negotiation {}
+        assert negotiate(mut n, detail, names, 5)
+        for name in names {
+            assert offers(n, name, 6) == (name != expected)
+        }
+    }
+}
+
+test "task lanes, activation, account operations and explicit continuation positions" {
+    assert turn_lane(json(r#"{"bot":"ops","config":{},"task":{"id":"t1"}}"#)) == "task:t1"
+    assert turn_lane(json(r#"{"bot":"ops","config":{},"lane":"task:t9"}"#)) == "task:t9"
+    assert turn_lane(json(r#"{"bot":"ops","config":{},"conversation":{"id":"c"}}"#)) == "main"
+    check_drop(["task_lanes_v2", "task_goals_v1"], 1, "task_goals_v1")
+    check_drop(["model_subscriptions_v1", "model_subscription_activation_v1"], 1, "model_subscription_activation_v1")
+    check_drop(["task_lanes_v2", "turns_at_once_v1", "private_lanes_v1"], 2, "private_lanes_v1")
+    check_drop(["task_lanes_v2", "turns_at_once_v1"], 1, "turns_at_once_v1")
+    check_drop(["task_lanes_v2", "model_sign_out_v1", "model_remove_v1"], 2, "model_remove_v1")
+    let n = Negotiation {}
+    let all = capabilities(n, 0)
+    assert all.contains("model_remove_v1")
+    assert negotiate(mut n, "body.capabilities.3: bad; body.capabilities.4: bad", all, 5)
+    assert !offers(n, "capacity_continue_v1", 6) && !offers(n, "source_continue_v1", 6)
+    assert capabilities(n, 6).len() + 2 == all.len()
+}
+
+test "page, browser, fresh and fork compatibility remove only the rejected capability" {
+    check_drop(["make_page","browser_v1"], 1, "browser_v1")
+    check_drop(["task_lanes_v2", "threads_v1", "make_page"], 2, "make_page")
+    let base = capabilities(Negotiation { compute: true }, 0)
+    for offer in ["fork_session_v1", "fresh_session_v1", "inbox_rewrites_v2", "make_page"] {
+        let n = Negotiation { compute: true }
+        let kept: Vec<str> = []
+        assert base.contains(offer)
+        for i in 0..base.len() {
+            if base[i] == offer {
+                assert negotiate(mut n, "body.capabilities.$i: unsupported", base, 12)
+            } else { kept.push(base[i].clone()) }
+        }
+        assert capabilities(n, 13) == kept
+    }
+    let n = Negotiation { compute: true }
+    for name in ["compute_jobs_v1", "inbox_rewrites_v2", "inbox_rewrites_v1", "antigravity_acp_v1",
+        "burst_preparation_v1", "model_exit_codex_v1", "model_exit_claude_v1", "antigravity_plan_v1",
+        "model_exit_v1", "attempt_credentials_v1", "relay_hints_v1", "voice_inputs_v1",
+        "voice_session_resume_v1", "push_hints_v1", "voice_sessions_v1", "plan_switch_resume_v1",
+        "claude_login_v1", "plan_usage_v1", "fresh_session_v1", "fork_session_v1"] {
+        let before = capabilities(n, 1)
+        assert before.contains(name)
+        assert negotiate(mut n, "body.capabilities: bad", before, 1)
+        assert !offers(n, name, 2)
+    }
 }

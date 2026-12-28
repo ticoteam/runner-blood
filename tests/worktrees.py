@@ -307,6 +307,72 @@ def registration_errors():
         assert len(keys) == 9 and not (root / "tasks/t7/fixture__project").exists()
 
 
+def mixed_heartbeat_refusals():
+    from integration import fixture, run
+
+    with fixture([], "stream-events") as hub:
+        config = hub.root / "runner.json"
+        config.write_text(json.dumps(dict(json.loads(config.read_text()), idle_exit_ms=15000, capacity=64)))
+        checkout = invoke(hub.root, "add", "team")
+        saved = invoke(hub.root, "backup", "team")
+        head = git(hub.root / checkout["path"], "rev-parse", "--verify", saved["backup"])
+        assert head == saved["head"]
+        listing = dict(id="active", owner="bot:fixture", repo=NAME, path=checkout["path"],
+                       task_id="team", updated="2026-01-02T03:04:05Z")
+        events = [threading.Event(), threading.Event()]
+        listings, posts = [], []
+        normal = hub.handle
+        capacity = "body.capacity: too high"
+        stamp = "body.worktrees.0.backed_up: extra"
+        caps = "body.capabilities.0: unknown; body.capabilities[2]: unknown"
+        errors = [f"{capacity}; {stamp}; {caps}", f"{capacity}; {stamp}", capacity]
+
+        def stream(path, out):
+            for index, signal in enumerate(events, 1):
+                if not signal.wait(10):
+                    return
+                out.write(f'event: runner\\nid: {index}\\ndata: {{"kind":"worktrees"}}\\n\\n'.encode())
+                out.flush()
+            hub.release.wait(10)
+
+        def handle(route, data, key):
+            if route == "runners/me/worktrees":
+                events[len(listings)].set()
+                listings.append(route)
+                return 200, {"worktrees": [listing]}
+            if route == "runners/heartbeat" and listings:
+                posts.append(data)
+                if len(posts) <= len(errors):
+                    return 422, {"detail": errors[len(posts) - 1]}
+            status, answer = normal(route, data, key)
+            if route == "runners/assignments":
+                answer[0]["fixture_repository"] = NAME
+            if route == "runners/heartbeat":
+                if len(posts) == 5:
+                    answer["restart"] = True
+                else:
+                    answer.update(worktree_actions=[], worktree_record_stamp=True)
+            return status, answer
+
+        hub.stream, hub.handle = stream, handle
+        run(hub)
+        assert len(listings) == 2 and len(posts) == 5
+        initial, fewer, unstamped, reduced, fresh = posts
+        report, = initial["worktrees"]
+        assert initial["capacity"] == 64 and report["backed_up"] == head
+        assert report["record_updated"] == listing["updated"] and report["state"] == "present"
+        retained = [v for i, v in enumerate(initial["capabilities"]) if i not in (0, 2)]
+        assert fewer == dict(initial, capabilities=retained)
+        stripped = {k: v for k, v in report.items() if k != "backed_up"}
+        assert unstamped == dict(fewer, worktrees=[stripped])
+        assert reduced == dict(unstamped, capacity=32)
+        assert fresh["capacity"] == 64 and fresh["capabilities"] == retained
+        assert fresh["worktrees"] == [stripped]
+        print("PASS mixed heartbeat refusals, capacities", [p["capacity"] for p in posts],
+              "offers", [len(p["capabilities"]) for p in posts],
+              "backup present", ["backed_up" in p["worktrees"][0] for p in posts], flush=True)
+
+
 def reporting():
     from integration import fixture, run
 
@@ -1325,6 +1391,7 @@ if __name__ == "__main__":
         print("PASS", test.__name__)
     burst_recovery()
     print("PASS burst_recovery")
+    mixed_heartbeat_refusals()
     reporting()
     print("PASS reporting")
     registration()

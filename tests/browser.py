@@ -178,8 +178,9 @@ def gates(contract, chrome, readiness, refuse=False):
                     refused.append("account")
                     return 422, {"detail": "body.profiles[0].runtimes.codex.account: extra"}
                 if refuse and len(refused) == 4:
-                    require("account" not in row and "account" not in profile and profile["signed_in"],
-                            "account rollback")
+                    previous = beats[-2]["readiness"]["runtimes"]["codex"]
+                    require(row == previous and "account" not in profile and profile["signed_in"],
+                            "profile refusal damaged runtime or sign-in")
             return original(path, data, key)
 
         hub.handle = handle
