@@ -189,6 +189,7 @@ def claude(frame):
 
 
 def acp(frame):
+    global session
     assert flags[:2] == ["acp", "--gemini-dir"]
     method = frame["method"]
     params = frame["params"]
@@ -199,9 +200,15 @@ def acp(frame):
         rpc(frame)
     elif method in ("session/new", "session/resume"):
         if method == "session/resume":
-            assert params["sessionId"] == session
+            assert params["sessionId"] in (session, replacement)
+            session = params["sessionId"]
             observe("resume")
+            if os.path.exists("synthetic-acp-lost"):
+                emit(jsonrpc="2.0", id=frame["id"], error={"code": -32603, "message": "session not found"})
+                return
         else:
+            if os.path.exists("synthetic-acp-lost"):
+                session = replacement
             observe("new")
         rpc(frame, sessionId=session, configOptions=[
             {"id": "model", "currentValue": "gemini-4-neon"},
@@ -210,10 +217,19 @@ def acp(frame):
     elif method == "session/prompt":
         assert params["sessionId"] == session
         word = params["prompt"][0]["text"]
+        if session == replacement:
+            assert "lacks the old transcript" in word and "fixture-history" in word
+            word = "restored"
         observe(word)
+        if os.path.exists("synthetic-acp-refusal"):
+            emit(jsonrpc="2.0", id=frame["id"], error={"message": "refused before starting"})
+            return
         emit(jsonrpc="2.0", method="session/update", params={"sessionId": session, "update": {
             "sessionUpdate": "agent_message_chunk", "messageId": word, "content": {"type": "text", "text": word},
         }})
+        if os.path.exists("synthetic-acp-partial"):
+            emit(jsonrpc="2.0", id=frame["id"], error={"message": "failed after starting"})
+            return
         rpc(frame, stopReason="end_turn", usage={"inputTokens": 8, "cachedReadTokens": 2, "outputTokens": 2})
     else:
         raise AssertionError(method)

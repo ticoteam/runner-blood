@@ -24,8 +24,13 @@ Use synthetic identifiers and an opaque launch fingerprint for `inputs`. The dri
 | Start fingerprint and credential change | acquire and release, injected credential swap outcome | token swap and input change tests |
 | Desired release ordering, delayed status, claim gate, launch, target changes and bounded deferrals | update.blood, poll_start, poll_end, check_claim, drain_end | version, stale poll, newer target and legacy window tests, tests/lifecycle.py updates |
 | Docker restart, unreachable sidecar, rollback, 409, native launch failure | in-memory Updater status and response | tests/lifecycle.py updates |
+| Native retry deadlines and unfinished drains | update.blood, fixture_update heartbeat | tests/lifecycle.py update_deadlines, incomplete_drains, deferred_heartbeat |
 
 For renewals use `renew` with `result` set to `ok`, `retry`, `lost` or `stop`, plus optional `reason` and `duration_ms`. A `tick` requests the next lease action. Use `prune`, `end_attempt`, `output_closed` or `close` for keeper cleanup. For updates, `settings` accepts `installed`, `kind`, `runner_drain`, `planned_drain`, `timeout_ms`, `supervised`, `pinned`, `available` and `response`. Inject a simulated endpoint answer using `status` with `target`, `status` and `response`. A `poll` with `desired` captures the answer. A later `reply` applies it. A `claim` with `active` true models work still running. Use `defer_end` after a drain timeout.
+
+Native updater observations may include `not_before_ms` on the synthetic monotonic clock. A `fixture_update` heartbeat can instead set `retry_in_ms` relative to the heartbeat request. The relative value takes precedence. An idle, busy, waiting or blocked status for the same target leaves claims open until the deadline. When the deadline arrives a fresh poll can schedule the update. A later release gets its own drain interval. Docker restart holds remain independent.
+
+The lifecycle suite exercises the [pinned update-status cases](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner_support/tests/fixtures/update-status-cases.json) using synthetic times around the retry boundaries. It also checks six unfinished drains, the one-hour delay cap, a change of target one millisecond before timeout and an unlimited drain. A loopback fixture completes a provider turn while the simulated service updater reports a delayed waiting state. These controls inject saved observations. They do not read a real updater status file.
 
 ## EveryState on the hosted worker
 

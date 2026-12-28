@@ -244,6 +244,40 @@ def usage_heartbeat():
 usage_heartbeat()
 
 
+def replacement_acp():
+    with integration.fixture(["initial"], mode="resume") as hub:
+        settings = {f"a{i}": {"history": [{"id": "old", "body": "fixture-history"}]} for i in range(2, 6)}
+        settings.update(a1={}, a2={"require_existing_session": True})
+        claim_sequence(hub, "antigravity", settings)
+        integration.run(hub)
+        lost = hub.root / "synthetic-acp-lost"
+        lost.touch()
+        for n, marker in enumerate(("", "refusal", "partial", ""), 2):
+            if marker:
+                path = hub.root / ("synthetic-acp-" + marker)
+                path.touch()
+            if n == 5:
+                lost.unlink()
+            hub.pending.append("continue")
+            integration.run(hub)
+            if marker:
+                path.unlink()
+            with sqlite3.connect(hub.root / "runner.sqlite") as db:
+                saved = db.execute("SELECT thread FROM sessions WHERE runtime='antigravity'").fetchall()
+                owed = db.execute("SELECT count(*) FROM session_repo_rules "
+                                  "WHERE thread LIKE 'acp-history:%' AND digest='owed'").fetchone()[0]
+            assert saved == [(session if n <= 3 else "56902169-0455-4859-9238-000000000013",)]
+            assert owed == int(n == 4)
+            assert hub.completions[f"a{n}"]["outcome"] == ("completed" if n == 5 else "failed")
+        stages = [line.split()[1] for line in (hub.root / "synthetic-process-events").read_text().splitlines()]
+        assert stages == ["spawn", "new", "initial", "spawn", "resume", "spawn", "resume", "new", "restored",
+                          "spawn", "resume", "new", "restored", "spawn", "resume", "restored"]
+        print("PASS Antigravity resume, mandatory continuation and staged history replacement", flush=True)
+
+
+replacement_acp()
+
+
 def fork_session(harness):
     with integration.fixture(["parent"]) as hub:
         settings = {

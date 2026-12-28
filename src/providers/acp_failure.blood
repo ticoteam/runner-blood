@@ -1,5 +1,36 @@
 namespace runner.providers
 
+// Only an entire provider notice is held back. A second text chunk that
+// continues the message turns it into ordinary quoted reply text.
+priv fn acp_notice(text: str) -> bool {
+    if text.len() > 2048 { return false }
+    let line = text.trim()
+    if line.contains("\n") || !line.starts_with("⚠ ") { return false }
+    let body = std.text.strip_prefix(line, "⚠ ") ?? ""
+    let leads: Vec<str> = [
+        "Individual quota reached", "Third-party quota reached", "Weekly quota reached",
+        "Third-party usage limit reached", "Third-party quota limit reached",
+        "Usage limit reached", "Quota limit reached",
+        "You have exhausted your quota on this model", "You have exhausted your capacity on this model",
+        "Your organization's prepaid balance is insufficient", "Your AI credits balance is too low to continue",
+    ]
+    for period in ["5-hour", "Weekly"] {
+        for prefix in ["", "third-party "] {
+            for kind in ["", "usage ", "quota "] {
+                leads.push("$period $prefix${kind}limit reached")
+            }
+        }
+    }
+    for lead in leads {
+        if body == lead { return true }
+        if body.starts_with(lead) {
+            let tail = body[lead.len()..]
+            if tail.starts_with(".") || tail.starts_with(":") || tail.starts_with(" ") { return true }
+        }
+    }
+    false
+}
+
 // Provider deadlines use the monotonic clock. Relative quota resets need a
 // wall-clock anchor as well, supplied explicitly by replay inputs.
 priv fn acp_interval(raw: str) -> u64 {

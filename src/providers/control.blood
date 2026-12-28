@@ -68,6 +68,10 @@ pub fn tick(mut s: Session, now_ms: u64) -> Batch {
         s.interrupted = false
         failure(mut s, mut b, problem, "")
     } else if s.deadline != 0 && now_ms >= s.deadline {
+        if s.harness == "antigravity" && (s.stage == "session/resume" || s.stage == "session/load") && !s.interrupted {
+            acp_recover(mut s, mut b)
+            return b
+        }
         if !s.state.settlement.status.is_empty() {
             finish_settlement(mut s, mut b, false)
             return b

@@ -80,7 +80,9 @@ priv fn park_child(mut pool: Pool, mut t: Turn, at_ms: u64) needs { Local } {
     runner.lifecycle.complete_turn(mut host)
     let result = runner.lifecycle.release(mut pool.keeper, mut host, false, at_ms, true, !t.provider.commands.is_empty())
     if result == "releasing" {
-        pool.children.push(ParkedChild { handle: host.id, child: c, session: t.provider.clone() })
+        let retained = t.provider.clone()
+        retained.acp_restore = ""
+        pool.children.push(ParkedChild { handle: host.id, child: c, session: move retained })
         t.child = .None
     } else { close_child(mut t) }
     runner.lifecycle.finish_release(mut pool.keeper, mut host, t.lease.lost)
