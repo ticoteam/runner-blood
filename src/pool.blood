@@ -31,7 +31,11 @@ priv fn close_pool(mut pool: Pool) needs { Local } {
 
 priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs { Local } {
     let settings = turn_settings(t)
-    let parts: Vec<str> = [turn_checkout(t.attempt), settings.clone(), t.bot.clone(), t.conversation.clone(), t.provider.harness.clone(), t.provider.model.clone(), t.provider.effort.clone(), t.provider.skills.clone()]
+    t.provider.resident = t.provider.harness == "claude-code" && !ephemeral(t.attempt) &&
+        !burst_turn(t.attempt) && string(meeting(t.attempt), "voice_call").is_empty()
+    let parts: Vec<str> = [turn_checkout(t.attempt), settings.clone(), t.bot.clone(), t.conversation.clone(),
+        t.provider.harness.clone(), t.provider.model.clone(), t.provider.effort.clone(), t.provider.skills.clone(),
+        profile_identity(t.attempt), std.json.encode(t.provider.resident)]
     let fingerprint = std.json.encode(parts)
     let host = runner.lifecycle.acquire(mut pool.keeper, t.provider.thread_id, t.id, fingerprint, at_ms, true)
     retire(mut pool)
@@ -40,9 +44,11 @@ priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs {
             if pool.children[i].handle != host.id { continue }
             if pool.children.try_remove(i) is .Some(saved) {
                 let probe = std.bytes.Bytes.zeroed(1)
-                if Local.read(saved.child, mut probe.slice_mut(0, 1)) == 0 && Local.lease(saved.child, t.id) == 0 {
+                if (!saved.session.resident || Local.alone(saved.child) == 1) &&
+                    Local.read(saved.child, mut probe.slice_mut(0, 1)) == 0 && Local.lease(saved.child, t.id) == 0 {
                     t.child = .Some(saved.child)
                     t.provider = saved.session.clone()
+                    if t.provider.resident { t.provider.thread_id = t.provider.session_id.clone() }
                     t.provider.turn_id = t.id.clone()
                     t.provider.now_ms = at_ms
                     t.provider.warm = true
@@ -59,12 +65,13 @@ priv fn borrow_child(mut pool: Pool, mut t: Turn, argv: str, at_ms: u64) needs {
 
 priv fn park_child(mut pool: Pool, mut t: Turn, at_ms: u64) needs { Local } {
     if burst_turn(t.attempt) || ephemeral(t.attempt) || t.outcome != "completed" || !t.provider.confirmed || t.lease.lost ||
-        t.provider.active || t.provider.harness == "claude-code" || t.partial.len() > 0 {
+        t.provider.active || t.lease.stopped || !runner.providers.can_park(t.provider) || t.partial.len() > 0 {
         close_child(mut t)
         return
     }
     let .Some(c) = t.child else { return }
     if Local.lease(c, "") != 0 { close_child(mut t); return }
+    if t.provider.resident && Local.alone(c) != 1 { close_child(mut t); return }
     let .Some(original) = t.host else { close_child(mut t); return }
     let host = original.clone()
     host.thread = empty_or(t.provider.session_id, t.provider.thread_id)

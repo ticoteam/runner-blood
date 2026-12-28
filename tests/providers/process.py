@@ -2,6 +2,7 @@
 from pathlib import Path
 import sqlite3
 import sys
+import time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -170,6 +171,47 @@ def claim_sequence(hub, harness, settings):
         return status, payload
 
     hub.handle = handle
+
+
+def resident_claude():
+    with integration.fixture(["resident-1", "resident-2", "resident-3"], mode="resume") as hub:
+        claim_sequence(hub, "claude-code", {f"a{i}": {} for i in range(1, 5)})
+        original = hub.handle
+        journal = hub.root / "synthetic-process-events"
+
+        def handle(path, data, key):
+            if path == "jobs/claim" and hub.claims == 1 and "a1" in hub.completions and sys.platform in ("linux", "darwin"):
+                until = time.monotonic() + 1
+                while "cleared" not in journal.read_text() and time.monotonic() < until:
+                    time.sleep(0.001)
+            return original(path, data, key)
+
+        hub.handle = handle
+        integration.run(hub)
+        hub.pending.append("resident-4")
+        integration.run(hub)
+        retained = sys.platform in ("linux", "darwin")
+        lines = [line.split() for line in journal.read_text().splitlines()]
+        ids = [pid for pid, word in lines if word.startswith("resident-")]
+        assert len(ids) == 4 and (ids[0] == ids[1]) == retained
+        assert ids[1] != ids[2] and ids[2] != ids[3]
+        if retained:
+            assert [word for _, word in lines][:4] == ["spawn", "new", "resident-1", "cleared"]
+        for i in range(1, 5):
+            aid = f"a{i}"
+            assert hub.completions[aid]["text"] == f"resident-{i}"
+            events = hub.events[aid].values()
+            assert [e["payload"]["cost_usd"] for e in events if e["kind"] == "tokens"] == [0.25]
+            assert [e["payload"]["warm"] for e in events if e["kind"] == "status"
+                    and e["payload"]["state"] == "active"] == [retained and i == 2]
+            assert all(e["payload"]["text"] != "old" for e in events if e["kind"] == "message")
+        with sqlite3.connect(hub.root / "runner.sqlite") as db:
+            rows = db.execute("SELECT digest FROM session_repo_rules WHERE thread LIKE 'claude-cost:%'").fetchall()
+            assert len(rows) == 1 and "discard" not in rows[0][0]
+        print("PASS Claude handoff, lease, stale output, retirement, cost through restart", flush=True)
+
+
+resident_claude()
 
 
 def fork_session(harness):

@@ -1,0 +1,36 @@
+namespace runner.providers
+
+pub fn can_park(s: Session) -> bool {
+    if s.active || s.interrupted || !s.confirmed || s.session_id.is_empty() || s.state.unattributed { return false }
+    if !claude(s) { return true }
+    if !s.resident || !s.state.own_echo || s.echo_by_order || !s.state.awaiting_echo.is_empty() { return false }
+    for call in s.state.calls {
+        if !call.done { return false }
+    }
+    true
+}
+
+// A retained process can wake on its own. Do this before processing receipts,
+// text, tool events or usage, so none of that work belongs to the new turn.
+priv fn claude_attributed(mut s: Session, mut b: Batch, m: std.json.Value) -> bool {
+    let kind = field(m, "type")
+    let label = field(m, "subtype")
+    let echo = kind == "user" && flag(m, "isReplay") && field(m, "parent_tool_use_id").is_empty() &&
+        !s.state.first_input.is_empty() && field(m, "uuid") == s.state.first_input
+    let init = kind == "system" && label == "init"
+    if s.warm && (echo || init) && value(m, "session_id").is_str() && field(m, "session_id") != s.session_id {
+        s.state.unattributed = true
+        b.terminate = true
+        failure(mut s, mut b, "Claude Code changed sessions during handoff", "")
+        return false
+    }
+    if echo {
+        s.state.own_echo = true
+        if s.warm && !s.interrupted && !s.state.rate_limited { s.deadline = 0 }
+    }
+    if !s.warm || s.state.own_echo || init || kind == "rate_limit_event" { return true }
+    if kind == "command_lifecycle" { return false }
+    if kind == "system" && label != "compact_boundary" && label != "background_tasks_changed" { return false }
+    s.state.unattributed = true
+    false
+}

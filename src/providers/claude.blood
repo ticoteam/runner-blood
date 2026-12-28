@@ -32,6 +32,7 @@ priv fn claude_send(mut s: Session, mut b: Batch, text: str, follow: bool) {
     let seq = "${s.serial}"
     let zeros = std.text.repeat("0", 12 - std.num.min(seq.len(), 12))
     s.last_input = "00000000-0000-4000-8000-$zeros$seq"
+    if !follow && s.state.first_input.is_empty() { s.state.first_input = s.last_input.clone() }
     s.state.awaiting_echo.push(s.last_input.clone())
     let priority = if follow { ",\"priority\":\"next\"" } else { "" }
     if follow {
@@ -46,6 +47,7 @@ priv fn claude_send(mut s: Session, mut b: Batch, text: str, follow: bool) {
 }
 
 priv fn claude_start(mut s: Session, mut b: Batch) {
+    if s.resident && s.warm { s.deadline = s.now_ms + 120000 }
     if s.session_id.is_empty() && s.fork_from.is_empty() {
         s.previous_usage = std.json.Value.parse(r#"{"amount":0}"#) ?? .Null
     }

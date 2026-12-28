@@ -15,6 +15,7 @@ pub struct Session {
     pub accepts_folders: bool = false,
     pub active: bool = false,
     pub warm: bool = false,
+    pub resident: bool = false,
     pub compacting: bool = false,
     pub compacted: bool = false,
     pub confirmed: bool = false,
@@ -73,6 +74,9 @@ pub struct TurnState {
     pub settled: bool = false,
     pub receipt: bool = false,
     pub awaiting_echo: Vec<str> = [],
+    pub first_input: str = "",
+    pub own_echo: bool = false,
+    pub unattributed: bool = false,
     pub result: std.json.Value = .Null,
     pub rate_limited: bool = false,
     pub open: Vec<u64> = [],
@@ -142,7 +146,7 @@ priv fn end(mut s: Session, mut b: Batch) {
     s.stage = ""
     s.prompt = ""
     if s.harness != "codex" { routed(mut b, s.thread_id, "", "status", ",\"state\":\"idle\"") }
-    if claude(s) && !s.warm { b.close = true }
+    if claude(s) && (if s.resident { !can_park(s) } else { !s.warm }) { b.close = true }
 }
 
 priv fn complete(mut s: Session, mut b: Batch, status: str, extra: str) {
@@ -319,9 +323,13 @@ pub fn start_goal(mut s: Session, prompt: str, action: str, objective: str) -> B
 
 pub fn receive(mut s: Session, line: str) -> Batch {
     let b = Batch {}
-    if !s.active { return b }
+    if !s.active {
+        if s.resident && claude(s) { s.state.unattributed = true }
+        return b
+    }
     let m = std.json.Value.parse(line) ?? .Null
     if !m.is_object() { return b }
+    if s.resident && claude(s) && !claude_attributed(mut s, mut b, m) { return b }
     input_receipt(mut s, mut b, m)
     if s.harness == "codex" { codex_frame(mut s, mut b, m) }
     else if claude(s) { claude_frame(mut s, mut b, m) }

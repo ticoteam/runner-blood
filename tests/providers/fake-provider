@@ -3,12 +3,14 @@
 import json
 import os
 import sys
+import time
 
 assert os.environ["TICO_SYNTHETIC"] == "1"
 host = sys.argv[1]
 flags = sys.argv[2:]
 session = "56902169-0455-4859-9238-000000000012"
 replacement = "56902169-0455-4859-9238-000000000013"
+inputs = set()
 
 
 def emit(**fields):
@@ -147,10 +149,35 @@ def claude(frame):
     word = frame["message"]["content"][0]["text"]
     observe(word)
     emit(type="system", subtype="init", session_id=session)
+    charge = {}
+    if word.startswith("resident-"):
+        step = int(word.split("-")[1])
+        lease = os.environ["HUB_TOKEN"]
+        assert lease.startswith("tico-file:/dev/fd/")
+        marker = int(lease.rsplit("/", 1)[1])
+        assert os.pread(marker, 160, 0) == f"a{step}".encode()
+        assert frame["uuid"] not in inputs
+        inputs.add(frame["uuid"])
+        if step == 2:
+            # An unsolicited completion after the next prompt has already
+            # been written must neither finish it nor become billable.
+            emit(type="assistant", message={"id": "old", "content": [{"type": "text", "text": "old"}]})
+            emit(type="result", result="old", subtype="success", total_cost_usd=500.0)
+        emit(type="user", isReplay=True, uuid=frame["uuid"], message=frame["message"], session_id=session)
+        charge.update(total_cost_usd=0.25 * step,
+                      modelUsage={"fixture": {"inputTokens": 8 * step, "cacheReadInputTokens": 2 * step,
+                                              "outputTokens": 2 * step, "extra": "discard"}})
     emit(type="stream_event", event={"type": "content_block_delta", "delta": {"type": "text_delta", "text": word}})
     emit(type="assistant", message={"id": "reply", "content": [{"type": "text", "text": word}]})
-    emit(type="result", result=word, subtype="success", stop_reason="end_turn",
+    emit(type="result", result=word, subtype="success", stop_reason="end_turn", **charge,
          usage={"input_tokens": 8, "cache_read_input_tokens": 2, "output_tokens": 2})
+    if word == "resident-1":
+        until = time.monotonic() + 2
+        while time.monotonic() < until:
+            if not os.pread(marker, 160, 0):
+                observe("cleared")
+                break
+            time.sleep(0.001)
 
 
 def acp(frame):

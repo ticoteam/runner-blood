@@ -21,6 +21,9 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/prctl.h>
+#include <dirent.h>
+#elif defined(__APPLE__)
+#include <libproc.h>
 #endif
 
 /* Same clock domain as time.monotonic_ns() on the Linux loopback worker. */
@@ -243,6 +246,42 @@ struct child {
     size_t sent, length;
     char *pending;
 };
+
+/* Check the runner's own synthetic process group before parking or
+ * reassigning its lease marker. Never inspect environment or command lines.
+ * This is a snapshot. A new helper can still start after the check. */
+int32_t dev_alone(struct child *c) {
+    if (!c || c->pid <= 1 || getpgid(c->pid) != c->pid) return 0;
+#ifdef __linux__
+    DIR *dir = opendir("/proc");
+    if (!dir) return 0;
+    int found = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            if (errno) found = 0;
+            break;
+        }
+        char *end;
+        long value = strtol(entry->d_name, &end, 10);
+        if (*end || value <= 0 || value > INT_MAX) continue;
+        pid_t group = getpgid((pid_t)value);
+        if (group < 0 && errno != ESRCH) { found = 0; break; }
+        if (group != c->pid) continue;
+        if ((pid_t)value != c->pid) { found = 0; break; }
+        found = 1;
+    }
+    closedir(dir);
+    return found && getpgid(c->pid) == c->pid;
+#elif defined(__APPLE__)
+    pid_t members[2] = {0};
+    int count = proc_listpids(PROC_PGRP_ONLY, (uint32_t)c->pid, members, sizeof members);
+    return count == (int)sizeof(pid_t) && members[0] == c->pid;
+#else
+    return 0;
+#endif
+}
 
 static void close_fd(int *fd) {
     if (*fd != -1) close(*fd);

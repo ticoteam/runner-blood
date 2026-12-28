@@ -11,7 +11,7 @@ from worktrees import NAME, git, invoke
 def burst_turns():
     # The first two turns contend for one main checkout. The provider's
     # launch counter is ignored by Git so clean work remains publishable.
-    with fixture(["publish", "edit", "local", "mismatch", "changed", "missing", "unassigned"]) as hub:
+    with fixture(["publish", "edit", "local", "mismatch", "changed", "missing", "unassigned", "invalid"]) as hub:
         normal = hub.handle
         published = invoke(hub.root, "sync")["head"]
         main = hub.root / "repos/fixture__project"
@@ -20,6 +20,7 @@ def burst_turns():
         changed = hub.root / "repos/fixture__changed"
         old = invoke(hub.root, "sync", name="fixture/pending")["head"]
         invoke(hub.root, "sync", name="fixture/changed")
+        invoke(hub.root, "sync", name="fixture/invalid")
         (pending / "fixture.txt").write_text("held")
         git(pending, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
             "commit", "-am", "interrupted")
@@ -46,6 +47,8 @@ def burst_turns():
             assignments.append(dict(bot=f"bot{index}", runner_id="test", config=dict(harness="pi"),
                                     burst_guest=True, burst_preparation=f"ticket-{index}",
                                     fixture_repository=repository, repository=repository))
+        assignments.append(dict(bot="bot8", runner_id="test", config=dict(harness="pi"), manifest=dict(name="wrong"),
+                                burst_guest=True, burst_preparation="ticket-8", fixture_repository="fixture/invalid"))
         reports = []
 
         def handle(path, data, key):
@@ -58,7 +61,7 @@ def burst_turns():
                 a = reply["attempt"]
                 if a["id"] != "a6":
                     a["burst_repository"] = {"a3": "fixture/pending", "a4": "fixture/other",
-                                             "a5": "fixture/changed"}.get(a["id"], NAME)
+                                             "a5": "fixture/changed", "a8": "fixture/invalid"}.get(a["id"], NAME)
             if path == "attempts/a2/started":
                 assert hub.completions["a1"]["outcome"] == "completed"
                 assert git(mirror, "show", "main:fixture.txt") == "published turn"
@@ -72,6 +75,7 @@ def burst_turns():
         assert reports[0]["bot1"]["published"]
         assert not reports[0]["bot3"]["ready"] and not reports[0]["bot3"]["published"]
         assert "burst_preparation" not in reports[0]["bot3"]
+        assert "burst_preparation" not in reports[0]["bot8"] and not reports[0]["bot8"]["configuration_valid"]
         assert set(hub.starts) == {"a1", "a2", "a5"}
         assert hub.completions["a1"]["outcome"] == "completed"
         assert "burst_checkout" not in hub.completions["a1"]
@@ -79,7 +83,7 @@ def burst_turns():
         for aid in ("a2", "a5"):
             assert hub.completions[aid]["outcome"] == "interrupted"
             assert hub.completions[aid]["burst_checkout"] == "unpublished"
-        for aid in ("a3", "a4", "a6", "a7"):
+        for aid in ("a3", "a4", "a6", "a7", "a8"):
             assert hub.completions[aid]["outcome"] == "interrupted"
             assert hub.completions[aid]["burst_checkout"] == "mismatch"
         assert git(hub.root / "mirrors/fixture__pending.git", "rev-parse", "HEAD") == old

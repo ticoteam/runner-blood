@@ -90,15 +90,23 @@ priv fn bridge_assign(mut b: Bridge, assignments: std.json.Value, now: u64)
         if !identifier(bot) || guests.len() >= 32 { continue }
         b.reporting = true
         guests.insert(bot.clone(), "")
-        let expected = empty_or(string(item, "repository"), name)
-        if name != expected || runner.worktrees.burst_path(name).is_empty() ||
+        let declared = field(item, "repository")
+        if (!declared.is_null() && name != string(item, "repository")) || runner.worktrees.burst_path(name).is_empty() ||
             runner.worktrees.failed_helper(string(item, "fixture_helper")) { continue }
         guests.insert(bot.clone(), name)
         let ticket = string(item, "burst_preparation")
         if identifier(ticket) { tickets.insert(bot, ticket) }
     }
-    for bot in duplicates.items_view() {
-        if guests.lookup(bot).is_some() { guests.insert(bot.clone(), "") }
+    if !guests.is_empty() {
+        let manifest = field(runner.catalog.readiness(assignments), "bots")
+        let denied: Vec<str> = []
+        for bot in guests.keys_view() {
+            let config = field(manifest, bot)
+            if duplicates.contains(bot) || !flag(config, "configuration_valid") || !flag(config, "repository_present") {
+                denied.push(bot.clone())
+            }
+        }
+        for bot in denied { guests.insert(bot.clone(), "") }
     }
     b.guests = guests
     b.tickets = tickets
@@ -192,7 +200,9 @@ priv fn bridge_prepare(mut b: Bridge, attempt: std.json.Value, now: u64) -> bool
     if burst_turn(attempt) || b.guests.lookup(bot).is_some() {
         let guest = string(attempt, "burst_repository")
         if guest.is_empty() || b.guests.lookup(bot) != .Some(guest.clone()) ||
-            (!name.is_empty() && name != guest) || !runner.worktrees.burst_ready(guest) {
+            (!field(attempt, "fixture_repository").is_null() && name != guest) ||
+            turn_lane(attempt).starts_with("task:") || flag(field(attempt, "config"), "memory_pass") ||
+            !runner.worktrees.burst_ready(guest) {
             let _ = b.mismatches.insert(id.clone())
             return false
         }
