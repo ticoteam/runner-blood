@@ -2,24 +2,31 @@ namespace runner
 
 // Stable readiness fields identify a change. Preserve array order, including
 // offer priority, while ignoring the order in which an object was built.
-priv fn steady_fields(value: std.json.Value) -> std.json.Value {
+priv fn steady_fields(value: std.json.Value) -> str {
     if value is .Object { keys, values } {
         let skip: Vec<str> = ["free_bytes", "checked_at", "reported_at", "at", "mono", "server_time"]
         let ordered: Vec<str> = []
-        for key in keys {
-            if !skip.contains(key) { ordered.push(key.clone()) }
+        for i in 0..keys.len() {
+            if skip.contains(keys[i]) { continue }
+            ordered.push(keys[i].clone())
         }
         ordered.sort()
-        let out = std.json.object()
-        for name in ordered { out.push(name.clone(), steady_fields(field(value, name))) }
-        return out.finish()
+        let fields: Vec<str> = []
+        for key in ordered {
+            let name = std.json.encode(key)
+            let content = steady_fields(field(value, key))
+            fields.push("$name:$content")
+        }
+        let body = std.text.join(fields, ",")
+        return "{$body}"
     }
     if value is .List(items) {
-        let out: Vec<std.json.Value> = []
-        for row in items { out.push(steady_fields(row)) }
-        return .List(out)
+        let out: Vec<str> = []
+        for i in 0..items.len() { out.push(steady_fields(items[i])) }
+        let body = std.text.join(out, ",")
+        return "[$body]"
     }
-    value.clone()
+    value.encode()
 }
 
 priv struct BeatClock {
@@ -38,9 +45,9 @@ priv fn quiet_pass(c: BeatClock, content: str, at: u64, publishing: bool) -> boo
 
 test "freshness fields never create an extra live heartbeat" {
     let sample = json(r#"{"b":1,"a":{"free_bytes":5,"total_bytes":9},"at":3}"#)
-    assert steady_fields(sample).encode() == r#"{"a":{"total_bytes":9},"b":1}"#
+    assert steady_fields(sample) == r#"{"a":{"total_bytes":9},"b":1}"#
     let nested = json(r#"{"z":[{"reported_at":0,"mono":1,"b":1,"checked_at":2,"a":false},2],"server_time":8}"#)
-    assert steady_fields(nested).encode() == r#"{"z":[{"a":false,"b":1},2]}"#
+    assert steady_fields(nested) == r#"{"z":[{"a":false,"b":1},2]}"#
     let c = BeatClock { sent: 500, last: "one", periodic: true }
     assert quiet_pass(c, "one", 60000499, false)
     assert !quiet_pass(c, "one", 60000500, false)
