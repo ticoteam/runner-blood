@@ -52,6 +52,7 @@ class Handler(BaseHTTPRequestHandler):
             assert all(set(file) == {"path", "digest", "modified"} for file in body["files"])
             server.dates.append(body)
             result["known"] = ["reports/known.txt"]
+            result["known"].extend(f["path"] for f in body["files"] if f["path"].startswith("rotation/"))
         elif endpoint.path == "/api/v2/files/uploads":
             assert self.headers.get_content_type() == "application/octet-stream"
             server.posts.append((key, parse_qs(endpoint.query), data))
@@ -500,6 +501,50 @@ def publication_history(root, run, hub, db, fixture):
     (meta / "commondir").unlink()
 
 
+def publication_rotation(root, run, hub, db, fixture):
+    repo = root / "publish/demo"
+    folder = repo / "rotation"
+    folder.mkdir()
+    files = [f"rotation/item-{n:02}.md" for n in range(45)]
+    fixture(files={"publish": ["rotation"]}, skip=[], file_commits={})
+
+    def cursor():
+        return db.execute("SELECT cursor FROM import_cursors WHERE source='publish-files:demo'").fetchone()[0]
+
+    after = ""
+    wrapped = False
+    for revision in range(48):
+        # Every earlier file changes between fresh runner processes. Restarting
+        # at the first name each time would leave the last five unseen.
+        for rel in files:
+            (repo / rel).write_text(f"revision {revision}")
+        offset = next((i for i, rel in enumerate(files) if rel > after), 0)
+        expected = files[offset:] + files[:offset]
+        count = len(hub.dates)
+        scan = run("all")["scan"]
+        assert len(hub.dates) == count + 1
+        paths = [f["path"] for f in hub.dates[-1]["files"]]
+        assert 0 < len(paths) <= 40 and paths == expected[:len(paths)]
+        assert scan == dict(queued=0, dated=len(paths), refused=0)
+        assert cursor() == paths[-1]
+        after = paths[-1]
+        if revision == 0:
+            (repo / after).unlink()
+            files.remove(after)
+            files.insert(0, "rotation/added.md")
+        elif files[0] in paths:
+            wrapped = True
+            break
+    assert wrapped
+    assert db.execute("SELECT 1 FROM file_dated WHERE bot='demo' AND rel=?", (files[-1],)).fetchone()
+
+    for rel in files:
+        (repo / rel).write_text("explicit scan")
+    assert run("scan")["scan"] == dict(queued=0, dated=len(files), refused=0)
+    assert [f["path"] for f in hub.dates[-1]["files"]] == files
+    assert cursor() == after
+
+
 def diagnostics(run, fixture, hub, db):
     db.execute("INSERT INTO attempt_stderr(attempt_id,tail) VALUES('run','synthetic tail')")
     db.executemany("INSERT INTO attempt_failed_tools(attempt_id,item_id,detail) VALUES('run',?,?)",
@@ -606,6 +651,7 @@ def main(binary):
             try:
                 publication(root, run, hub, db, fixture)
                 publication_history(root, run, hub, db, fixture)
+                publication_rotation(root, run, hub, db, fixture)
                 diagnostics(run, fixture, hub, db)
                 diagnostic_revisions(root, run, hub, db)
                 assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)

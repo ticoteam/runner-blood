@@ -125,6 +125,16 @@ priv fn publish_paths(root: str, fixture: std.json.Value) -> Vec<str> needs { st
     paths
 }
 
+// The saved path is only a sort key. Always open a freshly enumerated path,
+// even if the previous directory disappeared or the cursor is malformed.
+priv fn publication_offset(paths: Vec<str>, after: str) -> u64 {
+    if after.is_empty() { return 0 }
+    for i in 0..paths.len() {
+        if paths[i] > after { return i }
+    }
+    0
+}
+
 priv fn scan_publications(db: runner.storage.Db, port: u64, bot: str, aid: str, fixture: std.json.Value, periodic: bool) -> std.json.Value
     needs { Local, runner.storage.SQLite, std.sys.Fs, std.sys.Process } fails { runner.storage.Error } {
     let root = "publish/$bot"
@@ -137,9 +147,15 @@ priv fn scan_publications(db: runner.storage.Db, port: u64, bot: str, aid: str, 
     let paths = publish_paths(root, fixture)
     if paths.is_empty() { return json(r#"{"queued":0,"dated":0,"refused":0}"#) }
     let history = (try std.sys.Fs.lstat("$root/.git")) is .Ok(_)
+    let source = "publish-files:$bot"
+    let after = if periodic { db.import_cursor(source, .None)? ?? "" } else { "" }
+    let offset = publication_offset(paths, after)
+    let last = ""
     let until = Local.elapsed_us() + 250000
-    for rel in paths {
-        if history && (files.len() >= 40 || (periodic && !files.is_empty() && Local.elapsed_us() >= until)) { break }
+    for step in 0..paths.len() {
+        if periodic && step > 0 && (files.len() >= 40 || Local.elapsed_us() >= until) { break }
+        let rel = paths[(offset + step) % paths.len()]
+        last = rel.clone()
         let content: Option<Vec<u8>> = if skip.contains(rel) { .None } else { document_bytes(root, rel) }
         let .Some(data) = content else {
             let reason = if skip.contains(rel) { "excluded" } else { refused_reason(root, rel) }
@@ -198,7 +214,19 @@ priv fn scan_publications(db: runner.storage.Db, port: u64, bot: str, aid: str, 
         }
         start = end
     }
+    // An interrupted pass can revisit work. Never move beyond a file before
+    // its outbox entry, refusal or accepted date is durable.
+    if periodic && last != after { let _ = db.import_cursor(source, .Some(last))? }
     json("{\"queued\":$queued,\"dated\":$dated,\"refused\":$refused}")
+}
+
+test "publication scan resumes at the next surviving path and wraps" {
+    let paths: Vec<str> = ["reports/a", "reports/c", "reports/d"]
+    assert publication_offset(paths, "") == 0
+    assert publication_offset(paths, "reports/a") == 1
+    assert publication_offset(paths, "reports/b") == 1
+    assert publication_offset(paths, "reports/d") == 0
+    assert publication_offset(paths, "reports/z") == 0
 }
 
 priv fn binary_post(port: u64, path: str, bytes: [u8], key: str) -> Reply needs { Local } {
