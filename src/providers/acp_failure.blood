@@ -100,16 +100,11 @@ priv fn acp_error(mut s: Session, mut b: Batch, err: std.json.Value, extra: str)
         failure(mut s, mut b, "Antigravity could not reach Google (network error)", extra)
         return
     }
-    let text = fallback(raw, "Antigravity request failed")
-    if raw.len() > 500 || any_word(lower(raw), ["bearer ", "password=", "access_token", "authorization:", "sk-", "ghp_"]) {
-        text = "Antigravity request failed"
-    } else if raw.contains("{") {
-        let start = raw.find("{") ?? raw.len()
-        text = fallback(raw[..start].trim(), "Antigravity request failed")
-    }
+    let text = acp_diagnostic_message(raw)
     let login = code == -32000 || (code == -32603 && raw.starts_with("No browser is available here"))
     if login || code == 401 || any_word(evidence, ["401", "unauthenticated", "invalid authentication credentials"]) {
         let name = if login { "authentication_failed" } else { "api_error_401" }
+        if login && !lower(text).contains("authentication required") { text = "Authentication required: $text" }
         failure(mut s, mut b, text, "$extra,\"class\":\"permission_error\",\"code\":\"$name\",\"retryable\":false")
         return
     }
@@ -120,6 +115,7 @@ priv fn acp_error(mut s: Session, mut b: Batch, err: std.json.Value, extra: str)
             return
         }
         let reset = acp_reset(s, raw, data)
+        if !limited(text) && !text.contains("429") { text = "Antigravity usage limit: $text" }
         let fields = "$extra,\"class\":\"usage_limit\",\"code\":\"api_error_429\",\"capacity\":false,\"retryable\":true"
         if !reset.is_empty() {
             fields.push(",\"resets_at\":${q(reset)}")

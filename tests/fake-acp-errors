@@ -1,0 +1,103 @@
+#!/usr/bin/python3
+"""Fixed ACP diagnostic messages. No provider, account or URL is contacted."""
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+
+
+assert os.environ["TICO_SYNTHETIC"] == "1" and sys.argv[1] == "antigravity"
+assert Path(".synthetic").is_file()
+session = "abc10101-0000-4000-8000-000000000001"
+scenario = Path("synthetic-acp-scenario").read_text()
+
+
+def send(**fields):
+    print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
+
+
+def mark(kind, text=""):
+    path = Path(f"synthetic-acp-{session}.db")
+    assert path.is_file() and not path.is_symlink()
+    with closing(sqlite3.connect(path)) as db, db:
+        assert db.execute("PRAGMA application_id").fetchone() == (0x46414350,)
+        db.execute("INSERT INTO steps(step_type,step_payload) VALUES (?,?)", (kind, text.encode()))
+
+
+def chunk(text):
+    update = dict(sessionUpdate="agent_message_chunk", content=dict(type="text", text=text))
+    send(method="session/update", params=dict(sessionId=session, update=update))
+
+
+def complete(request, stop="end_turn"):
+    send(id=request, result=dict(stopReason=stop, usage=dict(inputTokens=5, cachedReadTokens=2, outputTokens=3)))
+
+
+def prompt(request):
+    if scenario == "overloaded":
+        chunk("The provider returned an error.")
+        mark(17, "Error 503, Message: The model is overloaded., Status: UNAVAILABLE, Details: []\nsynthetic-private")
+    elif scenario == "fresh":
+        mark(15)
+        chunk("New answer.")
+    elif scenario == "quota":
+        mark(17, "Error 429, Message: Quota exhausted., Status: RESOURCE_EXHAUSTED, Details: [reason:QUOTA_EXHAUSTED]")
+    elif scenario == "refusal":
+        return complete(request, "refusal")
+    elif scenario == "verify":
+        detail = {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "VALIDATION_REQUIRED",
+                  "domain": "cloudcode-pa.googleapis.com",
+                  "metadata": {"validation_url": "https://accounts.google.com/fixture/never-follow"}}
+        body = dict(error=dict(code=403, status="PERMISSION_DENIED", message="synthetic-private {", details=[detail]))
+        mark(17, "PERMISSION_DENIED (code 403): verify\n" + json.dumps(body, indent=2) + "\nstack")
+        return complete(request, "refusal")
+    elif scenario == "ask":
+        question = "ab " * 162 + "synthetic-private ok?"
+        send(id="question", method="session/elicitation", params=dict(sessionId=session, message=question))
+        return
+    elif scenario in ("private-quota", "ordinary", "link", "network"):
+        msg = "Internal error"
+        data = dict(opaque="synthetic-private")
+        if scenario == "private-quota":
+            data["reason"] = "QUOTA_EXHAUSTED"
+        if scenario == "network":
+            data["detail"] = "oauth lookup: no such host"
+        if scenario == "link":
+            msg = "Internal error at https://fixture.invalid/never-follow"
+        return send(id=request, error=dict(code=-32603, message=msg, data=data))
+    else:
+        raise AssertionError("unexpected diagnostic")
+    complete(request)
+
+
+for raw in sys.stdin:
+    frame = json.loads(raw)
+    if frame["id"] == "question":
+        assert scenario == "ask" and frame["result"] == {"action": "cancel"}
+        complete(active)
+        continue
+    method = frame["method"]
+    with open("synthetic-acp-methods", "a") as log:
+        print(method, file=log)
+    if method == "initialize":
+        send(id=frame["id"], result=dict(agentInfo=dict(version="1.5.16"),
+                                         agentCapabilities=dict(sessionCapabilities=dict(resume={}))))
+    elif method == "authenticate":
+        # Protocol acknowledgement only. This fake has no login implementation.
+        send(id=frame["id"], result={})
+    elif method in ("session/new", "session/resume"):
+        if scenario == "refused":
+            send(id=frame["id"], error=dict(code=-32000, message="Not signed in"))
+            continue
+        if method == "session/resume":
+            assert frame["params"]["sessionId"] == session
+        send(id=frame["id"], result=dict(sessionId=session, configOptions=[
+            dict(id="model", currentValue="gemini-4-neon"), dict(id="thinking_level", currentValue="high")]))
+    elif method == "session/prompt":
+        assert frame["params"]["sessionId"] == session
+        active = frame["id"]
+        prompt(active)
+    else:
+        raise AssertionError("unexpected diagnostic method")

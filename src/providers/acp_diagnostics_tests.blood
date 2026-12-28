@@ -1,0 +1,75 @@
+namespace runner.providers
+
+test "ACP questions are masked as a whole and capped at 500 Unicode characters" {
+    let marker = "synthetic-private"
+    let words = std.text.repeat("ab ", 162)
+    let note = acp_question_note("$words$marker ok?", [marker.clone()])
+    assert note.contains(words) && !note.contains("synthetic") && note.contains("[redacted] ok?")
+    assert note.len() < 700
+    let phrase = std.text.repeat("水", 500)
+    let clipped = acp_question_note("${phrase}tail", [])
+    assert clipped.contains(phrase) && !clipped.contains("tail")
+    let punctuation = acp_question_note("Check...   ", [])
+    assert punctuation.contains("Check. Ask it")
+}
+
+priv fn verification_case(link: str) -> str {
+    let data = r#"{"error":{"code":403,"message":"a { inside a string","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.Help","links":[]},{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","domain":"cloudcode-pa.googleapis.com","metadata":{"validation_url":LINK}}]}}"#
+    data.replace("LINK", q(link))
+}
+
+test "only a complete Cloud Code verification record has a usable provider-owned link" {
+    let url = "https://accounts.google.com/fixture?case=validation"
+    let compact = verification_case(url)
+    let lines = compact.replace(",", ",\n")
+    let pretty = "PERMISSION_DENIED (code 403): verify\n$lines\ntrace"
+    let noise = r#"{"error":{"code":500,"message":"brace } { and escaped \" quote","status":"INTERNAL"}} then "#
+    assert acp_verification(pretty) == .Some(url.clone())
+    assert acp_verification("$noise$compact") == .Some(url.clone())
+    for invalid in [
+        "https://accounts.google.com.other.invalid/fixture", "https://user.invalid@accounts.google.com/fixture",
+        r#"https://other.invalid\.google.com/fixture"#, "https://other.invalid%2F.google.com/fixture",
+        "http://accounts.google.com/fixture", "https://accounts.google.com/a b", "javascript:void(0)",
+        "https://google.com:8443/fixture", "https://.google.com/", "",
+    ] {
+        assert acp_verification(verification_case(invalid)) == .Some("")
+    }
+    let tail = std.text.repeat("x", 2048)
+    let long_url = "https://accounts.google.com/$tail"
+    assert acp_verification(verification_case(long_url)) == .Some("")
+    assert acp_verification(compact.replace("validation_url", "other")) == .Some("")
+    for other in [
+        compact.replace("VALIDATION_REQUIRED", "OTHER"), compact.replace("cloudcode-pa.googleapis.com", "other.invalid"),
+        compact.replace("403", "401"), compact.replace("PERMISSION_DENIED", "OTHER"), compact[..120].clone(),
+        "Error 403, Message: Permission denied., Status: PERMISSION_DENIED",
+    ] {
+        assert acp_verification(other).is_none()
+    }
+}
+
+test "ACP diagnostics preserve typed refusals without exposing opaque details" {
+    for row in [
+        r#"{"code":-32603,"message":"No browser is available here (synthetic)"}"#,
+        r#"{"code":-32000,"message":"Not signed in"}"#,
+    ] {
+        let s = Session { harness: "antigravity", active: true }
+        let b = Batch {}
+        acp_error(mut s, mut b, std.json.Value.parse(row) ?? .Null, "")
+        let err = std.json.Value.parse(b.events[0]) ?? .Null
+        assert field(err, "kind") == "turn_failed" && !flag(err, "limit")
+        assert field(err, "code") == "authentication_failed" && field(err, "error").starts_with("Authentication required")
+    }
+    let s = Session { harness: "antigravity", active: true }
+    let b = Batch {}
+    let refusal = std.json.Value.parse(r#"{"code":-32603,"message":"Internal error","data":{"opaque":"synthetic-private","reason":"QUOTA_EXHAUSTED"}}"#) ?? .Null
+    acp_error(mut s, mut b, refusal, "")
+    let err = std.json.Value.parse(b.events[0]) ?? .Null
+    assert flag(err, "limit") && field(err, "error") == "Antigravity usage limit: Internal error"
+    assert !b.events[0].contains("synthetic-private")
+    let other = Session { harness: "antigravity", active: true }
+    let messages = Batch {}
+    let ordinary = std.json.Value.parse(r#"{"code":-32603,"message":"Internal error"}"#) ?? .Null
+    acp_error(mut other, mut messages, ordinary, "")
+    let problem = std.json.Value.parse(messages.events[0]) ?? .Null
+    assert field(problem, "error") == "Internal error" && value(problem, "class").is_null() && !flag(problem, "limit")
+}

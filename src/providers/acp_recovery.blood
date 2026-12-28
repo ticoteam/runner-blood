@@ -72,11 +72,17 @@ pub fn acp_observe_step(mut s: Session, text: str, answered: bool) {
     let compact = text.replace("\"", "").replace(" ", "").replace("\t", "")
     if compact.contains("reason:QUOTA_EXHAUSTED") { kind = "quota" }
     else if broken_signature(text) { kind = "broken" }
+    else if acp_verification(text).is_some() { kind = "verify" }
     else if step_http(text, "401") { kind = "auth" }
     else if step_http(text, "404") { kind = "missing" }
     else if step_http(text, "429") {
         kind = if temporary_capacity(text) { "capacity" } else { "quota" }
     } else if step_http(text, "403") { kind = "permission" }
+    else if step_http(text, "503") && text.contains("UNAVAILABLE") && lower(text).contains("overloaded") {
+        // The original line may also carry full HTTP details and a stack.
+        // Retain the public reason only.
+        kind = "overloaded"
+    }
     else if step_http(text, "500") || step_http(text, "503") { kind = "upstream" }
     s.state.acp_log.failure = kind
     s.state.acp_log.answered = answered
@@ -104,6 +110,8 @@ priv fn acp_log_failure(mut s: Session, mut b: Batch, stop: str) -> bool {
         s.confirmed = false
         s.state.resume_failure = "transcript_refused"
         failure(mut s, mut b, "Antigravity's saved conversation can no longer be sent to the model. The next message starts a new Antigravity conversation with this thread's context", "")
+    } else if kind == "verify" {
+        failure(mut s, mut b, "Authentication required: verify the Google account Antigravity signs in with, then retry this turn (VALIDATION_REQUIRED)", ",\"class\":\"permission_error\",\"code\":\"authentication_failed\",\"retryable\":false")
     } else if kind == "auth" {
         failure(mut s, mut b, "Antigravity stopped this turn: HTTP 401 UNAUTHENTICATED", "")
     } else if kind == "missing" {
@@ -112,6 +120,8 @@ priv fn acp_log_failure(mut s: Session, mut b: Batch, stop: str) -> bool {
         failure(mut s, mut b, "Antigravity stopped this turn: HTTP 404 NOT_FOUND: ${hint}Requested entity was not found.", "")
     } else if kind == "permission" {
         failure(mut s, mut b, "Antigravity stopped this turn: HTTP 403 PERMISSION_DENIED", "")
+    } else if kind == "overloaded" {
+        failure(mut s, mut b, "Antigravity stopped this turn: HTTP 503 UNAVAILABLE: The model is overloaded.", "")
     } else if kind == "upstream" {
         failure(mut s, mut b, "Antigravity stopped this turn: service unavailable", "")
     } else if kind == "capacity" && stop != "refusal" {
