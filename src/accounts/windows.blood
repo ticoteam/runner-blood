@@ -159,34 +159,63 @@ priv fn claude(mut windows: Windows, events: std.json.Value, now: u64) -> str {
     result
 }
 
-priv fn more_used(old: Option<Window>, n: u64) -> bool {
-    let .Some(w) = old else { return true }
-    n > (w.used.as_u64() ?? 0)
+// Keep the provider's encounter order, even when a later bucket is fuller.
+// Readers of the CLI and the synthetic account ledger share this parser.
+priv fn gemini_group(raw: str) -> bool {
+    let name = ""
+    for c in raw.trim().chars() {
+        if c >= 'A' && c <= 'Z' { name.push(std.text.from_scalar(c + 32)) }
+        else { name.push(std.text.from_scalar(c)) }
+        if name.len() >= 6 { break }
+    }
+    name == "gemini"
+}
+
+pub fn agy_readings(reply: std.json.Value) -> Vec<std.json.Value> {
+    let found: Vec<std.json.Value> = []
+    let command = get(reply, "command")
+    if text(reply, "status") != "SUCCESS" || text(command, "name") != "usage" { return found }
+    let .List(groups) = get(get(command, "data"), "groups") else { return found }
+    for i in 0..groups.len() {
+        let ours = gemini_group(text(groups[i], "name"))
+        let .List(buckets) = get(groups[i], "buckets") else { continue }
+        for j in 0..buckets.len() {
+            let bucket = buckets[j]
+            if yes(bucket, "disabled") || (!ours && !text(bucket, "id").starts_with("gemini-")) { continue }
+            let period = text(bucket, "window")
+            if period != "5h" && period != "weekly" { continue }
+            let minutes: u64 = if period == "5h" { 300 } else { 10080 }
+            let left = get(bucket, "remaining_fraction").as_f64() ?? -1.0
+            if left < 0.0 || left > 1.0 { continue }
+            let used = ((1.0 - left) * 100.0 + 0.5).to_u64()
+            let index = found.len()
+            for k in 0..found.len() {
+                if count(found[k], "window_minutes") == minutes { index = k }
+            }
+            if index < found.len() && count(found[index], "used_percent") >= used { continue }
+            let reset = get(bucket, "reset_time")
+            let event = std.json.object()
+            event.push("window_minutes", std.json.Value.from_u64(minutes))
+            event.push("used_percent", std.json.Value.from_u64(used))
+            if reset.as_str().is_some() && epoch(reset) > 0 { event.push("resets_at", reset) }
+            else { event.push("resets_at", .Null) }
+            if index < found.len() { found[index] = event.finish() }
+            else { found.push(event.finish()) }
+        }
+    }
+    found
 }
 
 priv fn agy(mut windows: Windows, reply: std.json.Value, now: u64) -> str {
     let command = get(reply, "command")
-    if text(reply, "status") != "SUCCESS" || text(command, "name") != "usage" { return "failed" }
-    let .List(groups) = get(get(command, "data"), "groups") else { return "failed" }
-    let recent = Windows {}
-    for i in 0..groups.len() {
-        let name = text(groups[i], "name").trim()
-        let .List(buckets) = get(groups[i], "buckets") else { continue }
-        for j in 0..buckets.len() {
-            let bucket = buckets[j]
-            if yes(bucket, "disabled") { continue }
-            if !name.starts_with("Gemini") && !name.starts_with("gemini") && !text(bucket, "id").starts_with("gemini-") { continue }
-            let left = get(bucket, "remaining_fraction").as_f64() ?? -1.0
-            if left < 0.0 || left > 1.0 { continue }
-            let used = ((1.0 - left) * 100.0 + 0.5).to_u64()
-            let w = reading(std.json.Value.from_u64(used), epoch(get(bucket, "reset_time")), now)
-            let period = text(bucket, "window")
-            if period == "5h" && more_used(recent.five, used) { recent.five = w.clone() }
-            if period == "weekly" && more_used(recent.weekly, used) { recent.weekly = w.clone() }
-        }
+    if text(reply, "status") != "SUCCESS" || text(command, "name") != "usage" ||
+        !get(get(command, "data"), "groups").is_array() { return "failed" }
+    let events = agy_readings(reply)
+    if events.is_empty() { return "unavailable" }
+    for event in events {
+        let w = reading(get(event, "used_percent"), epoch(get(event, "resets_at")), now)
+        if count(event, "window_minutes") == 300 { windows.five = w.clone() }
+        else { windows.weekly = w.clone() }
     }
-    if recent.weekly.is_none() && recent.five.is_none() { return "unavailable" }
-    if recent.weekly.is_some() { windows.weekly = recent.weekly.clone() }
-    if recent.five.is_some() { windows.five = recent.five.clone() }
     "succeeded"
 }

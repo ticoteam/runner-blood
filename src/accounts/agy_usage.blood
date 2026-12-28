@@ -152,29 +152,8 @@ priv fn agy_usage_envelope(output: [u8]) -> std.json.Value {
     .Null
 }
 
-priv fn agy_usage_event(row: std.json.Value, window: str, minutes: u64) -> std.json.Value {
-    let source = field(row, window)
-    if !source.is_object() { return .Null }
-    let event = std.json.object()
-    event.push("window_minutes", std.json.Value.from_u64(minutes))
-    event.push("used_percent", field(source, "used_percent"))
-    event.push("resets_at", field(source, "resets_at"))
-    event.finish()
-}
-
-// The account ledger already selects and checks the Gemini buckets.
-priv fn agy_usage_events(output: [u8]) -> Vec<std.json.Value> needs { std.sys.Fs } {
-    let events: Vec<std.json.Value> = []
-    let envelope = agy_usage_envelope(output)
-    if envelope.is_null() { return events }
-    let reply = envelope.encode()
-    let answer = rows(json(runner.accounts.run("{\"operations\":[{\"op\":\"refresh\",\"runtime\":\"agy\",\"reply\":$reply}]}")))
-    if answer.len() != 1 || string(answer[0], "state") != "succeeded" { return events }
-    let weekly = agy_usage_event(answer[0], "weekly", 10080)
-    if !weekly.is_null() { events.push(weekly) }
-    let five = agy_usage_event(answer[0], "five_hour", 300)
-    if !five.is_null() { events.push(five) }
-    events
+priv fn agy_usage_events(output: [u8]) -> Vec<std.json.Value> {
+    runner.accounts.agy_readings(agy_usage_envelope(output))
 }
 
 priv fn agy_usage_tick(mut host: AgyUsage, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Fs } {
@@ -305,4 +284,16 @@ test "an Antigravity usage answer is found between log lines and nothing else is
             assert agy_usage_events(output).is_empty()
         }
     }
+}
+
+test "the first window stays first and later equal readings leave its reset unchanged" {
+    let raw = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"  gEMini Pro","buckets":[{"window":"5h","remaining_fraction":1,"reset_time":1800000000},{"window":"weekly","remaining_fraction":0.64},{"window":"weekly","remaining_fraction":0.3,"reset_time":"2027-01-03T08:00:00Z"},{"window":"weekly","remaining_fraction":0.2999,"reset_time":"2027-01-04T08:00:00Z"}]}]}}}"#
+    let events = agy_usage_events(raw)
+    assert events.len() == 2
+    assert number(events[0], "window_minutes", 0) == 300 && number(events[0], "used_percent", 1) == 0
+    assert field(events[0], "resets_at").is_null()
+    assert number(events[1], "window_minutes", 0) == 10080 && number(events[1], "used_percent", 0) == 70
+    assert string(events[1], "resets_at") == "2027-01-03T08:00:00Z"
+    let bad = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini","buckets":[{"window":"weekly","remaining_fraction":1.2},{"window":"5h","remaining_fraction":"0.5"},{"window":"daily","remaining_fraction":0.1}]}]}}}"#
+    assert agy_usage_events(bad).is_empty()
 }
