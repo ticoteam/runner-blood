@@ -1,6 +1,7 @@
 """Initial publication from the managed bot repository, distinct from task retirement."""
 import json
 import sys
+import traceback
 
 sys.dont_write_bytecode = True
 from departed_handoff import copy, destination, KEY, USER
@@ -102,6 +103,8 @@ def exercise(case, state):
         hub.handle = handle
         run(hub)
         actual = json.loads((root / "bridge.json").read_text()).get("publication")
+        print("observed", case, actual, "requests", len(grants), "starts", len(starts),
+              "result", hub.completions.get("a1", {}).get("outcome"), flush=True)
         assert actual == state, (case, actual)
         requested = case in ("new", "fetched", "denied", "moved", "refused", "advance", "owner", "unbound-main")
         assert len(grants) == int(requested), case
@@ -126,9 +129,17 @@ def exercise(case, state):
 
 
 if __name__ == "__main__":
+    failures = []
     for label, expected_state in (("tracked", "current"), ("new", "published"), ("detached", "skipped"),
                                   ("unborn", "skipped"), ("fetched", "published"), ("tracked-ahead", "current"),
                                   ("denied", "pending"), ("moved", "failed"), ("refused", "failed"),
                                   ("advance", "published"), ("unbound-main", "published"),
                                   ("wrong", "failed"), ("owner", "failed")):
-        exercise(label, expected_state)
+        try:
+            exercise(label, expected_state)
+        except Exception as error:
+            lines = [frame.lineno for frame in traceback.extract_tb(error.__traceback__)
+                     if frame.filename == __file__]
+            failures.append((label, type(error).__name__, lines))
+            print("FAIL initial history", failures[-1], flush=True)
+    assert not failures, failures
