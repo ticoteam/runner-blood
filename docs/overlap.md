@@ -161,3 +161,29 @@ Values are medians of five trial medians, except the last column which is the ma
 [Trial data](evidence/managed-pressure.csv) include the observer gap, launch barrier RSS, CPU by role and worst observed frame emission time. The observer waits 4 ms between queries but once went 263 ms between observations. Polling can see an event after the hub sees it. The longest delayed trial lasted 7.98 seconds. These observations do not isolate network delay from scheduling or interpreter cost. Timings have no pass threshold.
 
 This is a separate stress test. The frozen 2,000-delta HTTP workload generates ready rows on the upload loop. It excludes provider admission, child scheduling, parsing, gathering and pipe backpressure. A stalled emitter can append several due rows in one transaction and a scheduled input barrier can force a batch end. Scheduled-to-ingress delay includes stalls that emission-to-ingress latency misses. Use the frozen series for pacing comparisons and this series for managed behavior.
+
+## Managed 2,000-delta schedule
+
+[Five optimized trials per load](https://github.com/ticoteam/runner-blood/actions/runs/52379297334) passed at a03f8fb on separate Ubuntu x64 workers for 1, 10 and 30 turns. The [driver](../tests/managed_schedule.py) checks exact concatenated bytes between tool boundaries, every stored and accepted row, usage, acknowledgement and completion. It starts fake Pi processes through normal claims. Each emits the pinned text at 10 ms intervals with two extra 10 ms steps for each of four tools. The start times are staggered by 7 ms. A common writer sleeps 3 ms plus 15 µs per row for events and 1.5 ms for polls. The 5,984,528-byte runner uses its regular input and upload paths.
+
+| Turns | Uploads per turn | First text p95 ms | Tools and final p95 ms | Deltas/s | Ready ms | Runner high water KiB | CPU seconds runner / children / driver |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 360 | 2.11 | 5.88 | 99.54 | 56.76 | 20,436 | 0.29 / 0.05 / 0.26 |
+| 10 | 46.8 | 2.84 | 3.04 | 992.25 | 130.95 | 23,492 | 0.89 / 1.11 / 0.46 |
+| 30 | 26.57 | 3.59 | 5.24 | 2,955.92 | 461.33 | 30,960 | 2.65 / 3.16 / 0.90 |
+
+Each entry is a median of five per-trial statistics. [Trial measurements](evidence/managed-schedule.csv) include the nearest-rank percentiles from scheduled and actual peer emission times to parsed hub ingress before the write lock. A one-turn first-text percentile has a single observation. Throughput counts input deltas from the barrier to the last event arrival, including stagger and tool time. Ready time includes process startup. RSS uses Linux VmHWM at settlement, excluding children. CPU includes waited children separately, with the hub and measurement driver sharing one process.
+
+Pi issues its initial status before the barrier and generates its own message, token and settlement events. Eight tool rows and the final message supply the timed control subset per turn. The closing status has no independent peer timestamp. These protocol differences and gathering prevent direct substitution for the isolated pacing series. The [first trial at 771a5a1](https://github.com/ticoteam/runner-blood/actions/runs/52378617363/job/162013038579) had a 340.085 ms p95 at 30 turns. The first tool pair stalled across all streams. The five later values were 4.734–6.772 ms. The reason for the initial stall is unknown.
+
+## Cleanup during streaming
+
+[An optimized run at 44fcdfb](https://github.com/ticoteam/runner-blood/actions/runs/52377800267/job/162010222849) released four Pi streams on a heartbeat that named zero, one or seven parked Codex groups to retire. Each group had a leader and a child holding independent locks. A surviving group had to serve its next turn warm. The [test](../tests/cleanup_overlap.py) checks output, acknowledgements, group membership and shutdown.
+
+| Groups retired | All target locks observed free ms | Next heartbeat ms | Warm claim ms | Maximum first text ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | n/a | n/a | 0.64 | 2.48 |
+| 1 | 2.31 | 4.37 | 1.12 | 4.54 |
+| 7 | 4.75 | 7.97 | 4.26 | 8.25 |
+
+One trial per load. The lock and scheduler timings begin at the hub's release of the barrier, before sending the heartbeat reply. Lock sampling gaps reached 2.32 ms. First text uses peer pre-write to hub ingress. The test leaves the real synchronous group stop in place and cannot bound a blocked kernel wait.
