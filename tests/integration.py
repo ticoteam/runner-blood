@@ -1,0 +1,212 @@
+"""Exercise the executable against a private loopback hub and a fake CLI."""
+from collections import defaultdict, deque
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+RUNNER = Path(sys.argv[1]).resolve()
+FAKE = Path(__file__).with_name("fake-provider")
+
+
+class API(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        hub = self.server
+        data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        assert self.headers.get("Authorization") == "Bearer synthetic"
+        assert self.path.startswith("/api/v2/")
+        key = self.headers.get("Idempotency-Key")
+        status, body = hub.handle(self.path[8:], data, key)
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        try:
+            self.wfile.write(json.dumps(body).encode())
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    do_POST = do_GET
+
+
+class Hub(ThreadingHTTPServer):
+    def __init__(self, prompts, mode):
+        super().__init__(("127.0.0.1", 0), API)
+        self.mode = mode
+        self.pending = deque(prompts)
+        self.events = defaultdict(dict)
+        self.completions = {}
+        self.frames = {}
+        self.posts = defaultdict(list)
+        self.first_post = threading.Event()
+        self.release = threading.Event()
+        self.claims = 0
+        self.starts = {}
+        self.errors = []
+        self.acks = []
+        self.heartbeat = 0
+
+    def handle_error(self, request, client_address):
+        self.errors.append(str(sys.exc_info()[1]))
+        super().handle_error(request, client_address)
+
+    def handle(self, path, data, key):
+        if path == "runners/assignments":
+            return 200, [{"bot": "fixture", "runner_id": "test", "config": {"harness": "pi"}}]
+        if path == "runners/eligible":
+            return 200, [{"team": "dev", "bot": "other", "generation": 5}]
+        if path == "runners/adopt":
+            assert data == {"bot": "other", "expected_generation": 5}
+            return 200, {}
+        if path == "runners/heartbeat":
+            assert data["version"] == "0.5.4" and data["platform"] == "linux"
+            self.heartbeat += 1
+            return 200, {"turns_at_once": 3}
+        if path == "jobs/claim":
+            assert key and data["next_run"]
+            if not self.pending:
+                return 200, {"attempt": None}
+            self.claims += 1
+            aid = f"a{self.claims}"
+            return 200, {"attempt": {"id": aid, "bot": f"bot{self.claims}", "config": {"harness": "pi"},
+                                     "lease_seconds": 60, "message": {"body": self.pending.popleft(),
+                                     "conversation_id": "main"}}}
+        root, aid, action = path.split("/", 2)
+        assert root == "attempts"
+        if action == "started":
+            assert key == f"started:{aid}"
+            self.starts[aid] = data["thread_id"]
+            return 200, {}
+        if action == "inputs":
+            if self.mode == "steer":
+                return 200, {"messages": [{"id": "m1", "body": "continued"}]}
+            return 200, {"stop": self.mode == "stop"}
+        if action == "inputs/m1/ack":
+            self.acks.append(key)
+            return 200, {}
+        if action == "renew":
+            return (409, {"code": "stale_lease"}) if self.mode == "lost" else (200, {})
+        if action == "events":
+            rows = data["events"]
+            assert 0 < len(rows) <= 100
+            assert key == f"events:{aid}:{rows[0]['seq']}:{rows[-1]['seq']}"
+            self.posts[aid].append(key)
+            if key in self.frames:
+                assert self.frames[key] == data
+            self.frames[key] = data
+            for row in rows:
+                seq = row["seq"]
+                if seq in self.events[aid]:
+                    assert self.events[aid][seq] == row
+                else:
+                    assert seq == len(self.events[aid]) + 1
+                    self.events[aid][seq] = row
+            if len(self.posts[aid]) == 1:
+                self.first_post.set()
+                if self.mode == "retry":
+                    return 503, {"code": "busy"}
+                if self.mode == "restart":
+                    self.release.wait(5)
+            return 200, {"ack_seq": rows[-1]["seq"]}
+        if action == "complete":
+            assert key == f"complete:{aid}"
+            assert data["last_seq"] == len(self.events[aid])
+            assert self.completions.setdefault(aid, data) == data
+            return 200, {}
+        raise AssertionError(action)
+
+
+@contextmanager
+def fixture(prompts=(), mode="normal"):
+    with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as scratch:
+        root = Path(scratch)
+        (root / ".synthetic").touch()
+        shutil.copy(FAKE, root / "fake-provider")
+        (root / "fake-provider").chmod(0o700)
+        hub = Hub(prompts, mode)
+        thread = threading.Thread(target=hub.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        (root / "runner.json").write_text(json.dumps({
+            "url": f"http://127.0.0.1:{hub.server_port}", "runner_id": "test", "token": "synthetic",
+            "turns_at_once": 3, "idle_exit_ms": 400,
+        }))
+        hub.root = root
+        hub.options = {"cwd": scratch, "env": {"HOME": scratch, "PATH": "/usr/bin:/bin"}}
+        try:
+            yield hub
+            assert not hub.errors, hub.errors
+        finally:
+            hub.release.set()
+            hub.shutdown()
+            thread.join()
+            hub.server_close()
+
+
+def run(hub):
+    subprocess.run([RUNNER, "run"], **hub.options, check=True, timeout=35)
+    assert not hub.errors and hub.heartbeat
+
+
+def main():
+    with fixture() as hub:
+        status = subprocess.check_output([RUNNER, "--config", "runner.json", "status"], **hub.options)
+        assert json.loads(status)["eligible"][0]["generation"] == 5
+        subprocess.run([RUNNER, "adopt", "--team", "dev"], **hub.options, check=True)
+        run(hub)
+        assert not hub.starts and not hub.completions
+        print("PASS idle, status, generation-fenced adoption", flush=True)
+    with fixture(["first", "second", "third"]) as hub:
+        run(hub)
+        assert len(hub.completions) == 3
+        for i, word in enumerate(("first", "second", "third"), 1):
+            c = hub.completions[f"a{i}"]
+            assert (c["outcome"], c["text"]) == ("completed", word)
+        print("PASS three simultaneous turns", flush=True)
+    with fixture(["stream"], "retry") as hub:
+        run(hub)
+        assert hub.posts["a1"][0] == hub.posts["a1"][1]
+        assert hub.completions["a1"]["outcome"] == "completed"
+        text = [r["payload"]["text"] for r in hub.events["a1"].values() if r["kind"] == "delta"]
+        assert text == [f"λ{i}" for i in range(1200)]
+        print("PASS backpressure, retry after ambiguous upload, ordered UTF-8", flush=True)
+    with fixture(["wait"], "restart") as hub:
+        with subprocess.Popen([RUNNER, "run"], **hub.options) as child:
+            try:
+                assert hub.first_post.wait(5)
+                other = subprocess.run([RUNNER, "run"], **hub.options, capture_output=True, timeout=3)
+                assert other.returncode == 2
+            finally:
+                child.kill()
+                child.wait()
+                hub.release.set()
+        run(hub)
+        assert hub.posts["a1"][0] == hub.posts["a1"][1]
+        assert hub.completions["a1"]["outcome"] == "interrupted"
+        assert hub.claims == 1
+        print("PASS process lock and SIGKILL after accepted upload", flush=True)
+    for mode, prompt, outcome in (("crash", "crash", "failed"), ("steer", "wait", "completed"),
+                                  ("stop", "wait", "interrupted"), ("lost", "wait", None)):
+        with fixture([prompt], mode) as hub:
+            run(hub)
+            if mode == "steer":
+                assert hub.acks == ["input-ack:a1:m1"]
+            if mode == "lost":
+                with sqlite3.connect(hub.root / "runner.sqlite") as db:
+                    assert db.execute("SELECT phase FROM attempts").fetchone() == ("historical",)
+                assert not hub.completions
+            else:
+                assert hub.completions["a1"]["outcome"] == outcome
+            print("PASS", mode, flush=True)
+
+
+if __name__ == "__main__":
+    main()

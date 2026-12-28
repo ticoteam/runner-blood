@@ -49,3 +49,19 @@ claiming liveness. No baseline freeze or full parity yet.
 The goal meter read 333,261 tokens at 312 seconds. Per-agent accounting,
 cache split, exact cost and cumulative model time remain unknown at this point.
 The coordinator is measuring the original Rust baseline separately.
+
+## 11:29 UTC · First combined check
+
+String slicing required an explicit clone to own the result. An initial
+[ownership fix](https://github.com/ticoteam/runner-blood/actions/runs/52284766292)
+was incomplete. Blood rejected to_owned on a str and later reported an escaping
+view. I also had to replace a file-private method with a function, including
+[a missed chained call](https://github.com/ticoteam/runner-blood/actions/runs/52285185902).
+The supervisor independently identified that call. One signed duration
+conversion followed. This cost roughly five elapsed minutes during integration,
+with work on other features continuing in parallel.
+[Combined check](https://github.com/ticoteam/runner-blood/actions/runs/52285486374)
+passed before native compilation found the worker lacked curl/curl.h. Bootstrap
+now checks the header and obtains the development library on the worker.
+The local hub test kills a process during an unacknowledged POST and checks
+the redelivered payload, key, sequence and completion. Its result is pending.

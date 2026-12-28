@@ -16,3 +16,8 @@ test -n "$binary"
 dirname "$(realpath "$binary")" >> "$GITHUB_PATH"
 clang --version | head -1
 pkg-config --modversion sqlite3
+if ! pkg-config --exists libcurl || ! printf '#include <curl/curl.h>\n' | clang -E -x c - >/dev/null 2>&1; then
+  sudo apt-get -qq update
+  sudo apt-get -qq install --no-install-recommends -y libcurl4-openssl-dev
+fi
+pkg-config --modversion libcurl

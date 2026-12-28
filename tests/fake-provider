@@ -1,0 +1,36 @@
+#!/usr/bin/python3
+"""Deterministic CLI fixture. No credentials, external commands or outbound I/O."""
+import json
+import os
+import sys
+import time
+
+assert os.environ["TICO_SYNTHETIC"] == "1"
+assert sys.argv[1] == "pi"
+assert sys.argv[2:4] == ["--mode", "rpc"]
+
+
+def emit(**frame):
+    print(json.dumps(frame, ensure_ascii=False), flush=True)
+
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    action = frame["type"]
+    if action == "abort":
+        emit(type="agent_settled", aborted=True)
+        break
+    emit(type="response", id=frame["id"], success=True, command=action)
+    if action == "clear_queue":
+        continue
+    text = frame["message"]
+    if text == "wait":
+        continue
+    if text == "crash":
+        sys.exit(17)
+    count = 1200 if text == "stream" else 3
+    for i in range(count):
+        emit(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": f"λ{i}"})
+    emit(type="message_end", message={"role": "assistant", "content": [{"type": "text", "text": text}],
+                                    "usage": {"input": 10, "output": 4, "totalTokens": 14}})
+    emit(type="agent_settled")
