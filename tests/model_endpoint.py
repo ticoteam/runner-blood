@@ -22,6 +22,34 @@ DENIED = (b"HTTP/1.1 401 Unauthorized\r\nTransfer-Encoding: chunked\r\n\r\n"
 PATHS = {"messages": "/v1/messages", "beta": "/v1/messages?beta=true", "count": "/v1/messages/count_tokens",
          "count_beta": "/v1/messages/count_tokens?beta=true", "responses": "/backend-api/codex/responses",
          "compact": "/backend-api/codex/responses/compact"}
+# Codex rows from the pinned model_exit/tests.rs: method, path, host, declared
+# length and one extra field. A None host means the fixture's own authority.
+# Each refused row changes one part of an accepted row.
+TURN = PATHS["responses"]
+ACCEPTED = {
+    "swaps_accepted": ("POST", TURN, None, 2, ""),
+    "tracks_responses": ("POST", TURN, None, 0, ""),
+    "tracks_compact": ("POST", PATHS["compact"], None, 0, ""),
+}
+REFUSED = {
+    # model_exit_swaps_headers_and_streams_only_completed_responses
+    "swaps_get": ("GET", TURN, None, 2, ""),
+    "swaps_accounts": ("POST", "/backend-api/codex/accounts", None, 2, ""),
+    "swaps_provider_host": ("POST", TURN, "chatgpt.com", 2, ""),
+    "swaps_transfer": ("POST", TURN, None, 2, "Transfer-Encoding: chunked\r\n"),
+    "swaps_encoding": ("POST", TURN, None, 2, "Content-Encoding: gzip\r\n"),
+    "swaps_length": ("POST", TURN, None, 2, "Content-Length: 2\r\n"),
+    # codex_exit_tracks_inference_and_compaction_but_refuses_all_other_requests
+    "tracks_query": ("POST", TURN + "?other=true", None, 0, ""),
+    "tracks_get": ("GET", TURN, None, 0, ""),
+    "tracks_models": ("GET", "/backend-api/codex/models", None, 0, ""),
+    "tracks_usage": ("GET", "/backend-api/wham/usage", None, 0, ""),
+    "tracks_token": ("POST", "/oauth/token", None, 0, ""),
+}
+PINNED = ACCEPTED | REFUSED
+CODEX = {"codex", *PINNED}
+GOOD |= set(ACCEPTED)
+BAD |= set(REFUSED)
 # The fixture child reports an error after its last step, so the outcome shows
 # the remaining transport result: a lost link yields, anything else fails.
 # None marks a child that reports success.
@@ -38,6 +66,9 @@ SEQUENCES = {
     "spent_ticket": (True, ["messages ok", "messages reused"]),
     "tool_pause": (None, ["messages ok", "count ok", "beta ok"]),
     "codex_sequence": (None, ["responses ok", "compact empty", "responses ok"]),
+    # The first body is empty, as in the pinned accepted rows.
+    "responses_offline": (True, ["responses offline"]),
+    "compact_offline": (True, ["compact offline"]),
     "compact_failed": (True, ["responses ok", "compact offline"]),
     "compact_cut": (True, ["responses ok", "compact cut"]),
     "compact_recovered": (False, ["responses offline", "compact ok"]),
@@ -47,6 +78,15 @@ WIRE = {"ok": PART + END, "empty": EMPTY, "denied": DENIED + END, "cut": PART, "
 
 
 def request(case, canonical=False):
+    if case in PINNED:
+        method, path, host, length, extra = PINNED[case]
+        head = f"{method} {path} HTTP/1.1\r\nHost: "
+        if canonical:
+            head += f"chatgpt.com\r\nContent-Length: {length}\r\n"
+        else:
+            head += (f"{host or '127.0.0.1:123'}\r\nAuthorization: Bearer synthetic\r\n"
+                     f"Content-Length: {length}\r\n{extra}")
+        return (head + "\r\n").encode() + b"{}"[:length]
     codex = case == "codex"
     path = "/backend-api/codex/responses" if codex else "/v1/messages?beta=true"
     if case == "count":
@@ -160,12 +200,14 @@ def child():
                 send(method="turn/started", params={"threadId": thread, "turn": {"id": turn}})
                 if case in SEQUENCES:
                     exchanges(case)
-                    if SEQUENCES[case][0] is not None:
-                        send(method="turn/completed", params={"threadId": thread, "turn": {
-                            "id": turn, "status": "failed", "error": {"message": "fixture failure"}}})
-                        break
+                    finished = SEQUENCES[case][0] is None
                 else:
                     exchange(case)
+                    finished = case in GOOD
+                if not finished:
+                    send(method="turn/completed", params={"threadId": thread, "turn": {
+                        "id": turn, "status": "failed", "error": {"message": "fixture failure"}}})
+                    break
                 send(method="item/completed", params={"threadId": thread, "turnId": turn,
                      "item": {"type": "agentMessage", "id": "answer", "text": "done", "phase": "final_answer"}})
                 send(method="turn/completed", params={"threadId": thread, "turn": {"id": turn, "status": "completed"}})
@@ -241,7 +283,7 @@ def exercise(case):
         config = json.loads(path.read_text())
         config["synthetic"] = {"model_channel": case != "disabled"}
         path.write_text(json.dumps(config))
-        runtime = "codex" if case == "codex" else "claude"
+        runtime = "codex" if case in CODEX else "claude"
         original = hub.handle
         grants, opened, uploaded, starts = [], [], [], []
         goal = dict(id="g1", status="active", objective="Save the fixture receipt", updated_at="rev1")
@@ -399,7 +441,7 @@ def sequence(name):
 
 
 for scenario in ("stream", "empty", "codex", "cut", "count", "survived", "offline", "stale", "redirect",
-                 *sorted(BAD), "disabled", "unsafe"):
+                 *ACCEPTED, *sorted(BAD), "disabled", "unsafe"):
     exercise(scenario)
 for scenario in SEQUENCES:
     sequence(scenario)

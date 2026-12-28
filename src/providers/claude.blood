@@ -219,6 +219,7 @@ priv fn claude_message(mut s: Session, mut b: Batch, m: std.json.Value, parent: 
     let content = value(message, "content")
     let assistant = field(m, "type") == "assistant"
     if assistant && parent.is_empty() && field(m, "error") == "authentication_failed" { s.state.auth_failed = true }
+    if assistant && parent.is_empty() && !s.interrupted { s.state.observed_model = field(message, "model") }
     if assistant { record(mut s.state.usage, message, parent) }
     if !assistant && parent.is_empty() && !s.state.awaiting_echo.is_empty() {
         let sid = field(m, "session_id")
@@ -346,4 +347,19 @@ priv fn claude_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
         "control_response" => { if s.interrupted && !s.state.pausing_goal { b.close = true } },
         _ => {},
     }
+}
+
+test "the observed model follows top-level messages of the current turn only" {
+    let s = Session { harness: "claude-code", model: "configured", warm: true }
+    let _ = start(mut s, "one")
+    assert s.state.observed_model.is_empty()
+    let _ = receive(mut s, r#"{"type":"assistant","message":{"id":"a","model":"first","content":[]}}"#)
+    let _ = receive(mut s, r#"{"type":"assistant","message":{"id":"b","model":"second","content":[]}}"#)
+    let _ = receive(mut s, r#"{"type":"assistant","parent_tool_use_id":"task","message":{"id":"c","model":"child","content":[]}}"#)
+    let _ = receive(mut s, r#"{"type":"user","message":{"model":"echo","content":[]}}"#)
+    assert s.state.observed_model == "second"
+    let _ = receive(mut s, r#"{"type":"result","subtype":"success","result":"done"}"#)
+    assert !s.active && s.state.observed_model == "second"
+    let _ = start(mut s, "two")
+    assert s.active && s.state.observed_model.is_empty()
 }

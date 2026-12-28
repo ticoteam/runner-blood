@@ -261,6 +261,35 @@ test "Codex compaction decides the transport result like inference" {
     assert !sample_model(mut w, "codex", compact, true, "")
 }
 
+priv fn codex_request(mut w: World, line: str, host: str, length: u64, extra: str) -> (u64, str, u64) {
+    let head = "$line HTTP/1.1\r\nHost: $host\r\nAuthorization: Bearer synthetic\r\nContent-Length: $length$extra"
+    begin_model(mut w, "demo", "codex", head, length)
+}
+
+test "Codex accepts only its two exact POST routes and records nothing for a refused request" {
+    let w = empty()
+    let turn = "/backend-api/codex/responses"
+    let local = "127.0.0.1:123"
+    for line in ["GET $turn", "GET /backend-api/codex/models", "GET /backend-api/wham/usage", "POST /oauth/token",
+                 "POST $turn?other=true", "POST $turn?beta=true", "POST /backend-api/codex/accounts"] {
+        let (status, _, _) = codex_request(mut w, line, local, 0, "")
+        assert status == 400
+    }
+    for extra in ["\r\nTransfer-Encoding: chunked", "\r\nContent-Encoding: gzip", "\r\nContent-Length: 2"] {
+        let (status, _, _) = codex_request(mut w, "POST $turn", local, 2, extra)
+        assert status == 400
+    }
+    let (wrong_host, _, _) = codex_request(mut w, "POST $turn", "chatgpt.com", 2, "")
+    assert wrong_host == 400 && w.models.is_empty()
+    for path in ["/backend-api/codex/responses", "/backend-api/codex/responses/compact"] {
+        let (status, wire, length) = codex_request(mut w, "POST $path", local, 0, "")
+        assert status == 200 && length == 0
+        assert wire == "POST $path HTTP/1.1\r\nHost: chatgpt.com\r\nContent-Length: 0\r\n\r\n"
+        assert model_done(mut w, "demo", false, "model_exit_offline")
+    }
+    assert w.models[0].pending.is_empty() && w.models[0].serial == 2
+}
+
 test "a cancelled model request releases its slot and keeps the earlier failure" {
     let w = empty()
     assert sample_model(mut w, "claude", "/v1/messages", false, "model_exit_offline")

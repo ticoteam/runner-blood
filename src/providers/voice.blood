@@ -4,6 +4,9 @@ namespace runner
 // this measured context, whatever compaction limit the bot has.
 priv const CALL_CONTEXT: u64 = 24000
 priv const INTERRUPT_MS: u64 = 2000
+// Codex must answer a call's turn/start this soon. Speech cannot wait for the
+// ordinary request limit.
+priv const START_ACK_MS: u64 = 10000
 
 // A call owns one provider process for many questions. Only completed primers
 // can seed a later Codex attempt, and only within this call and job.
@@ -19,6 +22,8 @@ priv struct Voice {
     poll_length: u64 = 0
     sent: u64 = 0
     cancel_until: u64 = 0
+    ack_request: u64 = 0
+    ack_until: u64 = 0
     separator: bool = false
     ready: bool = false
     restart: bool = false
@@ -147,11 +152,28 @@ priv fn speak(mut v: Voice, mut out: Vec<str>, event: std.json.Value, now: u64, 
     }
 }
 
-priv fn final_voice(v: Voice) -> str {
+// Only the matching response settles turn/start. A turn/started notification
+// or early speech does not. An interrupt has its own, shorter limit.
+priv fn start_unanswered(mut v: Voice, s: runner.providers.Session, now: u64) -> bool {
+    if s.harness != "codex" || !s.active || s.stage != "turn/start" || s.pending == 0 {
+        v.ack_request = 0
+        return false
+    }
+    if v.ack_request != s.pending {
+        v.ack_request = s.pending
+        v.ack_until = now + START_ACK_MS
+    }
+    v.cancel_until == 0 && now >= v.ack_until
+}
+
+// Claude's finals name the model that answered, or an empty string if no
+// message named one. Codex finals carry no model.
+priv fn final_voice(v: Voice, s: runner.providers.Session) -> str {
     let id = std.json.encode(v.question)
     let text = std.json.encode(call_answer(v))
     let timing = "{\"poll_ms\":${v.poll_length},\"first_frame_ms\":${v.frame_ms},\"first_text_ms\":${v.text_ms}}"
-    "{\"kind\":\"message\",\"voice_turn\":$id,\"text\":$text,\"final\":true,\"timing\":$timing}"
+    let model = if s.harness == "codex" { "" } else { ",\"model\":${std.json.encode(s.state.observed_model)}" }
+    "{\"kind\":\"message\",\"voice_turn\":$id,\"text\":$text$model,\"final\":true,\"timing\":$timing}"
 }
 
 priv fn voice_batch(db: runner.storage.Db, mut t: Turn, received: runner.providers.Batch) -> runner.providers.Batch
@@ -217,7 +239,7 @@ priv fn voice_batch(db: runner.storage.Db, mut t: Turn, received: runner.provide
                     t.voice.answer = ""
                 }
                 if !codex { mark_text(mut t.voice, now) }
-                batch.events.push(final_voice(t.voice))
+                batch.events.push(final_voice(t.voice, t.provider))
             }
             t.voice.question = ""
             t.poll_ms = 0
@@ -234,6 +256,16 @@ priv fn voice_batch(db: runner.storage.Db, mut t: Turn, received: runner.provide
         t.outcome.is_empty() && !t.lease.stopped && !t.lease.lost {
         batch.events.push(exit_event(ended))
         yield_call(mut t)
+    }
+    // The scheduler ticks the provider on every pass, so an empty batch still
+    // reaches this check while the app server is silent.
+    if start_unanswered(mut t.voice, t.provider, now) && t.outcome.is_empty() && t.child.is_some() &&
+        !t.voice.closing && !t.lease.stopped && !t.lease.lost {
+        if warmed(t) { yield_call(mut t) }
+        else {
+            t.outcome = "failed"
+            t.text = "Codex did not acknowledge the voice primer"
+        }
     }
     batch
 }
@@ -466,4 +498,34 @@ test "an exit report keeps the provider's reason and code when it has them" {
     assert string(known, "error") == "Process exited (exit code 1)" && number(known, "exit_code", 0) == 1
     let idle = json(exit_event(.Null))
     assert flag(idle, "process_exit") && field(idle, "exit_code").is_null() && !string(idle, "error").is_empty()
+}
+
+test "Claude finals name the observed model and Codex finals name none" {
+    let v = Voice { question: "q", answer: "Yes." }
+    let s = runner.providers.Session { harness: "claude-code", model: "configured" }
+    let unnamed = json(final_voice(v, s))
+    assert field(unnamed, "model").is_str() && string(unnamed, "model").is_empty()
+    s.state.observed_model = "observed"
+    let named = json(final_voice(v, s))
+    assert string(named, "model") == "observed" && string(named, "text") == "Yes." && flag(named, "final")
+    s.harness = "codex"
+    assert field(json(final_voice(v, s)), "model").is_null()
+}
+
+test "only the turn/start response ends its ten second limit" {
+    let v = Voice {}
+    let s = runner.providers.Session { harness: "codex", session_id: "call", confirmed: true, warm: true }
+    let _ = runner.providers.start(mut s, "one")
+    assert s.stage == "turn/start" && !start_unanswered(mut v, s, 5)
+    let _ = runner.providers.receive(mut s, r#"{"method":"turn/started","params":{"threadId":"call","turn":{"id":"v"}}}"#)
+    assert !start_unanswered(mut v, s, 10004) && start_unanswered(mut v, s, 10005)
+    v.cancel_until = 11000
+    assert !start_unanswered(mut v, s, 10005)
+    v.cancel_until = 0
+    let _ = runner.providers.receive(mut s, "{\"id\":${s.pending},\"result\":{\"turn\":{\"id\":\"v\"}}}")
+    assert s.active && !start_unanswered(mut v, s, 60000) && v.ack_request == 0
+    // The next request gets a whole limit of its own.
+    let _ = runner.providers.receive(mut s, r#"{"method":"turn/completed","params":{"threadId":"call","turn":{"id":"v","status":"completed"}}}"#)
+    let _ = runner.providers.start(mut s, "two")
+    assert !start_unanswered(mut v, s, 70000) && !start_unanswered(mut v, s, 79999) && start_unanswered(mut v, s, 80000)
 }

@@ -67,6 +67,27 @@ TWO_MESSAGES = ('"phase": "final_answer", "text": text + " answer",',
                 '"phase": "final_answer", "text": "later" if text == "first" else text + " answer",')
 STOPS_ITSELF = ('"turn": {"id": turn, "status": "completed"}',
                 '"turn": {"id": turn, "status": "interrupted" if text == "last" else "completed"}')
+# Claude names its model on the primer and first answer only. A subagent's
+# message arrives last and must not replace the speaker's model.
+NAMES_MODEL = ('message={"id": text, "usage"',
+               'message={"id": text, **({"model": "observed-" + text} if text in ("ready", "first") else {}), "usage"')
+CHILD_MODEL = ("""        send(type="result", subtype="success", result=text + " answer", stop_reason="end_turn",
+""", """        if text == "first":
+            send(type="assistant", parent_tool_use_id="task", message={"id": "child", "model": "child-model", "content": []})
+        send(type="result", subtype="success", result=text + " answer", stop_reason="end_turn",
+""")
+# A silent primer, and a question that starts and speaks. Neither request is
+# ever answered.
+UNANSWERED_START = ("""        send(jsonrpc="2.0", id=m["id"], result={"turn": {"id": turn}})
+""", """        if text == "ready" and "mute" in raw:
+            continue
+        if text == "first":
+            pending = True
+            send(method="turn/started", params={"threadId": session, "turn": {"id": turn}})
+            send(method="item/agentMessage/delta", params={"threadId": session, "turnId": turn, "delta": text})
+            continue
+        send(jsonrpc="2.0", id=m["id"], result={"turn": {"id": turn}})
+""")
 
 
 def vary(hub, *changes):
@@ -98,6 +119,8 @@ def call(host, restart=False, exits=False):
             vary(hub, RECAP, LONG_CONTEXT, *([EXIT_ON_CLAUDE_INTERRUPT] if exits else []))
         elif host == "claude-code":
             vary(hub, ACKNOWLEDGE, SLOW_CLAUDE)
+        if host == "claude-code":
+            vary(hub, NAMES_MODEL, CHILD_MODEL)
         revoked = []
         restarts = []
         original = hub.handle
@@ -163,6 +186,9 @@ def call(host, restart=False, exits=False):
         events = list(hub.events["a1"].values())
         answers = [row["payload"] for row in events if row["kind"] == "message"]
         assert [(row["voice_turn"], row["text"]) for row in answers] == [("q0", "first answer"), ("q2", "last answer")]
+        # The second final must not inherit the first one's model. Codex has none.
+        models = [row.get("model") for row in answers]
+        assert models == (["observed-first", ""] if host == "claude-code" else [None, None]), models
         for row in answers:
             assert row["final"] and row["timing"]["poll_ms"] >= 0
             assert 0 <= row["timing"]["first_frame_ms"] <= row["timing"]["first_text_ms"]
@@ -570,8 +596,56 @@ def drained_call():
     print("PASS a drained Codex call keeps its thread for the next attempt", flush=True)
 
 
+def unanswered_start():
+    """Ten seconds without a turn/start response fails a primer and yields a warm call."""
+    with integration.fixture(["mute brief\n\nwarmup", "brief\n\nwarmup"]) as hub:
+        vary(hub, UNANSWERED_START)
+        original = hub.handle
+        began, finished, phases = {}, {}, {"a1": [], "a2": []}
+
+        def handle(path, data, key):
+            if "/inputs?voice=" in path:
+                aid, phase = path.split("/")[1], path.rsplit("=", 1)[-1]
+                phases[aid].append(phase)
+                state = {"closed": False}
+                if "ready" in phases[aid]:
+                    began.setdefault(aid, time.monotonic())
+                    state["turn"] = {"id": "q", "notes": "synthetic-notes", "text": "first"}
+                return 200, {"call_voice": state}
+            if path == "attempts/a1/started":
+                began.setdefault("a1", time.monotonic())
+            if path.endswith("/complete"):
+                finished.setdefault(path.split("/")[1], time.monotonic())
+            status, payload = original(path, data, key)
+            if path == "jobs/claim" and payload["attempt"]:
+                a = payload["attempt"]
+                meeting(a, a["id"], "call")
+                a["bot"] = "caller-" + a["id"]
+                a["message"]["refs"]["live_meeting"]["notes_stamp"] = ""
+            return status, payload
+
+        hub.handle = handle
+        integration.run(hub)
+        primer, question = hub.completions["a1"], hub.completions["a2"]
+        assert primer["outcome"] == "failed" and not primer.get("yielded"), primer
+        assert primer["text"] == "Codex did not acknowledge the voice primer", primer
+        assert (question["outcome"], question.get("yielded"), question["text"]) == ("interrupted", True, ""), question
+        for aid in ("a1", "a2"):
+            waited = finished[aid] - began[aid]
+            assert 9.9 <= waited < 15, (aid, waited)
+            assert "restart" not in phases[aid]
+            assert not payloads(hub, aid, "message") and not payloads(hub, aid, "error")
+        assert "ready" not in phases["a1"]
+        assert [row["text"] for row in payloads(hub, "a2", "delta")] == ["first"]
+        # Only the completed primer leaves a thread for the next attempt.
+        assert saved_calls(hub) == [("call-voice:call:a2:bot", "synthetic-call")]
+        assert sorted(steps(hub)) == ["first", "primer", "primer", "spawn", "spawn"]
+    print("PASS Codex has ten seconds to acknowledge a call's primer or question", flush=True)
+
+
 yielded_call()
 stalled_codex()
+unanswered_start()
 missing_thread()
 spoken_messages()
 drained_call()
