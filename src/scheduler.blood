@@ -177,14 +177,15 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
                 if fenced(pool, t) { return false }
                 if !prepare_start(mut bridge, mut pressure, port, mut t, now) { return true }
                 prepare_history(bridge, mut t)
-                if !ensure_place(port, mut t, mut scratch) { return true }
+                if !ensure_place(port, mut t, mut scratch) { return t.reservation.handle.is_none() }
                 if t.history.state == "pending" {
                     t.history.state = runner.worktrees.publish_initial(bridge.history_repository, t.history)
                     // Recheck stop, drain and lease after synchronous Git.
                     return true
                 }
                 admit(db, port, mut pool, mut t, now, mut bridge.drain)?
-                return true
+                // An answer that is still on its way ends the wait itself.
+                return t.admitted || t.done || !t.outcome.is_empty()
             } else { return false }
         }
         if t.admitted && (t.lease.stopped || t.over) && t.interrupt_ms == 0 {
@@ -406,6 +407,10 @@ test "a turn with anything but output to handle waits for a whole pass" {
     assert !streaming(t)
 }
 
+priv fn watch_run(run: RealRun) needs { Local } {
+    if !run.ended && run.child is .Some(child) { Local.watch_child(child) }
+}
+
 priv fn watch_stream(t: Turn) needs { Local } {
     if t.flight.handle is .Some(transfer) { Local.watch_transfer(transfer) }
     if t.queue.pending.len() < 1000 && t.child is .Some(child) { Local.watch_child(child) }
@@ -424,6 +429,8 @@ priv fn watch_turns(active: Vec<Turn>) needs { Local } {
         } else {
             if active[i].flight.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             if active[i].settlement.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+            if active[i].reservation.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+            watch_run(active[i].real.run)
         }
     }
 }
@@ -588,6 +595,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let drains = flag(field(config, "synthetic"), "drain_on_stop") ||
         (live && (host_env("TICO_STOP_DRAIN") == "1" || host_env("TICO_RUNNER_KIND") == "docker"))
     let mutating = true
+    // Whether the hub has said whose work this computer does.
+    let assigned = false
     let fruitless: u64 = 0
     // From here on no call may hold up a turn because the hub is unreachable.
     if live { let _ = Local.hub_watch(1) }
@@ -719,7 +728,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         // A real hub that stopped answering is asked again at once, so the
         // outage is known before anything else depends on it.
         if live && !round.busy && !hub_away(outage) && Local.hub_watch(0) == 1 { beat_at = std.num.min<u64>(beat_at, at) }
-        if (at >= beat_at || round.busy) && heard && checkup_settled(checkup, at / 1000) {
+        if (at >= beat_at || round.busy) && heard {
             if !round.busy {
                 if live && supervised && restart.since.is_empty() && update_handed_off() {
                     request_restart(mut restart, now_us(), flag(reporting.features, "runner_drain"))
@@ -737,7 +746,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 beat_at = std.u64.MAX
             }
             let listed: Option<Reply> = .None
-            if !round.readied {
+            if !round.listed {
                 listed = if round.periodic { .Some(Reply { status: 200, body: negotiation.clock.snapshot.clone() }) }
                     else { hub_ask(mut round.call, !live, port, "runners/assignments", "", "", mut scratch) }
             }
@@ -758,35 +767,42 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                             observe_departures(mut departures, cleanup_spec, assignments.body, quiet)
                         }
                     }
-                    let report = negotiation.clock.report.clone()
-                    prepare_instructions(mut book, config, assignments.body)
-                    negotiation.compute = !live && Local.darwin() == 0
-                    negotiation.plain = flag(field(config, "synthetic"), "plain_probe")
-                    negotiation.burst = bridge.drain.burst
-                    negotiation.screen = flag(json(runner.services.screen_report(bridge.services)), "available")
-                    negotiation.computer_logins = computer_logins(config, assignments.body)
-                    let running = jobs_running(jobs)
-                    latest_profiles = runner.commands.reload_profiles(latest_profiles)
-                    harnesses.profiles = field(latest_profiles, "profiles")
-                    let summary = maintenance_readiness(runner.commands.readiness(account_config(accounts, latest_profiles, negotiation.computer_logins), checkup_assignments(checkup, config, harness_assignments(harnesses, assignments.body))), report, mut disk, browsers.details)
-                    let prepared = bridge_readiness(bridge, bot_command_readiness(summary, assignments.body))
-                    let usage = usage_readiness(mut windows, prepared, config, assignments.body)
-                    let ready = harness_readiness(harnesses, screen_readiness(bridge, browser_readiness(browsers, usage)))
-                    harness_remember(mut harnesses, ready)
-                    if flag(field(config, "synthetic"), "observe_bridge") {
-                        let _ = try std.sys.Fs.write_durable("bridge.json", bridge_snapshot(bridge), .Stable)
-                    }
-                    let reports = bridge.reports.clone()
-                    reports.push(runner.lifecycle.update_fields(bridge.follow))
-                    reports.push(restart_field(restart))
-                    let kept = kept_working(pool)
-                    if !kept.is_empty() { reports.push(",\"kept_sessions\":${std.json.encode(kept)}") }
-                    round.readiness = ready
-                    round.compute = jobs_readiness(jobs, false)
-                    round.running = running
-                    round.extra = reports
-                    round.readied = true
+                    round.listed = true
+                    assigned = true
                 } else { ended = .Some(Reply { status: assignments.status }) }
+            }
+            // The programs on this computer are asked about themselves while
+            // the assignments are on their way. The report needs both.
+            if round.listed && !round.readied && checkup_settled(checkup, at / 1000) {
+                let list = negotiation.clock.snapshot.clone()
+                let report = negotiation.clock.report.clone()
+                prepare_instructions(mut book, config, list)
+                negotiation.compute = !live && Local.darwin() == 0
+                negotiation.plain = flag(field(config, "synthetic"), "plain_probe")
+                negotiation.burst = bridge.drain.burst
+                negotiation.screen = flag(json(runner.services.screen_report(bridge.services)), "available")
+                negotiation.computer_logins = computer_logins(config, list)
+                let running = jobs_running(jobs)
+                latest_profiles = runner.commands.reload_profiles(latest_profiles)
+                harnesses.profiles = field(latest_profiles, "profiles")
+                let summary = maintenance_readiness(runner.commands.readiness(account_config(accounts, latest_profiles, negotiation.computer_logins), checkup_assignments(checkup, config, harness_assignments(harnesses, list))), report, mut disk, browsers.details)
+                let prepared = bridge_readiness(bridge, bot_command_readiness(summary, list))
+                let usage = usage_readiness(mut windows, prepared, config, list)
+                let ready = harness_readiness(harnesses, screen_readiness(bridge, browser_readiness(browsers, usage)))
+                harness_remember(mut harnesses, ready)
+                if flag(field(config, "synthetic"), "observe_bridge") {
+                    let _ = try std.sys.Fs.write_durable("bridge.json", bridge_snapshot(bridge), .Stable)
+                }
+                let reports = bridge.reports.clone()
+                reports.push(runner.lifecycle.update_fields(bridge.follow))
+                reports.push(restart_field(restart))
+                let kept = kept_working(pool)
+                if !kept.is_empty() { reports.push(",\"kept_sessions\":${std.json.encode(kept)}") }
+                round.readiness = ready
+                round.compute = jobs_readiness(jobs, false)
+                round.running = running
+                round.extra = reports
+                round.readied = true
             }
             if round.readied { ended = heartbeat(mut negotiation, mut book, mut round, port, !live, mut scratch) }
             if ended is .Some(reply) {
@@ -840,10 +856,12 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         let enabled = bridge_ready(mut bridge, mut pool, mut active, jobs, at / 1000)
         if bridge.closing && restart.since.is_empty() { beat_at = std.num.min<u64>(beat_at, at + 100000) }
         if bridge.exit && stop_at == 0 { stop_at = at + 30000000 }
-        let max_claims = if negotiation.managed { limit * 2 } else { limit }
+        // The first claim needs no report, so it leaves before one. How many
+        // turns the hub wants here is known only from its first answer.
+        let max_claims = if mutating { 1u64 } else if negotiation.managed { limit * 2 } else { limit }
         let retry = outstanding(negotiation, at)
         let asking = negotiation.call.handle.is_some()
-        if asking || (claims_open && !hub_away(outage) && (retry || (enabled && !restart_closed(restart, at) && stop_at == 0 && !mutating && active.len() < max_claims)) && claim_due(claims_clock, at, feed.live)) {
+        if asking || (claims_open && !hub_away(outage) && (retry || (enabled && !restart_closed(restart, at) && stop_at == 0 && (live || !mutating) && (!live || recovery_tried(recovering)) && active.len() < max_claims)) && claim_due(claims_clock, at, feed.live)) {
             // A claim already on its way is heard out, whatever changed since.
             let answered = claim_next(mut negotiation, port, active, at, !live, mut scratch)
             if answered is .Some(reply) {
@@ -888,12 +906,13 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             harness_select(harnesses, mut active[i])
             let waiting = !active[i].admitted
             if active[i].awaiting_lane && active[i].returning.is_empty() && active[i].outcome.is_empty() &&
-                !active[i].lease.stopped && !active[i].lease.lost && stop_at == 0 && !bridge.closing && !lane_occupied(active, i) {
+                !active[i].lease.stopped && !active[i].lease.lost && stop_at == 0 && !bridge.closing && (assigned || !live) && !lane_occupied(active, i) {
                 bind_lane(db, mut active[i], config)?
                 load_goal_count(goal_counts, mut active[i])
             }
             let held = holds_place(active[i])
-            let allowed = held || starts_allowed(active[i].attempt, limit, running)
+            // A turn starts in its bot's own folders, which the assignments name.
+            let allowed = (assigned || !live) && (held || starts_allowed(active[i].attempt, limit, running))
             if waiting && allowed && !active[i].awaiting_lane {
                 let reminder = still_running(jobs, active[i].bot, active[i].conversation)
                 active[i].background_reminder = reminder
@@ -955,7 +974,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             Local.watch_new()
             Local.watch_asks()
             watch_turns(active)
+            if checkup.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+            for probe in checkup.runs { watch_run(probe.run) }
             for t in recovering {
+                if t.confirmation.handle is .Some(transfer) { Local.watch_transfer(transfer) }
                 if t.flight.handle is .Some(transfer) { Local.watch_transfer(transfer) }
                 if t.settlement.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             }

@@ -778,7 +778,18 @@ static char *task_environment(pid_t pid, size_t *size) {
 }
 #endif
 
-/* "own" this turn's mark, "other" another turn's or another user's process,
+/* Whether a list with a space between its words has this one. */
+static int listed(const char *words, const char *word) {
+    size_t size = strlen(word);
+    for (const char *at = words; size && *at;) {
+        size_t n = strcspn(at, " ");
+        if (n == size && !memcmp(at, word, n)) return 1;
+        at += n + (at[n] == ' ');
+    }
+    return 0;
+}
+
+/* "own" one of these turns' marks, "other" another turn's or another user's process,
  * "none" readable without one, "unread" when the system did not say. */
 static const char *task_mark(pid_t pid, const char *mark) {
     static const char key[] = "TICO_TURN_MARK=";
@@ -788,7 +799,7 @@ static const char *task_mark(pid_t pid, const char *mark) {
     const char *answer = "none";
     for (size_t at = 0; at < size; at += strlen(text + at) + 1) {
         if (strncmp(text + at, key, sizeof key - 1)) continue;
-        answer = !strcmp(text + at + sizeof key - 1, mark) ? "own" : "other";
+        answer = listed(mark, text + at + sizeof key - 1) ? "own" : "other";
         break;
     }
     free(text);
@@ -797,7 +808,7 @@ static const char *task_mark(pid_t pid, const char *mark) {
 
 #ifdef __linux__
 static int named_scope(const char *path, const char *name, size_t size) {
-    for (const char *at = strstr(path, name); at; at = strstr(at + 1, name)) {
+    for (const char *at = memmem(path, strlen(path), name, size); at; at = memmem(at + 1, strlen(at + 1), name, size)) {
         const char *rest = at + size;
         if (at == path || at[-1] != '/' || *rest != '-') continue;
         size_t digits = strspn(rest + 1, "0123456789");
@@ -807,8 +818,9 @@ static int named_scope(const char *path, const char *name, size_t size) {
 }
 #endif
 
-/* A full path is that cgroup or one below it. A bare name is the start of a
- * scope's name, which goes on with the number of its first process. */
+/* A full path is that cgroup or one below it. Anything else is a list of names,
+ * each the start of a scope's name, which goes on with the number of its first
+ * process. */
 static int in_cgroup(pid_t pid, const char *group) {
 #ifdef __linux__
     size_t size = strlen(group);
@@ -821,7 +833,11 @@ static int in_cgroup(pid_t pid, const char *group) {
         char *at = strchr(line, ':');
         at = at ? strchr(at + 1, ':') : NULL;
         if (at && *group == '/') found = !strncmp(at + 1, group, size) && strchr("/\n", at[1 + size]);
-        else if (at) found = named_scope(at + 1, group, size);
+        for (const char *name = group; at && *group != '/' && !found && *name;) {
+            size_t n = strcspn(name, " ");
+            found = n && named_scope(at + 1, name, n);
+            name += n + (name[n] == ' ');
+        }
     }
     if (file) fclose(file);
     return found;
@@ -838,7 +854,7 @@ static int table_row(FILE *out, const struct task *t, const char *mark, const ch
         asked && in_cgroup(t->pid, group), asked ? task_mark(t->pid, mark) : "other", t->name) > 0;
 }
 
-static int write_table(FILE *out, const char *mark, const char *group, uint64_t uid) {
+static int write_table(FILE *out, const char *mark, const char *group, uint64_t uid, int whole) {
     int ok = 1;
 #ifdef __linux__
     DIR *all = opendir("/proc");
@@ -847,7 +863,14 @@ static int write_table(FILE *out, const char *mark, const char *group, uint64_t 
     while (ok && (entry = readdir(all))) {
         struct task t;
         int pid = atoi(entry->d_name);
-        if (pid > 0 && read_task(pid, &t)) ok = table_row(out, &t, mark, group, uid);
+        if (pid <= 0) continue;
+        if (!whole) {
+            /* Asking who owns a process is a small part of reading it, and
+             * most of a computer's processes are the system's. */
+            struct stat info;
+            if (fstatat(dirfd(all), entry->d_name, &info, 0) || (uint64_t)info.st_uid != uid) continue;
+        }
+        if (read_task(pid, &t)) ok = table_row(out, &t, mark, group, uid);
     }
     closedir(all);
 #elif defined(__APPLE__)
@@ -865,7 +888,7 @@ static int write_table(FILE *out, const char *mark, const char *group, uint64_t 
         while (before < i && rows[before].kp_proc.p_pid != rows[i].kp_proc.p_pid) ++before;
         if (before < i) continue;
         fill_task(&rows[i], &t);
-        if (t.pid > 0) ok = table_row(out, &t, mark, group, uid);
+        if (t.pid > 0 && (whole || (uint64_t)t.uid == uid)) ok = table_row(out, &t, mark, group, uid);
     }
     free(rows);
 #endif
@@ -873,11 +896,13 @@ static int write_table(FILE *out, const char *mark, const char *group, uint64_t 
 }
 
 /* One line per process: pid parent group session uid start zombie tracked
- * mark name. Root in a container often cannot read another user's
+ * mark name. Unless the whole table is asked for, only this user's processes
+ * are in it. Root in a container often cannot read another user's
  * environment, so a child reads the table as the bot user instead. */
 uint64_t dev_process_table(const char *mark, size_t mn, const char *cgroup, size_t gn, uint64_t uid, uint64_t gid,
-                           char *out, size_t cap) {
-    char wanted[200], group[PATH_MAX] = "";
+                           uint64_t whole, char *out, size_t cap) {
+    static char wanted[65536], group[65536];
+    group[0] = 0;
     if (!text_of(wanted, sizeof wanted, mark, mn) || (gn && !text_of(group, sizeof group, cgroup, gn)) ||
         uid >= UINT32_MAX || gid >= UINT32_MAX) return REFUSED;
     int pipes[2];
@@ -888,7 +913,7 @@ uint64_t dev_process_table(const char *mark, size_t mn, const char *cgroup, size
         alarm(10);
         if (uid != geteuid() && !become((uid_t)uid, (gid_t)gid)) _exit(1);
         FILE *file = fdopen(pipes[1], "w");
-        _exit(file && write_table(file, wanted, group, uid) ? 0 : 1);
+        _exit(file && write_table(file, wanted, group, uid, whole != 0) ? 0 : 1);
     }
     close(pipes[1]);
     size_t used = 0;
