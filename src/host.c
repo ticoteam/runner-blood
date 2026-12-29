@@ -1705,6 +1705,19 @@ int32_t dev_hold(const char *path, size_t n) {
 /* Enter the private state folder of one registration. 1 means this process
  * holds it, 0 means another process does, -1 means it cannot be used. The
  * lock file is the one the reference runner takes, so both exclude each other. */
+/* A killed runner leaves its turns' lease files, each with a token in it.
+ * Only the holder of runner.lock may call this, so no file is in use. */
+static void drop_lease_files(void) {
+    DIR *dir = opendir(".");
+    if (!dir) return;
+    for (struct dirent *entry; (entry = readdir(dir));) {
+        struct stat st;
+        if (strlen(entry->d_name) == sizeof ".turn-XXXXXX" - 1 && !strncmp(entry->d_name, ".turn-", 6) &&
+            !lstat(entry->d_name, &st) && S_ISREG(st.st_mode)) unlink(entry->d_name);
+    }
+    closedir(dir);
+}
+
 int32_t dev_live_state(const char *dir, size_t n) {
     char name[PATH_MAX];
     struct stat st;
@@ -1717,6 +1730,7 @@ int32_t dev_live_state(const char *dir, size_t n) {
     if (!ok) return -1;
     umask(077);
     int held = hold("runner.lock");
+    if (held == 1) drop_lease_files();
     return held == 1 && !catch_signals() ? -1 : held;
 }
 

@@ -126,8 +126,9 @@ class Broken(Exchange):
 
 
 def run(runner, root, seed, seconds, rate, clock):
-    # A lease that runs out under these faults would be the network's doing, so it is long.
-    hub = Hub(lease=45)
+    # The real hub's own lease. A failed renewal is only tried again ten seconds later, so a
+    # shorter one runs out under these faults.
+    hub = Hub(lease=90)
     proxy = Proxy(hub, seed, rate)
     lab = Lab(runner, root, hub, url=proxy.url)
     serving = threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": .05}, daemon=True)

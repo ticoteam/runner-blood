@@ -442,8 +442,11 @@ class Lab:
             (self.root / name).mkdir(parents=True)
         self.env = dict(HOME=str(self.root), PATH=f"{self.root}/bin:/usr/bin:/bin", USER="tester", LOGNAME="tester",
                         LANG="C.UTF-8", TMPDIR=str(self.root / "tmp"))
+        if os.environ.get("TICO_SOURCE"):
+            # The Rust runner takes the folder it starts in for its own install, and refuses to work inside it.
+            self.env["TICO_ROOT"] = os.environ["TICO_SOURCE"]
         for lane in range(hub.lanes):
-            self.checkout(self.root / "work" / f"bot{lane}")
+            self.checkout(self.root / "work" / f"bot-bot{lane}")
         folder = self.root / "registration"
         folder.mkdir(mode=0o700)
         self.config, self.state = folder / "runner.json", folder / "state-live-1"

@@ -86,9 +86,10 @@ jobs:
       - run: |
           export BLOOD_CC="$PWD/ci/sanitized-clang" SANITIZER_LOG="$RUNNER_TEMP/clang.log"
           blood build --release runner.main -o "$RUNNER_TEMP/runner" || { cut -c1-1500 "$SANITIZER_LOG"; exit 1; }
-          nm "$RUNNER_TEMP/runner" | grep -c __asan_report
+          grep -q AddressSanitizer "$RUNNER_TEMP/runner"
           "$RUNNER_TEMP/runner" --version
       - name: Fuzz the C that parses outside input
+        if: "!cancelled()"
         run: bash ci/native_fuzz.sh ${{ github.run_id }} 60
       - name: Break the instrumented runner
         if: "!cancelled()"

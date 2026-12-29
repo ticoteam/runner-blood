@@ -118,7 +118,12 @@ def crash_turns(runner, root, seed, number, kills, findings):
 
 def login(home):
     """The person's login, which must be whole at every moment."""
-    return json.loads((home / "auth.json").read_text())["tokens"]["refresh_token"]
+    try:
+        return json.loads((home / "auth.json").read_text())["tokens"]["refresh_token"]
+    except FileNotFoundError:
+        return "gone"
+    except (ValueError, KeyError):
+        return "broken"
 
 
 def crash_switches(runner, root, seed, rounds, findings):
@@ -261,15 +266,16 @@ def main():
     runner = Path(args.runner).resolve()
     print(f"seed {args.seed}", flush=True)
     findings = Findings()
-    with tempfile.TemporaryDirectory(prefix="runner-crash-", dir="/tmp") as scratch, \
+    # The fixture mode accepts only a private folder with this name.
+    with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as trees, \
+            tempfile.TemporaryDirectory(prefix="runner-crash-", dir="/tmp") as scratch, \
             concurrent.futures.ThreadPoolExecutor(args.labs + 2) as pool:
         work = {pool.submit(crash_turns, runner, f"{scratch}/lab{n}", args.seed, n, args.kills, findings): f"turns {n}"
                 for n in range(args.labs)}
         if args.switches:
             work[pool.submit(crash_switches, runner, f"{scratch}/switch", args.seed, args.switches, findings)] = "switches"
         if args.worktrees:
-            (Path(scratch) / "trees").mkdir()
-            work[pool.submit(crash_worktrees, runner, f"{scratch}/trees", args.seed, args.worktrees, findings)] = "worktrees"
+            work[pool.submit(crash_worktrees, runner, trees, args.seed, args.worktrees, findings)] = "worktrees"
         moments = Counter()
         for done in concurrent.futures.as_completed(work):
             name = work[done]
