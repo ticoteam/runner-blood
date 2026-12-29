@@ -23,6 +23,7 @@ import traceback
 RUNNER_TOKEN = "synthetic-runner-token"
 MODEL_KEY = "sk-or-synthetic-model-key"
 GIT_TOKEN = "synthetic-git-token"
+LEASE = 30
 LINUX = sys.platform.startswith("linux")
 HERE = Path(__file__).resolve().parent
 
@@ -143,6 +144,7 @@ class Bench:
         self.errors, self.turns, self.unknown, self.beats = [], [], set(), []
         self.events, self.completions, self.started = defaultdict(list), {}, []
         self.serial, self.process, self.repositories = 0, None, ["acme/one"]
+        self.leases, self.given = {}, defaultdict(int)
         for name in ("bin", "do", "pids"):
             (root / name).mkdir()
         (root / "journal").mkdir()
@@ -183,7 +185,12 @@ class Bench:
             self.beats.append(body)
             return 200, dict(turns_at_once=2)
         if path == "jobs/claim":
-            return 200, dict(attempt=self.turns.pop(0) if self.turns else None)
+            self.lapse()
+            if not self.turns:
+                return 200, dict(attempt=None)
+            turn = self.turns.pop(0)
+            self.leases[turn["id"]] = [turn, time.monotonic() + LEASE]
+            return 200, dict(attempt=turn)
         if path == "github/token":
             ends = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
             return 200, dict(configured=True, token=GIT_TOKEN, expires_at=ends,
@@ -191,20 +198,50 @@ class Bench:
         parts = path.split("?")[0].split("/")
         if parts[0] == "attempts" and len(parts) == 3:
             attempt, action = parts[1:]
+            if attempt in self.leases:
+                self.leases[attempt][1] = time.monotonic() + LEASE
+                if action == "complete" and body["outcome"] == "interrupted" and attempt not in self.started:
+                    self.again(attempt, "gave it back")
+                    return 200, {}
+                if action in ("started", "complete"):
+                    del self.leases[attempt]
             if action == "events":
                 self.events[attempt] += body["events"]
                 return 200, dict(ack_seq=body["events"][-1]["seq"])
             if action == "complete":
-                self.completions[attempt] = body
+                self.completions[self.named(attempt)] = body
                 return 200, {}
             if action == "renew":
-                return 200, dict(lease_seconds=30)
+                return 200, dict(lease_seconds=LEASE)
             if action == "started":
                 self.started.append(attempt)
             if action in ("started", "inputs"):
                 return 200, {}
         self.unknown.add(path)
         return 404, {}
+
+    @staticmethod
+    def named(attempt):
+        """The turn a test sent, whichever attempt at it this is."""
+        return attempt.split("+")[0]
+
+    def lapse(self):
+        """As Tico does, a turn whose computer took it and never started it goes back in the queue."""
+        for attempt, (_, ends) in list(self.leases.items()):
+            if time.monotonic() > ends:
+                self.again(attempt, "never started it")
+
+    def again(self, attempt, why):
+        """A new attempt at the turn, or its end once three went the same way."""
+        turn, _ = self.leases.pop(attempt)
+        name = self.named(attempt)
+        self.given[name] += 1
+        print(f"       the computer took {attempt} and {why}", flush=True)
+        if self.given[name] == 3:
+            self.completions[name] = dict(outcome="failed", text=f"The computer {why}, three times.")
+            return
+        attempt = f"{name}+{self.given[name]}"
+        self.turns.append({**turn, "id": attempt, "token": f"{attempt}-attempt-token"})
 
     # The runner.
 
@@ -248,7 +285,7 @@ class Bench:
         self.serial += 1
         attempt = f"t{self.serial}-{name}"
         with self.guard:
-            self.turns.append(dict(id=attempt, bot="demo", token=f"{attempt}-attempt-token", lease_seconds=30,
+            self.turns.append(dict(id=attempt, bot="demo", token=f"{attempt}-attempt-token", lease_seconds=LEASE,
                                    credential_vault=True, config=self.setup(),
                                    message=dict(body=f"Please do this. [[do:{name}{';exit' if leave else ''}]]",
                                                 conversation_id="room-1")))

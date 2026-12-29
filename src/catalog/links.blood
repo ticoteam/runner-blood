@@ -92,10 +92,21 @@ priv fn scrub_reply(text: str) -> str {
     out
 }
 
+priv fn both_answers(earlier: str, later: str) -> str {
+    if earlier.is_empty() || later.is_empty() { return "$earlier$later" }
+    "$earlier\n\n$later"
+}
+
 priv fn completion_reply(t: Turn) -> str {
     if t.yielded { return "" }
     let reply = empty_or(t.text, t.deltas)
-    if t.outcome == "completed" { return scrub_reply(reply) }
+    // The person who asked first gets that answer too.
+    if t.outcome != "failed" { reply = both_answers(t.earlier, reply) }
+    if t.outcome == "completed" { reply = scrub_reply(reply) }
+    for note in t.place.notes {
+        if !reply.is_empty() { reply.push("\n\n") }
+        reply.push(note)
+    }
     reply
 }
 

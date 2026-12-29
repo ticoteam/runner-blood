@@ -230,11 +230,17 @@ priv struct GitSaid {
     ok: bool = false
     out: str = ""
     why: str = ""
+    // It could not run or used up its time, so nothing is known.
+    late: bool = false
 }
 
 // No repository hook or monitor program runs for these, and only the listed
 // transports are used, whatever the repository's own settings say.
 priv fn work_git(folder: str, env: Vec<str>, args: Vec<str>) -> GitSaid needs { std.sys.Process } {
+    work_git_for(folder, env, args, 300)
+}
+
+priv fn work_git_for(folder: str, env: Vec<str>, args: Vec<str>, seconds: u64) -> GitSaid needs { std.sys.Process } {
     let cmd = std.sys.command("/usr/bin/git")
     cmd.cwd = folder.clone()
     cmd.args = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "status.showUntrackedFiles=normal",
@@ -242,17 +248,30 @@ priv fn work_git(folder: str, env: Vec<str>, args: Vec<str>) -> GitSaid needs { 
         "-c", "protocol.file.allow=always", "-c", "http.followRedirects=false"]
     for arg in args { cmd.args.push(arg.clone()) }
     cmd.env = .Some(env.clone())
-    cmd.timeout_ns = 300000000000
+    cmd.timeout_ns = seconds * 1000000000
     let done = std.sys.Process.run(cmd) catch {
         std.sys.Nonzero { output } => {
-            let lines = output.stderr.trim().split("\n")
-            let last = lines[lines.len()-1].trim().clone()
-            if last.len() > 240 { last = "Git gave a long error" }
-            return GitSaid { out: output.stdout.clone(), why: empty_or(last, "no reason given") }
+            return GitSaid { out: output.stdout.clone(), why: empty_or(git_reason(output.stderr), "no reason given") }
         },
-        std.sys.IoError { .. } => return GitSaid { why: "Git could not be run or took too long" },
+        std.sys.IoError { .. } => return GitSaid { why: "Git could not be run or took too long", late: true },
     }
     GitSaid { ok: true, out: done.stdout.clone() }
+}
+
+// Git can end with general advice, so its first failure line is the reason.
+priv fn git_reason(stderr: str) -> str {
+    let lines = stderr.trim().split("\n")
+    let why = lines[lines.len()-1].trim().clone()
+    for line in lines {
+        if line.starts_with("fatal: ") || line.starts_with("error: ") { why = line.trim().clone(); break }
+    }
+    if why.len() > 240 { "Git gave a long error" } else { why }
+}
+
+test "Git's reason is its first failure line, not the advice after it" {
+    let said = "Cloning into 'a'...\nfatal: 'x' does not appear to be a git repository\nfatal: Could not read.\n\nPlease make sure\nand the repository exists."
+    assert git_reason(said) == "fatal: 'x' does not appear to be a git repository"
+    assert git_reason("one\ntwo\n") == "two" && git_reason("").is_empty()
 }
 
 priv fn asked_git(folder: str, env: Vec<str>, args: Vec<str>) -> str needs { std.sys.Process } fails { Kept } {

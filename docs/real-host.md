@@ -27,7 +27,7 @@ Requests come from `.remote-request.json`. One lock per repository is held acros
 | `push-remote` | Refuses `main` and `master`, and any remote commit the checkout lacks. Uses a lease and reads the branch back. | `remotes` |
 | `adopt-remote` | Records an existing clone without changing it. Refuses hooks, shared objects, locks, links, another origin and any setting outside a short list. | `adoption` |
 
-`local` transport reaches only bare repositories in the fixture's `remotes/` folder. `https` reaches only `github.com` and needs `git_credentials`. No passing test uses `https`: a first driver with `git http-backend` failed in its own setup and is not part of the suite.
+`local` transport reaches only bare repositories in the fixture's `remotes/` folder. `https` reaches only `github.com` and needs `git_credentials`. No test uses `https` here. `tests/real_os_git.py` covers the Git a turn runs itself, through the same credentials: github.com is a loopback server there, with `git http-backend` behind a token.
 
 Merge recovery already proves a conflict is untouched before it acts, see [worktrees](worktrees.md). Whether a bot recovers without being asked is still a per-bot setting in the scheduler.
 
