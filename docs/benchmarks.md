@@ -10,10 +10,14 @@ message they post to the reply on their screen, with Tico's own server in
 between. It decides. **The runner alone** measures one computer closely against
 a stand-in hub, and says why a time is what it is.
 
-The part through Tico has not run on a hosted machine yet. The parts that need no
-Linux (client, scripted model, relay, checks, tables) ran on a development
-machine against a pretend hub. The [first run](#first-run-29-december-2026) below
-is of the runner alone, with an older harness.
+A [small run](https://github.com/ticoteam/runner-blood/actions/runs/52553197068)
+on 29 December 2026 proved the harness on hosted machines with all four builds: 52
+turns through Tico and 40 trials of the runner alone, none failed, no text lost or
+repeated. Its times are not results. The table of what compression would save was
+rewritten after it and has run only on a development machine, so the `plan` job
+tries its libraries before anything is built. The
+[first run](#first-run-29-december-2026) below is of the runner alone, with an
+older harness.
 
 ## Run it
 
@@ -21,8 +25,9 @@ is of the runner alone, with an older harness.
 `real-bench.yml` on `mchusma/prod-bench` or `mchusma/runner-blood`, and nothing
 else does. Put `[no bench]` in the head commit message to merge without a run.
 
-For the final comparison, replace the file with this and fill in the commits of
-`rust-final` and `blood-final`. Both must be pushed to their public repositories.
+The file holds the final comparison. Fill in the commits of `rust-final` and
+`blood-final`, which must be pushed to their public repositories, and push without
+`[no bench]`. Until then the `plan` job refuses the file.
 
 ```json
 {
@@ -47,14 +52,14 @@ For the final comparison, replace the file with this and fill in the commits of
 }
 ```
 
-Expect about 45 minutes: 12 to build, then about 28 through Tico and 25 for the
-runner alone, side by side on 16 machines. The first and last figures are worked
-out from the first run, the middle one from the length of the scripted turns.
+Expect about 45 minutes: about 10 to build, then about 33 through Tico and 30 for
+the runner alone, side by side on 16 machines. These are worked out from the small
+run, which took 9, 9 and 16.
 
 **First prove the harness with a small run.** Use the same file with
 `"workers": 1, "passes": 1, "build_repeats": 1`, and in `tico`
 `"workers": 1, "rounds": 1, "turns": {"short": 2, "long": 1, "tools": 1, "file": 1, "cut": 1, "back": 2}`.
-Expect about 25 minutes on two machines after the build. It is good when every
+It took 25 minutes in all. It is good when every
 job is green, each road measures what it claims, every cell of all four builds
 has a number (but a picture from a runner that sends none), and no line says that
 text was lost, repeated or refused. Its times mean nothing: one worker is never judged.
@@ -159,14 +164,25 @@ table has the noise the run really had, which is the smallest difference it can 
 ### What to know before reading it
 
 - **The hub shows text in steps.** It reads for a person's stream at most once in
-  250 ms (`GATHER_CHAT_SECONDS` in `backend/events.py`), whatever the runner
-  does. A runner that sends text a few milliseconds sooner can look the same here.
-  The row "written to received by the hub" shows the runner's own part.
+  250 ms (`GATHER_CHAT_SECONDS` in `backend/events.py`). After a quiet spell it
+  reads 20 ms after a change, so a first text is not held back and every
+  millisecond a runner loses there reaches the person. What follows within the
+  250 ms waits for their end. So a later piece can look the same from a runner that
+  sends it a little sooner, and "turn shown as started" is usually about 280 ms for every
+  runner, because the hub has just shown the person's own message. The row "written
+  to received by the hub" shows the runner's own part.
+- Hub CPU includes whatever else the hub does at that moment. In the small run one
+  row had 3.7 s instead of about 0.6, five minutes after the hub had started. The
+  cause was not looked for. Trust that row only over many workers.
 - **The hub takes no compressed request.** Nothing in it reads a request's
   `Content-Encoding`, so a compressed body is parsed as broken JSON. Each worker
-  sends one to prove it. No runner compresses anything. The table says what gzip
-  and brotli would save on the bodies that were sent, and what gzip would cost.
-- Blood at `195823f` publishes no files on a real hub, so it has no result for
+  sends one to prove it. No runner compresses anything. After the trials each
+  worker compresses the bodies that were sent, one by one, with zstd 1 and 3, gzip 6
+  and brotli 5 (`ci/bench/squeeze.py`), and restores them. The table has sizes,
+  processor time for both sides and the sending time saved at 20 and 5 Mbit/s for
+  each kind of request. **The saved time is a calculation from bytes and speed, not a
+  measured gain.** The far road has 20 Mbit/s; nothing ran at 5.
+- Blood at `d7dcd38` publishes no files on a real hub, so it has no result for
   `file` until that is built. The scripted transcript is uploaded only by a bot
   with `capture_stream` on, and only its size is reported.
 - The road carries plain HTTP. With TLS each new connection costs at least one

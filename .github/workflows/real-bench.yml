@@ -30,6 +30,13 @@ jobs:
           persist-credentials: false
       - id: plan
         run: python3 -B ci/bench/plan.py | tee -a "$GITHUB_OUTPUT"
+      - name: Try the compression libraries before anything is built
+        run: |
+          if ! ldconfig -p | grep -q 'libbrotlienc\.so\.1 ' || ! ldconfig -p | grep -q 'libzstd\.so\.1 '; then
+            sudo apt-get update -q
+            sudo apt-get install -qy libzstd1 libbrotli1
+          fi
+          /usr/bin/python3 -B ci/bench/squeeze.py
 
   # One machine makes every version, one after another, so their times compare.
   build:
@@ -138,7 +145,10 @@ jobs:
           python3 -m pip install --disable-pip-version-check -q uv==0.13.9
           python3 -m uv pip install -q --python "$RUNNER_TEMP/hub-venv/bin/python" -r "$RUNNER_TEMP/hub/backend/requirements.txt"
           sudo apt-get update -q
-          command -v brotli || sudo apt-get install -qy brotli
+          if ! ldconfig -p | grep -q 'libbrotlienc\.so\.1 ' || ! ldconfig -p | grep -q 'libzstd\.so\.1 '; then
+            sudo apt-get update -q
+            sudo apt-get install -qy libzstd1 libbrotli1
+          fi
           # The delay on the road is a kernel module that a small image may leave out.
           sudo modprobe sch_netem || { sudo apt-get install -qy "linux-modules-extra-$(uname -r)" && sudo modprobe sch_netem; }
       - run: |

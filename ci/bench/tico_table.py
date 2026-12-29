@@ -5,6 +5,7 @@ compared inside each worker, as in the other table. `better` and `worse` are the
 from statistics import median
 
 from compare import compared, number, spread, worse
+from squeeze import METHODS
 
 ROADS = {"near": "no delay", "far": "40 ms round trip, 20 Mbit/s up"}
 WORKS = {"short": "Short reply", "long": "Long reply", "tools": "30 tool calls", "file": "Reply with a picture",
@@ -36,6 +37,47 @@ BRIEF_COST = ("cpu_ms", "peak_total_pss_mib", "requests", "up_kb", "down_kb", "h
 def rank(values, percent):
     ordered = sorted(values)
     return ordered[max(0, -(-len(ordered) * percent // 100) - 1)]
+
+
+def compression(labels, again, rows):
+    """What compressed requests would save and cost. `again` is left out: its bodies are the old runner's."""
+    bodies = {}
+    for row in rows:
+        for kind, each in row.get("sizes", {}).items():
+            bodies.setdefault(row["build"], {}).setdefault(kind, []).extend(each)
+    if not bodies:
+        return
+    groups = []
+    for label in labels:
+        if label == again or label not in bodies:
+            continue
+        kinds = sorted(bodies[label].items(), key=lambda item: -sum(row[0] for row in item[1]))
+        rest = [row for kind, each in kinds if kind != "file" for row in each]
+        kinds += [("**all but files**", rest), ("**all but files, only bodies over 1 kB**", [row for row in rest if row[0] > 1000])]
+        groups += [(label, kind, each) for kind, each in kinds if each]
+    print("### What compressed requests would save, and cost\n")
+    print("Worked out from request bodies the runners sent in these trials, each compressed by itself after the trials. "
+          "**The saved time is a calculation, not a measured gain**: the bytes saved at the speed of the road, before either "
+          "side's processor time. No runner compresses anything, and no turn was timed with it. Headers and round trips are not "
+          "counted. Streamed text also waits up to 250 ms in the hub's own window, which hides a small gain. The mix of bodies is that "
+          "of these works, not of a real company.\n")
+    head = ["Build", "Request body", "Bodies", "Median, bytes", "p95, bytes", "Bytes in bodies over 1 kB", *(f"Left by {name}" for name in METHODS)]
+    print("| " + " | ".join(head) + " |\n|" + " --- |" * len(head))
+    for label, kind, each in groups:
+        whole = sum(row[0] for row in each)
+        left = [f"{100 * sum(row[1 + 3 * at] for row in each) / whole:.0f}%" for at in range(len(METHODS))]
+        print("| " + " | ".join([label, kind, str(len(each)), str(rank([row[0] for row in each], 50)), str(rank([row[0] for row in each], 95)),
+                                 f"{100 * sum(row[0] for row in each if row[0] > 1000) / whole:.0f}%", *left]) + " |")
+    print("\nFor one body, on average, in microseconds. Restoring it is what the hub would pay. A minus means the body grew.\n")
+    head = ["Build", "Request body", "Method", "Compressing, device CPU", "Restoring, hub CPU", "Sending saved at 20 Mbit/s", "Sending saved at 5 Mbit/s"]
+    print("| " + " | ".join(head) + " |\n|" + " --- |" * len(head))
+    for label, kind, each in groups:
+        for at, name in enumerate(METHODS):
+            saved, there, back = (sum(values) / len(each) for values in zip(*(
+                (row[0] - row[1 + 3 * at], row[2 + 3 * at], row[3 + 3 * at]) for row in each)))
+            # One bit at 1 Mbit/s takes one microsecond.
+            print(f"| {label} | {kind} | {name} | {there:.0f} | {back:.0f} | {saved * 8 / 20:.0f} | {saved * 8 / 5:.0f} |")
+    print()
 
 
 def show(config, rows, short):
@@ -149,22 +191,8 @@ def show(config, rows, short):
                 print("| " + " | ".join(line) + " |")
         print()
 
-    bodies = {}
-    for row in rows:
-        for kind, size in row.get("sizes", {}).items():
-            total = bodies.setdefault((row["build"], kind), dict.fromkeys(size, 0))
-            for name, value in size.items():
-                total[name] += value
-    if bodies and not short:
-        print("### What compression would save\n\nEach body compressed by itself, after the trials. No runner compresses anything. "
-              "The last two columns are for one body at 20 Mbit/s up.\n")
-        head = ["Build", "Request body", "Bodies", "Mean size, kB", "gzip -6", "brotli -5", "gzip's CPU, ms", "Sending time gzip saves, ms"]
-        print("| " + " | ".join(head) + " |\n|" + " --- |" * len(head))
-        for (label, kind), total in sorted(bodies.items(), key=lambda item: (labels.index(item[0][0]), -item[1]["raw"])):
-            count, raw = total["bodies"], total["raw"] or 1
-            print(f"| {label} | {kind} | {count} | {raw / count / 1000:.2f} | {100 * total['gzip'] / raw:.0f}% | "
-                  f"{100 * total['brotli'] / raw:.0f}% | {total['gzip_ms'] / count:.2f} | {(raw - total['gzip']) * 8 / 20e3 / count:.2f} |")
-        print()
+    if not short:
+        compression(labels, again, rows)
     for answers in sorted({tuple(sorted(row["takes_gzip"].items())) for row in rows if "takes_gzip" in row}):
         print("The hub answered one request with", " and ".join(f"{status} when sent {how}" for how, status in reversed(answers)) + ".")
     for road, title in ROADS.items():

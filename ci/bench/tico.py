@@ -35,6 +35,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent.parent / "tests")]
 import link  # noqa: E402
 import script  # noqa: E402
+import squeeze  # noqa: E402
 from orders import orders  # noqa: E402
 
 now = time.monotonic_ns
@@ -437,21 +438,6 @@ class Session:
                     routes=routes, bodies=[(kind_of(row), row["body"]) for row in requests if row["body"]])
 
 
-def sizes(bodies, brotli):
-    """What these request bodies weigh, and would weigh compressed one by one, as each is a request of its own."""
-    found = {}
-    for kind, body in bodies:
-        row = found.setdefault(kind, dict(bodies=0, raw=0, gzip=0, brotli=0, gzip_ms=0))
-        begin = time.perf_counter()
-        small = len(gzip.compress(body, 6))
-        row["gzip_ms"] += (time.perf_counter() - begin) * 1000
-        row["bodies"] += 1
-        row["raw"] += len(body)
-        row["gzip"] += small
-        row["brotli"] += len(subprocess.run([brotli, "-q", "5", "-c"], input=body, capture_output=True, check=True).stdout)
-    return found
-
-
 def takes_gzip(hub):
     """The hub's status for one request sent plain, and for the same request compressed and labelled so."""
     said = {}
@@ -480,8 +466,7 @@ def main():
     # A copy of its own, so that the probe can tell the scripted model from anything else written in Python.
     python = root / "scripted-model"
     shutil.copy(Path("/usr/bin/python3").resolve(), python)
-    brotli = shutil.which("brotli")
-    assert brotli, "brotli is needed to say what it would save"
+    using = squeeze.methods()
     out.mkdir(parents=True, exist_ok=True)
     cpu = re.search(r"model name\s*: (.*)", Path("/proc/cpuinfo").read_text())
     rows, failed = [], 0
@@ -577,7 +562,7 @@ def main():
                             row["peak_pss_mib"] = max(one["pss_kib"] for one in sizes_seen) / 1024
                             row["peak_total_pss_mib"] = max(one["pss_kib"] + one["provider_pss_kib"] for one in sizes_seen) / 1024
                         if number == 0:
-                            rows.append(dict(where, kind="bodies", sizes=sizes(bodies, brotli)))
+                            rows.append(dict(where, kind="bodies", sizes=squeeze.sizes(bodies, using)))
                     except Exception as error:
                         failed += 1
                         traceback.print_exc()
