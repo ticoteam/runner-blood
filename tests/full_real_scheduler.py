@@ -137,6 +137,18 @@ def claude():
              usage=dict(input_tokens=2, output_tokens=1))
 
 
+def codex_renews():
+    """Codex asks for a newer sign-in once the case says so, and waits as long as the real one."""
+    while not (HOME / "ask").exists():
+        time.sleep(.02)
+    send(id="renew-1", method="account/chatgptAuthTokens/refresh", params=dict(reason="unauthorized"))
+    for line in sys.stdin:
+        frame = json.loads(line)
+        if frame.get("id") == "renew-1":
+            return "renewed" if frame.get("result", {}).get("accessToken") == "newer-access" else json.dumps(frame)
+    return "no answer"
+
+
 def codex():
     for line in sys.stdin:
         frame = json.loads(line)
@@ -158,6 +170,8 @@ def codex():
         ids = dict(threadId="th-real", turnId="turn-real")
         send(method="turn/started", params=dict(threadId="th-real", turn=dict(id="turn-real")))
         text = f"before {SECRET} after" if case == "split" else "hello from codex"
+        if case == "renew":
+            text = codex_renews()
         for piece in ["before ", *PIECES, " after"] if case == "split" else []:
             send(method="item/agentMessage/delta", params=dict(ids, itemId="answer", delta=piece))
             time.sleep(.12)
@@ -531,8 +545,25 @@ def claude_login():
         assert THIRD_LOGIN not in wire + log
 
 
+def stopping_renewal():
+    """A Codex turn that runs on while its container stops still gets its plan's newer sign-in."""
+    newer = dict(auth_mode="chatgptAuthTokens", tokens=dict(access_token="newer-access", account_id="acct"))
+    with fixture() as hub:
+        hub.turns = [attempt(hub, "last", "codex", "renew", dict(model="gpt-test"))]
+        with runner(hub, TICO_STOP_DRAIN="1") as process:
+            until(hub, lambda: said(hub, "prompt"), process=process)
+            process.send_signal(signal.SIGTERM)
+            time.sleep(2)
+            hub.tokens[2] = [dict(subscription="plan-codex", revision=3, value=json.dumps(newer))]
+            (hub.root / "ask").touch()
+            assert process.wait(40) == 0, hub.completions
+        assert hub.completions["last"]["outcome"] == "completed", hub.completions
+        assert "renewed" in json.dumps(hub.completions["last"]), hub.completions
+
+
 CASES = dict(pieces=pieces, silence=silence, long_answer=long_answer, long_line=long_line, run_limit=run_limit,
-             handed_back=handed_back, container_stop=container_stop, claude_login=claude_login)
+             handed_back=handed_back, container_stop=container_stop, claude_login=claude_login,
+             stopping_renewal=stopping_renewal)
 
 if __name__ == "__main__":
     failed = []

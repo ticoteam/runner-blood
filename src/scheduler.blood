@@ -585,6 +585,13 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if browser_tick(mut browsers, port, at / 1000, mut scratch) { beat_at = 0 }
             if harness_tick(mut harnesses, port, at / 1000, negotiation.clock.snapshot, negotiation.clock.fetched,
                             feed.live, relay_pushed(jobs), active, mut scratch) { beat_at = 0 }
+        } else if live && !active.is_empty() && !immediate && (stop_at == 0 || at < stop_at) {
+            // The last turns may run on for minutes. Their plans still expire
+            // and they still use the browser. Nothing new begins for others.
+            claude_sync(mut accounts.claude, mut active)
+            real_accounts_renew(mut accounts.real, mut accounts.claude.renewals, port, at / 1000, mut scratch)
+            let _ = browser_tick(mut browsers, port, at / 1000, mut scratch)
+            harness_shutdown(mut harnesses)
         } else {
             account_shutdown(mut accounts)
             browser_shutdown(mut browsers)

@@ -41,6 +41,16 @@ priv fn real_accounts_tick(mut host: RealAccounts, mut renewals: CodexRenewals, 
     signins_tick(mut host.signins, host.base, port, now, mut scratch)
 }
 
+// While the last turns run on, only their plans are looked after. A refresh
+// the hub leases to this computer meanwhile is done, or it would wait there.
+priv fn real_accounts_renew(mut host: RealAccounts, mut renewals: CodexRenewals, port: u64, now: u64, mut scratch: std.bytes.Bytes)
+    needs { Local, std.sys.Fs, std.sys.Clock } {
+    if !host.on { return }
+    signins_stop(mut host.signins)
+    imports_stop(mut host.imports)
+    plans_tick(mut host.plans, mut renewals, host.base, port, now, mut scratch)
+}
+
 priv fn real_accounts_stop(mut host: RealAccounts) needs { Local, std.sys.Fs } {
     if !host.on { return }
     host.on = false
