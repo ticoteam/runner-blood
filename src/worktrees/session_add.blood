@@ -64,6 +64,23 @@ priv fn undo_add(base: str, path: str, branch: str, target: str, owner: str, cre
     }
 }
 
+// Git keeps the new branch when the checkout itself fails, for example on a
+// full disk, and then refuses the same task for ever. Take back only a branch
+// this call made and nobody moved.
+priv fn branch_add(base: str, path: str, branch: str, target: str)
+    needs { std.sys.Process, std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let root = std.sys.Fs.resolve(".")?
+    let created = local_branch(base, branch)?.is_empty()
+    let _ = git(base, ["worktree", "add", "--quiet", "-b", branch.clone(), "$root/$path", target.clone()]) catch {
+        Refusal { detail } => {
+            if created && !entry_exists(path)? && local_branch(base, branch)? == target {
+                let _ = git(base, ["update-ref", "--no-deref", "-d", "refs/heads/$branch", target.clone()])?
+            }
+            fail Refusal { detail }
+        }
+    }
+}
+
 priv fn session_add(base: str, path: str, branch: str, main: str, marker: str, mut link: Link)
     needs { std.sys.Process, std.sys.Fs } fails { Refusal, std.sys.IoError } {
     let root = std.sys.Fs.resolve(".")?
