@@ -22,6 +22,7 @@ priv struct Host {
     path: str = ""
     home: str = ""
     display: bool = false
+    gvisor: bool = false
 }
 
 priv struct Launched {
@@ -44,6 +45,7 @@ priv fn host_now() -> Host needs { Sys, std.sys.Env, std.sys.Fs } {
         path: std.sys.Env.var("PATH") ?? "",
         home: std.sys.Env.var("HOME") ?? "",
         display: shown,
+        gvisor: std.text.eq_ignore_ascii_case((std.sys.Env.var("TICO_SANDBOX_RUNTIME") ?? "").trim(), "gvisor"),
     }
 }
 
@@ -196,8 +198,9 @@ priv fn settle_prefs(folder: str) -> bool needs { Sys, std.sys.Fs } {
 
 priv fn proxy_allowed(proxy: str) -> bool { proxy.is_empty() || (proxy.len() < 500 && visible(proxy)) }
 
-// Never here: a sandbox switched off, a fixed debugging port, or a flag that
-// hides from a site that the browser is automated.
+// Never here: a fixed debugging port, or a flag that hides from a site that
+// the browser is automated. The sandbox is off only where gVisor is the
+// isolation and Chrome's own cannot start.
 priv fn browser_args(program: str, folder: str, s: Settings, h: Host) -> Vec<str> {
     let args: Vec<str> = [
         program.clone(), "--user-data-dir=$folder", "--no-first-run", "--no-default-browser-check",
@@ -209,6 +212,7 @@ priv fn browser_args(program: str, folder: str, s: Settings, h: Host) -> Vec<str
         args.push("--remote-debugging-address=127.0.0.1")
     } else { args.push("--remote-debugging-pipe") }
     if s.headless || (!h.darwin && !h.display) { args.push("--headless=new") }
+    if h.gvisor { args.push("--no-sandbox") }
     if !h.darwin {
         args.push("--password-store=basic")
         args.push("--disable-dev-shm-usage")
@@ -459,6 +463,7 @@ test "launch flags keep the sandbox and never fix a port" {
     assert args[0] == "/b" && args.contains("--user-data-dir=/r/p") && args.contains("--remote-debugging-pipe")
     assert args.contains("--headless=new") && args.contains("--proxy-server=http://127.0.0.1:9")
     for a in args { assert a != "--no-sandbox" && !a.starts_with("--remote-debugging-port") && a != "--enable-automation" }
+    assert browser_args("/b", "/r/p", s, Host { gvisor: true }).contains("--no-sandbox")
     let port = browser_args("/b", "/r/p", Settings { port: true }, Host { darwin: true })
     assert port.contains("--remote-debugging-port=0") && !port.contains("--headless=new") && !port.contains("--remote-debugging-pipe")
     assert proxy_allowed("") && !proxy_allowed("http://a b") && !proxy_allowed(std.text.repeat("x", 500))

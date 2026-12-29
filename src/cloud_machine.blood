@@ -52,22 +52,21 @@ priv fn gateway_ask(mut t: Turn, now: u64) -> bool needs { Local, std.sys.Fs } {
         real_fail(mut t.real, NOT_ISOLATED, false)
         return true
     }
-    let path = "runner-gateway-credentials?attempt=${t.id}"
-    real_ask(mut t.real, path, "gateway", now)
+    if t.real.asked == 0 { t.real.asked = now }
+    t.real.stage = "gateway"
     true
 }
 
 priv fn gateway_answer(mut t: Turn, now: u64) -> bool needs { Local, std.sys.Fs } {
-    let state = real_run_step(mut t.real.run, now)
-    if state == "waiting" { return false }
-    let reply = if state == "done" { fetch_reply(real_run_text(t.real.run)) } else { Fetched {} }
-    t.real.run = RealRun {}
-    let body: std.json.Value = if fetch_ok(reply) { json(reply.body) } else { .Null }
+    // The hub gives this key to a computer and never to a turn, so the question
+    // goes out with the runner's own token. A real run's address is not the port.
+    let .Some(reply) = ask(0, "runner-gateway-credentials?attempt=${t.id}", "", "") else { return false }
+    let body: std.json.Value = if success(reply) { reply.body.clone() } else { .Null }
     if !body.is_object() {
-        if real_again(mut t.real, reply, "plan", now) { return false }
+        if real_again(mut t.real, Fetched { status: reply.status }, "plan", now) { return false }
         let why = if reply.status == 0 { "the hub did not answer" } else { "HTTP ${reply.status}" }
         real_fail(mut t.real, "runner-gateway-credentials: $why", false)
-        t.real.unread = fetch_ok(reply) || retryable(Reply { status: reply.status })
+        t.real.unread = retryable(reply)
         return true
     }
     t.real.asked = 0

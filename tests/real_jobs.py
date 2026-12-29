@@ -748,7 +748,7 @@ def tico_models_on_a_cloud_machine(company):
         subprocess.run(["sudo", "-n", "rm", str(MARK)], check=True)
         computer.start()
         count = len(gateway.calls)
-        eventually(lambda: '"trust"' not in hub.rows("SELECT readiness FROM runners WHERE id=?", computer.id)[0]["readiness"], 60,
+        eventually(lambda: '"trust"' not in hub.rows("SELECT readiness FROM runner_states WHERE runner_id=?", computer.id)[0]["readiness"], 60,
                    "the hub still takes it for a cloud machine")
         bot.say("acme-pi never")
         time.sleep(15)

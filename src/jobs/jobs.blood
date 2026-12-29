@@ -145,9 +145,9 @@ priv fn job_key(op: str, id: str, stamp: str) -> str {
 
 priv fn job_dir(path: str) -> bool needs { std.sys.Fs } {
     let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return false }
-    if !exists {
-        std.sys.Fs.create_dir_mode(path, 448) catch { std.sys.IoError { .. } => return false }
-    }
+    // The runner and the process that keeps a job may both make it at once, so
+    // the look below decides and not who came first.
+    if !exists { let _ = try std.sys.Fs.create_dir_mode(path, 448) }
     let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
     info.kind == .Dir
 }
