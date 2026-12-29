@@ -194,7 +194,8 @@ static void timer_cancel(struct transfer *);
  * it starts and unused ones are closed. The timer thread also prepares and
  * starts transfers, hence the lock. Take it after timer_lock, never before.
  * Thirty turns can all have a first text at once, and a new connection costs
- * each of them a round trip or more, so there is a lane for each. */
+ * each of them a round trip or more, so there is a lane for each. An idle
+ * lane costs three descriptors, so their number follows the last busy moment. */
 enum { IDLE_LANES = 32, LANE_KEEP_US = 90000000, LANE_SPARE_US = 15000000 };
 static pthread_mutex_t lane_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct { CURLM *multi; uint64_t at; } idle[IDLE_LANES];
