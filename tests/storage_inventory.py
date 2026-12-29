@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 
-PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
+PIN = "975f3542995bfadd5a729e461fe0a5568e2b037e"
 STEPS = {
     "initial_history": "tests/initial_history.py",
     "task_pushes": "tests/task_pushes.py",

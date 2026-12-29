@@ -11,7 +11,7 @@ import time
 from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 
-REV = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
+REV = "975f3542995bfadd5a729e461fe0a5568e2b037e"
 BLOBS = {
     "CodexReleaseHost.broken.cfg": "f49a1edfb8ca54bdebff3711e9d18c4a1949df71",
     "CodexReleaseHost.cfg": "a00e365d21bd8cae16471b97cec14bcdae8919ea",

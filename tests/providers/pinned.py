@@ -14,7 +14,7 @@ from collections import deque
 from threading import Timer
 
 
-REVISION = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
+REVISION = "975f3542995bfadd5a729e461fe0a5568e2b037e"
 SCENARIOS = {
     "claude": ("auth-expired", "compaction", "fallback-replay", "interrupt-mid-tool",
                "steer-during-background", "steer-mid-turn", "subagent", "turn"),

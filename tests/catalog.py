@@ -6,7 +6,7 @@ import sys
 import tempfile
 
 binary = pathlib.Path(sys.argv[1]).resolve(strict=True)
-PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
+PIN = "975f3542995bfadd5a729e461fe0a5568e2b037e"
 
 
 def run(action, **fields):

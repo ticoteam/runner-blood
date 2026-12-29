@@ -124,11 +124,13 @@ priv fn plans_outcome(kind: str, job: std.json.Value, folder: str, status: std.j
 // workspace it came from.
 priv fn plans_recover(mut p: RealPlans) needs { std.sys.Fs } {
     let plans = std.sys.Fs.list(p.root) catch { _ => return }
-    for plan in plans {
+    for entry in plans {
+        let plan = entry.name.clone()
         if !plan_name(plan) { continue }
         let base = "${p.root}/$plan"
         let entries = std.sys.Fs.list(base) catch { _ => continue }
-        for name in entries {
+        for item in entries {
+            let name = item.name.clone()
             let path = "$base/$name"
             if name.starts_with("pending-") && name.ends_with(".json") {
                 let receipt = "$plan/$name"
@@ -256,7 +258,7 @@ priv fn usage_observation(reply: Fetched, seconds: u64) -> std.json.Value {
     command_row(row, "retry_after", .Str(if reply.retry_s > 0 { "${reply.retry_s}" } else { "" }))
 }
 
-priv fn plans_running(mut p: RealPlans, now: u64) needs { Local, std.sys.Fs } {
+priv fn plans_running(mut p: RealPlans, now: u64) needs { Local, std.sys.Fs, std.sys.Clock } {
     let seconds = (std.time.wall_ns() / 1_000_000_000).to_u64()
     if p.kind == "codex_refresh" || p.kind == "codex_usage" {
         let state = talk_step(mut p.talk, now)
@@ -315,7 +317,7 @@ priv fn plans_answer(mut p: RealPlans, port: u64, now: u64, mut scratch: std.byt
     p.next = now
 }
 
-priv fn plans_tick(mut p: RealPlans, base: RealTurn, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Fs } {
+priv fn plans_tick(mut p: RealPlans, base: RealTurn, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Fs, std.sys.Clock } {
     if !p.kind.is_empty() { plans_running(mut p, now) }
     // A job starts only when nothing is owed, so one kind of answer waits here.
     if !p.owed.is_empty() || !p.report.is_empty() {

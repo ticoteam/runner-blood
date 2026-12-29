@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from integration import fixture, KIND, RUNNER, run
 from wire_parts.schema import Mismatch, decode, require, validate
 
-PIN = "c4cf6bd11319fd042c6d2156ad8bdc991ba35327"
+PIN = "975f3542995bfadd5a729e461fe0a5568e2b037e"
 ROOT = PIN + ":contracts/runner/"
 CORE = {"heartbeat", "claim", "start_place", "started", "events", "renew", "complete", "runner_events"}
 
