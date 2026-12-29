@@ -82,6 +82,7 @@ The run loop never waits for Git. It starts `tico-runner folder` for each step a
 * `runners/desired` is never read, so a result leaves out every optional field: its failure kind, limit reset, session and timings.
 * A bot's folder is fetched before every turn. The Rust runner skips that when it did so a few minutes ago.
 * A bot has at most 30 task worktrees. After that a new task works in the bot's folder until a finished task's worktree is removed. The Rust runner removes idle ones to make room.
+* Tico's own section in a bot's `AGENTS.md` is neither written nor renewed. The working rules go in the prompt instead, and a section that the Rust runner left stays as it was. An older `AGENT.md` or `state.md` is not moved over.
 * `worktree add`, `attach` and `setup`, which `tico task worktree` calls, do not check for free disk space, refresh a mirror through the credential socket, or take over the worktrees of a retired computer. The Rust runner does.
 * The hub's requests to remove, restore or back up a task's worktree are not carried out, and nothing is reported about them. The worktree stays on the computer.
 * No profile, screen or maintenance command works outside the fixture.
