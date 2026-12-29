@@ -53,7 +53,8 @@ def credential(path):
 def hub_tools():
     """Tico's own tools, started as a provider starts them and spoken to in MCP."""
     lease = os.environ["HUB_TOKEN"]
-    process = subprocess.Popen([(place() / "program").read_text(), "fixture-tools", lease],
+    settings = json.loads((Path(os.environ["PI_CODING_AGENT_DIR"]) / "mcp.json").read_text())
+    process = subprocess.Popen([settings["mcpServers"]["tico"]["command"], "fixture-tools", lease],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
     def rpc(number, method, params):
@@ -144,10 +145,15 @@ if NAME in ("pi", "gh"):
 
 from collections import defaultdict  # noqa: E402
 from contextlib import contextmanager  # noqa: E402
+import gzip  # noqa: E402
+import hashlib  # noqa: E402
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
 import http.client  # noqa: E402
+import platform  # noqa: E402
+import resource  # noqa: E402
 import shutil  # noqa: E402
 import signal  # noqa: E402
+import socket  # noqa: E402
 import ssl  # noqa: E402
 import tempfile  # noqa: E402
 import threading  # noqa: E402
@@ -379,7 +385,32 @@ def check_live_commands(root, models):
         assert MODEL_KEY.encode() not in relay.finish()
     finally:
         relay.kill()
+    check_full_relay(folder, models, real)
     models.seen.clear()
+
+
+def check_full_relay(folder, models, real):
+    """A relay without a free descriptor waits for one without using the processor."""
+    limited = ["-c", 'ulimit -n 40; exec "$0" live "$1"', str(RUNNER)]
+    spent = resource.getrusage(resource.RUSAGE_CHILDREN)
+    relay = Live("/bin/sh", "relay", folder, **{**real, "command": limited})
+    held = []
+    try:
+        lent = "fixture-crowded-token"
+        base = relay.good("gateway", upstream=f"http://127.0.0.1:{models.server_port}/v1", attempt="crowd", token=lent,
+                          key=MODEL_KEY, bot="demo", ttl_ms=60000, local=True)["base"]
+        for _ in range(60):
+            held.append(socket.create_connection(("127.0.0.1", int(base.split(":")[2].split("/")[0])), timeout=10))
+        time.sleep(5)
+        for link in held:
+            link.close()
+        assert eventually(lambda: gateway(base, lent) == 200), "the relay did not recover"
+        relay.finish()
+    finally:
+        relay.kill()
+    now = resource.getrusage(resource.RUSAGE_CHILDREN)
+    used = now.ru_utime + now.ru_stime - spent.ru_utime - spent.ru_stime
+    assert used < 2, f"a relay without descriptors used {used:.1f} seconds of processor time in 5"
 
 
 def gateway(base, token):
@@ -483,13 +514,53 @@ def check_turn(root, hub, models, state, wait):
     return lent
 
 
+class Release(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        data = self.server.files[self.path]
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def update(root, config, installed):
+    """Replace the installed binary with a release of the same version."""
+    version = subprocess.run([RUNNER, "--version"], cwd=root, env=environment(root), capture_output=True, text=True,
+                             check=True, timeout=20).stdout.split()[1]
+    system = "macos" if sys.platform == "darwin" else "linux"
+    asset = f"tico-runner-{system}-{'arm64' if platform.machine() in ('arm64', 'aarch64') else 'x86_64'}.gz"
+    packed = gzip.compress(RUNNER.read_bytes(), 1)
+    before = installed.stat().st_ino
+    source = Quiet(Release)
+    source.files = {f"/download/v{version}/{asset}": packed, f"/download/v{version}/tico-runner-SHA256SUMS":
+                    f"{hashlib.sha256(packed).hexdigest()}  {asset}\n".encode()}
+    with serving(source):
+        done = subprocess.run([installed, "--config", config, "update", "--target", version, "--apply", "--releases",
+                               f"http://127.0.0.1:{source.server_port}"], cwd=root, env=environment(root),
+                              capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0 and json.loads(done.stdout)["applied"] is True, done.stderr
+    assert installed.stat().st_ino != before
+
+
+# Some service managers and shells start their programs with this signal ignored.
+IGNORING = ("import os, signal, sys; signal.signal(signal.SIGCHLD, signal.SIG_IGN); "
+            "os.execv(sys.argv[1], sys.argv[1:])")
+
+
 def check_run(root, hub, models, config, trusted):
     state = config.parent / "state-live-1"
     output = root / "run.log"
     env = environment(root, TICO_CA_BUNDLE=str(trusted), TICO_BROWSER_PATH=str(BROWSER))
+    installed = root / "app/tico-runner"
+    installed.parent.mkdir()
+    shutil.copy(RUNNER, installed)
     stray = []
     with output.open("w") as log:
-        process = subprocess.Popen([RUNNER, "--config", config, "run"], cwd=root, env=env, stdout=log, stderr=log)
+        process = subprocess.Popen([sys.executable, "-c", IGNORING, installed, "--config", config, "run"],
+                                   cwd=root, env=env, stdout=log, stderr=log)
 
     def wait(check, seconds, what):
         end = time.monotonic() + seconds
@@ -503,6 +574,9 @@ def check_run(root, hub, models, config, trusted):
         wait(lambda: (state / "disk-space.json").exists(), 40, "the disk probe")
         space = json.loads((state / "disk-space.json").read_text())
         assert 0 < space["free"] <= space["total"] and space["level"] != "unknown" and space["cleaning"] is True
+        # Nobody restarts this runner after the update, so it goes on without
+        # the file it was started from. All that follows still has to work.
+        update(root, config, installed)
         check_browsing(hub, state, wait)
 
         hub.grant = dict(credentials=[
@@ -552,7 +626,6 @@ def main():
         for name in ("pi", "gh"):
             shutil.copy(__file__, root / "bin" / name)
             (root / "bin" / name).chmod(0o700)
-        (root / "program").write_text(str(RUNNER))
         context, trusted = authority(root)
         models = Quiet(Models)
         models.seen = []
@@ -562,7 +635,7 @@ def main():
             check_live_commands(root, models)
             print("PASS live browser and live relay from the runner binary", flush=True)
             check_run(root, hub, models, config, trusted)
-            print("PASS one real turn with Git, gh, model, tools, browser, disk and shutdown", flush=True)
+            print("PASS one real turn after an update with Git, gh, model, tools, browser, disk and shutdown", flush=True)
 
 
 main()
