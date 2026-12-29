@@ -28,6 +28,7 @@ priv struct Checkup {
     grants_due: u64 = 0
     grants_asked: bool = false
     call: Flight = Flight {}
+    facts: RepositoryFacts = RepositoryFacts {}
 }
 
 priv const CHECK_EVERY: u64 = 300000
@@ -53,6 +54,7 @@ priv fn checkup_settled(c: Checkup, now: u64) -> bool {
 priv fn checkup_stop(mut c: Checkup) needs { Local } {
     for i in 0..c.runs.len() { real_run_stop(mut c.runs[i].run) }
     c.runs = []
+    facts_stop(mut c.facts)
     abandon(mut c.call)
 }
 
@@ -201,7 +203,12 @@ priv fn checkup_assignments(c: Checkup, config: std.json.Value, assignments: std
         let cfg = field(entry, "config")
         let id = runner.catalog.resolve(cfg)
         let item = command_row(entry, "probe", json(c.found.lookup(id) ?? CHECK_UNKNOWN))
-        let present = c.base.projects.starts_with("/") && identifier(bot) && bot_present(bot_folder(c.base.projects, bot, cfg))
+        let present = false
+        if c.base.projects.starts_with("/") && identifier(bot) {
+            let folder = bot_folder(c.base.projects, bot, cfg)
+            present = bot_present(folder)
+            if present { item = fact_row(c.facts, folder, item) }
+        }
         item = command_row(item, "repository_present", .Bool(present))
         if id == "pi" {
             if c.grants.is_object() {

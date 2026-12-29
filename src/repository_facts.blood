@@ -1,0 +1,163 @@
+namespace runner
+
+// What a heartbeat says about the history in each bot's folder: the commit it
+// is at, and whether its branch is known to a remote. The hub refuses to move
+// a bot whose history exists only here. Git answers in processes of its own,
+// and only where something about the folder changed since the last answer.
+priv struct RepositoryFact {
+    mark: str = ""
+    asked: u64 = 0
+    // False until Git answered once. The report then leaves both out.
+    told: bool = false
+    revision: str = ""
+    published: bool = false
+}
+
+priv struct RepositoryAsk {
+    folder: str
+    mark: str = ""
+    run: RealRun = RealRun {}
+}
+
+priv struct RepositoryFacts {
+    known: Map<str, RepositoryFact> = []
+    queue: Vec<RepositoryAsk> = []
+    runs: Vec<RepositoryAsk> = []
+    // A report waits this long for the answers and then goes with the old ones.
+    until: u64 = 0
+}
+
+priv const FACTS_AT_ONCE: u64 = 8
+priv const FACTS_WAIT: u64 = 10000
+priv const FACTS_AGAIN: u64 = 600000
+priv const FACTS_ALWAYS: str = "always"
+
+// Every commit, switch of branch, push and fetch changes one of these files.
+priv fn repository_mark(folder: str) -> str needs { std.sys.Fs } {
+    let git = std.sys.Fs.lstat("$folder/.git") catch { std.sys.IoError { .. } => return "" }
+    if !(git.kind is .Dir) { return FACTS_ALWAYS }
+    let mark = ""
+    for name in ["HEAD", "logs/HEAD", "config", "packed-refs", "refs/heads", "refs/remotes/origin"] {
+        if (try std.sys.Fs.lstat("$folder/.git/$name")) is .Ok(found) { mark.push("${found.modified.ns}:${found.len}") }
+        mark.push(";")
+    }
+    mark
+}
+
+// Look again at every bot's folder, or only at one bot's.
+priv fn facts_look(mut f: RepositoryFacts, projects: str, assignments: std.json.Value, only: str, now: u64) needs { std.sys.Fs } {
+    if !projects.starts_with("/") { return }
+    for entry in harness_entries(assignments) {
+        let bot = string(entry, "bot")
+        if !identifier(bot) || (!only.is_empty() && bot != only) { continue }
+        let folder = bot_folder(projects, bot, field(entry, "config"))
+        let mark = if bot_present(folder) { repository_mark(folder) } else { "" }
+        if mark.is_empty() {
+            let _ = f.known.remove(folder)
+            continue
+        }
+        let last = f.known.lookup(folder) ?? RepositoryFact {}
+        if last.told && last.mark == mark && mark != FACTS_ALWAYS && now < last.asked + FACTS_AGAIN { continue }
+        let asked = false
+        for ask in f.queue { if ask.folder == folder { asked = true } }
+        for ask in f.runs { if ask.folder == folder && ask.mark == mark { asked = true } }
+        if !asked { f.queue.push(RepositoryAsk { folder, mark }) }
+    }
+    if !f.queue.is_empty() { f.until = now + FACTS_WAIT }
+}
+
+priv fn facts_settled(f: RepositoryFacts, now: u64) -> bool { (f.queue.is_empty() && f.runs.is_empty()) || now >= f.until }
+
+priv fn facts_stop(mut f: RepositoryFacts) needs { Local } {
+    for i in 0..f.runs.len() { real_run_stop(mut f.runs[i].run) }
+    f.runs = []
+    f.queue = []
+}
+
+// True when a repository became published or stopped being so. The hub should
+// hear that before its next ordinary report.
+priv fn facts_step(mut f: RepositoryFacts, now: u64) -> bool needs { Local } {
+    let changed = false
+    let i: u64 = 0
+    while i < f.runs.len() {
+        let state = real_run_step(mut f.runs[i].run, now)
+        if state == "waiting" { i += 1; continue }
+        let old = f.known.lookup(f.runs[i].folder) ?? RepositoryFact {}
+        let fact = fact_read(state, f.runs[i].run.code, real_run_text(f.runs[i].run))
+        fact.mark = f.runs[i].mark.clone()
+        fact.asked = now
+        // A Git that gave no answer says nothing about the repository.
+        if fact.told {
+            if fact.published != old.published || !old.told { changed = true }
+            f.known.insert(f.runs[i].folder.clone(), fact)
+        }
+        let _ = f.runs.try_remove(i)
+    }
+    while !f.queue.is_empty() && f.runs.len() < FACTS_AT_ONCE {
+        let .Some(ask) = f.queue.try_remove(0) else { break }
+        let vars = real_inherited()
+        vars.insert("GIT_OPTIONAL_LOCKS", "0")
+        vars.insert("LC_ALL", "C")
+        // The commit comes first with or without an upstream, and only an
+        // upstream makes the command succeed.
+        let args: Vec<str> = ["-c", "core.fsmonitor=false", "rev-parse", "HEAD", "--abbrev-ref", "@{u}"]
+        if real_run_open(mut ask.run, "/usr/bin/git", args, ask.folder, vars, "", now + FACTS_WAIT) { f.runs.push(move ask) }
+    }
+    changed
+}
+
+priv fn fact_read(state: str, code: i64, text: str) -> RepositoryFact {
+    if state != "done" || code < 0 { return RepositoryFact {} }
+    let first = text.split("\n")[0].trim().clone()
+    let bytes: [u8] = first
+    let plain = first.len() == 40 || first.len() == 64
+    for c in bytes { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { plain = false } }
+    RepositoryFact { told: true, revision: if plain { first.clone() } else { "" }, published: code == 0 }
+}
+
+priv fn fact_row(f: RepositoryFacts, folder: str, row: std.json.Value) -> std.json.Value {
+    let .Some(fact) = f.known.lookup(folder) else { return row.clone() }
+    if !fact.told { return row.clone() }
+    command_row(command_row(row, "repository_revision", .Str(fact.revision.clone())), "published", .Bool(fact.published))
+}
+
+test "Git's answer tells the commit and whether a remote knows the branch" {
+    let commit = "0123456789abcdef0123456789abcdef01234567"
+    let up = fact_read("done", 0, "$commit\norigin/main\n")
+    assert up.told && up.published && up.revision == commit
+    let alone = fact_read("done", 128, "$commit\n")
+    assert alone.told && !alone.published && alone.revision == commit
+    let empty = fact_read("done", 128, "HEAD\n")
+    assert empty.told && !empty.published && empty.revision.is_empty()
+    assert !fact_read("timeout", -1, commit).told && !fact_read("failed", -1, "").told
+}
+
+test "only a changed folder is asked again and an unanswered one is left out" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = "${dir.path()}/bot-one"
+        std.sys.Fs.make_dir_all("$folder/.git/refs/heads")?
+        let list = json(r#"[{"bot":"one","config":{}},{"bot":"two","config":{}}]"#)
+        let f = RepositoryFacts {}
+        facts_look(mut f, dir.path(), list, "", 1000)
+        assert facts_settled(f, 1000)
+        std.sys.Fs.write_durable("$folder/AGENTS.md", "rules", .Stable)?
+        facts_look(mut f, dir.path(), list, "two", 1000)
+        assert f.queue.is_empty()
+        facts_look(mut f, dir.path(), list, "", 1000)
+        facts_look(mut f, dir.path(), list, "one", 1000)
+        assert f.queue.len() == 1 && !facts_settled(f, 1000) && facts_settled(f, 1000 + FACTS_WAIT)
+        let row = json("{}")
+        assert fact_row(f, folder, row).encode() == "{}"
+        let mark = f.queue[0].mark.clone()
+        f.queue = []
+        f.known.insert(folder.clone(), RepositoryFact { mark, asked: 1000, told: true })
+        assert fact_row(f, folder, row).encode() == r#"{"repository_revision":"","published":false}"#
+        facts_look(mut f, dir.path(), list, "", 2000)
+        assert f.queue.is_empty()
+        std.sys.Fs.write_durable("$folder/.git/HEAD", "ref: refs/heads/main\n", .Stable)?
+        facts_look(mut f, dir.path(), list, "", 3000)
+        assert f.queue.len() == 1
+    }
+}

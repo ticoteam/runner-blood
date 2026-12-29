@@ -654,6 +654,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             retire(mut pool)
             prune_at = at + 15000000
         }
+        // A round that still waits for these answers sends them itself.
+        if facts_step(mut checkup.facts, at / 1000) && (!round.busy || round.readied) { beat_at = 0 }
         // A real hub that stopped answering is asked again at once, so the
         // outage is known before anything else depends on it.
         if live && !round.busy && !hub_away(outage) && Local.hub_watch(0) == 1 { beat_at = std.num.min<u64>(beat_at, at) }
@@ -676,8 +678,15 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             }
             let listed: Option<Reply> = .None
             if !round.readied {
-                listed = if round.periodic { .Some(Reply { status: 200, body: negotiation.clock.snapshot.clone() }) }
-                    else { hub_ask(mut round.call, !live, port, "runners/assignments", "", "", mut scratch) }
+                if round.listed.is_none() {
+                    round.listed = if round.periodic { .Some(Reply { status: 200, body: negotiation.clock.snapshot.clone() }) }
+                        else { hub_ask(mut round.call, !live, port, "runners/assignments", "", "", mut scratch) }
+                    if live && round.listed is .Some(got) {
+                        if success(got) { facts_look(mut checkup.facts, checkup.base.projects, got.body, "", at / 1000) }
+                        let _ = facts_step(mut checkup.facts, at / 1000)
+                    }
+                }
+                if facts_settled(checkup.facts, at / 1000) { listed = std.mem.take(mut round.listed) }
             }
             let ended: Option<Reply> = .None
             if listed is .Some(assignments) {
@@ -879,6 +888,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     bridge.last_publication = active[i].history.state.clone()
                     let _ = try std.sys.Fs.write_durable("bridge.json", bridge_snapshot(bridge), .Stable)
                 }
+                // The turn may have made the bot's first commit or pushed it.
+                if live { facts_look(mut checkup.facts, checkup.base.projects, negotiation.clock.snapshot, active[i].bot, at / 1000) }
                 let _ = active.try_remove(i)
                 // Synchronous publication time does not count as idle time.
                 idle_since = now_us()

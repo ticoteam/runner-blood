@@ -447,6 +447,50 @@ def revoked_runner(company):
     print("  refused requests in ten seconds", hub.log.read_text(errors="replace").count(" 401") - calls)
 
 
+def move(hub, slug, target):
+    """Ask the hub to give this bot to another computer, as a person does in the app."""
+    generation = hub.rows("SELECT a.generation FROM assignments a JOIN bots b ON b.id=a.bot WHERE b.slug=?", slug)[0]["generation"]
+    return hub.call("POST", f"bots/{slug}/assignment", dict(runner_id=target.id, expected_generation=generation))
+
+
+def reported(hub, computer, bot_id):
+    """What the computer's latest heartbeat said about one bot."""
+    found = hub.rows("SELECT readiness FROM runner_states WHERE runner_id=?", computer.id)
+    return ((json.loads(found[0]["readiness"] or "{}") if found else {}).get("bots") or {}).get(bot_id) or {}
+
+
+@case
+def history_that_exists_only_here(company):
+    """The hub does not strand a bot whose history is on one computer and nowhere else."""
+    hub = company.hub
+    here, there = company.computer("here").enrol().start(), company.computer("there").enrol().start()
+    bot = here.bot("alone")
+    known = one_answer(hub, bot.do("local"), "local")["bot_id"]
+    folder = here.projects / "bot-alone"
+    head = lambda: subprocess.run(["git", "rev-parse", "HEAD"], cwd=folder, capture_output=True, text=True).stdout.strip()
+    row = eventually(lambda: (lambda row: row if "published" in row else None)(reported(hub, here, known)), 90,
+                     lambda: "no word on the repository " + json.dumps(reported(hub, here, known)))
+    print("  before", {key: row.get(key) for key in ("repository_present", "repository_revision", "published")})
+    assert row["repository_present"] is True and row["published"] is False and row["repository_revision"] == head(), row
+    try:
+        move(hub, "alone", there)
+        raise AssertionError("the hub moved a bot away from its only history")
+    except Refused as error:
+        assert error.status == 409 and "repository_unpublished" in str(error), error
+    # The bot commits and publishes in a turn of its own. Nobody tells the runner.
+    origin = company.root / "alone.git"
+    git("init", "-q", "--bare", "-b", "main", str(origin), cwd=company.root)
+    steps = ("echo more >> AGENTS.md && git -c user.name=Ana -c user.email=ana@acme.example commit -qam More && "
+             f"git remote add origin {origin} && git push -q -u origin main")
+    one_answer(hub, bot.do("publish", sh=steps), "publish", "done publish sh=0")
+    began = time.monotonic()
+    row = eventually(lambda: (lambda row: row if row.get("published") else None)(reported(hub, here, known)), 120,
+                     lambda: "still not published " + json.dumps(reported(hub, here, known)))
+    print("  published after %.1f s" % (time.monotonic() - began))
+    assert row["repository_revision"] == head(), row
+    move(hub, "alone", there)
+
+
 @case
 def two_runners_for_one_bot(company):
     """The bot moves between two running computers. Every message is taken once."""
@@ -457,17 +501,13 @@ def two_runners_for_one_bot(company):
     shutil.copytree(left.projects / "bot-moves", right.projects / "bot-moves")
     right.start()
     known = one_answer(hub, bot.do("first"), "first")["bot_id"]
-    def move(target):
-        generation = hub.rows("SELECT generation FROM assignments WHERE bot=?", known)[0]["generation"]
-        hub.call("POST", "bots/moves/assignment", dict(runner_id=target.id, expected_generation=generation))
-
     for number in range(4):
         name = f"move{number}"
         message = bot.do(name, stream=5)
         target = right if number % 2 == 0 else left
         busy = False
         try:
-            move(target)
+            move(hub, "moves", target)
         except Refused as error:
             # The computer that the bot is on was quicker. The hub never moves a bot away from its running turn.
             assert error.status == 409 and '"busy"' in str(error), error
@@ -480,9 +520,9 @@ def two_runners_for_one_bot(company):
         assert len(good) == 1 and len(replies(hub, message, name)) == 1, runs
         if busy:
             assert good[0]["runner_id"] != target.id, runs
-            move(target)
+            move(hub, "moves", target)
     # The bot is on the left now. Moved while nothing runs, its next turn is on the right and nowhere else.
-    move(right)
+    move(hub, "moves", right)
     assert one_answer(hub, bot.do("settled"), "settled")["runner_id"] == right.id
     assert {run["runner_id"] for run in hub.rows("SELECT runner_id FROM attempts WHERE bot_id=?", known)} == {
         left.id, right.id}
