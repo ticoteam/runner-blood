@@ -1,10 +1,12 @@
 namespace runner
 
-// One browser connection inherited by one disposable process. Only a grant
+// One connection inherited by one disposable process, which has a single one
+// for a browser and may have several for a model. Only a grant
 // for fixture.invalid on the same numeric loopback hub can move any bytes.
 priv struct BrowserEndpoint {
     model: ModelPipe = ModelPipe {}
     enabled: bool = false
+    lane: u64 = 0
     generation: u64 = 0
     name: str = ""
     port: u64 = 0
@@ -68,7 +70,7 @@ priv fn browser_head(mut ep: BrowserEndpoint, text: str) -> u64 {
 priv fn child_request(mut ep: BrowserEndpoint, mut world: runner.services.World, child: std.ffi.MutPtr<u8>) -> u64 needs { Local } {
     let cap: u64 = if ep.model.total > 0 { 65536 } else { 4096 }
     let buf = std.bytes.Bytes.zeroed(cap)
-    let got = Local.browser_read(child, mut buf.slice_mut(0, cap))
+    let got = Local.browser_read(child, ep.lane, mut buf.slice_mut(0, cap))
     if got < 0 {
         // A close between requests is a normal end, not a bad request.
         ep.model.closed = ep.model.total == 0 && ep.incoming.len() == 0
@@ -181,7 +183,7 @@ priv fn endpoint_tick(mut ch: Channel, child: std.ffi.MutPtr<u8>, now: u64) -> b
         return mask_bytes(mut ch, 130, pending.view_of())
     }
     if ch.endpoint.port == 443 {
-        let amount = Local.browser_read(child, mut buf.slice_mut(0, 8192))
+        let amount = Local.browser_read(child, ch.endpoint.lane, mut buf.slice_mut(0, 8192))
         if amount < 0 { return false }
         if amount > 0 {
             ch.endpoint.deadline = now + 25000
@@ -193,7 +195,7 @@ priv fn endpoint_tick(mut ch: Channel, child: std.ffi.MutPtr<u8>, now: u64) -> b
 
 priv fn finish_endpoint(mut ch: Channel, child: std.ffi.MutPtr<u8>) needs { Local } {
     abandon(mut ch.transfer)
-    Local.browser_done(child)
+    Local.browser_done(child, ch.endpoint.lane)
     ch.stage = "finished"
 }
 
@@ -206,7 +208,7 @@ priv fn drive_endpoint(mut ch: Channel, mut bridge: Bridge, port: u64, bot: str,
     let idle = model && ch.stage == "head" && ch.endpoint.model.total == 0 && ch.endpoint.incoming.len() == 0
     if idle || ch.endpoint.deadline == 0 { ch.endpoint.deadline = now + (if model { 25000u64 } else { 10000u64 }) }
     if ch.endpoint.sent < ch.endpoint.reply.len() {
-        let n = Local.browser_write(child, ch.endpoint.reply.view_of()[ch.endpoint.sent..ch.endpoint.reply.len()])
+        let n = Local.browser_write(child, ch.endpoint.lane, ch.endpoint.reply.view_of()[ch.endpoint.sent..ch.endpoint.reply.len()])
         if n < 0 { ch.endpoint.model.dropped = true }
         if n < 0 || now >= ch.endpoint.deadline { finish_endpoint(mut ch, child); return }
         ch.endpoint.sent += n.to_u64()
@@ -223,7 +225,7 @@ priv fn drive_endpoint(mut ch: Channel, mut bridge: Bridge, port: u64, bot: str,
         // Any byte or EOF before the reply ends cancels this exchange.
         // A cancelled request leaves the previous transport result alone.
         let probe = std.bytes.Bytes.zeroed(1)
-        if Local.browser_read(child, mut probe.slice_mut(0, 1)) != 0 {
+        if Local.browser_read(child, ch.endpoint.lane, mut probe.slice_mut(0, 1)) != 0 {
             ch.endpoint.model.dropped = true
             finish_endpoint(mut ch, child)
             return

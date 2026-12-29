@@ -13,9 +13,14 @@ priv struct ParkedChild {
     attempt: str = ""
     thread: str = ""
     checkout: str = ""
+    mark: str = ""
 }
 
 priv struct Pool {
+    tools: TurnTools = TurnTools {}
+    relay: RelayDesk = RelayDesk {}
+    // Marks whose processes have not been swept yet.
+    marks: Vec<str> = []
     reap_probe: str = ""
     reaping: Vec<Reaping> = []
     defer_acp: bool = false
@@ -132,6 +137,7 @@ priv fn close_pool(mut pool: Pool) needs { Local, std.sys.Fs, std.sys.Clock } {
     for wake in mut pool.wakes { abandon(mut wake.watch.flight) }
     pool.wakes.clear()
     pool.children.clear()
+    relay_drop(mut pool.relay)
 }
 
 priv fn settle_detached(db: runner.storage.Db, mut pool: Pool, attempt: str, accepted: bool)
@@ -257,11 +263,15 @@ priv fn parked_tick(db: runner.storage.Db, mut pool: Pool, mut scratch: std.byte
 
 priv fn borrow_child(db: runner.storage.Db, mut pool: Pool, mut t: Turn, argv: str, at_ms: u64)
     needs { Local, std.sys.Fs, runner.storage.SQLite } fails { runner.storage.Error } {
+    if t.real.active {
+        lend_tools(pool.tools, mut t)
+        relay_apply(mut t)
+    }
     t.provider.mcp = if t.real.active { turn_servers(t).servers.clone() } else { launch_mcp(t.attempt, t.provider.harness) }
     display_settings(mut t)
     if page_request(t.attempt) {
         if !open_page(mut t, at_ms) || !configure_window(mut t) { return }
-        let settings = launch_settings(t)
+        let settings = mark_child(mut pool, mut t, launch_settings(t))
         let folder = t.page.path.clone()
         provider_spawn(mut t, argv, folder, settings)
         return
@@ -283,6 +293,8 @@ priv fn borrow_child(db: runner.storage.Db, mut pool: Pool, mut t: Turn, argv: s
     let team = !t.real.active && !pool.team_origin.is_empty() && !hub_tools_off(t.attempt) &&
         t.provider.harness == "antigravity" && turn_checkout(t.attempt).is_empty()
     if team { parts.push("team_tool") }
+    // A kept child would still hold the token of a lease that has ended.
+    if t.loan.stage == "open" { parts.push("relay:${t.id}") }
     let fingerprint = std.json.encode(parts)
     let host = runner.lifecycle.acquire(mut pool.keeper, t.provider.thread_id, t.id, fingerprint, at_ms, true)
     retire(mut pool)
@@ -307,6 +319,8 @@ priv fn borrow_child(db: runner.storage.Db, mut pool: Pool, mut t: Turn, argv: s
                         (!acp && Local.read(saved.child, mut probe.slice_mut(0, 1)) == 0)) &&
                     ((!t.admitted && saved.session.harness == "codex") || Local.lease(saved.child, lease_marker(t)) == 0) {
                     t.child = .Some(saved.child)
+                    t.mark = saved.mark.clone()
+                    if !t.mark.is_empty() { t.real.vars.insert("TICO_TURN_MARK", t.mark.clone()) }
                     let requested = t.provider.effort.clone()
                     let wanted = t.provider.skills.clone()
                     t.provider = saved.session.clone()
@@ -333,7 +347,8 @@ priv fn borrow_child(db: runner.storage.Db, mut pool: Pool, mut t: Turn, argv: s
     t.host = .Some(host)
     if t.child is .None {
         let folder = turn_checkout(t.attempt)
-        provider_spawn(mut t, argv, folder, settings)
+        let marked = mark_child(mut pool, mut t, settings)
+        provider_spawn(mut t, argv, folder, marked)
         if team {
             if t.child is .Some(child) { t.provider.mcp = team_server(t.bot, pool.team_origin, Local.tool_fd(child)) }
         }
@@ -344,7 +359,8 @@ priv fn borrow_child(db: runner.storage.Db, mut pool: Pool, mut t: Turn, argv: s
 // before settlement, so a child that cannot be kept is stopped without a wait.
 priv fn kept_host(pool: Pool, t: Turn) -> bool needs { Local } {
     // Files lent to one attempt are removed after it, so nothing may use them.
-    if t.stopping || t.host.is_none() || !t.voice.call.is_empty() || t.real.private_files { return false }
+    // The same goes for the gateway relay, whose lease ends with the turn.
+    if t.stopping || t.host.is_none() || !t.voice.call.is_empty() || t.real.private_files || t.loan.stage == "open" { return false }
     let settled = t.outcome == "interrupted" && t.lease.stopped && t.lease.reason == "Stopped" &&
         !t.drain_capped && ((t.provider.harness == "pi" && t.provider.state.pi_delivery.stopped_cleanly) ||
             runner.providers.acp_cancel_confirmed(t.provider) || runner.providers.codex_cancel_confirmed(t.provider))
@@ -378,6 +394,7 @@ priv fn park_child(mut pool: Pool, mut t: Turn, at_ms: u64) needs { Local } {
         pool.children.push(ParkedChild {
             plan_home: t.plan_home.clone(), handle: host.id, child: c, session: move retained, late,
             attempt: t.id.clone(), thread: host.thread.clone(), checkout: turn_checkout(t.attempt),
+            mark: t.mark.clone(),
         })
         t.child = .None
     } else { close_child(mut t) }

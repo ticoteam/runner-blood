@@ -1,0 +1,387 @@
+// The real browser of a real registration. Each profile gets a child running
+// `tico-runner live browser`, so a slow page holds up nobody else and a crash
+// ends one profile. The hub's commands become that program's lines, one at a
+// time, and its answers become the hub's reports.
+namespace runner
+
+priv const BRIDGE_SEATS: u64 = 8
+priv const BRIDGE_IDLE: u64 = 900000
+priv const BRIDGE_LINE: u64 = 8388608
+
+// A command in hand. Typed text and login values live in `steps` until sent.
+priv struct BridgeWork {
+    id: str
+    profile: str
+    verb: str = ""
+    deadline: u64 = 0
+    steps: Vec<str> = []
+    // The last step only asks what the page shows now, so its failure does not
+    // undo the work before it.
+    looks: bool = false
+    waiting: bool = false
+    // The step in hand starts the browser. Without one the child is no use.
+    launching: bool = false
+    shown: std.json.Value = .Null
+    report: str = ""
+    transfer: Flight = Flight {}
+    tries: u64 = 0
+    retry_at: u64 = 0
+}
+
+priv struct BridgeSeat {
+    profile: str
+    child: std.ffi.MutPtr<u8>
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    used: u64
+}
+
+// A child whose stdin is closed. It ends its browser politely, then itself.
+priv struct BridgeLeaver {
+    child: std.ffi.MutPtr<u8>
+    until: u64
+}
+
+priv struct BrowserBridge {
+    on: bool = false
+    program: str = ""
+    root: str = ""
+    window: bool = false
+    probe: RealRun = RealRun {}
+    probing: bool = false
+    version: str = ""
+    queue: Vec<BridgeWork> = []
+    seats: Vec<BridgeSeat> = []
+    leaving: Vec<BridgeLeaver> = []
+}
+
+// A registration that takes no work has no bot to browse for.
+priv fn open_browser_bridge(mut h: BrowserHost, config: std.json.Value) needs { Local, std.sys.Fs } {
+    if !flag(config, "claim_work") || field(config, "browser") == .Bool(false) { return }
+    let state = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => return }
+    let program = own_program()
+    if program.is_empty() { return }
+    h.live = BrowserBridge { on: true, program: program.clone(), root: "$state/browsers", window: flag(config, "browser_window") }
+    h.enabled = true
+    h.browser = true
+    let until = Local.elapsed_us() / 1000 + 30000
+    h.live.probing = real_run_open(mut h.live.probe, program, ["live", "browser"], "/", bridge_vars(),
+        r#"{"id":1,"op":"probe"}"#, until)
+}
+
+priv fn bridge_vars() -> Map<str, str> needs { Local } {
+    let vars = real_inherited()
+    for name in ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "TICO_BROWSER_PATH"] {
+        let value = host_env(name)
+        if !value.is_empty() { vars.insert(name.clone(), value) }
+    }
+    vars
+}
+
+priv fn live_step(op: str, profile: str) -> std.json.Value {
+    let row = std.json.object()
+    row.push("id", .Str("step"))
+    row.push("op", .Str(op.clone()))
+    row.push("profile", .Str(profile.clone()))
+    row.finish()
+}
+
+priv fn with_words(row: std.json.Value, key: str, value: str) -> std.json.Value { command_row(row, key, .Str(value.clone())) }
+
+// One hub command in the live program's words. A refusal is already a report.
+priv fn bridge_work(row: std.json.Value, now: u64) -> BridgeWork {
+    let args = field(row, "args")
+    let task = BridgeWork { id: string(row, "id"), profile: string(row, "profile"), verb: string(row, "verb"),
+        deadline: browser_deadline(row, now) }
+    if !runner.services.browser_profile(task.profile) {
+        task.report = browser_error("bad_request", "Invalid browser profile.")
+        return task
+    }
+    let number_in = outline_ref(string(args, "ref"))
+    let element = if number_in == 0 { "" } else { "e$number_in" }
+    if !string(args, "ref").is_empty() && element.is_empty() {
+        task.report = browser_error("stale_ref", "Read the page again.")
+        return task
+    }
+    let at = task.profile.clone()
+    match task.verb {
+        "open" => {
+            let url = string(args, "url").trim()
+            if url.is_empty() { task.steps.push(live_step("state", at).encode()) }
+            else {
+                let step = with_words(live_step("open", at), "url", url)
+                if flag(args, "keep") {
+                    step = command_row(command_row(step, "keep", .Bool(true)), "keep_sites", field(row, "sites").clone())
+                }
+                task.steps.push(step.encode())
+            }
+        },
+        "read" | "back" | "screenshot" | "close" => { task.steps.push(live_step(task.verb, at).encode()) },
+        "click" => {
+            if element.is_empty() { task.report = browser_error("stale_ref", "Read the page again.") }
+            task.steps.push(with_words(live_step("click", at), "element", element).encode())
+        },
+        "type" | "input_type" => {
+            let step = with_words(live_step("type", at), "text", string(args, "text"))
+            if task.verb == "type" { step = with_words(step, "element", element) }
+            task.steps.push(step.encode())
+            if task.verb == "type" && flag(args, "submit") {
+                task.steps.push(with_words(live_step("key", at), "key", "Enter").encode())
+            }
+        },
+        "press" | "input_key" => { task.steps.push(with_words(live_step("key", at), "key", string(args, "key")).encode()) },
+        "scroll" | "input_scroll" => { task.steps.push(command_row(live_step("scroll", at), "amount", field(args, "dy").clone()).encode()) },
+        "fill" => {
+            let step = with_words(with_words(live_step("fill", at), "field", string(args, "field")), "value", string(row, "value"))
+            step = command_row(with_words(step, "element", element), "sites", field(row, "sites").clone())
+            task.steps.push(step.encode())
+        },
+        _ => { task.report = browser_error("unsupported", "This computer's browser cannot do that yet.") },
+    }
+    if !task.report.is_empty() { task.steps.clear(); return task }
+    if task.verb != "open" && task.verb != "read" && task.verb != "close" {
+        task.looks = true
+        task.steps.push(live_step("state", at).encode())
+    }
+    task
+}
+
+// The page fields of every answer so far, the latest one winning.
+priv fn bridge_shown(old: std.json.Value, reply: std.json.Value) -> std.json.Value {
+    let shown = if old.is_object() { old.clone() } else { json("{}") }
+    for key in ["title", "url", "text", "image"] {
+        let value = field(reply, key)
+        if !value.is_null() { shown = command_row(shown, key, value.clone()) }
+    }
+    shown
+}
+
+priv fn bridge_report(shown: std.json.Value) -> str {
+    let row = json(r#"{"ok":true,"signed_in":null}"#)
+    for key in ["title", "url", "text", "image"] {
+        let value = field(shown, key)
+        if !value.is_null() { row = command_row(row, key, value.clone()) }
+    }
+    row.encode()
+}
+
+priv fn bridge_failure(reply: std.json.Value) -> str {
+    let code = string(reply, "code")
+    if code == "not_running" || code == "browser_stopped" || code.is_empty() {
+        return browser_error("session_lost", "Open the website again.")
+    }
+    browser_error(if identifier(code) { code } else { "page_error" }, string(reply, "message"))
+}
+
+priv fn bridge_seat(b: BrowserBridge, profile: str) -> Option<u64> {
+    for i in 0..b.seats.len() { if b.seats[i].profile == profile { return .Some(i) } }
+    .None
+}
+
+// Closing its stdin asks the child to finish. It is collected later.
+priv fn bridge_leave(mut b: BrowserBridge, profile: str, now: u64) needs { Local } {
+    let .Some(at) = bridge_seat(b, profile) else { return }
+    let .Some(seat) = b.seats.try_remove(at) else { return }
+    Local.signal_child(seat.child, 0)
+    b.leaving.push(BridgeLeaver { child: seat.child, until: now + 8000 })
+}
+
+priv fn bridge_collect(mut b: BrowserBridge, now: u64) needs { Local } {
+    let i = b.leaving.len()
+    while i > 0 {
+        i -= 1
+        if Local.exited(b.leaving[i].child) == 0 && now < b.leaving[i].until { continue }
+        if b.leaving.try_remove(i) is .Some(old) { let _ = Local.reap(old.child) }
+    }
+}
+
+priv fn bridge_start(mut b: BrowserBridge, profile: str, now: u64) -> bool needs { Local } {
+    if b.seats.len() >= BRIDGE_SEATS {
+        let oldest = ""
+        let age = std.u64.MAX
+        for seat in b.seats {
+            let busy = false
+            for task in b.queue { if task.waiting && task.profile == seat.profile { busy = true } }
+            if !busy && seat.used < age { oldest = seat.profile.clone(); age = seat.used }
+        }
+        if oldest.is_empty() { return false }
+        bridge_leave(mut b, oldest, now)
+    }
+    let opened = spawn_at(b.program, "live\nbrowser", "/", environment_text(bridge_vars()), "")
+    let .Some(child) = opened else { return false }
+    b.seats.push(BridgeSeat { profile: profile.clone(), child, used: now })
+    true
+}
+
+priv struct BridgeSaid {
+    ended: bool = false
+    line: str = ""
+}
+
+priv fn bridge_hear(mut seat: BridgeSeat, mut scratch: std.bytes.Bytes) -> BridgeSaid needs { Local } {
+    let ended = false
+    while seat.input.len() <= BRIDGE_LINE {
+        let n = Local.read(seat.child, mut scratch.slice_mut(0, 65536))
+        if n < 0 { ended = true }
+        if n <= 0 { break }
+        seat.input.push_bytes(scratch.view_of()[0..n.to_u64()])
+    }
+    let size = seat.input.len()
+    let end = std.bytes.find_byte(seat.input.view_of(), 0, size, 10)
+    if end == size { return BridgeSaid { ended: ended || size > BRIDGE_LINE } }
+    let line = std.text.from_utf8_slice(seat.input.view_of()[0..end]) ?? ""
+    seat.input.consume(end + 1)
+    if line.is_empty() { return BridgeSaid { ended: true } }
+    BridgeSaid { line }
+}
+
+// Move one command on. Its report is set once there is nothing left to do.
+priv fn bridge_advance(mut b: BrowserBridge, i: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
+    let profile = b.queue[i].profile.clone()
+    if now >= b.queue[i].deadline {
+        // Whatever the browser is still doing would land in the next command.
+        if b.queue[i].waiting { bridge_leave(mut b, profile, now) }
+        b.queue[i].report = browser_error("browser_timeout", "This browser command expired.")
+        return
+    }
+    let lost = browser_error("session_lost", "Open the website again.")
+    if bridge_seat(b, profile) is .None {
+        if b.queue[i].waiting { b.queue[i].report = lost; return }
+        if b.queue[i].verb == "close" { b.queue[i].report = bridge_report(.Null); return }
+        if b.queue[i].verb != "open" { b.queue[i].report = lost; return }
+        if !bridge_start(mut b, profile, now) {
+            b.queue[i].report = browser_error("launch_failed", "The browser could not be started.")
+            return
+        }
+        let start = with_words(live_step("launch", profile), "root", b.root)
+        let steps: Vec<str> = [command_row(start, "headless", .Bool(!b.window)).encode()]
+        for step in b.queue[i].steps { steps.push(step.clone()) }
+        b.queue[i].steps = steps
+        b.queue[i].launching = true
+    }
+    let .Some(at) = bridge_seat(b, profile) else { b.queue[i].report = lost; return }
+    b.seats[at].used = now
+    if b.queue[i].waiting {
+        let said = bridge_hear(mut b.seats[at], mut scratch)
+        if said.ended {
+            bridge_leave(mut b, profile, now)
+            b.queue[i].report = lost
+            return
+        }
+        if said.line.is_empty() { return }
+        b.queue[i].waiting = false
+        let started = b.queue[i].launching
+        b.queue[i].launching = false
+        let reply = json(said.line)
+        if !string(reply, "version").is_empty() { b.version = string(reply, "version") }
+        let last = b.queue[i].steps.is_empty()
+        if !flag(reply, "ok") {
+            let code = string(reply, "code")
+            let gone = started || code == "not_running" || code == "browser_stopped"
+            if gone { bridge_leave(mut b, profile, now) }
+            if last && b.queue[i].looks && !gone { b.queue[i].report = bridge_report(b.queue[i].shown); return }
+            b.queue[i].report = bridge_failure(reply)
+            return
+        }
+        b.queue[i].shown = bridge_shown(b.queue[i].shown, reply)
+        if last {
+            b.queue[i].report = bridge_report(b.queue[i].shown)
+            if b.queue[i].verb == "close" { bridge_leave(mut b, profile, now) }
+            return
+        }
+    }
+    let .Some(step) = b.queue[i].steps.try_remove(0) else { b.queue[i].report = bridge_report(b.queue[i].shown); return }
+    if Local.frame(b.seats[at].child, step) < 0 {
+        bridge_leave(mut b, profile, now)
+        b.queue[i].report = lost
+        return
+    }
+    b.queue[i].waiting = true
+}
+
+// Whether a browser is here at all is asked once, of the program that knows
+// where to look.
+priv fn bridge_probe(mut h: BrowserHost, now: u64) needs { Local } {
+    if !h.live.probing { return }
+    let step = real_run_step(mut h.live.probe, now)
+    if step == "waiting" { return }
+    h.live.probing = false
+    h.chrome = step == "done" && flag(json(real_run_text(h.live.probe).trim()), "found")
+    real_run_stop(mut h.live.probe)
+}
+
+priv fn bridge_tick(mut h: BrowserHost, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
+    bridge_collect(mut h.live, now)
+    let idle: Vec<str> = []
+    for seat in h.live.seats { if now >= seat.used + BRIDGE_IDLE { idle.push(seat.profile.clone()) } }
+    for profile in idle { bridge_leave(mut h.live, profile, now) }
+    if now >= h.poll_at && h.live.queue.len() < 64 {
+        if browser_commands(mut h.poll, port, now) is .Some(answer) {
+            for row in browser_batch(mut h, answer, now) { h.live.queue.push(bridge_work(row, now)) }
+        }
+    }
+    let seen: Set<str> = []
+    let i: u64 = 0
+    while i < h.live.queue.len() {
+        // Only the oldest command of each profile moves.
+        if !seen.insert(h.live.queue[i].profile.clone()) || now < h.live.queue[i].retry_at { i += 1; continue }
+        if h.live.queue[i].report.is_empty() { bridge_advance(mut h.live, i, now, mut scratch) }
+        if h.live.queue[i].report.is_empty() { i += 1; continue }
+        h.live.queue[i].steps.clear()
+        let id = h.live.queue[i].id.clone()
+        let report = h.live.queue[i].report.clone()
+        let reply = browser_http(mut h.live.queue[i].transfer, port, "runner-browser-commands/$id/report",
+            report, "browser-report-$id", now, mut scratch)
+        if reply is .Some(r) {
+            if !retryable(r) || h.live.queue[i].tries >= 2 {
+                let _ = h.live.queue.try_remove(i)
+                continue
+            }
+            h.live.queue[i].tries += 1
+            h.live.queue[i].retry_at = now + 250 * h.live.queue[i].tries
+        }
+        i += 1
+    }
+}
+
+priv fn bridge_close(mut b: BrowserBridge, now: u64) needs { Local } {
+    if !b.on { return }
+    b.on = false
+    real_run_stop(mut b.probe)
+    for task in mut b.queue { abandon(mut task.transfer) }
+    b.queue.clear()
+    let names: Vec<str> = []
+    for seat in b.seats { names.push(seat.profile.clone()) }
+    for name in names { bridge_leave(mut b, name, now) }
+}
+
+// The last thing before the runner exits: let every browser save its profile.
+priv fn bridge_farewell(mut h: BrowserHost) needs { Local, std.sys.Clock } {
+    while !h.live.leaving.is_empty() {
+        bridge_collect(mut h.live, now_us() / 1000)
+        if !h.live.leaving.is_empty() { std.sys.Clock.sleep(std.time.millis(20)) }
+    }
+}
+
+test "hub commands become live lines without losing what a page needs" {
+    let typed = bridge_work(json(r#"{"id":"1","profile":"p","verb":"type","args":{"ref":"e3","text":"hi","submit":true}}"#), 0)
+    assert typed.steps.len() == 3 && string(json(typed.steps[0]), "element") == "e3" && string(json(typed.steps[1]), "key") == "Enter"
+    assert string(json(typed.steps[2]), "op") == "state" && typed.looks
+    let login = bridge_work(json(r#"{"id":"1","profile":"p","verb":"fill","value":"secret","sites":["a.test"],"args":{"field":"password"}}"#), 0)
+    assert string(json(login.steps[0]), "value") == "secret" && rows(field(json(login.steps[0]), "sites")).len() == 1
+    let bare = bridge_work(json(r#"{"id":"1","profile":"p","verb":"open","args":{"url":""}}"#), 0)
+    assert bare.steps.len() == 1 && string(json(bare.steps[0]), "op") == "state"
+    for raw in [r#"{"id":"1","profile":"../x","verb":"read"}"#, r#"{"id":"1","profile":"p","verb":"download"}"#,
+        r#"{"id":"1","profile":"p","verb":"click","args":{"ref":"x"}}"#, r#"{"id":"1","profile":"p","verb":"click"}"#] {
+        let refused = bridge_work(json(raw), 0)
+        assert !refused.report.is_empty() && refused.steps.is_empty()
+    }
+}
+
+test "answers keep only page fields and a lost browser asks for a new page" {
+    let shown = bridge_shown(.Null, json(r#"{"ok":true,"pid":7,"version":"1"}"#))
+    shown = bridge_shown(shown, json(r#"{"ok":true,"url":"https://a.test/","title":"A","tab":"T1"}"#))
+    let report = json(bridge_report(shown))
+    assert flag(report, "ok") && string(report, "url") == "https://a.test/" && field(report, "pid").is_null() && field(report, "tab").is_null()
+    assert string(json(bridge_failure(json(r#"{"ok":false,"code":"not_running","message":"x"}"#))), "error") == "session_lost"
+    assert string(json(bridge_failure(json(r#"{"ok":false,"code":"no_field","message":"x"}"#))), "error") == "no_field"
+}

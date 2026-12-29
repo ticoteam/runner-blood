@@ -153,9 +153,9 @@ priv fn model_step(mut w: World, e: Event) -> str {
 }
 
 // Metadata stays in the service ledger. Only the transport owns body bytes.
-// The inherited development endpoint sends one request at a time. Each settles
-// before the next opens, so the same local wire number can be used again. A
-// transport that carries several at once gives each its own number.
+// One inherited socket sends one request at a time. Each settles before the
+// next opens, so a socket uses its own wire number again. A child with several
+// sockets sends as many at once, each under its own number.
 pub fn begin_model(mut w: World, id: str, runtime: str, head: str, received: u64) -> (u64, str, u64) {
     begin_model_at(mut w, id, 1, runtime, head, received)
 }
@@ -226,6 +226,12 @@ pub fn model_dropped_at(mut w: World, id: str, wire_id: u64) -> bool {
     result.contains("\"transport_failed\":true")
 }
 
+// The latest result of one attempt, whichever of its calls that was.
+pub fn model_failed(w: World, id: str) -> bool {
+    for state in w.models { if state.attempt == id { return state.failed } }
+    false
+}
+
 pub fn accept_model_grant(mut w: World, grant: std.json.Value) -> bool {
     let id = (grant.get("tunnel_id") ?? .Null).as_str() ?? ""
     let ticket = (grant.get("ticket") ?? .Null).as_str() ?? ""
@@ -277,7 +283,7 @@ test "overlapping model calls of one turn settle on their own" {
     assert w.models[0].pending[0].kib == 2 && w.models[0].pending[1].kib == 0 && w.models[0].pending[2].kib == 2
     assert !model_done_at(mut w, "demo", 3, true, "")
     // An older call that fails afterwards does not undo the newest result.
-    assert !model_done_at(mut w, "demo", 1, false, "model_exit_offline")
+    assert !model_done_at(mut w, "demo", 1, false, "model_exit_offline") && !model_failed(w, "demo")
     assert !model_dropped_at(mut w, "demo", 2) && w.models[0].pending.is_empty()
     assert w.models[0].serial == 3
 }

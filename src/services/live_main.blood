@@ -80,7 +80,14 @@ priv fn browser_start(mut list: Vec<Running>, command: std.json.Value) -> Verdic
 
 priv fn browser_verb(mut one: Running, op: str, command: std.json.Value) -> Verdict needs { Sys } {
     match op {
-        "open" => page_open(mut one.tab, mut one.browser.cdp, text(command, "url"), texts(command, "sites")),
+        "open" => {
+            // A page already on one of these sites may stay as it is.
+            let known = texts(command, "keep_sites")
+            if flag(command, "keep") && !known.is_empty() && page_allowed(tab_url(mut one.tab, mut one.browser.cdp), known) {
+                return tab_shown(mut one.tab, mut one.browser.cdp)
+            }
+            page_open(mut one.tab, mut one.browser.cdp, text(command, "url"), texts(command, "sites"))
+        },
         "tabs" => tab_list(one.tab, mut one.browser.cdp),
         "tab_open" => tab_open(mut one.tab, mut one.browser.cdp),
         "tab_close" => tab_close(mut one.tab, mut one.browser.cdp, text(command, "tab")),
@@ -105,6 +112,7 @@ priv fn browser_verb(mut one: Running, op: str, command: std.json.Value) -> Verd
 
 priv fn browser_command(mut list: Vec<Running>, command: std.json.Value) -> Verdict needs { Sys, std.sys.Env, std.sys.Fs } {
     let op = text(command, "op")
+    if op == "probe" { return Verdict { fields: "\"found\":${discover(host_now()).is_some()}" } }
     if op == "launch" { return browser_start(mut list, command) }
     let .Some(i) = running_index(list, text(command, "profile")) else { return faulted("not_running", "This profile's browser is not running") }
     let .Some(one) = list.try_remove(i) else { return faulted("not_running", "This profile's browser is not running") }

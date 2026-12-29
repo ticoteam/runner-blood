@@ -987,6 +987,20 @@ int32_t dev_credential_listen(const char *path, size_t n, uint64_t uid, uint64_t
     return -1;
 }
 
+/* This user, root or the bot user. */
+static int own_peer(int fd, uint64_t uid) {
+    uid_t peer = (uid_t)-1;
+#ifdef __linux__
+    struct ucred who;
+    socklen_t size = sizeof who;
+    if (!getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &size)) peer = who.uid;
+#else
+    gid_t group;
+    if (getpeereid(fd, &peer, &group)) peer = (uid_t)-1;
+#endif
+    return peer == geteuid() || peer == 0 || (uid && (uint64_t)peer == uid);
+}
+
 /* Waits for one question. Returns connection << 32 | length, 0 on timeout.
  * Anyone but this user, root or the bot user is hung up on. */
 uint64_t dev_credential_next(int32_t server, uint64_t uid, uint64_t timeout, char *out, size_t cap) {
@@ -995,16 +1009,7 @@ uint64_t dev_credential_next(int32_t server, uint64_t uid, uint64_t timeout, cha
     while (ready(server, POLLIN, deadline)) {
         int fd = quiet_socket(accept(server, NULL, NULL));
         if (fd < 0) continue;
-        uid_t peer = (uid_t)-1;
-#ifdef __linux__
-        struct ucred who;
-        socklen_t size = sizeof who;
-        if (!getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &size)) peer = who.uid;
-#else
-        gid_t group;
-        if (getpeereid(fd, &peer, &group)) peer = (uid_t)-1;
-#endif
-        int known = peer == geteuid() || peer == 0 || (uid && (uint64_t)peer == uid);
+        int known = own_peer(fd, uid);
         /* A silent client may not keep the next one waiting for long. */
         uint64_t brief = now_ms() + 2000;
         uint64_t length = known ? read_line(fd, out, cap, brief < deadline ? brief : deadline) : REFUSED;
@@ -1027,6 +1032,133 @@ void dev_credential_close(int32_t server, const char *path, size_t n) {
     if (server >= 0) close(server);
     if (socket_address(&address, path, n) && !lstat(address.sun_path, &info) && S_ISSOCK(info.st_mode))
         (void)unlink(address.sun_path);
+}
+
+/* A turn's bearer, through the descriptor it inherited. Darwin shares one
+ * offset between every opening of it, so each read names its position. */
+uint64_t dev_credential_lease(const char *path, size_t n, char *out, size_t cap) {
+    char name[PATH_MAX];
+    struct stat info;
+    if (!text_of(name, sizeof name, path, n)) return REFUSED;
+    int fd = open(name, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return REFUSED;
+    ssize_t got = fstat(fd, &info) || !S_ISREG(info.st_mode) ? -1 : pread(fd, out, cap, 0);
+    close(fd);
+    return got < 0 ? REFUSED : (uint64_t)got;
+}
+
+/* The run loop's credential desk. It serves the same protocol as
+ * dev_credential_next, for many clients at once and without ever waiting: a
+ * question may stay open while its token is fetched. Its folder has a short
+ * fixed name, because a socket path has little room. */
+enum { DESK_SEATS = 16, DESK_LINE = 4096, DESK_WAIT = 20000 };
+static struct { int fd, asked; uint64_t id, until; size_t used; char line[DESK_LINE]; } seats[DESK_SEATS];
+static struct { int server; char socket[100], tools[100], gh[110]; } desk = {.server = -1};
+static uint64_t desk_serial;
+
+static void leave_seat(int i) {
+    if (seats[i].id) close(seats[i].fd);
+    memset(&seats[i], 0, sizeof seats[i]);
+}
+
+static int desk_whole(const char *program) {
+    char target[PATH_MAX];
+    struct stat info;
+    ssize_t n = readlink(desk.gh, target, sizeof target);
+    return desk.server >= 0 && !lstat(desk.socket, &info) && S_ISSOCK(info.st_mode) &&
+        n == (ssize_t)strlen(program) && !memcmp(target, program, (size_t)n);
+}
+
+/* Opens the desk for one registration, or repairs one a cleaner of temporary
+ * files damaged. Writes the folder's name and returns its length, or 0. */
+uint64_t dev_desk_open(const char *key, size_t kn, const char *program, size_t pn, char *out, size_t cap) {
+    char folder[80], self[PATH_MAX], name[33];
+    if (!kn || kn > 32 || !text_of(name, sizeof name, key, kn) || strspn(name, "0123456789abcdef") != kn ||
+        !text_of(self, sizeof self, program, pn) || *self != '/') return 0;
+    int size = snprintf(folder, sizeof folder, "/tmp/tico-cred-%lu-%s", (unsigned long)geteuid(), name);
+    if (size <= 0 || (size_t)size >= sizeof folder || (size_t)size > cap) return 0;
+    snprintf(desk.socket, sizeof desk.socket, "%s/git.sock", folder);
+    snprintf(desk.tools, sizeof desk.tools, "%s/bin", folder);
+    snprintf(desk.gh, sizeof desk.gh, "%s/gh", desk.tools);
+    if (!desk_whole(self)) {
+        int root = open("/tmp", O_DIRECTORY | O_CLOEXEC | O_RDONLY);
+        int home = root < 0 ? -1 : private_dir(root, folder + 5);
+        int tools = home < 0 ? -1 : private_dir(home, "bin");
+        struct stat old;
+        int ok = tools >= 0;
+        if (ok && !fstatat(tools, "gh", &old, AT_SYMLINK_NOFOLLOW))
+            ok = S_ISLNK(old.st_mode) && !unlinkat(tools, "gh", 0);
+        ok = ok && !symlinkat(self, tools, "gh");
+        if (ok) {
+            if (desk.server >= 0) close(desk.server);
+            desk.server = dev_credential_listen(desk.socket, strlen(desk.socket), 0, 0);
+            ok = desk.server >= 0;
+        }
+        if (tools >= 0) close(tools);
+        if (home >= 0) close(home);
+        if (root >= 0) close(root);
+        if (!ok) return 0;
+    }
+    memcpy(out, folder, (size_t)size);
+    return (uint64_t)size;
+}
+
+/* The next whole question as id << 16 | length, or 0 when none is ready. */
+uint64_t dev_desk_next(char *out, size_t cap) {
+    if (desk.server < 0) return 0;
+    uint64_t now = now_ms();
+    for (int i = 0; i < DESK_SEATS; ++i) {
+        if (seats[i].id && now >= seats[i].until) leave_seat(i);
+        if (seats[i].id) continue;
+        int fd = quiet_socket(accept(desk.server, NULL, NULL));
+        if (fd < 0) break;
+        if (!own_peer(fd, 0)) { close(fd); continue; }
+        seats[i].fd = fd;
+        seats[i].id = ++desk_serial * DESK_SEATS + (uint64_t)i;
+        seats[i].until = now + 2000;
+    }
+    for (int i = 0; i < DESK_SEATS; ++i) {
+        if (!seats[i].id || seats[i].asked) continue;
+        size_t used = seats[i].used;
+        ssize_t got = recv(seats[i].fd, seats[i].line + used, DESK_LINE - used, 0);
+        if (got < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (got <= 0) { leave_seat(i); continue; }
+        char *end = memchr(seats[i].line + used, '\n', (size_t)got);
+        seats[i].used = used + (size_t)got;
+        if (!end) {
+            if (seats[i].used == DESK_LINE) leave_seat(i);
+            continue;
+        }
+        size_t length = (size_t)(end - seats[i].line);
+        if (!length || length > cap) { leave_seat(i); continue; }
+        memcpy(out, seats[i].line, length);
+        memset(seats[i].line, 0, DESK_LINE);
+        seats[i].asked = 1;
+        seats[i].until = now + DESK_WAIT;
+        return seats[i].id << 16 | length;
+    }
+    return 0;
+}
+
+/* Answers and hangs up. An id whose client already left is not an error to
+ * act on. The kernel holds a whole answer, so this never waits. */
+int32_t dev_desk_answer(uint64_t id, const char *line, size_t n) {
+    int i = (int)(id % DESK_SEATS);
+    if (!id || seats[i].id != id) return 0;
+    int sent = send_line(seats[i].fd, line, n, now_ms());
+    leave_seat(i);
+    return sent;
+}
+
+void dev_desk_close(void) {
+    if (desk.server < 0) return;
+    for (int i = 0; i < DESK_SEATS; ++i) leave_seat(i);
+    dev_credential_close(desk.server, desk.socket, strlen(desk.socket));
+    desk.server = -1;
+    (void)unlink(desk.gh);
+    (void)rmdir(desk.tools);
+    desk.socket[strlen(desk.socket) - strlen("/git.sock")] = 0;
+    (void)rmdir(desk.socket);
 }
 
 static int dropped_setting(const char *entry) {

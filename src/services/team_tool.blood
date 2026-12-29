@@ -38,6 +38,44 @@ priv fn team_data(id: str, data: std.json.Value, failed: bool) -> str {
     team_result(id, "{\"content\":[{\"type\":\"text\",\"text\":$text}],\"structuredContent\":$structured,\"isError\":$failed}")
 }
 
+// A real hub replays an answer for a key it has seen, so only the caller's own
+// operation may name one. The host gives every other write a fresh key.
+priv fn tool_key(turn: i32, operation: str) -> str needs { Local } {
+    if live_mode() { return operation.clone() }
+    if operation.is_empty() { "fixture-tool:a$turn" } else { "fixture-tool:a$turn:$operation" }
+}
+
+// The number in a lease name. A provider that did not fill the name in still
+// passes its environment on.
+priv fn lease_descriptor(given: str, named: str) -> u64 {
+    for text in [given, named] {
+        let digits = std.text.strip_prefix(text, "tico-file:/dev/fd/") ?? text
+        let fd = std.num.parse_u64(digits) ?? 0
+        if fd >= 3 && fd <= 2147483647 { return fd }
+    }
+    0
+}
+
+// The program a real provider starts for Tico's own tools. It speaks to the
+// turn's hub as the turn, and the host reads the lease again for each request,
+// so a finished turn cannot act and a renewed bearer needs no restart.
+priv fn hub_tools(args: Vec<str>) -> u8 needs { Local, std.sys.Stdio } {
+    if args.len() > 2 { return usage_error("expected fixture-tools LEASE") }
+    let fd = lease_descriptor(arg(args, 1), host_env("HUB_TOKEN"))
+    if fd == 0 { return give_up("Tico's tools run only inside a turn") }
+    let origin = host_env("HUB_API_URL")
+    let trust = if origin.starts_with("https://") { turn_trust() } else { Trust {} }
+    if !trust.problem.is_empty() { return give_up(trust.problem) }
+    if Local.live(origin, "tico-file:/dev/fd/$fd", trust.path) != 1 { return give_up("The hub address or trust file cannot be used") }
+    if team_pipe(0, fd) { 0 } else { 1 }
+}
+
+test "a lease is named by its descriptor and an unfilled name falls back to the environment" {
+    assert lease_descriptor("tico-file:/dev/fd/9", "") == 9 && lease_descriptor("7", "tico-file:/dev/fd/9") == 7
+    assert lease_descriptor("$${HUB_TOKEN}", "tico-file:/dev/fd/12") == 12
+    assert lease_descriptor("tico-file:/dev/fd/1", "") == 0 && lease_descriptor("/tmp/token", "secret") == 0
+}
+
 priv fn team_rpc(port: u64, fd: u64, mut caller: ToolCaller, row: std.json.Value) -> str needs { Local } {
     if string(row, "jsonrpc") != "2.0" { return team_error("null", -32600, "Invalid Request") }
     let method = string(row, "method")
@@ -56,7 +94,7 @@ priv fn team_rpc(port: u64, fd: u64, mut caller: ToolCaller, row: std.json.Value
     let turn = Local.tool_turn(fd)
     if turn <= 0 { return team_data(id, json(r#"{"error":"no_active_turn"}"#), true) }
     if !caller.loaded {
-        let me = request(port, "me", "", "fixture-tool:a$turn")
+        let me = request(port, "me", "", tool_key(turn, ""))
         if turn != Local.tool_turn(fd) { return team_data(id, json(r#"{"error":"no_active_turn"}"#), true) }
         if success(me) { caller = tool_caller(me.body) }
     }

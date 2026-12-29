@@ -125,6 +125,60 @@ priv fn credential_answer(grants: Vec<CredentialGrant>, line: str, now: u64) -> 
     denial("unknown attempt")
 }
 
+// The run loop answers the same questions from the hub's own reply. It looks up
+// the turn first, so these three are all it needs from here.
+pub fn asked_bearer(line: str) -> str { text(json(line), "token") }
+
+pub fn refusal(reason: str) -> str { denial(reason) }
+
+// The answer, and the token in it so that the caller can keep it out of the
+// turn's output. A time the hub leaves out sets no limit.
+pub fn hub_answer(bearer: str, line: str, body: std.json.Value, now: u64) -> (str, str) {
+    let end = field(body, "expires_at")
+    if !end.is_null() && hub_time(end) <= now + 60 { return (denial("the token has expired"), "") }
+    let grant = CredentialGrant { attempt: bearer.clone(), token: text(body, "token"),
+        configured: field(body, "configured") != .Bool(false), tokens: turn_groups(field(body, "tokens"), 0) }
+    for i in 0..grant.tokens.len() {
+        let until = field(field(body, "tokens").at(i) ?? .Null, "expires_at")
+        if !until.is_null() && hub_time(until) <= now + 60 { grant.tokens[i].token = "" }
+    }
+    let answer = credential_answer([grant], line, now)
+    (answer, text(json(answer), "token"))
+}
+
+// How long one reply may serve more questions, in seconds from now.
+pub fn hub_reuse(body: std.json.Value, now: u64) -> u64 {
+    if field(body, "hold") == .Bool(false) || text(body, "token").is_empty() { return 0 }
+    let left: u64 = 300
+    let ends: Vec<std.json.Value> = [field(body, "expires_at")]
+    let groups = field(body, "tokens")
+    if groups.is_array() { for i in 0..groups.len() { ends.push(field(groups.at(i) ?? .Null, "expires_at")) } }
+    for end in ends {
+        if end.is_null() { continue }
+        let at = hub_time(end)
+        if at <= now + 600 { return 0 }
+        left = std.num.min<u64>(left, at - now - 600)
+    }
+    left
+}
+
+priv fn hub_time(value: std.json.Value) -> u64 { value.as_u64() ?? expiry(value) }
+
+test "a hub reply answers for its repositories and is reused only while every token is fresh" {
+    let body = json(r#"{"configured":true,"token":"t0","expires_at":"2026-01-01T01:00:00Z","tokens":[{"token":"t1","repositories":["Acme/One"],"expires_at":"2026-01-01T00:30:00Z"}]}"#)
+    let start: u64 = 1767225600
+    let ask = r#"{"token":"bearer","repository":"acme/one","purpose":"git"}"#
+    let (answer, token) = hub_answer("bearer", ask, body, start)
+    assert answer == r#"{"token":"t1"}"# && token == "t1"
+    let (late, none) = hub_answer("bearer", ask, body, start + 1800)
+    assert late.contains("not in this bot") && none.is_empty()
+    assert hub_answer("other", ask, body, start).0.contains("unknown attempt")
+    assert hub_answer("bearer", ask, body, start + 3600).0.contains("expired")
+    assert hub_answer("bearer", ask, json(r#"{"configured":false,"token":"t0"}"#), start).0.contains("no token")
+    assert hub_reuse(body, start) == 300 && hub_reuse(body, start + 1100) == 100 && hub_reuse(body, start + 1200) == 0
+    assert hub_reuse(json(r#"{"token":"t0","hold":false}"#), start) == 0 && hub_reuse(json(r#"{"token":"t0"}"#), start) == 300
+}
+
 test "a credential request must name a live attempt and an allowed purpose" {
     let group = TokenGroup { token: "t1", repositories: ["acme/one"] }
     let grants: Vec<CredentialGrant> = [CredentialGrant { attempt: "bearer", token: "t0", tokens: [group], expires_at: 1000 }]
@@ -225,18 +279,20 @@ priv struct Credential {
 priv fn plain_token(token: str) -> bool { !token.is_empty() && token.len() <= 4096 && printable(token) }
 
 // A warm process names a file instead, so it never holds an ended bearer.
-priv fn bearer(value: str) -> str needs { std.sys.Fs } {
+priv fn bearer(value: str) -> str needs { runner.isolation.Probe } {
     if !value.starts_with("tico-file:") { return value.clone() }
     let path = value[10..value.len()].clone()
+    let buf = std.bytes.Bytes.zeroed(4096)
     // An unreadable file is an ended turn. The socket refuses an empty bearer.
-    let body = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
-    body.trim()
+    let n = runner.isolation.Probe.bearer(path, mut buf.slice_mut(0, 4096))
+    if n == std.u64.MAX { return "" }
+    (std.text.from_utf8_slice(buf.view_of()[0..n]) ?? "").trim()
 }
 
 // In order: the bot's own token outside this company, a token the turn holds
 // with ten minutes left, a fresh one from the socket, and last the token the
 // turn started with. A refusal is kept for the line a person reads.
-priv fn credential(socket: str, repository: str, now: u64) -> Credential needs { std.sys.Fs, runner.isolation.Probe } {
+priv fn credential(socket: str, repository: str, now: u64) -> Credential needs { runner.isolation.Probe } {
     let company = std.text.ascii_lower_str(setting("TICO_GITHUB_REPOSITORY").split("/")[0])
     let owner = std.text.ascii_lower_str(repository.split("/")[0])
     if !company.is_empty() && !owner.is_empty() && owner != company {

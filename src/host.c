@@ -394,7 +394,12 @@ void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, s
     /* The async turn report needs the same listing capacity as worktree
      * actions. Several hundred link details can exceed the small reply cap. */
     static const char worktrees[] = "runners/me/worktrees";
-    int listing = pn == sizeof worktrees - 1 && !memcmp(path, worktrees, pn);
+    /* A real run asks these three without waiting. Their replies carry whole
+     * assignments and turns. */
+    static const char *const large[] = {worktrees, "runners/assignments", "runners/heartbeat", "jobs/claim"};
+    int listing = 0;
+    for (size_t i = 0; i < sizeof large / sizeof *large; ++i)
+        listing |= pn == strlen(large[i]) && !memcmp(path, large[i], pn);
     /* One 25 MB binary upload requires over 33 MB of base64 plus JSON.
      * Only the single browser poll may carry a response of this size. */
     size_t limit = browser_poll ? 36000000 :
@@ -413,6 +418,23 @@ void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, s
     return t;
 }
 
+/* The run loop arms this once. From then on a hub that cannot be reached makes
+ * every blocking call fail at once, so active turns never sit out a timeout.
+ * Only a call that does not block can find the hub again. */
+static _Atomic int watch_armed, hub_lost;
+
+int32_t dev_hub_watch(int32_t arm) {
+    if (arm > 0) { hub_lost = 0; watch_armed = 1; }
+    if (arm < 0) watch_armed = 0;
+    return live.active && watch_armed && hub_lost;
+}
+
+static void note_hub(CURLcode code) {
+    if (code == CURLE_OK) hub_lost = 0;
+    if (code == CURLE_COULDNT_CONNECT || code == CURLE_COULDNT_RESOLVE_HOST || code == CURLE_COULDNT_RESOLVE_PROXY ||
+        code == CURLE_SSL_CONNECT_ERROR || code == CURLE_OPERATION_TIMEDOUT) hub_lost = 1;
+}
+
 static uint64_t perform(struct transfer *t) {
     if (t->finished) return 1;
     int active = 0;
@@ -420,6 +442,7 @@ static uint64_t perform(struct transfer *t) {
     if (active) return UINT64_MAX;
     int left = 0;
     CURLMsg *result = curl_multi_info_read(t->multi, &left);
+    if (result && result->msg == CURLMSG_DONE) note_hub(result->data.result);
     if (!result || result->msg != CURLMSG_DONE || result->data.result != CURLE_OK) return 0;
     t->finished = 1;
     return 1;
@@ -443,6 +466,7 @@ void *dev_exchange(uint64_t port, const char *method, size_t mn, const char *pat
         if (!strcmp(verb, "DELETE")) bn = 0;
         else if (!bn && strcmp(verb, "GET")) { body = "{}"; bn = 2; }
     }
+    if (dev_hub_watch(0)) return NULL;
     struct transfer *t = prepare(port, path, pn, body, bn, key, kn, (size_t)cap);
     if (!t) return NULL;
     /* A bodyless DELETE is still a write. prepare handles writes with bodies. */
@@ -452,6 +476,9 @@ void *dev_exchange(uint64_t port, const char *method, size_t mn, const char *pat
         dev_drop(t);
         return NULL;
     }
+    /* Every turn waits here with the caller, so a silent network gets less
+     * time to connect than an operator's command gives it. */
+    if (live.active && watch_armed) curl_easy_setopt(t->easy, CURLOPT_CONNECTTIMEOUT_MS, 3000L);
     uint64_t state = start(t) ? UINT64_MAX : 0;
     while (state == UINT64_MAX) {
         state = perform(t);
@@ -709,15 +736,22 @@ uint64_t dev_progress(struct transfer *t, uint8_t *out, size_t cap) {
     return result == 1 ? collect(t, out, cap) : result;
 }
 
+enum { MODEL_LANES = 8 };
 struct child {
     pid_t pid;
-    int input, output, lease, browser, tool_fd;
+    int input, output, lease, tool_fd;
+    /* Inherited sockets. A browser has the first, a model child up to all. */
+    int lanes[MODEL_LANES];
     size_t sent, length;
     char *pending;
 };
 
 /* The number is meaningful in the fake peer only. The runner closes
  * its read descriptor immediately after fork. */
+static void close_lanes(int *fds) {
+    for (size_t i = 0; i < MODEL_LANES; ++i) if (fds[i] >= 0) { close(fds[i]); fds[i] = -1; }
+}
+
 int32_t dev_tool_fd(struct child *c) { return c->tool_fd; }
 
 int32_t dev_self_path(uint8_t *dst, size_t cap) {
@@ -761,15 +795,31 @@ int32_t dev_invoked_as(uint8_t *dst, size_t cap) {
     return (int32_t)n;
 }
 
-/* Only a read-only, private, unlinked fixture inode can convey a numeric
- * turn marker. No environment credentials or paths are read here. */
+/* A real lease holds a bearer. Name it by a number that changes with it, and
+ * never repeat any part of it. The number stays inside this process. */
+static int32_t lease_number(int fd, off_t size) {
+    char token[4097];
+    ssize_t n = pread(fd, token, sizeof token, 0);
+    if (n <= 0 || n != size) return 0;
+    uint64_t sum = 14695981039346656037ULL;
+    for (ssize_t i = 0; i < n; ++i) {
+        if (token[i] <= 32 || token[i] >= 127) return 0;
+        sum = (sum ^ (unsigned char)token[i]) * 1099511628211ULL;
+    }
+    return (int32_t)((sum ^ sum >> 32) & 0x3fffffff) + 1;
+}
+
+/* Only a read-only, private, unlinked inode can convey a turn: a numeric
+ * marker in a fixture, a bearer against a real hub. No environment
+ * credentials or paths are read here. */
 int32_t dev_tool_turn(uint64_t number) {
     if (number < 3 || number > INT_MAX) return 0;
     int fd = (int)number;
     struct stat st;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid() || st.st_nlink ||
-        (st.st_mode & 077) || (fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDONLY ||
-        st.st_size < 2 || st.st_size > 9) return 0;
+        (st.st_mode & 077) || (fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDONLY) return 0;
+    if (live.active) return st.st_size > 0 && st.st_size <= 4096 ? lease_number(fd, st.st_size) : 0;
+    if (st.st_size < 2 || st.st_size > 9) return 0;
     char marker[10];
     ssize_t n = pread(fd, marker, sizeof marker, 0);
     if (n != st.st_size || marker[0] != 'a' || marker[1] == '0') return 0;
@@ -1111,9 +1161,9 @@ void *dev_spawn(const char *args, size_t n, const char *cwd, size_t cn,
     char *copy = strndup(args, n);
     if (!copy) { free(c); return NULL; }
     c->lease = -1;
-    c->browser = -1;
-    int read_lease = -1, work = -1, peer = -1;
-    char browser_fd[64];
+    int read_lease = -1, work = -1, peers[MODEL_LANES];
+    for (size_t i = 0; i < MODEL_LANES; ++i) c->lanes[i] = peers[i] = -1;
+    char inherited[160];
     char exe[PATH_MAX], lease_path[] = ".turn-XXXXXX";
     char vars[8192], access[64];
     char *env[96] = {"PATH=/usr/bin:/bin", "HOME=.", "LANG=C.UTF-8", "TICO_SYNTHETIC=1", access};
@@ -1126,17 +1176,22 @@ void *dev_spawn(const char *args, size_t n, const char *cwd, size_t cn,
     char *state = NULL;
     for (char *item = strtok_r(vars, "\n", &state); item; item = strtok_r(NULL, "\n", &state)) {
         if (count >= 95 || !strchr(item, '=')) goto fail;
-        int model = !strcmp(item, "TICO_SYNTHETIC_MODEL=1");
-        if (model || !strcmp(item, "TICO_SYNTHETIC_BROWSER=1")) {
-            // A single inherited connection avoids opening a listening port.
-            int pair[2];
-            if (peer >= 0 || socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) goto fail;
-            c->browser = pair[0];
-            peer = pair[1];
-            if (fcntl(c->browser, F_SETFD, FD_CLOEXEC) < 0 ||
-                fcntl(c->browser, F_SETFL, O_NONBLOCK) < 0) goto fail;
-            snprintf(browser_fd, sizeof browser_fd, "TICO_SYNTHETIC_%s_FD=%d", model ? "MODEL" : "BROWSER", peer);
-            item = browser_fd;
+        static const char model[] = "TICO_SYNTHETIC_MODEL=";
+        int models = !strncmp(item, model, sizeof model - 1) ? item[sizeof model - 1] - '0' : 0;
+        if (models || !strcmp(item, "TICO_SYNTHETIC_BROWSER=1")) {
+            /* Inherited connections avoid opening a listening port. Several
+             * let a model child ask several things at once. */
+            if (peers[0] >= 0 || models < 0 || models > MODEL_LANES || (models && item[sizeof model])) goto fail;
+            int used = snprintf(inherited, sizeof inherited, "TICO_SYNTHETIC_%s_FD=", models ? "MODEL" : "BROWSER");
+            for (int i = 0; i < (models ? models : 1); ++i) {
+                int pair[2];
+                if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) goto fail;
+                c->lanes[i] = pair[0];
+                peers[i] = pair[1];
+                if (fcntl(pair[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(pair[0], F_SETFL, O_NONBLOCK) < 0) goto fail;
+                used += snprintf(inherited + used, sizeof inherited - (size_t)used, i ? ",%d" : "%d", pair[1]);
+            }
+            item = inherited;
         }
         env[count++] = item;
     }
@@ -1160,29 +1215,29 @@ void *dev_spawn(const char *args, size_t n, const char *cwd, size_t cn,
     }
     if (!launch(c, work, argv, env)) goto fail;
     free(copy);
-    close(work); close(read_lease); close_fd(&peer);
+    close(work); close(read_lease); close_lanes(peers);
     return c;
 fail:
     close_fd(&work); close_fd(&read_lease); close_fd(&c->lease);
-    close_fd(&peer); close_fd(&c->browser);
+    close_lanes(peers); close_lanes(c->lanes);
     free(copy); free(c); return NULL;
 }
 
-int32_t dev_browser_read(struct child *c, uint8_t *out, size_t cap) {
-    if (c->browser < 0) return -1;
-    ssize_t n = read(c->browser, out, cap);
+int32_t dev_browser_read(struct child *c, uint64_t lane, uint8_t *out, size_t cap) {
+    if (lane >= MODEL_LANES || c->lanes[lane] < 0) return -1;
+    ssize_t n = read(c->lanes[lane], out, cap);
     if (n < 0 && (errno == EINTR || errno == EAGAIN)) return 0;
     return n <= 0 ? -1 : (int32_t)n;
 }
 
-int32_t dev_browser_write(struct child *c, const uint8_t *bytes, size_t len) {
-    if (c->browser < 0) return -1;
-    ssize_t n = write(c->browser, bytes, len);
+int32_t dev_browser_write(struct child *c, uint64_t lane, const uint8_t *bytes, size_t len) {
+    if (lane >= MODEL_LANES || c->lanes[lane] < 0) return -1;
+    ssize_t n = write(c->lanes[lane], bytes, len);
     if (n < 0 && (errno == EINTR || errno == EAGAIN)) return 0;
     return n < 0 ? -1 : (int32_t)n;
 }
 
-void dev_browser_done(struct child *c) { close_fd(&c->browser); }
+void dev_browser_done(struct child *c, uint64_t lane) { if (lane < MODEL_LANES) close_fd(&c->lanes[lane]); }
 
 static int flush(struct child *c) {
     while (c->sent < c->length) {
@@ -1293,7 +1348,7 @@ int32_t dev_exited(struct child *c) {
 int64_t dev_reap(struct child *c) {
     (void)dev_lease(c, "", 0);
     close_fd(&c->lease);
-    close_fd(&c->input); close_fd(&c->output); close_fd(&c->browser);
+    close_fd(&c->input); close_fd(&c->output); close_lanes(c->lanes);
     int status = 0;
     /* The group leader remains unreaped until its descendants are stopped. */
     kill(-c->pid, SIGKILL);
@@ -1857,7 +1912,8 @@ void *dev_spawn_at(const char *exe, size_t xn, const char *args, size_t n,
     if (stat(path, &a) || !S_ISREG(a.st_mode) || access(path, X_OK)) return NULL;
     struct child *c = calloc(1, sizeof *c);
     if (!c) return NULL;
-    c->lease = c->browser = c->input = c->output = -1;
+    c->lease = c->input = c->output = -1;
+    for (size_t i = 0; i < MODEL_LANES; ++i) c->lanes[i] = -1;
     words = malloc(n + 1);
     vars = malloc(sn + 1);
     work = open(home, O_RDONLY | O_DIRECTORY | O_CLOEXEC);

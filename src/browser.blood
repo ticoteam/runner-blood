@@ -72,6 +72,8 @@ priv struct BrowserHost {
     queue: Vec<BrowserWork> = []
     pages: Vec<BrowserPage> = []
     outbox: Option<BrowserFile> = .None
+    // A real registration's browser. It replaces the simulated pages above.
+    live: BrowserBridge = BrowserBridge {}
 }
 
 priv fn browser_host(config: std.json.Value) -> BrowserHost {
@@ -102,10 +104,15 @@ priv fn browser_view(h: BrowserHost, i: u64) -> BrowserOutline {
 priv fn browser_readiness(h: BrowserHost, ready: std.json.Value) -> std.json.Value {
     if !h.show { return ready.clone() }
     let chrome = h.chrome
-    let open = h.pages.len()
-    let version = if chrome { "\"fixture\"" } else { "null" }
+    let open = browser_open(h)
+    let version = if h.live.on { if h.live.version.is_empty() { "null" } else { std.json.encode(h.live.version) } }
+        else if chrome { "\"fixture\"" } else { "null" }
     command_row(ready, "browser", json("{\"chrome\":$chrome,\"version\":$version,\"open\":$open}"))
 }
+
+priv fn browser_open(h: BrowserHost) -> u64 { if h.live.on { h.live.seats.len() } else { h.pages.len() } }
+
+priv fn browser_waiting(h: BrowserHost) -> bool { !h.queue.is_empty() || !h.live.queue.is_empty() }
 
 priv fn browser_deadline(row: std.json.Value, now: u64) -> u64 {
     let remaining = field(row, "expires_in").as_f64() ?? 30.0
@@ -441,25 +448,27 @@ priv fn browser_commands(mut f: Flight, port: u64, now: u64) -> Option<Reply> ne
 }
 
 priv fn browser_received(mut h: BrowserHost, answer: Reply, now: u64) {
-    if answer.status == 404 { h.poll_at = now + 300000; return }
+    for row in browser_batch(mut h, answer, now) { h.queue.push(browser_work(row, now)) }
+}
+
+// The usable commands of one poll, and when the next poll is due.
+priv fn browser_batch(mut h: BrowserHost, answer: Reply, now: u64) -> Vec<std.json.Value> {
+    let accepted: Vec<std.json.Value> = []
+    if answer.status == 404 { h.poll_at = now + 300000; return accepted }
     let commands = field(answer.body, "commands")
     if !success(answer) || !commands.is_array() {
         h.poll_at = now + h.delay_ms
         h.delay_ms = std.num.min<u64>(60000, h.delay_ms * 2)
-        return
+        return accepted
     }
     h.delay_ms = 1000
     let batch = rows(commands)
-    let accepted: u64 = 0
     if batch.len() <= 64 {
-        for row in batch {
-            if !identifier(string(row, "id")) { continue }
-            h.queue.push(browser_work(row, now))
-            accepted += 1
-        }
+        for row in batch { if identifier(string(row, "id")) { accepted.push(row.clone()) } }
     }
     h.poll_at = now
-    if accepted == 0 && now < h.poll.started + 2000 { h.poll_at += 5000 }
+    if accepted.is_empty() && now < h.poll.started + 2000 { h.poll_at += 5000 }
+    accepted
 }
 
 // Preserve the result until its final HTTP response. A retry cannot rerun a
@@ -514,7 +523,9 @@ priv fn browser_tick(mut h: BrowserHost, port: u64, now: u64, mut scratch: std.b
     if !h.enabled { return false }
     let show = h.show
     let details = h.details
-    let count = h.pages.len()
+    let count = browser_open(h)
+    let chrome = h.chrome
+    if h.live.on { bridge_probe(mut h, now) }
     if now >= h.config_at {
         if browser_http(mut h.setup, port, "config", "", "", now, mut scratch) is .Some(config) {
             if success(config) {
@@ -524,7 +535,8 @@ priv fn browser_tick(mut h: BrowserHost, port: u64, now: u64, mut scratch: std.b
             h.config_at = now + 60000
         }
     }
-    if h.chrome {
+    if h.chrome && h.live.on { bridge_tick(mut h, port, now, mut scratch) }
+    else if h.chrome {
         browser_expire(mut h, now)
         if now >= h.poll_at && h.queue.len() < 64 {
             let response = browser_commands(mut h.poll, port, now)
@@ -532,11 +544,12 @@ priv fn browser_tick(mut h: BrowserHost, port: u64, now: u64, mut scratch: std.b
         }
         browser_reports(mut h, port, now, mut scratch)
     }
-    details != h.details || show != h.show || (h.show && count != h.pages.len())
+    details != h.details || show != h.show || chrome != h.chrome || (h.show && count != browser_open(h))
 }
 
 priv fn browser_shutdown(mut h: BrowserHost) needs { Local } {
     if !h.enabled { return }
+    bridge_close(mut h.live, Local.elapsed_us() / 1000)
     h.enabled = false
     h.chrome = false
     h.show = false

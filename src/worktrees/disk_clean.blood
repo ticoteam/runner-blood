@@ -198,7 +198,7 @@ priv fn try_prune(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
     true
 }
 
-priv fn clean(request: DiskRequest, now: u64) -> str
+priv fn clean(request: DiskRequest, now: u64, own_home: bool) -> str
     needs { std.sys.Fs, std.sys.Process, runner.isolation.Probe } fails { std.sys.IoError, Refusal } {
     let total = if request.total > 0 { request.total } else { runner.isolation.Probe.space(".", 0) }
     if total == std.u64.MAX { fail Refusal { detail: "disk space unavailable" } }
@@ -232,10 +232,10 @@ priv fn clean(request: DiskRequest, now: u64) -> str
             consider("temp", path, cutoff, request, mut report, mut found)
         }
     }
-    if !request.home.is_empty() {
-        check_location(request.home)?
+    if own_home || !request.home.is_empty() {
+        if !own_home { check_location(request.home)? }
         for cache in home_caches() {
-            let path = "${request.home}/$cache"
+            let path = if own_home { cache.clone() } else { "${request.home}/$cache" }
             if home_denied(cache) || (try std.sys.Fs.lstat(path)) is .Err(_) { continue }
             consider("home_cache", path, cutoff, request, mut report, mut found)
         }
@@ -266,8 +266,26 @@ pub fn clean_disk() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, r
     }
     let request = std.json.decode<DiskRequest>(raw) catch { std.json.Bad { .. } => return remote_refusal("invalid disk request") }
     let now = (std.time.wall_ns() / 1000000000).to_u64()
-    clean(request, now) catch {
+    clean(request, now, false) catch {
         Refusal { detail } => remote_refusal(detail),
         std.sys.IoError { .. } => remote_refusal("disk folders unavailable"),
     }
+}
+
+// The same cleaning for the account this runner works as. The caller stands in
+// that home folder, and only the package caches named above are looked at.
+pub fn clean_home() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, runner.isolation.Probe } {
+    let now = (std.time.wall_ns() / 1000000000).to_u64()
+    clean(DiskRequest {}, now, true) catch {
+        Refusal { detail } => remote_refusal(detail),
+        std.sys.IoError { .. } => remote_refusal("disk folders unavailable"),
+    }
+}
+
+// How full the disk under a folder is: the level, all bytes and free bytes.
+pub fn disk_state(path: str) -> (str, u64, u64) needs { runner.isolation.Probe } {
+    let total = runner.isolation.Probe.space(path, 0)
+    let free = runner.isolation.Probe.space(path, 1)
+    if total == std.u64.MAX || free == std.u64.MAX { return ("unknown", 0, 0) }
+    (disk_level(total, free), total, free)
 }

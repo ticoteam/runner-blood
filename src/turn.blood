@@ -4,6 +4,11 @@ priv struct Turn {
     reap: runner.providers.ReapWatch = runner.providers.ReapWatch {}
     gather: Gather = Gather {}
     real: RealTurn = RealTurn {}
+    loan: RelayLoan = RelayLoan {}
+    // More model sockets of the same child, for calls that overlap.
+    lanes: Vec<Channel> = []
+    // What this turn's child and everything it starts carry. See housekeeping.
+    mark: str = ""
     plan_home: str = ""
     written_revision: u64 = 0
     shell_home: str = ""
@@ -475,7 +480,8 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     if now_us() / 1000 >= t.lease.deadline_ms { return }
     // Grants, plan, command and version come first. Other turns keep moving
     // while a request or a probe of this one is still running.
-    if t.real.active && !t.continuation_lost && !real_prepared(mut pool, mut t, runtime, stamp) {
+    if t.real.active && !t.continuation_lost &&
+        (!real_prepared(mut pool, mut t, runtime, stamp) || !relay_lent(mut pool.relay, mut t, stamp)) {
         t.start_at = stamp + 25
         return
     }

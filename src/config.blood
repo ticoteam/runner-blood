@@ -238,6 +238,15 @@ priv fn own_program() -> str needs { Local } {
     std.text.from_utf8_slice(room.view_of()[0..size.to_u64()]) ?? ""
 }
 
+// A program inside a turn may be told its trust list only in the common way.
+priv fn turn_trust() -> Trust needs { Local } {
+    let common = absolute(host_env("SSL_CERT_FILE"))
+    if host_env("TICO_CA_BUNDLE").is_empty() && !common.is_empty() && Local.ca_usable(common) == 1 {
+        return Trust { path: common, source: "SSL_CERT_FILE" }
+    }
+    choose_trust()
+}
+
 // Point every later request at this registration's hub. Nothing is sent yet.
 priv fn connect_hub(origin: str, token: str, announce: bool) -> str needs { Local, std.sys.Stdio } {
     let trust = Trust {}

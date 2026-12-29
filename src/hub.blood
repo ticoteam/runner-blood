@@ -15,9 +15,9 @@ pub extern service Local {
     fn stopping() -> i32 = "dev_stopping"
     fn exchange(port: u64, method: [u8], path: [u8], body: [u8], key: [u8], limit: u64) -> Option<std.ffi.MutPtr<u8>> = "dev_exchange"
     fn lane_reuse() -> u64 = "dev_lane_reuse"
-    fn browser_read(child: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "dev_browser_read"
-    fn browser_write(child: std.ffi.MutPtr<u8>, data: [u8]) -> i32 = "dev_browser_write"
-    fn browser_done(child: std.ffi.MutPtr<u8>) = "dev_browser_done"
+    fn browser_read(child: std.ffi.MutPtr<u8>, lane: u64, mut out: [u8]) -> i32 = "dev_browser_read"
+    fn browser_write(child: std.ffi.MutPtr<u8>, lane: u64, data: [u8]) -> i32 = "dev_browser_write"
+    fn browser_done(child: std.ffi.MutPtr<u8>, lane: u64) = "dev_browser_done"
     fn channel(port: u64) -> Option<std.ffi.MutPtr<u8>> = "dev_channel"
     fn channel_ready(handle: std.ffi.MutPtr<u8>) -> i32 = "dev_channel_ready"
     fn channel_read(handle: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "dev_channel_read"
@@ -29,6 +29,7 @@ pub extern service Local {
     fn submit(port: u64, path: [u8], body: [u8], key: [u8]) -> Option<std.ffi.MutPtr<u8>> = "dev_submit"
     fn schedule(port: u64, path: [u8], body: [u8], delay_ms: u64, period_ms: u64, span_ms: u64) -> Option<std.ffi.MutPtr<u8>> = "dev_schedule"
     fn disarm(handle: std.ffi.MutPtr<u8>) -> i32 = "dev_disarm"
+    fn hub_watch(arm: i32) -> i32 = "dev_hub_watch"
     fn successor(handle: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "dev_successor"
     fn poll_size(handle: std.ffi.MutPtr<u8>) -> u64 = "dev_poll_size"
     fn copy_reply(handle: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 = "dev_copy_reply"
@@ -185,6 +186,19 @@ priv fn decode_reply(result: u64, buf: [u8]) -> Reply {
     if n == 0 { return Reply { status } }
     let value = std.json.Value.parse_bytes(buf[0..n]) ?? .Null
     Reply { status, body: value }
+}
+
+// A call that a real run makes without holding up its turns: .None until it is
+// answered. A fixture waits for it, so its order of calls stays as it was.
+priv fn hub_ask(mut f: Flight, blocks: bool, port: u64, path: str, body: str, key: str, mut scratch: std.bytes.Bytes) -> Option<Reply>
+    needs { Local } {
+    if blocks { return .Some(request(port, path, body, key)) }
+    if f.handle.is_none() { f.handle = Local.submit(port, path, body, key) }
+    let .Some(handle) = f.handle else { return .Some(Reply {}) }
+    let packed = Local.progress(handle, mut scratch.slice_mut(0, 2000000))
+    if packed == std.u64.MAX { return .None }
+    abandon(mut f)
+    .Some(decode_reply(packed, scratch))
 }
 
 priv fn get(port: u64, path: str) -> Reply needs { Local } {
