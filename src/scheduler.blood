@@ -474,11 +474,15 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let pool = Pool { team_origin, reap_probe: string(field(config, "synthetic"), "codex_reap"), turn_homes: flag(options, "turn_homes"),
         defer_acp: flag(field(config, "synthetic"), "defer_acp_permissions") }
     let goal_counts: Map<str, u64> = []
-    if live { pool.tools = open_tools(config) }
+    if live {
+        pool.tools = open_tools(config)
+        pool.limits = turn_limits()
+    }
     let desk = CredentialDesk {}
     let chores = chores_for(config, live)
     // Marked processes are swept once every child has been stopped.
     defer chores_finish(mut chores, mut pool)
+    sweep_crashed(mut chores, mut pool)
     defer desk_shut(mut desk)
     defer close_pool(mut pool)
     defer save_parked_output(db, mut pool)

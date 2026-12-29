@@ -6,6 +6,8 @@ namespace runner
 
 priv const SPACE_EVERY: u64 = 600000
 priv const CLEAN_EVERY: u64 = 3600000
+priv const NO_ROOM: u64 = 67108864
+priv const MARKS: str = "turn-marks.json"
 
 priv struct Chores {
     enabled: bool = false
@@ -23,13 +25,50 @@ priv fn chores_for(config: std.json.Value, live: bool) -> Chores {
     Chores { enabled: live, caches: live && flag(config, "claim_work") && !kept }
 }
 
+// Every mark that still needs a sweep is also on disk. A runner that is killed
+// cannot sweep, and the next one knows its leftovers only by these.
+priv fn save_marks(pool: Pool) needs { std.sys.Fs } {
+    let marks = pool.marks.clone()
+    if !pool.sweeping.is_empty() { marks.push(pool.sweeping.clone()) }
+    // A turn is worth more than its cleanup, so a full disk does not stop it.
+    let _ = try std.sys.Fs.write_durable(MARKS, std.json.encode(marks), .Stable)
+}
+
+priv fn saved_marks(text: str) -> Vec<str> {
+    let marks: Vec<str> = []
+    for row in rows(json(text)) {
+        if row is .Str(mark) { if !mark.is_empty() && !marks.contains(mark) { marks.push(mark.clone()) } }
+    }
+    marks
+}
+
+// Runs before any turn is taken up again, so no process of this runner can
+// carry one of these marks. A random mark names the turn. Its processes are
+// then signalled by number and start time.
+priv fn sweep_crashed(mut chores: Chores, mut pool: Pool) needs { Local, std.sys.Fs, std.sys.Stdio, runner.isolation.Probe } {
+    if !chores.enabled { return }
+    let text = std.sys.Fs.read_text(MARKS) catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
+    let marks = saved_marks(text)
+    if marks.is_empty() { return }
+    for mark in marks {
+        let reply = runner.isolation.run(sweep_request(mark)).trim()
+        chores_say(mut chores, sweep_note(reply).replace("a finished turn", "a turn of the stopped runner"))
+        // The next chore tries once more. A mark no sweep accepts is dropped.
+        let row = json(reply)
+        if number(row, "left", 0) > 0 || string(row, "error") == "process_table_unavailable" { pool.marks.push(mark.clone()) }
+    }
+    save_marks(pool)
+}
+
 // A new child gets a new mark, set after the choice between a kept child and a
 // new one, because a mark in that comparison would never let one be kept.
-priv fn mark_child(mut pool: Pool, mut t: Turn, settings: str) -> str needs { Local } {
+priv fn mark_child(mut pool: Pool, mut t: Turn, settings: str) -> str needs { Local, std.sys.Fs } {
     if !t.real.active { return settings.clone() }
     t.mark = random_name()
     t.real.vars.insert("TICO_TURN_MARK", t.mark.clone())
     pool.marks.push(t.mark.clone())
+    save_marks(pool)
+    t.real.limits = pool.limits.clone()
     launch_settings(t)
 }
 
@@ -53,6 +92,8 @@ priv fn sweep_request(mark: str) -> str {
     let ask = std.json.object()
     ask.push("op", .Str("sweep_turn"))
     ask.push("turn_mark", .Str(mark.clone()))
+    // Where turns have limits this also finds a process that cleared its mark.
+    ask.push("cgroup", .Str(turn_scope_stem(mark)))
     ask.finish().encode()
 }
 
@@ -60,7 +101,7 @@ priv fn sweep_note(reply: str) -> str {
     let row = json(reply)
     let stopped = number(row, "stopped", 0)
     let left = number(row, "left", 0)
-    if left > 0 { return "$left process(es) of a finished turn could not be stopped" }
+    if left > 0 { return "$left process(es) of a finished turn could not be stopped, after signals to $stopped" }
     if stopped > 0 { return "stopped $stopped process(es) that a finished turn left running" }
     let error = string(row, "error")
     if !error.is_empty() { return "could not look for processes that turns left running ($error)" }
@@ -95,13 +136,22 @@ priv fn chores_tick(mut chores: Chores, mut pool: Pool, active: Vec<Turn>, now: 
             let _ = try std.sys.Fs.write_durable("disk-cleanup.json", empty_or(reply, "{}"), .Stable)
             let freed = number(json(reply), "freed", 0) / 1048576
             if freed > 0 { chores_say(mut chores, "the disk was low; removed $freed MB of old package caches") }
-        } else { chores_say(mut chores, sweep_note(reply)) }
+        } else {
+            chores_say(mut chores, sweep_note(reply))
+            pool.sweeping = ""
+            save_marks(pool)
+        }
         chores.busy = ""
     }
     let mark = spent_mark(mut pool, active)
     if !mark.is_empty() {
+        // It leaves the disk only after its sweep, which this runner may not survive.
+        pool.sweeping = mark.clone()
         chore_start(mut chores, mark.clone(), ["sweep", mark.clone()], "/", now)
-        if chores.busy.is_empty() { chores_say(mut chores, "could not look for processes that turns left running") }
+        if chores.busy.is_empty() {
+            pool.sweeping = ""
+            chores_say(mut chores, "could not look for processes that turns left running")
+        }
         return
     }
     if now < chores.space_at { return }
@@ -119,6 +169,27 @@ priv fn chores_tick(mut chores: Chores, mut pool: Pool, active: Vec<Turn>, now: 
     }
 }
 
+// The store cannot be opened on a full disk, and without the store no chore
+// ever runs. So a start with next to no room first removes old package caches.
+priv fn make_room(config: std.json.Value) needs { Local, std.sys.Process, std.sys.Stdio, runner.isolation.Probe } {
+    let home = host_env("HOME")
+    if !chores_for(config, true).caches || !home.starts_with("/") { return }
+    let (level, _, free) = runner.worktrees.disk_state(home)
+    if level != "low" || free >= NO_ROOM { return }
+    let clean = std.sys.command(own_program())
+    clean.args = ["housekeeping", "disk"]
+    clean.cwd = home
+    clean.timeout_ns = 300000000000
+    let done = std.sys.Process.run(clean) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => {
+            std.sys.Stdio.eprintln("Tico runner: the disk is full and old package caches could not be removed")
+            return
+        }
+    }
+    let freed = number(json(done.stdout.trim()), "freed", 0) / 1048576
+    std.sys.Stdio.eprintln("Tico runner: the disk was full; removed $freed MB of old package caches before starting")
+}
+
 // The run loop is over and its children are gone, so nothing waits for this.
 priv fn chores_finish(mut chores: Chores, mut pool: Pool) needs { Local, std.sys.Fs, std.sys.Stdio, runner.isolation.Probe } {
     if !chores.enabled { return }
@@ -126,7 +197,10 @@ priv fn chores_finish(mut chores: Chores, mut pool: Pool) needs { Local, std.sys
     if !chores.busy.is_empty() && chores.busy != "disk" { pool.marks.push(chores.busy.clone()) }
     chores.busy = ""
     for mark in pool.marks { chores_say(mut chores, sweep_note(runner.isolation.run(sweep_request(mark)).trim())) }
+    let swept = !pool.marks.is_empty()
     pool.marks.clear()
+    pool.sweeping = ""
+    if swept { save_marks(pool) }
 }
 
 // The child side. It is not in the help, because only the run loop starts it.
@@ -151,6 +225,12 @@ test "a mark is spent only when no turn, kept child or dying group can hold it" 
     assert spent_mark(mut pool, active) == "two" && spent_mark(mut pool, active).is_empty()
     active[0].mark = "three"
     assert spent_mark(mut pool, active) == "one" && pool.marks.is_empty()
+}
+
+test "saved marks are read back once each and anything else is ignored" {
+    let marks = saved_marks(r#"["one","two","one","",7,null]"#)
+    assert marks.len() == 2 && marks[0] == "one" && marks[1] == "two"
+    assert saved_marks("").is_empty() && saved_marks(r#"{"one":1}"#).is_empty() && saved_marks("[\"cut").is_empty()
 }
 
 test "sweep replies become one plain line" {

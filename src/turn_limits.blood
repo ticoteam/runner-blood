@@ -1,0 +1,87 @@
+// One turn may use most of a computer but never all of it. Under a systemd
+// user service each provider starts through this same program, which asks for
+// a scope of its own with a memory ceiling and a CPU quota and then becomes the
+// provider. Everything the turn starts stays in that scope, whatever session
+// or group it moves to. Adapted from Tico's turn_limits.rs at c4cf6bd113,
+// Apache-2.0.
+namespace runner
+
+priv fn turn_scope_stem(mark: str) -> str { "tico-turn-$mark" }
+
+priv fn limited_command(limits: str, program: str, words: str) -> (str, str) {
+    let cut = limits.find("\n") ?? limits.len()
+    let own = limits[0..cut].clone()
+    let rest = if cut < limits.len() { limits[cut+1..limits.len()].clone() } else { "" }
+    let args = "$rest\n$program"
+    if !words.is_empty() { args.push("\n$words") }
+    (own, args)
+}
+
+test "a limited provider keeps its own words after the wrapper's" {
+    let (own, args) = limited_command("/opt/runner\n--turn-scope\n/usr/bin/busctl\n--", "/usr/bin/pi", "--mode\nrpc")
+    assert own == "/opt/runner" && args == "--turn-scope\n/usr/bin/busctl\n--\n/usr/bin/pi\n--mode\nrpc"
+    let (_, bare) = limited_command("/opt/runner\n--", "/usr/bin/pi", "")
+    assert bare == "--\n/usr/bin/pi"
+}
+
+// The limits in numbers, or why there are none.
+priv fn limit_numbers(ask: std.json.Value) -> (u64, u64, str)
+    needs { std.sys.Fs, runner.isolation.Probe } {
+    let reply = json(runner.isolation.run(ask.encode()).trim())
+    let problem = string(reply, "error")
+    if !problem.is_empty() { return (0, 0, problem) }
+    if !flag(reply, "active") { return (0, 0, "the runner is not a systemd service here (TICO_SYSTEMD_UNIT)") }
+    (number(reply, "memory", 0), number(reply, "cpu_usec", 0), "")
+}
+
+priv fn probe_limits(limits: str, memory: u64) -> bool needs { std.sys.Process } {
+    // A real wrap of a command that says which cgroup it is in and what that
+    // cgroup allows. The kernel rounds the ceiling down to a whole page.
+    let script = "cat /proc/self/cgroup; cat \"/sys/fs/cgroup$$(sed -n 's/^0:://p' /proc/self/cgroup)/memory.max\""
+    let (program, args) = limited_command(limits, "/bin/sh", "-c\n$script")
+    let probe = std.sys.command(program)
+    probe.args = args.split("\n")
+    probe.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "TICO_TURN_SCOPE=tico-turn-probe"])
+    probe.timeout_ns = 15000000000
+    let answer = std.sys.Process.run(probe) catch { _ => return false }
+    if !answer.stdout.contains("/tico-turn-probe-") { return false }
+    let lines = answer.stdout.trim().split("\n")
+    let given = std.num.parse_u64(lines[lines.len()-1].trim()) ?? 0
+    given > 0 && given <= memory
+}
+
+// The start of a wrapped command, or nothing when turns have no limits. They
+// are on only where the operator asks, and a turn never fails for want of them.
+priv fn turn_limits() -> str
+    needs { Local, runner.isolation.Probe, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let wanted = header_lower(host_env("TICO_TURN_LIMITS"))
+    let off: Vec<str> = ["", "0", "off", "no", "false"]
+    if Local.darwin() == 1 || off.contains(wanted) { return "" }
+    let unit = host_env("TICO_SYSTEMD_UNIT")
+    let ask = std.json.object()
+    ask.push("op", .Str("limits"))
+    ask.push("ram", std.json.Value.from_u64(Local.memory_mb() * 1048576))
+    ask.push("cores", std.json.Value.from_u64(Local.cpus()))
+    ask.push("memory", .Str(host_env("TICO_TURN_MEMORY_MAX")))
+    ask.push("cpu", .Str(host_env("TICO_TURN_CPU_QUOTA")))
+    ask.push("turn_limits", .Str(wanted))
+    ask.push("runner_unit", .Str(unit.clone()))
+    ask.push("booted", .Bool(std.sys.Fs.exists("/run/systemd/system") ?? false))
+    let (memory, cpu, problem) = limit_numbers(ask.finish())
+    let program = own_program()
+    let me = runner.isolation.Probe.identity(0)
+    let place = empty_or(host_env("XDG_RUNTIME_DIR"), "/run/user/$me")
+    let bus = empty_or(host_env("DBUS_SESSION_BUS_ADDRESS"), "unix:path=$place/bus")
+    if problem.is_empty() && (program.is_empty() || bus.contains("\n") || !(std.sys.Fs.exists("/usr/bin/busctl") ?? false)) {
+        problem = "busctl is not installed"
+    }
+    let limits = "$program\n--turn-scope\n/usr/bin/busctl\n$memory\n$cpu\n$unit\n$bus\n--"
+    if problem.is_empty() && !probe_limits(limits, memory) { problem = "systemd did not give a test process its own limits" }
+    if !problem.is_empty() {
+        std.sys.Stdio.eprintln("Tico runner: turns run without memory or CPU limits: $problem")
+        return ""
+    }
+    let quota = if cpu == 0 { "no CPU quota" } else { "${cpu / 10000}% CPU" }
+    std.sys.Stdio.eprintln("Tico runner: turn limits on: ${memory / 1048576} MB of memory and $quota per turn")
+    limits
+}
