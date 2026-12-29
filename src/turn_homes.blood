@@ -44,6 +44,59 @@ priv fn retire_home(slot: TurnHome) needs { std.sys.Fs } {
     if !turn_record_read(record).is_empty() { let _ = try std.sys.Fs.remove(record) }
 }
 
+// A turn's home goes away with the sign-in lent to it. The conversation has to
+// stay, because the saved session id is worth nothing without its transcript.
+priv struct KeptFolder {
+    inside: str = ""
+    name: str
+    target: str
+    make: i32 = 1
+}
+
+// Claude and Antigravity use the computer's own folders, as their turns without
+// a private home do, so a change of plan keeps the conversation. Codex keeps
+// it with the plan.
+priv fn kept_folders(runtime: str, operator: str, plan: str) -> Vec<KeptFolder> {
+    if runtime == "codex" { return [KeptFolder { name: "sessions", target: "$plan/sessions" }] }
+    if operator.is_empty() { return [] }
+    if runtime == "claude" { return [KeptFolder { name: "projects", target: "$operator/.claude/projects" }] }
+    if runtime != "antigravity" { return [] }
+    let own = "$operator/.gemini/antigravity-cli"
+    let rows: Vec<KeptFolder> = []
+    for name in ["conversations", "brain"] {
+        rows.push(KeptFolder { inside: "/antigravity-cli", name: name.clone(), target: "$own/$name" })
+    }
+    // Its list of conversations is one file, which the command makes itself.
+    rows.push(KeptFolder { inside: "/antigravity-cli", name: "conversation_summaries.db",
+        target: "$own/conversation_summaries.db", make: 0 })
+    rows
+}
+
+priv fn keep_conversations(home: str, runtime: str, operator: str, plan: str) -> bool needs { Local } {
+    for row in kept_folders(runtime, operator, plan) {
+        let folder = "$home${row.inside}"
+        if Local.keep_link(folder, row.name, row.target, row.make) != 1 { return false }
+    }
+    true
+}
+
+test "a removed home leaves the conversations it linked to" {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = "${dir.path()}/home"
+        let own = "${dir.path()}/own"
+        std.sys.Fs.create_dir_mode(home, 448)?
+        assert keep_conversations(home, "claude", own, "") && keep_conversations(home, "claude", own, "")
+        assert !keep_conversations(home, "claude", "$own-other", "")
+        std.sys.Fs.write_durable("$home/projects/one.jsonl", "said", .Stable)?
+        std.sys.Fs.write_durable("$home/.credentials.json", "lent", .Stable)?
+        retire_home(TurnHome { path: home.clone(), owner: "real", bot: "demo", runtime: "", plan: "a" })
+        assert !(std.sys.Fs.exists(home) ?? true)
+        assert std.sys.Fs.read_text("$own/.claude/projects/one.jsonl")? == "said"
+    }
+}
+
 priv fn unused_homes(mut pool: Pool, turns: Vec<Turn>) needs { std.sys.Fs } {
     let i = pool.homes.len()
     while i > 0 {

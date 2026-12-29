@@ -64,6 +64,7 @@ pub extern service Local {
     fn real_path(path: [u8], mut out: [u8]) -> i32 = "dev_real_path"
     fn within(folder: [u8], path: [u8]) -> i32 = "dev_within"
     fn write_new(path: [u8], data: [u8]) -> i32 = "dev_write_new"
+    fn keep_link(home: [u8], name: [u8], target: [u8], make: i32) -> i32 = "dev_keep_link"
     fn cpus() -> u64 = "dev_cpus"
     fn memory_mb() -> u64 = "dev_memory_mb"
     fn fetch(url: [u8], path: [u8], ca: [u8], limit: u64) -> i32 = "dev_fetch"
@@ -129,6 +130,10 @@ priv fn success(r: Reply) -> bool { r.status >= 200 && r.status < 300 && !(r.bod
 priv fn retryable(r: Reply) -> bool {
     r.status == 0 || r.status >= 500 || r.status == 408 || r.status == 429
 }
+
+// The hub answers every report with an object. A page from something in between
+// is no word from the hub, so what was sent has to be kept and sent again.
+priv fn unread(r: Reply) -> bool { r.status >= 200 && r.status < 300 && r.body is .Null }
 
 priv fn query_quote(name: str) -> str {
     let encoded = std.bytes.Bytes.new()

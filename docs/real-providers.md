@@ -18,10 +18,11 @@ Parts of the contract are adapted from Tico's Apache-2.0 runner at c4cf6bd113. E
 | A secret cut over several streamed pieces, for all four providers and a saved stream | `src/veil.blood` | Native tests. `scheduler` case `pieces` |
 | Private homes per plan and bot for Codex and Antigravity, token sign-in for Claude | `src/providers/real_launch.blood` | `launches`, `antigravity` |
 | A plan's sign-in file is removed when the last command on its home ends, and at the next start after a crash. Its sessions stay | `src/accounts/plan_homes.blood` | Native tests. `antigravity`, `leftovers` |
+| Conversations of a plan lent to one attempt. Its home and sign-in go away with the turn. The folders that hold its transcripts are links to a lasting place: the computer's own `.claude` and `.gemini` folders, and the plan's folder for Codex | `src/turn_homes.blood`, `src/turn_homes.c`, `src/providers/real_launch.blood` | Native test. `lent_plans` |
 | MCP servers a harness can receive | `src/providers/real_mcp.blood` | Native tests |
 | Tico's own tool server named in the settings of all four commands, with the lease descriptor and never the token | `src/providers/real_mcp.blood`, `src/providers/real_launch.blood` | Native tests. `launches` and `antigravity` check the entry. `tests/full_e2e_real_mode.py` makes a call through it |
 | Antigravity usage after a turn, once in ten minutes for each plan, with a private copy of the sign-in | `src/accounts/agy_usage.blood` | Native tests. `antigravity` |
-| Leased Claude and Codex refreshes with a saved receipt, Codex usage and models, Claude usage | `src/accounts/real_plans.blood`, `src/accounts/codex_talk.blood` | Native tests. `plan_jobs`, except the Claude usage request, which has one fixed vendor address and is never made in a test |
+| Leased Claude and Codex refreshes with a saved receipt, Codex usage and models, Claude usage | `src/accounts/real_plans.blood`, `src/accounts/codex_talk.blood` | Native tests. `plan_jobs` and `garbled_logins`, except the Claude usage request, which has one fixed vendor address and is never made in a test |
 | A Codex plan token that expires during a turn. The turn waits up to eight seconds for a newer one from the hub and then goes on | `src/accounts/codex_renewals.blood`, `src/providers/codex.blood` | Native tests. `renewal` |
 | The same while the runner stops | `src/scheduler.blood` | `scheduler` case `stopping_renewal` |
 | A Claude login renewed during a turn, here or on another computer, written into that turn's home without its refresh token | `src/accounts/claude_renewals.blood` | Native tests. `scheduler` case `claude_login` |
@@ -45,7 +46,6 @@ Parts of the contract are adapted from Tico's Apache-2.0 runner at c4cf6bd113. E
 * The Claude model list for a plan is not reported. A Codex model list is not checked for being cached.
 * Sign-in progress lines and trace are empty. A Codex device code is read from standard output only.
 * A Codex or Claude login its command refreshed and the hub did not take stays on disk until a later turn on that home. Removing it would end the plan's sign-in everywhere. If the plan is taken away first, that file stays.
-* A lent Codex plan that signs in from a file keeps no session history after its turn.
 
 ### Launch
 

@@ -501,9 +501,10 @@ priv fn real_open_folder(mut pool: Pool) -> bool needs { std.sys.Fs } {
 // A plan the bot keeps has one private home per bot, so its command finds its
 // sessions again. Its sign-in file is there only while a command can use it.
 // A login the command rotated and the hub does not have yet is replaced only
-// by a newer revision. A plan lent to one attempt is not kept past it.
+// by a newer revision. A plan lent to one attempt is not kept past that
+// attempt, but its conversations are.
 priv fn real_sign_in(mut pool: Pool, mut t: Turn, mut vars: Map<str, str>, plan: std.json.Value, runtime: str, pays: bool) -> str
-    needs { std.sys.Fs } {
+    needs { Local, std.sys.Fs } {
     let refused = "The selected subscription could not be prepared"
     let id = string(plan, "id")
     let bot = t.bot.clone()
@@ -542,6 +543,10 @@ priv fn real_sign_in(mut pool: Pool, mut t: Turn, mut vars: Map<str, str>, plan:
         if parent != folder && !skill_dir(parent) { return refused }
         let content = if file.path == "auth.json" { held.clone() } else { file.content.clone() }
         std.sys.Fs.write_durable(path, content, .Stable) catch { std.sys.IoError { .. } => return refused }
+    }
+    if lent && !external {
+        let lasting = "${t.real.root}/subscriptions/$id/$bot/$runtime"
+        if !keep_conversations(folder, runtime, vars.lookup("HOME") ?? "", lasting) { return refused }
     }
     if external { let _ = try std.sys.Fs.remove("$folder/auth.json") }
     std.sys.Fs.write_durable(marker, "$revision", .Stable) catch { std.sys.IoError { .. } => return refused }
