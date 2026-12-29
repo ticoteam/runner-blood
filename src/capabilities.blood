@@ -23,6 +23,14 @@ priv fn unavailable_actions(config: std.json.Value) -> Vec<str> {
         missing.push("model_connect_v1")
     }
     if !field(options, "refreshes").is_object() { missing.push("plan_usage_v1") }
+    // Compute commands and inbox rewrites run only fixture workloads. A real
+    // hub that saw these offers would send agents' own commands here, and
+    // each one would be reported failed without having run.
+    if !string(field(config, "synthetic"), "registration").is_empty() {
+        for name in ["compute_jobs_v1", "compute_jobs_v2", "inbox_rewrites_v1", "inbox_rewrites_v2"] {
+            missing.push(name.clone())
+        }
+    }
     missing
 }
 
@@ -92,6 +100,15 @@ priv fn computer_logins(config: std.json.Value, assignments: std.json.Value) -> 
         if !flag(item, "computer_logins_v1") { return false }
     }
     true
+}
+
+test "a real registration never offers the workloads only a fixture can run" {
+    let only: Vec<str> = ["compute_jobs_v1", "compute_jobs_v2", "inbox_rewrites_v1", "inbox_rewrites_v2"]
+    let real = unavailable_actions(json(r#"{"synthetic":{"registration":"/fixture/runner.json"}}"#))
+    let sent = capabilities(Negotiation { compute: true, plain: true, unavailable: real }, 0)
+    let fixture = capabilities(Negotiation { compute: true, plain: true, unavailable: unavailable_actions(.Null) }, 0)
+    for name in only { assert !sent.contains(name) && fixture.contains(name) }
+    assert sent.contains("screen_v1") == fixture.contains("screen_v1") && sent.len() + only.len() == fixture.len()
 }
 
 test "bare refusals remove the newest offer and every hold expires" {
