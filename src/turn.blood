@@ -221,7 +221,8 @@ priv fn store_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: u
             t.deltas = ""
         }
         if kind == "message" { t.acted = true }
-        if kind == "message" && !flag(event, "progress") && (claude || flag(event, "final") || t.text.is_empty()) {
+        // Codex marks its final answer only when the model does, so the latest message that is not progress is the reply.
+        if kind == "message" && !flag(event, "progress") {
             t.text = string(event, "text")
         }
         if kind == "delta" && string(event, "delta_kind") != "thought" { t.deltas.push(string(event, "text")) }
