@@ -1,0 +1,205 @@
+namespace runner.live
+
+// The live browser and relay program. It is a program of its own, so nothing
+// here can run as part of the synthetic runner. One JSON command a line comes
+// in on stdin and one JSON answer a line goes out on stdout. Secrets arrive on
+// stdin only, and no answer repeats one. When stdin ends, everything ends.
+priv const LINE_MOST: u64 = 1048576
+
+priv struct Command {
+    ended: bool = false
+    line: Option<str> = .None
+}
+
+// One whole line, if it is here. A line too long to be a command ends the
+// program: what follows it could not be told from its rest.
+priv fn next_line(mut console: Stream) -> Command needs { Sys } {
+    let _ = stream_pull(mut console, LINE_MOST + 1)
+    let size: u64 = console.input.len()
+    let end = std.bytes.find_byte(console.input.view_of(), 0, size, 10)
+    if end == size { return Command { ended: console.ended || console.failed || size > LINE_MOST } }
+    let line = std.text.from_utf8_slice(console.input.view_of()[0..end]) ?? ""
+    console.input.consume(end + 1)
+    Command { line: .Some(line) }
+}
+
+priv fn say(mut console: Stream, line: str) needs { Sys } {
+    console.output.push_str(line)
+    console.output.push_byte(10)
+    let until = Sys.now() + 30000
+    while console.output.len() > 0 && !console.failed && Sys.now() < until {
+        if !stream_push(mut console) { Sys.wait(50) }
+    }
+}
+
+priv fn reply(id: std.json.Value, v: Verdict) -> str {
+    if v.code.is_empty() { return accepted(id, v.fields) }
+    refused(id, v.code, v.message)
+}
+
+priv struct Running {
+    settings: Settings = Settings {}
+    browser: Launched = Launched {}
+    tab: Tab = Tab {}
+}
+
+priv fn running_index(list: Vec<Running>, profile: str) -> Option<u64> {
+    for i in 0..list.len() { if list[i].settings.profile == profile { return .Some(i) } }
+    .None
+}
+
+priv fn browser_start(mut list: Vec<Running>, command: std.json.Value) -> Verdict needs { Sys, std.sys.Env, std.sys.Fs } {
+    let transport = text(command, "transport")
+    if !transport.is_empty() && transport != "pipe" && transport != "port" { return faulted("bad_request", "The transport is pipe or port") }
+    let s = Settings {
+        root: text(command, "root"),
+        profile: text(command, "profile"),
+        port: transport == "port",
+        headless: flag(command, "headless"),
+        proxy: text(command, "proxy"),
+    }
+    if running_index(list, s.profile) is .Some(_) { return faulted("profile_locked", "This profile's browser is already running") }
+    if list.len() >= 8 { return faulted("too_many", "Too many browsers are running") }
+    let one = Running { settings: s.clone() }
+    one.browser = launch(s, host_now())
+    if !one.browser.code.is_empty() { return faulted(one.browser.code, one.browser.message) }
+    let target = ""
+    for tab in open_tabs(mut one.browser.cdp) { if target.is_empty() { target = tab.id.clone() } }
+    let ready = false
+    if target.is_empty() { ready = tab_open(mut one.tab, mut one.browser.cdp).code.is_empty() }
+    else { ready = use_tab(mut one.tab, mut one.browser.cdp, target) }
+    if !ready {
+        end_browser(mut one.browser, s.port, false)
+        return faulted("launch_failed", "The browser showed no page")
+    }
+    let fields = "\"pid\":${one.browser.pid},\"version\":${quote(one.browser.version)}"
+    list.push(move one)
+    Verdict { fields }
+}
+
+priv fn browser_verb(mut one: Running, op: str, command: std.json.Value) -> Verdict needs { Sys } {
+    match op {
+        "open" => page_open(mut one.tab, mut one.browser.cdp, text(command, "url"), texts(command, "sites")),
+        "tabs" => tab_list(one.tab, mut one.browser.cdp),
+        "tab_open" => tab_open(mut one.tab, mut one.browser.cdp),
+        "tab_close" => tab_close(mut one.tab, mut one.browser.cdp, text(command, "tab")),
+        "tab_focus" => tab_focus(mut one.tab, mut one.browser.cdp, text(command, "tab")),
+        "read" => page_read(mut one.tab, mut one.browser.cdp),
+        "click" => page_click(mut one.tab, mut one.browser.cdp, text(command, "element")),
+        "type" => page_type(mut one.tab, mut one.browser.cdp, text(command, "element"), text(command, "text")),
+        "key" => page_key(mut one.tab, mut one.browser.cdp, text(command, "key")),
+        "scroll" => page_scroll(mut one.tab, mut one.browser.cdp, field(command, "amount")),
+        "back" => page_back(mut one.tab, mut one.browser.cdp),
+        "screenshot" => page_picture(mut one.tab, mut one.browser.cdp),
+        "fill" => fill(mut one.tab, mut one.browser.cdp, Login {
+            field: text(command, "field"),
+            value: text(command, "value"),
+            element: text(command, "element"),
+            sites: texts(command, "sites"),
+        }),
+        "state" => tab_shown(mut one.tab, mut one.browser.cdp),
+        _ => faulted("bad_request", "Unknown command"),
+    }
+}
+
+priv fn browser_command(mut list: Vec<Running>, command: std.json.Value) -> Verdict needs { Sys, std.sys.Env, std.sys.Fs } {
+    let op = text(command, "op")
+    if op == "launch" { return browser_start(mut list, command) }
+    let .Some(i) = running_index(list, text(command, "profile")) else { return faulted("not_running", "This profile's browser is not running") }
+    let .Some(one) = list.try_remove(i) else { return faulted("not_running", "This profile's browser is not running") }
+    if op == "close" {
+        end_browser(mut one.browser, one.settings.port, true)
+        return Verdict {}
+    }
+    let result = browser_verb(mut one, op, command)
+    if one.browser.cdp.stopped {
+        end_browser(mut one.browser, one.settings.port, false)
+        return faulted("browser_stopped", "The browser stopped. Launch it again")
+    }
+    list.push(move one)
+    result
+}
+
+// Read what the browsers say by themselves, and clear away one that is gone.
+priv fn browsers_step(mut list: Vec<Running>) -> bool needs { Sys } {
+    let any = false
+    let count = list.len()
+    for _ in 0..count {
+        let .Some(one) = list.try_remove(0) else { break }
+        if cdp_step(mut one.browser.cdp) { any = true }
+        let gone = one.browser.cdp.stopped
+        if one.browser.child is .Some(child) { if Sys.exited(child) == 1 { gone = true } }
+        if gone {
+            end_browser(mut one.browser, one.settings.port, false)
+            any = true
+        } else { list.push(move one) }
+    }
+    any
+}
+
+priv fn serve_browsers(mut console: Stream) needs { Sys, std.sys.Env, std.sys.Fs } {
+    let list: Vec<Running> = []
+    while Sys.stopping() == 0 && !console.failed {
+        let next = next_line(mut console)
+        if next.ended { break }
+        if next.line is .Some(line) {
+            let command = json(line)
+            let result = browser_command(mut list, command)
+            say(mut console, reply(field(command, "id"), result))
+            continue
+        }
+        if !browsers_step(mut list) { Sys.wait(250) }
+    }
+    while list.len() > 0 {
+        let .Some(one) = list.try_remove(0) else { break }
+        end_browser(mut one.browser, one.settings.port, true)
+    }
+}
+
+priv fn serve_relays(mut console: Stream) needs { Sys, std.sys.Env, std.sys.Fs } {
+    let host = host_now()
+    let r = Relay { synthetic: host.synthetic }
+    while Sys.stopping() == 0 && !console.failed {
+        let next = next_line(mut console)
+        if next.ended { break }
+        if next.line is .Some(line) {
+            let command = json(line)
+            let result = relay_command(mut r, command)
+            say(mut console, reply(field(command, "id"), result))
+            continue
+        }
+        if !relay_step(mut r) { Sys.wait(100) }
+    }
+    relay_end(mut r)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    provide { Sys } {
+        let mode = std.sys.Env.arg(1) ?? ""
+        if mode != "browser" && mode != "relay" {
+            std.sys.Stdio.eprintln("usage: live browser|relay")
+            return 2
+        }
+        if Sys.prepare() != 1 { return 1 }
+        let .Some(handle) = Sys.stdio() else { return 1 }
+        let console = Stream { handle: .Some(handle) }
+        if mode == "browser" { serve_browsers(mut console) } else { serve_relays(mut console) }
+        Sys.close(handle)
+    }
+    0
+}
+
+test "a reply carries the command's id and nothing it was not given" {
+    assert reply(json("7"), Verdict {}) == "{\"id\":7,\"ok\":true}"
+    assert reply(.Null, Verdict { fields: "\"a\":1" }) == "{\"id\":null,\"ok\":true,\"a\":1}"
+    assert reply(json("\"x\""), faulted("no_field", "None")) == "{\"id\":\"x\",\"ok\":false,\"code\":\"no_field\",\"message\":\"None\"}"
+}
+
+test "a verb needs its browser" {
+    provide { Sys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let list: Vec<Running> = []
+        assert browser_command(mut list, json(r#"{"op":"read","profile":"a"}"#)).code == "not_running"
+        assert browser_command(mut list, json(r#"{"op":"launch","profile":"a","root":"relative"}"#)).code == "bad_profile"
+        assert browser_command(mut list, json(r#"{"op":"launch","profile":"a","root":"/x","transport":"tcp"}"#)).code == "bad_request"
+    }
+}

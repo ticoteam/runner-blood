@@ -1,0 +1,328 @@
+namespace runner.live
+
+// One connection to a browser's DevTools protocol. Calls carry a number and
+// answers may come back in any order, so every call waits for its own number.
+// The same code reads NUL-separated messages from the inherited pipe and
+// WebSocket messages from a loopback DevTools port.
+priv const CALL_MS: u64 = 120000
+priv const NOT_RUNNING: str = "the browser is not running"
+priv const STOPPED: str = "the browser stopped"
+
+priv struct Answer {
+    ok: bool = false
+    value: std.json.Value = .Null
+    error: str = ""
+}
+
+priv struct Cdp {
+    link: Stream = Stream {}
+    pipe: bool = true
+    frames: Frames = Frames {}
+    next: u64 = 1
+    // Calls without an answer yet, by number, with the method to name in an error.
+    waiting: Map<u64, str> = []
+    answers: Map<u64, Answer> = []
+    // Bytes already searched for the pipe's separator.
+    scanned: u64 = 0
+    stopped: bool = false
+}
+
+priv fn failure(message: str) -> Answer { Answer { error: message.clone() } }
+
+// Release every waiter at once. Nobody waits out a timeout for a dead browser.
+priv fn cdp_stop(mut c: Cdp) {
+    if c.stopped { return }
+    c.stopped = true
+    for id in c.waiting.keys_view() { c.answers.insert(id, failure(STOPPED)) }
+    c.waiting = []
+}
+
+// Take one message. Events, answers nobody waits for and text that is no
+// protocol message are dropped: none of them may reach a waiter.
+priv fn cdp_accept(mut c: Cdp, data: [u8]) {
+    let message = std.json.Value.parse_bytes(data) ?? .Null
+    let id = number(message, "id", 0)
+    if id == 0 || !c.waiting.contains(id) { return }
+    let _ = c.waiting.remove(id)
+    let error = field(message, "error")
+    if error is .Null {
+        c.answers.insert(id, Answer { ok: true, value: field(message, "result") })
+        return
+    }
+    c.answers.insert(id, failure(shortened(text(error, "message"), 200)))
+}
+
+priv fn shortened(s: str, limit: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for ch in s.chars() {
+        if n == limit { return out }
+        out.push(std.text.from_scalar(ch))
+        n += 1
+    }
+    out
+}
+
+priv fn cdp_read_pipe(mut c: Cdp) {
+    let at: u64 = 0
+    while at < c.link.input.len() {
+        let from = std.num.max<u64>(at, c.scanned)
+        let end = std.bytes.find_byte(c.link.input.view_of(), from, c.link.input.len(), 0)
+        if end == c.link.input.len() { break }
+        let one = std.bytes.Bytes.with_capacity(end - at)
+        one.push_bytes(c.link.input.view_of()[at..end])
+        if one.len() > 0 { cdp_accept(mut c, one.view_of()) }
+        at = end + 1
+        c.scanned = at
+    }
+    if at > 0 { c.link.input.consume(at) }
+    c.scanned = c.link.input.len()
+    if c.link.input.len() > c.frames.limit { cdp_stop(mut c) }
+}
+
+priv fn cdp_read(mut c: Cdp) needs { Sys } {
+    if c.pipe { cdp_read_pipe(mut c); return }
+    while frames_take(mut c.frames, mut c.link.input, mut c.link.output) is .Some(m) {
+        if m.kind == OP_TEXT { cdp_accept(mut c, m.data.view_of()) }
+    }
+    if c.frames.ended != 0 {
+        // Try once to send the closing frame. The connection is over either way.
+        let _ = stream_push(mut c.link)
+        cdp_stop(mut c)
+    }
+}
+
+// Move bytes once in each direction. True when anything happened.
+priv fn cdp_step(mut c: Cdp) -> bool needs { Sys } {
+    if c.stopped { return false }
+    let sent = stream_push(mut c.link)
+    let got = stream_pull(mut c.link, c.frames.limit + 1024)
+    if got { cdp_read(mut c) }
+    if c.link.failed || c.link.ended { cdp_stop(mut c) }
+    sent || got
+}
+
+priv fn cdp_message(id: u64, method: str, params: str, session: str) -> str {
+    let shown = if params.is_empty() { "{}" } else { params.clone() }
+    if session.is_empty() { return "{\"id\":$id,\"method\":${quote(method)},\"params\":$shown}" }
+    "{\"id\":$id,\"method\":${quote(method)},\"params\":$shown,\"sessionId\":${quote(session)}}"
+}
+
+// Queue one call and return its number. A call that cannot leave is answered
+// at once and leaves nothing behind in `waiting`.
+priv fn cdp_send(mut c: Cdp, method: str, params: str, session: str) -> u64 needs { Sys } {
+    let id = c.next
+    c.next += 1
+    if c.stopped || c.link.handle.is_none() {
+        c.answers.insert(id, failure(NOT_RUNNING))
+        return id
+    }
+    c.waiting.insert(id, method.clone())
+    let message = cdp_message(id, method, params, session)
+    let queued = true
+    if c.pipe {
+        c.link.output.push_str(message)
+        c.link.output.push_byte(0)
+    } else { queued = frame_put(mut c.link.output, OP_TEXT, message) }
+    let _ = stream_push(mut c.link)
+    if !queued || c.link.failed {
+        let _ = c.waiting.remove(id)
+        c.answers.insert(id, failure(NOT_RUNNING))
+        // The others learn it from the same broken connection.
+        if c.link.failed { cdp_stop(mut c) }
+    }
+    id
+}
+
+priv fn cdp_wait(mut c: Cdp, id: u64, ms: u64) -> Answer needs { Sys } {
+    let until = Sys.now() + ms
+    while true {
+        if c.answers.lookup(id) is .Some(answer) {
+            let _ = c.answers.remove(id)
+            return answer.clone()
+        }
+        let .Some(method) = c.waiting.lookup(id) else { return failure(NOT_RUNNING) }
+        let now = Sys.now()
+        if now >= until || Sys.stopping() != 0 {
+            // A late answer finds nobody waiting and is dropped.
+            let _ = c.waiting.remove(id)
+            return failure("$method did not answer")
+        }
+        if !cdp_step(mut c) { Sys.wait(std.num.min<u64>(until - now, 200)) }
+    }
+    failure(NOT_RUNNING)
+}
+
+priv fn cdp_call(mut c: Cdp, method: str, params: str, session: str) -> Answer needs { Sys } {
+    let id = cdp_send(mut c, method, params, session)
+    cdp_wait(mut c, id, CALL_MS)
+}
+
+// The first two lines Chrome writes to its profile: a port, then the path of
+// the browser's own endpoint.
+priv struct DevTools {
+    port: u64
+    path: str
+}
+
+priv fn devtools_path(path: str) -> bool {
+    let id = std.text.strip_prefix(path, "/devtools/browser/") ?? ""
+    if id.is_empty() || id.len() > 100 { return false }
+    let bytes: [u8] = id
+    for ch in bytes { if !alphanumeric(ch) && ch != '-' { return false } }
+    true
+}
+
+priv fn active_port(content: str) -> Option<DevTools> {
+    let lines = content.split("\n")
+    if lines.len() < 2 { return .None }
+    let digits = trimmed(lines[0])
+    let port = std.num.parse_u64(digits) ?? 0
+    let path = trimmed(lines[1])
+    if port == 0 || port > 65535 || digits != "$port" || !devtools_path(path) { return .None }
+    .Some(DevTools { port, path })
+}
+
+// `/json/version` names a WebSocket URL. Only its path is taken, and only when
+// the URL points back at the very port that was asked.
+priv fn version_path(body: str, port: u64) -> Option<str> {
+    let url = text(json(body), "webSocketDebuggerUrl")
+    for host in ["127.0.0.1", "localhost"] {
+        let path = std.text.strip_prefix(url, "ws://$host:$port") ?? ""
+        if devtools_path(path) { return .Some("$path") }
+    }
+    .None
+}
+
+priv struct Exchange {
+    head: Head = Head {}
+    body: str = ""
+}
+
+priv fn loopback_open(port: u64, until: u64) -> Option<Stream> needs { Sys } {
+    let .Some(handle) = Sys.dial(port) else { return .None }
+    let s = Stream { handle: .Some(handle) }
+    while true {
+        let state = Sys.ready(handle)
+        if state == 1 { return .Some(s) }
+        if state < 0 || Sys.now() >= until || Sys.stopping() != 0 { break }
+        Sys.wait(50)
+    }
+    Sys.close(handle)
+    .None
+}
+
+// Send what is queued and wait for one whole answer head.
+priv fn loopback_head(mut s: Stream, until: u64) -> Option<Head> needs { Sys } {
+    while Sys.now() < until && Sys.stopping() == 0 {
+        if head_end(s.input.view_of()) is .Some(end) {
+            let parsed = parse_answer(s.input.view_of()[0..end])
+            s.input.consume(end)
+            return parsed
+        }
+        if s.ended || s.failed || s.input.len() > HEAD_LIMIT { return .None }
+        let sent = stream_push(mut s)
+        let got = stream_pull(mut s, HEAD_LIMIT + 1)
+        if !sent && !got { Sys.wait(50) }
+    }
+    .None
+}
+
+priv fn loopback_get(port: u64, path: str, until: u64) -> Option<Exchange> needs { Sys } {
+    let .Some(s) = loopback_open(port, until) else { return .None }
+    s.output.push_str("GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n")
+    let result: Option<Exchange> = .None
+    if loopback_head(mut s, until) is .Some(head) {
+        if answer_content(head, "GET") is .Some(found) {
+            let content = found.clone()
+            let out = std.bytes.Bytes.new()
+            while !content.done && !content.bad && out.len() <= HEAD_LIMIT && Sys.now() < until {
+                let fed = content_feed(mut content, mut s.input, mut out)
+                if content.done { break }
+                if s.ended || s.failed {
+                    if content.framing is .UntilClose { content.done = s.ended }
+                    break
+                }
+                let got = stream_pull(mut s, HEAD_LIMIT)
+                if !fed && !got { Sys.wait(50) }
+            }
+            if content.done { result = .Some(Exchange { head: head.clone(), body: out.to_str() ?? "" }) }
+        }
+    }
+    stream_close(mut s)
+    result
+}
+
+// Ask the port which endpoint is the browser, then upgrade to it. The file and
+// the port must agree, so another program that took the port is refused.
+priv fn cdp_connect(at: DevTools, until: u64) -> Option<Cdp> needs { Sys } {
+    let .Some(version) = loopback_get(at.port, "/json/version", until) else { return .None }
+    if version.head.status != 200 { return .None }
+    if version_path(version.body, at.port) != .Some(at.path.clone()) { return .None }
+    let .Some(plan) = ws_upgrade("127.0.0.1:${at.port}", at.path) else { return .None }
+    let .Some(s) = loopback_open(at.port, until) else { return .None }
+    s.output.push_str(plan.request)
+    let agreed = false
+    if loopback_head(mut s, until) is .Some(head) { agreed = ws_agreed(head, plan.accept, true) }
+    if !agreed {
+        stream_close(mut s)
+        return .None
+    }
+    // Bytes that followed the head are the first frames.
+    let c = Cdp { link: s, pipe: false }
+    cdp_read(mut c)
+    .Some(c)
+}
+
+test "answers reach their own call in any order and strays reach nobody" {
+    let c = Cdp {}
+    for id in [1u64, 2u64, 3u64] { c.waiting.insert(id, "Fixture.call") }
+    let one = "{\"id\":3,\"result\":{\"n\":3}}"
+    let two = "{\"method\":\"Target.created\",\"params\":{}}"
+    let long = std.text.repeat("e", 300)
+    let three = "{\"id\":1,\"error\":{\"message\":\"$long\"}}"
+    for part in [one, two, "not json", "{\"id\":9,\"result\":{}}", three] {
+        c.link.input.push_str(part)
+        c.link.input.push_byte(0)
+    }
+    // The last message is still arriving.
+    c.link.input.push_str("{\"id\":2,\"res")
+    cdp_read_pipe(mut c)
+    assert c.answers.len() == 2 && c.waiting.len() == 1 && c.waiting.contains(2)
+    let .Some(third) = c.answers.lookup(3) else { fail std.NotFound {} }
+    assert third.ok && number(third.value, "n", 0) == 3
+    let .Some(first) = c.answers.lookup(1) else { fail std.NotFound {} }
+    assert !first.ok && first.error.len() == 200
+    c.link.input.push_str("ult\":{}}")
+    c.link.input.push_byte(0)
+    cdp_read_pipe(mut c)
+    assert c.waiting.len() == 0 && c.link.input.len() == 0
+}
+
+test "a stopped browser fails every waiter and each later call at once" {
+    provide { Sys } {
+        let c = Cdp {}
+        for id in [1u64, 2u64] { c.waiting.insert(id, "Fixture.call") }
+        c.next = 3
+        cdp_stop(mut c)
+        assert cdp_wait(mut c, 1, 60000).error == STOPPED
+        assert cdp_wait(mut c, 2, 60000).error == STOPPED
+        let late = cdp_send(mut c, "Fixture.late", "", "")
+        assert cdp_wait(mut c, late, 60000).error == NOT_RUNNING
+        assert c.waiting.len() == 0 && c.answers.len() == 0
+    }
+}
+
+test "a DevTools endpoint is this port's browser and nothing else" {
+    let .Some(good) = active_port("41234\n/devtools/browser/0a1b-2c\n") else { fail std.NotFound {} }
+    assert good.port == 41234 && good.path == "/devtools/browser/0a1b-2c"
+    for bad in ["", "41234", "0\n/devtools/browser/a", "70000\n/devtools/browser/a", "41234\n/devtools/page/a",
+        "41234\n/devtools/browser/", "41234\n/devtools/browser/../a", "x\n/devtools/browser/a", "041\n/devtools/browser/a"] {
+        assert active_port(bad) is .None
+    }
+    let url = "ws://127.0.0.1:41234/devtools/browser/0a1b-2c"
+    assert version_path("{\"webSocketDebuggerUrl\":\"$url\"}", 41234) == .Some("/devtools/browser/0a1b-2c")
+    assert version_path("{\"webSocketDebuggerUrl\":\"$url\"}", 41235) is .None
+    assert version_path("{\"webSocketDebuggerUrl\":\"ws://other.test:41234/devtools/browser/a\"}", 41234) is .None
+    assert version_path("{}", 41234) is .None
+}

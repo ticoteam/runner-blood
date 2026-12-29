@@ -1,0 +1,547 @@
+namespace runner.live
+
+// One tab at a time, driven over the DevTools protocol. Our scripts run in an
+// isolated world: they see the page's elements, while the page sees neither
+// the scripts nor what they remember.
+priv const READ_LIMIT: u64 = 30000
+priv const TYPE_LIMIT: u64 = 50000
+priv const PICTURE_LIMIT: u64 = 5000000
+
+priv struct Verdict {
+    code: str = ""
+    message: str = ""
+    // Members of the reply object, already encoded.
+    fields: str = ""
+}
+
+priv fn faulted(code: str, message: str) -> Verdict { Verdict { code: code.clone(), message: message.clone() } }
+
+// Where a script runs. A frame of another process has a session of its own.
+priv struct World {
+    session: str = ""
+    frame: str = ""
+    context: u64 = 0
+}
+
+priv struct Tab {
+    target: str = ""
+    session: str = ""
+    frame: str = ""
+    // The document the context belongs to. A new one needs a new context.
+    loader: str = ""
+    context: u64 = 0
+    // Worlds that remember a filled field, for the next picture.
+    // They outlive a change of tab: the page may be shown again.
+    filled: Vec<World> = []
+    // The session of every tab used so far, by target.
+    sessions: Map<str, str> = []
+}
+
+priv const ACTIVE: str = r#"(() => {
+  let e = document.activeElement;
+  while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement;
+  return e;
+})()"#
+
+priv const FOCUS_TEXT: str = r#"function () {
+  const e = this;
+  const type = (e.type || 'text').toLowerCase();
+  const plain = e.tagName === 'TEXTAREA' || (e.tagName === 'INPUT' &&
+    !['button', 'submit', 'reset', 'image', 'checkbox', 'radio', 'file', 'hidden', 'range', 'color'].includes(type));
+  if (!e.isConnected || !(plain || e.isContentEditable) || e.disabled || e.readOnly) return false;
+  e.focus();
+  if (typeof e.select === 'function') e.select();
+  else e.ownerDocument.getSelection().selectAllChildren(e);
+  return true;
+}"#
+
+priv const PRESS: str = r#"function () { if (!this.isConnected) return false; this.click(); return true; }"#
+
+// The page as text, with a reference for everything that can be used. What a
+// login filled in, and every password, is reported as filled and no more.
+priv const OUTLINE: str = r#"(() => {
+  const refs = [null];
+  const lines = [];
+  let size = 0;
+  const secret = new Set((globalThis.__runnerFilled || []).map((r) => r.deref()).filter(Boolean));
+  const hide = [...secret].map((e) => e.value).filter((v) => v && v.length > 3);
+  const names = { A: 'link', BUTTON: 'button', SELECT: 'select', TEXTAREA: 'textbox', IFRAME: 'frame', SUMMARY: 'button' };
+  const roles = ['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'option', 'combobox', 'textbox', 'searchbox'];
+  const squeeze = (t) => String(t || '').replace(/\s+/g, ' ').trim();
+  const clean = (t) => hide.reduce((s, v) => s.split(v).join('[filled]'), t);
+  const add = (t) => { if (size < 30000) { lines.push(clean(t)); size += t.length + 1; } };
+  const walk = (parent) => {
+    for (const e of parent.childNodes) {
+      if (size >= 30000) return;
+      if (e.nodeType === 3) { const t = squeeze(e.data); if (t) add(t); continue; }
+      if (e.nodeType !== 1 || ['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE'].includes(e.tagName)) continue;
+      const style = getComputedStyle(e);
+      if (style.display === 'none' || style.visibility === 'hidden') continue;
+      const type = e.tagName === 'INPUT' ? (e.type || 'text').toLowerCase() : '';
+      if (type === 'hidden') continue;
+      const given = squeeze(e.getAttribute('role')).toLowerCase();
+      const role = roles.includes(given) ? given : type ? (['button', 'submit', 'reset', 'image'].includes(type) ? 'button' :
+        ['checkbox', 'radio'].includes(type) ? type : 'textbox') : names[e.tagName] || (e.isContentEditable ? 'textbox' : '');
+      if (role) {
+        refs.push(e);
+        const label = squeeze(e.getAttribute('aria-label') || (e.labels && e.labels[0] && e.labels[0].innerText) || e.placeholder ||
+          (role === 'textbox' || role === 'select' ? '' : e.innerText || (role === 'button' && e.value)) || e.title || e.name).slice(0, 200);
+        let state = e.disabled ? ' (disabled)' : '';
+        if (type === 'checkbox' || type === 'radio') state += e.checked ? ' (checked)' : '';
+        else if (type === 'password' || secret.has(e)) state += e.value ? ' (filled)' : '';
+        else if (role === 'textbox' && e.value) state += ' = ' + JSON.stringify(e.value.slice(0, 200));
+        else if (e.tagName === 'SELECT' && e.selectedOptions[0]) state += ' = ' + JSON.stringify(squeeze(e.selectedOptions[0].text));
+        add('[e' + (refs.length - 1) + '] ' + role + ' ' + JSON.stringify(label) + state);
+        continue;
+      }
+      if (/^H[1-6]$/.test(e.tagName)) { add('#'.repeat(+e.tagName[1]) + ' ' + squeeze(e.innerText)); continue; }
+      walk(e.shadowRoot || e);
+    }
+  };
+  walk(document.body || document.documentElement);
+  globalThis.__runnerRefs = refs;
+  return { text: lines.join('\n').slice(0, 30000), more: size >= 30000 };
+})()"#
+
+// Draw every field that holds a filled value as dots before a picture.
+priv const COVER: str = r#"(async () => {
+  const filled = (globalThis.__runnerFilled || []).map((r) => r.deref()).filter((e) => e && e.isConnected);
+  const values = [...new Set(filled.map((e) => e.value).filter(Boolean))];
+  const covered = new Set(filled);
+  for (const e of document.querySelectorAll('input, textarea')) if (values.some((v) => e.value.includes(v))) covered.add(e);
+  globalThis.__runnerCovered = [...covered].map((e) => [e, e.getAttribute('style')]);
+  for (const e of covered) e.style.setProperty('-webkit-text-security', 'disc', 'important');
+  if (covered.size) await new Promise((done) => {
+    requestAnimationFrame(() => requestAnimationFrame(done));
+    setTimeout(done, 150);
+  });
+  return { covered: covered.size };
+})()"#
+
+priv const UNCOVER: str = r#"(() => {
+  for (const [e, style] of globalThis.__runnerCovered || []) {
+    if (style === null) e.removeAttribute('style'); else e.setAttribute('style', style);
+  }
+  globalThis.__runnerCovered = [];
+  return true;
+})()"#
+
+priv fn evaluation(context: u64, expression: str, by_value: bool) -> str {
+    "{\"expression\":${quote(expression)},\"contextId\":$context,\"returnByValue\":$by_value,\"awaitPromise\":true,\"objectGroup\":\"runner\"}"
+}
+
+// A script that threw has no value.
+priv fn script_value(answer: Answer) -> std.json.Value {
+    if !answer.ok || field(answer.value, "exceptionDetails") != .Null { return .Null }
+    dig(answer.value, "result.value")
+}
+
+priv fn evaluate(mut c: Cdp, w: World, expression: str) -> std.json.Value needs { Sys } {
+    script_value(cdp_call(mut c, "Runtime.evaluate", evaluation(w.context, expression, true), w.session))
+}
+
+priv fn call_on(mut c: Cdp, session: str, object: str, body: str) -> std.json.Value needs { Sys } {
+    let params = "{\"objectId\":${quote(object)},\"functionDeclaration\":${quote(body)},\"returnByValue\":true}"
+    script_value(cdp_call(mut c, "Runtime.callFunctionOn", params, session))
+}
+
+priv fn object_in(mut c: Cdp, w: World, expression: str) -> str needs { Sys } {
+    let answer = cdp_call(mut c, "Runtime.evaluate", evaluation(w.context, expression, false), w.session)
+    if !answer.ok || field(answer.value, "exceptionDetails") != .Null { return "" }
+    text(field(answer.value, "result"), "objectId")
+}
+
+priv fn focused_object(mut c: Cdp, w: World) -> str needs { Sys } { object_in(mut c, w, ACTIVE) }
+
+priv fn new_context(mut c: Cdp, session: str, frame: str) -> u64 needs { Sys } {
+    let params = "{\"frameId\":${quote(frame)},\"worldName\":\"runner\",\"grantUniveralAccess\":false}"
+    let answer = cdp_call(mut c, "Page.createIsolatedWorld", params, session)
+    if !answer.ok { return 0 }
+    number(answer.value, "executionContextId", 0)
+}
+
+// Make sure the tab's context belongs to the document that is shown now.
+priv fn settle_world(mut t: Tab, mut c: Cdp) -> bool needs { Sys } {
+    let answer = cdp_call(mut c, "Page.getFrameTree", "", t.session)
+    let frame = dig(answer.value, "frameTree.frame")
+    let id = text(frame, "id")
+    let loader = text(frame, "loaderId")
+    if !answer.ok || id.is_empty() { return false }
+    if t.context != 0 && t.frame == id && t.loader == loader { return true }
+    t.frame = id
+    t.loader = loader
+    t.context = new_context(mut c, t.session, t.frame)
+    t.context != 0
+}
+
+// Evaluate in the tab. A navigation in between destroys the context, so try
+// again once in the new document.
+priv fn in_tab(mut t: Tab, mut c: Cdp, expression: str) -> std.json.Value needs { Sys } {
+    for _ in 0..2 {
+        if !settle_world(mut t, mut c) { return .Null }
+        let answer = cdp_call(mut c, "Runtime.evaluate", evaluation(t.context, expression, true), t.session)
+        if answer.ok { return script_value(answer) }
+        t.context = 0
+    }
+    .Null
+}
+
+// `e12` as 12, 0 for anything else.
+priv fn reference(s: str) -> u64 {
+    let digits = std.text.strip_prefix(s, "e") ?? ""
+    let n = std.num.parse_u64(digits) ?? 0
+    if n > 1000000 || digits != "$n" { return 0 }
+    n
+}
+
+// References die with their document: this never makes a new context.
+priv fn element_object(mut t: Tab, mut c: Cdp, name: str) -> str needs { Sys } {
+    let n = reference(name)
+    if n == 0 || t.context == 0 { return "" }
+    let w = World { session: t.session.clone(), frame: t.frame.clone(), context: t.context }
+    object_in(mut c, w, "(globalThis.__runnerRefs || [])[$n] || null")
+}
+
+// The page inside a frame element. A frame of another site usually lives in a
+// process, and so a session, of its own.
+priv fn frame_world(mut t: Tab, mut c: Cdp, outer: World, object: str) -> Option<World> needs { Sys } {
+    let node = cdp_call(mut c, "DOM.describeNode", "{\"objectId\":${quote(object)}}", outer.session)
+    let frame = text(field(node.value, "node"), "frameId")
+    if !node.ok || frame.is_empty() { return .None }
+    let near = new_context(mut c, outer.session, frame)
+    if near != 0 { return .Some(World { session: outer.session.clone(), frame, context: near }) }
+    let session = attached(mut c, frame)
+    if session.is_empty() { return .None }
+    let far = new_context(mut c, session, frame)
+    if far == 0 { return .None }
+    .Some(World { session, frame, context: far })
+}
+
+priv fn remember_world(mut t: Tab, w: World) {
+    for known in t.filled { if known.session == w.session && known.context == w.context { return } }
+    t.filled.push(w.clone())
+}
+
+priv fn attached(mut c: Cdp, target: str) -> str needs { Sys } {
+    let answer = cdp_call(mut c, "Target.attachToTarget", "{\"targetId\":${quote(target)},\"flatten\":true}", "")
+    if !answer.ok { return "" }
+    text(answer.value, "sessionId")
+}
+
+// The address as the browser itself reports it, which no page can forge.
+priv fn tab_url(mut t: Tab, mut c: Cdp) -> str needs { Sys } {
+    let answer = cdp_call(mut c, "Target.getTargetInfo", "{\"targetId\":${quote(t.target)}}", "")
+    if !answer.ok { return "" }
+    text(field(answer.value, "targetInfo"), "url")
+}
+
+priv fn tab_shown(mut t: Tab, mut c: Cdp) -> Verdict needs { Sys } {
+    let answer = cdp_call(mut c, "Target.getTargetInfo", "{\"targetId\":${quote(t.target)}}", "")
+    if !answer.ok { return faulted("page_error", answer.error) }
+    let info = field(answer.value, "targetInfo")
+    let url = quote(text(info, "url"))
+    let title = quote(shortened(text(info, "title"), 300))
+    Verdict { fields: "\"tab\":${quote(t.target)},\"url\":$url,\"title\":$title" }
+}
+
+// Use this tab from now on. The two calls travel together and may be answered
+// in either order.
+priv fn use_tab(mut t: Tab, mut c: Cdp, target: str) -> bool needs { Sys } {
+    if t.target == target && !t.session.is_empty() { return true }
+    let session = t.sessions.lookup(target) ?? ""
+    if session.is_empty() { session = attached(mut c, target) }
+    if session.is_empty() { return false }
+    t.sessions.insert(target.clone(), session.clone())
+    t.target = target.clone()
+    t.session = session.clone()
+    t.context = 0
+    let focus = cdp_send(mut c, "Emulation.setFocusEmulationEnabled", "{\"enabled\":true}", session)
+    let tree = cdp_send(mut c, "Page.getFrameTree", "", session)
+    let shown = cdp_wait(mut c, tree, CALL_MS)
+    let _ = cdp_wait(mut c, focus, CALL_MS)
+    let frame = dig(shown.value, "frameTree.frame")
+    t.frame = text(frame, "id")
+    t.loader = text(frame, "loaderId")
+    if !t.frame.is_empty() { t.context = new_context(mut c, session, t.frame) }
+    // A session that no longer answers must not be used again.
+    if t.context == 0 {
+        let _ = t.sessions.remove(target)
+        t.session = ""
+    }
+    t.context != 0
+}
+
+priv struct Shown {
+    id: str
+    url: str
+    title: str
+}
+
+priv fn open_tabs(mut c: Cdp) -> Vec<Shown> needs { Sys } {
+    let out: Vec<Shown> = []
+    let answer = cdp_call(mut c, "Target.getTargets", "", "")
+    if field(answer.value, "targetInfos") is .List(items) {
+        for i in 0..items.len() {
+            let url = text(items[i], "url")
+            if text(items[i], "type") != "page" || url.starts_with("devtools://") || url.starts_with("chrome-extension://") { continue }
+            out.push(Shown { id: text(items[i], "targetId"), url, title: shortened(text(items[i], "title"), 300) })
+        }
+    }
+    out
+}
+
+priv fn tab_list(t: Tab, mut c: Cdp) -> Verdict needs { Sys } {
+    let rows: Vec<str> = []
+    for tab in open_tabs(mut c) {
+        let current = tab.id == t.target
+        rows.push("{\"tab\":${quote(tab.id)},\"url\":${quote(tab.url)},\"title\":${quote(tab.title)},\"current\":$current}")
+    }
+    let list = std.text.join(rows, ",")
+    Verdict { fields: "\"tabs\":[$list]" }
+}
+
+priv fn tab_open(mut t: Tab, mut c: Cdp) -> Verdict needs { Sys } {
+    let answer = cdp_call(mut c, "Target.createTarget", "{\"url\":\"about:blank\"}", "")
+    let target = text(answer.value, "targetId")
+    if !answer.ok || target.is_empty() || !use_tab(mut t, mut c, target) { return faulted("page_error", "The tab could not be opened") }
+    tab_shown(mut t, mut c)
+}
+
+priv fn tab_known(mut c: Cdp, target: str) -> bool needs { Sys } {
+    for tab in open_tabs(mut c) { if tab.id == target { return true } }
+    false
+}
+
+priv fn tab_focus(mut t: Tab, mut c: Cdp, target: str) -> Verdict needs { Sys } {
+    if !tab_known(mut c, target) { return faulted("no_tab", "There is no such tab") }
+    let answer = cdp_call(mut c, "Target.activateTarget", "{\"targetId\":${quote(target)}}", "")
+    if !answer.ok || !use_tab(mut t, mut c, target) { return faulted("page_error", "The tab could not be shown") }
+    tab_shown(mut t, mut c)
+}
+
+// A browser without a tab may quit, so another one is there before the last
+// one goes.
+priv fn tab_close(mut t: Tab, mut c: Cdp, target: str) -> Verdict needs { Sys } {
+    if !tab_known(mut c, target) { return faulted("no_tab", "There is no such tab") }
+    if target == t.target {
+        let other = ""
+        for tab in open_tabs(mut c) { if tab.id != target { other = tab.id.clone() } }
+        if other.is_empty() {
+            let opened = tab_open(mut t, mut c)
+            if !opened.code.is_empty() { return opened }
+        } else if !use_tab(mut t, mut c, other) { return faulted("page_error", "No other tab could be shown") }
+    }
+    let answer = cdp_call(mut c, "Target.closeTarget", "{\"targetId\":${quote(target)}}", "")
+    if !answer.ok { return faulted("page_error", answer.error) }
+    let _ = t.sessions.remove(target)
+    tab_list(t, mut c)
+}
+
+priv fn page_open(mut t: Tab, mut c: Cdp, url: str, sites: Vec<str>) -> Verdict needs { Sys } {
+    if place(url) is .None { return faulted("bad_request", "Only http and https addresses open") }
+    if !sites.is_empty() && !page_allowed(url, sites) { return faulted("not_on_site", "This address is not on an allowed site") }
+    let answer = cdp_call(mut c, "Page.navigate", "{\"url\":${quote(url)}}", t.session)
+    if !answer.ok { return faulted("navigation_failed", answer.error) }
+    let why = text(answer.value, "errorText")
+    if !why.is_empty() { return faulted("navigation_failed", shortened(why, 200)) }
+    page_settled(mut t, mut c)
+    // A redirect may have led somewhere else entirely.
+    if !sites.is_empty() && !page_allowed(tab_url(mut t, mut c), sites) {
+        let _ = cdp_call(mut c, "Page.navigate", "{\"url\":\"about:blank\"}", t.session)
+        return faulted("not_on_site", "The page led to a site that is not allowed")
+    }
+    tab_shown(mut t, mut c)
+}
+
+// Wait for the document, up to a limit: some pages never finish loading.
+priv fn page_settled(mut t: Tab, mut c: Cdp) needs { Sys } {
+    let until = Sys.now() + 20000
+    while Sys.now() < until && Sys.stopping() == 0 && !c.stopped {
+        if in_tab(mut t, mut c, "document.readyState") == .Str("complete") { return }
+        Sys.wait(100)
+    }
+}
+
+priv fn page_read(mut t: Tab, mut c: Cdp) -> Verdict needs { Sys } {
+    let seen = in_tab(mut t, mut c, OUTLINE)
+    if !seen.is_object() { return faulted("page_error", "The page could not be read") }
+    let shown = tab_shown(mut t, mut c)
+    if !shown.code.is_empty() { return shown }
+    let body = quote(shortened(text(seen, "text"), READ_LIMIT))
+    Verdict { fields: "${shown.fields},\"text\":$body,\"more\":${flag(seen, "more")}" }
+}
+
+priv struct Point {
+    x: i64
+    y: i64
+}
+
+// The middle of the first area that is really drawn.
+priv fn middle(quads: std.json.Value) -> Option<Point> {
+    let .List(areas) = quads else { return .None }
+    for i in 0..areas.len() {
+        let .List(p) = areas[i] else { continue }
+        if p.len() != 8 { continue }
+        let at = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        for k in 0..8 { at[k] = p[k].as_f64() ?? 0.0 }
+        let wide = std.num.max<f64>(at[0], at[4]) - std.num.min<f64>(at[0], at[4])
+        let tall = std.num.max<f64>(at[1], at[5]) - std.num.min<f64>(at[1], at[5])
+        if wide < 1.0 || tall < 1.0 { continue }
+        return .Some(Point { x: ((at[0] + at[2] + at[4] + at[6]) / 4.0).to_i64(), y: ((at[1] + at[3] + at[5] + at[7]) / 4.0).to_i64() })
+    }
+    .None
+}
+
+priv fn page_click(mut t: Tab, mut c: Cdp, element: str) -> Verdict needs { Sys } {
+    let object = element_object(mut t, mut c, element)
+    if object.is_empty() { return faulted("stale_ref", "Read the page again: this reference is no longer valid") }
+    let named = "{\"objectId\":${quote(object)}}"
+    let _ = cdp_call(mut c, "DOM.scrollIntoViewIfNeeded", named, t.session)
+    let quads = cdp_call(mut c, "DOM.getContentQuads", named, t.session)
+    let clicked = false
+    if middle(field(quads.value, "quads")) is .Some(p) {
+        clicked = true
+        for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
+            let button = if kind == "mouseMoved" { "none" } else { "left" }
+            let count: u64 = if kind == "mouseMoved" { 0 } else { 1 }
+            let params = "{\"type\":\"$kind\",\"x\":${p.x},\"y\":${p.y},\"button\":\"$button\",\"clickCount\":$count}"
+            if !cdp_call(mut c, "Input.dispatchMouseEvent", params, t.session).ok { clicked = false }
+        }
+    }
+    // Nothing drawn to aim at: let the element click itself.
+    if !clicked && call_on(mut c, t.session, object, PRESS) != .Bool(true) { return faulted("page_error", "The element could not be clicked") }
+    page_settled(mut t, mut c)
+    tab_shown(mut t, mut c)
+}
+
+priv fn page_type(mut t: Tab, mut c: Cdp, element: str, words: str) -> Verdict needs { Sys } {
+    if words.len() > TYPE_LIMIT { return faulted("bad_request", "The text is too long") }
+    if !element.is_empty() {
+        let object = element_object(mut t, mut c, element)
+        if object.is_empty() { return faulted("stale_ref", "Read the page again: this reference is no longer valid") }
+        if call_on(mut c, t.session, object, FOCUS_TEXT) != .Bool(true) { return faulted("no_field", "This element takes no text") }
+    }
+    let typed = cdp_call(mut c, "Input.insertText", "{\"text\":${quote(words)}}", t.session)
+    if !typed.ok { return faulted("page_error", "The text could not be typed") }
+    Verdict {}
+}
+
+priv struct Stroke {
+    code: str
+    number: u64
+    typed: str
+}
+
+priv fn stroke(name: str) -> Option<Stroke> {
+    match name {
+        "Enter" => .Some(Stroke { code: "Enter", number: 13, typed: "\r" }),
+        "Tab" => .Some(Stroke { code: "Tab", number: 9, typed: "" }),
+        "Escape" => .Some(Stroke { code: "Escape", number: 27, typed: "" }),
+        "Backspace" => .Some(Stroke { code: "Backspace", number: 8, typed: "" }),
+        "Delete" => .Some(Stroke { code: "Delete", number: 46, typed: "" }),
+        "ArrowLeft" => .Some(Stroke { code: "ArrowLeft", number: 37, typed: "" }),
+        "ArrowUp" => .Some(Stroke { code: "ArrowUp", number: 38, typed: "" }),
+        "ArrowRight" => .Some(Stroke { code: "ArrowRight", number: 39, typed: "" }),
+        "ArrowDown" => .Some(Stroke { code: "ArrowDown", number: 40, typed: "" }),
+        "PageUp" => .Some(Stroke { code: "PageUp", number: 33, typed: "" }),
+        "PageDown" => .Some(Stroke { code: "PageDown", number: 34, typed: "" }),
+        "End" => .Some(Stroke { code: "End", number: 35, typed: "" }),
+        "Home" => .Some(Stroke { code: "Home", number: 36, typed: "" }),
+        "Space" => .Some(Stroke { code: "Space", number: 32, typed: " " }),
+        _ => .None,
+    }
+}
+
+priv fn page_key(mut t: Tab, mut c: Cdp, name: str) -> Verdict needs { Sys } {
+    let shifted = std.text.strip_prefix(name, "Shift+") ?? ""
+    let bare = if shifted.is_empty() { name.clone() } else { shifted.clone() }
+    let held: u64 = if shifted.is_empty() { 0 } else { 8 }
+    let .Some(s) = stroke(bare) else { return faulted("bad_request", "This key has no name here") }
+    let key = if bare == "Space" { " " } else { bare.clone() }
+    for kind in ["keyDown", "keyUp"] {
+        let typed = if kind == "keyDown" { s.typed.clone() } else { "" }
+        let params = "{\"type\":\"$kind\",\"key\":${quote(key)},\"code\":\"${s.code}\",\"windowsVirtualKeyCode\":${s.number},\"modifiers\":$held,\"text\":${quote(typed)}}"
+        if !cdp_call(mut c, "Input.dispatchKeyEvent", params, t.session).ok { return faulted("page_error", "The key could not be pressed") }
+    }
+    page_settled(mut t, mut c)
+    tab_shown(mut t, mut c)
+}
+
+priv fn page_scroll(mut t: Tab, mut c: Cdp, amount: std.json.Value) -> Verdict needs { Sys } {
+    let far = std.num.max<f64>(-20000.0, std.num.min<f64>(20000.0, amount.as_f64() ?? 600.0)).to_i64()
+    let params = "{\"type\":\"mouseWheel\",\"x\":720,\"y\":450,\"deltaX\":0,\"deltaY\":$far}"
+    if !cdp_call(mut c, "Input.dispatchMouseEvent", params, t.session).ok { return faulted("page_error", "The page could not be scrolled") }
+    Verdict {}
+}
+
+priv fn page_back(mut t: Tab, mut c: Cdp) -> Verdict needs { Sys } {
+    let answer = cdp_call(mut c, "Page.getNavigationHistory", "", t.session)
+    let at = number(answer.value, "currentIndex", 0)
+    let .List(entries) = field(answer.value, "entries") else { return faulted("no_history", "There is no earlier page") }
+    if at == 0 || at > entries.len() { return faulted("no_history", "There is no earlier page") }
+    let id = number(entries[at - 1], "id", 0)
+    let moved = cdp_call(mut c, "Page.navigateToHistoryEntry", "{\"entryId\":$id}", t.session)
+    if !moved.ok { return faulted("navigation_failed", moved.error) }
+    page_settled(mut t, mut c)
+    tab_shown(mut t, mut c)
+}
+
+// Cover every remembered field that still exists. False when one may still be
+// readable: then there is no picture.
+priv fn covered(mut t: Tab, mut c: Cdp) -> bool needs { Sys } {
+    let kept: Vec<World> = []
+    let safe = true
+    for w in t.filled {
+        let id = cdp_send(mut c, "Runtime.evaluate", evaluation(w.context, COVER, true), w.session)
+        let answer = cdp_wait(mut c, id, 10000)
+        // A world that is gone took its document, and the field, with it.
+        if !answer.ok && world_gone(answer.error) { continue }
+        kept.push(w.clone())
+        if !script_value(answer).is_object() { safe = false }
+    }
+    t.filled = kept
+    safe
+}
+
+priv fn world_gone(error: str) -> bool {
+    let low = lower(error)
+    for part in ["cannot find context", "context was destroyed", "session with given id not found"] { if low.contains(part) { return true } }
+    false
+}
+
+priv fn page_picture(mut t: Tab, mut c: Cdp) -> Verdict needs { Sys } {
+    let safe = covered(mut t, mut c)
+    let result = faulted("page_error", "A filled field could not be covered, so there is no picture")
+    if safe {
+        result = faulted("too_large", "The picture is too large")
+        for quality in [80u64, 60u64, 40u64, 25u64] {
+            let answer = cdp_call(mut c, "Page.captureScreenshot", "{\"format\":\"jpeg\",\"quality\":$quality}", t.session)
+            if !answer.ok {
+                result = faulted("page_error", answer.error)
+                break
+            }
+            let data = text(answer.value, "data")
+            if data.is_empty() || data.len() > PICTURE_LIMIT { continue }
+            result = Verdict { fields: "\"mime\":\"image/jpeg\",\"image\":${quote(data)}" }
+            break
+        }
+    }
+    for w in t.filled { let _ = evaluate(mut c, w, UNCOVER) }
+    result
+}
+
+test "references, keys and drawn areas are read strictly" {
+    assert reference("e12") == 12 && reference("e0") == 0 && reference("12") == 0 && reference("e1x") == 0 && reference("e01") == 0
+    assert stroke("Enter") is .Some(_) && stroke("a") is .None
+    let .Some(p) = middle(json("[[5,5,5,5,5,5,5,5],[10,10,30,10,30,20,10,20]]")) else { fail std.NotFound {} }
+    assert p.x == 20 && p.y == 15
+    assert middle(json("[[5,5,5,5,5,5,5,5]]")) is .None && middle(json("[[1,2]]")) is .None && middle(.Null) is .None
+}
+
+test "a script that threw has no value" {
+    let thrown = Answer { ok: true, value: json(r#"{"result":{"value":"x"},"exceptionDetails":{}}"#) }
+    assert script_value(thrown) == .Null && script_value(Answer {}) == .Null
+    let fine = Answer { ok: true, value: json(r#"{"result":{"value":"x"}}"#) }
+    assert script_value(fine) == .Str("x")
+    assert world_gone("Cannot find context with specified id") && !world_gone("the call timed out")
+}

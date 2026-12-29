@@ -1,0 +1,447 @@
+namespace runner.live
+
+// HTTP/1.1 as the relays and the DevTools client need it: strict heads, one
+// unambiguous body length, and no hop-by-hop header passed on.
+priv const HEAD_LIMIT: u64 = 65536
+priv const LINE_LIMIT: u64 = 4096
+
+priv struct Upstream {
+    tls: bool = false
+    host: str = ""
+    port: u64 = 0
+    // A path without its last slash, put before every forwarded path.
+    base: str = ""
+    // The host is literally this computer. Only then is loopback dialled.
+    own: bool = false
+}
+
+priv struct Header {
+    name: str
+    shown: str
+    value: str
+}
+
+priv struct Head {
+    method: str = ""
+    target: str = ""
+    status: u64 = 0
+    reason: str = ""
+    headers: Vec<Header> = []
+}
+
+@derive(Copy)
+priv enum Framing { Empty, Sized, Chunked, UntilClose }
+
+@derive(Copy)
+priv enum Chunk { Size, Data, Gap, Trailer }
+
+priv struct Content {
+    framing: Framing = .Empty
+    chunk: Chunk = .Size
+    left: u64 = 0
+    lines: u64 = 0
+    total: u64 = 0
+    done: bool = true
+    bad: bool = false
+}
+
+priv fn visible(s: str) -> bool {
+    let bytes: [u8] = s
+    for c in bytes { if c <= 32 || c >= 127 { return false } }
+    true
+}
+
+priv fn own_host(host: str) -> bool { host == "localhost" || host == "127.0.0.1" || host == "[::1]" }
+
+priv fn valid_host(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    let bytes: [u8] = host
+    if bytes[0] == '[' {
+        if host.len() < 4 || bytes[host.len() - 1] != ']' { return false }
+        for i in 1..host.len() - 1 {
+            let c = bytes[i]
+            if c != ':' && c != '.' && !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+        }
+        return true
+    }
+    if bytes[0] == '.' || bytes[0] == '-' { return false }
+    for c in bytes { if !alphanumeric(c) && c != '.' && c != '-' && c != '_' { return false } }
+    !host.contains("..")
+}
+
+// `https` to any host, or `http` to this very computer. No user name, query,
+// fragment, escape or backslash can hide another destination.
+priv fn upstream(url: str) -> Option<Upstream> {
+    if url.len() > 2000 || !visible(url) { return .None }
+    for sign in ["@", "?", "#", "\\", "%"] { if url.contains(sign) { return .None } }
+    let tls = url.starts_with("https://")
+    if !tls && !url.starts_with("http://") { return .None }
+    let start: u64 = if tls { 8 } else { 7 }
+    let rest = url[start..url.len()].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let authority = rest[0..slash].clone()
+    let path = rest[slash..rest.len()].clone()
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    if !settled_path(path) { return .None }
+    let host = lower(authority)
+    let port: u64 = if tls { 443 } else { 80 }
+    let from: u64 = if authority.starts_with("[") { authority.find("]") ?? authority.len() } else { 0 }
+    if from < authority.len() && authority[from..authority.len()].contains(":") {
+        let tail = authority[from..authority.len()].clone()
+        let colon = from + (tail.find(":") ?? 0)
+        let digits = authority[colon + 1..authority.len()].clone()
+        port = std.num.parse_u64(digits) ?? 0
+        if digits != "$port" { return .None }
+        host = lower(authority[0..colon].clone())
+    }
+    if port == 0 || port > 65535 || !valid_host(host) { return .None }
+    let own = own_host(host)
+    if !tls && !own { return .None }
+    .Some(Upstream { tls, host, port, base: path, own })
+}
+
+priv fn origin(u: Upstream) -> str {
+    let scheme = if u.tls { "https" } else { "http" }
+    "$scheme://${u.host}:${u.port}"
+}
+
+priv fn authority(u: Upstream) -> str {
+    let usual: u64 = if u.tls { 443 } else { 80 }
+    if u.port == usual { return u.host.clone() }
+    "${u.host}:${u.port}"
+}
+
+// Every segment means what it says: nothing a server could decode or resolve
+// into a different folder.
+priv fn settled_path(path: str) -> bool {
+    if !visible(path) || path.contains("\\") || path.contains("#") { return false }
+    let low = lower(path)
+    if low.contains("%2f") || low.contains("%5c") || low.contains("%00") || low.contains("%25") { return false }
+    for part in low.split("/") {
+        let bare = part.replace("%2e", ".")
+        if bare == "." || bare == ".." { return false }
+    }
+    true
+}
+
+// Where a head ends, or the data's length while it is incomplete.
+priv fn head_end(data: [u8]) -> Option<u64> {
+    let at = std.bytes.find(data, 0, data.len(), "\r\n\r\n")
+    if at == data.len() { return .None }
+    .Some(at + 4)
+}
+
+priv fn token(s: str) -> bool {
+    if s.is_empty() { return false }
+    let bytes: [u8] = s
+    for c in bytes {
+        if alphanumeric(c) { continue }
+        if c <= 32 || c >= 127 || "()<>@,;:\\\"/[]?={}".contains(std.text.from_scalar(c.to_u32())) { return false }
+    }
+    true
+}
+
+priv fn parse_headers(lines: Vec<str>) -> Option<Vec<Header>> {
+    let out: Vec<Header> = []
+    for i in 1..lines.len() {
+        if lines[i].is_empty() { continue }
+        if out.len() == 200 { return .None }
+        let line = lines[i].clone()
+        let colon = line.find(":") ?? line.len()
+        if colon == line.len() { return .None }
+        // A folded line starts with a space, which no name may contain.
+        let shown = line[0..colon].clone()
+        if !token(shown) { return .None }
+        let value = trimmed(line[colon + 1..line.len()].clone())
+        let bytes: [u8] = value
+        for c in bytes { if (c < 32 && c != 9) || c == 127 { return .None } }
+        out.push(Header { name: lower(shown), shown, value })
+    }
+    .Some(out)
+}
+
+priv fn parse_request(raw: [u8]) -> Option<Head> {
+    let whole = std.text.from_utf8_slice(raw) ?? ""
+    let lines = whole.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() != 3 || !token(words[0]) || !visible(words[1]) || !words[1].starts_with("/") { return .None }
+    // An older client could not tell a cut answer from a whole one.
+    if words[2] != "HTTP/1.1" { return .None }
+    let .Some(headers) = parse_headers(lines) else { return .None }
+    .Some(Head { method: words[0].clone(), target: words[1].clone(), headers })
+}
+
+priv fn parse_answer(raw: [u8]) -> Option<Head> {
+    let whole = std.text.from_utf8_slice(raw) ?? ""
+    let lines = whole.split("\r\n")
+    let first = lines[0].clone()
+    if first.len() < 12 || !(first.starts_with("HTTP/1.1 ") || first.starts_with("HTTP/1.0 ")) { return .None }
+    let digits = first[9..12].clone()
+    let status = std.num.parse_u64(digits) ?? 0
+    if status < 100 || status > 599 || (first.len() > 12 && first.byte(12) != ' ') { return .None }
+    let reason = if first.len() > 13 { first[13..first.len()].clone() } else { "" }
+    let .Some(headers) = parse_headers(lines) else { return .None }
+    .Some(Head { status, reason, headers })
+}
+
+priv fn header_count(head: Head, name: str) -> u64 {
+    let n: u64 = 0
+    for h in head.headers { if h.name == name { n += 1 } }
+    n
+}
+
+priv fn header(head: Head, name: str) -> str {
+    for h in head.headers { if h.name == name { return h.value.clone() } }
+    ""
+}
+
+// Whether any value of a comma list header is this word.
+priv fn header_lists(head: Head, name: str, word: str) -> bool {
+    for h in head.headers {
+        if h.name != name { continue }
+        for part in lower(h.value).split(",") { if part.trim() == word { return true } }
+    }
+    false
+}
+
+priv fn sized(n: u64) -> Content { Content { framing: .Sized, left: n, done: n == 0 } }
+
+priv fn chunked() -> Content { Content { framing: .Chunked, done: false } }
+
+priv fn length(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 15 { return .None }
+    let bytes: [u8] = s
+    for c in bytes { if c < '0' || c > '9' { return .None } }
+    .Some(std.num.parse_u64(s) ?? 0)
+}
+
+// Two ways to read the same body are how one request smuggles another, so any
+// doubt about the length refuses the message.
+priv fn request_content(head: Head) -> Option<Content> {
+    let coded = header_count(head, "transfer-encoding")
+    let counted = header_count(head, "content-length")
+    if coded + counted > 1 { return .None }
+    if coded == 1 {
+        if lower(header(head, "transfer-encoding")) != "chunked" { return .None }
+        return .Some(chunked())
+    }
+    if counted == 0 { return .Some(Content {}) }
+    let .Some(n) = length(header(head, "content-length")) else { return .None }
+    .Some(sized(n))
+}
+
+priv fn answer_content(head: Head, method: str) -> Option<Content> {
+    if method == "HEAD" || head.status < 200 || head.status == 204 || head.status == 304 { return .Some(Content {}) }
+    let coded = header_count(head, "transfer-encoding")
+    let counted = header_count(head, "content-length")
+    if coded + counted > 1 { return .None }
+    if coded == 0 && counted == 0 { return .Some(Content { framing: .UntilClose, done: false }) }
+    request_content(head)
+}
+
+priv fn hex_value(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 8 { return .None }
+    let n: u64 = 0
+    let bytes: [u8] = s
+    for c in bytes {
+        let digit: u64 = if c >= '0' && c <= '9' { (c - 48).to_u64() }
+            else if c >= 'a' && c <= 'f' { (c - 87).to_u64() }
+            else if c >= 'A' && c <= 'F' { (c - 55).to_u64() }
+            else { return .None }
+        n = n * 16 + digit
+    }
+    .Some(n)
+}
+
+// Read one line between chunks. The result counts used bytes, 0 for none.
+priv fn chunk_line(mut c: Content, data: [u8]) -> u64 {
+    let end = std.bytes.find(data, 0, data.len(), "\r\n")
+    if end == data.len() {
+        if end > LINE_LIMIT { c.bad = true }
+        return 0
+    }
+    if c.chunk is .Gap {
+        if end != 0 {
+            c.bad = true
+            return 0
+        }
+        c.chunk = .Size
+        return 2
+    }
+    if c.chunk is .Trailer {
+        c.lines += 1
+        if end == 0 { c.done = true } else if c.lines > 50 { c.bad = true }
+        return end + 2
+    }
+    // Bytes that are no text are no size either.
+    let line = std.text.from_utf8_slice(data[0..end]) ?? "?"
+    let size = line.split(";")
+    let .Some(n) = hex_value(trimmed(size[0])) else {
+        c.bad = true
+        return 0
+    }
+    c.left = n
+    if n == 0 { c.chunk = .Trailer } else { c.chunk = .Data }
+    end + 2
+}
+
+priv fn content_step(mut c: Content, data: [u8], mut out: std.bytes.Bytes) -> u64 {
+    if c.framing is .UntilClose {
+        out.push_bytes(data)
+        c.total += data.len()
+        return data.len()
+    }
+    if c.framing is .Chunked && !(c.chunk is .Data) { return chunk_line(mut c, data) }
+    let n = std.num.min<u64>(c.left, data.len())
+    out.push_bytes(data[0..n])
+    c.total += n
+    c.left -= n
+    if c.left == 0 {
+        if c.framing is .Chunked { c.chunk = .Gap } else { c.done = true }
+    }
+    n
+}
+
+// Move whatever is readable from `input` to `out`, without its framing.
+priv fn content_feed(mut c: Content, mut input: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool {
+    let at: u64 = 0
+    while !c.done && !c.bad && at < input.len() {
+        let used = content_step(mut c, input.view_of()[at..input.len()], mut out)
+        if used == 0 { break }
+        at += used
+    }
+    if at == 0 { return false }
+    input.consume(at)
+    true
+}
+
+priv fn hop_header(name: str) -> bool {
+    match name {
+        "connection" | "keep-alive" | "proxy-connection" | "proxy-authenticate" | "proxy-authorization" |
+        "te" | "trailer" | "transfer-encoding" | "upgrade" | "content-length" => true,
+        _ => false,
+    }
+}
+
+// The headers that may cross, as lines. What `Connection` names is dropped
+// too. The caller writes the body length, the host and its own credentials.
+priv fn passed_headers(head: Head, dropped: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    for h in head.headers {
+        if hop_header(h.name) || header_lists(head, "connection", h.name) { continue }
+        let skip = false
+        for name in dropped { if h.name == name { skip = true } }
+        if skip { continue }
+        out.push_str(h.shown)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn status_reason(status: u64) -> str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        411 => "Length Required",
+        413 => "Content Too Large",
+        431 => "Request Header Fields Too Large",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Error",
+    }
+}
+
+priv fn error_answer(status: u64, kind: str, message: str) -> str {
+    let body = "{\"error\":{\"message\":${quote(message)},\"type\":${quote(kind)}}}"
+    let reason = status_reason(status)
+    "HTTP/1.1 $status $reason\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+test "an upstream is https, or http on this computer alone" {
+    let .Some(a) = upstream("https://Models.example.test/v1/") else { fail std.NotFound {} }
+    assert a.tls && a.host == "models.example.test" && a.port == 443 && a.base == "/v1" && !a.own
+    assert origin(a) == "https://models.example.test:443" && authority(a) == "models.example.test"
+    let .Some(b) = upstream("http://127.0.0.1:8123") else { fail std.NotFound {} }
+    assert !b.tls && b.own && b.port == 8123 && b.base.is_empty() && authority(b) == "127.0.0.1:8123"
+    let .Some(c) = upstream("https://[2606:4700::1111]:8443/x") else { fail std.NotFound {} }
+    assert c.host == "[2606:4700::1111]" && c.port == 8443 && !c.own
+    for bad in ["http://models.example.test", "ftp://a.test", "https://user@a.test", "https://a.test?x", "https://a.test#x",
+        "https://a.test\\b", "https://a.test:0", "https://a.test:99999", "https://a.test:", "https://a.test:08",
+        "https://", "https://a..test", "https://a.test/../b", "https://a.test/%2e%2e", "http://localhost.evil.test",
+        "http://127.0.0.1.evil.test", "http://10.0.0.1", "https://a b.test", "https://[::1", "https://-a.test"] {
+        assert upstream(bad) is .None
+    }
+}
+
+test "a path cannot climb or hide a separator" {
+    assert settled_path("/v1/models?x=1") && settled_path("/a.b/..c")
+    for bad in ["/a/../b", "/a/./b", "/a/%2e%2E/b", "/a%2Fb", "/a%5cb", "/a\\b", "/a#b", "/a b", "/a/%252e"] {
+        assert !settled_path(bad)
+    }
+}
+
+test "ambiguous heads and lengths are refused" {
+    let .Some(plain) = parse_request("POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n") else { fail std.NotFound {} }
+    assert plain.method == "POST" && plain.target == "/x" && header(plain, "host") == "a"
+    let .Some(five) = request_content(plain) else { fail std.NotFound {} }
+    assert five.left == 5 && !five.done
+    for bad in ["POST /x\r\n\r\n", "POST x HTTP/1.1\r\n\r\n", "GET /x HTTP/1.1\r\n folded: 1\r\n\r\n",
+        "GET /x HTTP/1.1\r\nName : 1\r\n\r\n", "GET /x HTTP/1.1\r\nnocolon\r\n\r\n", "GET /x HTTP/2\r\n\r\n", "GET /x HTTP/1.0\r\n\r\n",
+        "GET /x HTTP/1.1\r\nA: b\nC: d\r\n\r\n"] {
+        assert parse_request(bad) is .None
+    }
+    for bad in ["Content-Length: 5\r\nContent-Length: 5", "Content-Length: 5\r\nTransfer-Encoding: chunked",
+        "Transfer-Encoding: gzip, chunked", "Content-Length: +5", "Content-Length: 5, 5", "Content-Length: -1"] {
+        let .Some(head) = parse_request("POST /x HTTP/1.1\r\n$bad\r\n\r\n") else { fail std.NotFound {} }
+        assert request_content(head) is .None
+    }
+}
+
+test "a chunked body is decoded one byte at a time and cut chunks stay open" {
+    let wire = "5;note=1\r\nhello\r\n6\r\n world\r\n0\r\nTrailer: x\r\n\r\nNEXT"
+    let bytes: [u8] = wire
+    let c = chunked()
+    let input = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        input.push_byte(b)
+        let _ = content_feed(mut c, mut input, mut out)
+    }
+    assert c.done && !c.bad && c.total == 11
+    assert (out.to_str() ?? "") == "hello world" && (input.to_str() ?? "") == "NEXT"
+    let broken = chunked()
+    let bad = std.bytes.Bytes.new()
+    bad.push_str("2\r\nabX\r\n")
+    let _ = content_feed(mut broken, mut bad, mut out)
+    assert broken.bad && !broken.done
+    let negative = chunked()
+    let sign = std.bytes.Bytes.new()
+    sign.push_str("-1\r\n")
+    let _ = content_feed(mut negative, mut sign, mut out)
+    assert negative.bad
+}
+
+test "hop headers and those a connection names never cross" {
+    let raw = "GET /x HTTP/1.1\r\nHost: a\r\nConnection: close, X-Private\r\nX-Private: 1\r\nTE: trailers\r\nUpgrade: h2c\r\nProxy-Authorization: secret\r\nKeep-Alive: 5\r\nAuthorization: Bearer turn\r\nAccept: */*\r\n\r\n"
+    let .Some(head) = parse_request(raw) else { fail std.NotFound {} }
+    assert passed_headers(head, ["host", "authorization"]) == "Accept: */*\r\n"
+}
+
+test "an answer without a length lasts until the connection ends" {
+    let .Some(open) = parse_answer("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n") else { fail std.NotFound {} }
+    assert open.status == 200 && open.reason == "OK"
+    let .Some(body) = answer_content(open, "POST") else { fail std.NotFound {} }
+    assert body.framing is .UntilClose
+    let .Some(none) = answer_content(open, "HEAD") else { fail std.NotFound {} }
+    assert none.done
+    for bad in ["HTTP/1.1 20 OK\r\n\r\n", "HTTP/1.1 999 X\r\n\r\n", "ICY 200 OK\r\n\r\n", "HTTP/1.1 200OK\r\n\r\n"] {
+        assert parse_answer(bad) is .None
+    }
+}

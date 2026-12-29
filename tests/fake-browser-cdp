@@ -1,0 +1,379 @@
+#!/usr/bin/python3
+"""A synthetic browser. It speaks enough DevTools protocol, over the inherited
+pipe or a loopback port, to check the client. It opens no window, loads no page
+and runs no script: it recognizes the client's scripts and answers for them."""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import struct
+import subprocess
+import sys
+
+flags = dict((a[2:].split("=", 1) + [""])[:2] for a in sys.argv[1:] if a.startswith("--"))
+profile = Path(flags["user-data-dir"])
+root = profile.parent
+config = json.loads((root / "fixture.json").read_text()) if (root / "fixture.json").exists() else {}
+log = open(root / (profile.name + ".log"), "a", buffering=1)
+
+
+def note(kind, **fields):
+    log.write(json.dumps({"kind": kind, **fields}) + "\n")
+
+
+class Fault(Exception):
+    pass
+
+
+class Browser:
+    def __init__(self):
+        self.tabs, self.sessions, self.contexts = {}, {}, {}
+        self.number, self.scrambled = 0, None
+        self.create("about:blank")
+
+    def fresh(self, prefix):
+        self.number += 1
+        return prefix + str(self.number)
+
+    def create(self, url):
+        target = self.fresh("T")
+        self.tabs[target] = {"history": [url], "at": 0, "loader": self.fresh("L")}
+        return target
+
+    def url(self, target):
+        tab = self.tabs[target]
+        return tab["history"][tab["at"]]
+
+    def load(self, target):
+        self.tabs[target]["loader"] = self.fresh("L")
+        self.contexts = {k: v for k, v in self.contexts.items() if v[0] != target}
+
+    def path(self, target):
+        return "/" + self.url(target).split("//", 1)[-1].partition("/")[2]
+
+    def origin(self, target, frame):
+        if frame == "FA":
+            return "https://ads.test"
+        if frame == "FO":
+            return "https://login.example.test"
+        if self.path(target) == "/opaque":
+            return "null"
+        return "/".join(self.url(target).split("/")[:3])
+
+    def context(self, number):
+        if number not in self.contexts:
+            raise Fault("Cannot find context with specified id")
+        return self.contexts[number]
+
+    def call(self, method, params, session):
+        handler = getattr(self, "do_" + method.replace(".", "_"), None)
+        if handler is None:
+            raise Fault("'%s' wasn't found" % method)
+        if method.split(".")[0] not in ("Browser", "Target"):
+            if session not in self.sessions:
+                raise Fault("Session with given id not found.")
+            return handler(params, self.sessions[session])
+        return handler(params, None)
+
+    def do_Browser_getVersion(self, params, target):
+        return {"product": "Chrome/140.0.0.0", "protocolVersion": "1.3"}
+
+    def do_Browser_close(self, params, target):
+        note("closed")
+        raise SystemExit(0)
+
+    def do_Target_getTargets(self, params, target):
+        rows = [{"targetId": t, "type": "page", "url": self.url(t), "title": "Page " + t} for t in self.tabs]
+        rows.append({"targetId": "W", "type": "service_worker", "url": "https://example.test/sw.js", "title": ""})
+        rows.append({"targetId": "X", "type": "page", "url": "chrome-extension://abc/x.html", "title": ""})
+        return {"targetInfos": rows}
+
+    def do_Target_getTargetInfo(self, params, target):
+        t = params["targetId"]
+        if t not in self.tabs:
+            raise Fault("No target with given id found")
+        return {"targetInfo": {"targetId": t, "type": "page", "url": self.url(t), "title": "Page " + t}}
+
+    def do_Target_createTarget(self, params, target):
+        return {"targetId": self.create(params["url"])}
+
+    def do_Target_activateTarget(self, params, target):
+        return {}
+
+    def do_Target_closeTarget(self, params, target):
+        self.load(params["targetId"])
+        del self.tabs[params["targetId"]]
+        return {"success": True}
+
+    def do_Target_attachToTarget(self, params, target):
+        assert params["flatten"] is True
+        t = params["targetId"]
+        if t != "FO" and t not in self.tabs:
+            raise Fault("No target with given id found")
+        session = self.fresh("S")
+        self.sessions[session] = t
+        return {"sessionId": session}
+
+    def do_Emulation_setFocusEmulationEnabled(self, params, target):
+        return {}
+
+    def do_Page_getFrameTree(self, params, target):
+        return {"frameTree": {"frame": {"id": "F" + target, "loaderId": self.tabs[target]["loader"], "url": self.url(target)}}}
+
+    def do_Page_createIsolatedWorld(self, params, target):
+        frame = params["frameId"]
+        if frame == "FO" and target != "FO":
+            raise Fault("No frame for given id found")
+        number = self.number = self.number + 1
+        self.contexts[number] = (target, frame)
+        return {"executionContextId": number}
+
+    def do_Page_navigate(self, params, target):
+        url = params["url"]
+        note("navigate", url=url)
+        if url.endswith("/crash"):
+            os._exit(9)
+        if url.endswith("/fail"):
+            return {"frameId": "F" + target, "errorText": "net::ERR_NAME_NOT_RESOLVED"}
+        if url.endswith("/away"):
+            url = "https://evil.test/"
+        tab = self.tabs[target]
+        tab["history"] = tab["history"][:tab["at"] + 1] + [url]
+        tab["at"] += 1
+        self.load(target)
+        return {"frameId": "F" + target, "loaderId": tab["loader"]}
+
+    def do_Page_getNavigationHistory(self, params, target):
+        tab = self.tabs[target]
+        return {"currentIndex": tab["at"], "entries": [{"id": 100 + i, "url": u} for i, u in enumerate(tab["history"])]}
+
+    def do_Page_navigateToHistoryEntry(self, params, target):
+        self.tabs[target]["at"] = params["entryId"] - 100
+        self.load(target)
+        return {}
+
+    def do_Page_captureScreenshot(self, params, target):
+        note("picture", quality=params["quality"])
+        return {"data": base64.b64encode(b"synthetic picture").decode()}
+
+    def do_DOM_describeNode(self, params, target):
+        kind = params["objectId"].split(":")[0]
+        return {"node": {"nodeName": "IFRAME", "frameId": {"ads": "FA", "oop": "FO"}[kind]}}
+
+    def do_DOM_scrollIntoViewIfNeeded(self, params, target):
+        return {}
+
+    def do_DOM_getContentQuads(self, params, target):
+        if params["objectId"].startswith("name"):
+            raise Fault("Could not compute content quads.")
+        return {"quads": [[1, 1, 1, 1, 1, 1, 1, 1], [10, 10, 30, 10, 30, 20, 10, 20]]}
+
+    def do_Input_insertText(self, params, target):
+        note("typed", text=params["text"], session=target)
+        return {}
+
+    def do_Input_dispatchMouseEvent(self, params, target):
+        note("mouse", type=params["type"], x=params["x"], y=params["y"], dy=params.get("deltaY"))
+        return {}
+
+    def do_Input_dispatchKeyEvent(self, params, target):
+        note("key", type=params["type"], key=params["key"], modifiers=params["modifiers"])
+        return {}
+
+    @staticmethod
+    def value(v):
+        return {"result": {"type": "object", "value": v}}
+
+    def do_Runtime_evaluate(self, params, _):
+        number, script = params["contextId"], params["expression"]
+        target, frame = self.context(number)
+        path = self.path(target) if target in self.tabs else "/in"
+        found = re.search(r"__runnerRefs \|\| \[\]\)\[(\d+)\]", script)
+        if script == "document.readyState":
+            return self.value("complete")
+        if "__runnerRefs = refs" in script:
+            return self.value({"text": '# Sign in\n[e1] textbox "Password" (filled)\n[e2] button "Go"\n[e3] textbox "Name"', "more": False})
+        if found:
+            kind = {1: "password", 2: "button", 3: "name"}.get(int(found.group(1)))
+            return self.object(kind, number)
+        if "__runnerCovered = [...covered]" in script:
+            note("cover", target=target)
+            if path == "/stuck":
+                return {"result": {"type": "undefined"}, "exceptionDetails": {"text": "Uncaught"}}
+            return self.value({"covered": 1})
+        if "__runnerCovered = [];" in script:
+            note("uncover", target=target)
+            return self.value(True)
+        if "__runnerTaken && " in script:
+            if path == "/moves":
+                return self.value(None)
+            return self.value({"password": path != "/name", "origin": self.origin(target, frame)})
+        assert "document.activeElement" in script, script
+        if frame in ("FA", "FO"):
+            return self.object("password", number)
+        return self.object({"/ads": "ads", "/oop": "oop", "/none": "none", "/name": "name"}.get(path, "password"), number)
+
+    @staticmethod
+    def object(kind, number):
+        if kind is None:
+            return {"result": {"type": "object", "subtype": "null", "value": None}}
+        return {"result": {"type": "object", "objectId": "%s:%d" % (kind, number)}}
+
+    def do_Runtime_callFunctionOn(self, params, _):
+        kind, number = params["objectId"].split(":")
+        target, frame = self.context(int(number))
+        script = params["functionDeclaration"]
+        if "__runnerTaken = new WeakRef" in script:
+            if kind in ("ads", "oop"):
+                return self.value({"kind": "frame"})
+            if kind in ("none", "button"):
+                return self.value({"kind": "none"})
+            return self.value({"kind": "field", "password": kind == "password", "origin": self.origin(target, frame)})
+        if "this.click()" in script:
+            note("press", kind_of=kind)
+            return self.value(True)
+        assert "selectAllChildren" in script, script
+        return self.value(kind != "button")
+
+    def answers(self, raw):
+        """The messages to send for one received message, in order."""
+        call = json.loads(raw)
+        assert call["id"] > 0 and isinstance(call["params"], dict)
+        note("call", method=call["method"])
+        try:
+            reply = {"id": call["id"], "result": self.call(call["method"], call["params"], call.get("sessionId"))}
+        except Fault as fault:
+            reply = {"id": call["id"], "error": {"code": -32000, "message": str(fault)}}
+        reply = json.dumps(reply).encode()
+        # Two calls travel together at the start. Answer the second one first.
+        if call["method"] == "Emulation.setFocusEmulationEnabled":
+            self.scrambled = reply
+            return []
+        out = [b'{"method":"Target.targetInfoChanged","params":{}}', b'{"id":987654,"result":{"text":"nobody asked"}}', reply]
+        if self.scrambled:
+            out.append(self.scrambled)
+            self.scrambled = None
+        return out
+
+
+def serve_pipe(browser):
+    """NUL-separated messages: several in one write, and one over many."""
+    buffer, turn = b"", 0
+    while True:
+        part = os.read(3, 65536)
+        if not part:
+            return
+        buffer += part
+        while b"\0" in buffer:
+            raw, buffer = buffer.split(b"\0", 1)
+            data = b"".join(m + b"\0" for m in browser.answers(raw))
+            turn += 1
+            if turn % 2:
+                os.write(4, data) if data else None
+            else:
+                for i in range(0, len(data), 37):
+                    os.write(4, data[i:i + 37])
+
+
+def frame(op, data, last=True):
+    head = bytes([op | (128 if last else 0)])
+    if len(data) < 126:
+        return head + bytes([len(data)]) + data
+    if len(data) < 65536:
+        return head + b"\x7e" + struct.pack(">H", len(data)) + data
+    return head + b"\x7f" + struct.pack(">Q", len(data)) + data
+
+
+class Socket:
+    def __init__(self, link):
+        self.link, self.buffer = link, b""
+
+    def take(self, n):
+        while len(self.buffer) < n:
+            part = self.link.recv(65536)
+            if not part:
+                raise EOFError
+            self.buffer += part
+        out, self.buffer = self.buffer[:n], self.buffer[n:]
+        return out
+
+    def head(self):
+        while b"\r\n\r\n" not in self.buffer:
+            part = self.link.recv(65536)
+            if not part:
+                raise EOFError
+            self.buffer += part
+        raw, self.buffer = self.buffer.split(b"\r\n\r\n", 1)
+        lines = raw.decode().split("\r\n")
+        return lines[0].split(" "), {k.lower(): v.strip() for k, _, v in (l.partition(":") for l in lines[1:])}
+
+    def message(self):
+        first, second = self.take(2)
+        assert second & 128, "a client frame must be masked"
+        size = second & 127
+        if size == 126:
+            size, = struct.unpack(">H", self.take(2))
+        elif size == 127:
+            size, = struct.unpack(">Q", self.take(8))
+        mask, data = self.take(4), self.take(size)
+        return first & 15, bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+
+
+def serve_port(browser):
+    listener = socket.create_server(("127.0.0.1", 0))
+    port, path = listener.getsockname()[1], "/devtools/browser/0f0e-fixture"
+    # Chrome writes this file while its reader may already look.
+    (profile / "DevToolsActivePort").write_text(str(port))
+    (profile / "DevToolsActivePort").write_text("%d\n%s" % (port, path))
+    while True:
+        link, _ = listener.accept()
+        s = Socket(link)
+        words, headers = s.head()
+        if words[1] == "/json/version":
+            shown = path + "-other" if config.get("mismatch") else path
+            body = json.dumps({"Browser": "Chrome/140.0.0.0", "webSocketDebuggerUrl": "ws://127.0.0.1:%d%s" % (port, shown)}).encode()
+            link.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+            link.close()
+            continue
+        assert words[1] == path and headers["upgrade"] == "websocket" and headers["sec-websocket-version"] == "13"
+        accept = base64.b64encode(hashlib.sha1((headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+        link.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+        turn = 0
+        while True:
+            op, data = s.message()
+            if op == 10:
+                note("pong", data=data.decode())
+                continue
+            if op == 8:
+                return
+            assert op == 1
+            turn += 1
+            wire = b""
+            for m in browser.answers(data):
+                # Split over frames, with a ping between two of them.
+                third = max(1, len(m) // 3)
+                wire += frame(1, m[:third], False) + frame(9, b"ping-%d" % turn) + frame(0, m[third:2 * third], False) + frame(0, m[2 * third:])
+            for i in range(0, len(wire), 4096 if turn % 2 else 11):
+                link.sendall(wire[i:i + (4096 if turn % 2 else 11)])
+
+
+def main():
+    if config.get("refuse"):
+        sys.stderr.write("fixture browser refuses to start\n")
+        return 3
+    helper = subprocess.Popen(["/bin/sleep", "300"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    note("start", pid=os.getpid(), helper=helper.pid, args=sys.argv[1:], names=sorted(os.environ))
+    try:
+        if "remote-debugging-port" in flags:
+            serve_port(Browser())
+        else:
+            serve_pipe(Browser())
+    except EOFError:
+        pass
+    return 0
+
+
+sys.exit(main())
