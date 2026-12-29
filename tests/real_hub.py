@@ -601,11 +601,13 @@ def own_chat_with_the_assistant(company):
         one_answer(hub, message, name, f"done {name}" + " sh=0" * len(steps))
         return computer.journal("start", name)[0]["cwd"], computer.journal("sh", name)
 
-    look = "ls; echo remotes:$(git remote); echo mine > left.md; echo mine >> AGENTS.md"
+    mark = "written in the private copy"
+    look = f"ls; echo remotes:$(git remote); echo '{mark}' > left.md; echo '{mark}' >> AGENTS.md"
     first, said = own("first", sh=look)
     assert first != str(main) and "AGENTS.md" in said[0]["out"] and "remotes:\n" in said[0]["out"], (first, said)
     assert "draft.md" not in said[0]["out"], said
-    assert (main / "AGENTS.md").read_text() == "# assistant\n\nYou help Acme.\n" and not (main / "left.md").exists()
+    # A runner may bring the shared folder's own instructions up to date meanwhile, so only the chat's line counts.
+    assert mark not in (main / "AGENTS.md").read_text() and not (main / "left.md").exists()
     other, said = own("other", second, sh=look)
     assert other != first and "left.md" not in said[0]["out"], (first, other, said)
     again, said = own("again", sh=look)
