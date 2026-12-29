@@ -16,8 +16,15 @@ priv const FOLDER_LARGE: u64 = 50000000
 // The runner writes this beside Git's own files while it moves a folder's
 // tree, so the next one can tell a move that was killed from a person's work.
 priv const FOLDER_MARK: str = "tico-moving"
-// The commit that holds a secret, beside Git's own files too.
-priv const FOLDER_HELD: str = "tico-held"
+// In the Git folder that a repository shares with its worktrees: the changes
+// of commits that hold a secret, a digest on each line. A line for a commit
+// that is gone does nothing.
+priv const FOLDER_HELD: str = "tico-held-commits"
+// Beside it, one file for each turn in each folder. It is written before the
+// provider starts and removed once the turn's commits were looked through, so
+// one that stays is of a turn that was cut off. It names credentials by the
+// hub's ids and never holds a value. The Rust runner writes the same files.
+priv const FOLDER_UNCHECKED: str = "tico-unchecked-"
 
 priv struct FolderAccess {
     env: Vec<str> = []
@@ -462,7 +469,10 @@ priv fn folder_place(ask: std.json.Value) -> std.json.Value
         }
     }
     out.push("folder", .Str(folder.clone()))
-    if is_present("$folder/.git") { out.push("head", .Str(folder_head(folder, access.env))) }
+    if is_present("$folder/.git") {
+        folder_idle(folder, access.env)
+        out.push("head", .Str(folder_head(folder, access.env)))
+    }
     out.push("notes", json(std.json.encode(notes)))
     out.finish()
 }
@@ -607,29 +617,192 @@ priv fn left_row(name: str, why: str, stamp: str) -> std.json.Value {
     row.finish()
 }
 
-// True while a commit that must not leave this computer is still in the
-// branch. A bot that rewrites its history without it can push again.
-priv fn folder_held(folder: str, env: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } {
-    let mark = "${git_folder(folder, env)}/$FOLDER_HELD"
-    if !is_present(mark) { return false }
-    let commit = (std.sys.Fs.read_text(mark) ?? "").trim().clone()
-    if commit.is_empty() { return true }
-    let inside = work_git_for(folder, env, ["merge-base", "--is-ancestor", commit.clone(), "HEAD"], 15)
-    if inside.late { return true }
-    if inside.ok && (folder_count(folder, env, [commit, "--not", "--remotes"]) ?? 1) != 0 { return true }
-    let _ = try std.sys.Fs.remove(mark)
+// The Git folder that a repository shares with its worktrees.
+priv fn shared_git(folder: str) -> str needs { std.sys.Fs } {
+    let own = "$folder/.git"
+    if is_folder(own) { return own }
+    let (_, named) = cut_at(std.sys.Fs.read_text(own) ?? "", "gitdir: ")
+    if named.is_empty() { return "" }
+    let place = below(folder, named.trim())
+    let shared = (std.sys.Fs.read_text("$place/commondir") ?? "").trim().clone()
+    if shared.is_empty() { "" } else { std.sys.Fs.resolve(below(place, shared)) ?? "" }
+}
+
+priv fn below(folder: str, path: str) -> str { if path.starts_with("/") { path.clone() } else { "$folder/$path" } }
+
+priv struct FolderChange {
+    all: str = ""
+    added: str = ""
+}
+
+// What each commit of a range changed: only the lines it took out or put in,
+// so that a rebase leaves it the same. Of a merge, only the lines that none of
+// its parents has: what it brings in is in their own commits.
+priv fn folder_changes(folder: str, env: Vec<str>, range: Vec<str>) -> Option<Vec<FolderChange>> needs { std.sys.Process } {
+    let words: Vec<str> = ["log", "-p", "--cc", "-U0", "--no-ext-diff", "--no-textconv", "--format=commit %H"]
+    for word in range { words.push(word.clone()) }
+    let said = work_git_for(folder, env, words, 60)
+    if !said.ok { return .None }
+    .Some(changes_listed(said.out))
+}
+
+priv fn changes_listed(log: str) -> Vec<FolderChange> {
+    let found: Vec<FolderChange> = []
+    // A line of a merge begins with a sign for each parent, and its "@@@" with
+    // one more than there are parents.
+    let parents: u64 = 0
+    let lines = log.split("\n")
+    // Nothing follows the last line's end.
+    for i in 0..lines.len() - 1 {
+        let line = lines[i].clone()
+        if line.starts_with("commit ") { found.push(FolderChange {}); parents = 0; continue }
+        if line.starts_with("@@") {
+            parents = signs(line, '@') - 1
+            continue
+        }
+        if line.starts_with("diff ") { parents = 0 }
+        if found.is_empty() || line.starts_with("index ") || (parents > 1 && signs(line, '+') < parents) { continue }
+        let at = found.len() - 1
+        found[at].all.push(line)
+        found[at].all.push("\n")
+        if line.starts_with("-") { continue }
+        found[at].added.push(line)
+        found[at].added.push("\n")
+    }
+    found
+}
+
+// How often a line begins with one sign.
+priv fn signs(line: str, sign: u8) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == sign { n += 1 }
+    n
+}
+
+test "a commit's change stays the same on another base, and a merge's holds only its own lines" {
+    let one = changes_listed("commit a\n\ndiff --git a/k b/k\nindex 1..2 100644\n--- a/k\n+++ b/k\n@@ -1 +1 @@\n-old\n+new\n")
+    let two = changes_listed("commit b\n\ndiff --git a/k b/k\nindex 3..4 100644\n--- a/k\n+++ b/k\n@@ -9 +9 @@\n-old\n+new\ncommit c\n")
+    assert one.len() == 1 && two.len() == 2 && one[0].all == two[0].all && two[1].all.is_empty()
+    assert one[0].added.contains("+new") && !one[0].added.contains("old")
+    let merge = changes_listed("commit d\n\ndiff --cc k\nindex 1,2..3\n--- a/k\n+++ b/k\n@@@ -1,1 -1,1 +1,3 @@@\n+ theirs\n +ours\n++both\n -gone\ncommit a\n\ndiff --git a/k b/k\n--- a/k\n+++ b/k\n@@ -1 +1 @@\n-old\n+new\n")
+    assert merge[0].added.contains("++both") && !merge[0].all.contains("theirs") && !merge[0].all.contains("ours")
+    assert merge[1].all == one[0].all && changes_listed("").is_empty()
+}
+
+// What looks like a token made for one run or renewed since. A later turn is
+// given others, so those of a turn that was cut off are known by their shape.
+priv fn run_token(text: str) -> bool {
+    for start in ["ghs_", "ghu_", "tpx1.", "ya29.", "sk-ant-oat", "sk-ant-ort", "eyJ"] {
+        let at: u64 = 0
+        while (try text[at..text.len()].find(start)) is .Ok(next) {
+            at += next + start.len()
+            let end = at
+            while end < text.len() && token_byte(text.byte(end)) { end += 1 }
+            if end - at >= 16 && (start != "eyJ" || text[at..end].contains(".eyJ")) { return true }
+        }
+    }
     false
+}
+
+test "a token made for one run is known by its shape" {
+    let long = "synthetic-synthetic"
+    for text in ["a ghs_$long", "x=sk-ant-oat01-$long", "eyJ$long.eyJ$long.sig", "ghs_ ghs_$long"] { assert run_token(text) }
+    for text in ["ghs_short", "eyJ$long", "nothing", ""] { assert !run_token(text) }
+}
+
+priv struct FolderMarked {
+    file: str = ""
+    run: str = ""
+    since: str = ""
+    granted: Vec<str> = []
+}
+
+// How the names of one folder's marks begin. A task's worktree that went and
+// was made again has the same.
+priv fn mark_name(folder: str) -> str needs { std.sys.Fs } {
+    let id = digest_bytes(std.sys.Fs.resolve(folder) ?? folder.clone())
+    "$FOLDER_UNCHECKED${id[0..16]}-"
+}
+
+priv fn folder_marks(folder: str) -> Vec<FolderMarked> needs { std.sys.Fs } {
+    let marks: Vec<FolderMarked> = []
+    let place = shared_git(folder)
+    if place.is_empty() { return marks }
+    let name = mark_name(folder)
+    let entries = std.sys.Fs.list(place) catch { std.sys.IoError { .. } => return marks }
+    for entry in entries {
+        if !entry.name.starts_with(name) { continue }
+        // One that was cut short itself says nothing, so it counts for every
+        // unpushed commit.
+        let file = "$place/${entry.name}"
+        let said = json(std.sys.Fs.read_text(file) ?? "")
+        let since = string(said, "since")
+        marks.push(FolderMarked { file, run: string(said, "run"), since: if valid_commit(since) { since } else { "" },
+            granted: texts(field(said, "granted")) })
+    }
+    marks
+}
+
+priv fn texts(list: std.json.Value) -> Vec<str> {
+    let found: Vec<str> = []
+    for row in rows(list) { if row is .Str(text) { found.push(text.clone()) } }
+    found
+}
+
+// Whether a turn made commits that no remote has and nobody looked through.
+priv fn folder_unchecked(folder: str, env: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    for mark in folder_marks(folder) {
+        if folder_head(folder, env).is_empty() { return false }
+        let range = if mark.since.is_empty() { "HEAD" } else { "${mark.since}..HEAD" }
+        if (folder_count(folder, env, [range, "--not", "--remotes"]) ?? 1) != 0 { return true }
+    }
+    false
+}
+
+// A turn that was cut off and left nothing here holds nothing back.
+priv fn folder_idle(folder: str, env: Vec<str>) needs { std.sys.Fs, std.sys.Process } {
+    let marks = folder_marks(folder)
+    if marks.is_empty() { return }
+    let state = work_git_for(folder, env, ["status", "--porcelain"], 60)
+    if !state.ok || !state.out.trim().is_empty() || folder_unchecked(folder, env) { return }
+    for mark in marks { let _ = try std.sys.Fs.remove(mark.file) }
+}
+
+priv fn held_changes(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    folder_lines(std.sys.Fs.read_text("${shared_git(folder)}/$FOLDER_HELD") ?? "")
+}
+
+// Two worktrees can be looked over at once. The kernel frees the lock when
+// this process ends.
+priv fn hold_changes(folder: str, ids: Vec<str>) -> bool needs { Local, std.sys.Fs, std.sys.Clock } {
+    let place = shared_git(folder)
+    if place.is_empty() { return false }
+    while Local.hold("$place/tico-held-lock") == 0 { std.sys.Clock.sleep(std.time.millis(50)) }
+    let all = held_changes(folder)
+    for id in ids { if !all.contains(id) { all.push(id.clone()) } }
+    (try std.sys.Fs.write_durable("$place/$FOLDER_HELD", "${std.text.join(all, "\n")}\n", .Stable)) is .Ok(_)
+}
+
+// Why the unpushed commits must not leave this computer, or nothing. A bot that
+// rewrites its history without the secret can push again.
+priv fn folder_held(folder: str, env: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } {
+    if folder_unchecked(folder, env) { return "what a turn committed is not checked for secrets yet" }
+    let held = held_changes(folder)
+    if held.is_empty() { return "" }
+    let .Some(changes) = folder_changes(folder, env, ["HEAD", "--not", "--remotes"]) else {
+        return "its unpushed commits could not be checked for secrets"
+    }
+    for change in changes { if held.contains(digest_bytes(change.all)) { return "a commit in it contains a secret" } }
+    ""
 }
 
 // Look over what the turn changed. A secret in a text file is masked in
 // place. What cannot be masked or is too large is named, and stays out of
 // every commit the runner makes.
 priv fn folder_scrub(ask: std.json.Value) -> std.json.Value
-    needs { Local, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
+    needs { Local, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.isolation.Probe } {
     let folder = string(ask, "folder")
-    let masks: Vec<str> = []
-    for mask in rows(field(ask, "masks")) { if mask is .Str(value) { masks.push(value.clone()) } }
-    let forms = veil_forms(masks)
+    let forms = veil_forms(texts(field(ask, "masks")))
     let env = folder_alone()
     let left: Vec<std.json.Value> = []
     let state = work_git_for(folder, env, ["status", "--porcelain", "-z", "--untracked-files=all"], 60)
@@ -654,26 +827,52 @@ priv fn folder_scrub(ask: std.json.Value) -> std.json.Value
             !((try std.sys.write_text(path, shown)) is .Ok(_)) { left.push(left_row(change.name, "contains a secret", stamp)) }
     }
     let committed = ""
+    let earlier = ""
+    let looked = state.ok
     let since = string(ask, "since")
-    if !since.is_empty() && folder_head(folder, env) != since {
-        let words: Vec<str> = ["log", "-p", "--no-ext-diff", "--no-textconv", "--format=", "$since..HEAD"]
+    let run = string(ask, "run")
+    let head = folder_head(folder, env)
+    let fresh: Vec<str> = []
+    if !since.is_empty() && head != since {
+        let range: Vec<str> = ["$since..HEAD"]
         let branch = work_git_for(folder, env, ["symbolic-ref", "-q", "--short", "HEAD"], 15).out.trim().clone()
         // Commits that came from another branch of the remote are not this
         // turn's. One it pushed itself is.
-        if !branch.is_empty() { for word in ["--not", "--exclude=*/HEAD", "--exclude=*/$branch", "--remotes"] { words.push(word.clone()) } }
-        let said = work_git_for(folder, env, words, 60)
-        if !said.ok { committed = "unread" }
-        else if bytes_hold(said.out, forms) { committed = "secret" }
-        // The next turn starts after this commit and would not see it again.
-        let place = git_folder(folder, env)
-        if !committed.is_empty() && !place.is_empty() {
-            let _ = try std.sys.Fs.write_durable("$place/$FOLDER_HELD", folder_head(folder, env), .Stable)
-        }
+        if !branch.is_empty() { for word in ["--not", "--exclude=*/HEAD", "--exclude=*/$branch", "--remotes"] { range.push(word.clone()) } }
+        if folder_changes(folder, env, range) is .Some(changes) {
+            for change in changes { if holds_secret(change.added, forms) { committed = "secret"; fresh.push(digest_bytes(change.all)) } }
+        } else { looked = false }
     }
+    // What earlier turns committed is read again only where something is known
+    // to be held or a turn was cut off.
+    let marks = folder_marks(folder)
+    let cut_off = false
+    for mark in marks { if mark.run != run || mark.since != since { cut_off = true } }
+    let held = held_changes(folder)
+    if !head.is_empty() && (since.is_empty() || cut_off || !held.is_empty()) {
+        if folder_changes(folder, env, ["HEAD", "--not", "--remotes"]) is .Some(changes) {
+            for change in changes {
+                let id = digest_bytes(change.all)
+                if held.contains(id) { earlier = "secret" }
+                else if holds_secret(change.added, forms) || (cut_off && run_token(change.added)) { earlier = "secret"; fresh.push(id) }
+            }
+        } else { looked = false }
+    }
+    if !fresh.is_empty() && !hold_changes(folder, fresh) { looked = false }
+    // Only a turn that was given the same credentials can tell what the
+    // commits of one that was cut off hold.
+    let granted = texts(field(ask, "granted"))
+    for mark in marks {
+        let known = true
+        for id in mark.granted { if !granted.contains(id) { known = false } }
+        if looked && (known || mark.run == run) { let _ = try std.sys.Fs.remove(mark.file) }
+    }
+    if earlier.is_empty() && looked && folder_unchecked(folder, env) { earlier = "unchecked" }
     let out = std.json.object()
     out.push("left", json(std.json.encode(left)))
     out.push("committed", .Str(committed))
-    out.push("unread", .Bool(!state.ok))
+    out.push("earlier", .Str(earlier))
+    out.push("unread", .Bool(!looked))
     out.finish()
 }
 
@@ -726,7 +925,8 @@ priv fn folder_push(folder: str, access: FolderAccess) -> FolderPush needs { std
     let env = access.env.clone()
     let ahead = folder_count(folder, env, ["@{u}..HEAD"]) ?? 0
     if ahead == 0 { return FolderPush {} }
-    if folder_held(folder, env) { return FolderPush { ahead, error: "a commit in it contains a secret" } }
+    let held = folder_held(folder, env)
+    if !held.is_empty() { return FolderPush { ahead, error: held } }
     if !access.problem.is_empty() { return FolderPush { ahead, error: access.problem.clone() } }
     let branch = work_git_for(folder, env, ["symbolic-ref", "-q", "--short", "HEAD"], 15).out.trim().clone()
     let remote = work_git_for(folder, env, ["config", "--get", "branch.$branch.remote"], 15).out.trim().clone()
@@ -792,7 +992,8 @@ priv fn folder_first_push(folder: str, repository: str) -> str
     if !folder_upstream(folder, own).is_empty() || folder_head(folder, own).is_empty() { return "" }
     let branch = work_git_for(folder, own, ["symbolic-ref", "-q", "--short", "HEAD"], 15).out.trim().clone()
     if branch.is_empty() { return "" }
-    if folder_held(folder, own) { return "a commit in it contains a secret" }
+    let held = folder_held(folder, own)
+    if !held.is_empty() { return held }
     let url = "https://github.com/$repository.git"
     let raw = work_git_for(folder, own, ["config", "--local", "--get", "remote.origin.url"], 15).out.trim().clone()
     let access = folder_access(url)

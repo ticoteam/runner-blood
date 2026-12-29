@@ -324,6 +324,8 @@ priv fn scrub_turn(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         ask.push("folder", .Str(t.place.folder.clone()))
         ask.push("masks", json(std.json.encode(t.real.masks)))
         ask.push("since", .Str(t.place.head.clone()))
+        ask.push("run", .Str(t.id.clone()))
+        ask.push("granted", json(std.json.encode(granted_ids(t.real))))
         let program = own_program()
         if program.is_empty() || !real_run_open(mut t.place.run, program, ["folder"], "/", real_inherited(), ask.finish().encode(), now + 180000) {
             scrub_failed(mut t)
@@ -350,18 +352,51 @@ priv fn scrub_turn(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         changed = true
     }
     if changed { let _ = try std.sys.Fs.write_durable(LEFT_OUT, left_text(pool.left_out), .Stable) }
-    let committed = string(said, "committed")
-    if committed.is_empty() { return true }
-    t.place.held = true
-    if committed == "secret" {
+    let earlier = string(said, "earlier")
+    if string(said, "committed") == "secret" {
+        t.place.held = true
         t.place.notes.push("not pushed: a commit made this turn contains a secret")
         std.sys.Stdio.eprintln("Tico runner: ${t.bot}: a commit made this turn contains a granted secret; it was not pushed")
-    } else { std.sys.Stdio.eprintln("Tico runner: ${t.bot}: a commit made this turn could not be read; it was not pushed") }
+    } else if earlier == "secret" { t.place.notes.push("not pushed: an earlier commit contains a secret") }
+    else if earlier == "unchecked" { t.place.notes.push(CUT_OFF.clone()) }
     true
+}
+
+priv const CUT_OFF: str = "not pushed: what a turn that was cut off committed is not checked for secrets yet"
+
+// The hub's ids of the secrets that a later turn may be given again. The token
+// of a proxied tool is made for one attempt.
+priv fn granted_ids(real: RealTurn) -> Vec<str> {
+    let ids: Vec<str> = []
+    for item in rows(field(real.granted, "credentials")) {
+        if string(item, "kind") == "setting" || string(item, "value").starts_with("tpx1.") { continue }
+        let id = field(item, "id")
+        ids.push(if id is .Str(text) { text.clone() } else { id.encode() })
+    }
+    ids
+}
+
+// On disk before the provider is asked anything: what this turn commits goes
+// nowhere until it was looked over, even when this runner ends first.
+priv fn mark_turn(t: Turn) needs { std.sys.Fs, std.sys.Stdio } {
+    if !t.real.active || (t.place.kind != "main" && t.place.kind != "task") || t.place.folder.is_empty() { return }
+    let place = shared_git(t.place.folder)
+    if place.is_empty() { return }
+    let file = "$place/${mark_name(t.place.folder)}${t.id}"
+    // The first start of a turn is the one its commits count from.
+    if is_present(file) { return }
+    let mark = std.json.object()
+    mark.push("run", .Str(t.id.clone()))
+    mark.push("since", .Str(t.place.head.clone()))
+    mark.push("granted", json(std.json.encode(granted_ids(t.real))))
+    std.sys.Fs.write_durable(file, mark.finish().encode(), .Stable) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("Tico runner: ${t.bot}: could not mark this turn's commits as unchecked")
+    }
 }
 
 priv fn scrub_failed(mut t: Turn) needs { std.sys.Stdio } {
     t.place.held = true
+    t.place.notes.push(CUT_OFF.clone())
     std.sys.Stdio.eprintln("Tico runner: ${t.bot}: what this turn changed could not be looked over; nothing was committed or pushed")
 }
 

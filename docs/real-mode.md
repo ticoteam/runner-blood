@@ -53,7 +53,7 @@ The run loop never waits for Git. It starts `tico-runner folder` for each step a
 * A task works in its own worktree, `sessions/bot-NAME/TASK`, on the branch `tico-session/TASK`, so several tasks of one bot run at once. Every other turn, and a task that can have no worktree, works in the bot's folder, one at a time and people first.
 * A person's own chat works in a copy of the committed files that is made anew for each turn. The copy has no remote and gets no GitHub token, and what is written in it is not kept.
 * After a turn, secrets it was given are masked in changed text files. A file of more than 50 MB, or one with a secret that cannot be masked, stays out of the runner's own commit, and the reply names it. A task's `memory/` and `knowledge/` are committed for it.
-* Then the branch is pushed, never by force. A commit that holds a secret stays on this computer, with everything after it, until the history no longer contains it. A finished task's worktree is removed when all of it is on the remote.
+* Then the branch is pushed, never by force. A commit that holds a secret stays on this computer, with everything after it, until the history no longer contains it, also after a rebase. What a turn committed before its runner died, or before a look over it failed, stays too, until a turn that was given the same credentials has looked at it. A finished task's worktree is removed when all of it is on the remote.
 * A move that was killed halfway is taken back at the next turn. A file that somebody changed since then stays as it is.
 
 ## Files and settings
