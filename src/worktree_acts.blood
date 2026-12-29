@@ -148,7 +148,10 @@ test "key shapes and granted values are found and ordinary text is not" {
 // staged edit can differ from the file.
 priv fn unsaved_secret(path: str, env: Vec<str>, names: Vec<str>, forms: Vec<str>) -> bool
     needs { std.sys.Fs, std.sys.Process } fails { Kept } {
-    for args in [["diff", "--no-ext-diff", "--no-textconv", "HEAD"], ["diff", "--no-ext-diff", "--no-textconv", "--cached", "HEAD"]] {
+    for staged in [false, true] {
+        let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv"]
+        if staged { args.push("--cached") }
+        args.push("HEAD")
         let said = work_git(path, env, args)
         if !said.ok { fail kept("Git diff failed: ${said.why}") }
         if holds_secret(said.out, forms) { return true }
@@ -200,7 +203,7 @@ priv fn last_part(path: str) -> str {
 }
 
 // A new name in the kept folder beside this checkout, with that folder made.
-priv fn kept_slot(w: TaskCheckout, full: str) -> str needs { std.sys.Fs } fails { Kept } {
+priv fn kept_slot(w: TaskCheckout, full: str) -> str needs { std.sys.Clock, std.sys.Fs } fails { Kept } {
     let parent = std.path.parent(full) ?? w.workspace
     let holder = "$parent/$LEFT_BEHIND"
     if is_present(holder) && !is_folder(holder) { fail kept("$LEFT_BEHIND is a symlink; left as it is") }
@@ -259,7 +262,7 @@ priv fn note_kept_folder(mut w: TaskCheckout, full: str) needs { std.sys.Fs } {
     let best = ""
     let found = ""
     for item in std.sys.Fs.list(holder) ?? [] {
-        let .Some(rest) = std.text.strip_prefix(item.name, short) else { continue }
+        let rest = std.text.strip_prefix(item.name, short) ?? ""
         let order = kept_order(rest)
         if order.is_empty() || !comes_after(order, best) || !is_folder("$holder/${item.name}") { continue }
         best = order
@@ -271,7 +274,7 @@ priv fn note_kept_folder(mut w: TaskCheckout, full: str) needs { std.sys.Fs } {
     w.source = shorter(note, 100)
 }
 
-priv fn move_aside(w: TaskCheckout, full: str) needs { std.sys.Fs } fails { Kept } {
+priv fn move_aside(w: TaskCheckout, full: str) needs { std.sys.Clock, std.sys.Fs } fails { Kept } {
     if !is_folder(full) { fail kept("it is not a folder; left as it is") }
     let target = kept_slot(w, full)?
     std.sys.Fs.rename(full, target) catch { std.sys.IoError { .. } => fail kept("could not move it aside") }
@@ -279,7 +282,7 @@ priv fn move_aside(w: TaskCheckout, full: str) needs { std.sys.Fs } fails { Kept
 
 // An ignored file may be work that only this disk has. It never goes to
 // origin and does not go away with the checkout either.
-priv fn keep_files(w: TaskCheckout, full: str, names: Vec<str>) needs { std.sys.Fs } fails { Kept } {
+priv fn keep_files(w: TaskCheckout, full: str, names: Vec<str>) needs { std.sys.Clock, std.sys.Fs } fails { Kept } {
     let target = kept_slot(w, full)?
     let trouble = "could not keep ignored files"
     for name in names {

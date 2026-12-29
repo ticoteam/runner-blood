@@ -54,10 +54,9 @@ priv fn listed_words(v: std.json.Value) -> Vec<str> {
     words
 }
 
-priv fn bot_of(row: std.json.Value) -> str {
-    let owner = string(row, "owner")
-    std.text.strip_prefix(owner, "bot:") ?? owner.clone()
-}
+priv fn text_bot(owner: str) -> str { std.text.strip_prefix(owner, "bot:") ?? owner.clone() }
+
+priv fn bot_of(row: std.json.Value) -> str { text_bot(string(row, "owner")) }
 
 priv fn row_checkout(workspace: str, row: std.json.Value) -> TaskCheckout {
     let w = TaskCheckout { workspace: workspace.clone(), task: string(row, "task_id"), name: string(row, "repo") }
@@ -346,13 +345,13 @@ priv struct CopyClock {
 
 // Git gets what is left of the copy's time.
 priv fn copy_git(folder: str, env: Vec<str>, args: Vec<str>, mut c: CopyClock) -> GitSaid needs { std.sys.Clock, std.sys.Process } {
-    let now = std.sys.Clock.now().to_u64()
+    let now = std.sys.Clock.now()
     if now >= c.end {
         c.late = true
         return GitSaid { why: "out of time" }
     }
     let said = timed_git(folder, env, args, c.end - now)
-    if !said.ok && std.sys.Clock.now().to_u64() >= c.end { c.late = true }
+    if !said.ok && std.sys.Clock.now() >= c.end { c.late = true }
     said
 }
 
@@ -399,7 +398,7 @@ priv fn worktree_copy(ask: std.json.Value) -> u8 needs { Local, std.sys.Clock, s
     let row = field(ask, "row")
     let w = row_checkout(string(ask, "workspace"), row)
     let head = string(row, "head")
-    let c = CopyClock { end: std.sys.Clock.now().to_u64() + COPY_LIMIT }
+    let c = CopyClock { end: std.sys.Clock.now() + COPY_LIMIT }
     let trouble = ""
     copy_out(mut w, head, string(row, "known"), mut c) catch { Kept { reply } => { trouble = empty_or(kept_text(reply), "no reason given") } }
     if c.late { trouble = "the remote did not answer within 60 s" }
@@ -506,10 +505,8 @@ priv fn take_action(mut p: WorkPass, action: std.json.Value)
     let task = string(row, "task_id")
     let urgent = listed_words(field(p.ask, "urgent")).contains(task)
     if !asked && !urgent && wall_s() < p.memory.links[slot].retry_at { return }
-    // A turn may be using the checkout. A removal waits only for turns on its
-    // own task, and the others for anything in the bot's own folder too.
-    if listed_words(field(p.ask, "busy_tasks")).contains(task) { return }
-    if op != "cleanup" && listed_words(field(p.ask, "busy_bots")).contains(bot_of(row)) { return }
+    // The run loop chose by the action's own words. The listing is newer.
+    if string(action, "task_id") != task || text_bot(string(action, "owner")) != bot_of(row) { return }
     if asked {
         p.memory.links[slot].generation = generation
         p.memory.links[slot].failures = 0
@@ -547,8 +544,8 @@ priv fn take_action(mut p: WorkPass, action: std.json.Value)
     p.memory.links[slot].error = shorter("Worktree action failed; history kept. $trouble", 300)
 }
 
-// With the disk low, what the hub already wanted gone is tried at once and not
-// after this computer's own wait.
+// What the hub already wanted gone. With the disk low the run loop asks for it
+// at once and not after this computer's own wait.
 priv fn urgent_action(row: std.json.Value) -> std.json.Value {
     let detail = read_detail(row)
     if !action_closed(row, detail) || string(row, "state") == "removed" || !flag(detail, "cleanup_requested") ||
@@ -556,6 +553,8 @@ priv fn urgent_action(row: std.json.Value) -> std.json.Value {
     let action = std.json.object()
     action.push("link_id", field(row, "id"))
     action.push("action", .Str("remove"))
+    action.push("task_id", field(row, "task_id"))
+    action.push("owner", field(row, "owner"))
     action.finish()
 }
 
@@ -600,16 +599,7 @@ priv fn worktree_pass(name: str) -> u8
     for row in p.links { stored_secrets(workspace, bot_of(row), mut masks) }
     stored_secrets(workspace, "_shared", mut masks)
     p.forms = veil_forms(masks)
-    let urgent = listed_words(field(p.ask, "urgent"))
-    let actions = rows(field(p.ask, "actions"))
-    let queued: Vec<str> = []
-    for action in actions { queued.push(string(action, "link_id")) }
-    for row in p.links {
-        if !urgent.contains(string(row, "task_id")) || queued.contains(string(row, "id")) { continue }
-        let extra = urgent_action(row)
-        if !extra.is_null() { actions.push(extra) }
-    }
-    for action in actions { take_action(mut p, action) }
+    for action in rows(field(p.ask, "actions")) { take_action(mut p, action) }
     save_memory(p)
     // From here on nothing is changed that a turn could be using.
     if !output("{\"acted\":true}") { return 1 }
@@ -629,10 +619,11 @@ priv fn worktree_pass(name: str) -> u8
         if !copy.is_null() { due.push(copy.encode()) }
         if !flag(p.ask, "stamp") { report = without_field(report, "record_updated") }
         reports.push(report.encode())
-        if !urgent_action(row).is_null() { waiting.push(string(row, "task_id")) }
+        let removal = urgent_action(row)
+        if !removal.is_null() { waiting.push(removal.encode()) }
     }
     save_memory(p)
-    let told = "{\"reports\":[${std.text.join(reports, ",")}],\"due\":[${std.text.join(due, ",")}],\"waiting\":${std.json.encode(waiting)},\"rows\":${p.links.len()}}"
+    let told = "{\"reports\":[${std.text.join(reports, ",")}],\"due\":[${std.text.join(due, ",")}],\"waiting\":[${std.text.join(waiting, ",")}],\"rows\":${p.links.len()}}"
     if output(told) { 0 } else { 1 }
 }
 
