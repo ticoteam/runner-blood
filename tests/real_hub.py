@@ -24,7 +24,7 @@ import traceback
 from urllib.parse import quote
 
 sys.dont_write_bytecode = True
-from real_hub_server import Hub, Refused, eventually  # noqa: E402
+from real_hub_server import Hub, Line, Refused, Viewer, eventually  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 SOURCE = Path(os.environ["TICO_SOURCE"]).resolve()
@@ -55,7 +55,7 @@ class Computer:
             folder.mkdir(parents=True)
         shutil.copy(HERE / "fake-codex-hub", self.bin / "codex")
         (self.bin / "tico-runner").symlink_to(self.runner)
-        self.config = self.home / ".config/tico/runner.json"
+        self.config, self.url = self.home / ".config/tico/runner.json", hub.url
         self.log, self.process, self.id = self.root / "runner.log", None, ""
         self.env = {
             "HOME": str(self.home), "PATH": f"{self.bin}:{PYTHON.parent}:/usr/bin:/bin", "USER": "acme", "LOGNAME": "acme",
@@ -77,7 +77,7 @@ class Computer:
     def enrol_with(self, code, label=None, config=None):
         path = self.root / "code.json"
         path.write_text(json.dumps(dict(code=code)))
-        return self.command("enroll", "--url", self.hub.url, "--code-file", str(path), "--label", label or self.label,
+        return self.command("enroll", "--url", self.url, "--code-file", str(path), "--label", label or self.label,
                             "--projects", str(self.projects), config=config)
 
     def enrol(self):
@@ -383,6 +383,43 @@ def cancel_mid_turn(company):
     assert computer.journal("interrupt") and computer.journal("stopped", "long"), computer.journal()[-5:]
     assert not replies(hub, message, "long")
     one_answer(hub, bot.do("after"), "after")
+
+
+@case
+def a_stop_shows_at_once(company):
+    """The runner is 40 ms there and back from the hub. A stopped turn is over for the person who watches it as soon as its
+    command is: the hub gathers what follows a first change for a quarter of a second, so the result must be the first."""
+    hub, computer = company.hub, company.computer("prompt")
+    line = Line(hub.port, .02)
+    computer.url = line.url
+    computer.enrol().start()
+    bot = computer.bot("prompt")
+    first = bot.do("prompt")
+    one_answer(hub, first, "prompt")
+    viewer, waits = Viewer(hub, first["conversation_id"]), dict(stopped=[], finished=[])
+    try:
+        for number in range(5):
+            for how in waits:
+                name = f"{how}{number}"
+                message = bot.do(name, stream=3, command=name)
+                eventually(lambda: computer.journal("hold", name), 60, "the command never began")
+                run = attempts(hub, message)[0]
+                time.sleep(1)
+                if how == "stopped":
+                    hub.call("POST", "bots/prompt/stop", dict(run_id=run["id"]))
+                else:
+                    computer.release(name)
+                shown = eventually(lambda: viewer.ended(run, OPEN), 60, f"{name} was never shown as over")
+                over = computer.journal("stopped" if how == "stopped" else "done", name)[0]["at"]
+                waits[how].append(round((shown - over) * 1000))
+                [run] = answered(hub, message)
+                in_order(hub, run)
+                assert (run["state"] in GOOD) == (how == "finished"), run
+    finally:
+        viewer.close()
+        line.close()
+        print("  ms from the model's end until the person sees the turn as over:", waits)
+    assert sorted(waits["stopped"])[2] < 200, waits
 
 
 @case
