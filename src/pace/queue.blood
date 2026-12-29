@@ -38,7 +38,18 @@ pub struct Queue {
     pub posted: Option<u64> = .None
     pub retry_delay_us: u64 = 1_000_000
     pub retry_at: u64 = 0
+    // Text spends one whole credit for an upload. Credit is counted in
+    // millionths, grows from `earned_at` on and may be up to one owed.
+    pub credit: i64 = 0
+    pub earned_at: u64 = 0
+    // Where the even beat of the windows began.
+    pub phase_at: u64 = 0
 }
+
+priv const CREDIT: u64 = 1_000_000
+// Text is sent once a window, and about once a second beside that. The old
+// runner sent on both of these clocks, so this is no more uploads than its.
+priv const BESIDE_US: u64 = 1_100_000
 
 pub fn Queue.push(mut queue: Queue, seq: i64, kind: str, bytes: u64, now_us: u64) {
     queue.pending.push(Mark {
@@ -58,15 +69,28 @@ pub fn Queue.active(queue: Queue, now_us: u64) -> bool {
     now_us < later(at, 1_000_000)
 }
 
+// How long a queue with this much credit still waits for a whole one.
+priv fn credit_wait(credit: i64, window: u64) -> u64 {
+    let short = (CREDIT.to_i64() - credit).to_u64()
+    (short * window / (window + BESIDE_US) * BESIDE_US + CREDIT - 1) / CREDIT
+}
+
+priv fn earned(queue: Queue, window: u64, now_us: u64) -> i64 {
+    let full = credit_wait(queue.credit, window)
+    let past = if now_us > queue.earned_at { now_us - queue.earned_at } else { 0 }
+    if past >= full { return CREDIT.to_i64() }
+    std.num.min<i64>(queue.credit + (past * CREDIT / window + past * CREDIT / BESIDE_US).to_i64(), CREDIT.to_i64())
+}
+
 priv fn ready_time(queue: Queue, load: Load) -> u64 {
-    let .Some(last) = queue.posted else { return 0 }
+    if queue.posted.is_none() { return 0 }
     if queue.pending.len() >= 100 { return 0 }
     let left: u64 = 65_536
     for mark in queue.pending {
         if mark.urgent || (mark.text && !queue.shown) || mark.bytes >= left { return 0 }
         left -= mark.bytes
     }
-    std.num.min<u64>(later(last, load.window()), later(queue.pending[0].at, 1_000_000))
+    std.num.min<u64>(later(queue.earned_at, credit_wait(queue.credit, load.window())), later(queue.pending[0].at, 1_000_000))
 }
 
 pub fn Queue.deadline(queue: Queue, load: Load) -> Option<u64> {
@@ -79,14 +103,24 @@ pub fn Queue.due(queue: Queue, load: Load, now_us: u64) -> bool {
     at <= now_us
 }
 
+// Whether only the pace held these rows back until now. Text that is still
+// being gathered can then go along, which nothing urgent should wait for.
+pub fn Queue.paced(queue: Queue, load: Load, now_us: u64) -> bool {
+    if queue.pending.is_empty() { return false }
+    let at = ready_time(queue, load)
+    at != 0 && at <= now_us && queue.retry_at <= now_us
+}
+
 pub fn Queue.failed(mut queue: Queue, now_us: u64) {
     queue.retry_at = later(now_us, queue.retry_delay_us)
 }
 
-pub fn Queue.sent(mut queue: Queue, ack_seq: i64, now_us: u64) {
+pub fn Queue.sent(mut queue: Queue, load: Load, ack_seq: i64, now_us: u64) {
     let count: u64 = 0
+    let urgent = false
     for mark in queue.pending {
         if mark.seq > ack_seq { break }
+        if mark.urgent || (mark.text && !queue.shown) { urgent = true }
         if mark.text { queue.shown = true }
         count += 1
     }
@@ -96,6 +130,18 @@ pub fn Queue.sent(mut queue: Queue, ack_seq: i64, now_us: u64) {
     } else {
         queue.pending = queue.pending.slice(count, queue.pending.len())
     }
+    let window = load.window()
+    if queue.posted.is_none() { queue.phase_at = now_us; queue.earned_at = now_us }
+    let credit = earned(queue, window, now_us)
+    if urgent {
+        // An upload that could not wait starts the window anew, so only the
+        // part of the window that it cut short is lost to later text.
+        let past = if now_us > queue.phase_at { now_us - queue.phase_at } else { 0 }
+        credit -= (past % window * CREDIT / window).to_i64()
+        queue.phase_at = now_us
+    } else { credit -= CREDIT.to_i64() }
+    queue.credit = std.num.max<i64>(credit, 0 - CREDIT.to_i64())
+    queue.earned_at = now_us
     queue.posted = .Some(now_us)
     queue.retry_at = 0
 }

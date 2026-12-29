@@ -112,7 +112,9 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     let now = at / 1000
     let worked = false
     if t.gather.due != 0 && at >= t.gather.due {
-        flush_gather(db, mut t, at)?
+        // Text that is already in the pipe goes along.
+        if streaming(t) && t.queue.pending.len() < 1000 { let _ = pump(db, mut t, mut scratch)? }
+        if t.gather.due != 0 && at >= t.gather.due { flush_gather(db, mut t, at)? }
         worked = true
     }
     // A submitted completion still belongs to a live lease. Collect a
@@ -440,8 +442,8 @@ priv fn watch_turns(active: Vec<Turn>) needs { Local } {
 priv fn serve_stream(db: runner.storage.Db, port: u64, mut t: Turn, mut load: runner.pace.Load, mut scratch: std.bytes.Bytes) -> bool
     needs { Local, std.sys.Clock, std.sys.Stdio, runner.storage.SQLite } fails { runner.storage.Error } {
     let at = now_us()
-    if t.gather.due != 0 && at >= t.gather.due { flush_gather(db, mut t, at)? }
     if t.queue.pending.len() < 1000 { let _ = pump(db, mut t, mut scratch)? }
+    if t.gather.due != 0 && at >= t.gather.due { flush_gather(db, mut t, at)? }
     if !streaming(t) { return false }
     let _ = upload(db, port, mut t, mut load, mut scratch)?
     streaming(t)
