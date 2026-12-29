@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """One runner binary against the real Tico hub.
 
-    TICO_SOURCE=... TICO_PYTHON=... tests/real_hub.py RUNNER [--rust] [--other RUNNER] [CASE...]
+    TICO_SOURCE=... TICO_PYTHON=... tests/real_hub.py RUNNER [--reference] [--other RUNNER] [CASE...]
 
 The hub is Tico's own server on a new database, for a made-up company, Acme. Nothing of
 the hub is imitated here, so a wrong idea about the wire shows up as the hub's refusal
 and not as a test that agrees with the runner. The provider is `fake-codex-hub`, whose
 turns do what their prompt says. Every outcome is read from the hub: its API or its
 database, never the runner's own word. `--other` adds the case where RUNNER dies in a
-turn and the other binary takes over its state folder. `--rust` says that RUNNER is Tico's
-own, whose known defects are listed below."""
+turn and the other binary takes over its state folder. `--reference` is for the Rust
+runner: how soon it answers a person is printed, not judged, and its known defects, listed
+below, have to show."""
 from datetime import datetime
 import json
 import os
@@ -35,7 +36,7 @@ GOOD = ("completed", "done", "succeeded")
 CASES = []
 OLD_DEFAULT = "the worktree starts from the branch that was the default before"
 NOT_HANDED_ON = "the hub did not hand the checkout on to the new computer"
-# What the Rust runner of the pinned Tico source gets wrong. With `--rust` such a case has to fail for exactly this
+# What the Rust runner of the pinned Tico source gets wrong. With `--reference` such a case has to fail for exactly this
 # reason: any other failure is one, and so is a pass, which says the entry here is out of date.
 RUST_DEFECTS = {"default_branch_with_a_new_name": OLD_DEFAULT, "worktree_follows_its_bot": NOT_HANDED_ON}
 
@@ -586,7 +587,11 @@ def no_worktree_on_a_full_disk(company):
 
 def give_bot(hub, slug, known, source, target):
     """The bot's own folder on its next computer, and the bot moved there once the hub knows it is the same."""
-    shutil.copytree(source.projects / f"bot-{slug}", target.projects / f"bot-{slug}")
+    here, there = source.projects / f"bot-{slug}", target.projects / f"bot-{slug}"
+    # Cloned, because Git's own upkeep may be at work in the folder.
+    git("clone", "-q", "--no-local", str(here), str(there), cwd=target.projects)
+    published = subprocess.check_output(["git", "remote", "get-url", "origin"], cwd=here, text=True).strip()
+    git("remote", "set-url", "origin", published, cwd=there)
     eventually(lambda: reported(hub, source, known).get("repository_revision") == tip(source.projects / f"bot-{slug}"), 90,
                lambda: "no word on the current commit " + json.dumps(reported(hub, source, known)))
     return lambda: move(hub, slug, target)
@@ -881,6 +886,57 @@ def second_process_on_one_folder(company):
     one_answer(hub, bot.do("still"), "still")
 
 
+@case
+def a_person_asks_a_quiet_computer(company):
+    """A sign-in and a credential import begin at once though the computer asks for neither while its stream is up.
+
+    The stand-in knows no `login`, so the sign-in fails as soon as it has begun. That is all this case needs."""
+    hub, computer = company.hub, company.computer("asks").enrol().start()
+    bot = computer.bot("asks")
+    known = one_answer(hub, bot.do("settled"), "settled")["bot_id"]
+    secrets = computer.projects / "secrets"
+    secrets.mkdir(mode=0o700, exist_ok=True)
+    # The hub names the bot by its id, and so does the file.
+    own = secrets / f"{known}.env"
+    own.write_text("ANVIL_KEY=forty-two-anvils\n")
+    own.chmod(0o600)
+
+    def began():
+        return [row["at"] for row in computer.journal("unknown") if row["argv"][:1] == ["login"]]
+
+    def sign_in(limit):
+        before, asked = len(began()), time.time()
+        path = f"computers/{computer.id}/logins"
+        login = hub.call("POST", path, dict(runtime="codex"))["id"]
+        eventually(lambda: len(began()) > before, 60, lambda: "never began: " + json.dumps(hub.call("GET", f"{path}/{login}")))
+        took = began()[before] - asked
+        eventually(lambda: hub.call("GET", f"{path}/{login}")["state"] == "failed", 60, "the sign-in never ended")
+        print("  the sign-in began after %.2f s" % took)
+        assert company.reference or took < limit, took
+
+    def bring_in(limit):
+        asked = time.time()
+        made = hub.call("POST", "credential-imports", dict(bot="asks", env="ANVIL_KEY", name="Anvils"))["id"]
+        done = eventually(lambda: (row := hub.call("GET", "credential-imports/" + made))["state"] != "requested" and row, 60,
+                          "the import never ended")
+        took = time.time() - asked
+        print("  the import took %.2f s" % took, done["state"], done["message"])
+        assert done["state"] == "done" and (company.reference or took < limit), (done, took)
+
+    # Past the first round of questions after a connection, only a hint is this quick.
+    time.sleep(45)
+    for _ in range(2):
+        sign_in(1.5)
+        bring_in(1.5)
+        time.sleep(7)
+    # The hub goes away and comes back, and is asked at once.
+    hub.kill()
+    time.sleep(3)
+    hub.start()
+    sign_in(20)
+    bring_in(20)
+
+
 def handed_over(company):
     """One state folder used by one binary, then the other, then the first again. The provider goes on with
     the same session each time, whoever saved it."""
@@ -934,8 +990,8 @@ def handed_over_after_a_kill(company):
 
 
 class Company:
-    def __init__(self, root, runner, other):
-        self.root, self.runner, self.other = Path(root), runner, other
+    def __init__(self, root, runner, other, reference):
+        self.root, self.runner, self.other, self.reference = Path(root), runner, other, reference
         self.hub, self.computers, self.facts = Hub(self.root / "hub", SOURCE, PYTHON), [], {}
         self.hub.start()
         providers = self.hub.call("GET", "providers")
@@ -976,8 +1032,10 @@ class Company:
 
 def main():
     words, other = sys.argv[1:], None
-    defects = RUST_DEFECTS if "--rust" in words else {}
-    words = [word for word in words if word != "--rust"]
+    reference = "--reference" in words
+    if reference:
+        words.remove("--reference")
+    defects = RUST_DEFECTS if reference else {}
     if "--other" in words:
         at = words.index("--other")
         other = Path(words[at + 1]).resolve()
@@ -986,7 +1044,7 @@ def main():
     cases = [*CASES, handed_over, handed_over_after_a_kill] if other else CASES
     failed = []
     with tempfile.TemporaryDirectory(prefix="acme-", dir=os.environ.get("RUNNER_TEMP")) as root:
-        company = Company(root, runner, other)
+        company = Company(root, runner, other, reference)
         try:
             for function in cases:
                 if wanted and function.__name__ not in wanted:

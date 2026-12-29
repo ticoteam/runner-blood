@@ -105,8 +105,9 @@ priv fn receive_offers(mut host: AccountHost, work: std.json.Value, seconds: u64
 // An in-flight read can have observed the state before the notification.
 // Remember one more read. Never drop a pending usage report to service it.
 priv fn account_hints(mut host: AccountHost, feed: Feed) {
-    if feed.wake.contains("logins") { host.real.signins.next = 0 }
-    if feed.wake.contains("refresh") || feed.wake.contains("claude_logins") { host.real.plans.next = 0 }
+    if feed.wake.contains("logins") { host.real.signins.asks.wake = true }
+    if feed.wake.contains("imports") { host.real.imports.asks.wake = true }
+    if feed.wake.contains("refresh") || feed.wake.contains("claude_logins") { host.real.plans.asks.wake = true }
     if !host.enabled { return }
     if feed.wake.contains("logins") { host.login_wake = true }
     if feed.wake.contains("refresh") { host.refresh_wake = true }
@@ -206,10 +207,10 @@ priv fn account_usage(mut host: AccountHost, port: u64, now: u64, mut scratch: s
     host.next_refresh = now
 }
 
-priv fn account_tick(mut host: AccountHost, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local, std.sys.Fs, std.sys.Clock } {
+priv fn account_tick(mut host: AccountHost, word: HubWord, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local, std.sys.Fs, std.sys.Clock } {
     if real_accounts_open(mut host.real) {
         agy_usage_tick(mut host.agy, now, mut scratch)
-        return real_accounts_tick(mut host.real, mut host.claude.renewals, port, now, mut scratch)
+        return real_accounts_tick(mut host.real, mut host.claude.renewals, word, port, now, mut scratch)
     }
     if !host.enabled { return false }
     if host.started == 0 { host.started = now }

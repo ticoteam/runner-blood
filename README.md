@@ -50,7 +50,7 @@ Start with the [managed recovery results](docs/review-results.md), [five CI pair
 
 Use the [hosted verification workflow](.github/workflows/verify.yml) on
 the trusted development branch. It checks the pinned compiler archive,
-builds Blood 0.0.25, runs native tests and executable scenarios, and compares
+builds Blood 0.0.26, runs native tests and executable scenarios, and compares
 the trace projections with the public EveryState models. The separate
 [platform workflow](.github/workflows/platform.yml) exercises optimized
 builds. All build and test commands in this repository are for standard

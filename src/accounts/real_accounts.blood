@@ -35,21 +35,29 @@ priv fn real_accounts_busy(host: RealAccounts) -> bool {
     host.on && (plans_busy(host.plans) || !host.signins.sessions.is_empty() || !host.imports.id.is_empty() || !host.imports.queue.is_empty())
 }
 
-priv fn real_accounts_tick(mut host: RealAccounts, mut renewals: CodexRenewals, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool
+priv fn real_accounts_tick(mut host: RealAccounts, mut renewals: CodexRenewals, word: HubWord, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool
     needs { Local, std.sys.Fs, std.sys.Clock } {
-    plans_tick(mut host.plans, mut renewals, host.base, port, now, mut scratch)
-    imports_tick(mut host.imports, host.base, port, now, mut scratch)
-    signins_tick(mut host.signins, host.base, port, now, mut scratch)
+    plans_tick(mut host.plans, mut renewals, host.base, word, port, now, mut scratch)
+    imports_tick(mut host.imports, host.base, word, port, now, mut scratch)
+    signins_tick(mut host.signins, host.base, word, port, now, mut scratch)
+}
+
+// An answer to one of these ends the run loop's wait.
+priv fn real_accounts_watch(host: RealAccounts) needs { Local } {
+    if host.signins.poll.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+    if host.signins.post.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+    if host.imports.poll.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+    if host.imports.post.handle is .Some(transfer) { Local.watch_transfer(transfer) }
 }
 
 // While the last turns run on, only their plans are looked after. A refresh
 // the hub leases to this computer meanwhile is done, or it would wait there.
-priv fn real_accounts_renew(mut host: RealAccounts, mut renewals: CodexRenewals, port: u64, now: u64, mut scratch: std.bytes.Bytes)
+priv fn real_accounts_renew(mut host: RealAccounts, mut renewals: CodexRenewals, word: HubWord, port: u64, now: u64, mut scratch: std.bytes.Bytes)
     needs { Local, std.sys.Fs, std.sys.Clock } {
     if !host.on { return }
     signins_stop(mut host.signins)
     imports_stop(mut host.imports)
-    plans_tick(mut host.plans, mut renewals, host.base, port, now, mut scratch)
+    plans_tick(mut host.plans, mut renewals, host.base, word, port, now, mut scratch)
 }
 
 priv fn real_accounts_stop(mut host: RealAccounts) needs { Local, std.sys.Fs } {

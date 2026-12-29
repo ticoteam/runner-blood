@@ -1021,7 +1021,8 @@ def imports():
     with fixture() as hub:
         hub.imports = [dict(id="i1", bot="demo", env="PLAIN"), dict(id="i2", bot="demo", env="VAULT"),
                        dict(id="i3", bot="demo", env="ABSENT"), dict(id="i4", bot="../demo", env="PLAIN")]
-        log = runs(hub, lambda: not hub.imports)
+        # The imports can be over before the first heartbeat, which the fixture looks at too.
+        log = runs(hub, lambda: not hub.imports and hub.offered is not None)
         said = {path.split("/")[1]: rows[0][1] for path, rows in hub.reports.items()}
         assert said["i1"] == dict(value="plain-value") and said["i2"] == dict(value="resolved-field"), said
         assert "ABSENT is not in that bot's secrets file" in said["i3"]["error"], said
