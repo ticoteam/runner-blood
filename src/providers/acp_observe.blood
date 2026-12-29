@@ -57,7 +57,8 @@ priv fn acp_check_silence(mut t: Turn) needs { runner.storage.SQLite } {
     }
 }
 
-priv fn receive_frame(mut t: Turn, line: str) -> runner.providers.Batch needs { runner.storage.SQLite } {
+priv fn receive_frame(mut t: Turn, raw: str) -> runner.providers.Batch needs { runner.storage.SQLite } {
+    let line = child_line(t, raw)
     if !t.provider.state.acp_children.launched.is_empty() {
         let row = json(line)
         if field(row, "result").is_object() ||

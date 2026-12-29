@@ -344,17 +344,19 @@ priv fn restart_call(db: runner.storage.Db, mut t: Turn, state: std.json.Value, 
     t.provider = runner.providers.Session {
         harness: host.clone(), model, effort, skills,
         compact_at: window, pi_settings: directory, mcp,
-        thread_id: "voice-$now", turn_id: t.id.clone(), now_ms: now,
+        thread_id: fresh_thread(t.real, host, "voice-${t.id}-$now"), turn_id: t.id.clone(), now_ms: now,
     }
+    real_session(mut t)
     let argv = host.clone()
     for arg in runner.providers.arguments(t.provider) {
         if arg.contains("\n") || arg.contains("\0") { fail runner.storage.Error.Invalid }
         argv.push("\n")
         argv.push(arg)
     }
-    let settings = turn_settings(t)
+    let settings = launch_settings(t)
     display_settings(mut t)
-    t.child = Local.spawn(managed_argv(argv, t.provider), turn_checkout(t.attempt), settings, t.id)
+    let folder = turn_checkout(t.attempt)
+    provider_spawn(mut t, argv, folder, settings)
     if t.child is .None {
         t.outcome = "failed"
         t.text = "Voice provider did not restart"

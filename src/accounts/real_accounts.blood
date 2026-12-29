@@ -1,0 +1,67 @@
+namespace runner
+
+// Account work for a real registration: company plan refreshes and quota
+// reads, sign-ins started from the hub, and credential imports. A synthetic
+// home keeps its own fixtures and never opens this. Neither does a runner
+// that was not told to take work, because each of these hands something over.
+priv struct RealAccounts {
+    config: std.json.Value = .Null
+    opened: bool = false
+    on: bool = false
+    base: RealTurn = RealTurn {}
+    plans: RealPlans = RealPlans {}
+    signins: RealSignIns = RealSignIns {}
+    imports: RealImports = RealImports {}
+}
+
+priv fn real_accounts_open(mut host: RealAccounts) -> bool needs { Local, std.sys.Fs } {
+    if host.opened { return host.on }
+    host.opened = true
+    if is_synthetic() || !flag(host.config, "claim_work") { return false }
+    let base = RealTurn { active: true }
+    real_bind(mut base, host.config)
+    base.root = std.sys.Fs.resolve(".") ?? ""
+    if !base.root.starts_with("/") || base.root.contains("\n") { return false }
+    // A sign-in that a stopped runner left half done cannot be finished.
+    let _ = try std.sys.Fs.remove_tree("login-homes")
+    host.base = base
+    host.on = true
+    true
+}
+
+priv fn real_accounts_busy(host: RealAccounts) -> bool {
+    host.on && (plans_busy(host.plans) || !host.signins.sessions.is_empty() || !host.imports.id.is_empty() || !host.imports.queue.is_empty())
+}
+
+priv fn real_accounts_tick(mut host: RealAccounts, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool
+    needs { Local, std.sys.Fs } {
+    plans_tick(mut host.plans, host.base, port, now, mut scratch)
+    imports_tick(mut host.imports, host.base, port, now, mut scratch)
+    signins_tick(mut host.signins, host.base, port, now, mut scratch)
+}
+
+priv fn real_accounts_stop(mut host: RealAccounts) needs { Local, std.sys.Fs } {
+    if !host.on { return }
+    host.on = false
+    plans_stop(mut host.plans)
+    signins_stop(mut host.signins)
+    imports_stop(mut host.imports)
+}
+
+// The operator's own command comes first, then Tico's managed copy. Empty
+// when there is neither. The settings gain the search path that found it.
+priv fn account_program(base: RealTurn, harness: str, mut vars: Map<str, str>) -> str needs { std.sys.Fs } {
+    let order = runner.catalog.search_order(vars.lookup("PATH") ?? "", managed_bin(base))
+    let extra = runner.catalog.manifest_environment(harness)
+    for name in extra.keys_view() { vars.insert(name.clone(), extra.lookup(name) ?? "") }
+    vars.insert("PATH", std.text.join(order, ":"))
+    runner.catalog.locate(runner.catalog.executable(harness), order)
+}
+
+test "account work stays closed until it is opened" {
+    let host = RealAccounts {}
+    host.plans.refreshes.push(.Null)
+    assert !real_accounts_busy(host)
+    host.on = true
+    assert real_accounts_busy(host)
+}

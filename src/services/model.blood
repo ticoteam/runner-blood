@@ -154,8 +154,13 @@ priv fn model_step(mut w: World, e: Event) -> str {
 
 // Metadata stays in the service ledger. Only the transport owns body bytes.
 // The inherited development endpoint sends one request at a time. Each settles
-// before the next opens, so the same local wire number can be used again.
+// before the next opens, so the same local wire number can be used again. A
+// transport that carries several at once gives each its own number.
 pub fn begin_model(mut w: World, id: str, runtime: str, head: str, received: u64) -> (u64, str, u64) {
+    begin_model_at(mut w, id, 1, runtime, head, received)
+}
+
+pub fn begin_model_at(mut w: World, id: str, wire_id: u64, runtime: str, head: str, received: u64) -> (u64, str, u64) {
     let bad = (400u64, "", 0u64)
     let lines = head.split("\r\n")
     if lines.len() < 4 || lines.len() > 128 { return bad }
@@ -181,7 +186,7 @@ pub fn begin_model(mut w: World, id: str, runtime: str, head: str, received: u64
     meta.body_bytes = std.num.parse_u64(meta.length_text) ?? 33554433
     if received > meta.body_bytes { return bad }
     let path = words[1].clone()
-    let request = Event { op: "model", attempt: id.clone(), wire_id: 1, verb: "open",
+    let request = Event { op: "model", attempt: id.clone(), wire_id, verb: "open",
         runtime: runtime.clone(), path: path.clone(), meta: std.json.Value.parse(std.json.encode(meta)) ?? .Null }
     let .Some(names) = model_request(request, meta) else { return bad }
     let result = model_step(mut w, request)
@@ -197,19 +202,27 @@ pub fn begin_model(mut w: World, id: str, runtime: str, head: str, received: u64
     (200, wire, length)
 }
 
-pub fn model_uploaded(mut w: World, id: str) {
-    let _ = model_step(mut w, Event { op: "model", attempt: id.clone(), wire_id: 1, verb: "uploaded" })
+pub fn model_uploaded(mut w: World, id: str) { model_uploaded_at(mut w, id, 1) }
+
+pub fn model_uploaded_at(mut w: World, id: str, wire_id: u64) {
+    let _ = model_step(mut w, Event { op: "model", attempt: id.clone(), wire_id, verb: "uploaded" })
 }
 
 pub fn model_done(mut w: World, id: str, complete: bool, reason: str) -> bool {
+    model_done_at(mut w, id, 1, complete, reason)
+}
+
+pub fn model_done_at(mut w: World, id: str, wire_id: u64, complete: bool, reason: str) -> bool {
     let meta = ModelMeta { end_chunks: complete, refusal: reason.clone() }
-    let result = model_step(mut w, Event { op: "model", attempt: id.clone(), wire_id: 1, verb: "finish",
+    let result = model_step(mut w, Event { op: "model", attempt: id.clone(), wire_id, verb: "finish",
         meta: std.json.Value.parse(std.json.encode(meta)) ?? .Null })
     result.contains("\"transport_failed\":true")
 }
 
-pub fn model_dropped(mut w: World, id: str) -> bool {
-    let result = model_step(mut w, Event { op: "model", attempt: id.clone(), wire_id: 1, verb: "cancel" })
+pub fn model_dropped(mut w: World, id: str) -> bool { model_dropped_at(mut w, id, 1) }
+
+pub fn model_dropped_at(mut w: World, id: str, wire_id: u64) -> bool {
+    let result = model_step(mut w, Event { op: "model", attempt: id.clone(), wire_id, verb: "cancel" })
     result.contains("\"transport_failed\":true")
 }
 
@@ -248,6 +261,25 @@ test "sequential model results keep the last inference and ignore token counts" 
     assert sample_model(mut w, "claude", count, true, "")
     assert !sample_model(mut w, "claude", "/v1/messages?beta=true", true, "")
     assert w.models.len() == 1 && w.models[0].pending.is_empty() && w.models[0].serial == 2
+}
+
+test "overlapping model calls of one turn settle on their own" {
+    let w = empty()
+    let head = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:123\r\nAuthorization: Bearer synthetic\r\nContent-Length: 2048"
+    for wire_id in [1u64, 2u64, 3u64] {
+        let (status, _, length) = begin_model_at(mut w, "demo", wire_id, "claude", head, 0)
+        assert status == 200 && length == 2048
+    }
+    // One number names one call until that call settles.
+    let (again, _, _) = begin_model_at(mut w, "demo", 2, "claude", head, 0)
+    assert again == 502 && w.models[0].pending.len() == 3
+    model_uploaded_at(mut w, "demo", 2)
+    assert w.models[0].pending[0].kib == 2 && w.models[0].pending[1].kib == 0 && w.models[0].pending[2].kib == 2
+    assert !model_done_at(mut w, "demo", 3, true, "")
+    // An older call that fails afterwards does not undo the newest result.
+    assert !model_done_at(mut w, "demo", 1, false, "model_exit_offline")
+    assert !model_dropped_at(mut w, "demo", 2) && w.models[0].pending.is_empty()
+    assert w.models[0].serial == 3
 }
 
 test "Codex compaction decides the transport result like inference" {

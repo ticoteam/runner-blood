@@ -56,10 +56,11 @@ priv fn choose_held(db: runner.storage.Db, mut t: Turn)
     let side = side_key(t.attempt, t.conversation, model, host)
     let previous = if ephemeral(t.attempt) || flag(cfg, "compact_first") { "" } else { db.session(t.bot, side, host)? ?? "" }
     let effort = string(next, "reasoning_effort")
+    let thread = empty_or(previous, fresh_thread(t.real, host, "side-${t.id}-1"))
     t.tried.push(used)
     t.provider = runner.providers.Session {
         harness: host, model, effort, now_ms: t.claimed_ms, turn_id: t.id.clone(),
-        thread_id: empty_or(previous, "side-${t.id}-1"), session_id: previous,
+        thread_id: thread, session_id: previous,
     }
     t.conversation = side
     record_events(db, mut t, events, now_us())?

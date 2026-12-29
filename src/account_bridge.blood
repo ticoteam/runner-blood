@@ -23,12 +23,14 @@ priv struct AccountHost {
     poll: Flight = Flight {}
     post: Flight = Flight {}
     usage: Flight = Flight {}
+    real: RealAccounts = RealAccounts {}
 }
 
 priv fn account_host(config: std.json.Value) -> AccountHost {
     let opts = field(field(config, "synthetic"), "account_offers")
     AccountHost { claude: claude_host(config), agy: agy_usage_host(config), enabled: opts.is_object(), logins: field(opts, "logins").is_object(),
-        refreshes: field(opts, "refreshes"), model: runner.accounts.managed(config) }
+        refreshes: field(opts, "refreshes"), model: runner.accounts.managed(config),
+        real: RealAccounts { config: config.clone() } }
 }
 
 priv fn account_config(host: AccountHost, config: std.json.Value, computer: bool) -> std.json.Value {
@@ -41,7 +43,8 @@ priv fn account_config(host: AccountHost, config: std.json.Value, computer: bool
 }
 
 priv fn account_busy(host: AccountHost) -> bool {
-    host.enabled && (!host.sessions.is_empty() || !host.usage_body.is_empty() || !host.claude.jobs.is_empty() || agy_usage_busy(host.agy))
+    if real_accounts_busy(host.real) || agy_usage_busy(host.agy) { return true }
+    host.enabled && (!host.sessions.is_empty() || !host.usage_body.is_empty() || !host.claude.jobs.is_empty())
 }
 
 // An empty periodic lookup may finish before idle exit. It must never
@@ -51,10 +54,11 @@ priv fn account_reading(host: AccountHost) -> bool {
 }
 
 priv fn account_shutdown(mut host: AccountHost) needs { Local, std.sys.Fs } {
+    real_accounts_stop(mut host.real)
+    agy_usage_shutdown(mut host.agy)
     if !host.enabled { return }
     host.enabled = false
     claude_shutdown(mut host.claude)
-    agy_usage_shutdown(mut host.agy)
     if !host.acp_id.is_empty() { close_connect(mut host.probe); host.acp_id = "" }
     abandon(mut host.poll)
     abandon(mut host.post)
@@ -101,6 +105,8 @@ priv fn receive_offers(mut host: AccountHost, work: std.json.Value, seconds: u64
 // An in-flight read can have observed the state before the notification.
 // Remember one more read. Never drop a pending usage report to service it.
 priv fn account_hints(mut host: AccountHost, feed: Feed) {
+    if feed.wake.contains("logins") { host.real.signins.next = 0 }
+    if feed.wake.contains("refresh") { host.real.plans.next = 0 }
     if !host.enabled { return }
     if feed.wake.contains("logins") { host.login_wake = true }
     if feed.wake.contains("refresh") { host.refresh_wake = true }
@@ -201,6 +207,10 @@ priv fn account_usage(mut host: AccountHost, port: u64, now: u64, mut scratch: s
 }
 
 priv fn account_tick(mut host: AccountHost, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local, std.sys.Fs } {
+    if real_accounts_open(mut host.real) {
+        agy_usage_tick(mut host.agy, now, mut scratch)
+        return real_accounts_tick(mut host.real, port, now, mut scratch)
+    }
     if !host.enabled { return false }
     if host.started == 0 { host.started = now }
     claude_worker(mut host.claude, port, now, mut scratch)

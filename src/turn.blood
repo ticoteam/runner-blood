@@ -3,6 +3,7 @@ namespace runner
 priv struct Turn {
     reap: runner.providers.ReapWatch = runner.providers.ReapWatch {}
     gather: Gather = Gather {}
+    real: RealTurn = RealTurn {}
     plan_home: str = ""
     written_revision: u64 = 0
     shell_home: str = ""
@@ -120,6 +121,7 @@ priv fn interrupt_continuation(mut t: Turn) {
 }
 
 priv fn close_child(mut t: Turn) needs { Local } {
+    real_run_stop(mut t.real.run)
     if t.child is .Some(c) {
         let _ = Local.reap(c)
         t.child = .None
@@ -336,7 +338,15 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
 
 priv fn claim_turn(db: runner.storage.Db, raw: std.json.Value, replayed: bool) -> Turn
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
-    let attempt = resume_source(raw)
+    // A real claim carries secrets. Only its clean copy is ever recorded.
+    let clean = raw.clone()
+    let real = RealTurn {}
+    if !is_synthetic() {
+        let (shown, held) = real_claim(raw)
+        clean = shown
+        real = held
+    }
+    let attempt = resume_source(clean)
     if page_request(attempt) { attempt = page_claim(attempt) }
     if (try std.text.strip_prefix(string(attempt, "bot"), "bot:")) is .Ok(slug) {
         attempt = command_row(attempt, "bot", .Str(slug.clone()))
@@ -352,7 +362,7 @@ priv fn claim_turn(db: runner.storage.Db, raw: std.json.Value, replayed: bool) -
     let duration = std.num.min<u64>(number(attempt, "lease_seconds", 60), 86400) * 1000
     let fork = string(attempt, "fork_thread")
     let provider = runner.providers.Session {
-        harness: runtime.clone(), thread_id: "local-$id", turn_id: id.clone(), session_id: "",
+        harness: runtime.clone(), thread_id: fresh_thread(real, runtime, "local-$id"), turn_id: id.clone(), session_id: "",
         fork_from: fork, model: string(cfg, "model"), now_ms: stamp,
         effort: empty_or(string(cfg, "reasoning_effort"), string(cfg, "effort")),
     }
@@ -360,6 +370,7 @@ priv fn claim_turn(db: runner.storage.Db, raw: std.json.Value, replayed: bool) -
     t.claimed_wall = std.time.wall_ns().to_f64() / 1000000000.0
     t.timing.mark("claimed", stamp)
     record_claim_grant(mut t, stamp)
+    t.real = move real
     t
 }
 
@@ -368,6 +379,7 @@ priv fn claim_turn(db: runner.storage.Db, raw: std.json.Value, replayed: bool) -
 priv fn bind_lane(db: runner.storage.Db, mut t: Turn, config: std.json.Value)
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     t.awaiting_lane = false
+    real_bind(mut t.real, config)
     if !compatible_provider(mut t) { return }
     let attempt = t.attempt.clone()
     let runtime = t.provider.harness.clone()
@@ -378,7 +390,8 @@ priv fn bind_lane(db: runner.storage.Db, mut t: Turn, config: std.json.Value)
         else { source_previous(db, attempt, t.bot, t.conversation, runtime, replayed, mut cleared)? }
     if cleared { t.attempt = cleared_claim(attempt) }
     t.provider.session_id = if ephemeral(attempt) { "" } else { empty_or(string(attempt, "continue_thread"), previous) }
-    t.provider.thread_id = empty_or(t.provider.session_id, "local-$id")
+    let local = fresh_thread(t.real, runtime, "local-$id")
+    t.provider.thread_id = empty_or(t.provider.session_id, local)
     if page_request(attempt) && (burst_turn(attempt) || !t.provider.fork_from.is_empty() ||
         !string(attempt, "continue_thread").is_empty() || !field(attempt, "source_continuation").is_null() ||
         !string(meeting(attempt), "voice_call").is_empty()) {
@@ -393,7 +406,7 @@ priv fn bind_lane(db: runner.storage.Db, mut t: Turn, config: std.json.Value)
             t.provider.session_id = ""
             // A Clear invalidated a locally corroborated continuation. Use
             // its old ID only for the start receipt, never for a new session.
-            t.provider.thread_id = if cleared { string(attempt, "continue_thread") } else { "local-$id" }
+            t.provider.thread_id = if cleared { string(attempt, "continue_thread") } else { local }
             return
         }
         t.outcome = "failed"
@@ -425,6 +438,7 @@ priv fn launch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Tur
     }
     if !agy_plan_prepare(mut t) { return }
     if !page_request(t.attempt) { t.provider.skills = skill_folder(stage_skills(port, t.id, t.bot), turn_checkout(t.attempt)) }
+    real_session(mut t)
     let arguments = runtime.clone()
     for a in runner.providers.arguments(t.provider) {
         if a.contains("\n") { fail runner.storage.Error.Invalid }
@@ -439,11 +453,11 @@ priv fn launch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Tur
     }
     if t.child.is_none() {
         t.outcome = "failed"
-        t.text = "Fake provider unavailable"
+        t.text = if t.real.active { "The provider could not be started" } else { "Fake provider unavailable" }
         t.fallback_reason = "unavailable"
         return
     }
-    let choice = launch_choice(t.attempt, runtime)
+    let choice = if t.real.active { turn_servers(t) } else { launch_choice(t.attempt, runtime) }
     log_mcp_rejections(t.bot, choice)
     record_mcp_problems(db, mut t, choice)?
     capture_start(mut t.capture, t.attempt, runtime, stamp)
@@ -458,6 +472,12 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     let thread = t.provider.thread_id.clone()
     let runtime = t.provider.harness.clone()
     if now_us() / 1000 >= t.lease.deadline_ms { return }
+    // Grants, plan, command and version come first. Other turns keep moving
+    // while a request or a probe of this one is still running.
+    if t.real.active && !t.continuation_lost && !real_prepared(mut pool, mut t, runtime, stamp) {
+        t.start_at = stamp + 25
+        return
+    }
     let key = if t.wait_count == 0 { "started:$id" } else { "started:$id:${t.wait_count}" }
     if runtime == "codex" && !t.continuation_lost && !burst_turn(t.attempt) && !held_primary(t.attempt) &&
         t.child.is_none() {
@@ -532,7 +552,7 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     if t.continuation_lost { interrupt_continuation(mut t); return }
     // A reserved kept host stays blank through every unaccepted /started.
     if runtime == "codex" && t.provider.warm && t.child is .Some(kept) {
-        if Local.lease(kept, id) != 0 {
+        if Local.lease(kept, lease_marker(t)) != 0 {
             let _ = stop_child(mut t)
             t.text = "Kept provider could not accept its turn"
             t.outcome = "failed"

@@ -1,0 +1,108 @@
+// Contract adapted from Tico runner-rs/src/credential_imports.rs at c4cf6bd113.
+namespace runner
+
+// An administrator asked for one variable of one bot's secrets file. The
+// value goes into that one report. It is never written or logged here.
+priv struct RealImports {
+    next: u64 = 0
+    poll: Flight = Flight {}
+    post: Flight = Flight {}
+    queue: Vec<std.json.Value> = []
+    id: str = ""
+    key: str = ""
+    body: str = ""
+    run: RealRun = RealRun {}
+}
+
+priv fn import_bot(name: str) -> bool {
+    if name.is_empty() || name.len() > 100 { return false }
+    for part in name.split("-") {
+        if part.is_empty() { return false }
+        let bytes: [u8] = part
+        for c in bytes { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) { return false } }
+    }
+    true
+}
+
+priv fn import_key(name: str) -> bool {
+    let bytes: [u8] = name
+    if bytes.len() == 0 || bytes.len() > 200 || (bytes[0] >= '0' && bytes[0] <= '9') { return false }
+    for c in bytes { if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false } }
+    true
+}
+
+priv fn import_answer(key: str, value: str, reference: bool) -> str {
+    let row = std.json.object()
+    if !value.is_empty() { row.push("value", .Str(value.clone())) }
+    else if reference { row.push("error", .Str("$key in that bot's file is a 1Password reference that did not resolve")) }
+    else { row.push("error", .Str("$key is not in that bot's secrets file on this computer")) }
+    row.finish().encode()
+}
+
+priv fn import_begin(mut host: RealImports, base: RealTurn, item: std.json.Value, now: u64) needs { Local, std.sys.Fs } {
+    host.id = string(item, "id")
+    host.key = string(item, "env")
+    let bot = string(item, "bot")
+    if !import_bot(bot) || !import_key(host.key) || !base.projects.starts_with("/") {
+        host.body = r#"{"error":"That is not a variable or bot this computer can read"}"#
+        return
+    }
+    let file = std.sys.Fs.read_text("${base.projects}/secrets/$bot.env") ?? ""
+    let value = env_file(file).lookup(host.key) ?? ""
+    if value.starts_with("op://") {
+        if op_open(mut host.run, value, base.projects, base.root, now) { return }
+        host.body = import_answer(host.key, "", true)
+        return
+    }
+    host.body = import_answer(host.key, value, false)
+}
+
+priv fn imports_done(mut host: RealImports) {
+    host.id = ""
+    host.key = ""
+    host.body = ""
+}
+
+priv fn imports_tick(mut host: RealImports, base: RealTurn, port: u64, now: u64, mut scratch: std.bytes.Bytes)
+    needs { Local, std.sys.Fs } {
+    if !host.id.is_empty() {
+        if host.body.is_empty() {
+            let state = real_run_step(mut host.run, now)
+            if state == "waiting" { return }
+            let value = if state == "done" && host.run.code == 0 { real_run_text(host.run) } else { "" }
+            host.run = RealRun {}
+            host.body = import_answer(host.key, value, true)
+        }
+        let path = "runner-credential-imports/${host.id}/report"
+        // A failed report is not kept. The hub lists the import again.
+        if browser_http(mut host.post, port, path, host.body, "", now, mut scratch) is .Some(_) { imports_done(mut host) }
+        return
+    }
+    if host.queue.try_remove(0) is .Some(item) { import_begin(mut host, base, item, now); return }
+    if now < host.next { return }
+    if browser_http(mut host.poll, port, "runner-credential-imports", "", "", now, mut scratch) is .Some(r) {
+        host.next = now + 5000
+        if !success(r) { return }
+        for item in rows(field(r.body, "imports")) {
+            if host.queue.len() < 64 && plan_name(string(item, "id")) { host.queue.push(item.clone()) }
+        }
+    }
+}
+
+priv fn imports_stop(mut host: RealImports) needs { Local } {
+    real_run_stop(mut host.run)
+    abandon(mut host.poll)
+    abandon(mut host.post)
+    host.queue = []
+    imports_done(mut host)
+}
+
+test "an import names one plain bot and one plain variable" {
+    for name in ["one", "bot-2"] { assert import_bot(name) }
+    for name in ["", "_shared", "../one", "a--b", "-a", "A"] { assert !import_bot(name) }
+    for name in ["TOKEN", "_X1"] { assert import_key(name) }
+    for name in ["", "1A", "lower", "A-B", "A B"] { assert !import_key(name) }
+    assert string(json(import_answer("KEY", "v", true)), "value") == "v"
+    assert string(json(import_answer("KEY", "", true)), "error").contains("1Password")
+    assert string(json(import_answer("KEY", "", false)), "error").contains("secrets file")
+}

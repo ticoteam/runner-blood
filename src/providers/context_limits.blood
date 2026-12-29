@@ -13,7 +13,18 @@ priv fn pi_limit(config: std.json.Value, model: str, key: str, default_size: u64
     if size > 0 && size <= 9223372036854775807u64 { size } else { default_size }
 }
 
+// A fixture can inspect this definition but cannot select a public URL.
 priv fn pi_models(config: std.json.Value, asked: str, port: u64) -> str {
+    pi_gateway(config, asked, "http://127.0.0.1:$port/v1/gateway")
+}
+
+priv fn real_gateway(real: RealTurn) -> str {
+    let url = (real.vars.lookup("TICOAI_GATEWAY_URL") ?? "").trim().clone()
+    while url.ends_with("/") { url = url[0..url.len()-1].clone() }
+    empty_or(url, "https://updates.tico.team/v1/gateway")
+}
+
+priv fn pi_gateway(config: std.json.Value, asked: str, address: str) -> str {
     let catalog: Vec<str> = []
     let labels: Vec<str> = []
     let tiers: Vec<str> = ["X-Low", "Low", "Medium", "High", "X-High"]
@@ -46,9 +57,9 @@ priv fn pi_models(config: std.json.Value, asked: str, port: u64) -> str {
         model.push("maxTokens", std.json.Value.from_u64(pi_limit(config, name, "maxTokens", 32000)))
         models.push(model.finish())
     }
-    // A fixture can inspect this definition but cannot select a public URL.
     let key = std.text.from_scalar(36)
-    "{\"providers\":{\"tico\":{\"baseUrl\":\"http://127.0.0.1:$port/v1/gateway\",\"api\":\"openai-completions\",\"apiKey\":\"${key}TICOAI_GATEWAY_KEY\",\"models\":${std.json.encode(models)}}}}"
+    let base = std.json.encode(address)
+    "{\"providers\":{\"tico\":{\"baseUrl\":$base,\"api\":\"openai-completions\",\"apiKey\":\"${key}TICOAI_GATEWAY_KEY\",\"models\":${std.json.encode(models)}}}}"
 }
 
 priv fn configure_window(mut t: Turn) -> bool needs { std.sys.Fs } {
@@ -65,7 +76,7 @@ priv fn configure_window(mut t: Turn) -> bool needs { std.sys.Fs } {
         let length = pi_limit(cfg, model, "contextWindow", 200000)
         let reserve = pi_reserve(length, t.provider.compact_at)
         settings = "{\"retry\":{\"enabled\":false},\"shellCommandPrefix\":\"unset TICOAI_GATEWAY_KEY\",\"compaction\":{\"reserveTokens\":$reserve}}"
-        definitions = pi_models(cfg, model, t.port)
+        definitions = if t.real.active { pi_gateway(cfg, model, real_gateway(t.real)) } else { pi_models(cfg, model, t.port) }
         files.push(SkillFile { path: "models.json", content: definitions.clone() })
     }
     files.push(SkillFile { path: "settings.json", content: settings.clone() })
@@ -78,10 +89,14 @@ priv fn configure_window(mut t: Turn) -> bool needs { std.sys.Fs } {
     if !t.page.path.is_empty() {
         let base = "${t.page.path}/pi-agents"
         if !skill_dir(base) || !materialize("${t.page.path}/$directory", files) { return false }
-        t.provider.pi_settings = directory
+        t.provider.pi_settings = if t.real.active { "${t.real.root}/${t.page.path}/$directory" } else { directory }
         return true
     }
     if !skill_dir("pi-agents") || !materialize(directory, files) { return false }
+    if t.real.active {
+        t.provider.pi_settings = "${t.real.root}/$directory"
+        return true
+    }
     let checkout = turn_checkout(t.attempt)
     let prefix = if checkout.starts_with("tasks/") { "../../../" }
         else if checkout.starts_with("repos/") { "../../" } else { "" }

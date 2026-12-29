@@ -30,6 +30,11 @@ priv fn home_revision(slot: TurnHome) -> u64 needs { std.sys.Fs } {
 }
 
 priv fn retire_home(slot: TurnHome) needs { std.sys.Fs } {
+    if slot.owner == "real" {
+        // One attempt's own credential files. The next start sweeps the rest.
+        let _ = try std.sys.Fs.remove_tree(slot.path)
+        return
+    }
     if home_revision(slot) == 0 { return }
     let _ = try std.sys.Fs.remove("${slot.path}/revision.json")
     if home_owner(slot.path) != slot.owner { return }
@@ -46,7 +51,7 @@ priv fn unused_homes(mut pool: Pool, turns: Vec<Turn>) needs { std.sys.Fs } {
         let busy = false
         for child in pool.children { if child.plan_home == path { busy = true } }
         for job in pool.reaping { if job.homes.contains(path) { busy = true } }
-        for t in turns { if t.plan_home == path || t.shell_home == path { busy = true } }
+        for t in turns { if t.plan_home == path || t.shell_home == path || (pool.homes[i].owner == "real" && pool.homes[i].plan == t.id) { busy = true } }
         if !busy {
             if pool.homes.try_remove(i) is .Some(slot) { retire_home(slot) }
         }
@@ -216,12 +221,15 @@ priv struct Rotation {
     version: u64 = 0
     value: u64 = 0
     attempt_only: bool = false
+    // A real login the command refreshed while it ran.
+    login: str = ""
     poll: Flight = Flight {}
 }
 
 // Track a changed synthetic revision through transport failure. The server
 // can move its version without changing the provider's local observation.
 priv fn notice_rotation(mut pool: Pool, mut t: Turn) needs { std.sys.Fs } {
+    if t.real.active { real_rotation(mut t); return }
     if (t.plan_home.is_empty() && t.shell_home.is_empty()) || !t.rotation.subscription.is_empty() || t.lease.lost { return }
     let plan = turn_plan(t.attempt, "codex")
     let id = string(plan, "id")
@@ -249,7 +257,8 @@ priv fn send_rotation(mut pool: Pool, mut t: Turn, now: u64, mut scratch: std.by
     let aid = t.id.clone()
     let version = t.rotation.version
     let changed = t.rotation.value
-    let body = "{\"attempt\":\"$aid\",\"subscription\":\"$id\",\"revision\":$version,\"value\":\"fixture-$changed\"}"
+    let value = std.json.encode(empty_or(t.rotation.login, "fixture-$changed"))
+    let body = "{\"attempt\":\"$aid\",\"subscription\":\"$id\",\"revision\":$version,\"value\":$value}"
     let reply = browser_http(mut t.rotation.poll, t.port, "runner-model-subscription-refresh",
         body, "subscription:$aid:$id", now, mut scratch)
     let .Some(r) = reply else { return false }
@@ -317,4 +326,42 @@ priv fn prepare_shell(mut pool: Pool, mut t: Turn, runtime: str) -> bool needs {
     t.shell_root = "$root/$path"
     pool.homes.push(move slot)
     true
+}
+
+// The hub keeps the only copy other computers can use, so a login its command
+// refreshed is returned while this attempt can still be settled.
+priv fn real_rotation(mut t: Turn) needs { std.sys.Fs } {
+    if t.real.plan_file.is_empty() || !t.rotation.subscription.is_empty() || t.lease.lost { return }
+    let now = std.sys.Fs.read_text(t.real.plan_file) catch { _ => return }
+    if now == t.real.plan_written || !complete_login(now) { return }
+    t.real.plan_written = now.clone()
+    t.rotation = Rotation { subscription: t.real.plan.clone(), version: t.real.plan_revision, value: 0, attempt_only: true, login: now }
+}
+
+// A half-written or signed-out file must not replace a working login.
+priv fn complete_login(text: str) -> bool {
+    let tokens = field(json(text), "tokens")
+    !string(tokens, "refresh_token").is_empty() && !string(tokens, "access_token").is_empty()
+}
+
+test "only a complete refreshed login returns to the hub" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "auth.json")
+        let t = real_sample("codex")
+        t.real.plan = "one"
+        t.real.plan_revision = 4
+        t.real.plan_file = path.clone()
+        t.real.plan_written = r#"{"tokens":{"access_token":"a","refresh_token":"b"}}"#
+        std.sys.Fs.write_durable(path, t.real.plan_written, .Stable)?
+        real_rotation(mut t)
+        assert t.rotation.subscription.is_empty()
+        std.sys.Fs.write_durable(path, r#"{"tokens":{}}"#, .Stable)?
+        real_rotation(mut t)
+        assert t.rotation.subscription.is_empty()
+        std.sys.Fs.write_durable(path, r#"{"tokens":{"access_token":"c","refresh_token":"d"}}"#, .Stable)?
+        real_rotation(mut t)
+        assert t.rotation.subscription == "one" && t.rotation.version == 4 && t.rotation.login.contains("\"d\"")
+    }
 }
