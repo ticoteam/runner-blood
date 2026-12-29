@@ -1,0 +1,323 @@
+namespace runner.isolation
+
+// Starting, sweeping and owning a turn's files as its bot user. The C side
+// makes the system calls. Everything decided here is plain data, so the rules
+// are tested without a second user on the computer.
+
+priv struct Target {
+    me: u64 = 0
+    uid: u64 = 0
+    gid: u64 = 0
+    fallback: str = ""
+    problem: str = ""
+}
+
+// A bot user is used only by root. A development computer runs the turn as
+// the current user and says so. Strict callers get a refusal instead.
+priv fn target_for(me: u64, uid: u64, gid: u64, strict: bool) -> Target {
+    let out = Target { me }
+    if uid == 0 || uid == me { return out }
+    if uid > 4294967294 || gid == 0 || gid > 4294967294 {
+        out.problem = "invalid_identity"
+    } else if me == 0 {
+        out.uid = uid
+        out.gid = gid
+    } else if strict {
+        out.problem = "isolation_unavailable"
+    } else {
+        out.fallback = "unprivileged"
+    }
+    out
+}
+
+priv fn bot_target(e: Input) -> Target needs { Probe } {
+    let uid = identity_number(e.uid, 0)
+    target_for(Probe.identity(0), uid, identity_number(e.gid, uid), e.strict)
+}
+
+test "a bot user needs root, and a developer computer falls back openly" {
+    let cloud = target_for(0, 10100, 10100, false)
+    assert cloud.uid == 10100 && cloud.gid == 10100 && cloud.fallback.is_empty()
+    let local = target_for(501, 10100, 10100, false)
+    assert local.uid == 0 && local.fallback == "unprivileged" && local.problem.is_empty()
+    assert target_for(501, 10100, 10100, true).problem == "isolation_unavailable"
+    assert target_for(0, 10100, 0, false).problem == "invalid_identity"
+    assert target_for(0, 4294967295, 5, false).problem == "invalid_identity"
+    assert target_for(501, 501, 501, true).problem.is_empty()
+    assert target_for(0, 0, 0, true).uid == 0
+}
+
+// What a turn may take from the runner's own environment.
+priv fn kept_setting(key: str) -> bool {
+    let names: Vec<str> = [
+        "HOME", "PATH", "SHELL", "USER", "LOGNAME", "TMPDIR", "TMP", "TEMP", "LANG", "TZ", "TERM", "COLORTERM",
+        "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_SSL_CAINFO", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+        "https_proxy", "http_proxy", "no_proxy", "VIRTUAL_ENV", "CONDA_PREFIX", "PYENV_ROOT", "CARGO_HOME",
+        "RUSTUP_HOME", "GOPATH", "JAVA_HOME", "SSH_AUTH_SOCK",
+    ]
+    names.contains(key) || key.starts_with("LC_")
+}
+
+priv fn variable_name(key: str) -> bool {
+    if key.is_empty() { return false }
+    let bytes: [u8] = key
+    if bytes[0] >= '0' && bytes[0] <= '9' { return false }
+    for c in bytes {
+        if !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') && c != '_' { return false }
+    }
+    true
+}
+
+// Names a company credential may never set: they would change what runs, or
+// pass for something the runner itself says.
+priv fn reserved_credential(key: str) -> bool {
+    if !variable_name(key) { return true }
+    let names: Vec<str> = [
+        "HOME", "PATH", "SHELL", "PYTHONPATH", "PYTHONHOME", "NODE_OPTIONS", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES",
+        "CODEX_HOME", "CLAUDE_CONFIG_DIR", "HUB_TOKEN", "HUB_API_URL", "HUB_WORKSPACE", "HUB_EMPLOYEE",
+        "HUB_OPERATION_ID", "HUB_BOT", "HUB_DIR", "HUB_DB", "HUB_HUMAN_OVERRIDE", "HUB_INGEST_TOKEN",
+        "HUB_RUNNER_CONFIG", "HUB_TASK_ID", "HUB_BOT_FOLDER", "TICO_AGENT_CONFIG_DIR", "TICO_BROWSER_PROXY",
+        "TICO_CATALOG_DIR", "TICO_CONFIG", "TICO_CRED_SOCKET", "TICO_ENVIRONMENTS_DIR", "TICO_PROFILE",
+        "TICO_PROJECTS", "TICO_PROJECTS_DIR", "TICO_REGISTRY_DIR",
+    ]
+    if names.contains(key) { return true }
+    let starts: Vec<str> = ["TICO_RUNNER_", "TICO_TOOL_", "TICO_TURN_", "TICO_CREDENTIAL_", "TICO_ROOT", "TICO_HUB_",
+                            "TICO_GITHUB_", "TICO_TOKEN", "DYLD_", "LD_"]
+    for prefix in starts { if key.starts_with(prefix) { return true } }
+    false
+}
+
+priv fn has_nul(text: str) -> bool {
+    let bytes: [u8] = text
+    for c in bytes { if c == 0 { return true } }
+    false
+}
+
+// Build the whole environment of a turn. Nothing is inherited implicitly:
+// a name absent from these rules is absent from the turn.
+priv fn turn_environment(host: Vec<str>, grants: Vec<str>, mark: str, home: str, isolated: bool, mut refused: Vec<str>) -> Vec<str> {
+    let rows: Map<str, str> = []
+    rows.insert("PATH", "PATH=/usr/local/bin:/usr/bin:/bin")
+    for entry in host {
+        let at = entry.find("=") ?? 0
+        if at == 0 || has_nul(entry) { continue }
+        let key = entry[0..at].clone()
+        // The runner's own SSH agent and home are not the bot user's.
+        if !kept_setting(key) || (isolated && (key == "SSH_AUTH_SOCK" || key == "HOME")) { continue }
+        rows.insert(key, entry.clone())
+    }
+    for entry in grants {
+        let at = entry.find("=") ?? 0
+        let key = entry[0..at].clone()
+        if reserved_credential(key) || has_nul(entry) {
+            refused.push(key)
+            continue
+        }
+        rows.insert(key, entry.clone())
+    }
+    if !home.is_empty() && !has_nul(home) { rows.insert("HOME", "HOME=$home") }
+    rows.insert("TICO_TURN_MARK", "TICO_TURN_MARK=$mark")
+    let out: Vec<str> = []
+    for row in rows.values() { out.push(row.clone()) }
+    out
+}
+
+test "a turn environment is an allowlist that credentials cannot widen" {
+    let refused: Vec<str> = []
+    let host: Vec<str> = ["HOME=/h", "PATH=/p", "HUB_TOKEN=secret", "AWS_SECRET_ACCESS_KEY=x", "LC_ALL=C",
+                          "SSH_AUTH_SOCK=/agent", "=odd", "LD_PRELOAD=/evil"]
+    let grants: Vec<str> = ["COMPANY_KEY=a=b", "PATH=/evil", "TICO_GITHUB_TOKENS=x", "LD_AUDIT=x", "lower=x", "=x"]
+    let env = turn_environment(host, grants, "m1", "", false, mut refused)
+    assert env.contains("HOME=/h") && env.contains("PATH=/p") && env.contains("LC_ALL=C")
+    assert env.contains("SSH_AUTH_SOCK=/agent") && env.contains("COMPANY_KEY=a=b") && env.contains("TICO_TURN_MARK=m1")
+    assert env.len() == 6 && refused.len() == 5
+    let again: Vec<str> = []
+    let bot = turn_environment(host, [], "m2", "/bot", true, mut again)
+    assert bot.contains("HOME=/bot") && !bot.contains("SSH_AUTH_SOCK=/agent") && !bot.contains("HOME=/h")
+}
+
+// A folder of this fixture, named without links or parent steps.
+priv fn fixture_folder(path: str) -> bool needs { std.sys.Fs } {
+    if path == "." { return true }
+    if path.is_empty() || path.starts_with("/") || has_nul(path) { return false }
+    let here = ""
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+        if !here.is_empty() { here.push("/") }
+        here.push(part)
+        let info = std.sys.Fs.lstat(here) catch { std.sys.IoError { .. } => return false }
+        if info.kind != .Dir { return false }
+    }
+    true
+}
+
+priv fn turn_mark(mark: str) -> bool {
+    if mark.len() < 8 || mark.len() > 128 { return false }
+    let bytes: [u8] = mark
+    for c in bytes {
+        if !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') && c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+priv fn packed_rows(rows: Vec<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..rows.len() {
+        if i > 0 { out.push_byte(0u8) }
+        out.push_str(rows[i])
+    }
+    out
+}
+
+priv fn launch(e: Input) -> str needs { std.sys.Fs, Probe } {
+    if !turn_mark(e.turn_mark) { return error("invalid_mark") }
+    let folder = if e.path.is_empty() { "." } else { e.path.clone() }
+    if e.args.is_empty() || !e.args[0].starts_with("/") || !fixture_folder(folder) { return error("invalid_launch") }
+    for a in e.args { if has_nul(a) { return error("invalid_launch") } }
+    let bot = bot_target(e)
+    if !bot.problem.is_empty() { return error(bot.problem) }
+    let refused: Vec<str> = []
+    let env = turn_environment(e.env, e.grants, e.turn_mark, e.home, bot.uid > 0, mut refused)
+    let args = packed_rows(e.args)
+    let settings = packed_rows(env)
+    let buf = std.bytes.Bytes.zeroed(1048576)
+    let packed = Probe.launch(folder, args.view_of(), settings.view_of(), bot.uid, bot.gid, e.timeout_ms, mut buf.slice_mut(0, 1048576))
+    if packed == std.u64.MAX { return error("launch_failed") }
+    let n = packed % 4294967296
+    let code = packed / 4294967296
+    let body = std.text.from_utf8_slice(buf.view_of()[0..n]) catch { std.Malformed { .. } => return error("unreadable_output") }
+    let text = std.json.encode(body)
+    let names = std.json.encode(refused)
+    let isolated = bot.uid > 0
+    "{\"code\":$code,\"stdout\":$text,\"isolated\":$isolated,\"fallback\":\"${bot.fallback}\",\"refused\":$names}"
+}
+
+// One line per process: pid parent group session uid start zombie tracked
+// mark name. An unread mark is empty, and only then can a group decide.
+priv fn table_rows(text: str) -> Option<Vec<Member>> {
+    let rows: Vec<Member> = []
+    for line in text.lines() {
+        let parts = line.split(" ")
+        if parts.len() != 10 { return .None }
+        let numbers: Vec<u64> = []
+        for i in 0..8 {
+            let n = std.num.parse_u64(parts[i]) catch { std.Malformed { .. } | std.Overflow {} => return .None }
+            numbers.push(n)
+        }
+        let seen = if parts[8] == "unread" { "" } else { parts[8].clone() }
+        rows.push(Member { argv: [parts[9].clone()], pid: numbers[0], parent: numbers[1], group: numbers[2],
+            session: numbers[3], uid: numbers[4], born: numbers[5], current: numbers[5],
+            zombie: numbers[6] != 0, tracked: numbers[7] != 0, mark: seen })
+    }
+    .Some(rows)
+}
+
+// Signal what is left (or only count it, with number 0). Each process is
+// named by its number and start time, so a reused number is never signalled.
+priv fn signal_turn(e: Input, uid: u64, gid: u64, number: i32, mut stopped: Map<str, str>) -> Option<u64> needs { Probe } {
+    let buf = std.bytes.Bytes.zeroed(4194304)
+    let n = Probe.table(e.turn_mark, e.cgroup, uid, gid, mut buf.slice_mut(0, 4194304))
+    if n == std.u64.MAX { return .None }
+    let text = std.text.from_utf8_slice(buf.view_of()[0..n]) catch { std.Malformed { .. } => return .None }
+    let .Some(rows) = table_rows(text) else { return .None }
+    // The C side never signals this process or its parent, so no number from
+    // the request can stand in for the runner here.
+    let (problem, chosen) = leftover(rows, e, 0)
+    if !problem.is_empty() { return .None }
+    for p in rows {
+        if number == 0 || !chosen.contains(p.pid) { continue }
+        if Probe.signal(p.pid, p.born, uid, number) == 1 {
+            stopped.insert("${p.pid}:${p.born}", p.argv[0].clone())
+        }
+    }
+    .Some(chosen.len())
+}
+
+// Names only. Arguments can hold a secret, so they never reach a report.
+priv fn leftover_report(names: Vec<str>) -> str {
+    let order: Vec<str> = []
+    let counts: Map<str, u64> = []
+    for name in names {
+        let seen = counts.lookup(name) ?? 0
+        if seen == 0 { order.push(name.clone()) }
+        counts.insert(name.clone(), seen + 1)
+    }
+    let top: Vec<str> = []
+    let named: Vec<str> = []
+    while top.len() < 5 && !order.is_empty() {
+        let best: u64 = 0
+        let most: u64 = 0
+        for i in 0..order.len() {
+            let count = counts.lookup(order[i]) ?? 0
+            if count > most { best = i; most = count }
+        }
+        let name = order[best].clone()
+        let shown = std.json.encode(name)
+        top.push("{\"command\":$shown,\"count\":$most}")
+        named.push("$name ($most)")
+        let _ = order.try_remove(best)
+    }
+    let n = names.len()
+    let plural = if n == 1 { "" } else { "es" }
+    let list = std.text.join(named, "; ")
+    let text = std.json.encode("Turn ended: stopped $n process$plural it left running: $list.")
+    let rows = std.text.join(top, ",")
+    "\"text\":$text,\"leftover_processes\":{\"count\":$n,\"top\":[$rows]}"
+}
+
+test "a sweep report counts names, most frequent first" {
+    let report = leftover_report(["node", "sh", "sh"])
+    assert report.contains("Turn ended: stopped 3 processes it left running: sh (2); node (1).")
+    assert report.contains("\"count\":3,\"top\":[{\"command\":\"sh\",\"count\":2}")
+    assert leftover_report(["sh"]).contains("stopped 1 process it left running: sh (1).")
+}
+
+test "an unreadable mark is never taken for this turn's own" {
+    let table = "50 1 50 50 501 900 0 0 own sh\n51 1 51 51 501 901 0 0 unread node\n52 1 52 52 501 902 0 0 other sh\n53 1 53 53 501 903 0 1 none sh"
+    let .Some(rows) = table_rows(table) else { assert false; return }
+    let (problem, chosen) = leftover(rows, Input { op: "sweep_turn" }, 0)
+    assert problem.is_empty() && chosen.len() == 1 && chosen[0] == 50
+    assert table_rows("50 1 50") is .None && table_rows("x 1 50 50 501 900 0 0 own sh") is .None
+}
+
+// Ask first, wait up to a second, then insist. New children can appear while
+// a tree is going down, so every pass reads the process table again.
+priv fn sweep_turn(e: Input) -> str needs { Probe } {
+    if !turn_mark(e.turn_mark) { return error("invalid_mark") }
+    let bot = bot_target(e)
+    if !bot.problem.is_empty() { return error(bot.problem) }
+    let uid = if bot.uid > 0 { bot.uid } else { bot.me }
+    let gid = if bot.uid > 0 { bot.gid } else { Probe.identity(1) }
+    let stopped: Map<str, str> = []
+    let .Some(first) = signal_turn(e, uid, gid, 15, mut stopped) else { return error("process_table_unavailable") }
+    let left = first
+    for i in 0..20 {
+        let _ = i
+        if left == 0 { break }
+        Probe.pause(50)
+        left = signal_turn(e, uid, gid, 0, mut stopped) ?? left
+    }
+    for i in 0..10 {
+        let _ = i
+        if left == 0 { break }
+        let _ = signal_turn(e, uid, gid, 9, mut stopped)
+        Probe.pause(20)
+        left = signal_turn(e, uid, gid, 0, mut stopped) ?? left
+    }
+    let count = stopped.len()
+    if count == 0 { return "{\"stopped\":0,\"left\":$left}" }
+    let report = leftover_report(stopped.values())
+    "{\"stopped\":$count,\"left\":$left,$report}"
+}
+
+// Hand a folder to the bot user. Without root only its permissions change.
+priv fn adopt_tree(e: Input) -> str needs { std.sys.Fs, Probe } {
+    if e.path == "." || !fixture_folder(e.path) { return error("invalid_folder") }
+    let bot = bot_target(e)
+    if !bot.problem.is_empty() { return error(bot.problem) }
+    let changed = Probe.adopt(e.path, bot.uid, bot.gid, if e.shared { 1 } else { 0 })
+    if changed == std.u64.MAX { return error("adoption_refused") }
+    let isolated = bot.uid > 0
+    "{\"changed\":$changed,\"isolated\":$isolated,\"fallback\":\"${bot.fallback}\"}"
+}

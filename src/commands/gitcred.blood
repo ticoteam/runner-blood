@@ -1,0 +1,461 @@
+namespace runner.commands
+
+// Repository credentials for Git and gh. A turn never receives a stored
+// GitHub token. Git and gh ask over a private socket, name the repository and
+// get a token that covers it, or the reason there is none. The synthetic
+// reply in profile.blood stays the default. A runner.json with
+// "git_credentials": "socket" selects this path.
+
+@derive(std.Json)
+priv struct TokenGroup {
+    token: str = ""
+    repositories: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct CredentialGrant {
+    attempt: str = ""
+    configured: bool = true
+    token: str = ""
+    tokens: Vec<TokenGroup> = []
+    history: str = ""
+    expires_at: u64 = 0
+}
+
+@derive(std.Json)
+priv struct CredentialService {
+    socket: str = "cred.sock"
+    uid: u64 = 0
+    gid: u64 = 0
+    requests: u64 = 1
+    timeout_ms: u64 = 5000
+    grants: Vec<CredentialGrant> = []
+}
+
+priv fn printable(value: str) -> bool {
+    let bytes: [u8] = value
+    for c in bytes { if c <= 32 || c > 126 { return false } }
+    true
+}
+
+// "owner/name" from a web, SSH or bare form. Empty when it names none.
+pub fn repository_name(raw: str) -> str {
+    let value = raw.trim()
+    if value.is_empty() || value.len() > 300 || !printable(value) { return "" }
+    let lower = std.text.ascii_lower_str(value)
+    for prefix in ["https://github.com/", "http://github.com/", "git@github.com:"] {
+        if lower.starts_with(prefix) {
+            value = value[prefix.len()..value.len()].clone()
+            break
+        }
+    }
+    while value.starts_with("/") { value = value[1..value.len()].clone() }
+    let parts = value.split("/")
+    if parts.len() < 2 { return "" }
+    let owner = parts[0].clone()
+    let name = parts[1].clone()
+    if name.ends_with(".git") { name = name[0..name.len()-4].clone() }
+    if !identifier(owner) || !identifier(name) { return "" }
+    "$owner/$name"
+}
+
+test "repository names come from every form Git and gh use" {
+    assert repository_name("git@github.com:acme/bot-ops.git") == "acme/bot-ops"
+    assert repository_name(" https://GitHub.com/Acme/One.git/ ") == "Acme/One"
+    assert repository_name("https://github.com/acme/app/pull/3") == "acme/app"
+    assert repository_name("acme/web") == "acme/web"
+    assert repository_name("acme").is_empty() && repository_name("https://example.com/a/b").is_empty()
+    assert repository_name("acme/../x").is_empty() && repository_name("acme/a b").is_empty()
+}
+
+priv fn select_token(grant: CredentialGrant, repository: str) -> str {
+    if !grant.configured { return "" }
+    if repository.is_empty() || grant.tokens.is_empty() { return grant.token.clone() }
+    let wanted = std.text.ascii_lower_str(repository)
+    for group in grant.tokens {
+        for name in group.repositories {
+            if std.text.ascii_lower_str(name) == wanted { return group.token.clone() }
+        }
+    }
+    ""
+}
+
+priv fn no_token_reason(grant: CredentialGrant, repository: str) -> str {
+    if !grant.history.is_empty() { return "Tico gives no GitHub token for $repository: ${grant.history}" }
+    if !repository.is_empty() && !grant.tokens.is_empty() { return "$repository is not in this bot's repositories" }
+    "no token"
+}
+
+test "a token is selected by its repository group" {
+    let group = TokenGroup { token: "t1", repositories: ["Acme/One"] }
+    let grant = CredentialGrant { attempt: "a", token: "t0", tokens: [group] }
+    assert select_token(grant, "acme/one") == "t1"
+    assert select_token(grant, "acme/two").is_empty() && select_token(grant, "") == "t0"
+    assert no_token_reason(grant, "acme/two") == "acme/two is not in this bot's repositories"
+    grant.configured = false
+    assert select_token(grant, "").is_empty()
+}
+
+priv fn denial(reason: str) -> str {
+    let detail = std.json.encode(reason)
+    "{\"error\":$detail}"
+}
+
+// Answer one line from a turn. The bearer picks the grant, never the request.
+// A grant that is about to end is refused, so Git cannot start with it.
+priv fn credential_answer(grants: Vec<CredentialGrant>, line: str, now: u64) -> str {
+    let asked = json(line)
+    if !asked.is_object() { return denial("bad request") }
+    let bearer = text(asked, "token")
+    if bearer.is_empty() { return denial("unknown attempt") }
+    for grant in grants {
+        if grant.attempt.is_empty() || !std.crypto.ct_eq(grant.attempt, bearer) { continue }
+        if !field(asked, "mail").is_null() { return denial("mail access is on the server: use tico email") }
+        let named = field(asked, "repository")
+        if !named.is_null() && !named.is_str() { return denial("bad repository") }
+        let purpose = field(asked, "purpose")
+        if !purpose.is_null() && purpose != .Str("turn") && purpose != .Str("git") { return denial("bad purpose") }
+        let repository = text(asked, "repository")
+        if grant.expires_at != 0 && grant.expires_at <= now + 60 { return denial("the token has expired") }
+        let token = select_token(grant, repository)
+        if token.is_empty() { return denial(no_token_reason(grant, repository)) }
+        let value = std.json.encode(token)
+        return "{\"token\":$value}"
+    }
+    denial("unknown attempt")
+}
+
+test "a credential request must name a live attempt and an allowed purpose" {
+    let group = TokenGroup { token: "t1", repositories: ["acme/one"] }
+    let grants: Vec<CredentialGrant> = [CredentialGrant { attempt: "bearer", token: "t0", tokens: [group], expires_at: 1000 }]
+    assert credential_answer(grants, r#"{"token":"bearer","repository":"acme/one","purpose":"git"}"#, 10) == r#"{"token":"t1"}"#
+    assert credential_answer(grants, r#"{"token":"other","repository":"acme/one"}"#, 10).contains("unknown attempt")
+    assert credential_answer(grants, r#"{"token":""}"#, 10).contains("unknown attempt")
+    assert credential_answer(grants, "[]", 10).contains("bad request")
+    assert credential_answer(grants, r#"{"token":"bearer","repository":3}"#, 10).contains("bad repository")
+    assert credential_answer(grants, r#"{"token":"bearer","purpose":"mail"}"#, 10).contains("bad purpose")
+    assert credential_answer(grants, r#"{"token":"bearer","mail":true}"#, 10).contains("use tico email")
+    assert credential_answer(grants, r#"{"token":"bearer","repository":"acme/one"}"#, 941).contains("expired")
+}
+
+priv fn now_seconds() -> u64 needs { std.sys.Clock } {
+    (std.time.wall_ns() / 1000000000).to_u64()
+}
+
+// Serve a bounded number of questions, then stop. The caller holds the grants
+// in memory. In a fixture they come from a private request file.
+pub fn credential_serve() -> str needs { std.sys.Fs, std.sys.Clock, runner.isolation.Probe } {
+    let refused = "{\"error\":{\"detail\":\"invalid credential service\"}}"
+    let path = ".credential-service.json"
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return refused }
+    if info.kind != .File || info.nlink != 1 || info.len > 1048576 || (info.mode & 63u16) != 0 { return refused }
+    let raw = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return refused }
+    let service = std.json.decode<CredentialService>(raw) catch { std.json.Bad { .. } => return refused }
+    if !identifier(service.socket) || service.requests > 64 || service.timeout_ms > 60000 { return refused }
+    let server = runner.isolation.Probe.listen(service.socket, service.uid, service.gid)
+    if server < 0 { return "{\"error\":{\"detail\":\"credential socket unavailable\"}}" }
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let served: u64 = 0
+    while served < service.requests {
+        let packed = runner.isolation.Probe.next(server, service.uid, service.timeout_ms, mut buf.slice_mut(0, 4096))
+        if packed == 0 || packed == std.u64.MAX { break }
+        let n = packed % 4294967296
+        let line = std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+        let answer = credential_answer(service.grants, line, now_seconds())
+        // A client that left early simply misses its answer.
+        let _ = runner.isolation.Probe.reply(packed / 4294967296, answer)
+        served += 1
+    }
+    runner.isolation.Probe.hang_up(server, service.socket)
+    "{\"served\":$served}"
+}
+
+priv fn setting(name: str) -> str needs { runner.isolation.Probe } {
+    let buf = std.bytes.Bytes.zeroed(65536)
+    let n = runner.isolation.Probe.setting(name, mut buf.slice_mut(0, 65536))
+    if n == std.u64.MAX { return "" }
+    std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+}
+
+// When a token ends, in seconds. A time that is absent or that nobody can
+// read counts as ended.
+priv fn expiry(value: std.json.Value) -> u64 {
+    if value is .Str(stamp) {
+        let at = std.time.parse_rfc3339(stamp) catch { std.Malformed { .. } => return 0 }
+        return if at.ns > 0 { (at.ns / 1000000000).to_u64() } else { 0 }
+    }
+    0
+}
+
+// The token groups a turn starts with. The hub may add fields to them.
+priv fn turn_groups(doc: std.json.Value, after: u64) -> Vec<TokenGroup> {
+    let groups: Vec<TokenGroup> = []
+    if !doc.is_array() { return groups }
+    for i in 0..doc.len() {
+        let row = doc.at(i) ?? .Null
+        let group = TokenGroup { token: text(row, "token") }
+        // A group about to end still claims its repositories, with no token.
+        if after != 0 && expiry(field(row, "expires_at")) <= after { group.token = "" }
+        let names = field(row, "repositories")
+        if names.is_array() {
+            for j in 0..names.len() { group.repositories.push((names.at(j) ?? .Null).as_str() ?? "") }
+        }
+        groups.push(group)
+    }
+    groups
+}
+
+test "a held token needs ten minutes, while the last resort does not" {
+    let doc = json(r#"[{"token":"t1","repositories":["Acme/One"],"expires_at":"2026-01-01T00:00:00Z","id":4}]"#)
+    assert expiry(.Str("2026-01-01T00:00:00Z")) == 1767225600 && expiry(.Null) == 0 && expiry(.Str("soon")) == 0
+    let fresh = CredentialGrant { tokens: turn_groups(doc, 1767225599) }
+    assert select_token(fresh, "acme/one") == "t1"
+    let ended = CredentialGrant { tokens: turn_groups(doc, 1767225600) }
+    assert select_token(ended, "acme/one").is_empty()
+    let start = CredentialGrant { tokens: turn_groups(doc, 0) }
+    assert select_token(start, "acme/one") == "t1" && turn_groups(.Null, 0).is_empty()
+}
+
+priv struct Credential {
+    token: str = ""
+    reason: str = ""
+}
+
+// A token must be one plain word. Anything else could add protocol lines.
+priv fn plain_token(token: str) -> bool { !token.is_empty() && token.len() <= 4096 && printable(token) }
+
+// A warm process names a file instead, so it never holds an ended bearer.
+priv fn bearer(value: str) -> str needs { std.sys.Fs } {
+    if !value.starts_with("tico-file:") { return value.clone() }
+    let path = value[10..value.len()].clone()
+    // An unreadable file is an ended turn. The socket refuses an empty bearer.
+    let body = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
+    body.trim()
+}
+
+// In order: the bot's own token outside this company, a token the turn holds
+// with ten minutes left, a fresh one from the socket, and last the token the
+// turn started with. A refusal is kept for the line a person reads.
+priv fn credential(socket: str, repository: str, now: u64) -> Credential needs { std.sys.Fs, runner.isolation.Probe } {
+    let company = std.text.ascii_lower_str(setting("TICO_GITHUB_REPOSITORY").split("/")[0])
+    let owner = std.text.ascii_lower_str(repository.split("/")[0])
+    if !company.is_empty() && !owner.is_empty() && owner != company {
+        let other = setting("TICO_GITHUB_OTHER_TOKEN")
+        if plain_token(other) { return Credential { token: other } }
+    }
+    let groups = json(setting("TICO_GITHUB_TOKENS"))
+    let held = select_token(CredentialGrant { tokens: turn_groups(groups, now + 600) }, repository)
+    if plain_token(held) { return Credential { token: held } }
+    let reason = ""
+    if !socket.is_empty() {
+        let request = std.json.object()
+        request.push("token", .Str(bearer(setting("HUB_TOKEN"))))
+        if !repository.is_empty() { request.push("repository", .Str(repository.clone())) }
+        request.push("purpose", .Str("git"))
+        let line = request.finish().encode()
+        let buf = std.bytes.Bytes.zeroed(4096)
+        let n = runner.isolation.Probe.ask(socket, line, 15000, mut buf.slice_mut(0, 4096))
+        if n == std.u64.MAX {
+            reason = "the runner did not answer"
+        } else {
+            let reply = json(std.text.from_utf8_slice(buf.view_of()[0..n]) ?? "")
+            let token = text(reply, "token")
+            if plain_token(token) { return Credential { token } }
+            reason = text(reply, "error")
+            if reason.is_empty() { reason = "refused" }
+        }
+    }
+    let start = CredentialGrant { token: setting("GH_TOKEN"), tokens: turn_groups(groups, 0) }
+    let last = select_token(start, repository)
+    if plain_token(last) { return Credential { token: last } }
+    Credential { reason }
+}
+
+priv fn missing_token_line(reason: str) -> str {
+    let words: Vec<str> = []
+    for word in reason.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") {
+        if !word.is_empty() { words.push(word.clone()) }
+    }
+    let said = std.text.join(words, " ")
+    if said.len() > 300 { said = said[0..said.floor_char_boundary(300)].clone() }
+    if said.is_empty() || said == "no token" {
+        return "Tico runner: no GitHub App token for this repository; check Library > Apps > GitHub"
+    }
+    "Tico runner: no GitHub App token for this repository: $said"
+}
+
+test "a missing token is explained on one bounded line" {
+    assert missing_token_line("") == missing_token_line("no token")
+    assert missing_token_line(" a\n b ").ends_with(": a b")
+    assert !plain_token("a\nhost=evil") && !plain_token("a b") && plain_token("ghs_1.a-b")
+}
+
+priv fn option_value(args: Vec<str>, name: str) -> str {
+    for i in 1..args.len() {
+        if args[i] == name { return arg(args, i + 1) }
+    }
+    ""
+}
+
+// Git's credential protocol. Another host or protocol gets no answer at all,
+// so Git goes on to that host's own helper. quit=true stops Git from asking a
+// person at a terminal nobody watches.
+priv fn socket_git_reply(args: Vec<str>, stdin: str) -> (u8, str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, runner.isolation.Probe } {
+    let host = ""
+    let protocol = ""
+    let path = ""
+    for line in stdin.lines() {
+        if line.is_empty() { break }
+        if line.starts_with("host=") { host = line[5..line.len()].clone() }
+        if line.starts_with("protocol=") { protocol = line[9..line.len()].clone() }
+        if line.starts_with("path=") { path = line[5..line.len()].clone() }
+    }
+    let expected = setting("TICO_GITHUB_HOST")
+    if expected.is_empty() { expected = "github.com" }
+    if host != expected || protocol != "https" { return (0, "") }
+    let socket = option_value(args, "--socket")
+    if socket.is_empty() { socket = setting("TICO_CRED_SOCKET") }
+    let found = credential(socket, repository_name(path), now_seconds())
+    if found.token.is_empty() {
+        std.sys.Stdio.eprintln(missing_token_line(found.reason))
+        return (0, "quit=true\n")
+    }
+    (0, "username=x-access-token\npassword=${found.token}\n")
+}
+
+priv fn repository_option(value: str, equals: bool) -> str {
+    let name = if equals && value.starts_with("=") { value[1..value.len()].clone() } else { value.clone() }
+    if name.starts_with("github.com/") { name = name[11..name.len()].clone() }
+    repository_name(name)
+}
+
+// Which repository a gh command is about. A flag's value is skipped, so a
+// title that looks like a repository never chooses the credential.
+priv fn gh_repository(args: Vec<str>, fallback: str) -> str {
+    let valued: Vec<str> = [
+        "--body", "-b", "--title", "-t", "--body-file", "-F", "--field", "-f", "--raw-field", "--header", "-H",
+        "--comment", "--notes", "-m", "--message", "--jq", "-q", "--search", "--template",
+    ]
+    let plain: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        if word == "-R" || word == "--repo" { return repository_option(arg(args, i), false) }
+        if word.starts_with("--repo=") { return repository_option(word[7..word.len()].clone(), false) }
+        if word.starts_with("-R") { return repository_option(word[2..word.len()].clone(), true) }
+        if valued.contains(word) { i += 1; continue }
+        if !word.starts_with("-") { plain.push(word) }
+    }
+    for word in plain {
+        let lower = std.text.ascii_lower_str(word)
+        if lower.starts_with("https://github.com/") || lower.starts_with("http://github.com/") ||
+            lower.starts_with("git@github.com:") {
+            let name = repository_name(word)
+            if !name.is_empty() { return name }
+        }
+    }
+    if arg(plain, 0) == "api" {
+        let path = arg(plain, 1)
+        if path.starts_with("/") { path = path[1..path.len()].clone() }
+        if path.starts_with("repos/") { return repository_name(path[6..path.len()].clone()) }
+    }
+    let verb = arg(plain, 1)
+    if arg(plain, 0) == "repo" && (verb == "view" || verb == "clone" || verb == "fork") {
+        let name = repository_name(arg(plain, 2))
+        if !name.is_empty() { return name }
+    }
+    repository_option(fallback, false)
+}
+
+test "gh finds the repository a command is about" {
+    assert gh_repository("pr list -R acme/web".split(" "), "") == "acme/web"
+    assert gh_repository("pr list -Racme/web".split(" "), "") == "acme/web"
+    assert gh_repository("pr create --title acme/x --repo=acme/api".split(" "), "") == "acme/api"
+    assert gh_repository("api repos/acme/site/pulls".split(" "), "") == "acme/site"
+    assert gh_repository("pr view https://github.com/acme/app/pull/3".split(" "), "") == "acme/app"
+    assert gh_repository("repo clone acme/tools".split(" "), "") == "acme/tools"
+    assert gh_repository("pr list".split(" "), "acme/fromenv") == "acme/fromenv"
+    assert gh_repository("pr create --title acme/x".split(" "), "").is_empty()
+}
+
+// The origin of the folder gh was started in, read without running anything
+// the repository configures.
+priv fn origin_repository() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.args = ["config", "--get", "remote.origin.url"]
+    cmd.timeout_ns = 5000000000
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "HOME=/dev/null", "LC_ALL=C", "GIT_CONFIG_GLOBAL=/dev/null",
+                     "GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0"])
+    // No repository or no origin only means gh gets no default here.
+    let found = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => return "" }
+    repository_name(found.stdout)
+}
+
+// Become the real gh with a token for one repository. This returns only when
+// gh did not start.
+priv fn gh_reply(args: Vec<str>) -> (u8, str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, runner.isolation.Probe } {
+    let rest: Vec<str> = []
+    for i in 1..args.len() { rest.push(args[i].clone()) }
+    let repository = gh_repository(rest, setting("GH_REPO"))
+    if repository.is_empty() { repository = origin_repository() }
+    let found = credential(setting("TICO_CRED_SOCKET"), repository, now_seconds())
+    if found.token.is_empty() {
+        std.sys.Stdio.eprintln(missing_token_line(found.reason))
+        return (1, "")
+    }
+    let program = setting("TICO_GITHUB_GH")
+    if program.is_empty() {
+        std.sys.Stdio.eprintln("Tico runner: gh is not installed on this computer")
+        return (1, "")
+    }
+    let packed = std.bytes.Bytes.new()
+    for i in 0..rest.len() {
+        if i > 0 { packed.push_byte(0u8) }
+        packed.push_str(rest[i])
+    }
+    let result = runner.isolation.Probe.gh(program, packed.view_of(), found.token)
+    let why = if result == 2 { "it is this runner" } else { "it cannot be started" }
+    std.sys.Stdio.eprintln("Tico runner: could not run gh: $why")
+    (127, "")
+}
+
+priv fn shell_quote(value: str) -> str {
+    let inner = value.replace("'", "'\"'\"'")
+    "'$inner'"
+}
+
+// Settings that make Git ask this runner, and nothing else, for github.com.
+// The empty helper first clears any helper configured on the computer.
+pub fn git_environment(program: str, socket: str, bot: str) -> Vec<str> {
+    let call = "${shell_quote(program)} git-credential --socket ${shell_quote(socket)} --bot ${shell_quote(bot)}"
+    let helper = "!f() { [ \"$$1\" = get ] || exit 0; exec $call; }; f"
+    [
+        "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_COUNT=3",
+        "GIT_CONFIG_KEY_0=credential.https://github.com.helper", "GIT_CONFIG_VALUE_0=",
+        "GIT_CONFIG_KEY_1=credential.https://github.com.helper", "GIT_CONFIG_VALUE_1=$helper",
+        "GIT_CONFIG_KEY_2=credential.https://github.com.useHttpPath", "GIT_CONFIG_VALUE_2=true",
+    ]
+}
+
+test "the helper line survives quotes in a path" {
+    let env = git_environment("/opt/it's", "/s", "b1")
+    assert env.contains("GIT_CONFIG_VALUE_0=")
+    let found = false
+    for row in env {
+        if row.contains("[ \"$$1\" = get ] || exit 0; exec '/opt/it'\"'\"'s' git-credential --socket '/s' --bot 'b1'; }; f") { found = true }
+    }
+    assert found
+}
+
+// The helper Git starts sees only the settings it needs to ask with.
+pub fn git_bearer() -> Vec<str> needs { runner.isolation.Probe } {
+    let rows: Vec<str> = []
+    for name in ["HUB_TOKEN", "TICO_GITHUB_TOKENS", "TICO_GITHUB_OTHER_TOKEN", "TICO_GITHUB_REPOSITORY"] {
+        let value = setting(name)
+        if !value.is_empty() { rows.push("$name=$value") }
+    }
+    rows
+}

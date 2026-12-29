@@ -99,13 +99,16 @@ priv fn configuration(args: Vec<str>, config: std.json.Value) -> (u8, str) needs
     (0, "{\"machine_capacity\":$machine,\"turn_limit\":$turns,\"routine_limit\":$routine}")
 }
 
-pub fn run(args: Vec<str>, config: std.json.Value, stdin: str) -> (u8, str) needs { std.sys.Fs, std.sys.Clock } {
+pub fn run(args: Vec<str>, config: std.json.Value, stdin: str) -> (u8, str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, runner.isolation.Probe } {
+    let socket = text(config, "git_credentials") == "socket"
     match arg(args, 0) {
         "config" => configuration(args, config),
         "screen" => screen(args, config),
         "profile" => profile(args, config),
         "flight" => flight(args, config),
-        "git-credential" => git_reply(config, stdin),
+        "git-credential" => if socket { socket_git_reply(args, stdin) } else { git_reply(config, stdin) },
+        "gh" => if socket { gh_reply(args) } else { invalid("gh needs git_credentials set to socket") },
         "login" => simulate(args, config),
         _ => invalid("unknown command"),
     }
