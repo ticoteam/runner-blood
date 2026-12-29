@@ -448,6 +448,14 @@ priv fn tab_focus(mut t: Tab, mut c: Cdp, target: str) -> Verdict needs { Sys } 
     tab_shown(mut t, mut c)
 }
 
+// The browser answers before the tab is gone. The next command must not find it.
+priv fn tab_end(mut c: Cdp, target: str) -> Answer needs { Sys } {
+    let answer = cdp_call(mut c, "Target.closeTarget", "{\"targetId\":${quote(target)}}", "")
+    let until = Sys.now() + 3000
+    while answer.ok && !c.stopped && Sys.now() < until && Sys.stopping() == 0 && tab_known(mut c, target) { Sys.wait(20) }
+    answer
+}
+
 // A browser without a tab may quit, so another one is there before the last
 // one goes.
 priv fn tab_close(mut t: Tab, mut c: Cdp, target: str) -> Verdict needs { Sys } {
@@ -460,7 +468,7 @@ priv fn tab_close(mut t: Tab, mut c: Cdp, target: str) -> Verdict needs { Sys } 
             if !opened.code.is_empty() { return opened }
         } else if !use_tab(mut t, mut c, other) { return faulted("page_error", "No other tab could be shown") }
     }
-    let answer = cdp_call(mut c, "Target.closeTarget", "{\"targetId\":${quote(target)}}", "")
+    let answer = tab_end(mut c, target)
     if !answer.ok { return faulted("page_error", answer.error) }
     let _ = t.sessions.remove(target)
     tab_list(t, mut c)
@@ -528,7 +536,7 @@ priv fn shown_loader(t: Tab, mut c: Cdp) -> str needs { Sys } {
 priv fn tab_replace(mut t: Tab, mut c: Cdp) -> bool needs { Sys } {
     let old = t.target.clone()
     if !tab_open(mut t, mut c).code.is_empty() { return false }
-    let _ = cdp_call(mut c, "Target.closeTarget", "{\"targetId\":${quote(old)}}", "")
+    let _ = tab_end(mut c, old)
     let _ = t.sessions.remove(old)
     true
 }
