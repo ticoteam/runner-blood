@@ -165,7 +165,7 @@ class World:
         self.config.parent.chmod(0o700)
         self.config.write_text(json.dumps(dict(
             runner_id="live-1", token=TOKEN, url=f"http://127.0.0.1:{self.hub.server_port}", projects_dir=str(root / "work"),
-            claim_work=True, browser=False, clean_caches=False, synthetic=dict(chat_fetch_ms=SPAN * 1000))))
+            claim_work=True, browser=False, clean_caches=False, chat_fetch_ms=SPAN * 1000)))
         self.config.chmod(0o600)
         self.log = root / "run.log"
         with self.log.open("w") as log:
