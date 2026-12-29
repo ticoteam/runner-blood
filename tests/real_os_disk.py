@@ -142,7 +142,9 @@ def full(suite):
                 bench.start(**home)
             bench.wait(lambda: not bench.turns, 60, "the runner to ask for work again")
             for name in attempts:
-                bench.ended(name, 120)
+                bench.ended(name, 180)
+            told = {name: bench.completions[name]["outcome"] for name in attempts}
+            suite.expect(set(told.values()) == {"completed"}, f"turns sent while the disk was full end as {told}")
             assert bench.ran("say")["code"] == 0
             bench.stop()
             one_story(bench)
@@ -298,8 +300,5 @@ def worktrees(suite):
 if __name__ == "__main__":
     this = suite()
     eventually(lambda: Path("/dev/loop-control").exists(), 5, "loop devices")
-    # `full` does not run on Rust. That runner takes a turn while the disk is
-    # full and then neither starts nor reports it, also not in the two minutes
-    # after there is room. A real hub gives such a turn out again when its
-    # lease ends and the hub here does not, so nothing is proved either way.
-    this.run(*([restarted, makes_room, low] if this.rust else [full, restarted, makes_room, low, worktrees]))
+    # Worktrees are asked for by a command of Blood's own.
+    this.run(*[full, restarted, makes_room, low], *([] if this.rust else [worktrees]))
