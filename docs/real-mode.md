@@ -26,7 +26,7 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 | Model gateway | The gateway key stays in the runner. The turn gets a loopback address and a token of its own from one `live relay` child, and both end with the turn. |
 | Browser | The hub's browser commands go to a `live browser` child for each profile, eight at most. Profiles are in `state-RUNNER_ID/browsers`. Stopping the runner closes every browser. |
 | Leftovers | A process that a turn moved out of its group is found by the turn's mark and stopped after the turn. |
-| Disk | Free space is checked every ten minutes and written to `disk-space.json`. When it is low, old package caches in the home folder are removed at most once an hour, with the result in `disk-cleanup.json`. A removal that was cut short leaves a `.tico-removing-PID-INODE` folder. A later clean-up finishes it once it is four hours old, if that process is gone and the folder still has that inode. |
+| Disk | Free space is checked every ten minutes and written to `disk-space.json`. When it is low, old package caches in the home folder are removed at most once an hour, with the result in `disk-cleanup.json`. |
 | Hub outage | Lease, claim, event and heartbeat transfers run without blocking. Once the hub is known to be unreachable, blocking calls fail at once until one of these transfers reaches it again. |
 
 ## Files and settings
