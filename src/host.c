@@ -161,6 +161,7 @@ struct sink { uint8_t *p; size_t n, room, cap; };
 static size_t receive(void *data, size_t sz, size_t count, void *ctx) {
     struct sink *s = ctx;
     if (sz && count > (s->cap - s->n) / sz) return 0;
+    if (!(sz * count)) return 0;
     if (s->n + sz * count > s->room) {
         size_t room = s->room ? s->room : 4096;
         while (room < s->n + sz * count) room *= 2;
