@@ -30,6 +30,8 @@ The initial pass withdrew 53 direct mappings and revised 39 entries to point to 
 
 The fork assertion exposed a real accounting error. Ephemeral forks could not read their parent's starting balance. The runner now reads a validated parent without clearing its balance or saving the branch. The starting balance comes from an earlier confirmed result in this runner. Importing provider transcript files from an existing installation remains outside this evidence.
 
+Assertions for real commands are tracked in [real provider commands](real-providers.md). None is mapped here until its hosted job passes.
+
 ## Withdrawn mappings
 
 Names are the pinned reference test names. Each row describes why this audit leaves the test partial. This list covers previously mapped cases only. The full inventory also tracks tests without an earlier mapping.

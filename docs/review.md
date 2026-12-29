@@ -14,6 +14,8 @@ The [managed merge and tool checks](tools-results.md) track later changes, faile
 * [Measured paths](overlap.md#managed-pi-under-upload-pressure) cover three workloads. The frozen 2,000-delta pacing test uses ready rows. Managed Pi exercises 200 deltas under combined delay and acknowledgement loss, plus a separate 2,000-delta schedule with real pipe reads, parsing and text gathering. None measures vendor response times.
 * [EveryState checks](../verification/check.py) require seven Codex host and three update drain traces plus broken controls. Trace agreement is limited to observed decisions and fields. It does not prove general freedom from process races.
 
+[Real provider commands](real-providers.md) lists the launches, sign-ins and plan readings added for a registered runner. They have not been compiled or tested, and the fixed comparison above does not include them.
+
 ## Largest remaining limits
 
 | Area | Intentionally simulated | Logic or evidence still missing |
