@@ -422,10 +422,7 @@ priv fn place_publish(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: 
         return false
     }
     if stage == "asking" {
-        let state = real_run_step(mut active[at].real.run, now)
-        if state == "waiting" { return false }
-        let reply = if state == "done" { fetch_reply(real_run_text(active[at].real.run)) } else { Fetched {} }
-        active[at].real.run = RealRun {}
+        let .Some(reply) = fetch_step(mut active[at].real.run, now) else { return false }
         let status = if fetch_ok(reply) { string(field(json(reply.body), "task"), "status") } else { "" }
         active[at].place.closed = status == "done" || status == "closed" || status == "declined"
         active[at].place.publish = "waiting"
