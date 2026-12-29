@@ -116,6 +116,9 @@ class Hub(ThreadingHTTPServer):
             return 200, []
         if path == "config":
             return 200, {}
+        if path == "github/token":
+            # The company gives none, so the folder's own remote is used as it is.
+            return 200, dict(configured=False)
         if path == "runners/heartbeat":
             self.offered = body["capabilities"]
             return 200, dict(turns_at_once=2)
