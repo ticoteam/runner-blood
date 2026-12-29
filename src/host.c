@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -284,6 +285,37 @@ uint64_t dev_request(uint64_t port, const char *path, size_t pn, const char *bod
                      const char *key, size_t kn, uint8_t *out, size_t cap) {
     struct transfer *t = prepare(port, path, pn, body, bn, key, kn, cap);
     if (!t) return 0;
+    uint64_t result = curl_easy_perform(t->easy) ? 0 : collect(t, out, cap);
+    dev_drop(t);
+    return result;
+}
+
+uint64_t dev_request_method(uint64_t port, const char *method, size_t mn,
+                            const char *path, size_t pn, const char *body, size_t bn,
+                            const char *key, size_t kn, uint8_t *out, size_t cap) {
+    int is_get = mn == 3 && !memcmp(method, "GET", 3);
+    int is_post = mn == 4 && !memcmp(method, "POST", 4);
+    int is_put = mn == 3 && !memcmp(method, "PUT", 3);
+    int is_patch = mn == 5 && !memcmp(method, "PATCH", 5);
+    int is_delete = mn == 6 && !memcmp(method, "DELETE", 6);
+    if (!is_get && !is_post && !is_put && !is_patch && !is_delete) return 0;
+    if (is_get && bn) return 0;
+    const char *payload = (is_post || is_put || is_patch) ? (bn ? body : "{}") : "";
+    size_t payload_len = (is_post || is_put || is_patch) ? (bn ? bn : 2) : 0;
+    struct transfer *t = prepare(port, path, pn, payload, payload_len, key, kn, cap);
+    if (!t) return 0;
+    if (is_put && curl_easy_setopt(t->easy, CURLOPT_CUSTOMREQUEST, "PUT") != CURLE_OK) {
+        dev_drop(t);
+        return 0;
+    }
+    if (is_patch && curl_easy_setopt(t->easy, CURLOPT_CUSTOMREQUEST, "PATCH") != CURLE_OK) {
+        dev_drop(t);
+        return 0;
+    }
+    if (is_delete && curl_easy_setopt(t->easy, CURLOPT_CUSTOMREQUEST, "DELETE") != CURLE_OK) {
+        dev_drop(t);
+        return 0;
+    }
     uint64_t result = curl_easy_perform(t->easy) ? 0 : collect(t, out, cap);
     dev_drop(t);
     return result;
@@ -1116,4 +1148,117 @@ int32_t dev_chunk(struct transfer *t, uint8_t *out, size_t cap) {
     memcpy(out, t->reply.p, t->reply.n);
     t->reply.n = 0;
     return n;
+}
+
+/* Execute /usr/bin/git with NUL-separated arguments and stripped environment,
+ * capturing raw stdout bytes and exit status without invoking a shell.
+ * Returns ((uint64_t)(code & 0xffff) << 32) | n on normal exit, or UINT64_MAX
+ * on invalid arguments, spawn failure, timeout, signal termination, or overflow. */
+uint64_t dev_git_capture(const char *cwd, size_t cn, const char *args_nul, size_t an,
+                         uint8_t *out, size_t cap) {
+    if (!cn || cn >= 4096 || !an || an > 32768 || !cap || cap > 4194304) return UINT64_MAX;
+    for (size_t i = 0; i < cn; ++i) if (!cwd[i]) return UINT64_MAX;
+    char dir[4096];
+    memcpy(dir, cwd, cn);
+    dir[cn] = '\0';
+    char buf[32769];
+    if (an) memcpy(buf, args_nul, an);
+    buf[an] = '\0';
+    char *argv[70];
+    int argc = 0;
+    argv[argc++] = "/usr/bin/git";
+    argv[argc++] = "-c";
+    argv[argc++] = "maintenance.auto=false";
+    argv[argc++] = "-c";
+    argv[argc++] = "gc.auto=0";
+    if (an) {
+        size_t start = 0;
+        for (size_t i = 0; i <= an; ++i) {
+            if (i == an || buf[i] == '\0') {
+                if (argc >= 69) return UINT64_MAX;
+                argv[argc++] = buf + start;
+                start = i + 1;
+            }
+        }
+    }
+    argv[argc] = NULL;
+    static char *const git_env[] = {
+        "PATH=/usr/bin:/bin", "HOME=/dev/null", "LC_ALL=C",
+        "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_ATTR_NOSYSTEM=1",
+        "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=", "GIT_NO_REPLACE_OBJECTS=1",
+        "GIT_OPTIONAL_LOCKS=0", "GIT_AUTHOR_NAME=Fixture", "GIT_COMMITTER_NAME=Fixture",
+        "GIT_AUTHOR_EMAIL=fixture@example.invalid", "GIT_COMMITTER_EMAIL=fixture@example.invalid",
+        NULL
+    };
+    int fd[2];
+    if (pipe(fd) != 0) return UINT64_MAX;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fd[0]);
+        close(fd[1]);
+        return UINT64_MAX;
+    }
+    if (pid == 0) {
+        close(fd[0]);
+        if (chdir(dir) != 0) _exit(126);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        dup2(fd[1], STDOUT_FILENO);
+        if (fd[1] > 2) close(fd[1]);
+        execve("/usr/bin/git", argv, git_env);
+        _exit(127);
+    }
+    close(fd[1]);
+    int fl = fcntl(fd[0], F_GETFL, 0);
+    if (fl >= 0) fcntl(fd[0], F_SETFL, fl | O_NONBLOCK);
+    size_t total = 0;
+    int overflow = 0;
+    uint64_t deadline = dev_elapsed_us() + 30000000ULL;
+    for (;;) {
+        uint64_t now = dev_elapsed_us();
+        if (now >= deadline) {
+            overflow = 1;
+            break;
+        }
+        struct pollfd pfd;
+        pfd.fd = fd[0];
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int wait_ms = (int)((deadline - now) / 1000ULL);
+        if (wait_ms > 200) wait_ms = 200;
+        if (wait_ms < 1) wait_ms = 1;
+        int ready = poll(&pfd, 1, wait_ms);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            overflow = 1;
+            break;
+        }
+        if (ready == 0) continue;
+        uint8_t probe[1];
+        ssize_t got = total < cap ? read(fd[0], out + total, cap - total) : read(fd[0], probe, 1);
+        if (got > 0) {
+            if (total >= cap) {
+                overflow = 1;
+                break;
+            }
+            total += (size_t)got;
+        } else if (got == 0) {
+            break;
+        } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            overflow = 1;
+            break;
+        }
+    }
+    close(fd[0]);
+    if (overflow) kill(pid, SIGKILL);
+    int status = 0;
+    pid_t waited;
+    do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+    if (overflow || waited != pid || !WIFEXITED(status)) return UINT64_MAX;
+    uint64_t code = (uint64_t)(unsigned)(WEXITSTATUS(status) & 0xffff);
+    return (code << 32) | (uint64_t)total;
 }

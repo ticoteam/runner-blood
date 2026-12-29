@@ -60,8 +60,13 @@ priv fn team_rpc(port: u64, fd: u64, mut caller: ToolCaller, row: std.json.Value
         if turn != Local.tool_turn(fd) { return team_data(id, json(r#"{"error":"no_active_turn"}"#), true) }
         if success(me) { caller = tool_caller(me.body) }
     }
-    if method == "tools/list" { return team_result(id, team_listing(caller)) }
-    team_call(port, fd, turn, id, caller, params)
+    if method == "tools/list" {
+        if td_has_extended_packs(caller) && !td_load_off(port, fd, turn, mut caller) {
+            return team_data(id, json(r#"{"error":"no_active_turn"}"#), true)
+        }
+        return team_result(id, team_listing(caller))
+    }
+    team_call(port, fd, turn, id, mut caller, params)
 }
 
 priv fn team_pipe(port: u64, fd: u64) -> bool needs { Local, std.sys.Stdio } {

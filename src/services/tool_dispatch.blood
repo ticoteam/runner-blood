@@ -1,0 +1,1039 @@
+namespace runner
+
+// General managed tool dispatch for the synthetic loopback hub.
+// Models Tico's MCP tool table, pack/module gating, keyword/OpenAPI discovery
+// (`tico_find`), argument coercion, schema validation, structured refusal
+// propagation, and generic `tico_call` (both tool and compiled route forms).
+// Every endpoint stays strictly compiled to the loopback hub.
+
+priv struct TdTool {
+    name: str
+    pack: str
+    module: str
+    description: str
+    props: str
+    required: Vec<str> = []
+    required_desc: Vec<str> = []
+    writes: bool = false
+    accepts_op_id: bool = false
+}
+
+priv struct TdOpenApiOp {
+    method: str
+    path: str
+    summary: str
+    params_json: str
+}
+
+priv struct TdMatch {
+    score: u64
+    name: str
+    payload: str
+}
+
+priv struct TdRoute {
+    method: str = ""
+    path: str = ""
+    body: str = ""
+    op_id: str = ""
+    error_code: str = ""
+    error_detail: str = ""
+}
+
+priv fn td_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = s
+    for c in bytes {
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn td_upper(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = s
+    for c in bytes {
+        if c >= 'a' && c <= 'z' { out.push_byte(c - 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn td_title(s: str) -> str {
+    if s.is_empty() { return "" }
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if i == 0 && c >= 'a' && c <= 'z' { out.push_byte(c - 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
+}
+
+// Segment validator for synthetic resource identifiers (tasks, threads, docs,
+// goals, notes). Allows safe ASCII identifiers and optional leading '#'.
+priv fn td_safe_id(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 128 || s == "." || s == ".." { return false }
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { continue }
+        if c == '-' || c == '_' || c == '.' { continue }
+        if i == 0 && c == '#' && bytes.len() > 1 { continue }
+        return false
+    }
+    true
+}
+
+priv fn td_quote_segment(seg: str) -> str {
+    let s = seg.trim()
+    if s.starts_with("#") {
+        let rest = s[1..s.len()].clone()
+        return "%23$rest"
+    }
+    s.clone()
+}
+
+priv fn td_int_range(raw: std.json.Value, lo: u64, hi: u64) -> Option<u64> {
+    if raw is .Bool(_) { return .None }
+    let .Some(n) = raw.as_f64() else { return .None }
+    if n < lo.to_f64() || n > hi.to_f64() { return .None }
+    let value = n.to_u64()
+    if value.to_f64() != n { return .None }
+    .Some(value)
+}
+
+priv fn td_op_id(args: std.json.Value) -> Option<str> {
+    let raw = field(args, "operation_id")
+    if raw.is_null() { return .Some("") }
+    let .Some(text) = raw.as_str() else { return .None }
+    let clean = text.trim()
+    if clean.is_empty() { return .Some("") }
+    if clean.len() > 128 || !identifier(clean) { return .None }
+    .Some(clean.clone())
+}
+
+// Tokenizer matching clients/commands/_find.py: splits camelCase boundaries and
+// extracts ASCII lowercase alphanumeric words.
+priv fn td_tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let bytes: [u8] = text
+    let prev_lower_or_digit = false
+    for c in bytes {
+        let is_upper = c >= 'A' && c <= 'Z'
+        let is_lower = c >= 'a' && c <= 'z'
+        let is_digit = c >= '0' && c <= '9'
+        if is_upper && prev_lower_or_digit && cur.len() > 0 {
+            out.push(cur.to_str() ?? "")
+            cur.clear()
+        }
+        if is_upper {
+            cur.push_byte(c + 32)
+            prev_lower_or_digit = false
+        } else if is_lower || is_digit {
+            cur.push_byte(c)
+            prev_lower_or_digit = true
+        } else {
+            if cur.len() > 0 {
+                out.push(cur.to_str() ?? "")
+                cur.clear()
+            }
+            prev_lower_or_digit = false
+        }
+    }
+    if cur.len() > 0 { out.push(cur.to_str() ?? "") }
+    out
+}
+
+priv fn td_query_tokens(query: str) -> Vec<str> {
+    let stops: Vec<str> = ["a", "an", "the", "to", "of", "for", "in", "on", "with", "by",
+        "and", "or", "is", "are", "it", "my", "this", "that", "from", "into"]
+    let raw = td_tokens(query)
+    let filtered: Vec<str> = []
+    for tok in raw {
+        if !stops.contains(tok) && !filtered.contains(tok) { filtered.push(tok.clone()) }
+    }
+    if !filtered.is_empty() { return filtered }
+    let dedup: Vec<str> = []
+    for tok in raw {
+        if !dedup.contains(tok) { dedup.push(tok.clone()) }
+    }
+    dedup
+}
+
+priv fn td_score(query_lower: str, qtokens: Vec<str>, name_tokens: Vec<str>, desc_tokens: Vec<str>, exact_targets: Vec<str>) -> u64 {
+    if qtokens.is_empty() { return 0 }
+    let score: u64 = 0
+    for target in exact_targets {
+        if query_lower == target {
+            score = 100
+            break
+        }
+    }
+    let matched: u64 = 0
+    for q in qtokens {
+        let hit = false
+        if name_tokens.contains(q) {
+            score += 10
+            hit = true
+        } else if q.len() >= 3 {
+            for t in name_tokens {
+                if t.starts_with(q) || (t.len() >= 3 && q.starts_with(t)) {
+                    score += 6
+                    hit = true
+                    break
+                }
+            }
+        }
+        if desc_tokens.contains(q) {
+            score += 3
+            hit = true
+        } else if q.len() >= 3 {
+            for t in desc_tokens {
+                if t.starts_with(q) {
+                    score += 1
+                    hit = true
+                    break
+                }
+            }
+        }
+        if hit { matched += 1 }
+    }
+    if matched == qtokens.len() { score += 8 }
+    score
+}
+
+priv fn td_extended_tools() -> Vec<TdTool> {
+    [
+        TdTool {
+            name: "tico_find", pack: "find", module: "",
+            description: "Find any Tico tool or v2 route by what you want to do.",
+            props: r#"{"query":{"type":"string","maxLength":300,"description":"What you want to do, e.g. update a task"},"limit":{"type":"integer","minimum":1,"maximum":20,"description":"Maximum results (default 5, at most 20)"}}"#,
+            required: ["query"], required_desc: ["What you want to do, e.g. update a task"],
+        },
+        TdTool {
+            name: "tico_task_list", pack: "tasks", module: "tasks",
+            description: "List synthetic tasks filtered by status, owner or text query.",
+            props: r#"{"status":{"type":"string"},"owner":{"type":"string"},"q":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}}"#,
+        },
+        TdTool {
+            name: "tico_task_show", pack: "tasks", module: "tasks",
+            description: "Read one synthetic task by task_id.",
+            props: r#"{"task_id":{"type":"string","description":"The task identifier"}}"#,
+            required: ["task_id"], required_desc: ["The task identifier"],
+        },
+        TdTool {
+            name: "tico_task_create", pack: "tasks", module: "tasks",
+            description: "Create a synthetic task with title and optional owner or description.",
+            props: r#"{"title":{"type":"string","description":"Short task title"},"description":{"type":"string"},"owner":{"type":"string"},"priority":{"type":"string"},"operation_id":{"type":"string"}}"#,
+            required: ["title"], required_desc: ["Short task title"],
+            writes: true, accepts_op_id: true,
+        },
+        TdTool {
+            name: "tico_task_update", pack: "tasks", module: "tasks",
+            description: "Update fields on a synthetic task with optimistic version checking.",
+            props: r#"{"task_id":{"type":"string","description":"The task identifier"},"title":{"type":"string"},"status":{"type":"string"},"owner":{"type":"string"},"description":{"type":"string"},"version":{"type":"integer","minimum":0,"maximum":1000000},"operation_id":{"type":"string"}}"#,
+            required: ["task_id"], required_desc: ["The task identifier"],
+            writes: true, accepts_op_id: true,
+        },
+        TdTool {
+            name: "tico_task_comment", pack: "tasks", module: "tasks",
+            description: "Add a comment to a synthetic task.",
+            props: r#"{"task_id":{"type":"string","description":"The task identifier"},"body":{"type":"string","description":"Comment text"},"operation_id":{"type":"string"}}"#,
+            required: ["task_id", "body"], required_desc: ["The task identifier", "Comment text"],
+            writes: true, accepts_op_id: true,
+        },
+        TdTool {
+            name: "tico_thread_list", pack: "threads", module: "threads",
+            description: "List synthetic conversation threads.",
+            props: r#"{"kind":{"type":"string"},"q":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}}"#,
+        },
+        TdTool {
+            name: "tico_thread_read", pack: "threads", module: "threads",
+            description: "Read messages in a synthetic thread.",
+            props: r#"{"thread_id":{"type":"string","description":"The thread identifier"},"limit":{"type":"integer","minimum":1,"maximum":100},"after":{"type":"string"}}"#,
+            required: ["thread_id"], required_desc: ["The thread identifier"],
+        },
+        TdTool {
+            name: "tico_thread_post", pack: "threads", module: "threads",
+            description: "Post a message to a synthetic thread.",
+            props: r#"{"thread_id":{"type":"string","description":"The thread identifier"},"body":{"type":"string","description":"Message body"},"operation_id":{"type":"string"}}"#,
+            required: ["thread_id", "body"], required_desc: ["The thread identifier", "Message body"],
+            writes: true, accepts_op_id: true,
+        },
+        TdTool {
+            name: "tico_doc_list", pack: "docs", module: "docs",
+            description: "List synthetic company documents.",
+            props: r#"{"q":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}}"#,
+        },
+        TdTool {
+            name: "tico_doc_read", pack: "docs", module: "docs",
+            description: "Read one synthetic document by doc_id.",
+            props: r#"{"doc_id":{"type":"string","description":"The document identifier"}}"#,
+            required: ["doc_id"], required_desc: ["The document identifier"],
+        },
+        TdTool {
+            name: "tico_doc_search", pack: "docs", module: "docs",
+            description: "Search synthetic documents by keyword query.",
+            props: r#"{"q":{"type":"string","description":"Search query"},"limit":{"type":"integer","minimum":1,"maximum":50}}"#,
+            required: ["q"], required_desc: ["Search query"],
+        },
+        TdTool {
+            name: "tico_doc_write", pack: "docs", module: "docs",
+            description: "Update a synthetic document body with optimistic version checking.",
+            props: r#"{"doc_id":{"type":"string","description":"The document identifier"},"body":{"type":"string","description":"Document contents"},"title":{"type":"string"},"version":{"type":"integer","minimum":0,"maximum":1000000},"operation_id":{"type":"string"}}"#,
+            required: ["doc_id", "body"], required_desc: ["The document identifier", "Document contents"],
+            writes: true, accepts_op_id: true,
+        },
+        TdTool {
+            name: "tico_goal_list", pack: "goals", module: "goals",
+            description: "List synthetic company or team goals.",
+            props: r#"{"status":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}}"#,
+        },
+        TdTool {
+            name: "tico_goal_show", pack: "goals", module: "goals",
+            description: "Read one synthetic goal by goal_id.",
+            props: r#"{"goal_id":{"type":"string","description":"The goal identifier"}}"#,
+            required: ["goal_id"], required_desc: ["The goal identifier"],
+        },
+        TdTool {
+            name: "tico_goal_checkin", pack: "goals", module: "goals",
+            description: "Record a progress check-in on a synthetic goal.",
+            props: r#"{"goal_id":{"type":"string","description":"The goal identifier"},"summary":{"type":"string","description":"Check-in summary"},"status":{"type":"string"},"operation_id":{"type":"string"}}"#,
+            required: ["goal_id", "summary"], required_desc: ["The goal identifier", "Check-in summary"],
+            writes: true, accepts_op_id: true,
+        },
+        TdTool {
+            name: "tico_note_list", pack: "notes", module: "notes",
+            description: "List synthetic notes.",
+            props: r#"{"q":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":100}}"#,
+        },
+        TdTool {
+            name: "tico_note_create", pack: "notes", module: "notes",
+            description: "Create a synthetic note with optional title and tags.",
+            props: r#"{"body":{"type":"string","description":"Note contents"},"title":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}},"operation_id":{"type":"string"}}"#,
+            required: ["body"], required_desc: ["Note contents"],
+            writes: true, accepts_op_id: true,
+        },
+        TdTool {
+            name: "tico_note_delete", pack: "notes", module: "notes",
+            description: "Delete a synthetic note by note_id.",
+            props: r#"{"note_id":{"type":"string","description":"The note identifier"},"operation_id":{"type":"string"}}"#,
+            required: ["note_id"], required_desc: ["The note identifier"],
+            writes: true, accepts_op_id: true,
+        },
+    ]
+}
+
+priv fn td_find_spec(name: str) -> Option<TdTool> {
+    for spec in td_extended_tools() {
+        if spec.name == name { return .Some(spec.clone()) }
+    }
+    .None
+}
+
+priv fn td_schema_with_req(spec: TdTool, closed: str) -> str {
+    let req = ""
+    if !spec.required.is_empty() {
+        let items: Vec<str> = []
+        for r in spec.required { items.push(std.json.encode(r)) }
+        let joined = std.text.join(items, ",")
+        req = ",\"required\":[$joined]"
+    }
+    let desc = std.json.encode(spec.description)
+    "{\"name\":\"${spec.name}\",\"description\":$desc,\"inputSchema\":{\"type\":\"object\",\"properties\":${spec.props}$req$closed}}"
+}
+
+priv fn td_pack_enabled(caller: ToolCaller, pack: str) -> bool {
+    if caller.packs.contains("all") || caller.packs.contains("extended") { return true }
+    caller.packs.contains(pack)
+}
+
+priv fn td_has_extended_packs(caller: ToolCaller) -> bool {
+    for p in caller.packs {
+        if p != "core" { return true }
+    }
+    false
+}
+
+priv fn td_module_off(caller: ToolCaller, module: str) -> bool {
+    !module.is_empty() && caller.disabled_modules.contains(module)
+}
+
+priv fn td_load_off(port: u64, fd: u64, turn: i32, mut caller: ToolCaller) -> bool needs { Local } {
+    if caller.config_checked { return true }
+    let reply = request(port, "config", "", "fixture-tool:a$turn")
+    if turn != Local.tool_turn(fd) { return false }
+    caller.config_checked = true
+    caller.disabled_modules = []
+    if !success(reply) { return true }
+    let features = field(reply.body, "features")
+    if features is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values[i] is .Bool(false) { caller.disabled_modules.push(keys[i].clone()) }
+        }
+    }
+    true
+}
+
+priv fn td_collect_openapi_path(path: str, entry: std.json.Value, mut out: Vec<TdOpenApiOp>) {
+    if entry is .Object { keys, values } {
+        for j in 0..keys.len() {
+            if out.len() >= 256 { break }
+            let verb = td_upper(keys[j])
+            if verb != "GET" && verb != "POST" && verb != "PUT" && verb != "PATCH" && verb != "DELETE" { continue }
+            let op = values[j]
+            if !op.is_object() { continue }
+            let summary = string(op, "summary")
+            let pjson: Vec<str> = []
+            if field(op, "parameters") is .List(plist) {
+                for k in 0..plist.len() {
+                    let p = plist[k]
+                    let pname = string(p, "name")
+                    let pin = string(p, "in")
+                    if pname.is_empty() || (pin != "path" && pin != "query") { continue }
+                    let item = std.json.object()
+                    item.push("name", .Str(pname))
+                    item.push("in", .Str(pin))
+                    if flag(p, "required") { item.push("required", .Bool(true)) }
+                    let pdesc = string(p, "description")
+                    if !pdesc.is_empty() { item.push("description", .Str(pdesc)) }
+                    pjson.push(item.finish().encode())
+                }
+            }
+            let joined = std.text.join(pjson, ",")
+            out.push(TdOpenApiOp {
+                method: verb, path: path.clone(), summary, params_json: "[$joined]",
+            })
+        }
+    }
+}
+
+priv fn td_load_openapi(port: u64, fd: u64, turn: i32, mut caller: ToolCaller) -> bool needs { Local } {
+    if caller.openapi_loaded { return true }
+    let reply = request(port, "openapi.json", "", "fixture-tool:a$turn")
+    if turn != Local.tool_turn(fd) { return false }
+    if !success(reply) { return true }
+    caller.openapi_loaded = true
+    caller.openapi_ops = []
+    let paths = field(reply.body, "paths")
+    if paths is .Object { keys, values } {
+        let max_paths = std.num.min<u64>(keys.len(), 128)
+        for i in 0..max_paths {
+            td_collect_openapi_path(keys[i], values[i], mut caller.openapi_ops)
+        }
+    }
+    true
+}
+
+// Coerce JSON-encoded string objects/arrays into objects/arrays, and wrap a
+// lone string for string-array fields like `tags`, matching reference _mcp.py.
+priv fn td_coerce_args(args: std.json.Value, obj_fields: Vec<str>, arr_fields: Vec<str>) -> std.json.Value {
+    if args is .Object { keys, values } {
+        let out = std.json.object()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if values[i] is .Str(text) {
+                let trimmed = text.trim()
+                if !trimmed.is_empty() && (obj_fields.contains(k) || arr_fields.contains(k)) {
+                    let parsed = json(trimmed)
+                    if obj_fields.contains(k) && parsed.is_object() {
+                        out.push(k, parsed)
+                        continue
+                    }
+                    if arr_fields.contains(k) && parsed.is_array() {
+                        out.push(k, parsed)
+                        continue
+                    }
+                    if arr_fields.contains(k) {
+                        let quoted = std.json.encode(text)
+                        out.push(k, json("[$quoted]"))
+                        continue
+                    }
+                }
+            }
+            out.push(k, values[i])
+        }
+        return out.finish()
+    }
+    args.clone()
+}
+
+// Preserve structured API refusal and conflict fields from non-2xx loopback
+// responses (missing, next, version, updated_by_name, updated_at, operation_id).
+priv fn td_error_payload(reply: Reply) -> std.json.Value {
+    if reply.status == 0 || !reply.body.is_object() {
+        return json(r#"{"error":"team_unavailable"}"#)
+    }
+    let code = string(reply.body, "error")
+    if code.is_empty() { code = string(reply.body, "code") }
+    if code.is_empty() { return json(r#"{"error":"team_unavailable"}"#) }
+    let detail = string(reply.body, "detail")
+    if detail.is_empty() { detail = string(reply.body, "message") }
+    let retryable = if field(reply.body, "retryable") is .Bool(b) { b } else { reply.status == 429 || reply.status >= 500 }
+    let out = std.json.object()
+    out.push("error", .Str(code))
+    out.push("detail", .Str(if detail.is_empty() { "Request refused (HTTP ${reply.status})" } else { detail }))
+    out.push("retryable", .Bool(retryable))
+    let op_id = field(reply.body, "operation_id")
+    if !op_id.is_null() { out.push("operation_id", op_id) }
+    for key in ["missing", "next", "version", "updated_by_name", "updated_at"] {
+        let v = field(reply.body, key)
+        if !v.is_null() {
+            if v is .List(items) {
+                if !items.is_empty() { out.push(key, v) }
+            } else {
+                out.push(key, v)
+            }
+        }
+    }
+    out.finish()
+}
+
+priv fn td_missing_detail(spec: TdTool, args: std.json.Value, unknown: Vec<str>) -> str {
+    let missing: Vec<str> = []
+    for i in 0..spec.required.len() {
+        let key = spec.required[i]
+        let v = field(args, key)
+        let absent = v.is_null() || (v is .Str(s) && s.is_empty())
+        if absent {
+            let desc = spec.required_desc.get_cloned(i) ?? ""
+            if desc.is_empty() { missing.push(key.clone()) }
+            else { missing.push("$key ($desc)") }
+        }
+    }
+    if missing.is_empty() { return "" }
+    let needed = std.text.join(missing, ", ")
+    let detail = "${spec.name} needs $needed"
+    if !unknown.is_empty() {
+        let extra = std.text.join(unknown, ", ")
+        detail.push(". It has no $extra")
+    }
+    detail
+}
+
+priv fn td_query_string(args: std.json.Value, str_keys: Vec<str>, has_limit: bool, max_limit: u64) -> Option<str> {
+    let parts: Vec<str> = []
+    for key in str_keys {
+        let raw = field(args, key)
+        if raw.is_null() { continue }
+        let .Some(text) = raw.as_str() else { return .None }
+        if text.is_empty() { continue }
+        if text.len() > 1024 { return .None }
+        parts.push("$key=${query_quote(text)}")
+    }
+    if has_limit {
+        let raw = field(args, "limit")
+        if !raw.is_null() {
+            let .Some(limit) = td_int_range(raw, 1, max_limit) else { return .None }
+            parts.push("limit=$limit")
+        }
+    }
+    let joined = std.text.join(parts, "&")
+    if joined.len() > 1024 { return .None }
+    .Some(joined)
+}
+
+priv fn td_build_json_body(args: std.json.Value, str_fields: Vec<str>, int_fields: Vec<str>, arr_str_fields: Vec<str>) -> Option<str> {
+    let out = std.json.object()
+    for key in str_fields {
+        let raw = field(args, key)
+        if raw.is_null() { continue }
+        let .Some(text) = raw.as_str() else { return .None }
+        if text.len() > 65536 { return .None }
+        out.push(key, .Str(text.clone()))
+    }
+    for key in int_fields {
+        let raw = field(args, key)
+        if raw.is_null() { continue }
+        let .Some(n) = td_int_range(raw, 0, 1000000) else { return .None }
+        out.push(key, std.json.Value.from_u64(n))
+    }
+    for key in arr_str_fields {
+        let raw = field(args, key)
+        if raw.is_null() { continue }
+        if raw is .List(items) {
+            if items.len() > 64 { return .None }
+            for i in 0..items.len() {
+                let .Some(s) = items[i].as_str() else { return .None }
+                if s.len() > 128 { return .None }
+            }
+        } else { return .None }
+        out.push(key, raw)
+    }
+    .Some(out.finish().encode())
+}
+
+// Compile one extended managed tool call into a validated loopback HTTP route.
+priv fn td_compile_tool(spec: TdTool, raw_args: std.json.Value) -> TdRoute {
+    let name = spec.name.clone()
+    let arr_fields: Vec<str> = if name == "tico_note_create" { ["tags"] } else { [] }
+    let args = td_coerce_args(raw_args, [], arr_fields)
+    let allowed: Vec<str> = match name {
+        "tico_task_list" => ["status", "owner", "q", "limit"],
+        "tico_task_show" => ["task_id"],
+        "tico_task_create" => ["title", "description", "owner", "priority", "operation_id"],
+        "tico_task_update" => ["task_id", "title", "status", "owner", "description", "version", "operation_id"],
+        "tico_task_comment" => ["task_id", "body", "operation_id"],
+        "tico_thread_list" => ["kind", "q", "limit"],
+        "tico_thread_read" => ["thread_id", "limit", "after"],
+        "tico_thread_post" => ["thread_id", "body", "operation_id"],
+        "tico_doc_list" => ["q", "limit"],
+        "tico_doc_read" => ["doc_id"],
+        "tico_doc_search" => ["q", "limit"],
+        "tico_doc_write" => ["doc_id", "body", "title", "version", "operation_id"],
+        "tico_goal_list" => ["status", "limit"],
+        "tico_goal_show" => ["goal_id"],
+        "tico_goal_checkin" => ["goal_id", "summary", "status", "operation_id"],
+        "tico_note_list" => ["q", "limit"],
+        "tico_note_create" => ["body", "title", "tags", "operation_id"],
+        "tico_note_delete" => ["note_id", "operation_id"],
+        _ => [],
+    }
+    let unknown: Vec<str> = []
+    if args is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if i < values.len() && !allowed.contains(keys[i]) { unknown.push(keys[i].clone()) }
+        }
+    } else {
+        return TdRoute { error_code: "validation", error_detail: "Invalid tool arguments" }
+    }
+    let missing = td_missing_detail(spec, args, unknown)
+    if !missing.is_empty() {
+        return TdRoute { error_code: "usage", error_detail: missing }
+    }
+    if !unknown.is_empty() {
+        let taken = if allowed.is_empty() { "no arguments" } else { std.text.join(allowed, ", ") }
+        let bad = std.text.join(unknown, ", ")
+        return TdRoute {
+            error_code: "validation",
+            error_detail: "$name has no $bad. It takes $taken",
+        }
+    }
+    let op_id = ""
+    if spec.accepts_op_id {
+        let .Some(parsed_op) = td_op_id(args) else {
+            return TdRoute { error_code: "validation", error_detail: "Invalid operation_id" }
+        }
+        op_id = parsed_op
+    }
+    match name {
+        "tico_task_list" => {
+            let .Some(q) = td_query_string(args, ["status", "owner", "q"], true, 100) else {
+                return TdRoute { error_code: "validation", error_detail: "Invalid tool arguments" }
+            }
+            let path = if q.is_empty() { "tasks" } else { "tasks?$q" }
+            TdRoute { method: "GET", path }
+        },
+        "tico_task_show" => {
+            let id = string(args, "task_id")
+            if !td_safe_id(id) { return TdRoute { error_code: "validation", error_detail: "Invalid task_id" } }
+            TdRoute { method: "GET", path: "tasks/${td_quote_segment(id)}" }
+        },
+        "tico_task_create" => {
+            let .Some(body) = td_build_json_body(args, ["title", "description", "owner", "priority"], [], []) else {
+                return TdRoute { error_code: "validation", error_detail: "Invalid tool arguments" }
+            }
+            TdRoute { method: "POST", path: "tasks", body, op_id }
+        },
+        "tico_task_update" => {
+            let id = string(args, "task_id")
+            if !td_safe_id(id) { return TdRoute { error_code: "validation", error_detail: "Invalid task_id" } }
+            let .Some(body) = td_build_json_body(args, ["title", "status", "owner", "description"], ["version"], []) else {
+                return TdRoute { error_code: "validation", error_detail: "Invalid tool arguments" }
+            }
+            TdRoute { method: "PATCH", path: "tasks/${td_quote_segment(id)}", body, op_id }
+        },
+        "tico_task_comment" => {
+            let id = string(args, "task_id")
+            if !td_safe_id(id) { return TdRoute { error_code: "validation", error_detail: "Invalid task_id" } }
+            let .Some(body) = td_build_json_body(args, ["body"], [], []) else {
+                return TdRoute { error_code: "validation", error_detail: "Invalid tool arguments" }
+            }
+            TdRoute { method: "POST", path: "tasks/${td_quote_segment(id)}/comments", body, op_id }
+        },
+        "tico_thread_list" => {
+            let .Some(q) = td_query_string(args, ["kind", "q"], true, 100) else {
+                return TdRoute { error_code: "validation", error_detail: "Invalid tool arguments" }
+            }
+            let path = if q.is_empty() { "threads" } else { "threads?$q" }
+            TdRoute { method: "GET", path }
+        },
+        "tico_thread_read" => {
+            let id = string(args, "thread_id")
+            if !td_safe_id(id) { return TdRoute { error_code: "validation", error_detail: "Invalid thread_id" } }
+            let .Some(q) = td_query_string(args, ["after"], true, 100) else {
+                return TdRoute { error_code: "validation", error_detail: "Invalid tool arguments" }
+            }
+            let base = "threads/${td_quote_segment(id)}"
+            let path = if q.is_empty() { base } else { "$base?$q" }
+            TdRoute { method: "GET", path }
+        },
+        "tico_thread_post" => {
+            let id = string(args, "thread_id")
+            if !td_safe_id(id) { return TdRoute { error_code: "validation", error_detail: "Invalid thread_id" } }
+            let .Some(body) = td_build_json_body(args, ["body"], [], []) else {
+                return TdRoute { error_code: "validation", error_detail: "Invalid tool arguments" }
+            }
+            TdRoute { method: "POST", path: "threads/${td_quote_segment(id)}/messages", body, op_id }
+        },
+        "tico_doc_list" => {
+            let .Some(q) = td_query_string(args, ["q"], true, 100) else {
+                return TdRoute { error_code: "validation", error_detail: "Invalid tool arguments" }
+            }
+            let path = if q.is_empty() { "docs" } else { "docs?$q" }
+            TdRoute { method: "GET", path }
+        },
+        "tico_doc_read" => {
+            let id = string(args, "doc_id")
+            if !td_safe_id(id) { return TdRoute { error_code: "validation", error_detail: "Invalid doc_id" } }
+            TdRoute { method: "GET", path: "docs/${td_quote_segment(id)}" }
+        },
+        "tico_doc_search" => {
+            let .Some(q) = td_query_string(args, ["q"], true, 50) else {
+                return TdRoute { error_code: "validation", error_detail: "Invalid tool arguments" }
+            }
+            let path = if q.is_empty() { "docs/search" } else { "docs/search?$q" }
+            TdRoute { method: "GET", path }
+        },
+        "tico_doc_write" => {
+            let id = string(args, "doc_id")
+            if !td_safe_id(id) { return TdRoute { error_code: "validation", error_detail: "Invalid doc_id" } }
+            let .Some(body) = td_build_json_body(args, ["body", "title"], ["version"], []) else {
+                return TdRoute { error_code: "validation", error_detail: "Invalid tool arguments" }
+            }
+            TdRoute { method: "PATCH", path: "docs/${td_quote_segment(id)}", body, op_id }
+        },
+        "tico_goal_list" => {
+            let .Some(q) = td_query_string(args, ["status"], true, 100) else {
+                return TdRoute { error_code: "validation", error_detail: "Invalid tool arguments" }
+            }
+            let path = if q.is_empty() { "goals" } else { "goals?$q" }
+            TdRoute { method: "GET", path }
+        },
+        "tico_goal_show" => {
+            let id = string(args, "goal_id")
+            if !td_safe_id(id) { return TdRoute { error_code: "validation", error_detail: "Invalid goal_id" } }
+            TdRoute { method: "GET", path: "goals/${td_quote_segment(id)}" }
+        },
+        "tico_goal_checkin" => {
+            let id = string(args, "goal_id")
+            if !td_safe_id(id) { return TdRoute { error_code: "validation", error_detail: "Invalid goal_id" } }
+            let .Some(body) = td_build_json_body(args, ["summary", "status"], [], []) else {
+                return TdRoute { error_code: "validation", error_detail: "Invalid tool arguments" }
+            }
+            TdRoute { method: "POST", path: "goals/${td_quote_segment(id)}/checkins", body, op_id }
+        },
+        "tico_note_list" => {
+            let .Some(q) = td_query_string(args, ["q"], true, 100) else {
+                return TdRoute { error_code: "validation", error_detail: "Invalid tool arguments" }
+            }
+            let path = if q.is_empty() { "notes" } else { "notes?$q" }
+            TdRoute { method: "GET", path }
+        },
+        "tico_note_create" => {
+            let .Some(body) = td_build_json_body(args, ["body", "title"], [], ["tags"]) else {
+                return TdRoute { error_code: "validation", error_detail: "Invalid tool arguments" }
+            }
+            TdRoute { method: "POST", path: "notes", body, op_id }
+        },
+        "tico_note_delete" => {
+            let id = string(args, "note_id")
+            if !td_safe_id(id) { return TdRoute { error_code: "validation", error_detail: "Invalid note_id" } }
+            TdRoute { method: "DELETE", path: "notes/${td_quote_segment(id)}", op_id }
+        },
+        _ => TdRoute { error_code: "usage", error_detail: "Unknown tool" },
+    }
+}
+
+priv fn td_route_module(first_seg: str) -> str {
+    match first_seg {
+        "tasks" => "tasks",
+        "threads" => "threads",
+        "docs" => "docs",
+        "goals" => "goals",
+        "notes" => "notes",
+        _ => "",
+    }
+}
+
+// Validate and compile a generic `tico_call` route-form invocation against the
+// bounded synthetic v2 route allowlist. Never copies raw query strings or host
+// components into the loopback request URL.
+priv fn td_compile_route(raw_method: str, raw_path: str, query: std.json.Value, body: std.json.Value, op_id: str) -> TdRoute {
+    let method = td_upper(raw_method.trim())
+    if method != "GET" && method != "POST" && method != "PUT" && method != "PATCH" && method != "DELETE" {
+        return TdRoute { error_code: "usage", error_detail: "Unsupported HTTP method" }
+    }
+    let trimmed = raw_path.trim()
+    if trimmed.is_empty() || trimmed.len() > 256 || trimmed.contains("?") || trimmed.contains("#") ||
+        trimmed.contains("..") || trimmed.contains("%") || trimmed.contains("\\") || trimmed.contains(" ") {
+        return TdRoute { error_code: "usage", error_detail: "Invalid fixture route" }
+    }
+    let norm = std.text.strip_prefix(trimmed, "/api/v2/") ?? (std.text.strip_prefix(trimmed, "/") ?? trimmed.clone())
+    if norm.is_empty() || norm.ends_with("/") {
+        return TdRoute { error_code: "usage", error_detail: "Invalid fixture route" }
+    }
+    if norm == "org" || norm == "mentions" {
+        if method != "GET" {
+            return TdRoute { error_code: "usage", error_detail: "Only fixture reads are available" }
+        }
+        let target = if norm == "org" { "tico_team_show" } else { "tico_mention_search" }
+        let path = team_path(target, query)
+        if path.is_empty() {
+            return TdRoute { error_code: "validation", error_detail: "Invalid tool arguments" }
+        }
+        return TdRoute { method: "GET", path }
+    }
+    let segs = norm.split("/")
+    let root = segs[0].clone()
+    let known = false
+    let compiled = ""
+    let allowed_query: Vec<str> = []
+    let max_limit: u64 = 100
+    let has_limit = false
+    if segs.len() == 1 {
+        if root == "tasks" && (method == "GET" || method == "POST") {
+            known = true
+            compiled = "tasks"
+            if method == "GET" { allowed_query = ["status", "owner", "q"]; has_limit = true }
+        } else if root == "threads" && method == "GET" {
+            known = true
+            compiled = "threads"
+            allowed_query = ["kind", "q"]
+            has_limit = true
+        } else if root == "docs" && method == "GET" {
+            known = true
+            compiled = "docs"
+            allowed_query = ["q"]
+            has_limit = true
+        } else if root == "goals" && method == "GET" {
+            known = true
+            compiled = "goals"
+            allowed_query = ["status"]
+            has_limit = true
+        } else if root == "notes" && (method == "GET" || method == "POST") {
+            known = true
+            compiled = "notes"
+            if method == "GET" { allowed_query = ["q"]; has_limit = true }
+        }
+    } else if segs.len() == 2 {
+        let id = segs[1].clone()
+        if root == "docs" && id == "search" && method == "GET" {
+            known = true
+            compiled = "docs/search"
+            allowed_query = ["q"]
+            has_limit = true
+            max_limit = 50
+        } else if td_safe_id(id) {
+            let quoted = td_quote_segment(id)
+            if root == "tasks" && (method == "GET" || method == "PATCH") {
+                known = true
+                compiled = "tasks/$quoted"
+            } else if root == "threads" && method == "GET" {
+                known = true
+                compiled = "threads/$quoted"
+                allowed_query = ["after"]
+                has_limit = true
+            } else if root == "docs" && (method == "GET" || method == "PATCH") {
+                known = true
+                compiled = "docs/$quoted"
+            } else if root == "goals" && method == "GET" {
+                known = true
+                compiled = "goals/$quoted"
+            } else if root == "notes" && method == "DELETE" {
+                known = true
+                compiled = "notes/$quoted"
+            }
+        }
+    } else if segs.len() == 3 && td_safe_id(segs[1]) {
+        let quoted = td_quote_segment(segs[1])
+        let leaf = segs[2].clone()
+        if root == "tasks" && leaf == "comments" && method == "POST" {
+            known = true
+            compiled = "tasks/$quoted/comments"
+        } else if root == "threads" && leaf == "messages" && method == "POST" {
+            known = true
+            compiled = "threads/$quoted/messages"
+        } else if root == "goals" && leaf == "checkins" && method == "POST" {
+            known = true
+            compiled = "goals/$quoted/checkins"
+        }
+    }
+    if !known {
+        return TdRoute { error_code: "usage", error_detail: "Unknown fixture route" }
+    }
+    if method == "GET" {
+        if query is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if i < values.len() && !allowed_query.contains(keys[i]) && !(has_limit && keys[i] == "limit") {
+                    return TdRoute { error_code: "validation", error_detail: "Invalid query parameter" }
+                }
+            }
+        } else {
+            return TdRoute { error_code: "validation", error_detail: "Expected query object" }
+        }
+        let .Some(qs) = td_query_string(query, allowed_query, has_limit, max_limit) else {
+            return TdRoute { error_code: "validation", error_detail: "Invalid query parameter" }
+        }
+        let full = if qs.is_empty() { compiled } else { "$compiled?$qs" }
+        return TdRoute { method: "GET", path: full }
+    }
+    if method == "DELETE" {
+        return TdRoute { method: "DELETE", path: compiled, op_id: op_id.clone() }
+    }
+    if !body.is_object() {
+        return TdRoute { error_code: "validation", error_detail: "Expected body object" }
+    }
+    let encoded = body.encode()
+    if encoded.len() > 65536 {
+        return TdRoute { error_code: "validation", error_detail: "Request body too large" }
+    }
+    TdRoute { method, path: compiled, body: encoded, op_id: op_id.clone() }
+}
+
+priv fn td_run_find(port: u64, fd: u64, turn: i32, id: str, mut caller: ToolCaller, args: std.json.Value) -> str
+    needs { Local } {
+    if caller.kind.is_empty() {
+        return team_data(id, json(r#"{"error":"unavailable","detail":"Could not verify caller identity for tico_find","retryable":true}"#), true)
+    }
+    if args is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if i < values.len() && keys[i] != "query" && keys[i] != "limit" {
+                return team_problem(id, "validation", "tico_find has no ${keys[i]}. It takes query, limit")
+            }
+        }
+    } else {
+        return team_error(id, -32602, "arguments must be an object")
+    }
+    let raw_q = field(args, "query")
+    if raw_q.is_null() || (raw_q is .Str(s) && s.is_empty()) {
+        return team_problem(id, "usage", "tico_find needs query (What you want to do, e.g. update a task)")
+    }
+    let .Some(query) = raw_q.as_str() else {
+        return team_problem(id, "validation", "query must be a string")
+    }
+    if query.len() > 300 {
+        return team_problem(id, "validation", "query: maxLength is 300")
+    }
+    let limit: u64 = 5
+    let raw_limit = field(args, "limit")
+    if !raw_limit.is_null() {
+        let .Some(parsed) = td_int_range(raw_limit, 1, 20) else {
+            return team_problem(id, "validation", "limit must be an integer between 1 and 20")
+        }
+        limit = parsed
+    }
+    if !td_load_off(port, fd, turn, mut caller) {
+        return team_data(id, json(r#"{"error":"no_active_turn"}"#), true)
+    }
+    if !td_load_openapi(port, fd, turn, mut caller) {
+        return team_data(id, json(r#"{"error":"no_active_turn"}"#), true)
+    }
+    let qlower = td_lower(query.trim())
+    let qtokens = td_query_tokens(query)
+    let tool_hits: Vec<TdMatch> = []
+    let all_tools = td_extended_tools()
+    all_tools.push(TdTool {
+        name: "tico_team_show", pack: "core", module: "",
+        description: "Read the synthetic team chart.",
+        props: r#"{"person":{"type":"string"},"team":{"type":"string"}}"#,
+    })
+    all_tools.push(TdTool {
+        name: "tico_mention_search", pack: "core", module: "",
+        description: "Find people and agents to mention.",
+        props: r#"{"q":{"type":"string"},"task":{"type":"string"},"thread":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50}}"#,
+    })
+    for spec in all_tools {
+        if spec.name == "tico_find" || spec.name == "tico_call" { continue }
+        if td_module_off(caller, spec.module) { continue }
+        let name_toks = td_tokens(spec.name)
+        let desc_toks = td_tokens(spec.description)
+        let sc = td_score(qlower, qtokens, name_toks, desc_toks, [spec.name.clone()])
+        if sc > 0 {
+            tool_hits.push(TdMatch { score: sc, name: spec.name.clone(), payload: td_schema_with_req(spec, "") })
+        }
+    }
+    tool_hits.sort_by { a, b =>
+        if a.score != b.score { b.score.cmp(a.score) } else { a.name.cmp(b.name) }
+    }
+    let route_hits: Vec<TdMatch> = []
+    for op in caller.openapi_ops {
+        let name_toks = td_tokens(op.path)
+        name_toks.push(td_lower(op.method))
+        let desc_toks = td_tokens(op.summary)
+        let exact_full = td_lower("${op.method} ${op.path}")
+        let sc = td_score(qlower, qtokens, name_toks, desc_toks, [td_lower(op.path), exact_full])
+        if sc > 0 {
+            let entry = "{\"method\":\"${op.method}\",\"path\":${std.json.encode(op.path)},\"summary\":${std.json.encode(op.summary)},\"parameters\":${op.params_json}}"
+            route_hits.push(TdMatch { score: sc, name: "${op.method} ${op.path}", payload: entry })
+        }
+    }
+    route_hits.sort_by { a, b =>
+        if a.score != b.score { b.score.cmp(a.score) } else { a.name.cmp(b.name) }
+    }
+    let tools_out: Vec<str> = []
+    let tcount = std.num.min<u64>(tool_hits.len(), limit)
+    for i in 0..tcount { tools_out.push(tool_hits[i].payload.clone()) }
+    let routes_out: Vec<str> = []
+    let rcount = std.num.min<u64>(route_hits.len(), limit)
+    for i in 0..rcount { routes_out.push(route_hits[i].payload.clone()) }
+    let t_body = std.text.join(tools_out, ",")
+    let r_body = std.text.join(routes_out, ",")
+    team_data(id, json("{\"tools\":[$t_body],\"routes\":[$r_body]}"), false)
+}
+
+priv fn td_execute_route(port: u64, fd: u64, turn: i32, id: str, route: TdRoute) -> str needs { Local } {
+    if !route.error_code.is_empty() {
+        return team_problem(id, route.error_code, route.error_detail)
+    }
+    if turn != Local.tool_turn(fd) {
+        return team_data(id, json(r#"{"error":"no_active_turn"}"#), true)
+    }
+    let key = if route.op_id.is_empty() { "fixture-tool:a$turn" } else { "fixture-tool:a$turn:${route.op_id}" }
+    let reply = if route.method == "GET" {
+        request(port, route.path, "", key)
+    } else {
+        request_with(port, route.method, route.path, route.body, key)
+    }
+    if turn != Local.tool_turn(fd) {
+        return team_data(id, json(r#"{"error":"no_active_turn"}"#), true)
+    }
+    if !success(reply) {
+        return team_data(id, td_error_payload(reply), true)
+    }
+    team_data(id, reply.body, false)
+}
+
+test "tico_find tokenization and scoring prioritize exact matches and camelCase terms" {
+    let toks = td_query_tokens("Update a taskComment for the team")
+    assert toks == ["update", "task", "comment", "team"]
+    let exact = td_score("tico_task_update", ["tico", "task", "update"], td_tokens("tico_task_update"),
+        td_tokens("Update fields on a synthetic task"), ["tico_task_update"])
+    let partial = td_score("tico_task_update", ["tico", "task", "update"], td_tokens("tico_task_list"),
+        td_tokens("List synthetic tasks"), ["tico_task_list"])
+    assert exact > partial && exact >= 100
+}
+
+test "general managed tool compilation enforces required fields, coercion and route safety" {
+    let .Some(create_note) = td_find_spec("tico_note_create") else { assert false; return }
+    let coerced = td_compile_tool(create_note, json(r#"{"body":"hello","tags":"ops","operation_id":"op-1"}"#))
+    assert coerced.error_code.is_empty() && coerced.method == "POST" && coerced.path == "notes"
+    assert coerced.op_id == "op-1" && coerced.body.contains(r#""tags":["ops"]"#)
+    let .Some(update_task) = td_find_spec("tico_task_update") else { assert false; return }
+    let missing = td_compile_tool(update_task, json(r#"{"bogus":1}"#))
+    assert missing.error_code == "usage" && missing.error_detail.contains("task_id") && missing.error_detail.contains("bogus")
+    let patched = td_compile_tool(update_task, json(r#"{"task_id":"#42","status":"done","version":3.0}"#))
+    assert patched.error_code.is_empty() && patched.method == "PATCH" && patched.path == "tasks/%2342"
+    assert patched.body.contains(r#""version":3"#)
+    let bad_route = td_compile_route("POST", "org", json("{}"), json("{}"), "")
+    assert bad_route.error_code == "usage"
+    let bad_query = td_compile_route("GET", "org?team=Other", json("{}"), json("{}"), "")
+    assert bad_query.error_code == "usage"
+    let ok_route = td_compile_route("PATCH", "/api/v2/tasks/t-9", json("{}"), json(r#"{"status":"open"}"#), "k1")
+    assert ok_route.error_code.is_empty() && ok_route.method == "PATCH" && ok_route.path == "tasks/t-9"
+    let err = td_error_payload(Reply { status: 409, body: json(r#"{"error":"task_changed","detail":"stale","version":7,"missing":["approval"],"next":["tico task show #1"],"updated_by_name":"Alice","updated_at":"2026-12-28T00:00:00Z"}"#) })
+    assert string(err, "error") == "task_changed" && number(err, "version", 0) == 7
+    assert string(err, "updated_by_name") == "Alice" && field(err, "missing").len() == 1
+}
