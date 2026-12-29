@@ -30,7 +30,7 @@ def pinned(reference):
     lanes = source("lanes")
     body = re.search(r"pub const CAPABILITIES:.*?=\s*&\[(.*?)\];", lanes, re.S)[1]
     base = [resolve(part.strip()) for part in body.split(",") if part.strip()]
-    assert len(base) == 35 and len(set(base)) == len(base)
+    assert len(base) == 36 and len(set(base)) == len(base)
     # These six are appended in lanes::capabilities and runner::heartbeat.
     conditional = [resolve(name) for name in ("crate::screen::CAPABILITY", "crate::browser/mod::CAPABILITY",
                                               "PLAN_USAGE", "COMPUTER_LOGINS", "crate::job_probes::PLAIN",
@@ -41,7 +41,7 @@ def pinned(reference):
 # Independent of the Blood offer filter. Preserve the order of the pin,
 # including conditional offers, and verify the exact difference on the wire.
 WITHHELD = {
-    "claude_login_v1", "model_subscriptions_v1", "attempt_credentials_v1",
+    "claude_login_v1", "model_subscriptions_v1", "pool_prompt_v1", "attempt_credentials_v1",
     "model_subscription_activation_v1", "model_exit_v1", "model_exit_claude_v1",
     "model_exit_codex_v1", "antigravity_plan_v1", "antigravity_acp_v1", "browser_exit_v1",
 }
