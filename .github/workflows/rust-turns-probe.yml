@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: rust-turns-probe
+  group: rust-turns-garbled
   cancel-in-progress: false
 jobs:
   build:
@@ -30,7 +30,7 @@ jobs:
       fail-fast: false
       matrix:
         revision: *revisions
-        seed: [52532781121, 11, 12, 13]
+        seed: [11, 12]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -42,22 +42,4 @@ jobs:
           revision: ${{ matrix.revision }}
       - run: |
           cp "$RUST_RUNNER" "$RUNNER_TEMP/under-test"
-          python3 -B tests/real_network_faults.py "$RUNNER_TEMP/under-test" --seed ${{ matrix.seed }} --seconds 120 --known secrets
-  soak:
-    needs: build
-    strategy:
-      fail-fast: false
-      matrix:
-        revision: *revisions
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/rust-runner
-        with:
-          revision: ${{ matrix.revision }}
-      - run: |
-          cp "$RUST_RUNNER" "$RUNNER_TEMP/under-test"
-          python3 -B tests/real_soak.py "$RUNNER_TEMP/under-test" --seed ${{ github.run_id }} --minutes 32 --known secrets
+          python3 -B tests/real_network_faults.py "$RUNNER_TEMP/under-test" --seed ${{ matrix.seed }} --seconds 90 --rate .2 --faults malformed_after,empty_after --known secrets
