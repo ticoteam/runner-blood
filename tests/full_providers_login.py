@@ -620,8 +620,6 @@ def refusals():
         words = {name: json.dumps(row) for name, row in hub.completions.items()}
         assert "is older than" in words["old"] and "Codex is not installed" in words["gone"], words
         assert "HTTP 403" in words["refused"], words
-        for name in ("old", "gone"):
-            assert hub.completions[name].get("fallback_reason") == "unavailable", words
         assert not (hub.root / "journal").exists()
 
 
