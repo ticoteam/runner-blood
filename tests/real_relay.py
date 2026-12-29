@@ -4,8 +4,8 @@
 Usage: real_relay.py RUNNER FIXTURE [CASE...]. The clients are curl, Python's
 http.client and the `websockets` package. The server is Python's own HTTP server
 behind TLS, with the certificate `real_fixture.py prepare` made. The gateway cases
-only need a base address and a token, so the run-loop test uses them again on the
-relay each runner hands to a turn."""
+only need a base address and a token."""
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
@@ -574,6 +574,30 @@ def tools_take_every_method(b):
     model.shutdown()
 
 
+async def both_ways_full(address, opened):
+    """Neither side reads for a while, and both have much to say.
+
+    The client has to read while a message of its own is stuck. The library's
+    synchronous one cannot: with it both ends wait for ever, relay or not."""
+    from websockets.asyncio.client import connect
+    async with connect(address, **opened) as link:
+        await link.send("flood")
+        await link.send("slow")
+        sent = [os.urandom(200000) for _ in range(60)]
+
+        async def feed():
+            for one in sent:
+                await link.send(one)
+
+        feeder = asyncio.create_task(feed())
+        await asyncio.sleep(2)
+        for i in range(400):
+            assert await asyncio.wait_for(link.recv(), 30) == b"%06d" % i + BLOCK[:50000], i
+        for one in sent:
+            assert await asyncio.wait_for(link.recv(), 30) == one
+        await feeder
+
+
 def web_sockets(b):
     """A real client and a real server, with compression, large and split messages, pings and close codes."""
     from websockets.exceptions import ConnectionClosed, InvalidStatus
@@ -617,17 +641,7 @@ def web_sockets(b):
                 link.send(iter(["a", "b", "c" * 70000]))
                 assert link.recv(30) == "ab" + "c" * 70000
                 assert link.ping().wait(10), "no pong"
-                # Neither side reads for a while, and both have much to say.
-                link.send("flood")
-                link.send("slow")
-                sent = [os.urandom(200000) for _ in range(60)]
-                feeder = threading.Thread(target=lambda: [link.send(one) for one in sent], daemon=True)
-                feeder.start()
-                time.sleep(2)
-                for i in range(400):
-                    assert link.recv(30) == b"%06d" % i + BLOCK[:50000], i
-                assert [link.recv(30) for _ in sent] == sent
-                feeder.join(10)
+                asyncio.run(both_ways_full(address, dict(opened, compression=compression)))
                 link.send("close please")
                 try:
                     link.recv(10)
@@ -658,9 +672,9 @@ def slow_uploads_through_a_web_socket(b):
                 link.send("%d %s" % (count, made.hexdigest()))
                 continue
             made.update(message)
+            if count // 100000 != (count + len(message)) // 100000:
+                time.sleep(.01)
             count += len(message)
-            if count % 7 == 0:
-                time.sleep(.02)
 
     with serve(handler, "127.0.0.1", 0, ssl=b.tls, max_size=None, compression=None) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
