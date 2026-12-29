@@ -70,7 +70,8 @@ priv fn plain_folder(root: str, folder: str) -> bool needs { std.sys.Fs } {
 
 // Remove the sign-in and keep the sessions. A login its command replaced and
 // the hub does not have stays, because removing it would end the plan's
-// sign-in everywhere. The next turn on this home returns it.
+// sign-in everywhere. The next turn on this home uses it, and returns a Codex
+// one to the hub.
 priv fn plan_home_close(root: str, folder: str, runtime: str) needs { std.sys.Fs } {
     if !plain_folder(root, folder) { return }
     let held = std.sys.Fs.read_text("$root/$folder/.tico-login") ?? ""
@@ -162,7 +163,8 @@ test "a plan home is in use while a turn, a kept command or an ending one has it
     assert pool.homes.len() == 1 && !plan_home_used(pool, [], folder)
     let t = real_sample("codex")
     t.real.home = "/state/$folder"
-    assert plan_home_used(pool, [t], folder) && !plan_home_used(pool, [t], "subscriptions/p/demo/claude")
+    let turns: Vec<Turn> = [t]
+    assert plan_home_used(pool, turns, folder) && !plan_home_used(pool, turns, "subscriptions/p/demo/claude")
     pool.reaping.push(Reaping { child: std.ffi.MutPtr.null(), signalled: true, homes: ["", "/state/$folder"] })
     assert plan_home_used(pool, [], folder)
     pool.reaping.clear()
