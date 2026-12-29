@@ -26,6 +26,30 @@ priv fn confirm_inputs(db: runner.storage.Db, port: u64, mut t: Turn, now: u64, 
     t.need_ack = !db.pending_acks(id)?.is_empty()
 }
 
+// Codex names a new session only after the start was reported. The hub hands
+// the name to whichever computer continues this turn, so it is told the real
+// one, once, and before the completion that closes the turn to such notes.
+// Returns false while the hub still has to answer.
+priv fn name_thread(port: u64, mut t: Turn, now: u64, mut buf: std.bytes.Bytes) -> bool needs { Local } {
+    if t.naming.handle.is_none() {
+        let own = t.provider.session_id.clone()
+        if t.named || !t.real.active || ephemeral(t.attempt) || !t.admitted || !t.provider.confirmed || t.lease.lost ||
+            own.is_empty() || own == t.told_thread { return true }
+        // A fallback's session is not the bot's own.
+        if !t.tried.is_empty() || !field(t.attempt, "source_continuation").is_null() { return true }
+        if now < t.name_at { return false }
+        let id = t.id.clone()
+        t.naming.handle = Local.submit(port, "attempts/$id/thread", "{\"thread_id\":${std.json.encode(own)}}", "thread:$id")
+    }
+    let .Some(handle) = t.naming.handle else { t.name_at = now + 1000; return false }
+    let packed = Local.progress(handle, mut buf.slice_mut(0, 65536))
+    if packed == std.u64.MAX { return false }
+    abandon(mut t.naming)
+    if retryable(decode_reply(packed, buf)) { t.name_at = now + 1000; return false }
+    t.named = true
+    true
+}
+
 priv fn settle_turn(db: runner.storage.Db, port: u64, mut t: Turn, at: u64, mut buf: std.bytes.Bytes) -> bool
     needs { Local, runner.storage.SQLite, std.sys.Stdio } fails { runner.storage.Error } {
     let id = t.id.clone()

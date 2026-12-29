@@ -1,8 +1,8 @@
 # Real mode
 
-The runner has two sets of rules. A `.synthetic` file in the working folder keeps every command inside that folder's fixture, exactly as before, whatever `--config` or the environment say. Without the mark, `enroll`, `run`, `status`, `doctor`, `adopt`, `update`, `service`, `live`, `gh`, `git-credential` and `fixture-tools` are real. All other commands still need a fixture. One binary holds everything.
+The runner has two sets of rules. A `.synthetic` file in the working folder keeps every command inside that folder's fixture, exactly as before, whatever `--config` or the environment say. Without the mark, `enroll`, `run`, `status`, `doctor`, `adopt`, `update`, `service`, `live`, `gh`, `git-credential`, `worktree` and `fixture-tools` are real. All other commands still need a fixture. One binary holds everything.
 
-This is experimental. No live enrollment, hub, account or release has been used, and this repository publishes no binary. The evidence is `tests/full_transport_auth.py` for the registration, `tests/full_providers_login.py` for provider commands and sign-ins, `tests/full_e2e_real_mode.py` for a whole turn with hub tools, Git, `gh`, the model gateway and the browser, `tests/full_real_scheduler.py` for what must not wait or get lost, and the `tests/real_os_*.py` drivers for services, updates, cgroups, users and full disks on real machines, see [real hosts](real-host.md). Their hosted steps decide the outcome on each revision. The hubs in the three `full_` drivers after the first fail a run that asks for a route they do not know, except the event stream, which they leave out.
+This is experimental. [tests/real_hub.py](../tests/real_hub.py) runs it, and the Rust runner beside it, against Tico's own server on a new database with a stand-in provider, in [its own workflow](../.github/workflows/real-hub.yml). Everything else meets local stand-ins. No live enrollment, hub, account or release has been used, and this repository publishes no binary. The other evidence is `tests/full_transport_auth.py` for the registration, `tests/full_providers_login.py` for provider commands and sign-ins, `tests/full_e2e_real_mode.py` for a whole turn with hub tools, Git, `gh`, the model gateway and the browser, `tests/full_real_scheduler.py` for what must not wait or get lost, and the `tests/real_os_*.py` drivers for services, updates, cgroups, users and full disks on real machines, see [real hosts](real-host.md). Their hosted steps decide the outcome on each revision. The hubs in the three `full_` drivers after the first fail a run that asks for a route they do not know, except the event stream, which they leave out.
 
 | Command | Behavior |
 | --- | --- |
@@ -54,7 +54,6 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 * The hub URL must be an HTTPS origin. Plain HTTP is accepted only for loopback and private one-label hosts.
 * TLS is 1.2 or later with certificate and host checks always on. Roots come from `TICO_CA_BUNDLE`, then the system store, then `tico-ca-bundle.pem` beside the binary. A named bundle that cannot be read is an error, not a reason to fall back.
 * `TICO_RUNNER_PINNED` and `TICO_RUNNER_SELF_UPDATE=0` refuse `--apply`. A running supervised runner sees an applied update, finishes its work and exits so its manager starts the new binary. Until then, and without a manager, the running process keeps its own version and starts its helpers from the updated file.
-
 * `"clean_caches": false` keeps every cache. `"browser": false` turns the browser off, and `"browser_window": true` shows its window.
 
 ## Upgrades on the first run
@@ -75,7 +74,8 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 * A person's own chat with the Assistant is given back before it starts, because the runner cannot yet prepare its private folder. The hub ends it after a few tries.
 * A bot that is new to this computer does not get a clone of its repository.
 * `runners/desired` is never read, so a result leaves out every optional field: its failure kind, limit reset, session and timings.
-* There are no task worktrees. An existing folder is not pulled, a bot's changes to its own rules are not committed, and folders shared from another bot are not copied. `worktree add`, `attach` and `setup`, which `tico task worktree` calls, exist only in the fixture.
+* An existing folder is not pulled, a bot's changes to its own rules are not committed, and folders shared from another bot are not copied.
+* `worktree add`, `attach` and `setup`, which `tico task worktree` calls, do not check for free disk space, refresh a mirror through the credential socket, or take over the worktrees of a retired computer. The Rust runner does.
 * No profile, screen or maintenance command works outside the fixture.
 * Memory and processor load do not hold back a new turn.
 * The runner reports version 0.5.4, whatever it was built from.
@@ -90,4 +90,6 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 * On a full disk the store fails and the runner ends. Its supervisor starts it again, and turns continue once there is room. The Rust runner stays up.
 * An update is checked before it is installed, not after. A new version that starts and then fails needs `update --rollback`.
 * macOS removes no caches, because it cannot say whether one is in use. It also hides the environment of its own programs, so a sweep can miss those.
+* The heartbeat does not say whether a bot's repository is present, at which commit, or published. The hub then lets a person move a bot whose history exists only on this computer. The Rust runner reports it and the hub refuses the move.
+* A state folder last used by the Rust runner opens, and so does the reverse, but a conversation starts a new provider session after the switch.
 * `doctor` reports a bot as not ready until login facts exist for its account. It does not use the checkup of the running runner.

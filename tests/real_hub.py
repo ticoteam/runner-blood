@@ -1,0 +1,605 @@
+#!/usr/bin/env python3
+"""One runner binary against the real Tico hub.
+
+    TICO_SOURCE=... TICO_PYTHON=... tests/real_hub.py RUNNER [--other RUNNER] [CASE...]
+
+The hub is Tico's own server on a new database, for a made-up company, Acme. Nothing of
+the hub is imitated here, so a wrong idea about the wire shows up as the hub's refusal
+and not as a test that agrees with the runner. The provider is `fake-codex-hub`, whose
+turns do what their prompt says. Every outcome is read from the hub: its API or its
+database, never the runner's own word. `--other` adds the case where RUNNER dies in a
+turn and the other binary takes over its state folder."""
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from urllib.parse import quote
+
+sys.dont_write_bytecode = True
+from real_hub_server import Hub, eventually  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+SOURCE = Path(os.environ["TICO_SOURCE"]).resolve()
+PYTHON = Path(os.environ["TICO_PYTHON"]).absolute()  # a venv's python is a link that must not be resolved
+COUNTED = (600, 50, 400)  # one turn of the stand-in as the hub counts it: its 1000 input tokens less the cached ones
+OPEN = ("queued", "leased", "running", "pending", "held")  # the hub's words for work that is not over
+GOOD = ("completed", "done", "succeeded")
+CASES = []
+
+
+def case(function):
+    CASES.append(function)
+    return function
+
+
+def git(*words, cwd):
+    subprocess.run(["git", "-c", "user.name=Ana", "-c", "user.email=ana@acme.example", *words], cwd=cwd, check=True,
+                   capture_output=True, env={"PATH": "/usr/bin:/bin", "HOME": str(cwd), "GIT_CONFIG_NOSYSTEM": "1"})
+
+
+class Computer:
+    """One enrolled computer: its home, its projects folder and the runner process on it."""
+
+    def __init__(self, hub, root, runner, label):
+        self.hub, self.root, self.runner, self.label = hub, Path(root), Path(runner), label
+        self.home, self.projects, self.bin = self.root / "home", self.root / "projects", self.root / "bin"
+        for folder in (self.home, self.projects, self.bin):
+            folder.mkdir(parents=True)
+        shutil.copy(HERE / "fake-codex-hub", self.bin / "codex")
+        (self.bin / "tico-runner").symlink_to(self.runner)
+        self.config = self.home / ".config/tico/runner.json"
+        self.log, self.process, self.id = self.root / "runner.log", None, ""
+        self.env = {
+            "HOME": str(self.home), "PATH": f"{self.bin}:{PYTHON.parent}:/usr/bin:/bin", "USER": "acme", "LOGNAME": "acme",
+            "LANG": "C.UTF-8", "TICO_ROOT": str(SOURCE), "TICO_RUNNER_PYTHON": str(PYTHON), "TICO_RUNNER_SELF_UPDATE": "0",
+            "OPENAI_API_KEY": "fixture-openai-key",
+        }
+
+    def use(self, runner):
+        """The same computer and state folder, with another program as its runner."""
+        assert self.process is None
+        self.runner = Path(runner)
+        (self.bin / "tico-runner").unlink()
+        (self.bin / "tico-runner").symlink_to(self.runner)
+
+    def command(self, *words, config=None):
+        return subprocess.run([self.runner, "--config", config or self.config, *words], env=self.env, cwd=self.home,
+                              capture_output=True, text=True, timeout=60)
+
+    def enrol_with(self, code, label=None, config=None):
+        path = self.root / "code.json"
+        path.write_text(json.dumps(dict(code=code)))
+        return self.command("enroll", "--url", self.hub.url, "--code-file", str(path), "--label", label or self.label,
+                            "--projects", str(self.projects), config=config)
+
+    def enrol(self):
+        done = self.enrol_with(self.hub.call("POST", "enrollments", dict(operator="ana"))["code"])
+        assert done.returncode == 0, done.stdout + done.stderr
+        self.id = self.settings()["runner_id"]
+        return self
+
+    def settings(self):
+        return json.loads(self.config.read_text())
+
+    def start(self):
+        assert self.process is None
+        # Blood takes no work until its registration says so. Rust ignores the names it does not know.
+        kept = self.settings()
+        kept.update(claim_work=True, browser=False, clean_caches=False)
+        self.config.write_text(json.dumps(kept))
+        with self.log.open("ab") as log:
+            self.process = subprocess.Popen([self.runner, "--config", self.config, "run"], env=self.env, cwd=self.home,
+                                            stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        return self
+
+    def stop(self):
+        """An ordinary stop, as a service manager asks for it."""
+        self.process.send_signal(signal.SIGTERM)
+        code = self.process.wait(60)
+        self.process = None
+        return code
+
+    def kill(self):
+        self.process.kill()
+        self.process.wait(30)
+        self.process = None
+
+    def journal(self, what=None, name=None):
+        path = self.root / "journal"
+        lines = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        return [row for row in lines if (what is None or row["what"] == what) and (name is None or row.get("name") == name)]
+
+    def release(self, word):
+        (self.root / f"release-{word}").touch()
+
+    def bot(self, slug, origin=None):
+        """A new agent of Acme on this computer, with the checkout its operator would have made.
+        With `origin`, its history is also in that bare repository, so another computer could fetch it."""
+        folder = self.projects / f"bot-{slug}"
+        folder.mkdir()
+        (folder / "AGENTS.md").write_text(f"# {slug}\n\nYou help Acme.\n")
+        git("init", "-q", "-b", "main", ".", cwd=folder)
+        git("add", "-A", cwd=folder)
+        git("commit", "-q", "-m", "Start", cwd=folder)
+        if origin:
+            git("init", "-q", "--bare", "-b", "main", str(origin), cwd=folder)
+            git("remote", "add", "origin", str(origin), cwd=folder)
+            git("push", "-q", "-u", "origin", "main", cwd=folder)
+        self.hub.call("POST", "bots", dict(slug=slug, display_name=slug.title(), status="active", harness="codex",
+                                           runner_id=self.id))
+        return Bot(self.hub, slug, self)
+
+
+class Bot:
+    def __init__(self, hub, slug, computer):
+        self.hub, self.slug, self.computer = hub, slug, computer
+
+    def say(self, text):
+        return self.hub.call("POST", "chat/" + self.slug, dict(text=text))["message"]
+
+    def do(self, name, **steps):
+        """Ask for a turn that does these steps. The answer is the message as the hub stored it."""
+        return self.say(" ".join([f"acme-do {name}", *(f"{key}={quote(str(value), safe='')}" for key, value in steps.items())]))
+
+
+def attempts(hub, message):
+    """Every run of one message, oldest first. The job row names its message, whatever took it."""
+    return hub.rows("SELECT a.* FROM attempts a JOIN jobs j ON j.id=a.job_id WHERE j.message_id=? ORDER BY a.generation, "
+                    "a.started_at, a.id", message["id"])
+
+
+def events(hub, attempt):
+    return hub.rows("SELECT seq, kind, payload FROM attempt_events WHERE attempt_id=? ORDER BY seq", attempt["id"])
+
+
+def in_order(hub, attempt):
+    """The hub holds this run's events from one to the last, with none missing and none twice."""
+    found = [row["seq"] for row in events(hub, attempt)]
+    assert found == list(range(1, len(found) + 1)), (attempt["id"], found)
+    assert attempt["last_seq"] in (None, len(found)), (attempt["last_seq"], len(found))
+    return found
+
+
+def answered(hub, message, seconds=60):
+    """Wait until the message's job is over, and return its runs."""
+    def over():
+        jobs = hub.rows("SELECT * FROM jobs WHERE message_id=?", message["id"])
+        runs = attempts(hub, message)
+        done = jobs and jobs[0]["state"] not in OPEN and runs and all(run["state"] not in OPEN for run in runs)
+        return runs if done else None
+    return eventually(over, seconds, lambda: "not answered: " + json.dumps(dict(
+        jobs=hub.rows("SELECT * FROM jobs WHERE message_id=?", message["id"]), runs=attempts(hub, message)), default=str))
+
+
+def replies(hub, message, name):
+    """Final answers for `name` in the conversation, as a person reads them."""
+    page = hub.call("GET", f"conversations/{message['conversation_id']}/messages")["messages"]
+    return [row["body"] for row in page if f"done {name}" in (row.get("body") or "") and "acme-do" not in row["body"]]
+
+
+def one_answer(hub, message, name, text=None, seconds=60):
+    """The usual good outcome: one run, one answer, whole events and the right count."""
+    runs = answered(hub, message, seconds)
+    assert len(runs) == 1, runs
+    run = runs[0]
+    assert run["state"] in GOOD, run
+    in_order(hub, run)
+    said = replies(hub, message, name)
+    assert said == [text or f"done {name}"], (said, run["final_text"])
+    used = (run["input_tokens"], run["output_tokens"], run["cached_tokens"])
+    assert used == COUNTED, used
+    return run
+
+
+@case
+def enrol_and_enrol_again(company):
+    hub = company.hub
+    computer = company.computer("enrol")
+    code = hub.call("POST", "enrollments", dict(operator="ana"))["code"]
+    done = computer.enrol_with(code)
+    assert done.returncode == 0, done.stdout + done.stderr
+    first = computer.settings()
+    assert computer.config.stat().st_mode & 0o777 == 0o600
+    # A registration in use is never written over.
+    assert computer.enrol_with(code).returncode != 0 and computer.settings() == first
+    # The answer to the first request was lost: the same code and label give the same computer.
+    again = computer.enrol_with(code, config=computer.home / "again.json")
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert json.loads((computer.home / "again.json").read_text())["runner_id"] == first["runner_id"]
+    # A code is for one computer. Another label is another computer.
+    other = computer.enrol_with(code, "Another computer", computer.home / "other.json")
+    assert other.returncode != 0 and not (computer.home / "other.json").exists(), other.stdout + other.stderr
+    # The latest answer holds the token the hub accepts.
+    (computer.home / "again.json").replace(computer.config)
+    computer.id = first["runner_id"]
+    computer.start()
+    seen = eventually(lambda: hub.rows("SELECT * FROM runner_states WHERE runner_id=? AND last_seen_at IS NOT NULL", computer.id),
+                      30, "the hub never heard from the runner")[0]
+    print("  reported", json.dumps({key: str(seen[key])[:300] for key in ("version", "capacity", "capabilities") if key in seen}))
+    assert computer.stop() == 0
+    # The person removes the registration and enrols the computer afresh.
+    computer.config.unlink()
+    computer.enrol()
+    assert computer.id != first["runner_id"]
+    computer.start()
+    eventually(lambda: hub.rows("SELECT * FROM runner_states WHERE runner_id=? AND last_seen_at IS NOT NULL", computer.id),
+               30, "the hub never heard from the runner after it enrolled again")
+    bot = computer.bot("again")
+    one_answer(hub, bot.do("again"), "again")
+
+
+@case
+def chat_turn(company):
+    hub, computer = company.hub, company.computer("chat").enrol().start()
+    bot = computer.bot("chat")
+    message = bot.do("hello", stream=30, env="HUB_BOT")
+    runs = answered(hub, message)
+    who = computer.journal("done", "hello")[0]["reply"]
+    run = one_answer(hub, message, "hello", who)
+    kinds = [row["kind"] for row in events(hub, run)]
+    print("  events", {kind: kinds.count(kind) for kind in sorted(set(kinds))}, "outcome", runs[0]["outcome"], who)
+    started = computer.journal("start", "hello")
+    assert len(started) == 1 and started[0]["servers"] == [], started
+    assert started[0]["cwd"] == str(computer.projects / "bot-chat"), started[0]["cwd"]
+    assert run["thread_id"] == started[0]["thread"], (run["thread_id"], started[0]["thread"])
+    # What the person watched arrive is the text that was written, once and in order.
+    streamed = "".join(json.loads(row["payload"]).get("text", "") for row in events(hub, run) if row["kind"] == "delta")
+    if streamed:
+        whole = "".join(f"piece {number}. " for number in range(30)) + who
+        assert whole.startswith(streamed) or streamed == whole, streamed[-400:]
+
+
+@case
+def failed_turn(company):
+    """A provider that fails is a failed run with its reason, not silence and not a second try that hides it."""
+    hub, computer = company.hub, company.computer("fail").enrol().start()
+    bot = computer.bot("fail")
+    message = bot.do("fails", fail="the synthetic provider refused this")
+    runs = answered(hub, message, 120)
+    for run in runs:
+        in_order(hub, run)
+    print("  runs", [(run["state"], run["outcome"], (run["final_text"] or "")[:120]) for run in runs])
+    assert runs[-1]["state"] == "failed" and not replies(hub, message, "fails"), runs
+    told = json.dumps([[run, events(hub, run)] for run in runs], default=str)
+    assert "synthetic provider refused" in told, told
+    one_answer(hub, bot.do("better"), "better")
+
+
+@case
+def follow_up_and_resume(company):
+    hub, computer = company.hub, company.computer("resume").enrol().start()
+    bot = computer.bot("resume")
+    first = one_answer(hub, bot.do("one"), "one")
+    second = one_answer(hub, bot.do("two"), "two")
+    assert first["thread_id"] == second["thread_id"], (first["thread_id"], second["thread_id"])
+    assert computer.stop() == 0
+    # The bot is asked something while its computer is off, and answers when it is back.
+    message = bot.do("three")
+    time.sleep(2)
+    assert not attempts(hub, message)
+    computer.start()
+    third = one_answer(hub, message, "three")
+    assert third["thread_id"] == first["thread_id"], (first["thread_id"], third["thread_id"])
+    assert computer.journal("start", "three")[0]["resumed"] is True
+
+
+@case
+def tools_from_inside_a_turn(company):
+    """Tico's own tools, called by the provider's shell, change the real hub as this bot and no one else.
+
+    This hub lists no MCP tools for an agent it runs (its claim says `hub_mcp: false`) and gives it
+    the same tools as the `tico` command, so the right number of MCP servers here is none."""
+    hub, computer = company.hub, company.computer("tools").enrol().start()
+    bot = computer.bot("tools")
+    task = hub.call("POST", "tasks", dict(title="Count the anvils", owner="human:ana"))["task"]["id"]
+    message = bot.do("tools", sh=f'tico task comment {task} "Forty two anvils"')
+    one_answer(hub, message, "tools", "done tools sh=0")
+    assert computer.journal("start", "tools")[0]["servers"] == []
+    comments = hub.rows("SELECT sender_id, body FROM messages WHERE body='Forty two anvils'")
+    assert len(comments) == 1 and comments[0]["sender_id"].startswith("bot:"), comments
+    message = bot.do("shell", sh=f"tico task show {task}")
+    one_answer(hub, message, "shell", "done shell sh=0")
+    assert "Count the anvils" in computer.journal("sh", "shell")[0]["out"]
+
+
+@case
+def task_turn_with_a_worktree(company):
+    hub, computer = company.hub, company.computer("task").enrol().start()
+    computer.bot("task")
+    # `tico task worktree` prefers a runner built inside the checkout. With none there it runs this turn's own.
+    assert not (SOURCE / "runner-rs/target").exists()
+    origin = computer.root / "origin"
+    origin.mkdir()
+    (origin / "README.md").write_text("Anvils\n")
+    git("init", "-q", "-b", "main", ".", cwd=origin)
+    git("add", "-A", cwd=origin)
+    git("commit", "-q", "-m", "Start", cwd=origin)
+    steps = quote(f'tico task worktree add file://{origin} --task "$HUB_TASK_ID"', safe="")
+    task = hub.call("POST", "tasks", dict(title="Paint the anvil", owner="bot:task", message=f"acme-do paint sh={steps}"))["task"]
+    run = eventually(lambda: hub.rows("SELECT * FROM attempts WHERE task_id=? AND finished_at IS NOT NULL", task["id"]), 90,
+                     lambda: "the task never ran " + json.dumps(hub.rows("SELECT * FROM attempts WHERE task_id=?", task["id"]),
+                                                                default=str))[0]
+    in_order(hub, run)
+    made = computer.journal("sh", "paint")
+    assert made and made[0]["code"] == 0, made
+    answer = json.loads(made[0]["out"].strip().splitlines()[-1]) if made[0]["out"].strip().endswith("}") else {}
+    links = [link for link in hub.call("GET", f"tasks/{task['id']}/links").get("links", []) if link.get("kind") == "worktree"]
+    print("  worktree", json.dumps(answer)[:600], json.dumps(links)[:600])
+    assert len(links) == 1, links
+    assert run["state"] in GOOD, run
+    kept = [path for path in computer.root.rglob("README.md") if path.parent != origin and (path.parent / ".git").exists()]
+    assert len(kept) == 1, kept
+    branch = subprocess.run(["git", "branch", "--show-current"], cwd=kept[0].parent, capture_output=True, text=True).stdout.strip()
+    assert branch and branch != "main", branch
+
+
+@case
+def cancel_mid_turn(company):
+    hub, computer = company.hub, company.computer("cancel").enrol().start()
+    bot = computer.bot("cancel")
+    message = bot.do("long", stream=5, hold="never")
+    eventually(lambda: computer.journal("hold", "long"), 60, "the turn never started")
+    run = attempts(hub, message)[0]
+    began = time.monotonic()
+    hub.call("POST", "bots/cancel/stop", dict(run_id=run["id"]))
+    runs = answered(hub, message, 60)
+    print("  stopped after %.1f s" % (time.monotonic() - began), [(row["state"], row["outcome"], row["result"]) for row in runs])
+    assert len(runs) == 1 and runs[0]["state"] not in GOOD, runs
+    in_order(hub, runs[0])
+    assert computer.journal("interrupt") and computer.journal("stopped", "long"), computer.journal()[-5:]
+    assert not replies(hub, message, "long")
+    one_answer(hub, bot.do("after"), "after")
+
+
+@case
+def hub_killed_mid_turn(company):
+    hub, computer = company.hub, company.computer("outage").enrol().start()
+    bot = computer.bot("outage")
+    message = bot.do("outage", stream=20, hold="outage")
+    eventually(lambda: computer.journal("hold", "outage"), 60, "the turn never started")
+    # The hub dies with whatever it had, and the turn goes on and ends without it.
+    hub.kill()
+    computer.release("outage")
+    eventually(lambda: computer.journal("done", "outage"), 60, "the turn did not end while the hub was away")
+    time.sleep(8)
+    assert computer.process.poll() is None, "the runner ended because its hub did"
+    hub.start()
+    one_answer(hub, message, "outage", seconds=120)
+    assert len(computer.journal("start", "outage")) == 1
+    one_answer(hub, bot.do("later"), "later")
+
+
+@case
+def hub_killed_and_back_before_the_turn_ends(company):
+    hub, computer = company.hub, company.computer("blink").enrol().start()
+    bot = computer.bot("blink")
+    message = bot.do("blink", stream=20, hold="blink")
+    eventually(lambda: computer.journal("hold", "blink"), 60, "the turn never started")
+    hub.kill()
+    time.sleep(3)
+    hub.start()
+    time.sleep(5)
+    computer.release("blink")
+    one_answer(hub, message, "blink", seconds=120)
+    assert len(computer.journal("start", "blink")) == 1
+
+
+@case
+def runner_killed_mid_turn(company):
+    hub, computer = company.hub, company.computer("crash").enrol().start()
+    bot = computer.bot("crash")
+    before = one_answer(hub, bot.do("before"), "before")
+    message = bot.do("crash", stream=10, hold="crash")
+    eventually(lambda: computer.journal("hold", "crash"), 60, "the turn never started")
+    computer.kill()
+    time.sleep(1)
+    began = time.monotonic()
+    computer.start()
+    computer.release("crash")
+    # A lease is 90 seconds. A run that was cut off is over when that ends at the latest, and the person has an answer.
+    runs = answered(hub, message, 300)
+    print("  settled after %.1f s" % (time.monotonic() - began), [(run["state"], run["outcome"], run["result"]) for run in runs],
+          "turns", len(computer.journal("start", "crash")))
+    for run in runs:
+        in_order(hub, run)
+    good = [run for run in runs if run["state"] in GOOD]
+    said = replies(hub, message, "crash")
+    assert len(good) <= 1 and len(said) == len(good), (runs, said)
+    assert not hub.rows("SELECT id FROM attempts WHERE bot_id=? AND state IN ('leased','running')", runs[0]["bot_id"])
+    after = one_answer(hub, bot.do("after"), "after", seconds=120)
+    print("  thread kept", after["thread_id"] == before["thread_id"])
+    company.facts["crash"] = (len(runs), len(good))
+
+
+@case
+def revoked_runner(company):
+    hub, computer = company.hub, company.computer("revoked").enrol().start()
+    bot = computer.bot("revoked")
+    one_answer(hub, bot.do("allowed"), "allowed")
+    message = bot.do("late", hold="late")
+    eventually(lambda: computer.journal("hold", "late"), 60, "the turn never started")
+    hub.call("POST", f"computers/{computer.id}/revoke", dict(confirm_assigned=True))
+    computer.release("late")
+    time.sleep(5)
+    heard = hub.rows("SELECT last_seen_at FROM runner_states WHERE runner_id=?", computer.id)
+    second = bot.do("refused")
+    time.sleep(12)
+    print("  the runner", "is still running" if computer.process.poll() is None else f"ended with {computer.process.returncode}")
+    print("  runs", [(run["state"], run["outcome"]) for run in attempts(hub, message)])
+    assert not replies(hub, message, "late") and not attempts(hub, second) and not computer.journal("start", "refused")
+    assert hub.rows("SELECT last_seen_at FROM runner_states WHERE runner_id=?", computer.id) == heard
+    said = computer.log.read_text(errors="replace")
+    assert computer.settings()["token"] not in said, "the runner printed its token"
+    # A refused runner must not hammer the hub with a token that will never work again.
+    calls = hub.log.read_text(errors="replace").count(" 401")
+    time.sleep(10)
+    print("  refused requests in ten seconds", hub.log.read_text(errors="replace").count(" 401") - calls)
+
+
+@case
+def two_runners_for_one_bot(company):
+    """The bot moves between two running computers. Every message is taken once."""
+    hub = company.hub
+    left, right = company.computer("left").enrol().start(), company.computer("right").enrol()
+    # The hub refuses to move a bot whose computer says that its history is nowhere else.
+    bot = left.bot("moves", origin=company.root / "moves.git")
+    shutil.copytree(left.projects / "bot-moves", right.projects / "bot-moves")
+    right.start()
+    known = one_answer(hub, bot.do("first"), "first")["bot_id"]
+    for number in range(4):
+        name = f"move{number}"
+        message = bot.do(name, stream=5)
+        target = right if number % 2 == 0 else left
+        generation = hub.rows("SELECT generation FROM assignments WHERE bot=?", known)[0]["generation"]
+        hub.call("POST", "bots/moves/assignment", dict(runner_id=target.id, expected_generation=generation))
+        runs = answered(hub, message, 200)
+        good = [run for run in runs if run["state"] in GOOD]
+        for run in runs:
+            in_order(hub, run)
+        print("  ", name, [(run["state"], run["outcome"], "left" if run["runner_id"] == left.id else "right") for run in runs])
+        assert len(good) == 1 and len(replies(hub, message, name)) == 1, runs
+    assert {run["runner_id"] for run in hub.rows("SELECT runner_id FROM attempts WHERE bot_id=?", known)} == {
+        left.id, right.id}
+
+
+@case
+def one_registration_in_two_places(company):
+    """A restored disk image: the same registration runs twice. The hub gives each message to one of them."""
+    hub = company.hub
+    first = company.computer("twin").enrol()
+    bot = first.bot("twin")
+    second = company.computer("twin-copy")
+    second.config.parent.mkdir(parents=True)
+    second.config.write_text(json.dumps({**first.settings(), "projects_dir": str(second.projects)}))
+    second.config.chmod(0o600)
+    second.id = first.id
+    shutil.copytree(first.projects / "bot-twin", second.projects / "bot-twin")
+    first.start(), second.start()
+    for number in range(6):
+        message = bot.do(f"twin{number}")
+        runs = answered(hub, message, 200)
+        assert len([run for run in runs if run["state"] in GOOD]) == 1, runs
+        assert len(replies(hub, message, f"twin{number}")) == 1
+        assert len(first.journal("start", f"twin{number}")) + len(second.journal("start", f"twin{number}")) == len(runs), runs
+    print("  turns here and there", len(first.journal("start")), len(second.journal("start")))
+
+
+@case
+def second_process_on_one_folder(company):
+    """A state folder has one owner. A second runner on it says so and leaves the first alone."""
+    hub, computer = company.hub, company.computer("lock").enrol().start()
+    bot = computer.bot("lock")
+    one_answer(hub, bot.do("locked"), "locked")
+    done = subprocess.run([computer.runner, "--config", computer.config, "run"], env=computer.env, cwd=computer.home,
+                          capture_output=True, text=True, timeout=40)
+    assert done.returncode != 0, done.stdout + done.stderr
+    one_answer(hub, bot.do("still"), "still")
+
+
+def handed_over_after_a_kill(company):
+    """The first binary dies in a turn, and the other one finds what it left."""
+    hub, computer = company.hub, company.computer("hand-crash").enrol().start()
+    bot = computer.bot("heir")
+    one_answer(hub, bot.do("before"), "before")
+    message = bot.do("cut", stream=10, hold="cut")
+    eventually(lambda: computer.journal("hold", "cut"), 60, "the turn never started")
+    computer.kill()
+    computer.use(company.other)
+    computer.start()
+    computer.release("cut")
+    runs = answered(hub, message, 300)
+    for run in runs:
+        in_order(hub, run)
+    good = [run for run in runs if run["state"] in GOOD]
+    print("  runs", [(run["state"], run["outcome"], run["result"]) for run in runs])
+    assert len(good) <= 1 and len(replies(hub, message, "cut")) == len(good), runs
+    one_answer(hub, bot.do("after"), "after", seconds=120)
+
+
+class Company:
+    def __init__(self, root, runner, other):
+        self.root, self.runner, self.other = Path(root), runner, other
+        self.hub, self.computers, self.facts = Hub(self.root / "hub", SOURCE, PYTHON), [], {}
+        self.hub.start()
+        providers = self.hub.call("GET", "providers")
+        self.hub.call("PUT", "providers", dict(enabled=["openai"], runtime="", model="",
+                                               expected_revision=providers.get("revision", 0)))
+
+    def computer(self, label):
+        made = Computer(self.hub, self.root / label, self.runner, label)
+        self.computers.append(made)
+        return made
+
+    def explain(self, mark):
+        """What happened, for whoever reads the failure. All of it is synthetic."""
+        for computer in self.computers:
+            print(f"--- {computer.label}: provider journal")
+            for row in computer.journal()[-12:]:
+                print("   ", json.dumps(row)[:1500])
+            print(f"--- {computer.label}: runner log")
+            print("\n".join(line[:600] for line in (computer.log.read_text(errors="replace") if computer.log.exists() else "")
+                            .splitlines()[-40:]))
+        print("--- hub: runs")
+        for row in self.hub.rows("SELECT * FROM attempts ORDER BY rowid DESC LIMIT 4"):
+            print("   ", json.dumps({key: value for key, value in row.items() if value not in (None, "", 0)}, default=str)[:1500])
+        print("--- hub: log since the case began")
+        lines = self.hub.log.read_text(errors="replace")[mark:].splitlines()
+        told = [line for line in lines if " 200" not in line and " 204" not in line]
+        print("\n".join(line[:400] for line in told[-50:]))
+
+    def close_computers(self):
+        for computer in self.computers:
+            if computer.process is not None:
+                try:
+                    computer.stop()
+                except subprocess.TimeoutExpired:
+                    computer.kill()
+        self.computers = []
+
+
+def main():
+    words, other = sys.argv[1:], None
+    if "--other" in words:
+        at = words.index("--other")
+        other = Path(words[at + 1]).resolve()
+        del words[at:at + 2]
+    runner, wanted = Path(words[0]).resolve(), words[1:]
+    cases = [*CASES, handed_over_after_a_kill] if other else CASES
+    failed = []
+    with tempfile.TemporaryDirectory(prefix="acme-", dir=os.environ.get("RUNNER_TEMP")) as root:
+        company = Company(root, runner, other)
+        try:
+            for function in cases:
+                if wanted and function.__name__ not in wanted:
+                    continue
+                began, mark = time.monotonic(), company.hub.log.stat().st_size
+                print("::group::" + function.__name__, flush=True)
+                try:
+                    function(company)
+                    print("ok %.1f s" % (time.monotonic() - began))
+                except Exception:
+                    failed.append(function.__name__)
+                    traceback.print_exc(file=sys.stdout)
+                    if company.hub.process is None:
+                        company.hub.start()
+                    company.explain(mark)
+                finally:
+                    company.close_computers()
+                    print("::endgroup::", flush=True)
+                    print(("FAILED " if failed and failed[-1] == function.__name__ else "ok     ") + function.__name__, flush=True)
+        finally:
+            company.hub.stop()
+    if failed:
+        print("::error::failed: " + ", ".join(failed))
+        sys.exit(1)
+    print("PASS")
+
+
+if __name__ == "__main__":
+    main()
