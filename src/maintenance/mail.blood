@@ -1,0 +1,54 @@
+namespace runner
+
+// The active retirement pass never opens a data file. Its one permitted
+// root is a synthetic directory, independent of projects_dir and HOME.
+priv fn mail_dir(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    stat.kind is .Dir
+}
+
+priv fn retire_entry(path: str, keep: Set<str>) -> u64 needs { std.sys.Fs } {
+    if keep.contains(path) { return 0 }
+    let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return 0 }
+    if !(stat.kind is .Symlink) && (!(stat.kind is .File) || stat.nlink != 1) { return 0 }
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return 0 }
+    1
+}
+
+priv fn retire_mail(config: std.json.Value) -> u64 needs { std.sys.Fs } {
+    let root = "retired-mail-fixture"
+    if !mail_dir(root) { return 0 }
+    let keep: Set<str> = Set.new()
+    for item in rows(field(field(config, "synthetic"), "operator_files")) {
+        if item is .Str(name) { let _ = keep.insert("$root/$name") }
+    }
+    let removed: u64 = 0
+    let targets: Vec<str> = []
+    let folders = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return 0 }
+    for dir in folders {
+        if dir.kind is .Dir && dir.name.starts_with("state-") && session_slug(dir.name) {
+            targets.push("$root/${dir.name}")
+        }
+    }
+    if mail_dir("$root/projects") {
+        let private_dir = "$root/projects/secrets"
+        if mail_dir(private_dir) { targets.push(private_dir.clone()) }
+        if mail_dir("$root/projects/runtime") {
+            let mail = "$root/projects/runtime/mail"
+            if mail_dir(mail) {
+                for name in ["mail.db", "mail.db-wal", "mail.db-shm", "mail.db-journal", "audit.jsonl"] {
+                    removed += retire_entry("$mail/$name", keep)
+                }
+                if !keep.contains(mail) && (try std.sys.Fs.remove(mail)) is .Ok(_) { removed += 1 }
+            } else { removed += retire_entry(mail, keep) }
+        }
+    }
+    for dir in targets {
+        if !mail_dir(dir) { continue }
+        for name in ["google-sa.json", "google-sa.json.new", "google-oauth.json", "google-oauth.json.new",
+                     ".mail-key-carried", ".google-oauth-carried"] {
+            removed += retire_entry("$dir/$name", keep)
+        }
+    }
+    removed
+}

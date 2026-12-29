@@ -1,0 +1,797 @@
+// Contract adapted from Tico runner-rs/src/login.rs at c4cf6bd113.
+namespace runner
+
+// Sign-ins a person started from the hub. A Connect signs in a folder of its
+// own and hands the login to the hub once. A computer sign-in uses the
+// operator's own command and home. A switch signs in on the side first, so
+// the old account keeps working until the new one is known to work.
+priv struct RealSignIn {
+    id: str
+    kind: str
+    runtime: str
+    state: str = "starting"
+    message: str = ""
+    url: str = ""
+    code: str = ""
+    // The connected login until the hub has answered for it.
+    value: str = ""
+    folder: str = ""
+    sent: str = ""
+    run: RealRun = RealRun {}
+    // The step under way: login, talk, logout, status, commit or placed.
+    // Empty when there is nothing left to do here.
+    phase: str = ""
+    // A whole Claude login and not only a long-lived token.
+    full: bool = false
+    program: str = ""
+    // What the computer's own commands run with, and what this one does.
+    own: Map<str, str> = []
+    vars: Map<str, str> = []
+    // The private home this sign-in writes to. Empty for the computer's own.
+    side: str = ""
+    // Where the computer's own login files are.
+    home: str = ""
+    // Antigravity's newer command is tried first.
+    unified: bool = false
+    // True once a pasted code was typed. The code itself is not kept.
+    typed: bool = false
+    taken: bool = false
+    confirmed: bool = false
+    read: u64 = 0
+    began: u64 = 0
+    printed_at: u64 = 0
+    token_at: u64 = 0
+    until: u64 = 0
+    talk: AgyTalk = AgyTalk {}
+}
+
+priv struct RealSignIns {
+    next: u64 = 0
+    retry: u64 = 0
+    poll: Flight = Flight {}
+    post: Flight = Flight {}
+    posting: str = ""
+    body: str = ""
+    // What the body says apart from the line that confirms a code.
+    report: str = ""
+    taking: bool = false
+    saving: bool = false
+    sessions: Vec<RealSignIn> = []
+    ended: Vec<str> = []
+}
+
+priv const SIGNIN_LIFE: u64 = 900000
+// Google's page ends sooner, and the session check is part of it.
+priv const SIGNIN_GOOGLE: u64 = 300000
+
+priv fn signin_over(s: RealSignIn) -> bool {
+    s.state != "starting" && s.state != "waiting" && s.state != "finishing"
+}
+
+priv fn signin_body(s: RealSignIn) -> str {
+    let row = std.json.object()
+    row.push("state", .Str(s.state.clone()))
+    row.push("message", .Str(s.message.clone()))
+    row.push("url", .Str(s.url.clone()))
+    row.push("code", .Str(s.code.clone()))
+    row.push("lines", json("[]"))
+    row.finish().encode()
+}
+
+priv fn signin_problem(kind: str, runtime: str, profile: str, mac: bool) -> str {
+    let changes = kind == "sign_in" || kind == "switch" || kind == "connect"
+    if !profile.is_empty() && changes {
+        return "Each computer has one login per AI tool; sign in the computer's login, or add another runner for a different account"
+    }
+    if runtime != "codex" && runtime != "claude-code" && runtime != "antigravity" {
+        return "Browser sign-in is not available for $runtime"
+    }
+    if !changes && kind != "sign_out" && kind != "remove" {
+        let words = kind.replace("_", " ")
+        return "Update this computer's runner to $words"
+    }
+    if !profile.is_empty() || kind == "remove" { return "Subscription $profile is not on this computer" }
+    if kind == "switch" && runtime == "antigravity" {
+        return "Switching accounts is not available for antigravity; sign out, then sign in"
+    }
+    // A Mac keeps that login in its keychain. There are no files to replace.
+    if kind == "switch" && runtime == "claude-code" && mac {
+        return "Switching accounts isn't available for $runtime on this computer: sign out, then sign in"
+    }
+    ""
+}
+
+priv fn settings_copy(vars: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = []
+    for name in vars.keys_view() { out.insert(name.clone(), vars.lookup(name) ?? "") }
+    out
+}
+
+// The words after the program's name for each kind of sign-in.
+priv fn signin_arguments(s: RealSignIn) -> Vec<str> {
+    if s.runtime == "codex" { return ["login", "--device-auth"] }
+    if s.runtime == "claude-code" {
+        if s.kind == "connect" && !s.full { return ["setup-token"] }
+        return ["auth", "login", "--claudeai"]
+    }
+    if s.unified { return ["login", "--no-browser"] }
+    if s.side.is_empty() { return ["acp", "--login", "--app-data-dir", "antigravity-cli"] }
+    ["acp", "--login", "--gemini-dir", s.side.clone(), "--app-data-dir", "antigravity-cli"]
+}
+
+// The files that hold a login, below the home a switch replaces them in.
+priv fn signin_files(runtime: str) -> Vec<str> {
+    if runtime == "codex" { return ["auth.json"] }
+    [".claude/.credentials.json", ".claude.json"]
+}
+
+priv fn signin_name(s: RealSignIn) -> str { runner.catalog.display_name(s.runtime) }
+
+priv fn signin_fail(mut s: RealSignIn, why: str) needs { Local, std.sys.Fs } {
+    signin_close(mut s)
+    s.state = "failed"
+    s.message = why.clone()
+}
+
+priv fn signin_begin(mut s: RealSignIn, base: RealTurn, profile: str, now: u64) needs { Local, std.sys.Fs } {
+    let why = signin_problem(s.kind, s.runtime, profile, Local.darwin() != 0)
+    if !why.is_empty() { signin_fail(mut s, why); return }
+    let name = signin_name(s)
+    let vars = real_inherited()
+    // A Connect is for the plan a person picks, not for this computer's key.
+    if s.kind == "connect" { drop_competing(mut vars, usage_runtime(s.runtime)) }
+    s.program = account_program(base, s.runtime, mut vars)
+    if s.program.is_empty() { signin_fail(mut s, "$name is not installed on this computer"); return }
+    let operator = vars.lookup("HOME") ?? ""
+    if !operator.starts_with("/") { signin_fail(mut s, "This computer's home folder is not known"); return }
+    let folder = "login-homes/${s.id}"
+    if !skill_dir("login-homes") || !skill_dir(folder) {
+        signin_fail(mut s, "A private folder for the sign-in could not be made")
+        return
+    }
+    s.folder = folder.clone()
+    s.home = operator.clone()
+    if s.runtime == "codex" { s.home = empty_or(vars.lookup("CODEX_HOME") ?? "", "$operator/.codex") }
+    if s.runtime == "antigravity" { s.home = "$operator/.gemini" }
+    s.began = now
+    s.until = now + SIGNIN_LIFE
+    s.unified = s.runtime == "antigravity"
+    if s.runtime != "codex" {
+        // A browser on this computer is no use to a person at the hub.
+        vars.insert("BROWSER", "true")
+        vars.insert("NO_COLOR", "1")
+    }
+    s.own = settings_copy(vars)
+    if s.kind == "sign_out" { signin_leave(mut s, base, now); return }
+    let private_token = s.kind == "connect" && s.runtime == "claude-code" && !s.full
+    if s.kind != "sign_in" && !private_token {
+        s.side = "${base.root}/$folder"
+        if !signin_aside(s, mut vars) {
+            signin_fail(mut s, "A private folder for the sign-in could not be made")
+            return
+        }
+        if s.runtime == "antigravity" { s.until = now + SIGNIN_GOOGLE }
+    }
+    s.vars = move vars
+    signin_command(mut s)
+}
+
+// The settings and files of a private home.
+priv fn signin_aside(s: RealSignIn, mut vars: Map<str, str>) -> bool needs { std.sys.Fs } {
+    if s.runtime == "antigravity" {
+        vars.insert("GEMINI_HOME", s.side.clone())
+        return true
+    }
+    vars.insert("HOME", s.side.clone())
+    if s.runtime == "codex" {
+        vars.insert("CODEX_HOME", s.side.clone())
+        return plan_file(s.folder, "config.toml", "cli_auth_credentials_store = \"file\"\n")
+    }
+    if !skill_dir("${s.folder}/.claude") { return false }
+    // A switch keeps the command's own settings. A plan must not see them,
+    // because they name this computer's account.
+    if s.kind != "switch" { return true }
+    let settings = std.sys.Fs.read_text("${s.home}/.claude.json") ?? ""
+    settings.is_empty() || plan_file(s.folder, ".claude.json", settings)
+}
+
+priv fn signin_command(mut s: RealSignIn) needs { Local, std.sys.Fs } {
+    let vars = settings_copy(s.vars)
+    if s.unified && !s.side.is_empty() {
+        // This command writes below HOME and ignores every other setting.
+        vars.insert("HOME", s.side.clone())
+        vars.insert("GEMINI_HOME", "${s.side}/.gemini")
+    }
+    let cwd = empty_or(s.side, vars.lookup("HOME") ?? "/")
+    let program = s.program.clone()
+    let args = signin_arguments(s)
+    let until = s.until
+    let opened = false
+    if s.runtime == "codex" {
+        opened = real_run_open(mut s.run, program, args, cwd, vars, "", until)
+    } else {
+        if !runner.catalog.runnable("/usr/bin/script") {
+            let name = signin_name(s)
+            signin_fail(mut s, "$name needs a terminal to sign in, and this computer has no script command to make one")
+            return
+        }
+        opened = real_run_begin(mut s.run, "/bin/sh", terminal_arguments(program, args, Local.darwin() != 0), cwd, vars, until)
+    }
+    s.read = 0
+    s.phase = "login"
+    if !opened { signin_fail(mut s, "The sign-in command could not start") }
+}
+
+priv fn signin_close(mut s: RealSignIn) needs { Local, std.sys.Fs } {
+    real_run_stop(mut s.run)
+    real_run_stop(mut s.talk.run)
+    if !s.folder.is_empty() { let _ = try std.sys.Fs.remove_tree(s.folder) }
+    s.run = RealRun {}
+    s.talk = AgyTalk {}
+    s.folder = ""
+    s.side = ""
+    s.value = ""
+    s.url = ""
+    s.code = ""
+    s.phase = ""
+}
+
+// An account that was put in place and never checked does not stay.
+priv fn signin_abandon(mut s: RealSignIn) needs { Local, std.sys.Fs } {
+    if s.phase == "placed" {
+        let kept = kept_folder(s.id)
+        if login_restore(s.home, kept, signin_files(s.runtime)) { let _ = try std.sys.Fs.remove_tree(kept) }
+    }
+    signin_close(mut s)
+}
+
+priv fn signin_done(mut s: RealSignIn, state: str, message: str) needs { Local, std.sys.Fs } {
+    signin_close(mut s)
+    s.state = state.clone()
+    s.message = message.clone()
+}
+
+// A code the person pasted at the hub. It goes to the terminal and nowhere
+// else. The terminal does not show what is typed.
+priv fn signin_submit(mut s: RealSignIn, code: str) needs { Local, std.sys.Fs } {
+    if s.typed || s.phase != "login" || s.runtime == "codex" { return }
+    let typed = code.trim()
+    if typed.is_empty() || typed.len() > 4096 || typed.contains("\n") || typed.contains("\r") || typed.contains("\0") { return }
+    let sent = false
+    if s.run.child is .Some(c) { sent = Local.frame(c, typed) >= 0 }
+    if !sent {
+        signin_fail(mut s, "The code could not reach the sign-in command. Choose Try again.")
+        return
+    }
+    s.typed = true
+    s.taken = true
+}
+
+priv fn signin_step(mut s: RealSignIn, now: u64) needs { Local, std.sys.Fs } {
+    if signin_over(s) || s.phase.is_empty() { return }
+    if s.phase == "commit" {
+        if s.confirmed { signin_place(mut s, now) }
+        else if now >= s.until { signin_fail(mut s, "Tico did not confirm the switch in time, so the old account stays") }
+        return
+    }
+    if s.phase == "talk" { signin_talked(mut s, now); return }
+    let state = real_run_step(mut s.run, now)
+    if s.phase == "login" { signin_login(mut s, state, now); return }
+    if state == "waiting" { return }
+    if s.phase == "logout" {
+        // Its exit status is no verdict. The check after it is.
+        signin_check(mut s, false, "status", now)
+        return
+    }
+    signin_checked(mut s, state, now)
+}
+
+priv fn signin_login(mut s: RealSignIn, state: str, now: u64) needs { Local, std.sys.Fs } {
+    let token = s.kind == "connect" && s.runtime == "claude-code" && !s.full
+    if s.run.output.len() != s.read {
+        if s.printed_at == 0 { s.printed_at = now }
+        screen_trim(mut s.run)
+        s.read = s.run.output.len()
+        let seen = screen_read(s.run.output.view_of())
+        if token {
+            if s.token_at == 0 && !token_in(seen.text, false).is_empty() { s.token_at = now }
+            // Links are read only from what came before the token.
+            let cut = seen.text.find(CLAUDE_TOKEN) ?? seen.text.len()
+            seen.text = seen.text[0..cut].clone()
+        }
+        if state == "waiting" && s.kind == "connect" && s.runtime == "claude-code" && sign_in_refused(seen.text) {
+            signin_fail(mut s, "The sign-in could not finish. Choose Try again and use the code from the new sign-in page.")
+            return
+        }
+        if state == "waiting" && s.typed && s.runtime == "antigravity" && agy_wants_plan(seen.text) {
+            let why = agy_plan_words(s.kind == "connect")
+            signin_fail(mut s, why)
+            return
+        }
+        signin_prompt(mut s, seen)
+    }
+    if state == "waiting" {
+        // The token is all a Connect wants. The command first gets a moment
+        // to end by itself, so a failure it reports still counts.
+        if s.token_at == 0 || now < s.token_at + 10000 {
+            if s.runtime == "antigravity" && s.kind == "connect" { signin_slow(mut s, now) }
+            return
+        }
+        real_run_stop(mut s.run)
+    }
+    if state == "timeout" || state == "failed" {
+        let why = signin_late(s, state)
+        signin_fail(mut s, why)
+        return
+    }
+    let worked = state == "waiting" || s.run.code == 0
+    if !worked && s.unified && s.url.is_empty() && agy_old_command(screen_read(s.run.output.view_of()).text) {
+        s.unified = false
+        s.run = RealRun {}
+        signin_command(mut s)
+        return
+    }
+    if !worked { signin_refuse(mut s, ""); return }
+    if s.kind == "sign_in" { signin_check(mut s, false, "status", now); return }
+    if s.kind == "switch" { signin_check(mut s, true, "status", now); return }
+    if s.runtime == "antigravity" { signin_talk(mut s, now); return }
+    let value = signin_value(s)
+    signin_captured(mut s, value)
+}
+
+// A person needs the link, and for Codex the code to enter there.
+priv fn signin_prompt(mut s: RealSignIn, seen: Screen) {
+    let url = screen_link(seen)
+    let code = if s.runtime == "codex" { screen_code(seen) } else { "" }
+    if url.is_empty() || (s.runtime == "codex" && code.is_empty()) { return }
+    s.url = url
+    s.code = code
+    s.message = ""
+    s.state = "waiting"
+}
+
+// Antigravity unpacks itself at each start. A slow one is said to be slow.
+priv fn signin_slow(mut s: RealSignIn, now: u64) {
+    if !s.url.is_empty() { return }
+    if s.printed_at == 0 {
+        if now >= s.began + 90000 {
+            s.message = "Antigravity has not started after 90 seconds. Its runtime may be stuck starting on this machine."
+        }
+    } else if now >= s.printed_at + 30000 {
+        s.message = "Antigravity has not reached Google after 30 seconds. Check this machine's network connection. Broken IPv6 is a common cause."
+    } else { s.message = "" }
+}
+
+priv fn signin_late(s: RealSignIn, state: str) -> str {
+    if state != "timeout" { return "The sign-in command stopped without signing in" }
+    if s.runtime != "antigravity" || s.kind != "connect" { return "The sign-in was not finished in time" }
+    if !s.url.is_empty() { return "Google sign-in expired. Start sign-in again." }
+    if s.printed_at > 0 { return "Antigravity could not reach Google. Check this machine's network connection, then start sign-in again." }
+    "Antigravity did not respond. Its runtime may not run on this machine."
+}
+
+priv fn signin_reason(s: RealSignIn, checked: str) -> str {
+    if s.runtime == "antigravity" {
+        return agy_failure_words(screen_read(s.run.output.view_of()).text, checked, s.run.code, s.kind == "connect")
+    }
+    if s.runtime == "claude-code" && s.kind == "connect" { return claude_failure_words(s.run.output.view_of()) }
+    "The sign-in command stopped without signing in"
+}
+
+priv fn signin_refuse(mut s: RealSignIn, checked: str) needs { Local, std.sys.Fs } {
+    let why = signin_reason(s, checked)
+    signin_fail(mut s, why)
+}
+
+// The login a finished Connect left in its private home or on its screen.
+priv fn signin_value(s: RealSignIn) -> str needs { std.sys.Fs } {
+    if s.runtime == "codex" {
+        let saved = std.sys.Fs.read_text("${s.folder}/auth.json") ?? ""
+        if string(field(json(saved), "tokens"), "refresh_token").is_empty() { return "" }
+        return saved
+    }
+    if !s.full { return printed_token(s.run.output.view_of()) }
+    let login = field(json(std.sys.Fs.read_text("${s.folder}/.claude/.credentials.json") ?? ""), "claudeAiOauth")
+    let account = field(json(std.sys.Fs.read_text("${s.folder}/.claude.json") ?? ""), "oauthAccount")
+    if string(login, "refreshToken").is_empty() || string(account, "emailAddress").is_empty() { return "" }
+    let row = std.json.object()
+    row.push("claudeAiOauth", login)
+    row.push("oauthAccount", account)
+    row.finish().encode()
+}
+
+priv fn signin_captured(mut s: RealSignIn, value: str) needs { Local, std.sys.Fs } {
+    if value.is_empty() { signin_refuse(mut s, ""); return }
+    s.value = value.clone()
+    s.url = ""
+    s.code = ""
+    s.state = "finishing"
+    s.message = ""
+    s.phase = ""
+    // The screen may have shown it. The hub has not taken it yet.
+    s.run = RealRun {}
+}
+
+// Ask Antigravity whether a session starts on what was just signed in.
+priv fn signin_talk(mut s: RealSignIn, now: u64) needs { Local, std.sys.Fs } {
+    let home = if s.unified { "${s.side}/.gemini" } else { s.side.clone() }
+    let program = s.program.clone()
+    let vars = settings_copy(s.vars)
+    s.talk = AgyTalk { folder: "${s.side}/check" }
+    s.phase = "talk"
+    let ready = now < s.until && skill_dir("${s.folder}/check")
+    let until = s.until
+    if !ready || !agy_talk_open(mut s.talk, program, home, vars, until) {
+        signin_refuse(mut s, "not started")
+    }
+}
+
+priv fn signin_talked(mut s: RealSignIn, now: u64) needs { Local, std.sys.Fs } {
+    let state = agy_talk_step(mut s.talk, now)
+    if state == "waiting" { return }
+    if s.kind == "sign_out" {
+        if state == "done" { signin_check(mut s, false, "status", now); return }
+        let why = "Antigravity sign-out failed. Try again."
+        if !s.talk.offered { why = "This Antigravity version does not support sign-out. Update the provider." }
+        else if state == "timeout" { why = "Antigravity sign-out timed out." }
+        signin_fail(mut s, why)
+        return
+    }
+    if state != "done" {
+        let refusal = empty_or(s.talk.refusal, "stopped")
+        signin_refuse(mut s, refusal)
+        return
+    }
+    let home = if s.unified { "${s.folder}/.gemini" } else { s.folder.clone() }
+    let value = agy_saved(home)
+    signin_captured(mut s, value)
+}
+
+priv fn signin_leave(mut s: RealSignIn, base: RealTurn, now: u64) needs { Local, std.sys.Fs } {
+    let program = s.program.clone()
+    if s.runtime == "antigravity" {
+        // A sign-in kept in the keychain is found only without this setting.
+        if !agy_files(s.home) { agy_keychain(mut s.own) }
+        let home = s.home.clone()
+        let vars = settings_copy(s.own)
+        s.talk = AgyTalk { leaving: true, folder: "${base.root}/${s.folder}" }
+        s.phase = "talk"
+        if !agy_talk_open(mut s.talk, program, home, vars, now + 90000) {
+            signin_fail(mut s, "Antigravity sign-out failed. Try again.")
+        }
+        return
+    }
+    let args: Vec<str> = if s.runtime == "codex" { ["logout"] } else { ["auth", "logout"] }
+    let vars = settings_copy(s.own)
+    let cwd = vars.lookup("HOME") ?? "/"
+    s.phase = "logout"
+    if !real_run_open(mut s.run, program, args, cwd, vars, "", now + 60000) {
+        signin_fail(mut s, "The sign-out command could not start")
+    }
+}
+
+priv fn agy_keychain(mut vars: Map<str, str>) {
+    for name in ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "AGY_ACP_FORCE_FILE_STORAGE", "SSH_CONNECTION"] { let _ = vars.remove(name) }
+}
+
+// Ask the command itself whether it is signed in, on the side or for real.
+priv fn signin_check(mut s: RealSignIn, aside: bool, phase: str, now: u64) needs { Local, std.sys.Fs } {
+    let vars = if aside { settings_copy(s.vars) } else { settings_copy(s.own) }
+    let args: Vec<str> = ["models"]
+    if s.runtime == "codex" { args = ["login", "status"] }
+    if s.runtime == "claude-code" { args = ["auth", "status", "--json"] }
+    let cwd = vars.lookup("HOME") ?? "/"
+    let words = merged_arguments(s.program, args)
+    s.phase = phase.clone()
+    // One that cannot start is judged like one that gave no answer.
+    if !real_run_open(mut s.run, "/bin/sh", words, cwd, vars, "", now + 30000) { signin_checked(mut s, "failed", now) }
+}
+
+// in, out, or empty when the command did not say.
+priv fn signin_status(runtime: str, text: str, worked: bool) -> str {
+    if runtime == "claude-code" {
+        for line in text.split("\n") {
+            let known = field(json(line), "loggedIn")
+            if known is .Bool(yes) { return if yes { "in" } else { "out" } }
+        }
+        let known = field(json(text), "loggedIn")
+        if known is .Bool(yes) { return if yes { "in" } else { "out" } }
+        return ""
+    }
+    let said = std.text.ascii_lower_str(text)
+    let without = if runtime == "codex" { "not logged in" } else { "please sign in" }
+    if said.contains(without) { return "out" }
+    if worked && (runtime != "codex" || said.contains("logged in")) { "in" } else { "" }
+}
+
+priv fn signin_checked(mut s: RealSignIn, state: str, now: u64) needs { Local, std.sys.Fs } {
+    let text = if state == "done" { real_run_text(s.run) } else { "" }
+    let verdict = if state == "done" { signin_status(s.runtime, text, s.run.code == 0) } else { "" }
+    let runtime = s.runtime.clone()
+    if s.kind == "sign_out" {
+        if verdict == "out" {
+            let words = if runtime == "antigravity" { "Signed out of Google." } else { "Signed out" }
+            signin_done(mut s, "signed_out", words)
+        } else if verdict == "in" { signin_fail(mut s, "The logout finished but $runtime is still signed in") }
+        else { signin_fail(mut s, "The logout finished but could not confirm whether $runtime signed out") }
+        return
+    }
+    if s.kind == "sign_in" {
+        if verdict == "in" { signin_done(mut s, "signed_in", "Signed in") }
+        else { signin_fail(mut s, "The command finished but $runtime is still not signed in") }
+        return
+    }
+    if s.phase == "placed" { signin_settled(mut s, verdict == "in"); return }
+    if verdict != "in" {
+        signin_fail(mut s, "The command finished but $runtime is not signed in to the new account; the old one stays")
+        return
+    }
+    // The hub must agree first. A cancel that reached it earlier wins.
+    s.phase = "commit"
+    s.url = ""
+    s.code = ""
+    s.state = "finishing"
+    s.message = ""
+    s.confirmed = false
+    s.until = now + 30000
+}
+
+// Copies of the old login. Nothing sweeps this folder, so a runner that stops
+// in the middle of a switch leaves the old account where a person finds it.
+priv fn kept_folder(id: str) -> str { "login-kept/$id" }
+
+priv fn kept_name(file: str) -> str { file.replace("/", "-") }
+
+priv fn login_keep(home: str, kept: str, files: Vec<str>) -> bool needs { std.sys.Fs } {
+    if !skill_dir("login-kept") || !skill_dir(kept) { return false }
+    for file in files {
+        let path = "$home/$file"
+        if (try std.sys.Fs.lstat(path)) is .Ok(stat) {
+            // A link would be replaced by a file, and its target left behind.
+            if !(stat.kind is .File) { return false }
+            let old = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
+            if !plan_file(kept, kept_name(file), old) { return false }
+        }
+    }
+    true
+}
+
+priv fn login_place(side: str, home: str, files: Vec<str>) -> bool needs { std.sys.Fs } {
+    for file in files {
+        if !((try std.sys.Fs.lstat("$side/$file")) is .Ok(_)) { continue }
+        let fresh = std.sys.Fs.read_text("$side/$file") catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
+        let parent = std.path.parent("$home/$file") ?? home
+        if !skill_dir(parent) || !plan_file(home, file, fresh) { return false }
+    }
+    true
+}
+
+// A file with no copy did not exist before the switch.
+priv fn login_restore(home: str, kept: str, files: Vec<str>) -> bool needs { std.sys.Fs } {
+    let whole = true
+    for file in files {
+        let copy = "$kept/${kept_name(file)}"
+        if (try std.sys.Fs.lstat(copy)) is .Ok(_) {
+            let old = std.sys.Fs.read_text(copy) catch { std.sys.IoError { .. } | std.Malformed { .. } => { whole = false; continue } }
+            if !plan_file(home, file, old) { whole = false }
+        } else if (try std.sys.Fs.lstat("$home/$file")) is .Ok(_) {
+            if !((try std.sys.Fs.remove("$home/$file")) is .Ok(_)) { whole = false }
+        }
+    }
+    whole
+}
+
+priv fn signin_place(mut s: RealSignIn, now: u64) needs { Local, std.sys.Fs } {
+    let files = signin_files(s.runtime)
+    let kept = kept_folder(s.id)
+    if !login_keep(s.home, kept, files) {
+        let _ = try std.sys.Fs.remove_tree(kept)
+        signin_fail(mut s, "The new account could not be put in place, so the old one stays")
+        return
+    }
+    if !login_place(s.folder, s.home, files) { signin_settled(mut s, false); return }
+    signin_check(mut s, false, "placed", now)
+}
+
+// The new login works where the old one was, or the old one goes back.
+priv fn signin_settled(mut s: RealSignIn, works: bool) needs { Local, std.sys.Fs } {
+    let kept = kept_folder(s.id)
+    let runtime = s.runtime.clone()
+    if works {
+        let _ = try std.sys.Fs.remove_tree(kept)
+        signin_done(mut s, "signed_in", "Switched account")
+        return
+    }
+    if login_restore(s.home, kept, signin_files(runtime)) {
+        let _ = try std.sys.Fs.remove_tree(kept)
+        signin_fail(mut s, "The new account did not work in place of the old one, so the old one is back on $runtime")
+        return
+    }
+    signin_fail(mut s, "The new account did not work, and the old one could not be put back. Its files are in $kept in the runner's folder.")
+}
+
+priv fn signins_received(mut host: RealSignIns, base: RealTurn, body: std.json.Value, now: u64) needs { Local, std.sys.Fs } {
+    if !field(body, "logins").is_array() { return }
+    let work = rows(field(body, "logins"))
+    let wanted: Vec<str> = []
+    for row in work { wanted.push(string(row, "id")) }
+    let i: u64 = 0
+    while i < host.sessions.len() {
+        // A sign-in the hub no longer lists was canceled or ran out there.
+        // A switch the hub agreed to goes on to its end.
+        if signin_over(host.sessions[i]) || host.sessions[i].confirmed || wanted.contains(host.sessions[i].id) {
+            i += 1
+            continue
+        }
+        signins_drop(mut host, i)
+    }
+    for row in work {
+        let id = string(row, "id")
+        if !plan_name(id) || host.ended.contains(id) { continue }
+        let known = false
+        for i in 0..host.sessions.len() {
+            if host.sessions[i].id != id { continue }
+            known = true
+            let code = string(row, "code")
+            if !code.is_empty() { signin_submit(mut host.sessions[i], code) }
+        }
+        if known || host.sessions.len() >= 8 { continue }
+        let s = RealSignIn { id, kind: empty_or(string(row, "kind"), "sign_in"), runtime: string(row, "runtime"),
+            full: string(row, "subscription_kind") == "claude_login" }
+        for other in host.sessions {
+            if other.runtime == s.runtime && !signin_over(other) {
+                s.state = "failed"
+                s.message = "Another sign-in is already running for ${s.runtime}"
+            }
+        }
+        if s.state == "starting" { signin_begin(mut s, base, string(row, "profile"), now) }
+        host.sessions.push(move s)
+    }
+}
+
+priv fn signins_drop(mut host: RealSignIns, index: u64) needs { Local, std.sys.Fs } {
+    signin_abandon(mut host.sessions[index])
+    if host.posting == host.sessions[index].id { abandon(mut host.post); host.posting = "" }
+    // A list read just before the last report still names it.
+    host.ended.push(host.sessions[index].id.clone())
+    if host.ended.len() > 64 { let _ = host.ended.try_remove(0) }
+    let _ = host.sessions.try_remove(index)
+}
+
+// True when a computer sign-in ended and its state should be seen at once.
+priv fn signins_post(mut host: RealSignIns, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local, std.sys.Fs } {
+    let index = host.sessions.len()
+    for i in 0..host.sessions.len() {
+        if host.posting.is_empty() {
+            if host.sessions[i].value.is_empty() && !host.sessions[i].taken &&
+                signin_body(host.sessions[i]) == host.sessions[i].sent { continue }
+            host.posting = host.sessions[i].id.clone()
+        }
+        if host.sessions[i].id == host.posting { index = i; break }
+    }
+    if index == host.sessions.len() { host.posting = ""; return false }
+    let id = host.posting.clone()
+    let value = host.sessions[index].value.clone()
+    if host.post.handle.is_none() {
+        host.report = signin_body(host.sessions[index])
+        host.taking = host.sessions[index].taken
+        host.saving = !value.is_empty()
+        host.body = host.report.clone()
+        if host.taking { host.body = command_row(json(host.report), "code_taken", .Bool(true)).encode() }
+        if host.saving {
+            let row = std.json.object()
+            row.push("value", .Str(value))
+            host.body = row.finish().encode()
+        }
+    }
+    let saving = host.saving
+    let path = if saving { "runner-logins/$id/subscription" } else { "runner-logins/$id/report" }
+    let key = if saving { "connect:$id" } else { "" }
+    let answer = browser_http(mut host.post, port, path, host.body, key, now, mut scratch)
+    let .Some(r) = answer else { return false }
+    host.posting = ""
+    if saving { host.body = "" }
+    if !success(r) && retryable(r) { host.retry = now + 2000; return false }
+    let said = string(r.body, "state")
+    if saving {
+        signin_close(mut host.sessions[index])
+        host.sessions[index].state = if success(r) && said == "done" { "done" } else { "failed" }
+        let why = empty_or(string(r.body, "message"), "Tico did not accept this login")
+        host.sessions[index].message = if host.sessions[index].state == "done" { "" } else { why }
+        // The hub ended the job with that answer.
+        if success(r) && !said.is_empty() { signins_drop(mut host, index); return true }
+        return false
+    }
+    if host.taking { host.sessions[index].taken = false }
+    host.sessions[index].sent = host.report.clone()
+    if said == "finishing" && string(json(host.report), "state") == "finishing" { host.sessions[index].confirmed = true }
+    // It may have moved on while this report was on its way.
+    let over = signin_over(host.sessions[index]) && signin_body(host.sessions[index]) == host.report
+    if over || said == "cancelled" || said == "expired" || said == "failed" { signins_drop(mut host, index) }
+    over
+}
+
+priv fn signins_tick(mut host: RealSignIns, base: RealTurn, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool
+    needs { Local, std.sys.Fs } {
+    for i in 0..host.sessions.len() { signin_step(mut host.sessions[i], now) }
+    let ended = now >= host.retry && signins_post(mut host, port, now, mut scratch)
+    if now < host.next { return ended }
+    if browser_http(mut host.poll, port, "runner-logins", "", "", now, mut scratch) is .Some(r) {
+        host.next = now + 2000
+        if success(r) { signins_received(mut host, base, r.body, now) }
+    }
+    ended
+}
+
+priv fn signins_stop(mut host: RealSignIns) needs { Local, std.sys.Fs } {
+    for i in 0..host.sessions.len() { signin_abandon(mut host.sessions[i]) }
+    host.sessions = []
+    abandon(mut host.poll)
+    abandon(mut host.post)
+}
+
+test "sign-ins this runner cannot do are refused in plain words" {
+    for kind in ["connect", "sign_in", "sign_out"] {
+        for runtime in ["codex", "claude-code", "antigravity"] { assert signin_problem(kind, runtime, "", true).is_empty() }
+    }
+    assert signin_problem("switch", "codex", "", true).is_empty() && signin_problem("switch", "claude-code", "", false).is_empty()
+    assert signin_problem("switch", "claude-code", "", true).contains("sign out, then sign in")
+    assert signin_problem("switch", "antigravity", "", false).contains("not available for antigravity")
+    assert signin_problem("use_shared_key", "codex", "", false).contains("Update this computer's runner to use shared key")
+    assert signin_problem("sign_in", "codex", "work", false).contains("one login per AI tool")
+    assert signin_problem("sign_out", "codex", "work", false).contains("work is not on this computer")
+    assert signin_problem("sign_in", "pi", "", false).contains("not available")
+}
+
+test "a sign-in report never carries the login or a pasted code" {
+    let s = RealSignIn { id: "one", kind: "connect", runtime: "codex", state: "finishing", value: "secret-login" }
+    assert !signin_body(s).contains("secret-login") && !signin_over(s)
+    s.state = "signed_in"
+    assert signin_over(s)
+}
+
+test "each sign-in runs its own command" {
+    let claude = RealSignIn { id: "one", kind: "connect", runtime: "claude-code" }
+    assert signin_arguments(claude) == ["setup-token"]
+    claude.full = true
+    assert signin_arguments(claude) == ["auth", "login", "--claudeai"]
+    let google = RealSignIn { id: "two", kind: "connect", runtime: "antigravity", side: "/side", unified: true }
+    assert signin_arguments(google) == ["login", "--no-browser"]
+    google.unified = false
+    let old = std.text.join(signin_arguments(google), " ")
+    assert old == "acp --login --gemini-dir /side --app-data-dir antigravity-cli"
+    google.side = ""
+    assert !signin_arguments(google).contains("--gemini-dir")
+}
+
+test "only a clear answer says whether a command is signed in" {
+    assert signin_status("claude-code", "{\"loggedIn\":true}\n", true) == "in"
+    assert signin_status("claude-code", "{\"loggedIn\":false}\n", false) == "out"
+    assert signin_status("claude-code", "{\"error\":\"offline\"}", true).is_empty()
+    assert signin_status("codex", "Not logged in\n", false) == "out" && signin_status("codex", "Logged in using ChatGPT\n", true) == "in"
+    assert signin_status("codex", "", true).is_empty()
+    assert signin_status("antigravity", "Please sign in first", false) == "out" && signin_status("antigravity", "gemini-4-neon", true) == "in"
+}
+
+test "a switch puts the old login back whole" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = "${dir.path()}/home"
+        let side = "${dir.path()}/side"
+        let kept = "${dir.path()}/kept"
+        for folder in [home.clone(), side.clone(), "$side/.claude", kept.clone()] { std.sys.Fs.create_dir_mode(folder, 448)? }
+        std.sys.Fs.write_durable("$home/.claude.json", "old settings", .Stable)?
+        std.sys.Fs.write_durable("$side/.claude.json", "new settings", .Stable)?
+        std.sys.Fs.write_durable("$side/.claude/.credentials.json", "new login", .Stable)?
+        // This computer had settings and no login, as after a sign-out.
+        std.sys.Fs.write_durable("$kept/.claude.json", "old settings", .Stable)?
+        let files = signin_files("claude-code")
+        assert login_place(side, home, files)
+        assert std.sys.Fs.read_text("$home/.claude/.credentials.json")? == "new login"
+        assert std.sys.Fs.read_text("$home/.claude.json")? == "new settings"
+        assert login_restore(home, kept, files)
+        assert std.sys.Fs.read_text("$home/.claude.json")? == "old settings"
+        assert !(std.sys.Fs.exists("$home/.claude/.credentials.json") ?? true)
+    }
+}

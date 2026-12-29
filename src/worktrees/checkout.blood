@@ -1,0 +1,428 @@
+namespace runner.worktrees
+
+@derive(std.Json)
+priv struct Link {
+    link_id: str
+    registered: str = ""
+    pending_for: str = ""
+    pending_from: str = ""
+    task_id: str
+    repo: str
+    path: str
+    branch: str
+    expected_base: str
+    expected_head: str = ""
+    checkout_target: str = ""
+    checkout_state: str = "initializing"
+    state: str = "pending"
+    setup_pending: bool = true
+    setup_runs: u64 = 0
+    head: str = ""
+    backup: str = ""
+    dirty: bool = false
+    group: u64 = 0
+    granted: bool = false
+    turn_grant: bool = false
+    session: bool = false
+    session_wip: str = ""
+    parking_owner: str = ""
+    kept_owner: str = ""
+    kept_slot: u64 = 0
+    reclaim_intent: bool = false
+    draft_pending: str = ""
+    draft_release: str = ""
+    tracked: str = ""
+    evicted: bool = false
+    publish_base: str = ""
+    publish_head: str = ""
+    publish_target: str = ""
+    published: str = ""
+}
+
+priv fn save(marker: str, link: Link) needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    // Never truncate the last completed proof. A stopped write can leave a
+    // staging file, which has no authority and is preserved for inspection.
+    for i in 0..8 {
+        let next = "$marker.next-$i"
+        if entry_exists(next)? { continue }
+        std.sys.Fs.write_durable(next, std.json.encode(link), .Stable)?
+        std.sys.Fs.rename(next, marker)?
+        return
+    }
+    fail Refusal { detail: "checkout proof staging exhausted" }
+}
+
+
+priv fn verify(base: str, path: str, mut link: Link) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    linked(base, path)?
+    let branch = git(path, ["symbolic-ref", "--short", "HEAD"])?
+    if branch != link.branch { fail Refusal { detail: "checkout branch changed" } }
+    let head = git(path, ["rev-parse", "--verify", "HEAD"])?
+    if link.checkout_state == "initializing" && link.checkout_target != head {
+        fail Refusal { detail: "incomplete checkout changed" }
+    }
+    link.head = head.clone()
+    if link.expected_head.is_empty() { link.expected_head = head.clone() }
+    let status = git(path, ["status", "--porcelain=v1", "--untracked-files=normal"])?
+    link.dirty = !status.is_empty()
+    let gid = group_id(link.path)?
+    if link.group != 0 && link.group != gid { fail Refusal { detail: "checkout group changed" } }
+    link.group = gid
+}
+
+priv fn setup(marker: str, mut link: Link) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    begin_setup(marker, mut link)?
+    finish_setup(marker, mut link)?
+}
+
+priv fn begin_setup(marker: str, mut link: Link) needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    link.checkout_state = "setup_running"
+    link.setup_pending = true
+    link.state = "pending"
+    link.setup_runs += 1
+    save(marker, link)?
+}
+
+priv fn finish_setup(marker: str, mut link: Link) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    // Synthetic setup only. Never evaluate a command from a task or repository.
+    let missing = git(link.path, ["ls-files", "--deleted"])?
+    let fixture = std.path.join(link.path, "fixture.txt")
+    let refused = std.path.join(link.path, ".fixture-setup-fail")
+    if !missing.is_empty() || entry_exists(refused)? || !entry_exists(fixture)? || std.sys.Fs.lstat(fixture)?.kind != .File {
+        link.checkout_state = "setup_failed"
+        save(marker, link)?
+        fail Refusal { detail: "setup failed, retry setup explicitly" }
+    }
+    let _ = git(link.path, ["rev-parse", "--verify", "HEAD^{tree}"])?
+    link.checkout_state = "ready"
+    link.state = "present"
+    link.setup_pending = false
+    save(marker, link)?
+}
+
+pub fn merge_refusal(release: bool) -> str {
+    if release { return "kept: merge in progress; finish or abort it to free this worktree" }
+    "kept: merge in progress with resolved or unrecognised conflicts; commit or abort it to free this worktree"
+}
+
+// The index can be completely resolved while a merge still awaits a commit.
+// Check the verified per-worktree metadata before touching drafts or refs.
+priv fn guard_cleanup(base: str, path: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    let metadata = linked_metadata(base, path)?
+    if entry_exists("$metadata/MERGE_HEAD")? { fail Refusal { detail: merge_refusal(false) } }
+    for marker in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"] {
+        if entry_exists("$metadata/$marker")? { fail Refusal { detail: "kept: unfinished Git operation" } }
+    }
+    if !git(path, ["ls-files", "--unmerged", "-z"])?.is_empty() {
+        fail Refusal { detail: "kept: unmerged index entries" }
+    }
+}
+
+priv fn backup(path: str, mut link: Link) needs { std.sys.Process } fails { Refusal } {
+    let head = link.head.clone()
+    let task = link.task_id.clone()
+    let reference = "refs/tico/recovery/$task/$head"
+    let _ = git(path, ["update-ref", reference.clone(), head.clone()])?
+    if git(path, ["rev-parse", "--verify", reference.clone()])? != head {
+        fail Refusal { detail: "backup verification failed" }
+    }
+    link.backup = reference
+}
+
+priv fn relocate(base: str, old: str, new: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    if entry_exists(new)? {
+        if old.starts_with("retired/") {
+            if std.sys.Fs.lstat(new)?.kind == .Dir {
+                if (try std.sys.Fs.lstat("$new/.git")) is .Ok(metadata) {
+                    if metadata.kind == .Dir {
+                        fail Refusal { detail: "Restore path already exists and is not a worktree; it holds another Git checkout; left as it is" }
+                    }
+                }
+            }
+            fail Refusal { detail: "Restore path already exists and is not a worktree" }
+        }
+        fail Refusal { detail: "destination already exists" }
+    }
+    let root = std.sys.Fs.resolve(".")?
+    let _ = git(base, ["worktree", "move", "$root/$old", "$root/$new"])?
+    linked(base, new)?
+}
+
+pub fn turn_path(name: str, task: str) -> str {
+    if name.len() > 72 || !valid_name(name) || !valid_part(task, false) { return "" }
+    let key = name.replace("/", "__")
+    "tasks/$task/$key"
+}
+
+priv fn execute(action: str, name: str, task: str, scoped: bool) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    execute_checkout(action, name, task, scoped, .LocalOnly)?
+}
+
+priv enum Retirement {
+    LocalOnly
+    DepartedTask
+    ClosedTask
+}
+
+pub fn retire_listed(name: str, task: str, departed: bool) -> str needs { std.sys.Fs, std.sys.Process } {
+    let policy: Retirement = if departed { .DepartedTask } else { .ClosedTask }
+    execute_checkout("cleanup", name, task, false, policy) catch {
+        Refusal { detail } => "{\"error\":{\"detail\":\"$detail\"}}",
+        std.sys.IoError { .. } => "{\"error\":{\"detail\":\"local checkout unavailable\"}}",
+    }
+}
+
+priv fn execute_checkout(action: str, name: str, task: str, scoped: bool, retirement: Retirement) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    if name.len() > 72 || !valid_name(name) ||
+        (action != "sync" && !(action == "fetch" && task.is_empty()) && !valid_part(task, false)) {
+        fail Refusal { detail: "invalid repository or task" }
+    }
+    if action == "policy" { return policy(task)? }
+    let actions: Vec<str> = ["sync", "add", "attach", "setup", "inspect", "backup", "cleanup", "restore", "grant", "revoke", "fetch", "report", "watch", "place", "fetchrepo", "publish"]
+    if !actions.contains(action) { fail Refusal { detail: "unknown worktree operation" } }
+    let key = name.replace("/", "__")
+    let base = "repos/$key"
+    directory("repos")?
+    directory("mirrors")?
+    if action == "fetchrepo" { return fetch_repository(base, name, key)? }
+    if action == "sync" || action == "add" {
+        let revision = synchronize(base, name, key)?
+        if scoped && action == "add" {
+            // Synchronization already copied this commit into the local
+            // mirror. Initialize its tracking ref once without resetting a
+            // ref that another fetch has updated independently.
+            let remote = "refs/remotes/origin/main"
+            let existing = tracked_ref(base, remote)?
+            if existing.is_empty() {
+                let _ = git(base, ["update-ref", remote, revision.clone(), ""])?
+            }
+        }
+        repository_note(name, base, revision) catch {
+            Refusal { detail } => fail Refusal { detail: "repository_note $detail" },
+            std.sys.IoError { .. } => fail Refusal { detail: "repository_note io" },
+        }
+        if action == "sync" {
+            return "{\"repo\":\"$name\",\"head\":\"$revision\",\"state\":\"ready\"}"
+        }
+    } else {
+        managed(base, name)?
+    }
+    if action == "report" { return repository_report(name, base)? }
+    if action == "place" { return place(base, key, task)? }
+    if action == "fetch" { return fetch(base, key, task)? }
+    if action == "watch" { return watch(base, key, task)? }
+    directory("tasks")?
+    directory("tasks/.checkout-state")?
+    directory("tasks/.checkout-state/$task")?
+    directory("tasks/$task")?
+    directory("retired")?
+    directory("retired/$task")?
+    let marker = "tasks/.checkout-state/$task/$key.json"
+    let path = turn_path(name, task)
+    let retired = "retired/$task/$key"
+    let branch = "task/$task/$key"
+    let identity = "$task/$key"
+    let link = Link {
+        link_id: identity.clone(), task_id: task.clone(), repo: name.clone(),
+        path: path.clone(), branch: branch.clone(), expected_base: base.clone(),
+    }
+    if entry_exists(marker)? {
+        let text = read(marker)?
+        link = std.json.decode<Link>(text) catch { _ => fail Refusal { detail: "unreadable checkout proof" } }
+        if link.repo != name || link.path != path || link.task_id != task || link.expected_base != base || link.link_id != identity {
+            fail Refusal { detail: "checkout proof mismatch" }
+        }
+        if !link.pending_for.is_empty() {
+            fail Refusal { detail: "worktree update awaiting acknowledgement" }
+        }
+    } else if action == "attach" {
+        linked(base, path)?
+        link.branch = git(path, ["symbolic-ref", "--short", "HEAD"])?
+        link.checkout_target = git(path, ["rev-parse", "--verify", "HEAD"])?
+        link.checkout_state = "ready"
+        link.state = "present"
+        link.setup_pending = false
+    } else if action == "add" {
+        if entry_exists(path)? || entry_exists(retired)? {
+            fail Refusal { detail: "existing checkout has no proof" }
+        }
+        link.checkout_target = git(base, ["rev-parse", "--verify", "refs/heads/main"])?
+        link.session = scoped
+        save(marker, link)?
+    } else {
+        fail Refusal { detail: "missing checkout proof" }
+    }
+    let replaced = false
+    if link.state == "retired" || link.state == "retiring" {
+        if action != "restore" && action != "cleanup" { fail Refusal { detail: "checkout is retired" } }
+        let saved = link.head.clone()
+        let expected_ref = "refs/tico/recovery/$task/$saved"
+        if !object_id(saved) || link.backup != expected_ref ||
+            git(base, ["rev-parse", "--verify", expected_ref])? != saved {
+            fail Refusal { detail: "retirement proof changed" }
+        }
+        verify_drafts(base, link)?
+        if entry_exists(retired)? {
+            parking_matches(retired, link)?
+            verify(base, retired, mut link)?
+            if link.head != saved { fail Refusal { detail: "parked checkout changed" } }
+            if action == "cleanup" {
+                link.state = "retired"
+                save(marker, link)?
+                return std.json.encode(link)
+            }
+            relocate(base, retired, path)?
+        } else {
+            if link.reclaim_intent && !entry_exists(path)? {
+                reclaimed_session(base, key, link)?
+                if action == "cleanup" { return std.json.encode(link) }
+                let root = std.sys.Fs.resolve(".")?
+                let _ = git(base, ["worktree", "add", "--quiet", "$root/$path", link.branch.clone()])?
+            }
+            verify(base, path, mut link)?
+            if link.head != saved { fail Refusal { detail: "moved checkout changed" } }
+            replaced = link.parking_owner.is_empty() || lane_owner(path)? != link.parking_owner
+        }
+        link.state = "present"
+        link.evicted = false
+        link.parking_owner = ""
+        link.reclaim_intent = false
+    }
+    let fresh_add = link.checkout_state == "initializing" && action == "add" && !entry_exists(path)?
+    if fresh_add {
+        let root = std.sys.Fs.resolve(".")?
+        let target = git(base, ["rev-parse", "--verify", "refs/heads/main"])?
+        if link.branch != branch || (!scoped && link.checkout_target != target) {
+            fail Refusal { detail: "checkout target changed during initialization" }
+        }
+        if scoped && link.session {
+            session_add(base, path, branch, target, marker, mut link)?
+        } else {
+            let _ = git(base, ["worktree", "add", "--quiet", "-b", branch, "$root/$path", target])?
+        }
+    }
+    if link.session && !fresh_add && (action == "add" || action == "cleanup" || action == "grant") {
+        check_session_lock(base, path, link)?
+    }
+    verify(base, path, mut link)?
+    if action == "cleanup" { guard_cleanup(base, path)? }
+    if !link.draft_pending.is_empty() || !link.draft_release.is_empty() {
+        resume_drafts(base, marker, mut link)?
+    }
+    if scoped && link.session && (action == "add" || action == "restore") {
+        let _ = git(base, ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"])?
+        link.tracked = "origin/main"
+    }
+    if action == "restore" { finish_drafts(base, marker, mut link, replaced)? }
+    if action == "add" && (link.checkout_state == "initializing" || link.checkout_state == "checkout_ready") {
+        link.checkout_state = "checkout_ready"
+        save(marker, link)?
+        setup(marker, mut link)?
+    } else if action == "setup" {
+        setup(marker, mut link)?
+    } else if link.checkout_state != "ready" && action != "inspect" {
+        fail Refusal { detail: "setup incomplete, retry setup explicitly" }
+    } else if action == "publish" || (action == "add" && !link.publish_target.is_empty()) {
+        if link.granted && (!scoped || !link.turn_grant) {
+            fail Refusal { detail: "checkout in use" }
+        }
+        publish(name, base, key, marker, mut link)?
+    } else if !link.publish_target.is_empty() && action != "revoke" && action != "inspect" {
+        fail Refusal { detail: "publication incomplete" }
+    } else if action == "grant" || action == "revoke" {
+        if scoped && action == "grant" && link.granted && !link.turn_grant {
+            fail Refusal { detail: "checkout grant already managed manually" }
+        }
+        link.granted = action == "grant"
+        link.turn_grant = scoped && link.granted
+    } else if action == "backup" || action == "cleanup" {
+        // Only automatic session eviction stages a separate draft snapshot.
+        // A hub retirement must persist its recovery proof before attempting
+        // the move, even when the destination is already occupied.
+        if action == "cleanup" && scoped && link.session && entry_exists(retired)? {
+            fail Refusal { detail: "destination already exists" }
+        }
+        if retirement is .ClosedTask &&
+            !git(path, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])?.is_empty() {
+            fail Refusal { detail: "kept: ignored files" }
+        }
+        if retirement is .DepartedTask { save_departed(link, key)? }
+        backup(path, mut link)?
+        if action == "cleanup" {
+            link.parking_owner = lane_owner(path)?
+            if scoped && link.session { snapshot_drafts(path, marker, mut link)? }
+            link.evicted = scoped
+            link.granted = false
+            link.turn_grant = false
+            link.state = "retiring"
+            save(marker, link)?
+            relocate(base, path, retired)?
+            link.state = "retired"
+        }
+    }
+    save(marker, link)?
+    std.json.encode(link)
+}
+
+pub fn run(action: str, name: str, task: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if action == "recover-groups" && valid_name(name) && task.is_empty() {
+        if recover_grants() { return "{\"state\":\"recovered\"}" }
+        return "{\"error\":{\"detail\":\"checkout group recovery incomplete\"}}"
+    }
+    if action == "burst-ready" || action == "burst-publish" {
+        let accepted = if action == "burst-ready" { burst_ready(name) } else { burst_publish(name) }
+        if accepted { return "{\"state\":\"published\"}" }
+        return "{\"error\":{\"detail\":\"burst checkout unavailable\"}}"
+    }
+    if action == "session" {
+        let request = options() catch { Refusal { .. } | std.sys.IoError { .. } => return "{\"error\":{\"detail\":\"invalid session options\"}}" }
+        return session(name, task, request.capacity, request.free_bytes)
+    }
+    if action == "fetchrepo" {
+        return execute(action, name, task, false) catch {
+            Refusal { detail } => "{\"state\":\"failed\",\"error\":{\"detail\":\"$detail\"}}",
+            std.sys.IoError { .. } => "{\"state\":\"failed\",\"error\":{\"detail\":\"local checkout unavailable\"}}",
+        }
+    }
+    execute(action, name, task, false) catch {
+        Refusal { detail } => "{\"error\":{\"detail\":\"$detail\"}}",
+        std.sys.IoError { .. } => "{\"error\":{\"detail\":\"local checkout unavailable\"}}",
+    }
+}
+
+pub fn lend(name: str, task: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let _ = execute("grant", name, task, true) catch { Refusal { .. } | std.sys.IoError { .. } => return false }
+    true
+}
+
+// The scheduler owns the exclusive workspace lock. A previous turn cannot
+// still be running in this process. CLI grants remain explicitly managed.
+pub fn recover_grants() -> bool needs { std.sys.Fs, std.sys.Process } {
+    let _ = group_table(true) catch { Refusal { .. } | std.sys.IoError { .. } => return false }
+    let state = "tasks/.checkout-state"
+    if !(entry_exists("tasks") ?? true) { return true }
+    let root = std.sys.Fs.lstat("tasks") catch { std.sys.IoError { .. } => return false }
+    if root.kind != .Dir { return false }
+    if !(entry_exists(state) ?? true) { return true }
+    let parent = std.sys.Fs.lstat(state) catch { std.sys.IoError { .. } => return false }
+    if parent.kind != .Dir { return false }
+    let tasks = std.sys.Fs.list(state) catch { std.sys.IoError { .. } => return false }
+    for item in tasks {
+        if !valid_part(item.name, false) { return false }
+        let path = std.path.join(state, item.name)
+        let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+        if info.kind != .Dir { return false }
+        let proofs = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return false }
+        for proof in proofs {
+            if !proof.name.ends_with(".json") { continue }
+            let raw = read(std.path.join(path, proof.name)) catch { Refusal { .. } | std.sys.IoError { .. } => return false }
+            let link = std.json.decode<Link>(raw) catch { std.json.Bad { .. } => return false }
+            if !link.turn_grant { continue }
+            let key = link.repo.replace("/", "__")
+            if item.name != link.task_id || proof.name != "$key.json" { return false }
+            let _ = execute("revoke", link.repo, link.task_id, true) catch { Refusal { .. } | std.sys.IoError { .. } => return false }
+        }
+    }
+    true
+}

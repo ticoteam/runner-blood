@@ -1,0 +1,68 @@
+namespace runner
+
+// A submitted wake already owns the earlier words. Later words belong to
+// the next prompt on this exact binding, even when the old process exits.
+priv struct AcpTail {
+    thread: str
+    body: str
+}
+
+priv fn acp_tail_body(bot: str, lane: str, remote: str, text: str) -> str {
+    let parts: Vec<str> = [bot.clone(), lane.clone(), remote.clone(), text.clone()]
+    std.json.encode(parts)
+}
+
+priv fn acp_tail(saved: ParkedChild) -> Option<AcpTail> {
+    if !saved.late.submitted || saved.late.after.text.is_empty() { return .None }
+    let text = acp_scrubbed(saved.late.after.text)
+    if text.is_empty() { return .None }
+    let owner = saved.late.watch.record
+    let body = acp_tail_body(owner.bot, saved.late.lane, saved.session.acp_conversation, text)
+    .Some(AcpTail { thread: owner.session.clone(), body })
+}
+
+priv fn flush_acp_tails(db: runner.storage.Db, mut pool: Pool)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    for tail in pool.tails {
+        let _ = db.repo_rules("acp-tail:${tail.thread}", .Some(tail.body.clone()))?
+    }
+    pool.tails.clear()
+}
+
+priv fn load_acp_tail(db: runner.storage.Db, mut t: Turn)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    if !t.provider.acp_managed || t.provider.acp_conversation.is_empty() { return }
+    let key = "acp-tail:${t.provider.thread_id}"
+    let .Some(body) = db.repo_rules(key, .None)? else { return }
+    let parts = rows(json(body))
+    if parts.len() != 4 { return }
+    let .Str(text) = parts[3] else { return }
+    if text.is_empty() || body != acp_tail_body(t.bot, t.conversation, t.provider.acp_conversation, acp_scrubbed(text)) {
+        return
+    }
+    t.provider.acp_after = text.clone()
+    t.provider.acp_tail_record = body
+}
+
+// On a clean shutdown the next run owns delivery. Do not open a new HTTP
+// request while draining or retain the process and its permission requests.
+priv fn save_parked_output(db: runner.storage.Db, mut pool: Pool)
+    needs { Local, runner.storage.SQLite, std.sys.Stdio } {
+    let failed = false
+    for saved in mut pool.children {
+        if !saved.late.enabled { continue }
+        let last = saved.session.now_ms
+        acp_drain(mut saved, last)
+        if acp_tail(saved) is .Some(tail) {
+            if (try db.repo_rules("acp-tail:${tail.thread}", .Some(tail.body.clone()))) is .Err(_) { failed = true }
+        } else if !saved.late.submitted && saved.late.due != 0 {
+            if (try db.keep_wake(saved.late.watch.record.aid, acp_wake_body(saved.late))) is .Err(_) { failed = true }
+        }
+    }
+    for wake in pool.wakes {
+        if !wake.finished && !wake.submitted && wake.due != 0 &&
+            (try db.keep_wake(wake.watch.record.aid, acp_wake_body(wake))) is .Err(_) { failed = true }
+    }
+    if (try flush_acp_tails(db, mut pool)) is .Err(_) { failed = true }
+    if failed { std.sys.Stdio.eprintln("Could not save all late Antigravity replies at shutdown") }
+}

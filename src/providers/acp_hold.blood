@@ -1,0 +1,120 @@
+namespace runner.providers
+
+pub struct AcpWork {
+    pub id: str
+    pub scheduled: bool
+}
+
+pub fn acp_parked_update(mut s: Session, update: std.json.Value) {
+    if s.active || s.harness != "antigravity" { return }
+    let b = Batch {}
+    acp_track(mut s, mut b, update)
+}
+
+// A provider can return from session/prompt while it is still executing a
+// command. A reply that arrives afterwards belongs to this same turn.
+priv fn acp_wait(mut s: Session) {
+    if s.state.acp_children.live { s.deadline = 0; return }
+    if s.state.acp_work.is_empty() {
+        s.deadline = s.now_ms + (if s.state.acp_replying { 120000 } else { 10000 })
+        return
+    }
+    for job in s.state.acp_work {
+        if job.scheduled { s.deadline = 0; return }
+    }
+    s.deadline = s.now_ms + 1800000
+}
+
+priv fn acp_release(mut s: Session, mut b: Batch) {
+    // Usage was already accounted at the response to session/prompt.
+    let result = std.json.object()
+    acp_finish(mut s, mut b, result.finish())
+}
+
+priv fn acp_track(mut s: Session, mut b: Batch, update: std.json.Value) {
+    let kind = field(update, "sessionUpdate")
+    let tool = kind == "tool_call" || kind == "tool_call_update"
+    let ended = false
+    let id = field(update, "toolCallId")
+    if tool && !id.is_empty() {
+        acp_child_update(mut s.state.acp_children, update)
+        let status = field(update, "status")
+        let done = status == "completed" || status == "failed" || status == "cancelled"
+        let known = false
+        for i in 0..s.state.acp_work.len() {
+            if s.state.acp_work[i].id != id { continue }
+            known = true
+            if done {
+                let _ = s.state.acp_work.try_remove(i)
+                ended = true
+            }
+            break
+        }
+        if !known && !done && (kind == "tool_call" || !status.is_empty()) {
+            let title = field(update, "title")
+            let scheduled = title == "Run schedule" || title == "Running schedule"
+            let command = field(update, "kind") == "execute" && !flag(value(update, "rawInput"), "IsDaemon")
+            if scheduled || command { s.state.acp_work.push(AcpWork { id, scheduled }) }
+        }
+    }
+    if s.stage != "session/holding" { return }
+    if kind == "usage_update" && s.state.acp_replying {
+        s.state.acp_replying = false
+        if s.state.acp_work.is_empty() && !s.state.acp_children.live {
+            acp_release(mut s, mut b)
+            return
+        }
+    } else if !ended && (tool || kind == "plan" || kind == "agent_message_chunk" || kind == "agent_thought_chunk") {
+        s.state.acp_replying = true
+    }
+    acp_wait(mut s)
+}
+
+priv fn acp_with_work(kind: str, title: str, daemon: bool) -> Session {
+    let s = Session { harness: "antigravity", warm: true, confirmed: true, session_id: "s" }
+    let _ = start(mut s, "request")
+    let update = "{\"sessionUpdate\":\"tool_call\",\"kind\":${q(kind)},\"title\":${q(title)},\"toolCallId\":\"first\",\"rawInput\":{\"IsDaemon\":$daemon}}"
+    let _ = receive(mut s, "{\"method\":\"session/update\",\"params\":{\"sessionId\":\"s\",\"update\":$update}}")
+    let _ = receive(mut s, r#"{"id":1,"result":{"stopReason":"end_turn","usage":{"inputTokens":5,"outputTokens":2}}}"#)
+    s
+}
+
+test "ACP waits for current commands and charges the original prompt once after the reply" {
+    let s = acp_with_work("execute", "run", false)
+    assert s.active && s.stage == "session/holding"
+    let _ = tick(mut s, 1799999)
+    assert s.active
+    let _ = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"first","status":"completed"}}}"#)
+    let quiet = s.clone()
+    let settled = tick(mut quiet, 1809999)
+    assert settled.events[0].contains("tokens") && !quiet.active
+    let _ = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"finished"}}}}"#)
+    let delayed = s.clone()
+    let _ = tick(mut delayed, 1809999)
+    assert delayed.active
+    let _ = tick(mut delayed, 1919999)
+    assert !delayed.active
+    let done = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":34}}}"#)
+    assert done.events.len() == 4 && done.events[0].contains("tokens") && done.events[1].contains("finished")
+    assert s.state.usage.input == 5 && s.state.usage.output == 2 && !s.active && s.context_tokens == 34
+}
+
+test "ACP scheduled work waits for cancellation and old commands cannot delay another prompt" {
+    let scheduled = acp_with_work("other", "Running schedule", false)
+    let _ = tick(mut scheduled, 1900000)
+    assert scheduled.active
+    let stopped = interrupt(mut scheduled)
+    assert stopped.frames[0].contains("session/cancel") && !scheduled.active && stopped.events[1].contains("interrupted")
+    let daemon = acp_with_work("execute", "service", true)
+    assert !daemon.active && daemon.state.acp_work.is_empty()
+    let command = acp_with_work("execute", "run", false)
+    let stopping = command.clone()
+    let cancel = interrupt(mut stopping)
+    assert cancel.frames[0].contains("session/cancel") && cancel.events[1].contains("interrupted")
+    assert !stopping.active
+    let _ = tick(mut command, 1800000)
+    assert !command.active && !command.state.acp_work.is_empty()
+    let _ = start(mut command, "another")
+    let done = receive(mut command, r#"{"id":2,"result":{"stopReason":"end_turn"}}"#)
+    assert !command.active && done.events[0].contains("turn_completed")
+}

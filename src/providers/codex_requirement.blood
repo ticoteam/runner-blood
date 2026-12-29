@@ -1,0 +1,48 @@
+namespace runner.providers
+
+// Managed settings may include local paths and a dump of every allowed
+// alternative. Extract only the bounded ASCII variant name before its data.
+priv fn requirement_variant(raw: str) -> str {
+    let bytes: [u8] = raw
+    let n: u64 = 0
+    for byte in bytes {
+        if !((byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z')) { break }
+        n += 1
+        if n > 32 { return "" }
+    }
+    if n == 0 { return "" }
+    let rest = raw[n..]
+    if rest.is_empty() { return raw.clone() }
+    if rest.starts_with("(") && rest.ends_with(")") && rest.len() <= 514 { return raw[0..n].clone() }
+    if rest.starts_with(" {") && rest.ends_with("}") && rest.len() <= 515 { return raw[0..n].clone() }
+    ""
+}
+
+priv fn codex_requirement(error: str) -> str {
+    for key in ["approval_policy", "sandbox_mode"] {
+        let before = "invalid value for `$key`: `"
+        let index = error.find(before) ?? error.len()
+        if index == error.len() { continue }
+        let rest = error[index + before.len()..]
+        let end = rest.find("`") ?? rest.len()
+        if end == rest.len() || !rest[end..].starts_with("` is not in the allowed set ") { continue }
+        let variant = requirement_variant(rest[0..end].clone())
+        if variant.is_empty() { continue }
+        let setting = if key == "approval_policy" { "approval policy" } else { "sandbox mode" }
+        return "This computer's managed Codex policy blocks the $setting `$variant`. Ask the administrator to review requirements.toml or the workspace policy, or run this bot on another computer or model."
+    }
+    ""
+}
+
+test "Codex policy failures expose only a supported setting and bounded variant name" {
+    assert requirement_variant("Granular(Settings { option: true })") == "Granular"
+    assert requirement_variant("WorkspaceWrite { paths: [example] }") == "WorkspaceWrite"
+    assert requirement_variant("Never") == "Never"
+    assert requirement_variant("").is_empty()
+    assert requirement_variant("Mode2").is_empty()
+    assert requirement_variant("Setting(unclosed").is_empty()
+    assert requirement_variant("abcdefghijklmnopqrstuvwxyzabcdefg").is_empty()
+    assert codex_requirement("turn/start: unrelated internal codex error with synthetic details").is_empty()
+    assert codex_requirement("invalid value for `model`: `example` is not in the allowed set []").is_empty()
+    assert codex_requirement("turn/start: app server busy").is_empty()
+}

@@ -1,0 +1,232 @@
+namespace runner.providers;
+
+pub struct Usage {
+    pub input: u64 = 0,
+    pub output: u64 = 0,
+    pub read: u64 = 0,
+    pub write: u64 = 0,
+    pub hour: u64 = 0,
+    pub has_hour: bool = false,
+    pub unsplit: bool = false,
+    pub price: f64 = 0.0,
+    pub has_price: bool = false,
+    pub unknown_price: bool = false,
+    pub requests: Vec<Request> = [],
+    pub settled: u64 = 0,
+}
+
+pub struct Request {
+    pub id: str,
+    pub stream: str,
+    pub input: u64,
+    pub read: u64,
+    pub output: u64,
+    pub write: u64,
+}
+
+priv fn record(mut meter: Usage, message: std.json.Value, stream: str) {
+    let usage = value(message, "usage")
+    let write = count(usage, "cache_creation_input_tokens")
+    let input = count(usage, "input_tokens") + write
+    let read = count(usage, "cache_read_input_tokens")
+    let output = count(usage, "output_tokens")
+    if input + output + read == 0 { return }
+    let id = field(message, "id")
+    if id.is_empty() {
+        for req in meter.requests {
+            if req.stream == stream { id = req.id.clone() }
+        }
+    }
+    if id.is_empty() { return }
+    for req in mut meter.requests {
+        if req.id == id {
+            req.input = std.num.max(req.input, input)
+            req.read = std.num.max(req.read, read)
+            req.write = std.num.max(req.write, write)
+            req.output = std.num.max(req.output, output)
+            return
+        }
+    }
+    meter.requests.push(Request { id: id, stream: stream.clone(), input: input, read: read, write: write, output: output })
+}
+
+priv fn account(mut meter: Usage, result: std.json.Value) {
+    let usage = value(result, "usage")
+    let write = count(usage, "cache_creation_input_tokens")
+    let read = count(usage, "cache_read_input_tokens")
+    meter.input += count(usage, "input_tokens") + write + read
+    meter.read += read
+    meter.output += count(usage, "output_tokens")
+    meter.write += write
+    let details = value(usage, "cache_creation")
+    if value(details, "ephemeral_1h_input_tokens").is_number() {
+        meter.hour += count(details, "ephemeral_1h_input_tokens")
+        meter.has_hour = true
+    } else if write > 0 { meter.unsplit = true }
+}
+
+priv fn claude_tokens(mut s: Session, mut b: Batch) {
+    let meter = s.state.usage.clone()
+    let requests: Vec<Vec<u64>> = []
+    for i in 0..meter.requests.len() {
+        let row = meter.requests[i].clone()
+        let main: u64 = if row.stream.is_empty() { 1 } else { 0 }
+        requests.push([row.input, row.read, row.output, main])
+        if i >= meter.settled {
+            meter.input += row.input + row.read
+            meter.output += row.output
+            meter.read += row.read
+            meter.write += row.write
+            if row.write > 0 { meter.unsplit = true }
+            meter.has_price = false
+        }
+    }
+    if meter.input + meter.output == 0 { return }
+    // A result without stream usage is still an upper bound on the context.
+    // The latest root request, if reported, excludes any subagent work.
+    s.context_tokens = meter.input + meter.output
+    for request in meter.requests {
+        if request.stream.is_empty() { s.context_tokens = request.input + request.read + request.output }
+    }
+    meter.settled = meter.requests.len()
+    s.state.usage = meter.clone()
+    let cost = if meter.has_price && !meter.unknown_price { std.json.encode(meter.price) } else { "null" }
+    let detail = if meter.has_hour && !meter.unsplit { ",\"cache_write_1h\":${meter.hour}" } else { "" }
+    let usage = "{\"input\":${meter.input},\"cached\":${meter.read},\"cache_write\":${meter.write},\"output\":${meter.output},\"requests\":${std.json.encode(requests)}$detail}"
+    emit(s, mut b, "tokens", ",\"input\":${meter.input},\"output\":${meter.output},\"total\":${meter.input + meter.output},\"cost_usd\":$cost,\"usage\":$usage")
+}
+
+priv fn usage_count(usage: std.json.Value, key: str) -> u64 {
+    let n = value(usage, key)
+    if n is .Bool(true) { return 1 }
+    if n is .Str(raw) { return std.num.min<u64>(std.num.parse_u64(raw.trim()) ?? 0, 1_000_000_000_000) }
+    let amount = n.as_f64() ?? 0.0
+    if amount <= 0.0 { return 0 }
+    if amount > 1000000000000.0 { return 1_000_000_000_000 }
+    amount.to_u64()
+}
+
+priv fn reset_time(seconds: u64) -> str {
+    if seconds == 0 || seconds > 9_223_372_036 { return "null" }
+    let stamp = std.time.Timestamp { ns: seconds.to_i64() * 1_000_000_000 }
+    q(std.time.format_rfc3339(stamp).replace("Z", "+00:00"))
+}
+
+priv fn overage(info: std.json.Value) -> bool {
+    let status = field(info, "overageStatus")
+    status == "allowed" || status == "allowed_warning" || flag(info, "isUsingOverage") || flag(info, "overageInUse")
+}
+
+priv fn codex_limits(previous: std.json.Value, update: std.json.Value) -> std.json.Value {
+    let id = value(update, "limitId")
+    if !update.is_object() || (!id.is_null() && !(id is .Bool(false)) &&
+        (!id.is_str() || (field(update, "limitId") != "" && field(update, "limitId") != "codex"))) { return previous.clone() }
+    let snapshot = std.json.object()
+    for key in ["planType", "primary", "secondary"] {
+        if (try update.get(key)) is .Ok(current) { snapshot.push(key, current) }
+        else { snapshot.push(key, value(previous, key)) }
+    }
+    snapshot.finish()
+}
+
+priv fn limits(mut s: Session, mut b: Batch, incoming: std.json.Value) {
+    let info = incoming.clone()
+    if !claude(s) {
+        s.plan_limits = codex_limits(s.plan_limits, incoming)
+        info = s.plan_limits.clone()
+    }
+    let latest: Vec<str> = []
+    let keys: Vec<str> = if claude(s) { ["five_hour", "seven_day"] } else { ["primary", "secondary"] }
+    let named = field(info, "rateLimitType")
+    let unified = value(info, "unifiedWindows")
+    if claude(s) && !keys.contains(named) { keys.push(named.clone()) }
+    for key in keys {
+        let window = if claude(s) { value(unified, key) } else { value(info, key) }
+        let reset = count(window, "resetsAt")
+        let fields = ""
+        if claude(s) {
+            if !window.is_object() && key != named { continue }
+            let status = field(window, "status")
+            let used = value(window, "utilization").as_f64() ?? -1.0
+            if key == named {
+                if used < 0.0 || used > 1.0 { used = value(info, "utilization").as_f64() ?? -1.0 }
+                if reset == 0 { reset = count(info, "resetsAt") }
+                if status.is_empty() { status = field(info, "status") }
+            }
+            let percent = "null"
+            if used >= 0.0 && used <= 1.0 && (key == "five_hour" || key == "seven_day" || key == "seven_day_overage_included") {
+                let scaled = (used * 10000.0 + 0.5).to_u64()
+                if used < 1.0 && scaled == 10000 { scaled = 9999 }
+                percent = std.json.encode(scaled.to_f64() / 100.0)
+            }
+            let mins = if key == "five_hour" { "300" } else if key == "seven_day" { "10080" } else { "null" }
+            fields = ",\"used_percent\":$percent,\"window_minutes\":$mins,\"status\":${optional(status)}"
+            if key == "seven_day_overage_included" { fields.push(",\"scope\":\"model\"") }
+            if status == "rejected" && !overage(info) && !overage(window) { s.state.rate_limited = true }
+        } else {
+            if !window.is_object() { continue }
+            if !value(window, "usedPercent").is_number() { continue }
+            let plan = value(info, "planType").encode()
+            let used = value(window, "usedPercent").encode()
+            let percent = value(window, "usedPercent").as_f64() ?? 0.0
+            if percent > 100.0 { used = "100.0" }
+            else if percent < 0.0 { used = "0.0" }
+            let duration = value(window, "windowDurationMins").encode()
+            if !value(window, "windowDurationMins").is_number() {
+                let monthly = field(info, "planType") == "go" || field(info, "planType") == "free"
+                duration = if key == "secondary" { "10080" } else if monthly { "43200" } else { "300" }
+            }
+            fields = ",\"used_percent\":$used,\"window_minutes\":$duration,\"plan_type\":$plan"
+        }
+        fields.push(",\"resets_at\":${reset_time(reset)}")
+        latest.push(fields.clone())
+        if s.seen_limits.contains(fields) { continue }
+        if claude(s) { emit(s, mut b, "rate_limits", fields) }
+        else { routed(mut b, "", "", "rate_limits", fields) }
+    }
+    s.seen_limits = move latest
+}
+
+priv fn increment(total: std.json.Value, previous: std.json.Value, last: std.json.Value, key: str) -> u64 {
+    if previous.is_null() { return count(last, key) }
+    let before = count(previous, key)
+    let now = count(total, key)
+    if now > before { now - before } else { 0 }
+}
+
+test "plan snapshots carry missing fields, drop explicit nulls, and ignore model allowances" {
+    let s = Session { harness: "codex", active: true }
+    let monthly = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"planType":"go","primary":{"usedPercent":180},"secondary":{"usedPercent":-2}}}}"#
+    let first = receive(mut s, monthly)
+    assert first.events.len() == 2
+    let primary = std.json.Value.parse(first.events[0])?
+    let weekly = std.json.Value.parse(first.events[1])?
+    assert count(primary, "window_minutes") == 43200 && (value(primary, "used_percent").as_f64() ?? -1.0) == 100.0
+    assert count(weekly, "window_minutes") == 10080 && (value(weekly, "used_percent").as_f64() ?? -1.0) == 0.0
+    let partial = receive(mut s, r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":15}}}}"#)
+    assert partial.events.len() == 1 && partial.events[0].contains("43200") && partial.events[0].contains("go")
+    let foreign = receive(mut s, r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"model","primary":{"usedPercent":55}}}}"#)
+    assert foreign.events.is_empty() && count(value(s.plan_limits, "primary"), "usedPercent") == 15
+    let restored = receive(mut s, monthly)
+    assert restored.events.len() == 1
+    let _ = receive(mut s, r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"secondary":null}}}"#)
+    assert value(s.plan_limits, "secondary").is_null()
+}
+
+priv fn codex_tokens(mut s: Session, mut b: Batch, usage: std.json.Value) {
+    let total = value(usage, "total")
+    let last = value(usage, "last")
+    let input = increment(total, s.previous_usage, last, "inputTokens")
+    let read = increment(total, s.previous_usage, last, "cachedInputTokens")
+    let output = increment(total, s.previous_usage, last, "outputTokens")
+    s.state.usage.input += input
+    s.state.usage.read += read
+    s.state.usage.output += output
+    let usage_json = "{\"input\":$input,\"cached\":$read,\"output\":$output}"
+    let prompt = value(total, "inputTokens").encode()
+    let completion = value(total, "outputTokens").encode()
+    let n = value(total, "totalTokens").encode()
+    emit(s, mut b, "tokens", ",\"input\":$prompt,\"output\":$completion,\"total\":$n,\"usage\":$usage_json")
+    s.previous_usage = total
+    s.context_tokens = count(last, "totalTokens")
+}

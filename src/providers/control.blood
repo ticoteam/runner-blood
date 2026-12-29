@@ -1,0 +1,192 @@
+namespace runner.providers;
+
+pub fn steer(mut s: Session, text: str) -> Batch {
+    steer_input(mut s, "", text)
+}
+
+pub fn steer_input(mut s: Session, id: str, text: str) -> Batch {
+    let b = Batch {}
+    if !s.active || s.interrupted || s.compacting || s.state.awaiting_goal || text.is_empty() || s.state.rate_limited { return Batch { accepted: false } }
+    if s.harness == "pi" && pi_reconciling(s) { return Batch { accepted: false } }
+    if !id.is_empty() {
+        for request in s.state.inputs {
+            if request.id == id { return Batch { accepted: false } }
+        }
+    }
+    if s.harness == "antigravity" && s.can_steer && s.stage == "session/prompt" {
+        s.state.steered = true
+        acp_prompt(mut s, mut b, text)
+        if !id.is_empty() { s.state.inputs.push(Steering { id: id.clone(), sequence: s.serial }) }
+        return b
+    }
+    s.serial += 1
+    if claude(s) { claude_send(mut s, mut b, text, true) }
+    else if s.harness == "pi" {
+        b.frames.push("{\"type\":\"steer\",\"id\":\"${s.serial}\",\"message\":${q(text)}}")
+    } else if s.harness == "codex" && !s.turn_id.is_empty() && s.pending == 0 {
+        s.last_input = fallback(id, "${s.turn_id}-${s.serial}")
+        b.frames.push("{\"jsonrpc\":\"2.0\",\"id\":${s.serial},\"method\":\"turn/steer\",\"params\":{\"threadId\":${q(s.thread_id)},\"expectedTurnId\":${q(s.turn_id)},\"clientUserMessageId\":${q(s.last_input)},\"input\":[{\"type\":\"text\",\"text\":${q(text)}}]}}")
+    } else { b.accepted = false }
+    if b.accepted {
+        s.state.steered = true
+        if !id.is_empty() {
+            let client = if s.harness == "pi" { text.clone() } else { s.last_input.clone() }
+            s.state.inputs.push(Steering { id: id.clone(), sequence: s.serial, client })
+        }
+    }
+    b
+}
+
+pub fn interrupt(mut s: Session) -> Batch {
+    interrupt_active(mut s, false)
+}
+
+pub fn interrupt_call(mut s: Session) -> Batch {
+    interrupt_active(mut s, true)
+}
+
+priv fn interrupt_active(mut s: Session, voice: bool) -> Batch {
+    if s.state.pausing_goal || s.state.clearing_goal {
+        s.state.pausing_goal = false
+        s.state.clearing_goal = false
+        let stopped = Batch { terminate: true }
+        complete(mut s, mut stopped, "interrupted", "")
+        return stopped
+    }
+    if !s.active || s.interrupted { return Batch { accepted: false } }
+    let b = Batch {}
+    s.interrupted = true
+    // Codex may emit a matching userMessage while answering the interrupt.
+    // Leave its receipts live until the terminal event.
+    if s.harness != "codex" { refuse_inputs(mut s, mut b) }
+    s.deadline = s.now_ms + 10000
+    s.serial += 1
+    if s.state.awaiting_goal {
+        b.terminate = true
+        complete(mut s, mut b, "interrupted", "")
+    } else if claude(s) && s.state.claude_wait.closed {
+        // Nothing can be written now. The exit or the deadline ends the turn.
+        s.state.claude_wait.terminating = true
+        b.terminate = true
+    } else if claude(s) {
+        b.frames.push("{\"type\":\"control_request\",\"request_id\":\"${s.serial}\",\"request\":{\"subtype\":\"interrupt\",\"cancel_queued\":true}}")
+    } else if s.harness == "pi" {
+        s.stage = "clear_queue"
+        s.deadline = s.now_ms + 2000
+        s.pending = s.serial
+        b.frames.push("{\"type\":\"clear_queue\",\"id\":\"${s.serial}\"}")
+    } else if s.harness == "antigravity" && (s.stage == "session/prompt" || s.stage == "session/holding") {
+        s.deadline = s.now_ms + 15000
+        b.frames.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":${q(acp_id(s))}}}")
+        if s.stage == "session/holding" { acp_release(mut s, mut b) }
+    } else if s.harness == "codex" && !s.turn_id.is_empty() &&
+        (s.pending == 0 || (voice && s.stage == "turn/start" && s.state.receipt)) {
+        b.frames.push("{\"jsonrpc\":\"2.0\",\"id\":${s.serial},\"method\":\"turn/interrupt\",\"params\":{\"turnId\":${q(s.turn_id)},\"threadId\":${q(s.thread_id)}}}")
+    } else {
+        b.terminate = true
+        complete(mut s, mut b, "interrupted", "")
+    }
+    b
+}
+
+pub fn tick(mut s: Session, now_ms: u64) -> Batch {
+    s.now_ms = now_ms
+    let b = Batch {}
+    if !s.active { return b }
+    if acp_watched(s) && s.state.acp_log.failure == "broken" && s.state.open.len() == 1 {
+        acp_silent(mut s, mut b)
+        return b
+    }
+    if !s.interrupted && s.state.claude_wait.unread_until != 0 && now_ms >= s.state.claude_wait.unread_until {
+        b.terminate = true
+        claude_tokens(mut s, mut b)
+        failure(mut s, mut b, "Claude Code did not read a follow-up", "")
+        return b
+    }
+    if s.state.pausing_goal && now_ms >= s.deadline {
+        clear_stuck_goal(mut s, mut b)
+        return b
+    }
+    if s.state.clearing_goal && now_ms >= s.deadline {
+        b.terminate = true
+        finish_goal_pause(mut s, mut b, true)
+        return b
+    }
+    if !s.interrupted && s.state.compact_until != 0 && now_ms >= s.state.compact_until {
+        b.terminate = true
+        failure(mut s, mut b, "Compaction did not finish in time", "")
+        return b
+    }
+    if s.retry_after != 0 && now_ms >= s.retry_after && !s.interrupted && !s.state.pausing_goal && !s.state.clearing_goal {
+        codex_retry_due(mut s, mut b)
+    } else if s.deadline != 0 && now_ms >= s.deadline {
+        if s.harness == "codex" && s.stage == "skills/extraRoots/set" && !s.interrupted {
+            codex_ready(mut s, mut b)
+            return b
+        }
+        if claude(s) && s.interrupted && !s.state.claude_wait.terminating {
+            // TERM may flush the tail of a tool call. Leave the reader active
+            // until the process exits, a result arrives, or the kill deadline.
+            s.state.claude_wait.terminating = true
+            s.state.claude_wait.closed = true
+            s.deadline = now_ms + 10000
+            b.close = true
+            b.terminate = true
+            return b
+        }
+        if s.harness == "antigravity" && s.stage == "session/holding" {
+            acp_release(mut s, mut b)
+            return b
+        }
+        if s.harness == "antigravity" && (s.stage == "session/resume" || s.stage == "session/load") && !s.interrupted {
+            acp_recover(mut s, mut b)
+            return b
+        }
+        if !s.state.settlement.status.is_empty() {
+            finish_settlement(mut s, mut b, false)
+            return b
+        }
+        if s.harness == "antigravity" && s.stage == "session/prompt" && !s.interrupted {
+            if acp_watched(s) { acp_silent(mut s, mut b) }
+            return b
+        }
+        if s.stage == "clear_queue" { pi_abort(mut s, mut b) }
+        else {
+            b.terminate = true
+            let reason = fallback(s.state.problem, "Provider timed out")
+            failure(mut s, mut b, reason, "")
+        }
+    }
+    b
+}
+
+pub fn exited(mut s: Session, code: i64, stderr: str) -> Batch {
+    let b = Batch {}
+    s.warm = false
+    if s.state.pausing_goal || s.state.clearing_goal {
+        finish_goal_pause(mut s, mut b, true)
+        return b
+    }
+    if s.active {
+        if !s.state.settlement.status.is_empty() {
+            finish_settlement(mut s, mut b, false)
+            return b
+        }
+        if claude(s) {
+            claude_tokens(mut s, mut b)
+            claude_drained(mut s, mut b, code)
+            if !s.active { return b }
+        }
+        if s.harness == "antigravity" && (stderr.starts_with("Error: RESOURCE_EXHAUSTED") ||
+            stderr.starts_with("Error: UNAUTHENTICATED") || stderr.starts_with("RESOURCE_EXHAUSTED (code 429)")) {
+            let err = std.json.object()
+            err.push("message", .Str(stderr.clone()))
+            acp_error(mut s, mut b, err.finish(), ",\"exit_code\":$code,\"process_exit\":true")
+            return b
+        }
+        let reason = "Process exited (exit code $code)"
+        if !s.state.problem.is_empty() { reason = s.state.problem.clone() }
+        failure(mut s, mut b, reason, ",\"exit_code\":$code,\"process_exit\":true")
+    }
+    b
+}

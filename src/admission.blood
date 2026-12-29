@@ -1,0 +1,375 @@
+namespace runner
+
+priv struct Pressure {
+    memory: bool = false
+    psi: bool = false
+}
+
+priv fn personal(a: std.json.Value) -> bool {
+    let msg = field(a, "message")
+    let refs = field(msg, "refs")
+    string(msg, "from_actor").starts_with("human:") ||
+        (string(msg, "sender_id") == "keeper" && !field(refs, "carries").is_null() &&
+            string(refs, "from").starts_with("human:"))
+}
+
+priv fn lane_head(active: Vec<Turn>, index: u64) -> bool {
+    let lane = turn_lane(active[index].attempt)
+    for i in 0..index {
+        if active[i].bot == active[index].bot && turn_lane(active[i].attempt) == lane { return false }
+    }
+    true
+}
+
+priv fn shared_checkout(a: std.json.Value) -> bool {
+    let lane = turn_lane(a)
+    !page_request(a) && !lane.starts_with("entity:") && (!lane.starts_with("task:") || flag(a, "personal"))
+}
+
+// Each lane is FIFO. Only its head can wait for the bot's main checkout,
+// so a person queued behind a routine in that same lane cannot deadlock it.
+// Once bound, the owner holds through settlement, even across async starts.
+priv fn lane_occupied(active: Vec<Turn>, index: u64) -> bool {
+    if !lane_head(active, index) { return true }
+    if !shared_checkout(active[index].attempt) { return false }
+    let person = personal(active[index].attempt)
+    for i in 0..active.len() {
+        if i == index || active[i].bot != active[index].bot || !shared_checkout(active[i].attempt) { continue }
+        if !active[i].awaiting_lane { return true }
+        if active[i].lease.stopped || active[i].lease.lost || !active[i].outcome.is_empty() { continue }
+        let other = personal(active[i].attempt)
+        if ((other && !person) || (other == person && i < index)) && lane_head(active, i) { return true }
+    }
+    false
+}
+
+priv fn starts_allowed(a: std.json.Value, limit: u64, used: u64) -> bool {
+    if used >= limit { return false }
+    if limit < 2 || field(a, "start_reservation_seconds").is_null() { return true }
+    used + 1 < limit || personal(a)
+}
+
+priv const KEEP_PLACE_MS: u64 = 30000
+
+// A delivery lease may wait without taking a start slot. A pending grant
+// request and an unresolved /started, however, can each become a live start.
+priv fn holds_place(t: Turn) -> bool {
+    !t.done && !t.lease.lost && t.outcome.is_empty() && (t.admitted || t.placing || t.uncertain_start)
+}
+
+priv fn record_claim_grant(mut t: Turn, at: u64) {
+    if t.replayed_claim || !flag(t.attempt, "start_reserved") ||
+        field(t.attempt, "start_reservation_seconds").is_null() { return }
+    // The synthetic hub can age an existing grant, never extend one.
+    let age = number(t.attempt, "fixture_grant_age_ms", 0)
+    if age < KEEP_PLACE_MS { t.reserved_until = at + (KEEP_PLACE_MS - age) }
+}
+
+// Only the start-place request is outstanding here. A keyed /started retry
+// resolves the original request without trying to acquire a second place.
+priv fn ensure_place(port: u64, mut t: Turn, mut scratch: std.bytes.Bytes) -> bool
+    needs { Local, std.sys.Clock } {
+    let now = now_us() / 1000
+    if t.lease.stopped && !t.uncertain_start { return false }
+    if now >= t.lease.deadline_ms || t.lease.lost { return false }
+    if t.uncertain_start || field(t.attempt, "start_reservation_seconds").is_null() { return true }
+    t.placing = true
+    if now < t.reserved_until { return true }
+    if t.reservation.handle.is_none() {
+        let body = if t.child.is_some() { r#"{"harness_allocated":true}"# } else { "{}" }
+        let id = t.id.clone()
+        t.reservation.started = now
+        t.reservation.handle = Local.submit(port, "attempts/$id/start-place", body, "")
+    }
+    let .Some(handle) = t.reservation.handle else {
+        t.placing = false
+        t.start_at = now + 1000
+        return false
+    }
+    let packed = Local.progress(handle, mut scratch.slice_mut(0, 65536))
+    if packed == std.u64.MAX { t.start_at = now + 5; return false }
+    abandon(mut t.reservation)
+    let answer = decode_reply(packed, scratch)
+    t.reserved_until = 0
+    t.placing = false
+    let reserved = field(answer.body, "reserved")
+    let stop = field(answer.body, "stop")
+    if flag(answer.body, "stop") || (!retryable(answer) &&
+        (!success(answer) || !(reserved is .Bool(_)) || (!stop.is_null() && !(stop is .Bool(_))))) {
+        t.outcome = "interrupted"
+        t.text = "Start place refused"
+        return false
+    }
+    if retryable(answer) || !flag(answer.body, "reserved") || now >= t.reservation.started + KEEP_PLACE_MS {
+        t.start_at = now + 1000
+        return false
+    }
+    t.placing = true
+    t.reserved_until = t.reservation.started + KEEP_PLACE_MS
+    // Recheck pressure, stop and lease on the next scheduler pass. A
+    // positive answer may have arrived after conditions changed.
+    t.start_at = now
+    false
+}
+
+// Synthetic samples supply the same percentages as Linux MemAvailable and
+// PSI some avg10. Neither a missing measurement nor macOS forces a hold.
+priv fn pressure_reason(mut p: Pressure, sample: std.json.Value, linux: bool) -> str {
+    if !linux { return "" }
+    let mem = field(sample, "memory").as_f64() ?? -1.0
+    let psi = field(sample, "psi").as_f64() ?? -1.0
+    if mem >= 0.0 { p.memory = mem >= 85.0 || (p.memory && mem >= 80.0) }
+    if psi >= 0.0 { p.psi = psi >= 10.0 || (p.psi && psi >= 5.0) }
+    if (mem < 0.0 || !p.memory) && (psi < 0.0 || !p.psi) { return "" }
+    let value = if mem >= 0.0 { mem } else { psi }
+    let pct = (std.num.min<f64>(value, 100.0) + 0.5).to_u64()
+    "computer busy: memory $pct%"
+}
+
+priv fn read_pressure(mut p: Pressure, sample: std.json.Value) -> str needs { Local } {
+    let reading = perf_pressure(sample)
+    let linux = match string(reading, "platform") {
+        "linux" => true,
+        "darwin" => false,
+        _ => Local.darwin() == 0,
+    }
+    pressure_reason(mut p, reading, linux)
+}
+
+priv fn allocation_samples(t: Turn) -> std.json.Value {
+    if t.waiting_fallback && field(t.attempt, "fixture_fallback_pressure").is_array() {
+        return field(t.attempt, "fixture_fallback_pressure")
+    }
+    field(t.attempt, "fixture_after_ack_pressure")
+}
+
+// An acknowledged claim is already running from the hub's perspective.
+// Keep its place and lease throughout local pressure. Never re-acknowledge
+// the start or send a pre-start waiting reason for this phase.
+priv fn advance_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut pressure: Pressure, mut t: Turn, now: u64) -> bool
+    needs { Local, std.sys.Fs, std.sys.Process, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
+    if t.lease.stopped || t.lease.lost || now >= t.lease.deadline_ms {
+        t.awaiting_host = false
+        t.fallback_reason = ""
+        if t.lease.stopped {
+            t.outcome = "interrupted"
+            t.text = "Stopped before provider launch"
+        } else {
+            t.lease.lost = true
+            t.outcome = "failed"
+            t.text = "Computer lost or heartbeat stopped (execution lease expired)"
+        }
+        return true
+    }
+    if now < t.start_at { return false }
+    let readings = allocation_samples(t)
+    if t.child.is_none() && t.allocation_sample < readings.len() {
+        let reading = readings.at(t.allocation_sample) ?? .Null
+        t.allocation_sample += 1
+        if !read_pressure(mut pressure, reading).is_empty() {
+            t.start_at = now + 1000
+            return false
+        }
+    }
+    t.awaiting_host = false
+    if t.waiting_fallback && t.fallback_reason == "unavailable" {
+        // Resume the normal fallback eligibility check. No process was
+        // allocated for the original provider.
+        t.outcome = "failed"
+    } else {
+        dispatch_host(db, port, mut pool, mut t, now)?
+    }
+    true
+}
+
+// Return and grant deliberately share one transfer. A turn may not race
+// a new request against its own unresolved release. Other turns can use
+// the released local slot immediately.
+priv fn return_place(port: u64, mut t: Turn, reason: str) needs { Local } {
+    let id = t.id.clone()
+    let encoded = std.json.encode(reason)
+    t.returning = reason.clone()
+    t.reservation.handle = Local.submit(port, "attempts/$id/start-place", "{\"waiting\":$encoded}", "")
+}
+
+priv fn returned_place(port: u64, mut t: Turn, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
+    let .Some(handle) = t.reservation.handle else { t.returning = ""; return true }
+    let packed = Local.progress(handle, mut scratch.slice_mut(0, 65536))
+    if packed == std.u64.MAX { return false }
+    abandon(mut t.reservation)
+    let reply = decode_reply(packed, scratch)
+    let downgrade = reply.status == 422 && t.returning.starts_with("computer busy: memory ")
+    t.returning = ""
+    if downgrade {
+        return_place(port, mut t, "pre-start requirements")
+        return false
+    }
+    if (!success(reply) && !retryable(reply)) || flag(reply.body, "stop") {
+        runner.lifecycle.interrupt(mut t.lease, "Start place refused")
+    }
+    true
+}
+
+priv fn defer_start(port: u64, mut t: Turn, reason: str, at: u64) needs { Local } {
+    t.reserved_until = 0
+    t.placing = false
+    t.start_at = at + 1000
+    if field(t.attempt, "start_reservation_seconds").is_null() { return }
+    return_place(port, mut t, reason)
+}
+
+// A lane or checkout lock may be held only briefly. Keep a claim grant
+// through the grace period, then free both seats even if the lock is still
+// held. Only ensure_place can grant the next start after a return.
+priv fn blocked_preparation(port: u64, mut t: Turn, at: u64, seat: bool) needs { Local } {
+    if t.reserved_until == 0 { return }
+    if at >= t.claimed_ms + 1500 || at >= t.reserved_until {
+        defer_start(port, mut t, "pre-start requirements", at)
+    } else if seat { t.placing = true }
+}
+
+// Keep Git and its locks on the scheduler thread. A single timer can
+// return the hub reservation while a synchronous Git call is in progress.
+// The timer remains owned by the turn until cancellation or collection.
+priv fn place_checkout(mut bridge: Bridge, port: u64, mut t: Turn, at: u64) -> bool
+    needs { Local, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if t.checkout_ready { return true }
+    let git = !string(t.attempt, "fixture_repository").is_empty()
+    let timed = git && t.reserved_until > at && t.lease.deadline_ms > at + 1500
+    if timed {
+        t.reservation.handle = Local.schedule(port, "attempts/${t.id}/start-place",
+            r#"{"waiting":"pre-start requirements"}"#, 1500, 0, t.lease.deadline_ms - at)
+        if t.reservation.handle.is_none() {
+            // A failed timer cannot safely retain the grant during Git.
+            defer_start(port, mut t, "pre-start requirements", at)
+            return false
+        }
+    }
+    t.checkout_ready = bridge_prepare(mut bridge, t.attempt, at)
+    if t.reservation.handle is .Some(handle) {
+        if Local.disarm(handle) == 1 {
+            abandon(mut t.reservation)
+        } else {
+            t.returning = "pre-start requirements"
+            t.reserved_until = 0
+            t.placing = false
+            t.start_at = now_us() / 1000
+        }
+    }
+    if !t.checkout_ready {
+        t.outcome = "failed"
+        t.text = "Fixture preparation failed"
+        return false
+    }
+    // Recheck signals, lease and any release response before another
+    // preparation stage can touch this checkout or launch a provider.
+    !git
+}
+
+priv fn prepare_start(mut bridge: Bridge, mut pressure: Pressure, port: u64, mut t: Turn, at: u64) -> bool
+    needs { Local, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if t.uncertain_start || t.reservation.handle.is_some() { return true }
+    let samples = field(t.attempt, "fixture_pressure")
+    if t.child.is_none() && t.sample < samples.len() && samples.is_array() {
+        let reading = samples.at(t.sample) ?? .Null
+        t.sample += 1
+        let reason = read_pressure(mut pressure, reading)
+        if !reason.is_empty() {
+            defer_start(port, mut t, reason, at)
+            return false
+        }
+    }
+    if t.prepared { return browser_connected(mut t, at) }
+    if !t.checkout_ready && bridge_conflict(bridge, t.attempt) {
+        t.start_at = at + 10
+        blocked_preparation(port, mut t, at, true)
+        return false
+    }
+    t.placing = true
+    if !place_checkout(mut bridge, port, mut t, at) { return false }
+    if !prepare_browser_exit(mut bridge, port, t.attempt, at, mut t.channel) {
+        t.prepared = false
+        t.outcome = "failed"
+        t.text = "Browser exit unavailable for this turn"
+        return false
+    }
+    t.prepared = true
+    browser_connected(mut t, at)
+}
+
+priv fn browser_connected(mut t: Turn, at: u64) -> bool needs { Local } {
+    if t.channel.transfer.handle.is_none() { return true }
+    let progress = channel_step(mut t.channel, at)
+    if progress == 0 { t.start_at = at + 2; return false }
+    abandon(mut t.channel.transfer)
+    t.channel = Channel {}
+    if progress > 0 { return true }
+    t.outcome = "failed"
+    t.text = "Browser exit unavailable for this turn"
+    false
+}
+
+test "a managed runner reserves one slot for human messages including a keeper carrying one" {
+    let routine = json(r#"{"start_reservation_seconds":180}"#)
+    assert !starts_allowed(routine, 2, 1) && starts_allowed(routine, 1, 0)
+    assert starts_allowed(.Null, 2, 1) && !starts_allowed(.Null, 0, 0)
+    let carried = json(r#"{"message":{"sender_id":"keeper","refs":{"carries":"m","from":"human:dev"}},"start_reservation_seconds":180}"#)
+    assert starts_allowed(carried, 2, 1) && !starts_allowed(carried, 2, 2)
+}
+
+test "pressure thresholds are independent and a macOS reading does not hold a previous wait" {
+    let p = Pressure {}
+    assert !pressure_reason(mut p, json(r#"{"memory":85}"#), true).is_empty()
+    assert pressure_reason(mut p, json(r#"{"memory":90}"#), false).is_empty()
+    assert !pressure_reason(mut p, json(r#"{"memory":80}"#), true).is_empty()
+    assert pressure_reason(mut p, json(r#"{"memory":79.9}"#), true).is_empty()
+    assert !pressure_reason(mut p, json(r#"{"memory":70,"psi":10}"#), true).is_empty()
+    assert !pressure_reason(mut p, json(r#"{"psi":5}"#), true).is_empty()
+    assert pressure_reason(mut p, json(r#"{"psi":4.99}"#), true).is_empty()
+}
+
+// Fake browsers can request only a fixed test destination. No website,
+// local proxy listener or external relay is used by the development runner.
+priv fn prepare_browser_exit(mut b: Bridge, port: u64, attempt: std.json.Value, at: u64, mut ch: Channel) -> bool needs { Local } {
+    let bot = string(attempt, "bot")
+    let generation = runner.services.browser_route(mut b.services, bot, attempt, at)
+    if field(attempt, "browser_exit").is_object() && generation == 0 { return false }
+    let probe = field(attempt, "fixture_browser_request")
+    if flag(attempt, "fixture_browser_child") {
+        let name = string(field(attempt, "browser_exit"), "name")
+        if generation == 0 || !identifier(name) || !probe.is_null() { return false }
+        ch.endpoint = BrowserEndpoint { enabled: true, name: name, generation: generation }
+        ch.stage = "head"
+        return true
+    }
+    if probe.is_null() { return true }
+    if generation == 0 || string(probe, "host") != "fixture.invalid" { return false }
+    let target = number(probe, "port", 0)
+    if target != 443 && target != 80 { return false }
+    let encoded = std.json.encode(bot)
+    let payload = "{\"bot\":$encoded,\"host\":\"fixture.invalid\",\"port\":$target}"
+    let answer = request(port, "runners/me/browser-exit/tunnels", payload, "")
+    if !success(answer) {
+        if failure_field(answer, "code") == "browser_exit_none" ||
+            failure_field(answer, "detail") == "This bot is not on this computer" {
+            runner.services.retire_route(mut b.services, bot, generation)
+        }
+        return false
+    }
+    if !runner.services.accept_browser_grant(mut b.services, answer.body, target) { return false }
+    !flag(probe, "exchange") || begin_channel(mut ch, port, answer.body, at)
+}
+
+// A claim-time grant is sufficient for an already tracked branch. A new
+// history push needs its own positive start-place reply after preparation.
+priv fn prepare_history(bridge: Bridge, mut t: Turn) needs { std.sys.Fs, std.sys.Process } {
+    let name = bridge.history_repository.clone()
+    if name.is_empty() || !t.history.state.is_empty() || t.uncertain_start ||
+        bridge.checkouts.lookup(t.id) != .Some(name.clone()) { return }
+    t.history = runner.worktrees.initial_history(name)
+    if t.history.state == "pending" {
+        if field(t.attempt, "start_reservation_seconds").is_null() {
+            t.history.state = "failed"
+        } else { t.reserved_until = 0 }
+    }
+}

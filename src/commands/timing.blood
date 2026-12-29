@@ -1,0 +1,75 @@
+namespace runner.commands
+
+pub struct Timing {
+    pub started: Option<u64> = .None
+    pub offsets: Map<str,u64> = []
+    pub calls: u64 = 0
+    pub bytes: Option<u64> = .None
+    pub warm: Option<bool> = .None
+}
+
+pub fn Timing.mark(mut timing: Timing, phase: str, monotonic_ms: u64) {
+    if timing.started.is_none() && phase == "claimed" { timing.started = .Some(monotonic_ms) }
+    let .Some(start) = timing.started else { return }
+    if monotonic_ms < start || (timing.offsets.contains(phase) && phase != "claude_result") { return }
+    timing.offsets.insert(phase.clone(), monotonic_ms - start)
+}
+
+pub fn Timing.observe(mut timing: Timing, facts: std.json.Value) {
+    if timing.started.is_none() { return }
+    if timing.warm.is_none() { timing.warm = field(facts, "warm").as_bool() }
+    if field(facts, "transcript_bytes").as_u64() is .Some(bytes) { timing.bytes = .Some(bytes) }
+    timing.calls += std.num.min<u64>(std.u64.MAX - timing.calls, number(facts, "model_calls"))
+}
+
+pub fn Timing.finish(mut timing: Timing, fields: std.json.Value) -> std.json.Value {
+    if timing.started.is_none() { return fields.clone() }
+    let marks = std.json.object()
+    for key in timing.offsets.keys_view() {
+        marks.push(key, std.json.Value.from_u64(timing.offsets.get(key) ?? 0))
+    }
+    let out = replace(fields, "phases", marks.finish())
+    if timing.warm is .Some(value) { out = replace(out, "warm", .Bool(value)) }
+    if timing.bytes is .Some(value) { out = replace(out, "transcript_bytes", std.json.Value.from_u64(value)) }
+    if timing.calls > 0 { out = replace(out, "model_calls", std.json.Value.from_u64(timing.calls)) }
+    timing.started = .None
+    timing.offsets = []
+    timing.bytes = .None
+    timing.warm = .None
+    timing.calls = 0
+    out
+}
+
+priv fn with_timings(fields: std.json.Value) -> std.json.Value {
+    let .List(events) = field(fields, "observations") else { return fields.clone() }
+    let timing = Timing {}
+    for i in 0..std.num.min<u64>(events.len(), 512) {
+        let event = events[i]
+        let name = token(event, "phase")
+        if !name.is_empty() { timing.mark(name, number(event, "ms")) }
+        timing.observe(event)
+    }
+    timing.finish(fields)
+}
+
+test "one timing record retains first launch, latest result, and accumulated calls" {
+    let timing = Timing {}
+    timing.mark("placed", 50)
+    timing.mark("claimed", 80)
+    timing.mark("claude_spawned", 90)
+    timing.mark("claude_result", 100)
+    timing.observe(json(r#"{"transcript_bytes":4096,"warm":false,"model_calls":2}"#))
+    timing.mark("claude_spawned", 110)
+    timing.mark("claude_result", 120)
+    timing.observe(json(r#"{"warm":true,"model_calls":3}"#))
+    let out = timing.finish(.Null)
+    let times = phases(out)
+    assert field(times, "placed").is_null()
+    assert field(times, "claimed").as_u64() == .Some(0)
+    assert number(times, "claude_spawned") == 10
+    assert number(times, "claude_result") == 40
+    assert number(out, "model_calls") == 5
+    assert number(out, "transcript_bytes") == 4096
+    assert field(out, "warm").as_bool() == .Some(false)
+    assert timing.finish(.Null).is_null()
+}

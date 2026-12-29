@@ -1,0 +1,275 @@
+namespace runner
+
+// Check the resolved claim before opening any provider or changing an
+// existing session binding. Claude Code is named claude-code in the local
+// harness catalog and claude on the wire.
+priv fn compatible_provider(mut t: Turn) -> bool {
+    let cfg = field(t.attempt, "config")
+    let name = string(cfg, "harness").trim()
+    let runtime = string(cfg, "runtime").trim()
+    if name.is_empty() || runtime.is_empty() || usage_runtime(name) == usage_runtime(runtime) { return true }
+    t.outcome = "interrupted"
+    t.fallback_reason = ""
+    t.text = "The harness and runtime do not match. Update the server and run this turn again."
+    if identifier(name) && identifier(runtime) {
+        let expected = usage_runtime(name)
+        t.text = "The $name harness requires runtime $expected. The server requested $runtime. Update the server and run this turn again."
+    }
+    false
+}
+
+// A tool already reported by the driver still counts if the final batch
+// never arrives. A local failure while a prompt is outstanding also leaves
+// possible effects unknown. A failed allocation alone sent no prompt.
+priv fn tools_settled(t: Turn) -> bool {
+    if t.tools_ran || !t.provider.state.calls.is_empty() || !t.provider.state.running_tools.is_empty() ||
+        !t.provider.state.acp_work.is_empty() { return false }
+    if t.admitted && (t.provider.active || (t.provider.confirmed && flag(t.failure, "process_exit"))) { return false }
+    true
+}
+
+// A replacement harness has its own session, but the same lease and ordered event outbox.
+// Do not resend any work a provider might have begun outside this runner.
+priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64) -> bool
+    needs { Local, std.sys.Fs, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    if t.outcome != "failed" || t.lease.stopped || t.lease.lost || t.provider.state.steered ||
+        !tools_settled(t) || t.acted || !t.deltas.is_empty() || (t.provider.compacting && !t.provider.state.after_compact.is_some()) || t.provider.interrupted ||
+        !t.provider.state.reply.is_empty() || now >= t.lease.deadline_ms { return false }
+    let cfg = field(t.attempt, "config")
+    let msg = field(t.attempt, "message")
+    let refs = field(msg, "refs")
+    if flag(refs, "voice") || flag(t.attempt, "voice_reply") || flag(t.attempt, "native_control") ||
+        !string(t.attempt, "continue_thread").is_empty() || !field(t.attempt, "paid_by").is_null() ||
+        string(msg, "body").starts_with("/review") || !string(refs, "goal_action").is_empty() { return false }
+    // A resumed transcript rejected by the model ends the current claim.
+    // A later ordinary claim takes the replacement path in bind_lane.
+    if t.provider.state.resume_failure == "transcript_refused" { return false }
+    if t.provider.state.resume_failure == "fork_missing" { return retry_missing_fork(db, mut pool, mut t, now)? }
+    if !t.provider.state.resume_failure.is_empty() && t.tried.is_empty() {
+        let provider = runner.providers.Session {
+            harness: t.provider.harness.clone(), model: t.provider.model.clone(), effort: t.provider.effort.clone(),
+            thread_id: fresh_thread(t.real, t.provider.harness, "fresh-${t.id}"), turn_id: t.id.clone(), now_ms: now, skills: t.provider.skills.clone(),
+        }
+        let cursor = db.cursor(t.provider.session_id, .None)? ?? ""
+        let previous = t.conversation.clone()
+        let reason = t.provider.state.resume_failure.clone()
+        let prompt = runner.catalog.restored_prompt(t.attempt, cursor, reason)
+        let detail = replacement_detail(t.text, reason)
+        let diagnostic = match reason {
+            "compact_failed" => "Started a new session because the saved session could not be compacted.",
+            "not_found" => "Started a new session because the saved session is not on this computer.",
+            _ => "Started a new session because the saved session could not be resumed.",
+        }
+        if detail == "app server busy" {
+            diagnostic = "Started a new session because the saved session could not be resumed (app server busy)."
+        }
+        return switch_host(db, mut pool, mut t, now, provider, previous, prompt, diagnostic, true, "")?
+    }
+    if t.fallback_reason.is_empty() { return false }
+    let billed = 0u64
+    for part in t.spending {
+        if part.prompt > 0 || part.answer > 0 { billed += 1 }
+    }
+    if billed >= 2 { return false }
+    let named = field(cfg, "fallback")
+    if t.fallback_reason != "limit" && string(named, "harness").is_empty() { return false }
+    let previous = runner.catalog.slot(t.provider.harness, t.provider.model)
+    if t.tried.contains(previous) { return false }
+    let now_s = (std.time.wall_ns() / 1_000_000_000).to_u64()
+    if t.fallback_reason == "unavailable" &&
+        (string(t.failure, "class") == "permission_error" || flag(t.failure, "auth_rejected") ||
+            string(t.failure, "code") == "auth_rejected") {
+        let why = empty_or(string(t.failure, "class"), "auth_rejected")
+        runner.catalog.record_refusal(mut pool.refusals, usage_runtime(t.provider.harness),
+            profile_identity(t.attempt), t.bot, why, t.id, now_s, 0)
+    }
+    t.tried.push(previous)
+    let fallback_cfg = command_row(cfg, "bot", .Str(t.bot.clone()))
+    if field(fallback_cfg, "now_s").is_null() {
+        fallback_cfg = command_row(fallback_cfg, "now_s", std.json.Value.from_u64(now_s))
+    }
+    let live_refusals = runner.catalog.active_refusals_json(pool.refusals, number(fallback_cfg, "now_s", now_s))
+    if live_refusals.is_array() && live_refusals.len() > 0 {
+        let combined: Vec<str> = []
+        for row in rows(field(fallback_cfg, "login_refusals")) { combined.push(row.encode()) }
+        for row in rows(live_refusals) { combined.push(row.encode()) }
+        let body = std.text.join(combined, ",")
+        fallback_cfg = command_row(fallback_cfg, "login_refusals", json("[$body]"))
+    }
+    let next = runner.catalog.fallback(fallback_cfg, t.tried)
+    if !next.is_object() { return false }
+    // A named hop has no successor. Company defaults cover usage limits.
+    let left_named = t.tried.len() > 1 && t.provider.harness == runner.catalog.resolve(named) &&
+        t.provider.model == string(named, "model").trim()
+    if left_named || (flag(next, "default") && t.fallback_reason != "limit") { return false }
+    if t.tried.len() == 1 && t.fallback_reason == "limit" && flag(next, "default") { t.primary_limited = true }
+    let host = runner.catalog.resolve(next)
+    let model = string(next, "model")
+    if host.is_empty() || model.is_empty() || model.contains("\n") || model.contains("\0") { return false }
+    let side = side_key(t.attempt, t.conversation, model, host)
+    let saved = if ephemeral(t.attempt) || flag(cfg, "compact_first") { "" } else { db.session(t.bot, side, host)? ?? "" }
+    let provider = runner.providers.Session {
+        harness: host.clone(), model: model.clone(), effort: string(next, "reasoning_effort"),
+        thread_id: empty_or(saved, fresh_thread(t.real, host, "side-${t.id}-${t.tried.len()}")), session_id: saved.clone(),
+        turn_id: t.id.clone(), now_ms: now, skills: t.provider.skills.clone(),
+    }
+    t.notes_held = []
+    let prompt = if runner.catalog.task_session_key(t.attempt).starts_with("task:") {
+        runner.catalog.prepare_side(db, t.attempt, next, t.fallback_reason, provider.thread_id,
+            !saved.is_empty(), host, mut t.notes_held, mut provider.prompt_restore, mut provider.instructions)?
+    } else { fallback_context(db, t.attempt, next, t.fallback_reason, saved)? }
+    let note = runner.catalog.fallback_note(usage_runtime(t.provider.harness), next, t.fallback_reason)
+    switch_host(db, mut pool, mut t, now, provider, side, prompt, note, false, usage_runtime(host))?
+}
+
+test "observed tools and a failed drive after prompt dispatch both block fallback" {
+    let t = Turn { id: "a", bot: "fixture", conversation: "bot", lease: runner.lifecycle.lease(0, 60000),
+        provider: runner.providers.Session { harness: "pi" }, outcome: "failed", admitted: true }
+    assert tools_settled(t)
+    t.provider.active = true
+    assert !tools_settled(t)
+    t.provider.active = false
+    t.tools_ran = true
+    assert !tools_settled(t)
+    t.tools_ran = false
+    t.provider.confirmed = true
+    t.failure = json(r#"{"process_exit":true}"#)
+    assert !tools_settled(t)
+    t.failure = json(r#"{"limit":true}"#)
+    assert tools_settled(t)
+    t.provider.state.running_tools.push("unsettled")
+    assert !tools_settled(t)
+}
+
+test "a missing runtime leaves the selected harness in charge and Claude aliases remain compatible" {
+    let t = Turn { id: "a", bot: "fixture", conversation: "bot", lease: runner.lifecycle.lease(0, 60000),
+        provider: runner.providers.Session { harness: "claude-code" } }
+    for cfg in [r#"{"harness":"pi"}"#, r#"{"runtime":"codex"}"#,
+                r#"{"harness":"claude-code","runtime":"claude"}"#, r#"{"harness":"claude","runtime":"claude-code"}"#] {
+        t.attempt = json("{\"config\":$cfg}")
+        assert compatible_provider(mut t) && t.outcome.is_empty()
+    }
+    t.attempt = json(r#"{"config":{"harness":"antigravity","runtime":"gemini"}}"#)
+    assert !compatible_provider(mut t) && t.outcome == "interrupted" && t.fallback_reason.is_empty()
+}
+
+priv fn switch_host(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64, provider: runner.providers.Session,
+                    conversation: str, prompt: str, diagnostic: str, replacement: bool, moved: str) -> bool
+    needs { Local, std.sys.Fs, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    close_child(mut t)
+    if t.real.active { real_hop(mut pool, mut t, provider.harness) }
+    if !account_authorized(mut t, provider.harness) { return false }
+    t.host = .None
+    t.partial.clear()
+    t.fallback_reason = ""
+    t.failure = .Null
+    t.spent_in += t.provider.state.usage.input
+    t.spent_out += t.provider.state.usage.output
+    let reason = t.provider.state.resume_failure.clone()
+    let detail = replacement_detail(t.text, reason)
+    if !replacement { t.new_segment = true }
+    t.gather.seen = false
+    t.provider = provider.clone()
+    if !materialize_plan(mut pool, mut t, provider.harness) {
+        return refuse_account(mut t, "The selected subscription could not be prepared")
+    }
+    if !agy_plan_prepare(mut t) { return false }
+    real_session(mut t)
+    let argv = provider.harness.clone()
+    for arg in runner.providers.arguments(t.provider) {
+        if arg.contains("\n") || arg.contains("\0") { return false }
+        argv.push("\n")
+        argv.push(arg)
+    }
+    t.conversation = conversation.clone()
+    if !bind_acp(db, mut t)? { return false }
+    load_cost(db, mut t)?
+    borrow_child(db, mut pool, mut t, argv, now)?
+    if t.child is .None { return false }
+    t.provider.wall_seconds = (std.time.wall_ns() / 1_000_000_000).to_u64()
+    t.provider.observed_ms = t.provider.now_ms
+    t.text = ""
+    t.outcome = ""
+    t.poll_ms = now + 250
+    let note = std.json.encode(diagnostic)
+    let target = if moved.is_empty() { "" } else { ",\"fallback\":${std.json.encode(moved)}" }
+    let event = "{\"kind\":\"diagnostic\",\"text\":$note$target}"
+    record_events(db, mut t, [event], now_us())?
+    if !moved.is_empty() {
+        let choice = if t.real.active { turn_servers(t) } else { launch_choice(t.attempt, provider.harness) }
+        record_mcp_problems(db, mut t, choice)?
+    }
+    let batch = if replacement { start_attempt(db, mut t, prompt)? } else { runner.providers.start(mut t.provider, prompt) }
+    if replacement {
+        t.provider.session_reason = if reason == "compact_failed" || reason == "not_found" { reason } else { "resume_failed" }
+        t.provider.session_detail = detail
+    }
+    apply_batch(db, mut t, batch)?
+    true
+}
+
+priv fn remember_context(db: runner.storage.Db, t: Turn)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    if t.session_unsaved { return }
+    let thread = t.provider.session_id.clone()
+    if thread.is_empty() || !t.provider.confirmed || t.lease.lost { return }
+    if t.outcome == "interrupted" {
+        let _ = db.cursor("interrupted:$thread", .Some("1"))?
+        return
+    }
+    if t.outcome != "completed" { return }
+    let side = t.conversation.contains("#side:")
+    if side {
+        let parts = t.conversation.split("#side:")
+        let primary = empty_or(runner.catalog.resolve(field(t.attempt, "config")), harness(t.attempt))
+        if db.session(t.bot, parts[0], primary)? is .Some(previous) {
+            let _ = db.cursor("side:$previous", .Some("1"))?
+        }
+    }
+    let command = string(field(t.attempt, "message"), "body")
+    let action = string(field(field(t.attempt, "message"), "refs"), "goal_action")
+    if !side && !t.provider.goal_refused && (t.provider.harness == "codex" || t.provider.harness == "claude-code") {
+        let revision = if !action.is_empty() { "" } else { task_goal_revision(t.attempt) }
+        let _ = db.repo_rules("goal:$thread", .Some(revision))?
+    }
+    let reset = (side && !runner.catalog.task_session_key(t.attempt).starts_with("task:")) ||
+        t.provider.compacted || t.provider.compacting || command.starts_with("/review") ||
+        command.starts_with("/goal") || !action.is_empty() || field(t.attempt, "make_page").is_object()
+    runner.catalog.remember(db, t.attempt, thread, t.provider.context_tokens, reset)?
+}
+
+priv fn task_goal_revision(a: std.json.Value) -> str {
+    if !field(field(field(a, "message"), "refs"), "command").is_null() { return "" }
+    let goal = field(a, "chat_goal")
+    let id = string(goal, "id")
+    let related = field(field(a, "task"), "goal")
+    if string(goal, "status") != "active" || id.is_empty() || string(related, "goal_id") != id { return "" }
+    let stamp = field(goal, "updated_at").encode()
+    "$id@$stamp"
+}
+
+priv fn start_attempt(db: runner.storage.Db, mut t: Turn, prompt: str) -> runner.providers.Batch
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    t.provider.wall_seconds = (std.time.wall_ns() / 1_000_000_000).to_u64()
+    t.provider.observed_ms = t.provider.now_ms
+    if prepare_goal(mut t) is .Some(batch) { return batch }
+    let refs = field(field(t.attempt, "message"), "refs")
+    let action = string(refs, "goal_action")
+    if !action.is_empty() {
+        return runner.providers.start_goal(mut t.provider, prompt, action, string(refs, "goal_objective"))
+    }
+    let revision = task_goal_revision(t.attempt)
+    if !revision.is_empty() && (t.provider.harness == "codex" || t.provider.harness == "claude-code") {
+        let thread = t.provider.session_id.clone()
+        let previous = db.repo_rules("goal:$thread", .None)? ?? ""
+        if thread.is_empty() || previous != revision {
+            let objective = string(field(t.attempt, "chat_goal"), "objective")
+            return runner.providers.start_goal(mut t.provider, prompt, "task", objective)
+        }
+    }
+    if flag(field(t.attempt, "config"), "compact_first") && field(refs, "command").is_null() &&
+        !prompt.starts_with("/review") {
+        return runner.providers.compact_before(mut t.provider, prompt)
+    }
+    runner.providers.start(mut t.provider, prompt)
+}

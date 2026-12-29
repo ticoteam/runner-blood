@@ -1,0 +1,355 @@
+namespace runner.services
+
+// Synthetic HTTP metadata only. A pending request holds no body or credential.
+@derive(std.Json)
+priv struct ModelMeta {
+    version: str = "HTTP/1.1"
+    authority: str = ""
+    names: Vec<str> = []
+    connection: str = ""
+    head_bytes: u64 = 0
+    length_text: str = ""
+    body_bytes: u64 = 0
+    end_chunks: bool = false
+    refusal: str = ""
+    reply: Map<str, str> = []
+}
+
+priv struct PendingModel {
+    wire: u64
+    order: u64
+    kib: u64
+}
+
+priv struct ModelState {
+    attempt: str
+    serial: u64 = 0
+    settled: u64 = 0
+    failed: bool = false
+    pending: Vec<PendingModel> = []
+}
+
+priv fn protocol_names(runtime: str) -> Vec<str> {
+    if runtime == "claude" { return ["content-type", "accept", "anthropic-version", "anthropic-beta"] }
+    ["content-type", "accept", "openai-beta", "originator", "session_id", "conversation_id", "x-codex-turn-state"]
+}
+
+priv fn model_request(e: Event, meta: ModelMeta) -> Option<Vec<str>> {
+    if !model_route(e) || meta.version != "HTTP/1.1" || meta.head_bytes > 16384 { return .None }
+    if meta.authority != "127.0.0.1:123" || meta.body_bytes > 33554432 || meta.length_text.is_empty() { return .None }
+    let digits: [u8] = meta.length_text
+    for digit in digits { if digit < '0' || digit > '9' { return .None } }
+    if (std.num.parse_u64(meta.length_text) ?? 33554433) != meta.body_bytes { return .None }
+    let seen: Set<str> = []
+    let denied: Vec<str> = ["transfer-encoding", "content-encoding", "expect", "trailer", "upgrade"]
+    for raw in meta.names {
+        let key = lower(raw)
+        if !safe_identifier(key) || denied.contains(key) || !seen.insert(key.clone()) { return .None }
+        if key == "connection" {
+            let mode = lower(meta.connection)
+            if mode != "keep-alive" && mode != "close" { return .None }
+        }
+    }
+    if !seen.contains("host") || !seen.contains("content-length") { return .None }
+    let kept: Vec<str> = []
+    for name in protocol_names(e.runtime) {
+        if seen.contains(name) { kept.push(name.clone()) }
+    }
+    .Some(kept)
+}
+
+priv fn response_headers(meta: ModelMeta) -> str {
+    let names: Vec<str> = ["retry-after", "x-should-retry", "request-id", "x-request-id",
+                           "openai-request-id", "x-openai-request-id"]
+    let reply: Map<str, str> = []
+    for raw in meta.reply.keys_view() {
+        let key = lower(raw)
+        let value = meta.reply.lookup(raw) ?? ""
+        if !safe_identifier(key) || !safe_identifier(value) { continue }
+        if names.contains(key) || key.starts_with("x-codex-") || key.starts_with("anthropic-ratelimit-unified-") {
+            reply.insert(key, value)
+        }
+    }
+    std.json.encode(reply)
+}
+
+priv fn settle_model(mut state: ModelState, order: u64, failed: bool) {
+    // Count-token calls have no order. A late result cannot undo a retry.
+    if order <= state.settled { return }
+    state.settled = order
+    state.failed = failed
+}
+
+priv fn model_call(mut state: ModelState, e: Event, meta: ModelMeta, used: u64) -> str {
+    if e.verb == "state" {
+        let failed = state.failed
+        let count = state.pending.len()
+        return "{\"status\":200,\"transport_failed\":$failed,\"pending\":$count,\"budget_kib\":$used}"
+    }
+    if e.wire_id == 0 { return rejected("missing_wire_id", 400) }
+    let slot = state.pending.len()
+    for i in 0..state.pending.len() {
+        if state.pending[i].wire == e.wire_id { slot = i; break }
+    }
+    if e.verb == "open" {
+        if slot < state.pending.len() { return rejected("duplicate_request", 409) }
+        let .Some(kept) = model_request(e, meta) else { return rejected("model_exit_bad_request", 400) }
+        let order: u64 = 0
+        if !e.path.starts_with("/v1/messages/count_tokens") {
+            state.serial += 1
+            order = state.serial
+        }
+        let kib = (meta.body_bytes + 1023) / 1024
+        if used + kib > 262144 || state.pending.len() >= 64 {
+            settle_model(mut state, order, true)
+            return rejected("model_exit_busy", 502)
+        }
+        state.pending.push(PendingModel { wire: e.wire_id, order, kib })
+        let protocol = std.json.encode(kept)
+        let path = e.path.clone()
+        let host = if e.runtime == "claude" { "api.anthropic.com" } else { "chatgpt.com" }
+        return "{\"status\":200,\"upstream\":\"https://$host$path\",\"forward\":$protocol}"
+    }
+    if slot == state.pending.len() { return rejected("missing_request", 404) }
+    if e.verb == "uploaded" {
+        state.pending[slot].kib = 0
+        return "{\"status\":200}"
+    }
+    if e.verb == "cancel" {
+        // Release the slot without a result. The last settled one stands.
+        let _ = state.pending.try_remove(slot)
+        let failed = state.failed
+        return "{\"status\":200,\"transport_failed\":$failed}"
+    }
+    if e.verb != "finish" { return rejected("invalid_verb", 400) }
+    let order = state.pending[slot].order
+    let _ = state.pending.try_remove(slot)
+    let complete = meta.refusal.is_empty() && (meta.end_chunks || e.status == 204)
+    let fault = !complete && meta.refusal != "model_exit_redirect" && meta.refusal != "model_exit_bad_request"
+    settle_model(mut state, order, fault)
+    let failed = state.failed
+    let code: u64 = if meta.refusal.is_empty() { e.status } else { 502 }
+    let headers = if meta.refusal.is_empty() { response_headers(meta) } else { "{}" }
+    "{\"status\":$code,\"complete\":$complete,\"transport_failed\":$failed,\"headers\":$headers}"
+}
+
+priv fn model_step(mut w: World, e: Event) -> str {
+    if !safe_identifier(e.attempt) { return rejected("missing_attempt", 400) }
+    let meta = if e.meta.is_null() { ModelMeta {} } else {
+        std.json.decode<ModelMeta>(e.meta.encode()) catch { _ => return rejected("model_exit_bad_request", 400) }
+    }
+    let used: u64 = 0
+    let slot = w.models.len()
+    for i in 0..w.models.len() {
+        if w.models[i].attempt == e.attempt { slot = i }
+        for held in w.models[i].pending { used += held.kib }
+    }
+    if slot == w.models.len() {
+        if e.verb != "open" { return rejected("missing_attempt", 404) }
+        if w.models.len() >= 256 { return rejected("attempt_capacity", 409) }
+        w.models.push(ModelState { attempt: e.attempt.clone() })
+    }
+    model_call(mut w.models[slot], e, meta, used)
+}
+
+// Metadata stays in the service ledger. Only the transport owns body bytes.
+// One inherited socket sends one request at a time. Each settles before the
+// next opens, so a socket uses its own wire number again. A child with several
+// sockets sends as many at once, each under its own number.
+pub fn begin_model(mut w: World, id: str, runtime: str, head: str, received: u64) -> (u64, str, u64) {
+    begin_model_at(mut w, id, 1, runtime, head, received)
+}
+
+pub fn begin_model_at(mut w: World, id: str, wire_id: u64, runtime: str, head: str, received: u64) -> (u64, str, u64) {
+    let bad = (400u64, "", 0u64)
+    let lines = head.split("\r\n")
+    if lines.len() < 4 || lines.len() > 128 { return bad }
+    let words = lines[0].split(" ")
+    if words.len() != 3 || words[0] != "POST" || words[2] != "HTTP/1.1" { return bad }
+    let headers: Map<str, str> = []
+    let meta = ModelMeta { head_bytes: head.len() + 4 }
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        let p = line.find(":") ?? 0
+        if p == 0 { return bad }
+        let bytes: [u8] = line
+        for c in bytes { if c < 32 || c > 126 { return bad } }
+        let key = lower(line[0..p])
+        let value = line[p+1..line.len()].trim().clone()
+        meta.names.push(key.clone())
+        headers.insert(key, value)
+    }
+    if headers.lookup("authorization") != .Some("Bearer synthetic") { return bad }
+    meta.authority = headers.lookup("host") ?? ""
+    meta.length_text = headers.lookup("content-length") ?? ""
+    meta.connection = headers.lookup("connection") ?? ""
+    meta.body_bytes = std.num.parse_u64(meta.length_text) ?? 33554433
+    if received > meta.body_bytes { return bad }
+    let path = words[1].clone()
+    let request = Event { op: "model", attempt: id.clone(), wire_id, verb: "open",
+        runtime: runtime.clone(), path: path.clone(), meta: std.json.Value.parse(std.json.encode(meta)) ?? .Null }
+    let .Some(names) = model_request(request, meta) else { return bad }
+    let result = model_step(mut w, request)
+    if !result.starts_with("{\"status\":200,") { return (502, "", 0) }
+    let host = if runtime == "claude" { "api.anthropic.com" } else { "chatgpt.com" }
+    let length = meta.body_bytes
+    let wire = "POST $path HTTP/1.1\r\nHost: $host\r\nContent-Length: $length\r\n"
+    for name in names {
+        let value = headers.lookup(name) ?? ""
+        wire.push("$name: $value\r\n")
+    }
+    wire.push("\r\n")
+    (200, wire, length)
+}
+
+pub fn model_uploaded(mut w: World, id: str) { model_uploaded_at(mut w, id, 1) }
+
+pub fn model_uploaded_at(mut w: World, id: str, wire_id: u64) {
+    let _ = model_step(mut w, Event { op: "model", attempt: id.clone(), wire_id, verb: "uploaded" })
+}
+
+pub fn model_done(mut w: World, id: str, complete: bool, reason: str) -> bool {
+    model_done_at(mut w, id, 1, complete, reason)
+}
+
+pub fn model_done_at(mut w: World, id: str, wire_id: u64, complete: bool, reason: str) -> bool {
+    let meta = ModelMeta { end_chunks: complete, refusal: reason.clone() }
+    let result = model_step(mut w, Event { op: "model", attempt: id.clone(), wire_id, verb: "finish",
+        meta: std.json.Value.parse(std.json.encode(meta)) ?? .Null })
+    result.contains("\"transport_failed\":true")
+}
+
+pub fn model_dropped(mut w: World, id: str) -> bool { model_dropped_at(mut w, id, 1) }
+
+pub fn model_dropped_at(mut w: World, id: str, wire_id: u64) -> bool {
+    let result = model_step(mut w, Event { op: "model", attempt: id.clone(), wire_id, verb: "cancel" })
+    result.contains("\"transport_failed\":true")
+}
+
+// The latest result of one attempt, whichever of its calls that was.
+pub fn model_failed(w: World, id: str) -> bool {
+    for state in w.models { if state.attempt == id { return state.failed } }
+    false
+}
+
+pub fn accept_model_grant(mut w: World, grant: std.json.Value) -> bool {
+    let id = (grant.get("tunnel_id") ?? .Null).as_str() ?? ""
+    let ticket = (grant.get("ticket") ?? .Null).as_str() ?? ""
+    tunnel_identifier(id) && fixture_ticket(ticket) && w.tickets.insert(ticket.clone())
+}
+
+test "the managed model request reserves body space and filters its headers" {
+    let w = empty()
+    let head = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:123\r\nAuthorization: Bearer synthetic\r\nCookie: dropped\r\nAnthropic-Version: example\r\nContent-Length: 5"
+    let (status, wire, length) = begin_model(mut w, "demo", "claude", head, 3)
+    assert status == 200 && length == 5
+    assert wire == "POST /v1/messages HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Length: 5\r\nanthropic-version: example\r\n\r\n"
+    assert w.models[0].pending[0].kib == 1
+    model_uploaded(mut w, "demo")
+    assert w.models[0].pending[0].kib == 0
+    assert model_done(mut w, "demo", false, "model_exit_offline")
+    release(mut w, "demo")
+    assert w.models.is_empty()
+}
+
+priv fn sample_model(mut w: World, runtime: str, path: str, complete: bool, reason: str) -> bool {
+    let head = "POST $path HTTP/1.1\r\nHost: 127.0.0.1:123\r\nAuthorization: Bearer synthetic\r\nConnection: keep-alive\r\nContent-Length: 2"
+    let (status, wire, length) = begin_model(mut w, "demo", runtime, head, 2)
+    assert status == 200 && length == 2 && !wire.contains("onnection")
+    model_done(mut w, "demo", complete, reason)
+}
+
+test "sequential model results keep the last inference and ignore token counts" {
+    let w = empty()
+    let count = "/v1/messages/count_tokens?beta=true"
+    assert !sample_model(mut w, "claude", count, false, "model_exit_unavailable")
+    assert sample_model(mut w, "claude", "/v1/messages", false, "model_exit_unavailable")
+    assert sample_model(mut w, "claude", count, true, "")
+    assert !sample_model(mut w, "claude", "/v1/messages?beta=true", true, "")
+    assert w.models.len() == 1 && w.models[0].pending.is_empty() && w.models[0].serial == 2
+}
+
+test "overlapping model calls of one turn settle on their own" {
+    let w = empty()
+    let head = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:123\r\nAuthorization: Bearer synthetic\r\nContent-Length: 2048"
+    for wire_id in [1u64, 2u64, 3u64] {
+        let (status, _, length) = begin_model_at(mut w, "demo", wire_id, "claude", head, 0)
+        assert status == 200 && length == 2048
+    }
+    // One number names one call until that call settles.
+    let (again, _, _) = begin_model_at(mut w, "demo", 2, "claude", head, 0)
+    assert again == 502 && w.models[0].pending.len() == 3
+    model_uploaded_at(mut w, "demo", 2)
+    assert w.models[0].pending[0].kib == 2 && w.models[0].pending[1].kib == 0 && w.models[0].pending[2].kib == 2
+    assert !model_done_at(mut w, "demo", 3, true, "")
+    // An older call that fails afterwards does not undo the newest result.
+    assert !model_done_at(mut w, "demo", 1, false, "model_exit_offline") && !model_failed(w, "demo")
+    assert !model_dropped_at(mut w, "demo", 2) && w.models[0].pending.is_empty()
+    assert w.models[0].serial == 3
+}
+
+test "Codex compaction decides the transport result like inference" {
+    let w = empty()
+    let turn = "/backend-api/codex/responses"
+    let compact = "/backend-api/codex/responses/compact"
+    assert !sample_model(mut w, "codex", turn, true, "")
+    assert sample_model(mut w, "codex", compact, false, "model_exit_offline")
+    assert !sample_model(mut w, "codex", compact, true, "")
+    assert sample_model(mut w, "codex", turn, false, "model_exit_stale")
+    assert !sample_model(mut w, "codex", compact, true, "")
+}
+
+priv fn codex_request(mut w: World, line: str, host: str, length: u64, extra: str) -> (u64, str, u64) {
+    let head = "$line HTTP/1.1\r\nHost: $host\r\nAuthorization: Bearer synthetic\r\nContent-Length: $length$extra"
+    begin_model(mut w, "demo", "codex", head, length)
+}
+
+test "Codex accepts only its two exact POST routes and records nothing for a refused request" {
+    let w = empty()
+    let turn = "/backend-api/codex/responses"
+    let local = "127.0.0.1:123"
+    for line in ["GET $turn", "GET /backend-api/codex/models", "GET /backend-api/wham/usage", "POST /oauth/token",
+                 "POST $turn?other=true", "POST $turn?beta=true", "POST /backend-api/codex/accounts"] {
+        let (status, _, _) = codex_request(mut w, line, local, 0, "")
+        assert status == 400
+    }
+    for extra in ["\r\nTransfer-Encoding: chunked", "\r\nContent-Encoding: gzip", "\r\nContent-Length: 2"] {
+        let (status, _, _) = codex_request(mut w, "POST $turn", local, 2, extra)
+        assert status == 400
+    }
+    let (wrong_host, _, _) = codex_request(mut w, "POST $turn", "chatgpt.com", 2, "")
+    assert wrong_host == 400 && w.models.is_empty()
+    for path in ["/backend-api/codex/responses", "/backend-api/codex/responses/compact"] {
+        let (status, wire, length) = codex_request(mut w, "POST $path", local, 0, "")
+        assert status == 200 && length == 0
+        assert wire == "POST $path HTTP/1.1\r\nHost: chatgpt.com\r\nContent-Length: 0\r\n\r\n"
+        assert model_done(mut w, "demo", false, "model_exit_offline")
+    }
+    assert w.models[0].pending.is_empty() && w.models[0].serial == 2
+}
+
+test "a cancelled model request releases its slot and keeps the earlier failure" {
+    let w = empty()
+    assert sample_model(mut w, "claude", "/v1/messages", false, "model_exit_offline")
+    let head = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:123\r\nAuthorization: Bearer synthetic\r\nContent-Length: 2"
+    let (status, _, _) = begin_model(mut w, "demo", "claude", head, 2)
+    assert status == 200 && w.models[0].pending.len() == 1
+    assert model_dropped(mut w, "demo") && w.models[0].pending.is_empty()
+}
+
+test "a late failure from an older model request cannot undo a completed retry" {
+    let state = ModelState { attempt: "demo" }
+    let meta = ModelMeta { names: ["host", "content-length"], authority: "127.0.0.1:123", length_text: "0" }
+    for wire_id in [1u64, 2u64, 3u64] {
+        let open = Event { op: "model", wire_id, verb: "open", runtime: "claude", path: "/v1/messages" }
+        assert model_call(mut state, open, meta, 0).starts_with("{\"status\":200,")
+        if wire_id == 2 {
+            let _ = model_call(mut state, Event { op: "model", wire_id, verb: "finish" }, ModelMeta { refusal: "model_exit_offline" }, 0)
+            assert state.failed
+        }
+    }
+    let retry = model_call(mut state, Event { op: "model", wire_id: 3, verb: "finish", status: 401 }, ModelMeta { end_chunks: true }, 0)
+    assert retry.contains("\"status\":401,\"complete\":true,\"transport_failed\":false")
+    let _ = model_call(mut state, Event { op: "model", wire_id: 1, verb: "finish" }, ModelMeta { refusal: "model_exit_unavailable" }, 0)
+    assert !state.failed && state.pending.is_empty()
+}

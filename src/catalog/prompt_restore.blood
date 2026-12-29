@@ -1,0 +1,11 @@
+namespace runner.providers
+
+// Only the active Claude request may receive omitted context. Each real
+// compaction can discard the preceding recovery, so keep it until turn end.
+priv fn restore_context(mut s: Session, mut b: Batch) {
+    if !s.active || s.interrupted || s.compacting || s.state.rate_limited ||
+        s.state.after_compact.is_some() || s.prompt_restore.is_empty() { return }
+    let text = s.prompt_restore.clone()
+    s.serial += 1
+    claude_send(mut s, mut b, text, true)
+}

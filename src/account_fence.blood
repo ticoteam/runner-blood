@@ -1,0 +1,113 @@
+namespace runner
+
+// The fixture supports account metadata, never credential contents. Every
+// provider allocation, including fallback, checks the selected runtime here.
+priv fn routed_account(attempt: std.json.Value) -> bool {
+    if field(attempt, "model_exit").is_object() { return true }
+    for plan in rows(field(attempt, "subscriptions")) {
+        if string(plan, "delivery") == "model_exit" { return true }
+    }
+    false
+}
+
+priv fn plan_identifier(id: str) -> bool {
+    identifier(id) && id.len() <= 80 && !id.contains("_") && !id.contains(".")
+}
+
+priv fn payer_matches(credential: std.json.Value, expected: std.json.Value, runtime: str) -> bool {
+    if !credential.is_object() || string(expected, "source") != "agent" ||
+        string(credential, "runtime") != runtime || !plan_identifier(string(expected, "id")) ||
+        !identifier(string(expected, "kind")) || !field(credential, "value").is_null() { return false }
+    for key in ["id", "runtime", "kind", "revision"] {
+        if field(credential, key).encode() != field(expected, key).encode() { return false }
+    }
+    let revision = field(credential, "revision")
+    revision.is_null() || revision.as_u64().is_some()
+}
+
+priv fn payer_ready(attempt: std.json.Value, runtime: str) -> bool {
+    let credential = field(attempt, "attempt_credential")
+    if flag(attempt, "attempt_credential_required") {
+        let plans = rows(field(attempt, "subscriptions"))
+        if plans.is_empty() || string(field(attempt, "config"), "runtime") != runtime ||
+            !payer_matches(credential, plans[0], runtime) { return false }
+    }
+    if (try credential.get("shell")) is .Ok(shell) {
+        return payer_matches(shell, turn_plan(attempt, "codex"), "codex")
+    }
+    true
+}
+
+priv fn refuse_account(mut t: Turn, why: str) -> bool {
+    t.outcome = "failed"
+    t.text = why.clone()
+    t.fallback_reason = ""
+    false
+}
+
+priv fn activate_offer(port: u64, runtime: str, expected: str) -> std.json.Value needs { Local } {
+    if !plan_identifier(expected) || (runtime != "codex" && runtime != "claude" &&
+        runtime != "antigravity" && runtime != "pi") { return .Null }
+    let r = get(port, "credential-runtime?subscription_runtime=$runtime")
+    if !success(r) || !flag(r.body, "subscription_activated") { return .Null }
+    for row in rows(field(r.body, "subscriptions")) {
+        if string(row, "runtime") != runtime || string(row, "id") != expected { continue }
+        if !home_metadata(row, false) || string(row, "delivery") == "model_exit" || flag(row, "activate") ||
+            number(row, "revision", 0) == 0 { return .Null }
+        let out = std.json.object()
+        out.push("id", .Str(expected.clone()))
+        out.push("runtime", .Str(runtime.clone()))
+        out.push("revision", field(row, "revision"))
+        for key in ["kind", "source", "auth_mode"] {
+            if field(row, key) is .Str(value) { out.push(key.clone(), .Str(value.clone())) }
+        }
+        out.push("billing", .Str(if string(row, "billing") == "api" { "api" } else { "subscription" }))
+        return out.finish()
+    }
+    .Null
+}
+
+priv fn account_authorized(mut t: Turn, host: str) -> bool needs { Local } {
+    if t.real.active { return real_authorized(mut t, host) }
+    let runtime = usage_runtime(host)
+    if routed_account(t.attempt) {
+        if enable_model(mut t, runtime) { return true }
+        return refuse_account(mut t, "Model exit is unavailable")
+    }
+    if !payer_ready(t.attempt, runtime) {
+        return refuse_account(mut t, "The attempt’s provider credential is unavailable")
+    }
+    let plans = rows(field(t.attempt, "subscriptions"))
+    for i in 0..plans.len() {
+        if !flag(plans[i], "activate") || string(plans[i], "runtime") != runtime { continue }
+        let delivered = activate_offer(t.port, runtime, string(plans[i], "id"))
+        if !delivered.is_object() {
+            return refuse_account(mut t, "Automatic fallback subscription could not be activated")
+        }
+        plans[i] = move delivered
+        // Only the matched metadata becomes visible to the usage and pool
+        // selectors. Sibling runtime offers stay pending until their own hop.
+        t.attempt = command_row(t.attempt, "subscriptions", json(std.json.encode(plans)))
+        break
+    }
+    true
+}
+
+test "model exit subscription disables held substitution and direct usage attribution" {
+    let routed = json(r#"{"config":{"runtime":"codex","primary_held":"held"},"subscriptions":[{"id":"plan","runtime":"codex","billing":"subscription","delivery":"model_exit"}]}"#)
+    assert routed_account(routed) && !held_primary(routed) && usage_origin(routed, "codex").is_empty()
+    let legacy = json(r#"{"model_exit":{},"config":{"runtime":"claude","primary_held":"held"}}"#)
+    assert routed_account(legacy) && !held_primary(legacy)
+    assert !routed_account(json("{}"))
+}
+
+test "attempt payer requires the first agent offer and matches an optional shell separately" {
+    let expected = json(r#"{"id":"one","source":"agent","runtime":"claude","kind":"claude_token"}"#)
+    assert !payer_matches(.Null, expected, "claude")
+    assert !payer_matches(json(r#"{"id":"other","runtime":"claude","kind":"claude_token"}"#), expected, "claude")
+    assert payer_matches(json(r#"{"id":"one","runtime":"claude","kind":"claude_token"}"#), expected, "claude")
+    let with_shell = json(r#"{"subscriptions":[{"id":"one","source":"agent","runtime":"codex","kind":"login","revision":1}],"attempt_credential":{"shell":{"id":"one","runtime":"codex","kind":"login","revision":1}}}"#)
+    assert payer_ready(with_shell, "claude")
+    let invalid = command_row(with_shell, "attempt_credential", json(r#"{"shell":{}}"#))
+    assert !payer_ready(invalid, "claude")
+}

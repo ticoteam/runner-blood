@@ -1,0 +1,50 @@
+namespace runner.isolation
+
+// An absent or empty group inherits the user. Zero is a valid explicit group.
+priv fn identity_number(raw: std.json.Value, fallback: u64) -> u64 {
+    if raw.is_null() { return fallback }
+    if raw is .Str(value) {
+        if value.is_empty() { return fallback }
+        let n = std.num.parse_i64(value.trim()) catch { std.Malformed { .. } | std.Overflow {} => return 4294967296 }
+        if n < 0 { return 4294967296 }
+        return n.to_u64()
+    }
+    raw.as_u64() ?? 4294967296
+}
+
+priv fn checkout_groups(mut w: World, e: Input) -> str {
+    let uid = identity_number(e.uid, 0)
+    if w.holders.lookup(uid) != .Some(e.attempt.clone()) { return error("stale_lease") }
+    if e.op == "revoke" {
+        let _ = w.grants.remove(uid)
+    } else {
+        let groups: Vec<u64> = w.grants.lookup(uid) ?? []
+        for gid in e.groups {
+            if gid > 4294967295 { return error("invalid_group") }
+            if !groups.contains(gid) { groups.push(gid) }
+        }
+        groups.sort()
+        w.grants.insert(uid, groups)
+    }
+    "{\"ok\":true}"
+}
+
+// Return a description only. This fixture never executes a privilege switch.
+priv fn identity(w: World, e: Input) -> str {
+    let uid = identity_number(e.uid, 0)
+    let gid = identity_number(e.gid, uid)
+    if uid == 0 || uid == e.supervisor || uid > 4294967295 || gid > 4294967295 {
+        return "{\"enabled\":false}"
+    }
+    if e.op == "identity" { return "{\"enabled\":true,\"uid\":$uid,\"gid\":$gid}" }
+    let extra: Vec<u64> = w.grants.lookup(uid) ?? []
+    let option = "--clear-groups"
+    if !extra.is_empty() {
+        option = "--groups=$gid"
+        for g in extra { option.push(",$g") }
+    }
+    let args: Vec<str> = ["/usr/bin/setpriv", "--reuid=$uid", "--regid=$gid", option,
+                         "--inh-caps=-all", "--ambient-caps=-all"]
+    let description = std.json.encode(args)
+    "{\"prefix\":$description}"
+}

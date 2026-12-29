@@ -1,0 +1,187 @@
+namespace runner.services
+
+// In-memory two-page form with site-contract fill checks, stale-lock recovery
+// and deterministic helper teardown. Element handles belong to a single read
+// snapshot. The simulated login field stores only occupancy, never text.
+priv struct Session {
+    profile: str
+    used: u64
+    page: str = "form"
+    previous: str = ""
+    read_id: u64 = 0
+    current: bool = false
+    filled: bool = false
+    copied: bool = false
+    offset: u64 = 0
+    helpers: u64 = 1
+    stale_lock_cleared: bool = false
+}
+
+priv fn expire(mut w: World) {
+    let i: u64 = 0
+    while i < w.sessions.len() {
+        if w.now - w.sessions[i].used >= 900000 {
+            let _ = w.sessions.try_remove(i)
+        } else { i += 1 }
+    }
+}
+
+priv fn navigate(mut s: Session, page: str) {
+    s.previous = s.page.clone()
+    s.page = page.clone()
+    s.current = false
+    s.offset = 0
+}
+
+// Site-contract check (runner-rs/src/browser/fill.rs): plain HTTP is accepted
+// only when the tool explicitly declares allow_http, hosts must match the
+// declared site list, and password values go only into password fields.
+priv fn check_site_contract(meta: std.json.Value) -> Option<str> {
+    let contract = meta.get("site_contract") ?? .Null
+    if !contract.is_object() { return .None }
+    let scheme = (contract.get("scheme") ?? .Null).as_str() ?? "https"
+    let host = (contract.get("host") ?? .Null).as_str() ?? ""
+    let allow_http = (contract.get("allow_http") ?? .Null).as_bool() ?? false
+    let is_password = (contract.get("is_password") ?? .Null).as_bool() ?? false
+    let field_kind = (contract.get("field_kind") ?? .Null).as_str() ?? "text"
+    if scheme == "http" && !allow_http { return .Some(rejected("http_not_allowed", 403)) }
+    if scheme != "https" && scheme != "http" { return .Some(rejected("site_not_allowed", 403)) }
+    let allowed = contract.get("allowed_hosts") ?? .Null
+    let host_ok = false
+    if allowed is .List(items) {
+        for i in 0..items.len() {
+            if items[i].as_str() == .Some(host.clone()) && !host.is_empty() { host_ok = true; break }
+        }
+    }
+    if !host_ok { return .Some(rejected("site_not_allowed", 403)) }
+    if is_password && field_kind != "password" { return .Some(rejected("password_field_required", 403)) }
+    .None
+}
+
+priv fn interact(mut s: Session, e: Event) -> str {
+    let verb = e.verb.clone()
+    if verb == "open" {
+        if e.url == "fixture://form" { navigate(mut s, "form") }
+        else if e.url == "fixture://result" { navigate(mut s, "result") }
+        else { return rejected("site_not_allowed", 403) }
+    } else if verb == "back" {
+        if s.previous.is_empty() { return rejected("no_history", 409) }
+        let page = s.previous.clone()
+        navigate(mut s, page)
+    } else if verb == "read" {
+        s.read_id += 1
+        s.current = true
+        let id = s.read_id
+        if s.page == "form" {
+            return "{\"status\":200,\"page\":\"form\",\"field\":\"$id-1\",\"button\":\"$id-2\",\"masked\":true}"
+        }
+        return "{\"status\":200,\"page\":\"result\",\"button\":\"$id-2\"}"
+    } else if verb == "scroll" || verb == "input_scroll" {
+        s.offset += 600
+    } else if verb == "press" || verb == "input_key" {
+        if e.key != "Enter" && e.key != "Tab" && e.key != "Escape" { return rejected("invalid_key", 400) }
+        if e.key == "Enter" && s.filled { navigate(mut s, "result") }
+    } else if verb == "copy" {
+        if !e.secret { return rejected("missing_value", 400) }
+        s.copied = true
+    } else if verb == "click" || verb == "type" || verb == "fill" {
+        let id = s.read_id
+        if !s.current { return rejected("stale_element", 409) }
+        if verb == "click" {
+            if e.element != "$id-2" { return rejected("stale_element", 409) }
+            if s.page == "form" && !s.filled { return rejected("empty_field", 400) }
+            if s.page == "form" { navigate(mut s, "result") } else { navigate(mut s, "form") }
+        } else {
+            if s.page != "form" || e.element != "$id-1" { return rejected("stale_element", 409) }
+            if verb == "fill" && !e.secret { return rejected("missing_value", 400) }
+            if verb == "fill" {
+                if check_site_contract(e.meta) is .Some(err) { return err }
+            }
+            s.filled = true
+            if e.submit { navigate(mut s, "result") }
+        }
+    } else { return rejected("unsupported_browser_verb", 400) }
+    let page = s.page.clone()
+    let filled = s.filled
+    let offset = s.offset
+    let copied = s.copied
+    "{\"status\":200,\"page\":\"$page\",\"filled\":$filled,\"copied\":$copied,\"scroll\":$offset}"
+}
+
+priv fn browser(mut w: World, e: Event) -> str {
+    if e.verb == "teardown" {
+        let all = e.profile.is_empty() || e.profile == "*"
+        if !all && !safe_identifier(e.profile) { return rejected("invalid_profile", 400) }
+        let closed: u64 = 0
+        let helpers_stopped: u64 = 0
+        let i: u64 = 0
+        while i < w.sessions.len() {
+            if all || w.sessions[i].profile == e.profile {
+                helpers_stopped += w.sessions[i].helpers
+                let _ = w.sessions.try_remove(i)
+                closed += 1
+            } else { i += 1 }
+        }
+        return "{\"status\":200,\"closed\":$closed,\"helpers_stopped\":$helpers_stopped}"
+    }
+    if !safe_identifier(e.profile) { return rejected("invalid_profile", 400) }
+    for i in 0..w.sessions.len() {
+        if w.sessions[i].profile == e.profile {
+            if e.verb == "close" {
+                let _ = w.sessions.try_remove(i)
+                return "{\"status\":200}"
+            }
+            w.sessions[i].used = w.now
+            return interact(mut w.sessions[i], e)
+        }
+    }
+    if e.verb != "open" { return rejected("profile_closed", 409) }
+    if (e.meta.get("lock_live") ?? .Null).as_bool() == .Some(true) {
+        return rejected("profile_locked", 423)
+    }
+    if w.sessions.len() >= 8 { return rejected("browser_busy", 429) }
+    if e.url != "fixture://form" && e.url != "fixture://result" { return rejected("site_not_allowed", 403) }
+    let extra_helpers = (e.meta.get("helpers") ?? .Null).as_u64() ?? 1
+    let stale_cleared = (e.meta.get("stale_lock") ?? .Null).as_bool() ?? false
+    let s = Session {
+        profile: e.profile.clone(), used: w.now,
+        helpers: if extra_helpers == 0 { 1 } else { std.num.min<u64>(extra_helpers, 16) },
+        stale_lock_cleared: stale_cleared,
+    }
+    let result = interact(mut s, e)
+    s.previous = ""
+    w.sessions.push(s)
+    result
+}
+
+// The hub driver passes only synthetic interaction metadata. Neither a
+// command's free text nor a login value enters the browser world.
+pub fn browser_profile(name: str) -> bool { safe_identifier(name) }
+
+pub fn browser_action(mut w: World, now_ms: u64, profile: str, verb: str, url: str,
+                      element: str, key: str, secret: bool, submit: bool) -> str {
+    step(mut w, Event { op: "browser", now_ms, profile: profile.clone(), verb: verb.clone(),
+        url: url.clone(), element: element.clone(), key: key.clone(), secret, submit })
+}
+
+test "browser site contract enforces http opt-in, host allowlist and password-only fields" {
+    let bad_http = std.json.Value.parse(r#"{"site_contract":{"scheme":"http","host":"app.example","allow_http":false,"allowed_hosts":["app.example"],"is_password":true,"field_kind":"password"}}"#) ?? .Null
+    assert check_site_contract(bad_http) == .Some(rejected("http_not_allowed", 403))
+    let ok_http = std.json.Value.parse(r#"{"site_contract":{"scheme":"http","host":"app.example","allow_http":true,"allowed_hosts":["app.example"],"is_password":true,"field_kind":"password"}}"#) ?? .Null
+    assert check_site_contract(ok_http) is .None
+    let wrong_field = std.json.Value.parse(r#"{"site_contract":{"scheme":"https","host":"app.example","allowed_hosts":["app.example"],"is_password":true,"field_kind":"text"}}"#) ?? .Null
+    assert check_site_contract(wrong_field) == .Some(rejected("password_field_required", 403))
+    let wrong_host = std.json.Value.parse(r#"{"site_contract":{"scheme":"https","host":"evil.example","allowed_hosts":["app.example"],"is_password":false,"field_kind":"text"}}"#) ?? .Null
+    assert check_site_contract(wrong_host) == .Some(rejected("site_not_allowed", 403))
+}
+
+test "browser teardown stops lingering helpers and open clears stale locks but respects live locks" {
+    let w = empty()
+    let live = Event { op: "browser", profile: "p1", verb: "open", url: "fixture://form", meta: std.json.Value.parse(r#"{"lock_live":true}"#) ?? .Null }
+    assert browser(mut w, live) == rejected("profile_locked", 423)
+    let stale = Event { op: "browser", profile: "p1", verb: "open", url: "fixture://form", meta: std.json.Value.parse(r#"{"stale_lock":true,"helpers":3}"#) ?? .Null }
+    assert browser(mut w, stale).contains("\"status\":200")
+    assert w.sessions.len() == 1 && w.sessions[0].stale_lock_cleared
+    let torn = browser(mut w, Event { op: "browser", profile: "*", verb: "teardown" })
+    assert torn == r#"{"status":200,"closed":1,"helpers_stopped":3}"# && w.sessions.is_empty()
+}

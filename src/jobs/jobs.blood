@@ -1,0 +1,320 @@
+namespace runner
+
+priv extern service JobProcess {
+    fn rewrite(mode: i32, model: [u8], prompt: [u8]) -> i32 = "dev_rewrite_start"
+    fn start(folder: [u8], mode: i32, memory: u64) -> i32 = "dev_job_start"
+    fn poll(pid: i32, stop: i32) -> i32 = "dev_job_poll"
+    fn clear(id: [u8], checkout: i32) -> i32 = "dev_job_clear"
+    fn sleep(millis: u64) = "dev_job_sleep"
+}
+
+priv struct JobPool {
+    after: Vec<Watch> = []
+    scripted: bool = false
+    watch_dirty: bool = false
+    reminder: str = ""
+    termination_signal: i32 = 0
+    restored: bool = false
+    wakes: u64 = 0
+    rewrites: Rewrite = Rewrite {}
+    active: Vec<Compute> = []
+    container_fixture: bool = false
+    residue: u64 = 0
+    victim: str = ""
+    disk_reason: str = ""
+    closed: bool = false
+    importers: SideWorker = SideWorker { name: "importers" }
+    calls: SideWorker = SideWorker { name: "close-calls" }
+    side_enabled: bool = false
+    side_polled: bool = false
+    polled_at: u64 = 0
+    polled_with_hints: bool = false
+    relay_accepted: bool = false
+    relay_fresh: bool = false
+    relay_release: str = ""
+    importer_hint: bool = false
+    errors: u64 = 0
+}
+
+priv struct Compute {
+    id: str
+    assigned: str
+    pid: i32 = 0
+    termination_signal: i32 = 0
+    launched: bool = false
+    restartable: bool = false
+    checkout: bool = false
+    container: bool = false
+    disk: u64 = std.u64.MAX
+    search: bool = false
+    allocated: u64 = 0
+    began: u64 = 0
+    last_contact: u64 = 0
+    last_log: u64 = 0
+    timeout: u64 = 3600000
+    memory: u64 = 268435456
+    observed: u64 = 0
+    requested_hours: str = "1"
+    requested_gb: str = "0.25"
+    receipt: str = ""
+    retry_after: u64 = 0
+    stored: bool = false
+    acknowledged: bool = false
+    interrupted: bool = false
+    stopped: bool = false
+    finished: bool = false
+}
+
+@derive(std.Json)
+priv struct JobRecord {
+    assigned_at: str
+    receipt: str = ""
+    interrupted: bool = false
+    restartable: bool = false
+    checkout: bool = false
+    accepted: bool = false
+}
+
+priv fn jobs_running(pool: JobPool) -> str {
+    let result: Vec<str> = []
+    for j in pool.active {
+        if j.assigned.is_empty() || j.finished { continue }
+        let id = j.id.clone()
+        let at = std.json.encode(j.assigned)
+        result.push("{\"id\":\"$id\",\"assigned_at\":$at}")
+    }
+    result.sort()
+    let text = std.text.join(result, ",")
+    "[$text]"
+}
+
+priv fn jobs_readiness(pool: JobPool, diagnostics: bool) -> str {
+    let closed = pool.closed
+    let residue = pool.residue
+    let extra = if diagnostics { ",\"fixture_available\":${container_ready(pool)}" } else { "" }
+    "{\"plain\":false,\"why\":\"synthetic workloads only\",\"docker\":false,\"residue\":$residue$extra,\"closing\":$closed,\"work_bytes\":null,\"docker_bytes\":null}"
+}
+
+priv fn container_ready(pool: JobPool) -> bool {
+    if pool.closed || !pool.container_fixture || pool.residue != 0 { return false }
+    for j in pool.active {
+        if j.container && j.pid > 0 { return false }
+    }
+    true
+}
+
+priv fn jobs_hold_restart(pool: JobPool) -> bool {
+    if pool.rewrites.busy { return true }
+    for j in pool.active {
+        if !j.restartable && !j.assigned.is_empty() && !j.stored && !j.finished { return true }
+    }
+    false
+}
+
+priv fn job_id(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36 {
+        let c = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' { return false }
+        } else if !std.enc.is_lower_hex_byte(c) { return false }
+    }
+    true
+}
+
+priv fn job_key(op: str, id: str, stamp: str) -> str {
+    let hex = std.enc.hex_str(std.crypto.sha256("$op $id $stamp"))
+    let out = ""
+    for i in 0..32 {
+        if i == 8 || i == 12 || i == 16 || i == 20 { out.push("-") }
+        out.push(hex[i..i + 1])
+    }
+    out
+}
+
+priv fn job_dir(path: str) -> bool needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return false }
+    if !exists {
+        std.sys.Fs.create_dir_mode(path, 448) catch { std.sys.IoError { .. } => return false }
+    }
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    info.kind == .Dir
+}
+
+priv fn job_folder(id: str) -> bool needs { std.sys.Fs } {
+    let folder = "jobs/$id"
+    if !job_dir(folder) || !job_dir("$folder/work") || !job_dir("$folder/tmp") || !job_dir("$folder/out") { return false }
+    let file = "$folder/tmp/output.log"
+    let exists = std.sys.Fs.exists(file) catch { std.sys.IoError { .. } => return false }
+    if !exists { return true }
+    let stat = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => return false }
+    stat.kind == .File && stat.nlink == 1
+}
+
+priv fn job_text(path: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(stat) {
+        if stat.kind == .File && stat.nlink == 1 && stat.len <= 1000000 { return std.sys.Fs.read_text(path) ?? "" }
+    }
+    ""
+}
+
+priv fn job_log(id: str) -> str needs { std.sys.Fs } {
+    let path = "jobs/$id"
+    // Without the resolved home the log could not hide its own path.
+    let home = std.sys.Fs.resolve(path) ?? ""
+    if home.is_empty() { return "" }
+    let text = job_text("$path/tmp/output.log").replace(home, "<job>")
+    if text.len() <= 16000 { return text }
+    let offset = text.len() - 16000
+    while !text.is_char_boundary(offset) { offset += 1 }
+    text[offset..text.len()].clone()
+}
+
+// Preserve the previous complete receipt until its replacement is stable.
+// A dangling symlink also occupies a staging name.
+priv fn job_replace(path: str, data: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(meta) {
+        if meta.kind != .File || meta.nlink != 1 { return false }
+    }
+    if data.len() > 1000000 { return false }
+    for i in 0..8 {
+        let next = "$path.next-$i"
+        if (try std.sys.Fs.lstat(next)) is .Ok(_) { continue }
+        std.sys.Fs.write_durable(next, data, .Stable) catch { std.sys.IoError { .. } => return false }
+        std.sys.Fs.rename(next, path) catch { std.sys.IoError { .. } => return false }
+        return true
+    }
+    false
+}
+
+priv fn job_save(j: Compute, accepted: bool) -> bool needs { std.sys.Fs } {
+    if j.assigned.is_empty() { return true }
+    let id = j.id.clone()
+    let record = JobRecord {
+        assigned_at: j.assigned.clone(), receipt: if accepted { "" } else { j.receipt.clone() },
+        interrupted: j.interrupted, restartable: j.restartable, checkout: j.checkout, accepted,
+    }
+    job_replace("compute-jobs/$id.json", std.json.encode(record))
+}
+
+priv fn job_outcome(mut j: Compute, state: str, code: str, reason: str, kind: str) needs { std.sys.Fs } {
+    let log = std.json.encode(job_log(j.id))
+    let why = std.json.encode(reason)
+    // A failed command may still have useful output. A rejected preparation
+    // never owns files left by an earlier assignment.
+    let archive = if j.launched { job_output(j.id) } else { "" }
+    let body = "{\"state\":\"$state\",\"exit_code\":$code,\"reason\":$why,\"log\":$log,\"output_base64\":\"$archive\""
+    if !j.assigned.is_empty() {
+        let at = std.json.encode(j.assigned)
+        body.push(",\"assigned_at\":$at")
+        if !kind.is_empty() { body.push(",\"failure_kind\":\"$kind\"") }
+    }
+    body.push("}")
+    j.receipt = body
+    j.stored = job_save(j, false)
+}
+
+priv fn job_mode(command: str) -> i32 {
+    if command == "fixture:success" { return 1 }
+    if command == "fixture:failure" { return 2 }
+    if command == "fixture:hold" { return 3 }
+    if command == "fixture:environment" { return 4 }
+    if command == "fixture:long-log" { return 5 }
+    if command == "fixture:copy" { return 6 }
+    if command == "fixture:environment-failure" { return 11 }
+    if command == "fixture:resume" { return 12 }
+    if command == "fixture:until-release" { return 13 }
+    if command == "fixture:family" { return 15 }
+    if command == "fixture:terminate" { return 16 }
+    0
+}
+
+priv fn job_limit(v: std.json.Value, key: str, scale: f64, fallback: u64) -> u64 {
+    let .Number(n) = field(v, key) else { return fallback }
+    let f = std.num.parse_f64(n.text) ?? 0.0
+    if f <= 0.0 || f > 100000.0 { return 0 }
+    (f * scale).to_u64()
+}
+
+priv fn job_launch(mut j: Compute, port: u64, now: u64, closing: bool, fixture_ready: bool)
+    needs { Local, JobProcess, std.sys.Fs, std.sys.Process } {
+    let id = j.id.clone()
+    let path = "runners/compute/$id"
+    let marker = "compute-jobs/$id.json"
+    if std.sys.Fs.exists(marker) ?? true {
+        let old = std.json.decode<JobRecord>(job_text(marker)) catch { std.json.Bad { .. } => return }
+        // Settle the old assignment under its original fence even when
+        // the next heartbeat has already named a replacement.
+        if !old.accepted {
+            if !job_folder(id) { return }
+            j.assigned = old.assigned_at.clone()
+            j.restartable = old.restartable
+            j.checkout = old.checkout
+            j.stored = true
+            if old.receipt.is_empty() {
+                j.interrupted = true
+                job_outcome(mut j, "failed", "null", "Runner restarted", "runner_restart")
+            } else {
+                j.interrupted = old.interrupted
+                j.receipt = old.receipt.clone()
+            }
+            return
+        }
+        if old.assigned_at == j.assigned { return }
+    }
+    let reply = get(port, path)
+    if reply.status == 404 { job_forget(id); return }
+    if !success(reply) || string(reply.body, "id") != id { return }
+    let at = string(reply.body, "assigned_at")
+    if !j.assigned.is_empty() && j.assigned != at { return }
+    j.assigned = at.clone()
+    j.restartable = flag(reply.body, "restartable")
+    if !at.is_empty() && (std.sys.Fs.exists(marker) ?? true) {
+        let old = std.json.decode<JobRecord>(job_text(marker)) catch { std.json.Bad { .. } => return }
+        if old.assigned_at == at || !old.accepted { return }
+    }
+    if closing && !j.restartable && !at.is_empty() { return }
+    j.container = flag(reply.body, "docker")
+    if j.container && (!fixture_ready || at.is_empty()) { return }
+    if !job_folder(id) { return }
+    j.disk = job_limit(reply.body, "disk_gb", 1073741824.0, std.u64.MAX)
+    let mode = job_mode(string(reply.body, "command"))
+    j.memory = job_limit(reply.body, "memory_gb", 1073741824.0, 268435456)
+    j.timeout = job_limit(reply.body, "hours", 3600000.0, 3600000)
+    if field(reply.body, "hours") is .Number(hours) { j.requested_hours = hours.text.clone() }
+    if field(reply.body, "memory_gb") is .Number(gb) { j.requested_gb = gb.text.clone() }
+    let repo = string(reply.body, "repo")
+    let revision = string(reply.body, "revision")
+    j.checkout = !repo.is_empty() || !revision.is_empty()
+    if mode == 0 || j.memory == 0 || j.timeout == 0 ||
+        (j.checkout && !runner.worktrees.snapshot(repo, revision, id)) {
+        job_outcome(mut j, "failed", "null", "Unsupported synthetic workload", "")
+        return
+    }
+    let problem = job_input(id, string(reply.body, "files_base64"), mode)
+    if !problem.is_empty() {
+        job_outcome(mut j, "failed", "null", problem, "")
+        return
+    }
+    let body = "{\"state\":\"running\",\"starting\":true"
+    let key = ""
+    if !at.is_empty() {
+        let quoted = std.json.encode(at)
+        body.push(",\"assigned_at\":$quoted")
+        key = job_key("start", id, at)
+    }
+    body.push("}")
+    let answer = request(port, path, body, key)
+    if !success(answer) { return }
+    if flag(answer.body, "stop") || j.stopped {
+        job_outcome(mut j, "stopped", "null", "Stopped", "")
+        return
+    }
+    if !job_save(j, false) { return }
+    j.pid = JobProcess.start("jobs/$id", mode, j.memory)
+    j.launched = j.pid > 0
+    j.began = now
+    j.last_contact = now
+    j.last_log = now
+    if j.pid <= 0 { job_outcome(mut j, "failed", "null", "Process start failed", "") }
+}

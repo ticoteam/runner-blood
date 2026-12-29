@@ -1,0 +1,213 @@
+namespace runner.providers
+
+// Commands can outlive their turn. Only the server can tell us whether a
+// command missing its completion is still attached to a live terminal.
+pub struct Command {
+    pub id: str
+    pub turn: str
+    pub line: str
+    pub process: str
+}
+
+pub struct Settlement {
+    pub status: str = ""
+    pub error: std.json.Value = .Null
+    pub live: Vec<str> = []
+    pub cursors: Vec<str> = []
+    pub deadline: u64 = 0
+}
+
+priv fn finish_earlier_command(mut s: Session, turn: str, entry: std.json.Value) -> bool {
+    if field(entry, "type") != "commandExecution" { return false }
+    let id = field(entry, "id")
+    for i in 0..s.commands.len() {
+        if s.commands[i].turn == turn && s.commands[i].id == id {
+            let _ = s.commands.try_remove(i)
+            return true
+        }
+    }
+    false
+}
+
+// The final read can contain notices following turn/completed. They still
+// belong to this process. Never open a new turn merely because it spoke.
+priv fn codex_idle(mut s: Session, mut b: Batch, line: std.json.Value) {
+    if !value(line, "id").is_null() {
+        if s.state.late_start != 0 && count(line, "id") == s.state.late_start && field(line, "method").is_empty() {
+            s.state.late_start = 0
+            let id = field(value(value(line, "result"), "turn"), "id")
+            s.state.late_start_failed = !value(line, "error").is_null() || id != s.turn_id
+        }
+        return
+    }
+    let params = value(line, "params")
+    let thread = field(params, "threadId")
+    if !thread.is_empty() && thread != s.thread_id { return }
+    match field(line, "method") {
+        "item/completed" => {
+            let entry = value(params, "item")
+            let turn = field(params, "turnId")
+            if thread == s.thread_id && finish_earlier_command(mut s, turn, entry) && turn == s.turn_id {
+                codex_item(mut s, mut b, entry, true, "")
+            }
+        },
+        "thread/status/changed" | "account/rateLimits/updated" | "thread/goal/updated" | "thread/goal/cleared" => {
+            codex_frame(mut s, mut b, line)
+        },
+        "turn/completed" => {
+            let home = s.thread_id.clone()
+            codex_expired_over(mut s, home, field(value(params, "turn"), "id"))
+        },
+        "turn/started" => { s.state.unattributed = true },
+        _ => {},
+    }
+}
+
+priv fn note_command(mut s: Session, entry: std.json.Value, done: bool) {
+    let id = field(entry, "id")
+    if id.is_empty() { return }
+    let pid = field(entry, "processId")
+    for i in 0..s.commands.len() {
+        if s.commands[i].id != id { continue }
+        if done { let _ = s.commands.try_remove(i) }
+        else if !pid.is_empty() { s.commands[i].process = pid }
+        return
+    }
+    if !done {
+        s.commands.push(Command { id, turn: s.turn_id.clone(), line: field(entry, "command"), process: pid })
+    }
+}
+
+priv fn list_terminals(mut s: Session, mut b: Batch, cursor: str) {
+    let params = "{\"threadId\":${q(s.thread_id)}"
+    if !cursor.is_empty() {
+        s.state.settlement.cursors.push(cursor.clone())
+        params.push(",\"cursor\":${q(cursor)}")
+    }
+    params.push("}")
+    rpc(mut s, mut b, "thread/backgroundTerminals/list", params)
+    s.deadline = s.state.settlement.deadline
+}
+
+priv fn settle_commands(mut s: Session, mut b: Batch, status: str, error: std.json.Value) -> bool {
+    let current = false
+    for command in s.commands {
+        if command.turn == s.turn_id { current = true; break }
+    }
+    if !current { return false }
+    s.retry_after = 0
+    s.state.settlement = Settlement { status: status.clone(), error: error.clone(), deadline: s.now_ms + 10000 }
+    list_terminals(mut s, mut b, "")
+    true
+}
+
+priv fn terminal_page(mut s: Session, mut b: Batch, m: std.json.Value) {
+    let result = value(m, "result")
+    let page = value(result, "data")
+    if !value(m, "error").is_null() || !page.is_array() {
+        finish_settlement(mut s, mut b, false)
+        return
+    }
+    for i in 0..page.len() {
+        let pid = field(item(page, i), "processId")
+        if !pid.is_empty() { s.state.settlement.live.push(pid) }
+    }
+    let cursor = field(result, "nextCursor")
+    if cursor.is_empty() { finish_settlement(mut s, mut b, true) }
+    else if s.state.settlement.cursors.contains(cursor) { finish_settlement(mut s, mut b, false) }
+    else { list_terminals(mut s, mut b, cursor) }
+}
+
+priv fn finish_settlement(mut s: Session, mut b: Batch, listed: bool) {
+    let check = s.state.settlement.clone()
+    s.state.settlement = Settlement {}
+    if listed {
+        let spare = false
+        for pid in check.live {
+            let claimed = false
+            for command in s.commands {
+                if command.process == pid { claimed = true; break }
+            }
+            if !claimed { spare = true; break }
+        }
+        let i: u64 = 0
+        while i < s.commands.len() {
+            let cmd = s.commands[i].clone()
+            let present = if cmd.process.is_empty() { spare } else { check.live.contains(cmd.process) }
+            if cmd.turn != s.turn_id || present { i += 1; continue }
+            let _ = s.commands.try_remove(i)
+            let row = std.json.object()
+            row.push("id", .Str(cmd.id.clone()))
+            row.push("command", .Str(cmd.line.clone()))
+            row.push("type", .Str("commandExecution"))
+            row.push("status", .Str("interrupted"))
+            codex_item(mut s, mut b, row.finish(), true, "")
+        }
+    } else {
+        // A failed lookup proves nothing about the fate of the command.
+        s.state.unattributed = true
+    }
+    if check.status == "failed" { codex_error(mut s, mut b, check.error, false) }
+    else { complete(mut s, mut b, check.status, "") }
+}
+
+priv fn commanding() -> Session {
+    let s = Session {
+        harness: "codex", thread_id: "t", session_id: "t", turn_id: "u",
+        active: true, confirmed: true, now_ms: 5,
+    }
+    let _ = receive(mut s, r#"{"method":"item/started","params":{"threadId":"t","turnId":"u","item":{"type":"commandExecution","id":"named","processId":"p","command":"cat fixture"}}}"#)
+    s
+}
+
+test "a command without a process cannot claim another command's terminal" {
+    let s = commanding()
+    let _ = receive(mut s, r#"{"method":"item/started","params":{"threadId":"t","turnId":"u","item":{"type":"commandExecution","id":"unknown"}}}"#)
+    let waiting = receive(mut s, r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"u","status":"completed"}}}"#)
+    assert waiting.events.is_empty() && waiting.frames.len() == 1 && s.active
+    let end = receive(mut s, r#"{"id":1,"result":{"data":[{"processId":"p"}]}}"#)
+    assert end.events.len() == 2 && end.events[0].contains("unknown") && end.events[0].contains("interrupted")
+    assert end.events[1].contains("turn_completed") && !s.active
+    assert s.commands.len() == 1 && s.commands[0].id == "named" && can_park(s)
+    let late = r#"{"method":"item/completed","params":{"threadId":"t","turnId":"u","item":{"type":"commandExecution","id":"named","status":"completed"}}}"#
+    let later = s.clone()
+    later.warm = true
+    later.turn_id = "next"
+    let _ = start(mut later, "new")
+    let earlier = receive(mut later, late)
+    assert earlier.events.is_empty() && later.commands.is_empty()
+    let last = receive(mut s, late)
+    assert last.events.len() == 1 && s.commands.is_empty()
+    assert receive(mut s, late).events.is_empty()
+    let idle = receive(mut s, r#"{"method":"thread/status/changed","params":{"threadId":"t","status":{"type":"idle"}}}"#)
+    assert idle.events[0].contains("idle") && !s.active
+}
+
+test "a final command notification can race the terminal list and an error waits for reconciliation" {
+    for race in [true, false] {
+        let s = commanding()
+        let waiting = receive(mut s, r#"{"method":"error","params":{"threadId":"t","turnId":"u","error":{"message":"outage"}}}"#)
+        assert waiting.events.is_empty() && waiting.frames[0].contains("backgroundTerminals/list")
+        if race {
+            let last = receive(mut s, r#"{"method":"item/completed","params":{"threadId":"t","turnId":"u","item":{"type":"commandExecution","id":"named"}}}"#)
+            assert last.events.len() == 1 && last.events[0].contains("completed")
+        }
+        let result = receive(mut s, r#"{"id":1,"result":{"data":[]}}"#)
+        if race { assert result.events.len() == 1 }
+        else { assert result.events.len() == 2 && result.events[0].contains("interrupted") }
+        assert result.events[result.events.len()-1].contains("turn_failed") && s.commands.is_empty()
+    }
+}
+
+test "terminal listing failures keep the original outcome and leave command status unknown" {
+    for reply in [r#"{"id":2,"error":{"message":"unavailable"}}"#, r#"{"id":2,"result":{}}"#, "timeout"] {
+        let s = commanding()
+        let _ = receive(mut s, r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"u","status":"completed"}}}"#)
+        let _ = tick(mut s, 10004)
+        let page = receive(mut s, r#"{"id":1,"result":{"data":[],"nextCursor":"a"}}"#)
+        assert s.active && page.frames.len() == 1 && s.deadline == 10005
+        let end = if reply == "timeout" { tick(mut s, 10005) } else { receive(mut s, reply) }
+        assert end.events.len() == 1 && end.events[0].contains("turn_completed")
+        assert s.commands.len() == 1 && !can_park(s)
+    }
+}

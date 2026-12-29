@@ -1,0 +1,554 @@
+namespace runner
+
+// Claude loses its place in a long call. Start over from the hub's recap at
+// this measured context, whatever compaction limit the bot has.
+priv const CALL_CONTEXT: u64 = 24000
+priv const INTERRUPT_MS: u64 = 2000
+// Codex must answer a call's turn/start this soon. Speech cannot wait for the
+// ordinary request limit.
+priv const START_ACK_MS: u64 = 10000
+
+// A call owns one provider process for many questions. Only completed primers
+// can seed a later Codex attempt, and only within this call and job.
+priv struct Voice {
+    call: str = ""
+    notes: str = ""
+    question: str = ""
+    previous: str = ""
+    spoken: str = ""
+    answer: str = ""
+    frame_ms: str = "null"
+    text_ms: str = "null"
+    poll_length: u64 = 0
+    sent: u64 = 0
+    cancel_until: u64 = 0
+    ack_request: u64 = 0
+    ack_until: u64 = 0
+    separator: bool = false
+    ready: bool = false
+    restart: bool = false
+    closing: bool = false
+    starting: bool = false
+    pushed: bool = false
+    yielded: bool = false
+    poll_phase: str = ""
+}
+
+priv fn meeting(a: std.json.Value) -> std.json.Value {
+    let msg = field(a, "message")
+    if string(msg, "sender_id") != "keeper" { return .Null }
+    field(field(msg, "refs"), "live_meeting")
+}
+
+priv fn voice_key(a: std.json.Value, default_key: str) -> str {
+    let call = string(meeting(a), "voice_call")
+    if call.is_empty() { return default_key.clone() }
+    let job = string(a, "job_id")
+    "call-voice:$call:$job:$default_key"
+}
+
+priv fn call_primer(raw: str, header: str) -> str {
+    let line = header.trim()
+    if line.is_empty() { return raw.clone() }
+    let parts = raw.split("\n\n")
+    if parts.len() < 2 { return "$line\n\n$raw" }
+    let last = parts.len() - 1
+    let head = std.text.join(parts.slice(0, last), "\n\n").trim_end()
+    "$head\n\n$line\n\n${parts[last]}"
+}
+
+priv fn call_question(mut v: Voice, turn: std.json.Value) -> str {
+    let notes = string(turn, "notes")
+    let hash = std.enc.hex_32(std.crypto.sha256(notes))
+    let body = string(turn, "text")
+    let question = "Participant utterance:\n$body"
+    if hash == v.notes { return question }
+    v.notes = hash
+    "Updated call notes (context only):\n$notes\n\n$question"
+}
+
+priv fn call_answer(v: Voice) -> str {
+    let spoken = v.spoken.trim()
+    let answer = v.answer.trim()
+    if answer.starts_with(spoken) { return answer }
+    if spoken.ends_with(answer) { return spoken }
+    "$spoken\n\n$answer"
+}
+
+priv fn end_call(db: runner.storage.Db, mut t: Turn)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    // A draining runner hands the call back. Only a hub closure or a person's
+    // stop retires the thread that the next attempt would resume.
+    let paused = !t.voice.closing && (t.drain_capped || t.lease.reason == "Runner stopping")
+    t.voice.closing = true
+    t.outcome = if t.lease.stopped { "interrupted" } else { "completed" }
+    if !paused && !t.provider.session_id.is_empty() {
+        db.forget_session(t.bot, t.conversation, t.provider.harness, t.provider.session_id)?
+    }
+}
+
+// A warmed Codex thread survives its process. Return the attempt to the queue
+// with the thread still saved under this call and job.
+priv fn yield_call(mut t: Turn) {
+    t.voice.yielded = true
+    t.voice.question = ""
+    t.voice.cancel_until = 0
+    t.yielded = true
+    t.outcome = "interrupted"
+}
+
+priv fn warmed(t: Turn) -> bool {
+    t.voice.ready || (t.voice.starting && !t.provider.session_id.is_empty())
+}
+
+priv fn exit_event(event: std.json.Value) -> str {
+    let reason = empty_or(string(event, "error"), "Codex closed the voice session")
+    let code = field(event, "exit_code")
+    let extra = if code.is_null() { "" } else { ",\"exit_code\":${code.encode()}" }
+    "{\"kind\":\"error\",\"error\":${std.json.encode(reason)}$extra,\"process_exit\":true}"
+}
+
+// Codex starts each later message as a new paragraph.
+priv fn next_paragraph(text: str) -> str {
+    let body = text.trim()
+    if body.is_empty() { return "\n\n" }
+    let end = text.trim_end().len()
+    "\n\n$body${text[end..]}"
+}
+
+priv fn mark_text(mut v: Voice, now: u64) {
+    let elapsed = now - std.num.min(now, v.sent)
+    if v.frame_ms == "null" { v.frame_ms = "$elapsed" }
+    if v.text_ms == "null" { v.text_ms = "$elapsed" }
+}
+
+priv fn speak(mut v: Voice, mut out: Vec<str>, event: std.json.Value, now: u64, codex: bool) {
+    let kind = string(event, "kind")
+    let id = std.json.encode(v.question)
+    let text = string(event, "text")
+    let elapsed = now - std.num.min(now, v.sent)
+    if v.frame_ms == "null" { v.frame_ms = "$elapsed" }
+    let delta = ""
+    if kind == "delta" {
+        if text.is_empty() || string(event, "delta_kind") == "thought" { return }
+        delta = text.clone()
+        if codex && v.separator && !v.spoken.trim().is_empty() {
+            v.spoken = "${v.spoken.trim_end()}"
+            delta = next_paragraph(text)
+        }
+        v.separator = false
+        v.spoken.push(delta)
+    } else if kind == "message" {
+        if !v.separator && !v.spoken.is_empty() && v.spoken.trim_end() == v.spoken {
+            delta = " "
+            if !codex { v.spoken.push(delta) }
+        }
+        v.separator = true
+        v.answer = text.clone()
+    } else { return }
+    if !text.is_empty() { mark_text(mut v, now) }
+    if !delta.is_empty() {
+        out.push("{\"kind\":\"delta\",\"voice_turn\":$id,\"text\":${std.json.encode(delta)}}")
+    }
+}
+
+// Only the matching response settles turn/start. A turn/started notification
+// or early speech does not. An interrupt has its own, shorter limit.
+priv fn start_unanswered(mut v: Voice, s: runner.providers.Session, now: u64) -> bool {
+    let request = if s.active && s.stage == "turn/start" { s.pending } else { s.state.late_start }
+    if s.harness != "codex" || request == 0 {
+        v.ack_request = 0
+        return false
+    }
+    if v.ack_request != request {
+        v.ack_request = request
+        v.ack_until = now + START_ACK_MS
+    }
+    v.cancel_until == 0 && now >= v.ack_until
+}
+
+// Claude's finals name the model that answered, or an empty string if no
+// message named one. Codex finals carry no model.
+priv fn final_voice(v: Voice, s: runner.providers.Session) -> str {
+    let id = std.json.encode(v.question)
+    let text = std.json.encode(call_answer(v))
+    let timing = "{\"poll_ms\":${v.poll_length},\"first_frame_ms\":${v.frame_ms},\"first_text_ms\":${v.text_ms}}"
+    let model = if s.harness == "codex" { "" } else { ",\"model\":${std.json.encode(s.state.observed_model)}" }
+    "{\"kind\":\"message\",\"voice_turn\":$id,\"text\":$text$model,\"final\":true,\"timing\":$timing}"
+}
+
+priv fn voice_batch(db: runner.storage.Db, mut t: Turn, received: runner.providers.Batch) -> runner.providers.Batch
+    needs { runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    if t.voice.call.is_empty() { return received.clone() }
+    let batch = received.clone()
+    batch.events.clear()
+    // Output after a yield has no question or primer to belong to.
+    if t.voice.yielded { return batch }
+    let now = now_us() / 1000
+    let codex = t.provider.harness == "codex"
+    let ended: std.json.Value = .Null
+    // Claude acknowledges an interrupt before its result. That normally closes
+    // stdin, but this process still has the rest of the call to answer.
+    if t.voice.cancel_until != 0 && !t.voice.closing && !t.lease.stopped { batch.close = false }
+    for raw in received.events {
+        let event = json(raw)
+        let kind = string(event, "kind")
+        if kind == "turn_failed" || kind == "turn_completed" {
+            t.spent_in += t.provider.state.usage.input
+            t.spent_out += t.provider.state.usage.output
+            t.provider.state.usage = runner.providers.Usage {}
+            if t.voice.closing || t.lease.stopped {
+                end_call(db, mut t)?
+                break
+            }
+            let asked = !t.voice.question.is_empty()
+            if t.voice.cancel_until != 0 {
+                t.voice.cancel_until = 0
+                if !codex && t.child.is_none() { t.voice.restart = true }
+            } else if kind == "turn_failed" {
+                if codex && warmed(t) && t.child.is_none() && flag(event, "process_exit") {
+                    ended = event.clone()
+                    break
+                }
+                let refused = t.provider.state.resume_failure.clone()
+                if codex && asked && (refused == "not_found" || refused == "resume_failed") {
+                    // The saved thread is gone. Prime another one, then let
+                    // the next ready read supply this same question again.
+                    t.voice.restart = true
+                    t.voice.previous = ""
+                    t.voice.question = ""
+                    t.poll_ms = 0
+                    break
+                }
+                batch.events.push(raw.clone())
+                break
+            } else if !asked {
+                if string(event, "status") != "completed" {
+                    t.outcome = "failed"
+                    t.text = "Voice primer did not complete"
+                    break
+                }
+                if t.provider.harness == "codex" && t.provider.confirmed && !t.provider.session_id.is_empty() {
+                    db.save_session(t.bot, t.conversation, t.provider.harness, t.provider.session_id)?
+                }
+                t.voice.ready = true
+            } else {
+                // Codex can stop a turn on its own. Settle the question with
+                // no text instead of presenting a fragment as the answer.
+                if string(event, "status") == "interrupted" {
+                    t.voice.spoken = ""
+                    t.voice.answer = ""
+                }
+                if !codex { mark_text(mut t.voice, now) }
+                batch.events.push(final_voice(t.voice, t.provider))
+            }
+            t.voice.question = ""
+            t.poll_ms = 0
+            t.provider.warm = true
+            // A primer never counts, or a long recap would restart forever.
+            if asked && !codex && t.provider.context_tokens >= CALL_CONTEXT {
+                t.voice.restart = true
+            }
+        } else if !t.voice.question.is_empty() && t.voice.cancel_until == 0 && !t.voice.closing && !t.lease.stopped {
+            speak(mut t.voice, mut batch.events, event, now, codex)
+        }
+    }
+    if codex && warmed(t) && t.child.is_none() && !t.provider.active && !t.voice.restart &&
+        t.outcome.is_empty() && !t.lease.stopped && !t.lease.lost {
+        batch.events.push(exit_event(ended))
+        yield_call(mut t)
+    }
+    if codex && t.provider.state.late_start_failed && t.outcome.is_empty() && !t.voice.closing {
+        t.outcome = "failed"
+        t.text = "Codex refused the voice turn"
+    }
+    // The scheduler ticks the provider on every pass, so an empty batch still
+    // reaches this check while the app server is silent.
+    if start_unanswered(mut t.voice, t.provider, now) && t.outcome.is_empty() && t.child.is_some() &&
+        !t.voice.closing && !t.lease.stopped && !t.lease.lost {
+        if warmed(t) { yield_call(mut t) }
+        else {
+            t.outcome = "failed"
+            t.text = "Codex did not acknowledge the voice primer"
+        }
+    }
+    batch
+}
+
+priv fn prime_call(db: runner.storage.Db, mut t: Turn, raw: str)
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let primer = raw.clone()
+    // The hub may begin its own sentence with this instruction.
+    if t.provider.harness == "codex" && !primer.contains("answer in one or two short spoken sentences") &&
+        !primer.contains("Answer in one or two short spoken sentences") {
+        primer = "For call replies, answer in one or two short spoken sentences.\n$primer"
+    }
+    if t.provider.harness == "claude-code" { t.provider.warm = true }
+    let batch = runner.providers.start(mut t.provider, primer)
+    apply_batch(db, mut t, batch)?
+}
+
+priv fn begin_call(mut t: Turn) -> bool {
+    let record = meeting(t.attempt)
+    let call = string(record, "voice_call")
+    if call.is_empty() { return false }
+    t.voice.call = call
+    if t.provider.harness != "codex" && t.provider.harness != "claude-code" {
+        t.outcome = "failed"
+        t.text = "Voice requires Codex or Claude Code"
+        return true
+    }
+    t.voice.notes = string(record, "notes_stamp")
+    t.voice.starting = true
+    t.poll_ms = 0
+    true
+}
+
+priv fn start_voice(db: runner.storage.Db, mut t: Turn, state: std.json.Value)
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    t.voice.starting = false
+    if state.is_null() || flag(state, "closed") {
+        end_call(db, mut t)?
+    } else if t.provider.harness == "codex" && !t.provider.session_id.is_empty() {
+        t.voice.ready = true
+        t.voice.notes = ""
+        t.poll_ms = 0
+    } else {
+        let raw = string(field(t.attempt, "message"), "body")
+        prime_call(db, mut t, call_primer(raw, string(t.attempt, "run_header")))?
+    }
+}
+
+priv fn restart_call(db: runner.storage.Db, mut t: Turn, state: std.json.Value, now: u64)
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let primer = string(state, "primer")
+    if primer.trim().is_empty() {
+        t.outcome = "failed"
+        t.text = "The call supplied no restart primer"
+        return
+    }
+    close_child(mut t)
+    t.partial.clear()
+    t.spent_in += t.provider.state.usage.input
+    t.spent_out += t.provider.state.usage.output
+    let host = t.provider.harness.clone()
+    if !t.provider.session_id.is_empty() {
+        db.forget_session(t.bot, t.conversation, host, t.provider.session_id)?
+    }
+    let model = t.provider.model.clone()
+    let effort = t.provider.effort.clone()
+    let skills = t.provider.skills.clone()
+    let window = t.provider.compact_at
+    let directory = t.provider.pi_settings.clone()
+    let mcp = t.provider.mcp.clone()
+    t.provider = runner.providers.Session {
+        harness: host.clone(), model, effort, skills,
+        compact_at: window, pi_settings: directory, mcp,
+        thread_id: fresh_thread(t.real, host, "voice-${t.id}-$now"), turn_id: t.id.clone(), now_ms: now,
+    }
+    real_session(mut t)
+    let argv = host.clone()
+    for arg in runner.providers.arguments(t.provider) {
+        if arg.contains("\n") || arg.contains("\0") { fail runner.storage.Error.Invalid }
+        argv.push("\n")
+        argv.push(arg)
+    }
+    let settings = launch_settings(t)
+    display_settings(mut t)
+    let folder = turn_checkout(t.attempt)
+    provider_spawn(mut t, argv, folder, settings)
+    if t.child is .None {
+        t.outcome = "failed"
+        t.text = "Voice provider did not restart"
+        return
+    }
+    t.voice.restart = false
+    t.voice.ready = false
+    t.voice.cancel_until = 0
+    t.voice.notes = string(state, "notes_stamp")
+    t.voice.question = ""
+    // The hub's recap already covers the call. The run header went out once.
+    prime_call(db, mut t, primer)?
+}
+
+priv fn call_hints(mut t: Turn, feed: Feed, accepted: Option<str>, at_ms: u64) {
+    if t.voice.call.is_empty() { return }
+    let pushed = accepted == .Some(feed.release.clone()) && feed.live && at_ms < feed.heard + 25000
+    if pushed != t.voice.pushed || feed.voice.contains("${t.id}|${t.voice.call}") { t.poll_ms = 0 }
+    t.voice.pushed = pushed
+}
+
+priv fn call_interval(v: Voice) -> u64 {
+    if v.pushed { 3000 } else { 400 }
+}
+
+priv fn poll_call(db: runner.storage.Db, port: u64, mut t: Turn, now: u64, mut scratch: std.bytes.Bytes)
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    if t.voice.cancel_until != 0 {
+        if now < t.voice.cancel_until { t.poll_ms = t.voice.cancel_until; return }
+        if t.voice.closing {
+            end_call(db, mut t)?
+            return
+        }
+        if t.provider.harness == "codex" { yield_call(mut t); return }
+        t.voice.restart = true
+    }
+    if t.polling.handle.is_none() {
+        let phase = if t.voice.restart { "restart" } else if t.provider.active || t.voice.ack_request != 0 || !t.voice.ready { "busy" } else { "ready" }
+        t.voice.poll_phase = phase.clone()
+        t.poll_ms = now + call_interval(t.voice)
+        t.polling.started = now_us()
+        t.polling.handle = Local.submit(port, "attempts/${t.id}/inputs?voice=$phase", "{}", "")
+    }
+    let .Some(handle) = t.polling.handle else { return }
+    let packed = Local.progress(handle, mut scratch.slice_mut(0, 2000000))
+    if packed == std.u64.MAX { return }
+    let before = t.polling.started
+    abandon(mut t.polling)
+    let reply = decode_reply(packed, scratch)
+    if !success(reply) {
+        if !retryable(reply) {
+            t.outcome = "failed"
+            t.text = "Call input failed"
+        }
+        return
+    }
+    let state = field(reply.body, "call_voice")
+    let turn = field(state, "turn")
+    let id = string(turn, "id")
+    let closed = state.is_null() || flag(state, "closed") || flag(reply.body, "stop")
+    if closed { t.voice.closing = true }
+    if t.voice.starting {
+        if closed { end_call(db, mut t)? }
+        else { start_voice(db, mut t, state)? }
+        return
+    }
+    if t.voice.restart && !closed {
+        if t.voice.poll_phase != "restart" { t.poll_ms = 0; return }
+        restart_call(db, mut t, state, now)?
+        return
+    }
+    if t.provider.active {
+        if closed || (!t.voice.question.is_empty() && t.voice.question != id) {
+            t.voice.cancel_until = now + INTERRUPT_MS
+            let interrupted = runner.providers.interrupt_call(mut t.provider)
+            let killed = interrupted.terminate
+            apply_batch(db, mut t, interrupted)?
+            // Codex has no turn ID to interrupt yet, so its process ends. Do
+            // not claim another question for it.
+            if killed && t.provider.harness == "codex" && t.outcome.is_empty() { yield_call(mut t) }
+        }
+        return
+    }
+    if closed {
+        end_call(db, mut t)?
+        return
+    }
+    // A prompt can finish while its busy poll is in flight. A busy
+    // response must never claim or deliver the next question.
+    if t.voice.ack_request != 0 { return }
+    if t.voice.poll_phase != "ready" { t.poll_ms = 0; return }
+    if id.is_empty() || id == t.voice.previous { return }
+    let prompt = call_question(mut t.voice, turn)
+    t.voice.previous = id.clone()
+    t.voice.question = id
+    t.voice.answer = ""
+    t.voice.spoken = ""
+    t.voice.separator = false
+    t.voice.poll_length = (now_us() - before) / 1000
+    t.voice.sent = now_us() / 1000
+    t.voice.text_ms = "null"
+    t.voice.frame_ms = "null"
+    let batch = runner.providers.start(mut t.provider, prompt)
+    apply_batch(db, mut t, batch)?
+    // The local start event is not provider output. Time the first real frame.
+    t.voice.frame_ms = "null"
+}
+
+test "a call inserts each run header before its final warm-up instruction" {
+    assert call_primer("context\n\nwarmup", " header ") == "context\n\nheader\n\nwarmup"
+    assert call_primer("warmup", "header") == "header\n\nwarmup"
+    assert call_primer("warmup", "  ") == "warmup"
+}
+
+test "voice sends changed notes once, joins partial speech and ignores thoughts" {
+    let v = Voice { question: "q", sent: 12 }
+    let turn = json(r#"{"text":"Hello","notes":"Context"}"#)
+    assert call_question(mut v, turn).contains("Context")
+    assert !call_question(mut v, turn).contains("Context")
+    let events: Vec<str> = []
+    speak(mut v, mut events, json(r#"{"kind":"delta","text":"private","delta_kind":"thought"}"#), 13, false)
+    speak(mut v, mut events, json(r#"{"kind":"delta","text":"Yes."}"#), 14, false)
+    speak(mut v, mut events, json(r#"{"kind":"message","text":"Later."}"#), 15, false)
+    assert v.text_ms == "2" && events.len() == 2 && call_answer(v) == "Yes.\n\nLater."
+    v.answer = "Yes. Later."
+    assert call_answer(v) == "Yes. Later."
+}
+
+test "Codex paragraphs its later messages while Claude keeps one spoken line" {
+    for codex in [true, false] {
+        let v = Voice { question: "q", sent: 10 }
+        let events: Vec<str> = []
+        speak(mut v, mut events, json(r#"{"kind":"delta","text":"Agreed."}"#), 12, codex)
+        speak(mut v, mut events, json(r#"{"kind":"message","text":"Agreed."}"#), 13, codex)
+        speak(mut v, mut events, json(r#"{"kind":"delta","text":" Tomorrow. "}"#), 14, codex)
+        speak(mut v, mut events, json(r#"{"kind":"message","text":"Tomorrow."}"#), 15, codex)
+        assert events.len() == 3 && string(json(events[1]), "text") == " "
+        let piece = if codex { "\n\nTomorrow. " } else { " Tomorrow. " }
+        let answer = if codex { "Agreed.\n\nTomorrow." } else { "Agreed.  Tomorrow." }
+        assert string(json(events[2]), "text") == piece && call_answer(v) == answer
+        assert v.frame_ms == "2" && v.text_ms == "2"
+    }
+}
+
+test "an exit report keeps the provider's reason and code when it has them" {
+    let known = json(exit_event(json(r#"{"error":"Process exited (exit code 1)","exit_code":1}"#)))
+    assert string(known, "error") == "Process exited (exit code 1)" && number(known, "exit_code", 0) == 1
+    let idle = json(exit_event(.Null))
+    assert flag(idle, "process_exit") && field(idle, "exit_code").is_null() && !string(idle, "error").is_empty()
+}
+
+test "Claude finals name the observed model and Codex finals name none" {
+    let v = Voice { question: "q", answer: "Yes." }
+    let s = runner.providers.Session { harness: "claude-code", model: "configured" }
+    let unnamed = json(final_voice(v, s))
+    assert field(unnamed, "model").is_str() && string(unnamed, "model").is_empty()
+    s.state.observed_model = "observed"
+    let named = json(final_voice(v, s))
+    assert string(named, "model") == "observed" && string(named, "text") == "Yes." && flag(named, "final")
+    s.harness = "codex"
+    assert field(json(final_voice(v, s)), "model").is_null()
+}
+
+test "only the turn/start response ends its ten second limit" {
+    let v = Voice {}
+    let s = runner.providers.Session { harness: "codex", session_id: "call", confirmed: true, warm: true }
+    let _ = runner.providers.start(mut s, "one")
+    assert s.stage == "turn/start" && !start_unanswered(mut v, s, 5)
+    let _ = runner.providers.receive(mut s, r#"{"method":"turn/started","params":{"threadId":"call","turn":{"id":"v"}}}"#)
+    assert !start_unanswered(mut v, s, 10004) && start_unanswered(mut v, s, 10005)
+    v.cancel_until = 11000
+    assert !start_unanswered(mut v, s, 10005)
+    v.cancel_until = 0
+    let _ = runner.providers.receive(mut s, "{\"id\":${s.pending},\"result\":{\"turn\":{\"id\":\"v\"}}}")
+    assert s.active && !start_unanswered(mut v, s, 60000) && v.ack_request == 0
+    // The next request gets a whole limit of its own.
+    let _ = runner.providers.receive(mut s, r#"{"method":"turn/completed","params":{"threadId":"call","turn":{"id":"v","status":"completed"}}}"#)
+    let _ = runner.providers.start(mut s, "two")
+    assert !start_unanswered(mut v, s, 70000) && !start_unanswered(mut v, s, 79999) && start_unanswered(mut v, s, 80000)
+}
+
+test "a completed voice turn still owes its matching start reply" {
+    let v = Voice {}
+    let s = runner.providers.Session { harness: "codex", session_id: "call", confirmed: true, warm: true }
+    let _ = runner.providers.start(mut s, "one")
+    let request = s.pending
+    assert request != 0 && !start_unanswered(mut v, s, 20)
+    let _ = runner.providers.receive(mut s, r#"{"method":"turn/started","params":{"threadId":"call","turn":{"id":"v"}}}"#)
+    let _ = runner.providers.receive(mut s, r#"{"method":"turn/completed","params":{"threadId":"call","turn":{"id":"v","status":"completed"}}}"#)
+    assert !s.active && s.state.late_start == request && !start_unanswered(mut v, s, 10019)
+    let _ = runner.providers.receive(mut s, r#"{"id":9999,"result":{}}"#)
+    assert start_unanswered(mut v, s, 10020)
+    let _ = runner.providers.receive(mut s, "{\"id\":$request,\"result\":{\"turn\":{\"id\":\"v\"}}}")
+    assert !start_unanswered(mut v, s, 10021) && !s.state.late_start_failed
+}

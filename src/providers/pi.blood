@@ -1,0 +1,345 @@
+namespace runner.providers;
+
+priv fn pi_effort(effort: str) -> str {
+    match lower(effort.trim()) { "high" => "high", "xhigh" | "max" => "max", _ => "low" }
+}
+
+priv fn pi_args(s: Session) -> Vec<str> {
+    let model: str = match s.model {
+        "" | "default" | "deepseek-v4.1-flash" => "deepseek/deepseek-v4.1-flash",
+        "deepseek-v4-pro" => "deepseek/deepseek-v4-pro",
+        "kimi-k3" | "kimi-k2.7-code" => "moonshotai/${s.model}",
+        "llama-4-maverick" => "meta-llama/llama-4-maverick",
+        "mistral-medium-3.5" => "mistralai/mistral-medium-3-5",
+        "devstral-2512" => "mistralai/devstral-2512",
+        "minimax-m3.1-flash" => "minimax/minimax-m3.1-flash",
+        _ => s.model.clone(),
+    }
+    let effort = pi_effort(s.effort)
+    let service = if model.starts_with("tico-") { "tico" } else { "openrouter" }
+    ["--mode", "rpc", "--provider", service, "--model", model, "--thinking", effort,
+        "--tools", "read,bash,edit,write,grep,find,ls,tool_search",
+        "--session-id", s.thread_id.clone(), "--session-dir", s.home.clone(), "--approve"]
+}
+
+priv fn pi_prompt(mut s: Session, mut b: Batch, text: str) {
+    // Context is measured by this turn's newest assistant request. A warm
+    // child may complete a local command or compact without reporting usage.
+    // A queued follow-up within this same turn keeps its newest measurement.
+    if s.stage.is_empty() || s.stage == "compact" { s.context_tokens = 0 }
+    let level = pi_effort(s.effort)
+    if !s.pi_thinking.is_empty() && level != s.pi_thinking {
+        b.frames.push("{\"type\":\"set_thinking_level\",\"level\":${q(level)}}")
+    }
+    s.pi_thinking = level
+    s.serial += 1
+    s.pending = s.serial
+    s.deadline = s.now_ms + 120000
+    s.stage = if s.compacting { "compact" } else { "prompt" }
+    let body = if s.compacting { "" } else { ",\"message\":${q(text)}" }
+    b.frames.push("{\"type\":${q(s.stage)},\"id\":\"${s.serial}\"$body}")
+}
+
+priv fn pi_abort(mut s: Session, mut b: Batch) {
+    s.stage = "abort"
+    s.pending = 0
+    s.deadline = s.now_ms + 10000
+    b.frames.push(r#"{"type":"abort"}"#)
+}
+
+priv fn first(u: std.json.Value, keys: Vec<str>) -> u64 {
+    for key in keys {
+        let n = usage_count(u, key)
+        if n > 0 { return n }
+    }
+    0
+}
+
+priv fn pi_tokens(mut s: Session, mut b: Batch, u: std.json.Value, settled: bool) {
+    if !u.is_object() { return }
+    let input = first(u, ["input", "input_tokens", "inputTokens", "prompt_tokens", "promptTokens"])
+    let output = first(u, ["output", "output_tokens", "outputTokens", "completion_tokens", "completionTokens"])
+    let total = first(u, ["total", "total_tokens", "totalTokens"])
+    if total == 0 { total = input + output }
+    if total == 0 && (!settled || (!s.state.problem.is_empty() && s.state.seen.contains("pi:gateway"))) { return }
+    let fields = ",\"input\":$input,\"output\":$output,\"total\":$total"
+    if settled {
+        let read = first(u, ["cacheRead", "cache_read", "cachedTokens"])
+        let write = first(u, ["cacheWrite", "cache_write"])
+        let all = input + read + write
+        s.state.usage.input += all
+        s.state.usage.read += read
+        s.state.usage.write += write
+        s.state.usage.output += output
+        fields.push(",\"usage\":{\"input\":$all,\"cached\":$read,\"cache_write\":$write,\"output\":$output,\"requests\":[[${input + write},$read,$output]]}")
+        s.context_tokens = all + output
+    }
+    emit(s, mut b, "tokens", fields)
+}
+
+priv fn pi_reply(message: std.json.Value) -> str {
+    if message is .Str(text) {
+        if text.trim().is_empty() { return "" }
+        return text.clone()
+    }
+    let role = field(message, "role")
+    if !role.is_empty() && role != "assistant" { return "" }
+    let content = value(message, "content")
+    let answer = content.as_str() ?? ""
+    for i in 0..content.len() {
+        let part = item(content, i)
+        let kind = field(part, "type")
+        if kind == "toolCall" { answer = "" }
+        if kind == "text" || kind.is_empty() {
+            let t = part.as_str() ?? field(part, "text")
+            if !t.trim().is_empty() { answer = t }
+        }
+    }
+    answer
+}
+
+priv fn gateway_code(text: str, explicit: str) -> str {
+    let message = lower(text)
+    let codes: Vec<str> = ["cap_reached", "revoked_key", "unknown_key", "rate_limited", "out_of_credit",
+        "unknown_model", "unsupported_field", "bad_request", "upstream_refused", "no_route", "upstream_unavailable"]
+    if codes.contains(explicit) { return explicit.clone() }
+    for code in codes { if message.contains(code) { return code.clone() } }
+    if any_word(message, ["monthly cap is reached", "gateway cap reached"]) { return "cap_reached" }
+    if message.contains("gateway key was revoked") { return "revoked_key" }
+    if message.contains("unknown gateway key") { return "unknown_key" }
+    if message.contains("too many refused keys") { return "rate_limited" }
+    if message.contains("this company is out of credit") { return "out_of_credit" }
+    if message.contains("unknown model. tico models") { return "unknown_model" }
+    if message.contains("take text and tools only") { return "unsupported_field" }
+    if message.contains("not a chat completion the gateway can send") { return "bad_request" }
+    if message.contains("refused this request as it was sent") { return "upstream_refused" }
+    if message.contains("no route for this model") { return "no_route" }
+    if any_word(message, ["the model is unavailable", "/cloudflare-5xx-errors/", "cloudflare_error"]) { return "upstream_unavailable" }
+    ""
+}
+
+priv fn gateway_reason(text: str) -> str {
+    if any_word(lower(text), ["authorization:", "bearer ", "sk-", "ghp_", "access_token", "password="]) { return "" }
+    let reason = ""
+    let size: u64 = 0
+    for c in text.trim().chars() {
+        if size == 200 { break }
+        reason.push(std.text.from_scalar(c))
+        size += 1
+    }
+    reason
+}
+
+priv fn pi_gateway(mut s: Session, text: str) -> str {
+    let from = text.find("{") ?? text.len()
+    let body = std.json.Value.parse(text[from..]) ?? .Null
+    let source = if value(body, "error").is_object() { value(body, "error") } else { body.clone() }
+    let explicit = field(source, "code")
+    let status = text[..from].trim()
+    if status == "429:" && (explicit == "out_of_credit" || explicit == "cap_reached" || explicit == "rate_limited") {
+        s.state.rate_limited = true
+        s.state.notes.push(",\"class\":\"usage_limit\",\"code\":\"api_error_429\"")
+    } else if status == "401:" && (explicit == "revoked_key" || explicit == "unknown_key") {
+        s.state.notes.push(",\"class\":\"permission_error\",\"code\":\"api_error_401\"")
+    }
+    let code = gateway_code(text, explicit)
+    match code {
+        "cap_reached" => "Gateway cap reached: this gateway key has used its monthly spend limit (cap_reached)",
+        "out_of_credit" => "Tico models are paused: this company is out of credit. Your bots use their other models until credit is added (out_of_credit)",
+        "unknown_key" | "revoked_key" => "Tico AI Gateway: key not recognised (api key invalid: $code)",
+        "rate_limited" => "Tico AI Gateway: rate limited; retrying after the Gateway's requested wait (rate_limited)",
+        "upstream_unavailable" => "Tico AI Gateway is unavailable, try again (upstream_unavailable)",
+        "unknown_model" => "Tico AI Gateway: this model isn't offered. Choose another in the agent's Model controls (unknown_model)",
+        "no_route" => "Tico AI Gateway: no Tico route for this request (no_route)",
+        "upstream_refused" | "bad_request" | "unsupported_field" => {
+            let reason = fallback(gateway_reason(field(source, "message")), "the request can't be sent as it is")
+            "Tico AI Gateway refused the request as sent: $reason ($code)"
+        },
+        _ => fallback(gateway_reason(fallback(field(source, "message"), text)), "Tico AI Gateway request failed"),
+    }
+}
+
+priv fn pi_finish(mut s: Session, mut b: Batch, aborted: bool) {
+    s.state.pi_delivery.applied.clear()
+    if s.interrupted { complete(mut s, mut b, "interrupted", "") }
+    else if aborted || !s.state.problem.is_empty() {
+        let reason = fallback(s.state.problem, "pi stopped the turn before it ended")
+        let fields = s.state.notes.get_cloned(0) ?? ""
+        failure(mut s, mut b, reason, fields)
+    } else { complete(mut s, mut b, "completed", "") }
+}
+
+test "Pi discards pre-tool text and charges one request per assistant message" {
+    let s = Session { harness: "pi", active: true }
+    let first = receive(mut s, r#"{"type":"message_end","message":{"role":"assistant","usage":{"input":"5","cacheRead":4,"cacheWrite":2,"output":1},"content":[{"type":"text","text":"working"},{"type":"toolCall","name":"read"}]}}"#)
+    assert first.events.len() == 1 && first.events[0].contains("[[7,4,1]]")
+    assert s.state.reply.is_empty()
+    let _ = receive(mut s, r#"{"type":"tool_execution_start","toolName":"read"}"#)
+    let _ = receive(mut s, r#"{"type":"tool_execution_end","toolName":"read"}"#)
+    let second = receive(mut s, r#"{"type":"message_end","message":{"role":"assistant","usage":{"promptTokens":13,"cache_read":5,"completion_tokens":3},"content":[{"type":"text","text":"answer"}]}}"#)
+    assert second.events.len() == 2 && second.events[0].contains("[[13,5,3]]")
+    assert s.context_tokens == 21 && s.state.usage.input == 29 && s.state.usage.output == 4
+    let settled = receive(mut s, r#"{"type":"agent_settled"}"#)
+    assert settled.events[0].contains("answer") && !settled.events[0].contains("working")
+}
+
+test "Pi Gateway stream codes keep the explanatory suffix and suppress private details" {
+    let s = Session { harness: "pi", active: true }
+    let code = pi_gateway(mut s, "The monthly cap is reached.")
+    assert code.ends_with("(cap_reached)") && limited(code)
+    let refused = pi_gateway(mut s, r#"400: {"code":"unsupported_field","message":"password=fixture"}"#)
+    assert !refused.contains("fixture") && refused.ends_with("(unsupported_field)")
+    let unknown = pi_gateway(mut s, "Unknown model. Tico models vary.")
+    assert unknown.ends_with("(unknown_model)") && !limited(unknown)
+    let credits = pi_gateway(mut s, "This company is out of credit.")
+    assert credits.ends_with("(out_of_credit)") && limited(credits)
+    assert s.state.notes.is_empty()
+}
+
+priv fn pi_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
+    let kind = field(m, "type")
+    let id = field(m, "id")
+    let message = value(m, "message")
+    if pi_receipt(mut s, mut b, m) { return }
+    // This turn is finished except for its pending input RPCs. Late
+    // output must not replace its answer or enqueue an unrelated prompt.
+    if s.stage == "settled_steer" { return }
+    if s.stage == "check_queue" {
+        if kind == "response" && id == "${s.pending}" && field(m, "command") == "clear_queue" {
+            pi_checked(mut s, mut b, m)
+        }
+        return
+    }
+    match kind {
+        "response" => {
+            if s.pending == 0 || id != "${s.pending}" { return }
+            if s.stage == "clear_queue" {
+                if !field(m, "command").is_empty() && field(m, "command") != "clear_queue" { return }
+                s.state.pi_delivery.cleared = flag(m, "success")
+                pi_stop_notice(mut s, mut b, m)
+                pi_abort(mut s, mut b)
+                return
+            }
+            if s.state.pi_delivery.reprompt && field(m, "command") != "prompt" { return }
+            s.pending = 0
+            s.deadline = 0
+            if !flag(m, "success") {
+                let error = fallback(field(m, "error"), "pi refused the ${s.stage}")
+                failure(mut s, mut b, error, "")
+            } else if !s.compacting {
+                if s.state.pi_delivery.reprompt { pi_reprompted(mut s, mut b) }
+                if field(value(m, "data"), "disposition") == "handled" { pi_finish(mut s, mut b, false); return }
+                let tid = s.thread_id.clone()
+                confirm(mut s, mut b, tid)
+            }
+        },
+        "session" => {
+            if s.mode == "legacy" && !id.is_empty() { confirm(mut s, mut b, id) }
+        },
+        "extension_ui_request" => {
+            let method = field(m, "method")
+            if method == "select" || method == "input" || method == "editor" || method == "confirm" {
+                let name = value(m, "id").encode()
+                b.frames.push("{\"type\":\"extension_ui_response\",\"id\":$name,\"cancelled\":true}")
+            }
+        },
+        "queue_update" => {
+            s.state.queue.clear()
+            let keys: Vec<str> = ["steering", "followUp"]
+            for key in keys {
+                let list = value(m, key)
+                for i in 0..list.len() {
+                    let text = item(list, i).as_str() ?? ""
+                    if !text.is_empty() { s.state.queue.push(text) }
+                }
+            }
+        },
+        "agent_end" | "agent_settled" => {
+            if s.compacting || (kind == "agent_end" && s.mode != "legacy") { return }
+            if s.state.pi_delivery.reprompt && !s.interrupted { return }
+            // Only a terminal notification from Pi can clear the stop.
+            // A delayed clear reply carries its own id. It must never send
+            // an abort after the next turn has started on this process.
+            if s.interrupted && kind == "agent_settled" && !s.state.steered &&
+                s.state.problem.is_empty() && s.state.running_tools.is_empty() &&
+                s.state.queue.is_empty() && s.state.pi_delivery.applied.is_empty() {
+                s.state.pi_delivery.stopped_cleanly = s.stage == "clear_queue" ||
+                    (s.stage == "abort" && s.state.pi_delivery.cleared)
+            }
+            if !s.interrupted && !flag(m, "aborted") && !s.state.queue.is_empty() {
+                let next = std.text.join(s.state.queue, "\n\n")
+                s.state.queue.clear()
+                b.frames.push(r#"{"type":"clear_queue"}"#)
+                pi_prompt(mut s, mut b, next)
+            } else if !s.interrupted && !flag(m, "aborted") && !s.state.inputs.is_empty() && s.state.problem.is_empty() {
+                s.stage = "settled_steer"
+                s.pending = 0
+                s.deadline = s.now_ms + 120000
+            } else { pi_finish(mut s, mut b, flag(m, "aborted")) }
+        },
+        "compaction_end" => {
+            let result = value(m, "result")
+            let error = field(m, "errorMessage")
+            let manual = s.compacting && field(m, "reason") == "manual"
+            let succeeded = !flag(m, "aborted") && (result.is_object() || (manual && error.contains("Already compacted")))
+            if succeeded { s.compacted = true }
+            if manual {
+                if succeeded {
+                    let tid = s.thread_id.clone()
+                    confirm(mut s, mut b, tid)
+                    pi_tokens(mut s, mut b, value(result, "usage"), true)
+                    s.context_tokens = count(result, "estimatedTokensAfter")
+                } else { s.state.problem = fallback(error, "pi could not compact the session") }
+                pi_finish(mut s, mut b, flag(m, "aborted"))
+            }
+        },
+        "message_update" => {
+            let ev = value(m, "assistantMessageEvent")
+            if field(ev, "type") == "text_delta" { delta(s, mut b, field(ev, "delta"), "text") }
+            pi_tokens(mut s, mut b, value(m, "usage"), false)
+        },
+        "message_end" | "turn_end" => {
+            let text = pi_reply(message)
+            if kind == "turn_end" {
+                if !text.is_empty() && !s.state.cut_off { s.state.reply = text }
+                return
+            }
+            if field(message, "role") == "assistant" {
+                let error = field(message, "errorMessage")
+                let gateway = field(message, "provider") == "tico"
+                if gateway && !s.state.seen.contains("pi:gateway") { s.state.seen.push("pi:gateway") }
+                let partial = false
+                if field(message, "stopReason") == "error" && !error.is_empty() {
+                    if gateway {
+                        let reason = pi_gateway(mut s, error)
+                        if !text.trim().is_empty() {
+                            partial = true
+                            s.state.cut_off = true
+                            text = text.trim_end()
+                            text.push("\n\n(The Tico AI Gateway cut this reply off: $reason)")
+                        } else { s.state.problem = reason }
+                    } else { s.state.problem = error }
+                }
+                if !partial { pi_tokens(mut s, mut b, value(message, "usage"), true) }
+            }
+            if !text.is_empty() {
+                report(s, mut b, text, false, "")
+                s.state.reply = text
+            }
+        },
+        "tool_execution_start" | "tool_execution_end" => {
+            if kind == "tool_execution_start" { s.state.reply = "" }
+            let tool = q(field(m, "toolName"))
+            emit(s, mut b, "tool", ",\"name\":$tool,\"tool\":$tool,\"phase\":${q(kind)}")
+        },
+        "error" => {
+            let error = value(m, "error")
+            let problem = error.as_str() ?? fallback(field(error, "message"), fallback(field(m, "message"), "pi error"))
+            if s.state.seen.contains("pi:gateway") || s.model.starts_with("tico-") {
+                problem = pi_gateway(mut s, problem)
+            }
+            s.state.problem = problem
+        },
+        _ => {},
+    }
+}

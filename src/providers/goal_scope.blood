@@ -1,0 +1,133 @@
+namespace runner
+
+// Continuations are process-local, scoped to the bot and conversation. A
+// human message resets the budget even when the native process is reused.
+priv fn load_goal_count(counts: Map<str, u64>, mut t: Turn) {
+    t.goal_key = "${t.bot}|${t.conversation}"
+    t.goal_start = 0
+    if !string(field(t.attempt, "message"), "from_actor").starts_with("human:") {
+        t.goal_start = counts.get(t.goal_key) ?? 0
+    }
+}
+
+priv fn save_goal_count(mut counts: Map<str, u64>, t: Turn) {
+    if t.goal_key.is_empty() || !t.admitted { return }
+    let n = t.provider.state.goal_steps
+    if n == 0 { let _ = counts.remove(t.goal_key) }
+    else { counts.insert(t.goal_key.clone(), n) }
+}
+
+test "Goal tries follow the bot and conversation until a human replies" {
+    let counts: Map<str, u64> = []
+    let t = Turn { bot: "one", conversation: "task:t", id: "a", admitted: true,
+        provider: runner.providers.Session { harness: "codex" }, lease: runner.lifecycle.lease(0, 60000) }
+    load_goal_count(counts, mut t)
+    t.provider.state.goal_steps = 17
+    save_goal_count(mut counts, t)
+    load_goal_count(counts, mut t)
+    assert t.goal_start == 17
+    t.bot = "other"
+    load_goal_count(counts, mut t)
+    assert t.goal_start == 0
+    t.bot = "one"
+    t.conversation = "task:different"
+    load_goal_count(counts, mut t)
+    assert t.goal_start == 0
+    t.conversation = "task:t"
+    t.attempt = json(r#"{"message":{"from_actor":"human:person"}}"#)
+    load_goal_count(counts, mut t)
+    assert t.goal_start == 0
+}
+
+priv fn settle_goal(db: runner.storage.Db, mut t: Turn)
+    needs { runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    if !t.provider.goal_run || t.provider.goal_refused || t.outcome == "completed" || t.yielded ||
+        t.continues || t.lease.lost || flag(t.failure, "limit") || flag(t.failure, "retryable") { return }
+    let note = std.json.encode("The harness run ${t.outcome}")
+    let event = "{\"kind\":\"goal\",\"status\":\"stopped\",\"note\":$note}"
+    record_events(db, mut t, [event], now_us())?
+}
+
+// A goal command may have been superseded since this attempt was queued.
+// Verify it against the loopback hub before sending anything to the child.
+priv fn prepare_goal(mut t: Turn) -> Option<runner.providers.Batch> needs { Local } {
+    t.checking_goal = false
+    t.goal_misses = 0
+    let goal = field(t.attempt, "chat_goal")
+    let refs = field(field(t.attempt, "message"), "refs")
+    let action = string(refs, "goal_action")
+    t.provider.goal_run = string(goal, "status") == "active" && !string(goal, "id").is_empty()
+    t.provider.goal_refused = false
+    t.provider.goal_start = t.goal_start
+    if action.is_empty() { return .None }
+    let reply = get(t.port, "attempts/${t.id}/goal")
+    if !success(reply) {
+        t.provider.goal_refused = true
+        return .Some(runner.providers.Batch { events: [r#"{"kind":"turn_failed","error":"Could not verify the current goal","limit":false}"#] })
+    }
+    let current = field(reply.body, "goal")
+    if !current.is_object() || string(current, "id").is_empty() ||
+        string(current, "id") != string(refs, "goal_id") || field(current, "updated_at").is_null() ||
+        field(current, "updated_at").encode() != field(refs, "goal_revision").encode() {
+        t.provider.goal_run = false
+        t.provider.goal_refused = true
+        return .Some(runner.providers.Batch { events: [r#"{"kind":"turn_completed","status":"completed"}"#] })
+    }
+    .None
+}
+
+// Use the input poll's single flight. A changed goal ends this attempt before
+// it can claim a new input, while other leases and streams continue to run.
+priv fn poll_goal(db: runner.storage.Db, port: u64, mut t: Turn, mut scratch: std.bytes.Bytes) -> bool
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    if !t.checking_goal {
+        if t.polling.handle.is_some() || !t.provider.state.active_goal || t.provider.goal_refused ||
+            t.provider.interrupted || !t.provider.active { return true }
+        t.polling.handle = Local.submit(port, "attempts/${t.id}/goal", "", "")
+        t.checking_goal = true
+    }
+    let reply = Reply {}
+    if t.polling.handle is .Some(handle) {
+        let packed = Local.progress(handle, mut scratch.slice_mut(0, 2000000))
+        if packed == std.u64.MAX { return false }
+        abandon(mut t.polling)
+        reply = decode_reply(packed, scratch)
+    }
+    t.checking_goal = false
+    // An update from this provider may itself have ended the goal meanwhile.
+    if !t.provider.state.active_goal || !t.provider.active { return true }
+    if !success(reply) {
+        if failure_field(reply, "code") == "stale_lease" {
+            t.lease.lost = true
+            return false
+        }
+        t.goal_misses += 1
+        if retryable(reply) && t.goal_misses < 3 { return false }
+    } else {
+        t.goal_misses = 0
+        let current = field(reply.body, "goal")
+        let expected = field(t.attempt, "chat_goal")
+        if current.is_object() && string(current, "id") == string(expected, "id") &&
+            field(current, "updated_at").encode() == field(expected, "updated_at").encode() { return true }
+    }
+    t.provider.goal_refused = true
+    t.provider.state.active_goal = false
+    let stop = runner.providers.interrupt(mut t.provider)
+    apply_batch(db, mut t, stop)?
+    let _ = stop_child(mut t)
+    t.outcome = if success(reply) { "completed" } else { "failed" }
+    if t.outcome == "failed" { t.text = "Could not verify the current goal" }
+    false
+}
+
+priv fn scoped_goal(t: Turn, event: std.json.Value) -> std.json.Value {
+    let goal = field(t.attempt, "chat_goal")
+    if string(goal, "id").is_empty() || t.provider.goal_refused { return .Null }
+    let row = std.json.object()
+    for name in ["kind", "thread_id", "turn_id", "status", "objective", "note"] {
+        if !field(event, name).is_null() { row.push(name, field(event, name)) }
+    }
+    row.push("goal_id", field(goal, "id"))
+    row.push("revision", field(goal, "updated_at"))
+    row.finish()
+}

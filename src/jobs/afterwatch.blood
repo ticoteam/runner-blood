@@ -1,0 +1,219 @@
+namespace runner
+
+// Only the report metadata survives a restart. A watch never takes a pid,
+// output path or command to execute from a persisted row.
+@derive(std.Json)
+priv struct KeptCommand {
+    description: str
+    kept_at: f64
+    ci_watch: Option<bool> = .None
+    ended: Option<f64> = .None
+    exit: Option<i64> = .None
+    killed: bool = false
+}
+
+@derive(std.Json)
+priv struct WatchRecord {
+    aid: str
+    bot: str
+    session: str
+    secrets: bool
+    commands: Vec<KeptCommand> = []
+}
+
+priv struct Watch {
+    record: WatchRecord
+    pids: Vec<i32> = []
+    termination_signal: i32 = 0
+    started: u64 = 0
+    limit: u64 = 0
+    retry: u64 = 0
+    restored: bool = false
+    late: bool = false
+    tries: u64 = 0
+    body: str = ""
+    flight: Flight = Flight {}
+}
+
+priv fn watch_folder(id: str, index: u64) -> str {
+    let key = job_key("background", id, "fixture")
+    if index == 0 { "watch-$key" } else { "watch-$key-$index" }
+}
+
+// Cap by Unicode scalar count, keeping the beginning of a description and
+// the end of a log. There can be at most four bytes per retained character.
+priv fn watch_clip(raw: str, limit: u64, tail: bool) -> str {
+    if raw.len() <= limit { return raw.clone() }
+    let pos = if tail { raw.len() } else { 0 }
+    let count: u64 = 0
+    while count < limit {
+        if tail {
+            if pos == 0 { break }
+            pos -= 1
+            while !raw.is_char_boundary(pos) { pos -= 1 }
+        } else {
+            if pos == raw.len() { break }
+            pos += 1
+            while !raw.is_char_boundary(pos) { pos += 1 }
+        }
+        count += 1
+    }
+    if tail { raw[pos..raw.len()].clone() } else { raw[0..pos].clone() }
+}
+
+priv fn watch_scrub(raw: str, limit: u64) -> str {
+    watch_clip(diagnostic_line(raw, ["synthetic-private"]), limit, false)
+}
+
+// Never use a truncated or shared redaction placeholder for session matching.
+priv fn watch_session(value: str) -> str {
+    if value.len() > 512 || value.contains("synthetic-private") { return "" }
+    for part in value.split(":") {
+        if !identifier(part) { return "" }
+    }
+    value.clone()
+}
+
+priv fn watch_save(pool: JobPool) -> bool needs { std.sys.Fs } {
+    let safe: Vec<WatchRecord> = []
+    for entry in pool.after {
+        if !entry.late { safe.push(entry.record.clone()) }
+    }
+    job_replace("background.json", std.json.encode(safe))
+}
+
+priv fn watch_restore(mut pool: JobPool) needs { std.sys.Fs } {
+    let path = "background.json"
+    if !(std.sys.Fs.exists(path) ?? true) { pool.restored = true; return }
+    let saved = json(job_text(path))
+    if !(saved is .List) || !job_dir("jobs") { pool.errors += 1; return }
+    let records = rows(saved)
+    if records.len() > 64 { pool.errors += 1; return }
+    let unique: Set<str> = []
+    let recovered: Vec<Watch> = []
+    let count: u64 = 0
+    for old in records {
+        let aid = string(old, "aid")
+        let bot = string(old, "bot")
+        if flag(old, "late") || !identifier(aid) || !identifier(bot) || !unique.insert(aid.clone()) { continue }
+        let secrets = field(old, "secrets").as_bool()
+        let row = WatchRecord {
+            aid, bot, session: watch_session(string(old, "session")), secrets: secrets ?? true,
+        }
+        let commands = rows(field(old, "commands"))
+        // A previous Blood receipt kept a single command at the top level.
+        if field(old, "commands") is .Null { commands.push(old.clone()) }
+        count += commands.len()
+        if commands.len() > 8 || count > 64 { pool.errors += 1; return }
+        for item in commands {
+            let description = if secrets is .None { "A background command" } else {
+                watch_scrub(string(item, "description"), 300)
+            }
+            let command = KeptCommand {
+                description, kept_at: field(item, "kept_at").as_f64() ?? 0.0,
+                ci_watch: field(item, "ci_watch").as_bool(), killed: flag(item, "killed"),
+                ended: field(item, "ended").as_f64(), exit: field(item, "exit").as_i64(),
+            }
+            if field(item, "exit_code").as_i64() is .Some(code) {
+                if code >= 0 { command.exit = .Some(code) }
+            }
+            if command.exit is .Some(_) || command.killed { command.ended = .Some(command.ended ?? 0.0) }
+            row.commands.push(command)
+        }
+        if !row.commands.is_empty() { recovered.push(Watch { record: row, restored: true }) }
+    }
+    pool.after = recovered
+    pool.restored = true
+    pool.watch_dirty = !records.is_empty()
+}
+
+priv fn still_running(pool: JobPool, bot: str, session: str) -> str {
+    if session.is_empty() { return "" }
+    let details = ""
+    for w in pool.after {
+        if w.record.bot != bot || w.record.session != session { continue }
+        for item in w.record.commands {
+            if item.ended is .Some(_) { continue }
+            if !details.is_empty() { details.push("; ") }
+            let label = item.description.clone()
+            details.push("\"$label\"")
+            if item.kept_at >= 0.0 && item.kept_at <= 9000000000.0 {
+                let at = std.time.Timestamp { ns: (item.kept_at * 1000000000.0).to_i64() }
+                let stamp = std.time.format_rfc3339(at)
+                details.push(" (kept since $stamp)")
+            }
+        }
+    }
+    if details.is_empty() { return "" }
+    "Background commands from an earlier turn are still running: $details. The runner will send one message with their exit codes and the end of their output. Do not start them again."
+}
+
+priv fn watch_stop(mut w: Watch) needs { JobProcess } {
+    for pid in w.pids {
+        if pid > 0 { let _ = JobProcess.poll(pid, 1) }
+    }
+    w.pids.clear()
+}
+
+priv fn after_keep(mut pool: JobPool, attempt: std.json.Value, now: u64) needs { JobProcess, std.sys.Fs, std.sys.Clock } {
+    let event = field(attempt, "fixture_background")
+    if !event.is_object() || !pool.restored || pool.after.len() >= 64 { return }
+    let aid = string(attempt, "id")
+    let bot = string(attempt, "bot")
+    if !identifier(aid) || !identifier(bot) { return }
+    let total: u64 = 0
+    for prior in pool.after {
+        if prior.record.aid == aid { return }
+        total += prior.record.commands.len()
+    }
+    let session = if pool.scripted { string(attempt, "conversation_id") } else {
+        primary_key(attempt, empty_or(runner.catalog.resolve(field(attempt, "config")), harness(attempt)))
+    }
+    let row = WatchRecord {
+        aid: aid.clone(), bot, session: watch_session(session),
+        secrets: flag(event, "secrets"),
+    }
+    let watch = Watch { record: row, started: now, late: flag(event, "late") }
+    if watch.late {
+        let text = std.json.encode(watch_scrub(string(event, "text"), 2000))
+        let questions: Vec<str> = []
+        for item in rows(field(event, "asked")) {
+            if questions.len() >= 32 { break }
+            if item is .Str(value) { questions.push(watch_scrub(value, 300)) }
+        }
+        let asked = std.json.encode(questions)
+        watch.body = "{\"text\":$text,\"asked\":$asked}"
+        pool.after.push(watch)
+        return
+    }
+    let kept = rows(field(event, "kept"))
+    if field(event, "kept") is .Null { kept.push(event.clone()) }
+    if kept.is_empty() || kept.len() > 8 || kept.len() + total > 64 { return }
+    let modes: Vec<i32> = []
+    let held = if pool.scripted { now.to_f64() / 1000.0 } else { std.time.wall_ns().to_f64() / 1000000000.0 }
+    for item in kept {
+        let command = string(item, "command")
+        let mode = job_mode(command)
+        if command == "fixture:summary" { mode = 14 }
+        if mode != 1 && mode != 2 && mode != 3 && mode != 14 && mode != 15 { return }
+        modes.push(mode)
+        watch.record.commands.push(KeptCommand {
+            description: watch_scrub(string(item, "description"), 300),
+            ci_watch: field(item, "ci_watch").as_bool(), kept_at: held,
+        })
+    }
+    if !job_dir("jobs") { return }
+    for i in 0..modes.len() {
+        if !job_folder(watch_folder(aid, i)) { return }
+    }
+    watch.limit = std.num.min<u64>(number(event, "limit_ms", 60000), 14400000)
+    for i in 0..modes.len() {
+        let name = watch_folder(aid, i)
+        let pid = JobProcess.start("jobs/$name", modes[i], 268435456)
+        if pid <= 0 { watch_stop(mut watch); pool.errors += 1; return }
+        watch.pids.push(pid)
+    }
+    pool.after.push(watch)
+    pool.watch_dirty = !watch_save(pool)
+    if pool.watch_dirty { pool.errors += 1 }
+}

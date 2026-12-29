@@ -1,0 +1,118 @@
+namespace runner.catalog
+
+test "note digests do not change the standing prefix and restore only the held lists" {
+    let plain = decode(r#"{"bot":"ops","message":{"from_actor":"human:reader","body":"continue"}}"#)
+    let both = decode(r#"{"bot":"ops","message":{"from_actor":"human:reader","body":"continue"},"pipeline_notes":{"pipeline":"design-brief","stage":"old-stage"}}"#)
+    let moved = decode(r#"{"bot":"ops","message":{"from_actor":"human:reader","body":"continue"},"pipeline_notes":{"pipeline":"design-brief","stage":"new-stage"}}"#)
+    let retired = decode(r#"{"bot":"ops","message":{"from_actor":"human:reader","body":"continue"},"pipeline_notes":{"pipeline":"design-brief"}}"#)
+    let held = snapshot(both)
+    let empty = snapshot(plain)
+    assert empty.standing == held.standing && empty.pipeline.is_empty() && empty.stage.is_empty()
+    assert !held.pipeline.is_empty() && !held.stage.is_empty()
+    let full = prompt(both)
+    assert full.contains("design-brief") && full.contains("old-stage")
+    held.room = true
+    let notes: Map<str, str> = []
+    let restore = ""
+    let again = shortened(both, held, mut notes, mut restore)
+    assert !again.contains("design-brief") && !again.contains("old-stage")
+    assert restore.contains("design-brief") && restore.contains("old-stage")
+    let fresh = prompt(moved)
+    assert fresh.contains("design-brief") && fresh.contains("new-stage")
+    let revised = shortened(moved, held, mut notes, mut restore)
+    assert revised.contains("new-stage") && !revised.contains("design-brief")
+    assert restore.contains("design-brief") && !restore.contains("new-stage") && !restore.contains("old-stage")
+    assert snapshot(retired).stage.is_empty()
+    let bare = render(retired, held)
+    assert bare.contains("Earlier stage notes are retired") && !bare.contains("Earlier pipeline notes are retired")
+    let after = snapshot(retired)
+    after.room = true
+    assert !render(retired, after).contains("notes are retired")
+    assert render(plain, after).contains("Earlier pipeline notes are retired")
+    assert !prompt(plain).contains("notes are retired") && render(plain, Held {}) == prompt(plain)
+}
+
+test "only ordinary turns on Claude and Pi may rely on cached sections" {
+    let empty = decode("{}")
+    for host in ["codex", "antigravity", ""] { assert !can_hold(empty, host) }
+    for host in ["pi", "claude-code"] {
+        assert can_hold(empty, host)
+        for change in [
+            r#"{"config":{"stateless":true}}"#,
+            r#"{"config":{"compact_first":true}}"#,
+            r#"{"_side_ran":true}"#,
+            r#"{"message":{"refs":{"goal_action":"set"}}}"#,
+            r#"{"message":{"refs":{"command":"custom"}}}"#,
+        ] {
+            assert !can_hold(decode(change), host)
+        }
+    }
+    let command = decode(r#"{"bot":"ops","message":{"body":"/custom one","refs":{"command":"custom"}},"task":{"id":"abc"}}"#)
+    assert prompt(command) == "/custom one"
+}
+
+test "a new run header changes only the tail and never becomes restored context" {
+    let raw = r#"{"id":"a1","bot":"ops","task":{"id":"t1","title":"Project"},"history":[{"id":"m0","body":"history"}],"message":{"id":"m1","body":"inspect","from_actor":"human:reader"}"#
+    let bare = decode("$raw}")
+    let a = r#","run_header":"Build version 3"}"#
+    let b = r#","resumed":true,"run_header":"Review version 4"}"#
+    let first = decode("$raw$a")
+    let next = decode("$raw$b".replace("a1", "a2"))
+    let before = snapshot(bare)
+    let held = snapshot(first)
+    let updated = snapshot(next)
+    assert !held.standing.is_empty() && !held.task.is_empty()
+    assert held.standing == before.standing && held.task == before.task
+    assert held.standing == updated.standing && held.task == updated.task
+    let given = prompt(first)
+    let prefix = prompt(bare)
+    assert given == "$prefix\n\nBuild version 3"
+    assert given.ends_with("Build version 3")
+    for part in ["Assigned task", "Conversation history", "Current message"] {
+        assert (given.find(part) ?? given.len()) < (given.find("Build version 3") ?? 0)
+    }
+    held.room = true
+    let notes: Map<str, str> = []
+    let restore = ""
+    let sent = shortened(next, held, mut notes, mut restore)
+    assert sent.starts_with("Your role and standing instructions remain unchanged.")
+    assert sent.ends_with("Review version 4") && !sent.contains("Build version 3")
+    assert !restore.is_empty() && !restore.contains("Review version 4") && !restore.contains("Build version 3")
+}
+
+test "task and standing recovery retains omitted sections in order without replaying the current turn" {
+    let template = r#"{"bot":"engineer","conversation":{"id":"c1","kind":"task","scope":"shared"},"task":{"id":"t1","title":"Fix the release smoke test","requester":"human:reader","updated":1,"body":"The release smoke test fails when the user signs in. Reproduce the error on a private test branch and repair the missing cookie. Check the staging results and document the fix before the scheduled release later this week.","relations":[{"kind":"blocks","title":"Release"}],"goal":{"objective":"All checks pass on the main branch"}},"routine":{"id":"routine"},"learned":{"strategy":"Deliver the release on Friday."},"_repo_rules":"Keep chat replies clear. Check all release notes before making changes and report the outcome to the reviewer.""#
+    let before = r#","id":"a1","message":{"id":"m1","from_actor":"human:reader","body":"begin"}}"#
+    let after = r#","id":"a2","resumed":true,"after":"m1","history":[{"id":"m1","from_actor":"human:reader","body":"begin"},{"id":"m2","from_actor":"bot:qa","body":"Staging passed."}],"message":{"id":"m3","from_actor":"human:reader","body":"Any news?","refs":{"attachments":[{"id":"f9"}]}},"_stale_playbook":"Your release playbook is an older copy."}"#
+    let first = decode("$template$before")
+    let next = decode("$template$after".replace(r#""updated":1"#, r#""updated":2"#))
+    let omitted: Vec<str> = []
+    assert compose(first, Held {}, mut omitted) == prompt(first) && omitted.is_empty()
+    let held = snapshot(first)
+    held.room = true
+    let notes: Map<str, str> = []
+    let restore = ""
+    let short = shortened(next, held, mut notes, mut restore)
+    let full = compose(next, Held {}, mut omitted)
+    assert full == prompt(next) && omitted.is_empty()
+    assert short.starts_with("Your role and standing instructions remain unchanged.")
+    for keep in ["Tico-Run: a2", "Assigned task t1 remains unchanged (Fix the release smoke test)",
+        "tico task show t1", "bot:qa [m2]: Staging passed.", "Current message from human:reader [m3]:\nAny news?",
+        "Attachments\n", "f9", "Your release playbook is an older copy."] {
+        assert short.contains(keep) && !restore.contains(keep)
+    }
+    assert !short.contains("[m1]") && !restore.contains("remain unchanged")
+    assert restore.starts_with("Context restored after compaction")
+    for back in ["an AI teammate at", "Keep chat replies clear.", "Deliver the release on Friday.",
+        "\"relations\"", "Check this task's worktree links", "Work this task as a goal"] {
+        assert !short.contains(back) && full.contains(back) && restore.contains(back)
+    }
+    assert (restore.find("an AI teammate at") ?? restore.len()) < (restore.find("\"relations\"") ?? 0)
+    let brief = short.replace("\n", " ").split(" ")
+    let entire = full.replace("\n", " ").split(" ")
+    let small: u64 = 0
+    let large: u64 = 0
+    for word in brief { if !word.is_empty() { small += 1 } }
+    for word in entire { if !word.is_empty() { large += 1 } }
+    assert small * 3 < large
+}

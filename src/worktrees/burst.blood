@@ -1,0 +1,64 @@
+namespace runner.worktrees
+
+pub fn burst_path(name: str) -> str {
+    if name.len() > 72 || !valid_name(name) { return "" }
+    let key = name.replace("/", "__")
+    "repos/$key"
+}
+
+// Synthetic burst work uses the managed main checkout and the corresponding
+// bare mirror. Never turn an attempt field into a transport or an arbitrary
+// local path. Restart and admission share the read-only branch.
+priv fn check_burst(name: str, allow_publish: bool) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    let base = burst_path(name)
+    if base.is_empty() { return false }
+    if std.sys.Fs.lstat("repos")?.kind != .Dir || std.sys.Fs.lstat("mirrors")?.kind != .Dir { return false }
+    let key = name.replace("/", "__")
+    let mirror = "mirrors/$key.git"
+    managed(base, name)?
+    let tip = source_tip(key)?
+    if git(base, ["symbolic-ref", "HEAD"])? != "refs/heads/main" ||
+        git(mirror, ["symbolic-ref", "HEAD"])? != "refs/heads/main" { return false }
+    let fixture = "$base/fixture.txt"
+    if !entry_exists(fixture)? || std.sys.Fs.lstat(fixture)?.kind != .File { return false }
+    if git(base, ["ls-files", "--error-unmatch", "--", "fixture.txt"])? != "fixture.txt" { return false }
+    if !git(base, ["status", "--porcelain", "--untracked-files=normal"])?.is_empty() { return false }
+    let head = git(base, ["rev-parse", "--verify", "HEAD^{commit}"])?
+    if !object_id(head) || !object_id(tip) { return false }
+    // Check reachability in the mirror itself. A stale cached tracking ref
+    // or a branch kept only on this worker cannot vouch for publication.
+    if contains_commit(mirror, head, tip)? { return true }
+    if !allow_publish { return false }
+    if git(base, ["merge-base", tip.clone(), head.clone()])? != tip { return false }
+    let entries = git(base, ["ls-tree", "-r", head.clone()])?
+    for row in entries.lines() {
+        if !row.starts_with("100644 blob ") { return false }
+    }
+    if synchronize(base, name, key)? != head || source_tip(key)? != head { return false }
+    repository_note(name, base, head)?
+    true
+}
+
+pub fn burst_ready(name: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    check_burst(name, false) catch { Refusal { .. } | std.sys.IoError { .. } => false }
+}
+
+pub fn burst_publish(name: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    check_burst(name, true) catch { Refusal { .. } | std.sys.IoError { .. } => false }
+}
+
+// Called only for a start-confirmed row that still has no saved completion.
+// Absence of a burst repository is ordinary non-burst work.
+pub fn burst_unpublished(payload: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let attempt = std.json.decode<std.json.Value>(payload) catch { std.json.Bad { .. } => return false }
+    let repository = attempt.get("burst_repository") ?? .Null
+    let owner = attempt.get("bot") ?? .Null
+    let .Str(name) = repository else { return false }
+    let .Str(bot) = owner else { return true }
+    if !valid_part(bot, false) { return true }
+    if (attempt.get("fixture_repository") ?? .Null) is .Str(expected) {
+        if expected != name { return true }
+    }
+    !burst_ready(name)
+}

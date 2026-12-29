@@ -1,0 +1,296 @@
+// Streaming trace driver. Outbound rows are expectations, never a source of provider output.
+namespace runner.providers;
+
+priv struct Recorder {
+    priv interactive: bool = false,
+    priv writes: Vec<str> = [],
+    priv turns: Vec<Vec<std.json.Value>> = [],
+    priv current: Vec<std.json.Value> = [],
+    priv frames: Vec<std.json.Value> = [],
+    priv frame_offsets: Vec<u64> = [],
+    priv frame_processes: Vec<u64> = [],
+    priv process: u64 = 0,
+    priv closed: bool = false,
+    priv signalled: bool = false,
+    priv exited: bool = false,
+    priv completed: bool = false,
+    priv writes_after_close: u64 = 0,
+    priv inputs: u64 = 0,
+    priv controls: Vec<str> = [],
+    priv control_offsets: Vec<u64> = [],
+    priv generated: Vec<str> = [],
+    priv aliases: Map<str,str> = [],
+    priv steer_index: Option<u64> = .None,
+    priv actions: std.json.Value = .Null,
+    priv next: u64 = 0,
+    priv closes: u64 = 0,
+    priv signals: u64 = 0,
+}
+
+priv fn normalize_parameters(params: std.json.Value, thread_open: bool) -> std.json.Value {
+    let obj = std.json.object()
+    if params is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i).clone()
+            if key == "cwd" || (thread_open && key == "config") { obj.push(key, .Str("<any>")) }
+            else { obj.push(key, values.get(i)) }
+        }
+    }
+    obj.finish()
+}
+
+priv fn normalize(s: Session, m: std.json.Value, frame: bool, transcript: str) -> std.json.Value {
+    let obj = std.json.object()
+    let method = field(m, "method")
+    let thread_open = method == "thread/start" || method == "thread/resume"
+    if m is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i).clone()
+            let v = values.get(i).clone()
+            if !frame && (key == "thread_id" || key == "turn_id") {
+                if s.harness != "codex" { continue }
+                if v.is_str() && !transcript.contains(v.encode()) {
+                    obj.push(key, .Str("<runner>"))
+                    continue
+                }
+            }
+            if frame && claude(s) && ((key == "uuid" && field(m, "type") == "user") || (key == "request_id" && field(m, "type") == "control_request")) {
+                obj.push(key, .Str("<any>"))
+            } else if frame && s.harness == "codex" && key == "params" && (thread_open || method == "turn/start") {
+                obj.push(key, normalize_parameters(v, thread_open))
+            } else { obj.push(key, v) }
+        }
+    }
+    obj.finish()
+}
+
+priv fn collect_frames(mut record_log: Recorder, s: Session, b: Batch) {
+    for line in b.frames {
+        if record_log.closed { record_log.writes_after_close += 1 }
+        if record_log.interactive {
+            record_log.writes.push(line.clone())
+            continue
+        }
+        let frame = std.json.Value.parse(line) ?? .Null
+        if claude(s) && field(frame, "type") == "user" { record_log.generated.push(field(frame, "uuid")) }
+        record_log.frames.push(normalize(s, frame, true, ""))
+        record_log.frame_offsets.push(record_log.inputs)
+        record_log.frame_processes.push(record_log.process)
+    }
+    if b.close && !record_log.closed {
+        record_log.closed = true
+        record_log.closes += 1
+        record_log.controls.push("close")
+        record_log.control_offsets.push(record_log.inputs)
+    }
+    if b.terminate && !record_log.signalled {
+        record_log.signalled = true
+        record_log.signals += 1
+        record_log.controls.push("TERM")
+        record_log.control_offsets.push(record_log.inputs)
+    }
+}
+
+// The replay driver's final host.stop() runs only after the last requested
+// turn. Record what the peer observes. The pinned Codex stopper queues
+// termination asynchronously (hosts/mod.rs), so dropping stdin can reach
+// the peer first. Match that order by closing stdin before TERM.
+priv fn replay_stop(mut log: Recorder, s: Session) {
+    if log.exited || log.closed { return }
+    if s.harness == "pi" {
+        collect_frames(mut log, s, Batch { terminate: true })
+    } else {
+        collect_frames(mut log, s, Batch { close: true, terminate: true })
+    }
+}
+
+priv fn replay_reusable(log: Recorder, s: Session) -> bool {
+    log.process != 0 && log.completed && !log.closed && !log.signalled && !log.exited && can_park(s)
+}
+
+priv fn replay_input(log: Recorder, row: std.json.Value) -> str {
+    let raw = value(row, "frame")
+    if raw.is_null() { return field(row, "line") }
+    if field(raw, "type") != "user" || !flag(raw, "isReplay") { return raw.encode() }
+    let .Some(mapped) = log.aliases.lookup(field(raw, "uuid")) else { return raw.encode() }
+    let message = std.json.object()
+    if raw is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "uuid" { message.push(keys[i], values[i]) }
+        }
+    }
+    message.push("uuid", .Str(mapped.clone()))
+    message.finish().encode()
+}
+
+// A blocked peer has no more output until the host acts, so only time can
+// pass. Advance to the session's own next deadline. With no deadline nothing
+// happens, and a missing control stays missing.
+priv fn replay_wait(mut s: Session) -> Batch {
+    let next = s.deadline
+    if !s.interrupted {
+        for at in [s.retry_after, s.state.claude_wait.unread_until, s.state.compact_until] {
+            if at != 0 && (next == 0 || at < next) { next = at }
+        }
+    }
+    if next == 0 { return Batch {} }
+    if next < s.now_ms { next = s.now_ms }
+    tick(mut s, next)
+}
+
+priv fn dispatch_actions(mut record_log: Recorder, mut s: Session) {
+    while record_log.next < record_log.actions.len() {
+        let action = item(record_log.actions, record_log.next)
+        if record_log.current.len() < count(action, "after_events") { break }
+        let stop = flag(action, "interrupt")
+        let b = if stop { interrupt(mut s) }
+            else if s.harness == "codex" { steer_input(mut s, "replay-steer", field(action, "steer")) }
+            else { steer(mut s, field(action, "steer")) }
+        collect_frames(mut record_log, s, b)
+        let outcome = std.json.object()
+        outcome.push("act", .Str(if stop { "interrupt" } else { "steer" }))
+        outcome.push("ok", .Bool(b.accepted))
+        if !stop && s.harness == "codex" && b.accepted { record_log.steer_index = .Some(record_log.current.len()) }
+        record_log.current.push(outcome.finish())
+        record_log.next += 1
+    }
+}
+
+priv fn collect(mut record_log: Recorder, mut s: Session, b: Batch, transcript: str) {
+    collect_frames(mut record_log, s, b)
+    if b.refused_inputs.contains("replay-steer") && s.active && !s.interrupted {
+        if record_log.steer_index is .Some(i) {
+            record_log.current[i] = std.json.Value.parse(r#"{"act":"steer","ok":false}"#) ?? .Null
+        }
+    }
+    dispatch_actions(mut record_log, mut s)
+    for line in b.events {
+        let event = std.json.Value.parse(line) ?? .Null
+        if field(event, "kind") == "turn_completed" { record_log.completed = field(event, "status") == "completed" }
+        if field(event, "kind") == "thread_confirmed" || flag(event, "process_exit") ||
+            !value(event, "stderr_tail").is_null() || !value(event, "failed_tool").is_null() { continue }
+        if record_log.interactive { record_log.current.push(event) }
+        else { record_log.current.push(normalize(s, event, false, transcript)) }
+        dispatch_actions(mut record_log, mut s)
+    }
+    if !s.active {
+        record_log.turns.push(record_log.current.clone())
+        record_log.current.clear()
+        record_log.steer_index = .None
+    }
+}
+
+priv fn replay_session(spec: std.json.Value) -> Session {
+    Session {
+        harness: field(spec, "harness"), thread_id: "<runner>", session_id: field(spec, "session_id"),
+        model: field(spec, "model"), effort: field(spec, "effort"), mode: field(spec, "mode"),
+        resident: flag(spec, "resident"),
+        wall_seconds: count(spec, "wall_seconds"),
+    }
+}
+
+priv fn open_turn(mut log: Recorder, mut s: Session, turn: std.json.Value, warm: bool, transcript: str) {
+    log.actions = value(turn, "actions")
+    log.next = 0
+    log.completed = false
+    s.turn_id = if s.harness == "codex" { "" } else { "<runner>" }
+    s.warm = warm
+    if s.harness == "pi" && !field(turn, "effort").is_empty() { s.effort = field(turn, "effort") }
+    if (claude(s) || s.harness == "pi") && !s.session_id.is_empty() { s.thread_id = s.session_id.clone() }
+    if !s.warm {
+        log.process += 1
+        log.closed = false
+        log.exited = false
+        log.signalled = false
+        log.aliases = []
+        log.generated.clear()
+        s.confirmed = false
+        // Fresh Claude processes have no shared cumulative cost state.
+        if claude(s) { s.previous_usage = .Null }
+    }
+    let started = start(mut s, field(turn, "prompt"))
+    collect(mut log, mut s, started, transcript)
+}
+
+priv fn after_turn(mut log: Recorder, mut s: Session, m: std.json.Value, transcript: str) {
+    let method = field(m, "method")
+    if method == "thread/status/changed" || method == "account/rateLimits/updated" || method == "thread/goal/updated" {
+        let after = Batch {}
+        codex_frame(mut s, mut after, m)
+        if log.interactive { collect_frames(mut log, s, after) }
+        for raw in after.events {
+            let event = std.json.Value.parse(raw) ?? .Null
+            if log.interactive { log.current.push(event) }
+            else { log.current.push(normalize(s, event, false, transcript)) }
+        }
+    }
+}
+
+pub fn replay(input: str, transcript: str) -> str {
+    let spec = std.json.Value.parse(input) ?? .Null
+    let turns = value(spec, "turns")
+    if !turns.is_array() || turns.is_null() || turns.len() == 0 { return "" }
+    let s = replay_session(spec)
+    let log = Recorder {}
+    let index: u64 = 0
+    for line in transcript.lines() {
+        if line.trim().is_empty() { continue }
+        let row = std.json.Value.parse(line) ?? .Null
+        let direction = field(row, "dir")
+        if direction == "in" || direction == "tick" { log.inputs += 1 }
+        if direction == "spawn" || (direction == "out" && !s.active && index < turns.len() && (!claude(s) || s.resident)) {
+            if s.active || index >= turns.len() || log.next != log.actions.len() { return "" }
+            if direction == "out" && !replay_reusable(log, s) { return "" }
+            open_turn(mut log, mut s, item(turns, index), direction != "spawn", transcript)
+            index += 1
+        }
+        if direction == "spawn" { continue }
+        if direction == "out" && claude(s) && field(value(row, "frame"), "type") == "user" {
+            // Bind the input's placeholder to the generated identifier. The
+            // recorded frame cannot provide the content of a provider write.
+            if log.generated.try_remove(0) is .Some(id) {
+                let original = field(value(row, "frame"), "uuid")
+                if !original.is_empty() { log.aliases.insert(original, id.clone()) }
+            }
+        } else if direction == "in" && s.active {
+            let text = replay_input(log, row)
+            let received = receive(mut s, text)
+            collect(mut log, mut s, received, transcript)
+        } else if direction == "in" && !s.active && s.harness == "codex" && index == turns.len() {
+            after_turn(mut log, mut s, value(row, "frame"), transcript)
+        } else if direction == "exit" {
+            log.exited = true
+            if s.active {
+                let code = value(row, "code").as_i64() ?? 0
+                let ended = exited(mut s, code, field(row, "stderr"))
+                collect(mut log, mut s, ended, transcript)
+            }
+        } else if direction == "stop" {
+            if s.active || index != turns.len() || log.exited { return "" }
+            replay_stop(mut log, s)
+        } else if direction == "wait" {
+            if !s.active { return "" }
+            let waited = replay_wait(mut s)
+            collect(mut log, mut s, waited, transcript)
+        } else if direction == "tick" && s.active {
+            let elapsed = tick(mut s, count(row, "now_ms"))
+            collect(mut log, mut s, elapsed, transcript)
+        } else if direction != "out" && direction != "close" && direction != "exit" && direction != "signal" && direction != "in" { return "" }
+    }
+    if s.active || log.turns.len() != turns.len() || log.next < log.actions.len() { return "" }
+    let controls = "\"controls\":${std.json.encode(log.controls)},\"control_offsets\":${std.json.encode(log.control_offsets)}"
+    controls.push(",\"processes\":${std.json.encode(log.frame_processes)},\"writes_after_close\":${log.writes_after_close}")
+    "{\"turns\":${std.json.encode(log.turns)},\"after\":${std.json.encode(log.current)},\"frames\":${std.json.encode(log.frames)},\"offsets\":${std.json.encode(log.frame_offsets)},\"closes\":${log.closes},\"signals\":${log.signals},\"echo_by_order\":${s.echo_by_order},$controls}"
+}
+
+pub fn replay_envelope(body: str) -> str {
+    let m = std.json.Value.parse(body) ?? .Null
+    let transcript = value(m, "transcript")
+    if !transcript.is_array() { return "" }
+    let lines = ""
+    for i in 0..transcript.len() {
+        lines.push(item(transcript, i).encode())
+        lines.push("\n")
+    }
+    replay(value(m, "input").encode(), lines)
+}

@@ -1,0 +1,38 @@
+namespace runner
+
+priv fn save_confirmed(db: runner.storage.Db, t: Turn, thread: str, staging: bool)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    if t.provider.acp_managed {
+        db.save_acp(t.bot, t.conversation, thread, t.provider.acp_conversation, acp_history_change(t, staging))?
+    } else {
+        db.save_session(t.bot, t.conversation, t.provider.harness, thread)?
+    }
+}
+
+// The provider may send its canonical thread before finishing the reply.
+// A failed provisional save must not cut off a live provider or cause a
+// second launch. The final save retries with its confirmed identity.
+priv fn stage_session(db: runner.storage.Db, mut t: Turn, thread: str)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    if (try save_confirmed(db, t, thread, true)) is .Err(_) {
+        t.session_unsaved = true
+        return
+    }
+    t.session_unsaved = false
+}
+
+priv fn finish_session(db: runner.storage.Db, mut t: Turn)
+    needs { runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let thread = t.provider.session_id.clone()
+    if t.outcome == "completed" {
+        if (try save_confirmed(db, t, thread, false)) is .Err(_) {
+            t.session_unsaved = true
+            let note = r#"{"kind":"diagnostic","text":"Completed turn kept. The runner could not save the local session. Check the runner state before continuing."}"#
+            record_events(db, mut t, [note], now_us())?
+            return
+        }
+    } else {
+        save_confirmed(db, t, thread, false)?
+    }
+    t.session_unsaved = false
+}

@@ -1,0 +1,223 @@
+// Contract adapted from Tico runner-rs/src/codex_plans.rs at c4cf6bd113.
+namespace runner
+
+// A turn on a company's ChatGPT plan holds only its access token. When that
+// runs out Codex asks the runner for a newer one and waits ten seconds. One
+// computer refreshes the plan, and the hub hands the result to every other
+// one that says it is using it. The turn goes on where it was. All of this
+// stays in memory.
+priv struct CodexHeld {
+    plan: str
+    revision: u64
+    // The newest sign-in known here, in the form Codex takes at its start.
+    login: str
+}
+
+priv struct CodexAsker {
+    turn: str
+    plan: str
+    // The sign-in this turn's Codex was given last.
+    given: str
+    answered: u64 = 0
+    until: u64 = 0
+}
+
+priv struct CodexRenewals {
+    held: Vec<CodexHeld> = []
+    askers: Vec<CodexAsker> = []
+}
+
+// Codex gives up after ten seconds. A late answer would go unread.
+priv const RENEWAL_WAIT_US: u64 = 8000000
+
+priv fn renewals_waiting(r: CodexRenewals) -> bool {
+    for asker in r.askers { if asker.until > 0 { return true } }
+    false
+}
+
+priv fn renewal_hold(mut r: CodexRenewals, turn: str, plan: str, revision: u64, login: str) -> u64 {
+    let known = false
+    for i in 0..r.held.len() {
+        if r.held[i].plan != plan { continue }
+        known = true
+        if revision > r.held[i].revision {
+            r.held[i].revision = revision
+            r.held[i].login = login.clone()
+        }
+    }
+    if !known { r.held.push(CodexHeld { plan: plan.clone(), revision, login: login.clone() }) }
+    for i in 0..r.askers.len() {
+        if r.askers[i].turn == turn && r.askers[i].plan == plan { return i }
+    }
+    r.askers.push(CodexAsker { turn: turn.clone(), plan: plan.clone(), given: login.clone() })
+    r.askers.len() - 1
+}
+
+priv fn renewal_newest(r: CodexRenewals, plan: str) -> str {
+    for held in r.held { if held.plan == plan { return held.login.clone() } }
+    ""
+}
+
+// The answer to this turn's oldest open request, or empty while it waits.
+// `requests` are the ids Codex sent, in order.
+priv fn renewal_answer(mut r: CodexRenewals, index: u64, requests: Vec<str>, now_us: u64) -> str {
+    // A provider that was started again counts its requests from nothing.
+    if r.askers[index].answered > requests.len() { r.askers[index].answered = requests.len() }
+    let answered = r.askers[index].answered
+    if answered == requests.len() { r.askers[index].until = 0; return "" }
+    let id = requests[answered].clone()
+    let newest = renewal_newest(r, r.askers[index].plan)
+    let login = json(newest)
+    let access = string(login, "accessToken")
+    if !access.is_empty() && access != string(json(r.askers[index].given), "accessToken") {
+        r.askers[index].given = newest
+        r.askers[index].answered = answered + 1
+        r.askers[index].until = 0
+        let result = std.json.object()
+        result.push("accessToken", .Str(access))
+        result.push("chatgptAccountId", field(login, "chatgptAccountId"))
+        result.push("chatgptPlanType", .Null)
+        let body = result.finish().encode()
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$body}"
+    }
+    if r.askers[index].until == 0 { r.askers[index].until = now_us + RENEWAL_WAIT_US; return "" }
+    if now_us < r.askers[index].until { return "" }
+    r.askers[index].answered = answered + 1
+    r.askers[index].until = 0
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"no newer plan sign-in came\"}}"
+}
+
+// Plans no running turn uses are let go, with their sign-ins.
+priv fn renewals_keep(mut r: CodexRenewals, turns: Vec<str>) {
+    let askers: Vec<CodexAsker> = []
+    let plans: Vec<str> = []
+    for asker in r.askers {
+        if !turns.contains(asker.turn) { continue }
+        plans.push(asker.plan.clone())
+        askers.push(asker.clone())
+    }
+    let held: Vec<CodexHeld> = []
+    for plan in r.held { if plans.contains(plan.plan) { held.push(plan.clone()) } }
+    r.askers = move askers
+    r.held = move held
+}
+
+priv fn renewals_sync(mut r: CodexRenewals, turns: Vec<Turn>) needs { Local } {
+    let live: Vec<str> = []
+    for t in turns {
+        if !t.real.active || t.done || t.real.login.is_empty() || t.provider.harness != "codex" { continue }
+        live.push(t.id.clone())
+        let index = renewal_hold(mut r, t.id, t.real.plan, t.real.plan_revision, t.real.login)
+        let answer = renewal_answer(mut r, index, t.provider.state.renewals, Local.elapsed_us())
+        if answer.is_empty() { continue }
+        if t.child is .Some(child) { let _ = Local.frame(child, answer) }
+    }
+    if live.len() != r.askers.len() { renewals_keep(mut r, live) }
+}
+
+// What this computer says it is using. The hub takes at most fifty at once.
+priv fn renewals_live(r: CodexRenewals) -> str {
+    let items: Vec<str> = []
+    for held in r.held {
+        if items.len() == 50 { break }
+        items.push("{\"subscription\":${std.json.encode(held.plan)},\"revision\":${held.revision}}")
+    }
+    let joined = std.text.join(items, ",")
+    "{\"live\":[$joined]}"
+}
+
+priv fn renewals_received(mut r: CodexRenewals, body: std.json.Value) {
+    for row in rows(field(body, "tokens")) {
+        let plan = string(row, "subscription")
+        let revision = number(row, "revision", 0)
+        let value = json(string(row, "value"))
+        let tokens = field(value, "tokens")
+        let login = codex_login_params(string(tokens, "access_token"), string(tokens, "account_id"))
+        if login.is_empty() || string(value, "auth_mode") != "chatgptAuthTokens" { continue }
+        for i in 0..r.held.len() {
+            if r.held[i].plan != plan || revision <= r.held[i].revision { continue }
+            r.held[i].revision = revision
+            r.held[i].login = login.clone()
+        }
+    }
+}
+
+// A token handed to a running Codex is not among the turn's own secrets. It
+// is a signed token of three parts, so its shape is enough to hide it.
+priv fn signed_token_mask(line: str) -> str {
+    if !line.contains("eyJ") { return line.clone() }
+    let bytes: [u8] = line
+    let shown = ""
+    let from: u64 = 0
+    while from < line.len() {
+        let at = line.find_from("eyJ", from) ?? line.len()
+        let end = at
+        let dots: u64 = 0
+        while end < bytes.len() && (std.text.is_ascii_alnum(bytes[end]) || bytes[end] == '-' || bytes[end] == '_' || bytes[end] == '.') {
+            if bytes[end] == '.' { dots += 1 }
+            end += 1
+        }
+        let hidden = dots >= 2 && end - at >= 40
+        let piece = if hidden { line[from..at].clone() } else { line[from..end].clone() }
+        shown.push(piece)
+        if hidden { shown.push("[redacted]") }
+        from = end
+    }
+    shown
+}
+
+priv fn renewal_sample(access: str, revision: u64) -> std.json.Value {
+    let value = std.json.encode("{\"auth_mode\":\"chatgptAuthTokens\",\"tokens\":{\"access_token\":\"$access\",\"account_id\":\"acct\"}}")
+    json("{\"tokens\":[{\"subscription\":\"plan\",\"revision\":$revision,\"value\":$value}]}")
+}
+
+test "a waiting Codex takes the plan's newer sign-in and only that" {
+    let r = CodexRenewals {}
+    let first = codex_login_params("old", "acct")
+    let index = renewal_hold(mut r, "a", "plan", 7, first)
+    let requests: Vec<str> = []
+    assert renewal_answer(mut r, index, requests, 1000).is_empty() && !renewals_waiting(r)
+    assert renewals_live(r) == r#"{"live":[{"subscription":"plan","revision":7}]}"#
+    requests.push("41")
+    assert renewal_answer(mut r, index, requests, 1000).is_empty() && renewals_waiting(r)
+    renewals_received(mut r, renewal_sample("older", 6))
+    renewals_received(mut r, json(r#"{"tokens":[{"subscription":"plan","revision":9,"value":"{}"}]}"#))
+    assert renewal_answer(mut r, index, requests, 2000).is_empty()
+    renewals_received(mut r, renewal_sample("new", 8))
+    let answer = json(renewal_answer(mut r, index, requests, 3000))
+    assert number(answer, "id", 0) == 41 && string(field(answer, "result"), "accessToken") == "new"
+    assert string(field(answer, "result"), "chatgptAccountId") == "acct" && !renewals_waiting(r)
+    assert renewal_answer(mut r, index, requests, 4000).is_empty()
+}
+
+test "a Codex that asks in vain is told so before it gives up" {
+    let r = CodexRenewals {}
+    let index = renewal_hold(mut r, "a", "plan", 7, codex_login_params("old", "acct"))
+    let requests: Vec<str> = ["\"one\""]
+    assert renewal_answer(mut r, index, requests, 1000).is_empty()
+    assert renewal_answer(mut r, index, requests, RENEWAL_WAIT_US).is_empty()
+    let refused = json(renewal_answer(mut r, index, requests, 1000 + RENEWAL_WAIT_US))
+    assert string(refused, "id") == "one" && !field(refused, "error").is_null() && !renewals_waiting(r)
+}
+
+test "a newer start of the same plan serves a turn that waits, and unused plans are let go" {
+    let r = CodexRenewals {}
+    let index = renewal_hold(mut r, "a", "plan", 7, codex_login_params("old", "acct"))
+    let requests: Vec<str> = ["1"]
+    assert renewal_answer(mut r, index, requests, 1000).is_empty()
+    let _ = renewal_hold(mut r, "b", "plan", 8, codex_login_params("new", "acct"))
+    assert renewal_answer(mut r, index, requests, 2000).contains("\"new\"")
+    let kept: Vec<str> = ["b"]
+    renewals_keep(mut r, kept)
+    assert r.askers.len() == 1 && r.held.len() == 1
+    kept.clear()
+    renewals_keep(mut r, kept)
+    assert r.held.is_empty() && renewals_live(r) == r#"{"live":[]}"#
+}
+
+test "a signed token is hidden by its shape" {
+    let part = std.text.repeat("aB3_", 6)
+    let token = "eyJ$part.eyJ$part.$part"
+    assert signed_token_mask("{\"said\":\"$token\",\"n\":1}") == "{\"said\":\"[redacted]\",\"n\":1}"
+    assert signed_token_mask("eyJ is how such a token starts") == "eyJ is how such a token starts"
+}

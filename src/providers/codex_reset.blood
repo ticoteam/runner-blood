@@ -1,0 +1,234 @@
+namespace runner
+
+// Codex can refuse a turn without a usage reading, for example behind a proxy.
+// Its own sentence is then the only reset left. It is local time without
+// seconds: "Try again at 3:37 PM." for today, otherwise
+// "Try again at Nov 11th, 2026 3:37 PM."
+priv struct CodexClock {
+    dated: bool = false
+    year: u64 = 0
+    month: u64 = 0
+    day: u64 = 0
+    hour: u64 = 0
+    minute: u64 = 0
+    evening: bool = false
+}
+
+// The offsets east of UTC around one wall time, and the instant they change.
+// Both offsets are equal when nothing changes near it.
+priv struct ZoneShift {
+    before: i64
+    after: i64
+    at: i64
+}
+
+priv fn bytes_at(bytes: [u8], at: u64, word: str) -> bool {
+    let wanted: [u8] = word
+    if at + wanted.len() > bytes.len() { return false }
+    for i in 0..wanted.len() {
+        if bytes[at+i] != wanted[i] { return false }
+    }
+    true
+}
+
+priv fn digits_at(bytes: [u8], at: u64, most: u64) -> u64 {
+    let n: u64 = 0
+    while n < most && at + n < bytes.len() && bytes[at+n] >= '0' && bytes[at+n] <= '9' { n += 1 }
+    n
+}
+
+priv fn number_at(bytes: [u8], at: u64, size: u64) -> u64 {
+    let total: u64 = 0
+    for i in 0..size { total = total * 10 + bytes[at+i].to_u64() - 48 }
+    total
+}
+
+// Reads the words only. Values out of range are refused in codex_wall, so an
+// impossible date never falls through to a later sentence.
+priv fn codex_clock_at(bytes: [u8], start: u64) -> Option<CodexClock> {
+    let c = CodexClock {}
+    let i = start
+    if digits_at(bytes, i, 1) == 0 {
+        if i + 4 > bytes.len() || bytes[i] < 'A' || bytes[i] > 'Z' || bytes[i+1] < 'a' || bytes[i+1] > 'z' ||
+            bytes[i+2] < 'a' || bytes[i+2] > 'z' || bytes[i+3] != ' ' { return .None }
+        let months: Vec<str> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        for m in 0..months.len() {
+            if bytes_at(bytes, i, months[m]) { c.month = m + 1 }
+        }
+        i += 4
+        let size = digits_at(bytes, i, 2)
+        if size == 0 { return .None }
+        c.day = number_at(bytes, i, size)
+        i += size
+        if !bytes_at(bytes, i, "st, ") && !bytes_at(bytes, i, "nd, ") &&
+            !bytes_at(bytes, i, "rd, ") && !bytes_at(bytes, i, "th, ") { return .None }
+        i += 4
+        if digits_at(bytes, i, 4) != 4 || !bytes_at(bytes, i + 4, " ") { return .None }
+        c.year = number_at(bytes, i, 4)
+        c.dated = true
+        i += 5
+    }
+    let size = digits_at(bytes, i, 2)
+    if size == 0 { return .None }
+    c.hour = number_at(bytes, i, size)
+    i += size
+    if !bytes_at(bytes, i, ":") || digits_at(bytes, i + 1, 2) != 2 { return .None }
+    c.minute = number_at(bytes, i + 1, 2)
+    i += 3
+    c.evening = bytes_at(bytes, i, " PM.")
+    if !c.evening && !bytes_at(bytes, i, " AM.") { return .None }
+    .Some(c)
+}
+
+priv fn codex_clock(text: str) -> Option<CodexClock> {
+    let bytes: [u8] = text
+    for i in 0..bytes.len() {
+        if !bytes_at(bytes, i, "Try again at ") && !bytes_at(bytes, i, "try again at ") { continue }
+        if codex_clock_at(bytes, i + 13) is .Some(c) { return .Some(c) }
+    }
+    .None
+}
+
+priv fn month_days(year: u64, month: u64) -> u64 {
+    if month == 2 {
+        return if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29u64 } else { 28u64 }
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+// Days since 1970-01-01, counting years from March so a leap day comes last.
+priv fn epoch_days(year: u64, month: u64, day: u64) -> u64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let m = if month <= 2 { month + 9 } else { month - 3 }
+    y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + day - 1 - 719468
+}
+
+// The named wall time, in seconds as if the zone were UTC. `offset` is the
+// zone's at the failure, whose local date is the one an undated reset means.
+priv fn codex_wall(c: CodexClock, failed: u64, offset: i64) -> Option<i64> {
+    if c.hour < 1 || c.hour > 12 || c.minute > 59 { return .None }
+    let day: u64 = 0
+    if c.dated {
+        // Timestamps in nanoseconds end in 2262.
+        if c.year < 1970 || c.year > 2261 || c.month == 0 || c.day == 0 ||
+            c.day > month_days(c.year, c.month) { return .None }
+        day = epoch_days(c.year, c.month, c.day)
+    } else {
+        let here = failed.to_i64() + offset
+        if here < 0 || here > 9_000_000_000 { return .None }
+        day = here.to_u64() / 86400
+    }
+    let hour = c.hour % 12
+    if c.evening { hour += 12 }
+    .Some((day * 86400 + hour * 3600 + c.minute * 60).to_i64())
+}
+
+// A repeated hour takes its later instant, so a resume never comes early. A
+// time the clocks skip names no instant.
+priv fn wall_instant(wall: i64, zone: ZoneShift) -> Option<i64> {
+    let late = wall - zone.after
+    if late >= zone.at { return .Some(late) }
+    let early = wall - zone.before
+    if early < zone.at { return .Some(early) }
+    .None
+}
+
+// Codex drops the seconds, so the next minute is the first one past the reset.
+priv fn codex_reset_stamp(wall: i64, zone: ZoneShift, failed: u64, now: u64) -> str {
+    let .Some(named) = wall_instant(wall, zone) else { return "" }
+    let reset = named + 60
+    if reset <= failed.to_i64() || reset <= now.to_i64() { return "" }
+    std.time.format_rfc3339(std.time.Timestamp { ns: reset * 1_000_000_000 }).replace("Z", "+00:00")
+}
+
+// The host reports an offset beyond a day when it cannot tell the local time.
+priv fn known_offset(offset: i64) -> bool { offset >= -86400 && offset <= 86400 }
+
+// Every zone is less than a day from UTC, so the instants a wall time can name
+// lie within a day of it. Search that span for a change of offset.
+priv fn local_shift(wall: i64) -> Option<ZoneShift> needs { Local } {
+    let low = wall - 86400
+    let high = wall + 86400
+    let before = Local.zone_offset(low)
+    let after = Local.zone_offset(high)
+    if !known_offset(before) || !known_offset(after) { return .None }
+    if before != after {
+        while high - low > 1 {
+            let middle = low + (high - low) / 2
+            if Local.zone_offset(middle) == before { low = middle } else { high = middle }
+        }
+    }
+    .Some(ZoneShift { before, after, at: high })
+}
+
+// The runner's own zone, which Codex inherits. `failed` fixes the date, so a
+// turn settled after midnight does not move today's reset to tomorrow.
+priv fn codex_text_reset(text: str, failed: u64, now: u64) -> str needs { Local } {
+    let .Some(clock) = codex_clock(text) else { return "" }
+    if failed > 9_000_000_000 { return "" }
+    let offset = Local.zone_offset(failed.to_i64())
+    if !known_offset(offset) { return "" }
+    let .Some(wall) = codex_wall(clock, failed, offset) else { return "" }
+    let .Some(zone) = local_shift(wall) else { return "" }
+    codex_reset_stamp(wall, zone, failed, now)
+}
+
+priv fn fixture_seconds(stamp: str) -> u64 {
+    let ts = std.time.parse_rfc3339(stamp) catch { std.Malformed { .. } => return 0 }
+    ts.ns.to_u64() / 1_000_000_000
+}
+
+priv fn fixture_reset(text: str, failed: u64, now: u64, zone: ZoneShift) -> str {
+    let .Some(clock) = codex_clock(text) else { return "" }
+    let offset = if failed.to_i64() < zone.at { zone.before } else { zone.after }
+    let .Some(wall) = codex_wall(clock, failed, offset) else { return "" }
+    codex_reset_stamp(wall, zone, failed, now)
+}
+
+test "Codex's own words name a reset in its local zone" {
+    let east = ZoneShift { before: 7200, after: 7200, at: 0 }
+    let failed = fixture_seconds("2026-11-28T11:00:00Z")
+    let today = "You've hit your usage limit. Upgrade to Pro, or try again at 3:37 PM."
+    assert fixture_reset(today, failed, failed, east) == "2026-11-28T13:38:00+00:00"
+    let dated = "You've hit your usage limit. Try again at Dec 1st, 2026 12:05 AM."
+    assert fixture_reset(dated, failed, failed, east) == "2026-11-30T22:06:00+00:00"
+    assert fixture_reset("Try again at Feb 29th, 2028 12:00 PM.", failed, failed, east) == "2028-02-29T10:01:00+00:00"
+    // Text outside ASCII before the sentence does not hide it.
+    assert fixture_reset("Límite ⚠ try again at 3:37 PM. Thanks", failed, failed, east) == "2026-11-28T13:38:00+00:00"
+    for text in [
+        "Try again at 9:00 AM.", "Try again at Foo 1st, 2026 9:00 AM.", "Try again at 13:00 PM.",
+        "Try again at 0:30 PM.", "Try again at 3:60 PM.", "Try again at Feb 30th, 2027 9:00 AM.",
+        "Try again at Feb 29th, 2027 9:00 AM.", "Try again at Dec 0th, 2026 9:00 AM.",
+        "Try again at Dec 1st, 9999 9:00 AM.", "Try again at Dec 1, 2026 9:00 AM.",
+        "Try again at 3:37 PM", "Try again at 3:37 pm.", "Try again at 3:7 PM.", "TRY AGAIN AT 3:37 PM.",
+        "Try again at ", "Try again at Dec", "Try again later.", "",
+    ] {
+        assert fixture_reset(text, failed, failed, east).is_empty()
+    }
+    // An impossible time is refused rather than skipped for a later sentence.
+    assert fixture_reset("Try again at 13:00 PM. Try again at 3:37 PM.", failed, failed, east).is_empty()
+    assert !fixture_reset("Try again at noon. Try again at 3:37 PM.", failed, failed, east).is_empty()
+}
+
+test "an undated reset belongs to the day the turn failed" {
+    let east = ZoneShift { before: 7200, after: 7200, at: 0 }
+    let text = "You've hit your usage limit. Try again at 11:59 PM."
+    let failed = fixture_seconds("2026-11-28T21:58:00Z")
+    assert fixture_reset(text, failed, failed + 10, east) == "2026-11-28T22:00:00+00:00"
+    assert !fixture_reset(text, failed, failed + 119, east).is_empty()
+    assert fixture_reset(text, failed, failed + 120, east).is_empty()
+    assert fixture_reset(text, failed, failed + 180, east).is_empty()
+}
+
+test "a repeated hour takes its later instant and a skipped one names none" {
+    let back = ZoneShift { before: -14400, after: -18000, at: fixture_seconds("2026-11-01T06:00:00Z").to_i64() }
+    let failed = fixture_seconds("2026-11-01T04:00:00Z")
+    assert fixture_reset("try again at 1:30 AM.", failed, failed, back) == "2026-11-01T06:31:00+00:00"
+    assert fixture_reset("try again at 12:30 AM.", failed, failed, back) == "2026-11-01T04:31:00+00:00"
+    assert fixture_reset("try again at 2:00 AM.", failed, failed, back) == "2026-11-01T07:01:00+00:00"
+    let forward = ZoneShift { before: -18000, after: -14400, at: fixture_seconds("2027-03-14T07:00:00Z").to_i64() }
+    let night = fixture_seconds("2027-03-14T05:30:00Z")
+    assert fixture_reset("try again at 1:59 AM.", night, night, forward) == "2027-03-14T07:00:00+00:00"
+    assert fixture_reset("try again at 2:30 AM.", night, night, forward).is_empty()
+    assert fixture_reset("try again at 3:00 AM.", night, night, forward) == "2027-03-14T07:01:00+00:00"
+}

@@ -1,0 +1,180 @@
+namespace runner.services
+
+// Fixture commands are data. This namespace has no services for sockets,
+// processes, environment or filesystem access.
+@derive(std.Json)
+priv struct Event {
+    op: str
+    now_ms: u64 = 0
+    runtime: str = ""
+    tools: Vec<Tool> = []
+    granted: Vec<Tool> = []
+    grants: Vec<GrantedTool> = []
+    held: Vec<str> = []
+    variables: Vec<str> = []
+    profile: str = ""
+    verb: str = ""
+    url: str = ""
+    element: str = ""
+    key: str = ""
+    secret: bool = false
+    submit: bool = false
+    scope: str = ""
+    attempt: str = ""
+    service: str = ""
+    isolated: bool = false
+    cloud: bool = false
+    method: str = "POST"
+    path: str = ""
+    status: u64 = 200
+    length: u64 = 0
+    chunks: Vec<u64> = []
+    reset_ms: u64 = 0
+    shared: bool = false
+    online: bool = true
+    port: u64 = 443
+    address_class: str = ""
+    ticket: str = ""
+    fragment: str = ""
+    session: str = ""
+    wire_id: u64 = 0
+    send_error: bool = false
+    display: str = ""
+    turn_displays: str = ""
+    displays_supported: bool = false
+    enabled: std.json.Value = .Null
+    available: bool = false
+    holders: Vec<Holder> = []
+    control: std.json.Value = .Null
+    bot: str = ""
+    pushed: std.json.Value = .Null
+    settings: std.json.Value = .Null
+    screen_env: str = ""
+    platform: str = "linux"
+    missing: Vec<str> = []
+    failure: str = ""
+    hub_screen: bool = true
+    view_up: bool = true
+    control_up: bool = true
+    meta: std.json.Value = .Null
+}
+
+pub struct World {
+    priv cdp: Pipe = Pipe {}
+    priv displays: Displays = Displays {}
+    priv now: u64 = 0
+    priv sessions: Vec<Session> = []
+    priv leases: Vec<Grant> = []
+    priv tickets: Set<str> = []
+    priv proxies: Vec<Proxy> = []
+    priv proxy_serial: u64 = 0
+    priv models: Vec<ModelState> = []
+}
+
+pub fn empty() -> World { World {} }
+
+// Scheduler calls are pinned to the admitted attempt and its synthetic bot.
+// Only the status goes back to the scheduler. No header or profile data does.
+pub fn scoped(mut w: World, raw: str, id: str, harness: str, now: u64) -> bool {
+    let event = std.json.decode<Event>(raw) catch { _ => return false }
+    if !safe_identifier(id) { return false }
+    if event.op == "cdp" || event.op == "screen" || event.op == "proxy" ||
+        event.op == "tunnel" || event.op == "model" { return false }
+    event.now_ms = now
+    event.runtime = if harness == "claude-code" { "claude" } else { harness.clone() }
+    event.attempt = id.clone()
+    if event.op == "browser" {
+        if !safe_identifier(event.profile) { return false }
+        let n = id.len()
+        event.profile = "$n-$id-${event.profile}"
+    }
+    if event.op == "relay" && !safe_identifier(event.scope) { return false }
+    let result = step(mut w, event)
+    if event.op == "mcp" { return result.ends_with(",\"refused\":0}") }
+    if event.op == "perbot" { return result.starts_with("{\"servers\":") }
+    result.starts_with("{\"status\":2")
+}
+
+pub fn release(mut w: World, id: str) {
+    release_display(mut w.displays, id)
+    let i: u64 = 0
+    while i < w.models.len() {
+        if w.models[i].attempt == id { let _ = w.models.try_remove(i) }
+        else { i += 1 }
+    }
+    i = 0
+    while i < w.leases.len() {
+        if w.leases[i].attempt == id { let _ = w.leases.try_remove(i) }
+        else { i += 1 }
+    }
+    i = 0
+    let n = id.len()
+    while i < w.sessions.len() {
+        if w.sessions[i].profile.starts_with("$n-$id-") { let _ = w.sessions.try_remove(i) }
+        else { i += 1 }
+    }
+}
+
+pub fn count(w: World) -> u64 { w.sessions.len() + w.leases.len() }
+
+priv fn rejected(code: str, status: u64) -> str {
+    "{\"status\":$status,\"error\":\"$code\"}"
+}
+
+priv fn step(mut w: World, e: Event) -> str {
+    if e.now_ms != 0 && e.now_ms < w.now { return rejected("clock_reversal", 400) }
+    if e.now_ms != 0 { w.now = e.now_ms }
+    expire(mut w)
+    if e.op == "mcp" { return mcp(e) }
+    if e.op == "perbot" { return perbot(e) }
+    if e.op == "cdp" { return pipe_step(mut w.cdp, e, w.now) }
+    if e.op == "screen" { return screen(mut w.displays, e, w.now) }
+    if e.op == "browser" { return browser(mut w, e) }
+    if e.op == "proxy" { return proxy_step(mut w, e) }
+    if e.op == "tunnel" { return open_tunnel(mut w, e) }
+    if e.op == "model" { return model_step(mut w, e) }
+    if e.op == "exit" { return simulated_exit(mut w, e) }
+    if e.op == "relay" { return relay(mut w, e) }
+    if e.op == "status" {
+        let opened = w.sessions.len()
+        let leases = w.leases.len()
+        return "{\"profiles\":$opened,\"leases\":$leases}"
+    }
+    rejected("unknown_operation", 400)
+}
+
+pub fn run(input: str) -> str {
+    let world = World {}
+    let out = ""
+    for line in input.lines() {
+        if line.trim().is_empty() { continue }
+        let e = std.json.decode<Event>(line) catch {
+            _ => {
+                out.push("{\"status\":400,\"error\":\"invalid_command\"}\n")
+                continue
+            }
+        }
+        out.push(step(mut world, e))
+        out.push("\n")
+    }
+    out
+}
+
+test "scheduler releases only the completing attempt's simulated services" {
+    let world = empty()
+    let open = r#"{"op":"browser","verb":"open","profile":"p","url":"fixture://form"}"#
+    let lend = r#"{"op":"relay","verb":"lend","scope":"task","service":"tool"}"#
+    let call = r#"{"op":"relay","verb":"call","scope":"task","service":"tool","path":"/api/v2/tool-proxy/fixture"}"#
+    assert scoped(mut world, open, "a", "pi", 1)
+    assert scoped(mut world, open, "a-2", "pi", 2)
+    assert scoped(mut world, lend, "a", "pi", 3)
+    assert !scoped(mut world, call, "a-2", "pi", 3)
+    assert count(world) == 3
+    release(mut world, "a")
+    assert count(world) == 1
+    assert !scoped(mut world, call, "a", "pi", 4)
+    assert scoped(mut world, lend, "a-2", "pi", 5)
+    assert scoped(mut world, call, "a-2", "pi", 6)
+    release(mut world, "a-2")
+    assert count(world) == 0
+}

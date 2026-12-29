@@ -1,0 +1,276 @@
+namespace runner.worktrees
+
+// Only a locally produced Git bundle is imported. No remote URL, alternate
+// object directory or transport participates in the synthetic mirror.
+priv const BARE: str = "[core]\n\trepositoryformatversion = 0\n\tbare = true\n"
+
+priv fn refresh_mirror(key: str, bundle: str, expected: str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    let mirror = "mirrors/$key.git"
+    let fresh = !entry_exists(mirror)?
+    if fresh {
+        directory(mirror)?
+        let _ = git(mirror, ["init", "--bare", "--quiet", "--template=", "--initial-branch=main"])?
+        std.sys.write_text("$mirror/config", BARE)?
+        std.sys.write_text("$mirror/tico-managed", key)?
+    }
+    if std.sys.Fs.lstat(mirror)?.kind != .Dir || read("$mirror/tico-managed")? != key {
+        fail Refusal { detail: "mirror is not managed" }
+    }
+    git_metadata(mirror, 0)?
+    if entry_exists("$mirror/worktrees")? { fail Refusal { detail: "mirror has registered worktrees" } }
+    if read("$mirror/config")? != BARE {
+        let reason = mirror_problem(mirror, expected) catch { Refusal { .. } | std.sys.IoError { .. } => "repository format cannot be read safely" }
+        fail Refusal { detail: reason }
+    }
+    let refs = git(mirror, ["for-each-ref", "--format=%(refname)"])?
+    if !refs.is_empty() && refs != "refs/heads/main" {
+        fail Refusal { detail: "unpublished mirror refs preserved" }
+    }
+    if !fresh && refs.is_empty() { fail Refusal { detail: "incomplete mirror preserved" } }
+    let previous = if fresh { "0000000000000000000000000000000000000000" } else { git(mirror, ["rev-parse", "--verify", "refs/heads/main"])? }
+    if previous != expected {
+        let _ = git(mirror, ["bundle", "unbundle", bundle.clone()])?
+    }
+    if git(mirror, ["cat-file", "-t", expected.clone()])? != "commit" {
+        fail Refusal { detail: "invalid mirror commit" }
+    }
+    if previous == expected { return }
+    if !fresh {
+        let _ = git(mirror, ["merge-base", "--is-ancestor", previous.clone(), expected.clone()])?
+    }
+    let _ = git(mirror, ["update-ref", "refs/heads/main", expected.clone(), previous])?
+}
+
+@derive(std.Json)
+priv struct Repository {
+    full_name: str
+    path: str
+    head: str
+    state: str = "ready"
+    dirty: bool = false
+    worktrees: u64 = 0
+    orphan_review: str = "not_checked"
+}
+
+priv fn repository_note(name: str, base: str, revision: str)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    record_repository(name, base, revision, false)?
+}
+
+priv fn record_repository(name: str, base: str, revision: str, inspect_orphan: bool)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    let dirty = !git(base, ["status", "--porcelain"])?.is_empty()
+    let registered = git(base, ["worktree", "list", "--porcelain"])?
+    let count: u64 = 0
+    for line in registered.lines() {
+        if line.starts_with("worktree ") { count += 1 }
+    }
+    let row = Repository { full_name: name.clone(), path: base.clone(), head: revision.clone(), dirty, worktrees: count }
+    if inspect_orphan {
+        row.orphan_review = review_orphan(base, name.replace("/", "__"), row) catch { Refusal { .. } | std.sys.IoError { .. } => "unverified" }
+    }
+    let path = "repositories.json"
+    let records: Map<str, Repository> = []
+    if entry_exists(path)? {
+        records = std.json.decode<Map<str, Repository>>(read(path)?) catch {
+            _ => fail Refusal { detail: "repository inventory unreadable" }
+        }
+    }
+    records.insert(name.clone(), row)
+    std.sys.write_text(path, std.json.encode(records))?
+}
+
+priv fn repository_report(name: str, base: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    let revision = git(base, ["rev-parse", "--verify", "refs/heads/main"])?
+    record_repository(name, base, revision, true)?
+    let all = std.json.decode<Map<str, Repository>>(read("repositories.json")?) catch {
+        _ => fail Refusal { detail: "repository inventory unreadable" }
+    }
+    let .Some(row) = all.lookup(name) else { fail Refusal { detail: "repository is missing" } }
+    std.json.encode(row)
+}
+
+@derive(std.Json)
+priv struct Request {
+    path: str = ""
+    link_id: str = ""
+    entry: str = ""
+    capacity: u64 = 30
+    free_bytes: u64 = 5368709120
+    now_ms: u64 = 0
+    chat: bool = false
+    read_first: bool = false
+    hint: bool = false
+    pushed: bool = false
+    checkout: bool = false
+    every: u64 = 60
+    timeout: u64 = 60
+    accepted: bool = true
+    enabled: bool = true
+    fixture_timeout: bool = false
+}
+
+priv fn options() -> Request needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    let path = ".repository-request.json"
+    if !entry_exists(path)? { return Request {} }
+    std.json.decode<Request>(read(path)?) catch { _ => fail Refusal { detail: "invalid repository request" } }
+}
+
+@derive(std.Json)
+priv struct Freshness {
+    turn: str
+    fetched_ms: u64
+    tracked: str
+    behind: str = ""
+    stale: bool = false
+}
+
+priv fn fetch(base: str, key: str, turn: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    fetch_core(base, key, turn, options()?)?
+}
+
+pub fn fetch_at(name: str, turn: str, at: u64, chat: bool, pushed: bool) -> bool
+    needs { std.sys.Fs, std.sys.Process } {
+    if name.len() > 72 || !valid_name(name) || !valid_part(turn, false) { return false }
+    let key = name.replace("/", "__")
+    let base = "repos/$key"
+    directory("repos") catch { Refusal { .. } | std.sys.IoError { .. } => return false }
+    directory("mirrors") catch { Refusal { .. } | std.sys.IoError { .. } => return false }
+    managed(base, name) catch { Refusal { .. } | std.sys.IoError { .. } => return false }
+    let request = Request { now_ms: at, chat, pushed }
+    let _ = fetch_core(base, key, turn, request) catch { Refusal { .. } | std.sys.IoError { .. } => return false }
+    true
+}
+
+// Reuse a deferred ref only in its recorded repository and only when it
+// fast-forwards the current tracking ref. A newer foreground fetch can win.
+priv fn promote_fetch(base: str, old: Freshness, tracked: str, deferred: str) -> str needs { std.sys.Process } {
+    if !object_id(tracked) { return "" }
+    if old.behind.is_empty() {
+        if old.tracked == tracked { return tracked.clone() }
+        return ""
+    }
+    if deferred != old.behind { return "" }
+    if deferred == tracked { return tracked.clone() }
+    if (try git(base, ["merge-base", "--is-ancestor", deferred.clone(), tracked.clone()])) is .Ok(_) {
+        return tracked.clone()
+    }
+    if (try git(base, ["merge-base", "--is-ancestor", tracked.clone(), deferred.clone()])) is .Ok(_) {
+        return deferred.clone()
+    }
+    ""
+}
+
+priv fn remember_fetch(path: str, cache: Freshness) needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    for i in 0..8 {
+        let staged = "$path.next-$i"
+        if entry_exists(staged)? { continue }
+        std.sys.Fs.write_durable(staged, std.json.encode(cache), .Stable)?
+        std.sys.Fs.rename(staged, path)?
+        return
+    }
+    fail Refusal { detail: "freshness staging exhausted" }
+}
+
+priv fn fetch_core(base: str, key: str, turn: str, opts: Request) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    let path = "mirrors/$key.fetch.json"
+    let live = "refs/remotes/origin/main"
+    let parked = "refs/tico/fetched/origin/main"
+    let tracked = tracked_ref(base, live)?
+    let deferred = tracked_ref(base, parked)?
+    let chat = opts.chat && !turn.is_empty() && !opts.read_first
+    let mode = "foreground"
+    let cache = Freshness { turn: turn.clone(), fetched_ms: opts.now_ms, tracked: tracked.clone() }
+    let prior = ""
+    if entry_exists(path)? {
+        let old = std.json.decode<Freshness>(read(path)?) catch {
+            _ => fail Refusal { detail: "invalid freshness cache" }
+        }
+        if (!old.stale && !object_id(old.tracked)) || (!old.behind.is_empty() && !object_id(old.behind)) {
+            fail Refusal { detail: "invalid cached revision" }
+        }
+        prior = old.behind.clone()
+        if !opts.hint && !opts.pushed && !turn.is_empty() && !old.stale && old.fetched_ms <= opts.now_ms {
+            let age = opts.now_ms - old.fetched_ms
+            if age < 15000 && old.turn == turn && tracked == old.tracked {
+                mode = "fresh"
+                cache = old
+            } else if chat && age < 300000 {
+                let selected = promote_fetch(base, old, tracked, deferred)
+                if !selected.is_empty() { mode = "background"; cache.tracked = selected }
+            }
+        }
+    }
+    if opts.pushed { mode = "pushed" }
+    if mode == "fresh" {
+        if opts.checkout { advance_view(base, cache.tracked)? }
+    } else {
+        // A failure between ref movement and view advancement must never
+        // count as a successful refresh for the next attempt.
+        cache.stale = true
+        cache.behind = prior.clone()
+        remember_fetch(path, cache)?
+        let tip = tracked_ref(base, "refs/heads/main")?
+        if mode != "background" {
+            if !object_id(tip) { fail Refusal { detail: "local upstream unavailable" } }
+            cache.tracked = tip.clone()
+            if !prior.is_empty() && deferred == prior && mode == "foreground" {
+                let _ = git(base, ["update-ref", "-d", parked.clone(), prior])?
+            }
+        }
+        if tracked != cache.tracked {
+            let _ = git(base, ["update-ref", live, cache.tracked.clone(), tracked])?
+        }
+        if opts.checkout { advance_view(base, cache.tracked)? }
+        cache.behind = ""
+        if mode == "background" || mode == "pushed" {
+            // The current chat keeps its selected view even when the local
+            // producer disappeared or rewrote history since the last turn.
+            if object_id(tip) && (try git(base, ["update-ref", parked, tip.clone(), deferred])) is .Ok(_) {
+                if mode == "background" { cache.behind = tip.clone() }
+                cache.stale = false
+            } else if mode == "pushed" { fail Refusal { detail: "push refresh failed" } }
+        } else { cache.stale = false }
+        remember_fetch(path, cache)?
+    }
+    let state = std.json.encode(cache)
+    "{\"mode\":\"$mode\",\"chat\":$chat,\"state\":$state}"
+}
+
+// A job may refer to a commit published on a managed synthetic mirror's main
+// branch. A later publication must not change the job's pinned input.
+// No URL, credential, Git command, refspec or path comes from the hub.
+priv fn import_tip(name: str, revision: str, id: str) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    if name.len() > 72 || !valid_name(name) || !valid_part(id, false) || revision.len() != 40 { return false }
+    let bytes: [u8] = revision
+    for c in bytes { if !std.enc.is_lower_hex_byte(c) { return false } }
+    let key = name.replace("/", "__")
+    let mirror = "mirrors/$key.git"
+    let job = "jobs/$id"
+    let folder = "$job/work"
+    let dirs: Vec<str> = ["mirrors", mirror.clone(), "jobs", job, folder.clone()]
+    for dir in dirs { if std.sys.Fs.lstat(dir)?.kind != .Dir { return false } }
+    if !std.sys.Fs.list(folder)?.is_empty() || read("$mirror/tico-managed")? != key || read("$mirror/config")? != BARE {
+        return false
+    }
+    git_metadata(mirror, 0)?
+    if git(mirror, ["cat-file", "-t", revision.clone()])? != "commit" { return false }
+    if git(mirror, ["merge-base", revision.clone(), "refs/heads/main"])? != revision { return false }
+    let root = std.sys.Fs.resolve(".")?
+    let _ = git(folder, ["init", "--quiet", "--template=", "--initial-branch=main"])?
+    let _ = git_call(folder, ["fetch", "--quiet", "--depth=1", "--no-tags", "--no-write-fetch-head",
+                              "--no-recurse-submodules", "--", "$root/$mirror", revision.clone()], true)?
+    let _ = git(folder, ["checkout", "--quiet", "--detach", revision.clone()])?
+    git(folder, ["rev-parse", "--verify", "HEAD"])? == revision &&
+        git(folder, ["rev-list", "--count", "HEAD"])? == "1" &&
+        git(folder, ["remote"])?.is_empty() && git(folder, ["for-each-ref"])?.is_empty()
+}
+
+pub fn snapshot(name: str, revision: str, id: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    import_tip(name, revision, id) catch { Refusal { .. } | std.sys.IoError { .. } => false }
+}

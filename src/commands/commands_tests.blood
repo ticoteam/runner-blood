@@ -1,0 +1,63 @@
+namespace runner.commands
+
+test "capacity bounds, memory pressure and routine reserve" {
+    assert capacity(json(r#"{"capacity":"  -1 "}"#)) == 1
+    assert capacity(json(r#"{"capacity":"256"}"#)) == 256
+    assert capacity(json(r#"{"synthetic":{"cpus":32,"memory_mb":65536}}"#)) == 64
+    assert capacity(json(r#"{"synthetic":{"cpus":1,"memory_mb":1024}}"#)) == 4
+    assert capacity(json(r#"{"synthetic":{"cpus":3,"memory_mb":8192}}"#)) == 15
+    assert turn_limit(.None, 0) == 1
+    assert turn_limit(.Some(0), 8) == 0
+    assert turn_limit(.Some(20), 4) == 20
+    assert routine_limit(0) == 0
+    assert routine_limit(1) == 1
+    assert routine_limit(2) == 1
+}
+
+test "flight duration accepts decimal seconds and exact time unit suffixes" {
+    assert duration("30") == .Some(30.0)
+    assert duration(" 1.25h ") == .Some(4500.0)
+    assert duration("2d") == .Some(172800.0)
+    assert duration("-5s") is .None
+    assert duration("4weeks") is .None
+    assert duration("1.0.4h") is .None
+}
+
+test "screen reason reflects the synthetic platform before missing tools" {
+    let platform = json(r#"{"os":"darwin"}"#)
+    assert text(availability(platform), "reason") == "Linux only for now"
+    let (on, source) = lock(json(r#"{"screen":true,"synthetic":{"screen_env":" NO "}}"#))
+    assert !on && source == "TICO_SCREEN"
+    let (enabled_here, _) = lock(json(r#"{"screen":" yEs "}"#))
+    assert enabled_here
+}
+
+test "flight redaction scrubs raw, URL, base64, JSON, user:pass and inline token forms" {
+    assert is_secret_shaped("sk-ant-api03-abcdef123456")
+    assert is_secret_shaped("tpx1.eyJhIjoiYSJ9.sig")
+    assert !is_secret_shaped("claude-code")
+    assert !is_secret_shaped("merge-tree")
+    let secret = "user:p@ss/w\"ord 99"
+    let b64 = std.enc.base64_str(secret, .Standard).replace("=", "")
+    let url = redact_percent(secret, false)
+    let raw = "a=$secret b=$url c=$b64 d=p@ss/w\"ord 99 e=tpx1.abc.def f=localhost"
+    let clean = redact_secret_text(raw, [secret, "localhost"])
+    assert !clean.contains("p@ss") && !clean.contains(b64) && !clean.contains("tpx1.")
+    assert clean.contains("f=localhost")
+}
+
+test "flight_git recognizes plumbing verbs and drops secret-shaped repo names" {
+    let row = json(r#"{"argv":["git","-C","repos/fixture_ops","merge-tree","--write-tree","HEAD","MERGE_HEAD"]}"#)
+    let (verb, repo) = flight_git(row)
+    assert verb == "merge-tree" && repo == "fixture_ops"
+    let secret_row = json(r#"{"argv":["git","-C","repos/sk-ant-secret123","fsck"]}"#)
+    let (verb2, repo2) = flight_git(secret_row)
+    assert verb2 == "fsck" && repo2 == ""
+}
+
+test "flight summary counts worktree merge aborts only when present" {
+    let r = Report {}
+    append_record(mut r, json(r#"{"kind":"runner.worktree_merge_aborted","link":"fixture_ops","conflicted_paths":3}"#))
+    let out = summary(mut r, "state-t/flight.ndjson", 0.0)
+    assert out.contains("Worktree merge aborts: 1 (3 conflicted paths)")
+}

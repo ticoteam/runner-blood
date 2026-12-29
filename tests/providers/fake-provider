@@ -1,0 +1,751 @@
+#!/usr/bin/python3
+"""Offline stdio peers that reject unexpected handshakes, prompts, or resume IDs."""
+import json
+import fcntl
+import os
+import sys
+import time
+from pathlib import Path
+
+assert os.environ["TICO_SYNTHETIC"] == "1"
+host = sys.argv[1]
+flags = sys.argv[2:]
+session = "56902169-0455-4859-9238-000000000012"
+replacement = "56902169-0455-4859-9238-000000000013"
+inputs = set()
+thinking = flags[flags.index("--thinking") + 1] if "--thinking" in flags else None
+pending_command = ""
+acp_guard = None
+acp_case = ""
+acp_log_case = ""
+acp_model = "gemini-4-neon"
+acp_level = "high"
+codex_window = 0
+
+
+def emit(**fields):
+    print(json.dumps(fields), flush=True)
+
+
+def observe(stage):
+    with open("synthetic-process-events", "a", encoding="ascii") as journal:
+        journal.write(f"{os.getpid()} {stage}\n")
+
+
+def rpc(frame, **fields):
+    emit(jsonrpc="2.0", id=frame["id"], result=fields)
+
+
+def background_list(frame):
+    assert pending_command and frame["params"] == {"threadId": session}
+    observe("listed")
+    rpc(frame, data=[{"processId": "pid"}])
+    if pending_command == "park-stop":
+        return
+    deadline = time.monotonic() + 6
+    while not os.path.isfile("allow-parked-frames"):
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+    marker = int(os.environ["HUB_TOKEN"].rsplit("/", 1)[1])
+    assert os.pread(marker, 160, 0) == b""
+    route = {"threadId": session, "turnId": f"turn-{pending_command}"}
+    item = {"type": "commandExecution", "id": "pending", "status": "completed"}
+    for override in ({"threadId": "another"}, {"turnId": "another"}, {"item": {**item, "id": "another"}}):
+        emit(method="item/completed", params={**route, "item": item, **override})
+    emit(method="item/agentMessage/delta", params={**route, "delta": "unassigned-output"})
+    line = json.dumps({"method": "item/completed", "params": {**route, "item": item}})
+    sys.stdout.write(line[:19])
+    sys.stdout.flush()
+    observe("partial")
+    if pending_command == "park-partial":
+        return
+    time.sleep(0.12)
+    observe("finished")
+    print(line[19:], flush=True)
+
+
+def codex(frame):
+    global session, pending_command, codex_window
+    method = frame["method"]
+    params = frame["params"]
+    assert frame["jsonrpc"] == "2.0"
+    if method in ("thread/start", "thread/resume", "turn/start"):
+        assert params["approvalsReviewer"] == "user"
+        assert params["approvalPolicy"] == {"granular": {
+            "mcp_elicitations": True, "request_permissions": False, "rules": False,
+            "sandbox_approval": False, "skill_approval": False,
+        }}
+    if method == "initialize":
+        assert flags == ["app-server", "-c", "thread_unload_delay_secs=0"]
+        rpc(frame)
+    elif method == "initialized":
+        assert not params
+    elif method == "thread/backgroundTerminals/list":
+        background_list(frame)
+    elif method == "thread/fork":
+        assert params["threadId"] == session
+        assert params["config"]["model_reasoning_effort"] == "high"
+        session = replacement
+        observe("fork")
+        rpc(frame, thread={"id": session})
+    elif method in ("thread/start", "thread/resume"):
+        codex_window = params["config"]["model_auto_compact_token_limit"]
+        if method == "thread/resume":
+            if os.path.isfile("synthetic-compact-replaced"):
+                session = replacement
+            assert params["threadId"] == session and params["excludeTurns"]
+            observe("resume")
+            if os.path.isfile("synthetic-refused"):
+                emit(jsonrpc="2.0", id=frame["id"], error={"message": "app server busy"})
+                return
+            if os.path.isfile("synthetic-expired"):
+                emit(jsonrpc="2.0", id=frame["id"], error={"message": "thread not found"})
+                return
+        else:
+            if os.path.isfile("synthetic-expired") or os.path.isfile("synthetic-compact-replaced"):
+                session = replacement
+            observe("new")
+        rpc(frame, thread={"id": session})
+    elif method == "thread/compact/start":
+        assert params == {"threadId": session}
+        observe("compact")
+        if os.path.isfile("synthetic-compact-refusal"):
+            Path("synthetic-compact-replaced").touch()
+            emit(jsonrpc="2.0", id=frame["id"], error={"message": "context too large (synthetic-private-detail)"})
+        else:
+            rpc(frame)
+            emit(method="thread/compacted", params={"threadId": session})
+    elif method == "thread/goal/set":
+        if params["status"] == "paused":
+            assert params == {"threadId": session, "status": "paused"}
+            observe("pause")
+            emit(jsonrpc="2.0", id=frame["id"], error={"message": "unsupported"})
+            return
+        assert params["status"] == "active" and params["threadId"] == session
+        assert "Waiting on:" in params["objective"]
+        observe(params["objective"].split()[0])
+        if params["objective"].startswith("legacy-goal "):
+            emit(jsonrpc="2.0", id=frame["id"], error={"code": -32601, "message": "method not found"})
+            return
+        rpc(frame, goal={"status": "active", "objective": params["objective"]})
+    elif method == "thread/goal/clear":
+        assert params == {"threadId": session}
+        observe("clear")
+        rpc(frame)
+    elif method == "turn/interrupt":
+        assert params == {"threadId": session, "turnId": "cap-100"}
+        observe("interrupt")
+        rpc(frame)
+        emit(method="turn/completed", params={"threadId": session, "turn": {"id": "cap-100", "status": "interrupted"}})
+    elif method == "turn/start":
+        assert params["threadId"] == session
+        word = params["input"][0]["text"]
+        if word.endswith("managed-goal-task"):
+            observe("declined")
+            emit(jsonrpc="2.0", id=frame["id"], error={
+                "message": "invalid value for 'approval_policy': value is not in the allowed set"})
+            return
+        if word.endswith("legacy-goal-task"):
+            word = "prompt-only"
+        if word.endswith("poll-goal-task"):
+            observe("poll")
+            rpc(frame, turn={"id": "waiting"})
+            emit(method="turn/started", params={"threadId": session, "turn": {"id": "waiting"}})
+            emit(method="turn/completed", params={"threadId": session, "turn": {"id": "waiting", "status": "completed"}})
+            return
+        if word.endswith("codex-cap-goal-task"):
+            observe("task")
+            rpc(frame, turn={"id": "cap-0"})
+            for i in range(101):
+                turn = f"cap-{i}"
+                emit(method="turn/started", params={"threadId": session, "turn": {"id": turn}})
+                if i == 99:
+                    emit(method="item/completed", params={"threadId": session, "turnId": turn, "item": {
+                        "id": "last", "type": "agentMessage", "phase": "final_answer", "text": "last answer"}})
+                if i < 100:
+                    emit(method="turn/completed", params={"threadId": session, "turn": {"id": turn, "status": "completed"}})
+            return
+        if word.endswith("codex-goal-task"):
+            observe("task")
+            rpc(frame, turn={"id": "first"})
+            for turn, answer in (("first", "progress"), ("second", "done")):
+                route = {"threadId": session, "turnId": turn}
+                emit(method="turn/started", params={"threadId": session, "turn": {"id": turn}})
+                emit(method="item/completed", params={**route, "item": {
+                    "id": turn, "type": "agentMessage", "phase": "final_answer", "text": answer,
+                }})
+                if turn == "second":
+                    emit(method="thread/goal/updated", params={"threadId": session, "goal": {"status": "complete"}})
+                emit(method="turn/completed", params={"threadId": session, "turn": {"id": turn, "status": "completed"}})
+                if turn == "first":
+                    emit(method="thread/goal/updated", params={"threadId": "other", "goal": {"status": "complete"}})
+            return
+        if word.startswith("window-codex-"):
+            assert codex_window == (250000 if word.endswith("-1") else 160000)
+        if "window-hop" in word:
+            assert params["model"] == "substitute" and codex_window == 95000
+            word = "selected-limit"
+        if "compact-replacement" in word:
+            assert session == replacement and "lacks the old transcript" in word
+            word = "replacement"
+        if "recover-pass" in word:
+            if word.endswith("recover-pass-1"):
+                assert "lacks the old transcript" not in word
+                word = "one"
+            else:
+                assert word.endswith("recover-pass-2")
+                assert "lacks the old transcript" in word and "memory/" not in word
+                assert "limited-body" not in word and "too-old" not in word
+                assert all(key in word for key in ("saved-policy", "task-checkpoint", "own-message"))
+                word = "restored"
+        if "source request" in word:
+            assert "fallback codex model substitute" in word
+            assert params["model"] == "substitute"
+            turn = "limited-turn"
+            route = {"threadId": session, "turnId": turn}
+            rpc(frame, turn={"id": turn})
+            emit(method="turn/started", params={"threadId": session, "turn": {"id": turn}})
+            emit(method="item/agentMessage/delta", params={**route, "delta": "partial"})
+            emit(method="item/completed", params={**route, "item": {
+                "id": "progress", "type": "agentMessage", "text": "partial", "phase": "commentary",
+            }})
+            emit(method="turn/completed", params={"threadId": session, "turn": {
+                "id": turn, "status": "failed",
+                "error": {"message": "usage limit reached", "codexErrorInfo": "usageLimitExceeded"},
+            }})
+            observe("limited")
+            return
+        if "source resume" in word:
+            assert params["model"] == "substitute"
+            assert params["collaborationMode"]["settings"]["reasoning_effort"] == "high"
+            word = "continued"
+        if "fallback codex model substitute" in word:
+            assert "fallback first" in word
+            assert "private text" not in word
+            word = "handled"
+        context_goal = "context-pass-" in word
+        if context_goal:
+            assert "restricted-secret" not in word
+            if word.endswith("context-pass-1"):
+                assert all(key in word for key in ("standing-policy", "task-details", "stage-rules",
+                                                     "pipeline-rules", "checkpoint-content", "opening-note"))
+                word = "one"
+            elif word.endswith("context-pass-2"):
+                assert all(key not in word for key in ("checkpoint-content", "opening-note", "skip-my-reply",
+                                                         "standing instructions remain unchanged"))
+                assert all(key in word for key in ("standing-policy", "task-details", "stage-rules",
+                                                   "pipeline-rules", "middle-note", "Run a2", "Tico-Run: a2"))
+                word = "two"
+            else:
+                assert word.endswith("context-pass-3")
+                assert all(key in word for key in ("new-policy", "updated-details", "last-note"))
+                assert all(key not in word for key in ("middle-note", "opening-note", "skip-my-reply",
+                                                       "notes are retired", "pipeline-rules", "stage-rules"))
+                word = "three"
+        observe(word)
+        turn = f"turn-{word}"
+        route = {"threadId": session, "turnId": turn}
+        rpc(frame, turn={"id": turn})
+        emit(method="turn/started", params={"threadId": session, "turn": {"id": turn}})
+        if word.startswith("park-"):
+            pending_command = word
+            emit(method="item/started", params={**route, "item": {
+                "type": "commandExecution", "id": "pending", "processId": "pid", "command": "cat fixture",
+            }})
+        if word == "report-windows":
+            emit(method="account/rateLimits/updated", params={"rateLimits": {
+                "planType": "pro", "primary": {"usedPercent": 32}, "secondary": {"usedPercent": 5},
+            }})
+            emit(method="account/rateLimits/updated", params={"rateLimits": {
+                "primary": {"usedPercent": 33}, "secondary": {"windowDurationMins": 10080},
+            }})
+            emit(method="account/rateLimits/updated", params={"rateLimits": {
+                "limitId": "other", "primary": {"usedPercent": 100}, "secondary": {"usedPercent": 100},
+            }})
+        emit(method="item/agentMessage/delta", params={**route, "delta": word})
+        emit(method="item/completed", params={**route, "item": {
+            "id": "reply", "type": "agentMessage", "text": word, "phase": "final_answer",
+        }})
+        n = 2 if word == "two" else 1
+        emit(method="thread/tokenUsage/updated", params={**route, "tokenUsage": {
+            "total": {"inputTokens": 10*n, "outputTokens": 2*n, "totalTokens": 12*n},
+            "last": {"inputTokens": 10, "outputTokens": 2, "totalTokens": 12},
+        }})
+        emit(method="turn/completed", params={"threadId": session, "turn": {"id": turn, "status": "completed"}})
+        if context_goal:
+            emit(method="thread/goal/updated", params={"threadId": session, "goal": {"status": "complete"}})
+    else:
+        raise AssertionError(method)
+
+
+def claude(frame):
+    global session
+    if frame["type"] == "control_request":
+        assert frame["request"] == {"subtype": "interrupt", "cancel_queued": True}
+        observe("interrupt")
+        emit(type="control_response", request_id=frame["request_id"])
+        emit(type="result", subtype="error_during_execution", is_error=True)
+        return
+    assert frame["type"] == "user" and frame["uuid"] and "--replay-user-messages" in flags
+    word = frame["message"]["content"][0]["text"]
+    if "capacity-primary-" in word:
+        marker = word.split("capacity-primary-")[-1].split()[0]
+        observe(marker)
+        if marker == "action":
+            assert "--resume" not in flags
+            emit(type="system", subtype="init", session_id=session)
+            emit(type="assistant", message={"id": "action", "content": [{"type": "text", "text": "saved"}]})
+            emit(type="result", subtype="error_during_execution", is_error=True, result="Selected model is at capacity.")
+        else:
+            assert flags[flags.index("--resume") + 1] == session
+            if marker == "missing":
+                emit(type="result", is_error=True, num_turns=0, errors=["No conversation found with session ID: fixture"])
+            elif marker == "different":
+                emit(type="system", subtype="init", session_id=replacement)
+            else:
+                assert marker == "continued"
+                emit(type="system", subtype="init", session_id=session)
+                emit(type="result", subtype="success", result="finished")
+        return
+    if word == "/goal clear":
+        observe("clear")
+        emit(type="assistant", message={"id": "echo", "content": [{"type": "text", "text": "clear echo"}]})
+        emit(type="result", subtype="success", result="clear echo")
+        return
+    if word.startswith("/goal release-window "):
+        assert "Waiting on:" in word and "priority" not in frame and "claude-goal-task" not in word
+        observe("goal-command")
+        inputs.add(frame["uuid"])
+        emit(type="system", subtype="init", session_id=session)
+        emit(type="user", isReplay=True, uuid=frame["uuid"], message=frame["message"], session_id=session)
+        emit(type="goal_status", sentinel=False, condition=word[len("/goal "):])
+        return
+    if word.endswith("claude-goal-task"):
+        assert inputs and frame["uuid"] not in inputs and "priority" not in frame
+        observe("task")
+        emit(type="user", isReplay=True, uuid=frame["uuid"], message=frame["message"], session_id=session)
+        emit(type="attachment", uuid="judge", attachment={"type": "goal_status", "reason": "pending"})
+        emit(type="assistant", message={"id": "msg", "content": [{"type": "text", "text": "Waiting on: **review**"}]})
+        emit(type="goal_status", met=True, reason="done")
+        emit(type="result", subtype="success", result="answer")
+        return
+    if word.endswith("claude-cap-goal-task"):
+        assert inputs and frame["uuid"] not in inputs
+        observe("task")
+        emit(type="user", isReplay=True, uuid=frame["uuid"], message=frame["message"], session_id=session)
+        emit(type="assistant", message={"id": "last", "content": [{"type": "text", "text": "last answer"}]})
+        for i in [0, *range(30)]:
+            emit(type="attachment", uuid=f"judge-{i}", attachment={"type": "goal_status", "reason": f"pending {i}"})
+        return
+    if "--resume" in flags:
+        assert flags[flags.index("--resume") + 1] == session
+        if "--fork-session" in flags:
+            session = flags[flags.index("--session-id") + 1]
+            assert session == "local-a2" and flags[flags.index("--effort") + 1] == "high"
+            observe("fork")
+        else:
+            assert "--session-id" not in flags
+            observe("resume")
+    else:
+        assert "--session-id" in flags
+        observe("new")
+    if "headroom-turn-" in word:
+        label = word.splitlines()[-1]
+        initial = label == "headroom-turn-1"
+        threshold = os.environ["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]
+        assert threshold in ("1000", "100000")
+        shortened = not initial and threshold == "100000"
+        assert ("standing instructions remain unchanged" in word) == shortened
+        assert ("standing-material" in word) != shortened
+        assert ("an AI teammate at" in word) != shortened
+        if not shortened:
+            assert len(word) > 900
+        observe(label)
+        emit(type="system", subtype="init", session_id=session)
+        emit(type="result", result=label, subtype="success", usage={"input_tokens": 340, "output_tokens": 10})
+        return
+    observe(word)
+    emit(type="system", subtype="init", session_id=session)
+    charge = {}
+    if word.startswith("window-claude-"):
+        index = int(word.rsplit("-", 1)[1])
+        value = ["400000", "150000", "150000", None, None, None, None][index - 1]
+        assert os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") == value
+        emit(type="user", isReplay=True, uuid=frame["uuid"], message=frame["message"], session_id=session)
+    if word == "/compact":
+        assert "--resume" in flags and "--fork-session" not in flags
+        emit(type="stream_event", event={"type": "content_block_delta",
+             "delta": {"type": "text_delta", "text": "internal-summary"}})
+        emit(type="assistant", message={"id": "summary", "content": [{"type": "text", "text": "internal-summary"}]})
+        emit(type="system", subtype="compact_boundary")
+        emit(type="result", subtype="success", result="internal-summary", total_cost_usd=0.375,
+             modelUsage={"fixture": {"inputTokens": 12, "cacheReadInputTokens": 2, "outputTokens": 3}},
+             usage={"input_tokens": 0, "output_tokens": 0})
+        return
+    if word in ("context-first", "context-main", "context-last"):
+        step = ("context-first", "context-main", "context-last").index(word) + 1
+        assert ("--resume" in flags) == (step != 1)
+        summary = int(step > 1)
+        charge.update(total_cost_usd=0.25 * step + 0.125 * summary,
+                      modelUsage={"fixture": {"inputTokens": 8 * step + 4 * summary,
+                                              "cacheReadInputTokens": 2 * step, "outputTokens": 2 * step + summary}})
+    if word in ("parent", "branch", "return"):
+        # The branch and the return both start from the parent's total.
+        # Distinct prices detect either losing or overwriting that baseline.
+        step = 1 if word == "parent" else 2
+        charge.update(total_cost_usd={"parent": 0.5, "branch": 0.625, "return": 0.75}[word],
+                      modelUsage={"fixture": {"inputTokens": 8 * step, "cacheReadInputTokens": 2 * step,
+                                              "outputTokens": 2 * step}})
+    if word.startswith("resident-"):
+        step = int(word.split("-")[1])
+        lease = os.environ["HUB_TOKEN"]
+        assert lease.startswith("tico-file:/dev/fd/")
+        marker = int(lease.rsplit("/", 1)[1])
+        assert os.pread(marker, 160, 0) == f"a{step}".encode()
+        assert frame["uuid"] not in inputs
+        inputs.add(frame["uuid"])
+        if step == 2:
+            # An unsolicited completion after the next prompt has already
+            # been written must neither finish it nor become billable.
+            emit(type="assistant", message={"id": "old", "content": [{"type": "text", "text": "old"}]})
+            emit(type="result", result="old", subtype="success", total_cost_usd=500.0)
+        emit(type="user", isReplay=True, uuid=frame["uuid"], message=frame["message"], session_id=session)
+        charge.update(total_cost_usd=0.25 * step,
+                      modelUsage={"fixture": {"inputTokens": 8 * step, "cacheReadInputTokens": 2 * step,
+                                              "outputTokens": 2 * step, "extra": "discard"}})
+    emit(type="stream_event", event={"type": "content_block_delta", "delta": {"type": "text_delta", "text": word}})
+    emit(type="assistant", message={"id": "reply", "content": [{"type": "text", "text": word}]})
+    emit(type="result", result=word, subtype="success", stop_reason="end_turn", **charge,
+         usage={"input_tokens": 8, "cache_read_input_tokens": 2, "output_tokens": 2})
+    if word == "resident-1":
+        until = time.monotonic() + 2
+        while time.monotonic() < until:
+            if not os.pread(marker, 160, 0):
+                observe("cleared")
+                break
+            time.sleep(0.001)
+
+
+def acp_selection(frame):
+    global acp_model, acp_level, acp_guard
+    method, params = frame["method"], frame["params"]
+    if method in ("session/new", "session/resume"):
+        # A changed fingerprint must retire the old process before acquiring
+        # the same conversation in another process.
+        assert acp_guard is None
+        acp_guard = open("synthetic-acp-select", "r+", encoding="ascii")
+        fcntl.flock(acp_guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert params.get("sessionId") == (session if method == "session/resume" else None)
+        observe("resume" if method == "session/resume" else "new")
+    else:
+        assert params["sessionId"] == session
+        if params["configId"] == "model":
+            acp_model = params["value"]
+            observe("model-" + acp_model)
+        else:
+            assert params["configId"] == "thinking_level"
+            acp_level = params["value"]
+            observe("level-" + acp_level)
+    rpc(frame, sessionId=session, configOptions=[
+        {"id": "model", "currentValue": acp_model, "options": [{"group": "stable", "options": [
+            {"value": "gemini-4-neon"}, {"value": "gemini-4-hydrogen"}]}]},
+        {"id": "thinking_level", "category": "thought_level", "currentValue": acp_level,
+         "options": [{"value": value} for value in ("medium", "high", "xhigh")]},
+    ])
+
+
+def acp_log(frame, word):
+    from contextlib import closing
+    import sqlite3
+
+    global acp_log_case
+    second = word == "continue"
+    if not second:
+        acp_log_case = word.removeprefix("acp-log-")
+    case = acp_log_case
+    if second and case == "rpc":
+        emit(jsonrpc="2.0", id=frame["id"], error={"message": "Antigravity backend unavailable"})
+        return
+    answered = case != "before" and not (second and case == "before-second")
+    steps = [(15, b"")] if answered else []
+    if case == "quota":
+        steps.append((17, b"reason:QUOTA_EXHAUSTED Resets in 3m"))
+    elif case == "auth":
+        steps.append((17, b"UNAUTHENTICATED (code 401): example-detail"))
+    elif not second or case in ("again", "before-second"):
+        steps.append((17, b"Error 404, Message: example-detail, Status: NOT_FOUND"))
+    if case == "superseded":
+        steps.append((15, b""))
+    if case not in ("stale", "symlink", "hardlink", "missing"):
+        with closing(sqlite3.connect(f"synthetic-acp-{session}.db")) as db, db:
+            db.executemany("INSERT INTO steps(step_type,step_payload) VALUES (?,?)", steps)
+    if answered:
+        emit(jsonrpc="2.0", method="session/update", params={"sessionId": session, "update": {
+            "sessionUpdate": "agent_message_chunk", "messageId": word, "content": {"type": "text", "text": word},
+        }})
+    stop = {"quota": "refusal", "auth": "refusal", "cancel": "cancelled"}.get(case, "end_turn")
+    rpc(frame, stopReason=stop, usage={"inputTokens": 20, "outputTokens": 3} if second else
+        {"inputTokens": 100, "outputTokens": 7})
+
+
+def acp_detached(frame, word):
+    def update(event, sid=session, **fields):
+        emit(jsonrpc="2.0", method="session/update", params={"sessionId": sid,
+             "update": {"sessionUpdate": event, **fields}})
+
+    def await_release():
+        deadline = time.monotonic() + 8
+        while not Path("release-acp").exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+
+    if word == "acp-wake":
+        update("agent_message_chunk", content={"text": "first"})
+        rpc(frame, stopReason="end_turn")
+        await_release()
+        update("agent_message_chunk", "foreign", content={"text": "foreign-output"})
+        update("agent_message_chunk", content={"text": "late synthetic-"})
+        update("agent_message_chunk", content={"text": "private"})
+        emit(jsonrpc="2.0", id="parked", method="session/request_permission",
+             params={"sessionId": session, "toolCall": {"title": "Run synthetic-private"},
+                     "options": [{"kind": "allow_once", "optionId": "never"}]})
+        update("usage_update", used=2)
+        return
+    from contextlib import closing
+    import sqlite3
+    launch = {"sender": session, "sourceMetadata": {"tool": {"toolCall": {"name": "invoke_subagent", "id": "call"}}}}
+    roster = {"subagents": {"child": {"messages": [launch]}}, "messages": []}
+
+    def commit_roster():
+        with closing(sqlite3.connect(f"synthetic-acp-{session}.db")) as db, db:
+            db.execute("INSERT OR REPLACE INTO roster VALUES (?,?)", (session, json.dumps(roster)))
+
+    commit_roster()
+    update("tool_call", toolCallId="call", kind="other", title="Run invoke_subagent")
+    update("tool_call_update", toolCallId="call", status="completed")
+    rpc(frame, stopReason="end_turn", usage={"inputTokens": 6, "outputTokens": 2})
+    Path("child-replied").touch()
+    await_release()
+    roster["messages"].append({"sender": "system", "sourceMetadata": {"conversationId": "child"}})
+    commit_roster()
+    update("agent_message_chunk", content={"text": "child done"})
+    update("usage_update", used=8)
+
+
+def acp(frame):
+    global session, acp_guard, acp_case
+    assert flags[:2] == ["acp", "--gemini-dir"]
+    if frame.get("id") == "parked":
+        assert frame["result"] == {"outcome": {"outcome": "cancelled"}}
+        observe("refused")
+        return
+    method = frame["method"]
+    params = frame["params"]
+    if method in ("session/new", "session/resume", "session/set_config_option") and os.path.exists("synthetic-acp-select"):
+        acp_selection(frame)
+        return
+    if method == "initialize":
+        rpc(frame, agentInfo={"version": "1.5.16"}, agentCapabilities={"sessionCapabilities": {"resume": {}}})
+    elif method == "authenticate":
+        assert params == {"methodId": "oauth-personal"}
+        rpc(frame)
+    elif method in ("session/new", "session/resume"):
+        if method == "session/resume":
+            assert params["sessionId"] in (session, replacement)
+            session = params["sessionId"]
+            observe("resume")
+            if os.path.exists("synthetic-acp-mismatch"):
+                rpc(frame, sessionId=replacement)
+                return
+            if os.path.exists("synthetic-acp-options"):
+                assert acp_guard is None
+                # Keep the lock for the life of this peer. Another peer can
+                # resume only after this one exits and releases its descriptor.
+                acp_guard = open("synthetic-acp-options", "r+", encoding="ascii")
+                fcntl.flock(acp_guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acp_case = acp_guard.read()
+                acp_guard.seek(0)
+                acp_guard.truncate()
+                acp_guard.write("max" if acp_case == "max" else "accept")
+                acp_guard.flush()
+                rpc(frame)
+                return
+            if os.path.exists("synthetic-acp-lost"):
+                emit(jsonrpc="2.0", id=frame["id"], error={"code": -32603, "message": "session not found"})
+                return
+        else:
+            if os.path.exists("synthetic-acp-lost"):
+                session = replacement
+            observe("new")
+        rpc(frame, sessionId=session, configOptions=[
+            {"id": "model", "currentValue": "gemini-4-neon"},
+            {"id": "thinking_level", "category": "thought_level", "currentValue": "high"},
+        ])
+    elif method == "session/set_config_option":
+        assert acp_case and params["sessionId"] == session
+        model = {"id": "model", "currentValue": "gemini-4-neon"}
+        level = {"id": "thinking_level", "currentValue": "high"}
+        if params["configId"] == "model":
+            assert params["value"] == "gemini-4-neon"
+            observe("model")
+            if acp_case == "refuse":
+                emit(jsonrpc="2.0", id=frame["id"], error={"message": "model refused"})
+            elif acp_case == "missing-level":
+                rpc(frame, configOptions=[model])
+            else:
+                rpc(frame, configOptions=[model, level])
+        else:
+            assert params["configId"] == "thinking_level"
+            assert params["value"] == ("max" if acp_case == "max" else "medium")
+            observe("level")
+            if acp_case == "no-options":
+                rpc(frame)
+                return
+            if acp_case == "drift":
+                model["currentValue"] = "wrong"
+            if acp_case != "max":
+                level["currentValue"] = "medium"
+            rpc(frame, configOptions=[model, level])
+    elif method == "session/prompt":
+        assert params["sessionId"] == session
+        word = params["prompt"][0]["text"]
+        if word.startswith("select-"):
+            n = int(word[-1])
+            assert acp_model == ("gemini-4-hydrogen" if n >= 3 else "gemini-4-neon")
+            assert acp_level == ("medium" if n == 1 else "xhigh")
+        if "capacity-side-" in word:
+            marker = word.split("capacity-side-")[-1].split()[0]
+            assert session != replacement
+            if marker == "action":
+                assert "fallback antigravity model gemini-4-neon" in word
+            if marker in ("action", "again"):
+                observe(marker)
+                for event, status in (("tool_call", "running"), ("tool_call_update", "completed")):
+                    emit(jsonrpc="2.0", method="session/update", params={"sessionId": session, "update": {
+                        "sessionUpdate": event, "toolCallId": "saved", "kind": "execute", "status": status,
+                    }})
+                emit(jsonrpc="2.0", id=frame["id"], error={"code": 429,
+                     "message": "Selected model is at capacity. RESOURCE_EXHAUSTED",
+                     "data": {"details": [{"retryDelay": "1s"}]}})
+                return
+            assert marker == "continued"
+            word = "finished"
+        if session == replacement:
+            assert "lacks the old transcript" in word and "fixture-history" in word
+            word = "restored"
+        observe(word)
+        if os.path.exists("synthetic-acp-refusal"):
+            emit(jsonrpc="2.0", id=frame["id"], error={"message": "refused before starting"})
+            return
+        if word == "wait-command":
+            def update(event, **fields):
+                emit(jsonrpc="2.0", method="session/update", params={"sessionId": session,
+                     "update": {"sessionUpdate": event, **fields}})
+
+            update("tool_call", toolCallId="run", kind="execute")
+            rpc(frame, stopReason="end_turn", usage={"inputTokens": 5, "outputTokens": 2})
+            time.sleep(0.04)
+            update("tool_call_update", toolCallId="run", status="completed")
+            update("agent_message_chunk", content={"type": "text", "text": "finished"})
+            update("usage_update", used=7)
+            return
+        if word.startswith("acp-log-") or (word == "continue" and acp_log_case):
+            acp_log(frame, word)
+            return
+        if word in ("acp-child", "acp-wake"):
+            acp_detached(frame, word)
+            return
+        emit(jsonrpc="2.0", method="session/update", params={"sessionId": session, "update": {
+            "sessionUpdate": "agent_message_chunk", "messageId": word, "content": {"type": "text", "text": word},
+        }})
+        if os.path.exists("synthetic-acp-partial"):
+            emit(jsonrpc="2.0", id=frame["id"], error={"message": "failed after starting"})
+            return
+        rpc(frame, stopReason="end_turn", usage={"inputTokens": 8, "cachedReadTokens": 2, "outputTokens": 2})
+    else:
+        raise AssertionError(method)
+
+
+def pi(frame):
+    global thinking
+    if frame["type"] == "compact":
+        assert flags[flags.index("--session-id") + 1] == "local-a1"
+        assert set(frame) == {"type", "id"}
+        observe("compact")
+        emit(type="response", id=frame["id"], success=True, command="compact")
+        emit(type="compaction_end", reason="manual", result={"summary": "internal-summary",
+             "estimatedTokensAfter": 5, "usage": {"input": 4, "output": 1}})
+        return
+    if frame["type"] == "set_thinking_level":
+        assert thinking == "high" and frame == {"type": "set_thinking_level", "level": "max"}
+        thinking = frame["level"]
+        observe("changed")
+        return
+    assert frame["type"] == "prompt"
+    word = frame["message"]
+    if word in ("pi-exit", "pi-after"):
+        assert flags[flags.index("--session-id") + 1] == "local-a1"
+        observe(word)
+        emit(type="response", id=frame["id"], success=True, command="prompt")
+        if word == "pi-exit":
+            os._exit(3)
+        emit(type="message_end", message={"role": "assistant", "content": "back"})
+        emit(type="agent_settled")
+        return
+    if word.startswith("window-pi-"):
+        assert flags[flags.index("--session-id") + 1] == "local-a1"
+        directory = Path(os.environ["PI_CODING_AGENT_DIR"])
+        settings = json.loads((directory / "settings.json").read_text())
+        if word.endswith("-4"):
+            assert flags[flags.index("--provider") + 1] == "openrouter"
+            assert settings == {} and not (directory / "models.json").exists()
+        else:
+            assert flags[flags.index("--provider") + 1] == "tico"
+            assert settings["compaction"]["reserveTokens"] == (250000 if word.endswith("-1") else 400000)
+            assert settings["retry"]["enabled"] is False and settings["shellCommandPrefix"] == "unset TICOAI_GATEWAY_KEY"
+            config = json.loads((directory / "models.json").read_text())["providers"]["tico"]
+            assert config["baseUrl"].startswith("http://127.0.0.1:") and config["apiKey"] == "$TICOAI_GATEWAY_KEY"
+            choices = {row["id"]: row for row in config["models"]}
+            for name, window, limit in (("medium", 1000000, 128000), ("low", 200000, 64000), ("high", 200000, 32000)):
+                row = choices[f"tico-{name}-1.0"]
+                assert row["contextWindow"] == window and row["maxTokens"] == limit
+                assert row["input"] == (["text", "image"] if name == "medium" else ["text"])
+        observe(word)
+        emit(type="response", id=frame["id"], success=True, command="prompt")
+        emit(type="message_end", message={"role": "assistant", "content": word, "stopReason": "stop"})
+        emit(type="agent_settled")
+        return
+    if word in ("context-first", "context-main", "context-last"):
+        assert flags[flags.index("--session-id") + 1] == "local-a1"
+        observe(word)
+        emit(type="response", id=frame["id"], success=True, command="prompt")
+        emit(type="message_end", message={"role": "assistant", "content": word, "stopReason": "stop",
+                                          "usage": {"input": 8, "cacheRead": 2, "output": 2}})
+        emit(type="agent_settled")
+        return
+    if word.startswith("thinking-"):
+        assert flags[flags.index("--session-id") + 1] == "local-a1"
+        assert thinking == ("high" if word == "thinking-1" else "max")
+        if word == "thinking-4":
+            assert flags[flags.index("--model") + 1] == "qwen/qwen3-coder"
+        observe(word)
+        emit(type="response", id=frame["id"], success=True, command="prompt")
+        emit(type="message_end", message={"role": "assistant", "content": word, "stopReason": "stop"})
+        emit(type="agent_settled")
+        return
+    observe("primary")
+    emit(type="response", id=frame["id"], success=True, command="prompt")
+    if "after tool" in word:
+        emit(type="tool_execution_start", toolName="bash", toolCallId="one")
+        emit(type="tool_execution_end", toolName="bash", toolCallId="one")
+    elif "after text" in word:
+        emit(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": "partial"})
+    emit(type="message_end", message={"role": "assistant", "content": [], "stopReason": "error",
+                                      "errorMessage": "429 Rate limit exceeded",
+                                      "usage": {"input": 3, "output": 1}})
+    emit(type="agent_settled")
+
+
+observe("spawn")
+for raw in sys.stdin:
+    {"codex": codex, "claude-code": claude, "antigravity": acp, "pi": pi}[host](json.loads(raw))

@@ -1,0 +1,210 @@
+namespace runner.catalog
+
+// The session cache contains only digests, cursor IDs, token counts and flags.
+// A full block is always safer when the provider's available context is unknown.
+priv struct Held {
+    standing: str = ""
+    task: str = ""
+    pipeline: str = ""
+    stage: str = ""
+    room: bool = false
+    interruption: bool = false
+}
+
+priv fn digest(raw: str) -> str {
+    if raw.trim().is_empty() { return "" }
+    std.enc.hex_32(std.crypto.sha256(raw))
+}
+
+priv fn snapshot(a: std.json.Value) -> Held {
+    let stable = std.json.object()
+    for key in ["bot", "names", "conversation", "principal", "learned", "onboarding", "_repo_rules", "finance", "cloud_machine", "systemd", "_proxied_tools", "_agent_hash"] {
+        stable.push(key, child(a, key))
+    }
+    // A one-shot summary controls this turn's reuse eligibility. It doesn't
+    // change the instructions that the resumed session was given afterward.
+    stable.push("config", without(child(a, "config"), ["compact_first"]))
+    let unreadable = child(a, "_agent_hash").is_str() && text(a, "_agent_hash").is_empty()
+    let m = child(a, "message")
+    stable.push("author", child(m, "from_actor"))
+    stable.push("assistant", child(child(m, "refs"), "assistant"))
+    stable.push("attached_task", .Bool(visible(child(a, "task"))))
+    stable.push("routine", .Bool(visible(child(a, "routine"))))
+    let task = child(a, "task")
+    let metadata = without(task, ["updated", "updated_at", "checkpoint_state", "stale_asked_at",
+        "checkpoint", "checkpoint_at", "checkpoint_by", "checkpoint_blocked"])
+    let notes = child(a, "pipeline_notes")
+    Held {
+        standing: if unreadable { "" } else { digest(stable.finish().encode()) },
+        task: if task.is_object() { digest(metadata.encode()) } else { "" },
+        pipeline: digest(text(notes, "pipeline")),
+        stage: digest(text(notes, "stage")),
+    }
+}
+
+// Zero leaves the provider's own setting intact. The prompt and hosts with
+// no native default still need the same 250k fallback.
+pub fn requested_window(raw: std.json.Value) -> u64 {
+    if raw is .Bool(true) { return 1 }
+    if raw is .Str(s) {
+        let n = std.num.parse_u64(s.trim()) ?? 0
+        if n > 9223372036854775807u64 { return 0 }
+        return n
+    }
+    let amount = raw.as_f64() ?? 0.0
+    if amount < 1.0 { return 0 }
+    if amount >= 9223372036854775808.0 { return 9223372036854775807u64 }
+    amount.to_u64()
+}
+
+priv fn space(tokens: u64, length: u64, threshold: u64) -> bool {
+    let limit = if threshold == 0 { 250000u64 } else { std.num.min<u64>(threshold, 1000000000) }
+    tokens > 0 && tokens < limit && (tokens + length / 4) * 10 < limit * 6
+}
+
+priv fn can_hold(a: std.json.Value, harness: str) -> bool {
+    if harness != "claude-code" && harness != "pi" { return false }
+    let cfg = child(a, "config")
+    let refs = child(child(a, "message"), "refs")
+    !yes(cfg, "stateless") && !yes(cfg, "compact_first") && !yes(a, "_side_ran") &&
+        !visible(child(refs, "command")) && !visible(child(refs, "goal_action"))
+}
+
+priv fn note_kept(mut notes: Map<str, str>, key: str, previous: str, offered: str) {
+    if previous.is_empty() { return }
+    if offered.is_empty() { notes.insert(key.clone(), "retracted") }
+    else if previous == offered { notes.insert(key.clone(), "held") }
+}
+
+priv fn shortened(a: std.json.Value, held: Held, mut notes: Map<str, str>, mut restore: str) -> str {
+    restore = ""
+    notes = []
+    if !held.room { return render(a, held) }
+    let omitted: Vec<str> = []
+    let delivered = compose(a, held, mut omitted)
+    if !omitted.is_empty() {
+        restore = "Context restored after compaction. Continue the current turn with these earlier instructions and task details.\n\n"
+        restore.push(std.text.join(omitted, "\n\n"))
+    }
+    let current = snapshot(a)
+    note_kept(mut notes, "pipeline", held.pipeline, current.pipeline)
+    note_kept(mut notes, "stage", held.stage, current.stage)
+    delivered
+}
+
+pub fn prepare(db: runner.storage.Db, attempt: std.json.Value, thread: str, resumed: bool, harness: str,
+    mut notes: Map<str, str>, mut restore: str, mut prefix: str) -> str
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    let omitted: Vec<str> = []
+    if !resumed || thread.is_empty() || child(child(attempt, "make_page"), "task").is_object() {
+        return compose_parts(attempt, Held {}, mut omitted, mut prefix)
+    }
+    let cursor = db.cursor(thread, .None)? ?? ""
+    // Older runner stores kept this marker alongside the session's repo rules.
+    let interrupted = db.cursor("interrupted:$thread", .None)? == .Some("1") ||
+        db.repo_rules("interrupted:$thread", .None)? == .Some("1")
+    let side = db.cursor("side:$thread", .None)? == .Some("1")
+    let edited = std.json.object()
+    if attempt is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "resumed" || keys[i] == "_side_ran" || keys[i] == "after" { continue }
+            edited.push(keys[i], values[i])
+        }
+    }
+    edited.push("resumed", .Bool(true))
+    edited.push("_side_ran", .Bool(side || yes(attempt, "_side_ran")))
+    edited.push("after", .Str(filled(text(attempt, "after"), cursor)))
+    let a = edited.finish()
+    let previous = db.cursor("context:$thread", .None)? ?? ""
+    let tokens = std.num.parse_u64(previous) ?? 0
+    // Invalidate reuse before dispatch. Only a completed turn can establish
+    // the next checkpoint. An interrupted worker must leave a full next turn.
+    if tokens > 0 { let _ = db.cursor("context:$thread", .Some(""))? }
+    let threshold = requested_window(child(child(a, "config"), "compact_at"))
+    if interrupted || !can_hold(a, harness) || !space(tokens, prompt(a).len(), threshold) {
+        return compose_parts(a, Held { interruption: interrupted }, mut omitted, mut prefix)
+    }
+    let held = Held {
+        standing: db.repo_rules("standing:$thread", .None)? ?? "",
+        task: db.repo_rules("standing-task:$thread", .None)? ?? "",
+        pipeline: db.repo_rules("pipeline:$thread", .None)? ?? "",
+        stage: db.repo_rules("stage:$thread", .None)? ?? "",
+        room: true,
+    }
+    let delivered = shortened(a, held, mut notes, mut restore)
+    if harness != "claude-code" { restore = "" }
+    delivered
+}
+
+pub fn remember(db: runner.storage.Db, a: std.json.Value, thread: str, tokens: u64, reset: bool)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    let msg = text(child(a, "message"), "id")
+    if !msg.is_empty() { let _ = db.cursor(thread, .Some(msg))? }
+    let _ = db.cursor("interrupted:$thread", .Some(""))?
+    if db.repo_rules("interrupted:$thread", .None)? == .Some("1") {
+        let _ = db.repo_rules("interrupted:$thread", .Some(""))?
+    }
+    let _ = db.cursor("side:$thread", .Some(""))?
+    let refs = child(child(a, "message"), "refs")
+    let clear = reset || yes(child(a, "config"), "stateless") || visible(child(refs, "command")) || visible(child(refs, "goal_action"))
+    let current = if clear { Held {} } else { snapshot(a) }
+    if child(a, "worktrees").is_array() {
+        let _ = db.repo_rules("repo-rules:$thread", .Some(text(a, "_repo_rules_digest")))?
+    }
+    let _ = db.repo_rules("standing:$thread", .Some(current.standing))?
+    let _ = db.repo_rules("standing-task:$thread", .Some(current.task))?
+    let _ = db.repo_rules("pipeline:$thread", .Some(current.pipeline))?
+    let _ = db.repo_rules("stage:$thread", .Some(current.stage))?
+    let count = if clear { "" } else { "$tokens" }
+    let _ = db.cursor("context:$thread", .Some(count))?
+}
+
+test "resumed prompts require known headroom below sixty percent" {
+    assert !space(0, 20, 100)
+    assert space(54, 20, 100)
+    assert !space(55, 20, 100)
+    assert !space(80, 0, 100)
+    assert space(100000, 0, 0)
+    assert !space(150000, 0, 0)
+    assert !space(220000, 0, 0)
+    assert !space(40000, 0, requested_window(.Str(" 60000 ")))
+    assert space(40000, 0, requested_window(decode("100000")))
+    assert !space(100000, 200000, 0)
+    assert space(100000, 100000, 0)
+    assert !space(0, 0, 0)
+    for none in ["0", "-1", "null", "\"\"", "\"auto\""] {
+        assert requested_window(decode(none)) == 0
+    }
+}
+
+test "private turns retain branch warnings, page pointers and spoken rules across a standing prefix" {
+    let first = decode(r#"{"bot":"assistant","config":{"shared":true},"conversation":{"id":"c1","kind":"chat","scope":"personal","owner_actor":"human:reader"},"message":{"id":"m1","from_actor":"human:reader","body":"start","refs":{"assistant":true}}}"#)
+    let next = decode(r#"{"bot":"assistant","config":{"shared":true},"conversation":{"id":"c1","kind":"chat","scope":"personal","owner_actor":"human:reader"},"message":{"id":"m2","from_actor":"human:reader","body":"again","refs":{"assistant":true,"voice":true,"page":{"path":"docs/x","title":"X"}}},"resumed":true,"branch_sync_problem":"it diverged"}"#)
+    assert prompt(first).contains("You are privately assisting")
+    let previous = snapshot(first)
+    previous.room = true
+    let current = render(next, previous)
+    assert current.starts_with("Your role and standing instructions remain unchanged.")
+    assert current.contains("one to three short plain sentences")
+    assert current.contains("could not sync with the original repository (it diverged)")
+    assert current.contains("Current page supplied") && current.contains(r#"{"path":"docs/x","title":"X"}"#)
+    assert !current.contains("You are privately assisting") && !current.contains("concise by default")
+}
+
+pub fn replacement_prompt(attempt: std.json.Value, cursor: str) -> str {
+    restored_prompt(attempt, cursor, "")
+}
+
+pub fn restored_prompt(attempt: std.json.Value, cursor: str, reason: str) -> str {
+    let rebuilt = std.json.object()
+    let omit: Vec<str> = ["resumed", "after", "_replaced", "_replacement_reason"]
+    if attempt is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !omit.contains(keys[i]) { rebuilt.push(keys[i], values[i]) }
+        }
+    }
+    rebuilt.push("_replaced", .Bool(true))
+    rebuilt.push("_replacement_reason", .Str(reason.clone()))
+    rebuilt.push("after", .Str(filled(text(attempt, "after"), cursor)))
+    prompt(rebuilt.finish())
+}

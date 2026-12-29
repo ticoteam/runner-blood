@@ -1,0 +1,403 @@
+namespace runner
+
+// The keeper's monotonically allocated handles are independent of OS process
+// identifiers. Only this table owns a detached child between attempts.
+priv struct ParkedChild {
+    plan_home: str = ""
+    handle: u64
+    child: std.ffi.MutPtr<u8>
+    session: runner.providers.Session
+    partial: std.bytes.Bytes = std.bytes.Bytes.new()
+    read_ready: bool = false
+    late: AcpWake = AcpWake {}
+    attempt: str = ""
+    thread: str = ""
+    checkout: str = ""
+    mark: str = ""
+}
+
+priv struct Pool {
+    tools: TurnTools = TurnTools {}
+    relay: RelayDesk = RelayDesk {}
+    // Marks whose processes have not been swept yet.
+    marks: Vec<str> = []
+    reap_probe: str = ""
+    reaping: Vec<Reaping> = []
+    defer_acp: bool = false
+    team_origin: str = ""
+    turn_homes: bool = false
+    homes: Vec<TurnHome> = []
+    // Real commands only: what each installed one answered, and whether the
+    // files of an earlier runner's turns are gone.
+    banners: Map<str, str> = []
+    real_swept: bool = false
+    kept: Map<str, Revision> = []
+    keeper: runner.lifecycle.Keeper = runner.lifecycle.Keeper {}
+    children: Vec<ParkedChild> = []
+    wakes: Vec<AcpWake> = []
+    tails: Vec<AcpTail> = []
+    refusals: runner.catalog.RefusalHistory = runner.catalog.RefusalHistory {}
+    poll_at: u64 = 0
+    inspect_at: u64 = 0
+    last_working: Vec<str> = []
+}
+
+// A detached wake belongs to the previous turn. Retain just its delivery
+// state, never a raw child handle that may already have been retired.
+priv fn detach_wake(mut pool: Pool, mut late: AcpWake) needs { Local } {
+    if !late.submitted && late.due != 0 {
+        // The peer is leaving before its quiet timer ran. Send its complete
+        // text to the original attempt, only after that attempt settles.
+        late.due = 1
+    }
+    if acp_sending(late) || (!late.submitted && late.due != 0) {
+        pool.wakes.push(late.clone())
+        late = AcpWake {}
+    } else { abandon(mut late.watch.flight) }
+}
+
+// A confirmed login switch, sign-out or profile removal invalidates both
+// remembered fallback refusals and parked warm children for that runtime.
+priv fn invalidate_login_pool(mut pool: Pool, raw_runtime: str, profile: str) needs { Local } {
+    let _ = runner.catalog.invalidate_login(mut pool.refusals, raw_runtime, profile, "login_switch")
+    let harness_name = match raw_runtime {
+        "agy" | "antigravity" => "antigravity",
+        "claude" | "claude-code" => "claude-code",
+        _ => raw_runtime.clone(),
+    }
+    for saved in pool.children {
+        if saved.session.harness == harness_name {
+            runner.lifecycle.output_closed(mut pool.keeper, saved.handle)
+        }
+    }
+    retire(mut pool)
+}
+
+priv fn retire(mut pool: Pool) needs { Local } { retire_for(mut pool, "") }
+
+// Stop each host the keeper gave up. The reaper collects it once it exits, so
+// a slow group cannot hold up a stream, heartbeat or unrelated claim.
+priv fn retire_for(mut pool: Pool, owner: str) needs { Local } {
+    for id in runner.lifecycle.take_stops(mut pool.keeper) {
+        for i in 0..pool.children.len() {
+            if pool.children[i].handle == id {
+                if pool.children.try_remove(i) is .Some(old) {
+                    if old.late.enabled {
+                        let last = old.session.now_ms
+                        acp_drain(mut old, last)
+                        if acp_tail(old) is .Some(tail) { pool.tails.push(move tail) }
+                    }
+                    detach_wake(mut pool, mut old.late)
+                    end_group(old.child)
+                    let working = if pool.last_working.contains(old.attempt) { old.attempt.clone() } else { "" }
+                    pool.reaping.push(Reaping {
+                        child: old.child, signalled: true, thread: old.thread.clone(), checkout: old.checkout.clone(),
+                        homes: [old.plan_home.clone()], working, owner: owner.clone(),
+                    })
+                }
+                break
+            }
+        }
+    }
+}
+
+priv fn close_pool(mut pool: Pool) needs { Local, std.sys.Fs, std.sys.Clock } {
+    // Parked children have already lost their attempt lease. Give app-servers
+    // one shared shutdown window, only when the scheduler itself is leaving.
+    let closing: Set<u64> = []
+    for saved in mut pool.children {
+        abandon(mut saved.late.watch.flight)
+        if saved.session.harness == "codex" && Local.lease(saved.child, "") == 0 {
+            Local.signal_child(saved.child, 0)
+            Local.signal_child(saved.child, 1)
+            let _ = closing.insert(saved.handle)
+        }
+    }
+    if !closing.is_empty() {
+        let until = now_us() + 500000
+        let scratch = std.bytes.Bytes.zeroed(16384)
+        while !closing.is_empty() && now_us() < until {
+            let progress = false
+            for saved in pool.children {
+                if !closing.contains(saved.handle) { continue }
+                let count = Local.read(saved.child, mut scratch.slice_mut(0, 16384))
+                if count < 0 { let _ = closing.remove(saved.handle) }
+                if count > 0 { progress = true }
+            }
+            if !progress && !closing.is_empty() { std.sys.Clock.sleep(std.time.millis(2)) }
+        }
+    }
+    // Signal every group before waiting for the first one.
+    for saved in pool.children { Local.signal_child(saved.child, 2) }
+    for job in pool.reaping { Local.signal_child(job.child, 2) }
+    for saved in pool.children { let _ = Local.reap(saved.child) }
+    for job in pool.reaping { let _ = Local.reap(job.child) }
+    pool.reaping.clear()
+    for slot in pool.homes { retire_home(slot) }
+    for wake in mut pool.wakes { abandon(mut wake.watch.flight) }
+    pool.wakes.clear()
+    pool.children.clear()
+    relay_drop(mut pool.relay)
+}
+
+priv fn settle_detached(db: runner.storage.Db, mut pool: Pool, attempt: str, accepted: bool)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    for wake in mut pool.wakes {
+        if wake.watch.record.aid != attempt || wake.synced { continue }
+        if accepted { wake.synced = true }
+        else {
+            if wake.submitted { db.finish_wake(attempt, wake.watch.body)? }
+            wake.finished = true
+        }
+    }
+}
+
+priv fn parked_synced(mut pool: Pool, attempt: str) {
+    let _ = runner.lifecycle.synced(mut pool.keeper, attempt)
+    for saved in mut pool.children {
+        if saved.late.watch.record.aid == attempt { saved.late.synced = true }
+    }
+}
+
+// Between turns there is no lease or turn outbox. Keep the idle protocol
+// separate from the active provider decoder.
+priv fn parked_notice(mut saved: ParkedChild, line: str) -> bool needs { Local } {
+    if line.trim().is_empty() { return true }
+    let row = json(line)
+    if saved.session.harness == "antigravity" { return acp_parked_line(mut saved, row) }
+    let method = string(row, "method")
+    if method.is_empty() || !field(row, "id").is_null() || method == "turn/started" { return false }
+    if method != "item/completed" { return true }
+    let params = field(row, "params")
+    if string(params, "threadId") != saved.session.thread_id { return true }
+    let item = field(params, "item")
+    if string(item, "type") != "commandExecution" { return true }
+    let id = string(item, "id")
+    let turn = string(params, "turnId")
+    if id.is_empty() || turn.is_empty() { return true }
+    for i in 0..saved.session.commands.len() {
+        let command = saved.session.commands[i]
+        if command.id == id && command.turn == turn {
+            let _ = saved.session.commands.try_remove(i)
+            break
+        }
+    }
+    true
+}
+
+// Limit each parked process to one small non-blocking read per poll. Incomplete
+// lines stay with the parked host and cannot cross a lease transfer.
+priv fn parked_read(mut saved: ParkedChild, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
+    let n = Local.read(saved.child, mut scratch.slice_mut(0, 4096))
+    saved.read_ready = n > 0
+    if n <= 0 { return n == 0 }
+    let bytes = scratch.view_of()
+    let start: u64 = 0
+    for i in 0..n.to_u64() {
+        if bytes[i] != 10 { continue }
+        saved.partial.push_bytes(bytes[start..i])
+        start = i + 1
+        if saved.partial.len() > 65536 { return false }
+        let line = saved.partial.to_str() ?? ""
+        if line.is_empty() && saved.partial.len() > 0 { return false }
+        saved.partial.clear()
+        if !parked_notice(mut saved, line) { return false }
+    }
+    saved.partial.push_bytes(bytes[start..n.to_u64()])
+    saved.partial.len() <= 65536
+}
+
+priv fn parked_tick(db: runner.storage.Db, mut pool: Pool, mut scratch: std.bytes.Bytes, at_ms: u64) -> bool
+    needs { Local, std.sys.Fs, runner.storage.SQLite } fails { runner.storage.Error } {
+    if !pool.tails.is_empty() { flush_acp_tails(db, mut pool)? }
+    if pool.children.is_empty() && pool.last_working.is_empty() && pool.wakes.is_empty() { return false }
+    if at_ms >= pool.poll_at {
+        pool.poll_at = at_ms + 25
+        let inspect = at_ms >= pool.inspect_at
+        if inspect { pool.inspect_at = at_ms + 500 }
+        for saved in mut pool.children {
+            // An idle pipe is not proof of life. A tool in this group
+            // may have inherited its write end after the leader exited.
+            if inspect && Local.exited(saved.child) != 0 {
+                runner.lifecycle.output_closed(mut pool.keeper, saved.handle)
+                continue
+            }
+            if saved.session.harness == "antigravity" {
+                saved.session.now_ms = at_ms
+                if !parked_read(mut saved, mut scratch) {
+                    saved.late.broken = true
+                    runner.lifecycle.output_closed(mut pool.keeper, saved.handle)
+                } else if acp_background(db, mut saved, at_ms)? {
+                    let _ = runner.lifecycle.background_started(mut pool.keeper, saved.handle)
+                } else {
+                    let _ = runner.lifecycle.background_finished(mut pool.keeper, saved.handle)
+                }
+                continue
+            }
+            if saved.session.harness != "codex" { continue }
+            let busy = !saved.session.commands.is_empty()
+            if !parked_read(mut saved, mut scratch) {
+                runner.lifecycle.output_closed(mut pool.keeper, saved.handle)
+            } else if busy && saved.session.commands.is_empty() {
+                let _ = runner.lifecycle.background_finished(mut pool.keeper, saved.handle)
+            }
+        }
+        for wake in mut pool.wakes {
+            // No peer can add to a detached wake. Freeze even if the
+            // original completion is still waiting on the hub.
+            if !wake.finished && !wake.synced { acp_freeze(db, mut wake)? }
+            acp_send(db, mut wake, at_ms)?
+        }
+        let i = pool.wakes.len()
+        while i > 0 {
+            i -= 1
+            if pool.wakes[i].finished { let _ = pool.wakes.try_remove(i) }
+        }
+        retire(mut pool)
+    }
+    let current = kept_working(pool)
+    if current == pool.last_working { return false }
+    pool.last_working = move current
+    true
+}
+
+priv fn borrow_child(db: runner.storage.Db, mut pool: Pool, mut t: Turn, argv: str, at_ms: u64)
+    needs { Local, std.sys.Fs, runner.storage.SQLite } fails { runner.storage.Error } {
+    if t.real.active {
+        lend_tools(pool.tools, mut t)
+        relay_apply(mut t)
+    }
+    t.provider.mcp = if t.real.active { turn_servers(t).servers.clone() } else { launch_mcp(t.attempt, t.provider.harness) }
+    display_settings(mut t)
+    if page_request(t.attempt) {
+        if !open_page(mut t, at_ms) || !configure_window(mut t) { return }
+        let settings = mark_child(mut pool, mut t, launch_settings(t))
+        let folder = t.page.path.clone()
+        provider_spawn(mut t, argv, folder, settings)
+        return
+    }
+    if (!t.real.active && !pi_tools(mut t, !pool.team_origin.is_empty())) || !configure_window(mut t) { return }
+    let settings = launch_settings(t)
+    t.provider.resident = t.provider.harness == "claude-code" && !ephemeral(t.attempt) &&
+        !burst_turn(t.attempt) && string(meeting(t.attempt), "voice_call").is_empty() &&
+        !flag(t.attempt, "attempt_credential_required") && field(t.attempt, "paid_by").is_null() &&
+        !routed_account(t.attempt)
+    // Pi applies reasoning changes over RPC before its next prompt.
+    let effort = if t.provider.harness == "pi" { "" } else { t.provider.effort.clone() }
+    let parts: Vec<str> = [turn_checkout(t.attempt), settings_identity(t, settings), t.bot.clone(), t.conversation.clone(),
+        t.provider.harness.clone(), t.provider.model.clone(), effort, runner.providers.skill_identity(t.provider.harness, t.provider.skills),
+        profile_identity(t.attempt), std.json.encode(t.provider.resident), std.json.encode(t.provider.compact_at)]
+    if !t.provider.mcp.is_empty() { parts.push(t.provider.mcp.clone()) }
+    parts.push(t.provider.verbosity.clone())
+    parts.push(t.provider.claude_display.clone())
+    let team = !t.real.active && !pool.team_origin.is_empty() && !hub_tools_off(t.attempt) &&
+        t.provider.harness == "antigravity" && turn_checkout(t.attempt).is_empty()
+    if team { parts.push("team_tool") }
+    // A kept child would still hold the token of a lease that has ended.
+    if t.loan.stage == "open" { parts.push("relay:${t.id}") }
+    let fingerprint = std.json.encode(parts)
+    let host = runner.lifecycle.acquire(mut pool.keeper, t.provider.thread_id, t.id, fingerprint, at_ms, true)
+    retire(mut pool)
+    // Changed inputs replace this thread's own host. Two processes must never
+    // hold the same session, checkout or home, so finish that one group here.
+    finish_fence(mut pool, t)
+    if host.reused {
+        for i in 0..pool.children.len() {
+            if pool.children[i].handle != host.id { continue }
+            if pool.children.try_remove(i) is .Some(saved) {
+                let probe = std.bytes.Bytes.zeroed(1)
+                let after = acp_take(mut saved, at_ms)
+                let acp = saved.session.harness == "antigravity"
+                // A new lease without wake support cannot inherit an ask.
+                if !saved.session.acp_requests.is_empty() &&
+                    (!flag(t.attempt, "fixture_acp_wakes") || !saved.late.synced || at_ms >= saved.late.until) {
+                    acp_refuse_held(mut saved)
+                }
+                if !saved.late.broken && saved.partial.len() == 0 && Local.exited(saved.child) == 0 &&
+                    (!saved.session.resident || Local.alone(saved.child) == 1) &&
+                    ((acp && !saved.read_ready) ||
+                        (!acp && Local.read(saved.child, mut probe.slice_mut(0, 1)) == 0)) &&
+                    ((!t.admitted && saved.session.harness == "codex") || Local.lease(saved.child, lease_marker(t)) == 0) {
+                    t.child = .Some(saved.child)
+                    t.mark = saved.mark.clone()
+                    if !t.mark.is_empty() { t.real.vars.insert("TICO_TURN_MARK", t.mark.clone()) }
+                    let requested = t.provider.effort.clone()
+                    let wanted = t.provider.skills.clone()
+                    t.provider = saved.session.clone()
+                    t.provider.skills = wanted
+                    t.provider.effort = requested
+                    if t.provider.resident { t.provider.thread_id = t.provider.session_id.clone() }
+                    t.provider.turn_id = t.id.clone()
+                    t.provider.now_ms = at_ms
+                    t.provider.warm = true
+                } else {
+                    let _ = Local.reap(saved.child)
+                }
+                detach_wake(mut pool, mut saved.late)
+                if !after.is_empty() {
+                    let body = acp_tail_body(t.bot, t.conversation, t.provider.acp_conversation, after)
+                    pool.tails.push(AcpTail { thread: t.provider.thread_id.clone(), body })
+                }
+            }
+            break
+        }
+    }
+    if !pool.tails.is_empty() { flush_acp_tails(db, mut pool)? }
+    load_acp_tail(db, mut t)?
+    t.host = .Some(host)
+    if t.child is .None {
+        let folder = turn_checkout(t.attempt)
+        let marked = mark_child(mut pool, mut t, settings)
+        provider_spawn(mut t, argv, folder, marked)
+        if team {
+            if t.child is .Some(child) { t.provider.mcp = team_server(t.bot, pool.team_origin, Local.tool_fd(child)) }
+        }
+    }
+}
+
+// Whether this child can serve a later turn. The scheduler decides this
+// before settlement, so a child that cannot be kept is stopped without a wait.
+priv fn kept_host(pool: Pool, t: Turn) -> bool needs { Local } {
+    // Files lent to one attempt are removed after it, so nothing may use them.
+    // The same goes for the gateway relay, whose lease ends with the turn.
+    if t.stopping || t.host.is_none() || !t.voice.call.is_empty() || t.real.private_files || t.loan.stage == "open" { return false }
+    let settled = t.outcome == "interrupted" && t.lease.stopped && t.lease.reason == "Stopped" &&
+        !t.drain_capped && ((t.provider.harness == "pi" && t.provider.state.pi_delivery.stopped_cleanly) ||
+            runner.providers.acp_cancel_confirmed(t.provider) || runner.providers.codex_cancel_confirmed(t.provider))
+    if t.channel.endpoint.enabled || (pool.turn_homes && (flag(t.attempt, "attempt_credential_required") || !t.shell_home.is_empty() ||
+        string(turn_plan(t.attempt, usage_runtime(t.provider.harness)), "source") == "attempt")) ||
+        burst_turn(t.attempt) || ephemeral(t.attempt) || !t.provider.confirmed || t.lease.lost ||
+        (!settled && (t.outcome != "completed" || t.lease.stopped)) || t.provider.active || !runner.providers.can_park(t.provider) || t.partial.len() > 0 {
+        return false
+    }
+    let .Some(child) = t.child else { return false }
+    !t.provider.resident || Local.alone(child) == 1
+}
+
+// The refusals below are rare races after kept_host. They still wait for the
+// child, because this turn's checkout is published next.
+priv fn park_child(mut pool: Pool, mut t: Turn, at_ms: u64) needs { Local } {
+    if !kept_host(pool, t) { close_child(mut t); return }
+    let .Some(c) = t.child else { return }
+    if Local.lease(c, "") != 0 { close_child(mut t); return }
+    let .Some(original) = t.host else { close_child(mut t); return }
+    let host = original.clone()
+    host.thread = empty_or(t.provider.session_id, t.provider.thread_id)
+    runner.lifecycle.complete_turn(mut host)
+    let background = !t.provider.commands.is_empty() || !t.provider.state.acp_work.is_empty()
+    let result = runner.lifecycle.release(mut pool.keeper, mut host, false, at_ms, true, background)
+    if result == "releasing" {
+        let retained = t.provider.clone()
+        retained.acp_restore = ""
+        let late = acp_wake(t)
+        late.defer_asks = pool.defer_acp && late.enabled
+        pool.children.push(ParkedChild {
+            plan_home: t.plan_home.clone(), handle: host.id, child: c, session: move retained, late,
+            attempt: t.id.clone(), thread: host.thread.clone(), checkout: turn_checkout(t.attempt),
+            mark: t.mark.clone(),
+        })
+        t.child = .None
+    } else { close_child(mut t) }
+    runner.lifecycle.finish_release(mut pool.keeper, mut host, t.lease.lost)
+    retire_for(mut pool, t.id)
+}

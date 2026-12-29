@@ -1,0 +1,200 @@
+namespace runner.commands
+
+priv fn profile_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 80 || name.starts_with("-") || name.ends_with("-") || name.contains("--") {
+        return false
+    }
+    let bytes: [u8] = name
+    for c in bytes {
+        if c != '-' && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+priv fn directory(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(stat) {
+        return stat.kind is .Dir && (stat.mode & 63u16) == 0
+    }
+    (try std.sys.Fs.create_dir_mode(path, 448)) is .Ok(_)
+}
+
+priv fn prepare_profile(name: str, shared: bool) -> bool needs { std.sys.Fs } {
+    let path = "profiles/$name"
+    if !directory("profiles") || !directory(path) { return false }
+    if !shared {
+        for suffix in ["codex", "claude", "claude/.claude"] {
+            if !directory("$path/$suffix") { return false }
+        }
+    }
+    let meta = "$path/profile.json"
+    let content = "{\"name\":\"$name\",\"share_operator\":$shared}"
+    if (try std.sys.Fs.lstat(meta)) is .Ok(stat) {
+        if !(stat.kind is .File) || stat.nlink != 1 || stat.len > 4096 { return false }
+        let old = json(std.sys.Fs.read_text(meta) ?? "")
+        return text(old, "name") == name && yes(old, "share_operator") == shared
+    }
+    (try std.sys.Fs.write_durable(meta, content, .Stable)) is .Ok(_)
+}
+
+priv fn entry_for(name: str, shared: bool) -> std.json.Value {
+    json("{\"dir\":\"profiles/$name\",\"share_operator\":$shared}")
+}
+
+priv fn profile(args: Vec<str>, config: std.json.Value) -> (u8, str) needs { std.sys.Fs } {
+    let action = arg(args, 1)
+    let profiles = field(config, "profiles")
+    let first = text(config, "default_profile")
+    if action == "select" && args.len() == 2 {
+        let fixture = field(config, "synthetic")
+        let row = selection(config, field(fixture, "assignment"), yes(fixture, "computer_logins"))
+        return (0, row.encode())
+    }
+    if action == "list" && args.len() == 2 {
+        let clean = std.json.object()
+        if profiles is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if profile_name(keys[i]) {
+                    clean.push(keys[i], entry_for(keys[i], yes(values[i], "share_operator")))
+                }
+            }
+        }
+        let result = std.json.ObjectBuilder.finish(move clean)
+        let default_name = if profile_name(first) { first.clone() } else { "" }
+        let out = replace(json("{}"), "default_profile", .Str(default_name))
+        return (0, replace(out, "profiles", result).encode())
+    }
+    let before = action == "add" && arg(args, 2) == "--share-operator"
+    let name = if before { arg(args, 3) } else { arg(args, 2) }
+    if !profile_name(name) { return invalid("invalid profile name") }
+    if action == "remove" && args.len() == 3 { return unregister(config, name) }
+    if action == "add" {
+        let shared = before || arg(args, 3) == "--share-operator"
+        if !(args.len() == 3 || (shared && args.len() == 4)) { return invalid("invalid profile options") }
+        if !prepare_profile(name, shared) { return invalid("cannot create a private profile") }
+        let entry = entry_for(name, shared)
+        let updated = replace(profiles, name, entry)
+        let default_name = if first.is_empty() { name.clone() } else { first.clone() }
+        if !profile_name(default_name) { return invalid("invalid default profile") }
+        let staged = replace(config, "profiles", updated)
+        let next = replace(staged, "default_profile", .Str(default_name.clone()))
+        if !save(next) { return invalid("could not save profile") }
+        let out = replace(entry, "profile", .Str(name.clone()))
+        return (0, replace(out, "default_profile", .Str(default_name)).encode())
+    }
+    if action != "login" || args.len() != 4 { return invalid("expected profile add, list or login") }
+    let runtime = arg(args, 3)
+    let manifest = runner.catalog.manifest(runtime)
+    if text(manifest, "runtime") != runtime || !yes(field(manifest, "capabilities"), "subscription_profiles") {
+        return invalid("unsupported profile runtime")
+    }
+    let entry = field(profiles, name)
+    if !entry.is_object() { return invalid("no such profile") }
+    if first != name { return invalid("only the default profile can sign in") }
+    if yes(entry, "share_operator") { return invalid("operator sign-in is unavailable in fixtures") }
+    if text(entry, "dir") != "profiles/$name" { return invalid("unknown profile directory") }
+    let fixture = field(config, "synthetic")
+    let installed = field(fixture, "installed")
+    let command = text(manifest, "executable")
+    let found = field(installed, runtime).as_bool() ?? true
+    if runtime == "claude" { found = field(installed, "claude-code").as_bool() ?? found }
+    if !found { return invalid("$command is not on PATH") }
+    let states = runner.accounts.states(field(fixture, "accounts"))
+    let observed = runner.accounts.status(states, runtime, name, "")
+    if observed.is_empty() { observed = runner.accounts.status(states, runtime, "", "") }
+    let result = if observed.is_empty() { login_status(runtime, config) } else { observed.clone() }
+    let code: u8 = if result == "ready" { 0 } else { 1 }
+    let observation = field(field(fixture, "logins"), runtime)
+    let child_status = field(observation, "exit_code")
+    if observed.is_empty() && !child_status.is_null() {
+        let status = child_status.as_u64() ?? 1
+        code = if status <= 255 { status.to_u8() } else { 1 }
+    }
+    (code, "Signing in to $runtime for profile $name in profiles/$name/$runtime\nSynthetic login $result")
+}
+
+// Synthetic state is declarative. Neither a password, a device code nor a
+// terminal transcript is an input. Only the state transition reaches stdout.
+priv fn login_status(runtime: str, config: std.json.Value) -> str {
+    let fixture = field(config, "synthetic")
+    let input = field(field(fixture, "logins"), runtime)
+    let summary = runner.accounts.timed_login(input, runtime)
+    if summary.phase == "starting" { "waiting" } else { summary.phase.clone() }
+}
+
+priv fn simulate(args: Vec<str>, config: std.json.Value) -> (u8, str) {
+    let runtime = arg(args, 2)
+    if args.len() != 3 || arg(args, 1) != "status" { return invalid("expected login status RUNTIME") }
+    if runtime != "codex" && runtime != "claude" && runtime != "antigravity" && runtime != "pi" {
+        return invalid("unsupported runtime")
+    }
+    let fixture = field(config, "synthetic")
+    let accounts = field(fixture, "accounts")
+    let snapshot = runner.accounts.login_summary(accounts, runtime, "")
+    let first = text(config, "default_profile")
+    if snapshot.phase.is_empty() && profile_name(first) {
+        snapshot = runner.accounts.login_summary(accounts, runtime, first)
+    }
+    if snapshot.phase.is_empty() {
+        snapshot = runner.accounts.timed_login(field(field(fixture, "logins"), runtime), runtime)
+    }
+    let state = if snapshot.phase == "starting" { "waiting" } else { snapshot.phase.clone() }
+    let result = std.json.object()
+    result.push("runtime", .Str(runtime.clone()))
+    result.push("state", .Str(state))
+    result.push("synthetic", .Bool(true))
+    if !snapshot.hint.is_empty() { result.push("hint", .Str(snapshot.hint.clone())) }
+    if !snapshot.account.is_empty() { result.push("account_state", .Str(snapshot.account.clone())) }
+    (0, result.finish().encode())
+}
+
+// A non-get invocation has no input or registration dependency.
+pub fn git_action(args: Vec<str>) -> Option<str> {
+    let i: u64 = 1
+    let verb = ""
+    let socket = false
+    let bot = false
+    while i < args.len() {
+        let option = args[i]
+        if option == "--socket" || option == "--bot" {
+            if option == "--socket" {
+                if socket { return .None }
+                socket = true
+            } else {
+                if bot { return .None }
+                bot = true
+            }
+            i += 1
+            if i == args.len() || args[i].is_empty() || args[i].starts_with("-") { return .None }
+        } else {
+            if !verb.is_empty() || option.is_empty() || option.starts_with("-") { return .None }
+            verb = option.clone()
+        }
+        i += 1
+    }
+    if verb.is_empty() { return .Some("get") }
+    .Some(verb)
+}
+
+// Only an explicit synthetic repository grant can produce the fixed dummy
+// reply. The socket argument is never opened, nor is the process environment.
+// gitcred.blood holds the socket form.
+priv fn git_reply(config: std.json.Value, stdin: str) -> (u8, str) {
+    let host = ""
+    let protocol = "https"
+    let repo = ""
+    for line in stdin.lines() {
+        if line.is_empty() { break }
+        if line.starts_with("host=") { host = line[5..line.len()].clone() }
+        if line.starts_with("protocol=") { protocol = line[9..line.len()].clone() }
+        if line.starts_with("path=") { repo = line[5..line.len()].clone() }
+    }
+    let fixture = field(config, "synthetic")
+    let expected = if text(fixture, "git_host") == "git.invalid" { "git.invalid" } else { "github.com" }
+    if host != expected || protocol != "https" { return (0, "") }
+    if repo.ends_with(".git") { repo = repo[0..repo.len()-4].clone() }
+    let parts = repo.split("/")
+    if parts.len() == 2 && identifier(parts[0]) && identifier(parts[1]) && text(fixture, "git_grant") == repo {
+        return (0, "username=x-access-token\npassword=synthetic\n")
+    }
+    (0, "quit=true\n")
+}

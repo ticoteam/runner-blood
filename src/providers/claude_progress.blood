@@ -1,0 +1,65 @@
+namespace runner.providers
+
+// Keep only the identity of the first block. The optional second block is a
+// display summary on supported models, usable only by the adjacent tool.
+pub struct ClaudeProgress {
+    pub message: str = "",
+    pub summary: str = "",
+}
+
+priv fn decimal_prefix(raw: str) -> u64 {
+    let n: u64 = 0
+    for c in raw.chars() {
+        if c < '0' || c > '9' { break }
+        n += 1
+    }
+    n
+}
+
+priv fn claude_has_progress(model: str) -> bool {
+    let marker = "claude-"
+    let at = model.find(marker) catch { std.NotFound {} => return false }
+    let rest = model[at+marker.len()..]
+    let dash = rest.find("-") catch { std.NotFound {} => return false }
+    if dash == 0 { return false }
+    for c in rest[..dash].chars() {
+        if c < 'a' || c > 'z' { return false }
+    }
+    let version = rest[dash+1..]
+    let digits = decimal_prefix(version)
+    if digits == 0 { return false }
+    let major = std.num.parse_u64(version[..digits]) ?? 0
+    if major != 5 { return major > 5 }
+    if !version[digits..].starts_with("-") { return false }
+    let minor = version[digits+1..]
+    let n = decimal_prefix(minor)
+    // The suffix in opus-5-20251101 is a date, not a minor version.
+    n > 0 && n <= 2 && (std.num.parse_u64(minor[..n]) ?? 0) >= 1
+}
+
+priv fn consume_claude_progress(mut s: Session, mut b: Batch) {
+    let p = s.state.claude_progress.clone()
+    s.state.claude_progress = ClaudeProgress {}
+    if p.summary.trim().is_empty() { return }
+    let item_id = "${p.message}:thinking"
+    report(s, mut b, p.summary, false, ",\"progress\":true,\"item_id\":${q(item_id)}")
+}
+
+priv fn claude_before_block(mut s: Session, mut b: Batch, id: str, message: std.json.Value, block: std.json.Value) {
+    let kind = field(block, "type")
+    let same = !id.is_empty() && s.state.claude_progress.message == id
+    if kind == "thinking" {
+        let summary = if same && claude_has_progress(field(message, "model")) { field(block, "thinking") } else { "" }
+        s.state.claude_progress = ClaudeProgress { message: id.clone(), summary: summary }
+    } else if same && kind == "tool_use" && !field(block, "id").is_empty() {
+        consume_claude_progress(mut s, mut b)
+    } else {
+        s.state.claude_progress = ClaudeProgress {}
+    }
+}
+
+priv fn claude_activity(mut s: Session, mut b: Batch, beginning: bool) {
+    if !beginning && s.now_ms < s.state.next_thought { return }
+    emit(s, mut b, "delta", ",\"delta_kind\":\"thought\",\"text\":\"\"")
+    s.state.next_thought = s.now_ms + 10000
+}

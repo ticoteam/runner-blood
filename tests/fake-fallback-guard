@@ -1,0 +1,72 @@
+#!/usr/bin/python3
+"""Synthetic stdio peers. All tool events are inert."""
+import json
+import os
+from pathlib import Path
+import sys
+
+
+assert os.environ["TICO_SYNTHETIC"] == "1"
+host = sys.argv[1]
+flags = sys.argv[2:]
+case = Path("guard-case").read_text()
+
+
+def record(event):
+    with open("guard-events", "a") as stream:
+        print(event, file=stream)
+
+
+def send(**row):
+    print(json.dumps(row), flush=True)
+
+
+def pi(frame):
+    assert frame["type"] == "prompt"
+    model = flags[flags.index("--model") + 1]
+    record("prompt " + model)
+    send(type="response", command="prompt", id=frame["id"], success=True)
+    if model == "kimi-k3-fallback":
+        send(type="message_end", message=dict(role="assistant", content="handled", stopReason="stop"))
+        send(type="agent_settled")
+        return
+    assert model == "tico-medium-1.1"
+    if case in ("tool", "crash"):
+        send(type="tool_execution_start", toolName="push", toolCallId="synthetic-action")
+    if case == "crash":
+        sys.exit(17)
+    if case in ("tool", "end"):
+        send(type="tool_execution_end", toolName="push", toolCallId="synthetic-action")
+    if case == "text":
+        send(type="message_update", assistantMessageEvent=dict(type="text_delta", delta="partial"))
+    send(type="message_end", message=dict(role="assistant", content=[], stopReason="error",
+                                         errorMessage="429 Rate limit exceeded", usage=dict(input=3, output=1)))
+    send(type="agent_settled")
+
+
+def codex(frame):
+    method = frame["method"]
+    thread = "th-7"
+    turn = "side-turn"
+    if method == "initialized":
+        return
+    if method == "initialize":
+        send(id=frame["id"], result={})
+    elif method == "thread/start":
+        send(id=frame["id"], result=dict(thread=dict(id=thread)))
+    elif method == "turn/start":
+        assert frame["params"]["threadId"] == thread
+        assert frame["params"]["model"] == "gpt-test"
+        record("prompt gpt-test")
+        send(id=frame["id"], result=dict(turn=dict(id=turn)))
+        send(method="turn/started", params=dict(threadId=thread, turn=dict(id=turn)))
+        send(method="item/completed", params=dict(threadId=thread, turnId=turn,
+             item=dict(type="agentMessage", id="reply", phase="final_answer", text="handled")))
+        send(method="turn/completed", params=dict(threadId=thread, turn=dict(id=turn, status="completed")))
+    else:
+        raise AssertionError("unexpected request")
+
+
+record("spawn " + host)
+for line in sys.stdin:
+    {"pi": pi, "codex": codex}[host](json.loads(line))

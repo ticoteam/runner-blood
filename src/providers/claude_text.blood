@@ -1,0 +1,122 @@
+namespace runner.providers
+
+// Claude can split one message across JSON lines and can also send multiple
+// blocks at once. Only text after the last tool belongs to the reply. Without
+// trailing text, earlier words describe work in progress.
+priv struct ClaudeText {
+    priv all: str = "",
+    priv trailing: str = "",
+    priv tool: bool = false,
+    priv after: bool = false,
+}
+
+priv fn collect_claude_text(mut parts: ClaudeText, block: std.json.Value) {
+    let kind = field(block, "type")
+    if kind == "tool_use" {
+        parts.tool = true
+        parts.after = false
+        parts.trailing = ""
+    } else if kind == "text" {
+        let text = field(block, "text")
+        parts.all.push(text)
+        if parts.tool {
+            parts.after = true
+            parts.trailing.push(text)
+        }
+    }
+}
+
+priv fn claude_resumed_output(mut s: Session) {
+    // A notice can be followed by more model activity on the same turn.
+    // Cancel only the notice timer, never an interrupt or confirmation.
+    if !s.interrupted && s.state.rate_limited && !s.state.problem.is_empty() {
+        s.deadline = 0
+        s.state.rate_limited = false
+        s.state.problem = ""
+    }
+}
+
+priv fn claude_text(mut s: Session, mut b: Batch, m: std.json.Value, parts: ClaudeText) {
+    let message = value(m, "message")
+    let text = if parts.after { parts.trailing.clone() } else { parts.all.clone() }
+    let progress = parts.tool && !parts.after
+    if parts.tool { s.state.reply = "" }
+    let error = field(m, "error")
+    let notice = error == "rate_limit" || error == "billing_error" || field(m, "api_error") == "usage_limit_reached" ||
+        ((!error.is_empty() || field(message, "model") == "<synthetic>") && limited(text))
+    let info = value(value(m, "api_error_params"), "rate_limit_info")
+    let blocked = notice && !overage(info)
+    if !text.is_empty() {
+        let id = value(message, "id").encode()
+        let key = "$id:$text"
+        // Only adjacent duplicates are replays. The same line can be useful
+        // again after another message, including under the same message ID.
+        if !s.state.seen.contains(key) {
+            s.state.seen.clear()
+            s.state.seen.push(key)
+            let extra = ",\"item_id\":$id"
+            if progress { extra.push(",\"progress\":true") }
+            report(s, mut b, text, false, extra)
+        }
+        if !progress && !blocked { s.state.reply = text.clone() }
+    }
+    if notice && info.is_object() { limits(mut s, mut b, info) }
+    if blocked && !s.interrupted {
+        s.state.rate_limited = true
+        s.state.problem = fallback(text.trim(), "Claude Code usage limit")
+        s.deadline = s.now_ms + 2000
+    } else if !notice {
+        claude_resumed_output(mut s)
+    }
+}
+
+test "only Claude's own notice starts a limit timer, even across text blocks" {
+    for which in ["error", "synthetic", "quoted", "quiet"] {
+        let s = Session { harness: "claude-code", active: true }
+        let model = if which == "synthetic" || which == "quiet" { "<synthetic>" } else { "claude-opus-5-5" }
+        let error = if which == "error" { "rate_limit" } else { "" }
+        let blocks = if which == "quiet" {
+            r#"[{"type":"text","text":"No response requested."}]"#
+        } else {
+            r#"[{"type":"text","text":"You've hit your session "},{"type":"text","text":"limit · resets 12:40am (UTC)"}]"#
+        }
+        let row = "{\"type\":\"assistant\",\"error\":${q(error)},\"message\":{\"id\":\"notice\",\"model\":${q(model)},\"content\":$blocks}}"
+        let shown = receive(mut s, row)
+        assert shown.events.len() == 1
+        let expected = which == "error" || which == "synthetic"
+        assert s.state.rate_limited == expected && (s.deadline == 2000) == expected
+        let end = tick(mut s, 2000)
+        if expected {
+            assert !s.active && end.events[0].contains("turn_failed")
+        } else {
+            assert s.active && end.events.is_empty()
+        }
+    }
+}
+
+test "only fresh top level model activity can supersede a Claude notice" {
+    let s = Session { harness: "claude-code", active: true }
+    let notice = r#"{"type":"assistant","error":"rate_limit","message":{"id":"n","content":[{"type":"text","text":"Limit."}]}}"#
+    let child = r#"{"type":"stream_event","parent_tool_use_id":"child","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Child."}}}"#
+    let more = r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"OK"}}}"#
+    let _ = receive(mut s, notice)
+    assert receive(mut s, child).events.is_empty() && s.state.rate_limited && s.deadline == 2000
+    let answer = receive(mut s, more)
+    assert answer.events.len() == 1 && !s.state.rate_limited && s.deadline == 0 && s.state.problem.is_empty()
+    assert tick(mut s, 2000).events.is_empty() && s.active
+    let done = receive(mut s, r#"{"type":"result","subtype":"success","result":"OK"}"#)
+    assert !s.active && done.events[0].contains("OK") && done.events[1].contains("turn_completed")
+}
+
+test "a child cannot confirm, limit, charge or finish the root Claude turn" {
+    let s = Session { harness: "claude-code", active: true, session_id: "root", confirmed: true }
+    for row in [
+        r#"{"type":"system","subtype":"init","parent_tool_use_id":"child","session_id":"other"}"#,
+        r#"{"type":"rate_limit_event","parent_tool_use_id":"child","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour"}}"#,
+        r#"{"type":"result","parent_tool_use_id":"child","result":"Child.","usage":{"input_tokens":10}}"#,
+    ] {
+        let b = receive(mut s, row)
+        assert b.events.is_empty() && s.active && s.session_id == "root" && !s.state.rate_limited
+        assert s.state.usage.input == 0 && s.state.reply.is_empty()
+    }
+}

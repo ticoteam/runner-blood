@@ -1,0 +1,61 @@
+namespace runner
+
+// Development-only diagnostics use a finite series under synthetic.performance.
+// The fixture can shorten the wait between logical minutes for hosted tests.
+priv struct Perf {
+    upload: Flight = Flight {}
+    next: u64 = 0
+    index: u64 = 0
+    skipped: u64 = 0
+    prior: Option<PerfBaseline> = .None
+    batch: Vec<std.json.Value> = []
+}
+
+priv fn perf_result(mut perf: Perf, status: u64) {
+    if status == 404 || status == 405 {
+        // The tenth tick after a missing endpoint starts a new baseline.
+        perf.skipped = 9
+        perf.prior = .None
+    }
+    if (status >= 200 && status < 300) || status == 404 || status == 405 || status == 409 || status == 422 {
+        perf.batch.clear()
+    }
+}
+
+priv fn perf_tick(mut perf: Perf, port: u64, config: std.json.Value, enabled: bool, active: u64,
+    at: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Clock } {
+    if !enabled {
+        abandon(mut perf.upload)
+        perf.prior = .None
+        perf.batch.clear()
+        return
+    }
+    if perf.upload.handle is .Some(handle) {
+        let packed = Local.progress(handle, mut scratch.slice_mut(0, 65536))
+        if packed == std.u64.MAX { return }
+        abandon(mut perf.upload)
+        let reply = decode_reply(packed, scratch)
+        perf_result(mut perf, reply.status)
+    }
+    if at < perf.next { return }
+    let fixture = field(field(config, "synthetic"), "performance")
+    let samples = field(fixture, "samples")
+    if !samples.is_array() || perf.index >= samples.len() {
+        perf.next = std.u64.MAX
+        return
+    }
+    perf.next = at + std.num.clamp<u64>(number(fixture, "tick_ms", 60000), 25, 60000)
+    perf.index += 1
+    if perf.skipped > 0 { perf.skipped -= 1; return }
+    let raw = samples.at(perf.index - 1) ?? .Null
+    if !raw.is_object() { perf.prior = .None; return }
+    let current = perf_base(raw)
+    if perf.prior is .Some(prior) {
+        let wall = std.time.wall_ns().to_f64() / 1000000000.0
+        perf.batch.push(perf_sample(raw, prior, current, active, wall))
+        if perf.batch.len() > 10 { let _ = perf.batch.try_remove(0) }
+        let payload = "{\"samples\":${std.json.encode(perf.batch)}}"
+        perf.upload.handle = Local.submit(port, "runners/performance", payload, "")
+    }
+    perf.prior = .Some(current)
+}

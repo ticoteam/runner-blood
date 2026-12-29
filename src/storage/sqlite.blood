@@ -1,0 +1,165 @@
+namespace runner.storage
+
+pub extern service SQLite {
+    priv fn connect(path: [u8], readonly: i32) -> Option<std.ffi.MutPtr<u8>> = "blood_store_open"
+    priv fn disconnect(db: std.ffi.MutPtr<u8>) = "blood_store_close"
+    priv fn timeout(db: std.ffi.MutPtr<u8>, ms: i32) = "blood_store_timeout"
+    priv fn compiled(db: std.ffi.MutPtr<u8>) -> u64 = "blood_store_compiled"
+    priv fn prepare(db: std.ffi.MutPtr<u8>, sql: [u8]) -> Option<std.ffi.MutPtr<u8>> = "blood_store_prepare"
+    priv fn bind(stmt: std.ffi.MutPtr<u8>, slot: i32, text: [u8]) -> i32 = "blood_store_bind"
+    priv fn step(stmt: std.ffi.MutPtr<u8>) -> i32 = "blood_store_step"
+    priv fn finalize(stmt: std.ffi.MutPtr<u8>) = "blood_store_finalize"
+    priv fn columns(stmt: std.ffi.MutPtr<u8>) -> i32 = "blood_store_columns"
+    priv fn column(stmt: std.ffi.MutPtr<u8>, index: i32, mut dest: [u8]) -> i32 = "blood_store_column"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Open
+    Prepare
+    Sql(i32)
+    Invalid
+    Missing
+}
+
+pub linear struct Db {
+    priv writer: std.ffi.MutPtr<u8>
+    priv reader: std.ffi.MutPtr<u8>
+    priv long_wait: bool
+}
+
+pub fn Db.close(move db: Db) needs { SQLite } {
+    let Db { writer, reader, long_wait } = move db
+    let _ = long_wait
+    SQLite.disconnect(reader)
+    SQLite.disconnect(writer)
+}
+
+// One use of a compiled statement. The connection keeps the compiled form of
+// repeated SQL. Closing resets it, which ends its read snapshot, and clears the
+// bound text, so a use that forgets to close would hold a lock and leak values.
+priv linear struct Statement {
+    priv handle: std.ffi.MutPtr<u8>
+}
+
+priv fn Statement.open(conn: std.ffi.MutPtr<u8>, sql: str) -> Statement needs { SQLite } fails { Error } {
+    let .Some(handle) = SQLite.prepare(conn, sql) else { fail Error.Prepare }
+    Statement { handle }
+}
+
+priv fn Statement.close(move statement: Statement) needs { SQLite } {
+    let Statement { handle } = move statement
+    SQLite.finalize(handle)
+}
+
+priv fn Statement.bind(statement: Statement, slot: i32, text: str) needs { SQLite } fails { Error } {
+    let rc = SQLite.bind(statement.handle, slot, text)
+    if rc != 0 { fail Error.Sql(rc) }
+}
+
+// True when a row is ready, false when the statement is done.
+priv fn Statement.step(statement: Statement) -> bool needs { SQLite } fails { Error } {
+    let code = SQLite.step(statement.handle)
+    if code != 100 && code != 101 { fail Error.Sql(code) }
+    code == 100
+}
+
+// SQL queries that can encounter NULL select a discriminator or coalesce it
+// explicitly. Unexpected NULL and malformed text must not turn into an ack.
+// The caller lends one buffer to every cell. It grows to the largest.
+priv fn Statement.text(statement: Statement, index: i32, mut cell: std.bytes.Bytes) -> str
+    needs { SQLite } fails { Error } {
+    let room = cell.len()
+    let size = SQLite.column(statement.handle, index, mut cell.slice_mut(0, room))
+    if size < 0 { fail Error.Invalid }
+    if size == 0 { return "" }
+    let n = size.to_u64()
+    if n > room {
+        let grown: u64 = if n < 256 { 256 } else { n }
+        cell.clear()
+        cell.resize(grown, 0)
+        if SQLite.column(statement.handle, index, mut cell.slice_mut(0, grown)) != size { fail Error.Invalid }
+    }
+    std.text.from_utf8_slice(cell.view_of()[0..n]) catch { _ => fail Error.Invalid }
+}
+
+priv fn run(conn: std.ffi.MutPtr<u8>, sql: str, args: [str]) -> Vec<Vec<str>> needs { SQLite } fails { Error } {
+    let statement = Statement.open(conn, sql)?
+    defer Statement.close(move statement)
+    for i in 0..args.len() { statement.bind((i + 1).to_i32(), args[i])? }
+    let columns = SQLite.columns(statement.handle).to_u64()
+    let rows: Vec<Vec<str>> = []
+    let cell = std.bytes.Bytes.new()
+    while statement.step()? {
+        let cells = Vec.with_capacity<str>(columns)
+        for i in 0..columns { cells.push(statement.text(i.to_i32(), mut cell)?) }
+        rows.push(move cells)
+    }
+    rows
+}
+
+// The insert behind every streamed event. It binds the caller's text directly,
+// so a large payload is not cloned into an argument list first.
+priv fn insert_event(db: Db, aid: str, seq: i64, row: Row) needs { SQLite } fails { Error } {
+    let statement = Statement.open(db.writer, "INSERT INTO events VALUES(?,?,?,?)")?
+    defer Statement.close(move statement)
+    statement.bind(1, aid)?
+    statement.bind(2, "$seq")?
+    statement.bind(3, row.kind)?
+    statement.bind(4, row.payload)?
+    if statement.step()? { fail Error.Invalid }
+}
+
+priv fn query(db: Db, sql: str, args: [str]) -> Vec<Vec<str>> needs { SQLite } fails { Error } {
+    run(db.writer, sql, args)?
+}
+
+priv fn read_events(db: Db, sql: str, args: [str]) -> Vec<Vec<str>> needs { SQLite } fails { Error } {
+    run(db.reader, sql, args)?
+}
+
+priv fn exec(db: Db, sql: str, args: [str]) needs { SQLite } fails { Error } {
+    let _ = query(db, sql, args)?
+}
+
+priv fn number(s: str) -> i64 fails { Error } {
+    std.num.parse_i64(s) catch { _ => fail Error.Invalid }
+}
+
+priv fn scalar(db: Db, sql: str, args: [str]) -> Option<str> needs { SQLite } fails { Error } {
+    let rows = query(db, sql, args)?
+    if rows.is_empty() { return .None }
+    .Some(rows[0][0].clone())
+}
+
+priv fn rollback(db: Db) needs { SQLite } {
+    let _ = try exec(db, "ROLLBACK", [])
+}
+
+pub fn open(path: str) -> Db needs { SQLite } fails { Error } {
+    open_with_wait(path, false)?
+}
+
+priv fn writer_timeout(long_wait: bool) -> i32 {
+    if long_wait { 20000 } else { 10000 }
+}
+
+pub fn open_with_wait(path: str, long_wait: bool) -> Db needs { SQLite } fails { Error } {
+    let .Some(writer) = SQLite.connect(path, 0) else { fail Error.Open }
+    errdefer SQLite.disconnect(writer)
+    SQLite.timeout(writer, writer_timeout(long_wait))
+    let journal = run(writer, "PRAGMA journal_mode=WAL", [])?
+    if journal.is_empty() || journal[0][0] != "wal" { fail Error.Open }
+    let _ = run(writer, "PRAGMA synchronous=FULL", [])?
+    upgrade(writer)?
+    for statement in schema() { let _ = run(writer, statement, [])? }
+    let free = run(writer, "PRAGMA freelist_count", [])?
+    let pages = run(writer, "PRAGMA page_count", [])?
+    if number(free[0][0])? > number(pages[0][0])? / 2 {
+        let _ = try run(writer, "VACUUM", [])
+    }
+    let .Some(reader) = SQLite.connect(path, 1) else { fail Error.Open }
+    errdefer SQLite.disconnect(reader)
+    SQLite.timeout(reader, 10000)
+    Db { writer, reader, long_wait }
+}

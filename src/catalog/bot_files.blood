@@ -1,0 +1,165 @@
+namespace runner
+
+// Every fixture uses instructions/<bot>. Parents must be real directories.
+// Replacement uses a fresh sibling even when the old leaf is a symlink.
+priv fn bot_path(bot: str, relative: str, create: bool) -> str needs { std.sys.Fs } {
+    if !identifier(bot) || bot.starts_with(".") || !bundle_path(relative) { return "" }
+    let pieces = "instructions/$bot/$relative".split("/")
+    let directory = ""
+    for i in 0..pieces.len() {
+        let name = pieces[i]
+        if !identifier(name) { return "" }
+        if i == 0 { directory = name.clone() }
+        else { directory = std.path.join(directory, name) }
+        if i+1 == pieces.len() { return directory }
+        if name == ".git" { return "" }
+        if create {
+            if !skill_dir(directory) { return "" }
+        } else {
+            let meta = std.sys.Fs.lstat(directory) catch { std.sys.IoError { .. } => return "" }
+            if !(meta.kind is .Dir) { return "" }
+        }
+    }
+    ""
+}
+
+priv fn bot_read(bot: str, relative: str) -> Option<str> needs { std.sys.Fs } {
+    let path = bot_path(bot, relative, false)
+    if path.is_empty() { return .None }
+    let before = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    if !(before.kind is .File) || before.nlink != 1 || before.len > 1000000 { return .None }
+    let body = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let after = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    if before.inode != after.inode || before.changed != after.changed || body.len() != after.len { return .None }
+    .Some(body)
+}
+
+priv fn bot_write(bot: str, path: str, value: str) -> bool needs { std.sys.Fs } {
+    if value.len() > 1000000 || value.contains("\0") || !path.ends_with(".md") { return false }
+    let file = bot_path(bot, path, true)
+    if file.is_empty() { return false }
+    if (try std.sys.Fs.lstat(file)) is .Ok(existing) {
+        if existing.kind is .Dir { return false }
+    }
+    let staging = "$file.fixture-tmp"
+    if (try std.sys.Fs.lstat(staging)) is .Ok(_) { return false }
+    std.sys.Fs.write_durable(staging, value, .Stable) catch { std.sys.IoError { .. } => return false }
+    std.sys.Fs.rename(staging, file) catch { std.sys.IoError { .. } => {
+        let _ = try std.sys.Fs.remove(staging)
+        return false
+    } }
+    true
+}
+
+priv fn bot_remove(bot: str, path: str) -> bool needs { std.sys.Fs } {
+    if !path.ends_with(".md") { return false }
+    let file = bot_path(bot, path, false)
+    if file.is_empty() { return false }
+    let existing = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => return false }
+    if !(existing.kind is .File) && !(existing.kind is .Symlink) { return false }
+    (try std.sys.Fs.remove(file)) is .Ok(_)
+}
+
+priv fn checkout_present(bot: str) -> bool needs { std.sys.Fs } {
+    let path = bot_path(bot, ".git", false)
+    if path.is_empty() { return false }
+    let entry = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    (entry.kind is .File && entry.nlink == 1) || entry.kind is .Dir
+}
+
+priv fn product_candidate(bot: str, cfg: std.json.Value) -> bool {
+    bot == "assistant" || bot == "botops" || bot == "librarian" || !string(cfg, "template").is_empty()
+}
+
+// A fixture without an instructions tree has only built-in standing rules.
+// Once a tree is provided we need a successful read of the preferred file.
+// A symlink (including a broken one) is never a reason to try another file.
+priv fn instruction_hash(bot: str) -> str needs { std.sys.Fs } {
+    let tree = std.sys.Fs.lstat("instructions") catch { std.sys.IoError { .. } => return "builtin" }
+    if !(tree.kind is .Dir) { return "" }
+    let preferred = bot_path(bot, "AGENTS.md", false)
+    if preferred.is_empty() { return "" }
+    let file = if (try std.sys.Fs.lstat(preferred)) is .Ok(_) { "AGENTS.md" } else { "AGENT.md" }
+    let .Some(content) = bot_read(bot, file) else { return "" }
+    std.enc.hex_32(std.crypto.sha256(content))
+}
+
+// Capture once at prompt creation. A file changed by the child during this
+// turn must invalidate the *next* prompt. Never trust a hash from a claim.
+priv fn with_instruction_hash(attempt: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let hash = instruction_hash(string(attempt, "bot"))
+    if hash == "builtin" && field(attempt, "_agent_hash").is_null() { return attempt.clone() }
+    let out = std.json.object()
+    if attempt is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "_agent_hash" { out.push(keys[i], values[i]) }
+        }
+    }
+    if hash != "builtin" { out.push("_agent_hash", .Str(hash)) }
+    out.finish()
+}
+
+priv fn bot_context(attempt: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let bot = string(attempt, "bot")
+    let note = playbook_note(bot, attempt)
+    let out = std.json.object()
+    if attempt is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "_playbook" { out.push(keys[i], values[i]) }
+        }
+    }
+    if !note.is_empty() { out.push("_playbook", .Str(note)) }
+    out.finish()
+}
+
+priv fn bot_fixture(input: str) -> str needs { std.sys.Fs } {
+    let request = json(input)
+    let action = string(request, "action")
+    let bot = string(request, "bot")
+    let path = string(request, "path")
+    let result = std.json.object()
+    if action == "write" { result.push("ok", .Bool(bot_write(bot, path, string(request, "text")))) }
+    if action == "remove" { result.push("ok", .Bool(bot_remove(bot, path))) }
+    if action == "read" {
+        let text = bot_read(bot, path)
+        if text is .Some(body) { result.push("text", .Str(body.clone())) } else { result.push("text", .Null) }
+    }
+    if action == "refresh" || action == "bootstrap" {
+        let eligible = product_candidate(bot, field(request, "config"))
+        let missing = bot_read(bot, "AGENTS.md").is_none() && bot_read(bot, "AGENT.md").is_none()
+        let due = eligible && ((action == "bootstrap" && missing) || (action == "refresh" && checkout_present(bot)))
+        let changed: Vec<str> = []
+        if due {
+            for item in rows(field(request, "files")) {
+                let name = string(item, "path")
+                let body = string(item, "content")
+                if !field(item, "content").is_str() || bot_read(bot, name) == .Some(body.clone()) { continue }
+                if bot_write(bot, name, body) { changed.push(name.clone()) }
+            }
+        }
+        result.push("eligible", .Bool(eligible))
+        result.push("changed", json(std.json.encode(changed)))
+        result.push("unpushed", .Bool(!changed.is_empty() && checkout_present(bot)))
+    }
+    if action == "prompt" { result.push("text", .Str(runner.catalog.prompt(bot_context(request)))) }
+    if action == "commands" {
+        let assignments = field(request, "assignments")
+        let report = bot_command_readiness(runner.catalog.readiness(assignments), assignments)
+        result.push("bots", field(report, "bots"))
+    }
+    if action == "ratio" { result.push("ratio", json(std.json.encode(playbook_ratio(string(request, "left"), string(request, "right"))))) }
+    if action == "source" {
+        let a = resume_source(field(request, "attempt"))
+        let allowed = valid_source(a, string(request, "previous"), flag(request, "replayed"))
+        result.push("accepted", .Bool(allowed))
+        if allowed {
+            result.push("scope", .Str(source_key(a, conversation_key(a))))
+            result.push("provider", .Str(runner.catalog.resolve(field(a, "config"))))
+            result.push("model", field(field(a, "config"), "model"))
+            result.push("effort", field(field(a, "config"), "reasoning_effort"))
+            result.push("fallback_off", .Bool(flag(field(field(a, "config"), "fallback"), "off")))
+        }
+    }
+    result.push("checkout", .Bool(checkout_present(bot)))
+    result.finish().encode()
+}

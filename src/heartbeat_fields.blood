@@ -1,0 +1,195 @@
+namespace runner
+
+// An absent or null owner limit restores automatic scheduling. Ill-typed
+// replies must leave an existing limit, including a pause, in force.
+priv fn valid_heartbeat_limit(body: std.json.Value) -> bool {
+    if !body.is_object() { return false }
+    let limit = field(body, "turns_at_once")
+    if limit.is_null() { return true }
+    if limit is .Number(n) {
+        let parsed: Option<u64> = try std.num.parse_u64(n.text)
+        return parsed.is_some()
+    }
+    false
+}
+
+// A structured readiness report and an older boolean map can appear in
+// the same validation detail. Only drop fields that were actually posted.
+priv fn hold_readiness(mut n: Negotiation, sent: std.json.Value, detail: str, at: u64) -> bool {
+    let extra = detail.contains("Extra") || detail.contains("extra") || detail.contains("EXTRA")
+    let row = refused_readiness_row(sent, detail, extra)
+    if !row.is_empty() && offers(n, "readiness.$row", at) {
+        n.held.insert("readiness.$row", at + 600000000)
+        return true
+    }
+    if !extra { return false }
+    let optional: Vec<str> = ["engine", "worktree_recovery", "worktree_waits", "worktrees", "harnesses",
+        "shared_env", "recent_errors", "container_exec", "github_auth", "browser_launch", "disk", "disk_cleanup",
+        "session_worktrees", "screen", "isolated", "browser", "relationship_lanes", "compute"]
+    let words = detail.replace(";", " ").replace(":", " ").split(" ")
+    for key in optional {
+        let name = "readiness.$key"
+        if !report_contains(sent, key) || !offers(n, name, at) { continue }
+        for word in words {
+            let path = if word.starts_with("body.") { word[5..].clone() } else { word.clone() }
+            if path == name || path == "readiness.StructuredReadiness.$key" ||
+                path.starts_with("$name.") || path.starts_with("readiness.StructuredReadiness.$key.") {
+                n.held.insert(name, at + 600000000)
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "readiness refusal checks the sent path and leaves sibling reports and capabilities available" {
+    let n = Negotiation { browser: true, compute: true }
+    let posted = json(r#"{"schema_version":1,"screen":{},"compute":{},"worktrees":true}"#)
+    assert !hold_readiness(mut n, posted, "body.readiness.browser: Extra inputs", 1)
+    assert !hold_readiness(mut n, posted, "body.readiness.screen_name: Extra inputs", 1)
+    assert !hold_readiness(mut n, posted, "body.readiness.screen: invalid value", 1)
+    assert !hold_readiness(mut n, posted, "body.readiness.schema_version: Extra inputs", 1)
+    assert hold_readiness(mut n, posted, "body.readiness.StructuredReadiness.screen: Extra inputs", 1)
+    assert !offers(n, "readiness.screen", 600000000) && offers(n, "readiness.screen", 600000001)
+    assert hold_readiness(mut n, posted, "body.readiness.worktrees: extra", 1)
+    assert !offers(n, "readiness.worktrees", 2) && offers(n, "worktrees", 2)
+    assert hold_readiness(mut n, posted, "readiness.compute: extra", 1)
+    assert !offers(n, "readiness.compute", 2) && offers(n, "compute_running", 2)
+    assert capabilities(n, 2).contains("compute_jobs_v1")
+}
+
+test "only integer limits, null and absent limits may update capacity" {
+    assert valid_heartbeat_limit(json("{}"))
+    assert !valid_heartbeat_limit(json("[]"))
+    for value in ["0", "1", "256", "null"] {
+        assert valid_heartbeat_limit(json("{\"turns_at_once\":$value}"))
+    }
+    for value in ["-1", "1.5", "true", "\"3\"", "18446744073709551616"] {
+        assert !valid_heartbeat_limit(json("{\"turns_at_once\":$value}"))
+    }
+}
+
+// A field can be rejected on one list without changing the negotiated
+// support for a similarly named field anywhere else in the same heartbeat.
+priv fn report_fields() -> Vec<str> {
+    ["worktrees", "profiles", "repositories", "restart", "device_id", "kept_sessions", "compute_running"]
+}
+
+priv fn report_contains(value: std.json.Value, key: str) -> bool {
+    let _ = value.get(key) catch { _ => return false }
+    true
+}
+
+priv fn reports_key(body: std.json.Value, group: str, key: str) -> bool {
+    for row in rows(field(body, group)) {
+        if group == "profiles" {
+            if field(row, "runtimes") is .Object { keys, values } {
+                for i in 0..keys.len() { if report_contains(values[i], key) { return true } }
+            }
+        } else if report_contains(row, key) { return true }
+    }
+    false
+}
+
+priv fn refused_report(body: std.json.Value, detail: str) -> str {
+    let extra = detail.contains("extra") || detail.contains("Extra") || detail.contains("EXTRA")
+    let reason = detail.replace("[", ".").replace("]", "").replace(";", " ").replace(":", " ")
+    if extra {
+        for part in reason.split(" ") {
+            let path = if part.starts_with("body.") { part[5..].clone() } else { part.clone() }
+            if !path.starts_with("profiles.") { continue }
+            let names = path.split(".")
+            if names.len() < 4 { continue }
+            let index: u64 = if names[1] == "runtimes" { 1 } else { 2 }
+            if names.len() <= index + 2 || names[index] != "runtimes" { continue }
+            let name = names[index+2]
+            if (name == "account" || name == "five_hour") && reports_key(body, "profiles", name) {
+                return "profiles.$name"
+            }
+        }
+        if detail.contains("weekly") && !detail.contains("readiness.") && reports_key(body, "profiles", "weekly") { return "profiles.weekly" }
+        for name in ["record_updated", "backed_up", "backup_error"] {
+            if detail.contains(name) && reports_key(body, "worktrees", name) { return "worktrees.$name" }
+        }
+    }
+    let first = ""
+    for key in report_fields() {
+        if !report_contains(body, key) { continue }
+        if first.is_empty() { first = key.clone() }
+        for part in reason.split(" ") {
+            if part == key || part == "body.$key" || part.starts_with("$key.") || part.starts_with("body.$key.") {
+                return key.clone()
+            }
+        }
+    }
+    if extra && !detail.contains("body.") && !detail.contains("readiness.") { return first }
+    ""
+}
+
+priv fn report_row(n: Negotiation, row: std.json.Value, group: str, at: u64) -> std.json.Value {
+    if row is .Object { keys, values } {
+        let out = std.json.object()
+        for i in 0..keys.len() {
+            if offers(n, "$group.${keys[i]}", at) { out.push(keys[i], values[i]) }
+        }
+        return out.finish()
+    }
+    row.clone()
+}
+
+priv fn report_list(n: Negotiation, list: std.json.Value, group: str, at: u64) -> std.json.Value {
+    if !list.is_array() { return list.clone() }
+    let result: Vec<std.json.Value> = []
+    for row in rows(list) {
+        if group == "profiles" {
+            let runtimes = field(row, "runtimes")
+            if runtimes is .Object { keys, values } {
+                let clean = std.json.object()
+                for i in 0..keys.len() { clean.push(keys[i], report_row(n, values[i], group, at)) }
+                result.push(window_field(row, "runtimes", clean.finish()))
+            } else { result.push(row.clone()) }
+        } else { result.push(report_row(n, row, group, at)) }
+    }
+    json(std.json.encode(result))
+}
+
+priv fn filter_reports(n: Negotiation, original: str, at: u64) -> str {
+    if n.held.is_empty() { return original.clone() }
+    let body = json(original)
+    let allowed = report_fields()
+    if body is .Object { keys, values } {
+        let out = std.json.object()
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if allowed.contains(key) && !offers(n, key, at) { continue }
+            if key == "profiles" || key == "worktrees" { out.push(key, report_list(n, values[i], key, at)) }
+            else { out.push(key, values[i]) }
+        }
+        return out.finish().encode()
+    }
+    original.clone()
+}
+
+test "hold only refused profile and worktree fields across all rows until expiry" {
+    let body = json(r#"{"worktrees":[{"link_id":"a","backed_up":"sha","backup_error":null,"record_updated":"ts"},{"link_id":"b","backed_up":"b"}],"repositories":[],"profiles":[{"name":"home","runtimes":{"codex":{"signed_in":true,"weekly":{},"account":{},"five_hour":{}},"claude":{"weekly":{}}}}],"readiness":{"worktrees":true}}"#)
+    assert refused_report(body, "body.repositories: Extra inputs") == "repositories"
+    assert refused_report(body, "extra fields not permitted") == "worktrees"
+    assert refused_report(body, "body.readiness.worktrees: Extra inputs").is_empty()
+    assert refused_report(body, "body.profiles[0].runtimes.codex.account: extra") == "profiles.account"
+    assert refused_report(body, "profiles.runtimes.codex.five_hour: extra") == "profiles.five_hour"
+    assert refused_report(body, "body.profiles.0.runtimes.codex.weekly: Extra inputs") == "profiles.weekly"
+    for key in ["backed_up", "backup_error", "record_updated"] {
+        assert refused_report(body, "body.worktrees.0.$key: extra") == "worktrees.$key"
+    }
+    let n = Negotiation {}
+    for key in ["repositories", "profiles.weekly", "worktrees.backed_up"] { n.held.insert(key.clone(), 600000001) }
+    let reduced = json(filter_reports(n, body.encode(), 600000000))
+    assert !report_contains(reduced, "repositories") && flag(field(reduced, "readiness"), "worktrees")
+    assert !reports_key(reduced, "profiles", "weekly") && reports_key(reduced, "profiles", "account")
+    assert reports_key(reduced, "profiles", "five_hour") && reports_key(reduced, "profiles", "signed_in")
+    assert !reports_key(reduced, "worktrees", "backed_up") && reports_key(reduced, "worktrees", "record_updated")
+    assert reports_key(reduced, "worktrees", "backup_error")
+    let restored = json(filter_reports(n, body.encode(), 600000001))
+    assert report_contains(restored, "repositories") && reports_key(restored, "profiles", "weekly")
+    assert reports_key(restored, "worktrees", "backed_up")
+}

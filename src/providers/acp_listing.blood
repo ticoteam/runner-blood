@@ -1,0 +1,85 @@
+namespace runner.providers
+
+priv struct AcpListed {
+    slug: str
+    label: str = ""
+    levels: Vec<str> = []
+}
+
+priv fn model_slug(slug: str) -> bool {
+    if slug.is_empty() || slug.len() > 80 { return false }
+    let first = true
+    for c in slug.chars() {
+        let letter = c >= 'a' && c <= 'z'
+        if first && !letter { return false }
+        if !letter && !(c >= '0' && c <= '9') && c != '-' && c != '.' { return false }
+        first = false
+    }
+    true
+}
+
+// Consume only the model listing supplied by the synthetic probe. Preserve
+// the first label and model order, sorting effort levels by provider order.
+pub fn acp_listing(text: str) -> std.json.Value {
+    let entries: Vec<AcpListed> = []
+    let levels: Vec<str> = ["minimal", "low", "medium", "high", "xhigh", "max"]
+    for raw in text.lines() {
+        let line = raw.trim()
+        let cut = std.num.min<u64>(line.find(" ") ?? line.len(), line.find("\t") ?? line.len())
+        let slug = line[..cut].clone()
+        if !model_slug(slug) { continue }
+        let label = line[cut..].trim()
+        let effort = ""
+        for level in levels {
+            if !slug.ends_with("-$level") { continue }
+            slug = slug[..slug.len()-level.len()-1].clone()
+            effort = level.clone()
+            let suffix = " ($level)"
+            if lower(label).ends_with(suffix) { label = label[..label.len()-suffix.len()].trim() }
+            break
+        }
+        let count: u64 = 0
+        for c in label.chars() {
+            let _ = c
+            count += 1
+            if count > 80 { break }
+        }
+        if count > 80 { label = "" }
+        let index = entries.len()
+        for i in 0..entries.len() {
+            if entries[i].slug == slug { index = i; break }
+        }
+        if index == entries.len() {
+            if index >= 100 { return std.json.Value.parse("[]") ?? .Null }
+            entries.push(AcpListed { slug })
+        }
+        if entries[index].label.is_empty() { entries[index].label = label }
+        if !effort.is_empty() && !entries[index].levels.contains(effort) {
+            entries[index].levels.push(effort)
+        }
+    }
+    let rows: Vec<str> = []
+    for entry in entries {
+        let sorted: Vec<str> = []
+        for level in levels { if entry.levels.contains(level) { sorted.push(level.clone()) } }
+        let default_level = if sorted.contains("high") { "high" } else { "" }
+        let name = optional(entry.label)
+        rows.push("{\"slug\":${q(entry.slug)},\"efforts\":${std.json.encode(sorted)},\"default_effort\":${optional(default_level)},\"display_name\":$name}")
+    }
+    let body = std.text.join(rows, ",")
+    std.json.Value.parse("[$body]") ?? .Null
+}
+
+test "Antigravity model listings group ordered levels and reject partial oversized inventories" {
+    let raw = "Fetching models...\nalpha-high\tAlpha (High)\nalpha-low\tAlpha (Low)\nalpha-xhigh\tAlpha (XHigh)\nalpha-low\nbeta-bundle\tBeta Bundle\ngamma-2.0-medium\tGamma (Medium)\nError: skip\n"
+    let models = acp_listing(raw)
+    let expected = r#"[{"slug":"alpha","efforts":["low","high","xhigh"],"default_effort":"high","display_name":"Alpha"},{"slug":"beta-bundle","efforts":[],"default_effort":null,"display_name":"Beta Bundle"},{"slug":"gamma-2.0","efforts":["medium"],"default_effort":null,"display_name":"Gamma"}]"#
+    assert models.encode() == expected
+    assert acp_listing("delta-low").encode() == r#"[{"slug":"delta","efforts":["low"],"default_effort":null,"display_name":null}]"#
+    assert acp_listing("Please sign in\n").len() == 0
+    let body = ""
+    for i in 0..100 { body.push("synthetic-$i-high\n") }
+    assert acp_listing(body).len() == 100
+    body.push("another-high\n")
+    assert acp_listing(body).len() == 0
+}

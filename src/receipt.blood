@@ -1,0 +1,249 @@
+namespace runner
+
+// Development followers discover accepted fields only from the local hub.
+// Only a successful reply replaces the accepted fields. A missing route
+// withdraws the desired release, which this follower does not track, and
+// says nothing about the fields an earlier reply offered.
+priv struct Reporting {
+    enabled: bool = false
+    features: std.json.Value = .Null
+    sample: std.json.Value = .Null
+    active: u64 = 0
+    next: u64 = 0
+}
+
+// A fixture can shorten the poll. The default stays one minute.
+priv fn follow_us(synthetic: std.json.Value) -> u64 {
+    std.num.clamp<u64>(number(synthetic, "follow_ms", 60000), 25, 60000) * 1000
+}
+
+priv fn accept_features(mut r: Reporting, reply: Reply) {
+    if success(reply) { r.features = field(reply.body, "features") }
+}
+
+priv fn discover(mut r: Reporting, mut pending: Flight, port: u64, config: std.json.Value, at: u64,
+                 mut scratch: std.bytes.Bytes) needs { Local } {
+    let synthetic = field(config, "synthetic")
+    if !flag(synthetic, "follow") || (pending.handle.is_none() && at < r.next) { return }
+    let kind = if Local.darwin() == 1 { "mac" } else { "linux" }
+    let route = "runners/desired?kind=$kind"
+    // The initial answer gates admission. Later reads may be slow while
+    // active turns need to interrupt, publish output or commit a result.
+    if r.next == 0 {
+        accept_features(mut r, get(port, route))
+    } else {
+        let .Some(reply) = browser_http(mut pending, port, route, "", "", at / 1000, mut scratch) else { return }
+        accept_features(mut r, reply)
+    }
+    r.next = at + follow_us(synthetic)
+    // Synthetic observations only. The runner never scans the host's processes.
+    r.sample = field(synthetic, "load_sample")
+}
+
+test "only a successful discovery replaces the accepted fields" {
+    let r = Reporting {}
+    for status in [404u64, 405, 503, 0] {
+        accept_features(mut r, Reply { status })
+        assert !flag(r.features, "limit_resets_at")
+    }
+    accept_features(mut r, Reply { status: 200, body: json(r#"{"features":{"limit_resets_at":true}}"#) })
+    for status in [404u64, 405, 503, 0] {
+        accept_features(mut r, Reply { status, body: json("{}") })
+        assert flag(r.features, "limit_resets_at")
+    }
+    accept_features(mut r, Reply { status: 200, body: json(r#"{"version":"0.5.4"}"#) })
+    assert !flag(r.features, "limit_resets_at")
+}
+
+test "the discovery interval defaults to one minute" {
+    assert follow_us(.Null) == 60000000 && follow_us(json(r#"{"follow":true}"#)) == 60000000
+    assert follow_us(json(r#"{"follow_ms":100}"#)) == 100000
+    assert follow_us(json(r#"{"follow_ms":0}"#)) == 25000
+    assert follow_us(json(r#"{"follow_ms":900000}"#)) == 60000000
+}
+
+priv fn reading_percent(sample: std.json.Value, key: str, maximum: f64) -> std.json.Value {
+    let value = field(sample, key)
+    let p = value.as_f64() ?? -1.0
+    if p >= 0.0 && p <= maximum { return value }
+    .Null
+}
+
+priv fn snapshot(r: Reporting) -> str needs { std.sys.Clock } {
+    if !r.enabled || !flag(r.features, "load_snapshot") || !r.sample.is_object() { return "" }
+    let sample = perf_load_at(r, std.time.wall_ns().to_f64() / 1000000000.0)
+    ",\"load_snapshot\":${sample.encode()}"
+}
+
+priv fn perf_load_at(r: Reporting, at: f64) -> std.json.Value {
+    let raw = field(r.sample, "perf")
+    let reading = if raw.is_object() { perf_snapshot(raw) } else { r.sample.clone() }
+    let sample = std.json.object()
+    sample.push("at", std.json.Value.from_f64(at))
+    sample.push("running_turns", std.json.Value.from_u64(std.num.min<u64>(r.active, 10000)))
+    sample.push("cpu_pct", reading_percent(reading, "cpu_pct", 1000000.0))
+    sample.push("mem_pct", reading_percent(reading, "mem_pct", 100.0))
+    sample.finish()
+}
+
+priv fn reported_failure(event: std.json.Value) -> std.json.Value {
+    let kind = string(event, "class")
+    match kind {
+        "usage_limit" | "provider_error" | "transport_error" | "permission_error" | "validation_error" | "turn_memory_limit" => {},
+        _ => { return .Null },
+    }
+    let failure = std.json.object()
+    failure.push("kind", .Str(kind))
+    let code = string(event, "code")
+    if !code.is_empty() && code.len() <= 80 && identifier(code) { failure.push("code", .Str(code)) }
+    if field(event, "retryable") is .Bool(value) { failure.push("retryable", .Bool(value)) }
+    if flag(event, "capacity") { failure.push("capacity", .Bool(true)) }
+    failure.finish()
+}
+
+// A held login with no fallback ends on its hold before the turn starts.
+// Match the cases where held_result marks the failed turn as limited.
+priv fn ended_on_limit(t: Turn) -> bool {
+    if t.outcome != "failed" { return false }
+    if held_primary(t.attempt) && !t.admitted { return t.text.contains("login held") }
+    t.fallback_reason == "limit"
+}
+
+// The provider can refuse a turn without saying when the login works again.
+// An earlier turn or an account read may already know. This turn's readings
+// replace the remembered ones per window, and the latest spent window decides.
+// Only the login of the last harness that ran counts.
+priv fn remembered_reset(t: Turn, windows: Windows, now: u64) -> str {
+    let known = Windows {}
+    for reading in windows.entries { store_reading(mut known, reading) }
+    for reading in t.windows.entries { store_reading(mut known, reading) }
+    window_reset(known, usage_runtime(t.provider.harness), source_profile(t.attempt), now)
+}
+
+// The provider's clock stops at the event that ended the turn.
+priv fn failed_at(t: Turn, now: u64) -> u64 {
+    if t.provider.wall_seconds == 0 { return now }
+    t.provider.wall_seconds + (t.provider.now_ms - std.num.min(t.provider.observed_ms, t.provider.now_ms)) / 1000
+}
+
+// Only Codex's sentence is read here. Other providers' text has its own rules.
+priv fn reset_sentence(t: Turn) -> str {
+    if usage_runtime(t.provider.harness) != "codex" { return "" }
+    string(t.failure, "error")
+}
+
+priv fn receipt_details(t: Turn, windows: Windows) -> str needs { Local, std.sys.Clock } {
+    let fields = snapshot(t.reporting)
+    fields.push(session_report(t))
+    let features = t.reporting.features.clone()
+    // A long turn may span a hub upgrade or rollback. Use the capabilities
+    // known at completion, while preserving what actually went to the child.
+    if t.host.is_some() && flag(features, "run_notes") { fields.push(t.notes_report.clone()) }
+    let usage = priced(t.spending, features)
+    if usage.is_object() { fields.push(",\"usage\":${usage.encode()}") }
+    let name = source_profile(t.attempt)
+    if t.admitted && !name.is_empty() && identifier(name) && name.len() <= 80 {
+        fields.push(",\"profile_used\":${std.json.encode(name)}")
+    }
+    if flag(features, "run_timings") {
+        let timing = t.timing.clone()
+        if !flag(features, "run_timings_turn") {
+            timing.warm = .None
+            timing.calls = 0
+        }
+        let claimed = json("{\"claimed_at\":${t.claimed_wall}}")
+        let report = timing.finish(claimed)
+        fields.push(",\"timings\":${report.encode()}")
+    }
+    if t.outcome != "failed" { return fields }
+    let failure = reported_failure(t.failure)
+    if flag(features, "run_failure") && failure.is_object() {
+        fields.push(",\"failure\":${failure.encode()}")
+    }
+    if ended_on_limit(t) {
+        if !flag(features, "limit_resets_at") { return fields }
+        let reset = string(t.failure, "resets_at")
+        if reset.is_empty() {
+            let now = (std.time.wall_ns() / 1000000000).to_u64()
+            reset = remembered_reset(t, windows, now)
+            if reset.is_empty() { reset = codex_text_reset(reset_sentence(t), failed_at(t, now), now) }
+        }
+        if !reset.is_empty() && (try std.time.parse_rfc3339(reset)) is .Ok(_) {
+            fields.push(",\"limit_resets_at\":${std.json.encode(reset)}")
+        }
+    } else if flag(t.failure, "retryable") { fields.push(",\"retryable\":true") }
+    fields
+}
+
+test "structured turn failures carry typed fields without provider diagnostics" {
+    let event = json(r#"{"class":"provider_error","error":"hidden","capacity":true,"code":"api_error_503","retryable":false}"#)
+    let report = reported_failure(event)
+    assert string(report, "kind") == "provider_error" && flag(report, "capacity")
+    assert string(report, "code") == "api_error_503" && field(report, "retryable") is .Bool(false)
+    assert !report.encode().contains("hidden")
+    assert reported_failure(json(r#"{"class":"future_error"}"#)).is_null()
+    assert field(reported_failure(json(r#"{"class":"usage_limit","code":"not a code"}"#)), "code").is_null()
+}
+
+test "a limited turn takes the latest spent reset of the login it last ran on" {
+    let week = json(r#"{"window_minutes":10080,"used_percent":100,"resets_at":"1970-01-03T00:00:00+00:00"}"#)
+    let refused = json(r#"{"window_minutes":300,"used_percent":null,"status":"rejected","resets_at":"1970-01-02T00:00:00+00:00"}"#)
+    let renewed = json(r#"{"window_minutes":10080,"used_percent":40,"resets_at":"1970-01-05T00:00:00+00:00"}"#)
+    for host in ["claude-code", "antigravity", "codex"] {
+        let runtime = usage_runtime(host)
+        let plan = json("{\"config\":{\"harness\":\"$host\",\"billing\":\"subscription\"}}")
+        let t = Turn { id: "a1", bot: "fixture", conversation: "bot", lease: runner.lifecycle.lease(0, 60000),
+            provider: runner.providers.Session { harness: host.clone() }, attempt: plan.clone() }
+        let windows = Windows {}
+        assert remembered_reset(t, windows, 100).is_empty()
+        observe_window(mut windows, plan, runtime, "a0", week, 100)
+        assert remembered_reset(t, windows, 100).starts_with("1970-01-03")
+        assert remembered_reset(t, windows, 172800).is_empty()
+        // Both windows are spent, so the turn's own earlier reset is not enough.
+        observe_window(mut t.windows, plan, runtime, "a1", refused, 100)
+        assert remembered_reset(t, Windows {}, 100).starts_with("1970-01-02")
+        assert remembered_reset(t, windows, 100).starts_with("1970-01-03")
+        // A fresh reading of the same window replaces the remembered one.
+        observe_window(mut t.windows, plan, runtime, "a1", renewed, 100)
+        assert remembered_reset(t, windows, 100).starts_with("1970-01-02")
+        t.windows = Windows {}
+        t.attempt = json("{\"profile\":\"work\",\"config\":{\"harness\":\"$host\",\"billing\":\"subscription\"}}")
+        assert remembered_reset(t, windows, 100).is_empty()
+        t.attempt = plan.clone()
+        t.provider.harness = "pi"
+        assert remembered_reset(t, windows, 100).is_empty()
+    }
+}
+
+test "only Codex's failure text is read, on the clock of the failure" {
+    let t = Turn { id: "a1", bot: "fixture", conversation: "bot", lease: runner.lifecycle.lease(0, 60000),
+        provider: runner.providers.Session { harness: "codex" } }
+    assert reset_sentence(t).is_empty() && failed_at(t, 900) == 900
+    t.failure = json(r#"{"error":"Try again at 3:37 PM."}"#)
+    assert reset_sentence(t) == "Try again at 3:37 PM."
+    for host in ["claude-code", "antigravity", "pi"] {
+        t.provider.harness = host.clone()
+        assert reset_sentence(t).is_empty()
+    }
+    t.provider.wall_seconds = 500
+    t.provider.observed_ms = 10000
+    t.provider.now_ms = 73999
+    assert failed_at(t, 900) == 563
+    t.provider.now_ms = 9000
+    assert failed_at(t, 900) == 500
+}
+
+test "a held login ends on its limit only where the result says so" {
+    let t = Turn { id: "a1", bot: "fixture", conversation: "bot", lease: runner.lifecycle.lease(0, 60000),
+        provider: runner.providers.Session { harness: "codex" }, outcome: "failed",
+        attempt: json(r#"{"config":{"harness":"codex","primary_held":"2099-01-01T00:00:00Z"}}"#) }
+    assert !ended_on_limit(t) && !held_result(t).contains("\"limited\":true")
+    t.text = "codex login held (usage limit), and no fallback is ready on this computer"
+    assert ended_on_limit(t) && held_result(t).contains("\"limited\":true")
+    t.admitted = true
+    assert !ended_on_limit(t) && !held_result(t).contains("\"limited\":true")
+    t.fallback_reason = "limit"
+    assert ended_on_limit(t) && held_result(t).contains("\"limited\":true")
+    t.outcome = "interrupted"
+    assert !ended_on_limit(t) && !held_result(t).contains("\"limited\":true")
+}

@@ -1,0 +1,159 @@
+// The model gateway of a real turn. A bot's gateway key stays in this process:
+// the turn gets a loopback address and a token of its own, both served by one
+// child running `tico-runner live relay`. The lease ends with the turn, so a
+// process the turn leaves behind holds nothing that still opens the gateway.
+namespace runner
+
+priv const RELAY_DAY: u64 = 86400000
+priv const RELAY_WAIT: u64 = 10000
+priv const GATEWAY_KEY: str = "TICOAI_GATEWAY_KEY"
+priv const GATEWAY_URL: str = "TICOAI_GATEWAY_URL"
+
+// What one turn holds in place of the key.
+priv struct RelayLoan {
+    // Nothing yet, "asked", "open" or "refused".
+    stage: str = ""
+    token: str = ""
+    base: str = ""
+    until: u64 = 0
+}
+
+priv struct RelayDesk {
+    // The relay program, once a turn needed it. Never more than one.
+    seats: Vec<BridgeSeat> = []
+    // Attempts whose lease may still be open.
+    holders: Vec<str> = []
+    // The address each new lease was given, or nothing for a refusal.
+    answers: Map<str, str> = []
+}
+
+priv fn relay_drop(mut desk: RelayDesk) needs { Local } {
+    for seat in desk.seats { let _ = Local.reap(seat.child) }
+    desk.seats.clear()
+    desk.holders.clear()
+}
+
+priv fn relay_request(t: Turn, key: str) -> str {
+    let ask = std.json.object()
+    ask.push("id", .Str(t.id.clone()))
+    ask.push("op", .Str("gateway"))
+    ask.push("attempt", .Str(t.id.clone()))
+    ask.push("ttl_ms", std.json.Value.from_u64(RELAY_DAY))
+    ask.push("key", .Str(key.clone()))
+    ask.push("bot", .Str(t.bot.clone()))
+    ask.push("upstream", .Str(real_gateway(t.real)))
+    ask.push("token", .Str(t.loan.token.clone()))
+    // The key goes to https or to this computer, and nowhere else.
+    ask.push("local", .Bool(true))
+    ask.finish().encode()
+}
+
+priv fn relay_ask(mut desk: RelayDesk, t: Turn, key: str, now: u64) -> bool needs { Local } {
+    if desk.seats.is_empty() {
+        let program = own_program()
+        if program.is_empty() { return false }
+        let opened = spawn_at(program, "live\nrelay", "/", environment_text(real_inherited()), "")
+        let .Some(child) = opened else { return false }
+        desk.seats.push(BridgeSeat { profile: "relay", child, used: now })
+    }
+    desk.seats[0].used = now
+    if Local.frame(desk.seats[0].child, relay_request(t, key)) < 0 {
+        relay_drop(mut desk)
+        return false
+    }
+    desk.holders.push(t.id.clone())
+    true
+}
+
+// True once the turn holds its own token, needs none, or cannot have one.
+priv fn relay_lent(mut desk: RelayDesk, mut t: Turn, now: u64) -> bool needs { Local } {
+    let key = (t.real.vars.lookup(GATEWAY_KEY) ?? "").trim().clone()
+    if key.is_empty() || !t.real.problem.is_empty() || key == t.loan.token { return true }
+    if t.loan.stage.is_empty() {
+        t.loan = RelayLoan { stage: "refused", token: random_name(), until: now + RELAY_WAIT }
+        if relay_ask(mut desk, t, key, now) { t.loan.stage = "asked" }
+    }
+    if t.loan.stage == "asked" {
+        if desk.answers.contains(t.id) {
+            t.loan.base = desk.answers.lookup(t.id) ?? ""
+            let _ = desk.answers.remove(t.id)
+            t.loan.stage = if t.loan.base.is_empty() { "refused" } else { "open" }
+        } else if now >= t.loan.until || desk.seats.is_empty() { t.loan.stage = "refused" }
+        else { return false }
+    }
+    relay_apply(mut t)
+    if t.loan.stage == "refused" && t.provider.model.starts_with("tico-") {
+        real_fail(mut t.real, "The model gateway's relay could not be opened", false)
+    }
+    true
+}
+
+// A fallback gets its variables afresh, so this runs before every launch. The
+// key itself never reaches a child, whatever became of the lease.
+priv fn relay_apply(mut t: Turn) {
+    if t.loan.stage.is_empty() || !t.real.vars.contains(GATEWAY_KEY) { return }
+    if t.loan.stage != "open" {
+        let _ = t.real.vars.remove(GATEWAY_KEY)
+        return
+    }
+    t.real.vars.insert(GATEWAY_KEY.clone(), t.loan.token.clone())
+    t.real.vars.insert(GATEWAY_URL.clone(), t.loan.base.clone())
+    if !t.real.masks.contains(t.loan.token) { t.real.masks.push(t.loan.token.clone()) }
+    for name in ["NO_PROXY", "no_proxy"] {
+        let direct = t.real.vars.lookup(name) ?? ""
+        if direct == "*" || direct.contains("127.0.0.1") { continue }
+        t.real.vars.insert(name.clone(), if direct.is_empty() { "127.0.0.1" } else { "$direct,127.0.0.1" })
+    }
+}
+
+priv fn relay_tick(mut desk: RelayDesk, active: Vec<Turn>, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
+    if desk.seats.is_empty() { return }
+    for _ in 0..16 {
+        let said = bridge_hear(mut desk.seats[0], mut scratch)
+        // Its leases went with it. The next turn that needs one starts another.
+        if said.ended { relay_drop(mut desk); return }
+        if said.line.is_empty() { break }
+        let reply = json(said.line)
+        let id = string(reply, "id")
+        // An answer to a turn that is already over opens nothing.
+        if !desk.holders.contains(id) { continue }
+        desk.answers.insert(id, if flag(reply, "ok") { string(reply, "base") } else { "" })
+    }
+    let i: u64 = 0
+    while i < desk.holders.len() {
+        let held = false
+        for t in active { if t.id == desk.holders[i] && !t.lease.lost && !t.done { held = true } }
+        if held { i += 1; continue }
+        let ended = desk.holders[i].clone()
+        let _ = desk.holders.try_remove(i)
+        let _ = desk.answers.remove(ended)
+        let ask = std.json.object()
+        ask.push("op", .Str("revoke"))
+        ask.push("attempt", .Str(ended))
+        if Local.frame(desk.seats[0].child, ask.finish().encode()) < 0 { relay_drop(mut desk); return }
+        desk.seats[0].used = now
+    }
+    if desk.holders.is_empty() && now >= desk.seats[0].used + BRIDGE_IDLE { relay_drop(mut desk) }
+}
+
+test "a turn with an open lease holds its own token and never the key" {
+    let turn = real_sample("pi")
+    turn.real.vars.insert(GATEWAY_KEY.clone(), "the-real-key")
+    turn.real.vars.insert("NO_PROXY", "internal.test")
+    turn.loan = RelayLoan { stage: "open", token: "lent-token", base: "http://127.0.0.1:9/gateway" }
+    relay_apply(mut turn)
+    let settings = launch_settings(turn)
+    assert !settings.contains("the-real-key") && settings.contains("TICOAI_GATEWAY_KEY=lent-token")
+    assert settings.contains("NO_PROXY=internal.test,127.0.0.1") && real_gateway(turn.real) == "http://127.0.0.1:9/gateway"
+    assert turn.real.masks.contains("lent-token")
+}
+
+test "a refused lease leaves the turn without any key" {
+    let turn = real_sample("pi")
+    turn.real.vars.insert(GATEWAY_KEY.clone(), "the-real-key")
+    turn.loan = RelayLoan { stage: "refused", token: "lent-token" }
+    relay_apply(mut turn)
+    assert !launch_settings(turn).contains("GATEWAY_KEY")
+    let ask = json(relay_request(turn, "the-real-key"))
+    assert string(ask, "op") == "gateway" && string(ask, "attempt") == turn.id && string(ask, "key") == "the-real-key"
+}

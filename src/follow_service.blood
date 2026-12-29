@@ -1,0 +1,181 @@
+// Service definitions adapted from Tico's launchd and systemd files at
+// c4cf6bd113, Apache-2.0. A definition is written and never loaded here.
+namespace runner
+
+priv struct ServicePlan {
+    label: str = ""
+    program: str = ""
+    config: str = ""
+    root: str = ""
+    log: str = ""
+    environment: str = ""
+    variables: Vec<str> = []
+}
+
+priv fn service_name(environment: str, mac: bool) -> str {
+    let part = if environment.is_empty() { "" } else { "$environment-" }
+    if mac { "team.tico.tico-${part}bot" } else { "tico-${part}bot.service" }
+}
+
+// One line of a definition. A control character could start another setting.
+priv fn plain_line(text: str) -> bool {
+    let bytes: [u8] = text
+    for c in bytes { if c < 32 || c == 127 { return false } }
+    !text.is_empty()
+}
+
+// systemd expands % everywhere, and $ and quotes in a quoted word.
+priv fn unit_quote(text: str) -> str {
+    let body = text.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%").replace("$$", "$$$$")
+    "\"$body\""
+}
+
+priv fn systemd_unit(plan: ServicePlan) -> str {
+    let title = if plan.environment.is_empty() { "Tico runner" } else { "Tico runner (${plan.environment})" }
+    let root = plan.root.replace("%", "%%")
+    let log = plan.log.replace("%", "%%")
+    let program = unit_quote(plan.program)
+    let config = unit_quote(plan.config)
+    let lines: Vec<str> = [
+        "[Unit]", "Description=$title", "StartLimitIntervalSec=0", "",
+        "[Service]", "Type=simple", "WorkingDirectory=$root",
+        "ExecStart=$program \"--config\" $config \"run\"", "Restart=always", "RestartSec=10",
+    ]
+    for item in plan.variables {
+        // Environment= has no $$ expansion, so a dollar sign stays single.
+        let value = unit_quote(item).replace("$$$$", "$$")
+        lines.push("Environment=$value")
+    }
+    lines.push("StandardOutput=append:$log")
+    lines.push("StandardError=append:$log")
+    lines.push("")
+    lines.push("[Install]")
+    lines.push("WantedBy=default.target")
+    lines.push("")
+    std.text.join(lines, "\n")
+}
+
+priv fn xml_text(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+priv fn launchd_plist(plan: ServicePlan) -> str {
+    let lines: Vec<str> = [
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">"#,
+        r#"<plist version="1.0">"#, "<dict>",
+        "    <key>Label</key>", "    <string>${xml_text(plan.label)}</string>",
+        "    <key>ProgramArguments</key>", "    <array>",
+    ]
+    for word in [plan.program.clone(), "--config", plan.config.clone(), "run"] {
+        lines.push("        <string>${xml_text(word)}</string>")
+    }
+    lines.push("    </array>")
+    lines.push("    <key>WorkingDirectory</key>")
+    lines.push("    <string>${xml_text(plan.root)}</string>")
+    lines.push("    <key>EnvironmentVariables</key>")
+    lines.push("    <dict>")
+    for item in plan.variables {
+        let split = item.find("=") ?? item.len()
+        if split == item.len() { continue }
+        let name = item[0..split].clone()
+        let value = item[split+1..item.len()].clone()
+        lines.push("        <key>${xml_text(name)}</key>")
+        lines.push("        <string>${xml_text(value)}</string>")
+    }
+    lines.push("    </dict>")
+    lines.push("    <key>RunAtLoad</key>")
+    lines.push("    <true/>")
+    lines.push("    <key>KeepAlive</key>")
+    lines.push("    <true/>")
+    lines.push("    <key>ThrottleInterval</key>")
+    lines.push("    <integer>10</integer>")
+    for key in ["StandardOutPath", "StandardErrorPath"] {
+        lines.push("    <key>$key</key>")
+        lines.push("    <string>${xml_text(plan.log)}</string>")
+    }
+    lines.push("</dict>")
+    lines.push("</plist>")
+    lines.push("")
+    std.text.join(lines, "\n")
+}
+
+test "service definitions quote every value for their own format" {
+    let plan = ServicePlan { label: service_name("test", true), program: "/opt/a b/100%$$x", config: "/c/\"q\".json",
+        root: "/c/50%", log: "/c/logs/tico-bot.log", environment: "test", variables: ["HOME=/h$$&<x>", "TICO_SUPERVISED=1"] }
+    let unit = systemd_unit(plan)
+    assert unit.contains("ExecStart=\"/opt/a b/100%%$$$$x\" \"--config\" \"/c/\\\"q\\\".json\" \"run\"\nRestart=always\nRestartSec=10\n")
+    assert unit.contains("Description=Tico runner (test)\nStartLimitIntervalSec=0\n") && unit.contains("WorkingDirectory=/c/50%%\n")
+    assert unit.contains("Environment=\"HOME=/h$$&<x>\"\n") && unit.ends_with("[Install]\nWantedBy=default.target\n")
+    let plist = launchd_plist(plan)
+    assert plist.contains("<string>team.tico.tico-test-bot</string>") && plist.contains("<string>/h$$&amp;&lt;x&gt;</string>")
+    assert plist.contains("<string>/opt/a b/100%$$x</string>") && plist.ends_with("</dict>\n</plist>\n")
+    assert service_name("", true) == "team.tico.tico-bot" && service_name("", false) == "tico-bot.service"
+    assert !plain_line("a\nExecStart=x") && !plain_line("") && plain_line("/a b")
+}
+
+priv fn service_variables(unit: str, mac: bool) -> Vec<str> needs { Local } {
+    let items: Vec<str> = ["TICO_SUPERVISED=1"]
+    if !mac { items.push("TICO_SYSTEMD_UNIT=$unit") }
+    let path = empty_or(host_env("PATH"), "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+    items.push("PATH=$path")
+    for name in ["HOME", "USER", "LOGNAME"] {
+        let value = host_env(name)
+        if !value.is_empty() { items.push("$name=$value") }
+    }
+    let bundle = absolute(host_env("TICO_CA_BUNDLE"))
+    if !bundle.is_empty() { items.push("TICO_CA_BUNDLE=$bundle") }
+    items
+}
+
+priv fn service_folder(mac: bool) -> str needs { Local } {
+    let home = host_env("HOME")
+    if mac { return if home.is_empty() { "" } else { std.path.join(home, "Library/LaunchAgents") } }
+    let named = host_env("TICO_SYSTEMD_USER_DIR")
+    if !named.is_empty() { return absolute(named) }
+    let base = host_env("XDG_CONFIG_HOME")
+    if !base.is_empty() { return std.path.join(absolute(base), "systemd/user") }
+    if home.is_empty() { "" } else { std.path.join(home, ".config/systemd/user") }
+}
+
+// "print" shows the definition. "install" writes it private and names the
+// command that loads it, which stays the operator's own step.
+priv fn service_command(r: Registration, args: Vec<str>) -> u8 needs { Local, std.sys.Fs, std.sys.Stdio } {
+    let action = arg(args, 1)
+    if action != "print" && action != "install" { return usage_error("expected service print or service install") }
+    let options = read_options(args, 2, ["--kind", "--environment", "--program"], [])
+    if !options.problem.is_empty() { return usage_error(options.problem) }
+    let kind = option_text(options, "--kind")
+    if kind.is_empty() { kind = if Local.darwin() == 1 { "launchd" } else { "systemd" } }
+    if kind != "launchd" && kind != "systemd" { return usage_error("--kind is launchd or systemd") }
+    let mac = kind == "launchd"
+    let environment = empty_or(option_text(options, "--environment"), string(r.data, "environment"))
+    if !environment.is_empty() && !host_label(environment) {
+        return usage_error("--environment takes lower-case letters, digits and hyphens")
+    }
+    let named = option_text(options, "--program")
+    let name = service_name(environment, mac)
+    let logs = std.path.join(r.folder, "logs")
+    let plan = ServicePlan { label: name.clone(), environment, root: r.folder.clone(), config: r.path.clone(),
+        program: canonical(if named.is_empty() { own_program() } else { named }), log: std.path.join(logs, "tico-bot.log"),
+        variables: service_variables(name, mac) }
+    for text in [plan.program.clone(), plan.config.clone(), plan.root.clone(), plan.log.clone()] {
+        if !plain_line(text) { return give_up("a service path is empty or holds a control character") }
+    }
+    for text in plan.variables { if !plain_line(text) { return give_up("a service variable holds a control character") } }
+    let body = if mac { launchd_plist(plan) } else { systemd_unit(plan) }
+    if action == "print" { return if output(body) { 0 } else { 1 } }
+    let folder = service_folder(mac)
+    if folder.is_empty() { return give_up("HOME is not set, so there is no place for the service") }
+    if !private_folder(folder) || !private_folder(logs) { return give_up("cannot create $folder or $logs") }
+    if !(std.sys.Fs.exists(plan.log) ?? false) && Local.write_new(plan.log, "") != 1 { return give_up("cannot create ${plan.log}") }
+    let file = std.path.join(folder, if mac { "$name.plist" } else { name.clone() })
+    if !replace_private(file, body) { return give_up("cannot write $file") }
+    let user = empty_or(host_env("USER"), "you")
+    let next = if mac { "launchctl bootstrap gui/$$(id -u) '$file'" }
+        else { "systemctl --user daemon-reload && systemctl --user enable --now $name" }
+    if !mac {
+        std.sys.Stdio.eprintln("Without linger these jobs stop when the last session logs out and do not start at boot. Run once: loginctl enable-linger $user")
+    }
+    if output("Wrote $file\nLoad it with: $next") { 0 } else { 1 }
+}

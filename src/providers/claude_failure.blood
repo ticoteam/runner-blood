@@ -1,0 +1,106 @@
+namespace runner.providers
+
+priv fn oversized_request(text: str) -> bool {
+    let message = lower(text.trim())
+    if any_word(message, ["request entity too large", "payload too large", "content too large"]) { return true }
+    for prefix in ["api error", "error", "http", "status"] {
+        if !message.starts_with(prefix) { continue }
+        message = message[prefix.len()..].trim()
+        if message.starts_with(":") { message = message[1..].trim() }
+        break
+    }
+    if !message.starts_with("413") { return false }
+    if message.len() == 3 { return true }
+    let tail = message[3..]
+    for c in tail.chars() {
+        return !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'z') && c != '_'
+    }
+    false
+}
+
+priv fn credit_limit(text: str) -> bool {
+    any_word(lower(text), ["insufficient credits", "credit balance is too low", "api_error_402",
+        "http 402", "status 402", "code 402", "api error: 402", "402 payment required"])
+}
+
+// A gateway duration is relative to the observation clock. A malformed,
+// zero or over-eight-day duration supplies no reset.
+priv fn cooldown(s: Session, text: str) -> str {
+    if s.wall_seconds == 0 || s.wall_seconds > 9_223_372_036 || s.now_ms < s.observed_ms { return "" }
+    let prefix = "(reset after "
+    let start = text.find(prefix) catch { std.NotFound {} => return "" }
+    let rest = text[start+prefix.len()..]
+    let end = rest.find(")") catch { std.NotFound {} => return "" }
+    let raw = rest[..end].clone()
+    let unit: u64 = 4
+    let digits = false
+    for c in raw.chars() {
+        if c >= '0' && c <= '9' { digits = true; continue }
+        if c == ' ' && !digits && unit < 4 { continue }
+        let order = if c == 'h' { 3u64 } else if c == 'm' { 2u64 } else if c == 's' { 1u64 } else { 0u64 }
+        if !digits || order == 0 || order >= unit { return "" }
+        unit = order
+        digits = false
+    }
+    if digits { return "" }
+    let seconds = acp_interval(raw.replace(" ", ""))
+    if seconds == 0 || seconds > 691200 { return "" }
+    let at = s.wall_seconds + (s.now_ms - s.observed_ms)/1000 + seconds
+    if at > 9_223_372_036 { return "" }
+    reset_time(at)
+}
+
+priv fn unsupported_claude(message: str) -> bool {
+    let prefix = "API Error: 400 Claude Code "
+    if !message.starts_with(prefix) { return false }
+    let rest = message[prefix.len()..].clone()
+    let parts = rest.split(" does not support this model; version ")
+    if parts.len() != 2 { return false }
+    let suffix = parts[1].split(" or newer is required.")
+    if suffix.len() < 2 { return false }
+    for label in [parts[0].clone(), suffix[0].clone()] {
+        let numbers = label.split(".")
+        if numbers.len() != 3 { return false }
+        for n in numbers {
+            if n.is_empty() { return false }
+            for c in n.chars() { if c < '0' || c > '9' { return false } }
+        }
+    }
+    true
+}
+
+priv fn claude_failure(mut s: Session, mut b: Batch, result: std.json.Value, reason: str) {
+    let status = count(result, "api_error_status")
+    let terminal = field(result, "terminal_reason")
+    let errors = value(result, "errors")
+    if !s.fork_from.is_empty() && !s.confirmed && flag(result, "is_error") &&
+        field(result, "subtype") == "error_during_execution" && value(result, "num_turns").as_i64() == .Some(0) &&
+        field(result, "result").is_empty() && errors.is_array() && errors.len() == 1 &&
+        item(errors, 0).as_str() == .Some("No conversation found with session ID: ${s.fork_from}") {
+        s.state.resume_failure = "fork_missing"
+    }
+    let body = fallback(field(result, "result").trim(), reason)
+    let detail = value(result, "errors").encode()
+    let extra = ",\"auth_retry\":false"
+    let gateway = status == 503 && terminal == "api_error" && body.contains("[429]") && body.contains("\"rate_limit_error\"")
+    if status == 413 || oversized_request(body) || oversized_request(reason) {
+        extra.push(",\"class\":\"validation_error\",\"code\":\"request_too_large\",\"retryable\":false")
+    } else if s.state.auth_failed && !any_word(lower(reason), ["refreshing", "refresh oauth token", "oauth_refresh_lock", "lock_busy", "lock_timeout"]) {
+        extra.push(",\"class\":\"permission_error\",\"code\":\"authentication_failed\",\"auth_rejected\":true,\"retryable\":false")
+    } else if status == 402 || credit_limit(body) || credit_limit(reason) {
+        s.state.rate_limited = true
+        extra.push(",\"class\":\"usage_limit\",\"retryable\":true")
+        if status != 0 { extra.push(",\"code\":\"api_error_$status\"") }
+    } else if status == 429 || gateway || (status == 0 && s.state.rate_limited && !cooldown(s, "$body $detail").is_empty()) {
+        s.state.rate_limited = true
+        extra.push(",\"class\":\"usage_limit\",\"code\":\"api_error_429\",\"retryable\":true")
+        let when = fallback(cooldown(s, body), fallback(cooldown(s, reason), cooldown(s, detail)))
+        if !when.is_empty() { extra.push(",\"resets_at\":$when") }
+    } else if status == 529 {
+        s.state.rate_limited = true
+        extra.push(",\"class\":\"usage_limit\",\"code\":\"api_error_529\",\"capacity\":true,\"retryable\":true")
+    } else if status == 400 && unsupported_claude(body) {
+        extra.push(",\"class\":\"validation_error\",\"code\":\"unsupported_version\",\"retryable\":false")
+    } else { extra = "" }
+    failure(mut s, mut b, reason, extra)
+}

@@ -1,0 +1,15 @@
+namespace runner.storage
+
+// The fixture provider commits an atomic snapshot of records for its session.
+// Keep the same immutable read-only file and schema checks as the step reader.
+pub fn acp_roster(id: str) -> std.json.Value needs { SQLite } fails { Error } {
+    let path = "synthetic-acp-${id}.db"
+    let .Some(conn) = SQLite.connect(path, 2) else { fail Error.Open }
+    defer SQLite.disconnect(conn)
+    let _ = run(conn, "PRAGMA trusted_schema=OFF", [])?
+    let valid = run(conn, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='roster' AND sql='CREATE TABLE roster(root TEXT PRIMARY KEY, snapshot TEXT)'", [])?
+    if valid.len() != 1 { fail Error.Invalid }
+    let rows = run(conn, "SELECT snapshot FROM roster WHERE root=?1 AND length(CAST(snapshot AS BLOB))<=262144", [id.clone()])?
+    if rows.len() != 1 { fail Error.Invalid }
+    std.json.Value.parse(rows[0][0]) ?? .Null
+}

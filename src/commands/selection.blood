@@ -1,0 +1,160 @@
+namespace runner.commands
+
+priv fn profile_key(name: str) -> bool {
+    name == "profiles" || name == "bot_profiles" || name == "default_profile"
+}
+
+priv fn merge_profiles(start: std.json.Value, disk: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if start is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !profile_key(keys[i]) { out.push(keys[i], values[i]) }
+        }
+    }
+    if disk is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if profile_key(keys[i]) { out.push(keys[i], values[i]) }
+        }
+    }
+    out.finish()
+}
+
+pub fn reload_profiles(config: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    // A real registration lives outside the state folder. The loader measured
+    // its path, so a fixture without one keeps reading its own file.
+    let place = text(field(config, "synthetic"), "registration")
+    if place.is_empty() { place = "runner.json" }
+    let info = std.sys.Fs.lstat(place) catch { std.sys.IoError { .. } => return config.clone() }
+    if !(info.kind is .File) || info.nlink != 1 || info.len > 1_048_576 { return config.clone() }
+    let disk = json(std.sys.Fs.read_text(place) ?? "")
+    if !disk.is_object() || text(disk, "runner_id") != text(config, "runner_id") { return config.clone() }
+    merge_profiles(config, disk)
+}
+
+priv fn selected_name(config: std.json.Value, assignment: std.json.Value, handshake: bool) -> str {
+    let name = text(config, "default_profile")
+    if handshake && yes(assignment, "computer_logins_v1") { return name }
+    let requested = text(assignment, "profile")
+    if !requested.is_empty() { return requested }
+    let mapped = text(field(config, "bot_profiles"), text(assignment, "bot"))
+    if !mapped.is_empty() { return mapped }
+    name
+}
+
+// The only simulated inherited variable is a literal fixture marker.
+// Operator paths are never read from the ambient environment.
+priv fn profile_environment(config: std.json.Value, dir: str, shared: bool, runtime: str) -> std.json.Value {
+    let env = std.json.object()
+    let inherited = field(field(config, "synthetic"), "profile_environment")
+    let caps = field(runner.catalog.manifest(runtime), "capabilities")
+    let suppress = false
+    if field(caps, "profile_home_overrides") is .List(items) {
+        for i in 0..items.len() {
+            if items[i].as_str() == .Some("CLAUDE_CONFIG_DIR") { suppress = true }
+        }
+    }
+    if (shared || !suppress) && text(inherited, "CLAUDE_CONFIG_DIR") == "outside" {
+        env.push("CLAUDE_CONFIG_DIR", .Str("outside"))
+    }
+    if !shared {
+        if runtime == "codex" { env.push("CODEX_HOME", .Str("$dir/codex")) }
+        if runtime == "claude" { env.push("HOME", .Str("$dir/claude")) }
+    }
+    env.finish()
+}
+
+priv fn selection(config: std.json.Value, assignment: std.json.Value, handshake: bool) -> std.json.Value {
+    let name = selected_name(config, assignment, handshake)
+    if !profile_name(name) { return .Null }
+    let entry = field(field(config, "profiles"), name)
+    let dir = text(entry, "dir")
+    if dir != "profiles/$name" { return .Null }
+    let shared = yes(entry, "share_operator")
+    let binding = std.enc.hex_32(std.crypto.sha256("[\"$dir\", $shared]"))
+    let out = std.json.object()
+    out.push("name", .Str(name.clone()))
+    out.push("binding", .Str(binding))
+    let runtime = text(field(assignment, "config"), "runtime")
+    out.push("environment", profile_environment(config, dir, shared, runtime))
+    out.finish()
+}
+
+test "a registration refresh leaves the start-up copy unchanged and replaces only profile keys" {
+    let initial = json(r#"{"runner_id":"test","url":"loopback","machine_capacity":2}"#)
+    let edited = json(r#"{"runner_id":"changed","url":"ignored","machine_capacity":10,"profiles":{"new":{"dir":"profiles/new"}},"default_profile":"new","bot_profiles":{"helper":"new"}}"#)
+    let next = merge_profiles(initial, edited)
+    assert field(initial, "profiles").is_null() && field(initial, "default_profile").is_null()
+    assert text(next, "runner_id") == "test" && text(next, "url") == "loopback" && number(next, "machine_capacity") == 2
+    assert text(field(next, "bot_profiles"), "helper") == "new"
+    assert text(selection(next, .Null, false), "name") == "new"
+    assert merge_profiles(next, json("{}")).encode() == initial.encode()
+}
+
+priv fn without_profile(map: std.json.Value, name: str, bots: bool) -> std.json.Value {
+    let out = std.json.object()
+    if map is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let mapped = if bots { values[i].as_str() ?? "" } else { keys[i].clone() }
+            if mapped != name { out.push(keys[i], values[i]) }
+        }
+    }
+    out.finish()
+}
+
+// Remove only an empty fixture profile created by the runner. A directory
+// with unknown content or a replaced link is never recursively removed.
+priv fn remove_skeleton(name: str, entry: std.json.Value) -> bool needs { std.sys.Fs } {
+    let dir = "profiles/$name"
+    if text(entry, "dir") != dir { return false }
+    let shared = yes(entry, "share_operator")
+    let paths: Vec<str> = ["profiles", dir.clone()]
+    if !shared {
+        paths.push("$dir/claude")
+        paths.push("$dir/claude/.claude")
+        paths.push("$dir/codex")
+    }
+    for i in 0..paths.len() {
+        let meta = std.sys.Fs.lstat(paths[i]) catch { std.sys.IoError { .. } => return false }
+        if !(meta.kind is .Dir) || (meta.mode & 63u16) != 0 { return false }
+        if i == 0 { continue }
+        let files = std.sys.Fs.list(paths[i]) catch { std.sys.IoError { .. } => return false }
+        let expected: u64 = if i == 1 { if shared { 1 } else { 3 } } else if i == 2 { 1 } else { 0 }
+        if files.len() != expected { return false }
+    }
+    let path = "$dir/profile.json"
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    if !(info.kind is .File) || info.nlink != 1 || info.len > 4096 { return false }
+    let body = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
+    if body != "{\"name\":\"$name\",\"share_operator\":$shared}" { return false }
+    if !shared {
+        for relative in ["claude/.claude", "claude", "codex"] {
+            std.sys.Fs.remove("$dir/$relative") catch { std.sys.IoError { .. } => return false }
+        }
+    }
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return false }
+    (try std.sys.Fs.remove(dir)) is .Ok(_)
+}
+
+priv fn unregister(config: std.json.Value, name: str) -> (u8, str) needs { std.sys.Fs } {
+    let current = reload_profiles(config)
+    let profiles = field(current, "profiles")
+    let entry = field(profiles, name)
+    if !entry.is_object() { return invalid("no such profile") }
+    if name == text(current, "default_profile") { return invalid("cannot remove the computer login") }
+    let next = replace(current, "profiles", without_profile(profiles, name, false))
+    let assignments = field(current, "bot_profiles")
+    if assignments.is_object() { next = replace(next, "bot_profiles", without_profile(assignments, name, true)) }
+    if !save(next) { return invalid("could not save profile") }
+    let removed = remove_skeleton(name, entry)
+    (0, "{\"removed\":$removed}")
+}
+
+test "registration reload affects the three profile keys alone" {
+    let before = json(r#"{"url":"first","profiles":{"a":{}},"default_profile":"a"}"#)
+    let disk = json(r#"{"url":"next","profiles":{"b":{}},"bot_profiles":{"ops":"b"}}"#)
+    let merged = merge_profiles(before, disk)
+    assert text(merged, "url") == "first"
+    assert (try merged.get("default_profile")) is .Err(_)
+    assert field(field(merged, "profiles"), "b").is_object()
+    assert text(field(merged, "bot_profiles"), "ops") == "b"
+}

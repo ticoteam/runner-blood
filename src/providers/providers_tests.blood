@@ -1,0 +1,568 @@
+namespace runner.providers;
+
+test "Codex resumed process confirms the provider thread before reuse" {
+    let s = Session { harness: "codex", thread_id: "local", session_id: "before", turn_id: "local-turn" }
+    assert start(mut s, "task").frames.len() == 1
+    let config = receive(mut s, r#"{"id":1,"result":{}}"#)
+    assert config.frames.len() == 2 && config.frames[1].contains("thread/resume")
+    let wrong = receive(mut s, r#"{"id":2,"result":{"thread":{"id":"other"}}}"#)
+    assert wrong.frames.is_empty() && wrong.events[0].contains("turn_failed")
+    assert !s.active && !s.confirmed && s.session_id == "before"
+    let _ = start(mut s, "task")
+    let _ = receive(mut s, r#"{"id":1,"result":{}}"#)
+    let response = receive(mut s, r#"{"id":2,"result":{"thread":{"id":"before"}}}"#)
+    assert response.frames.len() == 1 && response.frames[0].contains("turn/start")
+    let _ = receive(mut s, r#"{"id":3,"result":{"turn":{"id":"accepted"}}}"#)
+    let begin = receive(mut s, r#"{"method":"turn/started","params":{"threadId":"before","turn":{"id":"accepted"}}}"#)
+    assert begin.events.len() == 2 && s.confirmed
+    let _ = receive(mut s, r#"{"method":"turn/completed","params":{"threadId":"before","turn":{"id":"accepted","status":"completed"}}}"#)
+    s.warm = true
+    let again = start(mut s, "new")
+    assert again.frames.len() == 1 && again.frames[0].contains("turn/start")
+}
+
+test "Codex retry budget survives retry notices and child activity" {
+    let s = Session { harness: "codex", thread_id: "root", turn_id: "turn", active: true, now_ms: 10 }
+    let warning = r#"{"method":"error","params":{"threadId":"root","turnId":"turn","willRetry":true,"error":{"message":"retry"}}}"#
+    let _ = receive(mut s, warning)
+    let _ = tick(mut s, 550000)
+    let _ = receive(mut s, warning)
+    let child = receive(mut s, r#"{"method":"item/started","params":{"threadId":"root","turnId":"turn","item":{"type":"subAgentActivity","agentThreadId":"child","kind":"started"}}}"#)
+    assert s.retry_after == 600010 && child.events[0].contains("agent:child")
+    let called = receive(mut s, r#"{"method":"item/started","params":{"threadId":"child","turnId":"other","item":{"id":"c","type":"commandExecution","command":"cat file"}}}"#)
+    assert called.events[0].contains(r#""parent_id":"child""#)
+    assert s.retry_after == 600010
+    let _ = receive(mut s, r#"{"method":"item/agentMessage/delta","params":{"threadId":"root","turnId":"turn","delta":"ok"}}"#)
+    assert tick(mut s, 600011).frames.is_empty() && s.active
+}
+
+test "token snapshots count only positive increments" {
+    let s = Session { harness: "codex", active: true }
+    let line = r#"{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":{"inputTokens":20,"outputTokens":5,"totalTokens":25},"last":{"inputTokens":3,"outputTokens":1,"totalTokens":4}}}}"#
+    let first_batch = receive(mut s, line)
+    let second_batch = receive(mut s, line)
+    let first_event = std.json.Value.parse(first_batch.events[0])?
+    let second_event = std.json.Value.parse(second_batch.events[0])?
+    assert count(value(first_event, "usage"), "input") == 3
+    assert count(value(second_event, "usage"), "input") == 0
+    assert count(second_event, "total") == 25 && s.context_tokens == 4
+}
+
+test "Claude background shell ends only on its own task notification" {
+    let s = Session { harness: "claude-code", thread_id: "T", turn_id: "U" }
+    let _ = start(mut s, "question")
+    let _ = receive(mut s, r#"{"type":"system","subtype":"init","session_id":"S"}"#)
+    let launch = receive(mut s, r#"{"type":"assistant","message":{"id":"a","content":[{"type":"tool_use","name":"Bash","id":"c","input":{"command":"sleep 1","run_in_background":true}}]}}"#)
+    assert launch.events.len() == 1 && launch.events[0].contains("background")
+    let result = receive(mut s, r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c"}]}}"#)
+    assert result.events.is_empty()
+    let suspended = receive(mut s, r#"{"type":"result","result":"running","is_error":false}"#)
+    assert s.active && suspended.events.is_empty()
+    let finished = receive(mut s, r#"{"type":"system","subtype":"task_notification","tool_use_id":"c","status":"completed"}"#)
+    assert finished.events.len() == 1 && finished.events[0].contains("completed")
+    let terminal = receive(mut s, r#"{"type":"result","result":"done","stop_reason":"end_turn"}"#)
+    assert terminal.events.len() == 3 && terminal.close && s.session_id == "S"
+    assert arguments(s).contains("--resume")
+}
+
+test "Claude stream counts retries once and links message delta to stream" {
+    let s = Session { harness: "claude", active: true }
+    let line = r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m","usage":{"input_tokens":3,"cache_creation_input_tokens":7,"cache_read_input_tokens":14,"output_tokens":1}}}}"#
+    let _ = receive(mut s, line)
+    let _ = receive(mut s, line)
+    let _ = receive(mut s, r#"{"type":"stream_event","event":{"type":"message_delta","usage":{"output_tokens":5}}}"#)
+    let _ = interrupt(mut s)
+    let final_batch = exited(mut s, -15, "")
+    assert final_batch.events[0].contains("[[10,14,5,1]]")
+    assert final_batch.events[1].contains("interrupted")
+    assert !s.active
+}
+
+test "Claude usage windows report unknown utilization as null" {
+    let s = Session { harness: "claude", active: true }
+    let line = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"five_hour","resetsAt":1760000000,"unifiedWindows":{"five_hour":{"utilization":0.34},"seven_day":{"utilization":1.1}}}}"#
+    let batch = receive(mut s, line)
+    assert batch.events.len() == 2 && batch.events[0].contains("2025-10-09T08:53:20+00:00")
+    assert batch.events[1].contains(r#""used_percent":null"#)
+    assert receive(mut s, line).events.is_empty()
+}
+
+test "Pi clears queued steering before abort and escalates only after grace" {
+    let s = Session { harness: "pi" }
+    let _ = start(mut s, "question")
+    let stop = interrupt(mut s)
+    assert stop.frames[0].contains("clear_queue")
+    assert tick(mut s, 1999).frames.is_empty()
+    assert tick(mut s, 2000).frames[0].contains("abort")
+    let late = tick(mut s, 12000)
+    assert late.terminate && late.events[0].contains("interrupted")
+    assert exited(mut s, -15, "").events.is_empty()
+}
+
+test "Pi runs unread steer in the same turn after settlement" {
+    let s = Session { harness: "pi" }
+    let _ = start(mut s, "question")
+    let _ = receive(mut s, r#"{"type":"response","id":"1","success":true}"#)
+    let _ = receive(mut s, r#"{"type":"queue_update","steering":["first"],"followUp":["last"]}"#)
+    let more = receive(mut s, r#"{"type":"agent_settled","aborted":false}"#)
+    assert more.frames.len() == 2 && more.frames[0].contains("clear_queue")
+    assert more.frames[1].contains(r"first\n\nlast") && s.active
+}
+
+test "ACP rejects durable permission and cancels questions without choosing an answer" {
+    let s = Session { harness: "antigravity", session_id: "saved", warm: true }
+    let _ = start(mut s, "question")
+    let deny = receive(mut s, r#"{"method":"session/request_permission","id":2,"params":{"sessionId":"saved","options":[{"optionId":"always","kind":"allow_always"}]}}"#)
+    assert deny.frames[0].contains("cancelled")
+    let ask = receive(mut s, r#"{"method":"session/request_permission","id":3,"params":{"sessionId":"saved","toolCall":{"toolCallId":"interaction_1","title":"Which?"},"options":[{"optionId":"a","kind":"allow_once","name":"A"}]}}"#)
+    assert ask.frames[0].contains("cancelled") && ask.events[0].contains("Which?")
+    let stop = interrupt(mut s)
+    assert stop.frames[0].contains("session/cancel")
+}
+
+test "ACP concurrent steers wait for all prompt replies" {
+    let s = Session { harness: "antigravity", session_id: "saved", warm: true, can_steer: true }
+    let _ = start(mut s, "one")
+    let next = steer(mut s, "two")
+    assert next.frames[0].contains("two")
+    let _ = receive(mut s, r#"{"id":2,"result":{"stopReason":"end_turn","usage":{"inputTokens":7}}}"#)
+    assert s.active
+    let final_batch = receive(mut s, r#"{"id":1,"result":{"stopReason":"end_turn","usage":{"inputTokens":8}}}"#)
+    assert !s.active && final_batch.events[0].contains(r#""input":15"#)
+}
+
+test "Codex form replies do not create durable permissions" {
+    let s = Session { harness: "codex", active: true }
+    let allowed = receive(mut s, r#"{"method":"mcpServer/elicitation/request","id":"one","params":{"requestedSchema":{"properties":{"choice":{"enum":["allow_always","approve_once"]},"persist":{"type":"boolean","default":true}},"required":["choice","persist"]}}}"#)
+    assert allowed.frames.len() == 1 && allowed.frames[0].contains("approve_once") && allowed.frames[0].contains(r#""persist":false"#)
+    let cancelled = receive(mut s, r#"{"method":"mcpServer/elicitation/request","id":"two","params":{"requestedSchema":{"properties":{"missing":{"type":"string"}},"required":["missing"]}}}"#)
+    assert cancelled.frames.len() == 1 && cancelled.frames[0].contains("cancel")
+}
+
+test "tool metadata reports labels and suppresses command arguments" {
+    assert program("/bin/bash -lc 'cd work && cat story'") == "cat"
+    assert shell_fields("ls | wc -l").contains(r#""reads_only":true"#)
+    assert shell_fields("rg --pre tool word").contains(r#""reads_only":false"#)
+    let info = shell_fields("gh pr merge 18 && tico mail send recipient")
+    assert info.contains("merge pull request") && info.contains("send email") && !info.contains("recipient")
+    assert !limited("HTTP 413 rate limit") && !limited("Error code 502 Cloudflare overloaded")
+    assert limited("Model is at capacity")
+}
+
+test "Codex review dispatch and provider goal states" {
+    let s = Session { harness: "codex", session_id: "t", warm: true, confirmed: true }
+    let review = start(mut s, "/review tests")
+    assert review.frames[0].contains("review/start") && review.frames[0].contains(r#""instructions":"tests""#)
+    let event = receive(mut s, r#"{"method":"thread/goal/updated","params":{"threadId":"t","goal":{"status":"usageLimited"}}}"#)
+    assert event.events[0].contains(r#""status":"stopped""#)
+    let c = Session { harness: "claude", active: true }
+    let tried = receive(mut c, r#"{"type":"attachment","uuid":"one","attachment":{"type":"goal_status","condition":"tests"}} "#)
+    assert tried.events[0].contains(r#""tried":true"#)
+}
+
+test "native goals preserve the human objective and parse waiting lines" {
+    let objective = native_objective("Close the issue")
+    assert objective.contains("Waiting on:") && (clean_objective(.Str(objective)).as_str() ?? "") == "Close the issue"
+    assert waiting_on("Finished.\nWaiting on: **peer review**") == "Waiting on: peer review"
+    assert waiting_on("Reported \\\"Waiting on: a build\\\" earlier") == "Waiting on: a build"
+    assert waiting_on("Waiting on: <what>").is_empty()
+    assert waiting_on("Summary, WAITING ON: _Sam's approval_") == "Waiting on: Sam's approval"
+    assert waiting_on("The reason is \"waiting on: the \"green\" light\" today") == "Waiting on: the \"green\" light"
+    let long = std.text.repeat("x", 3990)
+    assert native_objective(long) == long
+}
+
+test "Codex sets the task objective then prompts, and clears when pause is unsupported" {
+    let s = Session { harness: "codex", warm: true, confirmed: true, session_id: "session" }
+    let first = start_goal(mut s, "task prompt", "task", "finish")
+    assert first.frames.len() == 1 && first.frames[0].contains("thread/goal/set")
+    assert first.frames[0].contains("finish") && !first.frames[0].contains("task prompt")
+    let ready = receive(mut s, r#"{"id":1,"result":{"goal":{"status":"active"}}}"#)
+    assert ready.events[0].contains("active") && ready.frames[0].contains("turn/start")
+    assert ready.frames[0].contains("task prompt")
+    let result = receive(mut s, r#"{"method":"thread/goal/updated","params":{"goal":{"status":"complete"}}}"#)
+    assert result.events[0].contains(r#""status":"met""#)
+    let blocked = receive(mut s, r#"{"method":"thread/goal/updated","params":{"goal":{"status":"blocked"}}}"#)
+    assert blocked.events[0].contains(r#""status":"paused""#)
+    let p = Session { harness: "codex", warm: true, confirmed: true, session_id: "session" }
+    let pause = start_goal(mut p, "unused", "pause", "")
+    assert pause.frames[0].contains("paused")
+    let clear = receive(mut p, r#"{"id":1,"error":{"message":"unsupported"}}"#)
+    assert clear.frames[0].contains("thread/goal/clear")
+    let done = receive(mut p, r#"{"id":2,"result":{}}"#)
+    assert !p.active && done.frames.is_empty() && done.events[0].contains("cleared")
+}
+
+test "Claude queues the task behind goal setup and reports distinct status records" {
+    let s = Session { harness: "claude-code" }
+    let batch = start_goal(mut s, "next question", "task", "finish")
+    assert batch.frames.len() == 2 && batch.frames[0].contains("/goal finish")
+    assert batch.frames[1].contains("next question") && !batch.frames[1].contains("priority")
+    let init = receive(mut s, r#"{"type":"goal_status","sentinel":false,"condition":"finish"}"#)
+    assert init.events[0].contains("active") && !init.events[0].contains("tried")
+    let tried = receive(mut s, r#"{"type":"attachment","uuid":"two","attachment":{"type":"goal_status","condition":"finish","reason":"pending"}} "#)
+    assert tried.events[0].contains(r#""record":"two""#) && tried.events[0].contains("pending")
+    let met = receive(mut s, r#"{"type":"goal_status","met":true}"#)
+    assert met.events[0].contains(r#""status":"met""#)
+    let cleared = receive(mut s, r#"{"type":"goal_status","sentinel":true,"met":true}"#)
+    assert cleared.events[0].contains("cleared")
+}
+
+test "Codex steer is confirmed only once and only by the root user item" {
+    let s = Session { harness: "codex", active: true, thread_id: "root", turn_id: "turn" }
+    let write = steer_input(mut s, "mid", "go")
+    assert write.accepted && write.accepted_inputs.is_empty() && write.frames[0].contains(r#""clientUserMessageId":"mid""#)
+    assert !steer_input(mut s, "mid", "go").accepted
+    assert receive(mut s, r#"{"id":1,"result":{}}"#).accepted_inputs.is_empty()
+    let child = receive(mut s, r#"{"method":"item/started","params":{"threadId":"child","turnId":"turn","item":{"type":"userMessage","clientId":"mid"}}}"#)
+    assert child.accepted_inputs.is_empty()
+    let echo = r#"{"method":"item/started","params":{"threadId":"root","turnId":"turn","item":{"type":"userMessage","clientId":"mid"}}}"#
+    assert receive(mut s, echo).accepted_inputs.contains("mid")
+    assert receive(mut s, echo).accepted_inputs.is_empty()
+    let _ = steer_input(mut s, "late", "again")
+    let stale = receive(mut s, r#"{"id":2,"error":{"message":"no active turn to steer"}}"#)
+    assert stale.refused_inputs.contains("late") && s.active && stale.events.is_empty()
+}
+
+test "Pi steering ties every response to its request and refuses unread input on interrupt" {
+    let s = Session { harness: "pi", active: true }
+    let _ = steer_input(mut s, "earlier", "first")
+    let _ = steer_input(mut s, "later", "second")
+    let receipt = receive(mut s, r#"{"type":"response","command":"steer","id":"2","success":true}"#)
+    assert receipt.accepted_inputs.len() == 1 && receipt.accepted_inputs[0] == "later"
+    let stop = interrupt(mut s)
+    assert stop.refused_inputs.len() == 1 && stop.refused_inputs[0] == "earlier"
+    assert !steer_input(mut s, "ignored", "second").accepted
+    let late = receive(mut s, r#"{"type":"response","command":"steer","id":"1","success":true}"#)
+    assert late.accepted_inputs.is_empty() && late.frames.is_empty()
+}
+
+test "Claude steers move the main agents into the background before the message" {
+    let s = Session { harness: "claude-code", active: true, session_id: "saved" }
+    let _ = receive(mut s, r#"{"type":"assistant","message":{"id":"a","content":[{"type":"tool_use","name":"Agent","id":"agent","input":{}}]}}"#)
+    let steer = steer_input(mut s, "one", "next")
+    assert steer.frames.len() == 2 && steer.frames[0].contains("background_tasks")
+    assert steer.frames[1].contains(r#""priority":"next""#)
+    let missing = receive(mut s, r#"{"type":"user","uuid":"other"}"#)
+    assert missing.accepted_inputs.is_empty()
+    let id = q(s.last_input)
+    let echoed = receive(mut s, "{\"type\":\"user\",\"session_id\":\"saved\",\"uuid\":$id}")
+    assert echoed.accepted_inputs.contains("one")
+    s.state.rate_limited = true
+    assert !steer_input(mut s, "two", "late").accepted
+}
+
+test "ACP confirms a concurrent steer only when the corresponding request returns" {
+    let s = Session { harness: "antigravity", session_id: "s", warm: true, can_steer: true }
+    let _ = start(mut s, "initial")
+    let _ = steer_input(mut s, "extra", "second")
+    let root = receive(mut s, r#"{"id":1,"result":{"stopReason":"end_turn"}}"#)
+    assert root.accepted_inputs.is_empty() && s.active
+    let done = receive(mut s, r#"{"id":2,"result":{"stopReason":"end_turn"}}"#)
+    assert done.accepted_inputs.contains("extra") && !s.active
+}
+
+test "ACP asks for model and effort after an unlisted resume and requires confirmation" {
+    let s = Session { harness: "antigravity", session_id: "saved", active: true, stage: "session/resume",
+        pending: 3, serial: 3, prompt: "go", model: "small", effort: "medium" }
+    let confirm_model = receive(mut s, r#"{"id":3,"result":{}}"#)
+    assert confirm_model.frames[0].contains("session/set_config_option") && confirm_model.frames[0].contains("small")
+    let unknown = s.clone()
+    let partial = s.clone()
+    let negative = s.clone()
+    let absent = receive(mut unknown, r#"{"id":4,"result":{}}"#)
+    assert !unknown.active && absent.frames.is_empty() && absent.events[0].contains("model list")
+    let incomplete = receive(mut partial, r#"{"id":4,"result":{"configOptions":[{"id":"model","currentValue":"small"}]}}"#)
+    assert !partial.active && incomplete.frames.is_empty()
+    let denied = receive(mut negative, r#"{"id":4,"error":{"message":"refused model"}}"#)
+    assert !negative.active && denied.frames.is_empty() && denied.events[0].contains("refused model")
+    let effort = receive(mut s, r#"{"id":4,"result":{"configOptions":[{"id":"model","currentValue":"small"},{"id":"thinking_level","currentValue":"high"}]}}"#)
+    assert effort.frames[0].contains("thinking_level") && effort.frames[0].contains("medium")
+    let drift = s.clone()
+    let changed = receive(mut drift, r#"{"id":5,"result":{"configOptions":[{"id":"model","currentValue":"wrong"},{"id":"thinking_level","currentValue":"medium"}]}}"#)
+    assert !drift.active && changed.frames.is_empty()
+    let prompt = receive(mut s, r#"{"id":5,"result":{"configOptions":[{"id":"model","currentValue":"small"},{"id":"thinking_level","currentValue":"medium"}]}}"#)
+    assert s.active && prompt.frames[0].contains("session/prompt") && prompt.frames[0].contains("go")
+}
+
+test "ACP tool activity delays the silence watchdog and separates the final answer" {
+    let s = Session { harness: "antigravity", session_id: "saved", warm: true }
+    let _ = start(mut s, "question")
+    assert !steer(mut s, "not supported").accepted
+    let _ = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"prior"}}}}"#)
+    let command = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"tool_call_update","toolCallId":"c","status":"in_progress"}}}"#)
+    assert command.events[0].contains("started") && s.state.reply.is_empty()
+    let long = tick(mut s, 900001)
+    assert !long.terminate && s.active
+    let _ = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"tool_call_update","toolCallId":"c","status":"completed"}}}"#)
+    let quiet = s.clone()
+    let timeout = tick(mut quiet, 1800001)
+    assert timeout.terminate && !quiet.active && timeout.events[0].contains("turn_failed")
+    let _ = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"after"}}}}"#)
+    let end = receive(mut s, r#"{"id":1,"result":{"stopReason":"end_turn"}}"#)
+    assert end.events[0].contains("after") && !end.events[0].contains("prior")
+}
+
+test "Pi compaction needs a successful result, not an aborted or failed response" {
+    let s = Session { harness: "pi", thread_id: "tid" }
+    let control = start(mut s, "/compact")
+    assert control.frames[0].contains(r#""type":"compact""#)
+    let stopped = s.clone()
+    let failed = s.clone()
+    let _ = receive(mut stopped, r#"{"type":"compaction_end","reason":"manual","aborted":true,"result":{}}"#)
+    assert !stopped.compacted && !stopped.active
+    let _ = receive(mut failed, r#"{"type":"compaction_end","reason":"manual","errorMessage":"failed"}"#)
+    assert !failed.compacted && !failed.active
+    let _ = receive(mut s, r#"{"type":"compaction_end","reason":"manual","result":{"estimatedTokensAfter":97}}"#)
+    assert s.compacted && s.confirmed && !s.active && s.context_tokens == 97
+}
+
+test "CLI stderr stays out of turn failures" {
+    let s = Session { harness: "claude-code", active: true }
+    let result = exited(mut s, 13, "private synthetic detail")
+    assert result.events[0].contains("exit code 13") && !result.events[0].contains("private synthetic detail")
+}
+
+test "skills use harness-specific roots and a refused Codex root does not end the turn" {
+    let folder = "skill-sessions/example"
+    let root = "$folder/.claude/skills"
+    let claude = Session { harness: "claude-code", skills: folder.clone() }
+    assert arguments(claude).contains("--add-dir") && arguments(claude).contains(folder)
+    let pi = Session { harness: "pi", skills: folder.clone() }
+    assert arguments(pi).contains("--skill") && arguments(pi).contains(root)
+    let s = Session { harness: "codex", skills: folder.clone() }
+    let _ = start(mut s, "task")
+    let set = receive(mut s, r#"{"id":1,"result":{}}"#)
+    assert set.frames.len() == 2 && set.frames[1].contains("skills/extraRoots/set") && set.frames[1].contains(root)
+    let refused = receive(mut s, r#"{"id":2,"error":{"message":"not available"}}"#)
+    assert refused.frames.len() == 1 && refused.frames[0].contains("thread/start")
+    assert !refused.frames[0].contains(folder) && s.active
+    let a = Session { harness: "antigravity", skills: folder.clone() }
+    let _ = start(mut a, "task")
+    let other = a.clone()
+    let _ = receive(mut a, r#"{"id":1,"result":{"agentCapabilities":{"sessionCapabilities":{"additionalDirectories":{}}}}}"#)
+    let yes = receive(mut a, r#"{"id":2,"result":{}}"#)
+    assert yes.frames[0].contains("additionalDirectories") && yes.frames[0].contains(folder)
+    let _ = receive(mut other, r#"{"id":1,"result":{}}"#)
+    let omitted = receive(mut other, r#"{"id":2,"result":{}}"#)
+    assert !omitted.frames[0].contains("additionalDirectories") && !omitted.frames[0].contains(folder)
+}
+
+test "Claude only blocks a denied quota without paid overage" {
+    for key in ["isUsingOverage", "overageInUse"] {
+        let s = Session { harness: "claude", active: true }
+        let event = "{\"type\":\"rate_limit_event\",\"rate_limit_info\":{\"rateLimitType\":\"five_hour\",\"status\":\"rejected\",\"$key\":true}}"
+        let _ = receive(mut s, event)
+        assert !s.state.rate_limited && steer(mut s, "more").accepted
+    }
+    let s = Session { harness: "claude", active: true }
+    let _ = receive(mut s, r#"{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","status":"rejected","overageStatus":"allowed_warning"}}"#)
+    assert !s.state.rate_limited
+    let _ = receive(mut s, r#"{"type":"assistant","message":{"id":"normal","content":[{"type":"text","text":"I can explain usage limits."}]}}"#)
+    assert !s.state.rate_limited
+    let blocked = receive(mut s, r#"{"type":"assistant","error":"rate_limit","api_error_params":{"rate_limit_info":{"rateLimitType":"seven_day","status":"rejected","resetsAt":1760000000}},"message":{"id":"blocked","content":[{"type":"text","text":"API error"}]}}"#)
+    assert s.state.rate_limited && blocked.events[1].contains("2025-10-09T08:53:20+00:00")
+    assert !steer(mut s, "late").accepted
+}
+
+test "Claude separates model allowance and never rounds a partial window to full" {
+    let s = Session { harness: "claude", active: true }
+    let event = receive(mut s, r#"{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"seven_day_overage_included","utilization":0.333,"unifiedWindows":{"five_hour":{"utilization":0.999999},"seven_day":{"utilization":0.42}}}}"#)
+    assert event.events.len() == 3
+    assert event.events[0].contains("99.99") && event.events[0].contains("300")
+    assert event.events[1].contains("42") && event.events[1].contains("10080")
+    assert event.events[2].contains(r#""scope":"model""#) && event.events[2].contains("33.3")
+    assert event.events[2].contains(r#""window_minutes":null"#)
+}
+
+test "Codex model allowances and missing percentages cannot overwrite plan usage" {
+    let s = Session { harness: "codex", active: true }
+    let scoped = receive(mut s, r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"model-only","primary":{"usedPercent":100}}}}"#)
+    assert scoped.events.is_empty()
+    let plan = r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","secondary":{"usedPercent":25}}}}"#
+    let first = receive(mut s, plan)
+    assert first.events.len() == 1 && first.events[0].contains("10080")
+    assert receive(mut s, plan).events.is_empty()
+    let partial = receive(mut s, r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":10},"secondary":{"windowDurationMins":10080}}}}"#)
+    assert partial.events.len() == 1 && partial.events[0].contains("300")
+    let _ = receive(mut s, r#"{"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"turn","status":"completed"}}}"#)
+    let _ = start(mut s, "again")
+    assert receive(mut s, plan).events.len() == 1
+}
+
+test "Claude settled cache split and interrupted stream usage reach completion" {
+    let s = Session { harness: "claude", active: true }
+    let result = receive(mut s, r#"{"type":"result","usage":{"input_tokens":2,"cache_creation_input_tokens":9,"cache_creation":{"ephemeral_1h_input_tokens":3},"output_tokens":5}}"#)
+    assert result.events[0].contains(r#""cache_write_1h":3"#)
+    let c = Session { harness: "claude", active: true }
+    let _ = receive(mut c, r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"request","usage":{"input_tokens":5,"cache_read_input_tokens":3,"cache_creation_input_tokens":7,"output_tokens":1}}}}"#)
+    let unexpected = exited(mut c, 1, "")
+    assert unexpected.events[0].contains(r#""cost_usd":null"#)
+    assert !unexpected.events[0].contains("cache_write_1h")
+    assert c.state.usage.input == 15 && c.state.usage.output == 1
+}
+
+test "Codex compact-first keeps one visible turn and restores the whole prompt" {
+    let s = Session { harness: "codex", session_id: "saved", confirmed: true, warm: true }
+    let before = compact_before(mut s, "full context")
+    assert before.frames[0].contains("thread/compact/start") && !before.frames[0].contains("full context")
+    let broken = s.clone()
+    let error = receive(mut broken, r#"{"id":1,"error":{"message":"failed compaction"}}"#)
+    assert error.frames.is_empty() && !broken.active && broken.state.resume_failure == "compact_failed"
+    let _ = receive(mut s, r#"{"id":1,"result":{}}"#)
+    let prompt = receive(mut s, r#"{"method":"thread/compacted","params":{"threadId":"saved"}}"#)
+    assert s.active && !s.compacting && prompt.frames.len() == 1 && prompt.events.is_empty()
+    assert prompt.frames[0].contains("turn/start") && prompt.frames[0].contains("full context")
+}
+
+test "Pi compact-first charges summary and follow-up to one session" {
+    let s = Session { harness: "pi", session_id: "saved", thread_id: "saved" }
+    let first = compact_before(mut s, "followup")
+    assert first.frames[0].contains("compact")
+    let second = receive(mut s, r#"{"type":"compaction_end","reason":"manual","result":{"usage":{"input":4,"output":2}}}"#)
+    assert s.active && second.frames.len() == 1 && second.frames[0].contains("followup")
+    let _ = receive(mut s, r#"{"type":"message_end","message":{"role":"assistant","content":"answer","usage":{"input":3,"output":1}}}"#)
+    let _ = receive(mut s, r#"{"type":"agent_settled"}"#)
+    assert !s.active && s.state.usage.input == 7 && s.state.usage.output == 3
+}
+
+test "Claude compact-first closes the summary process before reopening the saved session" {
+    let s = Session { harness: "claude-code", session_id: "saved" }
+    let compact = compact_before(mut s, "after")
+    assert compact.frames[0].contains("/compact")
+    let changed = s.clone()
+    let refusal = receive(mut changed, r#"{"type":"system","subtype":"init","session_id":"different"}"#)
+    assert !changed.active && refusal.terminate && changed.session_id == "saved"
+    assert refusal.events.len() == 1 && refusal.events[0].contains("turn_failed")
+    let _ = receive(mut s, r#"{"type":"system","subtype":"compact_boundary"}"#)
+    let hidden = receive(mut s, r#"{"type":"assistant","message":{"id":"summary","content":[{"type":"text","text":"private"}]}}"#)
+    assert hidden.events.is_empty()
+    let resumed = receive(mut s, r#"{"type":"result","subtype":"success"}"#)
+    assert resumed.close && resumed.frames.is_empty() && !s.active
+    assert s.reopen_prompt == .Some("after") && s.session_id == "saved"
+    let late = receive(mut s, r#"{"type":"result","subtype":"success","result":"old"}"#)
+    assert late.events.is_empty() && s.reopen_prompt == .Some("after")
+}
+
+test "an acknowledged Pi compaction that stalls has a ten minute outer deadline" {
+    let s = Session { harness: "pi", session_id: "saved", thread_id: "saved", now_ms: 5 }
+    let _ = compact_before(mut s, "held")
+    let _ = receive(mut s, r#"{"type":"response","id":"1","success":true}"#)
+    assert tick(mut s, 600004).events.is_empty() && s.active
+    let failed = tick(mut s, 600005)
+    assert !s.active && failed.terminate && failed.events[0].contains("turn_failed")
+    assert s.state.resume_failure == "compact_failed"
+}
+
+test "Codex keeps the chosen effort across new threads, resumes and forks" {
+    for mode in ["start", "resume", "fork"] {
+        let parent = if mode == "fork" { "old" } else { "" }
+        let saved = if mode == "resume" { "old" } else { "" }
+        let s = Session { harness: "codex", effort: "xhigh", model: "test-model", fork_from: parent, session_id: saved }
+        let _ = start(mut s, "task")
+        let init = receive(mut s, r#"{"id":1,"result":{}}"#)
+        let frame = std.json.Value.parse(init.frames[1])?
+        assert field(frame, "method") == "thread/$mode"
+        let params = value(frame, "params")
+        assert field(value(params, "config"), "model_reasoning_effort") == "xhigh"
+        assert field(params, "model") == "test-model"
+        if mode != "start" { assert field(params, "threadId") == "old" }
+        if mode == "fork" {
+            let copy_session = s.clone()
+            let wrong = receive(mut copy_session, r#"{"id":2,"result":{"thread":{"id":"old"}}}"#)
+            assert wrong.frames.is_empty() && wrong.events[0].contains("turn_failed")
+        }
+        let chosen = if mode == "resume" { "old" } else { "new" }
+        let turn = receive(mut s, "{\"id\":2,\"result\":{\"thread\":{\"id\":\"$chosen\"}}}")
+        assert turn.frames[0].contains("turn/start") && s.thread_id == chosen && s.fork_from.is_empty()
+    }
+}
+
+test "Claude forks once and resumes the child without naming its parent" {
+    let s = Session { harness: "claude-code", thread_id: "child", fork_from: "parent" }
+    let argv = arguments(s)
+    assert argv.contains("--resume") && argv.contains("parent") && argv.contains("--fork-session")
+    assert argv.contains("--session-id") && argv.contains("child")
+    let _ = start(mut s, "task")
+    let copy_session = s.clone()
+    let wrong = receive(mut copy_session, r#"{"type":"system","subtype":"init","session_id":"parent"}"#)
+    assert wrong.events[0].contains("turn_failed") && !copy_session.confirmed
+    let _ = receive(mut s, r#"{"type":"system","subtype":"init","session_id":"child"}"#)
+    assert s.confirmed && s.fork_from.is_empty() && s.session_id == "child"
+    let next = arguments(s)
+    assert next.contains("--resume") && next.contains("child")
+    assert !next.contains("--fork-session") && !next.contains("parent") && !next.contains("--session-id")
+}
+
+test "Antigravity preserves quota resets and distinguishes overloaded models from exhausted plans" {
+    let original = Session { harness: "antigravity", session_id: "saved", warm: true, wall_seconds: 1760000000 }
+    let _ = start(mut original, "task")
+    for run in 0..4 {
+        let s = original.clone()
+        let meta = if run == 0 { r#"{"quotaResetTimeStamp":"2026-01-02T04:05:06Z","quotaResetDelay":"1h"}"# }
+            else if run == 1 { r#"{"quotaResetDelay":"1h"}"# } else { "{}" }
+        let message = if run == 3 { "429 Model is at capacity" } else { "429 Quota exhausted" }
+        let record = "{\"id\":1,\"error\":{\"message\":\"$message\",\"data\":{\"details\":[{\"metadata\":$meta},{\"retryDelay\":\"42s\"}]}}}"
+        let batch = receive(mut s, record)
+        let event = std.json.Value.parse(batch.events[0])?
+        assert field(event, "class") == "usage_limit" && flag(event, "retryable") && flag(event, "limit")
+        if run == 3 {
+            assert field(event, "code") == "api_error_529" && flag(event, "capacity") && value(event, "resets_at").is_null()
+        } else {
+            assert field(event, "code") == "api_error_429" && !flag(event, "capacity")
+            let expected = if run == 0 { "2026-01-02T04:05:06Z" } else if run == 1 { "2025-10-09T09:53:20Z" } else { "2025-10-09T08:54:02Z" }
+            assert field(event, "resets_at") == expected
+        }
+    }
+    let gone = exited(mut original, 1, r#"Error: RESOURCE_EXHAUSTED (code 429) {"error":{"details":[{"metadata":{"quotaResetDelay":"1h2m3s"}}]}}"#)
+    assert gone.events[0].contains("2025-10-09T09:55:23Z") && gone.events[0].contains("process_exit")
+}
+
+test "Antigravity handles missing sign-in separately from a Google network outage" {
+    let baseline = Session { harness: "antigravity", session_id: "s", warm: true }
+    let _ = start(mut baseline, "work")
+    for msg in ["Authentication required", "No browser is available here", "UNAUTHENTICATED 401", "token refresh failed: connection refused", "MCP server failed: connection refused"] {
+        let s = baseline.clone()
+        let code = if msg.starts_with("No browser") || msg.starts_with("MCP") { "-32603" }
+            else if msg.starts_with("UNAUTH") { "401" } else { "-32000" }
+        let batch = receive(mut s, "{\"id\":1,\"error\":{\"message\":\"$msg\",\"code\":$code}}")
+        let event = std.json.Value.parse(batch.events[0])?
+        assert !flag(event, "limit")
+        if msg.starts_with("MCP") {
+            assert field(event, "error") == msg && value(event, "class").is_null()
+        } else if msg.starts_with("token") {
+            assert field(event, "error").contains("network error") && value(event, "class").is_null()
+        } else {
+            assert field(event, "class") == "permission_error" && !flag(event, "retryable")
+            if code == "401" { assert field(event, "code") == "api_error_401" }
+            else { assert field(event, "code") == "authentication_failed" }
+        }
+    }
+    let network = receive(mut baseline, r#"{"id":1,"error":{"code":-32000,"message":"Authentication required","data":{"detail":"dial tcp: oauth lookup, no such host"}}}"#)
+    assert network.events[0].contains("network error") && !network.events[0].contains("permission_error")
+}
+
+test "Claude charges only growth from a known start and counts implicit compaction work" {
+    let base = std.json.Value.parse(r#"{"totalCostUSD":2.0,"modelUsage":{"model":{"inputTokens":10,"cacheReadInputTokens":7,"cacheCreationInputTokens":4,"outputTokens":2}}}"#)?
+    let after = r#"{"type":"result","usage":{"input_tokens":0,"output_tokens":0},"total_cost_usd":2.25,"modelUsage":{"model":{"inputTokens":13,"cacheReadInputTokens":8,"cacheCreationInputTokens":6,"outputTokens":6}}}"#
+    for fork in [false, true] {
+        let s = Session { harness: "claude", previous_usage: cost_snapshot(base) }
+        if fork { s.fork_from = "old" } else { s.session_id = "old" }
+        let _ = start(mut s, "/compact")
+        let result = receive(mut s, after)
+        let billed = std.json.Value.parse(result.events[0])?
+        assert (value(billed, "cost_usd").as_f64() ?? 0.0) == 0.25
+        assert count(billed, "input") == 6 && count(billed, "output") == 4
+        let usage = value(billed, "usage")
+        assert count(usage, "cached") == 1 && count(usage, "cache_write") == 2
+        assert value(usage, "cache_write_1h").is_null()
+    }
+    let resumed = Session { harness: "claude", session_id: "saved" }
+    let _ = start(mut resumed, "turn")
+    let unknown = receive(mut resumed, r#"{"type":"result","total_cost_usd":99.0,"usage":{"input_tokens":3,"output_tokens":4}}"#)
+    assert unknown.events[0].contains(r#""cost_usd":null"#)
+    let before = cost_snapshot(base)
+    let reduced = cost_snapshot(std.json.Value.parse(r#"{"totalCostUSD":2.5,"modelUsage":{"model":{"inputTokens":9}}}"#)?)
+    assert spent_between(before, reduced, 0).is_none()
+    assert spent_between(before, before, 10).is_none()
+}

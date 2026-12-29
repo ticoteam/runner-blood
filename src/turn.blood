@@ -1,0 +1,630 @@
+namespace runner
+
+priv struct Turn {
+    reap: runner.providers.ReapWatch = runner.providers.ReapWatch {}
+    gather: Gather = Gather {}
+    real: RealTurn = RealTurn {}
+    loan: RelayLoan = RelayLoan {}
+    // More model sockets of the same child, for calls that overlap.
+    lanes: Vec<Channel> = []
+    // What this turn's child and everything it starts carry. See housekeeping.
+    mark: str = ""
+    plan_home: str = ""
+    written_revision: u64 = 0
+    shell_home: str = ""
+    shell_root: str = ""
+    rotation: Rotation = Rotation {}
+    plan_root: str = ""
+    reporting: Reporting = Reporting {}
+    claimed_wall: f64 = 0.0
+    start_body: str = ""
+    session_unsaved: bool = false
+    continuation_lost: bool = false
+    refused_thread: str = ""
+    followups: Map<str, str> = []
+    notes_held: Map<str, str> = []
+    notes_report: str = ""
+    failure: std.json.Value = .Null
+    windows: Windows = Windows {}
+    capture: Capture = Capture {}
+    id: str
+    port: u64 = 0
+    secure: bool = false
+    origin: str = ""
+    attempt: std.json.Value = .Null
+    tried: Vec<str> = []
+    fallback_reason: str = ""
+    primary_limited: bool = false
+    tools_ran: bool = false
+    acted: bool = false
+    overloads: u64 = 0
+    resume_at: u64 = 0
+    continues: bool = false
+    spending: Vec<Spend> = []
+    new_segment: bool = false
+    spent_in: u64 = 0
+    spent_out: u64 = 0
+    bot: str
+    conversation: str
+    lease: runner.lifecycle.Lease
+    provider: runner.providers.Session
+    voice: Voice = Voice {}
+    page: PageScratch = PageScratch {}
+    channel: Channel = Channel {}
+    host: Option<runner.lifecycle.Host> = .None
+    child: Option<std.ffi.MutPtr<u8>> = .None
+    // The child has SIGKILL and only its exit remains. See stop_child.
+    stopping: bool = false
+    input_closed: bool = false
+    partial: std.bytes.Bytes = std.bytes.Bytes.new()
+    queue: runner.pace.Queue = runner.pace.Queue {}
+    flight: Flight = Flight {}
+    polling: Flight = Flight {}
+    checking_goal: bool = false
+    goal_misses: u64 = 0
+    goal_key: str = ""
+    goal_start: u64 = 0
+    renewal: Flight = Flight {}
+    outcome: str = ""
+    text: str = ""
+    deltas: str = ""
+    completion: str = ""
+    retry: u64 = 0
+    batch_end: i64 = 0
+    accepted: i64 = 0
+    flush_after: u64 = 0
+    poll_ms: u64 = 0
+    inputs_clock: InputClock = InputClock {}
+    interrupt_ms: u64 = 0
+    salvage_until: u64 = 0
+    confirmation: Flight = Flight {}
+    confirming: str = ""
+    settlement: Flight = Flight {}
+    push_listing: Flight = Flight {}
+    capturing: bool = false
+    need_ack: bool = false
+    ack_at: u64 = 0
+    timing: runner.commands.Timing = runner.commands.Timing {}
+    claimed_ms: u64 = 0
+    history: runner.worktrees.InitialHistory = runner.worktrees.InitialHistory {}
+    checkout_ready: bool = false
+    prepared: bool = false
+    awaiting_lane: bool = true
+    replayed_claim: bool = false
+    sample: u64 = 0
+    yielded: bool = false
+    drain_capped: bool = false
+    admitted: bool = false
+    awaiting_host: bool = false
+    waiting_fallback: bool = false
+    allocation_sample: u64 = 0
+    background_reminder: str = ""
+    start_at: u64 = 0
+    reserved_until: u64 = 0
+    placing: bool = false
+    reservation: Flight = Flight {}
+    returning: str = ""
+    wait_count: u64 = 0
+    uncertain_start: bool = false
+    synced: bool = false
+    done: bool = false
+}
+
+priv fn empty_or(s: str, fallback: str) -> str { if s.is_empty() { fallback.clone() } else { s.clone() } }
+
+priv fn harness(attempt: std.json.Value) -> str {
+    let cfg = field(attempt, "config")
+    let requested = empty_or(string(cfg, "harness"), string(attempt, "harness"))
+    let name = empty_or(requested, string(cfg, "runtime"))
+    if name == "claude" { "claude-code" } else { name }
+}
+
+priv fn interrupt_continuation(mut t: Turn) {
+    t.continuation_lost = true
+    t.outcome = "interrupted"
+    t.text = "The previous thread could not be resumed. This run is held for review to avoid repeating earlier work."
+    t.fallback_reason = ""
+}
+
+priv fn close_child(mut t: Turn) needs { Local } {
+    real_run_stop(mut t.real.run)
+    if t.child is .Some(c) {
+        let _ = Local.reap(c)
+        t.child = .None
+    }
+    t.stopping = false
+}
+
+priv fn store_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: u64)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    let writes: Vec<runner.storage.Row> = []
+    for raw in events {
+        let event = json(raw)
+        let kind = string(event, "kind")
+        if runner.providers.codex_child_event(t.provider, event) { continue }
+        if kind == "goal" {
+            event = scoped_goal(t, event)
+            if event.is_null() { continue }
+        }
+        if kind == "diagnostic" && record_diagnostic(db, t.id, event, [])? { continue }
+        if kind == "tokens" { metered(mut t, event) }
+        if kind == "rate_limits" { remember_window(mut t, event); continue }
+        if kind == "turn_failed" {
+            if t.provider.harness == "codex" && !string(t.attempt, "continue_thread").is_empty() &&
+                (!t.provider.confirmed || !t.provider.state.resume_failure.is_empty()) {
+                interrupt_continuation(mut t)
+                continue
+            }
+            if t.provider.state.resume_failure == "transcript_refused" {
+                t.outcome = "failed"
+                t.failure = event.clone()
+                t.text = string(event, "error")
+                t.fallback_reason = ""
+                if mark_refused(db, t)? {
+                    writes.push(runner.storage.Row { kind: "diagnostic", payload: r#"{"text":"The provider refused this session's transcript. The next turn starts a new session with subsequent messages."}"# })
+                }
+                continue
+            }
+            if wait_capacity(mut t, event, at / 1000) {
+                let note = "{\"error\":\"Model overloaded, retrying (${t.overloads}/5)\"}"
+                writes.push(runner.storage.Row { kind: "error", payload: note })
+                continue
+            }
+            t.outcome = "failed"
+            t.failure = event.clone()
+            t.text = string(event, "error")
+            if busy_model(event) { resolve_capacity(mut t) }
+            else if flag(event, "limit") { t.fallback_reason = "limit" }
+            else if string(event, "class") == "permission_error" || flag(event, "retryable") { t.fallback_reason = "unavailable" }
+            continue
+        }
+        if kind == "turn_completed" {
+            let status = string(event, "status")
+            t.outcome = match status {
+                "completed" | "interrupted" => status.clone(),
+                _ => "failed",
+            }
+            continue
+        }
+        if kind == "thread_confirmed" {
+            let thread = empty_or(t.provider.session_id, t.provider.thread_id)
+            if !t.lease.lost && !ephemeral(t.attempt) && !thread.is_empty() && !t.conversation.is_empty() {
+                stage_session(db, mut t, thread)?
+            }
+            continue
+        }
+        if kind == "message" || kind == "delta" { t.timing.mark("first_output", at / 1000) }
+        if (kind == "message" || (kind == "delta" && string(event, "delta_kind") != "thought")) &&
+            !string(event, "text").trim().is_empty() { t.timing.mark("first_text", at / 1000) }
+        let claude = t.provider.harness == "claude-code" || t.provider.harness == "claude"
+        if claude && kind == "tool" && string(event, "parent_id").is_empty() && string(event, "status") == "started" {
+            t.text = ""
+            t.deltas = ""
+        }
+        if t.provider.harness == "pi" && kind == "tool" && string(event, "phase") == "tool_execution_start" {
+            t.text = ""
+            t.deltas = ""
+        }
+        if kind == "message" { t.acted = true }
+        if kind == "message" && !flag(event, "progress") && (claude || flag(event, "final") || t.text.is_empty()) {
+            t.text = string(event, "text")
+        }
+        if kind == "delta" && string(event, "delta_kind") != "thought" { t.deltas.push(string(event, "text")) }
+        if kind == "tool" { t.tools_ran = true }
+        if kind == "error" { t.text = string(event, "error") }
+        match kind {
+            "delta" | "message" | "tokens" | "status" | "error" | "tool" | "diagnostic" | "goal" => {
+                let payload = std.json.object()
+                if event is .Object { keys, values } {
+                    for i in 0..keys.len() {
+                        if keys[i] != "kind" { payload.push(keys[i], values[i]) }
+                    }
+                }
+                writes.push(runner.storage.Row { kind, payload: std.json.ObjectBuilder.finish(move payload).encode() })
+            },
+            _ => {}
+        }
+    }
+    if writes.is_empty() { return }
+    let last = if t.provider.acp_tail_sent {
+        db.append_handoff(t.id, writes.view_of(), t.provider.thread_id, t.provider.acp_tail_record)?
+    } else { db.append_batch(t.id, writes.view_of())? }
+    if t.provider.acp_tail_sent {
+        t.provider.acp_tail_sent = false
+        t.provider.acp_tail_record = ""
+    }
+    let seq = last - writes.len().to_i64()
+    for row in writes {
+        seq += 1
+        t.queue.push(seq, row.kind, row.payload.len(), at)
+    }
+}
+
+priv fn apply_batch(db: runner.storage.Db, mut t: Turn, incoming: runner.providers.Batch)
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let batch = voice_batch(db, mut t, incoming)?
+    if t.gather.due != 0 && (batch.close || batch.terminate || !batch.frames.is_empty() ||
+        !batch.steered_inputs.is_empty() || !batch.accepted_inputs.is_empty() || !batch.refused_inputs.is_empty()) {
+        flush_gather(db, mut t, now_us())?
+    }
+    if t.child is .Some(c) {
+        for frame in batch.frames {
+            if t.lease.lost || t.stopping { break }
+            if t.capture.enabled {
+                let at = now_us() / 1000
+                capture_start(mut t.capture, t.attempt, t.provider.harness, at)
+                capture_frame(mut t.capture, "out", frame, at)
+            }
+            acp_before_frame(mut t, frame)
+            if Local.frame(c, frame) < 0 {
+                t.text = "Provider input closed"
+                t.outcome = "failed"
+                t.input_closed = true
+                break
+            }
+            observe_notes(mut t, frame)
+        }
+        if batch.close { Local.signal_child(c, 0) }
+        if batch.terminate { Local.signal_child(c, 1) }
+    }
+    for mid in batch.steered_inputs {
+        let _ = db.input_phase(t.id, mid, .Some("steered"))?
+    }
+    for mid in batch.refused_inputs {
+        let phase = if t.provider.harness == "codex" || t.provider.harness == "pi" { "carried" } else { "refused" }
+        let _ = db.input_phase(t.id, mid, .Some(phase))?
+    }
+    for mid in batch.accepted_inputs {
+        let _ = t.followups.remove(mid)
+        let _ = db.input_phase(t.id, mid, .Some("accepted"))?
+        t.need_ack = true
+    }
+    if t.provider.acp_tail_sent {
+        // Keep the prefix on the prompt boundary even after a fallback.
+        store_events(db, mut t, batch.events, now_us())?
+    } else { record_events(db, mut t, batch.events, now_us())? }
+}
+
+priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -> bool
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let .Some(c) = t.child else { return false }
+    acp_poll_children(mut t, false)
+    let n = Local.read(c, mut scratch.slice_mut(0, 65536))
+    if n == 0 { return false }
+    if n < 0 {
+        // Closed output does not mean the group has exited. Kill it now and
+        // collect the exit code on a later pass instead of waiting here.
+        if Local.exited(c) != 1 {
+            if !t.stopping {
+                Local.signal_child(c, 2)
+                t.stopping = true
+            }
+            return false
+        }
+        let exit_code = Local.reap(c)
+        t.child = .None
+        t.stopping = false
+        if t.partial.len() > 0 {
+            let line = t.partial.to_str() ?? ""
+            if t.capture.enabled { capture_frame(mut t.capture, "in", line, now_us() / 1000) }
+            let final_line = receive_frame(mut t, line)
+            apply_batch(db, mut t, final_line)?
+            if !t.lease.lost && t.provider.reopen_prompt.is_some() { reopen_compacted(db, mut t)?; return true }
+        }
+        let result = runner.providers.exited(mut t.provider, exit_code, "")
+        apply_batch(db, mut t, result)?
+        if t.outcome.is_empty() && !t.voice.restart { t.outcome = "failed" }
+        return true
+    }
+    // The first read can already contain adjacent complete frames. Join
+    // these without ever waiting for the next read before the first commit.
+    t.gather.first_read = !t.gather.seen
+    let bytes = scratch.view_of()
+    let to = n.to_u64()
+    let from: u64 = 0
+    while true {
+        let .Some(line) = take_line(mut t.partial, bytes, mut from, to) else { break }
+        if t.capture.enabled { capture_frame(mut t.capture, "in", line, now_us() / 1000) }
+        let batch = receive_frame(mut t, line)
+        apply_batch(db, mut t, batch)?
+        if !t.lease.lost && t.provider.reopen_prompt.is_some() {
+            t.gather.first_read = false
+            flush_gather(db, mut t, now_us())?
+            reopen_compacted(db, mut t)?
+            return true
+        }
+    }
+    if t.gather.first_read {
+        t.gather.first_read = false
+        flush_gather(db, mut t, now_us())?
+    }
+    if t.partial.len() > 4000000 { t.outcome = "failed"; t.text = "Oversized provider frame" }
+    true
+}
+
+priv fn claim_turn(db: runner.storage.Db, raw: std.json.Value, replayed: bool) -> Turn
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    // A real claim carries secrets. Only its clean copy is ever recorded.
+    let clean = raw.clone()
+    let real = RealTurn {}
+    if !is_synthetic() {
+        let (shown, held) = real_claim(raw)
+        clean = shown
+        real = held
+    }
+    let attempt = resume_source(clean)
+    if page_request(attempt) { attempt = page_claim(attempt) }
+    if (try std.text.strip_prefix(string(attempt, "bot"), "bot:")) is .Ok(slug) {
+        attempt = command_row(attempt, "bot", .Str(slug.clone()))
+    }
+    let id = string(attempt, "id")
+    let bot = string(attempt, "bot")
+    if !identifier(id) || !identifier(bot) { fail runner.storage.Error.Invalid }
+    db.record(id, attempt.encode())?
+    let cfg = field(attempt, "config")
+    let runtime = empty_or(runner.catalog.resolve(cfg), harness(attempt))
+    let conv = primary_key(attempt, runtime)
+    let stamp = now_us() / 1000
+    let duration = std.num.min<u64>(number(attempt, "lease_seconds", 60), 86400) * 1000
+    let fork = string(attempt, "fork_thread")
+    let provider = runner.providers.Session {
+        harness: runtime.clone(), thread_id: fresh_thread(real, runtime, "local-$id"), turn_id: id.clone(), session_id: "",
+        fork_from: fork, model: string(cfg, "model"), now_ms: stamp,
+        effort: empty_or(string(cfg, "reasoning_effort"), string(cfg, "effort")),
+    }
+    let t = Turn { claimed_ms: stamp, replayed_claim: replayed, attempt: attempt.clone(), id: id.clone(), bot, conversation: conv, provider, lease: runner.lifecycle.lease(stamp, duration), poll_ms: stamp + 250 }
+    t.claimed_wall = std.time.wall_ns().to_f64() / 1000000000.0
+    t.timing.mark("claimed", stamp)
+    record_claim_grant(mut t, stamp)
+    t.real = move real
+    t
+}
+
+// A hub can race a busy-lane report. Record and renew that claim immediately,
+// but resolve its session and epoch only after the previous owner settles.
+priv fn bind_lane(db: runner.storage.Db, mut t: Turn, config: std.json.Value)
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    t.awaiting_lane = false
+    real_bind(mut t.real, config)
+    if !compatible_provider(mut t) { return }
+    let attempt = t.attempt.clone()
+    let runtime = t.provider.harness.clone()
+    let replayed = t.replayed_claim
+    let id = t.id.clone()
+    let cleared = false
+    let previous = if release_parent(db, t, config)? { t.provider.fork_from.clone() }
+        else { source_previous(db, attempt, t.bot, t.conversation, runtime, replayed, mut cleared)? }
+    if cleared { t.attempt = cleared_claim(attempt) }
+    t.provider.session_id = if ephemeral(attempt) { "" } else { empty_or(string(attempt, "continue_thread"), previous) }
+    let local = fresh_thread(t.real, runtime, "local-$id")
+    t.provider.thread_id = empty_or(t.provider.session_id, local)
+    if page_request(attempt) && (burst_turn(attempt) || !t.provider.fork_from.is_empty() ||
+        !string(attempt, "continue_thread").is_empty() || !field(attempt, "source_continuation").is_null() ||
+        !string(meeting(attempt), "voice_call").is_empty()) {
+        t.outcome = "failed"
+        t.text = "A page requires a fresh provider session"
+        return
+    }
+    if !source_allowed(db, attempt, previous, replayed)? {
+        if runtime == "codex" && field(attempt, "source_continuation").is_null() &&
+            identifier(string(attempt, "continue_thread")) && t.provider.fork_from.is_empty() && !ephemeral(attempt) {
+            t.continuation_lost = true
+            t.provider.session_id = ""
+            // A Clear invalidated a locally corroborated continuation. Use
+            // its old ID only for the start receipt, never for a new session.
+            t.provider.thread_id = if cleared { string(attempt, "continue_thread") } else { local }
+            return
+        }
+        t.outcome = "failed"
+        t.text = "Source session could not be confirmed"
+        return
+    }
+    // Native thread roots cannot inherit the old shared bot transcript.
+    let key = conversation_key(attempt)
+    let first = (key == "public" || key.starts_with("root:")) && previous.is_empty() &&
+        !cleared && !ephemeral(attempt) && !task_side(attempt) && !held_primary(attempt) &&
+        t.provider.session_id.is_empty() && field(attempt, "source_continuation").is_null()
+    t.attempt = command_row(t.attempt, "_first_turn", .Bool(first))
+    choose_held(db, mut t)?
+    if task_side(t.attempt) { bind_task_side(db, mut t)? }
+    bypass_refused(db, mut t)?
+    if t.outcome.is_empty() { let _ = bind_acp(db, mut t)? }
+}
+
+// Allocate a process independently from sending the first provider frame.
+// A retry of the start acknowledgement must retain the same allocation.
+priv fn launch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, stamp: u64)
+    needs { Local, std.sys.Fs, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
+    let runtime = t.provider.harness.clone()
+    t.port = port
+    if !account_authorized(mut t, runtime) { return }
+    if !materialize_plan(mut pool, mut t, runtime) {
+        let _ = refuse_account(mut t, "The selected subscription could not be prepared")
+        return
+    }
+    if !agy_plan_prepare(mut t) { return }
+    if !page_request(t.attempt) { t.provider.skills = skill_folder(stage_skills(port, t.id, t.bot), turn_checkout(t.attempt)) }
+    real_session(mut t)
+    let arguments = runtime.clone()
+    for a in runner.providers.arguments(t.provider) {
+        if a.contains("\n") { fail runner.storage.Error.Invalid }
+        arguments.push("\n")
+        arguments.push(a)
+    }
+    if !identifier(runtime) { fail runner.storage.Error.Invalid }
+    t.timing.mark("skills_ready", now_us() / 1000)
+    load_cost(db, mut t)?
+    if string(field(t.attempt, "config"), "fixture_spawn_failure") != runtime {
+        borrow_child(db, mut pool, mut t, arguments, stamp)?
+    }
+    if t.child.is_none() {
+        t.outcome = "failed"
+        t.text = if t.real.active { "The provider could not be started" } else { "Fake provider unavailable" }
+        t.fallback_reason = "unavailable"
+        return
+    }
+    let choice = if t.real.active { turn_servers(t) } else { launch_choice(t.attempt, runtime) }
+    log_mcp_rejections(t.bot, choice)
+    record_mcp_problems(db, mut t, choice)?
+    capture_start(mut t.capture, t.attempt, runtime, stamp)
+    if t.timing.warm.is_none() { t.timing.warm = .Some(t.provider.warm) }
+    t.timing.mark("harness_spawned", now_us() / 1000)
+}
+
+// Waits release the scheduler. Other leases, uploads and child pipes keep moving.
+priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, stamp: u64, mut drain: runner.lifecycle.Drain)
+    needs { Local, std.sys.Fs, std.sys.Process, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
+    let id = t.id.clone()
+    let thread = t.provider.thread_id.clone()
+    let runtime = t.provider.harness.clone()
+    if now_us() / 1000 >= t.lease.deadline_ms { return }
+    // Grants, plan, command and version come first. Other turns keep moving
+    // while a request or a probe of this one is still running.
+    if t.real.active && !t.continuation_lost &&
+        (!real_prepared(mut pool, mut t, runtime, stamp) || !relay_lent(mut pool.relay, mut t, stamp)) {
+        t.start_at = stamp + 25
+        return
+    }
+    let key = if t.wait_count == 0 { "started:$id" } else { "started:$id:${t.wait_count}" }
+    if runtime == "codex" && !t.continuation_lost && !burst_turn(t.attempt) && !held_primary(t.attempt) &&
+        t.child.is_none() {
+        let allocate = !field(t.attempt, "start_reservation_seconds").is_null()
+        // Claim a kept child before acknowledging even an older hub. A dead
+        // child can be replaced here. Once claimed, its exit belongs to this
+        // turn and dispatch must not send the same message to another child.
+        if !allocate && !t.provider.session_id.is_empty() && !allocation_samples(t).is_array() {
+            for saved in pool.children {
+                if saved.session.harness == runtime && saved.session.session_id == t.provider.session_id {
+                    allocate = true
+                    break
+                }
+            }
+        }
+        if allocate {
+            launch_host(db, port, mut pool, mut t, stamp)?
+            // A refused start never enters start_goal, which normally clears
+            // the preceding turn's usage. Keep the session baseline only.
+            if t.provider.warm { t.provider.state = runner.providers.TurnState {} }
+            if t.child.is_none() || now_us() / 1000 >= t.lease.deadline_ms { return }
+        }
+    }
+    let allocation = if t.child.is_some() { ",\"harness_allocated\":true" } else { "" }
+    if !t.uncertain_start {
+        let sample = snapshot(t.reporting)
+        t.start_body = "{\"thread_id\":${std.json.encode(thread)}$allocation$sample}"
+    }
+    let started = request(port, "attempts/$id/started", t.start_body, key)
+    t.uncertain_start = retryable(started)
+    if t.uncertain_start { t.start_at = stamp + 1000; return }
+    // The hub has already taken this delivery back. Record that decision
+    // before teardown so recovery cannot synthesize a second settlement.
+    if !success(started) && failure_field(started, "code") == "payer_wait" {
+        db.phase(id, "historical")?
+        abandon(mut t.flight)
+        // Only a page's folder must be removed before this turn is dropped.
+        if t.page.path.is_empty() { detach_child(mut pool, mut t) } else { close_child(mut t) }
+        close_page(mut t)
+        t.placing = false
+        t.reserved_until = 0
+        t.outcome = "interrupted"
+        t.done = true
+        return
+    }
+    if !success(started) && failure_field(started, "code") == "burst_draining" {
+        let _ = runner.lifecycle.drain(mut drain, "refuse", id, stamp)
+        t.yielded = true
+        t.outcome = "interrupted"
+        t.text = "Turn returned before start"
+        return
+    }
+    if failure_field(started, "code") == "start_wait" && t.wait_count < 4 {
+        let waits: Vec<u64> = [1000, 2000, 4000, 8000]
+        t.start_at = stamp + waits[t.wait_count]
+        t.wait_count += 1
+        t.reserved_until = 0
+        t.placing = false
+        return
+    }
+    if !success(started) || flag(started.body, "stop") {
+        t.text = "Start refused"
+        t.outcome = "interrupted"
+        return
+    }
+    t.timing.mark("acknowledged", now_us() / 1000)
+    t.port = port
+    t.admitted = true
+    t.poll_ms = stamp + 250
+    if now_us() / 1000 >= t.lease.deadline_ms { return }
+    db.phase(id, "running")?
+    if t.continuation_lost { interrupt_continuation(mut t); return }
+    // A reserved kept host stays blank through every unaccepted /started.
+    if runtime == "codex" && t.provider.warm && t.child is .Some(kept) {
+        if Local.lease(kept, lease_marker(t)) != 0 {
+            let _ = stop_child(mut t)
+            t.text = "Kept provider could not accept its turn"
+            t.outcome = "failed"
+            return
+        }
+    }
+    // A held primary selects its fallback before admission. A primary
+    // that fails to allocate can still need a local check at fallback.
+    t.waiting_fallback = held_primary(t.attempt)
+    if t.child.is_none() && allocation_samples(t).is_array() {
+        t.awaiting_host = true
+        t.start_at = 0
+        return
+    }
+    dispatch_host(db, port, mut pool, mut t, stamp)?
+}
+
+priv fn dispatch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, stamp: u64)
+    needs { Local, std.sys.Fs, std.sys.Process, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
+    let thread = t.provider.thread_id.clone()
+    let room = personal_room(t.attempt)
+    if !room.is_empty() && !runner.worktrees.room_current(room) {
+        t.outcome = "failed"
+        t.text = "Personal checkout changed before launch"
+        return
+    }
+    if burst_turn(t.attempt) && !runner.worktrees.burst_ready(string(t.attempt, "burst_repository")) {
+        t.outcome = "interrupted"
+        t.text = "The prepared Burst checkout is no longer available"
+        return
+    }
+    if t.child.is_none() {
+        launch_host(db, port, mut pool, mut t, stamp)?
+        if t.child.is_none() {
+            if !t.waiting_fallback && t.fallback_reason == "unavailable" &&
+                field(t.attempt, "fixture_fallback_pressure").is_array() &&
+                !string(field(field(t.attempt, "config"), "fallback"), "harness").is_empty() {
+                t.awaiting_host = true
+                t.waiting_fallback = true
+                t.allocation_sample = 0
+                t.start_at = 0
+                t.outcome = ""
+            }
+            return
+        }
+    }
+    errdefer close_child(mut t)
+    if begin_call(mut t) { return }
+    if !page_request(t.attempt) { t.attempt = with_instruction_hash(t.attempt) }
+    let links = field(t.attempt, "worktrees")
+    if links.is_array() && !page_request(t.attempt) {
+        let rules = runner.worktrees.checkout_rules(links)
+        let digest = if rules.is_empty() { "" } else { std.enc.hex_32(std.crypto.sha256(rules)) }
+        t.attempt = command_row(t.attempt, "_repo_rules", .Str(rules))
+        t.attempt = command_row(t.attempt, "_repo_rules_digest", .Str(digest))
+    }
+    let enriched = if page_request(t.attempt) { t.attempt.clone() } else { bot_context(t.attempt) }
+    let prompt = if t.refused_thread.is_empty() { provider_prompt(db, enriched, mut t, thread)? }
+        else { refusal_prompt(db, enriched, t.refused_thread)? }
+    if !t.background_reminder.is_empty() { prompt.push("\n\n${t.background_reminder}") }
+    prepare_acp(db, mut t)?
+    let batch = start_attempt(db, mut t, prompt)?
+    if !t.refused_thread.is_empty() {
+        t.provider.session_reason = "resume_failed"
+        t.provider.session_detail = "the provider refused its transcript"
+    }
+    apply_batch(db, mut t, batch)?
+}

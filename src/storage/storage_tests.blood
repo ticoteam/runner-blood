@@ -1,0 +1,225 @@
+namespace runner.storage
+
+test "the upload budget stops before a second megabyte row and never strands a single larger row" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        db.record("big", "{}")?
+        let chunk = "x"
+        for i in 0..20 { chunk = "$chunk$chunk" }
+        let payload = "{\"text\":\"$chunk\"}"
+        let _ = append_event(db, "big", "delta", payload)?
+        let _ = append_event(db, "big", "delta", payload)?
+        let _ = append_event(db, "big", "message", "{\"text\":\"$chunk$chunk\"}")?
+        for seq in 1..4 {
+            let prefix = db.batch("big", 3)?
+            assert prefix.last == seq.to_i64()
+            assert (prefix.body.len() > 1_800_000) == (seq == 3)
+            assert prefix.rows.len() == 1 && prefix.rows[0].seq == seq.to_i64()
+            db.ack("big", prefix.last)?
+        }
+        assert db.pending("big")?.is_empty()
+    }
+}
+
+test "write reservation rolls back a broken batch, snapshots are bounded, ack never rewinds" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        db.record("a", r#"{"id":"a","attempt_\u0063redential":"discard"}"#)?
+        let list = db.unfinished()?
+        assert list.len() == 1 && !list[0].start_confirmed()
+        assert !list[0].payload.contains("discard")
+        let bad = [
+            Row { kind: "tokens", payload: "{}" },
+            Row { kind: "tool", payload: "{" },
+        ]
+        assert (try db.append_batch("a", bad)) is .Err(_)
+        assert db.snapshot("a")? == 0
+        exec(db, "CREATE TRIGGER reject_event BEFORE INSERT ON events WHEN NEW.kind='refused' BEGIN SELECT raise(ABORT,'synthetic failure'); END", [])?
+        let refused = [
+            Row { kind: "delta", payload: "{}" },
+            Row { kind: "refused", payload: "{}" },
+        ]
+        assert (try db.append_batch("a", refused)) is .Err(_)
+        assert db.snapshot("a")? == 0
+        let rows: Vec<Row> = []
+        for i in 0..150 { rows.push(Row { kind: "delta", payload: "$i" }) }
+        assert db.append_batch("a", rows.view_of())? == 150
+        let sent = db.batch("a", 150)?
+        assert sent.rows.len() == 100 && sent.key == "events:a:1:100"
+        assert db.batch_limit("a", 150, 50, false)?.last == 50
+        assert append_event(db, "a", "status", r#"{"planned_drain":true,"ok":1}"#)? == 151
+        db.ack("a", 100)?
+        db.ack("a", 40)?
+        assert (try db.ack("a", 152)) is .Err(_)
+        assert db.pending_after("a", 130)?[0].seq == 131
+        let rest = db.batch("a", 150)?
+        assert rest.rows.len() == 50 && rest.last == 150
+        db.ack("a", 150)?
+        let compat = db.batch_limit("a", 151, 100, true)?
+        assert !compat.body.contains("planned_drain") && compat.body.contains("ok")
+        assert db.batch("a", 151)?.body.contains("planned_drain")
+    }
+}
+
+test "a late result survives another connection's recovery and history is not retried" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "runner.sqlite")
+        let db = open(path)?
+        defer Db.close(move db)
+        db.record("run", "{}")?
+        assert db.unfinished()?.len() == 1
+        let other = open(path)?
+        defer Db.close(move other)
+        let saved = other.finish("run", r#"{"outcome":"completed","last_seq":99}"#)?
+        assert saved.contains("\"last_seq\":0")
+        assert db.recovery("run", "stopped", true)? == .Some(saved)
+        other.phase("run", "historical")?
+        assert db.recovery("run", "stopped", false)? is .None
+        assert db.unfinished()?.is_empty()
+        db.record("new", "{}")?
+        let interrupted = db.recovery("new", "stopped", true)? ?? ""
+        assert interrupted.contains("unpublished")
+    }
+}
+
+test "epoch clears primary and side sessions only and a stale forget preserves replacement" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        db.save_session("a", "chat", "pi", "old")?
+        db.save_session("a", "chat#side:model", "codex", "side")?
+        db.save_session("a", "chat2", "pi", "untouched")?
+        db.save_session("b", "chat", "pi", "other")?
+        assert db.epoch_moved("a", "cid", "chat", 4)?
+        assert !db.epoch_moved("a", "cid", "chat", 4)?
+        assert !db.epoch_moved("a", "cid", "missing", 3)?
+        assert db.session("a", "chat", "pi")? is .None
+        assert db.session("a", "chat#side:model", "codex")? is .None
+        assert db.session("a", "chat2", "pi")? == .Some("untouched")
+        assert db.session("b", "chat", "pi")? == .Some("other")
+        db.save_session("a", "chat", "pi", "new")?
+        assert !db.epoch_moved("a", "cid", "chat", 4)?
+        db.forget_session("a", "chat", "pi", "old")?
+        db.fence_session("a", "chat", .Some(0))?
+        assert db.session("a", "chat", "pi")? == .Some("new")
+        db.fence_session("a", "chat", .Some(1))?
+        assert db.session("a", "chat", "pi")? is .None
+        assert db.repo_rules("t", .Some("d"))? == .Some("d")
+        assert db.cursor("t", .Some("m"))? == .Some("m")
+        assert db.cursor("t", .None)? == .Some("m")
+    }
+}
+
+test "an ACP refusal preserves the thread and cursor and releases only its own conversation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        db.save_acp("bot", "chat", "local", "remote", .None)?
+        let _ = db.cursor("local", .Some("message"))?
+        assert !db.release_acp("bot", "chat", "local", "previous", "history", "restore")?
+        assert !db.release_acp("bot", "other", "local", "remote", "history", "restore")?
+        assert db.repo_rules("restore", .None)? is .None
+        exec(db, "CREATE TRIGGER deny_restore BEFORE INSERT ON session_repo_rules WHEN NEW.thread='restore' BEGIN SELECT RAISE(ABORT,'synthetic'); END", [])?
+        assert (try db.release_acp("bot", "chat", "local", "remote", "history", "restore")) is .Err(_)
+        assert db.repo_rules("acp-conversation:local", .None)? == .Some("remote")
+        assert db.repo_rules("history", .None)? is .None
+        exec(db, "DROP TRIGGER deny_restore", [])?
+        assert db.release_acp("bot", "chat", "local", "remote", "history", "restore")?
+        assert db.session("bot", "chat", "antigravity")? == .Some("local")
+        assert db.repo_rules("acp-conversation:local", .None)? is .None
+        assert db.repo_rules("restore", .None)? == .Some("owed")
+        assert db.cursor("local", .None)? == .Some("message")
+    }
+}
+
+test "legacy remote-only Antigravity identity migrates atomically with cursor and sizes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        let remote = "a9000000-0000-4000-8000-000000000099"
+        let local = "11111111-2222-4333-8444-555555555555"
+        db.save_session("bot", "chat", "antigravity", remote)?
+        let _ = db.cursor(remote, .Some("m-42"))?
+        let _ = db.repo_rules(remote, .Some("digest-abc"))?
+        exec(db, "INSERT INTO session_sizes VALUES(?,7,1200)", [remote.clone()])?
+        assert !db.is_acp_local(remote)?
+        assert db.migrate_acp_legacy("bot", "chat", remote, local)?
+        assert db.session("bot", "chat", "antigravity")? == .Some(local.clone())
+        assert db.repo_rules("acp-conversation:$local", .None)? == .Some(remote.clone())
+        assert db.is_acp_local(local)?
+        assert db.cursor(local, .None)? == .Some("m-42")
+        assert db.cursor(remote, .None)? is .None
+        assert db.repo_rules(local, .None)? == .Some("digest-abc")
+        assert db.repo_rules(remote, .None)? is .None
+        assert scalar(db, "SELECT turns FROM session_sizes WHERE thread=?", [local.clone()])? == .Some("7")
+        assert scalar(db, "SELECT turns FROM session_sizes WHERE thread=?", [remote.clone()])? is .None
+        // A thread already marked local whose pairing is removed must NOT migrate.
+        exec(db, "DELETE FROM session_repo_rules WHERE thread=?", ["acp-conversation:$local"])?
+        assert !db.migrate_acp_legacy("bot", "chat", local, "22222222-2222-4333-8444-555555555555")?
+    }
+}
+
+test "diagnostic revisions, retention and forgotten file stamps" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        db.stderr("a", "once")?
+        db.stderr("a", "once")?
+        db.stderr("a", "twice")?
+        db.stderr_sent("a", 1)?
+        let tails = db.pending_stderr(.None)?
+        assert tails.len() == 1 && tails[0].revision == 2
+        db.stderr_sent("a", 2)?
+        assert db.pending_stderr(.Some("a"))?.is_empty()
+        exec(db, "UPDATE attempt_stderr SET updated=datetime('now','-8 days')", [])?
+        db.stderr("next", "new")?
+        assert scalar(db, "SELECT count(*) FROM attempt_stderr", [])? == .Some("1")
+        for n in 0..22 { db.failed_tool("a", "{\"item_id\":\"call-$n\"}")? }
+        let kept = db.pending_failed_tools(.Some("a"))?
+        assert kept.len() == 20 && kept[0].item == "call-2"
+        db.failed_tools_sent("a", ["call-2"])?
+        assert db.pending_failed_tools(.None)?.len() == 19
+        exec(db, "UPDATE attempt_failed_tools SET updated=datetime('now','-8 days')", [])?
+        db.failed_tool("b", r#"{"item_id":"kept"}"#)?
+        assert db.pending_failed_tools(.None)?.len() == 1
+        let files = [Stamp { path: "sample", stamp: "one" }]
+        assert unreported_files(db, "a", files)?.len() == 1
+        assert unreported_files(db, "a", files)?.is_empty()
+        assert unreported_files(db, "a", [])?.is_empty()
+        assert unreported_files(db, "a", files)?.len() == 1
+    }
+}
+
+test "a receipt skips its own flush and restores full durability for the next commit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        db.record("a", "{}")?
+        let last = append_event(db, "a", "delta", r#"{"text":"one"}"#)?
+        assert run(db.writer, "PRAGMA synchronous", [])?[0][0] == "2"
+        assert db.try_ack("a", last)?
+        assert run(db.writer, "PRAGMA synchronous", [])?[0][0] == "2"
+        assert db.pending("a")?.is_empty()
+        // A refused receipt restores the setting as well.
+        assert (try db.try_ack("a", last + 1)) is .Err(_)
+        assert run(db.writer, "PRAGMA synchronous", [])?[0][0] == "2"
+    }
+}

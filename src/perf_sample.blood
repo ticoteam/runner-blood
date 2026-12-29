@@ -1,0 +1,101 @@
+namespace runner
+
+priv fn perf_cores(raw: std.json.Value) -> u64 {
+    std.num.clamp<u64>(number(raw, "cores", 1), 1, 65536)
+}
+
+priv fn perf_load(raw: std.json.Value) -> Vec<f64> {
+    let load = field(raw, "load")
+    let values: Vec<f64> = []
+    if !load.is_array() || load.len() != 3 { return values }
+    for i in 0..3 {
+        let entry = load.at(i) ?? .Null
+        let value = entry.as_f64() ?? -1.0
+        if !(value >= 0.0 && value <= 1000000.0) { return [] }
+        values.push(value)
+    }
+    values
+}
+
+// The high-level receipt never enumerates processes or needs a CPU baseline.
+priv fn perf_snapshot(raw: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let load = perf_load(raw)
+    if !load.is_empty() { out.push("cpu_pct", perf_decimal(100.0 * load[0] / perf_cores(raw).to_f64())) }
+    if perf_percentage(perf_memory(raw)) is .Some(value) { out.push("mem_pct", perf_decimal(value)) }
+    out.finish()
+}
+
+priv fn perf_volumes(raw: std.json.Value) -> std.json.Value {
+    let disks = field(raw, "disk")
+    let result: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    for key in ["state", "projects"] {
+        let entry = field(disks, key)
+        let .Some(total) = field(entry, "total_bytes").as_u64() else { continue }
+        let .Some(free) = field(entry, "free_bytes").as_u64() else { continue }
+        if free > total || seen.contains("$total/$free") { continue }
+        seen.push("$total/$free")
+        result.push(json("{\"volume\":\"$key\",\"total_bytes\":$total,\"free_bytes\":$free}"))
+    }
+    json(std.json.encode(result))
+}
+
+priv fn perf_quota(raw: std.json.Value, cores: f64) -> f64 {
+    let values = perf_words(string(field(raw, "cgroup"), "cpu.max"))
+    if values.len() < 2 { return cores }
+    let quota = perf_uint(values[0]) ?? 0
+    let period = perf_uint(values[1]) ?? 0
+    if quota == 0 || period == 0 { return cores }
+    quota.to_f64() / period.to_f64()
+}
+
+// Each consecutive fixture reading represents the next 60-second sample.
+priv fn perf_sample(raw: std.json.Value, prior: PerfBaseline, current: PerfBaseline, active: u64, at: f64) -> std.json.Value {
+    let sample = std.json.object()
+    let cores = perf_cores(raw)
+    let total_rate = 0.0
+    let processes = perf_top(prior, current, cores.to_f64(), mut total_rate)
+    let cpu = total_rate / cores.to_f64()
+    if prior.cpu.total > 0 && current.cpu.total > prior.cpu.total {
+        let busy = perf_sub(current.cpu.busy, prior.cpu.busy)
+        cpu = 100.0 * busy.to_f64() / (current.cpu.total - prior.cpu.total).to_f64()
+    }
+    let mem = perf_memory(raw)
+    let scope = if mem.container { "container" } else { "host" }
+    if flag(raw, "docker") && prior.usage.is_some() && current.usage.is_some() {
+        let delta = perf_sub(current.usage ?? 0, prior.usage ?? 0)
+        cpu = delta.to_f64() / (600000.0 * perf_quota(raw, cores.to_f64()))
+        scope = "container"
+    }
+    sample.push("at", std.json.Value.from_f64(at))
+    sample.push("interval_s", std.json.Value.from_u64(60))
+    sample.push("scope", .Str(scope.clone()))
+    if scope == "container" {
+        let origin = if mem.container { "container" } else { "host" }
+        sample.push("memory_scope", .Str(origin))
+    }
+    sample.push("cpu", perf_decimal(std.num.min<f64>(cpu, 100.0)))
+    sample.push("cores", std.json.Value.from_u64(cores))
+    let load: Vec<std.json.Value> = []
+    for value in perf_load(raw) { load.push(perf_decimal(value)) }
+    if !load.is_empty() { sample.push("load", json(std.json.encode(load))) }
+    if mem.total > 0 {
+        sample.push("mem_total", std.json.Value.from_u64(mem.total))
+        sample.push("mem_used", std.json.Value.from_u64(perf_sub(mem.total, mem.available)))
+    }
+    if perf_stall(raw, true, mem.container) is .Some(n) { sample.push("mem_psi", perf_decimal(n)) }
+    if perf_stall(raw, false, mem.container) is .Some(n) { sample.push("io_psi", perf_decimal(n)) }
+    if mem.swap_total > 0 {
+        sample.push("load_swap_total", std.json.Value.from_u64(mem.swap_total))
+        sample.push("load_swap_used", std.json.Value.from_u64(mem.swap_used))
+        if string(raw, "platform") != "darwin" {
+            sample.push("swap_total", std.json.Value.from_u64(mem.swap_total))
+            sample.push("swap_used", std.json.Value.from_u64(mem.swap_used))
+        }
+    }
+    sample.push("active", std.json.Value.from_u64(active))
+    sample.push("disk", perf_volumes(raw))
+    sample.push("procs", processes)
+    sample.finish()
+}

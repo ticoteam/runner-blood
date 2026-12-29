@@ -1,0 +1,83 @@
+#!/usr/bin/python3
+"""An offline ACP peer whose marked SQLite step rejects its own saved history."""
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+
+assert os.environ["TICO_SYNTHETIC"] == "1" and sys.argv[1:3] == ["antigravity", "acp"]
+assert Path(".synthetic").is_file()
+mode = Path("synthetic-step-mode").read_text()
+old = "00000000-0000-4000-8000-000000000001"
+new = "00000000-0000-4000-8000-000000000002"
+conversation = ""
+
+
+def send(**body):
+    print(json.dumps(body), flush=True)
+
+
+def append_failure():
+    message = "messages.3.content.0: Invalid `signature` in `thinking` block"
+    if mode == "silent":
+        message = "messages.2.content.1.thinking.signature: Field required"
+    elif mode == "malformed":
+        message = "messages.2.content.X.thinking.signature: Field required"
+    step = f"Error 400, Message: {message}, Status: INVALID_ARGUMENT, Details: [synthetic-private-step]"
+    with closing(sqlite3.connect(f"synthetic-acp-{old}.db")) as db, db:
+        db.execute("INSERT INTO steps(step_type,step_payload) VALUES (17,?)", (step.encode(),))
+
+
+for raw in sys.stdin:
+    frame = json.loads(raw)
+    method, params = frame["method"], frame["params"]
+    aid = os.pread(int(os.environ["HUB_TOKEN"].rsplit("/", 1)[1]), 16, 0).decode("ascii")
+    result = {}
+    if method == "initialize":
+        result = {"agentCapabilities": {"sessionCapabilities": {"resume": {}}}}
+    elif method == "authenticate":
+        assert params == {"methodId": "oauth-personal"}
+    elif method in ("session/new", "session/resume"):
+        assert aid in ("a1", "a3", "a4", "a5")
+        assert (method == "session/new") == (aid == "a3" or (mode == "refused" and aid == "a4"))
+        conversation = old if aid == "a1" else new
+        if mode == "refused" and aid == "a3":
+            conversation = "00000000-0000-4000-8000-000000000003"
+        if method == "session/resume":
+            assert params["sessionId"] == conversation
+        result = dict(sessionId=conversation, configOptions=[
+            dict(id="model", currentValue="gemini-4-neon"), dict(id="thinking_level", currentValue="high")])
+        with open("synthetic-step-open", "a") as fp:
+            print(method, file=fp)
+    elif method == "session/prompt":
+        assert params["sessionId"] == conversation
+        text = params["prompt"][0]["text"]
+        if aid == "a1":
+            if mode == "superseded":
+                with closing(sqlite3.connect("runner.sqlite")) as db, db:
+                    changed = db.execute("UPDATE session_repo_rules SET digest=? "
+                                         "WHERE thread LIKE 'acp-conversation:%' AND digest=?", (new, old))
+                    assert changed.rowcount == 1
+            append_failure()
+            if mode == "silent":
+                continue
+        else:
+            restoring = aid == "a3" or (aid == "a4" and mode in ("partial", "refused"))
+            assert ("lacks the old transcript" in text) == restoring
+            if restoring:
+                assert "before-cursor" in text and "own-reply" in text and "recent" in text
+                assert "private-filtered" not in text
+            if mode == "refused" and aid == "a3":
+                send(id=frame["id"], error={"code": -32603, "message": "Internal error"})
+                continue
+            send(method="session/update", params=dict(sessionId=new, update={
+                "sessionUpdate": "agent_message_chunk", "content": dict(type="text", text="answer")}))
+            if mode == "partial" and aid == "a3":
+                send(id=frame["id"], error={"code": -32001, "message": "fixture stopped"})
+                continue
+        result = {"stopReason": "end_turn"}
+    else:
+        raise AssertionError(method)
+    send(id=frame["id"], result=result)

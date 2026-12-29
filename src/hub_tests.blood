@@ -1,0 +1,33 @@
+namespace runner
+
+test "a reply decodes from an arena slice and outlives it" {
+    let text = r#"{"ack_seq":7,"note":"a reply long enough to need its own storage"}"#
+    let reply = provide { std.mem.Arena } {
+        let bytes = std.slice.new<u8>(text.len(), 0)
+        for i in 0..text.len() { bytes[i] = text.byte(i) }
+        decode_reply(200 * 4294967296 + text.len(), bytes)
+    }
+    assert success(reply) && number(reply.body, "ack_seq", 0) == 7
+    assert string(reply.body, "note") == "a reply long enough to need its own storage"
+}
+
+// The delay keeps the request from ever starting, so this needs no hub.
+test "the next transfer reuses the handles of one that never started" {
+    provide { Local } {
+        for i in 0..2 {
+            let before = Local.lane_reuse()
+            let .Some(handle) = Local.schedule(49151, "synthetic", "{}", 60000, 0, 60000) else { fail runner.storage.Error.Invalid }
+            assert Local.disarm(handle) == 1
+            Local.drop_transfer(handle)
+            if i == 1 { assert Local.lane_reuse() > before }
+        }
+    }
+}
+
+test "an exchange nobody answers reads as status zero" {
+    provide { Local } {
+        // A port below 1024 is refused before any socket exists.
+        let reply = request(1, "synthetic", "{}", "")
+        assert reply.status == 0 && !success(reply)
+    }
+}

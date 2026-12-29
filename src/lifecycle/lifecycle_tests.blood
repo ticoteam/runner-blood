@@ -1,0 +1,295 @@
+namespace runner.lifecycle
+
+test "stale owner cannot take back a reparked process" {
+    let k = Keeper {}
+    let first = acquire(mut k, "t", "a", "codex", 0, true)
+    complete_turn(mut first)
+    assert release(mut k, mut first, false, 0, true, false) == "releasing"
+    let next = acquire(mut k, "t", "b", "codex", 1, true)
+    assert next.reused && next.id == first.id
+    complete_turn(mut next)
+    assert release(mut k, mut next, false, 2, true, true) == "releasing"
+    assert next.stamp != first.stamp
+    finish_release(mut k, mut next, false)
+    finish_release(mut k, mut first, true)
+    end_attempt(mut k, "a")
+    assert k.stops.is_empty() && k.kept.len() == 1
+    assert working(k).is_empty()
+    assert synced(mut k, "b")
+    assert working(k) == ["b"]
+    end_attempt(mut k, "b")
+    assert k.kept.is_empty() && take_stops(mut k) == [first.id]
+}
+
+test "only the current stamp can release a host even if the attempt is reused" {
+    let k = Keeper {}
+    let first = acquire(mut k, "thread", "same", "codex", 0, true)
+    complete_turn(mut first)
+    assert release(mut k, mut first, false, 0, true, false) == "releasing"
+    let next = acquire(mut k, "thread", "same", "codex", 1, true)
+    assert next.reused && next.id == first.id
+    complete_turn(mut next)
+    assert release(mut k, mut next, false, 2, true, false) == "releasing"
+    assert next.stamp != first.stamp
+    finish_release(mut k, mut first, true)
+    assert k.stops.is_empty() && k.kept.len() == 1 && k.kept[0].stamp == next.stamp
+    finish_release(mut k, mut next, true)
+    assert k.kept.is_empty() && take_stops(mut k) == [next.id]
+    finish_release(mut k, mut next, true)
+    assert k.stops.is_empty()
+}
+
+test "interrupt completion and timeout choose different owners" {
+    let k = Keeper {}
+    let a = acquire(mut k, "t", "a", "codex", 0, true)
+    acknowledge_interrupt(mut a)
+    assert release(mut k, mut a, false, 500, true, false) == "waiting"
+    assert release(mut k, mut a, false, 15499, true, false) == "waiting"
+    assert release(mut k, mut a, false, 15500, true, false) == "stopping"
+    finish_release(mut k, mut a, false)
+    finish_release(mut k, mut a, false)
+    assert take_stops(mut k) == [a.id]
+    let b = acquire(mut k, "t", "b", "codex", 16000, true)
+    acknowledge_interrupt(mut b)
+    assert release(mut k, mut b, false, 16000, true, false) == "waiting"
+    complete_turn(mut b)
+    assert release(mut k, mut b, false, 16500, true, false) == "releasing"
+    finish_release(mut k, mut b, false)
+    assert k.kept.len() == 1 && k.stops.is_empty()
+}
+
+priv fn keep(mut k: Keeper, thread: str, now: u64, busy: bool) -> u64 {
+    let h = acquire(mut k, thread, thread, "codex", now, true)
+    complete_turn(mut h)
+    let phase = release(mut k, mut h, false, now, true, busy)
+    if phase != "releasing" { return 0 }
+    finish_release(mut k, mut h, false)
+    h.id
+}
+
+test "idle expiration checks background work and bounds pinning" {
+    let k = Keeper {}
+    let idle = keep(mut k, "a", 0, false)
+    let busy = keep(mut k, "b", 0, true)
+    prune(mut k, 119999, false)
+    assert k.kept.len() == 2
+    prune(mut k, 120000, false)
+    assert take_stops(mut k) == [idle]
+    assert working(k).is_empty()
+    assert synced(mut k, "b")
+    assert working(k) == ["b"]
+    prune(mut k, 14520000, false)
+    assert k.kept.is_empty() && take_stops(mut k) == [busy]
+}
+
+test "keeper honors capacity, input changes, process death and shutdown" {
+    let k = Keeper { limit: 2 }
+    let a = keep(mut k, "a", 0, false)
+    let b = keep(mut k, "b", 1, false)
+    let c = keep(mut k, "c", 2, false)
+    assert take_stops(mut k) == [a]
+    let next = acquire(mut k, "b", "new", "claude", 3, true)
+    assert !next.reused && take_stops(mut k) == [b]
+    output_closed(mut k, c)
+    assert k.kept.is_empty() && take_stops(mut k) == [c]
+    let d = keep(mut k, "d", 4, true)
+    prune(mut k, 5, true)
+    assert take_stops(mut k) == [d] && k.kept.is_empty()
+}
+
+test "no session can be lent or accepted if the token swap fails" {
+    let k = Keeper {}
+    let previous = keep(mut k, "a", 0, false)
+    let next = acquire(mut k, "a", "new", "codex", 1, false)
+    assert !next.reused && take_stops(mut k) == [previous]
+    complete_turn(mut next)
+    assert release(mut k, mut next, false, 2, false, false) == "stopping"
+    finish_release(mut k, mut next, false)
+    assert k.kept.is_empty() && take_stops(mut k) == [next.id]
+}
+
+test "release version sort and invalid targets" {
+    assert behind("", "v0.3.45")
+    assert behind("0.3.44", "0.3.45")
+    assert behind("0.3.45-rc.1", "0.3.45")
+    assert behind("0.3.45-rc.2", "0.3.45-rc.10")
+    assert behind("0.3.45-rc.1", "0.3.45-rc.beta")
+    assert !behind("0.3.45", "v0.3.45")
+    assert !behind("0.3.46", "0.3.45")
+    assert !behind("0.3.45", "")
+    assert !behind("0.3.45", "v0.3.46+bad")
+}
+
+test "stale poll across launch never schedules the same updater twice" {
+    let f = Follower { installed: "0.3.46" }
+    let u = Updater {}
+    assert check_claim(mut f, mut u, false, 0) == "claim"
+    assert poll_start(mut f, u, "0.3.47", 1)
+    assert poll_end(mut f, 1)
+    assert poll_start(mut f, u, "0.3.47", 2)
+    assert check_claim(mut f, mut u, false, 3) == "launch"
+    assert poll_end(mut f, 4)
+    assert f.running && !f.pending && f.state == "updating"
+    assert check_claim(mut f, mut u, false, 5) == "blocked"
+    assert u.launches == 1 && !f.claimed_while_updating
+}
+
+test "a newer target survives an older drain timeout" {
+    let f = Follower { timeout_ms: 100 }
+    let u = Updater { kind: "linux" }
+    assert poll_start(mut f, u, "0.3.47", 0) && poll_end(mut f, 0)
+    assert check_claim(mut f, mut u, true, 99) == "blocked"
+    assert check_claim(mut f, mut u, true, 100) == "deferring"
+    assert poll_start(mut f, u, "0.3.48", 101) && poll_end(mut f, 101)
+    assert drain_end(mut f, 102) == "blocked"
+    assert f.pending && f.target == "0.3.48"
+    assert check_claim(mut f, mut u, false, 103) == "launch"
+    assert u.target == "0.3.48"
+}
+
+test "legacy claim window and no timeout for planned drains" {
+    let f = Follower { runner_drain: false, timeout_ms: 1 }
+    let u = Updater { kind: "linux" }
+    assert poll_start(mut f, u, "0.3.47", 0) && poll_end(mut f, 0)
+    assert check_claim(mut f, mut u, true, 1199999) == "claim"
+    assert check_claim(mut f, mut u, true, 1200000) == "blocked"
+    assert check_claim(mut f, mut u, true, 1800000) == "deferring"
+    assert drain_end(mut f, 1800000) == "claim"
+    assert f.retry_ms == 1920000 && u.launches == 0
+    f.planned_drain = true
+    assert poll_start(mut f, u, "0.3.47", 1920000) && poll_end(mut f, 1920000)
+    assert check_claim(mut f, mut u, true, 4000000) == "blocked"
+}
+
+test "retained work is named only after settlement and stops by the current owner" {
+    let k = Keeper {}
+    let one = keep(mut k, "one", 0, true)
+    let two = keep(mut k, "two", 0, true)
+    let _ = keep(mut k, "quiet", 0, false)
+    assert working(k).is_empty()
+    assert synced(mut k, "two") && synced(mut k, "one")
+    assert !synced(mut k, "quiet") && !synced(mut k, "gone")
+    assert working(k) == ["one", "two"]
+    let next = acquire(mut k, "two", "new", "codex", 1, true)
+    assert next.reused && next.id == two
+    complete_turn(mut next)
+    assert release(mut k, mut next, false, 2, true, true) == "releasing"
+    finish_release(mut k, mut next, false)
+    assert !synced(mut k, "two") && synced(mut k, "new")
+    end_attempt(mut k, "one")
+    end_attempt(mut k, "two")
+    assert take_stops(mut k) == [one] && working(k) == ["new"]
+    let other = acquire(mut k, "one", "last", "codex", 3, true)
+    assert !other.reused && k.stops.is_empty() && working(k) == ["new"]
+    prune(mut k, 4, true)
+    assert k.kept.is_empty()
+}
+
+test "a completed command ages out at the next idle period and busy work has a hard stop" {
+    let k = Keeper {}
+    let first = keep(mut k, "one", 0, true)
+    assert synced(mut k, "one")
+    let times: Vec<u64> = [121000, 242000, 363000]
+    for tick in times {
+        prune(mut k, tick, false)
+        assert k.kept.len() == 1 && k.stops.is_empty()
+    }
+    assert background_finished(mut k, first) && working(k).is_empty()
+    prune(mut k, 423000, false)
+    assert k.kept.len() == 1 && k.stops.is_empty()
+    prune(mut k, 605000, false)
+    assert k.kept.is_empty() && take_stops(mut k) == [first]
+    let busy = keep(mut k, "two", 605000, true)
+    for i in 1..121 {
+        prune(mut k, 605000 + 120000 * i, false)
+        assert k.kept.len() == 1 && k.stops.is_empty()
+    }
+    prune(mut k, 605000 + 120000 * 121, false)
+    assert k.kept.is_empty() && take_stops(mut k) == [busy]
+}
+
+test "intermittent work shares one pin limit until the host is parked again" {
+    let k = Keeper {}
+    let id = keep(mut k, "one", 0, true)
+    prune(mut k, 120000, false)
+    assert k.kept.len() == 1 && k.kept[0].pinned_ms == 120000
+    assert background_finished(mut k, id) && !background_finished(mut k, id)
+    assert background_started(mut k, id) && !background_started(mut k, id)
+    assert k.kept[0].pinned_ms == 120000
+    prune(mut k, 14519999, false)
+    assert k.kept.len() == 1 && k.stops.is_empty()
+    // The last check also restarts the idle period.
+    prune(mut k, 14639998, false)
+    assert k.kept.len() == 1
+    prune(mut k, 14639999, false)
+    assert k.kept.is_empty() && take_stops(mut k) == [id]
+    let again = keep(mut k, "one", 14640000, true)
+    assert again != id && k.kept[0].pinned_ms == 0
+}
+
+test "a stopped background owner is queued before its thread gets a fresh host" {
+    let k = Keeper {}
+    let one = keep(mut k, "one", 0, true)
+    let two = keep(mut k, "two", 0, true)
+    assert synced(mut k, "one") && synced(mut k, "two")
+    end_attempt(mut k, "one")
+    assert k.stops == [one] && working(k) == ["two"]
+    // A repeated request and the next acquisition add no second stop.
+    end_attempt(mut k, "one")
+    let next = acquire(mut k, "one", "next", "codex", 1, true)
+    assert !next.reused && next.id != one && next.id != two
+    assert take_stops(mut k) == [one] && take_stops(mut k).is_empty()
+    assert k.kept.len() == 1 && k.kept[0].id == two && working(k) == ["two"]
+}
+
+test "a host whose token cannot be cleared is stopped once and displaces nothing" {
+    let k = Keeper {}
+    let failed = acquire(mut k, "thread", "failed", "codex", 0, true)
+    let kept = keep(mut k, "thread", 1, false)
+    complete_turn(mut failed)
+    assert release(mut k, mut failed, false, 2, false, true) == "stopping"
+    assert failed.stamp == 0 && k.stops.is_empty()
+    assert k.kept.len() == 1 && k.kept[0].id == kept
+    // A later successful clear cannot revive a refused host.
+    assert release(mut k, mut failed, false, 3, true, true) == "stopping"
+    finish_release(mut k, mut failed, false)
+    finish_release(mut k, mut failed, false)
+    assert take_stops(mut k) == [failed.id]
+    assert !synced(mut k, "failed") && working(k).is_empty()
+    assert k.kept.len() == 1 && k.kept[0].id == kept
+}
+
+test "an unserved stop keeps its handle out of reuse until the caller takes it" {
+    let k = Keeper {}
+    let old = keep(mut k, "thread", 0, true)
+    output_closed(mut k, old)
+    assert k.kept.is_empty() && k.stops == [old]
+    output_closed(mut k, old)
+    end_attempt(mut k, "thread")
+    prune(mut k, 14520000, false)
+    assert !background_started(mut k, old) && k.stops == [old]
+    let next = acquire(mut k, "thread", "next", "codex", 14520000, true)
+    assert !next.reused && next.id != old
+    assert take_stops(mut k) == [old] && k.stops.is_empty()
+}
+
+test "shutdown retains an earlier eviction and stops every host once" {
+    let k = Keeper { limit: 1 }
+    let a = keep(mut k, "a", 0, false)
+    let b = keep(mut k, "b", 1, false)
+    assert k.kept.len() == 1 && k.kept[0].id == b
+    assert take_stops(mut k) == [a]
+    end_attempt(mut k, "b")
+    assert k.kept.is_empty() && take_stops(mut k) == [b]
+    let c = keep(mut k, "c", 2, false)
+    prune(mut k, 3, true)
+    assert k.kept.is_empty() && take_stops(mut k) == [c]
+    // The caller has not served d's eviction when shutdown begins.
+    let d = keep(mut k, "d", 4, true)
+    let e = keep(mut k, "e", 5, false)
+    assert k.stops == [d] && k.kept.len() == 1
+    prune(mut k, 6, true)
+    prune(mut k, 7, true)
+    assert k.kept.is_empty() && take_stops(mut k) == [d, e]
+    assert take_stops(mut k).is_empty()
+}

@@ -1,0 +1,157 @@
+namespace runner
+
+priv fn watch_line(raw: str) -> str {
+    // Retain the label of a fully masked assignment. Reject other sensitive
+    // lines through the shared diagnostic filter.
+    let masked = raw.replace("synthetic-private", "[redacted]")
+    for label in ["token", "password", "api_key"] {
+        if masked == "$label=[redacted]" { return masked }
+    }
+    diagnostic_line(masked, [])
+}
+
+priv fn watch_tail(w: Watch, index: u64) -> str needs { std.sys.Fs } {
+    if w.restored && w.record.secrets {
+        return "[output withheld: the runner restarted while this command ran, and no longer holds the run's secrets to redact it]"
+    }
+    let name = watch_folder(w.record.aid, index)
+    let folder = "jobs/$name"
+    let tmp = "$folder/tmp"
+    for path in ["jobs", folder, tmp.clone()] {
+        let real = if (try std.sys.Fs.lstat(path)) is .Ok(dir) { dir.kind == .Dir } else { false }
+        if !real { return "" }
+    }
+    // The report preserves a final newline if the command wrote one.
+    let raw = job_text("$tmp/output.log")
+    let out = ""
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        if raw.byte(i) != 10 { continue }
+        out.push(watch_line(raw[start..i].clone()))
+        out.push("\n")
+        start = i + 1
+    }
+    if start < raw.len() {
+        out.push(watch_line(raw[start..raw.len()].clone()))
+    }
+    watch_clip(out, 2000, true)
+}
+
+priv fn watch_report(w: Watch) -> str needs { std.sys.Fs } {
+    let body = "{\"commands\":["
+    for i in 0..w.record.commands.len() {
+        let item = w.record.commands[i]
+        if i != 0 { body.push(",") }
+        let description = std.json.encode(item.description)
+        let code = std.json.encode(item.exit)
+        let killed = item.killed
+        let ci = std.json.encode(item.ci_watch)
+        let tail = std.json.encode(watch_tail(w, i))
+        body.push("{\"description\":$description,\"exit\":$code,\"killed\":$killed,\"ci_watch\":$ci,\"tail\":$tail}")
+    }
+    body.push("]}")
+    body
+}
+
+priv fn watch_poll(mut w: Watch, now: u64) -> bool needs { JobProcess } {
+    let changed = false
+    w.termination_signal = 0
+    for i in 0..w.record.commands.len() {
+        if w.record.commands[i].ended is .Some(_) { continue }
+        // A restored row without a saved exit has an unknown outcome.
+        if !w.restored {
+            let pid = w.pids[i]
+            let code = JobProcess.poll(pid, 0)
+            if code == -1000 {
+                if job_elapsed(now, w.started) < w.limit { continue }
+                code = JobProcess.poll(pid, 1)
+                w.record.commands[i].killed = code < 0 && code > -1000
+            }
+            if code < 0 && code > -1000 { w.termination_signal = -code }
+            if code >= 0 { w.record.commands[i].exit = .Some(code.to_i64()) }
+            w.pids[i] = 0
+        }
+        w.record.commands[i].ended = .Some(now.to_f64() / 1000.0)
+        changed = true
+    }
+    changed
+}
+
+priv fn watch_done(mut w: Watch, port: u64, now: u64, scripted: bool) -> str needs { Local, std.sys.Fs } {
+    if now < w.retry { return "waiting" }
+    for command in w.record.commands {
+        if command.ended is .None { return "waiting" }
+    }
+    if w.body.is_empty() { w.body = watch_report(w) }
+    let id = w.record.aid.clone()
+    let endpoint = if w.late { "late-reply" } else { "background-done" }
+    let path = "attempts/$id/$endpoint"
+    let key = "$endpoint:$id"
+    let result = Reply {}
+    if scripted {
+        result = request(port, path, w.body, key)
+    } else if w.flight.handle is .Some(handle) {
+        let buf = std.bytes.Bytes.zeroed(65536)
+        let packed = Local.progress(handle, mut buf.slice_mut(0, 65536))
+        if packed == std.u64.MAX { return "waiting" }
+        abandon(mut w.flight)
+        result = decode_reply(packed, buf)
+    } else {
+        w.flight.handle = Local.submit(port, path, w.body, key)
+        if w.flight.handle is .Some(_) { return "waiting" }
+    }
+    w.tries += 1
+    if retryable(result) {
+        if w.late && w.tries >= 6 { return "exhausted" }
+        w.retry = now + 10000
+        return "waiting"
+    }
+    if success(result) && flag(result.body, "woke") { return "woke" }
+    "done"
+}
+
+priv fn watch_clean(w: Watch) needs { std.sys.Fs } {
+    let dir = std.sys.Fs.lstat("jobs") catch { std.sys.IoError { .. } => return }
+    if dir.kind != .Dir { return }
+    for i in 0..w.record.commands.len() {
+        let name = watch_folder(w.record.aid, i)
+        let info = std.sys.Fs.lstat("jobs/$name") catch { std.sys.IoError { .. } => continue }
+        if info.kind == .Dir { let _ = try std.sys.Fs.remove_tree("jobs/$name") }
+    }
+}
+
+priv fn after_tick(mut pool: JobPool, port: u64, event: std.json.Value, now: u64, closing: bool)
+    needs { Local, JobProcess, std.sys.Fs, std.sys.Clock } {
+    if !pool.restored { watch_restore(mut pool) }
+    if !pool.restored { return }
+    if !closing {
+        for attempt in rows(field(event, "fixture_watches")) { after_keep(mut pool, attempt, now) }
+    }
+    let query = field(event, "fixture_reminder")
+    pool.reminder = if query.is_object() {
+        still_running(pool, string(query, "bot"), string(query, "session"))
+    } else { "" }
+    for w in mut pool.after {
+        if watch_poll(mut w, now) { pool.watch_dirty = true }
+        if w.termination_signal != 0 { pool.termination_signal = w.termination_signal }
+    }
+    // A partial group's finished commands also survive a crash before the
+    // last command exits. Never submit a wake before recording the outcomes.
+    if pool.watch_dirty {
+        if !watch_save(pool) { pool.errors += 1; return }
+        pool.watch_dirty = false
+    }
+    let i: u64 = 0
+    while i < pool.after.len() {
+        let state = watch_done(mut pool.after[i], port, now, pool.scripted)
+        if state == "waiting" { i += 1; continue }
+        if state == "woke" { pool.wakes += 1 }
+        if pool.after.try_remove(i) is .Some(watch) {
+            if !watch.late { watch_clean(watch); pool.watch_dirty = true }
+        }
+    }
+    if pool.watch_dirty {
+        pool.watch_dirty = !watch_save(pool)
+        if pool.watch_dirty { pool.errors += 1 }
+    }
+}

@@ -1,0 +1,38 @@
+namespace runner.worktrees
+
+// Only these fixture lock locations may appear in a local diagnostic. Unknown
+// metadata names still block Git without becoming part of a shell example.
+priv fn reportable_lock(path: str) -> bool {
+    let parts = path.split("/")
+    if parts.len() < 3 || !valid_part(parts[1], false) { return false }
+    let start = 2u64
+    if parts[0] == "repos" && parts[2] == ".git" { start = 3 }
+    else if parts[0] != "mirrors" || !parts[1].ends_with(".git") { return false }
+    let count = parts.len() - start
+    if count == 1 { return parts[start] == "config.lock" || parts[start] == "index.lock" }
+    if count != 3 { return false }
+    if parts[start] == "worktrees" {
+        return valid_part(parts[start+1], false) && parts[start+2] == "index.lock"
+    }
+    parts[start] == "refs" && parts[start+1] == "heads" && parts[start+2] == "main.lock"
+}
+
+pub fn run_cli(action: str, name: str, task: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let result = run(action, name, task)
+    if !result.contains("git lock present ") { return result }
+    let doc = std.json.decode<std.json.Value>(result) catch { std.json.Bad { .. } => return result }
+    let failure = doc.get("error") ?? .Null
+    let detail = (failure.get("detail") ?? .Null).as_str() ?? ""
+    let parts = detail.split("git lock present ")
+    if parts.len() != 2 || !reportable_lock(parts[1]) { return result }
+    let lock = parts[1].clone()
+    let info = std.sys.Fs.lstat(lock) catch { std.sys.IoError { .. } => return result }
+    if info.kind != .File || info.nlink != 1 { return result }
+    let now = std.time.wall_ns()
+    if info.modified.ns > now || info.modified.ns < 0 { return result }
+    let minutes = (now - info.modified.ns) / 60_000_000_000
+    if minutes < 30 { return result }
+    let message = "$detail ($minutes minutes old). Check no Git is running, then run: rm -- $lock"
+    "{\"error\":{\"detail\":\"$message\"}}"
+}

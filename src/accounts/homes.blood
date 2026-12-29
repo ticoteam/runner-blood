@@ -1,0 +1,152 @@
+namespace runner.accounts
+
+// Only an integer revision reaches the file system. These private fixture
+// directories are never used as provider homes or passed to subprocesses.
+priv struct Home {
+    folder: str
+    plan: str
+    host: str
+    runtime: str
+    style: str
+    retained: bool = false
+}
+
+priv fn component(label: str) -> bool {
+    safe_label(label) && !label.contains("--") && !label.contains(" ") &&
+        label != "." && label != ".." && !label.starts_with(".")
+}
+
+priv fn private_folder(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(meta) {
+        return meta.kind is .Dir && (meta.mode & 63u16) == 0
+    }
+    (try std.sys.Fs.create_dir_mode(path, 448)) is .Ok(_)
+}
+
+priv fn marker(folder: str, revision: u64) -> bool needs { std.sys.Fs } {
+    let path = "$folder/revision.json"
+    if (try std.sys.Fs.lstat(path)) is .Ok(meta) {
+        if !(meta.kind is .File) || meta.nlink != 1 || meta.len > 64 { return false }
+    } else if revision == 0 { return true }
+    if revision == 0 { return (try std.sys.Fs.remove(path)) is .Ok(_) }
+    (try std.sys.Fs.write_durable(path, "$revision", .Stable)) is .Ok(_)
+}
+
+pub fn clean_homes() -> u64 needs { std.sys.Fs } {
+    let root = "subscription-fixture"
+    let stat = std.sys.Fs.lstat(root) catch { std.sys.IoError { .. } => return 0 }
+    if !(stat.kind is .Dir) || (stat.mode & 63u16) != 0 { return 0 }
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return 0 }
+    let removed: u64 = 0
+    for folder in entries {
+        if !(folder.kind is .Dir) || !folder.name.starts_with("slot-") { continue }
+        let path = "$root/${folder.name}"
+        let meta = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
+        if !(meta.kind is .Dir) || meta.dev != stat.dev || (meta.mode & 63u16) != 0 { continue }
+        let record = std.sys.Fs.lstat("$path/revision.json") catch { std.sys.IoError { .. } => continue }
+        if record.kind is .File && marker(path, 0) { removed += 1 }
+    }
+    removed
+}
+
+priv fn home_reply(state: str, home: Home, revision: u64, login: bool, holders: u64, shared: bool) -> std.json.Value {
+    let out = std.json.object()
+    out.push("state", .Str(state.clone()))
+    out.push("home", .Str(home.folder.clone()))
+    out.push("holders", std.json.Value.from_u64(holders))
+    out.push("revision", std.json.Value.from_u64(revision))
+    out.push("active", .Bool(login))
+    out.push("retained", .Bool(home.retained))
+    out.push("command_login", .Bool(shared))
+    if home.runtime == "agy" && login {
+        out.push("conversation", .Str(home.host.clone()))
+        out.push("modes", decode(r#"["unified","legacy"]"#))
+    }
+    out.finish()
+}
+
+priv fn home_step(mut ledger: Ledger, mut homes: Map<str,Home>, event: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs } {
+    let root = "subscription-fixture"
+    let action = text(event, "op")
+    let host = text(event, "host")
+    let subscription = text(event, "subscription_id")
+    let requested = get(event, "runtime").as_str() ?? "codex"
+    let runtime = if requested == "antigravity" { "agy" } else { requested.clone() }
+    if !component(host) || !component(subscription) { return reply("invalid") }
+    if runtime != "claude" && runtime != "codex" && runtime != "agy" && runtime != "pi" { return reply("invalid") }
+    if action == "candidate" { return reply("deferred") }
+    if action == "hold" && yes(event, "removed") { return reply("unavailable") }
+    let slot = "$runtime:$host"
+    let key = "$runtime:$subscription"
+    let existing = homes.lookup(slot)
+    let mode = get(event, "style").as_str() ?? "subscription"
+    if mode != "subscription" && mode != "attempt" && mode != "external" && mode != "key" { return reply("invalid") }
+    let folder = if runtime == "codex" && mode != "attempt" {
+        "$root/slot-$runtime--$subscription"
+    } else { "$root/slot-$runtime--$subscription--$host" }
+    let home = existing.clone() ?? Home {
+        folder, plan: key.clone(), host: host.clone(), runtime: runtime.clone(), style: mode.clone(),
+    }
+    if action == "hold" {
+        if existing.is_some() && (home.plan != key || home.style != mode) { return reply("busy") }
+        for other in homes.values_view() {
+            if other.plan == key && other.style != mode { return reply("busy") }
+        }
+        if count(event, "revision") == 0 && !ledger.revisions.contains(key) { return reply("unavailable") }
+        if !private_folder(root) || !private_folder(home.folder) { return reply("unsafe") }
+        if runtime == "codex" && mode != "attempt" && !private_folder("${home.folder}/sessions") { return reply("unsafe") }
+    } else if existing.is_none() || home.plan != key { return reply("unowned") }
+    let state = "ok"
+    if action == "retain" {
+        if home.style == "attempt" || runtime != "claude" { return reply("unavailable") }
+        home.retained = true
+        homes.insert(slot.clone(), home.clone())
+    } else if action != "inspect" {
+        let result = plan_action(mut ledger, event, runtime, subscription)
+        state = text(result, "state")
+        if state != "ok" { return result }
+        if action == "hold" {
+            home.retained = false
+            homes.insert(slot.clone(), home.clone())
+        }
+        if action == "release" {
+            let _ = homes.remove(slot)
+            home.retained = false
+        }
+    }
+    let revision = ledger.revisions.lookup(key) ?? 0
+    let holders = ledger.references.lookup(key) ?? 0
+    let shared = false
+    let held = false
+    for owner in homes.values_view() {
+        if owner.host == host && owner.runtime == "codex" && owner.style == "subscription" { shared = true }
+        if owner.folder == home.folder { held = true }
+        if owner.plan == key && (action == "publish" || action == "hold") && owner.style != "external" {
+            if !marker(owner.folder, revision) { return reply("unsafe") }
+        }
+    }
+    if !held && action == "release" {
+        if !marker(home.folder, 0) { return reply("unsafe") }
+        if runtime != "codex" || home.style == "attempt" {
+            let _ = try std.sys.Fs.remove(home.folder)
+        }
+    }
+    home_reply(state, home, revision, held && home.style != "external", holders, shared)
+}
+
+priv fn home_script(events: std.json.Value) -> str needs { std.sys.Fs } {
+    let .List(items) = events else { return "[]" }
+    if items.len() > 512 { return "[]" }
+    let homes: Map<str,Home> = []
+    let ledger = Ledger {}
+    let out: Vec<std.json.Value> = []
+    let _ = clean_homes()
+    for i in 0..items.len() {
+        let result = home_step(mut ledger, mut homes, items[i])
+        let blocked = text(result, "state") == "unsafe"
+        out.push(move result)
+        if blocked { break }
+    }
+    std.json.encode(out)
+}

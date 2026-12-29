@@ -1,0 +1,165 @@
+namespace runner
+
+priv fn command_lower(s: str) -> str {
+    let value = ""
+    for c in s.chars() {
+        if c >= 'A' && c <= 'Z' { value.push(std.text.from_scalar(c+32)) }
+        else { value.push(std.text.from_scalar(c)) }
+    }
+    value
+}
+
+priv fn command_name(s: str) -> bool {
+    let bytes: [u8] = s
+    if bytes.is_empty() || bytes.len() > 64 { return false }
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { continue }
+        if i == 0 || (c != '_' && c != ':' && c != '-') { return false }
+    }
+    true
+}
+
+priv fn command_clip(s: str, count: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n >= count { break }
+        out.push(std.text.from_scalar(c))
+        n += 1
+    }
+    out
+}
+
+// Only scalar fields in the opening Markdown header are eligible for
+// publication. The rest of the file stays in the bot's directory.
+priv fn command_header(body: str) -> Map<str,str> {
+    let fields: Map<str,str> = Map.new()
+    let key = ""
+    let offset: u64 = 0
+    for raw in body.split("\n") {
+        if offset+raw.len() > 8192 { break }
+        let line = raw.trim()
+        if offset == 0 {
+            if line != "---" { return fields }
+            offset = raw.len()+1
+            continue
+        }
+        offset += raw.len()+1
+        if line == "---" { break }
+        if raw.starts_with(" ") || raw.starts_with("\t") {
+            if !key.is_empty() {
+                let old = fields.lookup(key) ?? ""
+                fields.insert(key.clone(), "$old $line".trim())
+            }
+            continue
+        }
+        let at = raw.find(":") ?? raw.len()
+        if at == raw.len() { continue }
+        key = command_lower(raw[0..at])
+        if !command_name(key) { key = ""; continue }
+        let value = raw[at+1..].trim().clone()
+        if value == ">" || value == "|" || value == ">-" || value == "|-" { value = "" }
+        if value.len() >= 2 && ((value.starts_with("\"") && value.ends_with("\"")) ||
+            (value.starts_with("'") && value.ends_with("'"))) {
+            value = value[1..value.len()-1].clone()
+        }
+        fields.insert(key.clone(), value.clone())
+    }
+    fields
+}
+
+priv fn command_entries(bot: str, parent: str, folders: bool) -> Vec<str> needs { std.sys.Fs } {
+    let path = bot_path(bot, parent, false)
+    if path.is_empty() { return [] }
+    let record = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return [] }
+    if !(record.kind is .Dir) { return [] }
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return [] }
+    let names: Vec<str> = []
+    for item in entries {
+        if !identifier(item.name) { continue }
+        if folders && item.kind is .Dir { names.push(item.name.clone()) }
+        if !folders && item.kind is .File && item.name.ends_with(".md") { names.push(item.name.clone()) }
+    }
+    names.sort()
+    names
+}
+
+priv fn append_command(mut merged: Vec<std.json.Value>, bot: str, path: str, fallback_name: str, skill: bool)
+    needs { std.sys.Fs } {
+    let .Some(body) = bot_read(bot, path) else { return }
+    let header = command_header(body)
+    let supplied = header.lookup("name") ?? ""
+    if skill && (header.len() == 0 || command_lower(header.lookup("user-invocable") ?? "") == "false") { return }
+    let raw = if skill { empty_or(supplied, fallback_name) } else { fallback_name.clone() }
+    let name = command_lower(raw.trim())
+    if !command_name(name) { return }
+    for row in merged { if string(row, "name") == name { return } }
+    let help = flat_words(header.lookup("description") ?? "")
+    if count_chars(help) > 80 { help = "${command_clip(help, 79).trim()}…" }
+    let out = std.json.object()
+    out.push("name", .Str(name))
+    out.push("args", .Str(command_clip(header.lookup("argument-hint") ?? "", 100)))
+    out.push("help", .Str(help))
+    out.push("kind", .Str("harness"))
+    merged.push(out.finish())
+}
+
+priv fn bot_commands(bot: str, builtins: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let merged = rows(builtins)
+    let skills = ".claude/skills"
+    let folders = command_entries(bot, skills, true)
+    for i in 0..std.num.min<u64>(60, folders.len()) {
+        if merged.len() >= 30 { break }
+        let slug = folders[i]
+        append_command(mut merged, bot, "$skills/$slug/SKILL.md", slug, true)
+    }
+    let commands = ".claude/commands"
+    let parents: Vec<str> = [commands.clone()]
+    for folder in command_entries(bot, commands, true) { parents.push("$commands/$folder") }
+    let visits: u64 = 0
+    for dir in parents {
+        if visits >= 60 || merged.len() >= 30 { break }
+        for file in command_entries(bot, dir, false) {
+            if visits >= 60 || merged.len() >= 30 { break }
+            visits += 1
+            append_command(mut merged, bot, "$dir/$file", file[0..file.len()-3], false)
+        }
+    }
+    json(std.json.encode(merged))
+}
+
+priv fn command_row(row: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if row is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key { out.push(keys[i], values[i]) }
+        }
+    }
+    out.push(key, value)
+    out.finish()
+}
+
+priv fn bot_command_readiness(doc: std.json.Value, assignments: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let entries = if assignments.is_array() { rows(assignments) } else { rows(field(assignments, "assignments")) }
+    let selected: Vec<str> = []
+    for entry in entries {
+        if runner.catalog.resolve(field(entry, "config")) == "claude-code" && field(field(entry, "probe"), "installed").as_bool() != .Some(false) {
+            selected.push(string(entry, "bot"))
+        }
+    }
+    if selected.is_empty() { return doc.clone() }
+    let bots = std.json.object()
+    if field(doc, "bots") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let bot = keys[i]
+            let row = values[i].clone()
+            if selected.contains(bot) && string(row, "runtime") == "claude" {
+                let commands = bot_commands(bot, field(row, "commands"))
+                if commands.len() > 0 { row = command_row(row, "commands", commands) }
+            }
+            bots.push(bot, row)
+        }
+    }
+    command_row(doc, "bots", bots.finish())
+}

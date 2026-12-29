@@ -1,0 +1,169 @@
+namespace runner.providers
+
+pub struct PiDelivery {
+    pub reprompt: bool = false
+    pub cleared: bool = false
+    pub stopped_cleanly: bool = false
+    pub applied: Vec<str> = []
+}
+
+priv fn pi_reconciling(s: Session) -> bool {
+    s.stage == "settled_steer" || s.stage == "check_queue" || s.state.pi_delivery.reprompt
+}
+
+priv fn pi_delivered(mut s: Session, mut b: Batch, request: Steering) {
+    b.accepted_inputs.push(request.id.clone())
+    // A later Stop may return this body. Keep only bounded, known
+    // messages from this turn, never an unchecked provider diagnostic.
+    if s.state.pi_delivery.applied.len() < 64 && request.client.len() <= 8192 {
+        s.state.pi_delivery.applied.push(request.client.clone())
+    }
+}
+
+priv fn pi_stop_notice(mut s: Session, mut b: Batch, m: std.json.Value) {
+    if !flag(m, "success") { return }
+    let data = value(m, "data")
+    let returned: Vec<str> = []
+    for key in ["steering", "followUp"] {
+        let list = value(data, key)
+        if !list.is_array() { continue }
+        for i in 0..list.len() {
+            let text = item(list, i).as_str() ?? ""
+            if text.is_empty() { continue }
+            for j in 0..s.state.pi_delivery.applied.len() {
+                if s.state.pi_delivery.applied[j] == text {
+                    let _ = s.state.pi_delivery.applied.try_remove(j)
+                    returned.push(diagnostic_line(text, []))
+                    break
+                }
+            }
+        }
+    }
+    if returned.is_empty() { return }
+    let n = returned.len()
+    let noun = if n == 1 { "message" } else { "messages" }
+    let body = "Stop cleared $n queued $noun the agent had not read:\n\n"
+    body.push(std.text.join(returned, "\n\n"))
+    emit(s, mut b, "diagnostic", ",\"text\":${q(body)}")
+}
+
+// A steer acknowledged while the turn still runs is delivered. After
+// agent_settled, ask Pi what was still in its queue before acknowledging
+// anything. Sequence zero means the steer RPC answered, not that it was read.
+priv fn pi_receipt(mut s: Session, mut b: Batch, m: std.json.Value) -> bool {
+    if s.interrupted || s.state.inputs.is_empty() || field(m, "type") != "response" { return false }
+    let command = field(m, "command")
+    if !command.is_empty() && command != "steer" { return false }
+    let id = field(m, "id")
+    for i in 0..s.state.inputs.len() {
+        let request = s.state.inputs[i].clone()
+        if request.sequence == 0 || id != "${request.sequence}" { continue }
+        let late = s.stage == "settled_steer"
+        if !flag(m, "success") {
+            b.refused_inputs.push(request.id.clone())
+            let _ = s.state.inputs.try_remove(i)
+        } else if late {
+            s.state.inputs[i].sequence = 0
+        } else {
+            pi_delivered(mut s, mut b, request)
+            let _ = s.state.inputs.try_remove(i)
+        }
+        if !late { return true }
+        if s.state.inputs.is_empty() { pi_finish(mut s, mut b, false); return true }
+        for pending in s.state.inputs { if pending.sequence != 0 { return true } }
+        s.stage = "check_queue"
+        s.serial += 1
+        s.pending = s.serial
+        s.deadline = s.now_ms + 120000
+        b.frames.push("{\"type\":\"clear_queue\",\"id\":\"${s.pending}\"}")
+        return true
+    }
+    false
+}
+
+priv fn pi_checked(mut s: Session, mut b: Batch, m: std.json.Value) {
+    let queued = value(value(m, "data"), "steering")
+    let texts: Vec<str> = []
+    let valid = flag(m, "success") && queued.is_array()
+    if valid {
+        for i in 0..queued.len() {
+            let .Some(body) = item(queued, i).as_str() else { valid = false; break }
+            texts.push(body.clone())
+        }
+    }
+    if !valid {
+        // A missing list cannot prove the steer was consumed. Retire
+        // the child and return the unresolved IDs to the hub.
+        s.state.unattributed = true
+        pi_finish(mut s, mut b, false)
+        return
+    }
+    let waiting: Vec<Steering> = []
+    let messages: Vec<str> = []
+    let pending = s.state.inputs.clone()
+    s.state.inputs.clear()
+    for request in pending {
+        let unread = false
+        for i in 0..texts.len() {
+            if texts[i] == request.client {
+                let _ = texts.try_remove(i)
+                unread = true
+                break
+            }
+        }
+        if unread {
+            waiting.push(request.clone())
+            messages.push(request.client.clone())
+        } else { pi_delivered(mut s, mut b, request) }
+    }
+    if waiting.is_empty() { pi_finish(mut s, mut b, false); return }
+    s.state.inputs = move waiting
+    s.state.pi_delivery.reprompt = true
+    s.state.reply = ""
+    pi_prompt(mut s, mut b, std.text.join(messages, "\n\n"))
+}
+
+priv fn pi_reprompted(mut s: Session, mut b: Batch) {
+    let pending = s.state.inputs.clone()
+    s.state.inputs.clear()
+    for request in pending { pi_delivered(mut s, mut b, request) }
+    s.state.pi_delivery.reprompt = false
+}
+
+test "late Pi steers keep input order, ACK only absent bodies and require the retry's own receipt" {
+    let s = Session { harness: "pi", thread_id: "same" }
+    let _ = start(mut s, "original")
+    let _ = receive(mut s, r#"{"type":"response","id":"1","success":true}"#)
+    let _ = steer_input(mut s, "a", "first")
+    let _ = steer_input(mut s, "b", "second")
+    let _ = steer_input(mut s, "c", "third")
+    let held = receive(mut s, r#"{"type":"agent_settled"}"#)
+    assert s.active && held.events.is_empty() && held.refused_inputs.is_empty()
+    assert !steer_input(mut s, "stale", "late").accepted
+    let last = receive(mut s, r#"{"type":"response","command":"steer","id":"4","success":true}"#)
+    assert last.accepted_inputs.is_empty() && last.frames.is_empty()
+    let _ = receive(mut s, r#"{"type":"response","command":"steer","id":"2","success":true}"#)
+    let ask = receive(mut s, r#"{"type":"response","command":"steer","id":"3","success":true}"#)
+    assert ask.frames.len() == 1 && ask.frames[0] == r#"{"type":"clear_queue","id":"5"}"#
+    let retry = receive(mut s, r#"{"type":"response","command":"clear_queue","id":"5","success":true,"data":{"steering":["third","unknown","first"]}}"#)
+    assert retry.accepted_inputs.len() == 1 && retry.accepted_inputs[0] == "b"
+    assert retry.frames.len() == 1 && retry.frames[0] == r#"{"type":"prompt","id":"6","message":"first\n\nthird"}"#
+    let stale = receive(mut s, r#"{"type":"response","command":"steer","id":"6","success":true}"#)
+    assert stale.accepted_inputs.is_empty() && s.pending == 6
+    let accepted = receive(mut s, r#"{"type":"response","command":"prompt","id":"6","success":true}"#)
+    assert accepted.accepted_inputs.len() == 2 && accepted.accepted_inputs[0] == "a" && accepted.accepted_inputs[1] == "c"
+}
+
+test "an unanswered late Pi steer times out without confirming or resending it" {
+    let s = Session { harness: "pi", thread_id: "same", now_ms: 80 }
+    let _ = start(mut s, "wait")
+    let _ = receive(mut s, r#"{"type":"response","id":"1","success":true}"#)
+    let _ = steer_input(mut s, "extra", "unread")
+    let _ = receive(mut s, r#"{"type":"agent_settled"}"#)
+    let before = tick(mut s, 120079)
+    assert s.active && before.frames.is_empty() && before.accepted_inputs.is_empty()
+    let closed = tick(mut s, 120080)
+    assert !s.active && closed.terminate && closed.refused_inputs.contains("extra")
+    let stale = receive(mut s, r#"{"type":"response","command":"steer","id":"2","success":true}"#)
+    assert stale.accepted_inputs.is_empty() && stale.frames.is_empty()
+}

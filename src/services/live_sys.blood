@@ -1,0 +1,219 @@
+namespace runner.live
+
+// Host access for the live browser and relay program. Every handle is owned
+// by one struct, closed exactly once and never shared with a child.
+pub extern service Sys {
+    fn prepare() -> i32 = "dev_live_prepare"
+    fn stopping() -> i32 = "dev_live_stopping"
+    fn now() -> u64 = "dev_live_now"
+    fn random(mut out: [u8]) -> i32 = "dev_live_random"
+    fn darwin() -> i32 = "dev_live_darwin"
+    fn uid() -> u64 = "dev_live_uid"
+    fn address(text: [u8], own: i32) -> i32 = "dev_live_address"
+    fn stdio() -> Option<std.ffi.MutPtr<u8>> = "dev_live_stdio"
+    fn listen() -> Option<std.ffi.MutPtr<u8>> = "dev_live_listen"
+    fn port(handle: std.ffi.MutPtr<u8>) -> u64 = "dev_live_port"
+    fn accept(handle: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "dev_live_accept"
+    fn dial(port: u64) -> Option<std.ffi.MutPtr<u8>> = "dev_live_dial"
+    fn peer(handle: std.ffi.MutPtr<u8>) -> i64 = "dev_live_peer"
+    fn upstream(origin: [u8], roots: [u8], deny: [u8], own: i32) -> Option<std.ffi.MutPtr<u8>> = "dev_live_upstream"
+    fn ready(handle: std.ffi.MutPtr<u8>) -> i32 = "dev_live_ready"
+    fn why(handle: std.ffi.MutPtr<u8>) -> i32 = "dev_live_why"
+    fn spawn(args: [u8], vars: [u8]) -> Option<std.ffi.MutPtr<u8>> = "dev_live_spawn"
+    fn pid(handle: std.ffi.MutPtr<u8>) -> u64 = "dev_live_pid"
+    fn tail(handle: std.ffi.MutPtr<u8>, mut out: [u8]) -> i64 = "dev_live_tail"
+    fn exited(handle: std.ffi.MutPtr<u8>) -> i32 = "dev_live_exited"
+    fn alive(pid: u64) -> i32 = "dev_live_alive"
+    fn own_pid() -> u64 = "dev_live_self"
+    fn hostname(mut out: [u8]) -> i64 = "dev_live_hostname"
+    fn read_link(path: [u8], mut out: [u8]) -> i64 = "dev_live_readlink"
+    fn unlink(path: [u8], expect: [u8]) -> i32 = "dev_live_unlink"
+    fn hold(path: [u8]) -> Option<std.ffi.MutPtr<u8>> = "dev_live_hold"
+    fn private_dir(path: [u8]) -> i32 = "dev_live_private"
+    fn program(path: [u8]) -> i32 = "dev_live_program"
+    fn read(handle: std.ffi.MutPtr<u8>, mut out: [u8]) -> i64 = "dev_live_read"
+    fn write(handle: std.ffi.MutPtr<u8>, data: [u8]) -> i64 = "dev_live_write"
+    fn shut(handle: std.ffi.MutPtr<u8>) = "dev_live_shut"
+    fn wait(ms: u64) = "dev_live_wait"
+    fn close(handle: std.ffi.MutPtr<u8>) = "dev_live_close"
+    fn abort(handle: std.ffi.MutPtr<u8>) = "dev_live_abort"
+}
+
+priv const READ_SIZE: u64 = 32768
+
+// One nonblocking byte stream with what has arrived and what has not left yet.
+priv struct Stream {
+    handle: Option<std.ffi.MutPtr<u8>> = .None
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    ended: bool = false
+    failed: bool = false
+}
+
+// Read once while fewer than `limit` bytes wait. True when anything changed.
+priv fn stream_pull(mut s: Stream, limit: u64) -> bool needs { Sys } {
+    let .Some(handle) = s.handle else { return false }
+    if s.ended || s.failed || s.input.len() >= limit { return false }
+    let buf = std.bytes.Bytes.zeroed(READ_SIZE)
+    let n = Sys.read(handle, mut buf.slice_mut(0, READ_SIZE))
+    if n == 0 { return false }
+    if n > 0 { s.input.push_bytes(buf.view_of()[0..n.to_u64()]) }
+    else if n == -1 { s.ended = true }
+    else { s.failed = true }
+    true
+}
+
+priv fn stream_push(mut s: Stream) -> bool needs { Sys } {
+    let .Some(handle) = s.handle else { return false }
+    if s.failed || s.output.len() == 0 { return false }
+    let n = Sys.write(handle, s.output.view_of())
+    if n == 0 { return false }
+    if n < 0 { s.failed = true }
+    else { s.output.consume(n.to_u64()) }
+    true
+}
+
+priv fn stream_close(mut s: Stream) needs { Sys } {
+    if s.handle is .Some(handle) { Sys.close(handle); s.handle = .None }
+}
+
+// End a connection so the other side sees a failure, never a clean finish.
+priv fn stream_cut(mut s: Stream) needs { Sys } {
+    if s.handle is .Some(handle) { Sys.abort(handle); s.handle = .None }
+}
+
+priv fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+
+priv fn text(v: std.json.Value, key: str) -> str {
+    if field(v, key) is .Str(s) { return s.clone() }
+    ""
+}
+
+priv fn number(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    if field(v, key) is .Number(n) { return std.num.parse_u64(n.text) ?? fallback }
+    fallback
+}
+
+priv fn flag(v: std.json.Value, key: str) -> bool {
+    if field(v, key) is .Bool(b) { return b }
+    false
+}
+
+priv fn texts(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if field(v, key) is .List(items) {
+        for i in 0..items.len() {
+            if items[i] is .Str(s) { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+// Follow `a.b.c` through nested objects.
+priv fn dig(v: std.json.Value, path: str) -> std.json.Value {
+    let at = v.clone()
+    for key in path.split(".") { at = field(at, key) }
+    at
+}
+
+priv fn quote(s: str) -> str { std.json.encode(s) }
+
+priv fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let bytes: [u8] = s
+    for c in bytes {
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn trimmed(s: str) -> str {
+    let part = s.trim()
+    "$part"
+}
+
+priv fn alphanumeric(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+// A name used in a path or an identifier: no separator and no leading dot or
+// dash, so it can be neither a parent folder nor an option.
+priv fn plain_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    let bytes: [u8] = s
+    if bytes[0] == '-' || bytes[0] == '.' { return false }
+    for c in bytes {
+        if !alphanumeric(c) && c != '_' && c != '-' { return false }
+    }
+    true
+}
+
+priv fn random_bytes(n: u64) -> Option<std.bytes.Bytes> needs { Sys } {
+    let out = std.bytes.Bytes.zeroed(n)
+    if Sys.random(mut out.slice_mut(0, n)) != 0 { return .None }
+    .Some(out)
+}
+
+priv fn random_hex(n: u64) -> Option<str> needs { Sys } {
+    let .Some(raw) = random_bytes(n) else { return .None }
+    let digits: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(n * 2)
+    let bytes = raw.view_of()
+    for i in 0..n {
+        out.push_byte(digits[(bytes[i] / 16).to_u64()])
+        out.push_byte(digits[(bytes[i] % 16).to_u64()])
+    }
+    .Some(out.to_str() ?? "")
+}
+
+// The time taken depends on the length alone.
+priv fn same_secret(a: str, b: str) -> bool {
+    if a.is_empty() || a.len() != b.len() { return false }
+    let left: [u8] = a
+    let right: [u8] = b
+    let diff: u8 = 0
+    for i in 0..left.len() { diff |= left[i] ^ right[i] }
+    diff == 0
+}
+
+priv fn accepted(id: std.json.Value, fields: str) -> str {
+    let shown = id.encode()
+    if fields.is_empty() { return "{\"id\":$shown,\"ok\":true}" }
+    "{\"id\":$shown,\"ok\":true,$fields}"
+}
+
+priv fn refused(id: std.json.Value, code: str, message: str) -> str {
+    let shown = id.encode()
+    "{\"id\":$shown,\"ok\":false,\"code\":${quote(code)},\"message\":${quote(message)}}"
+}
+
+test "names, secrets and nested fields are read strictly" {
+    assert plain_name("bot-a_1") && !plain_name("") && !plain_name("../a") && !plain_name(".a") && !plain_name("-a")
+    assert !plain_name("a/b") && !plain_name("a b") && !plain_name(std.text.repeat("a", 65))
+    assert same_secret("abc", "abc") && !same_secret("abc", "abd") && !same_secret("abc", "ab") && !same_secret("", "")
+    let v = json(r#"{"a":{"b":{"c":"deep"}},"n":7,"on":true,"list":["x",3,"y"]}"#)
+    assert dig(v, "a.b.c") == .Str("deep") && dig(v, "a.x.c") == .Null
+    assert number(v, "n", 0) == 7 && number(v, "a", 9) == 9 && flag(v, "on") && texts(v, "list").len() == 2
+    assert lower("Set-COOKIE") == "set-cookie"
+}
+
+test "only public addresses are dialled for a remote name" {
+    provide { Sys } {
+        for ip in ["0.0.0.0", "10.1.2.3", "100.64.0.1", "127.0.0.1", "127.9.9.9", "169.254.169.254", "172.16.0.1",
+            "172.31.255.255", "192.0.0.1", "192.0.2.1", "192.88.99.1", "192.168.1.1", "198.18.0.1", "198.51.100.1",
+            "203.0.113.1", "224.0.0.1", "255.255.255.255", "168.63.129.16", "::", "::1", "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1", "64:ff9b::7f00:1", "2002:7f00:1::", "2001:db8::1", "2001::1", "3fff::1", "fc00::1",
+            "fd00:ec2::254", "fe80::1", "fec0::1", "ff02::1", "100::1"] {
+            assert Sys.address(ip, 0) == 0
+        }
+        for ip in ["8.8.8.8", "1.1.1.1", "172.32.0.1", "2606:4700:4700::1111", "::ffff:8.8.8.8", "64:ff9b::808:808"] {
+            assert Sys.address(ip, 0) == 1
+            assert Sys.address(ip, 1) == 0
+        }
+        assert Sys.address("127.0.0.1", 1) == 1 && Sys.address("::1", 1) == 1
+        assert Sys.address("10.0.0.1", 1) == 0
+        for other in ["localhost", "127.1", "0x7f.0.0.1", "1.2.3.4.5"] { assert Sys.address(other, 0) == -1 }
+    }
+}

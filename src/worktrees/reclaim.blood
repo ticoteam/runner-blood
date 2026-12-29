@@ -1,0 +1,254 @@
+namespace runner.worktrees
+
+// A missing path may be recreated only after this runner recorded its intent
+// to remove a clean, published session. Keep both refs through every phase.
+priv fn parked_refs(base: str, key: str, link: Link)
+    needs { std.sys.Process } fails { Refusal } {
+    let id = link.task_id.clone()
+    let head = link.head.clone()
+    let branch = "task/$id/$key"
+    let backup = "refs/tico/recovery/$id/$head"
+    if link.state != "retired" || !link.session || !link.evicted || link.granted || link.turn_grant ||
+        link.dirty || link.setup_pending || link.checkout_state != "ready" || link.tracked != "origin/main" ||
+        link.parking_owner.is_empty() || link.group < 20000 || link.group > 59999 ||
+        link.link_id != "$id/$key" || link.expected_base != base || link.branch != branch ||
+        link.backup != backup || !object_id(head) || !object_id(link.checkout_target) ||
+        link.expected_head != link.checkout_target || !link.pending_for.is_empty() || !link.pending_from.is_empty() ||
+        !link.session_wip.is_empty() || !link.draft_pending.is_empty() || !link.draft_release.is_empty() ||
+        !link.publish_head.is_empty() || !link.publish_base.is_empty() || !link.publish_target.is_empty() {
+        fail Refusal { detail: "parked session is not recoverable" }
+    }
+    let refs = git(base, ["for-each-ref", "--format=%(refname) %(objectname) [%(symref)]",
+        "refs/heads/$branch", backup.clone(), "refs/tico/session-wip/$id", "refs/tico/session-recovery/$id"])?
+    if refs != "refs/heads/$branch $head []\n$backup $head []" ||
+        git(base, ["rev-parse", "--verify", "$head^{commit}"])? != head {
+        fail Refusal { detail: "session recovery refs changed" }
+    }
+    let _ = git(base, ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"])?
+}
+
+priv fn reclaimed_session(base: str, key: str, link: Link)
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    parked_refs(base, key, link)?
+    let root = std.sys.Fs.resolve(".")?
+    let lane = link.path.clone()
+    let id = link.task_id.clone()
+    let branch = link.branch.clone()
+    if !link.reclaim_intent || entry_exists(lane)? || entry_exists("retired/$id/$key")? {
+        fail Refusal { detail: "session location changed" }
+    }
+    for line in git(base, ["worktree", "list", "--porcelain"])?.lines() {
+        if line == "branch refs/heads/$branch" || line == "worktree $root/$lane" ||
+            line == "worktree $root/retired/$id/$key" {
+            fail Refusal { detail: "session registration remains" }
+        }
+    }
+}
+
+priv struct ParkedFiles {
+    tracked: Vec<str> = []
+    executable: Set<str> = Set.new()
+    stamps: Vec<str> = []
+    bytes: u64 = 0
+    arguments: u64 = 0
+}
+
+// Inspect the disk independently of Git's ignore rules and index stat cache.
+// No mounts, special files, hard links, links or extra directories qualify.
+priv fn parked_files(folder: str, prefix: str, depth: u64, mut files: ParkedFiles)
+    needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let parent = std.sys.Fs.lstat(folder)?
+    if depth > 12 || parent.kind != .Dir { fail Refusal { detail: "invalid parked folder" } }
+    let start = files.tracked.len()
+    for item in std.sys.Fs.list(folder)? {
+        let name = item.name.clone()
+        let rel = "$prefix$name"
+        let path = std.path.join(folder, name)
+        let meta = std.sys.Fs.lstat(path)?
+        if files.stamps.len() >= 1024 || meta.dev != parent.dev ||
+            (!valid_part(name, false) && name != ".gitignore" && !(depth == 0 && name == ".git")) {
+            fail Refusal { detail: "unsupported parked entry" }
+        }
+        files.stamps.push("$rel ${meta.inode} ${meta.changed.ns} ${meta.modified.ns} ${meta.mode} ${meta.len}")
+        if meta.kind == .Dir {
+            parked_files(path, "$rel/", depth + 1, mut files)?
+        } else if meta.kind != .File || meta.nlink != 1 {
+            fail Refusal { detail: "parked file has another owner" }
+        } else if rel != ".git" {
+            files.arguments += rel.len() + 1
+            if files.arguments > 65536 || meta.len > 16777216 - files.bytes {
+                fail Refusal { detail: "parked tree too large" }
+            }
+            files.bytes += meta.len
+            files.tracked.push(rel.clone())
+            if (meta.mode & 73u16) != 0 { let _ = files.executable.insert(rel.clone()) }
+        }
+    }
+    if files.tracked.len() == start { fail Refusal { detail: "untracked parked directory" } }
+    files.stamps.push("$prefix/ ${parent.inode} ${parent.changed.ns} ${parent.modified.ns}")
+}
+
+priv fn parked_snapshot(path: str, head: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    let files = ParkedFiles {}
+    parked_files(path, "", 0, mut files)?
+    files.tracked.sort()
+    files.stamps.sort()
+    // Hash the raw bytes even for a file with unchanged size and timestamps.
+    let args: Vec<str> = ["hash-object", "--no-filters", "--"]
+    for name in files.tracked { args.push(name.clone()) }
+    let blobs = git(path, args)?.split("\n")
+    if blobs.len() != files.tracked.len() { fail Refusal { detail: "incomplete parked scan" } }
+    let index: Vec<str> = []
+    let tree: Vec<str> = []
+    let flags: Vec<str> = []
+    for i in 0..blobs.len() {
+        let name = files.tracked[i].clone()
+        let mode = if files.executable.contains(name) { "100755" } else { "100644" }
+        let blob = blobs[i].clone()
+        if !object_id(blob) { fail Refusal { detail: "unverified parked blob" } }
+        index.push("$mode $blob 0\t$name")
+        tree.push("$mode blob $blob\t$name")
+        flags.push("H $name")
+    }
+    if git(path, ["ls-files", "--stage"])? != std.text.join(index, "\n") ||
+        git(path, ["ls-files", "-v"])? != std.text.join(flags, "\n") ||
+        git(path, ["ls-tree", "-r", head.clone()])? != std.text.join(tree, "\n") {
+        fail Refusal { detail: "parked contents changed" }
+    }
+    std.text.join(files.stamps, "\n")
+}
+
+// Count the parked tree's allocated 512-byte blocks including directories and
+// its .git pointer. Retained common Git data and sibling archives are excluded.
+priv fn parked_allocated(path: str) -> u64 needs { std.sys.Process } fails { Refusal } {
+    let cmd = std.sys.command("/usr/bin/du")
+    cmd.args = ["-s", "-x", path.clone()]
+    cmd.timeout_ns = 5000000000
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "BLOCKSIZE=512", "BLOCK_SIZE=512"])
+    let result = std.sys.Process.run(cmd) catch { _ => fail Refusal { detail: "parked usage unavailable" } }
+    let columns = result.stdout.trim().split("\t")
+    if columns.len() != 2 || columns[1] != path {
+        fail Refusal { detail: "parked usage ambiguous" }
+    }
+    let blocks = std.num.parse_u64(columns[0]) ?? 0
+    if blocks == 0 || blocks > std.u64.MAX / 512 { fail Refusal { detail: "parked usage invalid" } }
+    blocks * 512
+}
+
+priv fn reclaim_root(id: str, key: str) -> str needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let root = std.sys.Fs.resolve(".")?
+    let prefix = if root.starts_with("/private/tmp/") { "/private/tmp/blood-runner-" } else { "/tmp/blood-runner-" }
+    let leaf = std.text.strip_prefix(root, prefix) ?? ""
+    let dir = std.sys.Fs.lstat(".")?
+    let seal = std.sys.Fs.lstat(".synthetic")?
+    if leaf.is_empty() || leaf.contains("/") || (dir.mode & 63u16) != 0 ||
+        seal.kind != .File || seal.nlink != 1 || seal.dev != dir.dev {
+        fail Refusal { detail: "disposable workspace required" }
+    }
+    for folder in ["repos", "repos/$key", "mirrors", "tasks", "tasks/$id", "tasks/.checkout-state",
+        "tasks/.checkout-state/$id", "retired", "retired/$id", "retired/$id/$key"] {
+        let meta = std.sys.Fs.lstat(folder)?
+        if meta.kind != .Dir || meta.dev != dir.dev { fail Refusal { detail: "unsafe parked location" } }
+    }
+    root
+}
+
+priv enum CheckoutInspection {
+    Parked
+    Interrupted
+    Fingerprint
+}
+
+priv fn checkout_admin(metadata: str, mode: CheckoutInspection) needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let interrupted = mode is .Interrupted
+    let inspecting = mode is .Fingerprint
+    for item in std.sys.Fs.list(metadata)? {
+        let name = item.name.clone()
+        let path = std.path.join(metadata, name)
+        if name == "logs" || name == "refs" {
+            if item.kind != .Dir { fail Refusal { detail: "invalid parked metadata" } }
+            for child in std.sys.Fs.list(path)? {
+                if name != "logs" || child.name != "HEAD" || child.kind != .File {
+                    fail Refusal { detail: "parked metadata needs review" }
+                }
+            }
+        } else if item.kind != .File || std.sys.Fs.lstat(path)?.nlink != 1 ||
+            (name != "HEAD" && name != "commondir" && name != "gitdir" &&
+                !(inspecting && name == "COMMIT_EDITMSG") &&
+                !(interrupted && (name == "index.lock" || name == "locked")) &&
+                !(!interrupted && (name == "index" || name == "ORIG_HEAD"))) {
+            if inspecting {
+                if name.ends_with(".lock") || name == "locked" { fail Refusal { detail: "concurrent_lock" } }
+                fail Refusal { detail: "parked metadata needs review" }
+            }
+            fail Refusal { detail: "parked checkout locked or unfinished" }
+        }
+    }
+}
+
+priv fn confirm_parked(name: str, id: str, key: str, marker: str, path: str, link: Link)
+    -> str needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    let base = "repos/$key"
+    let root = reclaim_root(id, key)?
+    if link.task_id != id || link.repo != name || link.path != turn_path(name, id) || entry_exists(link.path)? ||
+        link.parking_owner != lane_owner(path)? || read(marker)? != std.json.encode(link) ||
+        entry_exists("retired/$id/.draft-index")? || entry_exists("retired/$id/.draft-index.lock")? {
+        fail Refusal { detail: "parked identity changed" }
+    }
+    managed(base, name)?
+    let metadata = linked_metadata(base, path)?
+    checkout_admin(metadata, .Parked)?
+    let table = group_load()?
+    if table.filtered || entry_exists("turn-groups.lost")? || table.ids.lookup(link.path) != .Some(link.group) {
+        fail Refusal { detail: "parked checkout group changed" }
+    }
+    parked_refs(base, key, link)?
+    let tip = source_tip(key)?
+    let head = link.head.clone()
+    let branch = link.branch.clone()
+    if !object_id(tip) || git("mirrors/$key.git", ["merge-base", tip, head.clone()])? != head ||
+        git(path, ["symbolic-ref", "HEAD"])? != "refs/heads/$branch" ||
+        git(path, ["rev-parse", "--verify", "HEAD"])? != head {
+        fail Refusal { detail: "parked checkout changed or unpublished" }
+    }
+    let stamp = parked_snapshot(path, head)?
+    // Never ask Git to inspect ignore rules before ruling out special files.
+    if !git(path, ["status", "--porcelain", "--ignored", "--untracked-files=all"])?.is_empty() ||
+        link.parking_owner != lane_owner(path)? || read(marker)? != std.json.encode(link) {
+        fail Refusal { detail: "parked proof changed" }
+    }
+    let final = ParkedFiles {}
+    parked_files(path, "", 0, mut final)?
+    final.stamps.sort()
+    if std.text.join(final.stamps, "\n") != stamp { fail Refusal { detail: "parked checkout unstable" } }
+    "$root\n$metadata\n$stamp"
+}
+
+priv fn reclaim_clean(name: str, id: str) -> u64
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    if !name.starts_with("fixture/") || turn_path(name, id).is_empty() { return 0 }
+    let key = name.replace("/", "__")
+    let root = reclaim_root(id, key)?
+    let marker = "tasks/.checkout-state/$id/$key.json"
+    let path = "retired/$id/$key"
+    let proof = read(marker)?
+    let link = std.json.decode<Link>(proof) catch { std.json.Bad { .. } => fail Refusal { detail: "invalid checkout proof" } }
+    if link.reclaim_intent { return 0 }
+    let stamp = confirm_parked(name, id, key, marker, path, link)?
+    let allocated = parked_allocated(path)?
+    if read(marker)? != std.json.encode(link) { return 0 }
+    // Save before removal. A crash before Git succeeds leaves the parked
+    // worktree authoritative. A crash after removal can restore the branch.
+    link.reclaim_intent = true
+    save(marker, link)?
+    if confirm_parked(name, id, key, marker, path, link)? != stamp { return 0 }
+    let base = "repos/$key"
+    let _ = git(base, ["worktree", "remove", "$root/$path"])?
+    reclaimed_session(base, key, link)?
+    allocated
+}
+
+pub fn reclaim_parked(name: str, task: str) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    reclaim_clean(name, task) catch { Refusal { .. } | std.sys.IoError { .. } => 0 }
+}

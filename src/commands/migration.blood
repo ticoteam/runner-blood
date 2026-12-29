@@ -1,0 +1,144 @@
+namespace runner.commands
+
+// A migration exercise takes lists of variable *names*. No value from any
+// credential source or process environment is accepted or returned.
+priv fn labels(obj: std.json.Value, key: str) -> Vec<str> {
+    let names: Vec<str> = []
+    if field(obj, key) is .List(items) {
+        for i in 0..items.len() {
+            let name = items[i].as_str() ?? ""
+            if !name.is_empty() && !names.contains(name) { names.push(name.clone()) }
+        }
+    }
+    names.sort()
+    names
+}
+
+priv fn allowed_name(label: str) -> bool {
+    if label.is_empty() || label.len() > 64 { return false }
+    for prefix in ["HUB_", "TICO_", "GIT_", "LD_", "DYLD_", "SSH_", "BASH_", "RUNNER_", "GITHUB_"] {
+        if label.starts_with(prefix) { return false }
+    }
+    for name in ["HOME", "PATH", "SHELL", "ENV", "USER", "IFS", "PYTHONPATH", "NODE_OPTIONS"] {
+        if label == name { return false }
+    }
+    let bytes: [u8] = label
+    for c in bytes {
+        if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' { continue }
+        return false
+    }
+    true
+}
+
+priv fn migration_report(config: std.json.Value) -> (u8, str) {
+    let data = field(field(config, "synthetic"), "migration")
+    if !yes(data, "pending") { return (0, "[]") }
+    (0, descriptor_list(data))
+}
+
+pub fn planned_grants(config: std.json.Value, entry: std.json.Value) -> str {
+    let fixture = field(config, "synthetic")
+    let data = field(field(fixture, "migration_by_bot"), text(entry, "bot"))
+    if !data.is_object() { return "[]" }
+    let cfg = field(entry, "config")
+    let plan = replace(data, "runtime", field(cfg, "runtime"))
+    if field(cfg, "tools").is_array() { plan = replace(plan, "declared", field(cfg, "tools")) }
+    if field(cfg, "fallback").is_object() {
+        plan = replace(plan, "fallback", field(field(cfg, "fallback"), "runtime"))
+    }
+    descriptor_list(plan)
+}
+
+priv fn descriptor_list(data: std.json.Value) -> str {
+    let shared = labels(data, "shared")
+    let files = labels(data, "files")
+    let process = labels(data, "process")
+    let team = labels(data, "team")
+    let sources: Map<str,str> = []
+    for name in labels(data, "own") { sources.insert(name.clone(), "own") }
+    let declared = field(data, "declared")
+    if declared is .List(items) {
+        for i in 0..items.len() {
+            let name = text(items[i], "env")
+            if sources.contains(name) { continue }
+            let profile = text(items[i], "credential_profile")
+            if !profile.is_empty() {
+                if profile_name(profile) && labels(field(data, "profiles"), profile).contains(name) {
+                    sources.insert(name.clone(), "profile")
+                }
+            } else if shared.contains(name) { sources.insert(name.clone(), "shared") }
+            else if process.contains(name) { sources.insert(name.clone(), "process") }
+            else if team.contains(name) { sources.insert(name.clone(), "team") }
+        }
+    }
+    for name in shared {
+        if sources.contains(name) || name == "OPENAI_API_KEY" || name == "ANTHROPIC_API_KEY" ||
+            name == "GEMINI_API_KEY" || name == "GOOGLE_API_KEY" { continue }
+        sources.insert(name.clone(), "shared")
+    }
+    for runtime in [text(data, "runtime"), text(data, "fallback")] {
+        let key = match runtime {
+            "codex" => "OPENAI_API_KEY",
+            "claude" => "ANTHROPIC_API_KEY",
+            "gemini" | "antigravity" => "GEMINI_API_KEY",
+            _ => "",
+        }
+        if key.is_empty() || sources.contains(key) { continue }
+        if shared.contains(key) { sources.insert(key.clone(), "shared") }
+        else if process.contains(key) { sources.insert(key.clone(), "process") }
+        else if team.contains(key) { sources.insert(key.clone(), "team") }
+    }
+    let result: Vec<std.json.Value> = []
+    for name in sources.keys_view() {
+        if !allowed_name(name) { continue }
+        let source = sources.lookup(name) ?? ""
+        let kind = if files.contains(name) { "file" } else { "api_key" }
+        result.push(json("{\"env\":\"$name\",\"kind\":\"$kind\",\"source\":\"$source\"}"))
+    }
+    std.json.encode(result)
+}
+
+priv fn existing_profile(name: str, entry: std.json.Value) -> bool needs { std.sys.Fs } {
+    if !profile_name(name) || text(entry, "dir") != "profiles/$name" { return false }
+    for path in ["profiles", "profiles/$name"] {
+        let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+        if !(info.kind is .Dir) || (info.mode & 63u16) != 0 { return false }
+    }
+    let meta = "profiles/$name/profile.json"
+    let info = std.sys.Fs.lstat(meta) catch { std.sys.IoError { .. } => return false }
+    if !(info.kind is .File) || info.nlink != 1 || info.len > 4096 || (info.mode & 63u16) != 0 { return false }
+    let old = json(std.sys.Fs.read_text(meta) ?? "")
+    text(old, "name") == name && yes(old, "share_operator") == yes(entry, "share_operator")
+}
+
+priv fn restore(config: std.json.Value) -> (u8, str) needs { std.sys.Fs } {
+    let source = field(field(config, "synthetic"), "previous_registration")
+    let profiles = field(config, "profiles")
+    let bots = field(config, "bot_profiles")
+    let current = config.clone()
+    let restored: u64 = 0
+    if field(source, "profiles") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys[i]
+            if !field(profiles, name).is_null() || !existing_profile(name, values[i]) { continue }
+            let entry = entry_for(name, yes(values[i], "share_operator"))
+            profiles = replace(profiles, name, entry)
+            restored += 1
+        }
+    }
+    let fallback = text(source, "default_profile")
+    if text(config, "default_profile").is_empty() && existing_profile(fallback, field(profiles, fallback)) {
+        current = replace(current, "default_profile", .Str(fallback.clone()))
+    }
+    if field(source, "bot_profiles") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = values[i].as_str() ?? ""
+            if !identifier(keys[i]) || !field(bots, keys[i]).is_null() || !existing_profile(name, field(profiles, name)) { continue }
+            bots = replace(bots, keys[i], .Str(name.clone()))
+        }
+    }
+    if profiles.is_object() { current = replace(current, "profiles", profiles) }
+    if bots.is_object() { current = replace(current, "bot_profiles", bots) }
+    if !save(current) { return invalid("could not restore profiles") }
+    (0, "{\"restored\":$restored}")
+}

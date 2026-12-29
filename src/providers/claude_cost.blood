@@ -1,0 +1,106 @@
+namespace runner.providers
+
+// Results contain session-wide totals. A missing or inconsistent starting
+// value leaves the price unknown. Never charge a resumed turn for earlier work.
+priv struct Charge {
+    cost: f64 = 0.0
+    input: u64 = 0
+    cached: u64 = 0
+    written: u64 = 0
+    output: u64 = 0
+}
+
+priv fn cost_snapshot(result: std.json.Value) -> std.json.Value {
+    let cost = value(result, "total_cost_usd")
+    if cost.is_null() { cost = value(result, "totalCostUSD") }
+    if (cost.as_f64() ?? -1.0) < 0.0 { return .Null }
+    let snapshot = std.json.object()
+    snapshot.push("amount", cost)
+    let rows = value(result, "modelUsage")
+    if rows is .Object { keys, values } {
+        if keys.len() > 256 { return .Null }
+        let models = std.json.object()
+        for i in 0..keys.len() {
+            if keys[i].len() > 256 || !values[i].is_object() { return .Null }
+            let row = std.json.object()
+            for label in ["inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "outputTokens"] {
+                let n = value(values[i], label)
+                if !n.is_null() {
+                    if (n.as_i64() ?? -1) < 0 { return .Null }
+                    row.push(label, n)
+                }
+            }
+            models.push(keys[i].clone(), row.finish())
+        }
+        snapshot.push("models", models.finish())
+    }
+    snapshot.finish()
+}
+
+priv fn spent_between(before: std.json.Value, after: std.json.Value, reported: u64) -> Option<Charge> {
+    if !before.is_object() || !after.is_object() { return .None }
+    let cost = (value(after, "amount").as_f64() ?? 0.0) - (value(before, "amount").as_f64() ?? 0.0)
+    if cost < -0.000000001 { return .None }
+    let old = value(before, "models")
+    let fresh = value(after, "models")
+    if old is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let row = value(fresh, keys[i])
+            if !row.is_object() { return .None }
+            for label in ["inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "outputTokens"] {
+                if count(row, label) < count(values[i], label) { return .None }
+            }
+        }
+    }
+    let charge = Charge { cost: if cost < 0.0 { 0.0 } else { cost } }
+    if fresh is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let prior = value(old, keys[i])
+            let row = values[i]
+            charge.input += count(row, "inputTokens") - count(prior, "inputTokens")
+            charge.cached += count(row, "cacheReadInputTokens") - count(prior, "cacheReadInputTokens")
+            charge.written += count(row, "cacheCreationInputTokens") - count(prior, "cacheCreationInputTokens")
+            charge.output += count(row, "outputTokens") - count(prior, "outputTokens")
+        }
+        if keys.len() > 0 && charge.input+charge.cached+charge.written+charge.output < reported { return .None }
+    }
+    .Some(charge)
+}
+
+priv fn claude_settle(mut s: Session, result: std.json.Value) {
+    let snapshot = cost_snapshot(result)
+    let usage = value(result, "usage")
+    let total = count(usage, "input_tokens") + count(usage, "cache_read_input_tokens") +
+        count(usage, "cache_creation_input_tokens") + count(usage, "output_tokens")
+    let change = spent_between(s.previous_usage, snapshot, total)
+    let meter = s.state.usage.clone()
+    if total > 0 { account(mut meter, result) }
+    let known = total > 0
+    if change is .Some(delta) {
+        if !known && delta.input+delta.cached+delta.written+delta.output > 0 {
+            meter.input += delta.input + delta.cached + delta.written
+            meter.output += delta.output
+            meter.read += delta.cached
+            meter.write += delta.written
+            if delta.written > 0 { meter.unsplit = true }
+            known = true
+        }
+        meter.price += delta.cost
+        meter.has_price = true
+    } else if (value(snapshot, "amount").as_f64() ?? 0.0) > 0.0 {
+        meter.unknown_price = true
+    }
+    if !known {
+        for i in meter.settled..meter.requests.len() {
+            let item = meter.requests[i].clone()
+            meter.input += item.input + item.read
+            meter.output += item.output
+            meter.read += item.read
+            meter.write += item.write
+            if item.write > 0 { meter.unsplit = true }
+        }
+    }
+    meter.settled = meter.requests.len()
+    s.previous_usage = snapshot
+    s.state.usage = move meter
+}

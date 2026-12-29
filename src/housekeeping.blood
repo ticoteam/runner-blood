@@ -1,0 +1,162 @@
+// Chores between real turns. A process that a turn started and then moved out
+// of its group still carries that turn's mark, so it is stopped by mark once no
+// child uses it. When the disk runs low the package caches are thinned. Both
+// can take a second or more, so each runs in a child of its own.
+namespace runner
+
+priv const SPACE_EVERY: u64 = 600000
+priv const CLEAN_EVERY: u64 = 3600000
+
+priv struct Chores {
+    enabled: bool = false
+    caches: bool = false
+    run: RealRun = RealRun {}
+    // "disk", a turn's mark, or nothing.
+    busy: str = ""
+    space_at: u64 = 0
+    clean_at: u64 = 0
+    complaint: str = ""
+}
+
+priv fn chores_for(config: std.json.Value, live: bool) -> Chores {
+    let kept = field(config, "clean_caches") == .Bool(false)
+    Chores { enabled: live, caches: live && flag(config, "claim_work") && !kept }
+}
+
+// A new child gets a new mark, set after the choice between a kept child and a
+// new one, because a mark in that comparison would never let one be kept.
+priv fn mark_child(mut pool: Pool, mut t: Turn, settings: str) -> str needs { Local } {
+    if !t.real.active { return settings.clone() }
+    t.mark = random_name()
+    t.real.vars.insert("TICO_TURN_MARK", t.mark.clone())
+    pool.marks.push(t.mark.clone())
+    launch_settings(t)
+}
+
+// A mark is spent once no turn and no kept child has it. A group still on its
+// way out may hold any of them.
+priv fn spent_mark(mut pool: Pool, active: Vec<Turn>) -> str {
+    if !pool.reaping.is_empty() { return "" }
+    for i in 0..pool.marks.len() {
+        let mark = pool.marks[i].clone()
+        let used = false
+        for t in active { if t.mark == mark { used = true } }
+        for saved in pool.children { if saved.mark == mark { used = true } }
+        if used { continue }
+        let _ = pool.marks.try_remove(i)
+        return mark
+    }
+    ""
+}
+
+priv fn sweep_request(mark: str) -> str {
+    let ask = std.json.object()
+    ask.push("op", .Str("sweep_turn"))
+    ask.push("turn_mark", .Str(mark.clone()))
+    ask.finish().encode()
+}
+
+priv fn sweep_note(reply: str) -> str {
+    let row = json(reply)
+    let stopped = number(row, "stopped", 0)
+    let left = number(row, "left", 0)
+    if left > 0 { return "$left process(es) of a finished turn could not be stopped" }
+    if stopped > 0 { return "stopped $stopped process(es) that a finished turn left running" }
+    let error = string(row, "error")
+    if !error.is_empty() { return "could not look for processes that turns left running ($error)" }
+    if !row.is_object() { return "could not look for processes that turns left running" }
+    ""
+}
+
+priv fn chore_start(mut chores: Chores, name: str, args: Vec<str>, folder: str, now: u64) needs { Local } {
+    let words: Vec<str> = ["housekeeping"]
+    for word in args { words.push(word.clone()) }
+    let program = own_program()
+    if program.is_empty() { return }
+    if real_run_open(mut chores.run, program, words, folder, real_inherited(), "", now + 300000) { chores.busy = name.clone() }
+}
+
+priv fn chores_say(mut chores: Chores, note: str) needs { std.sys.Stdio } {
+    if note.is_empty() || note == chores.complaint { return }
+    // The same trouble every turn is worth one line. Work done always is.
+    chores.complaint = if note.starts_with("could not") { note.clone() } else { "" }
+    std.sys.Stdio.eprintln("Tico runner: $note")
+}
+
+priv fn chores_tick(mut chores: Chores, mut pool: Pool, active: Vec<Turn>, now: u64)
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio, runner.isolation.Probe } {
+    if !chores.enabled { return }
+    if !chores.busy.is_empty() {
+        let step = real_run_step(mut chores.run, now)
+        if step == "waiting" { return }
+        let reply = if step == "done" { real_run_text(chores.run).trim() } else { "" }
+        real_run_stop(mut chores.run)
+        if chores.busy == "disk" {
+            let _ = try std.sys.Fs.write_durable("disk-cleanup.json", empty_or(reply, "{}"), .Stable)
+            let freed = number(json(reply), "freed", 0) / 1048576
+            if freed > 0 { chores_say(mut chores, "the disk was low; removed $freed MB of old package caches") }
+        } else { chores_say(mut chores, sweep_note(reply)) }
+        chores.busy = ""
+    }
+    let mark = spent_mark(mut pool, active)
+    if !mark.is_empty() {
+        chore_start(mut chores, mark.clone(), ["sweep", mark.clone()], "/", now)
+        if chores.busy.is_empty() { chores_say(mut chores, "could not look for processes that turns left running") }
+        return
+    }
+    if now < chores.space_at { return }
+    chores.space_at = now + SPACE_EVERY
+    let home = host_env("HOME")
+    if !home.starts_with("/") { return }
+    let (level, total, free) = runner.worktrees.disk_state(home)
+    let seconds = (std.time.wall_ns() / 1000000000).to_u64()
+    let caches = chores.caches
+    let state = "{\"level\":\"$level\",\"total\":$total,\"free\":$free,\"checked_at\":$seconds,\"cleaning\":$caches}"
+    let _ = try std.sys.Fs.write_durable("disk-space.json", state, .Stable)
+    if level == "low" && chores.caches && now >= chores.clean_at {
+        chores.clean_at = now + CLEAN_EVERY
+        chore_start(mut chores, "disk", ["disk"], home, now)
+    }
+}
+
+// The run loop is over and its children are gone, so nothing waits for this.
+priv fn chores_finish(mut chores: Chores, mut pool: Pool) needs { Local, std.sys.Fs, std.sys.Stdio, runner.isolation.Probe } {
+    if !chores.enabled { return }
+    real_run_stop(mut chores.run)
+    if !chores.busy.is_empty() && chores.busy != "disk" { pool.marks.push(chores.busy.clone()) }
+    chores.busy = ""
+    for mark in pool.marks { chores_say(mut chores, sweep_note(runner.isolation.run(sweep_request(mark)).trim())) }
+    pool.marks.clear()
+}
+
+// The child side. It is not in the help, because only the run loop starts it.
+priv fn housekeeping(args: Vec<str>) -> u8
+    needs { Local, runner.isolation.Probe, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if args.len() == 3 && args[1] == "sweep" {
+        return if output(runner.isolation.run(sweep_request(args[2]))) { 0 } else { 1 }
+    }
+    if args.len() != 2 || args[1] != "disk" { return usage_error("expected housekeeping disk or housekeeping sweep MARK") }
+    // Cache names are relative, so standing anywhere else would be a mistake.
+    let here = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "" }
+    let home = std.sys.Fs.resolve(host_env("HOME")) catch { std.sys.IoError { .. } => "" }
+    if here.is_empty() || here == "/" || here != home { return give_up("caches are cleaned only from the home folder") }
+    if output(runner.worktrees.clean_home()) { 0 } else { 1 }
+}
+
+test "a mark is spent only when no turn, kept child or dying group can hold it" {
+    let pool = Pool { marks: ["one", "two"] }
+    let turn = real_sample("codex")
+    turn.mark = "one"
+    let active: Vec<Turn> = [turn]
+    assert spent_mark(mut pool, active) == "two" && spent_mark(mut pool, active).is_empty()
+    active[0].mark = "three"
+    assert spent_mark(mut pool, active) == "one" && pool.marks.is_empty()
+}
+
+test "sweep replies become one plain line" {
+    assert sweep_note(r#"{"stopped":0,"left":0}"#).is_empty() && sweep_note(r#"{"stopped":2,"left":0}"#).contains("stopped 2")
+    assert sweep_note(r#"{"stopped":2,"left":1}"#).contains("could not be stopped") && sweep_note("").starts_with("could not")
+    let off = chores_for(json(r#"{"claim_work":true,"clean_caches":false}"#), true)
+    assert off.enabled && !off.caches && chores_for(json(r#"{"claim_work":true}"#), true).caches
+    assert !chores_for(json(r#"{"claim_work":true}"#), false).enabled
+}

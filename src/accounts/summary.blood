@@ -1,0 +1,45 @@
+namespace runner.accounts
+
+// The CLI gets only fixed state labels. Never include an identity, terminal
+// output, server message or pending result in this projection.
+pub struct LoginSummary {
+    pub phase: str = ""
+    pub hint: str = ""
+    pub account: str = ""
+}
+
+pub fn login_summary(source: std.json.Value, runtime: str, profile: str) -> LoginSummary {
+    let ledger = Ledger {}
+    let discarded: Vec<std.json.Value> = []
+    let now = apply(mut ledger, source, mut discarded, false)
+    let host = if runtime == "antigravity" { "agy" } else { runtime.clone() }
+    let .Some(login) = ledger.logins.lookup("$host:$profile") else { return LoginSummary {} }
+    expire(mut login, host, now)
+    let account = if login.rejected_until > now { "rejected" } else if login.signed_in { "ready" } else { "signed_out" }
+    if login.flow.id == 0 || login.flow.action.is_empty() { return LoginSummary { phase: account } }
+    LoginSummary { phase: login.flow.phase.clone(), hint: login.flow.hint.clone(), account }
+}
+
+// Reuse the flow clock for a standalone categorical CLI observation.
+// Time starts at one because a zero first-output timestamp means no output.
+pub fn timed_login(input: std.json.Value, runtime: str) -> LoginSummary {
+    let phase = text(input, "state")
+    match phase {
+        "ready" | "failed" | "missing" | "expired" | "cancelled" | "signed_out" => return LoginSummary { phase: phase.clone() },
+        "starting" | "waiting" | "retry" | "finishing" | "saving" => {},
+        _ => return LoginSummary { phase: "unknown" },
+    }
+    let host = if runtime == "antigravity" { "agy" } else { runtime.clone() }
+    let age = std.num.min<u64>(count(input, "elapsed_s"), 9_000_000_000)
+    let login = Login {}
+    login.flow = Flow { started: 1, active: true, action: text(input, "action"), phase: phase.clone() }
+    if get(input, "first_output_s").as_u64() is .Some(at) {
+        if at <= age { login.flow.printed_at = at + 1 }
+    }
+    if phase == "finishing" {
+        let elapsed = get(input, "finishing_s").as_u64() ?? age
+        login.flow.confirming = 1 + age - std.num.min<u64>(age, elapsed)
+    }
+    expire(mut login, host, age + 1)
+    LoginSummary { phase: login.flow.phase.clone(), hint: login.flow.hint.clone() }
+}

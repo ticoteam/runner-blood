@@ -1,0 +1,51 @@
+namespace runner.providers
+
+test "an async status on a multi-result message cannot background unrelated calls" {
+    let s = Session { harness: "claude-code", active: true }
+    let _ = receive(mut s, r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"x","name":"Bash","input":{"command":"print token=fixture"}},{"type":"tool_use","id":"y","name":"Read","input":{"file_path":"notes.md"}}]}}"#)
+    assert s.state.calls[0].diagnostic == "[redacted]"
+    let done = receive(mut s, r#"{"type":"user","tool_use_result":{"status":"async_launched"},"message":{"content":[{"type":"tool_result","tool_use_id":"x"},{"type":"tool_result","tool_use_id":"y"}]}}"#)
+    assert done.events.len() == 2
+    for event in done.events {
+        let tool = std.json.Value.parse(event) ?? .Null
+        assert field(tool, "status") == "completed" && !flag(tool, "background")
+    }
+    for call in s.state.calls { assert call.diagnostic.is_empty() }
+}
+
+test "a moved Claude agent ends once by task or call, retaining its private failure detail" {
+    let moved = r#"{"type":"system","subtype":"task_updated","task_id":"t1","patch":{"is_backgrounded":true}}"#
+    let launch = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"worker","content":"Started."}]},"tool_use_result":{"status":"async_launched"}}"#
+    let plain = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"worker","content":"Started."}]}}"#
+    let end_by_task = r#"{"type":"system","subtype":"task_notification","task_id":"t1","status":"failed","summary":"Agent stopped."}"#
+    let end_by_call = r#"{"type":"system","subtype":"task_notification","task_id":"t1","tool_use_id":"worker","status":"failed","summary":"Agent stopped."}"#
+    for order in ["update", "launch", "plain", "task"] {
+        let s = Session { harness: "claude-code", active: true }
+        let started = receive(mut s, r#"{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"worker","name":"Agent","input":{"prompt":"read"}}]}}"#)
+        assert started.events.len() == 1
+        let call = std.json.Value.parse(started.events[0]) ?? .Null
+        assert field(call, "status") == "started" && !flag(call, "background")
+        let queued = steer_input(mut s, "later", "Check the notes too.")
+        assert queued.accepted && queued.frames.len() == 2
+        let _ = receive(mut s, r#"{"type":"user","isReplay":true}"#)
+        let _ = receive(mut s, r#"{"type":"system","subtype":"task_started","task_id":"t1","tool_use_id":"worker","is_backgrounded":false}"#)
+        let update_first = order == "update" || order == "plain"
+        let change = if update_first { receive(mut s, moved) } else { receive(mut s, launch) }
+        assert change.events.len() == 1
+        let background = std.json.Value.parse(change.events[0]) ?? .Null
+        assert field(background, "item_id") == "worker" && field(background, "status") == "backgrounded"
+        let second = if order == "plain" { receive(mut s, plain) } else if update_first { receive(mut s, launch) } else { receive(mut s, moved) }
+        assert flag(background, "background") && second.events.is_empty()
+        let by_task = order == "task"
+        let failed = if by_task { receive(mut s, end_by_task) } else { receive(mut s, end_by_call) }
+        assert failed.events.len() == 2
+        let tool = std.json.Value.parse(failed.events[0]) ?? .Null
+        assert field(tool, "item_id") == "worker" && field(tool, "status") == "failed" && flag(tool, "background")
+        assert field(value(tool, "subagent"), "status") == "failed" && !failed.events[0].contains("Agent stopped.")
+        let detail = std.json.Value.parse(failed.events[1]) ?? .Null
+        assert field(detail, "kind") == "diagnostic" && field(value(detail, "failed_tool"), "item_id") == "worker"
+        assert field(value(detail, "failed_tool"), "output_tail") == "Agent stopped."
+        let again = if by_task { receive(mut s, end_by_task) } else { receive(mut s, end_by_call) }
+        assert again.events.is_empty()
+    }
+}

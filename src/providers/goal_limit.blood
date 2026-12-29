@@ -1,0 +1,62 @@
+namespace runner.providers
+
+// Codex counts native turn changes. Claude counts judge records, which can
+// be repeated in the stream. Only the first instance consumes a try.
+priv fn goal_try(mut s: Session, mut b: Batch, key: str, note: str) {
+    if !s.active || s.interrupted || s.compacting { return }
+    if !key.is_empty() {
+        if s.state.goal_records.contains(key) { return }
+        s.state.goal_records.push(key.clone())
+    }
+    s.state.goal_steps += 1
+    let limit = if claude(s) { 30u64 } else { 100u64 }
+    if s.state.goal_steps < limit { return }
+    let explanation = "Goal paused after ${s.state.goal_steps} tries without progress"
+    let safe = summary_text(note.trim())
+    if !safe.is_empty() { explanation.push(": $safe") }
+    if s.state.active_goal {
+        routed(mut b, s.thread_id, "", "goal", ",\"status\":\"paused\",\"note\":${q(explanation)}")
+    }
+    s.state.goal_steps = 0
+    s.state.active_goal = false
+    s.state.pause_note = explanation
+    let stop = interrupt(mut s)
+    for id in stop.refused_inputs { b.refused_inputs.push(id.clone()) }
+    for line in stop.frames { b.frames.push(line.clone()) }
+    if stop.terminate || !s.active {
+        b.terminate = true
+        finish_goal_pause(mut s, mut b, true)
+        return
+    }
+    s.state.pausing_goal = true
+    s.deadline = s.now_ms + 30000
+}
+
+// Delay native pause/clear until the interrupted turn settles. The clear's
+// own messages do not become part of the user's answer.
+priv fn clear_stuck_goal(mut s: Session, mut b: Batch) {
+    s.state.pausing_goal = false
+    s.state.clearing_goal = true
+    if claude(s) {
+        s.serial += 1
+        claude_send(mut s, mut b, "/goal clear", false)
+    } else {
+        s.state.goal_action = "pause"
+        let _ = codex_goal(mut s, mut b)
+    }
+    s.deadline = s.now_ms + 30000
+}
+
+priv fn finish_goal_pause(mut s: Session, mut b: Batch, failed: bool) {
+    s.state.pausing_goal = false
+    s.state.clearing_goal = false
+    if failed {
+        emit(s, mut b, "diagnostic", ",\"text\":\"The native goal could not be cleared\"")
+    }
+    let text = s.state.reply.trim()
+    if !text.is_empty() { text.push("\n\n") }
+    text.push(s.state.pause_note)
+    report(s, mut b, text, true, "")
+    emit(s, mut b, "turn_completed", ",\"status\":\"completed\"")
+    end(mut s, mut b)
+}

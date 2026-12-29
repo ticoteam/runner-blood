@@ -1,0 +1,214 @@
+namespace runner.services
+
+// Authorization, token-binding, flow-control room and teardown accounting.
+// A grant contains synthetic identifiers only. No address, credentials or
+// forwarding primitive is available.
+priv struct Grant {
+    scope: str
+    service: str
+    attempt: str
+    paused: bool = false
+    reset_ms: u64 = 0
+    inflight: u64 = 0
+    stream_window: u64 = 65535
+}
+
+priv fn base64url_to_standard(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.len() > 2048 { return .None }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 3)
+    let bytes: [u8] = raw
+    for c in bytes {
+        if c == '-' { out.push_byte('+') }
+        else if c == '_' { out.push_byte('/') }
+        else if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+            out.push_byte(c)
+        } else { return .None }
+    }
+    let rem = out.len() % 4
+    if rem == 1 { return .None }
+    if rem == 2 { out.push_str("==") }
+    else if rem == 3 { out.push_byte('=') }
+    .Some(out.to_str() ?? "")
+}
+
+// Only a `tpx1.<claims>.<mac>` token whose claims carry a non-empty attempt
+// identifier (`"a"`) may be relayed. Stand-ins (`{"t":...}`), watcher tokens
+// (`{"e":1,"r":...,"s":...,"t":...}`), and plain keys are refused.
+priv fn attempt_token_valid(token: str) -> bool {
+    let parts = token.split(".")
+    if parts.len() != 3 || parts[0] != "tpx1" || parts[2].is_empty() { return false }
+    let .Some(padded) = base64url_to_standard(parts[1]) else { return false }
+    let decoded = std.enc.base64_decode_vec(padded, .Standard) catch { _ => return false }
+    let text = std.text.from_utf8_slice(decoded.view_of()) catch { _ => return false }
+    let claims = std.json.Value.parse(text) ?? .Null
+    if !claims.is_object() { return false }
+    let attempt = (claims.get("a") ?? .Null).as_str() ?? ""
+    !attempt.trim().is_empty()
+}
+
+priv fn stream_result(e: Event) -> str {
+    if e.status >= 300 && e.status < 400 { return rejected("redirect_refused", 502) }
+    if e.status < 200 || e.status >= 600 { return rejected("invalid_status", 502) }
+    let received: u64 = 0
+    for part in e.chunks {
+        if part > 65536 || received > 33554432 - part { return rejected("body_too_large", 413) }
+        received += part
+    }
+    if received != e.length { return rejected("incomplete_response", 502) }
+    let status = e.status
+    "{\"status\":$status,\"received\":$received}"
+}
+
+priv fn relay(mut w: World, e: Event) -> str {
+    if e.verb == "verify_token" {
+        let tok = (e.meta.get("token") ?? .Null).as_str() ?? ""
+        let valid = attempt_token_valid(tok)
+        return "{\"status\":200,\"valid\":$valid}"
+    }
+    if e.verb == "teardown" {
+        if !safe_identifier(e.attempt) { return rejected("invalid_scope", 400) }
+        let released: u64 = 0
+        let aborted: u64 = 0
+        let i: u64 = 0
+        while i < w.leases.len() {
+            if w.leases[i].attempt == e.attempt {
+                aborted += w.leases[i].inflight
+                let _ = w.leases.try_remove(i)
+                released += 1
+            } else { i += 1 }
+        }
+        return "{\"status\":200,\"released\":$released,\"aborted_inflight\":$aborted}"
+    }
+    if e.verb == "window_check" {
+        let conn_window = (e.meta.get("connection_window") ?? .Null).as_u64() ?? 0
+        let per_stream = (e.meta.get("stream_window") ?? .Null).as_u64() ?? 65535
+        let paused_count: u64 = 0
+        let active_count: u64 = 0
+        for g in w.leases {
+            if g.paused { paused_count += 1 } else { active_count += 1 }
+        }
+        // Paused callers must leave room on the shared HTTP/2 connection so
+        // unpaused callers retain at least one full stream window each.
+        let required = (paused_count + active_count) * per_stream
+        let room_ok = conn_window >= required && per_stream > 0
+        return "{\"status\":200,\"room_ok\":$room_ok,\"paused\":$paused_count,\"active\":$active_count,\"required\":$required}"
+    }
+    if !safe_identifier(e.scope) || !safe_identifier(e.attempt) { return rejected("invalid_scope", 400) }
+    if e.service != "gateway" && e.service != "tool" { return rejected("service_refused", 400) }
+    let slot = w.leases.len()
+    for i in 0..w.leases.len() {
+        if w.leases[i].scope == e.scope && w.leases[i].service == e.service {
+            slot = i
+            break
+        }
+    }
+    if e.verb == "lend" {
+        if e.service == "gateway" && !e.isolated && !e.cloud { return rejected("not_isolated", 403) }
+        if (try e.meta.get("token")) is .Ok(raw_tok) {
+            let tok = raw_tok.as_str() ?? ""
+            if !attempt_token_valid(tok) { return rejected("token_not_attempt_bound", 403) }
+        }
+        if slot < w.leases.len() {
+            if w.leases[slot].attempt != e.attempt { return rejected("scope_busy", 409) }
+        } else {
+            let win = (e.meta.get("stream_window") ?? .Null).as_u64() ?? 65535
+            w.leases.push(Grant {
+                scope: e.scope.clone(), service: e.service.clone(), attempt: e.attempt.clone(),
+                stream_window: if win > 0 { win } else { 65535 },
+            })
+        }
+        return "{\"status\":200,\"active\":true}"
+    }
+    if slot == w.leases.len() || w.leases[slot].attempt != e.attempt { return rejected("no_lease", 403) }
+    if e.verb == "release" {
+        let _ = w.leases.try_remove(slot)
+        return "{\"status\":200,\"active\":false}"
+    }
+    if e.verb == "cancel" {
+        let aborted = w.leases[slot].inflight
+        let _ = w.leases.try_remove(slot)
+        return "{\"status\":200,\"active\":false,\"cancelled\":true,\"aborted_inflight\":$aborted}"
+    }
+    if e.verb == "begin_inflight" {
+        if w.leases[slot].paused { return rejected("paused", 503) }
+        w.leases[slot].inflight += 1
+        let inflight = w.leases[slot].inflight
+        return "{\"status\":200,\"inflight\":$inflight}"
+    }
+    if e.verb == "end_inflight" {
+        if w.leases[slot].inflight > 0 { w.leases[slot].inflight -= 1 }
+        let inflight = w.leases[slot].inflight
+        return "{\"status\":200,\"inflight\":$inflight}"
+    }
+    if e.verb == "pause" || e.verb == "resume" {
+        w.leases[slot].paused = e.verb == "pause"
+        return "{\"status\":200}"
+    }
+    if e.verb != "call" { return rejected("unknown_verb", 400) }
+    if w.leases[slot].paused { return rejected("paused", 503) }
+    if w.leases[slot].reset_ms > w.now { return rejected("limited", 429) }
+    if e.service == "gateway" {
+        if e.method != "POST" || e.path != "/chat/completions" { return rejected("route_refused", 403) }
+    } else {
+        if e.method != "POST" && e.method != "GET" { return rejected("route_refused", 403) }
+        if e.path != "/api/v2/tool-proxy/fixture" { return rejected("route_refused", 403) }
+    }
+    if e.status == 429 { w.leases[slot].reset_ms = e.reset_ms }
+    stream_result(e)
+}
+
+priv fn model_route(e: Event) -> bool {
+    if e.method != "POST" { return false }
+    if e.runtime == "codex" {
+        return e.path == "/backend-api/codex/responses" || e.path == "/backend-api/codex/responses/compact"
+    }
+    if e.runtime == "claude" {
+        return e.path == "/v1/messages" || e.path == "/v1/messages/count_tokens" ||
+            e.path == "/v1/messages?beta=true" || e.path == "/v1/messages/count_tokens?beta=true"
+    }
+    false
+}
+
+priv fn simulated_exit(mut w: World, e: Event) -> str {
+    if !safe_identifier(e.ticket) { return rejected("invalid_ticket", 400) }
+    if !w.tickets.insert(e.ticket.clone()) { return rejected("ticket_used", 409) }
+    if !e.shared || !e.online { return rejected("exit_unavailable", 502) }
+    if e.service == "browser" {
+        if e.port != 80 && e.port != 443 { return rejected("port_refused", 502) }
+        if e.address_class != "public" { return rejected("address_refused", 502) }
+    } else if e.service == "model" {
+        if !model_route(e) { return rejected("route_refused", 403) }
+    } else { return rejected("service_refused", 400) }
+    stream_result(e)
+}
+
+test "only attempt-bound tpx1 tokens are accepted for relay lending" {
+    // {"a":"att-1","t":"close-crm"} in base64url without padding.
+    let bound_b64 = std.enc.base64_str(r#"{"a":"att-1","t":"close-crm"}"#, .Standard).replace("+", "-").replace("/", "_").replace("=", "")
+    let standin_b64 = std.enc.base64_str(r#"{"t":"close-crm"}"#, .Standard).replace("+", "-").replace("/", "_").replace("=", "")
+    let watcher_b64 = std.enc.base64_str(r#"{"e":1,"r":"runner-1","s":"bot:ops","t":"x"}"#, .Standard).replace("+", "-").replace("/", "_").replace("=", "")
+    assert attempt_token_valid("tpx1.$bound_b64.mac")
+    assert !attempt_token_valid("tpx1.$standin_b64.mac")
+    assert !attempt_token_valid("tpx1.$watcher_b64.mac")
+    assert !attempt_token_valid("tpx1.synthetic.token")
+    assert !attempt_token_valid("plain-key")
+}
+
+test "relay cancellation and attempt teardown revoke leases and account for paused room" {
+    let w = empty()
+    let lend_a = Event { op: "relay", scope: "s1", service: "tool", attempt: "att-1", verb: "lend" }
+    let lend_b = Event { op: "relay", scope: "s2", service: "tool", attempt: "att-1", verb: "lend" }
+    let lend_c = Event { op: "relay", scope: "s3", service: "tool", attempt: "att-2", verb: "lend" }
+    assert relay(mut w, lend_a).contains("\"active\":true")
+    assert relay(mut w, lend_b).contains("\"active\":true")
+    assert relay(mut w, lend_c).contains("\"active\":true")
+    assert relay(mut w, Event { op: "relay", scope: "s1", service: "tool", attempt: "att-1", verb: "begin_inflight" }).contains("\"inflight\":1")
+    assert relay(mut w, Event { op: "relay", scope: "s1", service: "tool", attempt: "att-1", verb: "pause" }).contains("\"status\":200")
+    let room_small = relay(mut w, Event { op: "relay", verb: "window_check", meta: std.json.Value.parse(r#"{"connection_window":131070,"stream_window":65535}"#) ?? .Null })
+    assert room_small.contains("\"room_ok\":false")
+    let room_ok = relay(mut w, Event { op: "relay", verb: "window_check", meta: std.json.Value.parse(r#"{"connection_window":196605,"stream_window":65535}"#) ?? .Null })
+    assert room_ok.contains("\"room_ok\":true")
+    let torn = relay(mut w, Event { op: "relay", attempt: "att-1", verb: "teardown" })
+    assert torn.contains("\"released\":2") && torn.contains("\"aborted_inflight\":1")
+    assert w.leases.len() == 1 && w.leases[0].attempt == "att-2"
+}

@@ -1,0 +1,64 @@
+namespace runner
+
+// The page is a one-attempt workspace, including any provider fallback.
+// Only this lifetime owns the directory. The request cannot name it.
+priv struct PageScratch {
+    path: str = ""
+    identity: str = ""
+}
+
+priv fn page_request(a: std.json.Value) -> bool {
+    field(field(a, "make_page"), "task").is_object()
+}
+
+priv fn page_claim(a: std.json.Value) -> std.json.Value {
+    let clean = std.json.object()
+    let omit: Vec<str> = [
+        "history", "learned", "_repo_rules", "_playbook", "notes", "updates", "next_run", "deferred",
+        "task", "routine", "pipeline_notes", "task_context", "chat_goal", "finance", "_proxied_tools",
+        "fixture_repository", "fixture_publish", "fixture_background", "worktree", "github_repository",
+        "fixture_grants", "fixture_acp_steps", "fixture_acp_wakes", "resumed", "after",
+    ]
+    if a is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !omit.contains(keys[i]) { clean.push(keys[i], values[i]) }
+        }
+    }
+    clean.finish()
+}
+
+priv fn page_identity(path: str) -> str needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return "" }
+    if !(stat.kind is .Dir) || (stat.mode & 63u16) != 0 { return "" }
+    "${stat.dev}:${stat.inode}"
+}
+
+priv fn open_page(mut t: Turn, at: u64) -> bool needs { std.sys.Fs } {
+    if !t.page.path.is_empty() {
+        return !t.page.identity.is_empty() && page_identity(t.page.path) == t.page.identity
+    }
+    let hash = digest_bytes("${t.id}:${t.claimed_ms}:$at")
+    let path = ".page-$hash"
+    if (try std.sys.Fs.lstat(path)) is .Ok(_) { return false }
+    std.sys.Fs.create_dir_mode(path, 448) catch { std.sys.IoError { .. } => return false }
+    let identity = page_identity(path)
+    if identity.is_empty() { return false }
+    t.page = PageScratch { path: path.clone(), identity }
+    std.sys.Fs.write_durable("$path/.tico-make-page-attempt", t.id, .Stable) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn close_page(mut t: Turn) needs { std.sys.Fs } {
+    if t.page.path.is_empty() || t.child.is_some() || t.page.identity.is_empty() { return }
+    if t.page.identity == page_identity(t.page.path) {
+        let _ = try std.sys.Fs.remove_tree(t.page.path)
+    }
+    t.page = PageScratch {}
+}
+
+test "a Make Page attempt does not import ordinary tasks or private context" {
+    let a = json(r#"{"id":"p","make_page":{"task":{"id":"shared"}},"history":[{"body":"private"}],"fixture_grants":[{"env":"FIXTURE_PRIVATE"}],"fixture_repository":"old","learned":{"personal":"private"},"task":{"id":"old"}}"#)
+    let safe = page_claim(a)
+    assert page_request(safe) && ephemeral(safe)
+    assert safe.encode() == r#"{"id":"p","make_page":{"task":{"id":"shared"}}}"#
+}

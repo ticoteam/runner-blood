@@ -1,0 +1,456 @@
+namespace runner
+
+priv struct WorktreeRetry {
+    target: str = ""
+    problem: str = ""
+    generation: str = ""
+    failures: u64 = 0
+    until_us: u64 = 0
+}
+
+priv fn worktree_wait(failures: u64) -> u64 {
+    let seconds: Vec<u64> = [0, 300, 600, 1200, 2400, 4800, 9600, 19200, 21600]
+    seconds[std.num.min<u64>(8, failures)] * 1000000
+}
+
+test "worktree failures wait five minutes initially and at most six hours" {
+    assert worktree_wait(0) == 0 && worktree_wait(1) == 300000000
+    assert worktree_wait(2) == 600000000 && worktree_wait(7) == 19200000000
+    assert worktree_wait(8) == 21600000000 && worktree_wait(100) == 21600000000
+}
+
+// A moved task stays open on its new computer. The destination is an
+// identifier, never a Git remote or a path. Keep the old Boolean fixture.
+priv fn moved_checkout(detail: std.json.Value) -> bool {
+    flag(detail, "left_behind") || identifier(string(detail, "left_behind"))
+}
+
+priv fn action_closed(row: std.json.Value, detail: std.json.Value) -> bool {
+    let status = string(row, "task_status")
+    flag(row, "task_closed") || status == "done" || status == "closed" || status == "declined" || string(row, "bot_state") == "archived"
+        || flag(detail, "delete_requested") || moved_checkout(detail)
+}
+
+// Compare each queued request with the current listing. A retry generation
+// authorizes only the matching explicit removal.
+priv fn worktree_op(row: std.json.Value, action: std.json.Value) -> str {
+    let detail = field(row, "detail_json")
+    if detail is .Str(text) { detail = json(text) }
+    let closed = action_closed(row, detail)
+    let kind = string(action, "action")
+    let generation = field(action, "cleanup_retry_generation")
+    if !(generation is .Null) && (kind != "remove" || !flag(detail, "delete_requested")
+        || generation.encode() != field(detail, "cleanup_retry_generation").encode()) {
+        return ""
+    }
+    if kind == "remove" {
+        if closed || (flag(action, "release") && flag(detail, "release_requested")) { return "cleanup" }
+    } else if !closed {
+        if kind == "prepare" { return "add" }
+        if kind == "restore" || kind == "backup" { return kind }
+    }
+    ""
+}
+
+test "an open task can move away without closing at its new computer" {
+    let action = json(r#"{"action":"remove"}"#)
+    let row = json(r#"{"task_status":"open","detail_json":"{\"left_behind\":\"r2\"}"}"#)
+    assert worktree_op(row, action) == "cleanup"
+    assert moved_checkout(json(r#"{"left_behind":true}"#))
+    assert !moved_checkout(json(r#"{"left_behind":false}"#))
+    assert !moved_checkout(json(r#"{"left_behind":"../r2"}"#))
+    assert worktree_op(json(r#"{"task_status":"open","detail_json":"{}"}"#), action).is_empty()
+}
+
+priv fn demoted_checkout(row: std.json.Value, detail: std.json.Value) -> bool {
+    let phase = field(detail, "checkout_state")
+    if string(row, "state") != "pending" || (!phase.is_null() && phase != .Str("unverified")) ||
+        string(row, "branch").is_empty() || string(row, "branch") != string(detail, "current_branch") { return false }
+    for key in ["expected_head", "checkout_target", "expected_base"] {
+        let v = field(detail, key)
+        if !v.is_null() && v != .Str("") { return false }
+    }
+    let last = string(detail, "last_commit")
+    if last.len() != 40 { return false }
+    let bytes: [u8] = last
+    for c in bytes { if !std.enc.is_lower_hex_byte(c) { return false } }
+    let .Number(n) = field(detail, "dirty_files") else { return false }
+    let _ = std.num.parse_u64(n.text) catch { std.Malformed { .. } | std.Overflow {} => return false }
+    true
+}
+
+priv fn observed_checkout(row: std.json.Value, name: str, task: str) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process } {
+    let detail = field(row, "detail_json")
+    if detail is .Str(text) { detail = json(text) }
+    let phase = field(detail, "checkout_state")
+    let state = string(row, "state")
+    let recorded = phase == .Str("legacy_present") && (state == "present" || state == "unknown")
+    let candidate = ((phase.is_null() || phase == .Str("")) && state == "present") || demoted_checkout(row, detail)
+    let setup = field(detail, "setup_pending")
+    if (detail.is_object() || field(row, "detail_json").is_null()) && (recorded || candidate) &&
+        (setup.is_null() || setup is .Bool(false)) {
+        return json(runner.worktrees.inspect_record(name, task, string(row, "branch"), recorded, string(detail, "expected_base")))
+    }
+    json(runner.worktrees.inspection(name, task))
+}
+
+priv fn worktree_observation(row: std.json.Value, name: str, task: str, error: str) -> str
+    needs { std.sys.Fs, std.sys.Process } {
+    let report = observed_checkout(row, name, task)
+    let named = error.contains("Restore path already exists and is not a worktree; ")
+    if !error.is_empty() && (field(report, "error").is_null() || named) {
+        report = command_row(report, "error", .Str(error.clone()))
+    }
+    command_row(report, "link_id", field(row, "id")).encode()
+}
+
+// A retired computer's report supplies ancestry requirements only.
+// Resolve the destination and the two refs from the managed identity.
+priv fn receive_handoff(enabled: bool, row: std.json.Value, info: std.json.Value, prepare: bool) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process } {
+    let refused = json(r#"{"error":{"detail":"handoff recovery refused"}}"#)
+    let branch = string(row, "branch")
+    let recovery = field(info, "recovery")
+    let heads: Vec<str> = []
+    if !enabled || string(row, "state") != "pending" { return refused }
+    if prepare || !recovery.is_null() {
+        if string(info, "checkout_state") != "queued" || !recovery.is_object() ||
+            string(recovery, "branch") != branch { return refused }
+        let supplied = field(recovery, "published_heads")
+        if !supplied.is_null() && (!supplied.is_array() || supplied.len() > 256) { return refused }
+        for item in rows(supplied) {
+            let .Str(head) = item else { return refused }
+            heads.push(head.clone())
+        }
+        // A valid list does not supersede a separate, newer publication.
+        let latest = field(recovery, "published_head")
+        if latest is .Str(head) {
+            if !heads.contains(head) { heads.push(head.clone()) }
+        } else if !latest.is_null() || heads.is_empty() { return refused }
+    }
+    json(runner.worktrees.restore_handoff(string(row, "repo"), string(row, "task_id"), branch, heads, prepare))
+}
+
+priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value, mut previous: WorktreeRetry) -> str
+    needs { Local, std.sys.Fs, std.sys.Process, runner.worktrees.MergeGit } {
+    let id = string(row, "id")
+    let owner = string(row, "owner")
+    let bot = std.text.strip_prefix(owner, "bot:") ?? owner.clone()
+    let name = string(row, "repo")
+    let task = string(row, "task_id")
+    let path = runner.worktrees.turn_path(name, task)
+    let refused = "{\"link_id\":\"$id\",\"error\":\"checkout refused\"}"
+    if path.is_empty() || path != string(row, "path") || b.repositories.lookup(bot) != .Some(name.clone()) ||
+        !runner.worktrees.matches_record(name, task, id, string(row, "branch")) {
+        return refused
+    }
+    let target = "$bot:$name:$task"
+    if previous.target != target { previous = WorktreeRetry { target } }
+    if action is .Null { return worktree_observation(row, name, task, previous.problem) }
+    let op = worktree_op(row, action)
+    if op.is_empty() { return "{\"link_id\":\"$id\",\"state\":\"skipped\"}" }
+    let generation = field(action, "cleanup_retry_generation")
+    let retry = op == "cleanup" && !generation.is_null() && generation.encode() != previous.generation
+    if !retry && Local.elapsed_us() < previous.until_us {
+        return worktree_observation(row, name, task, previous.problem)
+    }
+    if worktree_busy(b, bot, task, op == "cleanup") {
+        return "{\"link_id\":\"$id\",\"state\":\"busy\"}"
+    }
+    let info = field(row, "detail_json")
+    if info is .Str(text) { info = json(text) }
+    let departed = moved_checkout(info)
+    let kept = ""
+    let blocked = false
+    if op == "restore" && string(row, "state") == "pending" && info.is_object() && field(info, "recovery").is_null() {
+        let folder = runner.worktrees.leftover_owner(name, task, string(row, "branch"))
+        if !folder.is_empty() {
+            let key = name.replace("/", "__")
+            let slot = Local.keep_folder(task, key, folder)
+            if slot >= 0 {
+                kept = runner.worktrees.record_kept_folder(name, task, folder, slot.to_u64())
+            }
+            blocked = kept.is_empty()
+        }
+    }
+    let result = if blocked {
+        json(r#"{"error":{"detail":"Restore path already exists and is not a worktree; could not keep the existing folder beside it"}}"#)
+    } else if op == "cleanup" && departed && !b.handoff {
+        json(r#"{"error":{"detail":"handoff unavailable"}}"#)
+    } else if op == "cleanup" && action_closed(row, info) {
+        let merge_error = ""
+        if b.recover_merge && !flag(action, "release") {
+            let outcome = runner.worktrees.recover_merge_cli(name, task, !departed)
+            merge_error = string(field(json(outcome), "error"), "detail")
+        }
+        if !merge_error.is_empty() {
+            json("{\"error\":{\"detail\":${std.json.encode(merge_error)}}}")
+        } else {
+            json(runner.worktrees.retire_listed(name, task, departed))
+        }
+    } else if op == "add" && !field(info, "recovery").is_null() {
+        receive_handoff(b.handoff, row, info, true)
+    } else if op == "restore" && b.handoff && string(row, "state") == "pending" {
+        receive_handoff(true, row, info, false)
+    } else { json(runner.worktrees.run(op, name, task)) }
+    let detail = string(field(result, "error"), "detail")
+    if detail.contains("git lock present") || detail == "worktree update awaiting acknowledgement" {
+        return "{\"link_id\":\"$id\",\"state\":\"busy\"}"
+    }
+    if retry {
+        previous.generation = generation.encode()
+        previous.failures = 0
+    }
+    if string(result, "checkout_state") != "ready" {
+        previous.failures = std.num.min<u64>(8, previous.failures + 1)
+        previous.until_us = Local.elapsed_us() + worktree_wait(previous.failures)
+        previous.problem = "Worktree action failed; history kept"
+        if detail == "kept: ignored files" { previous.problem = detail.clone() }
+        if op == "cleanup" && detail == runner.worktrees.merge_refusal(false) {
+            previous.problem = runner.worktrees.merge_refusal(flag(action, "release"))
+        }
+        if detail.starts_with("Restore path already exists and is not a worktree") || detail == "destination already exists" {
+            previous.problem.push(". $detail")
+        }
+        if !kept.is_empty() { previous.problem.push(". $kept") }
+        return worktree_observation(row, name, task, previous.problem)
+    }
+    previous.problem = ""
+    previous.until_us = 0
+    previous.failures = 0
+    let report = json(runner.worktrees.inspection(name, task))
+    if field(report, "error") is .Null { report = command_row(report, "error", .Null) }
+    command_row(report, "link_id", .Str(id.clone())).encode()
+}
+
+priv fn worktree_actions(mut b: Bridge, actions: Vec<std.json.Value>, stamp: bool)
+    needs { Local, std.sys.Fs, std.sys.Process, runner.worktrees.MergeGit } {
+    b.reports = ""
+    if b.port == 0 || b.repositories.is_empty() { return }
+    let listing = get(b.port, "runners/me/worktrees")
+    if !success(listing) { b.failures += 1; return }
+    let links = rows(field(listing.body, "worktrees"))
+    if actions.len() > 32 || links.len() > 256 { b.failures += 1; return }
+    let reports: Vec<str> = []
+    let queued: Map<str, std.json.Value> = []
+    for action in actions {
+        let id = string(action, "link_id")
+        if identifier(id) && queued.lookup(id).is_none() { queued.insert(id.clone(), action.clone()) }
+    }
+    let seen: Set<str> = []
+    let ambiguous: Set<str> = []
+    let retained: Map<str, WorktreeRetry> = []
+    for row in links {
+        let id = string(row, "id")
+        if !seen.insert(id.clone()) { ambiguous.insert(id.clone()) }
+    }
+    for row in links {
+        let id = string(row, "id")
+        if !identifier(id) || ambiguous.contains(id) { continue }
+        let action = queued.lookup(id) ?? .Null
+        let previous = b.worktree_retry.lookup(id) ?? WorktreeRetry {}
+        let report = json(action_report(b, row, action, mut previous))
+        if b.tasks.is_empty() && string(report, "state") == "removed" && worktree_op(row, action) == "cleanup" &&
+            !flag(action, "release") && previous.problem.is_empty() {
+            let task = string(row, "task_id")
+            let shared = false
+            for other in links {
+                if string(other, "id") != id && string(other, "state") != "removed" &&
+                    string(other, "path").starts_with("tasks/$task/") { shared = true; break }
+            }
+            // A refusal leaves the caches in place. It never fails the cleanup.
+            if !shared { let _ = runner.worktrees.finish_scratch(string(row, "repo"), task) }
+        }
+        if !previous.problem.is_empty() || !previous.generation.is_empty() { retained.insert(id.clone(), previous) }
+        let updated = field(row, "updated")
+        if stamp && updated.is_str() && string(row, "updated").len() <= 40 {
+            report = command_row(report, "record_updated", updated)
+        }
+        reports.push(report.encode())
+    }
+    b.worktree_retry = retained
+    let body = std.text.join(reports, ",")
+    b.reports = ",\"worktrees\":[$body]"
+}
+
+// The standalone CLI is mutually exclusive with the scheduler. It owns all
+// synchronous retry waits. Heartbeats, renewals and interrupts never use this
+// function. The scaled delay is only for the synthetic failure fixture.
+priv fn registration_request(port: u64, path: str, body: str, operation: str, fast: bool) -> Reply
+    needs { Local, std.sys.Clock } {
+    let key = operation.clone()
+    if !body.is_empty() && key.is_empty() {
+        let stamp = std.time.wall_ns()
+        key = std.enc.hex_32(std.crypto.sha256("$path:$stamp:$body"))
+    }
+    let waits: Vec<u64> = [1000, 2000, 4000]
+    for attempt in 0..4 {
+        if Local.stopping() != 0 { return Reply {} }
+        let reply = request(port, path, body, key)
+        let temporary = reply.status == 0 || reply.status == 429 || (reply.status >= 500 && reply.status < 600)
+        if !temporary || attempt >= waits.len() { return reply }
+        let pause = (waits[attempt] + Local.elapsed_us() % 200).to_i64()
+        std.sys.Clock.sleep(std.time.millis(if fast { pause / 100 } else { pause }))
+    }
+    Reply {}
+}
+
+// A loopback turn can register a single fixture lane with its test hub. The
+// transport is selected only by the guarded runner.json, never by a link.
+priv fn worktree_cli(action: str, repo: str, task: str) -> str
+    needs { Local, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.worktrees.MergeGit, runner.isolation.Probe } {
+    if action == "credential-serve" { return runner.commands.credential_serve() }
+    if action == "clean-disk" { return runner.worktrees.clean_disk() }
+    if action == "fetch-remote" || action == "push-remote" || action == "adopt-remote" {
+        // Only a runner that hands out real credentials may leave the fixture.
+        let settings = json(std.sys.Fs.read_text("runner.json") ?? "")
+        let real = string(settings, "git_credentials") == "socket"
+        return runner.worktrees.remote_action(action, repo, task, real, if real { runner.commands.git_bearer() } else { [] })
+    }
+    if action == "recover-merge" {
+        return runner.worktrees.recover_merge_cli(repo, task, false)
+    }
+    if action == "recover-wip" {
+        return runner.worktrees.recover_wip_cli(repo, task)
+    }
+    if action == "verify-cleanup" {
+        return runner.worktrees.verify_cleanup_cli(repo, task)
+    }
+    if action != "add" && action != "attach" && action != "setup" {
+        return runner.worktrees.run_cli(action, repo, task)
+    }
+    let refused = "{\"error\":{\"detail\":\"invalid worktree turn\"}}"
+    let info = std.sys.Fs.lstat("runner.json") catch { std.sys.IoError { .. } => return runner.worktrees.run_cli(action, repo, task) }
+    if info.kind != .File || info.nlink != 1 || info.len > 1048576 { return refused }
+    let config = json(std.sys.Fs.read_text("runner.json") ?? "")
+    let turn = field(field(config, "synthetic"), "worktree_turn")
+    if turn is .Null { return runner.worktrees.run_cli(action, repo, task) }
+    let .Some(port) = hub_port(string(config, "url")) else { return refused }
+    if string(config, "token") != "synthetic" || !identifier(string(config, "runner_id")) ||
+        Local.trust(trust_mode(config)) == 0 { return refused }
+    let canonical = string(turn, "task_id")
+    let fast = flag(turn, "fast_retries")
+    let lane = string(turn, "lane")
+    let name = string(turn, "repo")
+    let path = runner.worktrees.turn_path(name, lane)
+    let root = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => return refused }
+    if !identifier(canonical) || path.is_empty() {
+        return "{\"error\":{\"detail\":\"Task worktrees need a bot run and a task; use --task when this run has no current task\"}}"
+    }
+    if action == "attach" {
+        if repo != path && repo != "$root/$path" { return refused }
+    } else if repo != name { return refused }
+    if !task.is_empty() {
+        let uuid = runner.worktrees.canonical_uuid(task)
+        if !uuid.is_empty() {
+            if uuid != canonical { return refused }
+        } else {
+            let short = runner.worktrees.lookup_id(task)
+            if short.is_empty() { return refused }
+            let lookup = registration_request(port, "tasks/$short", "", "", fast)
+            if !success(lookup) { return runner.worktrees.registration_error(lookup.status, lookup.body, "", "task lookup failed") }
+            if string(field(lookup.body, "task"), "id") != canonical { return refused }
+        }
+    }
+    let inventory = registration_request(port, "runners/me/repositories", "", "", fast)
+    if !success(inventory) { return runner.worktrees.registration_error(inventory.status, inventory.body, "", "repository lookup failed") }
+    if !flag(inventory.body, "configured") { return refused }
+    let mode = ""
+    let repositories = rows(field(inventory.body, "repositories"))
+    for candidate in repositories {
+        if string(candidate, "full_name") != name { continue }
+        if !mode.is_empty() { return refused }
+        if string(candidate, "access") != "write" { break }
+        if string(candidate, "default_branch") != "main" { return refused }
+        if !field(candidate, "setup_command").is_null() && !field(candidate, "setup_command").is_str() { return refused }
+        let command = string(candidate, "setup_command")
+        if command.is_empty() { mode = "none" }
+        else if command == "echo ok > ../setup-ran" { mode = "pass" }
+        else if command == "exit 3" { mode = "fail" }
+        else { return refused }
+    }
+    if mode.is_empty() {
+        let why = std.json.encode(runner.worktrees.writable_denial(name, repositories))
+        return "{\"error\":{\"detail\":$why}}"
+    }
+    let record: std.json.Value = .Null
+    let attached = ""
+    if action == "setup" {
+        let listing = registration_request(port, "tasks/$canonical/links", "", "", fast)
+        if !success(listing) { return runner.worktrees.registration_error(listing.status, listing.body, "", "link lookup failed") }
+        for entry in rows(field(listing.body, "links")) {
+            if string(entry, "kind") != "worktree" || string(entry, "path") != path ||
+                string(entry, "repo") != name { continue }
+            if !record.is_null() { return refused }
+            record = entry.clone()
+        }
+    } else {
+        let endpoint = "tasks/$canonical/worktrees"
+        let body = "{\"repo\":\"$name\"}"
+        if action == "attach" {
+            attached = runner.worktrees.attachment(name, lane)
+            if attached.is_empty() { return refused }
+            endpoint.push("/attach")
+            body = "{\"path\":\"$path\",\"repo\":\"$name\",\"branch\":\"$attached\"}"
+        }
+        let stamp = std.time.wall_ns()
+        let operation = std.enc.hex_32(std.crypto.sha256("$endpoint:$stamp:$body"))
+        let answer = registration_request(port, endpoint, body, operation, fast)
+        if !success(answer) { return runner.worktrees.registration_error(answer.status, answer.body, operation, "registration failed") }
+        record = answer.body.clone()
+    }
+    let link = if action == "setup" { string(record, "id") } else { string(record, "link_id") }
+    let branch = string(record, "branch")
+    if !identifier(link) || string(record, "path") != path ||
+        (action != "attach" && string(record, "repo") != name) ||
+        (action == "attach" && branch != attached) { return refused }
+    let data = if action == "setup" { field(record, "detail") } else { record.clone() }
+    let phase = empty_or(string(data, "checkout_state"), "queued")
+    let resume = action == "add" && (phase == "initializing" || phase == "checkout_ready" ||
+        phase == "setup_running" || phase == "setup_failed")
+    if (action == "setup" && phase != "setup_failed" && phase != "setup_running" && phase != "ready") ||
+        (action != "setup" && phase != "queued" && phase != "ready" && !resume) { return refused }
+    if phase == "ready" || phase == "setup_failed" || phase == "checkout_ready" || phase == "setup_running" {
+        let proof = json(runner.worktrees.inspection(name, lane))
+        if string(proof, "branch") != branch { return refused }
+        if phase == "ready" && string(proof, "checkout_state") != phase { return refused }
+        for key in ["expected_head", "expected_base", "checkout_target"] {
+            if string(proof, key).is_empty() || string(proof, key) != string(data, key) { return refused }
+        }
+    }
+    let origin = string(config, "url")
+    let runner_id = string(config, "runner_id")
+    let binding = std.enc.hex_32(std.crypto.sha256("$origin:$runner_id:$canonical:$lane:$name:$link:$branch:$action:$mode"))
+    for i in 0..5 {
+        let encoded = runner.worktrees.registration_step(action, name, lane, link, branch, phase, mode, binding, i > 0)
+        let row = json(encoded)
+        let next = string(row, "checkout_state")
+        if next.is_empty() { return refused }
+        if next != phase || !string(row, "pending_for").is_empty() {
+            let patch = std.json.object()
+            for key in ["state", "checkout_state", "setup_pending", "expected_head", "expected_base", "checkout_target"] {
+                patch.push(key, field(row, key))
+            }
+            let body = patch.finish().encode()
+            let runs = number(row, "setup_runs", 0)
+            let key = std.enc.hex_32(std.crypto.sha256("$binding:$runs:$body"))
+            let sent = registration_request(port, "tasks/$canonical/links/$link", body, key, fast)
+            if !success(sent) { return runner.worktrees.registration_error(sent.status, sent.body, key, "worktree update not acknowledged") }
+            if !string(row, "pending_for").is_empty() {
+                row = json(runner.worktrees.acknowledge(name, lane, binding, encoded))
+                if string(row, "checkout_state") != next { return refused }
+            }
+        }
+        if next == "ready" {
+            let result = command_row(row, "workspace_path", .Str("$root/$path"))
+            return command_row(result, "link_id", .Str(link.clone())).encode()
+        }
+        if next == "setup_failed" {
+            if mode == "fail" { return "{\"error\":{\"detail\":\"setup failed (exit 3)\"}}" }
+            return "{\"error\":{\"detail\":\"setup failed, retry setup explicitly\"}}"
+        }
+        phase = next
+    }
+    refused
+}

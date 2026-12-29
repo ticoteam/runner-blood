@@ -1,0 +1,527 @@
+name: Blood verification
+on:
+  push:
+    branches: [mchusma/runner-blood]
+    paths-ignore: ['docs/**', '*.md']
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-blood'
+    # A review push runs precisely this workflow twice per binary profile.
+    # Only the two constant matrices can be selected by the commit message.
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ${{ fromJSON(contains(github.event.head_commit.message, '[review]') && '["dev","release"]' || '["dev"]') }}
+        trial: ${{ fromJSON(contains(github.event.head_commit.message, '[review]') && '[1,2]' || '[1]') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Validate evidence links before running the suite
+        run: python3 ci/meter.py evidence_links python3 tests/storage_inventory.py --check-links
+      - name: Verify compiler and dependencies
+        run: python3 ci/meter.py bootstrap bash ci/bootstrap.sh
+      - name: Check
+        run: python3 ci/meter.py check blood check
+      - name: Build ${{ matrix.profile }} binary
+        id: build
+        run: python3 ci/meter.py ${{ matrix.profile == 'dev' && 'debug' || 'optimized' }} blood build --${{ matrix.profile }} runner.main -o "$RUNNER_TEMP/runner"
+      - name: Advisory Blood lint
+        if: matrix.profile == 'dev' && matrix.trial == 1
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          python3 ci/meter.py lint blood lint 2>&1 | sed -e "s|$GITHUB_WORKSPACE/||g" -e "s|$RUNNER_TEMP|<temp>|g" -e "s|$HOME|<home>|g"
+      - name: Unit tests
+        id: unit
+        run: python3 ci/meter.py unit blood test
+      - name: Identify binary
+        run: python3 ci/meter.py startup env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$RUNNER_TEMP/runner" --version
+      - name: Idle runner resource sample
+        run: python3 ci/idle.py "$RUNNER_TEMP/runner"
+      - name: Exercise managed tool dispatch and refusals
+        id: tool_dispatch
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py tool_dispatch python3 tests/tool_dispatch.py "$RUNNER_TEMP/runner"
+      - name: Check provider bindings and login changes
+        id: provider_state_parity
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py provider_state_parity python3 tests/provider_state_parity.py "$RUNNER_TEMP/runner"
+      - name: Recover untouched conflicts and preserve edited merges
+        id: merge_tree_recovery
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py merge_tree_recovery python3 tests/merge_tree_recovery.py "$RUNNER_TEMP/runner"
+      - name: Check relay, browser, proxy and watcher teardown
+        id: services_teardown
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py services_teardown python3 tests/services_teardown.py "$RUNNER_TEMP/runner"
+      - name: Preserve divergent WIP and detect checkout changes
+        id: wip_cleanup_parity
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py wip_cleanup_parity python3 tests/wip_cleanup_parity.py "$RUNNER_TEMP/runner"
+      - name: Check flight redaction, Git records and manifest ranges
+        id: cli_manifest_parity
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py cli_manifest_parity python3 tests/cli_manifest_parity.py "$RUNNER_TEMP/runner"
+      - name: Check branch tracking and history publication before starting work
+        id: initial_history
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py initial_history python3 tests/initial_history.py "$RUNNER_TEMP/runner"
+      - name: Count only task pushes and replay the frozen completion
+        id: task_pushes
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py task_pushes python3 tests/task_pushes.py "$RUNNER_TEMP/runner"
+      - name: Measure named Codex teardown under simultaneous Pi output
+        id: cleanup_overlap
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py cleanup_overlap python3 tests/cleanup_overlap.py "$RUNNER_TEMP/runner"
+      - name: Recover late replies across a cold ACP handoff and lost acknowledgements
+        id: agy_cold
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py agy_cold python3 tests/agy_cold.py "$RUNNER_TEMP/runner"
+      - name: Reopen a parked checkout beside a late draft directory
+        id: reopen_folder
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py reopen_folder python3 tests/reopen_folder.py "$RUNNER_TEMP/runner"
+      - name: Recover an amended task from a separate disposable Git repository
+        id: departed_handoff
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py departed_handoff python3 tests/departed_handoff.py "$RUNNER_TEMP/runner"
+      - name: Verify parked Codex processes before and after start
+        id: codex_kept
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py codex_kept python3 tests/codex_kept.py "$RUNNER_TEMP/runner"
+      - name: Distinguish a finished checkout from an abandoned initialization
+        id: checkout_locked
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py checkout_locked python3 tests/checkout_locked.py "$RUNNER_TEMP/runner"
+      - name: Observe pending and disconnected Codex cleanup without dropping the child
+        id: reap_watch
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py reap_watch python3 tests/reap_watch.py "$RUNNER_TEMP/runner"
+      - name: Verify local Antigravity threads and remote conversation identity
+        id: agy_identity
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py agy_identity python3 tests/agy_identity.py "$RUNNER_TEMP/runner"
+      - name: List and invoke the synthetic team tool through a leased ACP peer
+        id: agy_tools
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py agy_tools python3 tests/agy_tools.py "$RUNNER_TEMP/runner"
+      - name: Check fallback history and audience isolation
+        id: fallback_history
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py fallback_history python3 tests/fallback_history.py "$RUNNER_TEMP/runner"
+      - name: Hand late Antigravity replies to exactly one subsequent turn
+        id: agy_wake
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py agy_wake python3 tests/agy_wake.py "$RUNNER_TEMP/runner"
+      - name: Read durable ACP pairing before provider and hub settlement
+        id: agy_commit
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py agy_commit python3 tests/agy_commit.py "$RUNNER_TEMP/runner"
+      - name: Confirm Antigravity cancellation before keeping a stopped turn
+        id: agy_cancel
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py agy_cancel python3 tests/agy_cancel.py "$RUNNER_TEMP/runner"
+      - name: Observe process group locks across keeper replacement and eviction
+        id: keeper_process
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py keeper_process python3 tests/keeper_process.py "$RUNNER_TEMP/runner"
+      - name: Verify negotiated completion fields across a live turn and restart
+        id: receipt_changes
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py receipt_changes python3 tests/receipt_changes.py "$RUNNER_TEMP/runner"
+      - name: Check fake Codex refresh, usage windows and model catalog paging
+        id: codex_login
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py codex_login python3 tests/codex_login.py "$RUNNER_TEMP/runner"
+      - name: Verify resident replay, strict process controls and a managed Pi abort
+        id: replay_controls
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py replay_controls python3 tests/replay_controls.py "$RUNNER_TEMP/runner"
+      - name: Fetch the pinned public reference without checking out code
+        id: reference
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: |
+          git init -q --bare "$RUNNER_TEMP/reference"
+          git -C "$RUNNER_TEMP/reference" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git 975f3542995bfadd5a729e461fe0a5568e2b037e
+      - name: Offline pinned replay comparisons
+        id: pinned
+        if: "!cancelled() && steps.reference.outcome == 'success'"
+        run: python3 ci/meter.py pinned python3 tests/providers/pinned.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"
+      - name: Verify Antigravity plan handoff and fake process isolation
+        id: agy_plan
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py agy_plan python3 tests/agy_plan.py "$RUNNER_TEMP/runner"
+      - name: Exercise synthetic Claude refresh, rotation and usage during concurrent turns
+        id: claude_login
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py claude_login python3 tests/claude_login.py "$RUNNER_TEMP/runner"
+      - name: Exercise synthetic capture privacy and byte limits
+        id: capture_limits
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py capture_limits python3 tests/capture_limits.py "$RUNNER_TEMP/runner"
+      - name: Exercise warm Pi context, tool output and exit recovery
+        id: pi_lifecycle
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py pi_lifecycle python3 tests/pi_lifecycle.py "$RUNNER_TEMP/runner"
+      - name: Check managed repo rules and private checkout lifetimes
+        id: session_copies
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py session_copies python3 tests/session_copies.py "$RUNNER_TEMP/runner"
+      - name: Report changed synthetic Codex plans and honor server acknowledgements
+        id: plan_rotation
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py plan_rotation python3 tests/plan_rotation.py "$RUNNER_TEMP/runner"
+      - name: Exercise a synthetic child browser over a loopback grant
+        id: browser_endpoint
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py browser_endpoint python3 tests/browser_endpoint.py "$RUNNER_TEMP/runner"
+      - name: Verify human checkout priority and parent plus child worktree protection
+        id: lane_priority
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py lane_priority python3 tests/lane_priority.py "$RUNNER_TEMP/runner"
+      - name: Check Codex context boundaries and compatibility
+        id: codexcontext
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py codexcontext python3 tests/codex_context.py "$RUNNER_TEMP/runner"
+      - name: Check managed Claude tool progress and activity timing
+        id: claudeprogress
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py claudeprogress python3 tests/claude_progress.py "$RUNNER_TEMP/runner"
+      - name: Verify older hub negotiation and owner capacity reset
+        id: floor
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py floor python3 tests/heartbeat_floor.py "$RUNNER_TEMP/runner"
+      - name: Drain while a second input request remains outstanding
+        id: drainpoll
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py drainpoll python3 tests/drain_poll.py "$RUNNER_TEMP/runner"
+      - name: Validate synthetic Antigravity diagnostic settlement
+        id: acperrors
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py acperrors python3 tests/acp_errors.py "$RUNNER_TEMP/runner"
+      - name: Verify synthetic diagnostics and independent memory admission
+        id: perf
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py perf python3 tests/perf.py "$RUNNER_TEMP/runner"
+      - name: Check authoritative handback at the start acknowledgment
+        id: returned
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py returned python3 tests/returned.py "$RUNNER_TEMP/runner"
+      - name: Check session and note receipt gates through managed turns
+        id: receipt
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py receipt python3 tests/receipt.py "$RUNNER_TEMP/runner"
+      - name: Check fallback decisions after tool and text events
+        id: fallbackguard
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py fallbackguard python3 tests/fallback_guard.py "$RUNNER_TEMP/runner"
+      - name: Return a blocked lane claim after the preparation grace
+        id: preparation
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py preparation python3 tests/preparation.py "$RUNNER_TEMP/runner"
+      - name: Check standing instructions on file changes and compaction
+        id: agent_rules
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py agent_rules python3 tests/agent_rules.py "$RUNNER_TEMP/runner"
+      - name: Preserve task sessions across provider fallback
+        id: side_session
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py side_session python3 tests/side_session.py "$RUNNER_TEMP/runner"
+      - name: Keep a completed result when saving its thread fails
+        id: session_save
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py session_save python3 tests/session_save.py "$RUNNER_TEMP/runner"
+      - name: Check Codex recovery and managed refusal diagnostics
+        id: codex_resume
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py codex_resume python3 tests/codex_resume.py "$RUNNER_TEMP/runner"
+      - name: Check fresh and forked job session isolation with fake Claude
+        id: release_session
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py release_session python3 tests/release_session.py "$RUNNER_TEMP/runner"
+      - name: Preserve edited merge worktrees through cleanup
+        id: merge_keep
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py merge_keep python3 tests/merge_keep.py "$RUNNER_TEMP/runner"
+      - name: Exercise full Codex overload backoff and subsequent continuations
+        id: capacity_resume
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py capacity_resume python3 tests/capacity_resume.py "$RUNNER_TEMP/runner"
+      - name: Protect reassigned and held Git sessions across cleanup batches
+        id: departed
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py departed python3 tests/departed.py "$RUNNER_TEMP/runner"
+      - name: Require a stable managed checkout and mirror before parking bot data
+        id: departed_data
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py departed_data python3 tests/departed_data.py "$RUNNER_TEMP/runner"
+      - name: Reclaim published Git sessions and restore drafts and local branches
+        id: reclaim
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py reclaim python3 tests/reclaim.py "$RUNNER_TEMP/runner"
+      - name: Require current assignments before parking managed sessions
+        id: departed_managed
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py departed_managed python3 tests/departed_managed.py "$RUNNER_TEMP/runner"
+      - name: Check reconnect delays and exact event cursors across loopback interruptions
+        id: events_reconnect
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py events_reconnect python3 tests/events_reconnect.py "$RUNNER_TEMP/runner"
+      - name: Check paged low-space decisions, global order and allocation targets
+        id: low_sessions
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py low_sessions python3 tests/low_sessions.py "$RUNNER_TEMP/runner"
+      - name: Recheck failed reads and stagger restored event stream catch-up
+        id: events_catchup
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py events_catchup python3 tests/events_catchup.py "$RUNNER_TEMP/runner"
+      - name: Check synthetic browser focus, history and pointer input
+        id: browser_keys
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py browser_keys python3 tests/browser_keys.py "$RUNNER_TEMP/runner"
+      - name: Check the managed synthetic model channel, complete and lost responses
+        id: model_endpoint
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py model_endpoint python3 tests/model_endpoint.py "$RUNNER_TEMP/runner"
+      - name: Check staged company skill roots on retained Codex and Antigravity turns
+        id: company_skills
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py company_skills python3 tests/company_skills.py "$RUNNER_TEMP/runner"
+      - name: Exercise independent Codex retry deadlines and managed recovery
+        id: codex_retry
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py codex_retry python3 tests/codex_retry.py "$RUNNER_TEMP/runner"
+      - name: Check synthetic harness management
+        id: harness_live
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py harness_live python3 tests/harness_live.py "$RUNNER_TEMP/runner"
+      - name: Check fallback selection and limited logins across multiple hops
+        id: fallback_selection
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py fallback_selection python3 tests/fallback_selection.py "$RUNNER_TEMP/runner"
+      - name: Verify synthetic Antigravity plan usage and process cleanup
+        id: agy_usage
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py agy_usage python3 tests/agy_usage.py "$RUNNER_TEMP/runner"
+      - name: Check synthetic file transfers and browser pictures
+        id: browser_files
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py browser_files python3 tests/browser_files.py "$RUNNER_TEMP/runner"
+      - name: Check session epochs and audience isolation
+        id: sessions
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py sessions python3 tests/sessions.py "$RUNNER_TEMP/runner"
+      - name: Check local reply links and synthetic billing evidence
+        id: replylinks
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py replylinks python3 tests/reply_links.py "$RUNNER_TEMP/runner"
+      - name: Codex input receipts at immediate stop and drain expiry
+        id: cutoff
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py cutoff python3 tests/cutoff.py "$RUNNER_TEMP/runner"
+      - name: Managed prompt note delivery and retirement
+        id: notes
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py notes python3 tests/notes.py "$RUNNER_TEMP/runner"
+      - name: Count turn input and goal reads on stream notices
+        id: turnpoll
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py turnpoll python3 tests/turn_poll.py "$RUNNER_TEMP/runner"
+      - name: Read buffered model output after control lease refusal
+        id: leaseoutput
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py leaseoutput python3 tests/lease_output.py "$RUNNER_TEMP/runner"
+      - name: Browser grant WebSocket exchange
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py channel python3 tests/channel.py "$RUNNER_TEMP/runner"
+      - name: Validate actual traffic against the pinned runner wire contract
+        id: wire
+        if: "!cancelled() && steps.reference.outcome == 'success'"
+        run: python3 ci/meter.py wire python3 tests/wire_contract.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"
+      - name: Compare actual capability order against pinned lanes and conditional offers
+        id: offers
+        if: "!cancelled() && steps.reference.outcome == 'success'"
+        run: python3 ci/meter.py offers python3 tests/capability_offers.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"
+      - name: Synthetic browser command loop and gated readiness
+        id: browser
+        if: ${{ !cancelled() && steps.wire.outcome == 'success' }}
+        run: python3 ci/meter.py browser python3 tests/browser.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"
+      - name: SQLite compatibility
+        id: storage
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py storage python3 tests/storage.py "$RUNNER_TEMP/runner"
+      - name: EveryState models, traces and broken controls
+        id: models
+        if: '!cancelled() && steps.build.outcome == ''success'''
+        run: python3 ci/meter.py models python3 verification/check.py "$RUNNER_TEMP/runner" --reference "$RUNNER_TEMP/reference"
+      - name: Lifecycle scenarios
+        id: lifecycle
+        if: '!cancelled() && steps.build.outcome == ''success'''
+        run: python3 ci/meter.py lifecycle python3 tests/lifecycle.py "$RUNNER_TEMP/runner"
+      - name: Local Git and worktree scenarios
+        id: worktrees
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py worktrees python3 tests/worktrees.py "$RUNNER_TEMP/runner"
+      - name: Provider replay
+        id: providers
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py providers python3 tests/providers/replay.py "$RUNNER_TEMP/runner"
+      - name: Loopback integration
+        id: integration
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py integration python3 tests/integration.py "$RUNNER_TEMP/runner"
+      - name: Provider process reuse and restart
+        id: process
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py process python3 tests/providers/process.py "$RUNNER_TEMP/runner"
+      - name: Manifest and prompt
+        id: catalog
+        if: "!cancelled() && steps.reference.outcome == 'success'"
+        run: python3 ci/meter.py catalog python3 tests/catalog.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"
+      - name: Registration and profile fixtures
+        id: commands
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py commands python3 tests/commands.py "$RUNNER_TEMP/runner"
+      - name: Compute and side jobs
+        id: jobs
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py jobs python3 tests/jobs.py "$RUNNER_TEMP/runner"
+      - name: Background reminders across restarts
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py reminders python3 tests/jobs_reminders.py "$RUNNER_TEMP/runner"
+      - name: Fallback admission
+        id: fallback
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py fallback python3 tests/providers/fallback.py "$RUNNER_TEMP/runner"
+      - name: Simulated optional integrations
+        id: services
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py services python3 tests/services.py "$RUNNER_TEMP/runner"
+      - name: Publication, cleanup and diagnostics
+        id: maintenance
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py maintenance python3 tests/maintenance.py "$RUNNER_TEMP/runner"
+      - name: Synthetic account windows
+        id: accounts
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py accounts python3 tests/accounts.py "$RUNNER_TEMP/runner"
+      - name: Managed login and refresh offers
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py account-offers python3 tests/account_offers.py "$RUNNER_TEMP/runner"
+      - name: Managed synthetic ACP Connect
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py acp-connect python3 tests/providers/acp_connect.py "$RUNNER_TEMP/runner"
+      - name: Managed synthetic subscription activation and refusals
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py account-fence python3 tests/account_fence.py "$RUNNER_TEMP/runner"
+      - name: Process and file isolation
+        id: isolation
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py isolation python3 tests/isolation.py "$RUNNER_TEMP/runner"
+      - name: Synthetic voice call interruption
+        id: voice
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py voice python3 tests/providers/voice.py "$RUNNER_TEMP/runner"
+      - name: Checkout and service lifecycle, update and burst drain
+        id: bridge
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py bridge python3 tests/bridge.py "$RUNNER_TEMP/runner"
+      - name: Managed synthetic screen views
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py screen python3 tests/screen_poll.py "$RUNNER_TEMP/runner"
+      - name: Claim and admission recovery
+        id: admission
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py admission python3 tests/admission.py "$RUNNER_TEMP/runner"
+      - name: Managed synthetic MCP provider settings
+        id: mcp_launch
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py mcp-launch python3 tests/mcp_launch.py "$RUNNER_TEMP/runner"
+      - name: Company skill staging, receipts and isolation
+        id: skills
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py skills python3 tests/providers/skills.py "$RUNNER_TEMP/runner"
+      - name: Bot files, playbook and source validation
+        id: botcontext
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py botcontext python3 tests/providers/context.py "$RUNNER_TEMP/runner"
+      - name: Loopback TLS trust and host verification
+        id: trust
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py trust python3 tests/trust.py "$RUNNER_TEMP/runner"
+      - name: Exercise real-mode transport, enrollment and update against local fixtures
+        id: full_transport_auth
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py full_transport_auth python3 tests/full_transport_auth.py "$RUNNER_TEMP/runner"
+      - name: Exercise real-mode provider launch, plan refresh, sign-in and credential imports
+        id: full_providers_login
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py full_providers_login python3 tests/full_providers_login.py "$RUNNER_TEMP/runner"
+      - name: Exercise real-mode Git credentials, remotes and disk cleanup against local fixtures
+        id: full_git_creds_disk
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py full-git-creds-disk python3 tests/full_git_creds_disk.py "$RUNNER_TEMP/runner"
+      - name: Exercise real-mode OS isolation, launch allowlist and orphan sweeping
+        id: full_os_isolation
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py full-os-isolation python3 tests/full_os_isolation.py "$RUNNER_TEMP/runner"
+      - name: Exercise one runner binary end to end in real mode
+        id: full_e2e_real_mode
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py full_e2e_real_mode python3 tests/full_e2e_real_mode.py "$RUNNER_TEMP/runner"
+      - name: Build live browser and relay binary
+        id: build_live
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py build-live blood build --${{ matrix.profile }} runner.live.main -o "$RUNNER_TEMP/live"
+      - name: Exercise live browser CDP and site-login fill against fake CDP server
+        id: full_browser_cdp
+        if: "!cancelled() && steps.build_live.outcome == 'success'"
+        run: python3 ci/meter.py full-browser-cdp python3 tests/full_browser_cdp.py "$RUNNER_TEMP/live"
+      - name: Exercise live gateway and tool relays against local upstreams
+        id: full_gateway_relay
+        if: "!cancelled() && steps.build_live.outcome == 'success'"
+        run: python3 ci/meter.py full-gateway-relay python3 tests/full_gateway_relay.py "$RUNNER_TEMP/live"
+      - name: Check managed text gathering before pacing
+        id: gather
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py gather python3 tests/gather.py "$RUNNER_TEMP/runner"
+      - name: Verify stream workload shape
+        id: benchmark
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py benchmark python3 tests/storage_benchmark.py "$RUNNER_TEMP/runner" --turns 1 --modes simulated accelerated --rounds 1
+      - name: Map reference contracts and test declarations
+        if: "!cancelled() && steps.reference.outcome == 'success'"
+        run: |
+          python3 ci/meter.py inventory python3 tests/storage_inventory.py "$RUNNER_TEMP/reference" --out "$RUNNER_TEMP/evidence" \
+            --unit '${{ steps.unit.outcome }}' --storage '${{ steps.storage.outcome }}' \
+            --tool_dispatch '${{ steps.tool_dispatch.outcome }}' \
+            --full_transport_auth '${{ steps.full_transport_auth.outcome }}' \
+            --full_e2e_real_mode '${{ steps.full_e2e_real_mode.outcome }}' \
+            --provider_state_parity '${{ steps.provider_state_parity.outcome }}' \
+            --merge_tree_recovery '${{ steps.merge_tree_recovery.outcome }}' \
+            --services_teardown '${{ steps.services_teardown.outcome }}' \
+            --wip_cleanup_parity '${{ steps.wip_cleanup_parity.outcome }}' \
+            --cli_manifest_parity '${{ steps.cli_manifest_parity.outcome }}' \
+            --browser '${{ steps.browser.outcome }}' --mcp_launch '${{ steps.mcp_launch.outcome }}' \
+            --wire '${{ steps.wire.outcome }}' --pinned '${{ steps.pinned.outcome }}' --models '${{ steps.models.outcome }}' --providers '${{ steps.providers.outcome }}' \
+            --lifecycle '${{ steps.lifecycle.outcome }}' --worktrees '${{ steps.worktrees.outcome }}' \
+            --process '${{ steps.process.outcome }}' --maintenance '${{ steps.maintenance.outcome }}' --fallback '${{ steps.fallback.outcome }}' --services '${{ steps.services.outcome }}' \
+            --accounts '${{ steps.accounts.outcome }}' --isolation '${{ steps.isolation.outcome }}' --voice '${{ steps.voice.outcome }}' --bridge '${{ steps.bridge.outcome }}' --admission '${{ steps.admission.outcome }}' --skills '${{ steps.skills.outcome }}' --botcontext '${{ steps.botcontext.outcome }}' --trust '${{ steps.trust.outcome }}' --cutoff '${{ steps.cutoff.outcome }}' --notes '${{ steps.notes.outcome }}' --turnpoll '${{ steps.turnpoll.outcome }}' --leaseoutput '${{ steps.leaseoutput.outcome }}' --sessions '${{ steps.sessions.outcome }}' --replylinks '${{ steps.replylinks.outcome }}' --codexcontext '${{ steps.codexcontext.outcome }}' --claudeprogress '${{ steps.claudeprogress.outcome }}' --floor '${{ steps.floor.outcome }}' --drainpoll '${{ steps.drainpoll.outcome }}' --acperrors '${{ steps.acperrors.outcome }}' --perf '${{ steps.perf.outcome }}' --returned '${{ steps.returned.outcome }}' --receipt '${{ steps.receipt.outcome }}' --fallbackguard '${{ steps.fallbackguard.outcome }}' --preparation '${{ steps.preparation.outcome }}' --codex_kept '${{ steps.codex_kept.outcome }}' --agent_rules '${{ steps.agent_rules.outcome }}' --side_session '${{ steps.side_session.outcome }}' --session_save '${{ steps.session_save.outcome }}' --codex_resume '${{ steps.codex_resume.outcome }}' --release_session '${{ steps.release_session.outcome }}' --merge_keep '${{ steps.merge_keep.outcome }}' --capacity_resume '${{ steps.capacity_resume.outcome }}' --departed '${{ steps.departed.outcome }}' --departed_data '${{ steps.departed_data.outcome }}' --reclaim '${{ steps.reclaim.outcome }}' --departed_managed '${{ steps.departed_managed.outcome }}' --events_reconnect '${{ steps.events_reconnect.outcome }}' --low_sessions '${{ steps.low_sessions.outcome }}' --agy_plan '${{ steps.agy_plan.outcome }}' --claude_login '${{ steps.claude_login.outcome }}' --plan_rotation '${{ steps.plan_rotation.outcome }}' --lane_priority '${{ steps.lane_priority.outcome }}' --events_catchup '${{ steps.events_catchup.outcome }}' --codex_login '${{ steps.codex_login.outcome }}' --session_copies '${{ steps.session_copies.outcome }}' --replay_controls '${{ steps.replay_controls.outcome }}' --browser_endpoint '${{ steps.browser_endpoint.outcome }}' --pi_lifecycle '${{ steps.pi_lifecycle.outcome }}' --capture_limits '${{ steps.capture_limits.outcome }}' --browser_keys '${{ steps.browser_keys.outcome }}' --model_endpoint '${{ steps.model_endpoint.outcome }}' --company_skills '${{ steps.company_skills.outcome }}' --codex_retry '${{ steps.codex_retry.outcome }}' --harness_live '${{ steps.harness_live.outcome }}' --receipt_changes '${{ steps.receipt_changes.outcome }}' --fallback_selection '${{ steps.fallback_selection.outcome }}' --agy_usage '${{ steps.agy_usage.outcome }}' --browser_files '${{ steps.browser_files.outcome }}' --gather '${{ steps.gather.outcome }}' --agy_identity '${{ steps.agy_identity.outcome }}' --keeper_process '${{ steps.keeper_process.outcome }}' --agy_cancel '${{ steps.agy_cancel.outcome }}' --agy_commit '${{ steps.agy_commit.outcome }}' --agy_wake '${{ steps.agy_wake.outcome }}' --fallback_history '${{ steps.fallback_history.outcome }}' --agy_tools '${{ steps.agy_tools.outcome }}' --reap_watch '${{ steps.reap_watch.outcome }}' --checkout_locked '${{ steps.checkout_locked.outcome }}' --reopen_folder '${{ steps.reopen_folder.outcome }}' --departed_handoff '${{ steps.departed_handoff.outcome }}' --agy_cold '${{ steps.agy_cold.outcome }}' --cleanup_overlap '${{ steps.cleanup_overlap.outcome }}' --initial_history '${{ steps.initial_history.outcome }}' --task_pushes '${{ steps.task_pushes.outcome }}' --catalog '${{ steps.catalog.outcome }}' --jobs '${{ steps.jobs.outcome }}' --commands '${{ steps.commands.outcome }}' --benchmark '${{ steps.benchmark.outcome }}' --integration '${{ steps.integration.outcome }}'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        with:
+          name: ${{ matrix.profile == 'dev' && matrix.trial == 1 && 'evidence' || format('evidence-{0}-{1}', matrix.profile, matrix.trial) }}
+          path: ${{ runner.temp }}/evidence/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: "!cancelled()"
+        with:
+          name: ${{ matrix.profile == 'dev' && matrix.trial == 1 && 'resources' || format('resources-{0}-{1}', matrix.profile, matrix.trial) }}
+          path: ${{ runner.temp }}/resources.jsonl
+          if-no-files-found: error

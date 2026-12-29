@@ -1,0 +1,234 @@
+namespace runner
+
+// Separate transfer slots let a delayed usage read coexist with login reports,
+// browser commands, renewals and the event queue.
+priv struct AccountHost {
+    claude: ClaudeLogins
+    agy: AgyUsage
+    enabled: bool
+    logins: bool
+    refreshes: std.json.Value
+    model: runner.accounts.Managed
+    sessions: Vec<runner.accounts.Session> = []
+    invalidated: Vec<str> = []
+    started: u64 = 0
+    next_poll: u64 = 0
+    next_refresh: u64 = 0
+    login_wake: bool = false
+    refresh_wake: bool = false
+    usage_id: str = ""
+    usage_body: str = ""
+    acp_id: str = ""
+    probe: AcpConnect = AcpConnect {}
+    poll: Flight = Flight {}
+    post: Flight = Flight {}
+    usage: Flight = Flight {}
+    real: RealAccounts = RealAccounts {}
+}
+
+priv fn account_host(config: std.json.Value) -> AccountHost {
+    let opts = field(field(config, "synthetic"), "account_offers")
+    AccountHost { claude: claude_host(config), agy: agy_usage_host(config), enabled: opts.is_object(), logins: field(opts, "logins").is_object(),
+        refreshes: field(opts, "refreshes"), model: runner.accounts.managed(config),
+        real: RealAccounts { config: config.clone() } }
+}
+
+priv fn account_config(host: AccountHost, config: std.json.Value, computer: bool) -> std.json.Value {
+    if !host.enabled { return config.clone() }
+    let source = field(config, "synthetic")
+    // A usage-only peer is independent of the assignment's login probe.
+    if !host.logins && !field(field(source, "accounts"), "operations").is_array() { return config.clone() }
+    let fixture = command_row(source, "accounts", runner.accounts.projected(host.model))
+    command_row(config, "synthetic", command_row(fixture, "computer_logins", .Bool(computer)))
+}
+
+priv fn account_busy(host: AccountHost) -> bool {
+    if real_accounts_busy(host.real) || agy_usage_busy(host.agy) { return true }
+    host.enabled && (!host.sessions.is_empty() || !host.usage_body.is_empty() || !host.claude.jobs.is_empty())
+}
+
+// An empty periodic lookup may finish before idle exit. It must never
+// reset the idle clock or a two-second poll can keep a quiet runner alive.
+priv fn account_reading(host: AccountHost) -> bool {
+    host.enabled && (host.poll.handle.is_some() || host.usage.handle.is_some() || !host.claude.pages.is_empty())
+}
+
+priv fn account_shutdown(mut host: AccountHost) needs { Local, std.sys.Fs } {
+    real_accounts_stop(mut host.real)
+    agy_usage_shutdown(mut host.agy)
+    if !host.enabled { return }
+    host.enabled = false
+    claude_shutdown(mut host.claude)
+    if !host.acp_id.is_empty() { close_connect(mut host.probe); host.acp_id = "" }
+    abandon(mut host.poll)
+    abandon(mut host.post)
+    abandon(mut host.usage)
+    host.sessions = []
+    host.usage_body = ""
+}
+
+priv fn receive_offers(mut host: AccountHost, work: std.json.Value, seconds: u64) needs { Local, std.sys.Fs } {
+    let batch = rows(field(work, "logins"))
+    let ids: Vec<str> = []
+    let wanted: Map<str,std.json.Value> = []
+    for row in batch {
+        let id = string(row, "id")
+        if !identifier(id) { continue }
+        if !wanted.contains(id) {
+            if ids.len() >= 64 { continue }
+            ids.push(id.clone())
+        }
+        wanted.insert(id, row.clone())
+    }
+    let i: u64 = 0
+    while i < host.sessions.len() {
+        let s = host.sessions[i].clone()
+        if wanted.contains(s.id) {
+            let _ = wanted.remove(s.id)
+        } else if s.save || s.state == "starting" || s.state == "finishing" {
+            if s.id == host.acp_id { close_connect(mut host.probe); host.acp_id = "" }
+            runner.accounts.withdraw(mut host.model, s, seconds)
+            let _ = host.sessions.try_remove(i)
+            continue
+        }
+        i += 1
+    }
+    ids.sort()
+    for id in ids {
+        if host.sessions.len() >= 64 { break }
+        let .Some(row) = wanted.lookup(id) else { continue }
+        let s = runner.accounts.offered(mut host.model, row, seconds)
+        host.sessions.push(move s)
+    }
+}
+
+// An in-flight read can have observed the state before the notification.
+// Remember one more read. Never drop a pending usage report to service it.
+priv fn account_hints(mut host: AccountHost, feed: Feed) {
+    if feed.wake.contains("logins") { host.real.signins.next = 0 }
+    if feed.wake.contains("refresh") { host.real.plans.next = 0 }
+    if !host.enabled { return }
+    if feed.wake.contains("logins") { host.login_wake = true }
+    if feed.wake.contains("refresh") { host.refresh_wake = true }
+}
+
+priv fn account_logins(mut host: AccountHost, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local, std.sys.Fs } {
+    let seconds = (now - host.started) / 1000
+    if host.login_wake && host.poll.handle.is_none() {
+        host.login_wake = false
+        host.next_poll = now
+    }
+    if now >= host.next_poll && host.post.handle.is_none() {
+        let response = browser_http(mut host.poll, port, "runner-logins", "", "", now, mut scratch)
+        let .Some(r) = response else { return false }
+        host.next_poll = now + 2000
+        if success(r) && field(r.body, "logins").is_array() { receive_offers(mut host, r.body, seconds) }
+    }
+    if host.sessions.is_empty() || now < host.sessions[0].due { return false }
+    let s = host.sessions[0].clone()
+    let id = s.id.clone()
+    // Check the synthetic ACP peer before offering a Connect save. Retrying
+    // the same save must never start a second process.
+    if s.save && !s.checked && s.action == "connect" && (s.runtime == "antigravity" || s.runtime == "agy") {
+        let fixture = runner.accounts.connect_fixture(host.model, id)
+        let state = "failed"
+        if flag(fixture, "acp_check") {
+            if host.acp_id.is_empty() { host.acp_id = id.clone() }
+            if host.acp_id != id {
+                let _ = host.sessions.try_remove(0)
+                host.sessions.push(move s)
+                return false
+            }
+            state = check_connect(mut host.probe, id, fixture, now, mut scratch)
+            if state == "waiting" {
+                let _ = host.sessions.try_remove(0)
+                host.sessions.push(move s)
+                return false
+            }
+            host.acp_id = ""
+        }
+        if state != "ok" {
+            let _ = runner.accounts.delivered(mut host.model, mut s, 403, "", seconds)
+            host.sessions[0] = move s
+            return false
+        }
+        s.checked = true
+        host.sessions[0].checked = true
+    }
+    let path = if s.save { "runner-logins/$id/subscription" } else { "runner-logins/$id/report" }
+    let key = if s.save { "connect:$id" } else { "" }
+    let body = if s.save { r#"{"value":"fixture"}"# } else { runner.accounts.report_body(s) }
+    let response = browser_http(mut host.post, port, path, body, key, now, mut scratch)
+    let .Some(r) = response else { return false }
+    let _ = host.sessions.try_remove(0)
+    let status = if !success(r) && r.status >= 200 && r.status < 300 { 0 } else { r.status }
+    let runtime = s.runtime.clone()
+    let profile = s.profile.clone()
+    let beat = runner.accounts.delivered(mut host.model, mut s, status, string(r.body, "state"), seconds)
+    if beat {
+        host.invalidated.push("$runtime:$profile")
+    }
+    if !s.state.is_empty() || s.save {
+        if !success(r) { s.due = now + 250 }
+        host.sessions.push(move s)
+    }
+    beat
+}
+
+priv fn account_usage(mut host: AccountHost, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
+    if host.refresh_wake && host.usage.handle.is_none() && host.usage_id.is_empty() {
+        host.refresh_wake = false
+        host.next_refresh = now
+    }
+    if now < host.next_refresh { return }
+    let id = host.usage_id.clone()
+    let path = if id.is_empty() { "runner-subscription-refreshes" } else { "runner-subscription-refreshes/$id/report" }
+    let response = browser_http(mut host.usage, port, path, host.usage_body, "", now, mut scratch)
+    let .Some(r) = response else { return }
+    if !id.is_empty() {
+        if !success(r) && r.status != 404 && r.status != 409 && r.status != 422 {
+            host.next_refresh = now + 250
+            return
+        }
+        host.usage_id = ""
+        host.usage_body = ""
+    }
+    host.next_refresh = now + 15000
+    if !id.is_empty() || !success(r) { return }
+    let work = rows(field(r.body, "refreshes"))
+    if work.is_empty() { return }
+    let candidate = string(work[0], "id")
+    if !identifier(candidate) { return }
+    let body = runner.accounts.refresh_report(host.model, host.refreshes, work[0])
+    if body.is_empty() { return }
+    host.usage_id = candidate
+    host.usage_body = body
+    host.next_refresh = now
+}
+
+priv fn account_tick(mut host: AccountHost, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local, std.sys.Fs, std.sys.Clock } {
+    if real_accounts_open(mut host.real) {
+        agy_usage_tick(mut host.agy, now, mut scratch)
+        return real_accounts_tick(mut host.real, mut host.claude.renewals, port, now, mut scratch)
+    }
+    if !host.enabled { return false }
+    if host.started == 0 { host.started = now }
+    claude_worker(mut host.claude, port, now, mut scratch)
+    agy_usage_tick(mut host.agy, now, mut scratch)
+    if host.refreshes.is_object() { account_usage(mut host, port, now, mut scratch) }
+    if !host.logins { return false }
+    account_logins(mut host, port, now, mut scratch)
+}
+
+test "usage refresh alone preserves the assignment probe and any existing observations" {
+    let opts = json(r#"{"synthetic":{"account_offers":{"refreshes":{}}}}"#)
+    let host = account_host(opts)
+    let projected = account_config(host, opts, true)
+    assert projected.encode() == opts.encode()
+    let seeded = json(r#"{"synthetic":{"account_offers":{"refreshes":{}},"accounts":{"operations":[{"op":"login"}]}}}"#)
+    let active = account_config(account_host(seeded), seeded, true)
+    let fixture = field(active, "synthetic")
+    let states = runner.accounts.states(field(fixture, "accounts"))
+    assert flag(fixture, "computer_logins")
+    assert runner.accounts.status(states, "codex", "", "") == "ready"
+}

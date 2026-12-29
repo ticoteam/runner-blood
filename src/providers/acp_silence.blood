@@ -1,0 +1,82 @@
+namespace runner.providers
+
+priv fn acp_silence_ms() -> u64 { 900000 }
+
+// Only activity on the open prompt restarts the watchdog. Accounting,
+// configuration and client steering cannot keep a stalled prompt alive.
+priv fn acp_progress(kind: str) -> bool {
+    match kind {
+        "agent_message" | "agent_message_chunk" | "agent_thought" | "agent_thought_chunk" => true,
+        "tool_call" | "tool_call_update" | "tool_call_content_chunk" => true,
+        "terminal_output_chunk" | "terminal_update" | "plan" | "plan_update" | "plan_removed" => true,
+        "compaction_update" | "compaction_summary_chunk" => true,
+        _ => false,
+    }
+}
+
+// A child may already have outlived the launch call without appearing
+// in a roster. Only after the prompt ends does the roster decide the hold.
+pub fn acp_watched(s: Session) -> bool {
+    s.active && !s.interrupted && s.harness == "antigravity" && s.stage == "session/prompt" &&
+        s.state.running_tools.is_empty() && s.state.acp_children.launched.is_empty() &&
+        !s.state.acp_children.live
+}
+
+priv fn acp_silent(mut s: Session, mut b: Batch) {
+    b.terminate = true
+    acp_charge(mut s, mut b)
+    if acp_log_failure(mut s, mut b, "") { return }
+    let minutes = acp_silence_ms() / 60000
+    let duration = if minutes <= 1 { "1 minute" } else { "$minutes minutes" }
+    failure(mut s, mut b, "Antigravity sent nothing for $duration, so the turn was stopped and Antigravity restarted. Send a message to continue", "")
+}
+
+priv fn quiet_prompt() -> Session {
+    let s = Session { harness: "antigravity", session_id: "s", warm: true, can_steer: true }
+    let _ = start(mut s, "question")
+    s
+}
+
+test "ACP ignores metadata and unrelated output while waiting for progress" {
+    let s = quiet_prompt()
+    let _ = tick(mut s, 899999)
+    let _ = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"usage_update","used":123}}}"#)
+    let _ = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"elsewhere"}}}}"#)
+    let sent = steer(mut s, "extra")
+    assert sent.accepted && s.context_tokens == 123 && s.deadline == 900000
+    let result = tick(mut s, 900000)
+    assert result.terminate && !s.active && result.events[0].contains("Antigravity sent nothing for 15 minutes")
+}
+
+test "ACP activity and client requests postpone silence but cannot postpone an interrupt" {
+    let s = quiet_prompt()
+    let _ = tick(mut s, 5000)
+    let _ = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"terminal_output_chunk"}}}"#)
+    assert s.deadline == 905000
+    let _ = tick(mut s, 904999)
+    let ask = r#"{"id":45,"method":"session/elicitation","params":{"sessionId":"s","message":"Choose"}}"#
+    let _ = receive(mut s, ask)
+    assert s.deadline == 1804999
+    let _ = interrupt(mut s)
+    let until = s.deadline
+    let _ = receive(mut s, ask)
+    assert s.deadline == until && until == 919999
+}
+
+test "a completed ACP launch keeps the prompt open without a roster but a failed one does not" {
+    let s = quiet_prompt()
+    let _ = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"a","kind":"other","title":"Run invoke_subagent","status":"in_progress"}}}"#)
+    let failed = s.clone()
+    let _ = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed"}}}"#)
+    let _ = receive(mut failed, r#"{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"a","status":"failed"}}}"#)
+    assert !acp_watched(s) && acp_watched(failed)
+    let _ = tick(mut s, 900001)
+    let stopped = tick(mut failed, 900001)
+    assert s.active && stopped.terminate && !failed.active
+    assert stopped.events[0].contains("Antigravity sent nothing for 15 minutes")
+    let other = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"other","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"working"}}}}"#)
+    assert other.events.is_empty()
+    let _ = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"done"}}}}"#)
+    let done = receive(mut s, r#"{"id":1,"result":{"stopReason":"end_turn"}}"#)
+    assert !s.active && done.events[0].contains("done") && done.events[1].contains("turn_completed")
+}

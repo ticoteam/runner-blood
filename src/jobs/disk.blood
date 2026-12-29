@@ -1,0 +1,82 @@
+namespace runner
+
+priv fn disk_short(total: u64, free: u64) -> bool {
+    total != 0 && free <= total && (free < 8589934592 || free < total / 100 * 8)
+}
+
+priv fn job_over(job: Compute, elapsed: u64) -> str {
+    if elapsed >= job.timeout { return "It reached its limit of ${job.requested_hours} hours" }
+    if job.observed > job.memory {
+        let tenths = (job.observed.to_f64() * 10.0 / 1073741824.0 + 0.5).to_u64()
+        let used = tenths / 10
+        let fraction = tenths % 10
+        let amount = job.requested_gb.clone()
+        return "It used ${used}.${fraction} GB of memory and asked for $amount. Ask for more with --memory"
+    }
+    ""
+}
+
+priv fn job_allocated(path: str, depth: u64) -> u64 needs { Local, std.sys.Fs } {
+    if depth > 24 { return 0 }
+    let own = Local.allocated(path)
+    if own < 0 { return 0 }
+    let total = own.to_u64()
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return 0 }
+    if info.kind == .Dir {
+        let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return 0 }
+        for entry in entries {
+            let bytes = job_allocated(std.path.join(path, entry.name), depth + 1)
+            if std.u64.MAX - total < bytes { return std.u64.MAX }
+            total += bytes
+        }
+    }
+    total
+}
+
+priv fn select_victim(mut pool: JobPool) {
+    if !pool.victim.is_empty() { return }
+    let largest: u64 = 0
+    let excess: u64 = 0
+    let biggest = ""
+    let container = ""
+    for j in pool.active {
+        if j.pid <= 0 { continue }
+        if j.allocated >= largest {
+            largest = j.allocated
+            biggest = j.id.clone()
+        }
+        if j.container && container.is_empty() { container = j.id.clone() }
+        if j.allocated > j.disk && j.allocated - j.disk >= excess {
+            excess = j.allocated - j.disk
+            pool.victim = j.id.clone()
+        }
+    }
+    if excess > 0 {
+        pool.disk_reason = "disk_quota"
+    } else {
+        pool.victim = if !container.is_empty() { container } else { biggest }
+        pool.disk_reason = "host_disk_pressure"
+    }
+}
+
+test "short disk holds a single victim through receipt delivery" {
+    let pool = JobPool {}
+    select_victim(mut pool)
+    assert pool.victim.is_empty()
+    pool.active.push(Compute { id: "large", assigned: "", pid: 1, allocated: 40, disk: 50 })
+    pool.active.push(Compute { id: "container", assigned: "", pid: 2, allocated: 1, disk: 20, container: true })
+    pool.active.push(Compute { id: "over", assigned: "", pid: 3, allocated: 12, disk: 10 })
+    select_victim(mut pool)
+    assert pool.victim == "over" && pool.disk_reason == "disk_quota"
+    let _ = pool.active.try_remove(2)
+    select_victim(mut pool)
+    assert pool.victim == "over"
+    pool.victim = ""
+    select_victim(mut pool)
+    assert pool.victim == "container" && pool.disk_reason == "host_disk_pressure"
+    pool.victim = ""
+    let _ = pool.active.try_remove(1)
+    pool.active.push(Compute { id: "small", assigned: "", pid: 4, allocated: 3, disk: 50 })
+    select_victim(mut pool)
+    assert pool.victim == "large"
+}

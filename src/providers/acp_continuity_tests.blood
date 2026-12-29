@@ -1,0 +1,128 @@
+namespace runner.providers
+
+priv fn resuming(required: bool) -> Session {
+    let s = Session {
+        harness: "antigravity", session_id: "previous", active: true, prompt: "short",
+        now_ms: 100, require_existing: required, resume_method: "session/resume",
+        acp_restore: "whole conversation", state: TurnState { resumed: true },
+    }
+    let b = Batch {}
+    acp_open(mut s, mut b, false)
+    s
+}
+
+test "ACP waits ninety seconds and sends one replacement prompt only if allowed" {
+    for required in [false, true] {
+        for late in [true, false] {
+            let s = resuming(required)
+            let waiting = tick(mut s, 90099)
+            assert s.active && waiting.frames.is_empty() && s.stage == "session/resume"
+            let next = if late { tick(mut s, 90100) }
+                else { receive(mut s, r#"{"id":1,"error":{"message":"conversation missing"}}"#) }
+            if required {
+                assert !s.active && next.frames.is_empty() && next.events[0].contains("required")
+                assert s.session_id == "previous" && s.state.resume_failure.is_empty()
+                continue
+            }
+            assert next.frames.len() == 1 && next.frames[0].contains("session/new")
+            let old = receive(mut s, r#"{"id":1,"result":{"sessionId":"previous"}}"#)
+            assert old.frames.is_empty()
+            let prompt = receive(mut s, r#"{"id":2,"result":{"sessionId":"new"}}"#)
+            assert prompt.frames.len() == 1 && prompt.frames[0].contains("whole conversation") && !s.confirmed
+            let refused = s.clone()
+            let _ = receive(mut refused, r#"{"id":3,"error":{"message":"denied"}}"#)
+            assert !refused.confirmed && !refused.active && refused.state.resume_failure.is_empty()
+            let work = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"new","update":{"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed"}}}"#)
+            assert s.confirmed && work.events.len() == 2 && work.events[0].contains("thread_confirmed")
+            assert work.events[1].contains("started")
+            let stopped = receive(mut s, r#"{"id":3,"result":{"stopReason":"max_tokens"}}"#)
+            assert !s.active && stopped.events[0].contains("token limit") && s.session_id == "new"
+        }
+    }
+}
+
+test "ACP sign-in and network errors never replace the saved conversation" {
+    for reason in ["Authentication required", "permission denied", "network unreachable"] {
+        let s = resuming(false)
+        let error = receive(mut s, "{\"id\":1,\"error\":{\"message\":${q(reason)}}}")
+        assert !s.active && error.frames.is_empty() && s.session_id == "previous" && !s.state.acp_replaced
+    }
+}
+
+test "ACP commits a new conversation on work or success and excludes a quota notice" {
+    let s = Session { harness: "antigravity", active: true, stage: "session/new", pending: 1, serial: 1, wall_seconds: 1760000000 }
+    let _ = receive(mut s, r#"{"id":1,"result":{"sessionId":"new"}}"#)
+    assert !s.confirmed
+    let immediate = s.clone()
+    let success = receive(mut immediate, r#"{"id":2,"result":{"stopReason":"end_turn"}}"#)
+    assert immediate.confirmed && success.events[0].contains("thread_confirmed")
+    let no = s.clone()
+    let _ = receive(mut no, r#"{"id":2,"error":{"message":"refused"}}"#)
+    assert !no.confirmed
+    let warning = r#"{"method":"session/update","params":{"sessionId":"new","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"⚠ Weekly quota reached. Resets in 2h."}}}}"#
+    let notice = receive(mut s, warning)
+    assert !s.confirmed && notice.events.is_empty()
+    let quoted = s.clone()
+    let blocked = receive(mut s, r#"{"id":2,"result":{"stopReason":"end_turn"}}"#)
+    assert !s.confirmed && blocked.events[0].contains("turn_failed") && blocked.events[0].contains("2025-10-09T10:53:20Z")
+    let more = receive(mut quoted, r#"{"method":"session/update","params":{"sessionId":"new","update":{"sessionUpdate":"agent_message_chunk","content":{"text":" is an example."}}}}"#)
+    assert quoted.confirmed && more.events.len() == 3
+    assert more.events[1].contains("Resets in 2h.") && more.events[2].contains(" is an example.")
+    assert quoted.state.reply.contains("Resets in 2h. is an example.")
+    assert !acp_notice("⚠ This quota reached the limit") && !acp_notice("⚠ Weekly quota reached.\nA second line.")
+    assert acp_notice("⚠ 5-hour third-party usage limit reached.")
+    assert acp_notice("\n⚠ Weekly quota reached. Resets in 2h30m0s.\n")
+    assert acp_notice("⚠ Individual quota reached. Resets in 30h12m5s.")
+    assert acp_notice("⚠ You have exhausted your capacity on this model.")
+    assert acp_notice("⚠ Your AI credits balance is too low to continue.")
+    assert !acp_notice("Individual quota reached. Resets in 2h.")
+    assert !acp_notice("The limit says:\n⚠ Individual quota reached. Resets in 2h.")
+    let long = std.text.repeat("x", 2048)
+    assert !acp_notice("⚠ Individual quota reached. $long")
+}
+
+test "ACP counts numeric strings booleans and positive fractions across steer answers" {
+    let s = Session { harness: "antigravity", session_id: "saved", warm: true, can_steer: true }
+    let _ = start(mut s, "one")
+    let _ = steer(mut s, "two")
+    let first = receive(mut s, r#"{"id":1,"result":{"usage":{"inputTokens":" 17 ","outputTokens":true,"cachedReadTokens":"-1"}}}"#)
+    assert s.active && first.events.is_empty()
+    let ended = receive(mut s, r#"{"id":2,"result":{"stopReason":"end_turn","usage":{"inputTokens":"3","outputTokens":2.9,"cachedReadTokens":true}}}"#)
+    let usage = std.json.Value.parse(ended.events[0])?
+    assert count(usage, "input") == 21 && count(usage, "cached") == 1 && count(usage, "output") == 3
+}
+
+test "ACP validates the requested effort and understands grouped and legacy models" {
+    let invalid = Session { harness: "antigravity", effort: "very high" }
+    let denied = start(mut invalid, "never")
+    assert !invalid.active && denied.frames.is_empty() && denied.events[1].contains("Unsupported Antigravity effort")
+    assert acp_level("xhigh") && acp_level("ultra") && !acp_level("High") && !acp_level(std.text.repeat("a", 21))
+    assert acp_base("gemini-4-neon-low", "high") == "gemini-4-neon"
+    assert acp_base("gemini-helium-ultra", "ultra") == "gemini-helium"
+    let s = resuming(false)
+    let options = r#"{"id":1,"result":{"configOptions":[{"id":"model","currentValue":"gemini-4-neon","options":[{"group":"g","options":[{"value":"gemini-4-neon"},{"value":"other"}]}]},{"id":"level","category":"thought_level","currentValue":"high","options":[{"value":"low"},{"value":"high"}]}]}}"#
+    let parsed = std.json.Value.parse(options)?
+    let list = value(value(parsed, "result"), "configOptions")
+    assert acp_choices(item(list, 0)).len() == 2 && acp_choices(.Null).is_empty()
+    let ready = s.clone()
+    let prompt = receive(mut ready, options)
+    assert prompt.frames.len() == 1 && prompt.frames[0].contains("session/prompt")
+    let other = s.clone()
+    other.model = "other"
+    let model = receive(mut other, options)
+    assert model.frames.len() == 1 && model.frames[0].contains(r#""configId":"model","value":"other""#)
+    let denied_model = s.clone()
+    denied_model.model = "unknown"
+    let refusal = receive(mut denied_model, options)
+    assert refusal.frames.is_empty() && refusal.events[0].contains("unavailable for this Google account")
+    let unsupported = s.clone()
+    unsupported.effort = "xhigh"
+    let unchanged = receive(mut unsupported, options)
+    assert unchanged.frames[0].contains("session/prompt")
+    s.effort = "low"
+    let low = s.clone()
+    let change = receive(mut low, options)
+    assert change.frames[0].contains(r#""configId":"level","value":"low""#)
+    let legacy = receive(mut s, r#"{"id":1,"result":{"configOptions":[{"id":"model","currentValue":"old","options":[{"value":"gemini-4-neon-low"}]}]}}"#)
+    assert legacy.frames[0].contains(r#""configId":"model","value":"gemini-4-neon-low""#)
+}

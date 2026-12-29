@@ -1,0 +1,29 @@
+name: Build the Rust runner
+description: Fetches one pinned Tico revision to $RUNNER_TEMP/tico (TICO_SOURCE) and builds its runner, named by RUST_RUNNER.
+inputs:
+  revision:
+    description: Full commit SHA on ticoteam/tico. The default is the head of its pull request 1.
+    default: bd2b4f8ed2bdaaacb678130723bde58a16dcca89
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        REVISION: ${{ inputs.revision }}
+      run: |
+        [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]
+        git init -q "$RUNNER_TEMP/tico"
+        git -C "$RUNNER_TEMP/tico" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git "$REVISION"
+        git -C "$RUNNER_TEMP/tico" checkout -q FETCH_HEAD
+        echo "TICO_SOURCE=$RUNNER_TEMP/tico" >> "$GITHUB_ENV"
+        echo "RUST_RUNNER=$RUNNER_TEMP/rust-target/release/tico-runner" >> "$GITHUB_ENV"
+    - id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/rust-target/release/tico-runner
+        key: rust-runner-${{ runner.os }}-${{ runner.arch }}-${{ inputs.revision }}
+    - if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: cd "$TICO_SOURCE/runner-rs" && cargo build --release --locked --target-dir "$RUNNER_TEMP/rust-target"
+    - shell: bash
+      run: '"$RUST_RUNNER" --version'

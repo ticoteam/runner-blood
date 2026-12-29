@@ -1,0 +1,113 @@
+namespace runner.worktrees
+
+// A departed session can have a second, disposable local repository. It is
+// separate from the main-only mirror. No path, ref or Git option is taken
+// from an assignment or from a remote recorded in the working copy.
+priv fn handoff_target(key: str) -> str needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let bare = "handoffs/$key.git"
+    if std.sys.Fs.lstat("handoffs")?.kind != .Dir || std.sys.Fs.lstat(bare)?.kind != .Dir {
+        fail Refusal { detail: "missing handoff repository" }
+    }
+    let owner = lane_owner(bare)?
+    if read("$bare.owner")? != "$key:$owner" {
+        fail Refusal { detail: "handoff target changed" }
+    }
+    git_metadata(bare, 0)?
+    if read("$bare/config")? != BARE || read("$bare/HEAD")?.trim() != "ref: refs/heads/main" {
+        fail Refusal { detail: "invalid handoff repository" }
+    }
+    for entry in ["worktrees", "modules", "shallow", "info/grafts", "objects/info/http-alternates"] {
+        if entry_exists("$bare/$entry")? { fail Refusal { detail: "handoff repository needs review" } }
+    }
+    bare
+}
+
+// Use a separate index. The local recovery object may include ignored notes,
+// so it must never serve as a publication tree or parent.
+priv fn visible_tree(path: str, head: str, key: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    let files = Drafts {}
+    collect_drafts(path, false, mut files)?
+    collect_drafts(path, true, mut files)?
+    let index = "handoffs/$key.index"
+    if entry_exists(index)? || entry_exists("$index.lock")? {
+        fail Refusal { detail: "unfinished handoff index" }
+    }
+    let root = std.sys.Fs.resolve(".")?
+    let alternate = "$root/$index"
+    let _ = git_index(path, ["read-tree", head.clone()], false, alternate)?
+    let _ = git_index(path, ["add", "-A", "--", "."], false, alternate)?
+    let tree = git_index(path, ["write-tree"], false, alternate)?
+    if !object_id(tree) || !entry_exists(index)? { fail Refusal { detail: "invalid handoff tree" } }
+    std.sys.Fs.remove(index)?
+    tree
+}
+
+priv fn send_commit(path: str, key: str, revision: str, branch: str) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    let bare = handoff_target(key)?
+    let root = std.sys.Fs.resolve(".")?
+    if !object_id(revision) { fail Refusal { detail: "unverified handoff commit" } }
+    // The local receiver runs in a separate Git environment. Suppress
+    // post-push maintenance there too, before revalidating every lock in
+    // the peer. Never interpolate a path or ref into the receiver command.
+    let receiver = "--receive-pack=/usr/bin/git -c receive.autogc=false receive-pack"
+    let _ = git_call(path, ["push", "--quiet", receiver, "$root/$bare", "$revision:refs/heads/$branch"], true) catch {
+        // Nothing was accepted. The caller keeps its own copy and retries.
+        Refusal { .. } => return false
+    }
+    local_branch(handoff_target(key)?, branch)? == revision
+}
+
+priv fn save_departed(link: Link, key: str)
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    let task = link.task_id.clone()
+    let branch = "task/$task/$key"
+    let path = link.path.clone()
+    let head = link.head.clone()
+    if !link.session || link.branch != branch || !link.repo.starts_with("fixture/") ||
+        link.granted || local_branch(path, branch)? != head {
+        fail Refusal { detail: "unverified handoff branch" }
+    }
+    let bare = handoff_target(key)?
+    let published = local_branch(bare, branch)?
+    let tree = visible_tree(path, head, key)?
+    let loose = tree != git(path, ["rev-parse", "--verify", "$head^{tree}"])?
+    let sent = published == head || send_commit(path, key, head, branch)?
+    if !sent {
+        // Only diverged, known history qualifies. A failed connection, unknown
+        // object or failed fast-forward never authorizes retirement.
+        if published.is_empty() || local_branch(handoff_target(key)?, branch)? != published ||
+            git(path, ["merge-base", head.clone(), published.clone()])? == published {
+            fail Refusal { detail: "task publication failed" }
+        }
+    }
+    if !sent || loose {
+        let wip = "wip/$branch"
+        let previous = local_branch(handoff_target(key)?, wip)?
+        let saved = head.clone()
+        if loose {
+            // Accept an exact previous copy on a retry, never overwrite it.
+            if previous.is_empty() {
+                saved = git(path, ["commit-tree", tree.clone(), "-p", head.clone(), "-m", "Departed session drafts"])?
+            } else if git(bare, ["rev-list", "--parents", "-1", previous.clone()])? == "$previous $head" &&
+                git(bare, ["rev-parse", "--verify", "$previous^{tree}"])? == tree {
+                saved = previous.clone()
+            }
+        }
+        if (!previous.is_empty() && previous != saved) ||
+            (previous.is_empty() && !send_commit(path, key, saved, wip)?) ||
+            local_branch(handoff_target(key)?, wip)? != saved ||
+            git(bare, ["rev-parse", "--verify", "$saved^{tree}"])? != tree {
+            fail Refusal { detail: "WIP copy refused" }
+        }
+    }
+    // A ref can survive an interrupted disk copy without all its objects.
+    // Check the destination in isolation, including an idempotent retry.
+    let _ = git(handoff_target(key)?, ["fsck", "--connectivity-only", "--no-reflogs", "--no-dangling"])?
+    let expected = if sent { head.clone() } else { published.clone() }
+    if local_branch(handoff_target(key)?, branch)? != expected || local_branch(path, branch)? != head ||
+        git(path, ["symbolic-ref", "--short", "HEAD"])? != branch || visible_tree(path, head, key)? != tree {
+        fail Refusal { detail: "handoff changed before parking" }
+    }
+}

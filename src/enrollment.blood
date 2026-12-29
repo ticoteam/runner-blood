@@ -1,0 +1,153 @@
+// Contract adapted from Tico runner-rs/src/commands.rs at c4cf6bd113,
+// Apache-2.0. A one-time code becomes a private registration, once.
+namespace runner
+
+// Options of one real command, in the order given. A repeated or unknown one
+// is refused, so a typo never changes which hub or file is used.
+priv struct Options {
+    names: Vec<str> = []
+    values: Vec<str> = []
+    problem: str = ""
+}
+
+priv fn read_options(args: Vec<str>, from: u64, valued: Vec<str>, switches: Vec<str>) -> Options {
+    let found = Options {}
+    let i = from
+    while i < args.len() {
+        let name = args[i].clone()
+        let value = ""
+        if name.starts_with("--") && name.contains("=") {
+            let split = name.find("=") ?? name.len()
+            value = name[split+1..name.len()].clone()
+            name = name[0..split].clone()
+            if !valued.contains(name) { found.problem = "unrecognized arguments: ${args[i]}"; return found }
+        } else if valued.contains(name) {
+            i += 1
+            if i >= args.len() || args[i].starts_with("--") {
+                found.problem = "argument $name: expected one argument"
+                return found
+            }
+            value = args[i].clone()
+        } else if !switches.contains(name) {
+            found.problem = "unrecognized arguments: $name"
+            return found
+        }
+        if found.names.contains(name) { found.problem = "repeated $name"; return found }
+        found.names.push(name)
+        found.values.push(value)
+        i += 1
+    }
+    found
+}
+
+priv fn option_text(options: Options, name: str) -> str {
+    for i in 0..options.names.len() { if options.names[i] == name { return options.values[i].clone() } }
+    ""
+}
+
+priv fn missing_options(options: Options, required: Vec<str>) -> str {
+    let missing: Vec<str> = []
+    for name in required { if option_text(options, name).is_empty() { missing.push(name.clone()) } }
+    if missing.is_empty() { return "" }
+    let list = std.text.join(missing, ", ")
+    "the following arguments are required: $list"
+}
+
+test "real command options accept both spellings and refuse surprises" {
+    let valued: Vec<str> = ["--url", "--label"]
+    let switches: Vec<str> = ["--apply"]
+    let good = read_options(["enroll", "--url=https://a?b=c", "--label", "My Mac", "--apply"], 1, valued, switches)
+    assert good.problem.is_empty() && option_text(good, "--url") == "https://a?b=c"
+    assert option_text(good, "--label") == "My Mac" && good.names.contains("--apply")
+    assert missing_options(good, ["--url", "--code-file"]) == "the following arguments are required: --code-file"
+    assert read_options(["--url"], 0, valued, switches).problem == "argument --url: expected one argument"
+    assert read_options(["--url", "--label", "x"], 0, valued, switches).problem == "argument --url: expected one argument"
+    assert read_options(["--url=a", "--url=b"], 0, valued, switches).problem == "repeated --url"
+    for text in ["--nope", "--nope=1", "--apply=1", "stray"] {
+        assert read_options([text.clone()], 0, valued, switches).problem == "unrecognized arguments: $text"
+    }
+}
+
+// An older hub refuses a field it does not know and names it.
+priv fn device_refused(reply: Reply) -> bool {
+    if reply.status != 422 { return false }
+    let detail = reply_problem(reply)
+    detail.contains("body.device_id") && header_lower(detail).contains("extra")
+}
+
+test "only a hub that names the unknown device field gets a second enrollment request" {
+    assert device_refused(Reply { status: 422, body: json(r#"{"error":{"detail":"body.device_id: Extra inputs are not permitted"}}"#) })
+    assert !device_refused(Reply { status: 422, body: json(r#"{"error":{"detail":"body.label: Extra inputs are not permitted"}}"#) })
+    assert !device_refused(Reply { status: 409, body: json(r#"{"error":{"detail":"body.device_id: Extra inputs are not permitted"}}"#) })
+}
+
+priv fn enroll_body(code: std.json.Value, label: str, platform: str, device: str) -> str {
+    let body = std.json.object()
+    body.push("code", code)
+    body.push("label", .Str(label.clone()))
+    body.push("platform", .Str(platform.clone()))
+    if !device.is_empty() { body.push("device_id", .Str(device.clone())) }
+    body.finish().encode()
+}
+
+// The hash of this computer's own identity, or nothing in a container.
+priv fn own_device() -> str needs { Local, std.sys.Fs, std.sys.Process } {
+    let docker = std.sys.Fs.exists("/.dockerenv") ?? false
+    let facts = std.json.object()
+    facts.push("kind", .Str(if docker { "docker" } else { "" }))
+    facts.push("device", device_source(docker))
+    let config = std.json.object()
+    config.push("synthetic", facts.finish())
+    runner.commands.device_id(config.finish()) ?? ""
+}
+
+priv fn give_up(reason: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("tico-runner: $reason")
+    1
+}
+
+// The code works once. Everything that can be checked here is checked before
+// it is sent, and a lost reply is retried under the same key.
+priv fn enroll(path: str, args: Vec<str>) -> u8 needs { Local, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let options = read_options(args, 1, ["--url", "--code-file", "--label", "--projects", "--environment"], [])
+    if !options.problem.is_empty() { return usage_error(options.problem) }
+    let missing = missing_options(options, ["--url", "--code-file", "--label", "--projects"])
+    if !missing.is_empty() { return usage_error(missing) }
+    if (try std.sys.Fs.lstat(path)) is .Ok(_) {
+        return usage_error("This machine is already configured; use a distinct --config to enroll another runner")
+    }
+    let source = option_text(options, "--code-file")
+    let text = std.sys.Fs.read_text(source) catch { _ => return give_up("cannot read $source") }
+    let document = json(text)
+    if document.is_null() { return give_up("$source is not JSON") }
+    let code = field(document, "code")
+    if code.is_null() { return give_up("$source has no code") }
+    let origin = hub_origin(option_text(options, "--url"))
+    if !origin.problem.is_empty() { return give_up(origin.problem) }
+    let folder = parent_folder(path)
+    if !private_folder(folder) { return give_up("cannot create $folder") }
+    let problem = connect_hub(origin.text, "", false)
+    if !problem.is_empty() { return give_up(problem) }
+    let label = option_text(options, "--label")
+    let platform = if Local.darwin() == 1 { "darwin" } else { "linux" }
+    let device = own_device()
+    let key = random_name()
+    let reply = command_request(origin.port, "runners/enroll", enroll_body(code, label, platform, device), "enroll:$key")
+    if !device.is_empty() && device_refused(reply) {
+        reply = command_request(origin.port, "runners/enroll", enroll_body(code, label, platform, ""), "enroll:$key:plain")
+    }
+    if !success(reply) { return give_up(reply_problem(reply)) }
+    if !identifier(string(reply.body, "runner_id")) || string(reply.body, "token").is_empty() {
+        return give_up("Tico returned an invalid enrollment")
+    }
+    let data = command_row(reply.body, "url", .Str(origin.text.clone()))
+    data = command_row(data, "projects_dir", .Str(canonical(option_text(options, "--projects"))))
+    let environment = option_text(options, "--environment")
+    if !environment.is_empty() { data = command_row(data, "environment", .Str(environment)) }
+    if !device.is_empty() && field(data, "device_id").is_null() { data = command_row(data, "device_id", .Str(device)) }
+    if Local.write_new(path, pretty(data)) != 1 { return give_up("cannot write $path") }
+    let id = field(data, "runner_id").encode()
+    let operator = field(data, "operator").encode()
+    let place = std.json.encode(path)
+    if output("{\"runner_id\": $id, \"config\": $place, \"operator\": $operator}") { 0 } else { 1 }
+}

@@ -1,0 +1,30 @@
+#!/usr/bin/python3
+"""Synthetic Pi reads a skill as data only, and checks that its receipt landed first."""
+import json
+import os
+from pathlib import Path
+import sys
+
+assert os.environ["TICO_SYNTHETIC"] == "1" and sys.argv[1] == "pi"
+root = Path(sys.argv[sys.argv.index("--skill") + 1]) if "--skill" in sys.argv else None
+for line in sys.stdin:
+    frame = json.loads(line)
+    assert frame["type"] == "prompt"
+    word = frame["message"]
+    if word in ("v1", "v1-again", "v2"):
+        assert root is not None
+        assert root.parts[0] == "skill-sessions"
+        assert root.parts[-2:] == (".claude", "skills")
+        assert root.parts[1].startswith("fixture-")
+        assert sorted(p.name for p in root.iterdir()) == ["example"]
+        assert (root / "example" / "SKILL.md").read_text() == "café\n" + word[:2]
+        assert (root / "example" / "references" / "notes.txt").read_text() == "notes"
+        assert json.loads((root.parents[1] / ".agents" / "skills.json").read_text()) == {"entries": [{"path": ".claude/skills"}]}
+        assert Path("receipt-" + word).is_file()
+    else:
+        assert root is None
+    with open("observed-skills", "a", encoding="ascii") as output:
+        output.write(f"{os.getpid()} {word} {root}\n")
+    print(json.dumps({"type": "response", "id": frame["id"], "command": "prompt", "success": True}), flush=True)
+    print(json.dumps({"type": "message_end", "message": {"role": "assistant", "content": word}}), flush=True)
+    print(json.dumps({"type": "agent_settled"}), flush=True)

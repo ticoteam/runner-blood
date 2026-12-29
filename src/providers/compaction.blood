@@ -1,0 +1,82 @@
+namespace runner
+
+// A Claude summary command exits before the prompt. Keep its measured usage
+// and the confirmed session's balance, but none of its buffered output.
+priv fn reopen_compacted(db: runner.storage.Db, mut t: Turn)
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let .Some(next) = t.provider.reopen_prompt else { return }
+    let prompt = next.clone()
+    t.provider.reopen_prompt = .None
+    close_child(mut t)
+    t.partial.clear()
+    if !t.outcome.is_empty() { return }
+    let now = now_us() / 1000
+    if t.lease.lost || t.lease.stopped || t.provider.interrupted || now >= t.lease.deadline_ms {
+        t.outcome = "interrupted"
+        return
+    }
+    let id = t.provider.session_id.clone()
+    if t.provider.harness != "claude-code" || !identifier(id) || id != t.provider.thread_id {
+        t.text = "The compacted session was not confirmed"
+        t.outcome = "failed"
+        return
+    }
+    t.provider.warm = false
+    t.provider.confirmed = false
+    t.provider.echo_by_order = false
+    t.provider.now_ms = now
+    t.provider.context_tokens = 0
+    let argv = t.provider.harness.clone()
+    for argument in runner.providers.arguments(t.provider) {
+        if argument.contains("\n") || argument.contains("\0") { fail runner.storage.Error.Invalid }
+        argv.push("\n")
+        argv.push(argument)
+    }
+    let folder = turn_checkout(t.attempt)
+    let settings = launch_settings(t)
+    provider_spawn(mut t, argv, folder, settings)
+    if t.child.is_none() {
+        t.text = "Could not start the turn after compaction"
+        t.outcome = "failed"
+        return
+    }
+    t.spent_in += t.provider.state.usage.input
+    t.spent_out += t.provider.state.usage.output
+    let batch = runner.providers.start(mut t.provider, prompt)
+    t.provider.compacted_before = true
+    apply_batch(db, mut t, batch)?
+}
+
+priv fn session_report(t: Turn) -> str {
+    if !flag(t.reporting.features, "run_session") || !t.admitted || t.host.is_none() ||
+        !t.voice.call.is_empty() || t.continuation_lost { return "" }
+    let resumed = t.provider.began_resumed && !t.provider.state.acp_replaced
+    let kind = if resumed { "resumed" } else { "new" }
+    let why = t.provider.session_reason.clone()
+    if resumed {
+        why = if t.provider.compacted_before { "compacted" } else { "" }
+    } else if why.is_empty() {
+        if t.provider.state.acp_replaced { why = "not_found" }
+        else if t.conversation.contains("#side:") { why = "fallback_side" }
+        else if !string(t.attempt, "fork_thread").is_empty() { why = "forked" }
+        else if flag(t.attempt, "fresh_session") { why = "fresh" }
+        else { why = "none_saved" }
+    }
+    let reason = if why.is_empty() { "null" } else { std.json.encode(why) }
+    let detail = if t.provider.session_detail.is_empty() { "null" } else { std.json.encode(t.provider.session_detail) }
+    ",\"session\":{\"kind\":\"$kind\",\"why\":$reason,\"detail\":$detail}"
+}
+
+// Project a fixed classification, never the provider's raw diagnostic body.
+priv fn replacement_detail(text: str, reason: str) -> str {
+    if reason == "compact_failed" {
+        if text.contains("context too large") { return "context too large" }
+        if text.contains("did not finish in time") || text.contains("timed out") { return "compaction timed out" }
+        return "provider did not confirm compaction"
+    }
+    if reason == "resume_failed" {
+        if text.trim() == "app server busy" { return "app server busy" }
+        return "provider could not resume the saved session"
+    }
+    ""
+}

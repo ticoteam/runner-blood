@@ -1,0 +1,215 @@
+namespace runner.lifecycle
+
+// These IDs are opaque handles in the caller's process table, never system
+// PIDs. A new parking stamp is allocated even when the same process returns.
+@derive(std.Json)
+pub struct Parked {
+    pub id: u64
+    pub stamp: u64
+    pub thread: str
+    pub attempt: str
+    pub inputs: str
+    pub used_ms: u64
+    pub pinned_ms: u64 = 0
+    pub background: bool = false
+    pub synced: bool = false
+}
+
+@derive(std.Json)
+pub struct Keeper {
+    pub kept: Vec<Parked> = []
+    pub limit: u64 = 8
+    pub stops: Vec<u64> = []
+    pub last_id: u64 = 0
+    pub last_stamp: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Host {
+    pub id: u64
+    pub thread: str
+    pub attempt: str
+    pub inputs: str
+    pub phase: str = "running"
+    pub turn: str = "running"
+    pub wait_until_ms: u64 = 0
+    pub stamp: u64 = 0
+    pub reused: bool = false
+}
+
+priv fn evict(mut k: Keeper, index: u64) {
+    if k.kept.try_remove(index) is .Some(entry) {
+        k.stops.push(entry.id)
+    }
+}
+
+pub fn prune(mut k: Keeper, now_ms: u64, close: bool) {
+    let i: u64 = 0
+    while i < k.kept.len() {
+        if close {
+            evict(mut k, i)
+            continue
+        }
+        if elapsed(now_ms, k.kept[i].used_ms) >= 120000 {
+            if k.kept[i].background {
+                if k.kept[i].pinned_ms == 0 { k.kept[i].pinned_ms = now_ms }
+                if elapsed(now_ms, k.kept[i].pinned_ms) < 14400000 {
+                    k.kept[i].used_ms = now_ms
+                    i += 1
+                    continue
+                }
+            }
+            evict(mut k, i)
+            continue
+        }
+        i += 1
+    }
+    while k.kept.len() > k.limit {
+        let oldest: u64 = 0
+        for j in 1..k.kept.len() {
+            if k.kept[j].used_ms < k.kept[oldest].used_ms { oldest = j }
+        }
+        evict(mut k, oldest)
+    }
+}
+
+pub fn acquire(mut k: Keeper, thread: str, attempt: str, inputs: str, now_ms: u64, lent: bool) -> Host {
+    prune(mut k, now_ms, false)
+    let h = Host { id: 0, thread: thread.clone(), attempt: attempt.clone(), inputs: inputs.clone() }
+    for i in 0..k.kept.len() {
+        if k.kept[i].thread != thread { continue }
+        if k.kept[i].inputs == inputs && lent {
+            if k.kept.try_remove(i) is .Some(entry) {
+                h.id = entry.id
+                h.reused = true
+                return h
+            }
+        }
+        evict(mut k, i)
+        break
+    }
+    k.last_id += 1
+    h.id = k.last_id
+    h
+}
+
+// Only an acknowledged interrupt allows the host to wait for completion.
+// The timer starts when release first waits, not when the RPC was sent.
+pub fn acknowledge_interrupt(mut h: Host) {
+    if h.phase == "running" && h.turn == "running" { h.turn = "interrupted" }
+}
+
+pub fn complete_turn(mut h: Host) {
+    if h.phase == "running" { h.turn = "ended" }
+}
+
+pub fn release(mut k: Keeper, mut h: Host, lost: bool, now_ms: u64, cleared: bool, background: bool) -> str {
+    if h.phase != "running" { return h.phase.clone() }
+    if h.turn == "interrupted" {
+        if h.wait_until_ms == 0 { h.wait_until_ms = later(now_ms, 15000) }
+        if now_ms < h.wait_until_ms { return "waiting" }
+    }
+    if h.turn != "ended" || lost || !cleared || h.thread.is_empty() {
+        h.phase = "stopping"
+        return "stopping"
+    }
+    for i in 0..k.kept.len() {
+        if k.kept[i].thread == h.thread {
+            evict(mut k, i)
+            break
+        }
+    }
+    k.last_stamp += 1
+    h.stamp = k.last_stamp
+    k.kept.push(Parked {
+        id: h.id, stamp: h.stamp, thread: h.thread.clone(),
+        attempt: h.attempt.clone(), inputs: h.inputs.clone(),
+        used_ms: now_ms, background,
+    })
+    h.phase = "releasing"
+    prune(mut k, now_ms, false)
+    "releasing"
+}
+
+pub fn finish_release(mut k: Keeper, mut h: Host, lost: bool) {
+    if h.phase == "releasing" {
+        if lost {
+            for i in 0..k.kept.len() {
+                if k.kept[i].stamp == h.stamp {
+                    evict(mut k, i)
+                    break
+                }
+            }
+        }
+    } else if h.phase == "stopping" {
+        k.stops.push(h.id)
+    } else {
+        return
+    }
+    h.phase = "done"
+}
+
+// A delayed stop targets the last attempt, never a newer use of the thread.
+pub fn end_attempt(mut k: Keeper, attempt: str) {
+    for i in 0..k.kept.len() {
+        if k.kept[i].attempt == attempt {
+            evict(mut k, i)
+            return
+        }
+    }
+}
+
+pub fn working(k: Keeper) -> Vec<str> {
+    let ids: Vec<str> = []
+    for entry in k.kept {
+        if entry.synced && entry.background { ids.push(entry.attempt.clone()) }
+    }
+    ids.sort()
+    ids
+}
+
+// The hub can end the work by its attempt ID only after the attempt settled.
+// A delayed acknowledgement must never name the next borrower of a thread.
+pub fn synced(mut k: Keeper, attempt: str) -> bool {
+    for entry in mut k.kept {
+        if entry.attempt != attempt || entry.synced { continue }
+        entry.synced = true
+        return entry.background
+    }
+    false
+}
+
+// The four-hour limit covers the whole stay. Work that stops and restarts
+// while parked must not begin a new limit, only a new parking does.
+pub fn background_finished(mut k: Keeper, id: u64) -> bool {
+    for entry in mut k.kept {
+        if entry.id != id || !entry.background { continue }
+        entry.background = false
+        return true
+    }
+    false
+}
+
+// A retained provider can start another reply after the initial release.
+// Synchronization still gates visibility in the heartbeat.
+pub fn background_started(mut k: Keeper, id: u64) -> bool {
+    for entry in mut k.kept {
+        if entry.id != id || entry.background { continue }
+        entry.background = true
+        return true
+    }
+    false
+}
+
+pub fn output_closed(mut k: Keeper, id: u64) {
+    for i in 0..k.kept.len() {
+        if k.kept[i].id == id {
+            evict(mut k, i)
+            return
+        }
+    }
+}
+
+pub fn take_stops(mut k: Keeper) -> Vec<u64> {
+    std.mem.take(mut k.stops)
+}

@@ -1,0 +1,410 @@
+namespace runner.providers;
+
+// A managed session has a runner thread and a separately bound conversation.
+// Standalone protocol drives have no session store and use the peer ID directly.
+pub fn acp_id(s: Session) -> str {
+    if s.acp_managed { s.acp_conversation.clone() } else { s.session_id.clone() }
+}
+
+priv fn acp_start(mut s: Session, mut b: Batch) {
+    if !acp_level(fallback(s.effort, "high")) {
+        failure(mut s, mut b, "Unsupported Antigravity effort", "")
+        return
+    }
+    if s.warm && !acp_id(s).is_empty() {
+        // Only a leased, warm child can have deferred synthetic requests.
+        // Answer through the same policy as requests during the prompt.
+        if !s.acp_requests.is_empty() {
+            let held = s.acp_requests.clone()
+            s.acp_requests.clear()
+            s.stage = "session/prompt"
+            for row in held {
+                acp_permission(mut s, mut b, value(row, "id").encode(), "session/request_permission", value(row, "params"))
+            }
+        }
+        acp_first_prompt(mut s, mut b)
+    } else {
+        rpc(mut s, mut b, "initialize", r#"{"protocolVersion":1,"clientInfo":{"name":"tico","title":"Tico","version":"0.5.4"},"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}"#)
+    }
+}
+
+priv fn acp_first_prompt(mut s: Session, mut b: Batch) {
+    s.state.resumed = false
+    let text = s.prompt.clone()
+    if (s.acp_owed || s.state.acp_replaced) && !s.acp_restore.is_empty() {
+        emit(s, mut b, "diagnostic", ",\"text\":\"Restoring Antigravity conversation history\"")
+        text = s.acp_restore.clone()
+    }
+    acp_prompt(mut s, mut b, text)
+}
+
+priv fn acp_open(mut s: Session, mut b: Batch, fresh: bool) {
+    let servers = if s.mcp.is_empty() { "[]" } else { s.mcp.clone() }
+    let config = "\"cwd\":${q(s.cwd)},\"mcpServers\":$servers"
+    if s.accepts_folders && !s.skills.is_empty() { config.push(",\"additionalDirectories\":[${q(s.skills)}]") }
+    if fresh {
+        // A replacement conversation cannot inherit the old peer's tail.
+        s.acp_after = ""
+        s.acp_tail_record = ""
+        rpc(mut s, mut b, "session/new", "{$config}")
+    } else {
+        let resume = s.resume_method.clone()
+        let payload = "{\"sessionId\":${q(acp_id(s))},$config}"
+        rpc(mut s, mut b, resume, payload)
+    }
+    s.deadline = s.now_ms + 90000
+}
+
+priv fn acp_recover(mut s: Session, mut b: Batch) {
+    // A replacement is safe only before the user prompt has left the runner.
+    // Clear the automatic retry flag to prevent a second attempt on refusal.
+    s.state.resumed = false
+    if s.require_existing || s.interrupted || s.state.acp_replaced || !s.state.open.is_empty() {
+        failure(mut s, mut b, "Antigravity could not resume the required conversation", "")
+        return
+    }
+    s.confirmed = false
+    s.state.acp_replaced = true
+    acp_open(mut s, mut b, true)
+}
+
+priv fn acp_commit(mut s: Session, mut b: Batch) {
+    if !s.state.acp_staged {
+        // A resumed conversation already has its saved binding. A tool or
+        // reply proves it ran even when a capacity error replaces end_turn.
+        if !acp_id(s).is_empty() { s.confirmed = true }
+        return
+    }
+    s.state.acp_staged = false
+    let id = if s.acp_managed { s.thread_id.clone() } else { s.session_id.clone() }
+    confirm(mut s, mut b, id)
+}
+
+priv fn acp_prompt(mut s: Session, mut b: Batch, text: str) {
+    let params = "{\"sessionId\":${q(acp_id(s))},\"prompt\":[{\"type\":\"text\",\"text\":${q(text)}}]}"
+    let deadline = if s.state.open.is_empty() { s.now_ms + acp_silence_ms() } else { s.deadline }
+    rpc(mut s, mut b, "session/prompt", params)
+    s.state.open.push(s.serial)
+    s.deadline = deadline
+    if !s.acp_after.is_empty() {
+        let after = s.acp_after.clone()
+        s.acp_after = ""
+        s.acp_tail_sent = !s.acp_tail_record.is_empty()
+        s.state.reply = after.clone()
+        s.state.receipt = true
+        s.state.break_line = true
+        delta(s, mut b, after, "text")
+    }
+}
+
+priv fn acp_permission(mut s: Session, mut b: Batch, id: str, method: str, params: std.json.Value) {
+    let own = field(params, "sessionId") == acp_id(s) &&
+        (s.stage == "session/prompt" || s.stage == "session/holding") && !s.interrupted
+    if !s.interrupted && s.stage == "session/prompt" { s.deadline = s.now_ms + acp_silence_ms() }
+    if own && s.stage == "session/holding" { acp_wait(mut s) }
+    let result: str = r#"{"outcome":{"outcome":"cancelled"}}"#
+    let ask = ""
+    if method == "session/request_permission" {
+        let tool = value(params, "toolCall")
+        let choices: Vec<str> = []
+        let options = value(params, "options")
+        let selected = ""
+        for i in 0..options.len() {
+            let option = item(options, i)
+            if !field(option, "name").is_empty() { choices.push(field(option, "name")) }
+            if selected.is_empty() && field(option, "kind") == "allow_once" { selected = field(option, "optionId") }
+        }
+        if field(tool, "toolCallId").starts_with("interaction_") {
+            ask = fallback(field(tool, "title"), "Choose an option.")
+            if !choices.is_empty() {
+                let names = std.text.join(choices, ", ")
+                ask.push(" (choices: $names)")
+            }
+        } else if own && !selected.is_empty() {
+            result = "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${q(selected)}}}"
+        }
+    } else if method == "session/elicitation" || method == "elicitation/create" {
+        result = r#"{"action":"cancel"}"#
+        ask = field(params, "message")
+        let properties = value(value(params, "requestedSchema"), "properties")
+        if properties is .Object { keys, values } {
+            let titles: Vec<str> = []
+            for i in 0..keys.len() {
+                let title = field(values[i], "title").trim()
+                if !title.is_empty() { titles.push(title) }
+            }
+            if !titles.is_empty() { ask = std.text.join(titles, " ") }
+        }
+    } else {
+        b.frames.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"unsupported client request\"}}")
+        return
+    }
+    b.frames.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}")
+    if own && !ask.is_empty() {
+        let note = acp_question_note(ask, ["synthetic-private"])
+        delta(s, mut b, "\n\n$note", "text")
+        s.state.notes.push(note)
+        s.state.break_line = true
+    }
+}
+
+priv fn acp_update(mut s: Session, mut b: Batch, u: std.json.Value) {
+    let kind = field(u, "sessionUpdate")
+    let text = field(value(u, "content"), "text")
+    if !s.interrupted && s.stage == "session/prompt" && acp_progress(kind) {
+        s.deadline = s.now_ms + acp_silence_ms()
+    }
+    if kind == "agent_message_chunk" && !text.is_empty() {
+        if acp_notice(text) {
+            s.state.acp_notice = text
+            return
+        }
+        if !s.state.acp_notice.is_empty() && text.trim().is_empty() { s.state.acp_notice.push(text); return }
+        let quoted = s.state.acp_notice.clone()
+        s.state.acp_notice = ""
+        acp_commit(mut s, mut b)
+        let id = field(u, "messageId")
+        let moved = !id.is_empty() && !s.state.message_id.is_empty() && s.state.message_id != id
+        if !id.is_empty() { s.state.message_id = id }
+        if moved { s.state.reply = "" }
+        let split = s.state.break_line || moved
+        if split && !s.state.reply.is_empty() { s.state.reply.push("\n\n") }
+        for piece in [quoted, text] {
+            if piece.is_empty() { continue }
+            s.state.reply.push(piece)
+            if split && s.state.receipt { delta(s, mut b, "\n\n$piece", "text") }
+            else { delta(s, mut b, piece, "text") }
+            split = false
+            s.state.receipt = true
+        }
+        s.state.break_line = false
+    } else if kind == "agent_thought_chunk" {
+        acp_commit(mut s, mut b)
+        delta(s, mut b, text, "thought")
+    } else if kind == "plan" { acp_commit(mut s, mut b) }
+    else if kind == "tool_call" || kind == "tool_call_update" {
+        acp_commit(mut s, mut b)
+        let id = value(u, "toolCallId").encode()
+        let status = field(u, "status")
+        let finished = status == "completed" || status == "failed"
+        if finished {
+            for i in 0..s.state.running_tools.len() {
+                if s.state.running_tools[i] == id {
+                    let _ = s.state.running_tools.try_remove(i)
+                    break
+                }
+            }
+        } else if id != "null" && (status == "pending" || status == "in_progress" ||
+            (kind == "tool_call" && !value(u, "status").is_str())) && !s.state.running_tools.contains(id) {
+            s.state.running_tools.push(id.clone())
+        }
+        if id != "null" && s.state.seen.contains(id) { return }
+        let tool = fallback(field(u, "kind"), "tool")
+        emit(s, mut b, "tool", ",\"tool\":${q(tool)},\"status\":\"started\",\"item_id\":$id")
+        s.state.seen.push(id)
+        s.state.reply = ""
+        s.state.break_line = true
+    } else if kind == "usage_update" {
+        s.context_tokens = count(u, "used")
+    }
+}
+
+priv fn acp_setup(mut s: Session, mut b: Batch, result: std.json.Value) {
+    let options = value(result, "configOptions")
+    let level = fallback(s.effort, "high")
+    let desired = acp_base(fallback(s.model, "gemini-4-neon"), level)
+    let legacy = "$desired-$level"
+    let key = ""
+    let target = ""
+    let found_model = false
+    let found_effort = false
+    let level_in_model = false
+    for i in 0..options.len() {
+        let option = item(options, i)
+        let name = field(option, "id")
+        let current = field(option, "currentValue")
+        if name == "model" { found_model = true }
+        if name == "thinking_level" || field(option, "category") == "thought_level" { found_effort = true }
+        if name == "model" {
+            let choices = acp_choices(option)
+            let wanted = desired.clone()
+            if value(option, "options").is_array() && !choices.contains(desired) {
+                if !choices.contains(legacy) {
+                    failure(mut s, mut b, "Antigravity model is unavailable for this Google account", "")
+                    return
+                }
+                wanted = legacy.clone()
+            } else if choices.is_empty() && current == legacy { wanted = legacy.clone() }
+            if current != wanted {
+                key = name
+                target = wanted
+                break
+            }
+            level_in_model = current == legacy
+        }
+        if (name == "thinking_level" || field(option, "category") == "thought_level") && current != level {
+            if value(option, "options").is_array() && !acp_choices(option).contains(level) {
+                if s.state.bare_resume {
+                    failure(mut s, mut b, "Antigravity did not confirm the requested effort", "")
+                    return
+                }
+                continue
+            }
+            key = name
+            target = level.clone()
+        }
+    }
+    if !found_model && (s.stage == "session/resume" || s.stage == "session/load") {
+        s.state.bare_resume = true
+        key = "model"
+        target = desired.clone()
+    } else if s.state.bare_resume && (!found_model || (!found_effort && !level_in_model) || key == "model") {
+        failure(mut s, mut b, "Antigravity resumed without its model list and did not confirm the model and effort", "")
+        return
+    }
+    if level_in_model { key = "" }
+    if !key.is_empty() {
+        let tag = "configured:$key"
+        if s.state.seen.contains(tag) {
+            failure(mut s, mut b, "Antigravity did not confirm its model or effort", "")
+            return
+        }
+        s.state.seen.push(tag)
+        let params = "{\"sessionId\":${q(acp_id(s))},\"configId\":${q(key)},\"value\":${q(target)}}"
+        rpc(mut s, mut b, "session/set_config_option", params)
+    } else {
+        acp_first_prompt(mut s, mut b)
+    }
+}
+
+priv fn acp_finish(mut s: Session, mut b: Batch, result: std.json.Value) {
+    let stop = field(result, "stopReason")
+    let usage = value(result, "usage")
+    s.state.usage.input += usage_count(usage, "inputTokens") + usage_count(usage, "cachedReadTokens")
+    s.state.usage.read += usage_count(usage, "cachedReadTokens")
+    s.state.usage.output += usage_count(usage, "outputTokens")
+    if !s.state.open.is_empty() && (stop == "end_turn" || stop.is_empty()) { return }
+    if acp_continue(mut s, mut b, stop) { return }
+    if s.stage == "session/prompt" && stop == "end_turn" && !s.interrupted &&
+        (!s.state.acp_work.is_empty() || s.state.acp_children.live) &&
+        s.state.acp_notice.is_empty() && s.state.acp_log.failure.is_empty() {
+        s.stage = "session/holding"
+        s.pending = 0
+        acp_wait(mut s)
+        return
+    }
+    acp_charge(mut s, mut b)
+    if !s.state.notes.is_empty() {
+        if !s.state.reply.is_empty() { s.state.reply.push("\n\n") }
+        let notes = std.text.join(s.state.notes, "\n\n")
+        s.state.reply.push(notes)
+    }
+    if !result.is_object() { failure(mut s, mut b, "Antigravity answered the prompt with no result", "") }
+    else if s.interrupted || stop == "cancelled" {
+        acp_note_cancel(mut s, stop)
+        // A cancelled answer to the sole prompt can establish a new
+        // conversation even if no text was sent before the stop.
+        if s.state.acp_cancelled { acp_commit(mut s, mut b) }
+        complete(mut s, mut b, "interrupted", "")
+    }
+    else if acp_log_failure(mut s, mut b, stop) { return }
+    else if stop == "refusal" || !s.state.acp_notice.is_empty() {
+        s.state.rate_limited = true
+        let reason = "Antigravity usage limit: you have reached your Antigravity quota for this period (QUOTA_EXHAUSTED)"
+        let reset = acp_reset(s, s.state.acp_notice, .Null)
+        let details = ""
+        if !reset.is_empty() {
+            reason.push(", resets at $reset")
+            details = ",\"resets_at\":${q(reset)}"
+        }
+        failure(mut s, mut b, reason, details)
+    } else if stop == "error" || stop == "max_tokens" || stop == "max_turn_requests" {
+        let cause = match stop {
+            "max_tokens" => "the answer reached the model's output token limit",
+            "max_turn_requests" => "the turn reached its limit of model requests",
+            _ => "error",
+        }
+        failure(mut s, mut b, "Antigravity stopped: $cause", "")
+    } else {
+        acp_commit(mut s, mut b)
+        s.confirmed = true
+        complete(mut s, mut b, "completed", "")
+    }
+}
+
+priv fn acp_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
+    let method = field(m, "method")
+    let params = value(m, "params")
+    if !method.is_empty() {
+        if !value(m, "id").is_null() { acp_permission(mut s, mut b, value(m, "id").encode(), method, params) }
+        else if method == "session/update" && (s.stage == "session/prompt" || s.stage == "session/holding") &&
+            field(params, "sessionId") == acp_id(s) {
+            let update = value(params, "update")
+            acp_update(mut s, mut b, update)
+            acp_track(mut s, mut b, update)
+        }
+        return
+    }
+    let id = count(m, "id")
+    if s.stage == "session/prompt" {
+        if !s.state.open.contains(id) { return }
+        let pending: Vec<u64> = []
+        for other in s.state.open { if other != id { pending.push(other) } }
+        s.state.open = pending
+    } else if id == 0 || id != s.pending { return }
+    let result = value(m, "result")
+    let error = value(m, "error")
+    if !error.is_null() {
+        if s.stage == "session/resume" || s.stage == "session/load" {
+            let code = value(error, "code").as_i64() ?? 0
+            let evidence = lower(error.encode())
+            if code != -32000 && code != 401 && code != 403 && code != 429 &&
+                !any_word(evidence, ["auth", "quota", "permission", "credentials", "sign in", "network", "timed out",
+                    "no such host", "connection refused", "dial tcp", "no browser", "unavailable", "rate limit"]) {
+                acp_recover(mut s, mut b)
+                return
+            }
+            s.state.resumed = false
+        }
+        acp_error(mut s, mut b, error, "")
+        return
+    }
+    let stage = s.stage.clone()
+    if stage == "initialize" {
+        let capabilities = value(result, "agentCapabilities")
+        s.resume_method = ""
+        s.can_steer = false
+        s.accepts_folders = value(value(capabilities, "sessionCapabilities"), "additionalDirectories").is_object()
+        if value(value(capabilities, "sessionCapabilities"), "resume").is_object() { s.resume_method = "session/resume" }
+        else if flag(capabilities, "loadSession") { s.resume_method = "session/load" }
+        let version = field(value(result, "agentInfo"), "version").replace("agy_acp_server_", "").replace("v", "").split(".")
+        if version.len() >= 3 {
+            let major = std.num.parse_u64(version[0]) ?? 0
+            let minor = std.num.parse_u64(version[1]) ?? 0
+            s.can_steer = major > 1 || (major == 1 && minor >= 5)
+        }
+        rpc(mut s, mut b, "authenticate", r#"{"methodId":"oauth-personal"}"#)
+    } else if stage == "authenticate" {
+        let fresh = acp_id(s).is_empty()
+        if !fresh && s.resume_method.is_empty() { acp_recover(mut s, mut b) }
+        else { acp_open(mut s, mut b, fresh) }
+    } else if stage == "session/prompt" { acp_finish(mut s, mut b, result) }
+    else {
+        let session = field(result, "sessionId")
+        if stage == "session/new" && session.is_empty() {
+            failure(mut s, mut b, "Antigravity session/new named no conversation", "")
+            return
+        }
+        if stage == "session/new" {
+            s.state.acp_staged = true
+        } else if !session.is_empty() && !acp_id(s).is_empty() && acp_id(s) != session {
+            failure(mut s, mut b, "Antigravity resumed a different conversation", "")
+            return
+        }
+        if !session.is_empty() {
+            if s.acp_managed { s.acp_conversation = session }
+            else { s.session_id = session }
+        }
+        acp_setup(mut s, mut b, result)
+    }
+}

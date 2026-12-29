@@ -1,0 +1,71 @@
+namespace runner
+
+test "Linux stat handles nested names, idle IO time, memory availability and pressure windows" {
+    let stat = "4242 (my (odd) name) S 1 4242 4242 0 -1 4194560 100 0 0 0 250 50 0 0 20 0 1 0 12345 1000 300 0"
+    let entry = perf_stat(stat, 100, 4096)
+    assert entry.is_some()
+    if entry is .Some(p) {
+        assert p.pid == 4242 && p.name == "my (odd) name" && p.ms == 3000
+        assert p.rss == 300 * 4096 && p.start == 12345
+    }
+    assert perf_stat(stat.replace("S 1 ", "S x "), 100, 4096).is_none()
+    let cpu = perf_cpu("cpu  100 0 50 800 50 0 0 0 0 0")
+    assert cpu.busy == 150 && cpu.total == 1000
+    let raw = "MemTotal:  1000 kB\nMemFree: 10 kB\nMemAvailable: 400 kB\nSwapTotal: 100 kB\nSwapFree: 60 kB\n"
+    let m = perf_linux_memory(raw)
+    assert m.total == 1024000 && m.available == 409600 && m.swap_total == 102400 && m.swap_used == 40960
+    assert perf_linux_memory("MemFree: 10 kB\n").available == 10240
+    let psi = "some avg10=12.34 avg60=5.67 avg300=1.23 total=987654\nfull avg10=4.56 avg60=2.00 avg300=0.50 total=12345\n"
+    assert perf_psi(psi, "some", "avg10") == .Some(12.34)
+    assert perf_psi(psi, "full", "avg300") == .Some(0.5)
+    assert perf_psi("some avg10=0.00 avg60=0.00\n", "some", "avg10") == .Some(0.0)
+    for invalid in ["full avg10=12.00", "some avg10=NaN", "some avg10=150.0", "some avg10=-1"] {
+        assert perf_psi(invalid, "some", "avg10").is_none()
+    }
+}
+
+test "macOS comm column, elapsed days, non-cache pages and growing swap" {
+    let entry = perf_ps(" 812  1  20480  1:02.50 /fixture/bin/Claude Helper")
+    assert entry.is_some()
+    if entry is .Some(p) {
+        assert p.pid == 812 && p.rss == 20480 * 1024 && p.ms == 62500
+        assert perf_name(p.name) == "ClaudeHelper"
+    }
+    assert perf_cpu_time("1-00:00:01") == .Some(86401000)
+    let raw = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 10.\nPages active: 99.\nPages inactive: 5.\nPages purgeable: 4.\nPages wired down: 30.\nFile-backed pages: 60.\nAnonymous pages: 50.\nPages occupied by compressor: 6.\n"
+    assert perf_vm_used(raw) == 82 * 16384
+    let usage = "total = 1024.00M  used = 256.00M  free = 768.00M (encrypted)"
+    assert perf_swap(usage, "total") == 1024 * 1024 * 1024
+    assert perf_swap(usage, "used") == 256 * 1024 * 1024
+}
+
+test "process aggregation chooses busiest CPU names and memory-only contributors" {
+    assert perf_name("/fixture/bin/cargo") == "cargo"
+    assert perf_name("/fixture/apps/MacOS/Claude Helper") == "ClaudeHelper"
+    assert perf_name("runner --private").is_empty()
+    assert perf_name("a_b.c+d-e") == "a_b.c+d-e"
+    assert perf_name(std.text.repeat("a", 47)).len() == 40
+    let current = PerfBaseline { procs: [
+        PerfProc { pid: 1, ms: 18000, name: "cargo", rss: 10 },
+        PerfProc { pid: 2, ms: 18000, name: "cargo", rss: 10 },
+        PerfProc { pid: 3, ms: 0, name: "postgres", rss: 5000 },
+        PerfProc { pid: 4, ms: 0, name: "idle", rss: 1 },
+    ] }
+    let rate = 0.0
+    let top = rows(perf_top(PerfBaseline {}, current, 1.0, mut rate))
+    assert top.len() == 3 && rate == 60.0
+    assert string(top[0], "name") == "cargo" && field(top[0], "cpu").as_f64() == .Some(60.0)
+    assert number(top[0], "count", 0) == 2 && number(top[0], "mem", 0) == 20
+    assert string(top[1], "name") == "postgres"
+}
+
+test "receipt snapshot has exactly four fields without a process baseline" {
+    let report = Reporting { active: 7, sample: json(r#"{"perf":{"cores":2,"load":[3,1,1],"processes":["unused"]}}"#) }
+    let reading = perf_load_at(report, 100.0)
+    assert reading.len() == 4 && number(reading, "running_turns", 0) == 7
+    assert (field(reading, "at").as_f64() ?? 0.0) > 0.0
+    assert field(reading, "cpu_pct").as_f64() == .Some(150.0)
+    assert report_contains(reading, "mem_pct") && field(reading, "mem_pct").is_null()
+    let sample = perf_sample(json("{}"), PerfBaseline {}, PerfBaseline {}, 7, 100.0)
+    assert number(sample, "interval_s", 0) == 60 && number(sample, "active", 0) == 7
+}

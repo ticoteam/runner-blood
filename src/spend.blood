@@ -1,0 +1,258 @@
+namespace runner
+
+// Only the settled increment in a tokens event is billable. The outer
+// counters can be cumulative or an intermediate context-size observation.
+priv struct Spend {
+    host: str
+    runtime: str
+    model: str
+    observed: str = ""
+    effort: str
+    profile: str
+    billing: str
+    prompt: u64 = 0
+    cached: u64 = 0
+    writes: u64 = 0
+    hourly: u64 = 0
+    split: bool = false
+    unknown: bool = false
+    answer: u64 = 0
+    listed: bool = false
+    requests: Vec<Vec<u64>> = []
+}
+
+priv fn meter_label(s: str, limit: u64) -> str {
+    if s.len() <= limit { return s.clone() }
+    let label = ""
+    let n = 0u64
+    for c in s.chars() {
+        if n == limit { break }
+        label.push(std.text.from_scalar(c))
+        n += 1
+    }
+    label
+}
+
+priv fn quantity(v: std.json.Value, ceiling: u64) -> u64 {
+    if v is .Str(s) { return std.num.min<u64>(std.num.parse_u64(s) ?? 0, ceiling) }
+    let n = v.as_f64() ?? 0.0
+    if n <= 0.0 { return 0 }
+    if n >= ceiling.to_f64() { return ceiling }
+    n.to_u64()
+}
+
+priv fn add_spend(mut s: Spend, event: std.json.Value) {
+    let u = field(event, "usage")
+    if !u.is_object() { return }
+    let model = string(event, "model")
+    if !model.is_empty() { s.observed = meter_label(model, 120) }
+    let maximum = 1000000000000u64
+    s.prompt += quantity(field(u, "input"), maximum - s.prompt)
+    s.cached += quantity(field(u, "cached"), maximum - s.cached)
+    s.answer += quantity(field(u, "output"), maximum - s.answer)
+    let wrote = quantity(field(u, "cache_write"), maximum - s.writes)
+    s.writes += wrote
+    if !field(u, "cache_write_1h").is_null() {
+        s.split = true
+        s.hourly += quantity(field(u, "cache_write_1h"), maximum - s.hourly)
+    } else if wrote > 0 { s.unknown = true }
+    if field(u, "requests") is .List(requests) {
+        s.listed = true
+        for i in 0..requests.len() {
+            if s.requests.len() >= 2000 { break }
+            let row = rows(requests[i])
+            let values: Vec<u64> = []
+            for j in 0..3 { values.push(quantity(row.get_cloned(j) ?? .Null, 1000000000)) }
+            if row.len() > 3 { values.push(quantity(row[3], 1)) }
+            s.requests.push(values)
+        }
+    }
+}
+
+priv fn spending_billing(a: std.json.Value, runtime: str) -> str {
+    if !usage_origin(a, runtime).is_empty() { return "subscription" }
+    let cfg = field(a, "config")
+    if routed_account(a) || turn_plan(a, runtime).is_object() ||
+        flag(a, "attempt_credential_required") || !field(a, "paid_by").is_null() ||
+        flag(a, "bot_key") || flag(cfg, "bot_key") || !field(a, "billing").is_null() ||
+        !field(cfg, "billing").is_null() || usage_runtime(harness(a)) != runtime { return "api" }
+    runner.catalog.synthetic_billing(a, runtime)
+}
+
+test "synthetic sign-in cannot override an explicit meter source or follow a runtime switch" {
+    let base = r#""config":{"harness":"codex"},"probe":{"fixture_status":{"ok":true,"stdout":"Logged in with ChatGPT"}}"#
+    let account = json("{$base}")
+    assert spending_billing(account, "codex") == "subscription"
+    assert spending_billing(account, "claude") == "api"
+    for row in [r#""billing":"api""#, r#""bot_key":true"#, r#""paid_by":"fixture""#,
+                r#""attempt_credential_required":true"#, r#""model_exit":{}"#,
+                r#""subscriptions":[{"runtime":"codex","id":"plan","billing":"api"}]"#] {
+        assert spending_billing(json("{$base,$row}"), "codex") == "api"
+    }
+    assert spending_billing(json(r#"{"config":{"harness":"claude-code"},"billing":"subscription"}"#), "claude") == "subscription"
+}
+
+priv fn metered(mut t: Turn, event: std.json.Value) {
+    if !field(event, "usage").is_object() { return }
+    if field(field(event, "usage"), "requests") is .List(requests) {
+        t.timing.calls += requests.len()
+    }
+    if t.spending.is_empty() || t.new_segment {
+        let host = t.provider.harness.clone()
+        let runtime = usage_runtime(host)
+        let billing = spending_billing(t.attempt, runtime)
+        t.spending.push(Spend { host, runtime, billing, profile: source_profile(t.attempt),
+            model: t.provider.model.clone(), effort: t.provider.effort.clone() })
+        t.new_segment = false
+    }
+    let i = t.spending.len() - 1
+    add_spend(mut t.spending[i], event)
+}
+
+priv fn priced(parts: Vec<Spend>, features: std.json.Value) -> std.json.Value {
+    let segments: Vec<std.json.Value> = []
+    let inputs = 0u64
+    let outputs = 0u64
+    let reads = 0u64
+    for s in parts {
+        if s.prompt == 0 && s.answer == 0 { continue }
+        let row = std.json.object()
+        let cached = std.num.min<u64>(s.prompt, s.cached)
+        let ordinary = s.prompt - cached
+        if flag(features, "usage_cache_writes") {
+            let wrote = std.num.min<u64>(ordinary, s.writes)
+            ordinary -= wrote
+            row.push("cache_write_tokens", std.json.Value.from_u64(wrote))
+            if flag(features, "usage_cache_write_1h") && s.split && !s.unknown {
+                row.push("cache_write_1h_tokens", std.json.Value.from_u64(std.num.min<u64>(wrote, s.hourly)))
+            }
+        }
+        row.push("input_tokens", std.json.Value.from_u64(ordinary))
+        row.push("cached_tokens", std.json.Value.from_u64(cached))
+        row.push("output_tokens", std.json.Value.from_u64(s.answer))
+        inputs += ordinary
+        reads += cached
+        outputs += s.answer
+        let model = s.model.clone()
+        if (model.trim().is_empty() || model.trim() == "default") && !s.observed.is_empty() { model = s.observed.clone() }
+        row.push("model", .Str(meter_label(model, 120)))
+        row.push("runtime", .Str(meter_label(s.runtime, 60)))
+        row.push("harness", .Str(meter_label(s.host, 60)))
+        row.push("effort", .Str(meter_label(s.effort, 60)))
+        row.push("billing", .Str(s.billing.clone()))
+        if s.profile.is_empty() { row.push("profile_used", .Null) }
+        else { row.push("profile_used", .Str(meter_label(s.profile, 80))) }
+        if flag(features, "usage_requests") && s.listed {
+            let data: Vec<Vec<u64>> = []
+            for r in s.requests {
+                if r.len() == 4 && !flag(features, "usage_request_main") { data.push([r[0], r[1], r[2]]) }
+                else { data.push(r.clone()) }
+            }
+            row.push("requests", json(std.json.encode(data)))
+        }
+        segments.push(row.finish())
+    }
+    if segments.is_empty() { return .Null }
+    let result = std.json.object()
+    let last = segments[segments.len() - 1]
+    if last is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let name = keys[i]
+            if name != "input_tokens" && name != "output_tokens" && name != "cached_tokens" && name != "requests" {
+                result.push(name, values[i])
+            }
+        }
+    }
+    result.push("input_tokens", std.json.Value.from_u64(inputs))
+    result.push("cached_tokens", std.json.Value.from_u64(reads))
+    result.push("output_tokens", std.json.Value.from_u64(outputs))
+    result.push("segments", json(std.json.encode(segments)))
+    result.finish()
+}
+
+
+test "cache writes use the agreed split and request marks stay on the segment" {
+    let s = Spend { host: "claude-code", runtime: "claude", model: "default", effort: "high", profile: "fixture", billing: "subscription" }
+    let both = json(r#"{"usage_requests":true,"usage_request_main":true,"usage_cache_writes":true,"usage_cache_write_1h":true}"#)
+    assert priced([s.clone()], both).is_null()
+    add_spend(mut s, json(r#"{"model":"found","usage":{"input":"20","cached":6,"cache_write":7,"cache_write_1h":3,"output":2,"requests":[[14,6,2,1]]}}"#))
+    let report = priced([s.clone()], both)
+    assert string(report, "model") == "found" && string(report, "profile_used") == "fixture"
+    assert number(report, "input_tokens", 0) == 7 && number(report, "cached_tokens", 0) == 6
+    assert number(report, "cache_write_tokens", 0) == 7 && number(report, "cache_write_1h_tokens", 0) == 3
+    assert field(report, "requests").is_null()
+    let part = rows(field(report, "segments"))
+    assert field(part[0], "requests").encode() == "[[14,6,2,1]]"
+    let old = priced([s.clone()], json(r#"{"usage_requests":true}"#))
+    let legacy = rows(field(old, "segments"))
+    assert field(legacy[0], "requests").encode() == "[[14,6,2]]"
+    assert number(old, "input_tokens", 0) == 14 && field(old, "cache_write_tokens").is_null()
+    assert field(old, "cache_write_1h_tokens").is_null()
+    add_spend(mut s, json(r#"{"usage":{"input":2,"cache_write":2,"output":-3}}"#))
+    let mixed = priced([s.clone()], both)
+    assert number(mixed, "cache_write_tokens", 0) == 9 && number(mixed, "output_tokens", 0) == 2
+    assert field(mixed, "cache_write_1h_tokens").is_null()
+}
+
+test "repeated request lists are bounded independently from token totals" {
+    let s = Spend { host: "pi", runtime: "pi", model: "selected", effort: "", profile: "", billing: "api" }
+    let event = json(r#"{"model":"other","usage":{"input":2,"cached":5,"output":1,"requests":[[1,1,1],[1,0,1,0]]}}"#)
+    for i in 0..1001 { add_spend(mut s, event) }
+    assert s.requests.len() == 2000 && s.prompt == 2002
+    let report = priced([s], .Null)
+    assert number(report, "input_tokens", 1) == 0 && number(report, "cached_tokens", 0) == 2002
+    assert string(report, "model") == "selected"
+}
+
+test "usage clamps reads to the whole prompt and omits an unavailable request list" {
+    let s = Spend { host: "claude-code", runtime: "claude", model: "m", effort: "", profile: "", billing: "api" }
+    add_spend(mut s, json(r#"{"usage":{"input":8,"cached":5,"output":3}}"#))
+    add_spend(mut s, json(r#"{"usage":{"input":7,"cached":21,"output":"2"}}"#))
+    let report = priced([s], json(r#"{"usage_requests":true,"usage_cache_writes":true}"#))
+    assert number(report, "input_tokens", 1) == 0 && number(report, "cached_tokens", 0) == 15
+    assert number(report, "output_tokens", 0) == 5 && number(report, "cache_write_tokens", 1) == 0
+    assert !report.encode().contains("requests")
+}
+
+test "cache TTL splits survive zero writes and older feature sets fold costs into input" {
+    let s = Spend { host: "claude-code", runtime: "claude", model: "m", effort: "", profile: "", billing: "subscription" }
+    let writes = json(r#"{"usage_cache_writes":true}"#)
+    let ttl = json(r#"{"usage_cache_writes":true,"usage_cache_write_1h":true}"#)
+    add_spend(mut s, json(r#"{"usage":{"input":50,"cached":4,"output":3,"cache_write":40,"cache_write_1h":40}}"#))
+    add_spend(mut s, json(r#"{"usage":{"input":35,"cached":20,"output":2,"cache_write":"5","cache_write_1h":"5"}}"#))
+    add_spend(mut s, json(r#"{"usage":{"input":20,"cache_write":0}}"#))
+    let split = priced([s.clone()], ttl)
+    assert number(split, "cache_write_tokens", 0) == 45 && number(split, "cache_write_1h_tokens", 0) == 45
+    let simple = priced([s.clone()], writes)
+    assert number(simple, "input_tokens", 0) == 36 && number(simple, "cached_tokens", 0) == 24
+    assert number(simple, "output_tokens", 0) == 5 && number(simple, "cache_write_tokens", 0) == 45
+    assert !simple.encode().contains("cache_write_1h_tokens")
+    let old = priced([s.clone()], .Null)
+    assert number(old, "input_tokens", 0) == 81 && !old.encode().contains("cache_write")
+    add_spend(mut s, json(r#"{"usage":{"input":100,"cache_write":60}}"#))
+    let partial = priced([s], ttl)
+    assert number(partial, "cache_write_tokens", 0) == 105 && !partial.encode().contains("cache_write_1h_tokens")
+}
+
+test "model calls preserve order and price on every generation of hub" {
+    let s = Spend { host: "claude-code", runtime: "claude", model: "m", effort: "", profile: "", billing: "api" }
+    add_spend(mut s, json(r#"{"usage":{"input":145,"cached":120,"output":6,"requests":[[10,20,3,1],[20,100,"4",0],[5,0,1]]}}"#))
+    add_spend(mut s, json(r#"{"usage":{"input":5,"output":1}}"#))
+    let marked = json(r#"{"usage_requests":true,"usage_request_main":true}"#)
+    let ordinary = json(r#"{"usage_requests":true}"#)
+    for hub in [marked.clone(), ordinary.clone(), json("{}")] {
+        let report = priced([s.clone()], hub)
+        let parts = rows(field(report, "segments"))
+        let requests = field(parts[0], "requests")
+        if flag(hub, "usage_request_main") { assert requests.encode() == "[[10,20,3,1],[20,100,4,0],[5,0,1]]" }
+        else if flag(hub, "usage_requests") { assert requests.encode() == "[[10,20,3],[20,100,4],[5,0,1]]" }
+        else { assert !parts[0].encode().contains("requests") }
+        assert number(report, "input_tokens", 0) == 30 && number(report, "cached_tokens", 0) == 120
+        assert number(report, "output_tokens", 0) == 7
+    }
+    let repeated = json(r#"{"usage":{"input":1,"requests":[[1,0,0],[1,0,0]]}}"#)
+    for i in 0..1000 { add_spend(mut s, repeated) }
+    let report = priced([s], marked)
+    let parts = rows(field(report, "segments"))
+    assert field(parts[0], "requests").len() == 2000
+}

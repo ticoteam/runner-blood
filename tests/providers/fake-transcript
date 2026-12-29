@@ -1,0 +1,56 @@
+#!/usr/bin/python3
+"""A synthetic Claude peer that refuses one transcript and holds a lifecycle lock."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import sys
+
+assert os.environ["TICO_SYNTHETIC"] == "1"
+assert sys.argv[1] == "claude-code" and Path(".synthetic").is_file()
+assert ("--resume" in sys.argv) != ("--session-id" in sys.argv)
+option = "--resume" if "--resume" in sys.argv else "--session-id"
+thread = sys.argv[sys.argv.index(option) + 1]
+opened = False
+
+
+def emit(**row):
+    print(json.dumps(row), flush=True)
+
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    assert frame["type"] == "user"
+    prompt = frame["message"]["content"][0]["text"]
+    step = int(prompt.splitlines()[-1].split("probe-phase-")[1])
+    assert step in (1, 2, 5, 6, 7, 8, 9)
+    assert thread == ("local-a1" if step in (1, 2, 9) else "local-a5")
+    if not opened:
+        assert (option == "--session-id") == (step in (1, 5, 9))
+    if step in (2, 7):
+        # Retain the lock until the runner reaps this peer. The hub must
+        # acquire it at completion even when this peer echoed its input.
+        lock = open("synthetic-refusal-lock", "a")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if step == 9:
+        assert "the provider refused its transcript" in prompt
+        assert "before-marker" not in prompt and "after-marker" in prompt
+    elif step == 5:
+        assert "New session: your previous session here could not be resumed" in prompt
+        assert "too-old" not in prompt and "restricted" not in prompt
+        assert "handoff-message" in prompt and "own-answer" in prompt and "replacement-question" in prompt
+    else:
+        assert "the provider refused its transcript" not in prompt
+    with open("synthetic-refusal-stages", "a") as journal:
+        print(step, "warm" if opened else option, file=journal)
+    opened = True
+    emit(type="system", subtype="init", session_id=thread)
+    emit(type="user", isReplay=True, uuid=frame["uuid"], session_id=thread, message=frame["message"])
+    if step == 7:
+        emit(type="assistant", message={"id": "action", "content": [{"type": "text", "text": "acted"}]})
+    if step in (2, 7):
+        emit(type="result", subtype="success", is_error=True, num_turns=1,
+             errors=["API rejected a thinking block signature (synthetic-private-detail)"],
+             usage={"input_tokens": 22, "output_tokens": 0})
+    else:
+        emit(type="result", subtype="success", result="answer", usage={"input_tokens": 33, "output_tokens": 3})

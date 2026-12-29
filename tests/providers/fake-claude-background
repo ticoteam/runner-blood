@@ -1,0 +1,61 @@
+#!/usr/bin/python3
+"""A synthetic Claude task that finishes after its turn's result."""
+import json
+import os
+import sys
+
+
+assert os.environ["TICO_SYNTHETIC"] == "1" and sys.argv[1] == "claude-code"
+lease = int(os.environ["HUB_TOKEN"].rsplit("/", 1)[1])
+
+
+def send(**fields):
+    print(json.dumps(fields), flush=True)
+
+
+def roster(*tasks):
+    send(type="system", subtype="background_tasks_changed", tasks=tasks)
+
+
+def failures():
+    def tool(item, name, args, output, failed):
+        call = dict(type="tool_use", name=name, id=item, input=args)
+        send(type="assistant", message=dict(id="msg-" + item, content=[call]))
+        done = dict(type="tool_result", tool_use_id=item, content=output, is_error=failed)
+        send(type="user", message=dict(content=[done]))
+
+    # Strings sent on the protocol only. None of the tools are executable.
+    tool("good", "Bash", dict(command="printf success-only"), "success-only", False)
+    detail = ["Exit code 1"] + ["earlier"] * 42 + [
+        "token=synthetic-sensitive", "a" * 36, "Executable doesn't exist", "1 failed, 50 passed"]
+    tool("ui", "Bash", dict(command="npx playwright test ui/tests/login.spec.ts"), "\n".join(detail), True)
+    tool("edit", "Edit", dict(file_path="/work/fixture/notes.md", new_string="replacement-only"),
+         [dict(type="text", text="File has not been read yet"), dict(type="text", text="See notes")], True)
+
+
+for raw in sys.stdin:
+    frame = json.loads(raw)
+    aid = os.pread(lease, 160, 0).decode("ascii")
+    assert frame["type"] == "user"
+    send(type="system", subtype="init", session_id="local-a1")
+    send(type="user", uuid=frame["uuid"], message=frame["message"], isReplay=True, session_id="local-a1")
+    if aid == "a1":
+        roster(dict(task_id="agent", task_type="local_agent"))
+    elif aid == "a2":
+        roster(dict(task_id="watch", task_type="monitor_ws", ambient=True))
+    elif aid == "a3":
+        roster(dict(task_id="already", task_type="local_bash", awaited=True))
+    elif aid == "a5":
+        failures()
+    else:
+        assert aid == "a4"
+    send(type="result", subtype="success", result="done " + aid, stop_reason="end_turn",
+         usage=dict(input_tokens=3, output_tokens=2))
+    if aid == "a1":
+        # The managed runner must still attribute this child's activity to
+        # the first attempt and report its completion before the final answer.
+        read = dict(type="tool_use", name="Read", id="file", input=dict(file_path="note.md"))
+        send(type="assistant", parent_tool_use_id="agent", message=dict(id="nested", content=[read]))
+        done = dict(type="tool_result", tool_use_id="file", content="ok")
+        send(type="user", parent_tool_use_id="agent", message=dict(content=[done]))
+        roster()

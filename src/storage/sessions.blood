@@ -1,0 +1,182 @@
+namespace runner.storage
+
+pub fn Db.session(db: Db, bot: str, conversation: str, runtime: str) -> Option<str> needs { SQLite } fails { Error } {
+    scalar(db, "SELECT thread FROM sessions WHERE bot=? AND conversation=? AND runtime=?", [bot.clone(), conversation.clone(), runtime.clone()])?
+}
+
+pub fn Db.save_session(db: Db, bot: str, conversation: str, runtime: str, thread: str) needs { SQLite } fails { Error } {
+    exec(db, "INSERT OR REPLACE INTO sessions VALUES(?,?,?,?)", [bot.clone(), conversation.clone(), runtime.clone(), thread.clone()])?
+}
+
+pub struct AcpHistory {
+    pub history_key: str
+    pub restore_key: str
+    pub owed: bool
+}
+
+// A replacement and the history it still needs must become visible together.
+pub fn Db.save_acp(db: Db, bot: str, conversation: str, thread: str, remote: str, history: Option<AcpHistory>)
+    needs { SQLite } fails { Error } {
+    if thread.is_empty() || remote.is_empty() { fail Error.Invalid }
+    exec(db, "BEGIN IMMEDIATE", [])?
+    errdefer rollback(db)
+    db.save_session(bot, conversation, "antigravity", thread)?
+    let _ = db.repo_rules("acp-conversation:$thread", .Some(remote.clone()))?
+    let _ = db.repo_rules("acp-local:$thread", .Some("1"))?
+    if history is .Some(change) {
+        let marker = if change.owed { "owed" } else { "" }
+        let _ = db.repo_rules(change.history_key, .Some(marker))?
+        if !change.owed {
+            exec(db, "UPDATE session_repo_rules SET digest='' WHERE thread=? AND digest='owed'", [change.restore_key.clone()])?
+        }
+    }
+    exec(db, "COMMIT", [])?
+}
+
+pub fn Db.mark_acp_local(db: Db, thread: str) needs { SQLite } fails { Error } {
+    if thread.is_empty() { fail Error.Invalid }
+    let _ = db.repo_rules("acp-local:$thread", .Some("1"))?
+}
+
+pub fn Db.is_acp_local(db: Db, thread: str) -> bool needs { SQLite } fails { Error } {
+    if thread.is_empty() { return false }
+    db.repo_rules("acp-local:$thread", .None)? == .Some("1")
+}
+
+// Atomically upgrade an older remote-only Antigravity session row into a
+// durable local-UUID <-> remote-conversation binding, carrying its cursor,
+// size snapshot and repo-rule digest onto the new local thread ID.
+pub fn Db.migrate_acp_legacy(db: Db, bot: str, conversation: str, legacy_remote: str, local_thread: str) -> bool
+    needs { SQLite } fails { Error } {
+    if bot.is_empty() || conversation.is_empty() || legacy_remote.is_empty() ||
+        local_thread.is_empty() || legacy_remote == local_thread { return false }
+    exec(db, "BEGIN IMMEDIATE", [])?
+    errdefer rollback(db)
+    let matched = db.session(bot, conversation, "antigravity")? == .Some(legacy_remote.clone()) &&
+        db.repo_rules("acp-conversation:$legacy_remote", .None)?.is_none() &&
+        db.repo_rules("acp-local:$legacy_remote", .None)?.is_none()
+    if matched {
+        db.save_session(bot, conversation, "antigravity", local_thread)?
+        let _ = db.repo_rules("acp-conversation:$local_thread", .Some(legacy_remote.clone()))?
+        let _ = db.repo_rules("acp-local:$local_thread", .Some("1"))?
+        let _ = db.repo_rules("acp-migrated:$local_thread", .Some(legacy_remote.clone()))?
+        if db.cursor(legacy_remote, .None)? is .Some(msg) {
+            let _ = db.cursor(local_thread, .Some(msg))?
+            exec(db, "DELETE FROM session_cursors WHERE thread=?", [legacy_remote.clone()])?
+        }
+        let sizes = query(db, "SELECT turns,last_input FROM session_sizes WHERE thread=?", [legacy_remote.clone()])?
+        if sizes.len() == 1 {
+            exec(db, "INSERT OR REPLACE INTO session_sizes VALUES(?,?,?)",
+                [local_thread.clone(), sizes[0][0].clone(), sizes[0][1].clone()])?
+            exec(db, "DELETE FROM session_sizes WHERE thread=?", [legacy_remote.clone()])?
+        }
+        if db.repo_rules(legacy_remote, .None)? is .Some(digest) {
+            let _ = db.repo_rules(local_thread, .Some(digest))?
+            exec(db, "DELETE FROM session_repo_rules WHERE thread=?", [legacy_remote.clone()])?
+        }
+    }
+    exec(db, "COMMIT", [])?
+    matched
+}
+
+// Keep the local thread. A delayed rejection cannot unbind a newer conversation.
+pub fn Db.release_acp(db: Db, bot: str, conversation: str, thread: str, remote: str, history_key: str, restore_key: str) -> bool
+    needs { SQLite } fails { Error } {
+    if thread.is_empty() || remote.is_empty() { return false }
+    exec(db, "BEGIN IMMEDIATE", [])?
+    errdefer rollback(db)
+    let key = "acp-conversation:$thread"
+    let matched = db.session(bot, conversation, "antigravity")? == .Some(thread.clone()) &&
+        db.repo_rules(key, .None)? == .Some(remote.clone())
+    if matched {
+        exec(db, "DELETE FROM session_repo_rules WHERE thread=? AND digest=?", [key.clone(), remote.clone()])?
+        let _ = db.repo_rules(history_key, .Some(""))?
+        let _ = db.repo_rules(restore_key, .Some("owed"))?
+    }
+    exec(db, "COMMIT", [])?
+    matched
+}
+
+pub fn Db.forget_session(db: Db, bot: str, conversation: str, runtime: str, thread: str) needs { SQLite } fails { Error } {
+    exec(db, "DELETE FROM sessions WHERE bot=? AND conversation=? AND runtime=? AND thread=?", [bot.clone(), conversation.clone(), runtime.clone(), thread.clone()])?
+}
+
+pub fn Db.epoch_moved(db: Db, bot: str, conversation_id: str, session: str, epoch: i64) -> bool needs { SQLite } fails { Error } {
+    exec(db, "BEGIN IMMEDIATE", [])?
+    errdefer rollback(db)
+    let previous = scalar(db, "SELECT epoch FROM session_epochs WHERE bot=? AND conversation_id=? AND session=?", [bot.clone(), conversation_id.clone(), session.clone()])?
+    let changed = previous != .Some("$epoch")
+    let cleared = false
+    if changed {
+        if previous.is_some() || epoch != 0 {
+            // instr at offset one is a literal prefix match, even for % or _.
+            exec(db, "DELETE FROM sessions WHERE bot=? AND (conversation=? OR instr(conversation,?)=1)", [bot.clone(), session.clone(), "$session#side:"])?
+            let removed = scalar(db, "SELECT changes()", [])?
+            cleared = previous.is_some() || removed != .Some("0")
+        }
+        exec(db, "INSERT OR REPLACE INTO session_epochs VALUES(?,?,?,?)", [bot.clone(), conversation_id.clone(), session.clone(), "$epoch"])?
+    }
+    exec(db, "COMMIT", [])?
+    cleared
+}
+
+pub fn Db.fence_session(db: Db, bot: str, session: str, fence: Option<i64>) needs { SQLite } fails { Error } {
+    if fence is .Some(epoch) { let _ = db.epoch_moved(bot, "\0computer", session, epoch)? }
+}
+
+pub fn Db.cursor(db: Db, thread: str, message: Option<str>) -> Option<str> needs { SQLite } fails { Error } {
+    if message is .Some(m) {
+        exec(db, "INSERT OR REPLACE INTO session_cursors VALUES(?,?)", [thread.clone(), m.clone()])?
+    }
+    scalar(db, "SELECT message FROM session_cursors WHERE thread=?", [thread.clone()])?
+}
+
+pub fn Db.repo_rules(db: Db, thread: str, digest: Option<str>) -> Option<str> needs { SQLite } fails { Error } {
+    if digest is .Some(d) {
+        exec(db, "INSERT OR REPLACE INTO session_repo_rules VALUES(?,?)", [thread.clone(), d.clone()])?
+    }
+    scalar(db, "SELECT digest FROM session_repo_rules WHERE thread=?", [thread.clone()])?
+}
+
+pub struct Stamp {
+    pub path: str
+    pub stamp: str
+}
+
+// Replace the complete manifest for this bot, so a file that disappears
+// and later returns becomes reportable even at its former stamp. No turn
+// calls this yet. Only the tests here do.
+priv fn unreported_files(db: Db, bot: str, files: [Stamp]) -> Vec<str> needs { SQLite } fails { Error } {
+    exec(db, "BEGIN IMMEDIATE", [])?
+    errdefer rollback(db)
+    let old = query(db, "SELECT path,stamp FROM left_out_reported WHERE bot=?", [bot.clone()])?
+    let previous: Map<str,str> = Map.new()
+    for row in old { previous.insert(row[0].clone(), row[1].clone()) }
+    let changes: Vec<str> = []
+    exec(db, "DELETE FROM left_out_reported WHERE bot=?", [bot.clone()])?
+    for file in files {
+        if previous.lookup(file.path) != .Some(file.stamp.clone()) { changes.push(file.path.clone()) }
+        exec(db, "INSERT OR REPLACE INTO left_out_reported VALUES(?,?,?)", [bot.clone(), file.path.clone(), file.stamp.clone()])?
+    }
+    exec(db, "COMMIT", [])?
+    changes
+}
+
+// One immutable late reply per attempt. Like ACP conversation pairs,
+// these namespaced records leave the public schema and message cursors alone.
+// Only synced attempts can age out of the rolling history. An unfinished
+// attempt must still settle before its saved wake can be delivered.
+pub fn Db.keep_wake(db: Db, aid: str, body: str) needs { SQLite } fails { Error } {
+    let key = "acp-wake:$aid"
+    exec(db, "INSERT OR IGNORE INTO session_repo_rules(thread,digest) VALUES(?,?)",
+        [key.clone(), body.clone()])?
+    if db.repo_rules(key, .None)? != .Some(body.clone()) { fail Error.Invalid }
+}
+
+pub fn Db.pending_wakes(db: Db) -> Vec<Vec<str>> needs { SQLite } fails { Error } {
+    query(db, "SELECT substr(r.thread,10),r.digest,coalesce(a.phase,'synced') FROM session_repo_rules r LEFT JOIN attempts a ON a.id=substr(r.thread,10) WHERE r.thread GLOB 'acp-wake:*' AND length(CAST(r.digest AS BLOB))<=80000 ORDER BY r.rowid", [])?
+}
+
+pub fn Db.finish_wake(db: Db, aid: str, body: str) needs { SQLite } fails { Error } {
+    exec(db, "DELETE FROM session_repo_rules WHERE thread=? AND digest=?", ["acp-wake:$aid", body.clone()])?
+}

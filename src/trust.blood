@@ -1,0 +1,20 @@
+namespace runner
+
+// Real network endpoints are disabled. In a TLS fixture the default path
+// uses libcurl's trust settings. An injected OS-store outcome allows a test
+// to select its local system or bundled CA without changing the host.
+priv fn trust_mode(config: std.json.Value) -> i32 {
+    if !string(config, "url").starts_with("https://") { return 0 }
+    let input = field(config, "synthetic")
+    if field(input, "system_store") is .Bool(available) {
+        if available { return 2 }
+        return 3
+    }
+    1
+}
+
+test "missing system trust selects only the fixture bundle" {
+    assert trust_mode(json(r#"{"url":"https://127.0.0.1:8000","synthetic":{"system_store":false}}"#)) == 3
+    assert trust_mode(json(r#"{"url":"https://127.0.0.1:8000","synthetic":{"system_store":true}}"#)) == 2
+    assert trust_mode(json(r#"{"url":"https://127.0.0.1:8000"}"#)) == 1
+}

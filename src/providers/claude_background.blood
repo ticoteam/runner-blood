@@ -1,0 +1,245 @@
+namespace runner.providers
+
+// A roster can outlive a result, even when no tool call was reported.
+// Keep only the settled answer for the most recent input. Never count its
+// usage twice or close the turn on a roster from before a follow-up.
+pub struct ClaudeWait {
+    pub exempt: Vec<str> = [],
+    pub held: bool = false,
+    pub answered: bool = false,
+    // The answer arrived while a background tool still owed its completion.
+    pub owed: bool = false,
+    // Input was closed after an answer. Output is still read until the next
+    // result or the exit, and nothing more may be written.
+    pub closed: bool = false,
+    pub terminating: bool = false,
+    pub unread_until: u64 = 0,
+    pub input: str = "",
+    pub body: str = "",
+    pub stop: str = "null",
+}
+
+priv fn claude_roster(mut s: Session, mut b: Batch, tasks: std.json.Value) {
+    if !tasks.is_array() { return }
+    s.state.claude_wait.exempt.clear()
+    s.state.claude_wait.held = false
+    for i in 0..tasks.len() {
+        let task = item(tasks, i)
+        if !flag(task, "ambient") && !flag(task, "awaited") {
+            s.state.claude_wait.held = true
+        } else {
+            for key in ["task_id", "tool_use_id"] {
+                let id = field(task, key)
+                if !id.is_empty() { s.state.claude_wait.exempt.push(id) }
+            }
+        }
+    }
+    if s.state.claude_wait.held || !s.state.claude_wait.answered || s.interrupted || !s.state.problem.is_empty() { return }
+    let answer = s.state.claude_wait.clone()
+    s.state.claude_wait.answered = false
+    if s.last_input != answer.input { return }
+    if answer.owed {
+        // No task remains to hold stdin open, but the tool completion and
+        // the model's last words can still follow. A resident process, a
+        // goal or a private compaction has more input to come.
+        if !s.resident && !s.warm && !s.state.active_goal && s.state.after_compact.is_none() {
+            s.state.claude_wait.closed = true
+            b.close = true
+        }
+        return
+    }
+    claude_tokens(mut s, mut b)
+    claude_answer(mut s, mut b, answer.body, answer.stop)
+}
+
+priv fn claude_holds(mut s: Session, body: str, stop: str) -> bool {
+    // Even an empty task list does not settle a result that predates
+    // consumption of a steer. Its own answer will carry the next result.
+    for id in s.state.awaiting_echo {
+        if id != s.state.first_input {
+            s.state.claude_wait.answered = false
+            s.state.claude_wait.unread_until = s.now_ms + 120000
+            return true
+        }
+    }
+    // A task list can predate the launch, and the tool notification can
+    // outlive the roster. Do not use an earlier result as the answer while
+    // an outstanding tool still has a completion to report.
+    for call in s.state.calls {
+        if call.background && !call.done && !s.state.claude_wait.exempt.contains(call.id) &&
+            !s.state.claude_wait.exempt.contains(call.task) {
+            save_claude_answer(mut s, body, stop, true)
+            return true
+        }
+    }
+    if !s.state.claude_wait.held { return false }
+    save_claude_answer(mut s, body, stop, false)
+    true
+}
+
+priv fn save_claude_answer(mut s: Session, body: str, stop: str, owed: bool) {
+    s.state.claude_wait.answered = true
+    s.state.claude_wait.owed = owed
+    s.state.claude_wait.input = s.last_input.clone()
+    s.state.claude_wait.body = body.clone()
+    s.state.claude_wait.stop = stop.clone()
+}
+
+// Claude may leave cleanly once its input closes, without another result.
+// The saved answer then stands. Any other exit remains a failure.
+priv fn claude_drained(mut s: Session, mut b: Batch, code: i64) {
+    let answer = s.state.claude_wait.clone()
+    if !s.active || !answer.closed || code != 0 || s.interrupted || !s.state.problem.is_empty() ||
+        s.last_input != answer.input { return }
+    claude_answer(mut s, mut b, answer.body, answer.stop)
+}
+
+priv fn claude_answer(mut s: Session, mut b: Batch, body: str, stop: str) {
+    if s.require_existing && !s.confirmed {
+        failure(mut s, mut b, "Claude Code did not confirm the required session", "")
+        return
+    }
+    if !body.trim().is_empty() { s.state.reply = body.clone() }
+    complete(mut s, mut b, "completed", ",\"stop_reason\":$stop")
+}
+
+test "a follow-up replaces the held answer and both usage records settle once" {
+    let s = Session { harness: "claude-code", active: true }
+    let held = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a","task_type":"local_agent"}]}"#
+    let clear = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#
+    let first = r#"{"type":"result","result":"Working.","usage":{"input_tokens":1,"output_tokens":1}}"#
+    let second = r#"{"type":"result","result":"Delegated.","usage":{"input_tokens":2,"output_tokens":2}}"#
+    let _ = receive(mut s, held)
+    let _ = receive(mut s, r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"Working."}]}}"#)
+    assert receive(mut s, first).events.is_empty() && s.active
+    let next = steer_input(mut s, "follow", "Who is handling this?")
+    assert next.accepted && next.frames.len() == 1
+    let _ = receive(mut s, r#"{"type":"user","isReplay":true,"message":{"role":"user","content":"Who is handling this?"}}"#)
+    let _ = receive(mut s, r#"{"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"Delegated."}]}}"#)
+    assert receive(mut s, second).events.is_empty() && s.active
+    let done = receive(mut s, clear)
+    assert !s.active && done.events.len() == 4
+    let tokens = std.json.Value.parse(done.events[0]) ?? .Null
+    assert field(tokens, "kind") == "tokens" && count(tokens, "input") == 3 && count(tokens, "output") == 3
+    let last = std.json.Value.parse(done.events[1]) ?? .Null
+    assert field(last, "kind") == "message" && flag(last, "final") && field(last, "text") == "Delegated."
+    assert done.events[2].contains("turn_completed")
+    assert receive(mut s, clear).events.is_empty()
+}
+
+test "an empty Claude roster cannot close an unanswered follow-up or another task's turn" {
+    let s = Session { harness: "claude-code", active: true }
+    let _ = receive(mut s, r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a"}]}"#)
+    let _ = receive(mut s, r#"{"type":"result","result":"Pending."}"#)
+    let _ = receive(mut s, r#"{"type":"system","parent_tool_use_id":"other","subtype":"background_tasks_changed","tasks":[]}"#)
+    assert s.active
+    let next = steer_input(mut s, "follow", "More.")
+    assert next.accepted
+    let _ = receive(mut s, r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#)
+    assert s.active
+    let _ = receive(mut s, r#"{"type":"user","isReplay":true}"#)
+    let _ = receive(mut s, r#"{"type":"result","result":"New."}"#)
+    assert !s.active && s.state.reply == "New."
+}
+
+test "an early result and an empty roster still wait for a follow-up echo and its own answer" {
+    for consume in [true, false] {
+        let s = Session { harness: "claude-code", active: true, now_ms: 50, serial: 1 }
+        let _ = receive(mut s, r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#)
+        let next = steer_input(mut s, "m", "Follow-up")
+        assert next.accepted
+        let early = receive(mut s, r#"{"type":"result","result":"Earlier."}"#)
+        assert early.events.is_empty() && s.active
+        let _ = tick(mut s, 120049)
+        assert s.active
+        if consume {
+            let _ = receive(mut s, r#"{"type":"user","isReplay":true}"#)
+            let _ = tick(mut s, 240050)
+            assert s.active
+            let _ = receive(mut s, r#"{"type":"result","result":"Later."}"#)
+            assert !s.active && s.state.reply == "Later."
+        } else {
+            let expired = tick(mut s, 120050)
+            assert expired.terminate && !s.active
+        }
+    }
+}
+
+test "an empty roster before a shell cannot end that shell but an explicit ambient entry can" {
+    for ambient in [true, false] {
+        let s = Session { harness: "claude-code", active: true }
+        let _ = receive(mut s, r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#)
+        let _ = receive(mut s, r#"{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","name":"Bash","id":"cmd","input":{"run_in_background":true}}]}}"#)
+        if ambient {
+            let _ = receive(mut s, r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"tool_use_id":"cmd","ambient":true}]}"#)
+        }
+        let _ = receive(mut s, r#"{"type":"result","result":"First."}"#)
+        if ambient {
+            assert !s.active && s.state.reply == "First."
+        } else {
+            assert s.active
+            let _ = receive(mut s, r#"{"type":"system","subtype":"task_notification","tool_use_id":"cmd","status":"completed"}"#)
+            let _ = receive(mut s, r#"{"type":"result","result":"Finished."}"#)
+            assert !s.active && s.state.reply == "Finished."
+        }
+    }
+}
+
+// A steered answer arrives while a background shell is still listed.
+priv fn answered_session() -> Session {
+    let s = Session { harness: "claude-code", active: true, confirmed: true, session_id: "S", now_ms: 50 }
+    let _ = receive(mut s, r#"{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","name":"Bash","id":"cmd","input":{"run_in_background":true}}]}}"#)
+    let _ = receive(mut s, r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"t","tool_use_id":"cmd"}]}"#)
+    let _ = steer_input(mut s, "follow", "Count?")
+    let uuid = q(s.last_input)
+    let echo = receive(mut s, "{\"type\":\"user\",\"isReplay\":true,\"uuid\":$uuid}")
+    assert echo.accepted_inputs.len() == 1 && echo.accepted_inputs[0] == "follow" && s.state.inputs.is_empty()
+    let _ = receive(mut s, r#"{"type":"result","result":"Three.","stop_reason":"end_turn"}"#)
+    s
+}
+
+test "an answered turn closes input when its last task leaves and still reads what follows" {
+    let clear = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#
+    let s = answered_session()
+    assert s.active && !s.state.claude_wait.closed
+    let drained = receive(mut s, clear)
+    assert drained.close && !drained.terminate && drained.events.is_empty() && s.active
+    assert !receive(mut s, clear).close
+    let refused = steer_input(mut s, "late", "More?")
+    assert !refused.accepted && refused.frames.is_empty() && s.state.inputs.is_empty()
+    let finished = receive(mut s, r#"{"type":"system","subtype":"task_notification","tool_use_id":"cmd","status":"completed"}"#)
+    assert finished.events.len() == 1 && s.active
+    let last = receive(mut s, r#"{"type":"result","result":"Finished."}"#)
+    assert !s.active && last.events[0].contains("Finished.") && last.events[1].contains("turn_completed")
+}
+
+test "a drained Claude exit keeps the answer only when it was clean" {
+    for code in [0i64, 1i64] {
+        let s = answered_session()
+        let _ = receive(mut s, r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#)
+        let ended = exited(mut s, code, "")
+        assert !s.active
+        if code == 0 {
+            assert ended.events[0].contains("Three.") && ended.events[1].contains("end_turn")
+        } else { assert ended.events[0].contains("turn_failed") }
+    }
+    // Input was never closed here, so even a clean exit is unexpected.
+    let open = answered_session()
+    assert exited(mut open, 0, "").events[0].contains("turn_failed")
+}
+
+test "an interrupt after input closed signals Claude without writing" {
+    let s = answered_session()
+    let _ = receive(mut s, r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#)
+    let stop = interrupt(mut s)
+    assert stop.accepted && stop.terminate && stop.frames.is_empty() && s.active
+    assert exited(mut s, -15, "").events[0].contains("interrupted")
+    assert !s.active
+}
+
+test "a resident Claude process keeps its input open when its last task leaves" {
+    let s = answered_session()
+    s.resident = true
+    let kept = receive(mut s, r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#)
+    assert !kept.close && s.active && !s.state.claude_wait.closed
+}

@@ -1,0 +1,144 @@
+namespace runner.storage
+
+pub struct Row {
+    pub kind: str
+    pub payload: str
+}
+
+pub struct Event {
+    pub seq: i64
+    pub kind: str
+    pub payload: str
+}
+
+pub struct Batch {
+    pub rows: Vec<Event>
+    pub key: str
+    pub body: str
+    pub last: i64
+}
+
+pub fn Db.snapshot(db: Db, aid: str) -> i64 needs { SQLite } fails { Error } {
+    let .Some(s) = scalar(db, "SELECT coalesce(max(seq),0) FROM events WHERE attempt_id=?", [aid.clone()])? else { fail Error.Missing }
+    number(s)?
+}
+
+// A writer reserves the next contiguous range before reading its base.
+// The caller observes the new high-water mark only after COMMIT succeeds.
+pub fn Db.append_batch(db: Db, aid: str, rows: [Row]) -> i64 needs { SQLite } fails { Error } {
+    db.append_handoff(aid, rows, "", "")?
+}
+
+// A replay can see either the saved prefix or its event, never both.
+// A stale borrower cannot consume the text staged by a later owner.
+pub fn Db.append_handoff(db: Db, aid: str, rows: [Row], thread: str, prefix: str) -> i64
+    needs { SQLite } fails { Error } {
+    if rows.len() == 0 { return db.snapshot(aid)? }
+    exec(db, "BEGIN IMMEDIATE", [])?
+    errdefer rollback(db)
+    if !prefix.is_empty() {
+        exec(db, "DELETE FROM session_repo_rules WHERE thread=? AND digest=?", ["acp-tail:$thread", prefix.clone()])?
+        if scalar(db, "SELECT changes()", [])? != .Some("1") { fail Error.Invalid }
+    }
+    let seq = db.snapshot(aid)?
+    if seq < 0 || std.i64.MAX - seq < rows.len().to_i64() { fail Error.Invalid }
+    for row in rows {
+        if (try std.json.Value.parse(row.payload)) is .Err(_) { fail Error.Invalid }
+        seq += 1
+        insert_event(db, aid, seq, row)?
+    }
+    exec(db, "COMMIT", [])?
+    seq
+}
+
+// The runner appends in batches. One row at a time is for the tests here.
+priv fn append_event(db: Db, aid: str, kind: str, payload: str) -> i64 needs { SQLite } fails { Error } {
+    db.append_batch(aid, [Row { kind: kind.clone(), payload: payload.clone() }])?
+}
+
+pub fn Db.pending_after(db: Db, aid: str, acked: i64) -> Vec<Event> needs { SQLite } fails { Error } {
+    let rows = read_events(db, """
+        SELECT e.seq,e.kind,e.payload FROM events e JOIN attempts a ON a.id=e.attempt_id
+        WHERE e.attempt_id=? AND e.seq>max(a.ack,CAST(? AS INTEGER))
+        ORDER BY e.seq LIMIT 100
+        """, [aid.clone(), "$acked"])?
+    let result: Vec<Event> = []
+    for row in rows {
+        let payload = if (try std.json.Value.parse(row[2])) is .Ok(_) { row[2].clone() } else { "null" }
+        result.push(Event { seq: number(row[0])?, kind: row[1].clone(), payload })
+    }
+    result
+}
+
+pub fn Db.pending(db: Db, aid: str) -> Vec<Event> needs { SQLite } fails { Error } {
+    db.pending_after(aid, 0)?
+}
+
+pub fn Db.ack(db: Db, aid: str, seq: i64) needs { SQLite } fails { Error } {
+    if seq < 0 || seq > db.snapshot(aid)? { fail Error.Invalid }
+    exec(db, "UPDATE attempts SET ack=max(ack,CAST(? AS INTEGER)) WHERE id=?", ["$seq", aid.clone()])?
+}
+
+pub fn Db.batch_limit(db: Db, aid: str, through: i64, cap: u64, strip_planned_drain: bool) -> Batch needs { SQLite } fails { Error } {
+    db.batch_after(aid, 0, through, cap, strip_planned_drain)?
+}
+
+// One pending high water mark per turn is sufficient. On contention keep
+// sending from that mark, but leave the previous durable receipt for replay.
+//
+// A receipt does not need its own disk flush. If power fails before the next
+// flushed commit, the older receipt repeats rows the hub already holds. Every
+// event and completion commit still flushes, and flushes earlier receipts too.
+pub fn Db.try_ack(db: Db, aid: str, seq: i64) -> bool needs { SQLite } fails { Error } {
+    let _ = run(db.writer, "PRAGMA synchronous=NORMAL", [])?
+    SQLite.timeout(db.writer, 0)
+    let result = try db.ack(aid, seq)
+    // Restore both before looking at the result. A failure here is fatal to
+    // the caller, so no event can commit under the weaker setting.
+    SQLite.timeout(db.writer, writer_timeout(db.long_wait))
+    let _ = run(db.writer, "PRAGMA synchronous=FULL", [])?
+    if result is .Err(problem) {
+        if problem == Error.Sql(5) { return false }
+        fail problem
+    }
+    true
+}
+
+pub fn Db.batch_after(db: Db, aid: str, accepted: i64, through: i64, cap: u64, strip_planned_drain: bool) -> Batch
+    needs { SQLite } fails { Error } {
+    if cap == 0 || accepted < 0 { fail Error.Invalid }
+    let rows = db.pending_after(aid, accepted)?
+    // Write the body in one buffer and keep the prefix of rows that fits.
+    let out = std.bytes.Bytes.with_capacity(16384)
+    out.push_str("{\"events\":[")
+    let count: u64 = 0
+    while count < rows.len() && count < cap && rows[count].seq <= through {
+        if strip_planned_drain {
+            let payload = without(rows[count].payload, "planned_drain")?
+            rows[count].payload = move payload
+        }
+        let seq = rows[count].seq
+        let kind = std.json.encode(rows[count].kind)
+        let head = "{\"seq\":$seq,\"kind\":$kind,\"payload\":"
+        if count > 0 {
+            // Four bytes: this comma and brace, then the closing pair.
+            if out.len() + head.len() + rows[count].payload.len() + 4 > 1_800_000 { break }
+            out.push_byte(',')
+        }
+        out.push_str(head)
+        out.push_str(rows[count].payload)
+        out.push_byte('}')
+        count += 1
+    }
+    out.push_str("]}")
+    rows.truncate(count)
+    let body = std.bytes.Bytes.into_str(move out) catch { _ => fail Error.Invalid }
+    if rows.is_empty() { return Batch { rows, key: "", body, last: 0 } }
+    let first = rows[0].seq
+    let last = rows[count - 1].seq
+    Batch { rows, key: "events:$aid:$first:$last", body, last }
+}
+
+pub fn Db.batch(db: Db, aid: str, through: i64) -> Batch needs { SQLite } fails { Error } {
+    db.batch_limit(aid, through, 100, false)?
+}

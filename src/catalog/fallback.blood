@@ -1,0 +1,314 @@
+namespace runner.catalog;
+
+pub fn slot(id: str, model: str) -> str {
+    if model.starts_with("tico-") { "tico-gateway" } else { runtime(id) }
+}
+
+priv fn held(config: std.json.Value, host: str) -> bool {
+    let holds = child(config, "login_holds")
+    if !holds.is_array() { return false }
+    let now = child(config, "now_s").as_u64() ?? 0
+    for i in 0..holds.len() {
+        let hold = at(holds, i)
+        if text(hold, "runtime") != host || text(hold, "profile") != text(config, "profile") { continue }
+        let until = child(hold, "until").as_u64() ?? 0
+        if !text(hold, "until").is_empty() {
+            let stamp = std.time.parse_rfc3339(text(hold, "until")) ?? std.time.Timestamp { ns: 0 }
+            if stamp.ns > 0 { until = stamp.ns.to_u64() / 1_000_000_000 }
+        }
+        if until > 0 {
+            if now < until { return true }
+        } else if child(hold, "at").as_u64() is .Some(at_s) {
+            if at_s > now || now - at_s < 1800 { return true }
+        }
+    }
+    false
+}
+
+// A provider refusal lasts five minutes. Without a profile, Pi signs in with
+// each bot's own key, so its refusal says nothing about another bot. Any other
+// refusal belongs to the login that the bots share.
+priv fn refused(config: std.json.Value, host: str) -> bool {
+    let rows = child(config, "login_refusals")
+    if !rows.is_array() { return false }
+    let now = child(config, "now_s").as_u64() ?? 0
+    for i in 0..rows.len() {
+        let row = at(rows, i)
+        let profile = text(row, "profile")
+        if text(row, "runtime") != host || profile != text(config, "profile") { continue }
+        if host == "pi" && profile.is_empty() && text(row, "bot") != text(config, "bot") { continue }
+        if child(row, "at").as_u64() is .Some(at_s) {
+            if at_s > now || now - at_s < 300 { return true }
+        }
+    }
+    false
+}
+
+priv fn candidate(config: std.json.Value, row: std.json.Value, used: Vec<str>, named: bool) -> std.json.Value {
+    let id = resolve(row)
+    let host = runtime(id)
+    let model = text(row, "model").trim()
+    let bucket = slot(id, model)
+    // A named Pi model on the bot's own provider is independent of a
+    // shared login. Permit this first model change only. Gateway slots,
+    // automatic choices and attempts to revisit a slot stay separate.
+    let primary = text(config, "model").trim()
+    let own_pi = named && id == "pi" && resolve(config) == "pi" && bucket == "pi" &&
+        !primary.is_empty() && !primary.starts_with("tico-") && primary != model &&
+        (used.is_empty() || (used.len() == 1 && used[0] == "pi"))
+    if id.is_empty() || model.is_empty() || (used.contains(bucket) && !own_pi) { return .Null }
+    if named && text(row, "harness").trim().is_empty() { return .Null }
+    if !named && runtime(text(row, "runtime")) != host { return .Null }
+    if has(child(config, "blocked_fallback_runtimes"), host) { return .Null }
+    // A default Gateway hop signs in with the turn's relay, not a Pi login. A
+    // spent login only removes default rows. The bot's named choice is tried.
+    let relay = !named && bucket == "tico-gateway"
+    if !relay && !yes(row, "subscribed") {
+        if yes(row, "rejected") || refused(config, host) { return .Null }
+        if !named && held(config, host) { return .Null }
+    }
+    if child(row, "ready").as_bool() == .Some(false) { return .Null }
+    if bucket == "tico-gateway" {
+        if id != "pi" || !yes(config, "gateway_ready") || text(config, "model").starts_with("tico-") { return .Null }
+        let pick = text(config, "gateway_fallback")
+        if !named && pick.starts_with("tico-") { model = pick }
+    } else {
+        if !own_pi && slot(resolve(config), text(config, "model")) == bucket { return .Null }
+        if id == "pi" && !own_pi && !yes(row, "bot_key") && !yes(config, "bot_key") { return .Null }
+    }
+    let effort = filled(text(config, "reasoning_effort"), text(config, "effort"))
+    let compact = child(config, "compact_at")
+    if named {
+        effort = filled(text(row, "reasoning_effort"), filled(text(row, "effort"), effort))
+        if !child(row, "compact_at").is_null() { compact = child(row, "compact_at") }
+    }
+    let out = std.json.object()
+    let replace: Vec<str> = ["harness", "runtime", "model", "reasoning_effort", "effort", "compact_at", "fallback", "default"]
+    if config is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !replace.contains(keys[i]) { out.push(keys[i], values[i]) }
+        }
+    }
+    out.push("harness", .Str(host.clone()))
+    out.push("runtime", .Str(host))
+    out.push("model", .Str(model))
+    out.push("reasoning_effort", .Str(effort.clone()))
+    out.push("effort", .Str(effort))
+    out.push("compact_at", compact)
+    out.push("default", .Bool(!named))
+    out.finish()
+}
+
+pub fn fallback(config: std.json.Value, used: Vec<str>) -> std.json.Value {
+    let named = child(config, "fallback")
+    if yes(named, "off") { return .Null }
+    if !text(named, "harness").is_empty() {
+        if text(named, "model").trim().is_empty() { return .Null }
+        let preferred = candidate(config, named, used, true)
+        if !preferred.is_null() { return preferred }
+        // Another model on the primary's shared login is no fallback, so the
+        // company rows apply. Any other named choice that cannot run keeps the
+        // primary's result. Pi keys belong to one bot and are not shared.
+        let id = resolve(named)
+        let shared = id == resolve(config) && id != "pi"
+        let bucket = slot(id, text(named, "model").trim())
+        let denied = !yes(named, "subscribed") && (yes(named, "rejected") || refused(config, runtime(id)))
+        if !shared && (denied || !used.contains(bucket)) { return .Null }
+    }
+    let defaults = child(config, "fallback_models")
+    if defaults.is_array() {
+        for gateway in [false, true] {
+            for i in 0..defaults.len() {
+                let row = at(defaults, i)
+                if text(row, "model").starts_with("tico-") != gateway { continue }
+                let next = candidate(config, row, used, false)
+                if !next.is_null() { return next }
+            }
+        }
+    }
+    .Null
+}
+
+// The diagnostic for a turn that moves. The primary is the harness it leaves,
+// which on a later hop is the previous fallback.
+pub fn fallback_note(primary: str, next: std.json.Value, reason: str) -> str {
+    let host = runtime(resolve(next))
+    let cause = if reason == "limit" { "hit its usage limit" } else { "unavailable" }
+    let automatic = if yes(next, "default") { " (no fallback set; another provider signed in here)" } else { "" }
+    "$primary $cause; running this turn on $host$automatic"
+}
+
+test "a refused key stops only its own bot while a refused shared login stops every bot" {
+    let used: Vec<str> = ["claude"]
+    let own = decode(r#"{"runtime":"claude","model":"m","bot":"alpha","now_s":399,"login_refusals":[{"runtime":"pi","bot":"alpha","at":100}],"fallback":{"harness":"pi","model":"kimi-k3","bot_key":true},"fallback_models":[{"runtime":"codex","model":"c"}]}"#)
+    assert fallback(own, used).is_null()
+    let other = decode(r#"{"runtime":"claude","model":"m","bot":"beta","now_s":399,"login_refusals":[{"runtime":"pi","bot":"alpha","at":100}],"fallback":{"harness":"pi","model":"kimi-k3","bot_key":true}}"#)
+    assert text(fallback(other, used), "model") == "kimi-k3"
+    let later = decode(r#"{"runtime":"claude","model":"m","bot":"alpha","now_s":400,"login_refusals":[{"runtime":"pi","bot":"alpha","at":100}],"fallback":{"harness":"pi","model":"kimi-k3","bot_key":true}}"#)
+    assert text(fallback(later, used), "model") == "kimi-k3"
+    let common = decode(r#"{"runtime":"claude","model":"m","bot":"beta","now_s":399,"login_refusals":[{"runtime":"codex","bot":"alpha","at":100}],"fallback_models":[{"runtime":"codex","model":"c"},{"runtime":"antigravity","model":"g"}]}"#)
+    assert text(fallback(common, used), "runtime") == "antigravity"
+}
+
+test "a named model on the primary login yields to company rows but another named choice does not" {
+    let used: Vec<str> = ["codex"]
+    let same = decode(r#"{"runtime":"codex","model":"a","fallback":{"harness":"codex","model":"b"},"fallback_models":[{"runtime":"codex","model":"b"},{"runtime":"claude","model":"c"}]}"#)
+    assert text(fallback(same, used), "runtime") == "claude"
+    let incomplete = decode(r#"{"runtime":"codex","model":"a","fallback":{"harness":"codex"},"fallback_models":[{"runtime":"claude","model":"c"}]}"#)
+    assert fallback(incomplete, used).is_null()
+    let denied = decode(r#"{"runtime":"codex","model":"a","fallback":{"harness":"antigravity","model":"g","rejected":true},"fallback_models":[{"runtime":"claude","model":"c"}]}"#)
+    assert fallback(denied, used).is_null()
+    let own: Vec<str> = ["pi"]
+    let keyed = decode(r#"{"runtime":"pi","model":"a","fallback":{"harness":"pi","model":"tico-medium-1.0"},"fallback_models":[{"runtime":"claude","model":"c"}]}"#)
+    assert fallback(keyed, own).is_null()
+}
+
+test "a fallback diagnostic names the spent harness and an automatic choice" {
+    let company = decode(r#"{"runtime":"claude-code","default":true}"#)
+    assert fallback_note("codex", company, "limit") == "codex hit its usage limit; running this turn on claude (no fallback set; another provider signed in here)"
+    let named = decode(r#"{"harness":"claude","default":false}"#)
+    assert fallback_note("codex", named, "unavailable") == "codex unavailable; running this turn on claude"
+}
+
+priv fn skip_reason(config: std.json.Value, row: std.json.Value, used: Vec<str>, named: bool) -> str {
+    let id = resolve(row)
+    let host = runtime(id)
+    let model = text(row, "model").trim()
+    let bucket = slot(id, model)
+    let primary = text(config, "model").trim()
+    let own_pi = named && id == "pi" && resolve(config) == "pi" && bucket == "pi" &&
+        !primary.is_empty() && !primary.starts_with("tico-") && primary != model &&
+        (used.is_empty() || (used.len() == 1 && used[0] == "pi"))
+    if id.is_empty() || model.is_empty() { return "incomplete" }
+    if used.contains(bucket) && !own_pi { return "already_tried" }
+    if named && text(row, "harness").trim().is_empty() { return "incomplete" }
+    if !named && runtime(text(row, "runtime")) != host { return "wrong_runtime" }
+    if has(child(config, "blocked_fallback_runtimes"), host) { return "blocked_runtime" }
+    let relay = !named && bucket == "tico-gateway"
+    if !relay && !yes(row, "subscribed") {
+        if yes(row, "rejected") { return "rejected" }
+        if refused(config, host) { return "refused" }
+        if !named && held(config, host) { return "held" }
+    }
+    if child(row, "ready").as_bool() == .Some(false) { return "not_ready" }
+    if bucket == "tico-gateway" {
+        if id != "pi" || !yes(config, "gateway_ready") || text(config, "model").starts_with("tico-") {
+            return "gateway_unavailable"
+        }
+    } else {
+        if !own_pi && slot(resolve(config), text(config, "model")) == bucket { return "same_slot" }
+        if id == "pi" && !own_pi && !yes(row, "bot_key") && !yes(config, "bot_key") { return "no_bot_key" }
+    }
+    ""
+}
+
+priv fn skip_entry(row: std.json.Value, named: bool, reason: str) -> str {
+    let id = resolve(row)
+    let host = runtime(id)
+    let model = text(row, "model").trim()
+    let out = std.json.object()
+    out.push("runtime", .Str(host))
+    out.push("model", .Str(model.clone()))
+    out.push("slot", .Str(slot(id, model)))
+    out.push("named", .Bool(named))
+    out.push("reason", .Str(reason.clone()))
+    out.finish().encode()
+}
+
+// Explain every skipped fallback candidate alongside the selected fallback.
+priv fn fallback_trace(config: std.json.Value, used: Vec<str>) -> std.json.Value {
+    let skipped: Vec<str> = []
+    let named = child(config, "fallback")
+    if yes(named, "off") {
+        let out = std.json.object()
+        out.push("selected", .Null)
+        out.push("skipped", decode(r#"[{"named":true,"reason":"off"}]"#))
+        return out.finish()
+    }
+    let selected: std.json.Value = .Null
+    let stop_after_named = false
+    if !text(named, "harness").is_empty() {
+        if text(named, "model").trim().is_empty() {
+            skipped.push(skip_entry(named, true, "incomplete"))
+            stop_after_named = true
+        } else {
+            let preferred = candidate(config, named, used, true)
+            if !preferred.is_null() {
+                selected = preferred
+                stop_after_named = true
+            } else {
+                let why = skip_reason(config, named, used, true)
+                skipped.push(skip_entry(named, true, if why.is_empty() { "unavailable" } else { why }))
+                let id = resolve(named)
+                let shared = id == resolve(config) && id != "pi"
+                let bucket = slot(id, text(named, "model").trim())
+                let denied = !yes(named, "subscribed") && (yes(named, "rejected") || refused(config, runtime(id)))
+                if !shared && (denied || !used.contains(bucket)) { stop_after_named = true }
+            }
+        }
+    }
+    if selected.is_null() && !stop_after_named {
+        let defaults = child(config, "fallback_models")
+        if defaults.is_array() {
+            for gateway in [false, true] {
+                if !selected.is_null() { break }
+                for i in 0..defaults.len() {
+                    let row = at(defaults, i)
+                    if text(row, "model").starts_with("tico-") != gateway { continue }
+                    let next = candidate(config, row, used, false)
+                    if !next.is_null() {
+                        selected = next
+                        break
+                    }
+                    let why = skip_reason(config, row, used, false)
+                    skipped.push(skip_entry(row, false, if why.is_empty() { "unavailable" } else { why }))
+                }
+            }
+        }
+    }
+    let body = std.text.join(skipped, ",")
+    let out = std.json.object()
+    out.push("selected", selected)
+    out.push("skipped", decode("[$body]"))
+    out.finish()
+}
+
+pub fn run(body: str) -> str {
+    let request = decode(body)
+    let action = text(request, "action")
+    if action == "readiness" { return readiness(request).encode() }
+    if action == "manifest" { return manifest(text(request, "harness")).encode() }
+    if action == "agy_archive" { return agy_archive(request).encode() }
+    if action == "prompt" { return std.json.encode(prompt(child(request, "attempt"))) }
+    if action == "fallback" {
+        let tried = child(request, "used")
+        let used: Vec<str> = []
+        if tried.is_array() {
+            for i in 0..tried.len() { used.push(at(tried, i).as_str() ?? "") }
+        }
+        return fallback(child(request, "config"), used).encode()
+    }
+    if action == "fallback_trace" {
+        let tried = child(request, "used")
+        let used: Vec<str> = []
+        if tried.is_array() {
+            for i in 0..tried.len() { used.push(at(tried, i).as_str() ?? "") }
+        }
+        return fallback_trace(child(request, "config"), used).encode()
+    }
+    if action == "refusal_history" {
+        return refusal_history_script(request).encode()
+    }
+    if action == "update" {
+        let current = text(request, "version")
+        let release = text(request, "latest")
+        let state = compatibility(text(request, "harness"), release, child(request, "broken"))
+        let newer = compare(version(release), version(current)) > 0
+        let result = std.json.object()
+        result.push("compatibility", .Str(state.clone()))
+        result.push("would_update", .Bool(newer && state == "ok"))
+        result.push("installed", .Bool(false))
+        return result.finish().encode()
+    }
+    ""
+}

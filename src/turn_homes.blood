@@ -1,0 +1,367 @@
+namespace runner
+
+// Only the synthetic provider gets this directory. It contains a decimal
+// revision, never a vendor login. Bind its lifetime to the actual process.
+priv struct TurnHome {
+    path: str
+    owner: str
+    bot: str
+    runtime: str
+    plan: str
+    written: u64 = 0
+}
+
+priv fn home_owner(path: str) -> str needs { std.sys.Fs } {
+    let root = std.sys.Fs.lstat("subscription-fixture") catch { std.sys.IoError { .. } => return "" }
+    if root.kind != .Dir || (root.mode & 63u16) != 0 { return "" }
+    let dir = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return "" }
+    if dir.kind != .Dir || (dir.mode & 63u16) != 0 || dir.dev != root.dev { return "" }
+    "${root.dev}:${root.inode}:${dir.inode}"
+}
+
+priv fn home_revision(slot: TurnHome) -> u64 needs { std.sys.Fs } {
+    if slot.owner.is_empty() || home_owner(slot.path) != slot.owner { return 0 }
+    let marker = "${slot.path}/revision.json"
+    let stat = std.sys.Fs.lstat(marker) catch { std.sys.IoError { .. } => return 0 }
+    if stat.kind != .File || stat.len > 20 || stat.nlink != 1 || (stat.mode & 63u16) != 0 { return 0 }
+    let raw = std.sys.Fs.read_text(marker) catch { std.sys.IoError { .. } | std.Malformed { .. } => return 0 }
+    let n = std.num.parse_u64(raw) ?? 0
+    if raw == "$n" { n } else { 0 }
+}
+
+priv fn retire_home(slot: TurnHome) needs { std.sys.Fs } {
+    if slot.owner == "real" {
+        // One attempt's own credential files. The next start sweeps the rest.
+        let _ = try std.sys.Fs.remove_tree(slot.path)
+        return
+    }
+    if home_revision(slot) == 0 { return }
+    let _ = try std.sys.Fs.remove("${slot.path}/revision.json")
+    if home_owner(slot.path) != slot.owner { return }
+    std.sys.Fs.remove(slot.path) catch { std.sys.IoError { .. } => return }
+    let record = turn_record(slot)
+    if !turn_record_read(record).is_empty() { let _ = try std.sys.Fs.remove(record) }
+}
+
+priv fn unused_homes(mut pool: Pool, turns: Vec<Turn>) needs { std.sys.Fs } {
+    let i = pool.homes.len()
+    while i > 0 {
+        i -= 1
+        let path = pool.homes[i].path.clone()
+        let busy = false
+        for child in pool.children { if child.plan_home == path { busy = true } }
+        for job in pool.reaping { if job.homes.contains(path) { busy = true } }
+        for t in turns { if t.plan_home == path || t.shell_home == path || (pool.homes[i].owner == "real" && pool.homes[i].plan == t.id) { busy = true } }
+        if !busy {
+            if pool.homes.try_remove(i) is .Some(slot) { retire_home(slot) }
+        }
+    }
+}
+
+priv fn home_metadata(row: std.json.Value, paired: bool) -> bool {
+    let .Object { keys, values } = row else { return false }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let item = values[i]
+        if item.is_null() { continue }
+        if paired && key == "shell" && item.is_object() { continue }
+        if key == "revision" && item.as_u64().is_some() { continue }
+        if key == "activate" && item.as_bool().is_some() { continue }
+        if key == "id" || key == "runtime" || key == "kind" || key == "source" ||
+            key == "billing" || key == "delivery" || key == "auth_mode" {
+            if identifier(item.as_str() ?? "") { continue }
+        }
+        return false
+    }
+    true
+}
+
+priv fn home_offers(attempt: std.json.Value) -> bool {
+    let credential = field(attempt, "attempt_credential")
+    if !credential.is_null() && !home_metadata(credential, true) { return false }
+    let shell = field(credential, "shell")
+    if !shell.is_null() && !home_metadata(shell, false) { return false }
+    let offered = field(attempt, "subscriptions")
+    if offered.is_null() { return true }
+    let .List(items) = offered else { return false }
+    let seen: Vec<str> = []
+    for i in 0..items.len() {
+        let plan = items[i]
+        let runtime = string(plan, "runtime")
+        if !home_metadata(plan, false) || !plan_identifier(string(plan, "id")) || runtime.is_empty() ||
+            seen.contains(runtime) || (!flag(plan, "activate") && number(plan, "revision", 0) == 0) { return false }
+        seen.push(runtime.clone())
+    }
+    true
+}
+
+priv fn codex_plan_login(plan: std.json.Value) -> bool {
+    let billing = string(plan, "billing")
+    let mode = string(plan, "auth_mode")
+    string(plan, "kind") == "codex_login" && !flag(plan, "activate") &&
+        (mode.is_empty() || mode == "chatgpt") && (billing.is_empty() || billing == "subscription")
+}
+
+priv fn codex_for_shell(attempt: std.json.Value) -> bool {
+    if flag(attempt, "attempt_credential_required") && !field(field(attempt, "attempt_credential"), "shell").is_object() {
+        return false
+    }
+    codex_plan_login(turn_plan(attempt, "codex"))
+}
+
+// switch_host has stopped the old child. Release its process-only home
+// before launching the replacement. A Codex login shared with the shell
+// instead moves with the turn in either direction, including local edits.
+priv fn switch_home(mut pool: Pool, mut t: Turn, runtime: str) -> bool needs { std.sys.Fs } {
+    if t.plan_home.is_empty() { return true }
+    for i in 0..pool.homes.len() {
+        let slot = pool.homes[i]
+        if slot.path != t.plan_home { continue }
+        if slot.runtime == runtime { return true }
+        if slot.runtime == "codex" && codex_for_shell(t.attempt) {
+            if home_revision(slot) == 0 || slot.plan != string(turn_plan(t.attempt, "codex"), "id") { return false }
+            t.shell_home = t.plan_home.clone()
+            t.shell_root = t.plan_root.clone()
+            pool.homes[i].written = t.written_revision
+        } else {
+            if pool.homes.try_remove(i) is .Some(old) { retire_home(old) }
+        }
+        t.plan_home = ""
+        t.plan_root = ""
+        return true
+    }
+    false
+}
+
+priv fn materialize_plan(mut pool: Pool, mut t: Turn, host: str) -> bool needs { std.sys.Fs } {
+    if !pool.turn_homes || !t.channel.endpoint.model.attempt.is_empty() { return true }
+    let runtime = usage_runtime(host)
+    if !home_offers(t.attempt) || !switch_home(mut pool, mut t, runtime) { return false }
+    let old = t.plan_home.clone()
+    let previous = t.written_revision
+    t.written_revision = 0
+    t.plan_home = ""
+    t.plan_root = ""
+    let plan = turn_plan(t.attempt, runtime)
+    if runtime == "codex" && !t.shell_home.is_empty() {
+        for slot in pool.homes {
+            if slot.path != t.shell_home { continue }
+            if slot.bot != t.bot || slot.plan != string(plan, "id") || !codex_for_shell(t.attempt) ||
+                slot.runtime != "codex" || home_revision(slot) == 0 { return false }
+            t.plan_home = t.shell_home.clone()
+            t.plan_root = t.shell_root.clone()
+            t.written_revision = slot.written
+            t.shell_home = ""
+            t.shell_root = ""
+            return true
+        }
+        return false
+    }
+    if !prepare_shell(mut pool, mut t, runtime) { return false }
+    if plan.is_null() { return !flag(t.attempt, "attempt_credential_required") }
+    let id = string(plan, "id")
+    let rev = number(plan, "revision", 0)
+    if !plan_identifier(id) || rev == 0 || !identifier(t.id) || !identifier(runtime) ||
+        !field(plan, "value").is_null() || !field(plan, "data").is_null() { return false }
+    let write = rev
+    if runtime == "codex" && codex_plan_login(plan) && !isolated_plan(t.attempt, plan) {
+        if pool.kept.lookup(id) is .Some(kept) {
+            if kept.version == rev { write = kept.value }
+        }
+    }
+    t.written_revision = write
+    let root = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => return false }
+    if root.contains("\n") || root.contains("\r") { return false }
+    let parent = "subscription-fixture"
+    if !(std.sys.Fs.exists(parent) ?? true) {
+        std.sys.Fs.create_dir_mode(parent, 448) catch { std.sys.IoError { .. } => return false }
+    }
+    if home_owner(parent).is_empty() { return false }
+    for slot in pool.homes {
+        if slot.bot != t.bot || slot.plan != id || slot.runtime != runtime { continue }
+        if slot.path == old && runtime == "codex" && home_revision(slot) != 0 {
+            t.plan_home = slot.path.clone()
+            t.plan_root = "$root/${slot.path}"
+            t.written_revision = previous
+            return true
+        }
+        if isolated_plan(t.attempt, plan) && slot.path != old { continue }
+        let reuse = slot.path == old
+        for child in pool.children {
+            if child.plan_home == slot.path && !t.provider.thread_id.is_empty() &&
+                child.session.session_id == t.provider.thread_id { reuse = true }
+        }
+        if !reuse || home_revision(slot) != write { continue }
+        t.plan_home = slot.path.clone()
+        t.plan_root = "$root/${slot.path}"
+        return true
+    }
+    let path = "$parent/turn-${t.id}-$runtime-$id-$rev"
+    if path.len() - parent.len() > 256 || (try std.sys.Fs.lstat(path)) is .Ok(_) { return false }
+    std.sys.Fs.create_dir_mode(path, 448) catch { std.sys.IoError { .. } => return false }
+    let owner = home_owner(path)
+    if owner.is_empty() { return false }
+    std.sys.Fs.write_durable("$path/revision.json", "$write", .Stable) catch { std.sys.IoError { .. } => return false }
+    let slot = TurnHome { path: path.clone(), owner, bot: t.bot.clone(), runtime, plan: id.clone(), written: write }
+    if !record_turn_home(slot) { return false }
+    t.plan_home = path.clone()
+    t.plan_root = "$root/$path"
+    pool.homes.push(move slot)
+    true
+}
+
+priv struct Revision {
+    version: u64
+    value: u64
+    source: str
+}
+
+priv struct Rotation {
+    subscription: str = ""
+    version: u64 = 0
+    value: u64 = 0
+    attempt_only: bool = false
+    // A real login the command refreshed while it ran.
+    login: str = ""
+    poll: Flight = Flight {}
+}
+
+// Track a changed synthetic revision through transport failure. The server
+// can move its version without changing the provider's local observation.
+priv fn notice_rotation(mut pool: Pool, mut t: Turn) needs { std.sys.Fs } {
+    if t.real.active { real_rotation(mut t); return }
+    if (t.plan_home.is_empty() && t.shell_home.is_empty()) || !t.rotation.subscription.is_empty() || t.lease.lost { return }
+    let plan = turn_plan(t.attempt, "codex")
+    let id = string(plan, "id")
+    let revision = number(plan, "revision", 0)
+    if !codex_plan_login(plan) || revision == 0 || !plan_identifier(id) { return }
+    for slot in pool.homes {
+        let shell = slot.path == t.shell_home
+        if (!shell && slot.path != t.plan_home) || slot.runtime != "codex" || slot.plan != id || slot.bot != t.bot { continue }
+        let value = home_revision(slot)
+        let written = if shell { slot.written } else { t.written_revision }
+        if value == 0 || value == written { return }
+        let isolated = isolated_plan(t.attempt, plan)
+        if !isolated {
+            let kept = Revision { version: revision, value, source: t.id.clone() }
+            pool.kept.insert(id.clone(), move kept)
+        }
+        t.rotation = Rotation { subscription: id, version: revision, value, attempt_only: isolated }
+        return
+    }
+}
+
+priv fn send_rotation(mut pool: Pool, mut t: Turn, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
+    let id = t.rotation.subscription.clone()
+    if id.is_empty() { return true }
+    let aid = t.id.clone()
+    let version = t.rotation.version
+    let changed = t.rotation.value
+    let value = std.json.encode(empty_or(t.rotation.login, "fixture-$changed"))
+    let body = "{\"attempt\":\"$aid\",\"subscription\":\"$id\",\"revision\":$version,\"value\":$value}"
+    let reply = browser_http(mut t.rotation.poll, t.port, "runner-model-subscription-refresh",
+        body, "subscription:$aid:$id", now, mut scratch)
+    let .Some(r) = reply else { return false }
+    if success(r) && !t.rotation.attempt_only {
+        if pool.kept.lookup(id) is .Some(saved) {
+            // An older response cannot roll back another turn's update.
+            if saved.source == aid && saved.value == changed {
+                if flag(r.body, "stored") {
+                    let next = number(r.body, "revision", version)
+                    pool.kept.insert(id.clone(), Revision { version: next, value: changed, source: aid.clone() })
+                } else { let _ = pool.kept.remove(id) }
+            }
+        }
+    }
+    t.rotation = Rotation {}
+    true
+}
+
+priv fn isolated_plan(attempt: std.json.Value, plan: std.json.Value) -> bool {
+    string(plan, "source") == "attempt" || flag(attempt, "attempt_credential_required") ||
+        (string(plan, "runtime") == "codex" && field(field(attempt, "attempt_credential"), "shell").is_object())
+}
+
+// A legacy paired plan can supply a shell without an attempt credential.
+// If a shell credential was required, never substitute a different plan.
+priv fn prepare_shell(mut pool: Pool, mut t: Turn, runtime: str) -> bool needs { std.sys.Fs } {
+    let shell = field(field(t.attempt, "attempt_credential"), "shell")
+    if runtime == "codex" { return true }
+    if !codex_for_shell(t.attempt) { return shell.is_null() && t.shell_home.is_empty() }
+    let expected = turn_plan(t.attempt, "codex")
+    if !shell.is_null() && !payer_matches(shell, expected, "codex") { return false }
+    let rev = number(expected, "revision", 0)
+    let id = string(expected, "id")
+    if rev == 0 || !identifier(t.id) || !plan_identifier(id) { return false }
+    if !t.shell_home.is_empty() {
+        for slot in pool.homes {
+            if t.shell_home == slot.path && slot.plan == id && slot.runtime == "codex" && slot.bot == t.bot {
+                return home_revision(slot) > 0
+            }
+        }
+        return false
+    }
+    let write = rev
+    if !isolated_plan(t.attempt, expected) {
+        if pool.kept.lookup(id) is .Some(kept) {
+            if kept.version == rev { write = kept.value }
+        }
+    }
+    let parent = "subscription-fixture"
+    if !(std.sys.Fs.exists(parent) ?? true) {
+        std.sys.Fs.create_dir_mode(parent, 448) catch { std.sys.IoError { .. } => return false }
+    }
+    if home_owner(parent).is_empty() { return false }
+    let root = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => return false }
+    if root.contains("\n") || root.contains("\r") { return false }
+    let path = "$parent/shell-${t.id}-$id-$rev"
+    if path.len() - parent.len() > 256 || (try std.sys.Fs.lstat(path)) is .Ok(_) { return shell.is_null() }
+    std.sys.Fs.create_dir_mode(path, 448) catch { std.sys.IoError { .. } => return false }
+    let owner = home_owner(path)
+    if owner.is_empty() { return false }
+    std.sys.Fs.write_durable("$path/revision.json", "$write", .Stable) catch { std.sys.IoError { .. } => return false }
+    let slot = TurnHome { path: path.clone(), owner, bot: t.bot.clone(), runtime: "codex", plan: id.clone(), written: write }
+    if !record_turn_home(slot) { return false }
+    t.shell_home = path.clone()
+    t.shell_root = "$root/$path"
+    pool.homes.push(move slot)
+    true
+}
+
+// The hub keeps the only copy other computers can use, so a login its command
+// refreshed is returned while this attempt can still be settled.
+priv fn real_rotation(mut t: Turn) needs { std.sys.Fs } {
+    if t.real.plan_file.is_empty() || !t.rotation.subscription.is_empty() || t.lease.lost { return }
+    let now = std.sys.Fs.read_text(t.real.plan_file) catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
+    if now == t.real.plan_written || !complete_login(now) { return }
+    t.real.plan_written = now.clone()
+    t.rotation = Rotation { subscription: t.real.plan.clone(), version: t.real.plan_revision, value: 0, attempt_only: true, login: now }
+}
+
+// A half-written or signed-out file must not replace a working login.
+priv fn complete_login(text: str) -> bool {
+    let tokens = field(json(text), "tokens")
+    !string(tokens, "refresh_token").is_empty() && !string(tokens, "access_token").is_empty()
+}
+
+test "only a complete refreshed login returns to the hub" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "auth.json")
+        let t = real_sample("codex")
+        t.real.plan = "one"
+        t.real.plan_revision = 4
+        t.real.plan_file = path.clone()
+        t.real.plan_written = r#"{"tokens":{"access_token":"a","refresh_token":"b"}}"#
+        std.sys.Fs.write_durable(path, t.real.plan_written, .Stable)?
+        real_rotation(mut t)
+        assert t.rotation.subscription.is_empty()
+        std.sys.Fs.write_durable(path, r#"{"tokens":{}}"#, .Stable)?
+        real_rotation(mut t)
+        assert t.rotation.subscription.is_empty()
+        std.sys.Fs.write_durable(path, r#"{"tokens":{"access_token":"c","refresh_token":"d"}}"#, .Stable)?
+        real_rotation(mut t)
+        assert t.rotation.subscription == "one" && t.rotation.version == 4 && t.rotation.login.contains("\"d\"")
+    }
+}

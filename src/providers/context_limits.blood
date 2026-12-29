@@ -1,0 +1,117 @@
+namespace runner
+
+priv fn pi_reserve(window: u64, setting: u64) -> u64 {
+    let point = if setting == 0 { 250000u64 } else { setting }
+    let target = if point < 100000 { 100000u64 } else { point }
+    if window <= target || window - target < 16384 { return 16384 }
+    window - target
+}
+
+priv fn pi_limit(config: std.json.Value, model: str, key: str, default_size: u64) -> u64 {
+    let entry = field(field(config, "gateway_limits"), model)
+    let size = number(entry, key, 0)
+    if size > 0 && size <= 9223372036854775807u64 { size } else { default_size }
+}
+
+// A fixture can inspect this definition but cannot select a public URL.
+priv fn pi_models(config: std.json.Value, asked: str, port: u64) -> str {
+    pi_gateway(config, asked, "http://127.0.0.1:$port/v1/gateway")
+}
+
+priv fn real_gateway(real: RealTurn) -> str {
+    let url = (real.vars.lookup("TICOAI_GATEWAY_URL") ?? "").trim().clone()
+    while url.ends_with("/") { url = url[0..url.len()-1].clone() }
+    empty_or(url, "https://updates.tico.team/v1/gateway")
+}
+
+priv fn pi_gateway(config: std.json.Value, asked: str, address: str) -> str {
+    let catalog: Vec<str> = []
+    let labels: Vec<str> = []
+    let tiers: Vec<str> = ["X-Low", "Low", "Medium", "High", "X-High"]
+    let names: Vec<str> = ["xlow", "low", "medium", "high", "xhigh"]
+    for i in 0..tiers.len() {
+        let tier = tiers[i]
+        let slug = names[i]
+        for fast in [false, true] {
+            let suffix = if fast { "-fast" } else { "" }
+            let label = if fast { " Fast" } else { "" }
+            catalog.push("tico-$slug$suffix-1.0")
+            labels.push("Tico $tier$label 1.0")
+        }
+    }
+    if !catalog.contains(asked) { catalog.push(asked.clone()); labels.push(asked.clone()) }
+    let models: Vec<std.json.Value> = []
+    for i in 0..catalog.len() {
+        let name = catalog[i]
+        let input: Vec<str> = ["text"]
+        for kind in rows(field(field(config, "gateway_inputs"), name)) {
+            if kind.as_str() == .Some("image") { input.push("image"); break }
+        }
+        let model = std.json.object()
+        model.push("id", .Str(name.clone()))
+        model.push("name", .Str(labels[i].clone()))
+        model.push("input", json(std.json.encode(input)))
+        model.push("reasoning", .Bool(true))
+        model.push("thinkingLevelMap", json(r#"{"max":"xhigh"}"#))
+        model.push("contextWindow", std.json.Value.from_u64(pi_limit(config, name, "contextWindow", 200000)))
+        model.push("maxTokens", std.json.Value.from_u64(pi_limit(config, name, "maxTokens", 32000)))
+        models.push(model.finish())
+    }
+    let key = std.text.from_scalar(36)
+    let base = std.json.encode(address)
+    "{\"providers\":{\"tico\":{\"baseUrl\":$base,\"api\":\"openai-completions\",\"apiKey\":\"${key}TICOAI_GATEWAY_KEY\",\"models\":${std.json.encode(models)}}}}"
+}
+
+priv fn configure_window(mut t: Turn) -> bool needs { std.sys.Fs } {
+    let cfg = field(t.attempt, "config")
+    let selected = if t.tried.is_empty() { cfg.clone() } else { runner.catalog.fallback(cfg, t.tried) }
+    t.provider.compact_at = runner.catalog.requested_window(field(selected, "compact_at"))
+    if t.provider.harness != "pi" { return true }
+    let files: Vec<SkillFile> = []
+    let settings = "{}"
+    let definitions = ""
+    let model = t.provider.model.clone()
+    if model.starts_with("tico-") {
+        if !identifier(model) { return false }
+        let length = pi_limit(cfg, model, "contextWindow", 200000)
+        let reserve = pi_reserve(length, t.provider.compact_at)
+        settings = "{\"retry\":{\"enabled\":false},\"shellCommandPrefix\":\"unset TICOAI_GATEWAY_KEY\",\"compaction\":{\"reserveTokens\":$reserve}}"
+        definitions = if t.real.active { pi_gateway(cfg, model, real_gateway(t.real)) } else { pi_models(cfg, model, t.port) }
+        files.push(SkillFile { path: "models.json", content: definitions.clone() })
+    }
+    files.push(SkillFile { path: "settings.json", content: settings.clone() })
+    let fingerprint: Vec<str> = [t.bot.clone(), settings, definitions]
+    let servers = empty_or(t.provider.mcp, "{}")
+    files.push(SkillFile { path: "mcp.json", content: mcp_document(servers) })
+    fingerprint.push(servers)
+    let hash = digest_bytes(std.json.encode(fingerprint))
+    let directory = "pi-agents/$hash"
+    if !t.page.path.is_empty() {
+        let base = "${t.page.path}/pi-agents"
+        if !skill_dir(base) || !materialize("${t.page.path}/$directory", files) { return false }
+        t.provider.pi_settings = if t.real.active { "${t.real.root}/${t.page.path}/$directory" } else { directory }
+        return true
+    }
+    if !skill_dir("pi-agents") || !materialize(directory, files) { return false }
+    if t.real.active {
+        t.provider.pi_settings = "${t.real.root}/$directory"
+        return true
+    }
+    let checkout = turn_checkout(t.attempt)
+    let prefix = if checkout.starts_with("tasks/") { "../../../" }
+        else if checkout.starts_with("repos/") { "../../" } else { "" }
+    t.provider.pi_settings = "$prefix$directory"
+    true
+}
+
+test "Pi context headroom respects the provider reserve and the minimum compaction threshold" {
+    assert pi_reserve(200000, 150000) == 50000
+    assert pi_reserve(200000, 250000) == 16384
+    assert pi_reserve(200000, 10) == 100000
+    assert pi_reserve(200000, 0) == 16384
+    assert pi_reserve(1000000, 600000) == 400000
+    assert pi_reserve(100000, 50000) == 16384
+    let s = runner.providers.Session { harness: "pi", model: "tico-medium-1.0", now_ms: 5 }
+    let _ = runner.providers.start(mut s, "check")
+    assert s.deadline == 120005
+}

@@ -1,0 +1,347 @@
+namespace runner
+
+// Downloads, uploads and pictures for the synthetic browser. Every byte comes
+// from the page fixture or the command and stays in memory. No name here ever
+// becomes a filesystem path. A page's files live until its session closes.
+//
+// An element may carry `download`: {name, base64, ms?, size?} starts a file
+// that finishes after `ms`. {uploaded: true} returns the newest upload. A
+// `size` above the content's own length only exercises the size refusal.
+// A page may carry `pictures`, one per quality step. Each is base64 text, or
+// a number standing for a picture too long to send.
+priv const BROWSER_PICTURE_LIMIT: u64 = 5000000
+priv const BROWSER_DOWNLOAD_LIMIT: u64 = 50000000
+priv const BROWSER_UPLOAD_LIMIT: u64 = 25000000
+priv const BROWSER_DOWNLOAD_WAIT: u64 = 20000
+
+priv struct BrowserFile {
+    name: str = ""
+    data: Vec<u8> = []
+    size: u64 = 0
+    done_at: u64 = 0
+}
+
+// A file input's selection lasts until navigation.
+priv struct BrowserChoice {
+    target: u64
+    name: str
+}
+
+priv struct BrowserNewest {
+    found: bool = false
+    at: u64 = 0
+    busy: bool = false
+}
+
+priv struct BrowserFileAnswer {
+    wait: bool = false
+    code: str = ""
+    text: str = ""
+    image: str = ""
+    file: Option<BrowserFile> = .None
+}
+
+priv fn browser_refusal(code: str, message: str) -> BrowserFileAnswer {
+    BrowserFileAnswer { code: code.clone(), text: message.clone() }
+}
+
+// Only canonical padded base64. Surrounding white space is allowed.
+priv fn browser_decode(raw: str) -> Option<Vec<u8>> {
+    let packed = "${raw.trim()}"
+    let data = std.enc.base64_decode_vec(packed, .Standard) catch { _ => return .None }
+    if std.enc.base64_str(data, .Standard) != packed { return .None }
+    .Some(data)
+}
+
+priv fn browser_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 160 || c == 5760 || (c >= 8192 && c <= 8202) ||
+        c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}
+
+// The last path component without control characters, outer white space or
+// leading dots, at most 120 characters.
+priv fn browser_safe_name(raw: str) -> str {
+    let kept: Vec<u32> = []
+    for c in raw.chars() {
+        if c == 47 || c == 92 { kept.clear(); continue }
+        if c < 32 || (c >= 127 && c < 160) { continue }
+        kept.push(c + 0u32)
+    }
+    let first: u64 = 0
+    let last = kept.len()
+    while first < last && browser_space(kept[first]) { first += 1 }
+    while last > first && browser_space(kept[last - 1]) { last -= 1 }
+    while first < last && kept[first] == 46 { first += 1 }
+    let out = ""
+    for i in first..std.num.min<u64>(last, first + 120) { out.push(std.text.from_scalar(kept[i])) }
+    if out.is_empty() { return "upload" }
+    out
+}
+
+// A name a download folder could hold.
+priv fn browser_disk_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || name == "." || name == ".." { return false }
+    let bytes: [u8] = name
+    for c in bytes { if c == 0 || c == '/' { return false } }
+    true
+}
+
+priv fn browser_element(source: std.json.Value, target: u64) -> std.json.Value {
+    let n: u64 = 0
+    for node in rows(field(source, "nodes")) {
+        if !browser_numbered(node) { continue }
+        n += 1
+        if n == target { return node.clone() }
+    }
+    .Null
+}
+
+// A file input shows the names it holds, never a path.
+priv fn browser_attached(source: std.json.Value, chosen: Vec<BrowserChoice>) -> std.json.Value {
+    if chosen.is_empty() { return source.clone() }
+    let nodes: Vec<std.json.Value> = []
+    let n: u64 = 0
+    for node in rows(field(source, "nodes")) {
+        let name = ""
+        if browser_numbered(node) {
+            n += 1
+            for choice in chosen { if choice.target == n { name = choice.name.clone() } }
+        }
+        if name.is_empty() { nodes.push(node.clone()) }
+        else { nodes.push(command_row(node, "value", json(std.json.encode(name)))) }
+    }
+    command_row(source, "nodes", json(std.json.encode(nodes)))
+}
+
+// A click on an element with a usable `download` starts that file.
+priv fn browser_start_download(mut page: BrowserPage, spec: std.json.Value, now: u64) {
+    if !spec.is_object() { return }
+    let file = BrowserFile {}
+    if flag(spec, "uploaded") {
+        if page.upload.name.is_empty() { return }
+        file = page.upload.clone()
+        file.done_at = now
+    } else {
+        let name = string(spec, "name")
+        if !browser_disk_name(name) { return }
+        let .Some(data) = browser_decode(string(spec, "base64")) else { return }
+        let size = std.num.max<u64>(data.len(), number(spec, "size", 0))
+        let delay = std.num.min<u64>(number(spec, "ms", 0), 86400000)
+        file = BrowserFile { name, data, size, done_at: now + delay }
+    }
+    if page.downloads.len() >= 64 { let _ = page.downloads.try_remove(0) }
+    page.downloads.push(file)
+}
+
+// The newest finished file, and whether one is still running. A running file
+// has a partial name, so a name with that ending always counts as running.
+priv fn browser_newest(files: Vec<BrowserFile>, now: u64) -> BrowserNewest {
+    let best = BrowserNewest {}
+    let latest: u64 = 0
+    for i in 0..files.len() {
+        if now < files[i].done_at || files[i].name.ends_with(".crdownload") {
+            best.busy = true
+            continue
+        }
+        if files[i].name.starts_with(".") { continue }
+        if !best.found || files[i].done_at >= latest {
+            best.found = true
+            best.at = i
+            latest = files[i].done_at
+        }
+    }
+    best
+}
+
+// Wait for a running file. After twenty seconds an older finished file is
+// still an answer. With none the caller has to ask again.
+priv fn browser_download(files: Vec<BrowserFile>, waited: u64, now: u64) -> BrowserFileAnswer {
+    let newest = browser_newest(files, now)
+    if newest.busy && waited <= BROWSER_DOWNLOAD_WAIT { return BrowserFileAnswer { wait: true } }
+    if !newest.found {
+        if newest.busy { return browser_refusal("browser_timeout", "The download has not finished yet: ask again.") }
+        return browser_refusal("no_download", "Nothing has downloaded in this session.")
+    }
+    let file = files[newest.at].clone()
+    if file.size > BROWSER_DOWNLOAD_LIMIT { return browser_refusal("too_large", "That file is over 50 MB.") }
+    BrowserFileAnswer { text: file.name.clone(), file: .Some(file) }
+}
+
+priv fn browser_upload(mut page: BrowserPage, task: BrowserWork, view: BrowserOutline) -> BrowserFileAnswer {
+    if !task.decoded { return browser_refusal("bad_request", "The file is not base64.") }
+    if task.file.size > BROWSER_UPLOAD_LIMIT { return browser_refusal("too_large", "That file is over 25 MB.") }
+    let target = task.target
+    if target == 0 || target > page.refs || target > view.elements.len() {
+        return browser_refusal("stale_ref", "Read the page again.")
+    }
+    if view.elements[target - 1].role != "file" || view.elements[target - 1].disabled {
+        return browser_refusal("no_field", "That element does not take a file.")
+    }
+    // 120 characters can still be too many bytes for a folder entry.
+    if !browser_disk_name(task.file.name) { return browser_refusal("upload_failed", "The file could not be kept.") }
+    let i: u64 = 0
+    while i < page.chosen.len() {
+        if page.chosen[i].target == target { let _ = page.chosen.try_remove(i) } else { i += 1 }
+    }
+    page.chosen.push(BrowserChoice { target, name: task.file.name.clone() })
+    page.upload = task.file.clone()
+    BrowserFileAnswer {}
+}
+
+// The first of four quality steps whose encoded picture the hub accepts.
+priv fn browser_screenshot(source: std.json.Value) -> BrowserFileAnswer {
+    let pictures = rows(field(source, "pictures"))
+    if pictures.is_empty() { return browser_refusal("page_error", "This synthetic page has no picture.") }
+    for i in 0..std.num.min<u64>(4, pictures.len()) {
+        let data = pictures[i].as_str() ?? ""
+        if !data.is_empty() && data.len() <= BROWSER_PICTURE_LIMIT {
+            return BrowserFileAnswer { image: data.clone() }
+        }
+    }
+    browser_refusal("too_large", "The page's picture stays over 5 MB of base64 at any quality.")
+}
+
+// Run a file verb on an open page. An empty result means a download is still
+// running and the command keeps its place at the head of the profile's queue.
+priv fn browser_file_run(mut h: BrowserHost, i: u64, task: BrowserWork, now: u64) -> str {
+    // Tab only keeps the simulated page alive.
+    let _ = runner.services.browser_action(mut h.world, now, task.profile, "press", "", "", "Tab", false, false)
+    h.pages[i].used = now
+    let page = h.pages[i].page.clone()
+    let source = browser_source(h, page)
+    let answer = BrowserFileAnswer {}
+    if task.verb == "download" {
+        let waited: u64 = if task.began == 0 { 0 } else { now - task.began }
+        answer = browser_download(h.pages[i].downloads, waited, now)
+    } else if task.verb == "upload" {
+        let view = browser_view(h, i)
+        answer = browser_upload(mut h.pages[i], task, view)
+    } else { answer = browser_screenshot(source) }
+    if answer.wait { return "" }
+    if !answer.code.is_empty() { return browser_error(answer.code, answer.text) }
+    h.outbox = answer.file.clone()
+    let extra = ""
+    if !answer.text.is_empty() { extra = ",\"text\":${std.json.encode(answer.text)}" }
+    if !answer.image.is_empty() { extra = ",\"image\":${std.json.encode(answer.image)}" }
+    let title = std.json.encode(string(source, "title"))
+    "{\"ok\":true,\"signed_in\":null,\"title\":$title,\"url\":\"https://${page}.invalid\"$extra}"
+}
+
+// A running command that outlives its budget takes the session with it.
+priv fn browser_abort(mut h: BrowserHost, profile: str, now: u64) {
+    let i: u64 = 0
+    while i < h.pages.len() && h.pages[i].profile != profile { i += 1 }
+    if i < h.pages.len() { browser_close(mut h, i, now) }
+}
+
+// The bytes go before the report, under one key for every attempt. Two
+// transient failures are retried. Any other failure replaces the report, so
+// the hub never hears of a file it does not have. True once settled.
+priv fn browser_send_file(mut task: BrowserWork, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
+    if task.transfer.handle is .None {
+        let id = task.id.clone()
+        let name = query_quote(task.file.name)
+        let handle = Local.submit(port, "runner-browser-commands/$id/file?name=$name", task.file.data, "browser-file-$id")
+        task.transfer.started = now
+        task.transfer.handle = handle
+    }
+    let reply = Reply {}
+    if task.transfer.handle is .Some(handle) {
+        let packed = Local.progress(handle, mut scratch.slice_mut(0, 2000000))
+        if packed == std.u64.MAX { return false }
+        reply = decode_reply(packed, scratch)
+    }
+    abandon(mut task.transfer)
+    let sent = success(reply)
+    if !sent && reply.status != 408 && retryable(reply) && task.tries < 2 {
+        task.tries += 1
+        task.retry_at = now + 1000 * task.tries
+        return false
+    }
+    if !sent { task.report = browser_error("upload_failed", "The file did not reach Tico.") }
+    task.file = BrowserFile {}
+    task.sending = false
+    task.tries = 0
+    true
+}
+
+test "file names lose folders, control characters and leading dots" {
+    assert browser_safe_name("../../etc/passwd") == "passwd"
+    assert browser_safe_name(".bashrc") == "bashrc"
+    assert browser_safe_name("C:\\a\\Invoice 3.pdf") == "Invoice 3.pdf"
+    assert browser_safe_name("a\n\tb.txt ") == "ab.txt"
+    assert browser_safe_name(" ..x.csv") == "x.csv"
+    for empty in ["", "/", "a/", "...", " \t "] { assert browser_safe_name(empty) == "upload" }
+    assert browser_safe_name(std.text.repeat("é", 121)) == std.text.repeat("é", 120)
+    assert query_quote("a b/é.csv") == "a+b%2F%C3%A9.csv"
+    for bad in ["", ".", "..", "a/b"] { assert !browser_disk_name(bad) }
+    assert browser_disk_name(std.text.repeat("a", 255)) && !browser_disk_name(std.text.repeat("a", 256))
+}
+
+test "newest finished file is chosen beside a partial one" {
+    let files: Vec<BrowserFile> = []
+    assert !browser_newest(files, 5).found && !browser_newest(files, 5).busy
+    files.push(BrowserFile { name: "slow.csv", done_at: 9 })
+    files.push(BrowserFile { name: "old.csv", done_at: 1 })
+    files.push(BrowserFile { name: "new.csv", done_at: 3 })
+    files.push(BrowserFile { name: ".hidden", done_at: 4 })
+    let during = browser_newest(files, 5)
+    assert during.busy && during.found && files[during.at].name == "new.csv"
+    let after = browser_newest(files, 9)
+    assert !after.busy && files[after.at].name == "slow.csv"
+    files.push(BrowserFile { name: "stuck.crdownload", done_at: 2 })
+    assert browser_newest(files, 9).busy
+}
+
+test "download waits twenty seconds and a later request succeeds" {
+    let files: Vec<BrowserFile> = [BrowserFile { name: "slow.csv", done_at: 30000 }]
+    assert browser_download(files, 0, 1).wait && browser_download(files, 20000, 20001).wait
+    assert browser_download(files, 20001, 20002).code == "browser_timeout"
+    assert browser_download(files, 0, 30000).text == "slow.csv"
+    files.push(BrowserFile { name: "old.csv", done_at: 1 })
+    assert browser_download(files, 20000, 20001).wait
+    assert browser_download(files, 20001, 20002).text == "old.csv"
+    assert browser_download([], 0, 1).code == "no_download"
+}
+
+test "file limits include their boundary" {
+    let files: Vec<BrowserFile> = [BrowserFile { name: "a", size: 50000000 }]
+    assert browser_download(files, 0, 1).text == "a"
+    files[0].size = 50000001
+    assert browser_download(files, 0, 1).code == "too_large"
+    let page = BrowserPage { profile: "p", used: 1, refs: 1 }
+    let view = BrowserOutline { elements: [OutlineElement { role: "file" }] }
+    let task = BrowserWork { id: "x", profile: "p", verb: "upload", deadline: 9, target: 1, decoded: true,
+        file: BrowserFile { name: "a", size: 25000001 } }
+    assert browser_upload(mut page, task, view).code == "too_large" && page.chosen.is_empty()
+    task.file.size = 25000000
+    assert browser_upload(mut page, task, view).code.is_empty() && page.chosen.len() == 1
+    let big = std.text.repeat("A", 5000001)
+    let fit = std.text.repeat("A", 5000000)
+    assert browser_screenshot(json("{\"pictures\":[\"$big\",\"$fit\"]}")).image.len() == 5000000
+    assert browser_screenshot(json("{\"pictures\":[6000000,\"$big\"]}")).code == "too_large"
+    assert browser_screenshot(json("{}")).code == "page_error"
+    // Only four quality steps are tried.
+    assert browser_screenshot(json(r#"{"pictures":[9,9,9,9,"AAAA"]}"#)).code == "too_large"
+}
+
+test "file content has to be canonical base64" {
+    let data = browser_decode(" AP8K ") ?? []
+    assert data.len() == 3 && data[0] == 0 && data[1] == 255 && data[2] == 10
+    assert browser_decode("") is .Some(_)
+    for bad in ["A", "AP8", "AB==", "AP-K", "AP 8K"] { assert browser_decode(bad) is .None }
+}
+
+test "a running download that expires closes its session" {
+    let h = browser_host(json(r#"{"synthetic":{"browser":{"chrome":true,"pages":{"form":{"title":"Files","nodes":[{"role":"link","label":"Get","download":{"name":"a.csv","base64":"AP8K","ms":5000}}]}}}}}"#))
+    assert flag(browser_try(mut h, "open", r#"{"url":"https://form.invalid"}"#), "ok")
+    assert flag(browser_try(mut h, "read", "{}"), "ok")
+    assert flag(browser_try(mut h, "click", r#"{"ref":"e1"}"#), "ok")
+    let task = BrowserWork { id: "x", profile: "p", verb: "download", deadline: 1000 }
+    assert browser_run(mut h, task, 3).is_empty() && h.outbox is .None
+    // One that expired in line never touched the page.
+    assert string(json(browser_run(mut h, task, 1000)), "error") == "browser_timeout" && h.pages.len() == 1
+    task.began = 3
+    assert string(json(browser_run(mut h, task, 1000)), "error") == "browser_timeout"
+    assert h.pages.is_empty() && runner.services.count(h.world) == 0
+}

@@ -1,0 +1,140 @@
+// Contract adapted from Tico runner-rs/src/mail_retire.rs at c4cf6bd113,
+// Apache-2.0. Mail and calendar run on the server now, so a computer keeps no
+// Google key, grant or mail copy. The fixture pass stays in maintenance/mail.
+namespace runner
+
+priv fn retired_keys() -> Vec<str> {
+    ["google-sa.json", "google-sa.json.new", "google-oauth.json", "google-oauth.json.new",
+     ".mail-key-carried", ".google-oauth-carried"]
+}
+
+// GOOGLE_SA_KEY and GOOGLE_OAUTH_GRANTS name the operator's own files.
+priv fn operator_files() -> Vec<str> needs { Local } {
+    let kept: Vec<str> = []
+    for name in ["GOOGLE_SA_KEY", "GOOGLE_OAUTH_GRANTS"] {
+        let path = host_env(name)
+        if path.is_empty() { continue }
+        if path.starts_with("~/") {
+            let rest = path[2..path.len()].clone()
+            path = std.path.join(host_env("HOME"), rest)
+        }
+        kept.push(absolute(path))
+    }
+    kept
+}
+
+// The same entry under another spelling. lstat resolves links in the parent
+// folders and never the entry itself, so a link and its target stay distinct.
+priv fn same_entry(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a == b { return true }
+    let first = std.sys.Fs.lstat(a) catch { std.sys.IoError { .. } => return false }
+    let second = std.sys.Fs.lstat(b) catch { std.sys.IoError { .. } => return false }
+    first.dev == second.dev && first.inode == second.inode
+}
+
+priv fn retire_file(path: str, kept: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    if stat.kind is .Dir { return false }
+    for named in kept { if same_entry(named, path) { return false } }
+    if (try std.sys.Fs.remove(path)) is .Ok(_) {
+        std.sys.Stdio.eprintln("Tico runner: removed $path; mail and calendar run on the server")
+        return true
+    }
+    std.sys.Stdio.eprintln("Tico runner: could not remove $path the retired mail job left")
+    false
+}
+
+// A link found inside the folder is removed itself. Nothing behind it is read.
+priv fn remove_folder(path: str, depth: u64) -> bool needs { std.sys.Fs } {
+    if depth > 64 { return false }
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return false }
+    for entry in entries {
+        let child = std.path.join(path, entry.name)
+        let stat = std.sys.Fs.lstat(child) catch { std.sys.IoError { .. } => return false }
+        if stat.kind is .Dir {
+            if !remove_folder(child, depth + 1) { return false }
+        } else if (try std.sys.Fs.remove(child)) is .Err(_) { return false }
+    }
+    (try std.sys.Fs.remove(path)) is .Ok(_)
+}
+
+priv fn retire_mail_folder(folder: str, kept: Vec<str>) -> u64 needs { Local, std.sys.Fs, std.sys.Stdio } {
+    let stat = std.sys.Fs.lstat(folder) catch { std.sys.IoError { .. } => return 0 }
+    if !(stat.kind is .Dir) { return if retire_file(folder, kept) { 1 } else { 0 } }
+    let removed: u64 = 0
+    for name in ["mail.db", "mail.db-wal", "mail.db-shm", "mail.db-journal", "audit.jsonl"] {
+        if retire_file(std.path.join(folder, name), kept) { removed += 1 }
+    }
+    for named in kept {
+        if named.starts_with("$folder/") || Local.within(folder, named) == 1 { return removed }
+    }
+    if remove_folder(folder, 0) {
+        std.sys.Stdio.eprintln("Tico runner: removed $folder; mail and calendar run on the server")
+        return removed + 1
+    }
+    std.sys.Stdio.eprintln("Tico runner: could not remove $folder the retired mail job left")
+    removed
+}
+
+// Safe to repeat: a later start finds nothing and says nothing. A failure is
+// one line and never stops the runner.
+priv fn mail_retire_once(projects: str, folder: str, state: str, kept: Vec<str>) -> u64
+    needs { Local, std.sys.Fs, std.sys.Stdio } {
+    let removed: u64 = 0
+    let homes: Vec<str> = [state.clone()]
+    if projects.starts_with("/") {
+        removed += retire_mail_folder(std.path.join(projects, "runtime/mail"), kept)
+        homes.push(std.path.join(projects, "secrets"))
+    }
+    if (try std.sys.Fs.list(folder)) is .Ok(entries) {
+        for entry in entries {
+            let path = std.path.join(folder, entry.name)
+            if entry.kind is .Dir && entry.name.starts_with("state-") && path != state { homes.push(path) }
+        }
+    }
+    for home in homes {
+        for name in retired_keys() {
+            if retire_file(std.path.join(home, name), kept) { removed += 1 }
+        }
+    }
+    removed
+}
+
+test "retired mail leaves once while linked targets and operator files stay" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, Local } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let state = std.path.join(root, "state-now")
+        let old = std.path.join(root, "state-old")
+        let mail = std.path.join(root, "projects/runtime/mail")
+        let secrets = std.path.join(root, "projects/secrets")
+        for path in [state.clone(), old.clone(), "$mail/venv/bin", secrets.clone()] { std.sys.Fs.make_dir_all(path)? }
+        for path in ["$state/google-sa.json", "$old/.mail-key-carried", "$old/runner.sqlite", "$mail/mail.db",
+                     "$mail/venv/bin/tool", "$secrets/google-oauth.json", "$secrets/google-sa.json", "$secrets/other.json"] {
+            std.sys.Fs.write_durable(path, "x", .Stable)?
+        }
+        let projects = std.path.join(root, "projects")
+        let kept: Vec<str> = ["$secrets/google-sa.json"]
+        assert mail_retire_once(projects, root, state, kept) == 5
+        assert mail_retire_once(projects, root, state, kept) == 0
+        assert (try std.sys.Fs.lstat(mail)) is .Err(_)
+        for path in ["$old/runner.sqlite", "$secrets/google-sa.json", "$secrets/other.json"] {
+            assert std.sys.Fs.read_text(path)? == "x"
+        }
+    }
+}
+
+test "a mail folder that holds an operator file stays" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, Local } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.path.join(dir.path(), "mail")
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_durable("$folder/mail.db", "x", .Stable)?
+        std.sys.Fs.write_durable("$folder/key.json", "mine", .Stable)?
+        let kept: Vec<str> = ["$folder/key.json"]
+        assert retire_mail_folder(folder, kept) == 1
+        assert std.sys.Fs.read_text("$folder/key.json")? == "mine"
+    }
+}

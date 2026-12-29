@@ -1,0 +1,85 @@
+namespace runner.worktrees
+
+// A local reopen can encounter a plain directory created after retirement.
+// Verify the parked checkout and all its proofs before reserving the name.
+// A fresh import, a replaced registration or another checkout has no such authority.
+priv fn local_leftover(name: str, task: str, branch: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    let path = turn_path(name, task)
+    let key = name.replace("/", "__")
+    if path.is_empty() || !name.starts_with("fixture/") || branch != "task/$task/$key" { return "" }
+    check_location(path)?
+    if !entry_exists(path)? { return "" }
+    let owner = lane_owner(path)?
+    for leaf in [".git", "HEAD", "objects", "refs"] {
+        if entry_exists("$path/$leaf")? { return "" }
+    }
+    for parent in ["tasks/.checkout-state", "tasks/.checkout-state/$task", "retired", "retired/$task", "repos"] {
+        if std.sys.Fs.lstat(parent)?.kind != .Dir { return "" }
+    }
+    let base = "repos/$key"
+    let parked = "retired/$task/$key"
+    let proof = read("tasks/.checkout-state/$task/$key.json")?
+    let link = std.json.decode<Link>(proof) catch { std.json.Bad { .. } => fail Refusal { detail: "invalid checkout proof" } }
+    if link.link_id != "$task/$key" || link.task_id != task || link.repo != name ||
+        link.path != path || link.branch != branch || link.expected_base != base ||
+        link.state != "retired" || link.checkout_state != "ready" || link.setup_pending ||
+        link.granted || link.evicted || link.reclaim_intent || link.parking_owner.is_empty() ||
+        !link.pending_for.is_empty() || !link.publish_target.is_empty() ||
+        !link.draft_pending.is_empty() || !link.draft_release.is_empty() { return "" }
+    let head = link.head.clone()
+    if !object_id(head) || link.backup != "refs/tico/recovery/$task/$head" { return "" }
+    managed(base, name)?
+    if git(base, ["rev-parse", "--verify", link.backup.clone()])? != head { return "" }
+    parking_matches(parked, link)?
+    let admin = linked_metadata(base, parked)?
+    if entry_exists("$admin/locked")? || entry_exists("$admin/index.lock")? { return "" }
+    verify_drafts(base, link)?
+    verify(base, parked, mut link)?
+    if link.head != head || lane_owner(path)? != owner { return "" }
+    owner
+}
+
+pub fn leftover_owner(name: str, task: str, branch: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    // An empty answer means the claim was not proven. Callers leave the folder alone.
+    local_leftover(name, task, branch) ?? ""
+}
+
+priv fn kept_leaf(key: str, slot: u64) -> str {
+    let prefix = if key.len() > 58 { key[0..58].clone() } else { key.clone() }
+    "$prefix-$slot"
+}
+
+// Report only a generated name for a folder still at its original identity.
+priv fn kept_note(link: Link) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    if link.kept_owner.is_empty() || link.kept_slot >= 256 { return "" }
+    let key = link.repo.replace("/", "__")
+    let parent = "tasks/${link.task_id}/.left-behind"
+    let leaf = kept_leaf(key, link.kept_slot)
+    if std.sys.Fs.lstat(parent)?.kind != .Dir || lane_owner("$parent/$leaf")? != link.kept_owner { return "" }
+    "Kept earlier files in .left-behind/$leaf"
+}
+
+priv fn remember_folder(name: str, task: str, owner: str, slot: u64) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    let key = name.replace("/", "__")
+    for parent in ["tasks", "tasks/$task", "tasks/.checkout-state", "tasks/.checkout-state/$task"] {
+        if std.sys.Fs.lstat(parent)?.kind != .Dir { return "" }
+    }
+    let marker = "tasks/.checkout-state/$task/$key.json"
+    let proof = read(marker)?
+    let link = std.json.decode<Link>(proof) catch { std.json.Bad { .. } => fail Refusal { detail: "invalid checkout proof" } }
+    if link.repo != name || link.task_id != task || link.path != turn_path(name, task) || link.state != "retired" ||
+        link.link_id != "$task/$key" || !link.pending_for.is_empty() || link.granted { return "" }
+    link.kept_owner = owner.clone()
+    link.kept_slot = slot
+    let note = kept_note(link)?
+    if !note.is_empty() { save(marker, link)? }
+    note
+}
+
+pub fn record_kept_folder(name: str, task: str, owner: str, slot: u64) -> str needs { std.sys.Fs } {
+    if turn_path(name, task).is_empty() { return "" }
+    // An empty answer means the claim was not proven. Callers leave the folder alone.
+    remember_folder(name, task, owner, slot) ?? ""
+}

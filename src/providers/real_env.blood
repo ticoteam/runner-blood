@@ -1,0 +1,317 @@
+namespace runner
+
+// The environment a real provider starts with. It holds this computer's plain
+// settings, the variables a bot was granted and Tico's own names, and nothing
+// else this process happens to have.
+
+priv fn inherited_names() -> Vec<str> {
+    ["HOME", "PATH", "SHELL", "USER", "LOGNAME", "TMPDIR", "TMP", "TEMP", "LANG", "TZ", "TERM", "COLORTERM",
+        "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE",
+        "SSL_CERT_DIR", "TICO_CA_BUNDLE", "GIT_SSL_CAINFO", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "https_proxy", "http_proxy",
+        "no_proxy", "VIRTUAL_ENV", "CONDA_PREFIX", "PYENV_ROOT", "CARGO_HOME", "RUSTUP_HOME", "GOPATH", "JAVA_HOME",
+        "SSH_AUTH_SOCK", "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME"]
+}
+
+priv fn real_inherited() -> Map<str, str> needs { Local } {
+    let vars: Map<str, str> = []
+    for name in inherited_names() {
+        let value = host_env(name)
+        if !value.is_empty() { vars.insert(name.clone(), value) }
+    }
+    if !vars.contains("PATH") { vars.insert("PATH", "/usr/bin:/bin") }
+    vars
+}
+
+// A bot's secrets file: KEY=value lines and comments. A value is taken as
+// written, because the other runner sharing this file does the same.
+priv fn env_file(text: str) -> Map<str, str> {
+    let vars: Map<str, str> = []
+    for line in text.split("\n") {
+        let cut = line.find("=") ?? 0
+        if cut == 0 || line.trim().starts_with("#") { continue }
+        vars.insert(line[0..cut].trim(), line[cut+1..line.len()].trim())
+    }
+    vars
+}
+
+// One line per variable, in a stable order. A process takes a value with a
+// newline as two variables, so such a value is left out before this point.
+priv fn environment_text(vars: Map<str, str>) -> str {
+    let lines: Vec<str> = []
+    for name in vars.keys_view() {
+        let value = vars.lookup(name) ?? ""
+        if variable_value(value) { lines.push("$name=$value") }
+    }
+    lines.sort()
+    std.text.join(lines, "\n")
+}
+
+priv fn variable_value(value: str) -> bool {
+    !value.contains("\n") && !value.contains("\0")
+}
+
+priv fn variable_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    let bytes: [u8] = name
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if (c >= 'A' && c <= 'Z') || c == '_' || (i > 0 && c >= '0' && c <= '9') { continue }
+        return false
+    }
+    true
+}
+
+// A grant under one of these names would replace what the turn runs on.
+priv fn reserved_grant(name: str) -> bool {
+    if !variable_name(name) { return true }
+    let fixed: Vec<str> = ["HOME", "PATH", "SHELL", "PYTHONPATH", "PYTHONHOME", "NODE_OPTIONS", "CODEX_HOME",
+        "CLAUDE_CONFIG_DIR", "TICO_AGENT_CONFIG_DIR", "TICO_BROWSER_PROXY", "TICO_CA_BUNDLE", "TICO_CATALOG_DIR", "TICO_CONFIG",
+        "TICO_CRED_SOCKET", "TICO_ENVIRONMENTS_DIR", "TICO_PROFILE", "TICO_PROJECTS", "TICO_PROJECTS_DIR",
+        "TICO_REGISTRY_DIR", "HUB_TOKEN", "HUB_API_URL", "HUB_WORKSPACE", "HUB_EMPLOYEE", "HUB_OPERATION_ID",
+        "HUB_BOT", "HUB_DIR", "HUB_DB", "HUB_HUMAN_OVERRIDE", "HUB_INGEST_TOKEN", "HUB_RUNNER_CONFIG",
+        "HUB_TASK_ID", "HUB_BOT_FOLDER"]
+    if fixed.contains(name) { return true }
+    for prefix in ["TICO_RUNNER_", "TICO_TOOL_", "TICO_TURN_", "TICO_CREDENTIAL_", "TICO_ROOT", "TICO_HUB_",
+                   "TICO_GITHUB_", "TICO_TOKEN", "DYLD_", "LD_"] {
+        if name.starts_with(prefix) { return true }
+    }
+    false
+}
+
+// A plan replaces every other way its command could sign in. One left in
+// place could spend a different account.
+priv fn competing_variable(runtime: str, name: str) -> bool {
+    if runtime == "claude" {
+        return name.starts_with("ANTHROPIC_") || name.starts_with("CLAUDE_CODE_USE_") ||
+            name.starts_with("CLAUDE_CODE_SKIP_") || name == "CLAUDE_CODE_OAUTH_TOKEN" ||
+            name == "CLAUDE_CODE_API_KEY_HELPER"
+    }
+    if runtime == "codex" {
+        return name.starts_with("OPENAI_") || name.starts_with("CODEX_") || name.starts_with("CHATGPT_")
+    }
+    if runtime == "antigravity" {
+        let names: Vec<str> = ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
+            "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_QUOTA_PROJECT",
+            "GOOGLE_GENAI_USE_VERTEXAI", "GCLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT", "AGY_ADC_AUTH",
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "AGY_UNIFIED_LOGIN"]
+        return names.contains(name)
+    }
+    runtime == "pi" && name == "OPENROUTER_API_KEY"
+}
+
+priv fn drop_competing(mut vars: Map<str, str>, runtime: str) {
+    let dropped: Vec<str> = []
+    for name in vars.keys_view() { if competing_variable(runtime, name) { dropped.push(name.clone()) } }
+    for name in dropped { let _ = vars.remove(name) }
+}
+
+priv struct RealGrants {
+    names: Vec<str> = []
+    masks: Vec<str> = []
+    files: Vec<SkillFile> = []
+    notices: Vec<str> = []
+    problem: str = ""
+}
+
+// Values stay in this process and in the child's environment. A notice names
+// the credential and the variable, never what they hold.
+priv fn grant_variables(mut vars: Map<str, str>, items: Vec<std.json.Value>, folder: str) -> RealGrants {
+    let out = RealGrants {}
+    let owners: Map<str, str> = []
+    for item in items {
+        let key = string(item, "env")
+        let value = string(item, "value")
+        let setting = string(item, "kind") == "setting"
+        if !setting && !value.is_empty() { out.masks.push(value.clone()) }
+        if key.is_empty() { continue }
+        let label = empty_or(string(item, "name"), key)
+        if reserved_grant(key) {
+            out.notices.push("left the credential $label out of this turn: $key is a reserved variable name")
+            continue
+        }
+        let id = field(item, "id").encode()
+        if owners.lookup(key) is .Some(held) {
+            if held != id {
+                out.problem = "Multiple granted credentials use the same environment name"
+                return out
+            }
+            continue
+        }
+        owners.insert(key.clone(), id)
+        if string(item, "kind") == "file" {
+            out.files.push(SkillFile { path: key.clone(), content: value })
+            vars.insert(key.clone(), "$folder/$key")
+        } else if variable_value(value) {
+            vars.insert(key.clone(), value)
+        } else {
+            out.notices.push("left the credential $label out of this turn: its value has more than one line")
+            continue
+        }
+        out.names.push(key)
+    }
+    out
+}
+
+// These reach a turn only through a grant, even if this process has one.
+priv fn drop_operator_secrets(mut vars: Map<str, str>, granted: Vec<str>) {
+    for name in ["OPENROUTER_API_KEY", "HUB_INGEST_TOKEN", "OP_SERVICE_ACCOUNT_TOKEN"] {
+        if !granted.contains(name) { let _ = vars.remove(name) }
+    }
+}
+
+priv struct SignIn {
+    problem: str = ""
+    files: Vec<SkillFile> = []
+    login: str = ""
+}
+
+// How one plan signs its command in: a variable, a file in a private home, or
+// for Codex a token handed over its own protocol and kept off the disk.
+priv fn plan_sign_in(mut vars: Map<str, str>, plan: std.json.Value, runtime: str, home: str) -> SignIn {
+    let refused = SignIn { problem: "The selected subscription could not be prepared" }
+    let value = string(plan, "value")
+    if value.is_empty() || value.len() > 65536 || !plan_identifier(string(plan, "id")) { return refused }
+    drop_competing(mut vars, runtime)
+    let key = string(plan, "env")
+    if !key.is_empty() {
+        if !runner.catalog.key_variables(runtime).contains(key) || !variable_value(value) { return refused }
+        vars.insert(key, value)
+        return SignIn {}
+    }
+    if !home.starts_with("/") { return refused }
+    if runtime == "codex" {
+        vars.insert("CODEX_HOME", home.clone())
+        let data = json(value)
+        if string(data, "auth_mode") != "chatgptAuthTokens" {
+            if !data.is_object() { return refused }
+            return SignIn { files: [SkillFile { path: "auth.json", content: value }] }
+        }
+        let tokens = field(data, "tokens")
+        let login = codex_login_params(string(tokens, "access_token"), string(tokens, "account_id"))
+        if login.is_empty() { return refused }
+        return SignIn { login }
+    }
+    if runtime == "claude" {
+        if !json(value).is_object() { return refused }
+        vars.insert("CLAUDE_CONFIG_DIR", home.clone())
+        return SignIn { files: [SkillFile { path: ".credentials.json", content: value }] }
+    }
+    if runtime == "antigravity" {
+        vars.insert("GEMINI_HOME", home.clone())
+        return SignIn { files: agy_sign_in(value) }
+    }
+    refused
+}
+
+priv fn agy_sign_in(value: str) -> Vec<SkillFile> {
+    let base = "antigravity-cli/antigravity-oauth-token"
+    if !flag(json(value), "unified") { return [SkillFile { path: base, content: value.clone() }] }
+    [SkillFile { path: "$base-unified", content: value.clone() }, SkillFile { path: "$base-unified-session", content: "" }]
+}
+
+priv fn codex_login_params(token: str, account: str) -> str {
+    if token.is_empty() || account.is_empty() { return "" }
+    let row = std.json.object()
+    row.push("type", .Str("chatgptAuthTokens"))
+    row.push("accessToken", .Str(token.clone()))
+    row.push("chatgptAccountId", .Str(account.clone()))
+    row.finish().encode()
+}
+
+// Any text a child prints may repeat a value it was given. Escaped forms are
+// covered because a value travels inside a JSON string.
+priv fn real_mask(line: str, masks: Vec<str>) -> str {
+    let shown = line.clone()
+    for secret in masks {
+        if secret.len() < 8 { continue }
+        if shown.contains(secret) { shown = shown.replace(secret, "[redacted]") }
+        let quoted = std.json.encode(secret)
+        let inner = quoted[1..quoted.len()-1].clone()
+        if inner != secret && shown.contains(inner) { shown = shown.replace(inner, "[redacted]") }
+    }
+    shown
+}
+
+// A plan's file holds several secrets. Each long string in it is one.
+priv fn secret_parts(value: str) -> Vec<str> {
+    let parts: Vec<str> = [value.clone()]
+    let waiting: Vec<std.json.Value> = [json(value)]
+    while !waiting.is_empty() && parts.len() < 64 {
+        let next = waiting.pop() catch { std.NotFound {} => break }
+        if next is .Str(text) {
+            if text.len() >= 16 { parts.push(text.clone()) }
+        } else if next is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if keys[i] == "auth_mode" || keys[i] == "type" || keys[i] == "account_id" || keys[i] == "plan_type" { continue }
+                waiting.push(values[i].clone())
+            }
+        } else if next is .List(items) {
+            for i in 0..items.len() { waiting.push(items[i].clone()) }
+        }
+    }
+    parts
+}
+
+test "grants keep reserved names out and report them without a value" {
+    let vars = env_file("PATH=/usr/bin")
+    let items = rows(json(r#"[{"id":1,"name":"GitHub","env":"GH_TOKEN","value":"ghp_example"},{"id":2,"name":"Loader","env":"LD_PRELOAD","value":"private-library"},{"id":3,"env":"PATH","value":"/private"},{"id":4,"env":"REGION","kind":"setting","value":"us-east-1"},{"id":5,"name":"Key","env":"KEY_FILE","kind":"file","value":"line\nline"},{"id":6,"name":"Lines","env":"MULTI","value":"line\nline"}]"#))
+    let grants = grant_variables(mut vars, items, "/state/real-turns/a")
+    assert grants.problem.is_empty() && grants.names == ["GH_TOKEN", "REGION", "KEY_FILE"]
+    assert vars.lookup("PATH") == .Some("/usr/bin") && vars.lookup("GH_TOKEN") == .Some("ghp_example")
+    assert vars.lookup("KEY_FILE") == .Some("/state/real-turns/a/KEY_FILE") && grants.files.len() == 1
+    assert !vars.contains("LD_PRELOAD") && !vars.contains("MULTI")
+    assert grants.notices.len() == 3 && !grants.masks.contains("us-east-1")
+    for line in grants.notices { assert !line.contains("private-library") && !line.contains("/private") }
+}
+
+test "two credentials cannot share one variable" {
+    let vars: Map<str, str> = []
+    let items = rows(json(r#"[{"id":1,"env":"API_KEY","value":"one"},{"id":2,"env":"API_KEY","value":"two"}]"#))
+    assert grant_variables(mut vars, items, "/x").problem == "Multiple granted credentials use the same environment name"
+}
+
+test "a plan removes every competing sign-in before it adds its own" {
+    let vars = env_file("ANTHROPIC_API_KEY=other\nANTHROPIC_BASE_URL=other\nOPENAI_API_KEY=kept")
+    let plan = json(r#"{"id":"plan","value":"token","env":"CLAUDE_CODE_OAUTH_TOKEN"}"#)
+    assert plan_sign_in(mut vars, plan, "claude", "/home").problem.is_empty()
+    assert vars.len() == 2 && vars.lookup("CLAUDE_CODE_OAUTH_TOKEN") == .Some("token")
+    let odd = json(r#"{"id":"plan","value":"token","env":"LD_PRELOAD"}"#)
+    assert !plan_sign_in(mut vars, odd, "claude", "/home").problem.is_empty() && !vars.contains("LD_PRELOAD")
+}
+
+test "an external Codex token goes over the protocol and never into a file" {
+    let vars = env_file("OPENAI_API_KEY=other")
+    let plan = json(r#"{"id":"plan","value":"{\"auth_mode\":\"chatgptAuthTokens\",\"tokens\":{\"access_token\":\"access\",\"account_id\":\"account\"}}"}"#)
+    let external = plan_sign_in(mut vars, plan, "codex", "/plans/codex")
+    assert external.problem.is_empty() && external.files.is_empty()
+    assert external.login == r#"{"type":"chatgptAuthTokens","accessToken":"access","chatgptAccountId":"account"}"#
+    assert vars.len() == 1 && vars.lookup("CODEX_HOME") == .Some("/plans/codex")
+    let saved = plan_sign_in(mut vars, json(r#"{"id":"plan","value":"{\"tokens\":{}}"}"#), "codex", "/plans/codex")
+    assert saved.login.is_empty() && saved.files.len() == 1 && saved.files[0].path == "auth.json"
+    assert !plan_sign_in(mut vars, json(r#"{"id":"plan","value":"text"}"#), "codex", "/plans/codex").problem.is_empty()
+}
+
+test "Antigravity's two sign-in shapes use their own files" {
+    assert agy_sign_in(r#"{"unified":true}"#).len() == 2 && agy_sign_in("{}").len() == 1
+    assert agy_sign_in("{}")[0].path == "antigravity-cli/antigravity-oauth-token"
+}
+
+test "child output hides plain and escaped secrets" {
+    let masks: Vec<str> = ["example\"secret", "short"]
+    assert real_mask("a example\"secret short", masks) == "a [redacted] short"
+    assert real_mask(r#"{"text":"example\"secret"}"#, masks) == r#"{"text":"[redacted]"}"#
+    let parts = secret_parts(r#"{"tokens":{"access":"0123456789abcdef"},"n":[1,"tiny"]}"#)
+    assert parts.len() == 2 && parts.contains("0123456789abcdef")
+}
+
+test "the environment is sorted and cannot be split by a value" {
+    let vars = env_file("B=2\nA=1")
+    vars.insert("C", "x\nLD_PRELOAD=y")
+    assert environment_text(vars) == "A=1\nB=2"
+}
+
+test "a secrets file keeps each value as written" {
+    let vars = env_file("# note=1\nA = \"one=two\"\n\nB=x\r\nbroken\n=none\nC=")
+    assert vars.len() == 3 && vars.lookup("A") == .Some("\"one=two\"") && vars.lookup("B") == .Some("x")
+    assert vars.lookup("C") == .Some("")
+}

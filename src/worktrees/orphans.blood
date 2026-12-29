@@ -1,0 +1,41 @@
+namespace runner.worktrees
+
+// Inspection only. The Git facts here do not establish bot ownership,
+// idleness or age, and cannot authorize removal of a checkout.
+priv fn review_orphan(base: str, key: str, repo: Repository) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    if repo.worktrees != 1 { return "linked_worktree" }
+    if repo.dirty { return "local_changes" }
+    if read("$base/.git/HEAD")?.trim() != "ref: refs/heads/main" { return "other_head" }
+    let markers: Vec<str> = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG",
+        "rebase-merge", "rebase-apply", "sequencer", "modules", "shallow", "info/grafts"]
+    for file in markers {
+        if entry_exists("$base/.git/$file")? { return "pending_metadata" }
+    }
+    let refs = git(base, ["for-each-ref", "--format=%(refname)"])?
+    for name in refs.lines() {
+        if name == "refs/stash" { return "stash" }
+        if name != "refs/heads/main" { return "other_refs" }
+    }
+    if refs != "refs/heads/main" { return "unverified" }
+
+    // Ordinary status hides assume-unchanged and skip-worktree entries.
+    // Exclude these even when the files happen to match the index today.
+    let entries = git(base, ["ls-files", "-v", "--stage", "-z"])?
+    let delimiter = std.text.from_scalar(0)
+    if !entries.ends_with(delimiter) { return "unverified" }
+    for item in entries.split(delimiter) {
+        if item.is_empty() { continue }
+        if !item.starts_with("H ") { return "hidden_index" }
+        if !item.starts_with("H 100644 ") && !item.starts_with("H 100755 ") { return "special_entry" }
+    }
+    if !git(base, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])?.is_empty() {
+        return "ignored_files"
+    }
+    let tip = source_tip(key)?
+    if !object_id(tip) || !object_id(repo.head) { return "unverified" }
+    if tip != repo.head { return "different_main" }
+    let mirror = "mirrors/$key.git"
+    if git(mirror, ["cat-file", "-t", tip.clone()])? != "commit" { return "unverified" }
+    "main_mirrored"
+}

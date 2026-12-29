@@ -1,0 +1,168 @@
+namespace runner.providers
+
+pub struct AcpLog {
+    pub request: u64 = 0,
+    pub before: i64 = -2,
+    pub failure: str = "",
+    pub reset: str = "",
+    pub answered: bool = false,
+    pub continued: bool = false,
+    pub charged: bool = false,
+    pub inspect_ms: u64 = 0,
+}
+
+// Accept only the two indexed provider diagnostics. Ordinary discussion of a
+// signature, or an unrelated invalid argument, cannot discard a session.
+priv fn indexed_tail(text: str) -> str {
+    let bytes: [u8] = text
+    let n: u64 = 0
+    while n < bytes.len() && bytes[n] >= '0' && bytes[n] <= '9' { n += 1 }
+    if n == 0 { return "" }
+    text[n..].clone()
+}
+
+priv fn broken_signature(text: str) -> bool {
+    let chunks = text.split("messages.")
+    for i in 1..chunks.len() {
+        let before: [u8] = chunks[i-1]
+        if !before.is_empty() {
+            let c = before[before.len()-1]
+            if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                c == '_' || c >= 128 { continue }
+        }
+        let suffix = indexed_tail(chunks[i])
+        let content = std.text.strip_prefix(suffix, ".content.") ?? ""
+        let problem = indexed_tail(content)
+        if problem.starts_with(".thinking.signature: Field required") ||
+            problem.starts_with(": Invalid `signature` in `thinking` block") { return true }
+    }
+    false
+}
+
+pub fn acp_broken_step(text: str) -> bool {
+    let compact = text.replace("\"", "").replace(" ", "").replace("\t", "")
+    !compact.contains("reason:QUOTA_EXHAUSTED") && broken_signature(text)
+}
+
+// Only recognized provider errors can authorize another prompt. Do not
+// forward any part of a raw step, including messages, paths or links.
+priv fn step_http(text: str, code: str) -> bool {
+    let prefix = "Error $code, Message: "
+    if (try text.find(prefix)) is .Ok(at) {
+        let tail = text[at+prefix.len()..]
+        if (try tail.find(", Status: ")) is .Ok(n) {
+            if n > 0 && n+10 < tail.len() {
+                let status = tail[n+10..]
+                let bytes: [u8] = status
+                if (bytes[0] >= 'A' && bytes[0] <= 'Z') || status.starts_with(code) { return true }
+            }
+        }
+    }
+    let marker = " (code $code): "
+    if (try text.find(marker)) is .Ok(at) {
+        if at == 0 || at+marker.len() == text.len() { return false }
+        let bytes: [u8] = text
+        return bytes[at-1] >= 'A' && bytes[at-1] <= 'Z'
+    }
+    false
+}
+
+pub fn acp_observe_step(mut s: Session, text: str, answered: bool) {
+    let kind = "unknown"
+    let compact = text.replace("\"", "").replace(" ", "").replace("\t", "")
+    if compact.contains("reason:QUOTA_EXHAUSTED") { kind = "quota" }
+    else if broken_signature(text) { kind = "broken" }
+    else if acp_verification(text).is_some() { kind = "verify" }
+    else if step_http(text, "401") { kind = "auth" }
+    else if step_http(text, "404") { kind = "missing" }
+    else if step_http(text, "429") {
+        kind = if temporary_capacity(text) { "capacity" } else { "quota" }
+    } else if step_http(text, "403") { kind = "permission" }
+    else if step_http(text, "503") && text.contains("UNAVAILABLE") && lower(text).contains("overloaded") {
+        // The original line may also carry full HTTP details and a stack.
+        // Retain the public reason only.
+        kind = "overloaded"
+    }
+    else if step_http(text, "500") || step_http(text, "503") { kind = "upstream" }
+    s.state.acp_log.failure = kind
+    s.state.acp_log.answered = answered
+    s.state.acp_log.reset = acp_reset(s, text, .Null)
+}
+
+priv fn acp_continue(mut s: Session, mut b: Batch, stop: str) -> bool {
+    if s.interrupted || (stop != "end_turn" && !stop.is_empty()) ||
+        !s.state.acp_notice.is_empty() || !s.state.acp_work.is_empty() || s.state.acp_children.live ||
+        s.state.acp_log.failure != "missing" || !s.state.acp_log.answered ||
+        s.state.acp_log.continued || s.state.steered { return false }
+    s.state.acp_log = AcpLog { continued: true }
+    s.state.break_line = true
+    s.state.message_id = ""
+    acp_prompt(mut s, mut b, "continue")
+    true
+}
+
+priv fn acp_log_failure(mut s: Session, mut b: Batch, stop: str) -> bool {
+    let kind = s.state.acp_log.failure.clone()
+    if kind.is_empty() { return false }
+    if kind == "broken" {
+        // Keep this failed result out of normal thread confirmation, even
+        // when the peer emitted work before reporting the bad history.
+        s.confirmed = false
+        s.state.resume_failure = "transcript_refused"
+        failure(mut s, mut b, "Antigravity's saved conversation can no longer be sent to the model. The next message starts a new Antigravity conversation with this thread's context", "")
+    } else if kind == "verify" {
+        failure(mut s, mut b, "Authentication required: verify the Google account Antigravity signs in with, then retry this turn (VALIDATION_REQUIRED)", ",\"class\":\"permission_error\",\"code\":\"authentication_failed\",\"retryable\":false")
+    } else if kind == "auth" {
+        failure(mut s, mut b, "Antigravity stopped this turn: HTTP 401 UNAUTHENTICATED", "")
+    } else if kind == "missing" {
+        let hint = if s.state.acp_log.answered || s.state.acp_log.continued { "" }
+            else { "the model is unknown or not allowed for this account: " }
+        failure(mut s, mut b, "Antigravity stopped this turn: HTTP 404 NOT_FOUND: ${hint}Requested entity was not found.", "")
+    } else if kind == "permission" {
+        failure(mut s, mut b, "Antigravity stopped this turn: HTTP 403 PERMISSION_DENIED", "")
+    } else if kind == "overloaded" {
+        failure(mut s, mut b, "Antigravity stopped this turn: HTTP 503 UNAVAILABLE: The model is overloaded.", "")
+    } else if kind == "upstream" {
+        failure(mut s, mut b, "Antigravity stopped this turn: service unavailable", "")
+    } else if kind == "capacity" && stop != "refusal" {
+        s.state.rate_limited = true
+        failure(mut s, mut b, "Antigravity model is at capacity", ",\"class\":\"usage_limit\",\"code\":\"api_error_529\",\"capacity\":true,\"retryable\":true")
+    } else if kind == "quota" || stop == "refusal" {
+        let reason = "Antigravity usage limit: you have reached your Antigravity quota for this period (QUOTA_EXHAUSTED)"
+        let details = ""
+        let reset = s.state.acp_log.reset.clone()
+        if !reset.is_empty() {
+            reason.push(", resets at $reset")
+            details = ",\"resets_at\":${q(reset)}"
+        }
+        s.state.rate_limited = true
+        failure(mut s, mut b, reason, details)
+    } else {
+        failure(mut s, mut b, "Antigravity stopped this turn because of an error", "")
+    }
+    true
+}
+
+test "only indexed thinking signature errors release the ACP conversation" {
+    assert acp_broken_step("messages.1.content.0.thinking.signature: Field required")
+    assert acp_broken_step("Error 400: messages.230.content.10: Invalid `signature` in `thinking` block")
+    for text in ["notmessages.1.content.0.thinking.signature: Field required",
+                 "messages..content.0.thinking.signature: Field required",
+                 "messages.1.content..thinking.signature: Field required",
+                 "messages.1.content.0.signature: Field required",
+                 "messages.1.content.0.thinking.signature: wrong",
+                 "messages.1.content.0.thinking.signature: Field required reason:QUOTA_EXHAUSTED"] {
+        assert !acp_broken_step(text)
+    }
+}
+
+priv fn acp_charge(mut s: Session, mut b: Batch) {
+    if s.state.acp_log.charged { return }
+    s.state.acp_log.charged = true
+    let read = s.state.usage.read
+    let input = s.state.usage.input
+    let output = s.state.usage.output
+    if input + output > 0 {
+        emit(s, mut b, "tokens", ",\"input\":$input,\"output\":$output,\"cached\":$read,\"total\":${input + output},\"usage\":{\"input\":$input,\"cached\":$read,\"output\":$output}")
+    }
+}

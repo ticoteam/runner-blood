@@ -1,0 +1,176 @@
+namespace runner
+
+// A transport or metadata check alone does not offer execution. These
+// gates survive server refusal expiry and never change the wire order.
+priv fn unavailable_actions(config: std.json.Value) -> Vec<str> {
+    let missing: Vec<str> = [
+        "model_exit_v1", "model_exit_claude_v1",
+        "model_exit_codex_v1", "browser_exit_v1",
+    ]
+    let options = field(field(config, "synthetic"), "account_offers")
+    if !flag(options, "turn_homes") {
+        missing.push("model_subscriptions_v1")
+        missing.push("attempt_credentials_v1")
+        missing.push("model_subscription_activation_v1")
+    }
+    if !flag(options, "turn_homes") || !field(options, "claude_login").is_object() { missing.push("claude_login_v1") }
+    let acp = acp_offered(field(config, "synthetic"))
+    if !acp { missing.push("antigravity_acp_v1") }
+    if !acp || !flag(options, "turn_homes") { missing.push("antigravity_plan_v1") }
+    if !field(options, "logins").is_object() {
+        missing.push("model_sign_out_v1")
+        missing.push("model_remove_v1")
+        missing.push("model_connect_v1")
+    }
+    if !field(options, "refreshes").is_object() { missing.push("plan_usage_v1") }
+    missing
+}
+
+// The Connect protocol and managed turns must both be enabled locally.
+// A hub offer cannot opt itself in by supplying a check flag.
+priv fn acp_offered(fixture: std.json.Value) -> bool {
+    if !flag(field(fixture, "installed"), "antigravity") { return false }
+    let logins = field(field(fixture, "account_offers"), "logins")
+    if logins is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if identifier(keys[i]) && flag(values[i], "acp_check") && flag(values[i], "accepted") { return true }
+        }
+    }
+    false
+}
+
+// Synthetic service contracts only. Wire order is independent of the order
+// used to fall back when an old server rejects the list without indexes.
+priv fn capabilities(n: Negotiation, at: u64) -> Vec<str> {
+    let list: Vec<str> = []
+    for name in [
+        "task_lanes_v2", "session_roots_v1", "task_goals_v1", "capacity_continue_v1",
+        "source_continue_v1", "model_sign_out_v1", "model_remove_v1", "model_connect_v1",
+        "claude_login_v1", "turns_at_once_v1", "private_lanes_v1", "model_subscriptions_v1",
+        "inbox_rewrites_v1", "inbox_rewrites_v2", "attempt_credentials_v1", "model_subscription_activation_v1",
+        "browser_exit_v1", "threads_v1", "harness_allocation_v1", "make_page",
+        "fork_session_v1", "fresh_session_v1", "plan_switch_resume_v1", "voice_sessions_v1",
+        "push_hints_v1", "voice_session_resume_v1", "voice_inputs_v1", "relay_hints_v1",
+        "model_exit_v1", "antigravity_plan_v1", "model_exit_claude_v1", "model_exit_codex_v1",
+        "burst_preparation_v1", "antigravity_acp_v1", "compute_jobs_v1", "screen_v1",
+        "browser_v1", "plan_usage_v1", "computer_logins_v1", "compute_jobs_v2",
+        "burst_lease_v1",
+    ] {
+        if !offers(n, name, at) { continue }
+        if name == "screen_v1" && !n.screen { continue }
+        if name == "browser_v1" && !n.browser { continue }
+        if name == "computer_logins_v1" && !n.computer_logins { continue }
+        if name == "compute_jobs_v1" && !n.compute { continue }
+        if name == "compute_jobs_v2" && (!n.compute || !n.plain) { continue }
+        if name == "burst_lease_v1" && !n.burst { continue }
+        list.push(name.clone())
+    }
+    list
+}
+
+priv fn newest_capabilities() -> Vec<str> {
+    [
+        "burst_lease_v1", "compute_jobs_v2", "compute_jobs_v1", "inbox_rewrites_v2",
+        "inbox_rewrites_v1", "antigravity_acp_v1", "burst_preparation_v1", "model_exit_codex_v1",
+        "model_exit_claude_v1", "antigravity_plan_v1", "model_exit_v1", "attempt_credentials_v1",
+        "relay_hints_v1", "voice_inputs_v1", "voice_session_resume_v1", "push_hints_v1",
+        "voice_sessions_v1", "plan_switch_resume_v1", "claude_login_v1", "plan_usage_v1",
+        "fresh_session_v1", "fork_session_v1", "browser_v1", "make_page",
+        "harness_allocation_v1", "threads_v1", "model_subscription_activation_v1", "browser_exit_v1",
+        "model_subscriptions_v1", "private_lanes_v1", "turns_at_once_v1", "capacity_continue_v1",
+        "source_continue_v1", "model_connect_v1", "model_remove_v1", "model_sign_out_v1",
+        "computer_logins_v1", "screen_v1", "task_goals_v1", "session_roots_v1",
+        "task_lanes_v2",
+    ]
+}
+
+priv fn computer_logins(config: std.json.Value, assignments: std.json.Value) -> bool {
+    if !flag(config, "computer_logins_v1") { return false }
+    let entries = if assignments.is_array() { assignments.clone() } else { field(assignments, "assignments") }
+    if !entries.is_array() { return false }
+    for item in rows(entries) {
+        if !flag(item, "computer_logins_v1") { return false }
+    }
+    true
+}
+
+test "bare refusals remove the newest offer and every hold expires" {
+    let n = Negotiation { screen: true, browser: true, burst: true, compute: true, plain: true, computer_logins: true }
+    let all = capabilities(n, 0)
+    assert all.len() == newest_capabilities().len()
+    assert all.contains("computer_logins_v1") && all.contains("plan_usage_v1")
+    let remaining = all.len()
+    for name in newest_capabilities() {
+        let sent = capabilities(n, 12)
+        assert remaining == sent.len() && sent.contains(name)
+        assert negotiate(mut n, "body.capabilities: unsupported", sent, 12)
+        assert !offers(n, name, 13)
+        remaining -= 1
+    }
+    assert capabilities(n, 600000011).is_empty()
+    assert capabilities(n, 600000012) == all
+    let limited = capabilities(Negotiation {}, 0)
+    for name in ["computer_logins_v1", "browser_v1", "screen_v1", "compute_jobs_v1", "compute_jobs_v2", "burst_lease_v1"] {
+        assert !limited.contains(name)
+    }
+    let config = json(r#"{"computer_logins_v1":true}"#)
+    let entries = json(r#"[{"computer_logins_v1":true}]"#)
+    assert computer_logins(config, entries)
+    assert !computer_logins(.Null, entries)
+    assert !computer_logins(config, json(r#"{"assignments":[{"computer_logins_v1":true},{}]}"#))
+}
+
+priv fn check_drop(names: Vec<str>, index: u64, expected: str) {
+    for detail in ["body.capabilities: bad", "body.capabilities.$index: unknown"] {
+        let n = Negotiation {}
+        assert negotiate(mut n, detail, names, 5)
+        for name in names {
+            assert offers(n, name, 6) == (name != expected)
+        }
+    }
+}
+
+test "task lanes, activation, account operations and explicit continuation positions" {
+    assert turn_lane(json(r#"{"bot":"ops","config":{},"task":{"id":"t1"}}"#)) == "task:t1"
+    assert turn_lane(json(r#"{"bot":"ops","config":{},"lane":"task:t9"}"#)) == "task:t9"
+    assert turn_lane(json(r#"{"bot":"ops","config":{},"conversation":{"id":"c"}}"#)) == "main"
+    check_drop(["task_lanes_v2", "task_goals_v1"], 1, "task_goals_v1")
+    check_drop(["model_subscriptions_v1", "model_subscription_activation_v1"], 1, "model_subscription_activation_v1")
+    check_drop(["task_lanes_v2", "turns_at_once_v1", "private_lanes_v1"], 2, "private_lanes_v1")
+    check_drop(["task_lanes_v2", "turns_at_once_v1"], 1, "turns_at_once_v1")
+    check_drop(["task_lanes_v2", "model_sign_out_v1", "model_remove_v1"], 2, "model_remove_v1")
+    let n = Negotiation {}
+    let all = capabilities(n, 0)
+    assert all.contains("model_remove_v1")
+    assert negotiate(mut n, "body.capabilities.3: bad; body.capabilities.4: bad", all, 5)
+    assert !offers(n, "capacity_continue_v1", 6) && !offers(n, "source_continue_v1", 6)
+    assert capabilities(n, 6).len() + 2 == all.len()
+}
+
+test "page, browser, fresh and fork compatibility remove only the rejected capability" {
+    check_drop(["make_page","browser_v1"], 1, "browser_v1")
+    check_drop(["task_lanes_v2", "threads_v1", "make_page"], 2, "make_page")
+    let base = capabilities(Negotiation { compute: true }, 0)
+    for offer in ["fork_session_v1", "fresh_session_v1", "inbox_rewrites_v2", "make_page"] {
+        let n = Negotiation { compute: true }
+        let kept: Vec<str> = []
+        assert base.contains(offer)
+        for i in 0..base.len() {
+            if base[i] == offer {
+                assert negotiate(mut n, "body.capabilities.$i: unsupported", base, 12)
+            } else { kept.push(base[i].clone()) }
+        }
+        assert capabilities(n, 13) == kept
+    }
+    let n = Negotiation { compute: true }
+    for name in ["compute_jobs_v1", "inbox_rewrites_v2", "inbox_rewrites_v1", "antigravity_acp_v1",
+        "burst_preparation_v1", "model_exit_codex_v1", "model_exit_claude_v1", "antigravity_plan_v1",
+        "model_exit_v1", "attempt_credentials_v1", "relay_hints_v1", "voice_inputs_v1",
+        "voice_session_resume_v1", "push_hints_v1", "voice_sessions_v1", "plan_switch_resume_v1",
+        "claude_login_v1", "plan_usage_v1", "fresh_session_v1", "fork_session_v1"] {
+        let before = capabilities(n, 1)
+        assert before.contains(name)
+        assert negotiate(mut n, "body.capabilities: bad", before, 1)
+        assert !offers(n, name, 2)
+    }
+}

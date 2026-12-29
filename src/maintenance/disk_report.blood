@@ -1,0 +1,114 @@
+namespace runner
+
+priv struct DiskReport {
+    last: std.json.Value = .Null
+}
+
+@derive(std.Json)
+priv struct KeptSpace {
+    kind: str
+    cause: str
+    count: u64 = 1
+    bytes: u64
+}
+
+priv struct Sweep {
+    removed: u64 = 0
+    blocked: u64 = 0
+    freed: u64 = 0
+    done: Vec<KeptSpace> = []
+    left: Vec<KeptSpace> = []
+}
+
+priv fn disk_note(mut pass: Sweep, kind: str, cause: str, bytes: u64) {
+    if cause.is_empty() {
+        pass.removed += 1
+        pass.freed += std.num.min<u64>(bytes, std.u64.MAX - pass.freed)
+        for entry in mut pass.done {
+            if entry.kind != kind { continue }
+            entry.count += 1
+            entry.bytes += std.num.min<u64>(bytes, std.u64.MAX - entry.bytes)
+            return
+        }
+        pass.done.push(KeptSpace { kind: kind.clone(), cause: "", bytes })
+    } else {
+        pass.blocked += 1
+        for entry in mut pass.left {
+            if entry.kind != kind || entry.cause != cause { continue }
+            entry.count += 1
+            entry.bytes += std.num.min<u64>(bytes, std.u64.MAX - entry.bytes)
+            return
+        }
+        pass.left.push(KeptSpace { kind: kind.clone(), cause: cause.clone(), bytes })
+    }
+}
+
+priv fn disk_classes(pass: Sweep) -> str {
+    let groups: Vec<str> = []
+    for kind in ["tmp", "finished_task_cache", "orphaned_bot_data", "home_cache"] {
+        for group in pass.done {
+            if group.kind != kind { continue }
+            let count = group.count
+            let bytes = group.bytes
+            groups.push("{\"kind\":\"$kind\",\"count\":$count,\"bytes\":$bytes}")
+        }
+    }
+    let joined = std.text.join(groups, ",")
+    "[$joined]"
+}
+
+priv fn disk_blocked(pass: Sweep) -> str {
+    let ordered = pass.left.clone()
+    ordered.sort_by { a, b => if a.bytes == b.bytes { b.count.cmp(a.count) } else { b.bytes.cmp(a.bytes) } }
+    let top: Vec<KeptSpace> = []
+    for i in 0..std.num.min<u64>(ordered.len(), 5) { top.push(ordered[i].clone()) }
+    std.json.encode(top)
+}
+
+// Volume names are fixed. Device numbers are fixture-local keys, never paths.
+priv fn disk_volumes(fixture: std.json.Value, before: u64, after: u64) -> str {
+    let samples = rows(field(fixture, "disk_volumes"))
+    let devices: Set<u64> = Set.new()
+    let out: Vec<str> = []
+    for name in ["workspace", "home", "tmp", "docker"] {
+        for i in 0..std.num.min<u64>(samples.len(), 64) {
+            let row = samples[i]
+            if string(row, "name") != name { continue }
+            let .Some(device) = field(row, "device").as_u64() else { continue }
+            let .Some(start) = field(row, "free_before_bytes").as_u64() else { continue }
+            let .Some(end) = field(row, "free_after_bytes").as_u64() else { continue }
+            if !devices.insert(device) { continue }
+            out.push("{\"name\":\"$name\",\"free_before_bytes\":$start,\"free_after_bytes\":$end}")
+            break
+        }
+    }
+    if out.is_empty() {
+        out.push("{\"name\":\"workspace\",\"free_before_bytes\":$before,\"free_after_bytes\":$after}")
+    }
+    let joined = std.text.join(out, ",")
+    "[$joined]"
+}
+
+priv fn disk_readiness(cleanup: std.json.Value, detailed: bool) -> std.json.Value {
+    let out = std.json.object()
+    for key in ["at", "free_before_bytes", "free_after_bytes", "freed_bytes", "low_bytes", "classes", "still_low"] {
+        out.push(key, field(cleanup, key))
+    }
+    if detailed {
+        for key in ["volumes", "blockers"] {
+            let entries = field(cleanup, key)
+            if entries.is_array() && entries.len() > 0 {
+                let sent = if key == "blockers" { "blocked" } else { "volumes" }
+                out.push(sent, entries)
+            }
+        }
+    }
+    let report = out.finish()
+    if !detailed { return report }
+    let classes: Vec<std.json.Value> = []
+    for group in rows(field(cleanup, "classes")) {
+        // The synthetic workspace increments free space by allocated blocks.
+        classes.push(command_row(group, "reclaimed_bytes", field(group, "bytes")))
+    }
+    command_row(report, "classes", json(std.json.encode(classes)))
+}

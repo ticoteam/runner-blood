@@ -1,0 +1,77 @@
+namespace runner
+
+// Record only the disposition of each list, never its contents. This runs
+// after a successful child write so a failed launch cannot claim delivery.
+priv fn prompt_notes(a: std.json.Value, cached: Map<str, str>) -> str {
+    let refs = field(field(a, "message"), "refs")
+    if !string(refs, "command").is_empty() || !string(refs, "goal_action").is_empty() { return "" }
+    let notes = field(a, "pipeline_notes")
+    let facts = std.json.object()
+    let present = false
+    for key in ["pipeline", "stage"] {
+        let offered = string(notes, key)
+        if !offered.trim().is_empty() {
+            let status = cached.lookup(key) ?? "given"
+            facts.push(key, .Str(status))
+        } else if cached.lookup(key) == .Some("retracted") {
+            facts.push(key, .Str("retracted"))
+        } else { continue }
+        present = true
+    }
+    if !present { return "" }
+    ",\"notes\":${facts.finish().encode()}"
+}
+
+priv fn notes_input(frame: std.json.Value) -> str {
+    let kind = string(frame, "type")
+    if kind == "prompt" { return string(frame, "message") }
+    let method = string(frame, "method")
+    let params = field(frame, "params")
+    let parts = if method == "turn/start" { field(params, "input") }
+        else if method == "session/prompt" { field(params, "prompt") }
+        else if kind == "user" && string(frame, "priority") != "next" { field(field(frame, "message"), "content") }
+        else { return "" }
+    let blocks = rows(parts)
+    if blocks.is_empty() || string(blocks[0], "type") != "text" { return "" }
+    string(blocks[0], "text")
+}
+
+priv fn observe_notes(mut t: Turn, frame: str) {
+    if !t.admitted || t.host.is_none() ||
+        !t.voice.call.is_empty() || !t.provider.state.carried_from.is_empty() { return }
+    if !field(t.attempt, "pipeline_notes").is_object() && t.notes_held.is_empty() { return }
+    let sent = json(frame)
+    if !t.provider.prompt_restore.is_empty() && string(sent, "type") == "user" && string(sent, "priority") == "next" {
+        let parts = rows(field(field(sent, "message"), "content"))
+        if !parts.is_empty() && string(parts[0], "text") == t.provider.prompt_restore {
+            for key in ["pipeline", "stage"] {
+                if t.notes_held.lookup(key) == .Some("held") { let _ = t.notes_held.remove(key) }
+            }
+            t.notes_report = prompt_notes(t.attempt, t.notes_held)
+        }
+        return
+    }
+    let actual = notes_input(sent)
+    if actual.is_empty() || (actual != t.provider.prompt && actual != t.provider.acp_restore) { return }
+    if actual == "/compact" || actual == "/review" || actual.starts_with("/review ") { return }
+    t.notes_report = prompt_notes(t.attempt, t.notes_held)
+}
+
+test "only initial provider input frames can describe prompt notes" {
+    for frame in [
+        r#"{"method":"turn/start","params":{"input":[{"type":"text","text":"rules"}]}}"#,
+        r#"{"method":"session/prompt","params":{"prompt":[{"type":"text","text":"rules"}]}}"#,
+        r#"{"type":"user","message":{"content":[{"type":"text","text":"rules"}]}}"#,
+        r#"{"type":"prompt","message":"rules"}"#,
+    ] {
+        assert notes_input(json(frame)) == "rules"
+    }
+    assert notes_input(json(r#"{"type":"user","priority":"next","message":{"content":[{"type":"text","text":"late"}]}}"#)).is_empty()
+    assert notes_input(json(r#"{"method":"turn/steer","params":{"input":[{"type":"text","text":"late"}]}}"#)).is_empty()
+    let command = json(r#"{"message":{"body":"/compact","refs":{"command":"compact"}},"pipeline_notes":{"stage":"rules"}}"#)
+    let control = json(r#"{"message":{"body":"finish","refs":{"goal_action":"set","goal_objective":"publish"}},"pipeline_notes":{"stage":"rules"}}"#)
+    let typed = runner.catalog.prompt(command)
+    let full = runner.catalog.prompt(control)
+    assert typed == "/compact" && prompt_notes(command, []).is_empty()
+    assert full.contains("rules") && prompt_notes(control, []).is_empty()
+}

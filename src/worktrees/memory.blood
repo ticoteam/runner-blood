@@ -1,0 +1,48 @@
+namespace runner.worktrees
+
+// A memory commit has a fixed pathspec. Inspect each source first so a
+// synthetic symlink, linked file or nested repository never gets staged.
+priv fn memory_entries(folder: str, depth: u64)
+    needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    if depth > 16 { fail Refusal { detail: "memory folder too deep" } }
+    for entry in std.sys.Fs.list(folder)? {
+        let path = std.path.join(folder, entry.name)
+        if entry.name == ".git" || !entry_exists(path)? { fail Refusal { detail: "unsafe memory entry" } }
+        if std.sys.Fs.lstat(path)?.kind == .Dir { memory_entries(path, depth + 1)? }
+    }
+}
+
+priv fn memory_commit(path: str, attempt: str) needs { std.sys.Fs, std.sys.Process }
+    fails { Refusal, std.sys.IoError } {
+    if !valid_part(attempt, false) { fail Refusal { detail: "invalid memory run" } }
+    let folders: Vec<str> = ["memory", "knowledge"]
+    let scope: Vec<str> = []
+    for folder in folders {
+        let root = std.path.join(path, folder)
+        if !entry_exists(root)? { continue }
+        if std.sys.Fs.lstat(root)?.kind != .Dir { fail Refusal { detail: "memory folder required" } }
+        memory_entries(root, 0)?
+        scope.push(folder.clone())
+    }
+    if scope.is_empty() { return }
+    let add: Vec<str> = ["add", "-A", "--"]
+    let staged: Vec<str> = ["diff", "--cached", "--name-only", "--"]
+    let commit: Vec<str> = ["commit", "-q", "--only", "-m", "Memory from run $attempt\n\nTico-Run: $attempt", "--"]
+    for folder in scope {
+        add.push(folder.clone())
+        staged.push(folder.clone())
+        commit.push(folder.clone())
+    }
+    let _ = git(path, add)?
+    if git(path, staged)?.is_empty() { return }
+    let _ = git(path, commit)?
+    if !git(path, staged)?.is_empty() { fail Refusal { detail: "memory still staged" } }
+}
+
+pub fn finish_memory(name: str, task: str, attempt: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let proof = execute("inspect", name, task, false) catch { Refusal { .. } | std.sys.IoError { .. } => return false }
+    let link = std.json.decode<Link>(proof) catch { std.json.Bad { .. } => return false }
+    if link.checkout_state != "ready" || !link.turn_grant { return false }
+    memory_commit(link.path, attempt) catch { Refusal { .. } | std.sys.IoError { .. } => return false }
+    true
+}

@@ -1,0 +1,312 @@
+namespace runner
+
+// Installed skills come only from the loopback hub. No file in a bundle is executed.
+priv struct SkillFile {
+    path: str
+    content: str
+}
+
+priv struct SkillBundle {
+    name: str
+    sha: str
+    files: Vec<SkillFile>
+}
+
+priv fn skill_name(name: str) -> bool {
+    runner.providers.skill_name(name)
+}
+
+priv fn skill_hash(sha: str) -> bool {
+    if sha.len() != 64 { return false }
+    let bytes: [u8] = sha
+    for c in bytes {
+        if (c < 'a' || c > 'f') && (c < '0' || c > '9') { return false }
+    }
+    true
+}
+
+priv fn count_chars(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += 1 }
+    n
+}
+
+priv fn bundle_path(path: str) -> bool {
+    if path.is_empty() || path.contains("\\") || path.contains("\0") || count_chars(path) > 200 { return false }
+    for segment in path.split("/") {
+        if segment.is_empty() || segment == "." || segment == ".." { return false }
+    }
+    true
+}
+
+priv fn parse_skill(v: std.json.Value) -> Vec<SkillFile> {
+    if !v.is_array() || v.len() > 100 { return [] }
+    let files: Vec<SkillFile> = []
+    let total: u64 = 0
+    let entry = false
+    for row in rows(v) {
+        let path = string(row, "path")
+        if !bundle_path(path) || !field(row, "content").is_str() { return [] }
+        let content = string(row, "content")
+        total += count_chars(content)
+        if total > 90000 || content.contains("\0") { return [] }
+        for f in files {
+            if f.path == path || f.path.starts_with("$path/") || path.starts_with("${f.path}/") { return [] }
+        }
+        if path == "SKILL.md" { entry = true }
+        files.push(SkillFile { path, content })
+    }
+    if !entry { return [] }
+    files.sort_by { a, b => a.path.cmp(b.path) }
+    files
+}
+
+priv fn skill_json(files: Vec<SkillFile>) -> str {
+    let data: Vec<str> = []
+    for f in files {
+        let path = std.json.encode(f.path)
+        let body = std.json.encode(f.content)
+        data.push("{\"content\":$body,\"path\":$path}")
+    }
+    let combined = std.text.join(data, ",")
+    "[$combined]"
+}
+
+priv fn skill_dir(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(meta) { return meta.kind is .Dir }
+    std.sys.Fs.create_dir_mode(path, 448) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn bundle_data(port: u64, sha: str) -> Vec<SkillFile> needs { Local, std.sys.Fs } {
+    let cache = "skill-bundles/$sha.json"
+    let cache_ok = skill_dir("skill-bundles")
+    if cache_ok && (try std.sys.Fs.lstat(cache)) is .Ok(stat) {
+        if stat.kind is .File && stat.nlink == 1 && stat.len <= 1000000 {
+            let previous = std.sys.Fs.read_text(cache) ?? ""
+            if digest_bytes(previous) == sha { return parse_skill(json(previous)) }
+        } else { cache_ok = false }
+    }
+    let answer = request(port, "skills/bundles/$sha", "", "")
+    if !success(answer) { return [] }
+    let files = parse_skill(field(answer.body, "files"))
+    if files.is_empty() { return [] }
+    let bytes = skill_json(files)
+    if digest_bytes(bytes) != sha { return [] }
+    if cache_ok { let _ = try std.sys.Fs.write_durable(cache, bytes, .Stable) }
+    files
+}
+
+// A reused folder must contain precisely the requested regular files and directories.
+priv fn materialize(root: str, plan: Vec<SkillFile>) -> bool needs { std.sys.Fs } {
+    let fresh = !((try std.sys.Fs.lstat(root)) is .Ok(_))
+    if !skill_dir(root) { return false }
+    let paths: Set<str> = Set.new()
+    let dirs: Vec<str> = [root.clone()]
+    for f in plan {
+        let path = root.clone()
+        let pieces = f.path.split("/")
+        for i in 0..pieces.len() {
+            path = std.path.join(path, pieces[i])
+            if i + 1 < pieces.len() {
+                if paths.insert(path.clone()) {
+                    if !skill_dir(path) { return false }
+                    dirs.push(path.clone())
+                }
+            } else {
+                if !paths.insert(path.clone()) { return false }
+                if fresh {
+                    if (try std.sys.Fs.lstat(path)) is .Ok(_) { return false }
+                    std.sys.Fs.write_durable(path, f.content, .Stable) catch { std.sys.IoError { .. } => return false }
+                }
+                let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+                if !(stat.kind is .File) || stat.nlink != 1 || stat.len != f.content.len() || (stat.mode & 73u16) != 0 { return false }
+                let actual = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
+                if actual != f.content { return false }
+            }
+        }
+    }
+    for dir in dirs {
+        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return false }
+        for entry in entries {
+            if !(entry.kind is .Dir) && !(entry.kind is .File) { return false }
+            if !paths.contains(std.path.join(dir, entry.name)) { return false }
+        }
+    }
+    true
+}
+
+// Remove a staged entry without following a link that replaced it.
+priv fn discard_skills(path: str) -> bool needs { std.sys.Fs } {
+    let entry = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return true }
+    if entry.kind is .Dir { return (try std.sys.Fs.remove_tree(path)) is .Ok(_) }
+    (try std.sys.Fs.remove(path)) is .Ok(_)
+}
+
+// Only the stager's digest names and their temporary counterparts are eligible.
+priv fn skill_stage_name(name: str) -> bool {
+    let leaf = name.clone()
+    if name.starts_with(".") {
+        if name.len() < 23 || (!name.ends_with(".old") && !name.ends_with(".new")) { return false }
+        leaf = name[1..name.len()-4].clone()
+    }
+    if leaf.len() < 18 || leaf.byte(leaf.len()-17) != '-' || leaf.starts_with(".") { return false }
+    let split = leaf.len()-17
+    if !identifier(leaf[..split]) { return false }
+    for i in split+1..leaf.len() {
+        let c = leaf.byte(i)
+        if (c < 'a' || c > 'f') && (c < '0' || c > '9') { return false }
+    }
+    true
+}
+priv fn prune_skills(base: str, keep: str, now: i64) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(base) catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        if entry.name == keep || !skill_stage_name(entry.name) { continue }
+        let path = std.path.join(base, entry.name)
+        let found = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
+        if entry.name.starts_with(".") || (now > 172_800_000_000_000 && found.modified.ns < now - 172_800_000_000_000) {
+            let _ = discard_skills(path)
+        }
+    }
+}
+
+// Keep an intact folder. Anything edited, linked or half written is replaced
+// by a complete copy under the same name, so a retained process sees one path.
+priv fn place_skills(base: str, leaf: str, plan: Vec<SkillFile>, now: i64) -> bool needs { std.sys.Fs } {
+    let folder = std.path.join(base, leaf)
+    if (try std.sys.Fs.lstat(folder)) is .Ok(found) {
+        if materialize(folder, plan) {
+            // Adding and removing an entry dates the folder for prune_skills.
+            if now - found.modified.ns > 3_600_000_000_000 {
+                let mark = std.path.join(folder, ".used")
+                let _ = try std.sys.Fs.write_durable(mark, "", .Stable)
+                let _ = discard_skills(mark)
+            }
+            return true
+        }
+    }
+    let fresh = std.path.join(base, ".$leaf.new")
+    let aside = std.path.join(base, ".$leaf.old")
+    if !discard_skills(fresh) || !discard_skills(aside) { return false }
+    if !materialize(fresh, plan) {
+        let _ = discard_skills(fresh)
+        return false
+    }
+    if (try std.sys.Fs.lstat(folder)) is .Ok(_) {
+        std.sys.Fs.rename(folder, aside) catch { std.sys.IoError { .. } => {
+            let _ = discard_skills(fresh)
+            return false
+        } }
+    }
+    std.sys.Fs.rename(fresh, folder) catch { std.sys.IoError { .. } => {
+        let _ = discard_skills(fresh)
+        return false
+    } }
+    let _ = discard_skills(aside)
+    true
+}
+
+// A process started in a checkout cannot use a path relative to the runner.
+priv fn skill_folder(folder: str, checkout: str) -> str needs { std.sys.Fs } {
+    if folder.is_empty() || checkout.is_empty() { return folder.clone() }
+    std.sys.Fs.resolve(folder) ?? ""
+}
+
+priv fn stage_skills(port: u64, aid: str, bot: str) -> str needs { Local, std.sys.Fs, std.sys.Clock } {
+    if !identifier(aid) || aid.starts_with(".") || bot.is_empty() { return "" }
+    let limit = now_us() + 30000000
+    let listing = request(port, "attempts/$aid/skills", "", "")
+    if !success(listing) { return "" }
+    let bundles: Vec<SkillBundle> = []
+    let names: Set<str> = Set.new()
+    let pairs: Vec<str> = []
+    for row in rows(field(listing.body, "skills")) {
+        let name = string(row, "name")
+        let sha = string(row, "sha256")
+        if !skill_name(name) || !skill_hash(sha) || !names.insert(name.clone()) { continue }
+        if now_us() >= limit { return "" }
+        let files = bundle_data(port, sha)
+        if !files.is_empty() {
+            pairs.push("$name:$sha")
+            bundles.push(SkillBundle { name, sha, files })
+        }
+        if names.len() >= 100 { break }
+    }
+    if bundles.is_empty() || !skill_dir("skill-sessions") { return "" }
+    pairs.sort()
+    let hash = digest_bytes(std.text.join(pairs, "\n"))
+    // A bot ID that is unsafe as a file name is named by its digest.
+    let safe = identifier(bot) && !bot.starts_with(".")
+    let named = digest_bytes(bot)
+    let owner = if safe { bot.clone() } else { named[..16].clone() }
+    let leaf = "$owner-${hash[..16]}"
+    let folder = "skill-sessions/$leaf"
+    let plan: Vec<SkillFile> = [SkillFile { path: ".agents/skills.json", content: r#"{"entries": [{"path": ".claude/skills"}]}"# }]
+    let staged: Vec<str> = []
+    for b in bundles {
+        let name = b.name.clone()
+        let sha = b.sha.clone()
+        staged.push("{\"name\":\"$name\",\"sha256\":\"$sha\"}")
+        for f in b.files {
+            plan.push(SkillFile { path: ".claude/skills/$name/${f.path}", content: f.content.clone() })
+        }
+    }
+    let now = std.time.wall_ns()
+    prune_skills("skill-sessions", leaf, now)
+    if !place_skills("skill-sessions", leaf, plan, now) || now_us() >= limit { return "" }
+    let entries = std.text.join(staged, ",")
+    let receipt = "{\"staged\":[$entries]}"
+    let key = digest_bytes(receipt)
+    let _ = request(port, "attempts/$aid/skills/receipt", receipt, "skills-receipt:$aid:${key[..16]}")
+    folder
+}
+
+test "bundle paths and payloads fit the company skill contract" {
+    assert skill_name("review-check") && !skill_name(".local") && !skill_name("A")
+    assert !skill_hash(std.text.repeat("X", 64))
+    for path in ["", "/", "/abs", "sub/", "a//b", "a/./b", "a/../b", "..", "a\\b", "x\0y"] {
+        assert !bundle_path(path)
+    }
+    assert !bundle_path(std.text.repeat("a", 201))
+    assert bundle_path(std.text.repeat("é", 200))
+    assert parse_skill(json(r#"[{"path":"SKILL.md","content":"a"},{"path":"SKILL.md","content":"b"}]"#)).is_empty()
+    assert parse_skill(json(r#"[{"path":"missing","content":"a"}]"#)).is_empty()
+    assert parse_skill(json(r#"[{"path":"SKILL.md","content":"a"},{"path":"SKILL.md/d","content":"b"}]"#)).is_empty()
+    assert parse_skill(json(r#"[{"path":"SKILL.md","content":false}]"#)).is_empty()
+    let long = std.text.repeat("z", 90001)
+    assert parse_skill(json("[{\"path\":\"SKILL.md\",\"content\":\"$long\"}]")).is_empty()
+    let valid = parse_skill(json(r#"[{"path":"notes/a","content":"x"},{"path":"SKILL.md","content":"✓"}]"#))
+    assert skill_json(valid) == r#"[{"content":"✓","path":"SKILL.md"},{"content":"x","path":"notes/a"}]"#
+}
+
+test "a changed staged folder is replaced under its own name and old ones are pruned" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = std.path.join(dir.path(), "sessions")
+        assert skill_dir(base)
+        let plan: Vec<SkillFile> = [SkillFile { path: ".claude/skills/brief/SKILL.md", content: "inert" }]
+        assert place_skills(base, "ops-1111111111111111", plan, 0)
+        let file = "$base/ops-1111111111111111/.claude/skills/brief/SKILL.md"
+        let first = std.sys.Fs.lstat("$base/ops-1111111111111111")?
+        assert place_skills(base, "ops-1111111111111111", plan, 0)
+        let same = std.sys.Fs.lstat("$base/ops-1111111111111111")?
+        assert first.inode == same.inode
+        std.sys.Fs.write_durable(file, "edited", .Stable)?
+        std.sys.Fs.create_dir_mode("$base/.ops-1111111111111111.new", 448)?
+        assert place_skills(base, "ops-1111111111111111", plan, 0)
+        assert (std.sys.Fs.read_text(file)?) == "inert"
+        assert (std.sys.Fs.list(base)?).len() == 1
+        assert place_skills(base, "ops-2222222222222222", plan, 0)
+        std.sys.Fs.create_dir_mode("$base/.ops-3333333333333333.old", 448)?
+        prune_skills(base, "ops-2222222222222222", same.modified.ns)
+        assert (std.sys.Fs.list(base)?).len() == 2
+        prune_skills(base, "ops-2222222222222222", same.modified.ns + 200_000_000_000_000)
+        let left = std.sys.Fs.list(base)?
+        assert left.len() == 1 && left[0].name == "ops-2222222222222222"
+        assert skill_folder("skill-sessions/ops-2222222222222222", "") == "skill-sessions/ops-2222222222222222"
+        assert skill_folder("", "tasks/example").is_empty()
+        assert skill_folder(base, "tasks/example").starts_with("/")
+    }
+}

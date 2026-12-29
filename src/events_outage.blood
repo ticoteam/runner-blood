@@ -1,0 +1,44 @@
+namespace runner
+
+// A real hub can be away for hours. Heartbeats then slow down together with
+// jitter, so a fleet does not return all at once, and no work is claimed until
+// one is answered. A fixture keeps its fixed one-second retry.
+priv struct Outage {
+    failures: u64 = 0
+}
+
+priv fn hub_away(outage: Outage) -> bool { outage.failures > 0 }
+
+// One second doubling to thirty, spread over the upper half of each step.
+priv fn outage_wait(failures: u64, draw: u64) -> u64 {
+    let wait: u64 = 1000000
+    for _ in 1..std.num.min<u64>(std.num.max<u64>(failures, 1), 6) { wait = wait * 2 }
+    reconnect_jitter(std.num.min<u64>(wait, 30000000), draw)
+}
+
+// The next heartbeat after one that ended at now. Zero keeps the usual time.
+priv fn outage_next(mut outage: Outage, ok: bool, now: u64) -> u64 needs { Local, std.sys.Stdio } {
+    if ok {
+        if outage.failures > 0 { std.sys.Stdio.eprintln("Tico runner: the hub answers again") }
+        outage.failures = 0
+        return 0
+    }
+    if outage.failures == 0 { std.sys.Stdio.eprintln("Tico runner: the hub did not accept a heartbeat; retrying with a growing delay") }
+    outage.failures = std.num.min<u64>(outage.failures + 1, 1000)
+    now + outage_wait(outage.failures, stream_entropy(now))
+}
+
+test "an outage doubles the heartbeat delay to thirty seconds and one answer ends it" {
+    assert outage_wait(1, 65535) == 1000000 && outage_wait(1, 0) == 500000
+    assert outage_wait(2, 65535) == 2000000 && outage_wait(5, 65535) == 16000000
+    assert outage_wait(6, 65535) == 30000000 && outage_wait(1000, 65535) == 30000000 && outage_wait(1000, 0) == 15000000
+    provide { Local, std.sys.Stdio.Capture } {
+        let outage = Outage {}
+        assert outage_next(mut outage, true, 5) == 0 && !hub_away(outage)
+        let first = outage_next(mut outage, false, 1000)
+        assert hub_away(outage) && first >= 501000 && first <= 1001000
+        let second = outage_next(mut outage, false, 1000)
+        assert second >= 1001000 && second <= 2001000
+        assert outage_next(mut outage, true, 1000) == 0 && !hub_away(outage)
+    }
+}

@@ -1,0 +1,68 @@
+namespace runner.services
+
+@derive(std.Json)
+priv struct GrantedTool {
+    service: str
+    env: str = ""
+    url: str
+    transport: str = "http"
+    headers: Map<str, str> = []
+}
+
+priv struct Omission {
+    connection: str
+    reason: str
+}
+
+// Only symbolic variables visible to this run participate. Compare the
+// transport after authorization and merge only supported connections.
+priv fn perbot(e: Event) -> str {
+    let pass = Event { op: "mcp", runtime: e.runtime.clone() }
+    for name in e.variables {
+        if variable(name) && e.held.contains(name) { pass.variables.push(name.clone()) }
+    }
+    let declared = pass.variables.clone()
+    let all = e.tools.clone()
+    for grant in e.grants {
+        let tool = Tool {
+            service: grant.service.clone(), env: grant.env.clone(),
+            mcp: Endpoint { url: grant.url.clone(), transport: grant.transport.clone(), headers: grant.headers.clone() },
+        }
+        all.push(tool)
+        if variable(grant.env) && !pass.variables.contains(grant.env) { pass.variables.push(grant.env.clone()) }
+    }
+    let accepted: Set<str> = []
+    let missing: Vec<Omission> = []
+    for i in 0..all.len() {
+        let item = all[i].clone()
+        let service = item.service.clone()
+        let env = item.env.clone()
+        let connection = connection_key(item)
+        if !safe_identifier(service) || (!env.is_empty() && !variable(env)) || !allowed_url(item.mcp.url) {
+            missing.push(Omission { connection, reason: "Invalid MCP declaration" })
+            continue
+        }
+        if i < e.tools.len() && carries_variable(item) && !declared.contains(env) {
+            missing.push(Omission { connection, reason: "$service: MCP server not passed, $env is not granted to this bot" })
+            continue
+        }
+        if configured(item, e.runtime, pass.variables, service) is .None {
+            let why = "Unsupported transport or headers"
+            if transport_kind(item.mcp.transport) == "sse" && (e.runtime == "codex" || e.runtime == "pi") {
+                let host = if e.runtime == "codex" { "Codex" } else { "pi (multi-provider)" }
+                why = cannot_use(host, ["http"], "", "sse")
+            }
+            missing.push(Omission { connection, reason: "$service: MCP server not passed. $why" })
+            continue
+        }
+        if accepted.insert(connection) { pass.tools.push(item) }
+    }
+    let problems: Vec<str> = []
+    for problem in missing {
+        if accepted.insert(problem.connection.clone()) { problems.push(problem.reason.clone()) }
+    }
+    let reply = mcp(pass)
+    let content = reply[0..reply.len() - 1]
+    let details = std.json.encode(problems)
+    "$content,\"problems\":$details}"
+}

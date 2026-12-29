@@ -1,0 +1,126 @@
+namespace runner
+
+// One question to a private Codex app-server: sign in when a token is given,
+// ask, then optionally list models. The scheduler steps it line by line.
+priv struct CodexTalk {
+    run: RealRun = RealRun {}
+    seen: u64 = 0
+    pending: u64 = 0
+    login: str = ""
+    method: str = ""
+    params: str = "{}"
+    list: bool = false
+    names: bool = false
+    answered: bool = false
+    result: std.json.Value = .Null
+    models: Vec<std.json.Value> = []
+    pages: u64 = 0
+    complete: bool = false
+}
+
+priv fn talk_arguments(store: str) -> Vec<str> {
+    ["app-server", "--listen", "stdio://", "-c", "cli_auth_credentials_store=\"$store\"", "-c", "features.plugins=false",
+        "-c", "features.remote_plugin=false", "-c", "features.apps=false", "-c", "analytics.enabled=false",
+        "-c", "check_for_update_on_startup=false"]
+}
+
+priv fn talk_line(pending: u64, method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$pending,\"method\":\"$method\",\"params\":$params}"
+}
+
+priv fn talk_send(mut talk: CodexTalk, frames: Vec<str>) -> bool needs { Local } {
+    let .Some(c) = talk.run.child else { return false }
+    for frame in frames { if Local.frame(c, frame) < 0 { return false } }
+    true
+}
+
+// The home is this question's own. Nothing of the computer's login is in it.
+priv fn talk_open(mut talk: CodexTalk, program: str, home: str, settings: Map<str, str>, until: u64) -> bool needs { Local } {
+    let vars: Map<str, str> = []
+    for name in settings.keys_view() { vars.insert(name.clone(), settings.lookup(name) ?? "") }
+    drop_competing(mut vars, "codex")
+    vars.insert("HOME", home.clone())
+    vars.insert("CODEX_HOME", home.clone())
+    let store = if talk.login.is_empty() { "file" } else { "ephemeral" }
+    if !real_run_begin(mut talk.run, program, talk_arguments(store), home, vars, until) { return false }
+    talk.pending = 1
+    let hello = r#"{"clientInfo":{"name":"tico-runner","version":"0.1"},"capabilities":{"experimentalApi":true}}"#
+    talk_send(mut talk, [talk_line(1, "initialize", hello)])
+}
+
+// What to send after one reply. An empty list means the exchange is over.
+priv fn talk_next(mut talk: CodexTalk, result: std.json.Value) -> Vec<str> {
+    if talk.pending == 1 {
+        let first = r#"{"method":"initialized","params":{}}"#
+        if talk.login.is_empty() {
+            talk.pending = 3
+            return [first, talk_line(3, talk.method, talk.params)]
+        }
+        talk.pending = 2
+        return [first, talk_line(2, "account/login/start", talk.login)]
+    }
+    if talk.pending == 2 {
+        if string(result, "type") != "chatgptAuthTokens" { return [] }
+        talk.pending = 3
+        return [talk_line(3, talk.method, talk.params)]
+    }
+    let cursor = ""
+    if talk.pending == 3 {
+        talk.answered = true
+        talk.result = result.clone()
+        if !talk.list { return [] }
+    } else {
+        let names = talk.names
+        runner.accounts.codex_job_page(mut talk.models, result, names)
+        cursor = string(result, "nextCursor")
+        if cursor.is_empty() { talk.complete = true; return [] }
+        if talk.pages >= 20 || cursor.len() > 512 { return [] }
+    }
+    talk.pages += 1
+    talk.pending += 1
+    let quoted = std.json.encode(cursor)
+    let params = if cursor.is_empty() { "{}" } else { "{\"cursor\":$quoted}" }
+    [talk_line(talk.pending, "model/list", params)]
+}
+
+// waiting, done or failed. A listing that breaks keeps the first answer.
+priv fn talk_step(mut talk: CodexTalk, now: u64) -> str needs { Local } {
+    let state = real_run_step(mut talk.run, now)
+    let text = real_run_text(talk.run)
+    while talk.seen < text.len() {
+        let end = text.find_from("\n", talk.seen) catch { std.NotFound {} => break }
+        let reply = json(text[talk.seen..end])
+        talk.seen = end + 1
+        if number(reply, "id", 0) != talk.pending || !string(reply, "method").is_empty() { continue }
+        let frames: Vec<str> = []
+        if field(reply, "error").is_null() { frames = talk_next(mut talk, field(reply, "result")) }
+        if frames.is_empty() || !talk_send(mut talk, frames) {
+            real_run_stop(mut talk.run)
+            return if talk.answered { "done" } else { "failed" }
+        }
+    }
+    if state == "waiting" { return "waiting" }
+    real_run_stop(mut talk.run)
+    if talk.answered { "done" } else { "failed" }
+}
+
+test "a Codex question signs in, asks once and pages its models" {
+    let talk = CodexTalk { pending: 1, login: r#"{"type":"chatgptAuthTokens"}"#, method: "account/rateLimits/read", list: true }
+    let first = talk_next(mut talk, .Null)
+    assert first.len() == 2 && first[0].contains("initialized") && first[1].contains("account/login/start")
+    let second = talk_next(mut talk, json(r#"{"type":"chatgptAuthTokens"}"#))
+    assert second.len() == 1 && second[0].contains("account/rateLimits/read") && !talk.answered
+    let listing = talk_next(mut talk, json(r#"{"rateLimits":{}}"#))
+    assert talk.answered && listing.len() == 1 && listing[0].contains("model/list") && listing[0].contains("\"id\":4")
+    let more = talk_next(mut talk, json(r#"{"data":[{"id":"one"}],"nextCursor":"next"}"#))
+    assert more.len() == 1 && more[0].contains("\"cursor\":\"next\"") && !talk.complete
+    assert talk_next(mut talk, json(r#"{"data":[{"id":"two"}]}"#)).is_empty() && talk.complete && talk.models.len() == 2
+}
+
+test "a Codex question never asks under a refused sign-in" {
+    let talk = CodexTalk { pending: 2, login: "{}", method: "account/rateLimits/read" }
+    assert talk_next(mut talk, json(r#"{"type":"apiKey"}"#)).is_empty() && !talk.answered
+    let saved = CodexTalk { pending: 1, method: "account/read", params: r#"{"refreshToken":true}"# }
+    let frames = talk_next(mut saved, .Null)
+    assert frames.len() == 2 && frames[1].contains("\"refreshToken\":true") && !frames[1].contains("login/start")
+}

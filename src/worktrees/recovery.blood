@@ -1,0 +1,181 @@
+namespace runner.worktrees
+
+// The parked checkout is authoritative. A second, stash-shaped Git object
+// protects edits if the original worktree is independently replaced. Creating
+// it never pushes, pops or drops an entry on refs/stash.
+priv struct Drafts {
+    bytes: u64 = 0
+    paths: u64 = 0
+    extra: Vec<str> = []
+    outputs: Vec<str> = []
+}
+
+priv fn collect_drafts(path: str, untracked: bool, mut files: Drafts)
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    let mode = if untracked { "--others" } else { "--cached" }
+    let raw = git(path, ["ls-files", "-z", mode])?
+    if raw.is_empty() { return }
+    let delimiter = std.text.from_scalar(0)
+    if !raw.ends_with(delimiter) { fail Refusal { detail: "invalid draft listing" } }
+    for name in raw.split(delimiter) {
+        if name.is_empty() { continue }
+        if files.paths >= 512 || name.len() > 512 || name.starts_with("/") {
+            fail Refusal { detail: "draft manifest limit" }
+        }
+        files.paths += 1
+        let current = path.clone()
+        let parts = name.split("/")
+        for i in 0..parts.len() {
+            let part = parts[i].clone()
+            if part.is_empty() || part == "." || part == ".." || lowercase_name(part) == ".git" {
+                fail Refusal { detail: "unsafe draft name" }
+            }
+            current = std.path.join(current, part)
+            if !entry_exists(current)? {
+                if untracked { fail Refusal { detail: "draft disappeared" } }
+                break
+            }
+            let info = std.sys.Fs.lstat(current)?
+            if i + 1 < parts.len() {
+                if info.kind != .Dir { fail Refusal { detail: "unsafe draft folder" } }
+            } else {
+                if info.kind != .File { fail Refusal { detail: "unsafe draft file" } }
+                if untracked && generated_output(name) {
+                    if generated_output(parts[0]) && valid_part(parts[0], false) && !files.outputs.contains(parts[0]) {
+                        files.outputs.push(parts[0].clone())
+                    }
+                    continue
+                }
+                if sensitive_file(name) { fail Refusal { detail: "sensitive draft requires review" } }
+                if info.len > 16777216 - files.bytes { fail Refusal { detail: "draft byte limit" } }
+                files.bytes += info.len
+                if untracked { files.extra.push(name.clone()) }
+            }
+        }
+    }
+}
+
+priv fn snapshot_drafts(path: str, marker: str, mut link: Link)
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    let files = Drafts {}
+    collect_drafts(path, false, mut files)?
+    collect_drafts(path, true, mut files)?
+    // Only move an entirely ignored, untracked generated directory. Keep
+    // every byte beside the parked worktree, including interrupted moves.
+    let task = link.task_id.clone()
+    for output in files.outputs {
+        let source = std.path.join(path, output)
+        if std.sys.Fs.lstat(source)?.kind != .Dir { continue }
+        if !git(path, ["ls-files", "--cached", "--", output.clone()])?.is_empty() ||
+            !git(path, ["ls-files", "--others", "--exclude-standard", "--", output.clone()])?.is_empty() { continue }
+        let moved = false
+        for n in 0..256 {
+            let folder = "retired/$task/.outputs-$n"
+            if entry_exists(folder)? { continue }
+            directory(folder)?
+            std.sys.Fs.rename(source, std.path.join(folder, output))?
+            moved = true
+            break
+        }
+        if !moved { fail Refusal { detail: "output archive full" } }
+    }
+    if files.extra.is_empty() && !link.dirty { return }
+    let reference = "refs/tico/session-wip/$task"
+    let index = "retired/$task/.draft-index"
+    if entry_exists(index)? || entry_exists("$index.lock")? {
+        fail Refusal { detail: "draft index requires review" }
+    }
+    let root = std.sys.Fs.resolve(".")?
+    let alternate = "$root/$index"
+    let head = link.head.clone()
+    let staged = git(path, ["write-tree"])?
+    let second = git(path, ["commit-tree", staged.clone(), "-p", head.clone(), "-m", "Session index"])?
+    let _ = git_index(path, ["read-tree", staged], false, alternate)?
+    let _ = git_index(path, ["add", "-u"], false, alternate)?
+    let work = git_index(path, ["write-tree"], false, alternate)?
+    let _ = git_index(path, ["read-tree", "--empty"], false, alternate)?
+    if !files.extra.is_empty() {
+        let args: Vec<str> = ["add", "-f", "--"]
+        for name in files.extra { args.push(name.clone()) }
+        let _ = git_index(path, args, false, alternate)?
+    }
+    let extras = git_index(path, ["write-tree"], false, alternate)?
+    let third = git(path, ["commit-tree", extras, "-m", "Session drafts"])?
+    let snapshot = git(path, ["commit-tree", work, "-p", head, "-p", second, "-p", third, "-m", "Session recovery"])?
+    if !object_id(snapshot) { fail Refusal { detail: "invalid draft snapshot" } }
+    if entry_exists(index)? { std.sys.Fs.remove(index)? }
+    // Create only. An unrelated recovery ref must never be overwritten.
+    link.draft_pending = snapshot.clone()
+    save(marker, link)?
+    let _ = git(path, ["update-ref", reference, snapshot.clone(), ""])?
+    link.draft_pending = ""
+    link.session_wip = snapshot
+}
+
+priv fn verify_drafts(base: str, link: Link) needs { std.sys.Process } fails { Refusal } {
+    if link.session_wip.is_empty() { return }
+    let task = link.task_id.clone()
+    let snapshot = link.session_wip.clone()
+    let reference = "refs/tico/session-wip/$task"
+    if !link.session || !object_id(snapshot) ||
+        git(base, ["rev-parse", "--verify", reference.clone()])? != snapshot ||
+        git(base, ["rev-parse", "--verify", "$reference^1"])? != link.head {
+        fail Refusal { detail: "inconsistent draft snapshot" }
+    }
+}
+
+priv fn finish_drafts(base: str, marker: str, mut link: Link, replaced: bool)
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    if link.session_wip.is_empty() { return }
+    verify_drafts(base, link)?
+    let task = link.task_id.clone()
+    let snapshot = link.session_wip.clone()
+    let reference = "refs/tico/session-wip/$task"
+    if replaced {
+        // The old lane was independently removed or moved. Keep its snapshot
+        // for manual recovery. Never write over the replacement's draft.
+        let recovery = "refs/tico/session-recovery/$task"
+        let existing = tracked_ref(base, recovery)?
+        if existing != snapshot {
+            let _ = git(base, ["update-ref", recovery, snapshot.clone(), ""])?
+        }
+    }
+    // The release receipt can survive either side of the conditional deletion.
+    link.session_wip = ""
+    link.draft_release = snapshot.clone()
+    save(marker, link)?
+    let _ = git(base, ["update-ref", "-d", reference, snapshot])?
+    link.draft_release = ""
+    save(marker, link)?
+}
+
+priv fn resume_drafts(base: str, marker: str, mut link: Link)
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    if !link.session || link.state != "present" || !link.session_wip.is_empty() ||
+        (!link.draft_pending.is_empty() && !link.draft_release.is_empty()) {
+        fail Refusal { detail: "ambiguous session snapshot" }
+    }
+    let task = link.task_id.clone()
+    let pending = !link.draft_pending.is_empty()
+    let expected = if pending { link.draft_pending.clone() } else { link.draft_release.clone() }
+    let reference = "refs/tico/session-wip/$task"
+    if !object_id(expected) { fail Refusal { detail: "invalid session receipt" } }
+    let actual = git(base, ["for-each-ref", "--format=%(objectname)", reference.clone()])?
+    if !actual.is_empty() {
+        if actual != expected { fail Refusal { detail: "session snapshot changed" } }
+        if pending {
+            // Interruption before parking. The original remains live. Keep a
+            // recovery ref as well, in case its drafts changed in the meantime.
+            link.session_wip = expected.clone()
+            link.draft_pending = ""
+            link.parking_owner = ""
+            finish_drafts(base, marker, mut link, true)?
+            return
+        }
+        let _ = git(base, ["update-ref", "-d", reference, expected])?
+    }
+    link.parking_owner = ""
+    link.draft_pending = ""
+    link.draft_release = ""
+    save(marker, link)?
+}

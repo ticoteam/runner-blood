@@ -1,0 +1,425 @@
+// Contract adapted from Tico runner-rs/src/claude_login.rs at c4cf6bd113.
+namespace runner
+
+// The hub leases one refresh of a company plan to one computer at a time. The
+// rotated login may exist nowhere else, so it is on disk before its private
+// workspace goes, and it stays there until the hub has answered for it.
+priv struct RealPlans {
+    next: u64 = 0
+    retry: u64 = 0
+    asked: u64 = 0
+    live: str = ""
+    poll: Flight = Flight {}
+    post: Flight = Flight {}
+    done: Map<str, u64> = []
+    refreshes: Vec<std.json.Value> = []
+    usages: Vec<std.json.Value> = []
+    // Receipts no one has acknowledged, below the root.
+    root: str = "claude-logins"
+    owed: Vec<str> = []
+    report_path: str = ""
+    report: str = ""
+    job: std.json.Value = .Null
+    kind: str = ""
+    folder: str = ""
+    run: RealRun = RealRun {}
+    talk: CodexTalk = CodexTalk {}
+}
+
+priv const PLAN_USAGE: str = "https://api.anthropic.com/api/oauth/usage?cedar_ember=1&skip_spend=1"
+
+priv fn plan_name(id: str) -> bool {
+    if id.is_empty() || id.len() > 80 { return false }
+    let bytes: [u8] = id
+    for c in bytes {
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+priv fn plans_busy(p: RealPlans) -> bool {
+    !p.kind.is_empty() || !p.owed.is_empty() || !p.report.is_empty() || !p.refreshes.is_empty() || !p.usages.is_empty()
+}
+
+priv fn plans_stop(mut p: RealPlans) needs { Local, std.sys.Fs } {
+    real_run_stop(mut p.run)
+    real_run_stop(mut p.talk.run)
+    abandon(mut p.poll)
+    abandon(mut p.post)
+    // A refresh cut short keeps its workspace. The next start reads it.
+    if p.kind == "codex_usage" { let _ = try std.sys.Fs.remove_tree(p.folder) }
+    p.kind = ""
+}
+
+// The login a Claude refresh left behind, or why there is none.
+priv fn claude_rotation(old: std.json.Value, creds: str, settings: str, status: std.json.Value) -> (str, str) {
+    let oauth = field(json(creds), "claudeAiOauth")
+    let before = field(old, "claudeAiOauth")
+    let access = string(oauth, "accessToken")
+    let renewal = string(oauth, "refreshToken")
+    if access.is_empty() || renewal.is_empty() {
+        let out = field(status, "loggedIn") is .Bool(false)
+        return (if out { "rejected" } else { "failed" }, "")
+    }
+    if renewal == string(before, "refreshToken") || access == string(before, "accessToken") { return ("failed", "") }
+    let account = field(json(settings), "oauthAccount")
+    let known = field(old, "oauthAccount")
+    if account.is_null() || string(account, "emailAddress") != string(known, "emailAddress") { account = known }
+    let row = std.json.object()
+    row.push("claudeAiOauth", oauth)
+    row.push("oauthAccount", account)
+    ("succeeded", row.finish().encode())
+}
+
+priv fn codex_rotation(old: std.json.Value, saved: str, signed_out: bool) -> (str, str) {
+    let before = field(old, "tokens")
+    let after = field(json(saved), "tokens")
+    let access = string(after, "access_token")
+    let renewal = string(after, "refresh_token")
+    let account = string(before, "account_id")
+    let same = access == string(before, "access_token") && renewal == string(before, "refresh_token")
+    if access.is_empty() || renewal.is_empty() || same || (!account.is_empty() && account != string(after, "account_id")) {
+        return (if signed_out { "rejected" } else { "failed" }, "")
+    }
+    ("succeeded", saved.clone())
+}
+
+priv fn plan_receipt(job: std.json.Value, state: str, value: str) -> str {
+    let row = std.json.object()
+    row.push("lease", field(job, "lease"))
+    row.push("revision", field(job, "revision"))
+    row.push("state", .Str(state.clone()))
+    if state == "succeeded" { row.push("value", .Str(value.clone())) }
+    row.finish().encode()
+}
+
+priv fn pending_receipt(job: std.json.Value) -> str {
+    let plan = string(job, "subscription")
+    let lease = string(job, "lease")
+    "$plan/pending-$lease.json"
+}
+
+priv fn plans_settle(mut p: RealPlans, state: str, value: str) needs { std.sys.Fs } {
+    let folder = p.folder.clone()
+    let path = pending_receipt(p.job)
+    let body = plan_receipt(p.job, state, value)
+    p.kind = ""
+    p.folder = ""
+    std.sys.Fs.write_durable("${p.root}/$path", body, .Stable) catch { std.sys.IoError { .. } => return }
+    if !p.owed.contains(path) { p.owed.push(path) }
+    let _ = try std.sys.Fs.remove_tree(folder)
+}
+
+priv fn plans_outcome(kind: str, job: std.json.Value, folder: str, status: std.json.Value, signed_out: bool) -> (str, str)
+    needs { std.sys.Fs } {
+    let old = json(string(job, "value"))
+    if kind == "codex" {
+        let saved = std.sys.Fs.read_text("$folder/auth.json") ?? ""
+        return codex_rotation(old, saved, signed_out)
+    }
+    let creds = std.sys.Fs.read_text("$folder/.claude/.credentials.json") ?? ""
+    let settings = std.sys.Fs.read_text("$folder/.claude/.claude.json") ?? ""
+    claude_rotation(old, creds, settings, status)
+}
+
+// Workspaces and receipts a stopped runner left. A receipt wins over the
+// workspace it came from.
+priv fn plans_recover(mut p: RealPlans) needs { std.sys.Fs } {
+    let plans = std.sys.Fs.list(p.root) catch { std.sys.IoError { .. } => return }
+    for entry in plans {
+        let plan = entry.name.clone()
+        if !plan_name(plan) { continue }
+        let base = "${p.root}/$plan"
+        let entries = std.sys.Fs.list(base) catch { std.sys.IoError { .. } => continue }
+        let names: Vec<str> = []
+        for item in entries { names.push(item.name.clone()) }
+        for item in entries {
+            let name = item.name.clone()
+            let path = "$base/$name"
+            if name.starts_with("pending-") && name.ends_with(".json") {
+                let receipt = "$plan/$name"
+                if !p.owed.contains(receipt) { p.owed.push(receipt) }
+                continue
+            }
+            if !name.starts_with("work-") { continue }
+            let job = json(std.sys.Fs.read_text("$path/job.json") ?? "")
+            let lease = string(job, "lease")
+            // Without its job nothing was refreshed there.
+            if !plan_name(lease) || string(job, "subscription") != plan || names.contains("pending-$lease.json") {
+                let _ = try std.sys.Fs.remove_tree(path)
+                continue
+            }
+            let (state, value) = plans_outcome(string(job, "provider"), job, path, .Null, false)
+            p.job = job
+            p.folder = path
+            plans_settle(mut p, state, value)
+        }
+    }
+}
+
+priv fn plans_received(mut p: RealPlans, body: std.json.Value, now: u64) {
+    let old: Vec<str> = []
+    for key in p.done.keys_view() { if now >= (p.done.lookup(key) ?? 0) + 1800000 { old.push(key.clone()) } }
+    for key in old { let _ = p.done.remove(key) }
+    for job in rows(field(body, "refreshes")) {
+        let lease = string(job, "lease")
+        if p.refreshes.len() >= 4 || !plan_name(lease) || !plan_name(string(job, "subscription")) ||
+            p.done.contains(lease) || p.owed.contains(pending_receipt(job)) { continue }
+        p.done.insert(lease, now)
+        p.refreshes.push(job.clone())
+    }
+    for job in rows(field(body, "usage")) {
+        let id = string(job, "id")
+        if p.usages.len() >= 4 || !plan_name(id) || !plan_name(string(job, "subscription")) || p.done.contains(id) { continue }
+        p.done.insert(id, now)
+        p.usages.push(job.clone())
+    }
+}
+
+priv fn plans_refresh(mut p: RealPlans, base: RealTurn, job: std.json.Value, now: u64) needs { Local, std.sys.Fs } {
+    let plan = string(job, "subscription")
+    let lease = string(job, "lease")
+    let shelf = "${p.root}/$plan"
+    let work = "$shelf/work-$lease"
+    let old = json(string(job, "value"))
+    p.job = job.clone()
+    p.folder = work.clone()
+    let codex = string(job, "provider") == "codex"
+    let renewal = if codex { string(field(old, "tokens"), "refresh_token") } else { string(field(old, "claudeAiOauth"), "refreshToken") }
+    // Without a folder for the receipt nothing is tried. The lease runs out.
+    if !skill_dir(p.root) || !skill_dir(shelf) { return }
+    if renewal.is_empty() { plans_settle(mut p, "failed", ""); return }
+    let vars: Map<str, str> = real_inherited()
+    let runtime = if codex { "codex" } else { "claude-code" }
+    let program = account_program(base, runtime, mut vars)
+    let home = "${base.root}/$work"
+    let ready = !program.is_empty() && skill_dir(work) && plan_file(work, "job.json", job.encode())
+    if ready && codex && plan_file(work, "auth.json", string(job, "value")) {
+        p.talk = CodexTalk { method: "account/read", params: r#"{"refreshToken":true}"# }
+        if talk_open(mut p.talk, program, home, vars, now + 60000) { p.kind = "codex_refresh"; return }
+    }
+    if ready && !codex && skill_dir("$work/.claude") {
+        // An access token that looks expired makes the command renew it.
+        let expired = command_row(field(old, "claudeAiOauth"), "expiresAt", std.json.Value.from_u64(1000))
+        let creds = std.json.object()
+        creds.push("claudeAiOauth", expired)
+        let settings = std.json.object()
+        settings.push("oauthAccount", field(old, "oauthAccount"))
+        settings.push("hasCompletedOnboarding", .Bool(true))
+        if plan_file(work, ".claude/.credentials.json", creds.finish().encode()) &&
+            plan_file(work, ".claude/.claude.json", settings.finish().encode()) {
+            drop_competing(mut vars, "claude")
+            vars.insert("HOME", home.clone())
+            vars.insert("CLAUDE_CONFIG_DIR", "$home/.claude")
+            let args: Vec<str> = ["auth", "status", "--json"]
+            if real_run_open(mut p.run, program, args, home, vars, "", now + 60000) { p.kind = "claude_refresh"; return }
+        }
+    }
+    plans_settle(mut p, "failed", "")
+}
+
+priv fn plan_file(folder: str, name: str, content: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.write_durable("$folder/$name", content, .Stable)) is .Ok(_)
+}
+
+priv fn plans_usage(mut p: RealPlans, base: RealTurn, job: std.json.Value, now: u64) needs { Local, std.sys.Fs } {
+    p.job = job.clone()
+    let id = string(job, "id")
+    if string(job, "provider") == "codex" {
+        let vars: Map<str, str> = real_inherited()
+        let program = account_program(base, "codex", mut vars)
+        let folder = "codex-usage/$id"
+        p.folder = folder.clone()
+        let login = codex_login_params(string(job, "token"), string(job, "account_id"))
+        p.talk = CodexTalk { login: login.clone(), method: "account/rateLimits/read", list: flag(job, "models"),
+            names: flag(job, "display_names") }
+        if !program.is_empty() && !login.is_empty() && skill_dir("codex-usage") && skill_dir(folder) &&
+            talk_open(mut p.talk, program, "${base.root}/$folder", vars, now + 60000) {
+            p.kind = "codex_usage"
+            return
+        }
+        let _ = try std.sys.Fs.remove_tree(folder)
+    } else {
+        let request = RealFetch { url: PLAN_USAGE, token: string(job, "token"), headers: ["anthropic-beta: oauth-2025-04-20"] }
+        if !request.token.is_empty() && fetch_open(mut p.run, request, base.root, now) { p.kind = "claude_usage"; return }
+    }
+    plans_reported(mut p, "{\"id\":\"$id\",\"state\":\"failed\"}")
+}
+
+priv fn plans_reported(mut p: RealPlans, body: str) {
+    let plan = string(p.job, "subscription")
+    p.report_path = "runner-claude-logins/$plan/usage"
+    p.report = body.clone()
+    p.kind = ""
+}
+
+// A quota answer in the shape the shared projection reads.
+priv fn usage_observation(reply: Fetched, seconds: u64) -> std.json.Value {
+    let body = json(reply.body)
+    if !body.is_object() { body = std.json.object().finish() }
+    let row = command_row(body, "status", std.json.Value.from_u64(reply.status))
+    row = command_row(row, "now", std.json.Value.from_u64(seconds))
+    command_row(row, "retry_after", .Str(if reply.retry_s > 0 { "${reply.retry_s}" } else { "" }))
+}
+
+priv fn plans_running(mut p: RealPlans, now: u64) needs { Local, std.sys.Fs, std.sys.Clock } {
+    let seconds = (std.time.wall_ns() / 1_000_000_000).to_u64()
+    if p.kind == "codex_refresh" || p.kind == "codex_usage" {
+        let state = talk_step(mut p.talk, now)
+        if state == "waiting" { return }
+        if p.kind == "codex_refresh" {
+            let out = state == "done" && field(p.talk.result, "account").is_null()
+            let (verdict, value) = plans_outcome("codex", p.job, p.folder, .Null, out)
+            plans_settle(mut p, verdict, value)
+        } else {
+            let complete = p.talk.list && p.talk.complete
+            let limits = if state == "done" { p.talk.result.clone() } else { std.json.Value.Null }
+            let body = runner.accounts.codex_job_report(string(p.job, "id"), limits, seconds, p.talk.models, complete)
+            let _ = try std.sys.Fs.remove_tree(p.folder)
+            plans_reported(mut p, body)
+        }
+        p.talk = CodexTalk {}
+        return
+    }
+    let state = real_run_step(mut p.run, now)
+    if state == "waiting" { return }
+    let text = if state == "done" { real_run_text(p.run) } else { "" }
+    p.run = RealRun {}
+    if p.kind == "claude_refresh" {
+        // Even a command stopped for taking too long may have renewed it.
+        let (verdict, value) = plans_outcome("claude", p.job, p.folder, json(text), false)
+        plans_settle(mut p, verdict, value)
+        return
+    }
+    let seen = usage_observation(fetch_reply(text), seconds)
+    let body = runner.accounts.claude_usage(string(p.job, "id"), seen, flag(p.job, "scoped_model"))
+    plans_reported(mut p, body)
+}
+
+priv fn plans_answer(mut p: RealPlans, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Fs } {
+    let path = p.report_path.clone()
+    let body = p.report.clone()
+    let file = ""
+    if body.is_empty() {
+        file = "${p.root}/${p.owed[0]}"
+        let parts = p.owed[0].split("/")
+        let plan = parts[0].clone()
+        path = "runner-claude-logins/$plan/refreshed"
+        body = std.sys.Fs.read_text(file) ?? ""
+        if !json(body).is_object() {
+            let _ = try std.sys.Fs.remove(file)
+            let _ = p.owed.try_remove(0)
+            return
+        }
+    }
+    let .Some(r) = browser_http(mut p.post, port, path, body, "", now, mut scratch) else { return }
+    if !success(r) && retryable(r) { p.retry = now + 5000; return }
+    p.report = ""
+    if file.is_empty() { return }
+    let _ = try std.sys.Fs.remove(file)
+    let _ = p.owed.try_remove(0)
+    p.next = now
+}
+
+// The hub's list of plan work, and newer sign-ins for the plans in use here.
+priv fn plans_poll(mut p: RealPlans, mut renewals: CodexRenewals, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Fs } {
+    if p.poll.handle.is_none() {
+        let due = if renewals_waiting(renewals) { std.num.min<u64>(p.next, p.asked + 1000) } else { p.next }
+        if now < due { return }
+        // Only an idle host may read what a stopped one left.
+        if !plans_busy(p) { plans_recover(mut p) }
+        p.asked = now
+        p.live = renewals_live(renewals)
+    }
+    let live = p.live.clone()
+    let answer = browser_http(mut p.poll, port, "runner-claude-logins", live, "", now, mut scratch)
+    let .Some(r) = answer else { return }
+    let absent = r.status == 404 || r.status == 405 || r.status == 422
+    p.next = now + (if absent { 600000u64 } else { 60000u64 })
+    if !success(r) { return }
+    plans_received(mut p, r.body, now)
+    renewals_received(mut renewals, r.body)
+}
+
+priv fn plans_tick(mut p: RealPlans, mut renewals: CodexRenewals, base: RealTurn, port: u64, now: u64, mut scratch: std.bytes.Bytes)
+    needs { Local, std.sys.Fs, std.sys.Clock } {
+    if !p.kind.is_empty() { plans_running(mut p, now) }
+    // A turn that waits for a newer sign-in cannot wait for the work below.
+    if p.poll.handle.is_some() || renewals_waiting(renewals) || !plans_busy(p) { plans_poll(mut p, mut renewals, port, now, mut scratch) }
+    // A job starts only when nothing is owed, so one kind of answer waits here.
+    if !p.owed.is_empty() || !p.report.is_empty() {
+        if now >= p.retry { plans_answer(mut p, port, now, mut scratch) }
+        return
+    }
+    if !p.kind.is_empty() { return }
+    if p.refreshes.try_remove(0) is .Some(job) { plans_refresh(mut p, base, job, now); return }
+    if p.usages.try_remove(0) is .Some(job) { plans_usage(mut p, base, job, now) }
+}
+
+test "a Claude refresh counts only when both tokens rotated" {
+    let old = json(r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r"},"oauthAccount":{"emailAddress":"one@example.invalid"}}"#)
+    let (state, value) = claude_rotation(old, r#"{"claudeAiOauth":{"accessToken":"b","refreshToken":"s"}}"#, "", .Null)
+    assert state == "succeeded" && value.contains("one@example.invalid") && value.contains("\"s\"")
+    let (same, _) = claude_rotation(old, r#"{"claudeAiOauth":{"accessToken":"b","refreshToken":"r"}}"#, "", .Null)
+    assert same == "failed"
+    let (gone, _) = claude_rotation(old, "", "", json(r#"{"loggedIn":false}"#))
+    let (unknown, _) = claude_rotation(old, "", "", .Null)
+    assert gone == "rejected" && unknown == "failed"
+    let other = r#"{"oauthAccount":{"emailAddress":"else@example.invalid"}}"#
+    let (_, kept) = claude_rotation(old, r#"{"claudeAiOauth":{"accessToken":"b","refreshToken":"s"}}"#, other, .Null)
+    assert !kept.contains("else@example.invalid")
+}
+
+test "a Codex refresh must keep its account" {
+    let old = json(r#"{"tokens":{"access_token":"a","refresh_token":"r","account_id":"one"}}"#)
+    let (moved, _) = codex_rotation(old, r#"{"tokens":{"access_token":"b","refresh_token":"s","account_id":"two"}}"#, false)
+    let (kept, value) = codex_rotation(old, r#"{"tokens":{"access_token":"b","refresh_token":"r","account_id":"one"}}"#, false)
+    let (gone, _) = codex_rotation(old, "", true)
+    assert moved == "failed" && kept == "succeeded" && value.contains("\"b\"") && gone == "rejected"
+}
+
+test "plan jobs run once, with safe names and at most four at a time" {
+    let p = RealPlans {}
+    let body = json(r#"{"refreshes":[{"lease":"one","subscription":"p"},{"lease":"../x","subscription":"p"},{"lease":"one","subscription":"p"}],"usage":[{"id":"a","subscription":"p"},{"id":"b","subscription":"p"},{"id":"c","subscription":"p"},{"id":"d","subscription":"p"},{"id":"e","subscription":"p"}]}"#)
+    plans_received(mut p, body, 1000)
+    assert p.refreshes.len() == 1 && p.usages.len() == 4 && plans_busy(p)
+    p.refreshes = []
+    p.usages = []
+    plans_received(mut p, body, 2000)
+    assert p.refreshes.is_empty() && p.usages.len() == 1
+    plans_received(mut p, body, 1802000)
+    assert p.refreshes.len() == 1
+}
+
+test "a stopped refresh is settled from its workspace and never lost" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let shelf = std.path.join(dir.path(), "plan")
+        for folder in [shelf.clone(), "$shelf/work-one", "$shelf/work-one/.claude", "$shelf/work-two"] {
+            std.sys.Fs.create_dir_mode(folder, 448)?
+        }
+        let old = std.json.encode(r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r"}}"#)
+        std.sys.Fs.write_durable("$shelf/work-one/job.json",
+            "{\"lease\":\"one\",\"subscription\":\"plan\",\"revision\":2,\"value\":$old}", .Stable)?
+        std.sys.Fs.write_durable("$shelf/work-one/.claude/.credentials.json",
+            r#"{"claudeAiOauth":{"accessToken":"b","refreshToken":"s"}}"#, .Stable)?
+        let p = RealPlans { root: "${dir.path()}" }
+        plans_recover(mut p)
+        assert p.owed.len() == 1 && p.owed[0] == "plan/pending-one.json" && p.kind.is_empty()
+        let receipt = json(std.sys.Fs.read_text("$shelf/pending-one.json")?)
+        assert string(receipt, "state") == "succeeded" && string(receipt, "value").contains("\"s\"")
+        assert !(std.sys.Fs.exists("$shelf/work-one") ?? true) && !(std.sys.Fs.exists("$shelf/work-two") ?? true)
+        // The receipt outlives another stop.
+        let next = RealPlans { root: "${dir.path()}" }
+        plans_recover(mut next)
+        assert next.owed.len() == 1
+    }
+}
+
+test "a quota answer keeps its status and retry delay" {
+    let limited = usage_observation(Fetched { status: 429, body: "slow down", retry_s: 90 }, 1800000000)
+    assert string(json(runner.accounts.claude_usage("one", limited, false)), "state") == "limited"
+    let empty = usage_observation(Fetched {}, 1800000000)
+    assert string(json(runner.accounts.claude_usage("one", empty, false)), "state") == "failed"
+}

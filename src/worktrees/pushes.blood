@@ -1,0 +1,76 @@
+namespace runner.worktrees
+
+// A files-backend reflog records the update time after the committer, before
+// the zone. The commit timestamp can be years older than the actual push.
+priv fn push_count(log: str, since: u64) -> u64 {
+    let count = 0u64
+    for line in log.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 2 || parts[1] != "update by push" { continue }
+        let fields = parts[0].split(" ")
+        let n = fields.len()
+        if n < 6 || !object_id(fields[0]) || !object_id(fields[1]) || !fields[n - 3].ends_with(">") { continue }
+        let at = std.num.parse_u64(fields[n - 2]) catch { std.Malformed { .. } | std.Overflow {} => 0u64 }
+        if at != 0 && at >= since {
+            count += 1
+            if count == 1000 { break }
+        }
+    }
+    count
+}
+
+// Managed Git config permits no persistent remote or branch settings. The
+// fixture driver can supply origin for one Git invocation. Never follow a
+// link-provided ref, a shared main branch or a path outside a verified lane.
+priv fn checked_pushes(path: str, since: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    let parts = path.split("/")
+    if parts.len() != 3 || parts[0] != "tasks" { return 0 }
+    check_location(path)?
+    let key = parts[2].clone()
+    let lane = parts[1].clone()
+    let base = "repos/$key"
+    for dir in ["repos", base.clone(), "$base/.git", "tasks/.checkout-state", "tasks/.checkout-state/$lane"] {
+        if std.sys.Fs.lstat(dir)?.kind != .Dir { return 0 }
+    }
+    let name = read("$base/.git/tico-managed")?
+    if turn_path(name, lane) != path { return 0 }
+    let proof = read("tasks/.checkout-state/$lane/$key.json")?
+    let link = std.json.decode<Link>(proof) catch { std.json.Bad { .. } => fail Refusal { detail: "invalid checkout proof" } }
+    let branch = link.branch.clone()
+    if link.path != path || link.repo != name || link.task_id != lane || link.expected_base != base ||
+        (branch != "task/$lane/$key" && !turn_branch(branch)) { return 0 }
+    managed(base, name)?
+    let metadata = linked_metadata(base, path)?
+    if read("$metadata/HEAD")?.trim() != "ref: refs/heads/$branch" { return 0 }
+    push_count(read("$base/.git/logs/refs/remotes/origin/$branch")?, since)
+}
+
+pub fn pushes(paths: Vec<str>, since: u64) -> str needs { std.sys.Fs } {
+    let seen: Set<str> = []
+    let reports = ""
+    for path in paths {
+        if path.is_empty() || seen.contains(path) { continue }
+        if seen.len() >= 256 { break }
+        let _ = seen.insert(path.clone())
+        let count = checked_pushes(path, since) catch { Refusal { .. } | std.sys.IoError { .. } => 0u64 }
+        if count > 0 {
+            if !reports.is_empty() { reports.push(",") }
+            let encoded = std.json.encode(path)
+            reports.push("{\"path\":$encoded,\"count\":$count}")
+        }
+    }
+    if reports.is_empty() { return "" }
+    ",\"pushes\":[$reports]"
+}
+
+test "pushes use the inclusive reflog clock and exact operation" {
+    let id = "1111111111111111111111111111111111111111"
+    let prefix = "$id $id Fixture User <fixture@example.invalid>"
+    let log = "$prefix 400 +0000\tupdate by push\n$prefix 401 +0000\tupdate by push\n"
+    log.push("$prefix 402 +0000\tfetch origin: fast-forward\n$prefix 403 +0000\tupdate by push extra\n")
+    assert push_count(log, 400) == 2 && push_count(log, 401) == 1
+    assert push_count(log, 4000) == 0
+    let many = ""
+    for i in 0..1001 { many.push("$prefix 400 +0000\tupdate by push\n") }
+    assert push_count(many, 400) == 1000
+}

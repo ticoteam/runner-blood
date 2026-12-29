@@ -1,0 +1,122 @@
+namespace runner.providers;
+
+// Display-only metadata. No command from the transcript is executed.
+priv fn lower(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c >= 'A' && c <= 'Z' { out.push(std.text.from_scalar(c + 32)) }
+        else { out.push(std.text.from_scalar(c)) }
+    }
+    out
+}
+
+priv fn any_word(text: str, words: Vec<str>) -> bool {
+    for word in words { if text.contains(word) { return true } }
+    false
+}
+
+priv fn summary_text(text: str) -> str {
+    if text.len() > 180 || any_word(text, ["\n", "\r", "Bearer ", "://", "=", "?", "sk-", "ghp_", "github_pat_"]) { return "" }
+    text.clone()
+}
+
+priv fn shell_body(line: str) -> str {
+    let pieces = line.trim().split(" ")
+    if pieces.len() >= 3 {
+        let executable = pieces[0].split("/")
+        let shell = executable[executable.len() - 1].clone()
+        if (shell == "sh" || shell == "bash" || shell == "zsh") && (pieces[1] == "-lc" || pieces[1] == "-c") {
+            let script = std.text.join(pieces.slice(2, pieces.len()), " ")
+            if script.len() >= 2 && script.starts_with("'") && script.ends_with("'") {
+                return script[1..script.len()-1].clone()
+            }
+        }
+    }
+    line.clone()
+}
+
+priv fn command_tokens(line: str) -> Vec<str> {
+    let clean = line.replace("\t", " ").replace("'", "").replace("\"", "")
+    let words: Vec<str> = []
+    for token in clean.split(" ") {
+        if token.is_empty() { continue }
+        if words.is_empty() && (token.contains("=") || token == "env") { continue }
+        words.push(token.clone())
+    }
+    words
+}
+
+priv fn runs(line: str) -> Vec<str> {
+    shell_body(line).replace("&&", "\n").replace("||", "\n").replace("|", "\n").replace(";", "\n").split("\n")
+}
+
+priv fn program(line: str) -> str {
+    let first = ""
+    for part in runs(line) {
+        let words = command_tokens(part)
+        if words.is_empty() { continue }
+        let path = words[0].split("/")
+        let head = summary_text(path[path.len() - 1])
+        if head == "tico" || head == "hub" {
+            if words.len() > 2 {
+                let topic = summary_text(words[1])
+                let verb = summary_text(words[2])
+                if !topic.starts_with("-") && !verb.starts_with("-") { return "$head $topic $verb" }
+            }
+            return head
+        }
+        if first.is_empty() || first == "cd" || first == "source" || first == "export" || first == "." { first = head }
+    }
+    first
+}
+
+priv fn read_command(words: Vec<str>) -> bool {
+    if words.is_empty() { return false }
+    let cmd = words[0].clone()
+    let simple: Vec<str> = ["ls", "pwd", "cat", "head", "tail", "grep", "wc", "jq", "stat", "which",
+        "diff", "du", "df", "echo", "printf", "cut", "tr", "realpath"]
+    if simple.contains(cmd) { return true }
+    if cmd == "cd" { return words.len() <= 2 }
+    let sub = words.get_cloned(1) ?? ""
+    let args = std.text.join(words, " ")
+    if any_word(args, ["*", "?", "[", "~"]) { return false }
+    if cmd == "git" {
+        if sub == "status" || sub == "rev-parse" { return true }
+        if sub == "log" || sub == "diff" || sub == "show" {
+            return !any_word(args, ["--o", "--e", "--t"])
+        }
+        return sub == "branch" && (words.len() == 2 || (words.len() == 3 && words[2] == "--show-current"))
+    }
+    if cmd == "rg" { return !any_word(args, ["--pre", "--hostname-bin"]) }
+    if cmd == "find" { return !any_word(args, ["-delete", "-exec", "-ok", "-fls", "-fprint"]) }
+    if cmd == "date" { return !any_word(args, [" -s", "--set"]) }
+    if cmd == "sort" { return !any_word(args, ["-o", "--compress"]) }
+    if cmd == "tico" || cmd == "hub" {
+        let paths: Vec<str> = ["task show", "task list", "goal list", "conversation show", "file read", "doc read", "meeting read"]
+        let verb = words.get_cloned(2) ?? ""
+        return paths.contains("$sub $verb")
+    }
+    false
+}
+
+priv fn shell_fields(line: str) -> str {
+    let words = command_tokens(line)
+    let full = lower(std.text.join(words, " "))
+    let actions: Vec<str> = []
+    if full.contains("gh pr merge") || (full.contains("gh api") && full.contains("merge")) { actions.push("merge pull request") }
+    if any_word(full, ["gh release create", "tico release now", "hub release now"]) { actions.push("publish release") }
+    if any_word(full, ["npm publish", "cargo publish", "twine upload", "docker image push", "docker push"]) { actions.push("publish package") }
+    if full.contains("approval consume") { actions.push("consume approval") }
+    if any_word(full, ["mail send", "sendmail"]) { actions.push("send email") }
+    if any_word(full, ["webhook send", "webhook retry", "webhook recover"]) { actions.push("send webhook") }
+    if any_word(full, ["hub support send", "tico support send"]) { actions.push("send support report") }
+    if any_word(full, ["stripe payments ", "stripe payment_intents "]) && any_word(full, [" create", " confirm"]) { actions.push("make payment") }
+    let safe = actions.is_empty() && !any_word(line, [">", "<", "$", "(", ")", "{", "}", "\\", "`"])
+    let saw = false
+    for part in runs(line) {
+        if part.trim().is_empty() { continue }
+        saw = true
+        if part.contains("&") || !read_command(command_tokens(part)) { safe = false }
+    }
+    ",\"outside_actions\":${std.json.encode(actions)},\"reads_only\":${safe && saw}"
+}

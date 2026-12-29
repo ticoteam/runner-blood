@@ -1,0 +1,64 @@
+name: Focused provider and CLI checks
+on:
+  push:
+    branches: [mchusma/runner-blood]
+    paths: [".github/workflows/commands.yml", "src/providers/claude*.blood", "tests/replay_controls.py", "src/browser*.blood", "src/services/mcp*.blood", "tests/capture_limits.py", "src/services/model*.blood", "src/capture.blood", "src/commands/harness*.blood", "tests/commands.py", "tests/browser_keys.py", "tests/model_endpoint.py", "tests/company_skills.py", "tests/codex_retry.py", "tests/harness_live.py", "tests/fallback_selection.py", "tests/browser_files.py", "tests/browser.py", "tests/mcp_launch.py", "tests/pi_tools.py", "src/services/pi_tools.blood"]
+permissions:
+  contents: read
+jobs:
+  commands:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-blood'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: python3 ci/meter.py bootstrap bash ci/bootstrap.sh
+      - id: build
+        run: python3 ci/meter.py build blood build --dev runner.main -o "$RUNNER_TEMP/runner"
+      - name: Check fallback selection and limited logins across multiple hops
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py fallback_selection python3 tests/fallback_selection.py "$RUNNER_TEMP/runner"
+      - name: Check native tests before the focused regressions
+        run: python3 ci/meter.py unit blood test
+      - name: Independent replay timing and control checks
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py replay_controls python3 tests/replay_controls.py "$RUNNER_TEMP/runner"
+      - name: Check synthetic browser focus, history and pointer input
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py browser_keys python3 tests/browser_keys.py "$RUNNER_TEMP/runner"
+      - name: Check the managed synthetic model channel, complete and lost responses
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py model_endpoint python3 tests/model_endpoint.py "$RUNNER_TEMP/runner"
+      - name: Check staged company skill roots on retained Codex and Antigravity turns
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py company_skills python3 tests/company_skills.py "$RUNNER_TEMP/runner"
+      - name: Exercise independent Codex retry deadlines and managed recovery
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py codex_retry python3 tests/codex_retry.py "$RUNNER_TEMP/runner"
+      - name: Check synthetic harness management
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py harness_live python3 tests/harness_live.py "$RUNNER_TEMP/runner"
+      - name: Check synthetic file transfers and browser pictures
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py browser_files python3 tests/browser_files.py "$RUNNER_TEMP/runner"
+      - name: Doctor and simulated harness versions
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py commands python3 tests/commands.py "$RUNNER_TEMP/runner"
+      - name: Fake Pi capture and byte limits
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py capture_limits python3 tests/capture_limits.py "$RUNNER_TEMP/runner"
+      - name: Managed provider settings and fallback
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py mcp-launch python3 tests/mcp_launch.py "$RUNNER_TEMP/runner"
+      - name: Pinned browser schemas and synthetic page fixtures
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: |
+          git init -q --bare "$RUNNER_TEMP/reference"
+          git -C "$RUNNER_TEMP/reference" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git 975f3542995bfadd5a729e461fe0a5568e2b037e
+      - name: Public offline replay counts
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py pinned python3 tests/providers/pinned.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"
+      - name: Browser commands through synthetic pages
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py browser python3 tests/browser.py "$RUNNER_TEMP/runner" "$RUNNER_TEMP/reference"

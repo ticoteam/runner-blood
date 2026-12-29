@@ -1,0 +1,291 @@
+namespace runner.worktrees
+
+// Freeing disk space from things that can be made again. A candidate goes
+// only when it is old, unprotected and provably unused. The C side checks its
+// identity, contents and users again at the moment of removal. Anything that
+// cannot be proved stays, with the reason in the report.
+
+priv const DISK_GB: u64 = 1073741824
+priv const HOUR: u64 = 3600
+
+// Cleaning starts below 15% or 10 GB free, but never above a quarter of a
+// small volume or 40 GB of a large one.
+priv fn low_mark(total: u64) -> u64 {
+    let share = std.num.max<u64>(total / 100 * 15, 10 * DISK_GB)
+    std.num.min<u64>(std.num.min<u64>(share, total / 4), 40 * DISK_GB)
+}
+
+priv fn sweep_mark(total: u64) -> u64 { total / 100 * 35 }
+
+priv fn disk_level(total: u64, free: u64) -> str {
+    if total == 0 { return "unknown" }
+    if free < low_mark(total) { return "low" }
+    if free < sweep_mark(total) { return "daily" }
+    "none"
+}
+
+test "disk marks follow the volume size" {
+    assert low_mark(250 * DISK_GB) == 250 * DISK_GB / 100 * 15
+    assert low_mark(50 * DISK_GB) == 10 * DISK_GB && low_mark(20 * DISK_GB) == 5 * DISK_GB
+    assert low_mark(2000 * DISK_GB) == 40 * DISK_GB
+    assert disk_level(100 * DISK_GB, 9 * DISK_GB) == "low" && disk_level(100 * DISK_GB, 20 * DISK_GB) == "daily"
+    assert disk_level(100 * DISK_GB, 40 * DISK_GB) == "none" && disk_level(0, 0) == "unknown"
+}
+
+// Package caches that their own tools fill again.
+priv fn home_caches() -> Vec<str> {
+    [
+        ".cache/pip", ".cache/uv", ".cache/pypoetry/cache", ".npm/_cacache", ".cache/yarn", ".yarn/berry/cache",
+        ".local/share/pnpm/store", ".cache/node-gyp", ".cargo/registry/cache", ".cargo/registry/src",
+        ".cargo/git/checkouts", ".cache/go-build", "go/pkg/mod/cache/download", ".gradle/caches", ".m2/repository",
+        ".cache/bazel", ".cache/sccache", ".cache/ccache",
+    ]
+}
+
+// Sign-ins and settings. A path that is one, holds one or is inside one is
+// refused, even if a later cache list names it by mistake.
+priv fn home_denied(path: str) -> bool {
+    let entries: Vec<str> = [
+        ".claude", ".claude.json", ".codex", ".gemini", ".config/claude*", ".local/share/claude*", ".antigravity*",
+        ".pi", ".config/gh", ".git-credentials", ".gitconfig", ".ssh", ".gnupg", ".netrc", ".npmrc", ".yarnrc*",
+        ".pypirc", ".docker", ".aws", ".azure", ".config/gcloud", ".kube", ".config/tico", ".local/share/keyrings",
+        ".password-store", ".config/google-chrome", ".config/chromium", ".mozilla", ".cache/google-chrome",
+        ".cache/chromium", ".cache/ms-playwright",
+    ]
+    let wanted = lowercase_name(path)
+    for entry in entries {
+        if entry.ends_with("*") {
+            let stem = entry[0..entry.len()-1].clone()
+            if wanted.starts_with(stem) || stem.starts_with("$wanted/") { return true }
+        } else if wanted == entry || wanted.starts_with("$entry/") || entry.starts_with("$wanted/") { return true }
+    }
+    false
+}
+
+test "no cache is a sign-in, and no sign-in is a cache" {
+    for path in home_caches() { assert !home_denied(path) }
+    for path in [".claude", ".Claude/x", ".config", ".config/claude-code/y", ".ssh/id", ".cache", ".antigravity_x"] { assert home_denied(path) }
+}
+
+@derive(std.Json)
+priv struct ParkedTask {
+    repository: str
+    task: str
+}
+
+// A fixture names its own folders and may state the size of its disk. A
+// total of zero asks the operating system.
+@derive(std.Json)
+priv struct DiskRequest {
+    total: u64 = 0
+    free: u64 = 0
+    temps: Vec<str> = []
+    home: str = ""
+    keep: Vec<str> = []
+    parked: Vec<ParkedTask> = []
+    assume_free: bool = false
+    docker: str = ""
+    dry_run: bool = false
+}
+
+@derive(std.Json)
+priv struct DiskItem {
+    kind: str
+    path: str
+    bytes: u64 = 0
+}
+
+// A surveyed candidate, with the identity that removal must find again.
+priv struct DiskFound {
+    kind: str
+    path: str
+    bytes: u64 = 0
+    newest: u64 = 0
+    device: u64 = 0
+    inode: u64 = 0
+}
+
+@derive(std.Json)
+priv struct DiskReport {
+    level: str = "none"
+    total: u64 = 0
+    free_before: u64 = 0
+    free_after: u64 = 0
+    target: u64 = 0
+    freed: u64 = 0
+    removed: Vec<DiskItem> = []
+    kept: Map<str, u64> = []
+    docker: str = "off"
+}
+
+priv fn keep_item(mut report: DiskReport, reason: str) {
+    let count = report.kept.lookup(reason) ?? 0
+    report.kept.insert(reason.clone(), count + 1)
+}
+
+// The first reason that applies, most serious first.
+priv fn blocker(bits: u64) -> str {
+    let names: Vec<str> = ["sign_in", "mounted", "live_entry", "checkout", "unreadable", "too_many", "other_owner"]
+    let rest = bits
+    for name in names {
+        if rest % 2 == 1 { return name.clone() }
+        rest = rest / 2
+    }
+    if rest > 0 { return "unreadable" }
+    ""
+}
+
+priv fn same_or_inside(path: str, folder: str) -> bool {
+    path == folder || path.starts_with("$folder/")
+}
+
+priv fn protected_path(path: str, keep: Vec<str>) -> bool {
+    for folder in keep { if same_or_inside(path, folder) || same_or_inside(folder, path) { return true } }
+    false
+}
+
+test "blockers are named and protection covers parents and children" {
+    assert blocker(0).is_empty() && blocker(1) == "sign_in" && blocker(12) == "live_entry" && blocker(128) == "unreadable"
+    assert protected_path("tmp/a", ["tmp/a/b"]) && protected_path("tmp/a/b", ["tmp/a"]) && !protected_path("tmp/ab", ["tmp/a"])
+}
+
+// Survey one entry. It becomes a candidate only when nothing speaks for it.
+priv fn consider(kind: str, path: str, cutoff: u64, request: DiskRequest, mut report: DiskReport, mut found: Vec<DiskFound>)
+    needs { runner.isolation.Probe } {
+    if protected_path(path, request.keep) { keep_item(mut report, "protected"); return }
+    let buf = std.bytes.Bytes.zeroed(256)
+    let n = runner.isolation.Probe.survey(path, mut buf.slice_mut(0, 256))
+    if n == std.u64.MAX { keep_item(mut report, "unreadable"); return }
+    let numbers: Vec<u64> = []
+    for part in (std.text.from_utf8_slice(buf.view_of()[0..n]) ?? "").split(" ") {
+        numbers.push(std.num.parse_u64(part) ?? std.u64.MAX)
+    }
+    if numbers.len() != 6 { keep_item(mut report, "unreadable"); return }
+    let reason = blocker(numbers[5])
+    if !reason.is_empty() { keep_item(mut report, reason); return }
+    if numbers[3] > cutoff { keep_item(mut report, "recent"); return }
+    let held = runner.isolation.Probe.held(path)
+    if held == 1 { keep_item(mut report, "in_use"); return }
+    if held != 0 && !request.assume_free { keep_item(mut report, "use_unknown"); return }
+    found.push(DiskFound { kind: kind.clone(), path: path.clone(), device: numbers[0], inode: numbers[1], bytes: numbers[2], newest: numbers[3] })
+}
+
+priv fn space_free(request: DiskRequest, freed: u64) -> u64 needs { runner.isolation.Probe } {
+    if request.total > 0 { return std.num.min<u64>(request.total, request.free + freed) }
+    let free = runner.isolation.Probe.space(".", 1)
+    if free == std.u64.MAX { 0 } else { free }
+}
+
+// Docker's build cache is shared by the whole computer, so only a dedicated
+// builder may name a program here. In a fixture that program is a fake one
+// inside the fixture, and never the real docker.
+priv fn prune_docker(program: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if program.is_empty() { return "off" }
+    if !valid_part(program, false) { return "refused" }
+    let info = std.sys.Fs.lstat(program) catch { std.sys.IoError { .. } => return "refused" }
+    if info.kind != .File || info.nlink != 1 { return "refused" }
+    let root = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => return "refused" }
+    let cmd = std.sys.command("$root/$program")
+    cmd.args = ["builder", "prune", "-af", "--filter", "until=1h"]
+    cmd.cwd = root
+    cmd.timeout_ns = 60000000000
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "HOME=/dev/null", "LC_ALL=C", "DOCKER_HOST=unix:///var/run/docker.sock"])
+    if try_prune(cmd) { "pruned" } else { "failed" }
+}
+
+priv fn try_prune(cmd: std.sys.Command) -> bool needs { std.sys.Process } {
+    let _ = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => return false }
+    true
+}
+
+priv fn clean(request: DiskRequest, now: u64, own_home: bool) -> str
+    needs { std.sys.Fs, std.sys.Process, runner.isolation.Probe } fails { std.sys.IoError, Refusal } {
+    let total = if request.total > 0 { request.total } else { runner.isolation.Probe.space(".", 0) }
+    if total == std.u64.MAX { fail Refusal { detail: "disk space unavailable" } }
+    let report = DiskReport { total, free_before: space_free(request, 0) }
+    report.level = disk_level(total, report.free_before)
+    report.free_after = report.free_before
+    if report.level != "low" && report.level != "daily" { return std.json.encode(report) }
+    let low = report.level == "low"
+    report.target = if low { low_mark(total) + 5 * DISK_GB } else { sweep_mark(total) }
+    // Finished task checkouts first. Their own proof keeps any that hold
+    // unsaved, unpublished or changed work, and what goes can be restored.
+    if low && !request.dry_run {
+        for item in request.parked {
+            if space_free(request, report.freed) >= report.target { break }
+            let bytes = reclaim_parked(item.repository, item.task)
+            if bytes == 0 { keep_item(mut report, "checkout_not_proven"); continue }
+            report.freed += bytes
+            report.removed.push(DiskItem { kind: "task_checkout", path: turn_path(item.repository, item.task), bytes })
+        }
+    }
+    let age = if low { 4 * HOUR } else { 24 * HOUR }
+    let cutoff = if now > age { now - age } else { 0 }
+    let found: Vec<DiskFound> = []
+    for folder in request.temps {
+        check_location(folder)?
+        for entry in std.sys.Fs.list(folder)? {
+            let path = std.path.join(folder, entry.name)
+            // A link is never followed and never removed.
+            if entry.kind == .Symlink { keep_item(mut report, "link"); continue }
+            if entry.name.starts_with(".") { keep_item(mut report, "protected"); continue }
+            consider("temp", path, cutoff, request, mut report, mut found)
+        }
+    }
+    if own_home || !request.home.is_empty() {
+        if !own_home { check_location(request.home)? }
+        for cache in home_caches() {
+            let path = if own_home { cache.clone() } else { "${request.home}/$cache" }
+            if home_denied(cache) || (try std.sys.Fs.lstat(path)) is .Err(_) { continue }
+            consider("home_cache", path, cutoff, request, mut report, mut found)
+        }
+    }
+    // Least recently used first, until there is enough room.
+    while !found.is_empty() && space_free(request, report.freed) < report.target {
+        let oldest: u64 = 0
+        for i in 0..found.len() { if found[i].newest < found[oldest].newest { oldest = i } }
+        let .Some(item) = found.try_remove(oldest) else { break }
+        let bytes = item.bytes
+        if !request.dry_run {
+            bytes = runner.isolation.Probe.remove(item.path, item.device, item.inode, cutoff, if request.assume_free { 1 } else { 0 })
+            if bytes == std.u64.MAX { keep_item(mut report, "changed"); continue }
+        }
+        report.freed += bytes
+        report.removed.push(DiskItem { kind: item.kind.clone(), path: item.path.clone(), bytes })
+    }
+    if low && !request.dry_run && space_free(request, report.freed) < report.target {
+        report.docker = prune_docker(request.docker)
+    }
+    report.free_after = if request.dry_run { report.free_before } else { space_free(request, report.freed) }
+    std.json.encode(report)
+}
+
+pub fn clean_disk() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, runner.isolation.Probe } {
+    let raw = read(".disk-request.json") catch {
+        Refusal { .. } | std.sys.IoError { .. } => return remote_refusal("invalid disk request")
+    }
+    let request = std.json.decode<DiskRequest>(raw) catch { std.json.Bad { .. } => return remote_refusal("invalid disk request") }
+    let now = (std.time.wall_ns() / 1000000000).to_u64()
+    clean(request, now, false) catch {
+        Refusal { detail } => remote_refusal(detail),
+        std.sys.IoError { .. } => remote_refusal("disk folders unavailable"),
+    }
+}
+
+// The same cleaning for the account this runner works as. The caller stands in
+// that home folder, and only the package caches named above are looked at.
+pub fn clean_home() -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, runner.isolation.Probe } {
+    let now = (std.time.wall_ns() / 1000000000).to_u64()
+    clean(DiskRequest {}, now, true) catch {
+        Refusal { detail } => remote_refusal(detail),
+        std.sys.IoError { .. } => remote_refusal("disk folders unavailable"),
+    }
+}
+
+// How full the disk under a folder is: the level, all bytes and free bytes.
+pub fn disk_state(path: str) -> (str, u64, u64) needs { runner.isolation.Probe } {
+    let total = runner.isolation.Probe.space(path, 0)
+    let free = runner.isolation.Probe.space(path, 1)
+    if total == std.u64.MAX || free == std.u64.MAX { return ("unknown", 0, 0) }
+    (disk_level(total, free), total, free)
+}

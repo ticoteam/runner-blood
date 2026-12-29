@@ -1,0 +1,101 @@
+namespace runner.pace
+
+// Time is monotonic microseconds. The scheduler owns one shared load estimate
+// and one queue per stream. Only committed rows enter the queue.
+pub struct Load {
+    pub turns: u64 = 0
+    pub latency_us: u64 = 0
+}
+
+pub fn Load.observe(mut load: Load, sample_us: u64) {
+    let old = load.latency_us
+    if old == 0 {
+        load.latency_us = sample_us
+    } else {
+        // Retain the low bits without overflowing at very large samples.
+        load.latency_us = old / 4 * 3 + sample_us / 4 + ((old % 4) * 3 + sample_us % 4) / 4
+    }
+}
+
+pub fn Load.window(load: Load) -> u64 {
+    let turns = std.num.clamp<u64>(load.turns, 1, 20)
+    let latency = std.num.min<u64>(load.latency_us, 250_000)
+    std.num.max<u64>(50_000 * turns, 4 * latency)
+}
+
+@derive(Copy)
+pub struct Mark {
+    pub seq: i64
+    pub bytes: u64
+    pub at: u64
+    pub urgent: bool
+    pub text: bool
+}
+
+pub struct Queue {
+    pub pending: Vec<Mark> = []
+    pub shown: bool = false
+    pub posted: Option<u64> = .None
+    pub retry_delay_us: u64 = 1_000_000
+    pub retry_at: u64 = 0
+}
+
+pub fn Queue.push(mut queue: Queue, seq: i64, kind: str, bytes: u64, now_us: u64) {
+    queue.pending.push(Mark {
+        seq, bytes, at: now_us,
+        urgent: kind != "delta" && kind != "tokens",
+        text: kind == "delta" || kind == "message",
+    })
+}
+
+priv fn later(at: u64, wait: u64) -> u64 {
+    if std.u64.MAX - at < wait { std.u64.MAX } else { at + wait }
+}
+
+pub fn Queue.active(queue: Queue, now_us: u64) -> bool {
+    if !queue.pending.is_empty() { return true }
+    let .Some(at) = queue.posted else { return false }
+    now_us < later(at, 1_000_000)
+}
+
+priv fn ready_time(queue: Queue, load: Load) -> u64 {
+    let .Some(last) = queue.posted else { return 0 }
+    if queue.pending.len() >= 100 { return 0 }
+    let left: u64 = 65_536
+    for mark in queue.pending {
+        if mark.urgent || (mark.text && !queue.shown) || mark.bytes >= left { return 0 }
+        left -= mark.bytes
+    }
+    std.num.min<u64>(later(last, load.window()), later(queue.pending[0].at, 1_000_000))
+}
+
+pub fn Queue.deadline(queue: Queue, load: Load) -> Option<u64> {
+    if queue.pending.is_empty() { return .None }
+    .Some(std.num.max<u64>(ready_time(queue, load), queue.retry_at))
+}
+
+pub fn Queue.due(queue: Queue, load: Load, now_us: u64) -> bool {
+    let .Some(at) = queue.deadline(load) else { return false }
+    at <= now_us
+}
+
+pub fn Queue.failed(mut queue: Queue, now_us: u64) {
+    queue.retry_at = later(now_us, queue.retry_delay_us)
+}
+
+pub fn Queue.sent(mut queue: Queue, ack_seq: i64, now_us: u64) {
+    let count: u64 = 0
+    for mark in queue.pending {
+        if mark.seq > ack_seq { break }
+        if mark.text { queue.shown = true }
+        count += 1
+    }
+    if count == 0 { return }
+    if count == queue.pending.len() {
+        queue.pending.clear()
+    } else {
+        queue.pending = queue.pending.slice(count, queue.pending.len())
+    }
+    queue.posted = .Some(now_us)
+    queue.retry_at = 0
+}

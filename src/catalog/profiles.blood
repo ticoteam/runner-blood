@@ -1,0 +1,84 @@
+namespace runner.catalog
+
+// A provider's worst sign-in result drives its aggregate status. Login usage
+// and key attribution belong to this computer even when a named profile fails.
+priv fn profile_window(source: std.json.Value) -> std.json.Value {
+    let usage = child(source, "used_percent").as_f64() ?? -1.0
+    if usage < 0.0 || usage > 100.0 { return .Null }
+    let out = std.json.object()
+    out.push("used_percent", child(source, "used_percent"))
+    for name in ["origin", "attempt_id", "subscription_id", "resets_at", "reported_at", "status"] {
+        let value = access_text(child(source, name), 160)
+        if !value.is_empty() { out.push(name, .Str(value)) }
+    }
+    out.finish()
+}
+
+priv fn profile_account(entry: std.json.Value) -> std.json.Value {
+    // During a second heartbeat this can be newer than probe.account. Absence
+    // represents a forgotten identity. Fixture emails are deliberately scoped.
+    let current = child(entry, "current_account")
+    let out = std.json.object()
+    for name in ["email", "kind", "org", "plan"] {
+        let label = access_text(child(current, name), 120)
+        if label.is_empty() || (name == "email" && !label.ends_with(".invalid")) { continue }
+        out.push(name, .Str(label))
+    }
+    out.finish()
+}
+
+priv fn runtime_snapshot(id: str, entries: std.json.Value, default_profile: str) -> std.json.Value {
+    let worst: std.json.Value = .Null
+    let own: std.json.Value = .Null
+    let login_ready = false
+    let weekly: std.json.Value = .Null
+    let five: std.json.Value = .Null
+    let profiles = std.json.object()
+    let names: Vec<str> = []
+    if entries.is_array() {
+        for i in 0..entries.len() {
+            let entry = at(entries, i)
+            if resolve(child(entry, "config")) != id { continue }
+            let row = observation(entry, id)
+            if severity(row) > severity(worst) { worst = row.clone() }
+            let profile = text(entry, "profile")
+            if !profile.is_empty() && !names.contains(profile) {
+                profiles.push(profile, row.clone())
+                names.push(profile.clone())
+            }
+            let probe = child(entry, "probe")
+            let local = profile.is_empty() || profile == default_profile
+            let ready = text(row, "authenticated") == "ready"
+            if local && (own.is_null() || ready) {
+                own = probe.clone()
+                login_ready = ready
+            }
+            let week = child(probe, "weekly")
+            let short = child(probe, "five_hour")
+            if text(week, "origin") == "subscription" { weekly = profile_window(week) }
+            if text(short, "origin") == "subscription" { five = profile_window(short) }
+        }
+    }
+    if worst.is_null() { return observation(decode(r#"{"probe":{"installed":false}}"#), id) }
+    let output = std.json.object()
+    if worst is .Object { keys, values } {
+        for i in 0..keys.len() { output.push(keys[i], values[i]) }
+    }
+    if !names.is_empty() { output.push("profiles", profiles.finish()) }
+    if login_ready {
+        if weekly.is_null() { weekly = profile_window(child(own, "weekly")) }
+        if five.is_null() { five = profile_window(child(own, "five_hour")) }
+        let key = child(own, "key")
+        let name = text(key, "name")
+        let source = text(key, "source")
+        if variable(name) && name.len() <= 100 && (source == "computer" || source == "environment" || source == "profile") {
+            let label = std.json.object()
+            label.push("name", .Str(name))
+            label.push("source", .Str(source))
+            output.push("key", label.finish())
+        }
+    }
+    if weekly.is_object() { output.push("weekly", weekly) }
+    if five.is_object() { output.push("five_hour", five) }
+    output.finish()
+}

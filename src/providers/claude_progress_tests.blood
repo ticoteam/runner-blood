@@ -1,0 +1,119 @@
+namespace runner.providers
+
+priv fn progress_session() -> Session {
+    Session { harness: "claude-code", thread_id: "th", turn_id: "tu", active: true }
+}
+
+priv fn assistant_piece(mut s: Session, model: str, id: str, block: str) -> Batch {
+    receive(mut s, "{\"type\":\"assistant\",\"message\":{\"id\":${q(id)},\"model\":${q(model)},\"content\":[$block]}}")
+}
+
+priv fn progress_pair(mut s: Session, model: str, id: str, text: str) {
+    let first = assistant_piece(mut s, model, id, r#"{"type":"thinking","thinking":"","signature":"ignored"}"#)
+    assert first.events.is_empty()
+    let next = assistant_piece(mut s, model, id, "{\"type\":\"thinking\",\"thinking\":${q(text)},\"signature\":\"ignored\"}")
+    assert next.events.is_empty()
+}
+
+priv fn progress_event(b: Batch, i: u64) -> std.json.Value {
+    std.json.Value.parse(b.events[i]) ?? .Null
+}
+
+test "only a second Claude 5.1 or later block right before a tool can introduce it" {
+    let shell = r#"{"type":"tool_use","id":"shell","name":"Bash","input":{"command":"ls"}}"#
+    for model in ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-sonnet-5-5",
+                  "claude-fable-5-1", "claude-fable-5-2", "claude-haiku-6", "vendor.claude-sonnet-5-1-v1"] {
+        let s = progress_session()
+        progress_pair(mut s, model, "m", "Checking the files.")
+        let batch = assistant_piece(mut s, model, "m", shell)
+        assert batch.events.len() == 2 && s.state.reply.is_empty()
+        let intro = progress_event(batch, 0)
+        assert field(intro, "kind") == "message" && field(intro, "text") == "Checking the files."
+        assert flag(intro, "progress") && value(intro, "final").encode() == "false"
+        assert field(intro, "item_id") == "m:thinking" && !batch.events[0].contains("ignored")
+        assert field(progress_event(batch, 1), "kind") == "tool"
+    }
+    for model in ["claude-opus-5", "claude-sonnet-4-5", "claude-opus-5-20251101", "claude-opus-5-0", ""] {
+        let s = progress_session()
+        progress_pair(mut s, model, "m", "ignored")
+        let b = assistant_piece(mut s, model, "m", shell)
+        assert b.events.len() == 1 && field(progress_event(b, 0), "kind") == "tool"
+    }
+    let model = "claude-opus-5-5"
+    for which in ["single", "space", "changed", "text"] {
+        let s = progress_session()
+        if which == "single" {
+            assert assistant_piece(mut s, model, "m", r#"{"type":"thinking","thinking":"ignored"}"#).events.is_empty()
+        } else {
+            let label = if which == "space" { "   " } else { "ignored" }
+            progress_pair(mut s, model, "m", label)
+        }
+        if which == "text" {
+            let b = assistant_piece(mut s, model, "m", r#"{"type":"text","text":"Reply."}"#)
+            assert b.events.len() == 1 && field(progress_event(b, 0), "text") == "Reply."
+        }
+        let tool_id = if which == "changed" { "m2" } else { "m" }
+        let b = assistant_piece(mut s, model, tool_id, shell)
+        assert b.events.len() == 1 && field(progress_event(b, 0), "kind") == "tool"
+    }
+}
+
+test "an early Write follows its introduction once and a new stream discards stale progress" {
+    let s = progress_session()
+    let model = "claude-opus-5-5"
+    let _ = receive(mut s, r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m","model":"claude-opus-5-5"}}}"#)
+    progress_pair(mut s, model, "m", "Writing.")
+    let b = receive(mut s, r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"t1","name":"Write"}}}"#)
+    assert b.events.len() == 2
+    assert field(progress_event(b, 0), "kind") == "message" && field(progress_event(b, 0), "text") == "Writing."
+    assert field(progress_event(b, 1), "kind") == "tool" && field(progress_event(b, 1), "text").is_empty()
+    let whole = assistant_piece(mut s, model, "m", r#"{"type":"tool_use","id":"t1","name":"Write","input":{"content":"x"}}"#)
+    assert whole.events.is_empty()
+    progress_pair(mut s, model, "m2", "stale")
+    let _ = receive(mut s, r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m3","model":"claude-opus-5-5"}}}"#)
+    let other = receive(mut s, r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"t2","name":"Write"}}}"#)
+    assert other.events.len() == 1 && field(progress_event(other, 0), "kind") == "tool"
+}
+
+test "Claude refines a file path once, completes MCP and delays shell actions until input" {
+    let s = progress_session()
+    let model = "claude-opus-5-5"
+    let early = receive(mut s, r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"t1","name":"Write"}}}"#)
+    assert early.events.len() == 1
+    let first = progress_event(early, 0)
+    assert field(first, "kind") == "tool" && field(first, "tool") == "Write" && field(first, "status") == "started"
+    assert field(first, "item_id") == "t1" && value(first, "summary").encode() == "\"\""
+    let write = r#"{"type":"tool_use","id":"t1","name":"Write","input":{"file_path":"/w/notes.md","content":"long"}}"#
+    let refined = assistant_piece(mut s, model, "m", write)
+    assert refined.events.len() == 1 && field(progress_event(refined, 0), "item_id") == "t1"
+    assert field(progress_event(refined, 0), "summary") == "/w/notes.md"
+    assert assistant_piece(mut s, model, "m", write).events.is_empty()
+    let rpc = receive(mut s, r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"t2","name":"mcp__tico__task_list"}}}"#)
+    assert rpc.events.len() == 1
+    let whole = assistant_piece(mut s, model, "m", r#"{"type":"tool_use","id":"t2","name":"mcp__tico__task_list","input":{"q":"x"}}"#)
+    assert whole.events.is_empty()
+    let done = receive(mut s, r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2"}]}}"#)
+    assert done.events.len() == 1 && field(progress_event(done, 0), "status") == "completed"
+    let waiting = receive(mut s, r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"tool_use","id":"t3","name":"Bash"}}}"#)
+    assert waiting.events.is_empty()
+    let shell = assistant_piece(mut s, model, "m", r#"{"type":"tool_use","id":"t3","name":"Bash","input":{"command":"gh pr merge 4"}}"#)
+    assert shell.events.len() == 1
+    assert value(progress_event(shell, 0), "outside_actions").encode() == r#"["merge pull request"]"#
+}
+
+test "a Claude thinking block starts with an empty signal and coalesces ten seconds of private deltas" {
+    let s = progress_session()
+    let start_line = r#"{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}"#
+    let line = r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"ignore-me"}}}"#
+    let signal = r#"{"kind":"delta","thread_id":"th","turn_id":"tu","delta_kind":"thought","text":""}"#
+    let b = receive(mut s, start_line)
+    assert b.events.len() == 1 && b.events[0] == signal
+    for i in 0..1000 { assert receive(mut s, line).events.is_empty() }
+    let again = receive(mut s, start_line.replace("0", "2"))
+    assert again.events.len() == 1 && again.events[0] == signal
+    s.now_ms = 9999
+    assert receive(mut s, line.replace("0", "2")).events.is_empty()
+    s.now_ms = 10000
+    let due = receive(mut s, line.replace("0", "2"))
+    assert due.events.len() == 1 && due.events[0] == signal
+}

@@ -1,0 +1,115 @@
+#!/usr/bin/python3
+"""Private stdio voice peers driven by synthetic utterances."""
+import json
+import os
+import sys
+
+assert os.environ["TICO_SYNTHETIC"] == "1"
+host = sys.argv[1]
+assert host in {"codex", "claude-code"}
+restart = os.path.isfile("exercise-restart")
+session = "synthetic-call"
+turn = ""
+n = 0
+pending = False
+
+
+def send(**fields):
+    print(json.dumps(fields), flush=True)
+
+
+def log(stage):
+    with open("call-steps", "a", encoding="ascii") as out:
+        out.write(f"{os.getpid()} {stage}\n")
+
+
+def inspect_prompt(text):
+    if text.endswith("warmup"):
+        if text.startswith("recap"):
+            assert restart and text == "recap\n\nsynthetic-header\n\nwarmup"
+        else:
+            assert text.endswith("brief\n\nsynthetic-header\n\nwarmup")
+        if host == "codex":
+            assert "one or two short spoken sentences" in text
+        log("primer")
+        return "ready"
+    utterance = text.split("Participant utterance:\n")[1]
+    assert utterance in {"first", "revoke", "last"}
+    if utterance == "first":
+        assert "synthetic-notes" in text
+    else:
+        assert "synthetic-notes" not in text
+    log(utterance)
+    if utterance == "revoke":
+        return "stall"
+    return utterance
+
+
+log("spawn")
+for raw in sys.stdin:
+    m = json.loads(raw)
+    if host == "codex":
+        method = m["method"]
+        p = m["params"]
+        if method == "initialize":
+            send(jsonrpc="2.0", id=m["id"], result={})
+            continue
+        if method == "initialized":
+            continue
+        if method == "thread/start":
+            send(jsonrpc="2.0", id=m["id"], result={"thread": {"id": session}})
+            continue
+        assert p["threadId"] == session
+        if method == "thread/resume":
+            assert p["excludeTurns"] is True
+            log("resume")
+            send(jsonrpc="2.0", id=m["id"], result={"thread": {"id": session}})
+            continue
+        if method == "turn/interrupt":
+            assert pending and p["turnId"] == turn
+            pending = False
+            log("interrupt")
+            send(jsonrpc="2.0", id=m["id"], result={})
+            send(method="turn/completed", params={"threadId": session, "turn": {"id": turn, "status": "interrupted"}})
+            continue
+        assert method == "turn/start" and not pending
+        text = inspect_prompt(p["input"][0]["text"])
+        turn = f"voice-{text}"
+        send(jsonrpc="2.0", id=m["id"], result={"turn": {"id": turn}})
+        send(method="turn/started", params={"threadId": session, "turn": {"id": turn}})
+        route = {"threadId": session, "turnId": turn}
+        send(method="item/agentMessage/delta", params={**route, "delta": text})
+        if text == "stall":
+            pending = True
+            continue
+        n += 1
+        send(method="item/completed", params={**route, "item": {
+            "type": "agentMessage", "id": "a", "phase": "final_answer", "text": text + " answer",
+        }})
+        send(method="thread/tokenUsage/updated", params={**route, "tokenUsage": {
+            "total": {"inputTokens": n*4, "outputTokens": n, "totalTokens": n*5},
+            "last": {"inputTokens": 4, "outputTokens": 1, "totalTokens": 5},
+        }})
+        send(method="turn/completed", params={"threadId": session, "turn": {"id": turn, "status": "completed"}})
+    else:
+        if m["type"] == "control_request":
+            assert pending and m["request"]["subtype"] == "interrupt"
+            log("interrupt")
+            if restart:
+                continue
+            pending = False
+            send(type="result", subtype="success", result="", stop_reason="interrupted")
+            continue
+        assert m["type"] == "user" and not pending
+        text = inspect_prompt(m["message"]["content"][0]["text"])
+        if text == "ready":
+            send(type="system", subtype="init", session_id=session)
+        send(type="stream_event", event={"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}})
+        if text == "stall":
+            pending = True
+            continue
+        count = 24 if text == "first" and restart else 4
+        send(type="assistant", message={"id": text, "usage": {"input_tokens": count, "output_tokens": 1},
+                                       "content": [{"type": "text", "text": text + " answer"}]})
+        send(type="result", subtype="success", result=text + " answer", stop_reason="end_turn",
+             usage={"input_tokens": count, "output_tokens": 1})

@@ -1,0 +1,102 @@
+namespace runner
+
+// A personal login and a company plan never share a saved thread. Model
+// revisions, prices and offer order affect allocation, not transcript identity.
+priv struct PlanBinding {
+    suffix: str = ""
+    legacy: str = ""
+}
+
+priv fn plan_binding(a: std.json.Value, host: str) -> PlanBinding {
+    let runtime = usage_runtime(host)
+    let plan = turn_plan(a, runtime)
+    if !plan.is_object() { return PlanBinding {} }
+    let id = string(plan, "id")
+    if !plan_identifier(id) {
+        // A malformed offer cannot acquire a personal or shared session.
+        let aid = string(a, "id")
+        return PlanBinding { suffix: ":unbound:${digest_bytes(aid)}" }
+    }
+    let own = ":subscription:$id"
+    // Full Claude logins and the per-turn Antigravity home use the bot's
+    // transcripts. An environment subscription does too. A Codex login
+    // keeps its own transcripts, even on a change of revision.
+    let env = string(plan, "env")
+    if runtime == "claude" || runtime == "antigravity" ||
+        (runtime == "codex" && env == "OPENAI_API_KEY") ||
+        (runtime == "pi" && env == "OPENROUTER_API_KEY") {
+        return PlanBinding { suffix: ":subscriptions", legacy: own }
+    }
+    PlanBinding { suffix: own }
+}
+
+// Delimiters in a caller-provided task, room or model must not manufacture a
+// profile, plan, worktree or fallback key belonging to another conversation.
+priv fn unbound_scope(key: str) -> str {
+    if key.contains(":profile:") || key.contains(":subscription") || key.contains(":worktree") ||
+        key.contains(":unbound:") || key.contains("#side:") || key.starts_with("encoded:") {
+        return "encoded:${digest_bytes(key)}"
+    }
+    key.clone()
+}
+
+priv fn login_scope(a: std.json.Value) -> str {
+    let key = unbound_scope(voice_key(a, conversation_key(a)))
+    let name = source_profile(a)
+    if name.is_empty() { return key }
+    let binding = empty_or(string(field(a, "profile"), "binding"), string(a, "profile_binding"))
+    if identifier(name) && identifier(binding) { return "$key:profile:$name:$binding" }
+    // Older synthetic fixtures supply a profile name without a binding.
+    let parts: Vec<str> = [name, binding, field(a, "sign_in_revision").encode()]
+    "$key:profile:${digest_bytes(std.json.encode(parts))}"
+}
+
+priv fn placed_key(a: std.json.Value, suffix: str) -> str {
+    let key = login_scope(a)
+    key.push(suffix)
+    if flag(a, "worktree") || !turn_checkout(a).is_empty() { key.push(":worktree") }
+    key
+}
+
+priv fn primary_key(a: std.json.Value, host: str) -> str {
+    // An explicit source continuation already has its own verified job,
+    // profile and checkout scope, independent of plan handoffs.
+    source_key(a, placed_key(a, plan_binding(a, host).suffix))
+}
+
+priv fn side_key(a: std.json.Value, primary: str, model: str, host: str) -> str {
+    let base = primary.split("#side:")
+    "${base[0]}#side:${unbound_scope(model)}${plan_binding(a, host).suffix}"
+}
+
+priv fn legacy_plan_key(a: std.json.Value, key: str, host: str) -> str {
+    let plan = plan_binding(a, host)
+    if plan.legacy.is_empty() || key != placed_key(a, plan.suffix) ||
+        !field(a, "source_continuation").is_null() { return "" }
+    placed_key(a, plan.legacy)
+}
+
+test "a subscription suffix follows its transcript home and its own runtime" {
+    let a = json(r#"{"subscriptions":[{"runtime":"codex","id":"c"},{"runtime":"claude","id":"a"},{"runtime":"antigravity","id":"g"}]}"#)
+    assert primary_key(a, "claude-code") == "bot:subscriptions"
+    assert primary_key(a, "antigravity") == "bot:subscriptions"
+    assert primary_key(a, "codex") == "bot:subscription:c"
+    assert primary_key(a, "pi") == "bot"
+    assert legacy_plan_key(a, "bot:subscriptions", "claude-code") == "bot:subscription:a"
+    assert legacy_plan_key(a, "bot:subscription:c", "codex").is_empty()
+    assert side_key(a, "bot:subscriptions#side:first", "next", "codex") == "bot:subscriptions#side:next:subscription:c"
+    let direct = json(r#"{"subscriptions":[{"runtime":"codex","id":"c","env":"OPENAI_API_KEY"}]}"#)
+    assert primary_key(direct, "codex") == "bot:subscriptions"
+    assert primary_key(json(r#"{"subscriptions":[{"runtime":"codex","id":"bad:name"}]}"#), "codex").starts_with("bot:unbound:")
+}
+
+test "a job source keeps its verified scope and a voice session keeps its plan" {
+    let a = json(r#"{"job_id":"j","worktree":true,"profile":{"name":"desk","binding":"v1"},"subscriptions":[{"runtime":"codex","id":"a"}]}"#)
+    assert primary_key(a, "codex") == "bot:profile:desk:v1:subscription:a:worktree"
+    let source = command_row(a, "source_continuation", json("{}"))
+    assert primary_key(source, "codex") == "source:j:profile:desk:v1:worktree"
+    let voice = command_row(a, "message", json(r#"{"sender_id":"keeper","refs":{"live_meeting":{"voice_call":"c"}}}"#))
+    assert primary_key(voice, "codex") == "call-voice:c:j:bot:profile:desk:v1:subscription:a:worktree"
+    assert unbound_scope("task:t:subscription:a").starts_with("encoded:")
+    assert unbound_scope("m#side:other").starts_with("encoded:")
+}

@@ -1,0 +1,236 @@
+namespace runner.worktrees
+
+// Divergent WIP ref preservation and two-phase concurrent external mutation
+// verification during final worktree cleanup.
+
+priv struct WipState {
+    kind: str = "empty"
+    remote: str = ""
+    snapshot: str = ""
+    merge_base: str = ""
+    selected: str = ""
+}
+
+priv fn classify_wip(bare: str, remote: str, snapshot: str) -> WipState
+    needs { std.sys.Process } fails { Refusal } {
+    if remote.is_empty() && snapshot.is_empty() { return WipState {} }
+    if snapshot.is_empty() {
+        return WipState { kind: "branch_only", remote: remote.clone(), selected: remote.clone() }
+    }
+    if remote.is_empty() {
+        return WipState { kind: "wip_only", snapshot: snapshot.clone(), selected: snapshot.clone() }
+    }
+    if remote == snapshot {
+        return WipState { kind: "branch_ahead", remote: remote.clone(), snapshot: snapshot.clone(),
+            merge_base: remote.clone(), selected: remote.clone() }
+    }
+    let common = shared_commit(bare, remote, snapshot)?
+    if common == remote {
+        return WipState { kind: "wip_ahead", remote: remote.clone(), snapshot: snapshot.clone(),
+            merge_base: common, selected: snapshot.clone() }
+    }
+    if common == snapshot {
+        return WipState { kind: "branch_ahead", remote: remote.clone(), snapshot: snapshot.clone(),
+            merge_base: common, selected: remote.clone() }
+    }
+    WipState { kind: "divergent", remote: remote.clone(), snapshot: snapshot.clone(), merge_base: common }
+}
+
+priv fn recover_divergent_wip(name: str, task: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    let path = turn_path(name, task)
+    if path.is_empty() || !name.starts_with("fixture/") {
+        fail Refusal { detail: "invalid repository or task" }
+    }
+    let key = name.replace("/", "__")
+    let base = "repos/$key"
+    let branch = "task/$task/$key"
+    let wip = "wip/$branch"
+    managed(base, name)?
+    let bare = handoff_target(key)?
+    let _ = git(bare, ["fsck", "--connectivity-only", "--no-reflogs", "--no-dangling"])?
+    let remote = local_branch(bare, branch)?
+    let snapshot = local_branch(bare, wip)?
+    let diagnosis = classify_wip(bare, remote, snapshot)?
+    if diagnosis.kind == "empty" {
+        fail Refusal { detail: "missing handoff history" }
+    }
+    if diagnosis.kind != "divergent" {
+        return "{\"state\":\"${diagnosis.kind}\",\"selected\":\"${diagnosis.selected}\",\"branch_tip\":\"${diagnosis.remote}\",\"wip_tip\":\"${diagnosis.snapshot}\"}"
+    }
+    // Import and validate both histories before anchoring the divergent WIP
+    // under a create-only local recovery ref. Never alter the bare peer refs.
+    handoff_import_tip(base, bare, diagnosis.remote)?
+    handoff_import_tip(base, bare, diagnosis.snapshot)?
+    verify_saved_tree(base, diagnosis.remote)?
+    verify_saved_tree(base, diagnosis.snapshot)?
+    let preserved = "refs/tico/divergent-wip/$task/${diagnosis.snapshot}"
+    let existing = tracked_ref(base, preserved)?
+    if !existing.is_empty() {
+        if existing != diagnosis.snapshot {
+            fail Refusal { detail: "conflicting divergent recovery ref" }
+        }
+    } else {
+        let _ = git(base, ["update-ref", "--no-deref", preserved.clone(), diagnosis.snapshot.clone(), ""])?
+    }
+    if local_branch(handoff_target(key)?, branch)? != diagnosis.remote ||
+        local_branch(handoff_target(key)?, wip)? != diagnosis.snapshot {
+        fail Refusal { detail: "handoff history changed" }
+    }
+    "{\"state\":\"preserved_divergent\",\"branch_tip\":\"${diagnosis.remote}\",\"wip_tip\":\"${diagnosis.snapshot}\",\"merge_base\":\"${diagnosis.merge_base}\",\"preserved_ref\":\"$preserved\"}"
+}
+
+pub fn recover_wip_cli(name: str, task: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    recover_divergent_wip(name, task) catch {
+        Refusal { detail } => "{\"error\":{\"detail\":${std.json.encode(detail)}}}",
+        std.sys.IoError { .. } => r#"{"error":{"detail":"local checkout unavailable"}}"#,
+    }
+}
+
+@derive(std.Json)
+priv struct CleanupFingerprint {
+    head: str = ""
+    branch: str = ""
+    dir_owner: str = ""
+    index_hash: str = ""
+    message_hash: str = ""
+    tree_hash: str = ""
+    untracked: u64 = 0
+    ignored: u64 = 0
+}
+
+priv fn count_nul_entries(raw: str) -> u64 {
+    if raw.is_empty() { return 0 }
+    let sep = std.text.from_scalar(0)
+    let n: u64 = 0
+    for item in raw.split(sep) {
+        if !item.is_empty() { n += 1 }
+    }
+    n
+}
+
+priv fn tree_content_digest(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    let files = ParkedFiles {}
+    parked_files(path, "", 0, mut files)?
+    files.tracked.sort()
+    let manifest = std.bytes.Bytes.new()
+    for rel in files.tracked {
+        let full = std.path.join(path, rel)
+        let meta = std.sys.Fs.lstat(full)?
+        if meta.kind != .File || meta.nlink != 1 {
+            fail Refusal { detail: "concurrent_symlink" }
+        }
+        let raw = std.sys.Fs.read(full)?
+        let digest = std.enc.hex_32(std.crypto.sha256(raw.view_of()))
+        let mode = if (meta.mode & 73u16) != 0 { "755" } else { "644" }
+        manifest.push_str("$mode $digest $rel\n")
+    }
+    std.enc.hex_32(std.crypto.sha256(manifest.view_of()))
+}
+
+priv fn capture_cleanup_fingerprint(name: str, base: str, path: str) -> CleanupFingerprint
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    managed(base, name) catch {
+        Refusal { detail } => {
+            if detail.contains("git lock present") { fail Refusal { detail: "concurrent_lock" } }
+            fail Refusal { detail }
+        },
+        std.sys.IoError { .. } => fail Refusal { detail: "concurrent_dir_replaced" },
+    }
+    let metadata = linked_metadata(base, path)?
+    checkout_admin(metadata, .Fingerprint) catch {
+        Refusal { detail } => fail Refusal { detail },
+        std.sys.IoError { .. } => fail Refusal { detail: "concurrent_dir_replaced" },
+    }
+    let dir_owner = lane_owner(path)?
+    let branch = git(path, ["symbolic-ref", "--short", "HEAD"])?
+    let head = git(path, ["rev-parse", "--verify", "HEAD"])?
+    let index_bytes = std.sys.Fs.read("$metadata/index")?
+    let index_hash = std.enc.hex_32(std.crypto.sha256(index_bytes.view_of()))
+    // A successful commit leaves this file behind. Only read-only inspection
+    // admits it, and a later edit must invalidate the proof.
+    let message = "$metadata/COMMIT_EDITMSG"
+    let message_hash = if entry_exists(message)? {
+        let bytes = std.sys.Fs.read(message)?
+        std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    } else { "" }
+    let tree_hash = tree_content_digest(path) catch {
+        Refusal { detail } => {
+            if detail == "parked file has another owner" || detail == "unsupported parked entry" {
+                fail Refusal { detail: "concurrent_symlink" }
+            }
+            fail Refusal { detail }
+        },
+        std.sys.IoError { .. } => fail Refusal { detail: "concurrent_dir_replaced" },
+    }
+    let untracked = count_nul_entries(git(path, ["ls-files", "--others", "--exclude-standard", "-z"])?)
+    let ignored = count_nul_entries(git(path, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])?)
+    CleanupFingerprint { head, branch, dir_owner, index_hash, message_hash, tree_hash, untracked, ignored }
+}
+
+priv fn diff_cleanup_fingerprint(before: CleanupFingerprint, after: CleanupFingerprint) -> str {
+    if before.dir_owner != after.dir_owner { return "concurrent_dir_replaced" }
+    if before.branch != after.branch || before.head != after.head { return "concurrent_ref_change" }
+    if before.index_hash != after.index_hash { return "concurrent_index_change" }
+    if before.message_hash != after.message_hash { return "concurrent_message_change" }
+    if before.untracked != after.untracked { return "concurrent_untracked_file" }
+    if before.ignored != after.ignored { return "concurrent_ignored_file" }
+    if before.tree_hash != after.tree_hash { return "concurrent_content_change" }
+    ""
+}
+
+priv fn verify_cleanup(name: str, task: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    let path = turn_path(name, task)
+    if path.is_empty() || !name.starts_with("fixture/") {
+        fail Refusal { detail: "invalid repository or task" }
+    }
+    let key = name.replace("/", "__")
+    let base = "repos/$key"
+    directory("tasks/.checkout-state")?
+    directory("tasks/.checkout-state/$task")?
+    let proof = "tasks/.checkout-state/$task/$key.cleanup-proof"
+    let current = capture_cleanup_fingerprint(name, base, path)?
+    if !entry_exists(proof)? {
+        std.sys.Fs.write_durable(proof, std.json.encode(current), .Stable)?
+        return "{\"state\":\"captured\",\"head\":\"${current.head}\",\"index_hash\":\"${current.index_hash}\",\"tree_hash\":\"${current.tree_hash}\",\"untracked\":${current.untracked},\"ignored\":${current.ignored}}"
+    }
+    let saved = std.json.decode<CleanupFingerprint>(read(proof)?) catch {
+        _ => fail Refusal { detail: "invalid cleanup proof" }
+    }
+    let drift = diff_cleanup_fingerprint(saved, current)
+    if !drift.is_empty() { fail Refusal { detail: drift } }
+    std.sys.Fs.remove(proof)?
+    "{\"state\":\"verified\",\"head\":\"${current.head}\"}"
+}
+
+pub fn verify_cleanup_cli(name: str, task: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    verify_cleanup(name, task) catch {
+        Refusal { detail } => "{\"error\":{\"detail\":${std.json.encode(detail)}}}",
+        std.sys.IoError { .. } => r#"{"error":{"detail":"local checkout unavailable"}}"#,
+    }
+}
+
+priv fn sample_cleanup_fp() -> CleanupFingerprint {
+    CleanupFingerprint {
+        head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        branch: "task/t1/fixture__ops",
+        dir_owner: "1:100",
+        index_hash: "idx1",
+        tree_hash: "tree1",
+        untracked: 0,
+        ignored: 0,
+    }
+}
+
+test "cleanup fingerprint diff names the exact concurrent mutation class" {
+    let base = sample_cleanup_fp()
+    assert diff_cleanup_fingerprint(base, base).is_empty()
+    assert diff_cleanup_fingerprint(base, CleanupFingerprint { dir_owner: "1:101", ..sample_cleanup_fp() }) == "concurrent_dir_replaced"
+    assert diff_cleanup_fingerprint(base, CleanupFingerprint { head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", ..sample_cleanup_fp() }) == "concurrent_ref_change"
+    assert diff_cleanup_fingerprint(base, CleanupFingerprint { index_hash: "idx2", ..sample_cleanup_fp() }) == "concurrent_index_change"
+    assert diff_cleanup_fingerprint(base, CleanupFingerprint { message_hash: "draft", ..sample_cleanup_fp() }) == "concurrent_message_change"
+    assert diff_cleanup_fingerprint(base, CleanupFingerprint { tree_hash: "tree2", ..sample_cleanup_fp() }) == "concurrent_content_change"
+    assert diff_cleanup_fingerprint(base, CleanupFingerprint { untracked: 1, tree_hash: "tree2", ..sample_cleanup_fp() }) == "concurrent_untracked_file"
+    assert diff_cleanup_fingerprint(base, CleanupFingerprint { ignored: 1, tree_hash: "tree2", ..sample_cleanup_fp() }) == "concurrent_ignored_file"
+}

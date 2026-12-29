@@ -1,0 +1,149 @@
+namespace runner.providers
+
+// The peer owns the recording. This host has only the requested turns and
+// the provider input delivered so far. Each reply drains generated writes
+// before another provider step can arrive.
+priv struct PipeReplay {
+    session: Session = Session { harness: "" }
+    turns: std.json.Value = .Null
+    next: u64 = 0
+    log: Recorder = Recorder { interactive: true }
+    stopping: bool = false
+}
+
+priv fn pipe_step(mut p: PipeReplay, row: std.json.Value) -> str {
+    let direction = field(row, "dir")
+    if p.turns.is_null() {
+        if direction != "start" { return "" }
+        let spec = value(row, "spec")
+        p.session = replay_session(spec)
+        if p.session.harness != "codex" && p.session.harness != "pi" && !claude(p.session) { return "" }
+        p.turns = value(spec, "turns")
+        if !p.turns.is_array() || p.turns.len() == 0 { return "" }
+        return "{\"ready\":true}\n"
+    }
+    if direction == "end" {
+        if p.session.active || p.log.turns.len() != p.turns.len() || p.log.next != p.log.actions.len() {
+            return ""
+        }
+        let turns = std.json.encode(p.log.turns)
+        let after = std.json.encode(p.log.current)
+        let order = p.session.echo_by_order
+        return "{\"turns\":$turns,\"after\":$after,\"echo_by_order\":$order}\n"
+    }
+    if direction == "spawn" || direction == "warm" {
+        if p.session.active || p.next >= p.turns.len() || p.log.next != p.log.actions.len() { return "" }
+        let warm = direction == "warm"
+        if p.stopping || (warm && !replay_reusable(p.log, p.session)) { return "" }
+        let turn = item(p.turns, p.next)
+        p.next += 1
+        open_turn(mut p.log, mut p.session, turn, warm, "")
+    } else if p.log.process == 0 || p.log.exited {
+        return ""
+    } else if direction == "in" {
+        p.log.inputs += 1
+        if p.session.active {
+            let raw = value(row, "frame")
+            let text = if raw.is_null() { field(row, "line") } else { raw.encode() }
+            let received = receive(mut p.session, text)
+            collect(mut p.log, mut p.session, received, "")
+        } else if p.session.harness == "codex" && p.next == p.turns.len() {
+            after_turn(mut p.log, mut p.session, value(row, "frame"), "")
+        } else if claude(p.session) && p.session.resident {
+            // Unattributed input on a parked process prevents a handoff.
+            let _ = receive(mut p.session, value(row, "frame").encode())
+        }
+    } else if direction == "tick" {
+        let .Some(at) = value(row, "now_ms").as_u64() else { return "" }
+        if at < p.session.now_ms || !p.session.active { return "" }
+        p.log.inputs += 1
+        let elapsed = tick(mut p.session, at)
+        collect(mut p.log, mut p.session, elapsed, "")
+    } else if direction == "wait" {
+        // The peer is blocked. It says neither what it expects nor when.
+        if !p.session.active { return "" }
+        let waited = replay_wait(mut p.session)
+        collect(mut p.log, mut p.session, waited, "")
+    } else if direction == "stop" {
+        if p.session.active || p.stopping || p.next != p.turns.len() { return "" }
+        p.stopping = true
+        replay_stop(mut p.log, p.session)
+    } else if direction == "exit" {
+        p.log.exited = true
+        if p.session.active {
+            let code = value(row, "code").as_i64() ?? 0
+            let stopped = exited(mut p.session, code, field(row, "stderr"))
+            collect(mut p.log, mut p.session, stopped, "")
+        }
+    } else { return "" }
+    if p.log.writes_after_close > 0 { return "" }
+    let writes = std.json.encode(p.log.writes)
+    let controls = std.json.encode(p.log.controls)
+    let process = p.log.process
+    let active = p.session.active
+    p.log.writes.clear()
+    p.log.controls.clear()
+    "{\"writes\":$writes,\"controls\":$controls,\"process\":$process,\"active\":$active}\n"
+}
+
+pub fn pipe_replay() -> bool needs { std.sys.Stdio } {
+    let p = PipeReplay {}
+    let chunk = std.bytes.Bytes.new()
+    let partial = std.bytes.Bytes.new()
+    let total: u64 = 0
+    loop {
+        let n = std.sys.Stdio.read_in(mut chunk) catch { std.sys.IoError { .. } => return false }
+        if n == 0 || n > 64000000 - total { return false }
+        total += n
+        let bytes = chunk.view_of()
+        let offset: u64 = 0
+        for i in 0..n {
+            if bytes[i] != 10 { continue }
+            partial.push_bytes(bytes[offset..i])
+            let row = std.json.Value.parse_bytes(partial.view_of()) catch { std.json.Bad { .. } => return false }
+            partial.clear()
+            offset = i + 1
+            let response = pipe_step(mut p, row)
+            if response.is_empty() { return false }
+            std.sys.Stdio.write_out(response) catch { std.sys.IoError { .. } => return false }
+            if field(row, "dir") == "end" { return offset == n }
+        }
+        partial.push_bytes(bytes[offset..n])
+        chunk.clear()
+    }
+}
+
+test "interactive replay accepts no expectations and cannot finish an active turn" {
+    let peer = PipeReplay {}
+    let spec = std.json.Value.parse(r#"{"dir":"start","spec":{"harness":"codex","turns":[{"prompt":"fixture","actions":[]}]}}"#) ?? .Null
+    let spawn = std.json.Value.parse(r#"{"dir":"spawn"}"#) ?? .Null
+    let ending = std.json.Value.parse(r#"{"dir":"end"}"#) ?? .Null
+    let rejected = std.json.Value.parse(r#"{"dir":"out"}"#) ?? .Null
+    assert pipe_step(mut peer, spawn).is_empty()
+    assert !pipe_step(mut peer, spec).is_empty()
+    let response = std.json.Value.parse(pipe_step(mut peer, spawn)) ?? .Null
+    assert flag(response, "active") && count(response, "process") == 1
+    assert value(response, "writes").len() > 0
+    assert pipe_step(mut peer, rejected).is_empty()
+    assert pipe_step(mut peer, spawn).is_empty()
+    assert pipe_step(mut peer, ending).is_empty()
+}
+
+test "a blocked peer advances only a deadline the session already has" {
+    let peer = PipeReplay {}
+    let spec = std.json.Value.parse(r#"{"dir":"start","spec":{"harness":"claude","turns":[{"prompt":"fixture","actions":[]}]}}"#) ?? .Null
+    let spawn = std.json.Value.parse(r#"{"dir":"spawn"}"#) ?? .Null
+    let blocked = std.json.Value.parse(r#"{"dir":"wait"}"#) ?? .Null
+    assert !pipe_step(mut peer, spec).is_empty()
+    assert pipe_step(mut peer, blocked).is_empty()
+    assert !pipe_step(mut peer, spawn).is_empty()
+    let idle = std.json.Value.parse(pipe_step(mut peer, blocked)) ?? .Null
+    assert flag(idle, "active") && value(idle, "controls").len() == 0 && peer.session.now_ms == 0
+    let _ = interrupt(mut peer.session)
+    let ended = std.json.Value.parse(pipe_step(mut peer, blocked)) ?? .Null
+    assert flag(ended, "active") && value(ended, "controls").len() == 2 && peer.session.now_ms == 10000
+    let stopped = std.json.Value.parse(pipe_step(mut peer, blocked)) ?? .Null
+    assert !flag(stopped, "active") && value(stopped, "controls").len() == 0 && peer.session.now_ms == 20000
+    assert peer.log.inputs == 0
+    assert pipe_step(mut peer, blocked).is_empty()
+}

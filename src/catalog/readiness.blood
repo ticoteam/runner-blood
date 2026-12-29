@@ -1,0 +1,249 @@
+namespace runner.catalog;
+
+priv fn plan_covers(entry: std.json.Value, id: str) -> bool {
+    yes(entry, "subscribed") || !text(child(entry, "subscriptions"), runtime(id)).is_empty()
+}
+
+priv fn pi_gateway_model(entry: std.json.Value) -> bool {
+    text(child(entry, "config"), "model").starts_with("tico-")
+}
+
+// The test hub supplies a synthetic probe, never an executable path to inspect.
+priv fn observation(entry: std.json.Value, id: str) -> std.json.Value {
+    let probe = child(entry, "probe")
+    let installed = child(probe, "installed").as_bool() ?? !id.is_empty()
+    let banner = text(probe, "version")
+    let compat = compatibility(id, banner, child(probe, "broken"))
+    let auth = filled(text(probe, "authenticated"), "ready")
+    let evidence = child(probe, "fixture_status")
+    let description = "Synthetic provider ready"
+    if !installed {
+        auth = "missing"
+        description = "Runtime executable is not on PATH"
+    } else if compat == "old" || compat == "broken" {
+        auth = "failed"
+        description = "Unsupported provider release"
+    } else if yes(probe, "rejected") || auth == "rejected" {
+        auth = "rejected"
+        description = "Sign-in rejected"
+    } else if evidence.is_object() && !id.is_empty() {
+        let (state, detail) = sign_in_observation(id, entry, evidence)
+        auth = state
+        description = detail
+    } else if id == "pi" && auth == "ready" && !pi_gateway_model(entry) && !plan_covers(entry, id) &&
+            child(entry, "bot_key").as_bool() == .Some(false) {
+        auth = "missing"
+        description = "OpenRouter API key required"
+    } else if auth == "missing" || auth == "failed" {
+        description = "Runtime sign-in is not ready"
+    } else if auth != "ready" {
+        auth = "failed"
+        description = "Unknown provider state"
+    }
+    let output = std.json.object()
+    output.push("installed", .Bool(installed))
+    output.push("authenticated", .Str(auth.clone()))
+    output.push("detail", .Str(description))
+    output.push("version", .Str(banner))
+    let problem = access_text(child(entry, "data_problem"), 300)
+    if !problem.is_empty() { output.push("data_problem", .Str(problem)) }
+    if auth == "ready" {
+        let account = profile_account(entry)
+        if account.len() > 0 { output.push("account", account) }
+    }
+    let models = child(probe, "models")
+    output.push("models", if models.is_array() { models.clone() } else { decode("[]") })
+    let listed = child(probe, "listed_models")
+    if id == "antigravity" && listed.is_null() && child(probe, "model_listing").is_str() {
+        listed = runner.providers.acp_listing(text(probe, "model_listing"))
+    }
+    if auth == "ready" && listed.is_null() && evidence.is_object() {
+        let caps = child(manifest(id), "capabilities")
+        let status = child(caps, "sign_in_status")
+        if text(caps, "model_list") == "command" && child(caps, "model_list_args").encode() == child(status, "args").encode() {
+            listed = runner.providers.acp_listing(text(evidence, "stdout"))
+        }
+    }
+    if auth == "ready" && listed.is_array() && listed.len() > 0 && yes(entry, "readiness_listed_models") {
+        let legacy = false
+        for i in 0..listed.len() {
+            if !child(at(listed, i), "legacy").is_null() { legacy = true }
+        }
+        if !legacy || yes(entry, "readiness_listed_legacy") { output.push("listed_models", listed) }
+    }
+    let controls = if installed { decode(r#"["interrupt","new-session"]"#) } else { decode("[]") }
+    output.push("controls", controls)
+    if installed && child(probe, "commands").is_array() { output.push("commands", child(probe, "commands")) }
+    if installed && child(probe, "goals").is_bool() { output.push("goals", child(probe, "goals")) }
+    output.finish()
+}
+
+priv fn same_manifest(bot: str, cfg: std.json.Value, declaration: std.json.Value) -> bool {
+    if declaration.is_null() { return true }
+    if !declaration.is_object() { return false }
+    let name = text(declaration, "name")
+    if !name.is_empty() && name != bot && name != text(cfg, "name") && name != text(cfg, "shared_from") { return false }
+    if text(cfg, "model_managed_by") == "cloud" { return true }
+    let requested = text(declaration, "runtime")
+    let model = text(declaration, "model")
+    let harness = text(declaration, "harness")
+    let same_model = model.is_empty() || model == text(cfg, "model")
+    let target = runtime(resolve(cfg))
+    if (requested.is_empty() || runtime(requested) == target) && same_model { return true }
+    target == "antigravity" && (requested.is_empty() || requested == "gemini") &&
+        (harness == target || (harness.is_empty() && model == "gemini-4-neon")) &&
+        (same_model || (model == "gemini-3.8-flash" && text(cfg, "model") == "gemini-4-hydrogen"))
+}
+
+priv fn preflight(entry: std.json.Value, status: std.json.Value) -> std.json.Value {
+    let bot = text(entry, "bot")
+    let cfg = child(entry, "config")
+    let id = resolve(cfg)
+    let host = filled(text(cfg, "runtime"), runtime(id))
+    let present = child(entry, "repository_present").as_bool() ?? true
+    let valid = !id.is_empty() && same_manifest(bot, cfg, child(entry, "manifest"))
+    let problems: Vec<str> = []
+    let warnings: Vec<str> = []
+    let auth = text(status, "authenticated")
+    let covered = plan_covers(entry, id)
+    if !present && bot != "relationship-worker" { problems.push("Missing bot repository or AGENTS.md") }
+    if host.is_empty() { problems.push("No AI provider is chosen") }
+    else if id.is_empty() || runtime(host) != runtime(id) { problems.push("Unsupported runtime or harness") }
+    else if !yes(status, "installed") { problems.push(text(status, "detail")) }
+    else if covered && (auth == "missing" || auth == "rejected") {
+        // A plan unlocks the turn but does not repair a refused computer login.
+        if auth == "missing" { auth = "ready" }
+    } else if !text(entry, "data_problem").is_empty() {
+        problems.push(text(entry, "data_problem"))
+    } else if id == "pi" && (auth == "ready" || auth == "missing") &&
+            (pi_gateway_model(entry) || child(entry, "bot_key").is_bool()) {
+        if pi_gateway_model(entry) || yes(entry, "bot_key") { auth = "ready" }
+        else {
+            auth = "missing"
+            problems.push("OpenRouter API key required")
+        }
+    } else if auth != "ready" && auth != "unknown" { problems.push(text(status, "detail")) }
+    if !valid { problems.push("Configuration differs from server") }
+    if (child(entry, "instruction_lines").as_u64() ?? 0) > 150 { warnings.push("AGENTS.md exceeds 150 lines") }
+    let result = std.json.object()
+    result.push("runtime", .Str(runtime(host)))
+    result.push("model", .Str(text(cfg, "model")))
+    result.push("profile", .Str(text(entry, "profile")))
+    result.push("repository", .Str(bot))
+    result.push("repository_present", .Bool(present))
+    result.push("repository_revision", .Str(text(entry, "repository_revision")))
+    result.push("configuration_valid", .Bool(valid))
+    result.push("sign_in", .Str(auth.clone()))
+    result.push("ready", .Bool(problems.is_empty()))
+    result.push("problems", decode(std.json.encode(problems)))
+    result.push("warnings", decode(std.json.encode(warnings)))
+    if child(entry, "published").is_bool() { result.push("published", child(entry, "published")) }
+    if child(status, "commands").is_array() { result.push("commands", child(status, "commands")) }
+    if child(status, "goals").is_bool() { result.push("goals", child(status, "goals")) }
+    let declaration = child(entry, "manifest")
+    if present && declaration.is_object() {
+        let access = child(declaration, "tools")
+        if access.is_null() { access = child(declaration, "access") }
+        let tools = declared_tools(access, child(entry, "env_names"), child(entry, "held_names"))
+        if tools.len() > 0 { result.push("tools", tools) }
+        let mail = child(declaration, "mail")
+        let request = if mail.is_object() { mail_request(mail) } else { mail_request(declaration) }
+        if request.is_object() { result.push("mail_request", request) }
+    }
+    result.finish()
+}
+
+priv fn wire_bot(check: std.json.Value) -> std.json.Value {
+    if text(check, "sign_in") != "rejected" { return check.clone() }
+    let projected = std.json.object()
+    if check is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "sign_in" { projected.push("sign_in", .Str("failed")) }
+            else { projected.push(keys[i], values[i]) }
+        }
+    }
+    projected.finish()
+}
+
+test "subscription coverage makes a missing login ready but preserves a rejected login" {
+    let covered = decode(r#"{"bot":"covered","config":{"runtime":"claude"},"subscriptions":{"claude":"fixture"}}"#)
+    let bare = decode(r#"{"bot":"bare","config":{"runtime":"claude"},"subscriptions":{}}"#)
+    let absent = decode(r#"{"installed":true,"authenticated":"missing","detail":"absent"}"#)
+    let denied = decode(r#"{"installed":true,"authenticated":"rejected","detail":"denied"}"#)
+    let signed = preflight(covered, absent)
+    assert yes(signed, "ready") && text(signed, "sign_in") == "ready"
+    let missing = preflight(bare, absent)
+    assert !yes(missing, "ready") && text(missing, "sign_in") == "missing"
+    let refused = preflight(covered, denied)
+    assert yes(refused, "ready") && text(refused, "sign_in") == "rejected"
+    let reported = wire_bot(refused)
+    assert yes(reported, "ready") && text(reported, "sign_in") == "failed"
+    assert !yes(preflight(bare, denied), "ready")
+}
+
+priv fn severity(row: std.json.Value) -> u64 {
+    match text(row, "authenticated") {
+        "rejected" => 5,
+        "failed" => 4,
+        "missing" => 3,
+        "unknown" => 2,
+        "ready" => 1,
+        _ => 0,
+    }
+}
+
+priv fn live_entries(assignments: std.json.Value) -> std.json.Value {
+    let entries = if assignments.is_array() { assignments.clone() } else { child(assignments, "assignments") }
+    let names: Vec<str> = []
+    let last: Map<str, std.json.Value> = []
+    if entries is .List(items) {
+        for i in 0..items.len() {
+            let bot = text(items[i], "bot")
+            if bot.is_empty() || text(items[i], "state") == "archived" { continue }
+            if !last.contains(bot) { names.push(bot.clone()) }
+            last.insert(bot, items[i].clone())
+        }
+    }
+    names.sort()
+    let live: Vec<std.json.Value> = []
+    for bot in names { live.push(last.lookup(bot) ?? .Null) }
+    decode(std.json.encode(live))
+}
+
+pub fn readiness(assignments: std.json.Value) -> std.json.Value {
+    let entries = live_entries(assignments)
+    let bots = std.json.object()
+    let statuses = std.json.object()
+    if entries.is_array() {
+        for i in 0..entries.len() {
+            let entry = at(entries, i)
+            let bot = text(entry, "bot")
+            let id = resolve(child(entry, "config"))
+            let status = observation(entry, id)
+            bots.push(bot, wire_bot(preflight(entry, status)))
+        }
+    }
+    for id in ids() {
+        statuses.push(runtime(id), runtime_snapshot(id, entries, text(assignments, "default_profile")))
+    }
+    let result = std.json.object()
+    result.push("schema_version", std.json.Value.from_u64(1))
+    result.push("runtimes", statuses.finish())
+    result.push("bots", bots.finish())
+    result.push("worktrees", .Bool(true))
+    result.push("worktree_waits", .Bool(true))
+    result.push("worktree_recovery", .Bool(true))
+    let isolated = yes(assignments, "isolated")
+    result.push("isolated", .Bool(isolated))
+    if !isolated && yes(assignments, "cloud_machine") && yes(assignments, "readiness_trust") {
+        result.push("trust", .Str("cloud_machine"))
+    }
+    result.finish()
+}
+
+test "only the last live assignment per bot contributes to readiness in name order" {
+    let sample = decode(r#"[{"bot":"z","state":"active"},{"bot":"a","profile":"old"},{"bot":"b","state":"archived"},{"bot":"a","profile":"new"},{"bot":"a","state":"archived"}]"#)
+    let live = live_entries(sample)
+    assert live.len() == 2 && text(at(live, 0), "bot") == "a"
+    assert text(at(live, 0), "profile") == "new" && text(at(live, 1), "bot") == "z"
+}

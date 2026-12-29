@@ -1,0 +1,82 @@
+namespace runner.worktrees
+
+// Publication at admission is independent of task retirement. "current"
+// means that Git resolves an upstream, even when local commits are ahead.
+// It cannot authorize deleting or parking anything.
+pub struct InitialHistory {
+    pub state: str = ""
+    pub branch: str = ""
+    pub head: str = ""
+    pub owner: str = ""
+}
+
+// Keep the managed config immutable. A local symbolic ref records the
+// association established by publication. A fetched ref alone is not one.
+// Ask Git to resolve the binding with command-scoped, transport-free config.
+priv fn tracks_history(base: str, branch: str) -> bool needs { std.sys.Process } fails { Refusal } {
+    let tracking = "refs/remotes/handoff/$branch"
+    let binding = "refs/tico/upstreams/$branch"
+    let upstream = git_answer(base, ["symbolic-ref", "--quiet", "--no-recurse", binding])? ?? ""
+    if upstream.is_empty() { return false }
+    if upstream != tracking { fail Refusal { detail: "unexpected history upstream" } }
+    // A binding can outlive its fetched ref. There is no upstream to resolve then.
+    if tracked_ref(base, tracking)?.is_empty() { return false }
+    let resolved = git(base, ["-c", "remote.handoff.url=.", "-c", "remote.handoff.fetch=+refs/heads/*:refs/remotes/handoff/*",
+        "-c", "branch.${branch}.remote=handoff", "-c", "branch.${branch}.merge=refs/heads/$branch",
+        "rev-parse", "--symbolic-full-name", "@{u}"])?
+    resolved == tracking
+}
+
+priv fn inspect_history(name: str) -> InitialHistory
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    if !name.starts_with("fixture/") || name.len() > 72 || !valid_name(name) ||
+        std.sys.Fs.lstat("repos")?.kind != .Dir { fail Refusal { detail: "invalid history source" } }
+    let key = name.replace("/", "__")
+    let base = "repos/$key"
+    managed(base, name)?
+    let current = read("$base/.git/HEAD")?.trim()
+    if object_id(current) { return InitialHistory { state: "skipped" } }
+    let branch = std.text.strip_prefix(current, "ref: refs/heads/") ?? ""
+    if !valid_part(branch, false) || git(base, ["symbolic-ref", "HEAD"])? != "refs/heads/$branch" {
+        fail Refusal { detail: "unsupported history branch" }
+    }
+    let head = local_branch(base, branch)?
+    if head.is_empty() { return InitialHistory { state: "skipped" } }
+    if tracks_history(base, branch)? { return InitialHistory { state: "current" } }
+    InitialHistory { state: "pending", branch, head, owner: lane_owner(handoff_target(key)?)? }
+}
+
+pub fn initial_history(name: str) -> InitialHistory needs { std.sys.Fs, std.sys.Process } {
+    inspect_history(name) catch { Refusal { .. } | std.sys.IoError { .. } => InitialHistory { state: "failed" } }
+}
+
+priv fn send_history(name: str, planned: InitialHistory) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    let latest = inspect_history(name)?
+    if latest.state == "current" { return "current" }
+    if planned.state != "pending" || latest.state != "pending" || planned.branch != latest.branch ||
+        planned.head != latest.head || planned.owner != latest.owner { return "failed" }
+    let key = name.replace("/", "__")
+    let base = "repos/$key"
+    let branch = latest.branch.clone()
+    let head = latest.head.clone()
+    let tracking = "refs/remotes/handoff/$branch"
+    let binding = "refs/tico/upstreams/$branch"
+    let prior = tracked_ref(base, tracking)?
+    if !prior.is_empty() && git(base, ["merge-base", prior.clone(), head.clone()])? != prior { return "failed" }
+    let old = git(base, ["for-each-ref", "--format=%(refname) %(symref)", binding.clone()])?
+    if !old.is_empty() && old != "$binding $tracking" { return "failed" }
+    if !send_commit(base, key, head, branch)? { return "failed" }
+    if git(base, ["symbolic-ref", "HEAD"])? != "refs/heads/$branch" || local_branch(base, branch)? != head ||
+        lane_owner(handoff_target(key)?)? != latest.owner { return "failed" }
+    let _ = git(base, ["update-ref", "--no-deref", tracking.clone(), head.clone(), prior])?
+    if local_branch(handoff_target(key)?, branch)? != head { return "failed" }
+    let _ = git(base, ["symbolic-ref", binding, tracking])?
+    if tracks_history(base, branch)? { "published" } else { "failed" }
+}
+
+// Called by the single scheduler only after obtaining a fresh place.
+// A refusal leaves the checkout in place, including its index and drafts.
+pub fn publish_initial(name: str, planned: InitialHistory) -> str needs { std.sys.Fs, std.sys.Process } {
+    send_history(name, planned) catch { Refusal { .. } | std.sys.IoError { .. } => "failed" }
+}

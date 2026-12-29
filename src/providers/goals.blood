@@ -1,0 +1,94 @@
+namespace runner.providers
+
+priv const WAIT_HINT: str = " If progress depends on another person, service or scheduled event, finish this turn with a line saying \"Waiting on: <what>\". Wait for a new message or scheduled wake instead of polling."
+
+priv fn native_objective(raw: str) -> str {
+    let extended = "${raw.trim_end()}$WAIT_HINT"
+    let n: u64 = 0
+    for c in extended.chars() {
+        n += 1
+        if n > 4000 { return raw.clone() }
+    }
+    extended
+}
+
+priv fn clean_objective(v: std.json.Value) -> std.json.Value {
+    if v is .Str(raw) {
+        if raw.ends_with(WAIT_HINT) { return .Str(raw[..raw.len()-WAIT_HINT.len()].trim_end()) }
+    }
+    v.clone()
+}
+
+priv fn trim_marker(text: str) -> str {
+    let s = text.trim()
+    while !s.is_empty() && (s.starts_with("*") || s.starts_with("_") || s.starts_with("'")) {
+        s = s[1..].trim()
+    }
+    while !s.is_empty() && (s.ends_with("*") || s.ends_with("_") || s.ends_with("'") || s.ends_with("\\")) {
+        s = s[..s.len()-1].trim()
+    }
+    s
+}
+
+priv fn waiting_on(detail: str) -> str {
+    for line in detail.replace("\\\"", "\"").split("\n") {
+        let phrase = "waiting on:"
+        let at = lower(line).find(phrase) ?? line.len()
+        if at == line.len() { continue }
+        let before = trim_marker(line[..at])
+        let tail = line[at+phrase.len()..].clone()
+        if before.ends_with("\"") {
+            let quoted = tail.split("\"")
+            if quoted.len() > 1 {
+                let last = quoted[quoted.len()-1]
+                tail = tail[..tail.len()-last.len()-1].clone()
+            }
+        }
+        let what = trim_marker(tail)
+        if what.starts_with("<") || what.is_empty() { continue }
+        let bounded = ""
+        let n: u64 = 0
+        for c in what.chars() {
+            bounded.push(std.text.from_scalar(c))
+            n += 1
+            if n == 300 { break }
+        }
+        return "Waiting on: $bounded"
+    }
+    ""
+}
+
+priv fn codex_goal(mut s: Session, mut b: Batch) -> bool {
+    let tid = q(s.thread_id)
+    let action = s.state.goal_action.clone()
+    if action == "clear" {
+        rpc(mut s, mut b, "thread/goal/clear", "{\"threadId\":$tid}")
+    } else if action == "pause" {
+        rpc(mut s, mut b, "thread/goal/set", "{\"threadId\":$tid,\"status\":\"paused\"}")
+    } else if !action.is_empty() {
+        let objective = q(s.state.objective)
+        rpc(mut s, mut b, "thread/goal/set", "{\"threadId\":$tid,\"status\":\"active\",\"objective\":$objective}")
+    } else { return false }
+    true
+}
+
+priv fn goal_response(mut s: Session, mut b: Batch, result: std.json.Value) {
+    if s.state.clearing_goal { finish_goal_pause(mut s, mut b, false); return }
+    let action = s.state.goal_action.clone()
+    s.state.goal_action = ""
+    if action == "clear" {
+        routed(mut b, s.thread_id, "", "goal", ",\"status\":\"cleared\",\"note\":\"\"")
+        complete(mut s, mut b, "completed", "")
+        return
+    }
+    let goal = value(result, "goal")
+    if goal.is_object() { goal_update(mut s, mut b, goal) }
+    if action == "pause" {
+        s.state.active_goal = false
+        if !goal.is_object() { routed(mut b, s.thread_id, "", "goal", ",\"status\":\"paused\",\"note\":\"\"") }
+        complete(mut s, mut b, "completed", "")
+        return
+    }
+    if action != "task" { s.prompt = s.state.objective.clone() }
+    codex_send(mut s, mut b)
+}

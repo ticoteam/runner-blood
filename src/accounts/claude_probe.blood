@@ -1,0 +1,80 @@
+namespace runner
+
+// A separate process slot for the fixed local fake CLI. The frame contains
+// only a safe lease label and revision. Never pass through a provider value.
+priv struct ClaudeProbe {
+    codex: CodexJobState = CodexJobState {}
+    child: Option<std.ffi.MutPtr<u8>> = .None
+    home: PageScratch = PageScratch {}
+    partial: std.bytes.Bytes = std.bytes.Bytes.new()
+    until: u64 = 0
+    exit_after: u64 = 0
+    listed: std.json.Value = .Null
+    listed_response: bool = false
+}
+
+priv fn claude_probe_close(mut p: ClaudeProbe) needs { Local, std.sys.Fs } {
+    if p.child is .Some(c) { let _ = Local.reap(c) }
+    if !p.home.identity.is_empty() && page_identity(p.home.path) == p.home.identity {
+        let _ = try std.sys.Fs.remove_tree(p.home.path)
+    }
+    p = ClaudeProbe {}
+}
+
+priv fn claude_probe_open(mut p: ClaudeProbe, job: ClaudeJob, now: u64, timeout: u64) -> bool
+    needs { Local, std.sys.Fs } {
+    let hash = digest_bytes("claude-refresh:${job.id}:$now")
+    let folder = ".page-$hash"
+    std.sys.Fs.create_dir_mode(folder, 448) catch { std.sys.IoError { .. } => return false }
+    let identity = page_identity(folder)
+    if identity.is_empty() { return false }
+    p.home = PageScratch { path: folder.clone(), identity }
+    p.until = now + std.num.min<u64>(60000, std.num.max<u64>(timeout, 100))
+    // Only a refresh can spend a login, so only a refresh is bound first.
+    if !job.usage && !claude_begin(job, p.home) { return false }
+    if job.codex { return codex_job_open(mut p, job, folder) }
+    if job.usage { return claude_list_open(mut p, job, folder) }
+    p.child = Local.spawn("claude-code\nauth\nstatus\n--json", folder, "TICO_SYNTHETIC_CLAUDE_CHECK=1", "check")
+    let .Some(c) = p.child else { return false }
+    if Local.lease(c, "") != 0 { return false }
+    let input = "{\"lease\":${std.json.encode(job.id)},\"revision\":${job.revision}}"
+    Local.frame(c, input) >= 0
+}
+
+priv fn claude_verdict(reply: std.json.Value) -> str {
+    if flag(reply, "access_changed") && flag(reply, "refresh_changed") { return "succeeded" }
+    if flag(reply, "empty") && field(reply, "loggedIn") is .Bool(false) { return "rejected" }
+    "failed"
+}
+
+priv fn claude_probe_step(mut p: ClaudeProbe, job: ClaudeJob, now: u64, timeout: u64, mut scratch: std.bytes.Bytes)
+    -> str needs { Local, std.sys.Fs } {
+    if p.child.is_none() {
+        if claude_probe_open(mut p, job, now, timeout) { return "" }
+        return "failed"
+    }
+    if now >= p.until { return "failed" }
+    let .Some(c) = p.child else { return "failed" }
+    let count = Local.read(c, mut scratch.slice_mut(0, 4096))
+    if count < 0 { return "failed" }
+    if count == 0 { return "" }
+    let bytes = scratch.view_of()
+    for i in 0..count.to_u64() {
+        if bytes[i] == 10 {
+            let line = p.partial.to_str() ?? ""
+            return claude_verdict(json(line))
+        }
+        if p.partial.len() >= 4096 { return "failed" }
+        p.partial.push_byte(bytes[i])
+    }
+    ""
+}
+
+test "Claude refresh requires two observed rotations or explicit empty signed-out state" {
+    assert claude_verdict(json(r#"{"access_changed":true,"refresh_changed":true}"#)) == "succeeded"
+    for input in [r#"{"access_changed":true}"#, r#"{"refresh_changed":true}"#, r#"{"empty":true}"#,
+        r#"{"loggedIn":false}"#, r#"{"access_changed":"true","refresh_changed":true}"#] {
+        assert claude_verdict(json(input)) == "failed"
+    }
+    assert claude_verdict(json(r#"{"empty":true,"loggedIn":false}"#)) == "rejected"
+}

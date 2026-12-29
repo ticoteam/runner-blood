@@ -1,0 +1,64 @@
+namespace runner.storage
+
+// A synthetic, two-process transcript. The first invocation exits after
+// handing off a batch, without any local evidence of the hub's response.
+pub fn fixture(path: str) -> str needs { SQLite } fails { Error } {
+    let db = open(path)?
+    defer Db.close(move db)
+    let aid = "synthetic"
+    if db.snapshot(aid)? == 0 {
+        db.record(aid, r#"{"id":"synthetic","attempt_credential":"discard","bot":"sample"}"#)?
+        db.record(aid, r#"{"id":"synthetic","bot":"duplicate"}"#)?
+        db.phase(aid, "running")?
+        let _ = db.input_phase(aid, "request", .Some("accepted"))?
+        db.save_session("sample", "main", "claude", "thread-a")?
+        let _ = db.import_cursor("zoom", .Some("page-1"))?
+        let _ = db.import_phase("zoom", "call-1", .Some("created"), .Some("meeting-1"))?
+        let _ = db.import_phase("google-meet", "call-1", .Some("pending"), .None)?
+        let _ = db.close_pending("call", "call-1", .Some("2026-01-01"), .None, false, 100)?
+        let _ = db.close_pending("meeting", "call-1", .Some("2026-01-02"), .None, false, 100)?
+        let rows: Vec<Row> = []
+        for n in 0..150 {
+            rows.push(Row { kind: "delta", payload: "{\"text\":$n}" })
+        }
+        let _ = db.append_batch(aid, rows.view_of())?
+        let outgoing = db.batch(aid, 150)?
+        return outgoing.body
+    }
+    let saved = db.recovery(aid, "Runner restarted during execution", false)?
+    if saved.is_none() {
+        // The upgrade fixture seeds mixed attempt phases after settlement.
+        // Exercise the native recovery listing, without changing its rows.
+        let ids: Vec<str> = []
+        for row in db.unfinished()? { ids.push(row.id.clone()) }
+        if ids.is_empty() { return r#"{"events":[]}"# }
+        let plan = query(db, """
+            EXPLAIN QUERY PLAN SELECT id,payload,phase,completion FROM attempts
+            WHERE phase NOT IN ('synced','historical')
+            """, [])?
+        let details: Vec<str> = []
+        for step in plan { details.push(step[3].clone()) }
+        return "{\"events\":[],\"unfinished\":${std.json.encode(ids)},\"plan\":${std.json.encode(details)}}"
+    }
+    if db.import_cursor("zoom", .None)? != .Some("page-1") ||
+        db.import_phase("zoom", "call-1", .None, .None)? != .Some("created") { fail Error.Invalid }
+    let oldest = db.close_pending("", "", .None, .None, false, 1)?
+    if oldest.len() != 1 || oldest[0].resource_type != "call" || oldest[0].last_checked != "2026-01-01" { fail Error.Invalid }
+    let _ = db.import_phase("zoom", "call-1", .Some("uploaded"), .None)?
+    let _ = db.import_cursor("zoom", .Some("page-2"))?
+    let _ = db.close_pending("call", "call-1", .Some("2026-01-03"), .Some("2026-01-04"), false, 100)?
+    let next = db.close_pending("", "", .None, .None, false, 1)?
+    if next.len() != 1 || next[0].resource_type != "meeting" { fail Error.Invalid }
+    let _ = db.close_pending("meeting", "call-1", .None, .None, true, 100)?
+    let snapshot = db.snapshot(aid)?
+    let resend = db.batch(aid, snapshot)?
+    db.ack(aid, resend.last)?
+    db.ack(aid, 40)?
+    let tail = db.batch(aid, snapshot)?
+    db.ack(aid, tail.last)?
+    db.phase(aid, "synced")?
+    let key = std.json.encode(resend.key)
+    let first = resend.body
+    let second = tail.body
+    "{\"key\":$key,\"replay\":$first,\"tail\":$second}"
+}

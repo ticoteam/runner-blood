@@ -1,0 +1,365 @@
+namespace runner.providers;
+
+priv fn claude_args(s: Session) -> Vec<str> {
+    let argv: Vec<str> = ["--input-format", "stream-json", "--replay-user-messages", "--output-format", "stream-json",
+        "--verbose", "--include-partial-messages", "--setting-sources", "project,local", "--strict-mcp-config",
+        "--permission-mode", "bypassPermissions", "--disallowedTools", "AskUserQuestion"]
+    if !s.model.is_empty() {
+        argv.push("--model")
+        argv.push(s.model.clone())
+    }
+    let levels: Vec<str> = ["low", "medium", "high", "xhigh", "max"]
+    if levels.contains(s.effort) {
+        argv.push("--effort")
+        argv.push(s.effort.clone())
+    }
+    if s.session_id.is_empty() {
+        if !s.fork_from.is_empty() {
+            argv.push("--resume")
+            argv.push(s.fork_from.clone())
+            argv.push("--fork-session")
+        }
+        argv.push("--session-id")
+        argv.push(s.thread_id.clone())
+    } else {
+        argv.push("--resume")
+        argv.push(s.session_id.clone())
+    }
+    argv
+}
+
+priv fn claude_send(mut s: Session, mut b: Batch, text: str, follow: bool) {
+    if s.state.claude_wait.closed {
+        b.accepted = false
+        return
+    }
+    let seq = "${s.serial}"
+    let zeros = std.text.repeat("0", 12 - std.num.min(seq.len(), 12))
+    s.last_input = "00000000-0000-4000-8000-$zeros$seq"
+    if !follow && s.state.first_input.is_empty() { s.state.first_input = s.last_input.clone() }
+    s.state.awaiting_echo.push(s.last_input.clone())
+    let priority = if follow { ",\"priority\":\"next\"" } else { "" }
+    if follow {
+        s.state.claude_wait.answered = false
+        for call in s.state.calls {
+            if !call.done && !call.background && call.parent.is_empty() && (call.name == "Agent" || call.name == "Task") {
+                s.serial += 1
+                b.frames.push("{\"type\":\"control_request\",\"request_id\":\"${s.serial}\",\"request\":{\"subtype\":\"background_tasks\",\"tool_use_id\":${q(call.id)}}}")
+            }
+        }
+    }
+    b.frames.push("{\"type\":\"user\",\"uuid\":${q(s.last_input)},\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${q(text)}}]}$priority}")
+}
+
+priv fn claude_start(mut s: Session, mut b: Batch) {
+    if s.resident && s.warm { s.deadline = s.now_ms + 120000 }
+    if s.session_id.is_empty() && s.fork_from.is_empty() {
+        s.previous_usage = std.json.Value.parse(r#"{"amount":0}"#) ?? .Null
+    }
+    let fields = ",\"state\":\"active\",\"tool_events\":true"
+    if s.mode != "legacy" {
+        if s.warm { fields.push(",\"warm\":true") }
+        else { fields.push(",\"warm\":false,\"warm_miss\":\"not_reused\"") }
+    }
+    emit(s, mut b, "status", fields)
+    s.serial += 1
+    let text = s.prompt.clone()
+    let action = s.state.goal_action.clone()
+    if !action.is_empty() {
+        let objective = s.state.objective.clone()
+        let command = if action == "pause" || action == "clear" { "/goal clear" } else { "/goal $objective" }
+        claude_send(mut s, mut b, command, false)
+        if action != "task" { return }
+        s.serial += 1
+    }
+    claude_send(mut s, mut b, text, false)
+}
+
+priv fn agent_fields(id: str, parent: str, kind: str, model: str, status: str, usage: std.json.Value) -> str {
+    let extra = ""
+    let keys: Vec<str> = ["tool_uses", "duration_ms"]
+    for key in keys {
+        let n = value(usage, key)
+        if n.is_number() { extra.push(",${q(key)}:${n.encode()}") }
+    }
+    ",\"subagent\":{\"id\":${q(id)},\"parent_id\":${optional(parent)},\"type\":${optional(kind)},\"model\":${optional(model)},\"status\":${q(status)}$extra}"
+}
+
+priv fn tool_event(s: Session, mut b: Batch, call: Call, status: str, extra: str, usage: std.json.Value) {
+    let fields = ",\"tool\":${q(call.name)},\"item_id\":${q(call.id)},\"status\":${q(status)},\"parent_id\":${optional(call.parent)}$extra"
+    if call.background { fields.push(",\"background\":true") }
+    if (call.name == "Agent" || call.name == "Task") && status != "backgrounded" {
+        fields.push(agent_fields(call.id, call.parent, call.agent, call.model, status, usage))
+    }
+    emit(s, mut b, "tool", fields)
+}
+
+priv fn tool_begin(mut s: Session, mut b: Batch, block: std.json.Value, parent: str, early: bool) {
+    let id = field(block, "id")
+    let name = field(block, "name")
+    if id.is_empty() || (early && name.is_empty()) { return }
+    if name.is_empty() { name = "tool" }
+    if early && (name == "Bash" || name == "Skill" || name == "Agent" || name == "Task" || name == "Monitor") { return }
+    let input = value(block, "input")
+    let call = Call {
+        id: id.clone(), name: name.clone(), parent: parent.clone(), agent: field(input, "subagent_type"),
+        model: field(input, "model"), background: flag(input, "run_in_background") || name == "Monitor", early: early,
+        diagnostic: if early { "" } else { claude_command(name, input) },
+    }
+    let summary = ""
+    let command = field(input, "command")
+    if !early && name != "Skill" && !name.starts_with("mcp__") {
+        let path = ""
+        for key in ["file_path", "notebook_path", "path"] {
+            let candidate = field(input, key)
+            if !candidate.trim().is_empty() { path = candidate; break }
+        }
+        summary = summary_text(fallback(path, program(command)))
+    }
+    let requested_background = call.background
+    let update = false
+    for old in mut s.state.calls {
+        if old.id != id { continue }
+        if !old.early || early || old.done { return }
+        // A task may start and move into the background before its input
+        // finishes streaming. Its launch result cannot finish that task.
+        call.task = old.task.clone()
+        call.background = requested_background || old.background
+        old = call.clone()
+        update = true
+    }
+    if update && summary.is_empty() && !requested_background { return }
+    if early && parent.is_empty() {
+        consume_claude_progress(mut s, mut b)
+        s.state.reply = ""
+    }
+    if !update { s.state.calls.push(call.clone()) }
+    call.background = requested_background
+    let extra = ",\"summary\":${q(summary)}"
+    if name == "Bash" && value(input, "command").is_str() && s.mode != "legacy" { extra.push(shell_fields(command)) }
+    if name == "Skill" && skill_name(field(input, "skill")) {
+        let skill = field(input, "skill")
+        extra.push(",\"skill\":${q(skill)}")
+    }
+    tool_event(s, mut b, call, "started", extra, .Null)
+}
+
+priv fn tool_change(mut s: Session, mut b: Batch, id: str, task: str, status: str, notification: bool, terminal: std.json.Value) {
+    let changed: Option<Call> = .None
+    for call in mut s.state.calls {
+        if call.done { continue }
+        if id.is_empty() {
+            if task.is_empty() || call.task != task { continue }
+        } else if call.id != id { continue }
+        if !task.is_empty() { call.task = task.clone() }
+        if status.is_empty() { return }
+        if status == "backgrounded" {
+            if call.background { return }
+            call.background = true
+        } else {
+            if call.background && !notification { return }
+            call.done = true
+        }
+        changed = .Some(call.clone())
+        if call.done { call.diagnostic = "" }
+        break
+    }
+    if changed is .Some(snapshot) {
+        let usage: std.json.Value = if notification { value(terminal, "usage") } else { .Null }
+        tool_event(s, mut b, snapshot, status, "", usage)
+        if status == "failed" { claude_diagnostic(mut b, snapshot, terminal, notification) }
+    }
+}
+
+priv fn claude_system(mut s: Session, mut b: Batch, m: std.json.Value) {
+    let kind = field(m, "subtype")
+    let id = field(m, "tool_use_id")
+    let task = field(m, "task_id")
+    if kind == "init" {
+        let sid = fallback(field(m, "session_id"), s.thread_id)
+        if s.require_existing && (field(m, "session_id").is_empty() || sid != s.session_id) {
+            b.terminate = true
+            failure(mut s, mut b, "Claude Code did not confirm the required session", "")
+            return
+        }
+        if (s.state.after_compact.is_some() || s.compacted_before) &&
+            !s.session_id.is_empty() && sid != s.session_id {
+            b.terminate = true
+            failure(mut s, mut b, "Claude Code did not resume the compacted session", "")
+            return
+        }
+        if !s.fork_from.is_empty() && sid == s.fork_from {
+            failure(mut s, mut b, "Claude did not separate the fork from its source", "")
+            return
+        }
+        s.fork_from = ""
+        confirm(mut s, mut b, sid)
+    } else if kind == "compact_boundary" {
+        s.compacted = true
+        restore_context(mut s, mut b)
+    } else if kind == "background_tasks_changed" && field(m, "parent_tool_use_id").is_empty() {
+        claude_roster(mut s, mut b, value(m, "tasks"))
+    } else if kind == "task_started" || kind == "task_updated" {
+        let background = flag(m, "is_backgrounded") || flag(value(m, "patch"), "is_backgrounded")
+        let status = if background { "backgrounded" } else { "" }
+        tool_change(mut s, mut b, id, task, status, true, .Null)
+    } else if kind == "task_notification" {
+        let status = match field(m, "status") {
+            "completed" => "completed",
+            "failed" | "error" => "failed",
+            _ => "interrupted",
+        }
+        tool_change(mut s, mut b, id, task, status, true, m)
+    }
+}
+
+priv fn claude_message(mut s: Session, mut b: Batch, m: std.json.Value, parent: str) {
+    let message = value(m, "message")
+    let id = field(message, "id")
+    let content = value(message, "content")
+    let assistant = field(m, "type") == "assistant"
+    if assistant && parent.is_empty() && field(m, "error") == "authentication_failed" { s.state.auth_failed = true }
+    if assistant && parent.is_empty() && !s.interrupted { s.state.observed_model = field(message, "model") }
+    if assistant { record(mut s.state.usage, message, parent) }
+    if !assistant && parent.is_empty() && !s.state.awaiting_echo.is_empty() {
+        let sid = field(m, "session_id")
+        if sid.is_empty() || s.session_id.is_empty() || sid == s.session_id {
+            let uuid = field(m, "uuid")
+            let match_at: Option<u64> = .None
+            for i in 0..s.state.awaiting_echo.len() {
+                if s.state.awaiting_echo[i] == uuid { match_at = .Some(i); break }
+            }
+            if match_at.is_none() && flag(m, "isReplay") {
+                // A local command may be echoed under the CLI's own ID. This
+                // records consumption only. Steer ACKs still require identity.
+                s.echo_by_order = true
+                match_at = .Some(0)
+            }
+            if match_at is .Some(index) {
+                let _ = s.state.awaiting_echo.try_remove(index)
+                s.state.receipt = true
+                if s.state.awaiting_echo.is_empty() ||
+                    (s.state.awaiting_echo.len() == 1 && s.state.awaiting_echo[0] == s.state.first_input) {
+                    s.state.claude_wait.unread_until = 0
+                }
+            }
+        }
+    }
+    let parts = ClaudeText {}
+    if assistant && parent.is_empty() {
+        // Emit all display summaries before announcing calls from this line.
+        for i in 0..content.len() {
+            let block = item(content, i)
+            claude_before_block(mut s, mut b, id, message, block)
+            collect_claude_text(mut parts, block)
+        }
+    }
+    let launches = false
+    if !assistant && field(value(m, "tool_use_result"), "status") == "async_launched" {
+        let results: u64 = 0
+        for i in 0..content.len() {
+            if field(item(content, i), "type") == "tool_result" { results += 1 }
+        }
+        launches = results == 1
+    }
+    for i in 0..content.len() {
+        let block = item(content, i)
+        let kind = field(block, "type")
+        if assistant && kind == "tool_use" {
+            tool_begin(mut s, mut b, block, parent, false)
+        } else if !assistant && kind == "tool_result" {
+            let status = if flag(block, "is_error") { "failed" }
+                else if launches { "backgrounded" }
+                else { "completed" }
+            tool_change(mut s, mut b, field(block, "tool_use_id"), "", status, false, block)
+        }
+    }
+    if assistant && parent.is_empty() { claude_text(mut s, mut b, m, parts) }
+}
+
+priv fn claude_finish(mut s: Session, mut b: Batch, result: std.json.Value) {
+    claude_settle(mut s, result)
+    let failed = flag(result, "is_error") || field(result, "subtype").starts_with("error")
+    let body = field(result, "result")
+    let stop = value(result, "stop_reason").encode()
+    if !failed && !s.interrupted && s.state.problem.is_empty() && claude_holds(mut s, body, stop) { return }
+    claude_tokens(mut s, mut b)
+    if s.interrupted { complete(mut s, mut b, "interrupted", "") }
+    else if failed || !s.state.problem.is_empty() {
+        let error = fallback(s.state.problem, fallback(body, fallback(s.state.reply, "Claude Code failed")))
+        if body.is_empty() && value(result, "errors").is_array() &&
+            lower(value(result, "errors").encode()).contains("no conversation found") {
+            error = "No conversation found for the saved Claude Code session"
+        } else if body.is_empty() && value(result, "errors").is_array() {
+            // A terminal API error may be reported only in the diagnostic
+            // array. Preserve the classification without copying its text.
+            let errors = value(result, "errors")
+            for i in 0..errors.len() {
+                if refused_transcript(item(errors, i).as_str() ?? "") {
+                    error = "Claude Code rejected a thinking block signature"
+                    break
+                }
+            }
+        }
+        claude_failure(mut s, mut b, result, error)
+    } else {
+        claude_answer(mut s, mut b, body, stop)
+    }
+}
+
+priv fn claude_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
+    let parent = field(m, "parent_tool_use_id")
+    if !parent.is_empty() {
+        // Child traffic contributes usage and tool lifecycle only.
+        let kind = field(m, "type")
+        let subtype = field(m, "subtype")
+        let task = kind == "system" && (subtype == "task_started" || subtype == "task_updated" || subtype == "task_notification")
+        if kind != "assistant" && kind != "user" && kind != "stream_event" && !task { return }
+    } else if (field(m, "type") == "goal_status" || value(m, "attachment").is_object()) && claude_goal(mut s, mut b, m) { return }
+    if s.state.claude_wait.unread_until > 0 { s.state.claude_wait.unread_until = s.now_ms + 120000 }
+    match field(m, "type") {
+        "system" => { claude_system(mut s, mut b, m) },
+        "assistant" | "user" => { claude_message(mut s, mut b, m, parent) },
+        "stream_event" => {
+            if parent.is_empty() { claude_resumed_output(mut s) }
+            let event = value(m, "event")
+            let kind = field(event, "type")
+            if kind == "message_start" {
+                let message = value(event, "message")
+                if parent.is_empty() && field(message, "id") != s.state.claude_progress.message {
+                    s.state.claude_progress = ClaudeProgress {}
+                }
+                record(mut s.state.usage, message, parent)
+            }
+            else if kind == "message_delta" { record(mut s.state.usage, event, parent) }
+            else if kind == "content_block_start" {
+                let block = value(event, "content_block")
+                if field(block, "type") == "tool_use" { tool_begin(mut s, mut b, block, parent, true) }
+                if field(block, "type") == "thinking" && parent.is_empty() { claude_activity(mut s, mut b, true) }
+            } else if kind == "content_block_delta" && parent.is_empty() {
+                let chunk = value(event, "delta")
+                if field(chunk, "type") == "text_delta" { delta(s, mut b, field(chunk, "text"), "text") }
+                if field(chunk, "type") == "thinking_delta" { claude_activity(mut s, mut b, false) }
+            }
+        },
+        "rate_limit_event" => { limits(mut s, mut b, value(m, "rate_limit_info")) },
+        "result" => { claude_finish(mut s, mut b, m) },
+        "control_response" => { if s.interrupted && !s.state.pausing_goal { b.close = true } },
+        _ => {},
+    }
+}
+
+test "the observed model follows top-level messages of the current turn only" {
+    let s = Session { harness: "claude-code", model: "configured", warm: true }
+    let _ = start(mut s, "one")
+    assert s.state.observed_model.is_empty()
+    let _ = receive(mut s, r#"{"type":"assistant","message":{"id":"a","model":"first","content":[]}}"#)
+    let _ = receive(mut s, r#"{"type":"assistant","message":{"id":"b","model":"second","content":[]}}"#)
+    let _ = receive(mut s, r#"{"type":"assistant","parent_tool_use_id":"task","message":{"id":"c","model":"child","content":[]}}"#)
+    let _ = receive(mut s, r#"{"type":"user","message":{"model":"echo","content":[]}}"#)
+    assert s.state.observed_model == "second"
+    let _ = receive(mut s, r#"{"type":"result","subtype":"success","result":"done"}"#)
+    assert !s.active && s.state.observed_model == "second"
+    let _ = start(mut s, "two")
+    assert s.active && s.state.observed_model.is_empty()
+}

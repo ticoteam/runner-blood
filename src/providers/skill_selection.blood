@@ -1,0 +1,81 @@
+namespace runner.providers
+
+// Staged bundle names and the two providers' usage signals share a grammar.
+pub fn skill_name(name: str) -> bool {
+    let bytes: [u8] = name
+    if bytes.is_empty() || bytes.len() > 80 { return false }
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { continue }
+        if i == 0 || (c != '.' && c != '_' && c != '-') { return false }
+    }
+    true
+}
+
+// The skill folder's part of a retained process's fingerprint. Codex accepts
+// new roots while it runs. The others read theirs once, on launch or as a
+// session opens, so a changed folder needs a new process.
+pub fn skill_identity(harness: str, folder: str) -> str {
+    if harness == "codex" { "" } else { folder.clone() }
+}
+
+// Parameters for skills/extraRoots/set, or none while the app-server already
+// holds this folder. An empty folder withdraws the previous turn's root.
+// Record the folder as told only on success, so a refusal is tried next turn.
+pub fn skill_roots(told: str, folder: str) -> Option<str> {
+    if told == folder { return .None }
+    let root = if folder.is_empty() { "" } else { q("$folder/.claude/skills") }
+    .Some("{\"extraRoots\":[$root]}")
+}
+
+priv fn selected_skills(mut s: Session, mut b: Batch, entry: std.json.Value) {
+    let id = field(entry, "id")
+    let inputs = value(entry, "content")
+    if id.is_empty() || !inputs.is_array() { return }
+    for i in 0..inputs.len() {
+        let input = item(inputs, i)
+        if field(input, "type") != "skill" { continue }
+        let name = field(input, "name")
+        if !skill_name(name) { continue }
+        let call = "skill:$id:$name"
+        if s.state.seen.contains("$call:started") { continue }
+        s.state.seen.push("$call:started")
+        s.state.seen.push("$call:completed")
+        let fields = ",\"tool\":\"Skill\",\"item_id\":${q(call)},\"parent_id\":null"
+        emit(s, mut b, "tool", "$fields,\"status\":\"started\",\"summary\":\"\",\"skill\":${q(name)}")
+        emit(s, mut b, "tool", "$fields,\"status\":\"completed\"")
+    }
+}
+
+test "Codex keeps its process and hears only changed skill roots" {
+    assert skill_identity("codex", "skill-sessions/a").is_empty()
+    for harness in ["antigravity", "claude-code", "pi"] {
+        assert skill_identity(harness, "skill-sessions/a") == "skill-sessions/a"
+    }
+    assert skill_roots("", "").is_none()
+    assert skill_roots("skill-sessions/a", "skill-sessions/a").is_none()
+    assert skill_roots("", "skill-sessions/a") == .Some(r#"{"extraRoots":["skill-sessions/a/.claude/skills"]}"#)
+    assert skill_roots("skill-sessions/a", "skill-sessions/b") == .Some(r#"{"extraRoots":["skill-sessions/b/.claude/skills"]}"#)
+    assert skill_roots("skill-sessions/b", "") == .Some(r#"{"extraRoots":[]}"#)
+}
+
+test "a silent Codex skill root update does not fail a new or kept turn" {
+    for warm in [false, true] {
+        let s = Session { harness: "codex", warm, confirmed: warm, now_ms: 7, skills: "new" }
+        if warm { s.session_id = "thread"; s.told_skills = "old" }
+        let _ = start(mut s, "ask")
+        if !warm { let _ = receive(mut s, r#"{"id":1,"result":{}}"#) }
+        assert s.stage == "skills/extraRoots/set" && s.deadline == 60007
+        let id = s.pending
+        let before = tick(mut s, 60006)
+        assert before.frames.is_empty() && before.events.is_empty() && !before.terminate
+        let next = tick(mut s, 60007)
+        assert s.active && next.frames.len() == 1 && !next.terminate
+        if warm { assert s.stage == "turn/start" && s.told_skills == "old" }
+        else { assert s.stage == "thread/start" && s.told_skills.is_empty() }
+        assert s.pending == id + 1
+        let late = receive(mut s, "{\"id\":$id,\"result\":{}}")
+        assert late.frames.is_empty() && late.events.is_empty() && s.pending == id + 1
+        assert s.told_skills != s.skills
+    }
+}

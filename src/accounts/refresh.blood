@@ -1,0 +1,37 @@
+namespace runner.accounts
+
+// The credential-free substitute for a one-use plan read is a local set of
+// already normalized rate-limit events, keyed by the requested plan.
+pub fn refresh_report(host: Managed, fixtures: std.json.Value, work: std.json.Value) -> str {
+    let runtime = get(work, "runtime")
+    let profile = get(work, "profile")
+    let name = text(work, "profile")
+    let sub = text(work, "subscription")
+    if !name.is_empty() && !safe_label(name) { return "" }
+    if !sub.is_empty() && !safe_label(sub) { return "" }
+    if !safe_label(text(work, "runtime")) || (!profile.is_null() && profile.as_str().is_none()) { return "" }
+    let out = std.json.object()
+    out.push("runtime", runtime.clone())
+    out.push("profile", profile.clone())
+    let windows = Windows {}
+    let state = "unavailable"
+    if !sub.is_empty() {
+        out.push("subscription", .Str(sub.clone()))
+        let source = get(get(fixtures, "plans"), sub)
+        if text(work, "runtime") == "claude" && source.is_array() {
+            state = claude(mut windows, source, host.base)
+            if windows.weekly is .Some(w) {
+                let plan = std.json.object()
+                plan.push("used_percent", w.used.clone())
+                plan.push("resets_at", stamp(w.reset))
+                out.push("plan", plan.finish())
+            }
+        }
+    } else if text(work, "runtime") == "codex" && !name.is_empty() && host.ledger.registered.contains(name) {
+        let source = get(get(fixtures, "profiles"), name)
+        state = codex(mut windows, source, host.base)
+        if windows.weekly is .Some(w) { out.push("weekly", report_window(w, .Null)) }
+    }
+    out.push("state", .Str(state))
+    out.finish().encode()
+}

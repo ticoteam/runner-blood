@@ -1,0 +1,211 @@
+namespace runner.providers
+
+pub struct AcpChildren {
+    pub launched: Vec<str> = []
+    pub live: bool = false
+    pub poll_ms: u64 = 0
+}
+
+pub fn acp_roster_update(mut s: Session, snapshot: std.json.Value) {
+    let live = acp_children(acp_id(s), snapshot, s.state.acp_children.launched, false) > 0
+    s.state.acp_children.poll_ms = s.now_ms + 1000
+    if live == s.state.acp_children.live { return }
+    s.state.acp_children.live = live
+    if s.stage == "session/holding" { acp_wait(mut s) }
+}
+
+priv fn acp_launch(u: std.json.Value) -> bool {
+    let meta = value(u, "_meta")
+    if flag(meta, "is_mcp_tool_call") || (value(u, "kind").is_str() && field(u, "kind") != "other") { return false }
+    let swarm = value(value(meta, "antigravity"), "swarm")
+    let title = field(u, "title").trim()
+    let supported: Vec<str> = ["swarm", "post_message", "read_board", "swarm_wait"]
+    let name = field(swarm, "tool")
+    if !supported.contains(name) {
+        name = ""
+        for tool in supported {
+            if title == "Run $tool" || title == "Run $tool?" || title == "Running $tool" { name = tool.clone() }
+        }
+    }
+    if !name.is_empty() {
+        let action = fallback(field(swarm, "action").trim(), field(value(u, "rawInput"), "action").trim())
+        return name == "swarm" && lower(action) == "add"
+    }
+    title == "Running invoke_subagent" || title == "Run invoke_subagent" || title == "Run invoke_subagent?" ||
+        title == "Running start_subagent" || title == "Run start_subagent?"
+}
+
+priv fn acp_child_update(mut children: AcpChildren, u: std.json.Value) {
+    let id = field(u, "toolCallId")
+    if id.is_empty() || id.len() > 200 { return }
+    if field(u, "status") == "failed" {
+        for i in 0..children.launched.len() {
+            if children.launched[i] == id {
+                let _ = children.launched.try_remove(i)
+                children.poll_ms = 0
+                break
+            }
+        }
+    } else if children.launched.len() < 64 && acp_launch(u) && !children.launched.contains(id) {
+        children.launched.push(id)
+        children.poll_ms = 0
+    }
+}
+
+priv fn acp_child_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    for c in id.chars() {
+        if c == '_' || c == '-' || (c >= '0' && c <= '9') ||
+            (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { continue }
+        return false
+    }
+    true
+}
+
+priv fn acp_member(members: std.json.Value, child: str) -> Option<bool> {
+    if members is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let m = values[i]
+            if field(m, "conversation_id") != child { continue }
+            let wake = field(m, "wake_mode")
+            if flag(m, "killed") || wake == "mentions" || wake == "anything" { return .Some(false) }
+            for state in [field(m, "desired_state"), field(m, "phase")] {
+                if state == "KILLED" || state == "STOPPED" { return .Some(false) }
+            }
+            return .Some(true)
+        }
+    }
+    .None
+}
+
+priv fn acp_ours(root: str, child: str, inbox: std.json.Value, launches: Vec<str>) -> bool {
+    if launches.contains("swarm:$child") { return true }
+    if !inbox.is_array() || inbox.len() > 256 { return false }
+    for i in 0..inbox.len() {
+        let m = item(inbox, i)
+        if field(m, "sender") != root { continue }
+        let call = value(value(value(m, "sourceMetadata"), "tool"), "toolCall")
+        let name = field(call, "name")
+        if (name == "invoke_subagent" || name == "swarm") && launches.contains(field(call, "id")) { return true }
+    }
+    false
+}
+
+// A synthetic snapshot contains the subagents, messages and live swarm
+// membership for one root. A board notice from a swarm member is not a
+// completion signal. For ordinary children the inbox is authoritative.
+pub fn acp_children(root: str, snapshot: std.json.Value, launches: Vec<str>, all: bool) -> u64 {
+    let kids = value(snapshot, "subagents")
+    if !acp_child_id(root) || !kids.is_object() || kids.len() > 64 { return 0 }
+    let members = value(value(snapshot, "swarm"), "members")
+    let messages = value(snapshot, "messages")
+    let readable = messages.is_array() && messages.len() <= 256
+    let reported: Vec<str> = []
+    if readable {
+        for i in 0..messages.len() {
+            let message = item(messages, i)
+            let sender = field(message, "sender")
+            if sender == "system" { sender = field(value(message, "sourceMetadata"), "conversationId") }
+            if !sender.is_empty() { reported.push(sender) }
+        }
+    }
+    let n: u64 = 0
+    if kids is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let child = keys[i]
+            let record = values[i]
+            if !acp_child_id(child) || child == root || !record.is_object() ||
+                field(record, "state") == "SUBAGENT_STATE_KILLED" ||
+                (value(record, "conversationId").is_str() && field(record, "conversationId") != child) { continue }
+            let working = acp_member(members, child) ?? (readable && !reported.contains(child))
+            if !working { continue }
+            if all || acp_ours(root, child, value(record, "messages"), launches) { n += 1 }
+        }
+    }
+    n
+}
+
+test "ACP counts only built-in launches and discards failed launches" {
+    let launches = AcpChildren {}
+    for raw in [
+        r#"{"title":"Run invoke_subagent","kind":"other"}"#,
+        r#"{"title":"Running start_subagent"}"#,
+        r#"{"_meta":{"antigravity":{"swarm":{"tool":"swarm","action":"add"}}}}"#,
+        r#"{"title":"Run swarm","rawInput":{"action":"Add"}}"#,
+    ] { assert acp_launch(std.json.Value.parse(raw) ?? .Null) }
+    for raw in [
+        r#"{"title":"Run swarm","rawInput":{"action":"list"}}"#,
+        r#"{"title":"Run post_message","rawInput":{"action":"add"}}"#,
+        r#"{"title":"Run invoke_subagent","_meta":{"is_mcp_tool_call":true}}"#,
+        r#"{"title":"Run invoke_subagent","kind":"execute"}"#,
+    ] { assert !acp_launch(std.json.Value.parse(raw) ?? .Null) }
+    let call = std.json.Value.parse(r#"{"title":"Running start_subagent","toolCallId":"c"}"#) ?? .Null
+    acp_child_update(mut launches, call)
+    acp_child_update(mut launches, call)
+    assert launches.launched.len() == 1
+    acp_child_update(mut launches, std.json.Value.parse(r#"{"toolCallId":"c","status":"failed"}"#) ?? .Null)
+    assert launches.launched.is_empty()
+}
+
+test "ACP current launches follow idle notices or the live swarm roster" {
+    let calls: Vec<str> = ["new"]
+    let kid = r#"{"messages":[{"sender":"root","sourceMetadata":{"tool":{"toolCall":{"name":"invoke_subagent","id":"new"}}}}]}"#
+    let state = "{\"subagents\":{\"child\":$kid},\"messages\":[]}"
+    let data = std.json.Value.parse(state) ?? .Null
+    assert acp_children("root", data, calls, false) == 1
+    assert acp_children("root", data, ["prior"], false) == 0
+    for report in [r#"{"sender":"other"}"#, r#"{"sender":"system","content":"other"}"#,
+        r#"{"sender":"system","sourceMetadata":{"conversationId":"child"}}"#, r#"{"sender":"child"}"#] {
+        let snapshot = std.json.Value.parse(state.replace("[]", "[$report]")) ?? .Null
+        let wanted: u64 = if report.contains("other") { 1 } else { 0 }
+        assert acp_children("root", snapshot, calls, false) == wanted
+        assert acp_children("root", snapshot, [], true) == wanted
+    }
+    for end in [r#""phase":"RUNNING""#, r#""killed":true"#, r#""phase":"STOPPED""#, r#""desired_state":"KILLED""#,
+        r#""wake_mode":"mentions""#, r#""wake_mode":"anything""#] {
+        let roster = "{\"members\":{\"worker\":{\"conversation_id\":\"child\",$end}}}"
+        for inbox in ["null", r#"[{"sender":"child"}]"#] {
+            let raw = "{\"subagents\":{\"child\":$kid},\"messages\":$inbox,\"swarm\":$roster}"
+            let snapshot = std.json.Value.parse(raw) ?? .Null
+            let wanted: u64 = if end.contains("RUNNING") { 1 } else { 0 }
+            assert acp_children("root", snapshot, calls, false) == wanted
+            assert acp_children("root", snapshot, ["swarm:child"], false) == wanted
+            assert acp_children("root", snapshot, [], true) == wanted
+        }
+    }
+}
+
+test "swarm workers with a board notice count only while the roster says working" {
+    let launches: Vec<str> = ["swarm:one", "swarm:two", "swarm:three", "swarm:four", "call"]
+    let raw = r#"{"subagents":{"one":{},"two":{},"three":{},"four":{},"classic":{"messages":["#
+    raw.push(r#"{"sender":"root","sourceMetadata":{"tool":{"toolCall":{"name":"invoke_subagent","id":"call"}}}}]}},"#)
+    raw.push(r#""messages":[{"sender":"four"},{"sender":"classic"}],"swarm":{"members":{"#)
+    raw.push(r#""boss":{"conversation_id":"root","wake_mode":"mentions"},"a":{"conversation_id":"one","killed":true},"#)
+    raw.push(r#""b":{"conversation_id":"two","desired_state":"STOPPED"},"c":{"conversation_id":"three","phase":"STOPPED"},"#)
+    raw.push(r#""d":{"conversation_id":"four","wake_mode":"working"}}}}"#)
+    for mode in ["working", "anything"] {
+        let snapshot = std.json.Value.parse(raw.replace("working", mode)) ?? .Null
+        let expected: u64 = if mode == "working" { 1 } else { 0 }
+        assert acp_children("root", snapshot, launches, false) == expected
+        assert acp_children("root", snapshot, [], true) == expected
+    }
+}
+
+test "a child remains active past the prompt quiet and settle clocks until it reports" {
+    let s = Session { harness: "antigravity", warm: true, confirmed: true, session_id: "root" }
+    let _ = start(mut s, "request")
+    let _ = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call","kind":"other","title":"Run swarm","rawInput":{"action":"add"},"toolCallId":"swarm:kid"}}}"#)
+    let _ = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"tool_call_update","status":"completed","toolCallId":"swarm:kid"}}}"#)
+    let live = std.json.Value.parse(r#"{"subagents":{"kid":{}},"messages":[]}"#) ?? .Null
+    acp_roster_update(mut s, live)
+    let _ = tick(mut s, 900001)
+    assert s.active && s.state.running_tools.is_empty()
+    let _ = receive(mut s, r#"{"id":1,"result":{"stopReason":"end_turn"}}"#)
+    let _ = tick(mut s, 2800000)
+    assert s.active && s.stage == "session/holding"
+    let idle = std.json.Value.parse(r#"{"subagents":{"kid":{}},"messages":[{"sender":"kid"}]}"#) ?? .Null
+    acp_roster_update(mut s, idle)
+    let _ = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"child done"}}}}"#)
+    let done = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"root","update":{"sessionUpdate":"usage_update","used":8}}}"#)
+    assert !s.active && done.events[0].contains("child done") && done.events[1].contains("turn_completed")
+}

@@ -1,0 +1,491 @@
+namespace runner
+
+priv fn checkout_task(attempt: std.json.Value) -> str {
+    let lane = turn_lane(attempt)
+    if lane.starts_with("task:") { return lane[5..lane.len()].clone() }
+    empty_or(string(attempt, "task_id"), string(attempt, "id"))
+}
+
+priv fn burst_turn(attempt: std.json.Value) -> bool {
+    !field(attempt, "burst_repository").is_null()
+}
+
+priv fn personal_room(attempt: std.json.Value) -> str {
+    if !flag(attempt, "personal") || page_request(attempt) || turn_lane(attempt).starts_with("entity:") { return "" }
+    let conversation = field(attempt, "conversation")
+    let room = empty_or(string(conversation, "root_id"), empty_or(string(conversation, "id"), string(attempt, "id")))
+    let bot = string(attempt, "bot")
+    std.enc.hex_32(std.crypto.sha256("$bot\n$room"))
+}
+
+priv fn sweep_rooms() needs { Local, std.sys.Fs } {
+    let records = runner.worktrees.recorded_rooms()
+    for key in records.keys_view() {
+        let owner = records.lookup(key) ?? ""
+        if Local.personal_copy(key, owner, "", 0) == 1 { runner.worktrees.forget_room(key, owner) }
+    }
+}
+
+// Use after successful preparation. Recompute from the same validated
+// identifiers rather than accepting a pathname from the synthetic hub.
+priv fn turn_checkout(attempt: std.json.Value) -> str {
+    let room = personal_room(attempt)
+    if !room.is_empty() { return "tasks/.personal-copies/$room" }
+    if burst_turn(attempt) { return runner.worktrees.burst_path(string(attempt, "burst_repository")) }
+    runner.worktrees.turn_path(string(attempt, "fixture_repository"), checkout_task(attempt))
+}
+
+// All external input comes through the same synthetic hub as the scheduler.
+// Runner updates are decisions and receipts only. No installer is addressable.
+priv struct Bridge {
+    port: u64 = 0
+    handoff: bool = false
+    recover_merge: bool = false
+    history_repository: str = ""
+    last_publication: str = ""
+    reports: str = ""
+    worktree_retry: Map<str, WorktreeRetry> = []
+    owners: Map<str, str> = []
+    tasks: Map<str, str> = []
+    claimed_tasks: Map<str, str> = []
+    lanes: Map<str, str> = []
+    memory: Set<str> = []
+    publishing: Set<str> = []
+    follow: runner.lifecycle.Follower = runner.lifecycle.Follower { installed: "0.5.4" }
+    updater: runner.lifecycle.Updater = runner.lifecycle.Updater {}
+    drain: runner.lifecycle.Drain = runner.lifecycle.Drain {}
+    services: runner.services.World = runner.services.empty()
+    repositories: Map<str, str> = []
+    generations: Map<str, u64> = []
+    backlog: Set<str> = []
+    pushed: Set<str> = []
+    prefetch: Vec<str> = []
+    checkouts: Map<str, str> = []
+    rooms: Map<str, str> = []
+    room_owners: Map<str, str> = []
+    guests: Map<str, str> = []
+    tickets: Map<str, str> = []
+    burst_holders: Map<str, str> = []
+    mismatches: Set<str> = []
+    closing: bool = false
+    exit: bool = false
+    syncing: bool = false
+    recovered: bool = false
+    reporting: bool = false
+    retired: u64 = 0
+    failures: u64 = 0
+    completed: u64 = 0
+}
+
+priv fn bridge_hint(mut b: Bridge, mut feed: Feed) {
+    if feed.wake.contains("sync") { b.syncing = true }
+    for bot in feed.pushed_bots {
+        if b.pushed.len() < 1024 { let _ = b.pushed.insert(bot.clone()) }
+        if b.repositories.lookup(bot).is_some() && !b.prefetch.contains(bot) && b.prefetch.len() < 32 {
+            b.prefetch.push(bot.clone())
+        }
+    }
+    feed.pushed_bots.clear()
+}
+
+priv fn bridge_assign(mut b: Bridge, assignments: std.json.Value, now: u64)
+    needs { Local, std.sys.Fs, std.sys.Process } {
+    let next: Map<str, str> = []
+    let refreshed: Set<str> = []
+    let generations: Map<str, u64> = []
+    let _ = now
+    if !b.recovered {
+        if b.rooms.is_empty() { sweep_rooms() }
+        if !runner.worktrees.recover_grants() {
+            b.reporting = true
+            b.failures += 1
+            return
+        }
+        b.recovered = true
+    }
+    let entries = if assignments.is_array() { rows(assignments) } else { rows(field(assignments, "assignments")) }
+    let protected: Set<str> = []
+    let guests: Map<str, str> = []
+    let tickets: Map<str, str> = []
+    let seen: Set<str> = []
+    let duplicates: Set<str> = []
+    for name in b.burst_holders.values_view() { let _ = protected.insert(name.clone()) }
+    // Reserve every guest's base before a normal assignment can sync an
+    // alias of it. Unreviewed local commits must never hitch a ride on sync.
+    for item in entries {
+        let bot = string(item, "bot")
+        if !seen.insert(bot.clone()) { let _ = duplicates.insert(bot.clone()) }
+        if !flag(item, "burst_guest") && field(item, "burst_preparation").is_null() { continue }
+        let name = string(item, "fixture_repository")
+        if !name.is_empty() { let _ = protected.insert(name.clone()) }
+        if !identifier(bot) || guests.len() >= 32 { continue }
+        b.reporting = true
+        guests.insert(bot.clone(), "")
+        let declared = field(item, "repository")
+        if (!declared.is_null() && name != string(item, "repository")) || runner.worktrees.burst_path(name).is_empty() ||
+            runner.worktrees.failed_helper(string(item, "fixture_helper")) { continue }
+        guests.insert(bot.clone(), name)
+        let ticket = string(item, "burst_preparation")
+        if identifier(ticket) { tickets.insert(bot, ticket) }
+    }
+    if !guests.is_empty() {
+        let manifest = field(runner.catalog.readiness(assignments), "bots")
+        let denied: Vec<str> = []
+        for bot in guests.keys_view() {
+            let config = field(manifest, bot)
+            if duplicates.contains(bot) || !flag(config, "configuration_valid") || !flag(config, "repository_present") {
+                denied.push(bot.clone())
+            }
+        }
+        for bot in denied { guests.insert(bot.clone(), "") }
+    }
+    b.guests = guests
+    b.tickets = tickets
+    for item in entries {
+        let bot = string(item, "bot")
+        let name = string(item, "fixture_repository")
+        if name.is_empty() || !identifier(bot) || next.len() >= 32 { continue }
+        b.reporting = true
+        if b.guests.lookup(bot).is_some() || protected.contains(name) { continue }
+        if flag(item, "burst_guest") || runner.worktrees.failed_helper(string(item, "fixture_helper")) { continue }
+        let generation = number(item, "generation", 0)
+        if generation != 0 { generations.insert(bot.clone(), generation) }
+        if b.syncing || b.repositories.lookup(bot) != .Some(name.clone()) || (b.generations.lookup(bot) ?? 0) != generation {
+            if generation != 0 && !runner.worktrees.returning(name, generation) {
+                b.failures += 1
+                continue
+            }
+            if !refreshed.contains(name) {
+                let result = json(runner.worktrees.run("sync", name, ""))
+                if string(result, "state") != "ready" { b.failures += 1; continue }
+                let _ = refreshed.insert(name.clone())
+                let _ = b.backlog.insert(name.clone())
+            }
+        }
+        next.insert(bot, name)
+    }
+    b.repositories = next
+    b.generations = generations
+    b.syncing = false
+}
+
+priv fn burst_busy(b: Bridge, name: str) -> bool {
+    for held in b.burst_holders.values_view() { if held == name { return true } }
+    for held in b.checkouts.values_view() { if held == name { return true } }
+    false
+}
+
+priv fn bridge_readiness(b: Bridge, doc: std.json.Value) -> std.json.Value needs { std.sys.Process, std.sys.Fs } {
+    if b.guests.is_empty() { return doc.clone() }
+    let bots = std.json.object()
+    if field(doc, "bots") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let bot = keys[i]
+            let row = values[i].clone()
+            if b.guests.lookup(bot) is .Some(name) {
+                let ready = flag(row, "configuration_valid") && flag(row, "repository_present") &&
+                    !burst_busy(b, name) && runner.worktrees.burst_ready(name)
+                row = command_row(row, "published", .Bool(ready))
+                if !ready { row = command_row(row, "ready", .Bool(false)) }
+                else if b.tickets.lookup(bot) is .Some(ticket) {
+                    row = command_row(row, "burst_preparation", .Str(ticket.clone()))
+                }
+            }
+            bots.push(bot.clone(), row)
+        }
+    }
+    command_row(doc, "bots", bots.finish())
+}
+
+priv fn bridge_conflict(b: Bridge, attempt: std.json.Value) -> bool {
+    let task = checkout_task(attempt)
+    let bot = string(attempt, "bot")
+    if burst_turn(attempt) {
+        let repo = string(attempt, "burst_repository")
+        return !repo.is_empty() && b.guests.lookup(bot) == .Some(repo.clone()) && burst_busy(b, repo)
+    }
+    let name = string(attempt, "fixture_repository")
+    if name.is_empty() || turn_checkout(attempt).is_empty() || b.repositories.lookup(bot) != .Some(name.clone()) {
+        return false
+    }
+    let lane = turn_lane(attempt)
+    for other in b.checkouts.keys_view() {
+        if b.tasks.lookup(other) == .Some(task.clone()) && b.checkouts.lookup(other) == .Some(name.clone()) { return true }
+        if b.owners.lookup(other) == .Some(bot.clone()) && b.lanes.lookup(other) == .Some(lane.clone()) { return true }
+    }
+    false
+}
+
+// A subtask can run in its parent's task lane. Both remain in use while
+// the lease waits for admission, runs and settles.
+priv fn bridge_claim(mut b: Bridge, attempt: std.json.Value) {
+    let id = string(attempt, "id")
+    let bot = string(attempt, "bot")
+    b.owners.insert(id.clone(), std.text.strip_prefix(bot, "bot:") ?? bot.clone())
+    b.tasks.insert(id.clone(), checkout_task(attempt))
+    b.claimed_tasks.insert(id.clone(), string(field(attempt, "task"), "id"))
+    b.lanes.insert(id.clone(), turn_lane(attempt))
+}
+
+priv fn worktree_busy(b: Bridge, bot: str, task: str, removal: bool) -> bool {
+    let slug = std.text.strip_prefix(bot, "bot:") ?? bot.clone()
+    for id in b.owners.keys_view() {
+        let own = b.owners.lookup(id) == .Some(slug.clone())
+        let lane = b.lanes.lookup(id) ?? ""
+        if !removal && own && (task.is_empty() || lane == "main") { return true }
+        if task.is_empty() || (!removal && !own) { continue }
+        if lane == "task:$task" || b.claimed_tasks.lookup(id) == .Some(task.clone()) ||
+            (b.checkouts.lookup(id).is_some() && b.tasks.lookup(id) == .Some(task.clone())) { return true }
+    }
+    false
+}
+
+test "maintenance sees both the claimed subtask and the parent checkout" {
+    let b = Bridge {}
+    bridge_claim(mut b, json(r#"{"id":"a1","bot":"bot:dev","lane":"task:t1","task":{"id":"t2","session_task_id":"t1"}}"#))
+    assert b.owners.lookup("a1") == .Some("dev")
+    assert b.tasks.lookup("a1") == .Some("t1") && b.claimed_tasks.lookup("a1") == .Some("t2")
+    assert worktree_busy(b, "dev", "t2", false) && worktree_busy(b, "bot:dev", "t1", false)
+    assert worktree_busy(b, "qa", "t1", true) && worktree_busy(b, "qa", "t2", true)
+    assert !worktree_busy(b, "dev", "t3", false) && !worktree_busy(b, "dev", "t3", true)
+    assert !worktree_busy(b, "qa", "t2", false) && !worktree_busy(b, "dev", "", true)
+}
+
+priv fn bridge_prepare(mut b: Bridge, attempt: std.json.Value, now: u64) -> bool
+    needs { Local, std.sys.Fs, std.sys.Process } {
+    let id = string(attempt, "id")
+    let bot = string(attempt, "bot")
+    let task = checkout_task(attempt)
+    if !identifier(id) || !identifier(bot) || bridge_conflict(b, attempt) { return false }
+    bridge_claim(mut b, attempt)
+    let _ = runner.lifecycle.drain(mut b.drain, "register", id, now)
+    if ephemeral(attempt) { let _ = runner.lifecycle.drain(mut b.drain, "unresumable", id, now) }
+    let name = string(attempt, "fixture_repository")
+    let room = personal_room(attempt)
+    if !room.is_empty() {
+        if !b.recovered || burst_turn(attempt) || b.guests.lookup(bot).is_some() ||
+            b.repositories.lookup(bot) != .Some(name.clone()) { return false }
+        let owner = runner.worktrees.room_owner(room)
+        if owner.is_empty() || Local.personal_copy(room, owner, "", 1) != 1 { return false }
+        let staged = runner.worktrees.copy_source(room, name)
+        if staged.is_empty() || Local.personal_copy(room, owner, staged, 2) != 1 { return false }
+        b.rooms.insert(id.clone(), room)
+        b.room_owners.insert(id.clone(), owner)
+    } else if burst_turn(attempt) || b.guests.lookup(bot).is_some() {
+        let guest = string(attempt, "burst_repository")
+        if guest.is_empty() || b.guests.lookup(bot) != .Some(guest.clone()) ||
+            (!field(attempt, "fixture_repository").is_null() && name != guest) ||
+            turn_lane(attempt).starts_with("task:") || flag(field(attempt, "config"), "memory_pass") ||
+            !runner.worktrees.burst_ready(guest) {
+            let _ = b.mismatches.insert(id.clone())
+            return false
+        }
+        b.burst_holders.insert(id.clone(), guest)
+    } else if !name.is_empty() {
+        if b.repositories.lookup(bot) != .Some(name.clone()) { return false }
+        if turn_checkout(attempt).is_empty() { return false }
+        if b.generations.lookup(bot) is .Some(generation) {
+            let placement = json(runner.worktrees.run("place", name, "$generation"))
+            let state = string(placement, "state")
+            if state != "updated" && state != "current" { return false }
+        }
+        let pushed = b.pushed.contains(bot)
+        let chat = flag(attempt, "chat")
+        if !runner.worktrees.fetch_at(name, id, now, chat, pushed) { return false }
+        let _ = b.pushed.remove(bot)
+        let capacity = number(attempt, "fixture_session_cap", 30)
+        let free = number(attempt, "fixture_free_bytes", 5368709120)
+        let add = json(runner.worktrees.session(name, task, capacity, free))
+        if string(add, "checkout_state") != "ready" || string(add, "path") != turn_checkout(attempt) { return false }
+        if !runner.worktrees.lend(name, task) { return false }
+        b.checkouts.insert(id.clone(), name.clone())
+        let config = field(attempt, "config")
+        if !flag(config, "stateless") && !flag(config, "memory_pass") { let _ = b.memory.insert(id.clone()) }
+        if flag(attempt, "fixture_publish") { let _ = b.publishing.insert(id.clone()) }
+    }
+    if flag(attempt, "fixture_turn_display") && !runner.services.turn_screen(mut b.services, id, bot) {
+        b.failures += 1
+        return false
+    }
+    let service_rows = rows(field(attempt, "fixture_services"))
+    if service_rows.len() > 32 { return false }
+    for item in service_rows {
+        b.reporting = true
+        if !runner.services.scoped(mut b.services, item.encode(), id, harness(attempt), now) {
+            b.failures += 1
+            runner.services.release(mut b.services, id)
+            return false
+        }
+    }
+    true
+}
+
+priv fn bridge_settle(mut b: Bridge, mut t: Turn) -> str needs { std.sys.Fs, std.sys.Process } {
+    if b.mismatches.contains(t.id) {
+        t.text = "The prepared Burst checkout is no longer available"
+        t.outcome = "interrupted"
+        return ",\"burst_checkout\":\"mismatch\""
+    }
+    if !t.admitted || !burst_turn(t.attempt) { return "" }
+    let name = string(t.attempt, "burst_repository")
+    let owned = b.burst_holders.lookup(t.id) == .Some(name.clone()) && b.guests.lookup(t.bot) == .Some(name.clone())
+    if owned {
+        let clean = if t.outcome == "completed" && !t.lease.stopped && !t.lease.lost {
+            runner.worktrees.burst_publish(name)
+        } else { runner.worktrees.burst_ready(name) }
+        if clean { return "" }
+    }
+    t.outcome = "interrupted"
+    b.failures += 1
+    ",\"burst_checkout\":\"unpublished\""
+}
+
+priv fn bridge_finish(mut b: Bridge, id: str, completed: bool) needs { Local, std.sys.Fs, std.sys.Process } {
+    let _ = b.burst_holders.remove(id)
+    let _ = b.mismatches.remove(id)
+    let _ = runner.lifecycle.drain(mut b.drain, "finish", id, 0)
+    runner.services.release(mut b.services, id)
+    if b.rooms.lookup(id) is .Some(room) {
+        let owner = b.room_owners.lookup(id) ?? ""
+        if Local.personal_copy(room, owner, "", 1) != 1 { b.failures += 1 }
+        let _ = b.rooms.remove(id)
+        let _ = b.room_owners.remove(id)
+    }
+    if b.checkouts.lookup(id) is .Some(name) {
+        let task = b.tasks.lookup(id) ?? id.clone()
+        if completed && b.memory.contains(id) {
+            if !runner.worktrees.finish_memory(name, task, id) { b.failures += 1 }
+            else if b.publishing.contains(id) && !runner.worktrees.publish_memory(name, task) { b.failures += 1 }
+        }
+        let result = json(runner.worktrees.run("revoke", name, task))
+        if string(result, "checkout_state") != "ready" || flag(result, "granted") { b.failures += 1 }
+        let _ = b.checkouts.remove(id)
+    }
+    let _ = b.tasks.remove(id)
+    let _ = b.claimed_tasks.remove(id)
+    let _ = b.owners.remove(id)
+    let _ = b.lanes.remove(id)
+    let _ = b.memory.remove(id)
+    let _ = b.publishing.remove(id)
+    b.completed += 1
+}
+
+priv fn bridge_shutdown(mut b: Bridge) needs { Local, std.sys.Fs, std.sys.Process } {
+    let ids: Vec<str> = []
+    for id in b.checkouts.keys_view() { ids.push(id.clone()) }
+    for id in b.rooms.keys_view() { ids.push(id.clone()) }
+    for id in ids { bridge_finish(mut b, id, false) }
+    sweep_rooms()
+}
+
+priv fn bridge_snapshot(b: Bridge) -> str {
+    let state = b.follow.state.clone()
+    let launches = b.updater.launches
+    let fenced = b.closing
+    let retired = b.retired
+    let completed = b.completed
+    let errors = b.failures
+    let repositories = b.repositories.len()
+    let checkouts = b.checkouts.len()
+    let services = runner.services.count(b.services)
+    let screen = runner.services.screen_report(b.services)
+    let backlog = b.backlog.len()
+    let publication = if b.last_publication.is_empty() { "" } else { ",\"publication\":${std.json.encode(b.last_publication)}" }
+    "{\"update\":\"$state\",\"launches\":$launches,\"closed\":$fenced,\"retired\":$retired,\"completed\":$completed,\"errors\":$errors,\"repositories\":$repositories,\"checkouts\":$checkouts,\"services\":$services,\"screen\":$screen,\"backlog\":$backlog$publication}"
+}
+
+priv fn bridge_update(mut b: Bridge, event: std.json.Value, now: u64)
+    needs { std.sys.Fs, std.sys.Clock } {
+    if runner.lifecycle.observe_update_event(mut b.follow, mut b.updater, event, now) { b.exit = true }
+}
+
+priv fn bridge_reply(mut b: Bridge, answer: std.json.Value, sent_ms: u64)
+    needs { Local, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.worktrees.MergeGit } {
+    runner.services.keep_routes(mut b.services, field(answer, "browser_exit_bots"), sent_ms)
+    let screen = field(answer, "fixture_screen")
+    if screen.is_object() {
+        b.reporting = true
+        let _ = runner.services.configure_screen(mut b.services, screen.encode())
+    }
+    let burst = field(answer, "burst_lease")
+    if burst.is_object() {
+        let stamp = number(burst, "confirmed_at_ms", 0)
+        let duration = std.num.min<u64>(number(burst, "run_seconds", 0), 86400)
+        runner.lifecycle.confirm_burst(mut b.drain, sent_ms, stamp, duration * 1000, flag(burst, "draining"))
+        b.reporting = true
+    }
+    // The lease budget uses the request clock. An update is only known
+    // once the answer arrives, after maintenance and any network delay.
+    let received = now_us() / 1000
+    let event = field(answer, "fixture_update")
+    if event.is_object() {
+        b.reporting = true
+        bridge_update(mut b, event, received)
+        b.drain.limit_ms = std.num.min<u64>(number(event, "drain_timeout_ms", 0), 86400000)
+    }
+    let legacy_window = b.follow.pending && !b.follow.runner_drain && !b.follow.running &&
+        received < b.follow.pending_since + 1200000
+    let action = if !legacy_window && runner.lifecycle.draining(b.follow) { "begin" } else { "end" }
+    let _ = runner.lifecycle.drain(mut b.drain, action, "", received)
+    b.closing = b.exit || runner.lifecycle.claims_closed(b.drain, sent_ms)
+    if !b.closing && !flag(answer, "restart") && field(answer, "worktree_actions") is .List(_) {
+        worktree_actions(mut b, rows(field(answer, "worktree_actions")), flag(answer, "worktree_record_stamp"))
+    }
+}
+
+priv fn bridge_ready(mut b: Bridge, mut pool: Pool, mut active: Vec<Turn>, jobs: JobPool, now: u64) -> bool
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if b.drain.burst && now >= b.drain.cutoff { b.exit = true }
+    if b.drain.fenced && active.is_empty() && !jobs_hold_restart(jobs) { b.exit = true }
+    if runner.lifecycle.claims_closed(b.drain, now) {
+        for t in mut active {
+            if !t.outcome.is_empty() || t.lease.stopped { continue }
+            if t.conversation.contains("#side:") || held_primary(t.attempt) {
+                let _ = runner.lifecycle.drain(mut b.drain, "unresumable", t.id, now)
+            }
+            if t.admitted || t.uncertain_start {
+                let _ = runner.lifecycle.drain(mut b.drain, "ack", t.id, now)
+            }
+            let action = runner.lifecycle.drain(mut b.drain, "due", t.id, now)
+            if action == "returned" {
+                t.outcome = "interrupted"
+                t.yielded = true
+                t.text = "Handed back before starting"
+            } else if action == "yielded" || action == "held" {
+                t.drain_capped = true
+                t.yielded = action == "yielded" && !ephemeral(t.attempt) && !t.conversation.contains("#side:") && !held_primary(t.attempt)
+                runner.lifecycle.interrupt(mut t.lease, "Runner draining")
+            }
+        }
+    }
+    if !b.exit && b.follow.pending {
+        let busy = !active.is_empty() || jobs_hold_restart(jobs)
+        if !busy {
+            b.retired += pool.children.len()
+            runner.lifecycle.prune(mut pool.keeper, now, true)
+            retire(mut pool)
+            finish_signalled(mut pool)
+        }
+        let result = runner.lifecycle.check_claim(mut b.follow, mut b.updater, busy, now)
+        if result == "deferring" { let _ = runner.lifecycle.drain_end(mut b.follow, now) }
+        runner.lifecycle.persist_update(mut b.follow, b.updater, now)
+        if result == "launch" || result == "blocked" {
+            let _ = runner.lifecycle.drain(mut b.drain, "begin", "", now)
+        } else if !runner.lifecycle.draining(b.follow) {
+            let _ = runner.lifecycle.drain(mut b.drain, "end", "", now)
+        }
+    }
+    b.closing = b.exit || runner.lifecycle.claims_closed(b.drain, now)
+    // Refresh a single assigned synthetic repository while idle. Preserve
+    // the checkout's foreground fence even if this opportunistic read fails.
+    if !b.closing && active.is_empty() && jobs.active.is_empty() && !jobs.rewrites.busy && !b.prefetch.is_empty() {
+        if b.prefetch.try_remove(0) is .Some(bot) {
+            if b.repositories.lookup(bot) is .Some(name) {
+                if b.pushed.contains(bot) && !runner.worktrees.fetch_at(name, "push-hint", now, true, true) {
+                    b.failures += 1
+                }
+            }
+        }
+    }
+    !b.closing
+}

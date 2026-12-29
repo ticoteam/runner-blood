@@ -1,0 +1,66 @@
+namespace runner.worktrees
+
+// Discovery confers no permission to move a checkout. The identity includes
+// the directory inode and the last activity of the checkout and its Git index.
+pub struct Departed {
+    pub bot: str
+    pub name: str
+    pub task: str
+    pub path: str
+    pub owner: str
+    pub changed: i64
+}
+
+priv fn inactive(bot: str, name: str, task: str, now: i64) -> Option<Departed>
+    needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    let path = turn_path(name, task)
+    if path.is_empty() || !name.starts_with("fixture/") { return .None }
+    let key = name.replace("/", "__")
+    let base = "repos/$key"
+    let root = "tasks/.checkout-state"
+    let volume = std.sys.Fs.lstat(".")?.dev
+    for dir in ["repos", "tasks", root.clone(), "$root/$task", "tasks/$task", path.clone()] {
+        let meta = std.sys.Fs.lstat(dir)?
+        if meta.kind != .Dir || meta.dev != volume { return .None }
+    }
+    let raw = read("$root/$task/$key.json")?
+    let link = std.json.decode<Link>(raw) catch { std.json.Bad { .. } => return .None }
+    if link.repo != name || link.path != path || link.expected_base != base || link.task_id != task ||
+        !link.session || link.state != "present" || link.checkout_state != "ready" || link.granted ||
+        link.turn_grant || link.evicted || !link.pending_for.is_empty() || !link.publish_target.is_empty() ||
+        !link.draft_pending.is_empty() || !link.draft_release.is_empty() { return .None }
+    managed(base, name)?
+    let admin = linked_metadata(base, path)?
+    let stamp = std.sys.Fs.lstat(path)?.modified.ns
+    for file in ["$admin/index", "$admin/logs/HEAD"] {
+        let meta = std.sys.Fs.lstat(file)?
+        if meta.kind != .File || meta.nlink != 1 || meta.dev != volume { return .None }
+        stamp = std.num.max<i64>(stamp, meta.modified.ns)
+    }
+    if stamp < 0 || stamp / 1_000_000_000 > now - 86400 { return .None }
+    let owner = lane_owner(path)?
+    .Some(Departed { bot: bot.clone(), name: name.clone(), task: task.clone(), path, owner, changed: stamp })
+}
+
+pub fn discover_departed(mut plan: Vec<Departed>, bot: str, name: str, now: i64) needs { std.sys.Fs } {
+    let root = "tasks/.checkout-state"
+    for path in ["tasks", root.clone()] {
+        let meta = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return }
+        if meta.kind != .Dir { return }
+    }
+    let proofs = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return }
+    for item in proofs {
+        let candidate = inactive(bot, name, item.name, now) catch { Refusal { .. } | std.sys.IoError { .. } => continue }
+        if candidate is .Some(row) { plan.push(row.clone()) }
+    }
+}
+
+pub fn park_departed(row: Departed, now: i64, handoff: bool) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let again = inactive(row.bot, row.name, row.task, now) catch { Refusal { .. } | std.sys.IoError { .. } => return false }
+    let .Some(current) = again else { return false }
+    if current.owner != row.owner || current.changed != row.changed || current.path != row.path { return false }
+    let policy: Retirement = if handoff { .DepartedTask } else { .LocalOnly }
+    let result = execute_checkout("cleanup", row.name, row.task, true, policy) catch { Refusal { .. } | std.sys.IoError { .. } => return false }
+    let proof = std.json.decode<Link>(result) catch { std.json.Bad { .. } => return false }
+    proof.evicted && proof.state == "retired" && proof.parking_owner == row.owner && !proof.backup.is_empty()
+}

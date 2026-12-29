@@ -1,0 +1,79 @@
+namespace runner
+
+// Keep fallback polling independent of the stream's much longer backup
+// interval. If the stream drops, a recent empty claim must not suppress
+// polling for five minutes. All three deadlines are monotonic microseconds.
+priv struct ClaimClock {
+    fallback_at: u64 = 0
+    live_at: u64 = 0
+    hints_until: u64 = 0
+    hinted_wait: u64 = 2000000
+    empty: u64 = 0
+}
+
+priv fn claim_wake(mut clock: ClaimClock, at: u64, hinted: bool) {
+    clock.fallback_at = 0
+    clock.live_at = 0
+    if hinted {
+        clock.hints_until = at + 150000000
+        clock.hinted_wait = 2000000
+    }
+}
+
+priv fn claim_due(clock: ClaimClock, at: u64, live: bool) -> bool {
+    if live { at >= clock.live_at } else { at >= clock.fallback_at }
+}
+
+priv fn poll_delay(mut clock: ClaimClock, got: bool) -> u64 {
+    if got { clock.empty = 0; return 250000 }
+    clock.empty = std.num.min<u64>(clock.empty+1, 3)
+    if clock.empty == 1 { 500000 } else if clock.empty == 2 { 1000000 } else { 2000000 }
+}
+
+priv fn claim_empty(mut clock: ClaimClock, at: u64, received: bool) {
+    let delay = poll_delay(mut clock, false)
+    clock.fallback_at = at + delay
+    if !received { clock.live_at = clock.fallback_at }
+    else if at < clock.hints_until {
+        clock.live_at = at + clock.hinted_wait
+        clock.hinted_wait = std.num.min<u64>(clock.hinted_wait * 2, 60000000)
+    } else { clock.live_at = at + 300000000 }
+}
+
+priv fn prepared_burst(bots: std.json.Value) -> bool {
+    if bots is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if field(values[i], "burst_preparation").is_str() { return true }
+        }
+    }
+    false
+}
+
+test "idle claim delays cap at two seconds and receiving a job resets the count" {
+    let c = ClaimClock {}
+    let expected: Vec<u64> = [500000, 1000000, 2000000, 2000000, 2000000]
+    for delay in expected { assert poll_delay(mut c, false) == delay }
+    assert poll_delay(mut c, true) == 250000
+    assert poll_delay(mut c, false) == 500000
+}
+
+test "live claims revisit empty hints, then revert to backup and survive feed loss" {
+    let c = ClaimClock {}
+    claim_empty(mut c, 1, true)
+    assert !claim_due(c, 300000000, true) && claim_due(c, 300000001, true)
+    assert claim_due(c, 500001, false)
+    claim_wake(mut c, 100, true)
+    let at: u64 = 100
+    let waits: Vec<u64> = [2, 4, 8, 16, 32, 60, 60, 300]
+    for seconds in waits {
+        assert claim_due(c, at, true)
+        claim_empty(mut c, at, true)
+        at += seconds * 1000000
+        assert !claim_due(c, at - 1, true) && claim_due(c, at, true)
+    }
+    claim_wake(mut c, at, true)
+    claim_empty(mut c, at, false)
+    assert claim_due(c, at + 2000000, true)
+    assert !prepared_burst(json(r#"{"ops":{"ready":true}}"#))
+    assert prepared_burst(json(r#"{"ops":{"burst_preparation":"ticket"}}"#))
+}

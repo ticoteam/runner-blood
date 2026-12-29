@@ -1,0 +1,76 @@
+namespace runner
+
+priv fn now_us() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000 }
+
+// Keep the original receipt intact even if the hub accepts the explanation.
+priv fn refuse(db: runner.storage.Db, port: u64, id: str, result: str, answer: Reply)
+    needs { Local, runner.storage.SQLite, std.sys.Stdio } fails { runner.storage.Error } {
+    db.phase(id, "historical")?
+    std.sys.Stdio.eprintln("Runner result for $id refused and kept locally")
+    let code = failure_field(answer, "code")
+    if code != "escape" && code != "privacy" { return }
+    let original = json(result)
+    if string(original, "outcome") != "completed" { return }
+    let refused = std.json.object()
+    if original is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != "text" && keys[i] != "outcome" { refused.push(keys[i], values[i]) }
+        }
+    }
+    let detail = failure_field(answer, "detail")
+    refused.push("outcome", .Str("failed"))
+    refused.push("text", .Str("The hub refused this turn's reply: $detail"))
+    let _ = request(port, "attempts/$id/complete", refused.finish().encode(), "complete:$id:refused")
+}
+
+// Startup owns the rows present before the first claim. Recovered work has
+// no child, active lease or start admission. Only the durable outgoing side
+// of the turn is resumed. One stalled peer must not block other receipts.
+priv fn recovered_turns(db: runner.storage.Db, config: std.json.Value) -> Vec<Turn>
+    needs { runner.storage.SQLite, std.sys.Fs, std.sys.Process } fails { runner.storage.Error } {
+    let backlog: Vec<Turn> = []
+    for row in db.unfinished()? {
+        if !identifier(row.id) { fail runner.storage.Error.Invalid }
+        let burst = row.start_confirmed() && row.completion.is_none() && runner.worktrees.burst_unpublished(row.payload)
+        if db.recovery(row.id, "Runner restarted during execution", burst)? is .Some(saved) {
+            let t = Turn {
+                id: row.id.clone(), bot: "", conversation: "", lease: runner.lifecycle.lease(0, 0),
+                provider: runner.providers.Session { harness: "" }, completion: saved.clone(),
+                need_ack: !db.pending_acks(row.id)?.is_empty(),
+            }
+            if upload_retry_us(config) is .Some(delay) { t.queue.retry_delay_us = delay }
+            backlog.push(move t)
+        }
+    }
+    backlog
+}
+
+priv fn replay_output(db: runner.storage.Db, port: u64, mut pool: Pool, mut backlog: Vec<Turn>, mut scratch: std.bytes.Bytes)
+    needs { Local, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
+    let load = runner.pace.Load {}
+    let i = 0u64
+    while i < backlog.len() {
+        let at = now_us()
+        confirm_inputs(db, port, mut backlog[i], at / 1000, mut scratch)?
+        if backlog[i].need_ack { i += 1; continue }
+        if backlog[i].queue.pending.is_empty() && backlog[i].accepted == 0 && backlog[i].settlement.handle.is_none() {
+            // Read one page at a time. The next page is not eligible until
+            // the preceding high-water mark has been written to SQLite.
+            let page = db.pending_after(backlog[i].id, 0)?
+            for e in page {
+                backlog[i].queue.push(e.seq, e.kind, e.payload.len(), at)
+                backlog[i].batch_end = e.seq
+            }
+        }
+        if !backlog[i].queue.pending.is_empty() || backlog[i].accepted != 0 {
+            let _ = upload(db, port, mut backlog[i], mut load, mut scratch)?
+        } else if at >= backlog[i].retry {
+            let _ = settle_turn(db, port, mut backlog[i], at, mut scratch)?
+        }
+        if backlog[i].done {
+            settle_detached(db, mut pool, backlog[i].id, backlog[i].synced)?
+            let _ = backlog.try_remove(i)
+        }
+        else { i += 1 }
+    }
+}

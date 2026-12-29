@@ -1,0 +1,68 @@
+#!/usr/bin/python3
+"""Synthetic Claude messages across line, block, tool and child boundaries."""
+import json
+import os
+import sys
+
+
+assert os.environ["TICO_SYNTHETIC"] == "1" and sys.argv[1] == "claude-code"
+lease = int(os.environ["HUB_TOKEN"].rsplit("/", 1)[1])
+
+
+def emit(**row):
+    print(json.dumps(row), flush=True)
+
+
+def text(words):
+    return dict(type="text", text=words)
+
+
+def tool(item):
+    return dict(type="tool_use", id=item, name="Read", input=dict(file_path="notes.md"))
+
+
+def assistant(mid, *blocks, parent=None):
+    emit(type="assistant", parent_tool_use_id=parent, message=dict(id=mid, model="claude-sonnet-5-5", content=blocks))
+
+
+def finish(*items, parent=None):
+    blocks = [dict(type="tool_result", tool_use_id=item, content="done") for item in items]
+    emit(type="user", parent_tool_use_id=parent, message=dict(content=blocks))
+
+
+for raw in sys.stdin:
+    frame = json.loads(raw)
+    aid = os.pread(lease, 160, 0).decode("ascii")
+    assert frame["type"] == "user"
+    emit(type="system", subtype="init", session_id="local-a1")
+    emit(type="user", uuid=frame["uuid"], message=frame["message"], isReplay=True, session_id="local-a1")
+    if aid in ("a1", "a2"):
+        emit(type="stream_event", event=dict(type="content_block_delta",
+                                             delta=dict(type="text_delta", text="Still waiting.")))
+        assistant("first", text("Still waiting."))
+        assistant("read", tool("check"))
+        if aid == "a2":
+            assistant("middle", text("Reading the checks."))
+            assistant("answer", text("All checks passed."))
+        finish("check")
+    elif aid == "a3":
+        for _ in range(2):
+            assistant("work", text("Reading "), text("the file."), tool("check"))
+        finish("check")
+    elif aid == "a4":
+        assistant("mixed", text("Before."), tool("one"), text("Between."), tool("two"),
+                  text("Final "), text("answer."))
+        assistant("child", text("Not the answer."), tool("nested"), parent="two")
+        finish("nested", parent="two")
+        emit(type="result", parent_tool_use_id="two", subtype="success", result="Not the answer.")
+        finish("one", "two")
+    elif aid == "a5":
+        for words in ("A", "A", "B", "A"):
+            assistant("same", text("Step "), text(words))
+    elif aid == "a6":
+        assistant("intro", text("Checking."))
+        emit(type="stream_event", event=dict(type="content_block_start", content_block=tool("early")))
+        finish("early")
+    else:
+        raise AssertionError("unexpected synthetic turn")
+    emit(type="result", subtype="success", stop_reason="end_turn", result=" \n" if aid == "a4" else "")

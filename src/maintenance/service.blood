@@ -1,0 +1,162 @@
+namespace runner
+
+// This route is opt-in even on a synthetic registration. The local hub
+// receives a list of names and source classifications, never any values.
+priv fn credential_imports(port: u64, config: std.json.Value, assignments: std.json.Value) -> u64 needs { Local } {
+    let fixture = field(config, "synthetic")
+    if !flag(fixture, "credential_imports") { return 0 }
+    let endpoint = "runner-credential-migration"
+    let answer = get(port, endpoint)
+    if !success(answer) { return 0 }
+    let pending: Set<str> = Set.new()
+    for value in rows(field(answer.body, "bots")) {
+        if value is .Str(name) { let _ = pending.insert(name.clone()) }
+    }
+    let list = if assignments.is_array() { assignments.clone() } else { field(assignments, "assignments") }
+    let sent: u64 = 0
+    let done: Set<str> = Set.new()
+    for entry in rows(list) {
+        let bot = string(entry, "bot")
+        let owner = string(entry, "runner_id")
+        if !owner.is_empty() && owner != string(config, "runner_id") { continue }
+        if !identifier(bot) || !pending.contains(bot) || !done.insert(bot.clone()) { continue }
+        let descriptors = runner.commands.planned_grants(config, entry)
+        let payload = "{\"bot\":\"$bot\",\"credentials\":$descriptors}"
+        if !success(request(port, endpoint, payload, "")) { break }
+        sent += 1
+    }
+    sent
+}
+
+priv fn consumed(response: Reply) -> bool {
+    success(response) || (response.status >= 400 && response.status < 500 && !retryable(response))
+}
+
+priv fn upload_diagnostics(db: runner.storage.Db, port: u64) -> u64 needs { Local, runner.storage.SQLite } fails { runner.storage.Error } {
+    let sent: u64 = 0
+    let tails = db.pending_stderr(.None)?
+    for i in 0..std.num.min<u64>(tails.len(), 10) {
+        let row = tails[i]
+        if !identifier(row.aid) { continue }
+        let path = "attempts/${row.aid}/diagnostics"
+        let content = std.json.encode(row.text)
+        let response = request(port, path, "{\"tail\":$content}", "")
+        if consumed(response) {
+            db.stderr_sent(row.aid, row.revision)?
+            sent += 1
+        }
+    }
+    let failures = db.pending_failed_tools(.None)?
+    let offset: u64 = 0
+    let groups: u64 = 0
+    while groups < 10 && offset < failures.len() {
+        let id = failures[offset].aid.clone()
+        let items: Vec<str> = []
+        let details: Vec<str> = []
+        while offset < failures.len() && failures[offset].aid == id {
+            items.push(failures[offset].item.clone())
+            details.push(json(failures[offset].detail).encode())
+            offset += 1
+        }
+        if !identifier(id) { continue }
+        let data = std.text.join(details, ",")
+        let response = request(port, "attempts/$id/diagnostics", "{\"failed_tools\":[$data]}", "")
+        if consumed(response) {
+            db.failed_tools_sent(id, items.view_of())?
+            sent += 1
+        }
+        groups += 1
+    }
+    sent
+}
+
+priv fn maintenance_tick(db: runner.storage.Db, port: u64, config: std.json.Value, action: str) -> str
+    needs { Local, runner.storage.SQLite, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { runner.storage.Error } {
+    let fixture = field(config, "synthetic")
+    let result = std.json.object()
+    let all = action == "all"
+    if action == "low-sessions" { return low_sessions(port, field(fixture, "low_sessions")) }
+    if action == "departed" { return departed_fixture(field(fixture, "departed")) }
+    if action == "imports" {
+        let count = credential_imports(port, config, field(fixture, "assignments"))
+        result.push("imports", std.json.Value.from_u64(count))
+    }
+    if action == "health" {
+        let health = Health {}
+        let ticks = rows(field(field(fixture, "health"), "ticks"))
+        if ticks.len() > 100 { fail runner.storage.Error.Invalid }
+        for value in ticks {
+            if value.as_u64() is .Some(at) { health_tick(mut health, port, config, at) }
+        }
+        result.push("samples", std.json.Value.from_u64(health.posted))
+        result.push("fault_posts", std.json.Value.from_u64(health.fault_posts))
+        result.push("refused", .Bool(health.refused))
+    }
+    if action == "retire-mail" { result.push("removed", std.json.Value.from_u64(retire_mail(config))) }
+    if action == "instructions" {
+        let book = Instructions {}
+        let assignments = field(fixture, "assignments")
+        let attempts: u64 = 0
+        let again = true
+        let ok = false
+        while again && attempts < 100 {
+            prepare_instructions(mut book, config, assignments)
+            again = false
+            for _ in 0..10 {
+                let body = instruction_body(mut book, r#"{"version":"0.5.4"}"#)
+                let answer = request(port, "runners/heartbeat", body, "")
+                attempts += 1
+                if success(answer) {
+                    ok = true
+                    again = accept_instructions(mut book)
+                    break
+                }
+                ok = false
+                if answer.status != 413 || !shrink_instructions(mut book) { break }
+            }
+        }
+        result.push("accepted", .Bool(ok))
+        result.push("published", std.json.Value.from_u64(book.published.len()))
+        result.push("attempts", std.json.Value.from_u64(attempts))
+        result.push("more", .Bool(again))
+    }
+    if action == "pending" {
+        let name = string(fixture, "bot")
+        let bot = if name.is_empty() { "demo" } else { name.clone() }
+        if !session_slug(bot) { fail runner.storage.Error.Invalid }
+        result.push("pending", .Bool(db.pending_under("publish/$bot")))
+    }
+    if all || action == "sizes" { result.push("session_worktrees", session_usage(all)) }
+    if all || action == "clean" { result.push("cleanup", scratch_cleanup(fixture, all)) }
+    if all || action == "scan" || action == "drain" {
+        db.enable_files()?
+        if all || action == "scan" {
+            let bot = string(fixture, "bot")
+            let attempt = string(fixture, "attempt")
+            let actor = if bot.is_empty() { "demo" } else { bot.clone() }
+            let id = if attempt.is_empty() { "run" } else { attempt.clone() }
+            if !session_slug(actor) || !session_slug(id) { fail runner.storage.Error.Invalid }
+            result.push("scan", scan_publications(db, port, actor, id, fixture, all)?)
+        }
+        if all || action == "drain" {
+            result.push("uploaded", std.json.Value.from_u64(upload_files(db, port)?))
+        }
+    }
+    if all || action == "drain" || action == "diagnostics" {
+        if flag(fixture, "run_diagnostics") {
+            result.push("diagnostics", std.json.Value.from_u64(upload_diagnostics(db, port)?))
+        } else {
+            result.push("diagnostics", .Null)
+        }
+    }
+    let body = result.finish()
+    if body.len() == 0 { fail runner.storage.Error.Invalid }
+    body.encode()
+}
+
+priv fn maintenance(port: u64, config: std.json.Value, action: str) -> str
+    needs { Local, runner.storage.SQLite, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { runner.storage.Error } {
+    let db = runner.storage.open("runner.sqlite")?
+    defer runner.storage.Db.close(move db)
+    maintenance_tick(db, port, config, action)?
+}

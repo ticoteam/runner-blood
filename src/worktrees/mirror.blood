@@ -1,0 +1,63 @@
+namespace runner.worktrees
+
+// Diagnostics for a damaged local mirror. Never ask Git to read a changed
+// configuration, resolve a path from alternates, or move the mirror.
+priv fn depends_on_mirror(leaf: str, absolute: str, relative: str) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    if !valid_part(leaf, false) { return false }
+    let repo = "repos/$leaf"
+    let dir = "$repo/.git"
+    if std.sys.Fs.lstat(repo)?.kind != .Dir || std.sys.Fs.lstat(dir)?.kind != .Dir { return false }
+    let name = read("$dir/tico-managed")?
+    if !valid_name(name) || name.replace("/", "__") != leaf || read("$dir/config")? != CONFIG { return false }
+    if std.sys.Fs.lstat("$dir/objects")?.kind != .Dir || std.sys.Fs.lstat("$dir/objects/info")?.kind != .Dir {
+        return false
+    }
+    let path = "$dir/objects/info/alternates"
+    if !entry_exists(path)? { return false }
+    for line in read(path)?.lines() {
+        if line == absolute || line == relative { return true }
+    }
+    false
+}
+
+priv fn mirror_problem(mirror: str, expected: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    let root = std.sys.Fs.resolve(".")?
+    let absolute = "$root/$mirror/objects"
+    let relative = "../../../../$mirror/objects"
+    let candidates = std.sys.Fs.list("repos")?
+    if candidates.len() <= 128 {
+        for item in candidates {
+            let used = depends_on_mirror(item.name, absolute, relative) catch { Refusal { .. } | std.sys.IoError { .. } => false }
+            if used { return "another repository uses this mirror's objects" }
+        }
+    }
+    let unknown = "repository format cannot be read safely"
+    // git_metadata has already checked this tree for links and special
+    // files. Only identify specific, valid refs in the fixture's layout.
+    let heads = "$mirror/refs/heads"
+    let main = ""
+    let branches = std.sys.Fs.list(heads)?
+    if branches.len() > 128 { return unknown }
+    for branch in branches {
+        if !valid_part(branch.name, false) { return unknown }
+        let path = std.path.join(heads, branch.name)
+        let id = read(path)?.trim()
+        if !object_id(id) { return unknown }
+        if branch.name != "main" { return "local non-main ref is unpublished" }
+        main = id.clone()
+    }
+    if entry_exists("$mirror/packed-refs")? {
+        let packed = read("$mirror/packed-refs")?
+        for line in packed.lines() {
+            if line.starts_with("#") || line.is_empty() { continue }
+            let parts = line.split(" ")
+            if parts.len() != 2 || !object_id(parts[0]) || !parts[1].starts_with("refs/heads/") { return unknown }
+            if parts[1] != "refs/heads/main" { return "local non-main ref is unpublished" }
+            if main.is_empty() { main = parts[0].clone() }
+        }
+    }
+    if !main.is_empty() && main != expected { return "local ref refs/heads/main is unpublished or differs" }
+    unknown
+}

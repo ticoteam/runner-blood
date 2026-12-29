@@ -1,0 +1,77 @@
+namespace runner.providers
+
+// An interrupted turn also ends on a timeout, an error or a broken pipe. Only
+// the peer's own answer to its one open prompt proves that the stop was taken.
+// Unfinished work or a pending quota or log failure still retires the process.
+priv fn acp_note_cancel(mut s: Session, stop: str) {
+    s.state.acp_cancelled = s.interrupted && s.stage == "session/prompt" && (stop == "cancelled" || stop == "end_turn") &&
+        s.state.open.is_empty() && s.state.acp_work.is_empty() && !s.state.acp_children.live &&
+        s.state.acp_notice.is_empty() && s.state.acp_log.failure.is_empty()
+}
+
+pub fn acp_cancel_confirmed(s: Session) -> bool {
+    s.harness == "antigravity" && !s.active && s.interrupted && s.state.acp_cancelled
+}
+
+priv fn acp_prompting() -> Session {
+    let s = Session { harness: "antigravity", warm: true, confirmed: true, session_id: "s", can_steer: true }
+    let _ = start(mut s, "request")
+    s
+}
+
+test "a confirmed ACP stop keeps the session for one more prompt" {
+    let s = acp_prompting()
+    let stop = interrupt(mut s)
+    assert stop.frames.len() == 1 && stop.frames[0].contains("session/cancel") && !stop.terminate
+    assert s.active && !can_park(s)
+    let done = receive(mut s, r#"{"id":1,"result":{"stopReason":"cancelled"}}"#)
+    assert !done.terminate && !done.close && !s.active
+    assert acp_cancel_confirmed(s) && can_park(s)
+    let idle = interrupt(mut s)
+    assert !idle.accepted && !idle.terminate && idle.frames.is_empty() && can_park(s)
+    // The proof belongs to that turn. It cannot excuse a later silent stop.
+    let _ = start(mut s, "next")
+    assert !s.state.acp_cancelled && !s.interrupted
+    let _ = interrupt(mut s)
+    let _ = tick(mut s, 14999)
+    assert s.active && !can_park(s)
+    let late = tick(mut s, 15000)
+    assert late.terminate && !s.active && !can_park(s)
+}
+
+test "an ACP stop without its own cancelled answer does not keep the session" {
+    for line in [
+        r#"{"id":9,"result":{"stopReason":"cancelled"}}"#,
+        r#"{"id":1,"error":{"code":-32603,"message":"Internal error"}}"#,
+        r#"{"id":1,"result":{}}"#,
+    ] {
+        let s = acp_prompting()
+        let _ = interrupt(mut s)
+        let _ = receive(mut s, line)
+        let _ = tick(mut s, 15000)
+        assert !s.active && !acp_cancel_confirmed(s) && !can_park(s)
+    }
+    // Nobody asked this turn to stop.
+    let alone = acp_prompting()
+    let _ = receive(mut alone, r#"{"id":1,"result":{"stopReason":"cancelled"}}"#)
+    assert !alone.active && !acp_cancel_confirmed(alone)
+    // The answer to one prompt says nothing about a steer that is still open.
+    let steered = acp_prompting()
+    let _ = steer(mut steered, "more")
+    let _ = interrupt(mut steered)
+    let _ = receive(mut steered, r#"{"id":1,"result":{"stopReason":"cancelled"}}"#)
+    assert !steered.active && !can_park(steered)
+}
+
+test "an ACP stop that leaves a command unfinished does not keep the session" {
+    let s = acp_prompting()
+    let _ = receive(mut s, r#"{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","kind":"execute","title":"run","toolCallId":"first","status":"in_progress"}}}"#)
+    let finished = s.clone()
+    let _ = interrupt(mut s)
+    let _ = receive(mut s, r#"{"id":1,"result":{"stopReason":"cancelled"}}"#)
+    assert !s.active && !can_park(s)
+    let _ = interrupt(mut finished)
+    let _ = receive(mut finished, r#"{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"first","status":"cancelled"}}}"#)
+    let _ = receive(mut finished, r#"{"id":1,"result":{"stopReason":"cancelled"}}"#)
+    assert !finished.active && can_park(finished)
+}

@@ -1,0 +1,160 @@
+#!/usr/bin/python3
+"""Guarded synthetic peers for provider settings, skill selection and archived threads."""
+import json
+import os
+import sys
+
+
+assert os.environ["TICO_SYNTHETIC"] == "1"
+host = sys.argv[1]
+lease = int(os.environ["HUB_TOKEN"].rsplit("/", 1)[1])
+flags = sys.argv[2:]
+thread = "th-7"
+original = None
+restored = False
+
+
+def send(**fields):
+    print(json.dumps(fields), flush=True)
+
+
+def observe(method):
+    with open("synthetic-selection", "a") as fp:
+        print(aid, os.getpid(), method, file=fp)
+
+
+def codex_items(turn):
+    route = dict(threadId=thread, turnId=turn)
+    path = "private-root/.claude/skills/brief/SKILL.md"
+    selected = dict(id="u1", type="userMessage", content=[
+        dict(type="text", text="Use $notes"), dict(type="skill", name="brief", path=path),
+        dict(type="skill", name="../invalid"), dict(type="mention", name="other"),
+    ])
+    for method in ("item/started", "item/completed"):
+        send(method=method, params=dict(route, item=selected))
+    send(method="item/completed", params=dict(route, item=dict(
+        id="u2", type="userMessage", content=[dict(type="text", text="$brief")])))
+    for method in ("item/started", "item/completed"):
+        send(method=method, params=dict(route, item=dict(
+            id="c1", type="commandExecution", command="cat " + path, status="completed", exitCode=0)))
+    send(method="thread/started", params=dict(thread=dict(id="child", parentThreadId=thread)))
+    send(method="item/completed", params=dict(route, threadId="child", item=dict(selected, id="u3")))
+
+
+def codex(frame):
+    global original, restored
+    method, params = frame["method"], frame["params"]
+    if method == "initialized":
+        return
+    observe(method)
+    result = {}
+    if method == "initialize":
+        assert flags == ["app-server", "-c", "thread_unload_delay_secs=0"]
+        assert params["capabilities"]["optOutNotificationMethods"] == ["turn/diff/updated"]
+    elif method in ("thread/start", "thread/resume"):
+        config = params["config"]
+        assert config["features.memories"] is False and "Concise" not in json.dumps(params)
+        if aid in ("a1", "a5"):
+            assert "model_verbosity" not in config
+        else:
+            assert config["model_verbosity"] == ("high" if aid == "a4" else "low")
+        if method == "thread/resume":
+            assert params["threadId"] == thread
+            if aid in ("a2", "a4") and not restored:
+                assert original is None
+                original = params
+                error = "Session th-7 IS ARCHIVED" if aid == "a2" else "Try codex unarchive another-id"
+                send(id=frame["id"], error=dict(code=-32600, message=error))
+                return
+            if restored:
+                assert params == original
+        result = dict(thread=dict(id=thread))
+    elif method == "thread/unarchive":
+        assert params == {"threadId": thread} and original and not restored
+        restored = True
+        result = dict(thread=dict(id="another-id" if aid == "a4" else thread))
+    elif method == "turn/start":
+        assert aid != "a4"
+        model = "gpt-5.5"
+        policy = dict(mcp_elicitations=True, request_permissions=False, rules=False,
+                      sandbox_approval=False, skill_approval=False)
+        assert params == dict(threadId=thread, input=[dict(type="text", text="hi")], cwd=".",
+                              model=model, effort="high", summary="auto", approvalsReviewer="user",
+                              approvalPolicy=dict(granular=policy), sandboxPolicy={"type": "dangerFullAccess"},
+                              collaborationMode=dict(mode="default", settings=dict(model=model, reasoning_effort="high")))
+        turn = "turn-" + aid
+        send(id=frame["id"], result=dict(turn=dict(id=turn)))
+        send(method="turn/started", params=dict(threadId=thread, turn=dict(id=turn)))
+        if aid == "a1":
+            codex_items(turn)
+        send(method="item/completed", params=dict(threadId=thread, turnId=turn,
+             item=dict(type="agentMessage", id="done", phase="final_answer", text="answer")))
+        send(method="turn/completed", params=dict(threadId=thread, turn=dict(id=turn, status="completed")))
+        return
+    else:
+        raise AssertionError(method)
+    send(id=frame["id"], result=result)
+
+
+def progress():
+    message = dict(id="m", model="claude-opus-5-5")
+
+    def block(piece, parent=None):
+        send(type="assistant", message=dict(message, content=[piece]), parent_tool_use_id=parent)
+
+    def call(key, name, args):
+        tool = dict(type="tool_use", id=key, name=name)
+        send(type="stream_event", event=dict(type="content_block_start", content_block=tool))
+        block(dict(tool, input=args))
+        block(dict(tool, input=args))
+        send(type="user", message=dict(content=[dict(type="tool_result", tool_use_id=key, content="done")]))
+
+    send(type="stream_event", event=dict(type="message_start", message=message))
+    send(type="stream_event", event=dict(type="content_block_start", content_block=dict(type="thinking")))
+    send(type="stream_event", event=dict(type="content_block_delta",
+                                        delta=dict(type="thinking_delta", thinking="private-delta")))
+    for _ in range(2):
+        block(dict(type="thinking", thinking="private-child"), parent="child")
+    block(dict(type="thinking", thinking="private-first", signature="private-signature"))
+    block(dict(type="thinking", thinking="Saving notes.", signature="private-signature"))
+    call("w", "Write", dict(file_path="notes.md", content="private-text"))
+    call("mcp", "mcp__tico__task_list", dict(q="private-query"))
+    # Protocol input only. The synthetic provider has no shell or tool dispatcher.
+    call("shell", "Bash", dict(command="gh pr merge 4"))
+
+
+def claude(frame):
+    assert flags.count("--settings") == 1
+    settings = json.loads(flags[flags.index("--settings") + 1])
+    expected = {"showThinkingSummaries": True}
+    if aid in ("a2", "a3", "a5"):
+        expected["outputStyle"] = "Concise"
+    assert settings == expected
+    observe("prompt")
+    session = "local-a1"
+    if aid in ("a2", "a3", "a4", "a5"):
+        assert flags[flags.index("--resume") + 1] == session
+    send(type="system", subtype="init", session_id=session)
+    send(type="user", uuid=frame["uuid"], isReplay=True, message=frame["message"], session_id=session)
+    if aid == "a1":
+        both = dict(command="echo private-arguments", path="note.txt")
+        items = [
+            ("s1", "Skill", dict(skill="brief", args="private-arguments")),
+            ("s2", "Skill", dict(skill="plugin:Other Name")),
+            ("s3", "Read", dict(skill="brief", file_path="note.md")),
+            ("s4", "mcp__repo__run", both), ("s5", "Bash", both),
+        ]
+        for key, tool, args in items:
+            send(type="assistant", message=dict(id=key, content=[dict(type="tool_use", id=key, name=tool, input=args)]))
+            send(type="user", message=dict(content=[dict(type="tool_result", tool_use_id=key, content="done")]))
+    if aid == "a5":
+        progress()
+        send(type="result", subtype="success", result="")
+    else:
+        send(type="result", subtype="success", result="answer")
+
+
+for raw in sys.stdin:
+    aid = os.pread(lease, 160, 0).decode("ascii")
+    assert aid.startswith("a") and aid[1:].isdigit()
+    {"codex": codex, "claude-code": claude}[host](json.loads(raw))

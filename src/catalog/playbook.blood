@@ -1,0 +1,135 @@
+namespace runner
+
+priv struct ComparisonRange {
+    left: u64
+    end_left: u64
+    right: u64
+    end_right: u64
+}
+
+priv fn first_characters(s: str) -> Vec<u64> {
+    let pieces: Vec<u64> = []
+    for c in s.chars() {
+        if pieces.len() == 4000 { break }
+        pieces.push(c.to_u64())
+    }
+    pieces
+}
+
+// Ordered longest common blocks. Popular characters may extend a block but
+// cannot start one on a long reference page. Visit columns in reverse so
+// the preceding column still describes the previous row.
+priv fn playbook_ratio(left: str, right: str) -> f64 {
+    let a = first_characters(left)
+    let b = first_characters(right)
+    if a.is_empty() && b.is_empty() { return 1.0 }
+    let cutoff = if b.len() < 200 { b.len() } else { 1 + b.len() / 100 }
+    let index: Map<u64,Vec<u64>> = Map.new()
+    for offset in 0..b.len() {
+        let j = b.len()-1-offset
+        let hits: Vec<u64> = index.get(b[j]) ?? []
+        if hits.len() <= cutoff {
+            hits.push(j)
+            index.insert(b[j], move hits)
+        }
+    }
+    let regions: Vec<ComparisonRange> = [ComparisonRange { left: 0, end_left: a.len(), right: 0, end_right: b.len() }]
+    let matches: u64 = 0
+    while !regions.is_empty() {
+        let span = regions.pop() catch { std.NotFound {} => break }
+        let best: u64 = 0
+        let x = span.left
+        let y = span.right
+        let lengths: Vec<u64> = Vec.filled(b.len()+1, 0)
+        let rows_seen: Vec<u64> = Vec.filled(b.len()+1, 0)
+        for i in span.left..span.end_left {
+            let hits: Vec<u64> = index.get(a[i]) ?? []
+            if hits.len() > cutoff { continue }
+            for j in hits {
+                if j < span.right || j >= span.end_right { continue }
+                let size = if rows_seen[j] == i { lengths[j]+1 } else { 1 }
+                lengths[j+1] = size
+                rows_seen[j+1] = i+1
+                if size > best || (size == best && i+1-size == x && j+1-size < y) {
+                    x = i+1-size
+                    y = j+1-size
+                    best = size
+                }
+            }
+        }
+        while x > span.left && y > span.right && a[x-1] == b[y-1] {
+            x -= 1
+            y -= 1
+            best += 1
+        }
+        while x+best < span.end_left && y+best < span.end_right && a[x+best] == b[y+best] { best += 1 }
+        if best == 0 { continue }
+        matches += best
+        if x > span.left && y > span.right {
+            regions.push(ComparisonRange { left: span.left, end_left: x, right: span.right, end_right: y })
+        }
+        if x+best < span.end_left && y+best < span.end_right {
+            regions.push(ComparisonRange { left: x+best, end_left: span.end_left, right: y+best, end_right: span.end_right })
+        }
+    }
+    (matches*2).to_f64() / (a.len()+b.len()).to_f64()
+}
+
+priv fn flat_words(raw: str) -> str {
+    let words: Vec<str> = []
+    for word in raw.replace("\n", " ").replace("\r", " ").replace("\t", " ").split(" ") {
+        if !word.is_empty() { words.push(word.clone()) }
+    }
+    std.text.join(words, " ")
+}
+
+priv fn wake_text(a: std.json.Value) -> str {
+    let task = field(a, "task")
+    let saved = string(task, "instructions")
+    if !saved.is_empty() { return saved }
+    let marker = "Your instructions for this task (from its routine or setup, not from a person):"
+    let body = string(field(a, "message"), "body")
+    let start = body.find(marker) ?? body.len()
+    if start < body.len() { return body[start+marker.len()..].trim() }
+    string(task, "body")
+}
+
+priv fn playbook_note(bot: str, a: std.json.Value) -> str needs { std.sys.Fs } {
+    let routine = field(a, "routine")
+    if !routine.is_object() { return "" }
+    let raw = wake_text(a).trim()
+    if raw.is_empty() || (raw.contains("playbooks/") && raw.contains(".md") && count_chars(raw) < 600) { return "" }
+    let flat = flat_words(raw)
+    let first = raw.split("\n")
+    let heading = first[0].trim()
+    let best = ""
+    let score = -1.0
+    let folder = bot_path(bot, "playbooks", false)
+    if folder.is_empty() { return "" }
+    let meta = std.sys.Fs.lstat(folder) catch { std.sys.IoError { .. } => return "" }
+    if !(meta.kind is .Dir) { return "" }
+    let paths: Vec<str> = []
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return "" }
+    for item in entries {
+        if item.kind is .File && item.name.ends_with(".md") && identifier(item.name) {
+            paths.push("playbooks/${item.name}")
+        }
+    }
+    paths.sort()
+    for path in paths {
+        let book = bot_read(bot, path) ?? ""
+        let current = flat_words(book)
+        if current.is_empty() { continue }
+        if flat.contains(current) { return "" }
+        let title = book.trim().split("\n")
+        let ratio = playbook_ratio(flat, current)
+        if ((heading.starts_with("#") && title[0].trim() == heading) || ratio >= 0.6) && ratio > score {
+            score = ratio
+            best = path.clone()
+        }
+    }
+    if best.is_empty() { return "" }
+    let flow = empty_or(string(routine, "automation"), string(routine, "id"))
+    if !identifier(flow) { flow = "<id>" }
+    "The saved routine has an older copy. Follow the current $best. Use tico automation show $flow, set the bot_turn prompt to Run $best, then save with tico automation update $flow --file <flow.json>."
+}

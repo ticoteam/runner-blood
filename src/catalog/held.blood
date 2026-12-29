@@ -1,0 +1,110 @@
+namespace runner
+
+priv fn held_primary(a: std.json.Value) -> bool {
+    let cfg = field(a, "config")
+    !string(cfg, "primary_held").is_empty() && !flag(a, "attempt_credential_required") &&
+        field(a, "paid_by").is_null() && !routed_account(a) &&
+        !field(a, "source_continuation").is_object()
+}
+
+priv fn held_description(cfg: std.json.Value) -> str {
+    let name = empty_or(string(cfg, "runtime"), runner.catalog.resolve(cfg))
+    let runtime = if name == "claude-code" { "claude" } else { name.clone() }
+    "$runtime login held (usage limit)"
+}
+
+// Decide before reserving a start. A held login may not be tried locally and
+// a missing fallback never acknowledges the job as started.
+priv fn choose_held(db: runner.storage.Db, mut t: Turn)
+    needs { runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    if !held_primary(t.attempt) { return }
+    let cfg = field(t.attempt, "config")
+    let primary = held_description(cfg)
+    let summary = primary.clone()
+    let until = string(cfg, "primary_held")
+    if (try std.time.parse_rfc3339(until)) is .Ok(ts) {
+        let stamp = std.time.format_rfc3339(ts)
+        if stamp.len() >= 16 { summary.push(" until ${stamp[11..16]} UTC") }
+    }
+    let named = field(cfg, "fallback")
+    let requested = string(named, "harness")
+    let eligible = string(t.attempt, "continue_thread").is_empty() && string(t.attempt, "fork_thread").is_empty() &&
+        string(meeting(t.attempt), "voice_call").is_empty() && !flag(t.attempt, "native_control")
+    let used = runner.catalog.slot(t.provider.harness, t.provider.model)
+    let next: std.json.Value = if eligible { runner.catalog.fallback(command_row(cfg, "bot", .Str(t.bot.clone())), [used.clone()]) } else { .Null }
+    let host = runner.catalog.resolve(next)
+    let model = string(next, "model")
+    let unknown = eligible && !flag(named, "off") && identifier(requested) &&
+        !string(named, "model").is_empty() && runner.catalog.resolve(named).is_empty()
+    let events: Vec<str> = []
+    if unknown || !host.is_empty() {
+        let title = if unknown { requested.clone() } else { string(next, "harness") }
+        let note = std.json.encode("$summary; running this turn on $title")
+        events.push("{\"kind\":\"diagnostic\",\"text\":$note,\"fallback\":${std.json.encode(title)}}")
+    }
+    if host.is_empty() || model.is_empty() || model.contains("\n") || model.contains("\0") {
+        let why = "$summary, and no fallback is ready on this computer"
+        if unknown {
+            events.push(r#"{"kind":"diagnostic","text":"RuntimeError: fallback harness interrupted; inspect local runner"}"#)
+            why = "$primary; its fallback $requested did not start on this computer"
+        }
+        events.push("{\"kind\":\"error\",\"error\":${std.json.encode(why)},\"limit\":true}")
+        t.outcome = "failed"
+        record_events(db, mut t, events, now_us())?
+        return
+    }
+    let side = side_key(t.attempt, t.conversation, model, host)
+    let previous = if ephemeral(t.attempt) || flag(cfg, "compact_first") { "" } else { db.session(t.bot, side, host)? ?? "" }
+    let effort = string(next, "reasoning_effort")
+    let thread = empty_or(previous, fresh_thread(t.real, host, "side-${t.id}-1"))
+    t.tried.push(used)
+    t.provider = runner.providers.Session {
+        harness: host, model, effort, now_ms: t.claimed_ms, turn_id: t.id.clone(),
+        thread_id: thread, session_id: previous,
+    }
+    t.conversation = side
+    record_events(db, mut t, events, now_us())?
+}
+
+// The original turn's cursor belongs to a different provider. Only the
+// fallback's own durable cursor can suppress rows on a resumed side thread.
+priv fn fallback_context(db: runner.storage.Db, a: std.json.Value, cfg: std.json.Value, reason: str, saved: str) -> str
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    let after = if saved.is_empty() { "" } else { db.cursor(saved, .None)? ?? "" }
+    let enriched = command_row(a, "_side_after", .Str(after))
+    runner.catalog.fallback_prompt(enriched, cfg, reason, !saved.is_empty())
+}
+
+priv fn provider_prompt(db: runner.storage.Db, enriched: std.json.Value, mut t: Turn, thread: str) -> str
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    t.notes_held = []
+    t.provider.prompt_restore = ""
+    t.provider.instructions = ""
+    let resumed = !t.provider.session_id.is_empty()
+    if task_side(t.attempt) && t.conversation.contains("#side:") {
+        return runner.catalog.prepare_side(db, enriched, field(enriched, "config"), "task", thread, resumed,
+            t.provider.harness, mut t.notes_held, mut t.provider.prompt_restore, mut t.provider.instructions)?
+    }
+    if held_primary(t.attempt) && t.conversation.contains("#side:") {
+        let config = runner.catalog.fallback(command_row(field(t.attempt, "config"), "bot", .Str(t.bot.clone())), t.tried)
+        if runner.catalog.task_session_key(t.attempt).starts_with("task:") {
+            return runner.catalog.prepare_side(db, enriched, config, "limit", thread, resumed,
+                t.provider.harness, mut t.notes_held, mut t.provider.prompt_restore, mut t.provider.instructions)?
+        }
+        return fallback_context(db, enriched, config, "limit", t.provider.session_id)?
+    }
+    runner.catalog.prepare(db, enriched, thread, resumed, t.provider.harness, mut t.notes_held, mut t.provider.prompt_restore, mut t.provider.instructions)?
+}
+
+priv fn held_result(t: Turn) -> str {
+    let held = held_primary(t.attempt)
+    let fragment = if held { ",\"primary_held\":true" } else { "" }
+    if (!held || t.admitted) && t.fallback_reason == "limit" && t.outcome == "failed" { fragment.push(",\"limited\":true") }
+    if held && !t.admitted && t.outcome == "failed" && t.text.contains("login held") { fragment.push(",\"limited\":true") }
+    if t.admitted && !t.tried.is_empty() && t.conversation.contains("#side:") {
+        let host = if t.provider.harness == "claude-code" { "claude" } else { t.provider.harness.clone() }
+        if t.primary_limited { fragment.push(",\"primary_limited\":true") }
+        fragment.push(",\"fallback\":${std.json.encode(host)}")
+    }
+    fragment
+}

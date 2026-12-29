@@ -1,0 +1,271 @@
+namespace runner
+
+priv fn digest_bytes(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+priv fn valid_commit(sha: str) -> bool {
+    if sha.len() != 40 && sha.len() != 64 { return false }
+    let bytes: [u8] = sha
+    for b in bytes {
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+priv fn document_name(name: str) -> str {
+    if !identifier(name) || name.len() > 100 { return "invalid name" }
+    let bytes: [u8] = name
+    let buf = std.bytes.Bytes.new()
+    for c in bytes {
+        buf.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    let lower = buf.to_str() ?? ""
+    if lower.starts_with(".env") { return "sensitive name" }
+    for word in ["credential", "secret", "passwd", "password", "api-key", "api_key", "apikey", "private_key", "private-key",
+                 "netrc", "id_rsa", "id_ed25519", "kubeconfig", "npmrc", "pypirc"] {
+        if lower.contains(word) { return "sensitive name" }
+    }
+    for suffix in [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"] {
+        if lower.ends_with(suffix) { return "sensitive name" }
+    }
+    if lower == "makefile" || lower == ".gitignore" || lower == ".editorconfig" { return "" }
+    for suffix in [".md", ".txt", ".pdf", ".html", ".svg", ".png", ".jpg", ".jpeg", ".webp",
+                   ".docx", ".pptx", ".mp4", ".csv", ".srt", ".py", ".bin"] {
+        if lower.ends_with(suffix) { return "" }
+    }
+    "unsupported type"
+}
+
+priv fn refused_reason(root: str, rel: str) -> str needs { std.sys.Fs } {
+    let name = std.path.file_name(rel) ?? ""
+    let reason = document_name(name)
+    if !reason.is_empty() { return reason }
+    let meta = std.sys.Fs.lstat("$root/$rel") catch { std.sys.IoError { .. } => return "unavailable" }
+    if meta.kind is .Symlink { return "symbolic link" }
+    if meta.nlink != 1 { return "hard link" }
+    if meta.len == 0 { return "empty" }
+    if meta.len > 26214400 { return "over 25 MiB" }
+    "program or unsafe content"
+}
+
+priv fn document_bytes(root: str, rel: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let parent = std.sys.Fs.lstat("publish") catch { std.sys.IoError { .. } => return .None }
+    if !(parent.kind is .Dir) { return .None }
+    let folder = std.sys.Fs.lstat(root) catch { std.sys.IoError { .. } => return .None }
+    if !(folder.kind is .Dir) || folder.dev != parent.dev { return .None }
+    if (try std.sys.Fs.lstat("$root/.tico-make-page-attempt")) is .Ok(_) { return .None }
+    let parts = rel.split("/")
+    if parts.len() < 2 || parts.len() > 7 || rel.len() > 320 { return .None }
+    let path = root.clone()
+    for i in 0..parts.len() {
+        if i + 1 < parts.len() && !session_slug(parts[i]) { return .None }
+        if i + 1 == parts.len() && !document_name(parts[i]).is_empty() { return .None }
+        path = std.path.join(path, parts[i])
+        let meta = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+        if meta.dev != parent.dev { return .None }
+        if i + 1 < parts.len() {
+            if !(meta.kind is .Dir) { return .None }
+        } else {
+            if !(meta.kind is .File) || meta.nlink != 1 || (meta.mode & 73u16) != 0 ||
+                meta.len == 0 || meta.len > 26214400 { return .None }
+        }
+    }
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    if data.is_empty() || data.len() > 26214400 { return .None }
+    if data.len() >= 2 && data[0] == '#' && data[1] == '!' && !rel.ends_with(".py") { return .None }
+    if data.len() >= 4 {
+        let head = std.enc.hex_str(data.view_of()[0..4])
+        for signature in ["7f454c46", "feedface", "feedfacf", "cefaedfe", "cffaedfe", "cafebabe", "cafebabf", "bfbafeca"] {
+            if head == signature { return .None }
+        }
+    }
+    .Some(data)
+}
+
+priv fn publish_paths(root: str, fixture: std.json.Value) -> Vec<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    let parent = std.sys.Fs.lstat("publish") catch { std.sys.IoError { .. } => return paths }
+    if !(parent.kind is .Dir) { return paths }
+    let folder = std.sys.Fs.lstat(root) catch { std.sys.IoError { .. } => return paths }
+    if !(folder.kind is .Dir) || folder.dev != parent.dev { return paths }
+    if (try std.sys.Fs.lstat("$root/.tico-make-page-attempt")) is .Ok(_) { return paths }
+    let stack: Vec<str> = []
+    let selected = field(field(fixture, "files"), "publish")
+    if !selected.is_array() { selected = field(fixture, "publish") }
+    if !selected.is_array() { selected = field(field(field(fixture, "manifest"), "files"), "publish") }
+    if selected.is_array() {
+        for entry in rows(selected) {
+            let name = entry.as_str() ?? ""
+            if session_slug(name) && !stack.contains(name) { stack.push(move name) }
+        }
+    } else {
+        stack.push("artifacts")
+        stack.push("reports")
+    }
+    let budget: u64 = 2000
+    while !stack.is_empty() && budget > 0 {
+        let rel = stack.pop() catch { std.NotFound {} => break }
+        let path = "$root/$rel"
+        let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
+        if !(info.kind is .Dir) || info.dev != parent.dev { continue }
+        let children = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => continue }
+        for child in children {
+            if budget == 0 { break }
+            budget -= 1
+            let name = std.path.join(rel, child.name)
+            if child.kind is .Dir {
+                if session_slug(child.name) && name.split("/").len() <= 6 { stack.push(move name) }
+            } else {
+                paths.push(move name)
+            }
+        }
+    }
+    paths.sort()
+    paths
+}
+
+// The saved path is only a sort key. Always open a freshly enumerated path,
+// even if the previous directory disappeared or the cursor is malformed.
+priv fn publication_offset(paths: Vec<str>, after: str) -> u64 {
+    if after.is_empty() { return 0 }
+    for i in 0..paths.len() {
+        if paths[i] > after { return i }
+    }
+    0
+}
+
+priv fn scan_publications(db: runner.storage.Db, port: u64, bot: str, aid: str, fixture: std.json.Value, periodic: bool) -> std.json.Value
+    needs { Local, runner.storage.SQLite, std.sys.Fs, std.sys.Process } fails { runner.storage.Error } {
+    let root = "publish/$bot"
+    let files: Vec<runner.storage.Publication> = []
+    let refused: u64 = 0
+    let queued: u64 = 0
+    let dated: u64 = 0
+    let skip: Set<str> = Set.new()
+    for item in rows(field(fixture, "skip")) { let _ = skip.insert(item.as_str() ?? "") }
+    let paths = publish_paths(root, fixture)
+    if paths.is_empty() { return json(r#"{"queued":0,"dated":0,"refused":0}"#) }
+    let history = (try std.sys.Fs.lstat("$root/.git")) is .Ok(_)
+    let source = "publish-files:$bot"
+    let after = if periodic { db.import_cursor(source, .None)? ?? "" } else { "" }
+    let offset = publication_offset(paths, after)
+    let last = ""
+    let until = Local.elapsed_us() + 250000
+    for step in 0..paths.len() {
+        if periodic && step > 0 && (files.len() >= 40 || Local.elapsed_us() >= until) { break }
+        let rel = paths[(offset + step) % paths.len()]
+        last = rel.clone()
+        let content: Option<Vec<u8>> = if skip.contains(rel) { .None } else { document_bytes(root, rel) }
+        let .Some(data) = content else {
+            let reason = if skip.contains(rel) { "excluded" } else { refused_reason(root, rel) }
+            db.refuse_file(bot, rel, reason)?
+            refused += 1
+            continue
+        }
+        let hash = digest_bytes(data.view_of())
+        let path_hash = digest_bytes(rel)
+        let key = "file:$bot:${path_hash[0..16]}:${hash[0..32]}:t"
+        let stat = std.sys.Fs.lstat("$root/$rel") catch { std.sys.IoError { .. } => continue }
+        let modified = std.json.encode(stat.modified.ns.to_f64() / 1_000_000_000.0)
+        let file = runner.storage.Publication {
+            key, bot: bot.clone(), attempt: aid.clone(), root: root.clone(), rel: rel.clone(), digest: hash, modified,
+        }
+        if db.file_known(file)? { continue }
+        if history {
+            let date = runner.worktrees.publication_time(bot, rel)
+            if date > 0 { file.modified = "$date" }
+        } else {
+            let tracked = field(field(fixture, "file_commits"), rel)
+            let sha = string(tracked, "sha")
+            let date = number(tracked, "timestamp", 0)
+            if valid_commit(sha) && date > 0 && date <= 9_000_000_000 && string(tracked, "digest") == file.digest {
+                file.modified = "$date"
+                file.commit = sha.clone()
+            }
+        }
+        files.push(move file)
+    }
+    let start: u64 = 0
+    let dating = true
+    while start < files.len() {
+        let end = std.num.min<u64>(start + 500, files.len())
+        let known: Set<str> = Set.new()
+        if dating {
+            let metadata: Vec<str> = []
+            for i in start..end {
+                let f = files[i]
+                metadata.push("{\"digest\":\"${f.digest}\",\"modified\":${f.modified},\"path\":\"${f.rel}\"}")
+            }
+            let joined = std.text.join(metadata, ",")
+            let body = "{\"attempt\":\"$aid\",\"bot\":\"$bot\",\"files\":[$joined]}"
+            let digest = digest_bytes(body)
+            let reply = request(port, "files/dates", body, "file-dates:$bot:${digest[0..32]}")
+            dating = success(reply)
+            for entry in rows(field(reply.body, "known")) {
+                if dating { let _ = known.insert(entry.as_str() ?? "") }
+            }
+        }
+        for i in start..end {
+            let held = known.contains(files[i].rel)
+            if !held && queued >= 40 { continue }
+            db.enqueue_file(files[i], held)?
+            if held { dated += 1 } else { queued += 1 }
+        }
+        start = end
+    }
+    // An interrupted pass can revisit work. Never move beyond a file before
+    // its outbox entry, refusal or accepted date is durable.
+    if periodic && last != after { let _ = db.import_cursor(source, .Some(last))? }
+    json("{\"queued\":$queued,\"dated\":$dated,\"refused\":$refused}")
+}
+
+test "publication scan resumes at the next surviving path and wraps" {
+    let paths: Vec<str> = ["reports/a", "reports/c", "reports/d"]
+    assert publication_offset(paths, "") == 0
+    assert publication_offset(paths, "reports/a") == 1
+    assert publication_offset(paths, "reports/b") == 1
+    assert publication_offset(paths, "reports/d") == 0
+    assert publication_offset(paths, "reports/z") == 0
+}
+
+priv fn binary_post(port: u64, path: str, bytes: [u8], key: str) -> Reply needs { Local } {
+    exchange(port, "", path, bytes, key, 65536)
+}
+
+priv fn upload_files(db: runner.storage.Db, port: u64) -> u64 needs { Local, runner.storage.SQLite, std.sys.Fs } fails { runner.storage.Error } {
+    let count: u64 = 0
+    for file in db.pending_files()? {
+        if !session_slug(file.bot) || !session_slug(file.attempt) || file.root != "publish/${file.bot}" {
+            db.mark_file(file, "failed", "invalid root", false)?
+            continue
+        }
+        let .Some(data) = document_bytes(file.root, file.rel) else {
+            db.mark_file(file, "failed", "unsafe or missing", false)?
+            continue
+        }
+        let digest = digest_bytes(data.view_of())
+        let name_hash = digest_bytes(file.rel)
+        let key = "file:${file.bot}:${name_hash[0..16]}:${digest[0..32]}:t"
+        if digest != file.digest || key != file.key {
+            db.mark_file(file, "stale", "changed after queue", false)?
+            continue
+        }
+        let parts = file.rel.split("/")
+        let name = parts[parts.len()-1]
+        let rel = file.rel.replace("/", "%2F")
+        let path = "files/uploads?bot=${file.bot}&attempt=${file.attempt}&path=$rel&name=$name&modified=${file.modified}"
+        if valid_commit(file.commit) { path.push("&commit=${file.commit}") }
+        let reply = binary_post(port, path, data.view_of(), file.key)
+        if reply.status >= 200 && reply.status < 300 {
+            db.mark_file(file, "done", "", false)?
+            count += 1
+        } else if retryable(reply) && file.tries < 19 {
+            db.mark_file(file, "pending", "retry", true)?
+        } else {
+            db.mark_file(file, "failed", "not synced", true)?
+            let _ = binary_post(port, "$path&sync=failed", "", "${file.key}:not-synced")
+        }
+    }
+    count
+}

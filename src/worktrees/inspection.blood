@@ -1,0 +1,160 @@
+namespace runner.worktrees
+
+priv struct Measurement {
+    bytes: u64 = 0
+    newest: f64 = 0.0
+    entries: u64 = 0
+}
+
+// No content, file names or symlink targets leave the checkout.
+priv fn measure_tree(root: str, depth: u64, mut size: Measurement)
+    needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
+    if depth > 64 { fail Refusal { detail: "checkout nesting limit" } }
+    for child in std.sys.Fs.list(root)? {
+        if size.entries >= 100000 { fail Refusal { detail: "checkout entry limit" } }
+        size.entries += 1
+        let path = std.path.join(root, child.name)
+        let info = std.sys.Fs.lstat(path)?
+        if info.kind == .Dir {
+            measure_tree(path, depth + 1, mut size)?
+        } else if info.kind == .File {
+            if info.len > std.u64.MAX - size.bytes { fail Refusal { detail: "checkout size limit" } }
+            size.bytes += info.len
+            let changed = info.modified.ns.to_f64() / 1000000000.0
+            if changed > size.newest { size.newest = changed }
+        }
+    }
+}
+
+priv fn distance(path: str, branch: str) -> (u64, u64)
+    needs { std.sys.Process } fails { Refusal } {
+    let remote = "refs/remotes/origin/$branch"
+    let found = tracked_ref(path, remote)?
+    if !found.is_empty() {
+        let left = git(path, ["rev-list", "--count", "$remote..HEAD"])?
+        let right = git(path, ["rev-list", "--count", "HEAD..$remote"])?
+        return (std.num.parse_u64(left) ?? 0, std.num.parse_u64(right) ?? 0)
+    }
+    // The managed base's main branch is the source for a newly created
+    // task branch. Exclude recovery and WIP refs when counting new commits.
+    let commits = git(path, ["rev-list", "--count", "HEAD", "--not", "refs/heads/main", "--remotes=origin"])?
+    (std.num.parse_u64(commits) ?? 0, 0)
+}
+
+priv fn read_checkout(name: str, task: str, legacy_branch: str, recorded: bool, expected_base: str) -> str
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    let path = turn_path(name, task)
+    if path.is_empty() { fail Refusal { detail: "invalid task" } }
+    check_location(path)?
+    let key = name.replace("/", "__")
+    let base = "repos/$key"
+    if std.sys.Fs.lstat("repos")?.kind != .Dir { fail Refusal { detail: "invalid base" } }
+    managed(base, name)?
+    let unverified = "{\"state\":\"pending\",\"checkout_state\":\"unverified\",\"branch\":null}"
+    let parents: Vec<str> = ["tasks", "tasks/.checkout-state", "tasks/.checkout-state/$task"]
+    let exists = true
+    for parent in parents {
+        if !entry_exists(parent)? { exists = false; break }
+        if std.sys.Fs.lstat(parent)?.kind != .Dir { fail Refusal { detail: "invalid marker folder" } }
+    }
+    let proof = "tasks/.checkout-state/$task/$key.json"
+    let legacy = !exists || !entry_exists(proof)?
+    let link = Link { repo: name.clone(), task_id: task.clone(), path: path.clone(), link_id: "$task/$key",
+        branch: legacy_branch.clone(), expected_base: base.clone() }
+    if legacy {
+        if legacy_branch.is_empty() { return unverified }
+        if !expected_base.is_empty() && expected_base != base { fail Refusal { detail: "worktree base mismatch" } }
+        // Temporary inspection identity only. Never create a marker, grant
+        // a checkout or execute setup on the strength of historical fields.
+        link.checkout_state = if recorded { "legacy_present" } else { "unverified" }
+    } else {
+        link = std.json.decode<Link>(read(proof)?) catch { _ => fail Refusal { detail: "invalid checkout proof" } }
+        if link.repo != name || link.task_id != task || link.path != path || link.expected_base != base ||
+            link.link_id != "$task/$key" { fail Refusal { detail: "checkout proof mismatch" } }
+        let states: Vec<str> = ["initializing", "checkout_ready", "setup_running", "setup_failed", "ready"]
+        if !states.contains(link.checkout_state) { fail Refusal { detail: "invalid checkout state" } }
+    }
+    let status = std.json.encode(link.checkout_state)
+    let absent = if link.state == "retired" { "removed" }
+        else if link.checkout_state == "ready" || link.checkout_state == "legacy_present" { "missing" } else { "pending" }
+    let missing = "{\"state\":\"$absent\",\"checkout_state\":$status,\"branch\":null}"
+    if !entry_exists("tasks/$task")? { return missing }
+    if std.sys.Fs.lstat("tasks/$task")?.kind != .Dir { fail Refusal { detail: "unsafe task parent" } }
+    if !entry_exists(path)? { return missing }
+    if std.sys.Fs.lstat(path)?.kind != .Dir || !entry_exists("$path/.git")? ||
+        std.sys.Fs.lstat("$path/.git")?.kind != .File {
+        fail Refusal { detail: "Could not find it: Tracked path is not a Git worktree; left as it is" }
+    }
+    linked(base, path) catch {
+        _ => fail Refusal { detail: "Could not read its remote: Git config failed for unverified worktree registration" }
+    }
+    let branch = git(path, ["symbolic-ref", "--short", "HEAD"])?
+    if branch != link.branch || branch.len() > 256 { fail Refusal { detail: "checkout branch changed" } }
+    for segment in branch.split("/") {
+        if !valid_part(segment, false) && segment != key { fail Refusal { detail: "unsupported branch" } }
+    }
+    if legacy {
+        if !git(path, ["ls-files", "--deleted", "-z"])?.is_empty() {
+            return "{\"state\":\"pending\",\"checkout_state\":\"unverified\",\"branch\":null,\"error\":\"Legacy worktree has missing tracked files, kept unchanged and unverified\"}"
+        }
+        link.checkout_state = "legacy_present"
+    }
+    let head = git(path, ["rev-parse", "--verify", "HEAD"])?
+    let changes = git(path, ["status", "--porcelain", "--untracked-files=normal"])?
+    let files: u64 = 0
+    for line in changes.lines() { if !line.is_empty() { files += 1 } }
+    let (ahead, behind) = distance(path, branch)?
+    let size = Measurement {}
+    measure_tree(path, 0, mut size)?
+    let mb = (size.bytes.to_f64() * 10.0 / 1048576.0 + 0.5).to_u64().to_f64() / 10.0
+    let ready = legacy || (link.state == "present" && link.checkout_state == "ready" && !link.setup_pending &&
+        object_id(link.checkout_target) && object_id(link.expected_head) && link.pending_for.is_empty())
+    let report = std.json.object()
+    report.push("state", .Str(if ready { "present" } else { "pending" }))
+    report.push("checkout_state", .Str(link.checkout_state.clone()))
+    report.push("repo", .Str(name.clone()))
+    report.push("branch", .Str(branch))
+    report.push("last_commit", .Str(head))
+    if ready && !legacy && !link.kept_owner.is_empty() {
+        // Advertise the kept folder only when its identity was proven.
+        let note = kept_note(link) ?? ""
+        if !note.is_empty() { report.push("restore_source", .Str(note)) }
+    }
+    // A proof file alone cannot establish a copy. Verify the exact local
+    // recovery ref before advertising the previously saved commit.
+    let prefix = "refs/tico/recovery/$task/"
+    if !legacy && link.backup.starts_with(prefix) {
+        let saved = link.backup[prefix.len()..].clone()
+        if object_id(saved) {
+            let copied = tracked_ref(path, link.backup)?
+            if copied == saved { report.push("backed_up", .Str(saved)) }
+            else { report.push("backup_error", .Str("Recovery copy is unavailable")) }
+        }
+    }
+    report.push("dirty", .Bool(files > 0))
+    report.push("dirty_files", std.json.Value.from_u64(files))
+    report.push("ahead", std.json.Value.from_u64(ahead))
+    report.push("behind", std.json.Value.from_u64(behind))
+    report.push("size_mb", std.json.Value.from_f64(mb))
+    report.push("last_activity", std.json.Value.from_f64(size.newest))
+    report.push("expected_base", .Str(base))
+    if object_id(link.expected_head) { report.push("expected_head", .Str(link.expected_head.clone())) }
+    if object_id(link.checkout_target) { report.push("checkout_target", .Str(link.checkout_target.clone())) }
+    if link.checkout_state == "setup_failed" { report.push("error", .Str("setup failed, retry setup explicitly")) }
+    report.finish().encode()
+}
+
+pub fn inspection(name: str, task: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    inspect_record(name, task, "", false, "")
+}
+
+pub fn inspect_record(name: str, task: str, branch: str, recorded: bool, expected_base: str) -> str
+    needs { std.sys.Fs, std.sys.Process } {
+    read_checkout(name, task, branch, recorded, expected_base) catch {
+        Refusal { detail } => {
+            let safe = if detail.starts_with("git lock present") { "git lock present" } else { detail.clone() }
+            "{\"state\":\"unknown\",\"branch\":null,\"error\":\"$safe\"}"
+        },
+        std.sys.IoError { .. } => "{\"state\":\"unknown\",\"branch\":null,\"error\":\"checkout unavailable\"}",
+    }
+}

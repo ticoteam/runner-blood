@@ -1,0 +1,41 @@
+namespace runner.providers
+
+// Keep the bounded display command for a possible failure. A tool's prompt,
+// replacement text and server arguments are never diagnostic commands.
+priv fn claude_command(name: str, input: std.json.Value) -> str {
+    let raw = match name {
+        "Bash" => field(input, "command"),
+        "Read" | "Write" | "Edit" | "MultiEdit" => field(input, "file_path"),
+        "NotebookEdit" => field(input, "notebook_path"),
+        _ => "",
+    }
+    let clean = diagnostic_line(raw.trim(), [])
+    let end = clean.floor_char_boundary(std.num.min<u64>(clean.len(), 1000))
+    clean[..end].clone()
+}
+
+priv fn claude_result_text(block: std.json.Value) -> str {
+    let content = value(block, "content")
+    if content is .Str(text) { return text.clone() }
+    if !content.is_array() { return "" }
+    let parts: Vec<str> = []
+    for i in 0..content.len() {
+        if value(item(content, i), "text") is .Str(text) { parts.push(text.clone()) }
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn claude_diagnostic(mut b: Batch, call: Call, terminal: std.json.Value, notification: bool) {
+    let output = if notification { field(terminal, "summary") } else { claude_result_text(terminal) }
+    let code = "null"
+    let prefix = "Exit code "
+    if !notification && output.starts_with(prefix) {
+        let end = output.find("\n") ?? output.len()
+        let parsed: Option<i64> = try std.num.parse_i64(output[prefix.len()..end].trim())
+        if parsed is .Some(n) { code = "$n" }
+    }
+    let tail = diagnostic_tail(output, [], 40, 4096)
+    let id = diagnostic_line(call.id, [])
+    let name = diagnostic_line(call.name, [])
+    b.events.push("{\"kind\":\"diagnostic\",\"failed_tool\":{\"item_id\":${q(id)},\"tool\":${q(name)},\"command\":${q(call.diagnostic)},\"exit_code\":$code,\"output_tail\":${q(tail)}}}")
+}

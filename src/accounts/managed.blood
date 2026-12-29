@@ -1,0 +1,146 @@
+namespace runner.accounts
+
+// The hub names work. Only the local fixture can supply a CLI verdict. All
+// durable effects here belong to an in-memory ledger for one runner invocation.
+pub struct Managed {
+    priv ledger: Ledger = Ledger {}
+    priv outcomes: std.json.Value = .Null
+    priv default_name: str = ""
+    priv base: u64 = 1800000000
+    priv initial: Vec<std.json.Value> = []
+    priv changes: Map<str,std.json.Value> = []
+}
+
+pub struct Session {
+    id: str
+    runtime: str
+    profile: str
+    action: str
+    generation: u64 = 0
+    state: str = "failed"
+    trace: bool = false
+    save: bool = false
+    checked: bool = false
+    due: u64 = 0
+}
+
+pub fn connect_fixture(host: Managed, id: str) -> std.json.Value {
+    get(host.outcomes, id)
+}
+
+pub fn managed(config: std.json.Value) -> Managed {
+    let fixture = get(config, "synthetic")
+    let opts = get(fixture, "account_offers")
+    let host = Managed { outcomes: get(opts, "logins"), default_name: text(config, "default_profile") }
+    if !opts.is_object() { return host }
+    let source = get(fixture, "accounts")
+    let ignored: Vec<std.json.Value> = []
+    let now = apply(mut host.ledger, source, mut ignored, false)
+    if now > 0 { host.base = now }
+    if get(source, "operations") is .List(ops) {
+        if ops.len() <= 4096 { for i in 0..ops.len() { host.initial.push(ops[i].clone()) } }
+    }
+    host
+}
+
+// Reuse the normal readiness selector. Confirmed changes replace the last
+// projected change for that slot, with no copy of a login reply or identity.
+pub fn projected(host: Managed) -> std.json.Value {
+    let ops = host.initial.clone()
+    for key in host.changes.keys_view() {
+        if host.changes.lookup(key) is .Some(item) { ops.push(item.clone()) }
+    }
+    let out = std.json.object()
+    out.push("operations", decode(std.json.encode(ops)))
+    out.finish()
+}
+
+priv fn action_event(host: Managed, s: Session, op: str, status: u64, answer: str) -> std.json.Value {
+    let fixture = get(host.outcomes, s.id)
+    let out = std.json.object()
+    out.push("op", .Str(op.clone()))
+    out.push("action", .Str(s.action.clone()))
+    out.push("runtime", .Str(s.runtime.clone()))
+    out.push("profile", .Str(s.profile.clone()))
+    out.push("default_profile", .Bool(s.profile == host.default_name))
+    out.push("login_id", std.json.Value.from_u64(s.generation))
+    out.push("status", std.json.Value.from_u64(status))
+    out.push("server_state", .Str(answer.clone()))
+    for flag in ["accepted", "verified", "other_signed_out", "unverified", "share_operator"] {
+        out.push(flag.clone(), .Bool(yes(fixture, flag)))
+    }
+    out.push("platform", .Str(text(fixture, "platform")))
+    out.finish()
+}
+
+priv fn record_phase(mut s: Session, row: std.json.Value) {
+    s.generation = count(row, "login_id")
+    s.state = text(row, "pending_report")
+    s.trace = yes(row, "include_trace")
+    s.save = text(row, "login_state") == "saving"
+}
+
+pub fn offered(mut host: Managed, work: std.json.Value, seconds: u64) -> Session {
+    let action = text(work, "kind")
+    let s = Session { id: text(work, "id"), runtime: text(work, "runtime"),
+                      profile: text(work, "profile"), action: if action.is_empty() { "sign_in" } else { action.clone() } }
+    let fixture = get(host.outcomes, s.id)
+    if !fixture.is_object() || s.runtime.is_empty() { return s }
+    if s.action == "connect" && text(work, "subscription_kind") == "claude_login" &&
+        (s.runtime != "claude" || !yes(fixture, "full")) { return s }
+    let event = action_event(host, s, "begin_login", 0, "")
+    let row = step(mut host.ledger, event, host.base + seconds)
+    let state = text(row, "state")
+    if state == "busy" || state == "missing_profile" || state == "invalid" { return s }
+    record_phase(mut s, row)
+    s
+}
+
+pub fn report_body(s: Session) -> str {
+    let body = std.json.object()
+    body.push("state", .Str(s.state.clone()))
+    for key in ["message", "url", "code"] { body.push(key.clone(), .Str("")) }
+    body.push("lines", decode("[]"))
+    if s.trace { body.push("trace", decode(r#"{"category":"","phases":[],"screen":""}"#)) }
+    body.finish().encode()
+}
+
+pub fn withdraw(mut host: Managed, s: Session, seconds: u64) {
+    if s.generation == 0 { return }
+    let event = action_event(host, s, "cancel", 0, "")
+    let _ = step(mut host.ledger, event, host.base + seconds)
+}
+
+// True requests an immediate heartbeat after the final report is accepted.
+pub fn delivered(mut host: Managed, mut s: Session, status: u64, answer: str, seconds: u64) -> bool {
+    let success = status >= 200 && status < 300
+    if s.generation == 0 {
+        if success { s.state = "" }
+        return success
+    }
+    let final_report = !s.save && s.state != "starting" && s.state != "finishing"
+    let op = if s.save { "save" } else { "ack_login" }
+    let event = action_event(host, s, op, status, answer)
+    let now = host.base + seconds
+    let row = step(mut host.ledger, event, now)
+    if success && s.state == "starting" && text(row, "login_state") == "starting" {
+        let verdict = action_event(host, s, "verdict", 0, "")
+        row = step(mut host.ledger, verdict, now)
+    }
+    if text(row, "login_state") == "finishing" && text(row, "pending_report").is_empty() {
+        // A successful response with no confirmation never authorizes a change.
+        withdraw(mut host, s, seconds)
+        s.state = ""
+        return false
+    }
+    if success && final_report && (s.state == "signed_in" || s.state == "signed_out" ||
+        (s.action == "remove" && s.state == "done")) {
+        let change = std.json.object()
+        change.push("op", .Str(if s.state == "signed_in" { "login" } else { "logout" }))
+        change.push("runtime", .Str(s.runtime.clone()))
+        change.push("profile", .Str(s.profile.clone()))
+        host.changes.insert("${s.runtime}:${s.profile}", change.finish())
+    }
+    record_phase(mut s, row)
+    success && final_report
+}

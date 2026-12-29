@@ -1,0 +1,117 @@
+namespace runner
+
+// Only the managed turn host supplies a directory. A poll can name a plan
+// but never a path. The only file we replace contains one positive integer.
+priv struct ClaudeLive {
+    plan: str
+    path: str
+    owner: str
+    revision: u64
+}
+
+priv fn claude_label(id: str) -> bool {
+    identifier(id) && id.len() <= 80 && !id.contains(".")
+}
+
+priv fn claude_home(path: str) -> str needs { std.sys.Fs } {
+    let prefix = "subscription-fixture/"
+    if !path.starts_with("subscription-fixture/turn-") ||
+        path[prefix.len()..path.len()].contains("/") || page_identity("subscription-fixture").is_empty() { return "" }
+    let owner = page_identity(path)
+    if owner.is_empty() { return "" }
+    let marker = std.sys.Fs.lstat("$path/revision.json") catch { std.sys.IoError { .. } => return "" }
+    if !(marker.kind is .File) || marker.nlink != 1 || marker.len > 20 || (marker.mode & 63u16) != 0 { return "" }
+    owner
+}
+
+priv fn claude_sync(mut host: ClaudeLogins, turns: Vec<Turn>) needs { Local, std.sys.Fs } {
+    renewals_sync(mut host.renewals, turns)
+    if !host.enabled { return }
+    let live: Vec<ClaudeLive> = []
+    for t in turns {
+        if t.plan_home.is_empty() || t.provider.harness != "claude-code" || t.done { continue }
+        let plan = turn_plan(t.attempt, "claude")
+        let id = string(plan, "id")
+        let revision = number(plan, "revision", 0)
+        if !claude_label(id) || revision == 0 || string(plan, "kind") != "claude_login" ||
+            string(plan, "billing") != "subscription" { continue }
+        let owner = claude_home(t.plan_home)
+        if owner.is_empty() { continue }
+        let known = false
+        for prior in host.live {
+            if prior.owner == owner && prior.plan == id && prior.path == t.plan_home {
+                revision = prior.revision
+                known = true
+                break
+            }
+        }
+        if !known { host.next = 0 }
+        live.push(ClaudeLive { plan: id.clone(), path: t.plan_home.clone(), owner, revision })
+    }
+    host.live = move live
+}
+
+// The fake child can observe a rotation before it is acknowledged. The
+// reported live revision changes only on an answer from the fixture hub.
+priv fn claude_rotate(mut live: Vec<ClaudeLive>, id: str, revision: u64, pending: bool) needs { std.sys.Fs } {
+    for i in 0..live.len() {
+        if live[i].plan != id { continue }
+        if !pending && revision == 0 { live[i].revision = 0; continue }
+        if !pending && live[i].revision >= revision { continue }
+        let path = live[i].path.clone()
+        if claude_home(path) != live[i].owner { continue }
+        let value = revision
+        if pending {
+            if live[i].revision == std.u64.MAX { continue }
+            value = live[i].revision + 1
+        }
+        let stage = "$path/next-revision"
+        if (try std.sys.Fs.lstat(stage)) is .Ok(_) { continue }
+        std.sys.Fs.write_durable(stage, "$value", .Stable) catch { std.sys.IoError { .. } => continue }
+        if claude_home(path) != live[i].owner { continue }
+        std.sys.Fs.rename(stage, "$path/revision.json") catch { std.sys.IoError { .. } => continue }
+        if !pending { live[i].revision = revision }
+    }
+}
+
+// Send the oldest revision across a plan's active copies. The endpoint
+// rejects more than fifty plans per body, including any partial last page.
+priv fn claude_pages(live: Vec<ClaudeLive>) -> Vec<str> {
+    let revisions: Map<str,u64> = []
+    let ids: Vec<str> = []
+    for home in live {
+        if !revisions.contains(home.plan) { ids.push(home.plan.clone()) }
+        let prior = revisions.lookup(home.plan) ?? home.revision
+        revisions.insert(home.plan.clone(), std.num.min<u64>(prior, home.revision))
+    }
+    ids.sort()
+    let pages: Vec<str> = []
+    let chunk: Vec<str> = []
+    for id in ids {
+        let revision = revisions.lookup(id) ?? 0
+        chunk.push("{\"subscription\":${std.json.encode(id)},\"revision\":$revision}")
+        if chunk.len() == 50 {
+            let items = std.text.join(chunk, ",")
+            pages.push("{\"live\":[$items]}")
+            chunk.clear()
+        }
+    }
+    if !chunk.is_empty() || pages.is_empty() {
+        let items = std.text.join(chunk, ",")
+        pages.push("{\"live\":[$items]}")
+    }
+    pages
+}
+
+test "Claude poll chunks include fifty plans and preserve the oldest active copy" {
+    let live: Vec<ClaudeLive> = []
+    assert claude_pages(live)[0] == r#"{"live":[]}"#
+    for i in 0..50 { live.push(ClaudeLive { plan: "claude-$i", path: "", owner: "", revision: 3 }) }
+    live.push(ClaudeLive { plan: "claude-0", path: "", owner: "", revision: 2 })
+    live.push(ClaudeLive { plan: "other", path: "", owner: "", revision: 7 })
+    let pages = claude_pages(live)
+    assert pages.len() == 2
+    let first = rows(field(json(pages[0]), "live"))
+    assert first.len() == 50 && number(first[0], "revision", 0) == 2
+    assert pages[1] == r#"{"live":[{"subscription":"other","revision":7}]}"#
+}

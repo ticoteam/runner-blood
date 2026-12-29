@@ -1,0 +1,173 @@
+namespace runner
+
+// Development WebSocket peer. The only destination is the current numeric
+// loopback hub. A grant can carry either the handshake probe or the
+// inherited endpoint of a synthetic browser or model child. A model child can
+// make sequential requests, each through a new grant and a new Channel state.
+// Requests that overlap each have a socket and a Channel of their own.
+priv struct Channel {
+    model_allowed: bool = false
+    model_lanes: u64 = 1
+    endpoint: BrowserEndpoint = BrowserEndpoint {}
+    transfer: Flight = Flight {}
+    stage: str = ""
+    accept: str = ""
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    offset: u64 = 0
+}
+
+priv fn begin_channel(mut ch: Channel, port: u64, grant: std.json.Value, now: u64) -> bool needs { Local } {
+    let nonce = std.bytes.Bytes.zeroed(16)
+    if Local.channel_random(mut nonce.slice_mut(0, 16)) != 0 { return false }
+    let key = std.enc.base64_str(nonce.view_of(), .Standard)
+    let challenge = "${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    ch.accept = std.enc.base64_str(std.crypto.sha1(challenge), .Standard)
+    // The services ledger already checked the ID and consumed this ticket.
+    let id = string(grant, "tunnel_id")
+    let ticket = string(grant, "ticket")
+    let path = "/api/v2/runners/me/browser-exit/tunnels/$id/ws?ticket=$ticket"
+    let host = hub_host(port)
+    let request = "GET $path HTTP/1.1\r\nHost: $host\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    ch.output.push_bytes(request)
+    ch.transfer.handle = Local.channel(port)
+    ch.transfer.started = now
+    ch.stage = "connect"
+    ch.transfer.handle.is_some()
+}
+
+priv fn header_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' { out.push_byte(c+32) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn upgraded(text: str, expected: str) -> bool {
+    let lines = text.split("\r\n")
+    if lines.is_empty() || !lines[0].starts_with("HTTP/1.1 101 ") { return false }
+    let accepted = false
+    let connection = false
+    let upgrade = false
+    for i in 1..lines.len() {
+        let pair = lines[i].split(":")
+        if pair.len() != 2 { return false }
+        let name = header_lower(pair[0])
+        let value = pair[1].trim()
+        if name == "sec-websocket-accept" {
+            if accepted || value != expected { return false }
+            accepted = true
+        } else if name == "connection" { connection = header_lower(value) == "upgrade" }
+        else if name == "upgrade" { upgrade = header_lower(value) == "websocket" }
+        else if name == "sec-websocket-extensions" || name == "sec-websocket-protocol" { return false }
+    }
+    accepted && connection && upgrade
+}
+
+priv fn masked(mut ch: Channel, code: u8, payload: str) -> bool needs { Local } {
+    mask_bytes(mut ch, code, payload)
+}
+
+priv fn mask_bytes(mut ch: Channel, code: u8, payload: [u8]) -> bool needs { Local } {
+    let mask = std.bytes.Bytes.zeroed(4)
+    if payload.len > 65536 || (code != 130 && payload.len > 125) || Local.channel_random(mut mask.slice_mut(0, 4)) != 0 { return false }
+    let key = mask.view_of()
+    ch.output.push_byte(code)
+    if payload.len == 65536 {
+        ch.output.push_byte(255)
+        for b in [0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8] { ch.output.push_byte(b) }
+    } else if payload.len > 125 {
+        ch.output.push_byte(254)
+        ch.output.push_byte((payload.len / 256).to_u8())
+        ch.output.push_byte((payload.len % 256).to_u8())
+    } else { ch.output.push_byte(128 + payload.len.to_u8()) }
+    ch.output.push_bytes(key)
+    for i in 0..payload.len { ch.output.push_byte(payload[i] ^ key[i % 4]) }
+    true
+}
+
+// Feed one bounded, final, unmasked server frame. Control messages cannot
+// satisfy the initial status check. Unsupported framing closes the channel.
+priv fn channel_parse(mut ch: Channel) -> i32 needs { Local } {
+    let data = ch.input.view_of()
+    let start = ch.offset
+    if ch.stage == "upgrade" {
+        if data.len < 4 { return 0 }
+        for i in 3..data.len {
+            if data[i] != 10 || data[i-1] != 13 || data[i-2] != 10 || data[i-3] != 13 { continue }
+            let head = std.text.from_utf8_slice(data[0..i-3]) catch { _ => return -1 }
+            if !upgraded(head, ch.accept) { return -1 }
+            ch.offset = i+1
+            ch.stage = "status"
+            return 1
+        }
+        return 0
+    }
+    if data.len < start + 2 { return 0 }
+    let opcode = data[start]
+    let size = data[start+1].to_u64()
+    if size > 125 { return -1 }
+    let end = start + 2 + size
+    if data.len < end { return 0 }
+    let payload = std.text.from_utf8_slice(data[start+2..end]) catch { _ => return -1 }
+    ch.offset = end
+    if opcode == 137 {
+        if !masked(mut ch, 138, payload) { return -1 }
+        return 1
+    }
+    if opcode == 138 { return 1 }
+    if ch.stage == "status" {
+        if opcode != 129 || !flag(json(payload), "ok") {
+            if !ch.endpoint.model.attempt.is_empty() { ch.endpoint.model.reason = model_reason(string(json(payload), "error")) }
+            return -1
+        }
+        if ch.endpoint.enabled {
+            if ch.endpoint.port == 443 { ch.endpoint.reply.push_bytes("HTTP/1.1 200 Connection Established\r\n\r\n") }
+            ch.stage = "pump"
+            return 1
+        }
+        if !masked(mut ch, 130, "fixture-request") { return -1 }
+        ch.stage = "echo"
+    } else if ch.stage == "echo" && opcode == 130 && payload == "fixture-response" {
+        if !masked(mut ch, 136, "") { return -1 }
+        ch.stage = "close"
+    } else { return -1 }
+    1
+}
+
+priv fn channel_step(mut ch: Channel, now: u64) -> i32 needs { Local } {
+    let .Some(handle) = ch.transfer.handle else { return -1 }
+    if now >= ch.transfer.started + 5000 { return -1 }
+    if ch.stage == "connect" {
+        let ready = Local.channel_ready(handle)
+        if ready < 1 { return ready }
+        ch.stage = "upgrade"
+    }
+    if ch.sent < ch.output.len() {
+        let n = Local.channel_write(handle, ch.output.view_of()[ch.sent..ch.output.len()])
+        if n < 0 { return -1 }
+        ch.sent += n.to_u64()
+        return 0
+    }
+    if ch.stage == "close" { return 1 }
+    let parsed = channel_parse(mut ch)
+    if parsed < 0 { return -1 }
+    if parsed > 0 { return 0 }
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let n = Local.channel_read(handle, mut buf.slice_mut(0, 4096))
+    if n < 0 { return -1 }
+    ch.input.push_bytes(buf.view_of()[0..n.to_u64()])
+    if ch.input.len() > 8192 { return -1 }
+    0
+}
+
+test "a WebSocket upgrade requires one matching accept header and no extensions" {
+    let header = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: expected"
+    assert upgraded(header, "expected")
+    assert !upgraded(header, "wrong")
+    assert !upgraded("$header\r\nSec-WebSocket-Accept: expected", "expected")
+    assert !upgraded("$header\r\nSec-WebSocket-Extensions: unknown", "expected")
+}

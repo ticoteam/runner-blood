@@ -1,0 +1,57 @@
+namespace runner
+
+priv fn waiting_call() -> Turn {
+    Turn { id: "attempt", bot: "synthetic", conversation: "bot",
+        lease: runner.lifecycle.lease(0, 90000), provider: runner.providers.Session { harness: "codex" },
+        voice: Voice { call: "call", pushed: true }, poll_ms: 3100 }
+}
+
+test "voice hints match the attempt and call and accept both stream field names" {
+    for key in ["attempt_id", "run_id"] {
+        let t = waiting_call()
+        let feed = Feed { live: true, release: "one", heard: 100 }
+        for id in ["other", "attempt"] {
+            let call = if id == "attempt" { "other" } else { "call" }
+            feed_line(mut feed, "event: runner")
+            feed_line(mut feed, "data: {\"kind\":\"voice_inputs\",\"$key\":\"$id\",\"call_id\":\"$call\"}")
+            feed_line(mut feed, "")
+            call_hints(mut t, feed, .Some("one"), 110)
+            assert t.poll_ms == 3100
+        }
+        feed_line(mut feed, "event: runner")
+        feed_line(mut feed, "id: 17")
+        feed_line(mut feed, "data: {\"kind\":\"voice_inputs\",\"bots\":[],\"$key\":\"attempt\",\"call_id\":\"call\"}")
+        feed_line(mut feed, "")
+        call_hints(mut t, feed, .Some("one"), 120)
+        assert t.poll_ms == 0 && feed.cursor == "17" && feed.wake.is_empty()
+        assert call_interval(t.voice) == 3000
+    }
+}
+
+test "voice backstop requires a live stream and an accepted heartbeat for this release" {
+    let t = waiting_call()
+    let stream = Feed { live: true, release: "one", heard: 10 }
+    call_hints(mut t, stream, .None, 100)
+    assert call_interval(t.voice) == 400 && t.poll_ms == 0
+    call_hints(mut t, stream, .Some("one"), 25009)
+    assert call_interval(t.voice) == 3000
+    t.poll_ms = 26000
+    call_hints(mut t, stream, .Some("one"), 25010)
+    assert call_interval(t.voice) == 400 && t.poll_ms == 0
+    stream.heard = 25011
+    call_hints(mut t, stream, .Some("one"), 25011)
+    assert call_interval(t.voice) == 3000
+    for change in ["drop", "refused", "release"] {
+        t.poll_ms = 27000
+        stream.live = change != "drop"
+        stream.release = if change == "release" { "two" } else { "one" }
+        let accepted: Option<str> = if change == "refused" { .None } else { .Some("one") }
+        call_hints(mut t, stream, accepted, 25012)
+        assert t.poll_ms == 0 && call_interval(t.voice) == 400
+        t.poll_ms = 27000
+        stream.live = true
+        stream.release = "one"
+        call_hints(mut t, stream, .Some("one"), 25013)
+        assert call_interval(t.voice) == 3000 && t.poll_ms == 0
+    }
+}

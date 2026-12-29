@@ -1,0 +1,45 @@
+namespace runner.providers
+
+test "Goal try counts ignore repeated judge records and a stop cannot launch a new clear" {
+    let s = Session { active: true, harness: "claude-code", goal_run: true }
+    s.state.active_goal = true
+    s.state.goal_steps = 28
+    let line = r#"{"type":"goal_status","uuid":"repeat","reason":"pending"}"#
+    let _ = receive(mut s, line)
+    let _ = receive(mut s, line)
+    assert !s.interrupted && s.state.goal_steps == 29
+    let pause = receive(mut s, r#"{"type":"goal_status","uuid":"last","reason":"still pending"}"#)
+    assert s.state.pausing_goal && s.interrupted && pause.frames.len() == 1
+    let stop = interrupt(mut s)
+    assert stop.terminate && stop.frames.is_empty() && !s.active
+    let late = receive(mut s, r#"{"type":"result","subtype":"success"}"#)
+    assert late.frames.is_empty() && late.events.is_empty()
+}
+
+test "A missing goal continuation times out and duplicate completions cannot extend it" {
+    let s = Session { active: true, harness: "codex", goal_run: true, thread_id: "th", turn_id: "first" }
+    s.state.active_goal = true
+    let line = r#"{"method":"turn/completed","params":{"threadId":"th","turn":{"id":"first","status":"completed"}}}"#
+    let _ = receive(mut s, line)
+    assert s.active && s.state.awaiting_goal && s.deadline == 30000
+    let _ = tick(mut s, 29999)
+    let _ = receive(mut s, line)
+    assert !steer(mut s, "other").accepted
+    let batch = tick(mut s, 30000)
+    assert batch.terminate && !s.active && batch.events[0].contains("turn_failed")
+}
+
+test "Only a matching goal turn can resume and its old deadline cannot stop it" {
+    let s = Session { active: true, harness: "codex", goal_run: true, thread_id: "th", turn_id: "first" }
+    s.state.active_goal = true
+    let _ = receive(mut s, r#"{"method":"turn/completed","params":{"threadId":"th","turn":{"id":"first"}}}"#)
+    let _ = receive(mut s, r#"{"method":"turn/started","params":{"threadId":"other","turn":{"id":"second"}}}"#)
+    assert s.state.awaiting_goal
+    let _ = receive(mut s, r#"{"method":"turn/started","params":{"threadId":"th","turn":{"id":"second"}}}"#)
+    assert !s.state.awaiting_goal && s.turn_id == "second" && s.state.goal_steps == 1
+    let _ = tick(mut s, 30000)
+    assert s.active && s.deadline == 0
+    let _ = receive(mut s, r#"{"method":"turn/completed","params":{"threadId":"th","turn":{"id":"second"}}}"#)
+    let batch = receive(mut s, r#"{"method":"thread/goal/cleared","params":{"threadId":"th"}}"#)
+    assert !s.active && batch.events.len() == 2 && batch.events[1].contains("turn_completed")
+}

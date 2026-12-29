@@ -1,0 +1,58 @@
+namespace runner
+
+// Stable readiness fields identify a change. Preserve array order, including
+// offer priority, while ignoring the order in which an object was built.
+priv fn steady_fields(value: std.json.Value) -> str {
+    if value is .Object { keys, values } {
+        let skip: Vec<str> = ["free_bytes", "checked_at", "reported_at", "at", "mono", "server_time"]
+        let ordered: Vec<str> = []
+        for i in 0..keys.len() {
+            if skip.contains(keys[i]) { continue }
+            ordered.push(keys[i].clone())
+        }
+        ordered.sort()
+        let fields: Vec<str> = []
+        for key in ordered {
+            let name = std.json.encode(key)
+            let content = steady_fields(field(value, key))
+            fields.push("$name:$content")
+        }
+        let body = std.text.join(fields, ",")
+        return "{$body}"
+    }
+    if value is .List(items) {
+        let out: Vec<str> = []
+        for i in 0..items.len() { out.push(steady_fields(items[i])) }
+        let body = std.text.join(out, ",")
+        return "[$body]"
+    }
+    value.encode()
+}
+
+priv struct BeatClock {
+    last: str = ""
+    sent: u64 = 0
+    fetched: u64 = 0
+    snapshot: std.json.Value = .Null
+    report: str = ""
+    interval: u64 = 15000000
+    periodic: bool = false
+}
+
+priv fn quiet_pass(c: BeatClock, content: str, at: u64, publishing: bool) -> bool {
+    c.periodic && !publishing && !c.last.is_empty() && c.last == content && at < c.sent + 60000000
+}
+
+test "freshness fields never create an extra live heartbeat" {
+    let sample = json(r#"{"b":1,"a":{"free_bytes":5,"total_bytes":9},"at":3}"#)
+    assert steady_fields(sample) == r#"{"a":{"total_bytes":9},"b":1}"#
+    let nested = json(r#"{"z":[{"reported_at":0,"mono":1,"b":1,"checked_at":2,"a":false},2],"server_time":8}"#)
+    assert steady_fields(nested) == r#"{"z":[{"a":false,"b":1},2]}"#
+    let c = BeatClock { sent: 500, last: "one", periodic: true }
+    assert quiet_pass(c, "one", 60000499, false)
+    assert !quiet_pass(c, "one", 60000500, false)
+    assert !quiet_pass(c, "two", 501, false)
+    assert !quiet_pass(c, "one", 501, true)
+    c.periodic = false
+    assert !quiet_pass(c, "one", 501, false)
+}

@@ -1,0 +1,83 @@
+namespace runner.worktrees
+
+// Discovery only grants permission to ask the loopback hub for a status.
+// Git eligibility is checked separately, after the last page has arrived.
+pub struct LowFolder {
+    pub bot: str
+    pub task: str
+    pub name: str
+    pub path: str
+    stamp: str
+}
+
+priv fn folder_stamp(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let workspace = std.sys.Fs.lstat(".")?
+    let dir = std.sys.Fs.lstat(path)?
+    if dir.kind != .Dir || dir.dev != workspace.dev { return "" }
+    let file = std.sys.Fs.lstat("$path/.git")?
+    if file.kind != .File || file.nlink != 1 || file.dev != dir.dev { return "" }
+    "${dir.dev}:${dir.inode}:${dir.changed.ns}:${file.inode}:${file.changed.ns}"
+}
+
+pub fn low_folders(mut found: Vec<LowFolder>, bot: str, name: str) needs { std.sys.Fs } {
+    if !valid_part(bot, false) || name != "fixture/$bot" { return }
+    let tasks = std.sys.Fs.lstat("tasks") catch { std.sys.IoError { .. } => return }
+    if tasks.kind != .Dir { return }
+    let entries = std.sys.Fs.list("tasks") catch { std.sys.IoError { .. } => return }
+    for item in entries {
+        let id = item.name.clone()
+        let path = turn_path(name, id)
+        if path.is_empty() || item.kind != .Dir { continue }
+        let parent = std.sys.Fs.lstat("tasks/$id") catch { std.sys.IoError { .. } => continue }
+        if parent.kind != .Dir || parent.dev != tasks.dev { continue }
+        let stamp = folder_stamp(path) catch { std.sys.IoError { .. } => continue }
+        if !stamp.is_empty() { found.push(LowFolder { bot: bot.clone(), task: id, name: name.clone(), path, stamp }) }
+    }
+}
+
+// Low-space collection only parks a lane after proving it is clean. A draft
+// still needs its current location and a parked copy frees no disk blocks.
+priv fn prepare_low(row: LowFolder) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    let id = row.task.clone()
+    let key = row.name.replace("/", "__")
+    let base = "repos/$key"
+    let path = row.path.clone()
+    if path != turn_path(row.name, id) || row.name != "fixture/${row.bot}" { return false }
+    for folder in ["tasks", "tasks/$id", "tasks/.checkout-state", "tasks/.checkout-state/$id",
+        "repos", "mirrors", "retired", "retired/$id"] {
+        if std.sys.Fs.lstat(folder)?.kind != .Dir { return false }
+    }
+    if folder_stamp(path)? != row.stamp || entry_exists("retired/$id/$key")? { return false }
+    let marker = "tasks/.checkout-state/$id/$key.json"
+    let raw = read(marker)?
+    let link = std.json.decode<Link>(raw) catch { std.json.Bad { .. } => return false }
+    if link.repo != row.name || link.task_id != id || link.path != path || link.expected_base != base ||
+        link.link_id != "$id/$key" || link.branch != "task/$id/$key" || link.state != "present" ||
+        !link.session || link.evicted || link.granted || link.turn_grant || link.reclaim_intent ||
+        link.checkout_state != "ready" || link.setup_pending || link.tracked != "origin/main" ||
+        !link.pending_for.is_empty() || !link.pending_from.is_empty() || !link.publish_target.is_empty() ||
+        !link.draft_pending.is_empty() || !link.draft_release.is_empty() || !link.session_wip.is_empty() {
+        return false
+    }
+    managed(base, row.name)?
+    let admin = linked_metadata(base, path)?
+    checkout_admin(admin, .Parked)?
+    let tip = source_tip(key)?
+    let head = git(path, ["rev-parse", "--verify", "HEAD"])?
+    if !object_id(head) || !object_id(tip) ||
+        git("mirrors/$key.git", ["merge-base", head.clone(), tip])? != head ||
+        !git(base, ["for-each-ref", "--format=%(refname)", "refs/tico/session-wip/$id", "refs/tico/session-recovery/$id"])?.is_empty() {
+        return false
+    }
+    let stamp = parked_snapshot(path, head)?
+    verify(base, path, mut link)?
+    if link.dirty || link.head != head || read(marker)? != raw || row.stamp != folder_stamp(path)? ||
+        stamp != parked_snapshot(path, head)? { return false }
+    let _ = execute("cleanup", row.name, id, true)?
+    true
+}
+
+pub fn prepare_low_session(row: LowFolder) -> bool needs { std.sys.Fs, std.sys.Process } {
+    prepare_low(row) catch { Refusal { .. } | std.sys.IoError { .. } => false }
+}

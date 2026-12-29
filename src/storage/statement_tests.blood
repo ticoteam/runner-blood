@@ -1,0 +1,105 @@
+namespace runner.storage
+
+test "a repeated query compiles once and inherits no earlier binding" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        db.record("one", "{}")?
+        assert db.seen("one")?
+        let before = SQLite.compiled(db.writer)
+        for i in 0..20 { assert db.seen("one")? && !db.seen("missing-$i")? }
+        // With no argument the parameter must be NULL again, not "one".
+        assert db.seen("one")?
+        assert scalar(db, "SELECT 1 FROM attempts WHERE id=?", [])? is .None
+        assert SQLite.compiled(db.writer) == before
+    }
+}
+
+test "a statement that failed serves the next use" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        let add = "INSERT INTO attempts(id,payload,phase) VALUES(?,'{}','claimed')"
+        exec(db, add, ["one"])?
+        let before = SQLite.compiled(db.writer)
+        assert (try exec(db, add, ["one"])) is .Err(_)
+        exec(db, add, ["two"])?
+        assert SQLite.compiled(db.writer) == before
+        assert db.unfinished()?.len() == 2
+    }
+}
+
+// SQLite can apply a PRAGMA while compiling it. A kept one would do nothing the
+// second time, and events would commit without a flush after the first receipt.
+test "a repeated PRAGMA takes effect every time" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        for i in 0..3 {
+            let _ = run(db.writer, "PRAGMA synchronous=NORMAL", [])?
+            assert run(db.writer, "PRAGMA synchronous", [])?[0][0] == "1"
+            let _ = run(db.writer, "PRAGMA synchronous=FULL", [])?
+            assert run(db.writer, "PRAGMA synchronous", [])?[0][0] == "2"
+        }
+        db.record("one", "{}")?
+        for seq in 1..4 {
+            let _ = append_event(db, "one", "delta", "{}")?
+            assert db.try_ack("one", seq.to_i64())?
+            assert run(db.writer, "PRAGMA synchronous", [])?[0][0] == "2"
+        }
+    }
+}
+
+test "distinct statements stay bounded and the oldest is compiled again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        let before = SQLite.compiled(db.writer)
+        for i in 0..100 { assert scalar(db, "SELECT $i", [])? == .Some("$i") }
+        assert SQLite.compiled(db.writer) == before + 100
+        assert scalar(db, "SELECT 99", [])? == .Some("99")
+        assert SQLite.compiled(db.writer) == before + 100
+        assert scalar(db, "SELECT 0", [])? == .Some("0")
+        assert SQLite.compiled(db.writer) == before + 101
+    }
+}
+
+test "an idle reader statement holds no snapshot" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        db.record("one", "{}")?
+        let _ = append_event(db, "one", "delta", "{}")?
+        assert db.pending("one")?.len() == 1
+        let _ = append_event(db, "one", "delta", "{}")?
+        assert db.pending("one")?.len() == 2
+        // A truncating checkpoint reports 0 only when no reader blocks it.
+        SQLite.timeout(db.writer, 0)
+        assert run(db.writer, "PRAGMA wal_checkpoint(TRUNCATE)", [])?[0][0] == "0"
+    }
+}
+
+test "one cell buffer carries short, empty and long text without mixing them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        let chunk = "x"
+        for i in 0..12 { chunk = "$chunk$chunk" }
+        let rows = query(db, "SELECT ?,'','ab',? UNION ALL SELECT 'c','é','',''", ["short", chunk.clone()])?
+        assert rows.len() == 2
+        assert rows[0][0] == "short" && rows[0][1] == "" && rows[0][2] == "ab" && rows[0][3] == chunk
+        assert rows[1][0] == "c" && rows[1][1] == "é" && rows[1][2] == "" && rows[1][3] == ""
+    }
+}

@@ -1,0 +1,52 @@
+namespace runner.worktrees
+
+// The ordinary managed-checkout guard rejects changed config, hooks, links,
+// locks and alternates. Never discover a parent repository or a remote.
+priv fn publication_git(root: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Refusal } {
+    let pinned: Vec<str> = ["--no-pager", "--literal-pathspecs", "--git-dir=.git", "--work-tree=."]
+    for arg in args { pinned.push(arg.clone()) }
+    git(root, pinned)?
+}
+
+priv fn committed_date(bot: str, rel: str) -> u64
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
+    if !valid_part(bot, false) || rel.len() > 320 { return 0 }
+    let parts = rel.split("/")
+    if parts.len() < 2 || parts.len() > 7 { return 0 }
+    let parent = std.sys.Fs.lstat("publish")?
+    if parent.kind != .Dir { return 0 }
+    let root = "publish/$bot"
+    if std.sys.Fs.lstat(root)?.dev != parent.dev { return 0 }
+    managed(root, root)?
+    for extra in ["commondir", "worktrees", "modules", "shallow", "info/grafts", "info/attributes"] {
+        if entry_exists("$root/.git/$extra")? { return 0 }
+    }
+    if read("$root/.git/HEAD")?.trim() != "ref: refs/heads/main" { return 0 }
+    let path = root.clone()
+    for i in 0..parts.len() {
+        let name = parts[i]
+        if !valid_part(name, false) && name != ".gitignore" && name != ".editorconfig" { return 0 }
+        path = std.path.join(path, name)
+        let info = std.sys.Fs.lstat(path)?
+        if info.dev != parent.dev { return 0 }
+        if i + 1 < parts.len() {
+            if info.kind != .Dir { return 0 }
+        } else if info.kind != .File || info.nlink != 1 || info.len > 26214400 { return 0 }
+    }
+
+    // Read exact object identities without conversion filters, a stat-cache
+    // shortcut or an index refresh. Staged differences also use the file time.
+    let index = publication_git(root, ["ls-files", "--stage", "--error-unmatch", "--", rel.clone()])?
+    let blob = publication_git(root, ["hash-object", "--no-filters", "--", rel.clone()])?
+    if blob.len() != 40 || index != "100644 $blob 0\t$rel" { return 0 }
+    let tree = publication_git(root, ["ls-tree", "HEAD", "--", rel.clone()])?
+    if tree != "100644 blob $blob\t$rel" { return 0 }
+    let raw = publication_git(root, ["log", "-1", "--format=%ct", "HEAD", "--", rel.clone()])?
+    let seconds = std.num.parse_u64(raw) ?? 0
+    if seconds > 9_000_000_000 { return 0 }
+    seconds
+}
+
+pub fn publication_time(bot: str, rel: str) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    committed_date(bot, rel) ?? 0
+}

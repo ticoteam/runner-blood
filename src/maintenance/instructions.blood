@@ -1,0 +1,161 @@
+namespace runner
+
+// Changed files are acknowledged only after the hub accepted their actual
+// request body. A failed request leaves all the versions eligible for retry.
+priv struct Notice {
+    bot: str
+    version: str
+    encoded: str
+}
+
+priv struct Instructions {
+    published: Map<str,str> = []
+    changes: Vec<Notice> = []
+    mail: Vec<str> = []
+    sent: Vec<u64> = []
+    limit: u64 = 100
+    more: bool = false
+}
+
+priv fn instruction_file(bot: str) -> Option<Notice> needs { std.sys.Fs } {
+    let empty = Notice { bot: bot.clone(), version: "missing", encoded: "\"$bot\":\"\"" }
+    let dir = "instructions/$bot"
+    for path in ["instructions", dir.clone()] {
+        let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .Some(empty.clone()) }
+        if !(info.kind is .Dir) { return .None }
+    }
+    for name in ["AGENTS.md", "AGENT.md"] {
+        let path = "$dir/$name"
+        let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
+        if !(info.kind is .File) || info.nlink != 1 || info.len > 100000 { return .None }
+        let content = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+        let latest = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+        if latest.inode != info.inode || latest.changed != info.changed || content.len() != info.len { return .None }
+        let version = "${info.modified.ns}:${info.len}"
+        let body = std.json.encode(content)
+        return .Some(Notice { bot: bot.clone(), version, encoded: "\"$bot\":$body" })
+    }
+    .Some(empty)
+}
+
+priv fn prepare_instructions(mut book: Instructions, config: std.json.Value, assignments: std.json.Value)
+    needs { std.sys.Fs } {
+    book.changes.clear()
+    book.sent.clear()
+    book.mail.clear()
+    book.more = false
+    book.limit = 100
+    let mine = string(config, "runner_id")
+    if !identifier(mine) { return }
+    let list = if assignments.is_array() { assignments.clone() } else { field(assignments, "assignments") }
+    let fixture = field(config, "synthetic")
+    let refresh = flag(fixture, "refresh_instructions")
+    let app = field(fixture, "app").as_str() ?? "Tico"
+    let seen: Set<str> = Set.new()
+    let left: u64 = 600000
+    for row in rows(list) {
+        if string(row, "runner_id") != mine { continue }
+        let bot = string(row, "bot")
+        if !session_slug(bot) || !seen.insert(bot.clone()) { continue }
+        if refresh { let _ = refresh_standing(bot, app, flag(row, "stateless")) }
+        let .Some(file) = instruction_file(bot) else { continue }
+        if flag(row, "mail_agent") && book.mail.len() < 20 && file.encoded.len() < left {
+            left -= file.encoded.len() + 1
+            book.mail.push(file.encoded.clone())
+        }
+        if book.published.lookup(bot) == .Some(file.version.clone()) { continue }
+        if book.changes.len() >= 100 { book.more = true }
+        else { book.changes.push(file.clone()) }
+    }
+}
+
+priv fn instruction_body(mut book: Instructions, base: str) -> str {
+    book.sent.clear()
+    if !base.ends_with("}") { return base.clone() }
+    let prefix = base[0..base.len()-1].clone()
+    let comma = if prefix == "{" { "" } else { "," }
+    let mail = std.text.join(book.mail, ",")
+    let begin = "$prefix$comma\"mail_agent_instructions\":{$mail},\"agent_instructions\":{"
+    let room: u64 = 1_800_000 - std.num.min<u64>(begin.len() + 2, 1_800_000)
+    let entries: Vec<str> = []
+    for i in 0..book.changes.len() {
+        if book.sent.len() >= book.limit { break }
+        let file = book.changes[i]
+        if file.encoded.len() >= room { continue }
+        room -= file.encoded.len() + 1
+        entries.push(file.encoded.clone())
+        book.sent.push(i)
+    }
+    let body = std.text.join(entries, ",")
+    "$begin$body}}"
+}
+
+priv fn shrink_instructions(mut book: Instructions) -> bool {
+    if !book.sent.is_empty() {
+        book.limit = book.sent.len() / 2
+        return true
+    }
+    if !book.mail.is_empty() {
+        book.mail.clear()
+        return true
+    }
+    false
+}
+
+priv fn accept_instructions(mut book: Instructions) -> bool {
+    for i in book.sent {
+        let entry = book.changes[i]
+        book.published.insert(entry.bot.clone(), entry.version.clone())
+    }
+    !book.sent.is_empty() && (book.more || book.sent.len() < book.changes.len())
+}
+
+priv fn maintenance_readiness(ready: std.json.Value, raw: str, mut disk: DiskReport, detailed: bool) -> std.json.Value {
+    let report = json(raw)
+    let sessions = field(report, "session_worktrees")
+    let cleanup = field(report, "cleanup")
+    if flag(cleanup, "due") { disk.last = cleanup.clone() }
+    let out = std.json.object()
+    if ready is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "session_worktrees" && sessions.is_object() { continue }
+            if keys[i] == "disk_cleanup" && disk.last.is_object() { continue }
+            out.push(keys[i], values[i])
+        }
+    }
+    if sessions.is_object() { out.push("session_worktrees", sessions.clone()) }
+    if disk.last.is_object() { out.push("disk_cleanup", disk_readiness(disk.last, detailed)) }
+    out.finish()
+}
+
+test "refusing a heartbeat halves instructions before clearing mail and stops at zero" {
+    let book = Instructions {}
+    for bot in ["a", "b", "c", "d"] {
+        book.changes.push(Notice { bot: bot.clone(), version: "first", encoded: "\"$bot\":\"value\"" })
+    }
+    book.mail.push(r#""m":"text""#)
+    for n in [4u64, 2u64, 1u64, 0u64] {
+        let body = json(instruction_body(mut book, "{}"))
+        assert field(body, "agent_instructions").len() == n
+        assert field(body, "mail_agent_instructions").len() == 1
+        assert shrink_instructions(mut book)
+    }
+    let final = json(instruction_body(mut book, "{}"))
+    assert field(final, "mail_agent_instructions").len() == 0
+    assert !shrink_instructions(mut book) && !accept_instructions(mut book)
+    assert book.published.len() == 0
+}
+
+test "accepting half an instruction batch records only the versions sent" {
+    let book = Instructions {}
+    for bot in ["a", "b", "c", "d"] {
+        book.changes.push(Notice { bot: bot.clone(), version: "first", encoded: "\"$bot\":\"value\"" })
+    }
+    let _ = instruction_body(mut book, "{}")
+    assert shrink_instructions(mut book)
+    let smaller = json(instruction_body(mut book, "{}"))
+    assert field(smaller, "agent_instructions").len() == 2
+    assert accept_instructions(mut book)
+    assert book.published.contains("a") && book.published.contains("b")
+    assert !book.published.contains("c") && !book.published.contains("d")
+}

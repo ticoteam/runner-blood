@@ -1,0 +1,245 @@
+namespace runner.live
+
+// The site contract. A login names the sites it belongs to, and its value may
+// enter a field only while the page and the field's own frame are on one of
+// them. A plain HTTP page qualifies only when the login says `http://` itself.
+priv struct Place {
+    secure: bool
+    host: str
+    port: u64
+}
+
+// Read an address the way a browser would, and refuse whatever two readers
+// could take differently.
+priv fn place(url: str) -> Option<Place> {
+    let bytes: [u8] = url
+    for c in bytes { if c <= 32 || c == 127 || c == 92 { return .None } }
+    let split = url.find("://") ?? url.len()
+    if split == url.len() { return .None }
+    let scheme = lower(url[0..split].clone())
+    if scheme != "https" && scheme != "http" { return .None }
+    let secure = scheme == "https"
+    let rest = url[split + 3..url.len()].clone()
+    let end = rest.len()
+    for mark in ["/", "?", "#"] { end = std.num.min<u64>(end, rest.find(mark) ?? rest.len()) }
+    let whole = lower(rest[0..end].clone())
+    if whole.contains("@") || whole.contains("%") { return .None }
+    let port: u64 = if secure { 443 } else { 80 }
+    let host = whole.clone()
+    let from: u64 = if whole.starts_with("[") { whole.find("]") ?? whole.len() } else { 0 }
+    let tail = whole[from..whole.len()].clone()
+    if tail.contains(":") {
+        let colon = from + (tail.find(":") ?? 0)
+        let digits = whole[colon + 1..whole.len()].clone()
+        host = whole[0..colon].clone()
+        // Chrome drops the usual port and an empty one.
+        if !digits.is_empty() {
+            port = std.num.parse_u64(digits) ?? 0
+            if port == 0 || port > 65535 || digits != "$port" { return .None }
+        }
+    }
+    if host.ends_with(".") { host = host[0..host.len() - 1].clone() }
+    // An international name must come in the form that is really looked up.
+    if !valid_host(host) { return .None }
+    .Some(Place { secure, host, port })
+}
+
+priv fn numeric_host(host: str) -> bool {
+    if host.starts_with("[") { return true }
+    let parts = host.split(".")
+    let last: [u8] = parts[parts.len() - 1]
+    // A browser reads a host whose last part is a number as an address.
+    for c in last { if c < '0' || c > '9' { return last.len() > 1 && last[0] == '0' && last[1] == 'x' } }
+    last.len() > 0
+}
+
+priv fn site_place(site: str) -> Option<Place> {
+    if site.contains("://") { return place(site) }
+    let bare = std.text.strip_prefix(site, "*.") ?? site.clone()
+    place("https://$bare")
+}
+
+// Whether this page belongs to one of the sites. A domain covers its
+// subdomains. An address covers itself. A single word covers nothing.
+priv fn page_allowed(url: str, sites: Vec<str>) -> bool {
+    let .Some(page) = place(url) else { return false }
+    for site in sites {
+        let .Some(grant) = site_place(site) else { continue }
+        // An http grant is explicit, and https on the same host is no weaker.
+        if !page.secure && grant.secure { continue }
+        let same_port = page.port == grant.port || (page.secure && !grant.secure && page.port == 443 && grant.port == 80)
+        if !same_port { continue }
+        if numeric_host(grant.host) {
+            if page.host == grant.host { return true }
+            continue
+        }
+        if !grant.host.contains(".") { continue }
+        if page.host == grant.host || page.host.ends_with(".${grant.host}") { return true }
+    }
+    false
+}
+
+// Focus the field and report what it is. A frame answers for itself in the
+// next round, inside its own page.
+priv const TAKE: str = r#"function () {
+  const e = this;
+  if (!e || !e.isConnected) return { kind: 'gone' };
+  const tag = e.tagName;
+  if (tag === 'IFRAME' || tag === 'FRAME') { e.focus(); return { kind: 'frame' }; }
+  if (tag !== 'INPUT' && tag !== 'TEXTAREA') return { kind: 'none' };
+  const type = tag === 'INPUT' ? (e.type || 'text').toLowerCase() : 'textarea';
+  if (!['text', 'email', 'tel', 'url', 'number', 'search', 'password', 'textarea'].includes(type) || e.disabled || e.readOnly) return { kind: 'none' };
+  e.focus();
+  if (typeof e.select === 'function') e.select();
+  let active = e.ownerDocument.activeElement;
+  while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
+  if (active !== e) return { kind: 'none' };
+  globalThis.__runnerTaken = new WeakRef(e);
+  return { kind: 'field', password: type === 'password', origin: globalThis.origin };
+}"#
+
+// Right before typing: the same field still has the focus, on the same origin.
+priv const STILL: str = r#"(() => {
+  const e = globalThis.__runnerTaken && globalThis.__runnerTaken.deref();
+  let active = document.activeElement;
+  while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
+  if (!e || !e.isConnected || active !== e || e.disabled || e.readOnly) return null;
+  const list = (globalThis.__runnerFilled || []).filter((r) => r.deref());
+  if (!list.some((r) => r.deref() === e)) list.push(new WeakRef(e));
+  globalThis.__runnerFilled = list;
+  return { password: e.tagName === 'INPUT' && e.type === 'password', origin: globalThis.origin };
+})()"#
+
+priv struct Login {
+    field: str = ""
+    value: str = ""
+    element: str = ""
+    sites: Vec<str> = []
+}
+
+priv const LOGIN_LIMIT: u64 = 4096
+
+priv fn login_fault(login: Login) -> Verdict {
+    if login.field != "username" && login.field != "password" && login.field != "code" {
+        return faulted("bad_request", "The field must be username, password or code")
+    }
+    if login.value.is_empty() { return faulted("no_value", "This login has no such value") }
+    if login.value.len() > LOGIN_LIMIT { return faulted("bad_request", "The value is too long") }
+    if login.sites.is_empty() { return faulted("not_on_site", "This login names no site") }
+    Verdict {}
+}
+
+// Judge a field from what its own frame reported and where the tab is.
+priv fn field_fault(login: Login, page: str, taken: std.json.Value) -> Verdict {
+    // A frame of another site inside a permitted page is still another site,
+    // and an opaque origin reports itself as "null".
+    if !page_allowed(page, login.sites) || !page_allowed(text(taken, "origin"), login.sites) {
+        return faulted("not_on_site", "The page or the field is not on a site of this login")
+    }
+    if login.field == "password" && !flag(taken, "password") {
+        return faulted("not_a_password_field", "A password goes into a password field only")
+    }
+    Verdict {}
+}
+
+// Type one login value into one field. No reply and no error here is built
+// from the value, or from anything the page said.
+priv fn fill(mut t: Tab, mut c: Cdp, login: Login) -> Verdict needs { Sys } {
+    let early = login_fault(login)
+    if !early.code.is_empty() { return early }
+    if !page_allowed(tab_url(mut t, mut c), login.sites) {
+        return faulted("not_on_site", "The page is not on a site of this login")
+    }
+    let spot = World { session: t.session.clone(), frame: t.frame.clone(), context: t.context }
+    let object = ""
+    if login.element.is_empty() { object = focused_object(mut c, spot) }
+    else { object = element_object(mut t, mut c, login.element) }
+    if !login.element.is_empty() { spot.context = t.context }
+    let taken: std.json.Value = .Null
+    for depth in 0..4 {
+        if object.is_empty() { return faulted("no_field", "No field that takes text has the focus") }
+        taken = call_on(mut c, spot.session, object, TAKE)
+        if text(taken, "kind") != "frame" { break }
+        if depth == 3 { return faulted("no_field", "The field is inside too many frames") }
+        let .Some(inner) = frame_world(mut t, mut c, spot, object) else { return faulted("page_error", "The frame could not be read") }
+        spot = inner
+        object = focused_object(mut c, spot)
+    }
+    if text(taken, "kind") != "field" { return faulted("no_field", "No field that takes text has the focus") }
+    let judged = field_fault(login, tab_url(mut t, mut c), taken)
+    if !judged.code.is_empty() { return judged }
+    // Later pictures cover this field, so remember its world before typing.
+    remember_world(mut t, spot)
+    // The page has run since. Everything is checked once more, last the field.
+    let where_now = tab_url(mut t, mut c)
+    let still = evaluate(mut c, spot, STILL)
+    if !still.is_object() { return faulted("focus_changed", "The page moved the focus. Nothing was typed") }
+    let settled = field_fault(login, where_now, still)
+    if !settled.code.is_empty() { return settled }
+    let typed = cdp_call(mut c, "Input.insertText", "{\"text\":${quote(login.value)}}", spot.session)
+    if !typed.ok { return faulted("page_error", "The value could not be typed") }
+    Verdict {}
+}
+
+test "a login's sites decide which pages may take it" {
+    let cases: Vec<(str, str, bool)> = [
+        ("https://login.example.test/a?b#c", "example.test", true),
+        ("https://example.test", "*.example.test", true),
+        ("https://EXAMPLE.test./", "example.test", true),
+        ("https://example.test", "Example.TEST.", true),
+        ("https://badexample.test", "example.test", false),
+        ("https://example.test.evil.test", "example.test", false),
+        ("https://example.test:8443", "example.test", false),
+        ("https://example.test:8443", "example.test:8443", true),
+        ("https://example.test:8443", "https://example.test:8443", true),
+        ("https://example.test:443", "example.test", true),
+        ("https://example.test", "example.test:8443", false),
+        ("http://example.test", "example.test", false),
+        ("http://example.test", "https://example.test", false),
+        ("http://example.test", "http://example.test", true),
+        ("https://example.test", "http://example.test", true),
+        ("https://example.test:8080", "http://example.test:8080", true),
+        ("http://example.test:81", "http://example.test", false),
+        ("https://user@example.test", "example.test", false),
+        ("https://example.test@evil.test", "example.test", false),
+        ("https://evil.test\\@example.test", "example.test", false),
+        ("https://example%2etest", "example.test", false),
+        ("https://example.test/a b", "example.test", false),
+        ("https://localhost", "localhost", false),
+        ("https://a.test", "test", false),
+        ("http://127.0.0.1:9000", "http://127.0.0.1:9000", true),
+        ("http://127.0.0.1:9000", "127.0.0.1:9000", false),
+        ("http://1.127.0.0.1", "http://127.0.0.1", false),
+        ("https://[::1]:9", "https://[::1]:9", true),
+        ("https://[::1]:9", "https://[::2]:9", false),
+        ("https://xn--bcher-kva.test", "xn--bcher-kva.test", true),
+        ("ftp://example.test", "ftp://example.test", false),
+        ("javascript:alert(1)", "example.test", false),
+        ("data:text/html,x", "example.test", false),
+        ("about:blank", "example.test", false),
+        ("null", "example.test", false),
+        ("", "", false),
+        ("https://example.test", "", false),
+    ]
+    for i in 0..cases.len() { assert page_allowed(cases[i].0, [cases[i].1.clone()]) == cases[i].2 }
+    assert !page_allowed("https://example.test", [])
+    assert page_allowed("https://b.test", ["a.test", "b.test"])
+}
+
+test "a value never enters a frame of another site or a visible field" {
+    let login = Login { field: "password", value: "fixture-secret", sites: ["example.test"] }
+    let good = json(r#"{"kind":"field","password":true,"origin":"https://login.example.test"}"#)
+    assert field_fault(login, "https://example.test/in", good).code.is_empty()
+    assert field_fault(login, "https://evil.test/in", good).code == "not_on_site"
+    for origin in ["https://ads.test", "null", "", "http://example.test"] {
+        let taken = json("{\"kind\":\"field\",\"password\":true,\"origin\":${quote(origin)}}")
+        assert field_fault(login, "https://example.test/in", taken).code == "not_on_site"
+    }
+    let shown = json(r#"{"kind":"field","password":false,"origin":"https://example.test"}"#)
+    assert field_fault(login, "https://example.test", shown).code == "not_a_password_field"
+    let name = Login { field: "username", value: "fixture-name", sites: ["example.test"] }
+    assert field_fault(name, "https://example.test", shown).code.is_empty()
+    assert login_fault(Login { field: "card", value: "1", sites: ["a.test"] }).code == "bad_request"
+    assert login_fault(Login { field: "code", sites: ["a.test"] }).code == "no_value"
+    assert login_fault(Login { field: "code", value: "1" }).code == "not_on_site"
+}

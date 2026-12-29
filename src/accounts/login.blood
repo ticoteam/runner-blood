@@ -1,0 +1,211 @@
+namespace runner.accounts
+
+priv struct Identity {
+    email: str = ""
+    kind: str = ""
+    org: str = ""
+    plan: str = ""
+}
+
+priv struct Login {
+    signed_in: bool = false
+    account_known: bool = false
+    identity: Identity = Identity {}
+    windows: Windows = Windows {}
+    generation: u64 = 0
+    models_generation: u64 = 0
+    reported_models: Vec<str> = []
+    checked: u64 = 0
+    reading: bool = false
+    rejected_until: u64 = 0
+    last_refresh: u64 = 0
+    flow: Flow = Flow {}
+    probes: u64 = 0
+    heartbeats: u64 = 0
+    marked_out: bool = false
+}
+
+priv fn limited(value: str) -> str {
+    if safe_label(value) { value.clone() } else { "" }
+}
+
+priv fn identity(runtime: str, reply: std.json.Value) -> Identity {
+    let result = Identity {}
+    let profile = if runtime == "codex" { get(reply, "account") } else { reply.clone() }
+    if runtime == "codex" {
+        let kind = text(profile, "type")
+        if kind == "apiKey" { return Identity { kind: "api_key" } }
+        if kind != "chatgpt" { return result }
+        result.kind = "subscription"
+        result.plan = limited(text(profile, "planType"))
+    } else {
+        if !yes(profile, "loggedIn") { return result }
+        if text(profile, "authMethod") == "api_key" { return Identity { kind: "api_key" } }
+        result.plan = limited(text(profile, "subscriptionType"))
+        result.org = limited(text(profile, "orgName"))
+    }
+    let address = text(profile, "email").split("@")
+    if address.len() == 2 && address[1] == "example.invalid" && safe_label(address[0]) {
+        result.email = text(profile, "email")
+    }
+    result
+}
+
+priv fn show_account(info: Identity) -> std.json.Value {
+    if info.email.is_empty() && info.kind.is_empty() && info.org.is_empty() && info.plan.is_empty() { return .Null }
+    let out = std.json.object()
+    if !info.email.is_empty() { out.push("email", .Str(info.email.clone())) }
+    if !info.kind.is_empty() { out.push("kind", .Str(info.kind.clone())) }
+    if !info.org.is_empty() { out.push("org", .Str(info.org.clone())) }
+    if !info.plan.is_empty() { out.push("plan", .Str(info.plan.clone())) }
+    out.finish()
+}
+
+priv fn report(login: Login, flags: std.json.Value, now: u64, state: str, refused: bool) -> std.json.Value {
+    let out = std.json.object()
+    out.push("state", .Str(state.clone()))
+    out.push("generation", std.json.Value.from_u64(login.generation))
+    out.push("login_id", std.json.Value.from_u64(login.flow.id))
+    out.push("login_state", .Str(login.flow.phase.clone()))
+    out.push("probe_requests", std.json.Value.from_u64(login.probes))
+    out.push("heartbeat_requests", std.json.Value.from_u64(login.heartbeats))
+    out.push("marked_signed_out", .Bool(login.marked_out))
+    out.push("save_attempts", std.json.Value.from_u64(login.flow.saves))
+    out.push("pending_report", .Str(wire_state(login.flow)))
+    out.push("include_trace", .Bool(wants_trace(login.flow)))
+    out.push("hint", .Str(login.flow.hint.clone()))
+    out.push("hint_count", std.json.Value.from_u64(login.flow.hints))
+    out.push("signed_in", .Bool(login.signed_in))
+    out.push("rejected", .Bool(refused || login.rejected_until > now))
+    out.push("checked_at", stamp(login.checked))
+    out.push("account", show_account(login.identity))
+    if login.windows.weekly is .Some(w) { out.push("weekly", report_window(w, flags)) }
+    if login.windows.five is .Some(w) { out.push("five_hour", report_window(w, flags)) }
+    if yes(flags, "models") {
+        if login.windows.model is .Some(w) { out.push("model_weekly", report_window(w, flags)) }
+        out.push("models_generation", std.json.Value.from_u64(login.models_generation))
+    }
+    if !login.reported_models.is_empty() {
+        out.push("reported_models", decode(std.json.encode(login.reported_models)))
+    }
+    out.push("limits_reset", stamp(latest_reset(login.windows, now)))
+    out.finish()
+}
+
+priv fn change(mut login: Login, runtime: str, event: std.json.Value, now: u64) -> str {
+    let op = text(event, "op")
+    let reply = get(event, "reply")
+    if op == "report" { return "ok" }
+    if !get(event, "generation").is_null() && get(event, "generation").as_u64() != .Some(login.generation) {
+        return "stale"
+    }
+    if op == "login" || op == "logout" {
+        // An independent local account change invalidates any staged report.
+        let previous = login.flow.id
+        login.flow = Flow { id: previous }
+        apply_identity(mut login, runtime, op == "login", reply)
+        login.flow.dirty = false
+        return "ok"
+    }
+    if op == "start_read" {
+        if login.reading { return "busy" }
+        if login.checked != 0 && now < login.checked + 600 { return "throttled" }
+        login.reading = true
+        return "started"
+    }
+    if op == "read" {
+        if !login.reading || get(event, "generation").is_null() { return "stale" }
+        login.reading = false
+        login.checked = now
+        if yes(event, "failed") || !reply.is_object() { return "failed" }
+        let info = identity(runtime, reply)
+        let signed = if runtime == "codex" { !info.kind.is_empty() } else { yes(reply, "loggedIn") }
+        let org_changed = !info.org.is_empty() && !login.identity.org.is_empty() && info.org != login.identity.org
+        let switched = (login.account_known && (login.signed_in != signed || info.kind != login.identity.kind ||
+            info.email != login.identity.email || org_changed)) || (!login.account_known && !signed && login.signed_in)
+        if switched {
+            login.generation += 1
+            login.models_generation += 1
+            login.reported_models = []
+            login.windows = Windows {}
+            login.rejected_until = 0
+            login.last_refresh = 0
+            if login.flow.active && login.flow.generation != login.generation {
+                complete(mut login, "cancelled")
+            }
+        }
+        login.account_known = signed
+        login.signed_in = signed
+        login.identity = info
+        return "ok"
+    }
+    if op == "remember_models" {
+        let .List(items) = get(event, "models") else { return "invalid" }
+        if items.len() > 100 { return "invalid" }
+        let next: Vec<str> = []
+        for i in 0..items.len() {
+            let .Some(m) = items[i].as_str() else { return "invalid" }
+            if !safe_label(m) { return "invalid" }
+            next.push(m.clone())
+        }
+        login.reported_models = move next
+        return "ok"
+    }
+    if op == "reject" { login.rejected_until = now + 300; return "ok" }
+    if op == "plan" {
+        let plan = text(event, "plan")
+        if !safe_label(plan) { return "invalid" }
+        login.identity.plan = plan
+        return "ok"
+    }
+    if op == "usage" {
+        if !remember(mut login.windows, event, now) { return "invalid" }
+        let plan = text(event, "plan_type")
+        if safe_label(plan) { login.identity.plan = plan }
+        return "ok"
+    }
+    if op == "refresh" {
+        if runtime == "codex" {
+            let state = codex(mut login.windows, reply, now)
+            let grouped = get(reply, "rateLimitsByLimitId")
+            let bucket = if grouped.is_object() { get(grouped, "codex") } else { get(reply, "rateLimits") }
+            let plan = text(bucket, "planType")
+            if state == "succeeded" && safe_label(plan) { login.identity.plan = plan }
+            return state
+        }
+        if runtime == "claude" { return claude(mut login.windows, reply, now) }
+        if runtime == "agy" {
+            if login.last_refresh != 0 && now < login.last_refresh + 600 { return "throttled" }
+            login.last_refresh = now
+            return agy(mut login.windows, reply, now)
+        }
+        return "unavailable"
+    }
+    transition(mut login, runtime, event, now)
+}
+
+test "first read preserves pre-read windows while an account switch drops windows, models and refusals" {
+    let login = Login {}
+    let now: u64 = 1800000000
+    assert change(mut login, "claude", decode(r#"{"op":"plan","plan":"max"}"#), now) == "ok"
+    assert change(mut login, "claude", decode(r#"{"op":"usage","window_minutes":10080,"used_percent":40,"resets_at":1800003600}"#), now) == "ok"
+    assert change(mut login, "claude", decode(r#"{"op":"remember_models","models":["claude-opus","claude-sonnet"]}"#), now) == "ok"
+    assert change(mut login, "claude", decode(r#"{"op":"start_read"}"#), now) == "started"
+    assert change(mut login, "claude", decode(r#"{"op":"read","generation":0,"reply":{"loggedIn":true,"email":"ops@example.invalid","subscriptionType":"max"}}"#), now) == "ok"
+    assert login.windows.weekly.is_some() && login.reported_models.len() == 2 && login.generation == 0
+    // Same account on another plan keeps windows and cached models.
+    assert change(mut login, "claude", decode(r#"{"op":"start_read"}"#), now + 600) == "started"
+    assert change(mut login, "claude", decode(r#"{"op":"read","generation":0,"reply":{"loggedIn":true,"email":"ops@example.invalid","subscriptionType":"pro"}}"#), now + 600) == "ok"
+    assert login.windows.weekly.is_some() && login.reported_models.len() == 2 && login.generation == 0
+    // Different email invalidates windows, models, rejections and bumps generations.
+    assert change(mut login, "claude", decode(r#"{"op":"reject"}"#), now + 600) == "ok"
+    assert change(mut login, "claude", decode(r#"{"op":"start_read"}"#), now + 1200) == "started"
+    assert change(mut login, "claude", decode(r#"{"op":"read","generation":0,"reply":{"loggedIn":true,"email":"lab@example.invalid","subscriptionType":"max"}}"#), now + 1200) == "ok"
+    assert login.windows.weekly.is_none() && login.reported_models.is_empty()
+    assert login.rejected_until == 0 && login.generation == 1 && login.models_generation == 1
+    // Switching from subscription to api_key invalidates again.
+    assert change(mut login, "claude", decode(r#"{"op":"usage","window_minutes":10080,"used_percent":12,"resets_at":1800009000}"#), now + 1200) == "ok"
+    assert change(mut login, "claude", decode(r#"{"op":"start_read"}"#), now + 1800) == "started"
+    assert change(mut login, "claude", decode(r#"{"op":"read","generation":1,"reply":{"loggedIn":true,"authMethod":"api_key"}}"#), now + 1800) == "ok"
+    assert login.windows.weekly.is_none() && login.generation == 2 && login.models_generation == 2
+}

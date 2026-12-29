@@ -1,0 +1,481 @@
+// One owner per session. No file descriptors, credentials or ambient environment.
+namespace runner.providers;
+
+pub struct Session {
+    pub harness: str,
+    pub thread_id: str = "",
+    pub turn_id: str = "",
+    pub session_id: str = "",
+    pub fork_from: str = "",
+    pub cwd: str = ".",
+    pub model: str = "",
+    pub effort: str = "",
+    pub verbosity: str = "",
+    pub claude_display: str = "",
+    pub pi_thinking: str = "",
+    pub home: str = ".",
+    // The parameters of a plan's temporary Codex sign-in. They are sent once
+    // when the server starts and never stored.
+    pub codex_login: str = "",
+    pub skills: str = "",
+    pub told_skills: str = "",
+    pub accepts_folders: bool = false,
+    pub active: bool = false,
+    pub warm: bool = false,
+    pub resident: bool = false,
+    pub compacting: bool = false,
+    pub compacted: bool = false,
+    pub compact_at: u64 = 0,
+    pub pi_settings: str = "",
+    pub mcp: str = "",
+    pub compacted_before: bool = false,
+    pub reopen_prompt: Option<str> = .None,
+    pub session_reason: str = "",
+    pub session_detail: str = "",
+    pub goal_run: bool = false,
+    pub goal_refused: bool = false,
+    pub goal_start: u64 = 0,
+    pub began_resumed: bool = false,
+    pub confirmed: bool = false,
+    pub context_tokens: u64 = 0,
+    pub serial: u64 = 0,
+    pub stage: str = "",
+    pub prompt: str = "",
+    pub prompt_restore: str = "",
+    pub instructions: str = "",
+    pub keeps_context: bool = false,
+    pub interrupted: bool = false,
+    pub last_input: str = "",
+    pub echo_by_order: bool = false,
+    pub state: TurnState = TurnState {},
+    pub previous_usage: std.json.Value = .Null,
+    pub commands: Vec<Command> = [],
+    pub seen_limits: Vec<str> = [],
+    pub plan_limits: std.json.Value = .Null,
+    pub resume_method: str = "",
+    pub acp_managed: bool = false,
+    pub acp_conversation: str = "",
+    pub acp_restore: str = "",
+    pub acp_owed: bool = false,
+    pub acp_after: str = "",
+    pub acp_tail_record: str = "",
+    pub acp_tail_sent: bool = false,
+    pub acp_requests: Vec<std.json.Value> = [],
+    pub require_existing: bool = false,
+    pub can_steer: bool = false,
+    pub retry_after: u64 = 0,
+    pub codex_expired: Vec<CodexExpired> = [],
+    pub now_ms: u64 = 0,
+    pub wall_seconds: u64 = 0,
+    pub observed_ms: u64 = 0,
+    pub deadline: u64 = 0,
+    pub pending: u64 = 0,
+    pub mode: str = "",
+}
+
+pub struct Batch {
+    pub steered_inputs: Vec<str> = [],
+    pub accepted_inputs: Vec<str> = [],
+    pub refused_inputs: Vec<str> = [],
+    pub events: Vec<str> = [],
+    pub frames: Vec<str> = [],
+    pub close: bool = false,
+    pub terminate: bool = false,
+    pub accepted: bool = true,
+}
+
+pub struct TurnState {
+    pub codex_stopped: bool = false,
+    pub codex_retries: Vec<CodexRetry> = [],
+    // The ids of Codex's requests for a newer plan sign-in. The runner answers
+    // them, because only the hub can hand it one.
+    pub renewals: Vec<str> = [],
+    pub after_compact: Option<str> = .None,
+    pub compact_until: u64 = 0,
+    pub compact_ready: bool = false,
+    pub running_tools: Vec<str> = [],
+    pub bare_resume: bool = false,
+    pub acp_staged: bool = false,
+    pub acp_cancelled: bool = false,
+    pub acp_replaced: bool = false,
+    pub acp_notice: str = "",
+    pub acp_log: AcpLog = AcpLog {},
+    pub acp_children: AcpChildren = AcpChildren {},
+    pub acp_work: Vec<AcpWork> = [],
+    pub acp_replying: bool = false,
+    pub inputs: Vec<Steering> = [],
+    pub pi_delivery: PiDelivery = PiDelivery {},
+    pub carrying: Vec<str> = [],
+    pub carried_from: str = "",
+    pub resumed: bool = false,
+    pub steered: bool = false,
+    pub resume_failure: str = "",
+    pub resume_request: str = "",
+    pub goal_action: str = "",
+    pub active_goal: bool = false,
+    pub awaiting_goal: bool = false,
+    pub goal_records: Vec<str> = [],
+    pub goal_steps: u64 = 0,
+    pub pausing_goal: bool = false,
+    pub clearing_goal: bool = false,
+    pub pause_note: str = "",
+    pub objective: str = "",
+    pub reply: str = "",
+    // The model named by this turn's latest top-level Claude message.
+    pub observed_model: str = "",
+    pub message_id: str = "",
+    pub problem: str = "",
+    pub seen: Vec<str> = [],
+    pub children: Vec<str> = [],
+    pub queue: Vec<str> = [],
+    pub notes: Vec<str> = [],
+    pub calls: Vec<Call> = [],
+    pub usage: Usage = Usage {},
+    pub cut_off: bool = false,
+    pub settled: bool = false,
+    pub receipt: bool = false,
+    // A completed voice turn may still owe an RPC reply. Keep its request
+    // separate from the active session's pending command.
+    pub late_start: u64 = 0,
+    pub late_start_failed: bool = false,
+    pub awaiting_echo: Vec<str> = [],
+    pub first_input: str = "",
+    pub own_echo: bool = false,
+    pub unattributed: bool = false,
+    pub settlement: Settlement = Settlement {},
+    pub result: std.json.Value = .Null,
+    pub rate_limited: bool = false,
+    pub auth_failed: bool = false,
+    pub open: Vec<u64> = [],
+    pub break_line: bool = false,
+    pub next_thought: u64 = 0,
+    pub claude_progress: ClaudeProgress = ClaudeProgress {},
+    pub claude_wait: ClaudeWait = ClaudeWait {},
+}
+
+pub struct Call {
+    pub id: str,
+    pub name: str,
+    pub diagnostic: str = "",
+    pub parent: str = "",
+    pub agent: str = "",
+    pub model: str = "",
+    pub background: bool = false,
+    pub task: str = "",
+    pub done: bool = false,
+    pub early: bool = false,
+}
+
+priv fn value(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+priv fn item(v: std.json.Value, index: u64) -> std.json.Value { v.at(index) ?? .Null }
+priv fn field(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { return x.as_str() ?? "" }
+    ""
+}
+priv fn count(v: std.json.Value, key: str) -> u64 {
+    let n = value(v, key).as_u64() ?? 0
+    std.num.min(n, 1_000_000_000_000)
+}
+priv fn flag(v: std.json.Value, key: str) -> bool { value(v, key).as_bool() ?? false }
+priv fn q(text: str) -> str { std.json.encode(text) }
+priv fn optional(text: str) -> str { if text.is_empty() { "null" } else { q(text) } }
+priv fn fallback(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+priv fn claude(s: Session) -> bool { s.harness == "claude-code" || s.harness == "claude" }
+
+priv fn routed(mut b: Batch, thread: str, turn: str, kind: str, extra: str) {
+    b.events.push("{\"kind\":${q(kind)},\"thread_id\":${optional(thread)},\"turn_id\":${optional(turn)}$extra}")
+}
+
+priv fn emit(s: Session, mut b: Batch, kind: str, extra: str) {
+    routed(mut b, s.thread_id, s.turn_id, kind, extra)
+}
+
+priv fn delta(s: Session, mut b: Batch, text: str, kind: str) {
+    if text.is_empty() { return }
+    let suffix = if kind.is_empty() { "" } else { ",\"delta_kind\":${q(kind)}" }
+    emit(s, mut b, "delta", ",\"text\":${q(text)}$suffix")
+}
+
+priv fn report(s: Session, mut b: Batch, text: str, final_message: bool, extra: str) {
+    if !text.is_empty() { emit(s, mut b, "message", ",\"text\":${q(text)},\"final\":$final_message$extra") }
+}
+
+priv fn confirm(mut s: Session, mut b: Batch, id: str) {
+    s.confirmed = true
+    s.session_id = id.clone()
+    let extra = if s.harness == "pi" { "" } else { ",\"session_id\":${q(id)}" }
+    emit(s, mut b, "thread_confirmed", extra)
+}
+
+priv fn end(mut s: Session, mut b: Batch) {
+    refuse_inputs(mut s, mut b)
+    if s.harness == "codex" && s.stage == "turn/start" && s.state.receipt { s.state.late_start = s.pending }
+    s.active = false
+    s.deadline = 0
+    s.retry_after = 0
+    s.pending = 0
+    s.stage = ""
+    s.prompt = ""
+    s.prompt_restore = ""
+    s.instructions = ""
+    if s.harness != "codex" { routed(mut b, s.thread_id, "", "status", ",\"state\":\"idle\"") }
+    if claude(s) && (if s.resident { !can_park(s) } else { !s.warm }) { b.close = true }
+}
+
+priv fn complete(mut s: Session, mut b: Batch, status: str, extra: str) {
+    if !s.active { return }
+    if s.state.pausing_goal { clear_stuck_goal(mut s, mut b); return }
+    if s.state.clearing_goal { finish_goal_pause(mut s, mut b, false); return }
+    if status == "completed" && !s.interrupted && s.state.after_compact.is_some() {
+        s.state.compact_ready = true
+        return
+    }
+    if s.harness == "codex" && s.state.active_goal && status == "completed" && !s.interrupted && !s.compacting {
+        if !s.state.awaiting_goal {
+            s.state.awaiting_goal = true
+            s.deadline = s.now_ms + 30000
+        }
+        return
+    }
+    if status == "completed" && s.harness != "codex" && !s.compacting {
+        report(s, mut b, s.state.reply, true, "")
+    }
+    emit(s, mut b, "turn_completed", ",\"status\":${q(status)}$extra")
+    end(mut s, mut b)
+}
+
+priv fn temporary_capacity(text: str) -> bool {
+    let message = lower(text)
+    if any_word(message, ["quota", "billing", "credit", "usage limit", "usage_limit_reached",
+        "spending limit", "spend limit", "session limit", "weekly limit", "monthly limit", "resets ",
+        "reset ", "cloudflare", "http 413", "status 413"]) { return false }
+    any_word(message, ["model is at capacity", "no capacity available", "overloaded", "code 503", "status 503", "http 503"])
+}
+
+priv fn limited(text: str) -> bool {
+    let normalized = lower(text)
+    if oversized_request(text) || any_word(normalized, ["cloudflare_error", "/cloudflare-5xx-errors/"]) ||
+        (normalized.contains("error code 5") && normalized.contains("cloudflare")) { return false }
+    credit_limit(text) || any_word(normalized, ["usage limit", "session limit", "weekly limit", "usage_limit_reached", "quota_exhausted",
+        "subscription quota exhausted", "quota exceeded. check your plan", "exceeded your current quota",
+        "insufficient_quota", "insufficient quota", "rate limit", "rate_limit", "spend limit", "spending limit",
+        "monthly limit", "no capacity available", "model is at capacity", "overloaded", "resource_exhausted",
+        "out_of_credit", "code 429", "status 429", "http 429", "code 503", "status 503", "http 503"])
+}
+
+priv fn refused_transcript(error: str) -> bool {
+    let message = lower(error)
+    message.contains("invalid_encrypted_content") ||
+        (message.contains("signature") && any_word(message, ["thinking", "invalid_request"]))
+}
+
+priv fn failure(mut s: Session, mut b: Batch, reason: str, extra: str) {
+    if !s.active { return }
+    if s.state.acp_log.continued { acp_charge(mut s, mut b) }
+    if s.interrupted {
+        complete(mut s, mut b, "interrupted", "")
+        return
+    }
+    if s.state.resumed && !s.state.steered {
+        let message = lower(reason)
+        if s.state.after_compact.is_some() { s.state.resume_failure = "compact_failed" }
+        let opening = s.stage == "thread/resume" || s.stage == "session/resume" || s.stage == "session/load" ||
+            (claude(s) && !s.confirmed)
+        if opening && any_word(message, ["no rollout found", "no conversation found", "thread not found",
+            "session not found", "no such session", "no such thread", "unknown thread",
+            "invalid session identifier", "does not exist"]) {
+            s.state.resume_failure = "not_found"
+        } else if !opening && s.confirmed && s.state.after_compact.is_none() && refused_transcript(message) {
+            s.state.resume_failure = "transcript_refused"
+        }
+    }
+    let validation = oversized_request(reason) || extra.contains("\"class\":\"validation_error\"")
+    let quota = !validation && (limited(reason) || s.state.rate_limited)
+    let fields = ",\"error\":${q(reason)},\"limit\":$quota$extra"
+    if validation && !extra.contains("\"class\"") {
+        fields.push(",\"class\":\"validation_error\",\"code\":\"request_too_large\",\"retryable\":false")
+    } else if !extra.contains("\"class\"") {
+        let auth = reason.contains("401") || reason.contains("UNAUTHENTICATED") || reason.contains("authenticate")
+        if claude(s) {
+            fields.push(",\"auth_retry\":false")
+            if auth { fields.push(",\"auth_rejected\":true,\"class\":\"permission_error\",\"code\":\"authentication_failed\",\"retryable\":false") }
+            else if quota && !s.state.rate_limited && temporary_capacity(reason) {
+                fields.push(",\"class\":\"usage_limit\",\"capacity\":true")
+            }
+            else if quota { fields.push(",\"class\":\"usage_limit\",\"code\":\"api_error_429\",\"retryable\":true") }
+        } else if s.harness == "codex" && s.state.rate_limited {
+            fields.push(",\"class\":\"usage_limit\",\"code\":\"api_error_429\"")
+        } else if s.harness == "antigravity" {
+            if auth {
+                fields.push(",\"class\":\"permission_error\",\"code\":\"api_error_401\"")
+                if s.harness == "antigravity" { fields.push(",\"retryable\":false") }
+            } else if quota && (reason.contains("429") || reason.contains("Quota exceeded") || s.state.rate_limited) {
+                fields.push(",\"class\":\"usage_limit\",\"code\":\"api_error_429\"")
+                if s.harness == "antigravity" { fields.push(",\"capacity\":false,\"retryable\":true") }
+            }
+        }
+    }
+    emit(s, mut b, "turn_failed", fields)
+    end(mut s, mut b)
+}
+
+priv fn rpc(mut s: Session, mut b: Batch, method: str, params: str) {
+    s.serial += 1
+    s.stage = method.clone()
+    s.pending = s.serial
+    s.deadline = s.now_ms + 120000
+    b.frames.push("{\"jsonrpc\":\"2.0\",\"id\":${s.serial},\"method\":${q(method)},\"params\":$params}")
+}
+
+pub fn arguments(s: Session) -> Vec<str> {
+    if claude(s) {
+        let args = claude_args(s)
+        if !s.skills.is_empty() {
+            args.push("--add-dir")
+            args.push(s.skills.clone())
+        }
+        return args
+    }
+    if s.harness == "codex" { return ["app-server", "-c", "thread_unload_delay_secs=0"] }
+    if s.harness == "antigravity" { return ["acp", "--gemini-dir", s.home.clone(), "--app-data-dir", "antigravity-cli"] }
+    if s.harness == "pi" {
+        let args = pi_args(s)
+        if !s.skills.is_empty() {
+            args.push("--skill")
+            args.push("${s.skills}/.claude/skills")
+        }
+        return args
+    }
+    []
+}
+
+pub fn start(mut s: Session, prompt: str) -> Batch {
+    start_goal(mut s, prompt, "", "")
+}
+
+pub fn compact_before(mut s: Session, prompt: str) -> Batch {
+    if s.active { return Batch { accepted: false } }
+    if s.session_id.is_empty() || s.harness == "antigravity" || prompt == "/compact" { return start(mut s, prompt) }
+    let batch = start(mut s, "/compact")
+    s.state.after_compact = .Some(prompt.clone())
+    s.state.compact_until = s.now_ms + 600000
+    batch.events.clear()
+    emit(s, mut batch, "diagnostic", ",\"text\":\"Compacting the saved session before this turn (the last turn ran out of room).\"")
+    batch
+}
+
+priv fn continue_compacted(mut s: Session, mut b: Batch) {
+    let .Some(prompt) = s.state.after_compact else { return }
+    let next = prompt.clone()
+    let previous = s.state.usage.clone()
+    s.active = false
+    if claude(s) {
+        // The next prompt belongs to a new process on the same session.
+        // Do not send it down the summary command's stdin.
+        s.reopen_prompt = .Some(next)
+        b.close = true
+        return
+    }
+    if s.harness == "codex" {
+        s.warm = true
+        s.confirmed = true
+    }
+    let batch = start(mut s, next)
+    s.compacted_before = true
+    s.state.usage.input += previous.input
+    s.state.usage.output += previous.output
+    s.state.usage.write += previous.write
+    s.state.usage.read += previous.read
+    for frame in batch.frames { b.frames.push(frame.clone()) }
+    for event in batch.events { b.events.push(event.clone()) }
+    b.close = batch.close
+    b.terminate = batch.terminate
+}
+
+pub fn start_goal(mut s: Session, prompt: str, action: str, objective: str) -> Batch {
+    if s.active { return Batch { accepted: false } }
+    let b = Batch {}
+    s.active = true
+    s.state = TurnState { resumed: !s.session_id.is_empty() }
+    s.state.active_goal = s.goal_run && action != "pause" && action != "clear"
+    s.state.goal_steps = s.goal_start
+    s.began_resumed = s.state.resumed
+    s.compacted_before = false
+    s.reopen_prompt = .None
+    s.session_reason = ""
+    s.session_detail = ""
+    s.prompt = prompt.clone()
+    s.interrupted = false
+    s.compacting = prompt == "/compact"
+    s.compacted = false
+    s.seen_limits.clear()
+    s.retry_after = 0
+    s.deadline = 0
+    s.pending = 0
+    if !action.is_empty() {
+        if s.harness != "codex" && !claude(s) {
+            failure(mut s, mut b, "This provider cannot control native goals", "")
+            return b
+        }
+        if action != "pause" && action != "clear" && objective.trim().is_empty() {
+            failure(mut s, mut b, "A goal needs an objective", "")
+            return b
+        }
+        s.state.goal_action = action.clone()
+        s.state.objective = native_objective(objective)
+    }
+    if s.harness == "codex" {
+        codex_start(mut s, mut b)
+    } else if claude(s) {
+        claude_start(mut s, mut b)
+    } else if s.harness == "pi" {
+        emit(s, mut b, "status", ",\"state\":\"active\"")
+        pi_prompt(mut s, mut b, prompt)
+    } else if s.harness == "antigravity" {
+        emit(s, mut b, "status", ",\"state\":\"active\"")
+        acp_start(mut s, mut b)
+    } else {
+        b.accepted = false
+        failure(mut s, mut b, "Unsupported provider", "")
+    }
+    b
+}
+
+pub fn receive(mut s: Session, line: str) -> Batch {
+    let b = Batch {}
+    if !s.active {
+        if s.resident && claude(s) { s.state.unattributed = true }
+        if s.harness == "codex" && s.confirmed {
+            let late = std.json.Value.parse(line) ?? .Null
+            codex_idle(mut s, mut b, late)
+        }
+        return b
+    }
+    let m = std.json.Value.parse(line) ?? .Null
+    if !m.is_object() { return b }
+    if s.state.clearing_goal {
+        if s.harness == "codex" && field(m, "method").is_empty() { codex_response(mut s, mut b, m) }
+        else if claude(s) && field(m, "type") == "result" { finish_goal_pause(mut s, mut b, flag(m, "is_error")) }
+        return b
+    }
+    if s.resident && claude(s) && !claude_attributed(mut s, mut b, m) { return b }
+    input_receipt(mut s, mut b, m)
+    if s.harness == "codex" { codex_frame(mut s, mut b, m) }
+    else if claude(s) { claude_frame(mut s, mut b, m) }
+    else if s.harness == "pi" { pi_frame(mut s, mut b, m) }
+    else if s.harness == "antigravity" { acp_frame(mut s, mut b, m) }
+    if s.state.after_compact.is_some() {
+        // The summary belongs to the meter. No text, tool, or status from
+        // this private command may become an answer to the actual prompt.
+        let kept: Vec<str> = []
+        for raw in b.events {
+            let event = std.json.Value.parse(raw) ?? .Null
+            let kind = field(event, "kind")
+            if kind == "tokens" || kind == "turn_failed" || kind == "turn_completed" ||
+                kind == "thread_confirmed" || kind == "rate_limits" { kept.push(raw.clone()) }
+        }
+        b.events = move kept
+        if s.state.compact_ready { continue_compacted(mut s, mut b) }
+    }
+    b
+}

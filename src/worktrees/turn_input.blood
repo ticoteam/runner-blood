@@ -1,0 +1,92 @@
+namespace runner.worktrees
+
+pub fn canonical_uuid(task: str) -> str {
+    if task.len() != 36 { return "" }
+    let lower = lowercase_name(task)
+    let bytes: [u8] = lower
+    for i in 0..36 {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if bytes[i] != '-' { return "" }
+        } else if !std.enc.is_lower_hex_byte(bytes[i]) { return "" }
+    }
+    lower
+}
+
+pub fn lookup_id(task: str) -> str {
+    if valid_part(task, false) { return task.clone() }
+    if (try std.text.strip_prefix(task, "#")) is .Ok(number) {
+        if number.len() > 18 || number.is_empty() { return "" }
+        let bytes: [u8] = number
+        for c in bytes { if c < '0' || c > '9' { return "" } }
+        return "%23$number"
+    }
+    ""
+}
+
+pub fn writable_denial(name: str, repositories: Vec<std.json.Value>) -> str {
+    let names: Vec<str> = []
+    let listed = false
+    for row in repositories {
+        let full = (row.get("full_name") ?? .Null).as_str() ?? ""
+        if !valid_name(full) { continue }
+        if lowercase_name(full) == lowercase_name(name) { listed = true }
+        if (row.get("access") ?? .Null) == .Str("write") { names.push(full) }
+    }
+    names.sort()
+    let first: Vec<str> = []
+    for i in 0..std.num.min<u64>(10, names.len()) { first.push(names[i].clone()) }
+    let available = if first.is_empty() { "none" } else { std.text.join(first, ", ") }
+    if names.len() > 10 {
+        let extra = names.len() - 10
+        available.push(" and $extra more")
+    }
+    let detail = if listed { "lists $name as read-only" } else { "does not list $name" }
+    "This bot needs write access to this repository: Tico $detail for this run (writable here: $available)"
+}
+
+// Only plain human-readable error text, a symbolic code and a wait ID are
+// eligible. Never forward nested response data, URLs or opaque strings.
+priv fn plain_detail(text: str) -> bool {
+    if text.is_empty() || text.len() > 240 { return false }
+    let lower = lowercase_name(text)
+    for term in ["token", "bearer", "credential", "secret", "password", "private", "cookie", "authorization"] {
+        if lower.contains(term) { return false }
+    }
+    for word in text.split(" ") { if word.len() > 24 { return false } }
+    let bytes: [u8] = lower
+    for c in bytes {
+        if c >= 'a' && c <= 'z' { continue }
+        if c != ' ' && c != '.' && c != ',' && c != ';' && c != '-' { return false }
+    }
+    true
+}
+
+pub fn registration_error(status: u64, reply: std.json.Value, key: str, fallback: str) -> str {
+    let error = reply.get("error") ?? .Null
+    let code = (error.get("code") ?? .Null).as_str() ?? ""
+    let text = (error.get("detail") ?? .Null).as_str() ?? ""
+    let wait = error.get("wait") ?? .Null
+    let id = (wait.get("id") ?? .Null).as_str() ?? ""
+    let retry = status == 0 || status == 429 || (status >= 500 && status < 600)
+    if !valid_part(code, false) || code.len() > 40 { code = "http_error" }
+    let detail = if plain_detail(text) { text.clone() } else { fallback.clone() }
+    if status == 0 {
+        code = "unavailable"
+        detail = "Tico could not confirm this request; retry with the same operation ID"
+    } else if (status == 404 || status == 405) && code == "http_error" {
+        detail = "The server is too old for task worktrees; update Tico"
+    }
+    let result = std.json.object()
+    result.push("code", .Str(code.clone()))
+    result.push("status", std.json.Value.from_u64(status))
+    result.push("retryable", .Bool(retry))
+    result.push("detail", .Str(detail))
+    if status == 0 && !key.is_empty() { result.push("operation_id", .Str(key.clone())) }
+    if status == 409 && code == "worktree_limit" && valid_part(id, false) {
+        let ticket = std.json.object()
+        ticket.push("id", .Str(id))
+        result.push("wait", ticket.finish())
+    }
+    let body = result.finish().encode()
+    "{\"error\":$body}"
+}

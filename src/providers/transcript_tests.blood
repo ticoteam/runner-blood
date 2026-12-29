@@ -1,0 +1,28 @@
+namespace runner.providers
+
+test "only transcript rejection after a confirmed resume defers a replacement" {
+    for problem in ["invalid_encrypted_content", "Invalid_Request_Error: SIGNATURE", "signature in thinking block"] {
+        let s = Session { harness: "codex", session_id: "previous", confirmed: true }
+        let b = start(mut s, "next")
+        s.stage = "turn/start"
+        failure(mut s, mut b, problem, "")
+        assert s.state.resume_failure == "transcript_refused"
+    }
+    assert !refused_transcript("signature of a different file")
+    assert !refused_transcript("thinking is unavailable")
+    let open = Session { harness: "codex", session_id: "old" }
+    let response = start(mut open, "next")
+    open.stage = "thread/resume"
+    open.state.resume_failure = "resume_failed"
+    failure(mut open, mut response, "invalid_encrypted_content", "")
+    assert open.state.resume_failure == "resume_failed"
+    let absent = Session { harness: "claude-code", session_id: "missing" }
+    let _ = start(mut absent, "next")
+    let _ = receive(mut absent, r#"{"type":"result","is_error":true,"errors":["No conversation found with session ID: missing"]}"#)
+    assert absent.state.resume_failure == "not_found"
+    let compact = Session { harness: "claude-code", session_id: "old" }
+    let _ = compact_before(mut compact, "next")
+    let _ = receive(mut compact, r#"{"type":"system","subtype":"init","session_id":"old"}"#)
+    let _ = receive(mut compact, r#"{"type":"result","is_error":true,"errors":["thinking block signature invalid"]}"#)
+    assert compact.state.resume_failure == "compact_failed"
+}

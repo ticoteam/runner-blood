@@ -1,0 +1,210 @@
+namespace runner
+
+// One inherited synthetic socket, with no listener or general-purpose URL.
+// A child that asks for keep-alive can send another request after each reply.
+// Every request gets its own grant and WebSocket. Requests overlap only when
+// the child has several sockets, and `wire` tells them apart in the ledger.
+// Host names on the wire are labels only. The only peer is the fixture hub.
+priv struct ModelPipe {
+    attempt: str = ""
+    runtime: str = ""
+    wire: u64 = 1
+    total: u64 = 0
+    offset: u64 = 0
+    started: bool = false
+    complete: bool = false
+    sent: bool = false
+    released: bool = false
+    settled: bool = false
+    failed: bool = false
+    keep: bool = false
+    dropped: bool = false
+    closed: bool = false
+    reason: str = ""
+}
+
+priv fn enable_model(mut t: Turn, runtime: str) -> bool {
+    let a = t.attempt.clone()
+    if !t.channel.model_allowed || t.channel.endpoint.enabled || !field(a, "model_exit").is_null() ||
+        !field(a, "browser_exit").is_null() || !field(a, "fixture_browser_request").is_null() ||
+        flag(a, "fixture_browser_child") || !field(a, "attempt_credential").is_null() ||
+        flag(a, "attempt_credential_required") || !field(a, "paid_by").is_null() ||
+        !t.voice.call.is_empty() || page_request(a) || (runtime != "codex" && runtime != "claude") { return false }
+    let plans = rows(field(a, "subscriptions"))
+    if plans.len() != 1 { return false }
+    let row = plans[0].clone()
+    let generation = number(row, "exit_generation", 0)
+    if generation == 0 || !plan_identifier(string(row, "id")) || string(row, "runtime") != runtime ||
+        string(row, "delivery") != "model_exit" { return false }
+    let .Object { keys, values } = row else { return false }
+    for i in 0..keys.len() {
+        match keys[i] {
+            "id" | "runtime" | "delivery" | "exit_generation" => {}
+            "billing" => { if values[i].as_str() != .Some("subscription") { return false } }
+            "source" => { if values[i].as_str() != .Some("agent") { return false } }
+            "revision" => { if number(row, "revision", 0) == 0 { return false } }
+            "kind" => {
+                let expected = if runtime == "claude" { "claude_token" } else { "codex_login" }
+                if values[i].as_str() != .Some(expected) { return false }
+            }
+            _ => return false,
+        }
+    }
+    t.channel.endpoint = BrowserEndpoint { enabled: true, generation,
+        model: ModelPipe { attempt: t.id.clone(), runtime: runtime.clone() } }
+    t.channel.stage = "head"
+    t.lanes = []
+    for i in 1..std.num.min<u64>(std.num.max<u64>(t.channel.model_lanes, 1), 8) {
+        t.lanes.push(Channel { stage: "head", endpoint: BrowserEndpoint { enabled: true, generation, lane: i,
+            model: ModelPipe { attempt: t.id.clone(), runtime: runtime.clone(), wire: i + 1 } } })
+    }
+    true
+}
+
+priv fn abandon_channels(mut t: Turn) needs { Local } {
+    abandon(mut t.channel.transfer)
+    for lane in mut t.lanes { abandon(mut lane.transfer) }
+}
+
+// Whether the turn's plan link failed last. One socket remembers it itself.
+// Of several, only the ledger knows which call was the latest.
+priv fn plan_link_lost(t: Turn, world: runner.services.World) -> bool {
+    if t.lanes.is_empty() { return t.channel.endpoint.model.failed }
+    runner.services.model_failed(world, t.id)
+}
+
+priv fn model_reason(code: str) -> str {
+    match code {
+        "model_exit_offline" | "model_exit_stale" | "model_exit_busy" |
+        "model_exit_redirect" | "model_exit_bad_request" => code.clone(),
+        _ => "model_exit_unavailable",
+    }
+}
+
+priv fn model_error(mut ep: BrowserEndpoint, status: u64) {
+    let reason = if status == 400 { "Bad Request" } else { "Bad Gateway" }
+    let code = if status == 400 { "model_exit_bad_request" } else { model_reason(ep.model.reason) }
+    ep.model.reason = code.clone()
+    if status == 400 {
+        // The body boundary is no longer trusted. An unread request has no
+        // transport result, so it cannot replace an earlier one either.
+        ep.model.keep = false
+        ep.model.dropped = true
+    }
+    if ep.model.started {
+        // A lost reply normally ends at the socket close. A kept fixture
+        // socket needs a mark, and this is deliberately not a chunk size.
+        if ep.model.keep { ep.reply.push_bytes("truncated\r\n\r\n") }
+        return
+    }
+    let link = if ep.model.keep { "keep-alive" } else { "close" }
+    let body = "{\"error\":{\"code\":\"$code\"}}"
+    ep.reply.push_bytes("HTTP/1.1 $status $reason\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: $link\r\n\r\n$body")
+}
+
+priv fn keeps_connection(head: str) -> bool {
+    // begin_model already refused duplicate names and any other value.
+    for line in head.split("\r\n") {
+        let text = header_lower(line)
+        if text.starts_with("connection:") { return text[11..text.len()].trim() == "keep-alive" }
+    }
+    false
+}
+
+priv fn model_head(mut ep: BrowserEndpoint, mut world: runner.services.World, head: str) -> u64 {
+    let (status, canonical, length) = runner.services.begin_model_at(mut world, ep.model.attempt, ep.model.wire,
+        ep.model.runtime, head, ep.incoming.len())
+    if status != 200 {
+        if status == 502 {
+            ep.model.reason = "model_exit_busy"
+            if !head.starts_with("POST /v1/messages/count_tokens") { ep.model.failed = true }
+        }
+        return status
+    }
+    ep.model.keep = keeps_connection(head)
+    ep.model.total = canonical.len() + length
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(canonical)
+    data.push_bytes(ep.incoming.view_of())
+    ep.incoming = move data
+    if ep.incoming.len() == ep.model.total { 200 } else { 0 }
+}
+
+priv fn model_block(mut ep: BrowserEndpoint, buf: [u8]) -> u64 {
+    if ep.incoming.len() + buf.len > ep.model.total { return 400 }
+    ep.incoming.push_bytes(buf)
+    if ep.incoming.len() == ep.model.total { 200 } else { 0 }
+}
+
+priv fn upload_model(mut ch: Channel) -> bool needs { Local } {
+    let start = ch.endpoint.model.offset
+    let end = std.num.min<u64>(start + 65536, ch.endpoint.incoming.len())
+    let part = std.bytes.Bytes.new()
+    part.push_bytes(ch.endpoint.incoming.view_of()[start..end])
+    ch.endpoint.model.offset = end
+    if start == end {
+        ch.endpoint.model.sent = true
+        ch.endpoint.incoming = std.bytes.Bytes.new()
+    }
+    mask_bytes(mut ch, 130, part.view_of())
+}
+
+priv fn model_response(mut ep: BrowserEndpoint, payload: [u8]) {
+    if payload.len == 5 && payload[0] == '0' && payload[1] == 13 && payload[2] == 10 &&
+        payload[3] == 13 && payload[4] == 10 { ep.model.complete = true }
+    if !ep.model.started && payload.len >= 13 {
+        let status = std.text.from_utf8_slice(payload[0..13]) ?? ""
+        if status == "HTTP/1.1 204 " { ep.model.complete = true }
+    }
+    ep.model.started = true
+    ep.reply.push_bytes(payload)
+}
+
+priv fn model_progress(mut ch: Channel, mut world: runner.services.World) {
+    let id = ch.endpoint.model.attempt.clone()
+    if id.is_empty() || ch.endpoint.model.settled || ch.endpoint.model.total == 0 { return }
+    if ch.endpoint.model.sent && !ch.endpoint.model.released && ch.sent == ch.output.len() {
+        runner.services.model_uploaded_at(mut world, id, ch.endpoint.model.wire)
+        ch.endpoint.model.released = true
+    }
+    if ch.stage == "finished" || ch.stage == "ending" {
+        let failed = if ch.endpoint.model.dropped { runner.services.model_dropped_at(mut world, id, ch.endpoint.model.wire) }
+            else { runner.services.model_done_at(mut world, id, ch.endpoint.model.wire, ch.endpoint.model.complete, ch.endpoint.model.reason) }
+        ch.endpoint.model.failed = failed
+        ch.endpoint.model.settled = true
+    }
+}
+
+// The previous reply has drained and its result is in the ledger. Forget its
+// grant, tunnel and bytes. Only the turn's latest transport result remains.
+priv fn next_exchange(mut ch: Channel) needs { Local } {
+    abandon(mut ch.transfer)
+    let attempt = ch.endpoint.model.attempt.clone()
+    let runtime = ch.endpoint.model.runtime.clone()
+    let failed = ch.endpoint.model.failed
+    let wire = ch.endpoint.model.wire
+    ch.endpoint.model = ModelPipe { attempt, runtime, wire, failed }
+    ch.endpoint.incoming = std.bytes.Bytes.new()
+    ch.endpoint.deadline = 0
+    ch.input = std.bytes.Bytes.new()
+    ch.output = std.bytes.Bytes.new()
+    ch.sent = 0
+    ch.offset = 0
+    ch.accept = ""
+    ch.stage = "head"
+}
+
+test "a kept model socket marks a lost reply and closes after an untrusted request" {
+    assert keeps_connection("POST /v1/messages HTTP/1.1\r\nConnection: Keep-Alive")
+    assert !keeps_connection("POST /v1/messages HTTP/1.1\r\nConnection: close")
+    assert !keeps_connection("POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1:123")
+    let lost = BrowserEndpoint { model: ModelPipe { keep: true, started: true } }
+    model_error(mut lost, 502)
+    assert (lost.reply.to_str() ?? "") == "truncated\r\n\r\n" && lost.model.keep && !lost.model.dropped
+    let refused = BrowserEndpoint { model: ModelPipe { keep: true, reason: "model_exit_offline" } }
+    model_error(mut refused, 502)
+    assert (refused.reply.to_str() ?? "").contains("Connection: keep-alive")
+    let bad = BrowserEndpoint { model: ModelPipe { keep: true } }
+    model_error(mut bad, 400)
+    assert (bad.reply.to_str() ?? "").contains("Connection: close") && !bad.model.keep && bad.model.dropped
+}

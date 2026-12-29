@@ -1,0 +1,56 @@
+namespace runner
+
+// A damaged remote transcript leaves a full prompt due on the local thread.
+// Scope the request to the same bot, binding and clear/fence epochs.
+priv fn acp_restore_key(t: Turn) -> str {
+    let scope: Vec<str> = [t.bot.clone(), t.conversation.clone(), source_revision(t.attempt).encode(),
+        field(t.attempt, "session_fence").encode()]
+    "acp-restore:${digest_bytes(std.json.encode(scope))}"
+}
+
+priv fn release_broken_acp(db: runner.storage.Db, t: Turn) -> bool
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    let saved = t.provider.session_id.clone()
+    if t.lease.stopped || t.lease.lost || ephemeral(t.attempt) || t.conversation.is_empty() ||
+        !t.voice.call.is_empty() || saved.is_empty() || !acp_bound_snapshot(t) { return false }
+    db.release_acp(t.bot, t.conversation, saved, runner.providers.acp_id(t.provider),
+        acp_history_key(t), acp_restore_key(t))?
+}
+
+priv fn acp_restore_pending(db: runner.storage.Db, mut t: Turn) -> bool
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    if t.provider.harness != "antigravity" { return false }
+    if db.repo_rules(acp_restore_key(t), .None)? != .Some("owed") { return false }
+    t.provider.acp_owed = true
+    true
+}
+
+priv fn acp_history_key(t: Turn) -> str {
+    let parts: Vec<str> = [t.bot.clone(), t.conversation.clone(), profile_identity(t.attempt), t.provider.session_id.clone()]
+    "acp-history:${std.json.encode(parts)}"
+}
+
+priv fn prepare_acp(db: runner.storage.Db, mut t: Turn)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    t.provider.require_existing = !string(t.attempt, "continue_thread").is_empty() ||
+        field(t.attempt, "source_continuation").is_object() || flag(t.attempt, "require_existing_session")
+    if t.provider.harness != "antigravity" { return }
+    if t.provider.acp_owed && db.repo_rules(acp_restore_key(t), .None)? == .Some("owed") {
+        let attempt = command_row(t.attempt, "after", .Str(""))
+        t.provider.acp_restore = runner.catalog.replacement_prompt(attempt, "")
+        return
+    }
+    if t.provider.session_id.is_empty() { return }
+    let cursor = db.cursor(t.provider.session_id, .None)? ?? ""
+    t.provider.acp_restore = runner.catalog.replacement_prompt(t.attempt, cursor)
+    t.provider.acp_owed = (db.repo_rules(acp_history_key(t), .None)? ?? "") == "owed"
+}
+
+priv fn acp_history_change(t: Turn, staging: bool) -> Option<runner.storage.AcpHistory> {
+    if !t.provider.state.acp_replaced && !t.provider.acp_owed { return .None }
+    let told = !staging && t.outcome == "completed" && !t.lease.stopped && !t.lease.lost &&
+        !t.provider.acp_restore.is_empty()
+    .Some(runner.storage.AcpHistory {
+        history_key: acp_history_key(t), restore_key: acp_restore_key(t), owed: !told,
+    })
+}

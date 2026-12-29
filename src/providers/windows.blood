@@ -1,0 +1,274 @@
+namespace runner
+
+// Turn-local readings are merged into the scheduler's in-memory view. Neither
+// account state nor provider usage logs are stored in a runner database.
+priv struct Reading {
+    profile: str
+    runtime: str
+    window: str
+    source: str
+    subscription: str
+    attempt: str
+    plan: str
+    body: std.json.Value
+}
+
+priv struct Windows {
+    entries: Vec<Reading> = []
+    sources: bool = false
+    attempts: bool = false
+    models: bool = false
+}
+
+priv fn window_capabilities(mut windows: Windows, response: std.json.Value) {
+    windows.sources = flag(response, "subscription_usage_sources")
+    windows.attempts = windows.sources && flag(response, "subscription_usage_attempts")
+    windows.models = flag(response, "subscription_usage_models")
+}
+
+priv fn usage_runtime(host: str) -> str {
+    if host == "claude-code" { return "claude" }
+    host.clone()
+}
+
+priv fn turn_plan(a: std.json.Value, runtime: str) -> std.json.Value {
+    for plan in rows(field(a, "subscriptions")) {
+        if string(plan, "runtime") == runtime { return plan.clone() }
+    }
+    .Null
+}
+
+priv fn usage_origin(a: std.json.Value, runtime: str) -> str {
+    if runtime != "claude" && runtime != "codex" && runtime != "antigravity" { return "" }
+    if routed_account(a) { return "" }
+    let plan = turn_plan(a, runtime)
+    if plan.is_object() {
+        let id = string(plan, "id")
+        if flag(plan, "activate") || id.is_empty() || id.len() > 80 || string(plan, "billing") != "subscription" { return "" }
+        return "subscription"
+    }
+    let cfg = field(a, "config")
+    if flag(a, "attempt_credential_required") || !field(a, "paid_by").is_null() ||
+        flag(a, "bot_key") || flag(cfg, "bot_key") || usage_runtime(harness(a)) != runtime { return "" }
+    let billing = empty_or(string(a, "billing"), string(cfg, "billing"))
+    if billing == "subscription" { return "login" }
+    ""
+}
+
+priv fn store_reading(mut windows: Windows, reading: Reading) {
+    let incoming = reading.clone()
+    for i in 0..windows.entries.len() {
+        let old = windows.entries[i]
+        if old.runtime != reading.runtime || old.profile != reading.profile { continue }
+        if incoming.plan.is_empty() && old.source == incoming.source && old.subscription == incoming.subscription {
+            incoming.plan = old.plan.clone()
+        }
+        if old.window != reading.window { continue }
+        windows.entries[i] = move incoming
+        return
+    }
+    windows.entries.push(move incoming)
+}
+
+priv fn observe_window(mut windows: Windows, attempt: std.json.Value, runtime: str, aid: str,
+                       event: std.json.Value, now: u64) {
+    let source = usage_origin(attempt, runtime)
+    if source.is_empty() { return }
+    let minutes = number(event, "window_minutes", 0)
+    let name = if minutes == 300 { "five_hour" } else if minutes == 10080 { "weekly" }
+        else if field(event, "window_minutes").is_null() && string(event, "scope") == "model" { "model_weekly" }
+        else { "" }
+    if name.is_empty() { return }
+    let percent = field(event, "used_percent")
+    let used = percent.as_f64() ?? -1.0
+    if !percent.is_null() && (used < 0.0 || used > 100.0) { return }
+    let reset = field(event, "resets_at")
+    if !reset.is_null() {
+        let text = string(event, "resets_at")
+        if text.len() <= 10 || (!text.ends_with("Z") && !text.contains("+") && text.split("-").len() < 4) { return }
+        if (try std.time.parse_rfc3339(text)) is .Ok(ts) { reset = .Str(std.time.format_rfc3339(ts)) }
+        else { return }
+    }
+    let status = string(event, "status")
+    let valid = status == "allowed" || status == "allowed_warning" || status == "rejected"
+    let ts = std.time.Timestamp { ns: now.to_i64() * 1000000000 }
+    let body = std.json.object()
+    body.push("used_percent", percent)
+    body.push("resets_at", reset)
+    let label: std.json.Value = if valid { .Str(status) } else { .Null }
+    body.push("status", label)
+    body.push("reported_at", .Str(std.time.format_rfc3339(ts)))
+    let plan = string(event, "plan_type")
+    if !identifier(plan) { plan = "" }
+    let subscription = string(turn_plan(attempt, runtime), "id")
+    store_reading(mut windows, Reading {
+        profile: source_profile(attempt), runtime: runtime.clone(), window: name,
+        source, subscription, attempt: aid.clone(), plan, body: body.finish(),
+    })
+}
+
+priv fn remember_window(mut t: Turn, event: std.json.Value) {
+    let runtime = usage_runtime(t.provider.harness)
+    let now = t.provider.wall_seconds + (t.provider.now_ms - std.num.min(t.provider.observed_ms, t.provider.now_ms)) / 1000
+    let attempt = t.attempt.clone()
+    let aid = t.id.clone()
+    observe_window(mut t.windows, attempt, runtime, aid, event, now)
+}
+
+priv fn merge_windows(mut windows: Windows, mut updates: Windows) -> bool {
+    if updates.entries.is_empty() { return false }
+    for reading in updates.entries { store_reading(mut windows, reading) }
+    updates.entries.clear()
+    true
+}
+
+priv fn window_field(original: std.json.Value, key: str, replacement: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if original is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key { out.push(keys[i], values[i]) }
+        }
+    }
+    out.push(key.clone(), replacement.clone())
+    out.finish()
+}
+
+priv fn reported_window(windows: Windows, reading: Reading) -> std.json.Value {
+    let row = reading.body.clone()
+    if windows.sources {
+        row = window_field(row, "origin", .Str(reading.source.clone()))
+        let company = reading.source == "subscription"
+        let id: std.json.Value = if company { .Str(reading.subscription.clone()) } else { .Null }
+        row = window_field(row, "subscription_id", id)
+        if company && windows.attempts { row = window_field(row, "attempt_id", .Str(reading.attempt.clone())) }
+    }
+    row
+}
+
+priv fn window_state(assignments: std.json.Value, runtime: str, profile: str) -> str {
+    let entries = if assignments.is_array() { assignments.clone() } else { field(assignments, "assignments") }
+    for entry in rows(entries) {
+        if usage_runtime(harness(entry)) != runtime || source_profile(entry) != profile { continue }
+        let probe = field(entry, "probe")
+        if flag(probe, "rejected") || field(probe, "installed") is .Bool(false) { return "rejected" }
+        return empty_or(string(probe, "authenticated"), "ready")
+    }
+    ""
+}
+
+priv fn usage_readiness(mut windows: Windows, ready: std.json.Value, config: std.json.Value,
+                        assignments: std.json.Value) -> std.json.Value {
+    if windows.entries.is_empty() { return ready.clone() }
+    let own = empty_or(string(config, "default_profile"), string(assignments, "default_profile"))
+    let runtimes = field(ready, "runtimes")
+    let i: u64 = 0
+    while i < windows.entries.len() {
+        let reading = windows.entries[i].clone()
+        let runtime = reading.runtime.clone()
+        let row = field(runtimes, runtime)
+        let state = window_state(assignments, runtime, reading.profile)
+        if reading.source == "login" && (state == "missing" || state == "rejected" || state == "signed_out") {
+            let _ = windows.entries.try_remove(i)
+            continue
+        }
+        i += 1
+        if reading.window == "model_weekly" && !windows.models { continue }
+        if !row.is_object() { continue }
+        let local = reading.profile == own
+        if state != "ready" && !(local && reading.source == "subscription" && windows.sources) { continue }
+        let profiles = field(row, "profiles")
+        let target = if local { row.clone() } else { field(profiles, reading.profile) }
+        if !target.is_object() { continue }
+        let updated = window_field(target, reading.window, reported_window(windows, reading))
+        if !reading.plan.is_empty() && reading.source == "login" && field(target, "account").is_object() {
+            let account = window_field(field(target, "account"), "plan", .Str(reading.plan.clone()))
+            updated = window_field(updated, "account", account)
+        }
+        if !local {
+            let next = window_field(profiles, reading.profile, updated)
+            updated = window_field(row, "profiles", next)
+        }
+        runtimes = window_field(runtimes, runtime, updated)
+    }
+    window_field(ready, "runtimes", runtimes)
+}
+
+priv fn window_reset(windows: Windows, runtime: str, profile: str, now: u64) -> str {
+    let latest: u64 = 0
+    let reset = ""
+    for reading in windows.entries {
+        if reading.runtime != runtime || reading.profile != profile || reading.window == "model_weekly" { continue }
+        let body = reading.body.clone()
+        if string(body, "status") != "rejected" && (field(body, "used_percent").as_f64() ?? 0.0) < 100.0 { continue }
+        let at = string(body, "resets_at")
+        if (try std.time.parse_rfc3339(at)) is .Ok(ts) {
+            if ts.ns <= 0 { continue }
+            let seconds = ts.ns.to_u64() / 1000000000
+            if seconds > now && seconds <= now + 691200 && seconds > latest {
+                latest = seconds
+                reset = at
+            }
+        }
+    }
+    reset
+}
+
+test "turn windows preserve each other and follow server capabilities and sign-out" {
+    let update = Windows {}
+    let plan = json(r#"{"config":{"harness":"codex","billing":"subscription"}}"#)
+    let week = json(r#"{"window_minutes":10080,"used_percent":12,"plan_type":"pro"}"#)
+    let five = json(r#"{"window_minutes":300,"used_percent":100,"resets_at":"1970-01-02T00:00:00+00:00"}"#)
+    let model = json(r#"{"scope":"model","used_percent":null,"status":"rejected","resets_at":"1970-01-03T00:00:00Z"}"#)
+    for event in [week, five, model, json(r#"{"window_minutes":300,"used_percent":130}"#),
+        json(r#"{"window_minutes":300,"resets_at":"1970-01-01T00:00:00"}"#), json(r#"{"window_minutes":60}"#)] {
+        observe_window(mut update, plan, "codex", "a1", event, 100)
+    }
+    let windows = Windows {}
+    assert merge_windows(mut windows, mut update)
+    assert !merge_windows(mut windows, mut update) && windows.entries.len() == 3
+    let assignments = json(r#"[{"config":{"harness":"codex"}}]"#)
+    let ready = json(r#"{"runtimes":{"codex":{"authenticated":"ready","account":{"kind":"user"}}}}"#)
+    let ordinary = usage_readiness(mut windows, ready, .Null, assignments)
+    let own = field(field(ordinary, "runtimes"), "codex")
+    assert number(field(own, "weekly"), "used_percent", 0) == 12
+    assert number(field(own, "five_hour"), "used_percent", 0) == 100
+    assert string(field(own, "account"), "plan") == "pro"
+    assert !own.encode().contains("origin") && !own.encode().contains("model_weekly")
+    assert window_reset(windows, "codex", "", 100).starts_with("1970-01-02")
+    assert window_reset(windows, "codex", "", 86400).is_empty()
+    window_capabilities(mut windows, json(r#"{"subscription_usage_models":true,"subscription_usage_sources":true}"#))
+    let expanded = usage_readiness(mut windows, ready, .Null, assignments)
+    let limited = field(field(field(expanded, "runtimes"), "codex"), "model_weekly")
+    assert string(limited, "status") == "rejected" && string(limited, "origin") == "login"
+    let gone = json(r#"[{"config":{"harness":"codex"},"probe":{"authenticated":"missing"}}]"#)
+    let _ = usage_readiness(mut windows, ready, .Null, gone)
+    assert windows.entries.is_empty()
+}
+
+test "only the active subscription can attribute a reading to a plan" {
+    let windows = Windows {}
+    let event = json(r#"{"window_minutes":300,"used_percent":50}"#)
+    for other in [
+        r#"{"config":{"harness":"codex","billing":"api"}}"#,
+        r#"{"config":{"harness":"codex","billing":"subscription"},"paid_by":"fixture"}"#,
+        r#"{"config":{"harness":"codex","billing":"subscription"},"bot_key":true}"#,
+        r#"{"subscriptions":[{"runtime":"codex","id":"future","billing":"subscription","activate":true}]}"#,
+        r#"{"subscriptions":[{"runtime":"codex","id":"key","billing":"api"}]}"#,
+    ] {
+        observe_window(mut windows, json(other), "codex", "a1", event, 100)
+    }
+    assert windows.entries.is_empty()
+    let a = json(r#"{"subscriptions":[{"runtime":"codex","id":"plan","billing":"subscription"}]}"#)
+    observe_window(mut windows, a, "codex", "a1", event, 100)
+    let ready = json(r#"{"runtimes":{"codex":{"authenticated":"missing"}}}"#)
+    let denied = usage_readiness(mut windows, ready, .Null, .Null)
+    assert !denied.encode().contains("five_hour")
+    window_capabilities(mut windows, json(r#"{"subscription_usage_sources":true}"#))
+    let basic = usage_readiness(mut windows, ready, .Null, .Null)
+    let row = field(field(field(basic, "runtimes"), "codex"), "five_hour")
+    assert string(row, "origin") == "subscription" && string(row, "subscription_id") == "plan"
+    assert !row.encode().contains("attempt_id")
+    window_capabilities(mut windows, json(r#"{"subscription_usage_sources":true,"subscription_usage_attempts":true}"#))
+    let full = usage_readiness(mut windows, ready, .Null, .Null)
+    assert string(field(field(field(full, "runtimes"), "codex"), "five_hour"), "attempt_id") == "a1"
+}

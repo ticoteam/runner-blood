@@ -1,0 +1,159 @@
+namespace runner.lifecycle
+
+// Independent fences. A cancelled update never cancels a container stop or
+// extends a burst lease. A returned attempt stays returned until settlement.
+@derive(std.Json)
+pub struct Drain {
+    pub updating: bool = false
+    pub update_start: u64 = 0
+    pub limit_ms: u64 = 0
+    pub stopping: bool = false
+    pub stop_start: u64 = 0
+    pub burst: bool = false
+    pub confirmed: u64 = 0
+    pub cutoff: u64 = 0
+    pub fenced: bool = false
+    pub handed_back: u64 = 0
+    pub turns: Map<str, str> = []
+    pub unresumable: Map<str, bool> = []
+}
+
+pub fn confirm_burst(mut d: Drain, sent: u64, confirmation: u64, duration_ms: u64, fenced: bool) {
+    if d.burst && confirmation < d.confirmed { return }
+    if d.burst && confirmation == d.confirmed {
+        d.fenced = d.fenced || fenced
+        return
+    }
+    d.burst = true
+    d.confirmed = confirmation
+    let deadline = if duration_ms > std.u64.MAX - sent { sent } else { sent + duration_ms }
+    d.cutoff = std.num.max(d.cutoff, deadline)
+    d.fenced = fenced
+}
+
+pub fn claims_closed(d: Drain, now_ms: u64) -> bool {
+    d.updating || d.stopping || (d.burst && (d.fenced || now_ms >= d.cutoff))
+}
+
+pub fn running_count(d: Drain) -> u64 {
+    let count: u64 = 0
+    for state in d.turns.values_view() {
+        if state == "running" { count += 1 }
+    }
+    count
+}
+
+priv fn capped(d: Drain, attempt: str, now: u64) -> bool {
+    if d.burst && now >= d.cutoff { return true }
+    if d.stopping && elapsed(now, d.stop_start) >= 300000 { return true }
+    let limit = d.limit_ms
+    if limit == 0 { limit = if d.unresumable.contains(attempt) { 1200000 } else { 300000 } }
+    d.updating && elapsed(now, d.update_start) >= limit
+}
+
+pub fn drain(mut d: Drain, op: str, attempt: str, now_ms: u64) -> str {
+    if op == "begin" {
+        if !d.updating { d.update_start = now_ms }
+        d.updating = true
+        return "closed"
+    }
+    if op == "shutdown" {
+        if !d.stopping { d.stop_start = now_ms }
+        d.stopping = true
+        return "closed"
+    }
+    if op == "end" {
+        d.updating = false
+        if !d.stopping { d.handed_back = 0 }
+        return if claims_closed(d, now_ms) { "closed" } else { "open" }
+    }
+    if op == "finish" {
+        let _ = d.turns.remove(attempt)
+        let _ = d.unresumable.remove(attempt)
+        return "done"
+    }
+    let state = d.turns.lookup(attempt) ?? "unknown"
+    if op == "register" && state == "unknown" {
+        d.turns.insert(attempt.clone(), "waiting")
+        return "waiting"
+    }
+    if op == "unresumable" {
+        d.unresumable.insert(attempt.clone(), true)
+        return state
+    }
+    if op == "ack" {
+        d.turns.insert(attempt.clone(), "running")
+        return "running"
+    }
+    if op == "refuse" {
+        if d.burst { d.fenced = true }
+        if state != "returned" { d.handed_back += 1 }
+        d.turns.insert(attempt.clone(), "returned")
+        return "returned"
+    }
+    if op == "start" && (state == "waiting" || state == "unknown") {
+        if !claims_closed(d, now_ms) {
+            d.turns.insert(attempt.clone(), "running")
+            return "running"
+        }
+        d.handed_back += 1
+        d.turns.insert(attempt.clone(), "returned")
+        return "returned"
+    }
+    if op != "due" || !claims_closed(d, now_ms) { return state }
+    if state == "waiting" {
+        d.handed_back += 1
+        d.turns.insert(attempt.clone(), "returned")
+        return "returned"
+    }
+    if state == "running" && capped(d, attempt, now_ms) {
+        let result = if d.unresumable.contains(attempt) { "held" } else { "yielded" }
+        d.turns.insert(attempt.clone(), result.clone())
+        d.handed_back += 1
+        return result
+    }
+    state
+}
+
+test "drain hands back waiting work once and respects separate caps" {
+    let d = Drain {}
+    assert drain(mut d, "register", "a", 0) == "waiting"
+    assert drain(mut d, "start", "b", 0) == "running"
+    assert drain(mut d, "start", "c", 0) == "running"
+    assert drain(mut d, "unresumable", "c", 0) == "running"
+    assert drain(mut d, "begin", "", 1) == "closed"
+    assert drain(mut d, "start", "a", 2) == "returned"
+    assert drain(mut d, "due", "a", 3) == "returned"
+    assert d.handed_back == 1 && running_count(d) == 2
+    assert drain(mut d, "begin", "", 300000) == "closed"
+    assert drain(mut d, "due", "b", 300001) == "yielded"
+    assert drain(mut d, "due", "c", 300001) == "running"
+    assert drain(mut d, "due", "c", 1200001) == "held"
+    assert d.handed_back == 3
+    assert drain(mut d, "end", "", 1200002) == "open"
+    assert drain(mut d, "start", "a", 1200003) == "returned"
+}
+
+test "a stop deadline survives an update ending" {
+    let d = Drain { limit_ms: 600000 }
+    assert drain(mut d, "start", "a", 0) == "running"
+    assert drain(mut d, "begin", "", 1) == "closed"
+    assert drain(mut d, "shutdown", "", 2) == "closed"
+    assert drain(mut d, "end", "", 3) == "closed"
+    assert drain(mut d, "due", "a", 300001) == "running"
+    assert drain(mut d, "due", "a", 300002) == "yielded"
+}
+
+test "burst cutoff resists stale replies and respects an acknowledged start" {
+    let d = Drain {}
+    confirm_burst(mut d, 10, 4, 500, false)
+    confirm_burst(mut d, 20, 3, 800, true)
+    assert !claims_closed(d, 40)
+    confirm_burst(mut d, 30, 4, 800, true)
+    assert claims_closed(d, 40) && d.cutoff == 510
+    assert drain(mut d, "start", "a", 40) == "returned"
+    assert drain(mut d, "ack", "a", 41) == "running"
+    confirm_burst(mut d, 50, 5, 5, false)
+    assert !claims_closed(d, 509)
+    assert drain(mut d, "due", "a", 510) == "yielded"
+}

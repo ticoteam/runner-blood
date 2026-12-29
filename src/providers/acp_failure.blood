@@ -1,0 +1,128 @@
+namespace runner.providers
+
+// Only an entire provider notice is held back. A second text chunk that
+// continues the message turns it into ordinary quoted reply text.
+priv fn acp_notice(text: str) -> bool {
+    if text.len() > 2048 { return false }
+    let line = text.trim()
+    if line.contains("\n") || !line.starts_with("⚠ ") { return false }
+    let body = std.text.strip_prefix(line, "⚠ ") ?? ""
+    let leads: Vec<str> = [
+        "Individual quota reached", "Third-party quota reached", "Weekly quota reached",
+        "Third-party usage limit reached", "Third-party quota limit reached",
+        "Usage limit reached", "Quota limit reached",
+        "You have exhausted your quota on this model", "You have exhausted your capacity on this model",
+        "Your organization's prepaid balance is insufficient", "Your AI credits balance is too low to continue",
+    ]
+    for period in ["5-hour", "Weekly"] {
+        for prefix in ["", "third-party "] {
+            for kind in ["", "usage ", "quota "] {
+                leads.push("$period $prefix${kind}limit reached")
+            }
+        }
+    }
+    for lead in leads {
+        if body == lead { return true }
+        if body.starts_with(lead) {
+            let tail = body[lead.len()..]
+            if tail.starts_with(".") || tail.starts_with(":") || tail.starts_with(" ") { return true }
+        }
+    }
+    false
+}
+
+// Provider deadlines use the monotonic clock. Relative quota resets need a
+// wall-clock anchor as well, supplied explicitly by replay inputs.
+priv fn acp_interval(raw: str) -> u64 {
+    let total: u64 = 0
+    let part: u64 = 0
+    let numeric = false
+    for c in raw.chars() {
+        if c >= '0' && c <= '9' {
+            part = part*10 + c.to_u64()-48
+            numeric = true
+            if part > 31_536_000 { return 0 }
+            continue
+        }
+        if !numeric { break }
+        let unit: u64 = if c == 'd' { 86400 } else if c == 'h' { 3600 }
+            else if c == 'm' { 60 } else if c == 's' { 1 } else { 0 }
+        if unit == 0 { return 0 }
+        total += part*unit
+        if total > 31_536_000 { return 0 }
+        part = 0
+        numeric = false
+    }
+    if numeric { return 0 }
+    total
+}
+
+priv fn acp_reset(s: Session, msg: str, data: std.json.Value) -> str {
+    let start = msg.find("{") ?? msg.len()
+    let inline_body = std.json.Value.parse(msg[start..].trim()) ?? .Null
+    let delay: u64 = 0
+    let retry: u64 = 0
+    for source in [inline_body, data.clone()] {
+        let details = value(value(source, "error"), "details")
+        if !details.is_array() { details = value(source, "details") }
+        for i in 0..details.len() {
+            let detail = item(details, i)
+            let metadata = value(detail, "metadata")
+            let stamp = field(metadata, "quotaResetTimeStamp")
+            if !stamp.is_empty() {
+                if (try std.time.parse_rfc3339(stamp)) is .Ok(ts) { return std.time.format_rfc3339(ts) }
+            }
+            if delay == 0 { delay = acp_interval(field(metadata, "quotaResetDelay")) }
+            if retry == 0 { retry = acp_interval(field(detail, "retryDelay")) }
+        }
+    }
+    if delay == 0 {
+        let text = lower(msg)
+        let marker = "resets in "
+        let at = text.find(marker) ?? text.len()
+        if at < text.len() { delay = acp_interval(text[at+marker.len()..]) }
+    }
+    if delay == 0 { delay = retry }
+    if delay == 0 || s.wall_seconds == 0 || s.wall_seconds > 9_223_372_036 || s.now_ms < s.observed_ms { return "" }
+    let until = s.wall_seconds + (s.now_ms-s.observed_ms)/1000 + delay
+    if until > 9_223_372_036 { return "" }
+    let ts = std.time.Timestamp { ns: until.to_i64() * 1_000_000_000 }
+    std.time.format_rfc3339(ts)
+}
+
+priv fn acp_error(mut s: Session, mut b: Batch, err: std.json.Value, extra: str) {
+    let code = value(err, "code").as_i64() ?? 0
+    let raw = field(err, "message").trim()
+    let data = value(err, "data")
+    let evidence = lower("$raw ${data.encode()}")
+    let network = any_word(evidence, ["no such host", "connection refused", "timed out", "dial tcp", "network is unreachable"])
+    if network && any_word(evidence, ["oauth", "googleapis.com", "token refresh"]) {
+        failure(mut s, mut b, "Antigravity could not reach Google (network error)", extra)
+        return
+    }
+    let text = acp_diagnostic_message(raw)
+    let login = code == -32000 || (code == -32603 && raw.starts_with("No browser is available here"))
+    if login || code == 401 || any_word(evidence, ["401", "unauthenticated", "invalid authentication credentials"]) {
+        let name = if login { "authentication_failed" } else { "api_error_401" }
+        if login && !lower(text).contains("authentication required") { text = "Authentication required: $text" }
+        failure(mut s, mut b, text, "$extra,\"class\":\"permission_error\",\"code\":\"$name\",\"retryable\":false")
+        return
+    }
+    if code == 429 || any_word(evidence, ["429", "quota_exhausted", "resource_exhausted", "quota exceeded", "quota exhausted"]) {
+        s.state.rate_limited = true
+        if temporary_capacity(evidence) {
+            failure(mut s, mut b, text, "$extra,\"class\":\"usage_limit\",\"code\":\"api_error_529\",\"capacity\":true,\"retryable\":true")
+            return
+        }
+        let reset = acp_reset(s, raw, data)
+        if !limited(text) && !text.contains("429") { text = "Antigravity usage limit: $text" }
+        let fields = "$extra,\"class\":\"usage_limit\",\"code\":\"api_error_429\",\"capacity\":false,\"retryable\":true"
+        if !reset.is_empty() {
+            fields.push(",\"resets_at\":${q(reset)}")
+            text = "Antigravity usage limit: you have reached your Antigravity quota for this period (QUOTA_EXHAUSTED); it resets at $reset"
+        }
+        failure(mut s, mut b, text, fields)
+        return
+    }
+    failure(mut s, mut b, text, extra)
+}

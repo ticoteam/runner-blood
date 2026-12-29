@@ -1,0 +1,120 @@
+name: Optimized platform checks
+on:
+  push:
+    branches: [mchusma/runner-blood]
+    paths: ['tests/services_teardown.py', 'tests/full_transport_auth.py', 'tests/full_providers_login.py', 'tests/full_git_creds_disk.py', 'tests/full_os_isolation.py', 'tests/full_e2e_real_mode.py', 'tests/live_program.py', 'tests/fake-browser-cdp', 'src/relay_bridge.blood', 'src/browser_bridge.blood', 'src/credential_desk.blood', 'src/housekeeping.blood', 'src/config.blood', 'src/enrollment.blood', 'src/events_outage.blood', 'src/follow*.blood', 'src/hub.blood', 'src/live.blood', 'src/main.blood', 'src/storage/upgrade.blood', 'src/storage/mail_retire.blood', 'src/providers/real_*.blood', 'src/services/live*.blood', 'tests/wip_cleanup_parity.py', 'tests/cli_manifest_parity.py', 'src/services/relay.blood', 'src/services/browser.blood', 'src/services/exits.blood', 'src/commands/flight.blood', 'src/commands/record.blood', 'src/commands/diagnostics.blood', 'src/catalog/manifest.blood', '.github/workflows/platform.yml', 'ci/bootstrap.sh', 'ci/review.txt', 'src/worktrees/**', 'src/jobs/**', 'tests/jobs.py', 'tests/jobs_reminders.py', 'tests/jobs_push.py', 'tests/providers/replay.py', 'src/**/*.c', 'tests/providers/acp_detached.py', 'tests/keeper_process.py', 'tests/agy_identity.py', 'tests/agy_tools.py', 'src/services/team_tool.blood', 'src/services/team_routes.blood', 'src/services/pi_tools.blood', 'tests/pi_tools.py', 'src/providers/acp_*.blood', 'tests/providers/fake-provider', 'tests/closed_wal.py', 'tests/burst_recovery.py']
+permissions:
+  contents: read
+jobs:
+  platform:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && github.ref == 'refs/heads/mchusma/runner-blood'
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        trial: ${{ fromJSON(contains(github.event.head_commit.message, '[review]') && '[1,2]' || '[1]') }}
+    runs-on: ${{ matrix.system }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: bash ci/bootstrap.sh
+      - id: compile
+        run: blood build --release runner.main -o "$RUNNER_TEMP/runner"
+      - name: Check relay, browser, proxy and watcher teardown
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/services_teardown.py "$RUNNER_TEMP/runner"
+      - name: Preserve divergent WIP and detect checkout changes
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/wip_cleanup_parity.py "$RUNNER_TEMP/runner"
+      - name: Check flight redaction, Git records and manifest ranges
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/cli_manifest_parity.py "$RUNNER_TEMP/runner"
+      - name: Exercise real-mode transport, enrollment and update against local fixtures
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/full_transport_auth.py "$RUNNER_TEMP/runner"
+      - name: Exercise real-mode provider launch, plan refresh, sign-in and credential imports
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/full_providers_login.py "$RUNNER_TEMP/runner"
+      - name: Exercise one runner binary end to end in real mode
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/full_e2e_real_mode.py "$RUNNER_TEMP/runner"
+      - name: Measure sixty five-millisecond waits without queue traffic
+        run: |
+          python3 - "$RUNNER_TEMP/runner" <<'PY'
+          import sys
+          sys.path.insert(0, "tests")
+          from jobs import machine, steps
+          with machine(None) as (_, _, run):
+              frames = run(*(dict(step, fixture_measure_wait=True) for step in steps(60)))
+              waits = sorted(frame["slept_us"] for frame in frames)
+              print("script wait us total", sum(waits), "median", waits[30], "max", waits[-1])
+          PY
+      - name: Repeat the unchanged rewrite queue on macOS
+        if: runner.os == 'macOS'
+        run: |
+          cd tests
+          python3 - "$RUNNER_TEMP/runner" <<'PY'
+          import jobs
+          for trial in range(3):
+              jobs.rewrites()
+          PY
+      - name: Exercise the same leased ACP tool in two turns
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/agy_tools.py "$RUNNER_TEMP/runner"
+      - name: Check deferred Pi tools across a lease change
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/pi_tools.py "$RUNNER_TEMP/runner"
+      - name: Check parked process group cleanup on the platform
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            /usr/bin/time -l python3 tests/keeper_process.py "$RUNNER_TEMP/runner"
+          else
+            python3 ci/meter.py keeper_process python3 tests/keeper_process.py "$RUNNER_TEMP/runner"
+          fi
+      - name: Recover usage scratch and preserve changed turn homes
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/agy_usage.py "$RUNNER_TEMP/runner"
+      - name: Read after clean WAL close with system Python
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: /usr/bin/python3 tests/closed_wal.py "$RUNNER_TEMP/runner"
+      - name: Read after clean WAL close with default Python
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/closed_wal.py "$RUNNER_TEMP/runner"
+      - if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/storage.py "$RUNNER_TEMP/runner"
+      - if: "!cancelled() && steps.compile.outcome == 'success'"
+        name: Keep completed answers under SQLite session faults
+        run: python3 tests/session_save.py "$RUNNER_TEMP/runner"
+      - if: "!cancelled() && steps.compile.outcome == 'success'"
+        name: Observe blocked lanes and grant cancellation
+        run: python3 tests/preparation.py "$RUNNER_TEMP/runner"
+      - if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/providers/replay.py "$RUNNER_TEMP/runner"
+      - if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/providers/process.py "$RUNNER_TEMP/runner"
+      - if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/worktrees.py "$RUNNER_TEMP/runner"
+      - if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/integration.py "$RUNNER_TEMP/runner"
+      - if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/lease_output.py "$RUNNER_TEMP/runner"
+      - if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/jobs.py "$RUNNER_TEMP/runner"
+      - if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/jobs_reminders.py "$RUNNER_TEMP/runner"
+      - if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/providers/voice.py "$RUNNER_TEMP/runner"
+      - if: "!cancelled() && steps.compile.outcome == 'success'"
+        name: Check repeated fresh mirror initialization
+        run: |
+          cd tests
+          python3 - "$RUNNER_TEMP/runner" <<'PY'
+          from worktrees import invoke, tempfile, Path
+          for index in range(20):
+              with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as folder:
+                  root = Path(folder)
+                  (root / ".synthetic").touch()
+                  assert invoke(root, "sync")["state"] == "ready"
+          PY

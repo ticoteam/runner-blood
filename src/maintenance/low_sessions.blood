@@ -1,0 +1,115 @@
+namespace runner
+
+priv struct LowCandidate {
+    folder: runner.worktrees.LowFolder
+    rank: u64
+    last: i64
+    position: u64
+}
+
+@derive(std.Json)
+priv struct LowReport {
+    complete: bool = false
+    batches: Vec<u64> = []
+    candidates: Vec<str> = []
+    parked: Vec<str> = []
+    reclaimed: Vec<str> = []
+    freed_bytes: u64 = 0
+}
+
+priv fn low_order(port: u64, spec: std.json.Value, now: i64, mut report: LowReport) -> Vec<LowCandidate>
+    needs { Local, std.sys.Fs } {
+    let lanes = field(spec, "running")
+    if !lanes.is_array() || !field(spec, "held").is_array() { return [] }
+    let running: Set<str> = []
+    for item in rows(lanes) {
+        let bot = string(item, "bot")
+        let lane = string(item, "lane")
+        if !session_slug(bot) || lane.is_empty() { return [] }
+        let _ = running.insert("$bot:$lane")
+    }
+    let found: Vec<runner.worktrees.LowFolder> = []
+    let owners = field(spec, "repositories")
+    if owners is .Object { keys, values } {
+        for i in 0..keys.len() {
+            runner.worktrees.low_folders(mut found, keys[i], values[i].as_str() ?? "")
+        }
+    } else { return [] }
+    found.sort_by { a, b =>
+        if a.bot != b.bot { a.bot.cmp(b.bot) } else { a.task.cmp(b.task) }
+    }
+    let plan: Vec<LowCandidate> = []
+    let start: u64 = 0
+    while start < found.len() {
+        let end = std.num.min<u64>(start + 500, found.len())
+        let listed: Map<str, u64> = []
+        let queries: Vec<str> = []
+        for i in start..end {
+            let bot = found[i].bot.clone()
+            let task = found[i].task.clone()
+            listed.insert("$bot:$task", i)
+            queries.push("{\"bot\":\"$bot\",\"task\":\"$task\"}")
+        }
+        report.batches.push(end - start)
+        let content = std.text.join(queries, ",")
+        let answer = request(port, "runners/me/session-tasks", "{\"sessions\":[$content]}", "")
+        let sessions = field(answer.body, "sessions")
+        if !success(answer) || !sessions.is_array() || sessions.len() > queries.len() { return [] }
+        let seen: Set<str> = []
+        for row in rows(sessions) {
+            let bot = string(row, "bot")
+            let task = string(row, "task")
+            let .Some(index) = listed.lookup("$bot:$task") else { return [] }
+            if !seen.insert("$bot:$task") { return [] }
+            if running.contains("$bot:task:$task") { continue }
+            let turn = std.time.parse_rfc3339(string(row, "last_turn_at")) catch { std.Malformed { .. } => continue }
+            let last = turn.ns
+            if last <= 0 || last > now { continue }
+            let state = string(row, "status")
+            let done = state == "done" || state == "closed" || state == "declined"
+            let owner = string(row, "owner")
+            if !done && (owner.is_empty() || now - last < 86400000000000) { continue }
+            let rank: u64 = if done { 0 } else if owner == "bot:$bot" { 2 } else { 1 }
+            let position = plan.len()
+            plan.push(LowCandidate { folder: found[index].clone(), rank, last, position })
+        }
+        start = end
+    }
+    // Rank only after all pages have succeeded. Preserve the server's order
+    // among sessions with identical owner priority and last turn timestamps.
+    plan.sort_by { a, b =>
+        if a.rank != b.rank { a.rank.cmp(b.rank) }
+        else if a.last != b.last { a.last.cmp(b.last) }
+        else { a.position.cmp(b.position) }
+    }
+    report.complete = true
+    plan
+}
+
+priv fn low_sessions(port: u64, spec: std.json.Value) -> str
+    needs { Local, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let report = LowReport {}
+    let goal = number(spec, "needed_bytes", 0)
+    if goal == 0 { report.complete = true; return std.json.encode(report) }
+    let now = std.time.wall_ns()
+    if !field(spec, "now").is_null() {
+        let fixed = std.time.parse_rfc3339(string(spec, "now")) catch { std.Malformed { .. } => return std.json.encode(report) }
+        now = fixed.ns
+    }
+    let plan = low_order(port, spec, now, mut report)
+    for item in plan { report.candidates.push(item.folder.path.clone()) }
+    for item in plan {
+        if flag(spec, "review_only") || report.freed_bytes >= goal { break }
+        let row = item.folder.clone()
+        let key = row.name.replace("/", "__")
+        if protected_path(spec, row.path) || protected_path(spec, "repos/$key") ||
+            protected_path(spec, "retired/${row.task}/$key") { continue }
+        if !runner.worktrees.prepare_low_session(row) { continue }
+        let bytes = runner.worktrees.reclaim_parked(row.name, row.task)
+        if bytes > 0 {
+            report.reclaimed.push(row.path.clone())
+            report.freed_bytes += bytes
+        } else { report.parked.push(row.path.clone()) }
+    }
+    std.json.encode(report)
+}

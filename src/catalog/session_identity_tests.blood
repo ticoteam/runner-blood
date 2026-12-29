@@ -1,0 +1,63 @@
+namespace runner
+
+test "the two shared sessions and each conversation follow their own clearing epochs" {
+    let a = json(r#"{"conversation":{"id":"c-ben"},"bot_session_epoch":3,"session_epoch":0}"#)
+    for shared in ["bot", "public"] {
+        let wide = clear_epoch(a, shared)
+        assert wide.scope.is_empty() && wide.revision == .Some(3)
+        let old = json(r#"{"conversation":{"id":"c-ben"}}"#)
+        assert clear_epoch(old, shared).revision.is_none()
+        let local = clear_epoch(json(r#"{"conversation":{"id":"c-ben"},"session_epoch":4}"#), shared)
+        assert local.scope == "c-ben" && local.revision == .Some(4)
+    }
+    for own in ["conversation:c-ben", "task:t1"] {
+        let current = clear_epoch(a, own)
+        assert current.scope == "c-ben" && current.revision == .Some(0)
+    }
+    assert source_revision(a).encode() == r#"["",3]"#
+    let no_scope = json(r#"{"session_epoch":5}"#)
+    assert clear_epoch(no_scope, "task:t1").revision.is_none()
+}
+
+test "chat and task identities follow the requested session mode and the botops default" {
+    let raw = r#"{"bot":"ops","config":{},"conversation":{"id":"c1"},"task":null}"#
+    assert conversation_key(json(raw)) == "bot"
+    let task = raw.replace("null", r#"{"id":"t1","session_task_id":"t0"}"#)
+    assert conversation_key(json(task)) == "task:t0"
+    let shared = raw.replace("{}", r#"{"session":"bot"}"#)
+    let separate = raw.replace("{}", r#"{"session":"task"}"#)
+    assert conversation_key(json(shared.replace("null", r#"{"id":"t1"}"#))) == "bot"
+    assert conversation_key(json(separate)) == "conversation:c1"
+    assert conversation_key(json(raw.replace("ops", "botops"))) == "conversation:c1"
+    assert conversation_key(json(shared.replace("ops", "general-manager").replace("c1", "goals"))) == "bot"
+    assert conversation_key(json(separate.replace("ops", "general-manager").replace("c1", "owner"))) == "conversation:owner"
+}
+
+test "native roots never cross audience classes and only a root adopts a legacy conversation" {
+    let raw = r#"{"bot":"ops","config":{},"conversation":{"id":"sub","root_id":"r1","audience_class":"public"},"task":null,"session_epoch":1,"bot_session_epoch":4}"#
+    let hidden = raw.replace("public", "private")
+    let shared = raw.replace("{}", r#"{"session":"bot"}"#)
+    let task = r#"{"id":"t1"}"#
+    assert conversation_key(json(raw)) == "root:r1:public" && turn_lane(json(raw)) == "main"
+    assert conversation_key(json(hidden)) == "root:r1:private"
+    assert conversation_key(json(hidden.replace("null", task))) == "task:t1"
+    assert conversation_key(json(raw.replace("{}", r#"{"session":"task"}"#))) == "root:r1:public"
+    assert conversation_key(json(shared)) == "public"
+    assert conversation_key(json(shared.replace("public", "private"))) == "root:r1:private"
+    for public_task in [task, r#"{"id":"t1","private":0}"#] {
+        assert conversation_key(json(shared.replace("null", public_task))) == "bot"
+    }
+    assert adopted_key("root:r1:private") == "conversation:r1"
+    for key in ["public", "bot", "task:t1", "root::public", "root:r1:private:profile:x:y"] {
+        assert adopted_key(key).is_empty()
+    }
+    let public_epoch = clear_epoch(json(raw), "public")
+    assert public_epoch.scope.is_empty() && public_epoch.revision == .Some(4)
+    for room in [hidden, hidden.replace("sub", "r1")] {
+        let a = json(room)
+        assert conversation_key(a) == "root:r1:private"
+        let epoch = clear_epoch(a, conversation_key(a))
+        assert epoch.scope == "r1" && epoch.revision == .Some(1)
+        assert source_revision(a).encode() == r#"["r1",1]"#
+    }
+}

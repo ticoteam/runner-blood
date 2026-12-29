@@ -1,0 +1,66 @@
+namespace runner.isolation
+
+// Each row is one observed process, from a fixture or from the live table in
+// launch.blood. This file only decides. It has no signal capability.
+@derive(std.Json)
+priv struct Member {
+    argv: Vec<str> = []
+    pid: u64
+    uid: u64 = 0
+    parent: u64 = 0
+    group: u64 = 0
+    session: u64 = 0
+    born: u64 = 0
+    current: u64 = 0
+    tracked: bool = false
+    grouped: bool = false
+    zombie: bool = false
+    mark: str = ""
+}
+
+priv fn protected(pid: u64, parents: Map<u64, u64>, roots: Set<u64>) -> bool {
+    let here = pid
+    for i in 0..parents.len() {
+        let _ = i
+        if roots.contains(here) { return true }
+        let parent = parents.lookup(here) ?? 0
+        if parent <= 1 || parent == here { return false }
+        here = parent
+    }
+    // Inconsistent ancestry during a process-table change. Defer the decision.
+    true
+}
+
+// Which processes a finished turn left behind, or why that cannot be decided.
+priv fn leftover(processes: Vec<Member>, e: Input, supervisor: u64) -> (str, Vec<u64>) {
+    let result: Vec<u64> = []
+    let parents: Map<u64, u64> = []
+    for p in processes {
+        if parents.contains(p.pid) { return ("duplicate_pid", result) }
+        parents.insert(p.pid, p.parent)
+    }
+    let roots: Set<u64> = []
+    let keep: Set<u64> = []
+    let groups: Set<u64> = []
+    for pid in e.keep_trees { let _ = roots.insert(pid) }
+    for pid in e.keep { let _ = keep.insert(pid) }
+    for g in e.groups {
+        if g > 1 && (keep.contains(g) || !parents.contains(g)) { let _ = groups.insert(g) }
+    }
+    for p in processes {
+        if p.pid <= 1 || p.pid == supervisor || p.zombie || keep.contains(p.pid) { continue }
+        if p.current != p.born || protected(p.pid, parents, roots) { continue }
+        let inferred = p.grouped || p.tracked || groups.contains(p.group) || groups.contains(p.session)
+        if p.mark == "own" || (p.mark.is_empty() && inferred) { result.push(p.pid) }
+    }
+    result.sort()
+    ("", result)
+}
+
+priv fn sweep(e: Input) -> str {
+    if e.processes.len() > 4096 { return error("snapshot_too_large") }
+    let (problem, result) = leftover(e.processes, e, e.supervisor)
+    if !problem.is_empty() { return error(problem) }
+    let pids = std.json.encode(result)
+    "{\"candidates\":$pids}"
+}

@@ -1,0 +1,250 @@
+// Synthetic reply and service times adapted from Tico's
+// runner-rs/src/upload_pace/streamed.rs at c4cf6bd113 (Apache-2.0).
+namespace runner.pace
+
+pub struct Step {
+    pub at: u64
+    pub row: runner.storage.Row
+}
+
+priv fn add_step(mut steps: Vec<Step>, at: u64, kind: str, move payload: str) {
+    steps.push(Step { at, row: runner.storage.Row { kind: kind.clone(), payload } })
+}
+
+pub fn workload() -> Vec<Step> {
+    let steps: Vec<Step> = []
+    add_step(mut steps, 0, "status", r#"{"waiting":""}"#)
+    let at: u64 = 10_000
+    for n in 0..2000 {
+        if n > 0 && n % 400 == 0 {
+            for phase in ["started", "completed"] {
+                add_step(mut steps, at, "tool", "{\"item_id\":\"call_$n\",\"name\":\"shell\",\"phase\":\"$phase\"}")
+                at += 10_000
+            }
+        }
+        let padded = "0000$n"
+        let label = padded[padded.len()-5..padded.len()]
+        add_step(mut steps, at, "delta", "{\"text\":\"Acme renewal line $label is on track. \"}")
+        at += 10_000
+    }
+    add_step(mut steps, at, "message", r#"{"text":"Acme's renewal summary is ready.","final":true}"#)
+    add_step(mut steps, at, "tokens", r#"{"input":1200,"output":3400}"#)
+    add_step(mut steps, at, "status", r#"{"done":true}"#)
+    steps
+}
+
+priv struct Lane {
+    aid: str
+    start: u64
+    poll: u64
+    pushed: u64 = 0
+    ack: i64 = 0
+    sending: i64 = 0
+    began: u64 = 0
+    arrival: u64 = 0
+    queue: Queue = Queue {}
+}
+
+priv struct Stats {
+    first: Vec<u64> = []
+    controls: Vec<u64> = []
+    written_first: Vec<u64> = []
+    written_controls: Vec<u64> = []
+    uploads: Vec<u64> = []
+    polls: Vec<u64> = []
+    writer_free: u64 = 0
+}
+
+priv fn percentile(mut samples: Vec<u64>, p: u64) -> u64 {
+    if samples.is_empty() { return 0 }
+    samples.sort()
+    samples[(samples.len() * p + 99) / 100 - 1]
+}
+
+priv fn elapsed(start_ns: u64) -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - start_ns) / 1000
+}
+
+priv fn collect(mut stats: Stats, turn: Lane, steps: [Step], now: u64, burst: bool) {
+    stats.uploads.push(now - turn.began)
+    for mark in turn.queue.pending {
+        if mark.seq > turn.sending { break }
+        let step = steps[mark.seq.to_u64()-1]
+        let emitted = if burst { mark.at } else { turn.start + step.at }
+        if mark.seq == 2 {
+            stats.first.push(now - emitted)
+            stats.written_first.push(now - mark.at)
+        }
+        if mark.seq != 1 && mark.urgent {
+            stats.controls.push(now - emitted)
+            stats.written_controls.push(now - mark.at)
+        }
+    }
+}
+
+priv fn send_time(turn: Lane, load: Load, fixed: bool) -> u64 {
+    if turn.queue.pending.is_empty() { return std.u64.MAX }
+    if fixed {
+        if turn.queue.posted is .Some(last) { return std.num.min<u64>(last + 50_000, turn.poll) }
+        return 0
+    }
+    std.num.min<u64>(turn.queue.deadline(load) ?? std.u64.MAX, turn.poll)
+}
+
+priv fn accept(db: runner.storage.Db, mut turn: Lane, steps: [Step]) needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    let upload = db.batch(turn.aid, turn.pushed.to_i64())?
+    if upload.rows.is_empty() { fail runner.storage.Error.Missing }
+    // Compare with the independent source schedule, including content and order.
+    let expected = turn.ack
+    for row in upload.rows {
+        if row.seq != expected + 1 { fail runner.storage.Error.Invalid }
+        let step = steps[expected.to_u64()]
+        if row.kind != step.row.kind || row.payload != step.row.payload { fail runner.storage.Error.Invalid }
+        expected += 1
+    }
+    turn.sending = expected
+}
+
+priv fn enqueue(db: runner.storage.Db, mut turn: Lane, steps: [Step], now: u64, start_ns: u64, simulated: bool, burst: bool) needs { runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let rows: Vec<runner.storage.Row> = []
+    let begin = turn.pushed
+    while turn.pushed < steps.len() {
+        let step = steps[turn.pushed]
+        if !burst && turn.start + step.at > now { break }
+        if burst && rows.len() == 100 { break }
+        rows.push(step.row.clone())
+        turn.pushed += 1
+    }
+    if rows.is_empty() { return }
+    let last = db.append_batch(turn.aid, rows.view_of())?
+    if last != turn.pushed.to_i64() { fail runner.storage.Error.Invalid }
+    let written = if simulated { now } else { elapsed(start_ns) }
+    for i in begin..turn.pushed {
+        let step = steps[i]
+        turn.queue.push((i + 1).to_i64(), step.row.kind, step.row.payload.len(), written)
+    }
+}
+
+@derive(std.Json)
+priv struct Summary {
+    mode: str
+    fixed: bool
+    turns: u64
+    events: u64
+    deltas: u64
+    uploads: u64
+    first_count: u64
+    control_count: u64
+    input_count: u64
+    uploads_per_turn: f64
+    first_p50_us: u64
+    first_p95_us: u64
+    control_p95_us: u64
+    first_from_commit_p50_us: u64
+    first_from_commit_p95_us: u64
+    control_from_commit_p95_us: u64
+    upload_p95_us: u64
+    input_p95_us: u64
+    elapsed_us: u64
+    simulated_us: u64
+    wall_events_per_second: f64
+}
+
+// The hub is one FIFO writer shared by all requests. Simulated time ignores
+// local disk latency. Live time includes it. Accelerated mode measures only
+// burst storage/serialization/ack throughput, without poll or service delays.
+pub fn benchmark(turns: u64, fixed: bool, mode: str) -> str needs { runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let simulated = mode == "simulated"
+    let burst = mode == "accelerated"
+    if !simulated && !burst && mode != "live" { fail runner.storage.Error.Invalid }
+    if turns != 1 && turns != 10 && turns != 30 { fail runner.storage.Error.Invalid }
+    let db = runner.storage.open("bench.sqlite")?
+    defer runner.storage.Db.close(move db)
+    let steps = workload()
+    let lanes: Vec<Lane> = []
+    for i in 0..turns {
+        let aid = "a-bench-$i"
+        db.record(aid, "{\"id\":\"$aid\"}")?
+        let start: u64 = if burst { 0 } else { 7000 * i }
+        lanes.push(Lane { aid, start, poll: start + 1_000_000 })
+    }
+    let stats = Stats {}
+    let load = Load {}
+    let start_ns = std.sys.Clock.now()
+    let now: u64 = 0
+    loop {
+        if !simulated { now = elapsed(start_ns) }
+        load.turns = 0
+        for lane in lanes {
+            if lane.start <= now && lane.ack.to_u64() < steps.len() { load.turns += 1 }
+        }
+        let next: u64 = std.u64.MAX
+        for turn in mut lanes {
+            if turn.ack.to_u64() == steps.len() { continue }
+            if !simulated { now = elapsed(start_ns) }
+            if turn.sending > turn.ack && turn.arrival <= now {
+                collect(mut stats, turn, steps.view_of(), now, burst)
+                load.observe(now - turn.began)
+                db.ack(turn.aid, turn.sending)?
+                turn.queue.sent(turn.sending, now)
+                turn.ack = turn.sending
+                if turn.ack.to_u64() == steps.len() { continue }
+            }
+            enqueue(db, mut turn, steps.view_of(), now, start_ns, simulated, burst)?
+            if !simulated { now = elapsed(start_ns) }
+            if turn.pushed < steps.len() {
+                let at = if burst { now } else { turn.start + steps[turn.pushed].at }
+                next = std.num.min<u64>(next, at)
+            }
+            if turn.sending == turn.ack {
+                let due = send_time(turn, load, fixed)
+                if (burst && !turn.queue.pending.is_empty()) || due <= now {
+                    turn.began = now
+                    accept(db, mut turn, steps.view_of())?
+                    if !simulated { now = elapsed(start_ns) }
+                    let cost: u64 = if burst { 0 } else { 3000 + 15 * (turn.sending - turn.ack).to_u64() }
+                    stats.writer_free = std.num.max<u64>(now, stats.writer_free) + cost
+                    turn.arrival = stats.writer_free
+                } else {
+                    next = std.num.min<u64>(next, due)
+                }
+            }
+            if turn.sending > turn.ack { next = std.num.min<u64>(next, turn.arrival) }
+            if !burst {
+                if now >= turn.poll {
+                    stats.writer_free = std.num.max<u64>(now, stats.writer_free) + 1500
+                    stats.polls.push(stats.writer_free - now)
+                    turn.poll = stats.writer_free + 1_000_000
+                }
+                next = std.num.min<u64>(next, turn.poll)
+            }
+        }
+        if next == std.u64.MAX { break }
+        if simulated {
+            now = std.num.max<u64>(now, next)
+        } else {
+            let wall = elapsed(start_ns)
+            if next > wall { std.sys.Clock.sleep(std.time.nanos((next - wall) * 1000)) }
+        }
+    }
+    let wall = std.num.max<u64>(1, elapsed(start_ns))
+    let count = stats.uploads.len()
+    let events = turns * steps.len()
+    if stats.first.len() != turns || stats.controls.len() != 10 * turns { fail runner.storage.Error.Invalid }
+    let report = Summary {
+        mode: mode.clone(), fixed, turns, events, deltas: turns * 2000, uploads: count,
+        first_count: stats.first.len(), control_count: stats.controls.len(), input_count: stats.polls.len(),
+        uploads_per_turn: count.to_f64() / turns.to_f64(),
+        first_p50_us: percentile(mut stats.first, 50),
+        first_p95_us: percentile(mut stats.first, 95),
+        control_p95_us: percentile(mut stats.controls, 95),
+        first_from_commit_p50_us: percentile(mut stats.written_first, 50),
+        first_from_commit_p95_us: percentile(mut stats.written_first, 95),
+        control_from_commit_p95_us: percentile(mut stats.written_controls, 95),
+        upload_p95_us: percentile(mut stats.uploads, 95),
+        input_p95_us: percentile(mut stats.polls, 95),
+        elapsed_us: wall, simulated_us: if simulated { now } else { 0 },
+        wall_events_per_second: events.to_f64() * 1000000.0 / wall.to_f64(),
+    }
+    std.json.encode(report)
+}

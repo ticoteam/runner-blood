@@ -1,0 +1,176 @@
+namespace runner
+
+// Fixed fixture roots only. Keep the entire entry unless it is a single
+// disposable cache file in a private directory. There is no recursive unlink.
+priv struct ScratchEntry {
+    kind: str
+    name: str
+    path: str
+    bytes: u64 = 0
+    newest: i64 = 0
+    stamp: str = ""
+}
+
+priv fn scratch_home(name: str) -> bool {
+    let caches: Vec<str> = [
+        ".cache/pip", ".cache/uv", ".cache/pypoetry/cache", ".npm/_cacache", ".cache/yarn",
+        ".yarn/berry/cache", ".local/share/pnpm/store", ".cache/node-gyp", ".cargo/registry/cache",
+        ".cargo/registry/src", ".cache/go-build", "go/pkg/mod/cache/download", ".gradle/caches",
+        ".m2/repository", ".cache/bazel", ".cache/sccache", ".cache/ccache",
+    ]
+    caches.contains(name)
+}
+
+priv fn scratch_sensitive(name: str) -> bool {
+    let bytes: [u8] = name
+    let buffer = std.bytes.Bytes.new()
+    for c in bytes { buffer.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    let folded = buffer.to_str() ?? ""
+    for word in ["auth", "secret", "credential", "token", ".key", ".pem", "cookies", "login data", "local state"] {
+        if folded.contains(word) { return true }
+    }
+    false
+}
+
+priv fn scratch_set_root(kind: str, name: str) -> str {
+    if kind == "home_cache" && scratch_home(name) { return "scratch/fixture-home/$name" }
+    if !session_slug(name) || scratch_sensitive(name) { return "" }
+    if kind == "tmp" && !name.starts_with("tico-") { return "scratch/fixture-temp/$name" }
+    if kind == "orphaned_bot_data" && name.len() > 9 && name.ends_with(".data") &&
+        (name.starts_with("bot-") || name.starts_with("emp-")) {
+        return "scratch/fixture-data/$name"
+    }
+    ""
+}
+
+priv fn scratch_contains(path: str, listed: std.json.Value) -> bool {
+    if !listed.is_array() || listed.len() > 256 { return true }
+    for item in rows(listed) {
+        let .Str(refpath) = item else { return true }
+        if refpath.is_empty() || refpath.starts_with("/") || refpath.contains("..") { return true }
+        let relative = refpath.trim()
+        if relative.starts_with("./") { relative = relative[2..relative.len()].clone() }
+        if relative.starts_with("/") || relative.ends_with("/") || relative.ends_with("/.") ||
+            relative.contains("//") || relative.contains("/./") || relative.starts_with("./") { return true }
+        if relative.is_empty() || relative == "." || relative == path ||
+            relative.starts_with("$path/") || path.starts_with("$relative/") { return true }
+    }
+    false
+}
+
+priv fn scratch_assigned(name: str, listed: std.json.Value) -> bool {
+    if !listed.is_array() || listed.len() > 512 { return true }
+    for item in rows(listed) {
+        let .Str(bot) = item else { return true }
+        if !session_slug(bot) || "${bot}.data" == name { return true }
+    }
+    false
+}
+
+priv fn scratch_holds(fixture: std.json.Value, item: ScratchEntry, final: bool) -> str {
+    if scratch_contains(item.path, field(fixture, "scratch_held")) { return "in_use" }
+    if final && ((try fixture.get("arriving_held")) is .Ok(_)) && scratch_contains(item.path, field(fixture, "arriving_held")) {
+        return "in_use"
+    }
+    if item.kind == "orphaned_bot_data" {
+        if scratch_assigned(item.name, field(fixture, "assigned_dirs")) { return "assigned" }
+        if final && ((try fixture.get("arriving_dirs")) is .Ok(_)) && scratch_assigned(item.name, field(fixture, "arriving_dirs")) {
+            return "assigned"
+        }
+    }
+    ""
+}
+
+priv fn scratch_private(dir: str) -> bool needs { std.sys.Fs } {
+    for marker in [".git", "HEAD", "objects", "refs"] {
+        if (try std.sys.Fs.lstat("$dir/$marker")) is .Ok(_) { return false }
+    }
+    true
+}
+
+priv fn scratch_inspect(mut item: ScratchEntry) -> str needs { Local, std.sys.Fs } {
+    let base = std.sys.Fs.lstat("scratch") catch { std.sys.IoError { .. } => return "unreadable" }
+    if base.kind != .Dir { return "unreadable" }
+    let path = ""
+    for part in item.path.split("/") {
+        path = if path.is_empty() { part.clone() } else { std.path.join(path, part) }
+        let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return "unreadable" }
+        if stat.kind != .Dir { return "live_file" }
+        if stat.dev != base.dev { return "mounted" }
+        if !scratch_private(path) { return "git_checkout" }
+    }
+    let dir = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return "unreadable" }
+    let files = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return "unreadable" }
+    if files.len() > 128 { return "too_many_entries" }
+    for file in files {
+        if file.name == "fixture-cache.tmp" { continue }
+        if scratch_sensitive(file.name) { return "credential_name" }
+    }
+    if files.len() != 1 || files[0].name != "fixture-cache.tmp" { return "unreadable" }
+    let child = "$path/fixture-cache.tmp"
+    let meta = std.sys.Fs.lstat(child) catch { std.sys.IoError { .. } => return "unreadable" }
+    if meta.kind != .File || meta.nlink != 1 || (meta.mode & 73u16) != 0 { return "live_file" }
+    if meta.dev != base.dev { return "mounted" }
+    let allocated = Local.allocated(child)
+    if allocated <= 0 { return "unreadable" }
+    item.bytes = allocated.to_u64()
+    item.newest = std.num.max<i64>(dir.modified.ns, meta.modified.ns) / 1_000_000_000
+    item.stamp = "${dir.dev}-${dir.inode}-${dir.changed.ns}-${meta.inode}-${meta.changed.ns}"
+    ""
+}
+
+priv fn scratch_sets(mut tally: Sweep, fixture: std.json.Value, now: i64, low: bool) needs { Local, std.sys.Fs } {
+    let entries = field(fixture, "scratch_sets")
+    if !entries.is_array() || entries.len() > 128 { return }
+    let seen: Set<str> = Set.new()
+    let plan: Vec<ScratchEntry> = []
+    for row in rows(entries) {
+        let kind = string(row, "kind")
+        let name = string(row, "name")
+        let path = scratch_set_root(kind, name)
+        if path.is_empty() || !seen.insert(path.clone()) { continue }
+        if !low && kind == "orphaned_bot_data" { continue }
+        let item = ScratchEntry { kind, name, path }
+        let reason = scratch_inspect(mut item)
+        if reason.is_empty() { reason = scratch_holds(fixture, item, false) }
+        let age: i64 = if low && item.kind == "tmp" { 14400 } else { 86400 }
+        if reason.is_empty() && item.kind != "home_cache" && item.newest >= now - age { reason = "recent" }
+        if !reason.is_empty() { disk_note(mut tally, item.kind, reason, item.bytes); continue }
+        plan.push(move item)
+    }
+    scratch_order(mut plan)
+    for item in plan {
+        let reason = scratch_holds(fixture, item, true)
+        let latest = item.clone()
+        if reason.is_empty() { reason = scratch_inspect(mut latest) }
+        if reason.is_empty() && (latest.stamp != item.stamp || latest.bytes != item.bytes) { reason = "changed" }
+        if reason.is_empty() {
+            let path = item.path.clone()
+            if (try std.sys.Fs.remove("$path/fixture-cache.tmp")) is .Ok(_) {
+                let _ = try std.sys.Fs.remove(path)
+            } else { reason = "unreadable" }
+        }
+        disk_note(mut tally, item.kind, reason, item.bytes)
+    }
+}
+
+priv fn scratch_order(mut plan: Vec<ScratchEntry>) {
+    plan.sort_by { a, b =>
+        if a.kind != b.kind { b.kind.cmp(a.kind) }
+        else if a.kind == "tmp" { a.newest.cmp(b.newest) }
+        else { b.bytes.cmp(a.bytes) }
+    }
+}
+
+test "oldest temporary entries precede largest orphan and home caches" {
+    let plan: Vec<ScratchEntry> = []
+    for kind in ["home_cache", "tmp", "orphaned_bot_data"] {
+        for i in 1..4 {
+            plan.push(ScratchEntry { kind: kind.clone(), name: "", path: "", bytes: i, newest: i.to_i64() })
+        }
+    }
+    scratch_order(mut plan)
+    assert plan[0].kind == "tmp" && plan[0].newest == 1 && plan[2].newest == 3
+    assert plan[3].kind == "orphaned_bot_data" && plan[3].bytes == 3 && plan[5].bytes == 1
+    assert plan[6].kind == "home_cache" && plan[6].bytes == 3 && plan[8].bytes == 1
+}

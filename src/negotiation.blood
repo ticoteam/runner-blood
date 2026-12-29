@@ -1,0 +1,227 @@
+namespace runner
+
+priv struct Negotiation {
+    device: str = ""
+    held: Map<str, u64> = []
+    unavailable: Vec<str> = []
+    managed: bool = false
+    browser: bool = false
+    screen: bool = false
+    compute: bool = false
+    plain: bool = false
+    burst: bool = false
+    computer_logins: bool = false
+    accounts: bool = false
+    credentials: bool = false
+    sources: bool = false
+    attempts: bool = false
+    models: bool = false
+    heartbeat_posts: u64 = 0
+    clock: BeatClock = BeatClock {}
+    unanswered: str = ""
+    body: str = ""
+    sent_at: u64 = 0
+    replay: bool = false
+    call: Flight = Flight {}
+}
+
+// One heartbeat from its first question to its last answer. A real run spreads
+// it over many passes, and a fixture does all of it in one.
+priv struct BeatRound {
+    busy: bool = false
+    began: u64 = 0
+    periodic: bool = false
+    readied: bool = false
+    call: Flight = Flight {}
+    posted: bool = false
+    post: BeatPost = BeatPost {}
+    size: u64 = 0
+    readiness: std.json.Value = .Null
+    compute: str = ""
+    running: str = ""
+    extra: str = ""
+}
+
+priv struct BeatPost {
+    body: str = ""
+    sent: Vec<str> = []
+    signature: str = ""
+    quiet: bool = false
+}
+
+priv fn offers(n: Negotiation, name: str, at: u64) -> bool {
+    !n.unavailable.contains(name) && (n.held.get(name) ?? 0) <= at
+}
+
+priv fn claims(active: Vec<Turn>, lanes: bool, managed: bool) -> str {
+    let checked: Vec<str> = []
+    for t in active {
+        let name = if lanes { "${t.bot}|${turn_lane(t.attempt)}" } else { t.bot.clone() }
+        if !checked.contains(name) { checked.push(move name) }
+    }
+    checked.sort()
+    let busy = std.json.encode(checked)
+    if !lanes { return "{\"next_run\":true,\"busy_bots\":$busy}" }
+    let places = if managed { ",\"start_places\":true" } else { "" }
+    "{\"next_run\":true,\"busy_bots\":[],\"busy_lanes\":$busy$places}"
+}
+
+priv fn outstanding(n: Negotiation, at: u64) -> bool {
+    !n.unanswered.is_empty() && at < n.sent_at + 60000000
+}
+
+priv fn claim_next(mut n: Negotiation, port: u64, active: Vec<Turn>, at: u64, blocks: bool, mut scratch: std.bytes.Bytes) -> Option<Reply>
+    needs { Local } {
+    if n.call.handle.is_none() {
+        n.replay = outstanding(n, at)
+        if !n.replay {
+            n.body = claims(active, offers(n, "busy_lanes", at), n.managed)
+            n.sent_at = at
+            n.unanswered = "claim:$at"
+        }
+    }
+    loop {
+        let .Some(answer) = hub_ask(mut n.call, blocks, port, "jobs/claim", n.body, n.unanswered, mut scratch) else { return .None }
+        if answer.status == 422 && n.body.contains("\"busy_lanes\"") {
+            if failure_field(answer, "detail").contains("start_places") { n.managed = false }
+            else { n.held.insert("busy_lanes", at + 600000000) }
+            // The older form names no lanes, so this happens at most once.
+            n.replay = false
+            n.body = claims(active, false, false)
+            n.unanswered = "claim:$at:legacy"
+            n.sent_at = at
+            continue
+        }
+        if !retryable(answer) { n.unanswered = "" }
+        return .Some(answer)
+    }
+}
+
+priv fn negotiate(mut n: Negotiation, detail: str, sent: Vec<str>, at: u64) -> bool {
+    let changed = false
+    let until = at + 600000000
+    let bare = false
+    for part in detail.split("; ") {
+        let full = part.split(":")[0].replace("[", ".").replace("]", "")
+        let name = if full.starts_with("body.") { full[5..].clone() } else { full.clone() }
+        if name == "capabilities" { bare = true; continue }
+        if !name.starts_with("capabilities.") { continue }
+        let index = std.num.parse_u64(name[13..]) catch { _ => continue }
+        bare = true
+        if index < sent.len() {
+            n.held.insert(sent[index].clone(), until)
+            changed = true
+        }
+    }
+    if !changed && !sent.is_empty() && bare {
+        let drop = sent[sent.len()-1].clone()
+        for name in newest_capabilities() {
+            if sent.contains(name) { drop = name.clone(); break }
+        }
+        n.held.insert(drop, until)
+        changed = true
+    }
+    changed
+}
+
+priv fn capacity_refused(detail: str, current: u64) -> bool {
+    if current <= 32 { return false }
+    for word in detail.replace(";", " ").split(" ") {
+        if word.starts_with("capacity:") || word.starts_with("body.capacity:") { return true }
+    }
+    false
+}
+
+priv fn heartbeat_post(mut n: Negotiation, mut book: Instructions, r: BeatRound) -> BeatPost needs { Local } {
+    let at = r.began
+    let platform = if Local.darwin() == 1 { "darwin" } else { "linux" }
+    n.heartbeat_posts += 1
+    let sent = capabilities(n, at)
+    let jobs = if n.compute && offers(n, "compute_running", at) { ",\"compute_running\":${r.running}" } else { "" }
+    let info = std.json.object()
+    if r.readiness is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == "compute" || !offers(n, "readiness.${keys[i]}", at) { continue }
+            if keys[i] == "runtimes" || keys[i] == "bots" || keys[i] == "harnesses" {
+                let group = if keys[i] == "runtimes" { gated_runtimes(values[i], n) } else { values[i].clone() }
+                info.push(keys[i], readiness_rows(n, keys[i], group, field(r.readiness, "runtimes"), at))
+                continue
+            }
+            info.push(keys[i], values[i])
+        }
+    }
+    if !jobs.is_empty() && offers(n, "readiness.compute", at) { info.push("compute", json(r.compute)) }
+    let ready = info.finish().encode()
+    let device = if n.device.is_empty() || !offers(n, "device_id", at) { "" }
+        else { ",\"device_id\":${std.json.encode(n.device)}" }
+    let profiles = profile_reports(field(r.readiness, "runtimes"), n)
+    let base = "{\"version\":\"0.5.4\",\"platform\":\"$platform\",\"capacity\":${r.size},\"readiness\":$ready,\"capabilities\":${std.json.encode(sent)}$device$jobs${r.extra}$profiles}"
+    let body = filter_reports(n, instruction_body(mut book, base), at)
+    let signature = steady_fields(json(base))
+    if n.heartbeat_posts == 1 && quiet_pass(n.clock, signature, at, !book.sent.is_empty()) {
+        n.heartbeat_posts = 0
+        return BeatPost { quiet: true }
+    }
+    BeatPost { body, sent, signature }
+}
+
+// The round's result, or nothing when a changed heartbeat should follow.
+priv fn heartbeat_answered(mut n: Negotiation, mut book: Instructions, mut r: BeatRound, answer: Reply) -> Option<Reply> {
+    let at = r.began
+    if success(answer) {
+        if !valid_heartbeat_limit(answer.body) { return .Some(Reply { status: answer.status }) }
+        n.clock.last = r.post.signature.clone()
+        n.clock.sent = at
+        n.managed = flag(answer.body, "start_places")
+        report_support(mut n, answer.body)
+        return .Some(answer.clone())
+    }
+    if n.heartbeat_posts == 20 { return .Some(answer.clone()) }
+    if answer.status == 413 && shrink_instructions(mut book) { return .None }
+    if answer.status != 422 { return .Some(answer.clone()) }
+    let detail = failure_field(answer, "detail")
+    if negotiate(mut n, detail, r.post.sent, at) { return .None }
+    let issued = json(r.post.body)
+    let refused = refused_report(issued, detail)
+    if !refused.is_empty() && offers(n, refused, at) {
+        n.held.insert(refused, at + 600000000)
+        return .None
+    }
+    if capacity_refused(detail, r.size) { r.size = 32; return .None }
+    if hold_readiness(mut n, field(issued, "readiness"), detail, at) { return .None }
+    if !rollback_report(mut n, r.post.body, detail) { return .Some(answer.clone()) }
+    .None
+}
+
+priv fn heartbeat(mut n: Negotiation, mut book: Instructions, mut r: BeatRound, port: u64, blocks: bool, mut scratch: std.bytes.Bytes) -> Option<Reply>
+    needs { Local } {
+    loop {
+        if !r.posted {
+            r.post = heartbeat_post(mut n, mut book, r)
+            if r.post.quiet { return .Some(Reply {}) }
+            r.posted = true
+        }
+        let .Some(answer) = hub_ask(mut r.call, blocks, port, "runners/heartbeat", r.post.body, "", mut scratch) else { return .None }
+        r.posted = false
+        let last = heartbeat_answered(mut n, mut book, mut r, answer)
+        if last.is_some() { return last }
+    }
+}
+
+test "capability holds use the positions of the original request and expire" {
+    let n = Negotiation {}
+    let sent: Vec<str> = ["one", "two", "three"]
+    assert negotiate(mut n, "body.capabilities[0]: extra; capabilities.2: extra", sent, 10)
+    assert !offers(n, "one", 11) && offers(n, "two", 11) && !offers(n, "three", 11)
+    assert offers(n, "one", 600000010)
+    assert !negotiate(mut n, "ready.capabilities.1: extra", sent, 19)
+    assert !capacity_refused("capacity: old", 32)
+    assert capacity_refused("capacity: old", 64)
+    assert capacity_refused("body.capacity: Input should be less than or equal to 32", 64)
+    assert !capacity_refused("body.readiness.capacity_note: bad", 64)
+    assert !capacity_refused("body.readiness.capacity: unavailable", 96)
+    assert capacity_refused("body.worktrees: failed; body.capacity: too high", 96)
+    assert offers(n, "capacity", 20)
+    assert negotiate(mut n, "body.capabilities: bad", sent, 600000020)
+    assert offers(n, "two", 600000021) && !offers(n, "three", 600000021)
+}

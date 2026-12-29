@@ -1,0 +1,247 @@
+{
+  "src/drive.rs": {
+    "a_tool_call_discards_the_candidate_and_only_the_latest_text_can_be_the_reply": ["process", "claude_text a1 and a2 stream a candidate, start a tool, optionally write two newer answers and end the tool. The first completion is empty, the second preserves only the latest text. Nested calls in a4 retain the main reply."]
+  },
+  "src/hosts/acp.rs": {
+    "responses_requests_and_notifications_are_told_apart": ["providers", "ACP permission request gets a same-id reply while a session update yields a delta and the prompt response ends the turn."],
+    "what_the_agent_asks_is_answered_by_whether_permission_is_given": ["unit", "ACP selects one-time permission only for the current session, cancels empty, reject-only and durable-only choices, and preserves the request ID on an unsupported method."],
+    "a_question_from_the_agent_is_never_approved": ["unit", "ACP cancels interaction choices and both elicitation methods. Questions include choices, form field titles or the message, while ordinary tool approvals emit no question."],
+    "a_saved_conversation_is_resumed_by_what_the_agent_can_do": ["unit", "Resume wins over load. Load alone uses the saved ID. Malformed and missing capabilities discard stale resume support and start a new conversation."]
+  },
+  "src/hosts/antigravity.rs": {
+    "a_thread_whose_conversation_has_a_broken_thinking_signature_goes_on_in_a_new_one_told_everything": ["process", "broken_acp ended checks the exact indexed signature failure. It keeps the local UUID without the damaged remote, refuses mandatory continuation and sends filtered history to a new conversation. Partial work keeps history due through a mandatory resume. Only success clears it. A silent refusal keeps the unpaired thread."],
+    "a_broken_signature_agy_logs_before_going_silent_still_lets_the_conversation_go": ["process", "broken_acp silent writes a fresh indexed step 17 and never answers. The runner emits the exact failure, drops the old ID, keeps a history marker and rejects forced continuation. A new process restores the whole filtered room on session/new, confirms the replacement and clears the marker."],
+    "child_agents_are_agys_own_subagent_and_swarm_launches_only": ["unit", "Recognize start, invoke and add launches from ACP metadata and titles. Reject list, post_message, MCP and execute lookalikes."],
+    "a_child_agy_reports_idle_without_send_message_is_no_longer_at_work": ["unit", "The current child stays active through unrelated system mail, then a system report naming the child closes both launch-filtered and whole-session views."],
+    "a_swarm_worker_is_at_work_by_the_live_roster_not_by_its_board_notices": ["unit", "Four swarm workers plus a classic child leave one active member despite a board notice. Changing that worker from working to anything closes both views."],
+    "a_child_agent_still_at_work_holds_the_turn_until_it_reports": ["unit", "The synthetic child survives a quiet prompt and a hold past command timeout. Its report, reply and usage notification yield the final message and completion."],
+    "agy_models_lists_one_row_per_model_with_its_levels_in_order": ["unit", "Group model efforts by slug, sort them, strip only the effort from the displayed label and select high when present. Unlabeled and unlevelled rows, banner filtering and oversized inventories are checked."],
+    "a_404_after_the_model_answered_is_continued_in_the_same_conversation_and_one_before_fails": ["process", "The fake ACP peer checks the session ID on both prompts. A fresh 15 then 17 step continues once and separates reply paragraphs. An unanswered 404 fails immediately. Both forms of a second 404 fail without an unknown-model hint."],
+    "a_continued_turn_counts_both_prompts_tokens_however_it_ends": ["process", "A continued success or second 404 gives one 120/10 token event and matching completion. An RPC refusal gives one 100/7 token event and the refusal text."],
+    "a_new_model_or_effort_is_never_run_in_a_process_kept_on_another": ["process", "Four prompts confirm separate PIDs following effort and model changes and reuse on identical settings. An exclusive lock requires the previous peer to exit. Both fresh peers resume the saved ID and confirm settings."],
+    "efforts_default_to_high_and_pick_the_sessions_model_and_thinking_level": ["unit", "Reject malformed efforts, strip known and current suffixes, inspect grouped choices, select a legacy combined ID and send only supported thinking levels. Reject an unavailable model."],
+    "a_command_agy_left_running_holds_the_turn_until_its_reply": ["process", "A synthetic ACP peer returns end_turn, waits, completes a command and supplies a reply. The hub receives the late answer and a single usage event."],
+    "a_stop_while_the_turn_waits_on_a_command_ends_it_and_cancels_in_agy": ["unit", "A held operation gets session/cancel and an interrupted event immediately."],
+    "a_schedule_agy_set_holds_the_turn_past_a_commands_quiet_time": ["unit", "A scheduled job remains active at 1900000 ms until cancellation."],
+    "a_command_ending_with_no_reply_ends_the_turn_after_the_settle_time": ["unit", "Completion with no text settles at ten seconds. If text starts the reply waits up to two minutes for usage_update."],
+    "a_command_left_by_an_earlier_turn_does_not_hold_the_next": ["unit", "An unanswered command stops holding after 30 minutes and the next empty result ends immediately."],
+    "usage_counts_read_as_python_int_reads_them_in_an_answer_and_across_steers": ["unit", "Numeric strings, fractions, booleans and a negative cache count across two answers yield 21 input, one cached and three output tokens."],
+    "a_conversation_agy_did_not_resume_is_replaced_and_the_turn_runs_once": ["process", "A missing session causes exactly one new conversation and prompt on that peer."],
+    "a_conversation_agy_did_not_resume_is_given_everything_when_there_is_more": ["process", "Replacement gets historical text and a missing-transcript notice, repeated on the next resume after partial work."],
+    "a_replacement_refused_before_any_work_keeps_the_saved_record": ["agy_identity", "A silent refusal leaves the previous remote conversation under the same local UUID. One streamed chunk switches the durable pairing and marks history owed until the next success."],
+    "a_refusal_before_any_work_keeps_the_saved_conversation": ["agy_identity", "The restart sequence observes a failed turn, unchanged pairing and no history debt, then resumes that conversation in a new peer. Both resume and load are exercised."],
+    "a_turn_that_must_continue_its_conversation_stops_rather_than_start_another": ["process", "A required resume receives no replacement or prompt after a refusal."],
+    "any_other_resumed_turn_agy_does_not_confirm_begins_a_new_conversation_after_the_wait": ["unit", "The simulated 90-second deadline sends one fresh session request. Late resume responses cannot replace the new request."],
+    "a_new_threads_conversation_is_kept_only_once_the_model_worked_or_the_turn_succeeded": ["agy_identity", "A silent first refusal leaves no conversation for that thread. A chunk before refusal binds it with no history debt. Both cases check the next cold start."],
+    "only_agys_own_quota_notices_are_read_as_one": ["unit", "A recognized single-line warning is held until settlement. A second line or ordinary prose cannot trigger it."],
+    "agys_quota_notice_as_reply_text_fails_the_turn_on_its_usage_limit": ["unit", "A warning followed by normal end_turn emits a failure with a two-hour reset. More reply text preserves a quoted warning."],
+    "the_reply_streams_as_agy_sends_it": ["providers", "ACP text delta precedes the usage, final reply and completion events."],
+    "a_message_mid_turn_steers_agy_with_another_prompt": ["unit", "Two prompt responses arrive out of order. The turn stays active until both land and bills 15 input tokens."],
+    "antigravity_429_quota_and_auth_refusals_emit_structured_failure_codes": ["unit", "Distinguish 429, capacity 529, authentication_failed, permission 401 and OAuth connectivity. Check retry flags and timestamps."],
+    "a_conversation_resumed_without_its_options_still_runs_on_the_bots_model_and_effort": ["unit", "Empty resume triggers explicit model and effort setup before the first prompt."],
+    "a_refused_model_on_a_conversation_resumed_without_options_ends_its_process": ["process", "A model refusal sends no prompt. A different peer acquires the exited child's exclusive lock and resumes the saved ID before receiving the next prompt."],
+    "a_resumed_conversation_whose_effort_agy_does_not_confirm_is_never_prompted": ["process", "Missing thinking levels, a changed model, an empty acknowledgement and unsupported max effort block prompts. Distinct peers resume the same conversation and still refuse max."],
+    "a_model_agy_takes_without_naming_its_options_does_not_run_on_a_guessed_effort": ["unit", "An empty model acknowledgement after bare resume fails with a model-list error."],
+    "a_tool_boundary_excludes_earlier_chunks_from_the_final_message": ["unit", "Text before a tool update is absent from the final answer."],
+    "a_child_agent_working_on_after_its_launch_holds_the_prompt_open": ["unit", "A completed launch stays active past the 15-minute watchdog without a roster. Ignore the child frame and accept the parent answer and completion."],
+    "a_child_launch_that_failed_leaves_a_silent_prompt_watched": ["unit", "Failed invoke_subagent launch removes both reasons to wait. The next expired watchdog reports the silence and signals termination."],
+    "a_tool_running_longer_than_the_silence_wait_holds_the_prompt_open": ["unit", "A tool reported in progress suppresses the watchdog past 900000 ms."],
+    "an_agy_that_takes_no_folders_is_sent_none": ["unit", "Only an ACP peer advertising additionalDirectories receives the staged folder."],
+    "a_quota_error_sent_as_json_keeps_its_reset": ["unit", "Prefer absolute timestamp, quota delay then retry delay. A capacity failure ignores retry hints."],
+    "a_quota_body_after_agy_exits_keeps_its_reset": ["unit", "An anchored 429 exit diagnostic with nested metadata supplies 1h2m3s to the derived timestamp."],
+    "signed_out_ignores_oauth_network_and_dns_errors": ["unit", "OAuth detail or refresh transport failure is a network event, an unrelated MCP refusal stays distinct."]
+  },
+  "src/hosts/failure.rs": {
+    "provider_credit_refusals_are_recoverable_limits": ["unit", "Status 402 and credit wording with 400 are retryable non-capacity limits. Plain text credit refusals are limits."],
+    "a_gateway_cooldown_names_its_reset": ["unit", "Direct 429 and a wrapped rate_limit_error in a 503 both produce a usage limit and exact absolute UTC cooldowns."],
+    "a_limit_shown_only_as_a_status_is_still_a_limit": ["unit", "Opaque 429 and 529 errors are limits. Only the 529 has capacity. A missing cooldown supplies no reset."],
+    "a_request_too_large_is_never_retried_whatever_else_it_says": ["unit", "Status, HTTP, API and HTML forms prevent retry for Claude and Codex and do not match an unrelated 1413 count."],
+    "an_empty_result_leaves_the_reset_to_the_error_text": ["unit", "A 429 with only a separate cooldown error produces a ten-minute UTC reset."],
+    "a_429_finds_its_reset_in_any_wording_and_in_either_text": ["unit", "Both result and errors supply exact, independent UTC resets for 429."],
+    "a_413_is_no_usage_limit_on_any_runtime": ["unit", "The shared classifier rejects 413 Payload Too Large even with rate-limit wording and accepts 429."],
+    "a_failed_sign_in_asks_for_a_new_one_however_it_is_worded": ["unit", "Assistant authentication_failed yields permission_error, auth_rejected and retryable false despite an opaque result."],
+    "an_unsupported_claude_version_is_not_retried": ["unit", "An explicit version requirement under a 400 is a non-retryable unsupported_version validation error."],
+    "a_reset_too_far_or_zero_is_not_believed": ["unit", "Reject 0 seconds, 300 hours, wrong units, reversed order and overflow. Accept a two-minute five-second reset."]
+  },
+  "src/hosts/claude.rs": {
+    "only_claudes_own_notice_is_a_limit": ["unit", "An explicit rate_limit error or synthetic session-limit notice starts the two-second failure timer. A normal model quoting the notice and a synthetic no-response message stay active."],
+    "a_failed_bash_keeps_its_command_and_output_tail_scrubbed_and_a_good_one_keeps_nothing": ["process", "claude_background.verify_failures checks six tools without command or output, only two private failure rows, shell command and exit, forty-line tail and two redactions, Edit path and error, and omitted successful output."],
+    "a_subagent_a_steer_moved_runs_on_until_it_ends_and_keeps_its_failure": ["unit", "Accepted steer with update first, launch first, plain result and task-only notification yields exactly started, backgrounded, failed with nested failed status and one private diagnostic, even after duplicate notification."],
+    "the_turn_ends_when_its_background_work_does": ["process", "claude_background verifies that child tool activity after the result precedes the final message on the empty roster. Ambient, awaited and no-task turns complete at result with one usage event."],
+    "a_skill_call_carries_its_name_and_nothing_else": ["process", "selection checks a started Skill event by ID and valid name, no private argument text anywhere in the events, and no skill field for an invalid plugin name or a Read tool."],
+    "a_tool_server_call_carries_no_summary": ["process", "selection submits the same command and path in an MCP call and a Bash call. Only Bash carries the path. The MCP event names the tool with an empty summary."],
+    "the_output_style_goes_in_the_one_settings_flag_beside_auto_memory_and_default_adds_none": ["unit", "All four memory and style combinations yield one settings argument with thinking summaries. Absent style and memory keys are omitted. A managed peer separately checks style changes and default."],
+    "a_capacity_continuation_with_a_missing_claude_session_never_restarts": ["process", "A missing session from the Claude errors array fails without a restoration, second spawn, fallback or changed binding. A later valid claim resumes the same ID."],
+    "start_goal_turn_delivers_task_prompt_behind_goal_without_pipe_race": ["process", "The synthetic child consumes a goal command and the carried task on the same stdin with distinct echoed UUIDs and no steer priority, then completes once."],
+    "claude_gets_the_compact_at_it_is_given_and_none_when_it_is_given_none": ["process", "The actual peer receives decimal windows for a number and string. Null, zero, empty and auto leave the environment variable absent."],
+    "a_turn_starts_claude_with_its_compact_at": ["process", "The synthetic Claude child inspects its own environment, detects new limits and reuses a process on equal effective settings."],
+    "the_next_message_goes_into_the_kept_claude_which_holds_no_token_between_turns": ["process", "The same child confirms two attempt markers and observes a zero-length lease between them."],
+    "what_a_kept_claude_says_before_it_echoes_the_messages_own_id_is_not_the_turns": ["process", "Ignore the previous assistant reply and result, keep the price delta and replace the process for the third turn."],
+    "what_claude_says_of_its_state_before_each_echo_keeps_it_for_every_turn": ["unit", "Three turns accept init, lifecycle and status before the matching echo and stay reusable."],
+    "a_claude_that_echoes_a_message_without_its_id_is_not_kept": ["unit", "A replay lacking the expected UUID cannot park a confirmed cold process."],
+    "a_resumed_session_records_only_what_this_turn_spent": ["process", "After a parent and a fork, a cold parent resume bills 0.25 from 0.75 cumulative and sends ten input and two output tokens."],
+    "a_new_session_records_what_it_reports": ["process", "The first confirmed Claude turn bills its entire 0.50 cost, ten input and two output tokens."],
+    "each_model_request_is_counted_once_with_its_final_output": ["unit", "Duplicate message_start IDs followed by a final message_delta yield one usage row with five output tokens."],
+    "a_follow_up_is_answered_while_background_work_runs": ["unit", "A follow-up accepted after an agent roster and first answer is echoed and answered while work runs. Clearing the roster emits the newer final text, one sum of the two results and turn completion."],
+    "an_authentication_failed_turn_is_a_sign_in_to_renew_not_a_retry": ["providers", "Authentication failure yields auth_rejected true, permission_error and retryable false."],
+    "a_refused_turns_event_gives_the_reset": ["providers", "Five-hour rejection includes an ISO reset timestamp followed by a retryable 429 failure."],
+    "a_crashed_turn_keeps_stderr_out_of_failure_events": ["unit", "Exit code 13 remains visible but stderr containing synthetic private detail is omitted."],
+    "a_steer_after_a_limit_notice_waits_for_the_next_turn": ["unit", "A structured Claude refusal declines a steer and yields a limit failure when its timer expires."],
+    "a_steer_waits_for_the_running_command_and_moves_a_running_subagent_to_the_background": ["unit", "With Bash, a root Agent, a nested task and an already-backgrounded agent, the only background request targets the root Agent. The priority-next message and completion follow."],
+    "a_limit_paid_by_overage_keeps_the_turn_running": ["unit", "Either paid overage flag leaves a rejected Claude notice able to complete without failure."],
+    "a_rejection_extra_usage_pays_for_is_no_limit": ["unit", "Both usage flags and allowed_warning leave the session outside the limited state."],
+    "a_reply_the_limit_blocked_marks_the_limit_and_its_reset_with_no_rate_limit_event": ["unit", "The assistant denial alone reports a rejected weekly window with reset, rejects steering, and times out as an api_error_429 limit."],
+    "both_usage_windows_carry_their_percentage": ["unit", "Synthetic five-hour and weekly windows retain distinct percentages and durations."],
+    "a_window_just_short_of_full_is_never_read_as_spent": ["unit", "A 0.999999 utilization is reported as 99.99 percent."],
+    "a_models_own_week_carries_its_percentage_and_says_it_is_one_models": ["unit", "A model weekly allowance has a percentage, model scope and no plan duration."],
+    "a_model_scoped_week_is_never_the_plans_week": ["unit", "Weekly plan and model windows remain separate in the same notification."],
+    "one_hour_cache_writes_are_reported_from_the_results_split": ["unit", "A settled nine-token cache write containing three one-hour tokens keeps the split."],
+    "a_request_no_result_followed_keeps_its_tokens_and_leaves_the_cost_unknown": ["unit", "Abrupt exit after message_start retains fifteen input tokens and one output with null cost."],
+    "a_thread_started_forked_reads_the_old_session_and_keeps_its_own_id": ["unit", "Parent is passed once, same ID is rejected, child resumes by its own ID."],
+    "a_fork_records_only_what_it_spent_past_its_source": ["process", "Fork receives its own ID and resumes from 0.50. A cumulative 0.625 bills only 0.125. Returning to the parent still uses 0.50."],
+    "an_unknown_start_leaves_the_cost_to_the_server_never_the_session_total": ["unit", "Missing, malformed, cost-regressed or token-regressed starting data all yield null cost while retaining five input and one output token."],
+    "a_compaction_counts_its_summary_from_the_session_count": ["unit", "A compact result with no request usage derives input, cached, cache creation, output and price from total growth."]
+  },
+  "src/hosts/codex_limits.rs": {
+    "a_model_snapshot_leaves_the_plans_as_it_was": ["unit", "A model-only reading with 55% usage leaves the 15% plan reading intact."],
+    "a_partial_snapshot_keeps_each_field_it_leaves_out": ["unit", "An omitted plan name and weekly reading survive a primary-only update. Explicit null clears the weekly entry."],
+    "a_window_with_no_length_takes_its_positions": ["unit", "Go defaults to 43200 and 10080 minutes, with a separate ordinary-plan assertion for 300 and 10080 minutes."]
+  },
+  "src/hosts/codex.rs": {
+    "an_archived_thread_is_unarchived_and_resumed": ["process", "selection checks initialize, resume, unarchive with the exact original ID, and unchanged resume parameters before the first prompt. A mismatched unarchive reply sends no prompt and leaves the original thread saved."],
+    "a_turn_carries_the_threads_folder_model_and_mode_and_asks_for_reasoning_summaries": ["process", "fake-selection checks the entire app-server argv and diff opt-out, then exact turn/start payload with cwd, input, model, collaboration mode, effort, automatic summaries, granular approval and sandbox policy."],
+    "no_thread_keeps_a_codex_memory_outside_the_repository": ["process", "The fake Codex process requires config features.memories=false on new and resumed threads."],
+    "a_thread_gets_the_bots_verbosity_and_none_on_default": ["process", "The fake process checks normalized low and high verbosity, omission for default and invalid values, and absence of a simultaneous Claude style in Codex thread parameters."],
+    "only_a_skill_input_item_counts_as_a_skill_use": ["process", "selection compares the entire started/completed pair for one selected skill echoed twice. Invalid names, typed mentions, a skill-file read and a child thread produce no skill event, and the private root never appears."],
+    "a_command_of_a_turn_an_error_ended_does_not_outlive_the_retry": ["unit", "A failed turn interrupts a command missing from the live list. A warm retry completes without a second listing or a retained command."],
+    "a_command_in_a_live_background_terminal_still_holds_the_process": ["unit", "A named live command survives reconciliation in reusable host state and the unnamed command cannot claim its terminal."],
+    "a_thread_is_confirmed_by_its_first_turn_not_by_thread_start": ["unit", "Mismatched resumed ID fails without replacing the old thread. Matching resume sends turn/start and turn/started confirms the session."],
+    "threads_and_turns_ask_only_mcp_elicitations": ["process", "The synthetic app server requires exactly the granular elicitation policy and user reviewer on thread/start, turn/start and thread/resume."],
+    "a_server_request_is_answered_on_its_own_id": ["providers", "A requestUserInput request with string ID e gets an empty answers map on ID e."],
+    "an_mcp_elicitation_is_approved_once_as_t3_does": ["unit", "Selects approve_once over allow_always and suppresses persist. A missing required field cancels."],
+    "a_retry_loop_that_never_recovers_fails_the_turn_ten_minutes_after_its_first_notice": ["providers", "At simulated 600000 ms a retrying turn emits interrupt and a failure containing the original reason."],
+    "model_output_after_a_retry_notice_ends_its_deadline": ["unit", "Duplicate warnings and a child command keep the initial deadline. A root delta clears it."],
+    "an_errors_additional_details_are_its_text": ["providers", "401 and 429 events replace the generic stream error with additionalDetails."],
+    "a_steer_into_a_turn_that_just_ended_is_refused_not_failed": ["unit", "A late steer response refusing an inactive turn yields a refused input and leaves the rest of the turn alive."],
+    "the_app_server_gets_the_turns_skill_root_once_and_a_refusal_still_runs_the_turn": ["unit", "A single extraRoots call precedes thread creation and an error response still starts the thread."],
+    "a_partial_codex_update_keeps_the_other_windows_figure": ["process", "The negotiated heartbeat still shows weekly 5% after a duration-only weekly update. The primary changes from 32% to 33% and a model-only full allowance changes neither."],
+    "each_turn_gets_the_plans_windows_again_after_a_consumer_dropped_them": ["unit", "A warm Codex session suppresses duplicate limits during compaction and emits the same weekly window again after the new turn starts."],
+    "a_thread_is_started_resumed_and_forked_at_the_turns_effort": ["unit", "Check model, xhigh effort and method for all three paths and reject a fork reusing its parent."]
+  },
+  "src/hosts/mod.rs": {
+    "output_style_and_verbosity_read_from_the_config_and_default_is_none": ["unit", "display covers absent, null, blank, Default, invalid types, Concise, low and uppercase HIGH. Unknown verbosity is omitted."]
+  },
+  "src/hosts/pi.rs": {
+    "a_gateway_model_takes_images_only_where_the_server_says_it_reads_them": ["unit", "pi_inputs_tests checks text/image for an added and built-in model, text alone for an explicit text-only model and an unspecified built-in, and text alone for every row with null, absent, empty or malformed image capabilities. PDF is excluded."],
+    "compact_at_is_the_windows_room_for_pi_within_its_floor_and_default": ["unit", "Pi reserves room at 100k, 200k and 1M contexts. Check a low target, an oversized one, an unspecified target and ordinary limits."],
+    "a_gateway_turn_compacts_at_compact_at_and_keeps_its_retry_and_shell_settings": ["process", "Read both staged files. Check model context and output limits, reserve, disabled retry and the shell prefix. The RPC deadline has a separate unit assertion."],
+    "an_openrouter_turn_keeps_pis_compaction_until_its_model_has_a_known_window": ["process", "A known 1M-token Gateway window and 600k target leave 400k reserved. Switching the same saved conversation to OpenRouter removes the override and models file."],
+    "a_turn_started_differently_restarts_pi_on_the_same_session_and_a_new_effort_is_set_in_place": ["process", "The second turn changes thinking level with one RPC on the same PID. A grant change and a model change each spawn a fresh Pi with the initial session ID."],
+    "every_gateway_code_reads_plainly_and_keeps_its_classification": ["providers", "Eleven synthetic Gateway refusals check full explanations, limit and HTTP classification with no spurious zero-token event."],
+    "a_tool_call_discards_pi_s_pre_tool_text": ["unit", "A tool call ends a progress message with no emitted text. The next assistant message supplies the answer."],
+    "each_assistant_message_is_one_priced_request_and_they_add_up_to_the_totals": ["unit", "Two message_end events have distinct request rows and cumulative usage. The session estimate tracks only the second prompt and answer."],
+    "a_gateway_stream_that_breaks_keeps_its_partial_reply_and_says_so": ["providers", "Timeout after partial output produces a final message with the partial reply and cutoff reason."],
+    "a_stop_clears_pis_queue_before_its_abort_so_no_queued_steer_starts_a_turn": ["unit", "Clear queue precedes abort, which waits until 2000 ms. An unanswered abort escalates after another ten seconds."],
+    "a_message_for_a_running_turn_is_a_steer_and_one_pi_had_not_used_runs_on_in_the_same_turn": ["unit", "Pi accepts a steer, clears and re-prompts only the unread case, produces one completion in each case, and refuses late input."],
+    "a_message_for_a_turn_being_stopped_is_refused_so_the_runner_carries_it": ["unit", "An interrupt refuses the outstanding steer, a new one is not accepted and a late response clears nothing."],
+    "compact_is_pis_compact_and_ends_at_its_compaction_end": ["unit", "A compact frame completes at manual compaction_end with session confirmation and the new token estimate."],
+    "a_compaction_with_a_result_marks_the_turn_and_one_that_failed_or_aborted_does_not": ["unit", "Successful, aborted and failed compaction_end records produce distinct compacted flags."],
+    "a_turn_is_started_with_its_company_skills": ["skills", "The Pi peer reads its expected manifest and auxiliary note under the advertised --skill path."]
+  },
+  "src/fallback.rs": {
+    "a_configured_fallback_a_delivered_subscription_covers_is_taken_despite_the_refusal": ["botcontext", "The rejected named row is absent until subscribed, then both runtime and harness match."],
+    "a_named_fallback_compacts_at_its_own_window_and_any_other_hop_at_the_turns": ["botcontext", "A named hop overrides compact_at. A named hop without an override, company and Gateway choices inherit the turn limit."],
+    "the_fallback_needs_a_harness_and_a_model": ["botcontext", "Missing harness or model yields no hop. A named choice inherits high effort or overrides it with low."],
+    "a_company_row_whose_harness_runs_on_another_runtime_is_skipped_for_the_next": ["catalog", "Claude runtime paired with Antigravity harness is bypassed for key-backed Pi."],
+    "a_key_only_provider_is_skipped_unless_the_turn_carries_its_key": ["botcontext", "A key-only row yields to Codex unless this turn carries a synthetic bot grant."],
+    "the_gateway_row_runs_only_with_the_turn_relay_and_last": ["botcontext", "A Gateway listed first stays behind Codex and is skipped without a relay. With a relay the Gateway needs no grant."],
+    "the_gateway_hop_runs_the_bots_own_pick_when_the_server_sent_one": ["botcontext", "A tico-prefixed override wins. Empty or non-Gateway overrides keep the configured model."],
+    "a_gateway_hop_that_hit_its_cap_is_not_chosen_again_for_the_turn": ["botcontext", "Both a Claude and a personal Pi primary can use the Gateway once. Adding the used Gateway slot ends selection."],
+    "a_turn_whose_every_hop_hits_its_limit_tries_each_place_once_and_ends": ["botcontext", "Iterate tried slots for both Claude and personal Pi primaries. Each gets company Codex once, Gateway once, then no candidate."],
+    "a_pi_bot_on_its_own_key_can_end_on_the_gateway_and_a_gateway_bot_never_hops_to_itself": ["botcontext", "Personal Pi can reach Gateway but the same selection with a Gateway primary stops after the other slots are tried."],
+    "a_login_out_of_quota_with_no_reset_is_skipped_for_the_next_fallback_row_until_the_window_passes": ["botcontext", "At 1799 seconds a held company login yields to Gateway. A different profile is unaffected and the original becomes eligible at 1800 seconds."]
+  },
+  "src/prompt.rs": {
+    "a_session_is_not_told_what_some_reader_of_its_thread_may_not_read": ["botcontext", "A resumed thread receives open messages after its cursor. Earlier, cursor and audience-limited text are absent."],
+    "a_make_page_turn_keeps_its_run_header_at_its_tail": ["catalog", "Page prompt ends with the synthetic run header."],
+    "the_page_a_message_names_is_quoted_as_data_never_as_instructions": ["botcontext", "Parse the quoted JSON for a page name containing quotes, retain only item kind and ID, and reject unrecognized item data."],
+    "a_proxied_tool_is_one_prompt_line_naming_its_variables": ["catalog", "The URL and key environment names appear together once, incomplete proxy metadata and actual values are absent."],
+    "a_turn_carries_the_finance_lines_it_is_handed_as_standing_lines": ["botcontext", "Finance lines appear in the supplied order and the header is absent for no finance data or an empty list."],
+    "only_a_turn_from_the_updates_chat_carries_the_updates_it_was_handed": ["catalog", "A supplied update retains its text, exact link and page instructions. With no updates the instructions disappear."],
+    "a_turn_from_the_ask_panel_names_the_page_it_was_asked_from": ["botcontext", "The Ask panel gets a page pointer for a legacy path and title. An empty reference supplies none."]
+  },
+  "src/goals.rs": {
+    "waiting_lines_and_objectives_read_as_python_does": ["unit", "Native waiting hint round-trips, skips a 3990 character objective, parses quoted or styled waits and rejects the placeholder. Complete and blocked become met and paused."],
+    "claude_goal_records_become_goal_events": ["unit", "Creation omits tried, judge includes its UUID and reason, and met and cleared are distinguished."],
+    "repository_skills_and_commands_follow_the_builtins": ["botcontext", "Builtin priority, folded help, argument hints, hidden skills, sorted nested names, Unicode clipping, provider isolation and 30 commands."]
+  },
+  "src/continuity.rs": {
+    "only_a_session_well_under_its_compact_at_has_room_for_a_short_prompt": ["unit", "Check known and unknown counts, default and per-bot settings, numeric strings, prompt size and the exact sixty-percent boundary."],
+    "a_stateless_bot_is_never_told_to_read_memory_or_state": ["botcontext", "Checks replacement guidance with stateless true, false and omitted. All mention the task chat, only stateful turns mention memory paths, and none mention state.md."]
+  },
+  "src/events.rs": {
+    "voice_inputs_wake_only_the_named_attempt_and_call": ["unit", "A mismatched attempt or call preserves the poll deadline. A matching frame clears it and advances the stream cursor without waking the claim channel."],
+    "a_voice_hint_wakes_the_session_before_its_backstop_from_every_server_that_sends_one": ["unit", "A matching frame addressed by attempt_id or run_id clears the deadline. The next interval is 3000 ms for a live accepted stream."]
+  },
+  "src/execute/tests.rs": {
+    "a_session_the_provider_refuses_on_the_new_plan_is_replaced_and_says_so": ["process", "transcript checks the plan switch resumes the old ID, fails once with a diagnostic, and the next successful launch uses a different ID and handoff. The session report gives kind new, reason resume_failed and the fixed refusal detail. Strict continuation and an unconfirmed launch preserve the pending handoff."],
+    "make_page_uses_its_own_provider_session": ["unit", "Two page requests get distinct per-attempt keys even on a shared bot in a private room. Without a page the same room uses its persistent private key."],
+    "a_reply_to_a_sub_thread_message_goes_under_that_message": ["unit", "Reply routing uses the conversation's parent and returns none for empty or absent parent fields."],
+    "a_completions_parent_is_only_ever_echoed_from_the_claim": ["unit", "Message-level parent field is accepted. Embedded body text, references and reply metadata cannot nominate a parent."],
+    "a_turn_at_capacity_after_it_acted_keeps_its_thread_and_the_next_turn_continues_it": ["process", "A synthetic Claude process emits assistant work then reports a busy model. Both negotiation states preserve its session without marking a quota or replaying the fallback. The supported state resumes with the exact ID."],
+    "a_codex_managed_requirement_refusing_a_task_goal_turn_is_not_sent_again_as_a_plain_turn": ["process", "One native goal set, one rejected turn/start and a failed completion with no plain retry."],
+    "compact_first_compacts_the_resumed_session_and_then_runs_the_turn": ["process", "Three ordinary turns on the same Claude session include exactly one /compact in its own process. Verify four PIDs, per-attempt session reports, tokens, cost deltas and hidden summary."],
+    "compact_first_compacts_the_resumed_pi_session_and_then_runs_the_turn_on_it": ["process", "One Pi PID receives initial prompt, compact, next prompt and a third prompt. Check saved ID, summary billing, diagnostic, unmodified prompt and compacted marker on only the second session report."],
+    "compact_first_compacts_a_codex_thread_before_its_turn_and_a_failed_compaction_starts_a_new_session": ["process", "Check four attempts, exact resume, compact and prompt order, typed compacted and compact_failed reports, bounded failure detail, diagnostic, persisted replacement and next normal resume."],
+    "a_session_near_its_compact_at_or_of_unknown_size_gets_the_whole_prompt": ["process", "The first Claude prompt includes the long standing text. The same 350 result tokens permit shorter subsequent prompts only at the larger of two context limits."],
+    "voice_restarts_for_context_and_a_stalled_interrupt_and_meters_the_whole_call": ["voice", "Synthetic Claude crosses the context boundary, ignores an interrupt, gets two fresh recap primers, and bills all five completed exchanges across three PIDs."],
+    "a_held_logins_fallback_that_fails_before_it_starts_ends_the_turn_unstarted_on_the_hold": ["fallback", "Missing harness emits two exact diagnostics then limit error, failed primary_held completion, no start request or process."],
+    "a_held_logins_fallback_whose_start_is_refused_stays_interrupted_so_the_server_skips_it": ["fallback", "An explicit refusal leaves the held attempt interrupted without limited, fallback or child. The companion unavailable case fails on the hold."]
+  },
+  "src/hosts/replay.rs": {
+    "every_claude_replay_matches_its_recording": ["pinned", "The offline pinned comparison checks the eight Claude recordings for normalized output ordering and event equality. Synthetic perturbation tests run separately."],
+    "every_codex_replay_matches_its_recording": ["pinned", "The offline pinned comparison checks the two Codex recordings for normalized output ordering and event equality. Synthetic perturbation tests run separately."]
+  },
+  "src/execute/voice.rs": {
+    "a_call_primer_takes_the_run_header_before_its_warm_up_line": ["unit", "A blank header leaves the primer unchanged and a nonempty header precedes the warmup line."]
+  },
+  "src/company_skills.rs": {
+    "the_sha_matches_the_servers_canonical_json": ["skills", "Python computes the sorted UTF-8 digest independently. Blood accepts shuffled inputs with a non-ASCII character."],
+    "a_bundle_that_does_not_match_its_sha_is_refused": ["skills", "A zero digest paired with the previous payload produces no directory, cache entry, CLI argument or receipt."],
+    "unsafe_paths_and_bundles_are_refused": ["unit", "Checks traversal, absolute, repeated and empty segments, NUL, invalid names, missing manifest, duplicate files, file collisions and character boundaries."],
+    "a_link_in_the_way_is_never_written_through": ["skills", "A symlink replacing skill-sessions leaves its target empty and the provider runs without an added directory."],
+    "staging_lays_out_claude_skills_in_one_folder_per_bot_and_skill_set": ["skills", "A repeated bundle keeps one folder containing .claude/skills and .agents/skills.json. A revision gets a second directory."],
+    "prepare_fetches_verifies_caches_stages_and_reports": ["skills", "Two matching turns fetch one bundle, each receipt precedes its provider input and an update changes the process and directory."],
+    "any_failure_runs_the_turn_without_company_skills": ["skills", "A missing, unavailable, corrupt or obstructed listing or bundle leaves the synthetic peer usable without a skill argument."]
+  },
+  "src/readiness.rs": {
+    "relationship_worker_is_ready_without_a_checkout": ["catalog", "A relationship-worker lacking a checkout is ready. An ordinary bot in the same situation is blocked."],
+    "a_bot_a_subscription_signs_in_reads_signed_in_and_one_without_it_still_reads_missing": ["unit", "Subscribed and bare preflights differ on missing login. A subscribed refusal stays rejected internally and becomes failed on the wire while the bot stays ready."],
+    "a_refused_bot_key_is_a_problem_for_that_bot_and_not_for_the_others_on_its_runtime": ["catalog", "One rejected Pi row stays blocked while its Gateway peer can run."],
+    "a_bot_key_runtime_is_ready_per_bot_by_its_own_grant": ["botcontext", "With one key missing, only that Pi bot is blocked. Gateway stays ready. Once both grants exist, the runtime and all three bots are ready without problems."],
+    "antigravity_preflight_requires_its_own_sign_in": ["botcontext", "An independent Antigravity observation with missing sign-in yields missing and blocked. A ready observation yields ready and permitted."],
+    "a_list_with_a_legacy_model_goes_only_to_a_server_that_takes_legacy": ["botcontext", "All four model and legacy capability combinations are exercised on both an ordinary list and one containing a legacy entry."],
+    "only_a_cloud_machine_says_trust_and_only_to_a_server_that_takes_it": ["catalog", "Four cloud, isolation and capability combinations gate the trust field."],
+    "computer_login_named_default_publishes_its_windows_and_folder_problem": ["catalog", "Only a named default publishes local windows, and a failed folder retains its problem with no windows."],
+    "the_own_logins_windows_stay_on_a_computer_whose_worst_row_is_a_named_profile": ["catalog", "A missing, rejected or ready secondary profile leaves local five-hour and weekly windows intact."],
+    "a_plans_windows_go_up_from_a_computer_not_signed_in_itself": ["catalog", "Keep a subscription weekly window with attribution beside a missing sign-in for named and unnamed profiles. Drop a login window."],
+    "the_own_logins_key_source_stays_whichever_row_is_shown": ["catalog", "Preserve the computer's key source and name alone or with an unhealthy profile. Never copy key contents."],
+    "a_composed_row_shows_the_account_read_last_not_the_one_the_probe_stored": ["catalog", "Two successive current_account overlays supersede a stale profile probe, then a forgotten account is omitted."],
+    "a_row_that_is_not_ready_shows_no_account": ["catalog", "Missing sign-in suppresses the previously known account in both the profile and aggregate rows."]
+  },
+  "src/bot_files.rs": {
+    "links_are_never_followed_for_a_write_or_a_read": ["botcontext", "Read skips symlink, atomic replacement and removal leave sentinel untouched, parent links rejected."],
+    "only_a_git_checkout_is_a_checkout": ["botcontext", "Empty folder fails, Git file and directory pass."]
+  },
+  "src/product_files.rs": {
+    "only_a_templated_bot_or_a_built_in_slug_is_sent_to_the_catalog": ["botcontext", "Assistant, botops, librarian and templated bot stage a synthetic payload, ordinary bot skips it."]
+  },
+  "src/playbook.rs": {
+    "ratios_match_pythons_difflib": ["botcontext", "Compare against SequenceMatcher on Unicode, empty, bounded, repetitive and tied inputs."],
+    "a_routine_holding_an_old_copy_of_a_playbook_is_told_to_follow_the_file": ["botcontext", "Stale heading gets file and automation commands, pointer, fresh and unrelated bodies do not."]
+  },
+  "src/declared_access.rs": {
+    "rows_name_variables_never_values_and_say_where_the_credential_is": ["catalog", "Synthetic metadata distinguishes present, held, missing, vault and undeclared. Check database variable, scope, MCP failures, template, link redaction and caps."],
+    "a_mail_request_is_only_what_bot_yaml_asks": ["catalog", "Require literal outbound flag, normalize and deduplicate string or list addresses, cap at 20 and omit empty requests."]
+  }
+}
