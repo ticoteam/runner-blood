@@ -158,6 +158,20 @@ priv fn close_child(mut t: Turn) needs { Local } {
     t.stopping = false
 }
 
+// Once a person's stop has been passed on, the end of a command, a state or a
+// count is no news: the result says the turn is over. The hub shows the first
+// change at once and gathers what follows it for a quarter of a second, so a
+// row uploaded ahead of the result would hold the result back that long.
+// Text is still kept, and the counts still go with the result.
+priv fn winding_down(t: Turn, event: std.json.Value) -> bool {
+    if !t.lease.stopped || t.interrupt_ms == 0 { return false }
+    match string(event, "kind") {
+        "tool" | "tokens" => true,
+        "status" => field(event, "yielded").is_null(),
+        _ => false,
+    }
+}
+
 priv fn store_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: u64)
     needs { runner.storage.SQLite } fails { runner.storage.Error } {
     let writes: Vec<runner.storage.Row> = []
@@ -236,6 +250,7 @@ priv fn store_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: u
         if kind == "delta" && string(event, "delta_kind") != "thought" { t.deltas.push(string(event, "text")) }
         if kind == "tool" { t.tools_ran = true }
         if kind == "error" { t.text = string(event, "error") }
+        if winding_down(t, event) { continue }
         match kind {
             "delta" | "message" | "tokens" | "status" | "error" | "tool" | "diagnostic" | "goal" => {
                 let payload = std.json.object()

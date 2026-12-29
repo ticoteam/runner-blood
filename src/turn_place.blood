@@ -11,6 +11,10 @@ priv struct TurnPlace {
     run: RealRun = RealRun {}
     // The word by which the desk knows the child of now.
     guest: str = ""
+    // When that child was started.
+    asked: u64 = 0
+    // It started on an earlier fetch, so one has to follow beside the model.
+    behind: bool = false
     // main, task, copy or scratch.
     kind: str = ""
     main: str = ""
@@ -169,10 +173,10 @@ test "each room has its own copy and keeps it" {
 
 // True once the turn has its folder. It stays false while a child works and
 // after a refusal, which is then the turn's outcome.
-priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: CredentialDesk, config: std.json.Value, now: u64) -> bool
+priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: CredentialDesk, mut fetches: FetchDesk, config: std.json.Value, now: u64) -> bool
     needs { Local, std.sys.Fs, std.sys.Stdio } {
     if !active[at].real.active || active[at].place.stage == "ready" { return true }
-    if active[at].place.stage == "asking" { return place_answer(mut active[at], mut desk, now) }
+    if active[at].place.stage == "asking" { return place_answer(mut active[at], mut desk, mut fetches, now) }
     if now < active[at].place.again { return false }
     if active[at].place.since == 0 { active[at].place.since = now }
     let attempt = active[at].attempt.clone()
@@ -228,9 +232,11 @@ priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: Cre
     let used: Vec<str> = []
     for i in 0..active.len() { if i != at && !active[i].place.main.is_empty() { used.push(active[i].place.main.clone()) } }
     ask.push("used", json(std.json.encode(used)))
+    fetch_words(mut fetches, active[at].place.main, attempt, mut ask, now)
     let guest = folder_begin(mut active[at].place.run, mut desk, pool.tools.socket, bot, ask.finish(), now + PLACE_MS)
     if guest.is_empty() { return place_fail(mut active[at], "The turn's folder could not be prepared") }
     active[at].place.guest = guest
+    active[at].place.asked = now
     active[at].place.stage = "asking"
     false
 }
@@ -255,10 +261,12 @@ priv fn place_fallback(mut t: Turn, why: str) -> bool needs { std.sys.Stdio } {
     false
 }
 
-priv fn place_answer(mut t: Turn, mut desk: CredentialDesk, now: u64) -> bool needs { Local, std.sys.Stdio } {
+priv fn place_answer(mut t: Turn, mut desk: CredentialDesk, mut fetches: FetchDesk, now: u64) -> bool needs { Local, std.sys.Stdio } {
     let .Some(said) = folder_said(mut t.place.run, mut desk, mut t.place.guest, now) else { return false }
     t.place.making = false
     folder_notes(said)
+    fetch_noted(mut fetches, t.place.main, t.bot, said, t.place.asked, number(t.attempt, "generation", 0))
+    t.place.behind = flag(said, "skipped")
     let problem = string(said, "problem")
     let kind = string(said, "kind")
     if !said.is_object() {
@@ -387,9 +395,23 @@ priv fn left_saved() -> Map<str, str> needs { std.sys.Fs } {
     left
 }
 
+// Empty when the hub does not name the task: it leaves out one it will not speak of.
+priv fn task_status(body: std.json.Value, bot: str, task: str) -> str {
+    for row in rows(field(body, "sessions")) {
+        if string(row, "bot") == bot && string(row, "task") == task { return string(row, "status") }
+    }
+    ""
+}
+
+test "only the hub's word about this bot's task says that it is finished" {
+    let body = json(r#"{"sessions":[{"bot":"b","task":"t1","status":"done"},{"bot":"a","task":"t1","status":"open"}]}"#)
+    assert task_status(body, "b", "t1") == "done" && task_status(body, "a", "t1") == "open"
+    assert task_status(body, "a", "t2").is_empty() && task_status(.Null, "a", "t1").is_empty()
+}
+
 // What a finished turn committed goes to the remote. True once nothing is
 // left to do. The turn keeps its folder until then.
-priv fn place_publish(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: CredentialDesk, mut files: RealPublish, leaving: bool, now: u64) -> bool
+priv fn place_publish(port: u64, mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: CredentialDesk, mut files: RealPublish, mut fetches: FetchDesk, leaving: bool, now: u64) -> bool
     needs { Local, std.sys.Fs, std.sys.Stdio } {
     let stage = active[at].place.publish.clone()
     if stage == "done" { return true }
@@ -413,19 +435,19 @@ priv fn place_publish(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: 
         abandon(mut active[at].renewal)
         abandon(mut active[at].polling)
         active[at].place.publish = "waiting"
-        let task = field(active[at].attempt, "task")
-        let named = empty_or(string(task, "session_task_id"), string(task, "id"))
-        if kind == "task" && identifier(named) {
-            real_ask(mut active[at].real, "tasks/$named", "closed", now)
-            if active[at].real.stage == "closed" { active[at].place.publish = "asking" }
-        }
+        if kind == "task" { active[at].place.publish = "asking" }
         return false
     }
     if stage == "asking" {
-        let .Some(reply) = fetch_step(mut active[at].real.run, now) else { return false }
-        let status = if fetch_ok(reply) { string(field(json(reply.body), "task"), "status") } else { "" }
+        // The turn's own token ended with its result, so the runner asks as itself.
+        let task = active[at].place.task.clone()
+        let row = std.json.object()
+        row.push("bot", .Str(active[at].bot.clone()))
+        row.push("task", .Str(task.clone()))
+        let one = row.finish().encode()
+        let .Some(reply) = ask(port, "runners/me/session-tasks", "{\"sessions\":[$one]}", "") else { return false }
+        let status = if success(reply) { task_status(reply.body, active[at].bot, task) } else { "" }
         if status.is_empty() {
-            let task = active[at].place.task.clone()
             std.sys.Stdio.eprintln("Tico runner: ${active[at].bot}: could not ask whether task $task is finished (${reply.status}); its worktree stays")
         }
         active[at].place.closed = status == "done" || status == "closed" || status == "declined"
@@ -457,6 +479,7 @@ priv fn place_publish(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: 
             return true
         }
         active[at].place.guest = guest
+        active[at].place.asked = now
         active[at].place.publish = "pushing"
         return false
     }
@@ -493,6 +516,9 @@ priv fn place_publish(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: 
     }
     let .Some(said) = folder_said(mut active[at].place.run, mut desk, mut active[at].place.guest, now) else { return false }
     if stage == "pushing" || said.is_object() { push_notes(mut pool, active[at], said, now) }
+    if stage == "pushing" {
+        fetch_noted(mut fetches, active[at].place.main, active[at].bot, said, active[at].place.asked, number(active[at].attempt, "generation", 0))
+    }
     if stage == "pushing" && flag(said, "finished") {
         active[at].place.filed = true
         active[at].place.filing = now + PLACE_FILES_MS
