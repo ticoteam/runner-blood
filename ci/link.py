@@ -55,10 +55,20 @@ async def carry(reader, writer, delay, link, up, extra=0):
     await task
 
 
+async def watch():
+    """Say when this process itself was late, so that nobody blames the runner for it."""
+    while True:
+        due = time.monotonic_ns() + 5000000
+        await asyncio.sleep(.005)
+        if (late := time.monotonic_ns() - due) > 8000000:
+            note(0, "late", str(late / 1e6))
+
+
 async def main():
     port, delay = int(sys.argv[1]), float(sys.argv[2]) / 1000
 
     count = 0
+    watching = asyncio.create_task(watch())
 
     async def serve(reader, writer):
         nonlocal count
@@ -72,6 +82,7 @@ async def main():
     server = await asyncio.start_server(serve, "127.0.0.1", 0)
     print(server.sockets[0].getsockname()[1], flush=True)
     await server.serve_forever()
+    watching.cancel()
 
 
 asyncio.run(main())
