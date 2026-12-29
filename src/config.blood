@@ -283,7 +283,8 @@ priv fn device_source(docker: bool) -> std.json.Value needs { Local, std.sys.Fs,
         probe.timeout_ns = 5000000000
         let found = std.sys.Process.run(probe) catch { _ => return source.finish() }
         source.push("ioreg", .Str(found.stdout.clone()))
-    } else if (try std.sys.Fs.read_text("/etc/machine-id")) is .Ok(id) {
+    } else {
+        let id = std.sys.Fs.read_text("/etc/machine-id") catch { _ => return source.finish() }
         source.push("uuid", .Str(id.trim()))
     }
     source.finish()

@@ -228,7 +228,8 @@ priv fn remote_adopt(name: str, request: RemoteRequest) -> str
     let path = "adopted.json"
     let records: Map<str, Adopted> = []
     if entry_exists(path)? {
-        records = std.json.decode<Map<str, Adopted>>(read(path)?) catch {
+        let raw = read(path)?
+        records = std.json.decode<Map<str, Adopted>>(raw) catch {
             std.json.Bad { .. } => fail Refusal { detail: "adoption record unreadable" }
         }
     }
@@ -250,7 +251,8 @@ priv fn remote_refusal(detail: str) -> str {
 }
 
 priv fn remote_request() -> RemoteRequest needs { std.sys.Fs } fails { std.sys.IoError, Refusal } {
-    std.json.decode<RemoteRequest>(read(".remote-request.json")?) catch {
+    let raw = read(".remote-request.json")?
+    std.json.decode<RemoteRequest>(raw) catch {
         std.json.Bad { .. } => fail Refusal { detail: "invalid remote request" }
     }
 }
