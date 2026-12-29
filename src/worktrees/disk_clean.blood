@@ -170,6 +170,34 @@ priv fn consider(kind: str, path: str, cutoff: u64, request: DiskRequest, mut re
     found.push(DiskFound { kind: kind.clone(), path: path.clone(), device: numbers[0], inode: numbers[1], bytes: numbers[2], newest: numbers[3] })
 }
 
+// A removal first renames its folder to .tico-removing-PID-INODE. One that was
+// cut short leaves that folder. It is known by three things together: the exact
+// name, a process that is gone, and the inode in the name, which a copy or a
+// folder made by hand does not have.
+priv fn cut_short(path: str, name: str) -> bool needs { std.sys.Fs, runner.isolation.Probe } {
+    let parts = (std.text.strip_prefix(name, ".tico-removing-") ?? "").split("-")
+    if parts.len() != 2 { return false }
+    let pid = std.num.parse_u64(parts[0]) ?? 0
+    let inode = std.num.parse_u64(parts[1]) ?? 0
+    if parts[0] != "$pid" || parts[1] != "$inode" || runner.isolation.Probe.gone(pid) != 1 { return false }
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    info.kind == .Dir && info.inode == inode
+}
+
+// What is left has to pass every check again, its age too. It goes first,
+// because it was already on its way out and no tool can use it.
+priv fn consider_cut_short(folder: str, cutoff: u64, request: DiskRequest, mut report: DiskReport, mut found: Vec<DiskFound>)
+    needs { std.sys.Fs, runner.isolation.Probe } {
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        let path = std.path.join(folder, entry.name)
+        if !cut_short(path, entry.name) { continue }
+        let before = found.len()
+        consider("cut_short", path, cutoff, request, mut report, mut found)
+        if found.len() > before { found[before].newest = 0 }
+    }
+}
+
 priv fn space_free(request: DiskRequest, freed: u64) -> u64 needs { runner.isolation.Probe } {
     if request.total > 0 { return std.num.min<u64>(request.total, request.free + freed) }
     let free = runner.isolation.Probe.space(".", 1)
@@ -224,18 +252,27 @@ priv fn clean(request: DiskRequest, now: u64, own_home: bool) -> str
     let found: Vec<DiskFound> = []
     for folder in request.temps {
         check_location(folder)?
+        consider_cut_short(folder, cutoff, request, mut report, mut found)
         for entry in std.sys.Fs.list(folder)? {
             let path = std.path.join(folder, entry.name)
             // A link is never followed and never removed.
             if entry.kind == .Symlink { keep_item(mut report, "link"); continue }
-            if entry.name.starts_with(".") { keep_item(mut report, "protected"); continue }
+            if entry.name.starts_with(".") {
+                if !cut_short(path, entry.name) { keep_item(mut report, "protected") }
+                continue
+            }
             consider("temp", path, cutoff, request, mut report, mut found)
         }
     }
     if own_home || !request.home.is_empty() {
         if !own_home { check_location(request.home)? }
+        let looked: Set<str> = []
         for cache in home_caches() {
             let path = if own_home { cache.clone() } else { "${request.home}/$cache" }
+            let around = std.path.parent(path) ?? ""
+            if !around.is_empty() && looked.insert(around.clone()) {
+                consider_cut_short(around, cutoff, request, mut report, mut found)
+            }
             if home_denied(cache) || (try std.sys.Fs.lstat(path)) is .Err(_) { continue }
             consider("home_cache", path, cutoff, request, mut report, mut found)
         }

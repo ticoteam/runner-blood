@@ -389,9 +389,54 @@ def run_refused(root, folder):
     return result.stdout
 
 
+def interrupted(root):
+    """A clean-up killed half way is finished by a later one. Nothing that only looks like it goes."""
+    configure(root)
+    around = root / "home/.cache"
+    cache = around / "pip"
+    for name in range(40):
+        (cache / str(name)).mkdir(parents=True)
+        for file in range(500):
+            (cache / str(name) / str(file)).touch()
+    age(cache, 2 * DAY)
+    private(root, ".disk-request.json", dict(total=100 * GB, free=9 * GB, home="home", assume_free=True))
+    inode = cache.stat().st_ino
+    process = subprocess.Popen([RUNNER, "worktree", "clean-disk", NAME, "task-1"], cwd=root, env=ENV,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    aside = around / f".tico-removing-{process.pid}-{inode}"
+    deadline = time.monotonic() + 30
+    while not aside.exists() or len(os.listdir(aside)) == 40:
+        assert process.poll() is None and time.monotonic() < deadline
+    process.kill()
+    process.wait()
+    assert os.listdir(aside) and not cache.exists(), "the clean-up was over before it was killed"
+
+    def made(name, pid, inode=None, file="notes.txt"):
+        path = around / name
+        path.mkdir()
+        (path / file).write_text("mine\n")
+        age(path, 2 * DAY)
+        return path.rename(around / f".tico-removing-{pid}-{path.stat().st_ino if inode is None else inode}")
+
+    gone = process.pid
+    link = around / "link"
+    link.symlink_to(root / "home")
+    lasting = {made("a", "my", "notes"), made("b", gone, 7), made("c", os.getpid()), made("d", f"0{gone}"),
+               made("e", gone, file="credentials.json"),
+               link.rename(around / f".tico-removing-{gone}-{link.lstat().st_ino}")}
+    done = worktree(root, "clean-disk")
+    assert done["removed"] == [] and done["kept"].get("recent") == 1 and aside.exists(), done
+    age(aside, 2 * DAY)
+    done = worktree(root, "clean-disk")
+    assert [(row["kind"], row["path"]) for row in done["removed"]] == [("cut_short", f"home/.cache/{aside.name}")], done
+    assert set(around.iterdir()) == lasting
+    assert all((path / "notes.txt").exists() or (path / "credentials.json").exists() or path.is_symlink()
+               for path in lasting)
+
+
 def main():
     os.umask(0o077)
-    for check in (credentials, shim, remotes, adoption, disk):
+    for check in (credentials, shim, remotes, adoption, disk, interrupted):
         with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as folder:
             root = Path(folder).resolve()
             (root / ".synthetic").touch(mode=0o600)

@@ -35,7 +35,7 @@ Merge recovery already proves a conflict is untouched before it acts, see [workt
 
 `worktree clean-disk` reads `.disk-request.json`. A `total` of zero asks `statvfs`. Cleaning starts below 35% free and gets stricter below 15%, with limits for small and large volumes. Finished task checkouts go first, through their existing proof, and only when space is low. Then temporary folders and package caches go, oldest first, until there is enough room.
 
-These always stay: listed paths, links, hidden entries, sign-ins and keys, mounts, sockets, Git checkouts, other users' files, recent files, and anything a process uses. The C side checks again at the moment of removal. The `disk` check covers these except mounts and other users' files.
+These always stay: listed paths, links, hidden entries, sign-ins and keys, mounts, sockets, Git checkouts, other users' files, recent files, and anything a process uses. The C side checks again at the moment of removal. The `disk` check covers these except mounts and other users' files. The one exception for hidden entries is a removal that was cut short: a folder named `.tico-removing-PID-INODE` whose process is gone and whose inode is the one in its name. It has to pass the same checks, four hours of age included. The `interrupted` check kills a clean-up half way and covers folders that only look like one.
 
 Gaps:
 

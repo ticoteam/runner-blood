@@ -459,6 +459,12 @@ done:
     return freed;
 }
 
+/* 1 only when no process has this number. One that may not be signalled is
+ * still there. */
+int32_t dev_process_gone(uint64_t pid) {
+    return pid > 1 && pid <= INT32_MAX && kill((pid_t)pid, 0) && errno == ESRCH;
+}
+
 /* An advisory lock shared by every runner process on this computer. The lock
  * ends with its descriptor, so a crash never leaves one behind. */
 int32_t dev_lock_take(const char *path, size_t n, uint64_t timeout) {
