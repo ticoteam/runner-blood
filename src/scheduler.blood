@@ -19,6 +19,14 @@ priv fn renew_lease(port: u64, mut t: Turn, now: u64, mut scratch: std.bytes.Byt
         let _ = runner.lifecycle.tick(mut t.lease, now)
         return
     }
+    // The hub asks for this when a Stop waits. Only the answer stops the turn,
+    // and without the request the clock below still finds out. A renewal that
+    // is on its way may have left before the Stop, so the request waits for it.
+    if t.renew_asked && (t.renewal.handle.is_none() || t.renewal.started > now) {
+        t.renew_asked = false
+        abandon(mut t.renewal)
+        t.lease.renew_ms = now
+    }
     if now < t.lease.renew_ms {
         let _ = runner.lifecycle.tick(mut t.lease, now)
         arm_renewal(port, mut t, now)
@@ -703,6 +711,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     t.inputs_clock.pending = true
                     if !t.voice.call.is_empty() { t.poll_ms = 0 }
                 }
+                if feed.renew_bots.contains(t.bot) { t.renew_asked = true }
                 if feed.voice_catchup && !t.voice.call.is_empty() { t.poll_ms = 0 }
                 call_hints(mut t, feed, voice_release, at / 1000)
             }
@@ -710,6 +719,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if feed.wake.contains("sync") { checkup.asks.wake = true }
             feed_taken(mut feed, at / 1000)
             feed.bots.clear()
+            feed.renew_bots.clear()
             feed.voice.clear()
             feed.wake_all = false
         }

@@ -28,6 +28,7 @@ priv struct Feed {
     wake: Vec<str> = []
     bots: Vec<str> = []
     pushed_bots: Vec<str> = []
+    renew_bots: Vec<str> = []
     wake_all: bool = false
     screen_wake: bool = false
     voice: Vec<str> = []
@@ -45,7 +46,7 @@ priv fn channels(kind: str) -> Vec<str> {
         "credential_imports" => ["imports"],
         "subscription_refresh" => ["refresh", "claude_logins"],
         "importers" => ["importers"],
-        "screen_open" | "voice_inputs" | "pushed" => [],
+        "screen_open" | "voice_inputs" | "pushed" | "renew" => [],
         _ => ["claim", "sync", "config", "heartbeat", "logins", "harness", "imports", "refresh", "claude_logins", "importers"],
     }
 }
@@ -103,6 +104,11 @@ priv fn dispatch_hint(mut f: Feed) {
                 if b is .Str(name) {
                     if identifier(name) && !f.pushed_bots.contains(name) { f.pushed_bots.push(name.clone()) }
                 }
+            }
+        }
+        if kind == "renew" {
+            for bot in rows(field(v, "bots")) {
+                if bot is .Str(name) { f.renew_bots.push(name.clone()) }
             }
         }
         if kind == "screen_open" { f.screen_wake = true }
