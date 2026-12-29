@@ -5,6 +5,7 @@ priv struct Turn {
     gather: Gather = Gather {}
     veil: Veil = Veil {}
     real: RealTurn = RealTurn {}
+    place: TurnPlace = TurnPlace {}
     loan: RelayLoan = RelayLoan {}
     // More model sockets of the same child, for calls that overlap.
     lanes: Vec<Channel> = []
@@ -672,7 +673,8 @@ priv fn dispatch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: T
     if begin_call(mut t) { return }
     if !page_request(t.attempt) { t.attempt = with_instruction_hash(t.attempt) }
     let links = field(t.attempt, "worktrees")
-    if links.is_array() && !page_request(t.attempt) {
+    // A person's own chat is told of no other checkout.
+    if links.is_array() && !page_request(t.attempt) && !(t.real.active && flag(t.attempt, "personal")) {
         let rules = runner.worktrees.checkout_rules(links)
         let digest = if rules.is_empty() { "" } else { std.enc.hex_32(std.crypto.sha256(rules)) }
         t.attempt = command_row(t.attempt, "_repo_rules", .Str(rules))

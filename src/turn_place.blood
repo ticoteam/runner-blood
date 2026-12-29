@@ -1,0 +1,497 @@
+// The run loop's side of a turn's folder. Before a turn starts, a child of
+// this program brings the bot's folder up to date and makes the copy or the
+// worktree the turn needs. After it, another looks the changes over and a
+// third pushes them. No other turn waits for any of them, except one that
+// wants the same folder.
+namespace runner
+
+priv struct TurnPlace {
+    // Nothing yet, waiting to try again, asking a child, or ready.
+    stage: str = ""
+    run: RealRun = RealRun {}
+    // The word by which the desk knows the child of now.
+    guest: str = ""
+    // main, task, copy or scratch.
+    kind: str = ""
+    main: str = ""
+    folder: str = ""
+    task: str = ""
+    // Where its history stood when the turn began.
+    head: str = ""
+    // A task that found no worktree works in the bot's own folder.
+    fallback: bool = false
+    making: bool = false
+    since: u64 = 0
+    again: u64 = 0
+    scrub: str = ""
+    // What the runner's own commit leaves out, and whether a commit of the
+    // turn must stay on this computer.
+    skip: Vec<str> = []
+    held: bool = false
+    notes: Vec<str> = []
+    publish: str = ""
+    closed: bool = false
+}
+
+priv const PLACE_MS: u64 = 400000
+priv const PLACE_AGAIN: u64 = 10000
+priv const PLACE_GIVE_UP: u64 = 120000
+
+// A folder's child reaches GitHub as its bot, with a word that only this
+// runner and that child know.
+priv fn folder_begin(mut run: RealRun, mut desk: CredentialDesk, socket: str, bot: str, ask: std.json.Value, until: u64) -> str
+    needs { Local } {
+    let program = own_program()
+    let guest = random_name()
+    let vars = real_inherited()
+    if !socket.is_empty() { vars.insert("TICO_CRED_SOCKET", socket.clone()) }
+    vars.insert("HUB_BOT", bot.clone())
+    vars.insert("HUB_TOKEN", guest.clone())
+    vars.insert("LC_ALL", "C")
+    if program.is_empty() || !real_run_open(mut run, program, ["folder"], "/", vars, ask.encode(), until) { return "" }
+    desk.guests.insert(guest.clone(), bot.clone())
+    guest
+}
+
+// Nothing while the child works. One that failed or took too long answers null.
+priv fn folder_said(mut run: RealRun, mut desk: CredentialDesk, mut guest: str, now: u64) -> Option<std.json.Value> needs { Local } {
+    let state = real_run_step(mut run, now)
+    if state == "waiting" { return .None }
+    let _ = desk.guests.remove(guest)
+    guest = ""
+    let said = if state == "done" && run.code == 0 { json(real_run_text(run)) } else { std.json.Value.Null }
+    run = RealRun {}
+    .Some(said)
+}
+
+priv fn folder_stop(mut run: RealRun, mut desk: CredentialDesk, mut guest: str) needs { Local } {
+    real_run_stop(mut run)
+    if !guest.is_empty() { let _ = desk.guests.remove(guest) }
+    guest = ""
+}
+
+priv fn folder_notes(said: std.json.Value) needs { std.sys.Stdio } {
+    for row in rows(field(said, "notes")) { if row is .Str(note) { std.sys.Stdio.eprintln("Tico runner: $note") } }
+}
+
+// The task whose worktree a turn uses. A name Git or a path could read in
+// another way has none.
+priv fn place_task(attempt: std.json.Value) -> str {
+    let lane = turn_lane(attempt)
+    if !lane.starts_with("task:") || flag(attempt, "personal") || page_request(attempt) { return "" }
+    let task = lane[5..lane.len()].clone()
+    if task.is_empty() || task.len() > 100 || !identifier(task) || task.contains("..") { return "" }
+    let first = task.byte(0)
+    if first == '.' || first == '_' || first == '-' || task.ends_with(".lock") || task.ends_with(".") { return "" }
+    task
+}
+
+test "a task names a worktree only when its name is safe in a path and in a branch" {
+    assert place_task(json(r#"{"lane":"task:t-1"}"#)) == "t-1" && place_task(json(r#"{"lane":"main"}"#)).is_empty()
+    for name in ["task:", "task:..", "task:.a", "task:a..b", "task:a/b", "task:-a", "task:a.lock"] {
+        assert place_task(json("{\"lane\":\"$name\"}")).is_empty()
+    }
+    assert place_task(json(r#"{"lane":"task:t1","personal":true}"#)).is_empty()
+}
+
+// ---- Which turn gets which folder ----
+
+priv fn needs_main(t: Turn) -> bool { shared_checkout(t.attempt) || t.place.fallback }
+
+// From the first look at it until the last push.
+priv fn holds_main(t: Turn) -> bool { needs_main(t) && (!t.awaiting_lane || !t.place.stage.is_empty()) }
+
+// Another turn has a child at work in this folder. Two at once could meet
+// each other's locks and half-made changes.
+priv fn folder_busy(active: Vec<Turn>, at: u64, main: str) -> bool {
+    for i in 0..active.len() { if i != at && active[i].place.main == main && !active[i].place.guest.is_empty() { return true } }
+    false
+}
+
+priv fn main_used(active: Vec<Turn>, at: u64, main: str) -> bool {
+    for i in 0..active.len() { if i != at && active[i].place.main == main && holds_main(active[i]) { return true } }
+    false
+}
+
+priv fn person_waits(active: Vec<Turn>, at: u64) -> bool {
+    for i in 0..active.len() {
+        if i != at && active[i].bot == active[at].bot && active[i].awaiting_lane && active[i].place.stage.is_empty() &&
+            active[i].outcome.is_empty() && needs_main(active[i]) && personal(active[i].attempt) { return true }
+    }
+    false
+}
+
+// ---- Before the turn ----
+
+priv fn place_fail(mut t: Turn, why: str) -> bool {
+    t.outcome = "failed"
+    t.text = why.clone()
+    false
+}
+
+priv fn place_ready(mut t: Turn, folder: str) -> bool {
+    t.place.stage = "ready"
+    t.place.folder = folder.clone()
+    true
+}
+
+// An empty private folder below this runner's own state.
+priv fn place_scratch(mut pool: Pool, mut t: Turn, root: str) -> bool needs { std.sys.Fs } {
+    t.place.kind = "scratch"
+    let own = "real-turns/${t.id}"
+    if !real_private(mut pool, mut t, own, []) || !skill_dir("$own/work") {
+        return place_fail(mut t, "The turn's private folder could not be prepared")
+    }
+    place_ready(mut t, "$root/$own/work")
+}
+
+// One room of one person has one place for its copy, so its conversation
+// finds the same path again. The name says nothing about the person.
+priv fn copy_name(projects: str, attempt: std.json.Value) -> str {
+    let conversation = field(attempt, "conversation")
+    let room = empty_or(string(conversation, "root_id"), empty_or(string(conversation, "id"), string(attempt, "id")))
+    let name = digest_bytes("$projects\n${string(attempt, "bot")}\n$room")
+    "room-${name[0..16]}"
+}
+
+test "each room has its own copy and keeps it" {
+    let ana = json(r#"{"id":"a","bot":"assistant","conversation":{"id":"c1"}}"#)
+    let ben = json(r#"{"id":"b","bot":"assistant","conversation":{"id":"c2"}}"#)
+    let later = json(r#"{"id":"c","bot":"assistant","conversation":{"id":"x","root_id":"c1"}}"#)
+    assert copy_name("/p", ana) != copy_name("/p", ben) && copy_name("/p", ana) == copy_name("/p", later)
+    assert copy_name("/p", json(r#"{"id":"a","bot":"assistant"}"#)) != copy_name("/p", json(r#"{"id":"b","bot":"assistant"}"#))
+}
+
+// True once the turn has its folder. It stays false while a child works and
+// after a refusal, which is then the turn's outcome.
+priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: CredentialDesk, config: std.json.Value, now: u64) -> bool
+    needs { Local, std.sys.Fs, std.sys.Stdio } {
+    if !active[at].real.active || active[at].place.stage == "ready" { return true }
+    if active[at].place.stage == "asking" { return place_answer(mut active[at], mut desk, now) }
+    if now < active[at].place.again { return false }
+    if active[at].place.since == 0 { active[at].place.since = now }
+    let attempt = active[at].attempt.clone()
+    if page_request(attempt) { return place_ready(mut active[at], "") }
+    let root = std.sys.Fs.resolve(".") ?? ""
+    if !root.starts_with("/") { return place_fail(mut active[at], "The runner's own folder cannot be used") }
+    if turn_lane(attempt).starts_with("entity:") { return place_scratch(mut pool, mut active[at], root) }
+    real_bind(mut active[at].real, config)
+    let projects = active[at].real.projects.clone()
+    let cfg = field(attempt, "config")
+    let bot = active[at].bot.clone()
+    let main = if projects.starts_with("/") { bot_folder(projects, bot, cfg) } else { "" }
+    let here = !main.is_empty() && is_present("$main/.git")
+    active[at].place.main = main.clone()
+    let ask = std.json.object()
+    if flag(attempt, "personal") {
+        // Nothing of the bot is here, so there is nothing to copy either.
+        if main.is_empty() || !is_present(main) { return place_scratch(mut pool, mut active[at], root) }
+        let copy = "real-turns/${copy_name(projects, attempt)}"
+        for slot in pool.homes { if slot.path == copy && slot.plan != active[at].id { return false } }
+        if folder_busy(active, at, main) { return false }
+        active[at].place.kind = "copy"
+        if !real_private(mut pool, mut active[at], copy, []) {
+            return place_fail(mut active[at], "The turn's private folder could not be prepared")
+        }
+        active[at].place.folder = "$root/$copy"
+        ask.push("copy", .Str(active[at].place.folder.clone()))
+        ask.push("refresh", .Bool(!main_used(active, at, main)))
+    } else if turn_lane(attempt).starts_with("task:") && !active[at].place.fallback {
+        let task = place_task(attempt)
+        if task.is_empty() || !here { return place_fallback(mut active[at], if task.is_empty() { "its name cannot name a folder" } else { "" }) }
+        let made = is_present("$projects/sessions/bot-$bot/$task/.git")
+        if folder_busy(active, at, main) || (!made && making_tree(active)) { return false }
+        active[at].place.kind = "task"
+        active[at].place.task = task.clone()
+        active[at].place.making = !made
+        ask.push("task", .Str(task))
+        ask.push("projects", .Str(projects.clone()))
+        ask.push("refresh", .Bool(!main_used(active, at, main) && !person_waits(active, at)))
+    } else {
+        active[at].place.kind = "main"
+        if flag(cfg, "memory_pass") { return place_fail(mut active[at], "the nightly memory tidy pass has no checkout of its own, so it did not run") }
+        if !here { return place_ready(mut active[at], "") }
+        if folder_busy(active, at, main) { return false }
+        active[at].place.folder = main.clone()
+        ask.push("refresh", .Bool(!main_used(active, at, main)))
+    }
+    ask.push("what", .Str("place"))
+    ask.push("main", .Str(main))
+    ask.push("bot", .Str(bot.clone()))
+    ask.push("shared", .Bool(shared_config(cfg)))
+    let used: Vec<str> = []
+    for i in 0..active.len() { if i != at && !active[i].place.main.is_empty() { used.push(active[i].place.main.clone()) } }
+    ask.push("used", json(std.json.encode(used)))
+    let guest = folder_begin(mut active[at].place.run, mut desk, pool.tools.socket, bot, ask.finish(), now + PLACE_MS)
+    if guest.is_empty() { return place_fail(mut active[at], "The turn's folder could not be prepared") }
+    active[at].place.guest = guest
+    active[at].place.stage = "asking"
+    false
+}
+
+// One new worktree at a time: many at once slow the disk every bot shares.
+priv fn making_tree(active: Vec<Turn>) -> bool {
+    for t in active { if t.place.making { return true } }
+    false
+}
+
+// The turn joins those that wait for the bot's own folder.
+priv fn place_fallback(mut t: Turn, why: str) -> bool needs { std.sys.Stdio } {
+    let cfg = field(t.attempt, "config")
+    if flag(cfg, "memory_pass") {
+        let shown = if why.is_empty() { "" } else { " ($why)" }
+        return place_fail(mut t, "the nightly memory tidy pass has no checkout of its own$shown, so it did not run")
+    }
+    if !why.is_empty() { std.sys.Stdio.eprintln("Tico runner: ${t.bot}: ${turn_lane(t.attempt)} runs in the bot's checkout ($why)") }
+    t.place.fallback = true
+    t.place.stage = ""
+    t.place.again = 0
+    false
+}
+
+priv fn place_answer(mut t: Turn, mut desk: CredentialDesk, now: u64) -> bool needs { Local, std.sys.Stdio } {
+    let .Some(said) = folder_said(mut t.place.run, mut desk, mut t.place.guest, now) else { return false }
+    t.place.making = false
+    folder_notes(said)
+    let problem = string(said, "problem")
+    let kind = string(said, "kind")
+    if !said.is_object() {
+        if t.place.kind == "main" {
+            // The files are here. Only whether they are the latest is unknown.
+            std.sys.Stdio.eprintln("Tico runner: ${t.bot}: its folder could not be brought up to date; using the local tree")
+            return place_ready(mut t, t.place.folder.clone())
+        }
+        problem = "its folder took too long to prepare"
+        kind = "late"
+    }
+    if t.place.kind == "copy" && !problem.is_empty() { return place_fail(mut t, problem) }
+    if t.place.kind == "task" && !problem.is_empty() {
+        let task = t.place.task.clone()
+        if kind == "late" { return place_fail(mut t, "$problem, so task $task did not run in the bot's shared checkout") }
+        let lasting = kind == "missing" || kind == "no_upstream"
+        if !lasting && !personal(t.attempt) && now < t.place.since + PLACE_GIVE_UP {
+            t.place.stage = "waiting"
+            t.place.again = now + PLACE_AGAIN
+            return false
+        }
+        return place_fallback(mut t, problem)
+    }
+    t.place.head = string(said, "head")
+    let folder = empty_or(string(said, "folder"), t.place.folder)
+    let apart = string(said, "repo_sync_problem")
+    if !apart.is_empty() { t.attempt = command_row(t.attempt, "repo_sync_problem", .Str(own_sync_line(t.place.main, apart))) }
+    let behind = if t.place.kind == "task" { string(said, "session_problem") } else { string(said, "branch_sync_problem") }
+    if !behind.is_empty() { t.attempt = command_row(t.attempt, "branch_sync_problem", .Str(behind)) }
+    if t.place.kind == "task" {
+        let session = std.json.object()
+        session.push("path", .Str(folder.clone()))
+        session.push("branch", .Str(string(said, "branch")))
+        session.push("upstream", .Str(string(said, "upstream")))
+        t.attempt = command_row(t.attempt, "worktree", .Bool(true))
+        t.attempt = command_row(t.attempt, "_session", session.finish())
+        // A conversation is tied to the folder it was held in.
+        t.conversation = primary_key(t.attempt, t.provider.harness)
+    }
+    place_ready(mut t, folder)
+}
+
+priv fn own_sync_line(path: str, problem: str) -> str {
+    "Before anything else: your repository `$path` has diverged from its remote ($problem). The runner only fast-forwards, so nothing you commit reaches GitHub until you fix it: commit or keep unfinished changes, rebase onto the remote branch (or merge it), resolve each conflict keeping both sides' facts, and push."
+}
+
+// A turn that ended before its folder was ready leaves nothing running.
+priv fn place_given_up(mut t: Turn, mut desk: CredentialDesk) needs { Local } {
+    if t.place.stage != "asking" { return }
+    folder_stop(mut t.place.run, mut desk, mut t.place.guest)
+    t.place.making = false
+    t.place.stage = "waiting"
+}
+
+// ---- After the turn ----
+
+// True once the turn's changes were looked over. The hub hears of the end only
+// then, because the reply names the files that were left out.
+priv fn scrub_turn(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local, std.sys.Fs, std.sys.Stdio } {
+    if t.place.scrub == "done" { return true }
+    if t.place.scrub.is_empty() {
+        t.place.scrub = "done"
+        if !t.real.active || !t.admitted || (t.place.kind != "main" && t.place.kind != "task") ||
+            t.place.folder.is_empty() || !is_present("${t.place.folder}/.git") { return true }
+        let ask = std.json.object()
+        ask.push("what", .Str("scrub"))
+        ask.push("main", .Str(t.place.main.clone()))
+        ask.push("folder", .Str(t.place.folder.clone()))
+        ask.push("masks", json(std.json.encode(t.real.masks)))
+        ask.push("since", .Str(t.place.head.clone()))
+        let program = own_program()
+        if program.is_empty() || !real_run_open(mut t.place.run, program, ["folder"], "/", real_inherited(), ask.finish().encode(), now + 180000) {
+            scrub_failed(mut t)
+            return true
+        }
+        t.place.scrub = "asking"
+        return false
+    }
+    let state = real_run_step(mut t.place.run, now)
+    if state == "waiting" { return false }
+    let said = if state == "done" && t.place.run.code == 0 { json(real_run_text(t.place.run)) } else { std.json.Value.Null }
+    t.place.run = RealRun {}
+    t.place.scrub = "done"
+    if !said.is_object() || flag(said, "unread") { scrub_failed(mut t); return true }
+    let changed = false
+    for row in rows(field(said, "left")) {
+        let name = string(row, "name")
+        t.place.skip.push(name.clone())
+        let key = "${t.place.folder}/$name"
+        if pool.left_out.lookup(key) == .Some(string(row, "stamp")) { continue }
+        // Said once for each state of a file, not after every turn.
+        pool.left_out.insert(key, string(row, "stamp"))
+        t.place.notes.push("left out of the commit: $name (${string(row, "why")})")
+        changed = true
+    }
+    if changed { let _ = try std.sys.Fs.write_durable(LEFT_OUT, left_text(pool.left_out), .Stable) }
+    let committed = string(said, "committed")
+    if committed.is_empty() { return true }
+    t.place.held = true
+    if committed == "secret" {
+        t.place.notes.push("not pushed: a commit made this turn contains a secret")
+        std.sys.Stdio.eprintln("Tico runner: ${t.bot}: a commit made this turn contains a granted secret; it was not pushed")
+    } else { std.sys.Stdio.eprintln("Tico runner: ${t.bot}: a commit made this turn could not be read; it was not pushed") }
+    true
+}
+
+priv fn scrub_failed(mut t: Turn) needs { std.sys.Stdio } {
+    t.place.held = true
+    std.sys.Stdio.eprintln("Tico runner: ${t.bot}: what this turn changed could not be looked over; nothing was committed or pushed")
+}
+
+priv const LEFT_OUT: str = "left-out.json"
+
+priv fn left_text(left: Map<str, str>) -> str {
+    let out = std.json.object()
+    for key in left.keys_view() { out.push(key, .Str(left.lookup(key) ?? "")) }
+    out.finish().encode()
+}
+
+priv fn left_saved() -> Map<str, str> needs { std.sys.Fs } {
+    let left: Map<str, str> = []
+    let text = std.sys.Fs.read_text(LEFT_OUT) catch { std.sys.IoError { .. } | std.Malformed { .. } => return left }
+    if json(text) is .Object { keys, values } {
+        for i in 0..keys.len() { if values[i] is .Str(stamp) { left.insert(keys[i].clone(), stamp.clone()) } }
+    }
+    left
+}
+
+// What a finished turn committed goes to the remote. True once nothing is
+// left to do. The turn keeps its folder until then.
+priv fn publish_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: CredentialDesk, leaving: bool, now: u64) -> bool
+    needs { Local, std.sys.Fs, std.sys.Stdio } {
+    let stage = active[at].place.publish.clone()
+    if stage == "done" { return true }
+    if leaving {
+        folder_stop(mut active[at].place.run, mut desk, mut active[at].place.guest)
+        real_run_stop(mut active[at].real.run)
+        active[at].place.publish = "done"
+        return true
+    }
+    let cfg = field(active[at].attempt, "config")
+    if stage.is_empty() {
+        let kind = active[at].place.kind.clone()
+        let folder = active[at].place.folder.clone()
+        if !active[at].real.active || !active[at].admitted || !active[at].synced || active[at].lease.lost ||
+            active[at].outcome != "completed" || (kind != "main" && kind != "task") || folder.is_empty() ||
+            (active[at].place.held && !flag(cfg, "memory_pass")) || !is_present("$folder/.git") {
+            active[at].place.publish = "done"
+            return true
+        }
+        // Its lease has ended with its result.
+        abandon(mut active[at].renewal)
+        abandon(mut active[at].polling)
+        active[at].place.publish = "waiting"
+        let task = field(active[at].attempt, "task")
+        let named = empty_or(string(task, "session_task_id"), string(task, "id"))
+        if kind == "task" && identifier(named) {
+            real_ask(mut active[at].real, "tasks/$named", "closed", now)
+            if active[at].real.stage == "closed" { active[at].place.publish = "asking" }
+        }
+        return false
+    }
+    if stage == "asking" {
+        let state = real_run_step(mut active[at].real.run, now)
+        if state == "waiting" { return false }
+        let reply = if state == "done" { fetch_reply(real_run_text(active[at].real.run)) } else { Fetched {} }
+        active[at].real.run = RealRun {}
+        let status = if fetch_ok(reply) { string(field(json(reply.body), "task"), "status") } else { "" }
+        active[at].place.closed = status == "done" || status == "closed" || status == "declined"
+        active[at].place.publish = "waiting"
+        return false
+    }
+    if stage == "waiting" {
+        let main = active[at].place.main.clone()
+        if folder_busy(active, at, main) { return false }
+        let ask = std.json.object()
+        ask.push("what", .Str("publish"))
+        ask.push("main", .Str(main.clone()))
+        ask.push("folder", .Str(active[at].place.folder.clone()))
+        ask.push("task", .Str(if active[at].place.kind == "task" { active[at].place.task.clone() } else { "" }))
+        ask.push("bot", .Str(active[at].bot.clone()))
+        ask.push("id", .Str(active[at].id.clone()))
+        ask.push("skip", json(std.json.encode(active[at].place.skip)))
+        ask.push("stateless", .Bool(flag(cfg, "stateless")))
+        ask.push("discard", .Bool(flag(cfg, "memory_pass")))
+        ask.push("repository", .Str(string(active[at].attempt, "github_repository")))
+        ask.push("in_use", .Bool(active[at].place.kind == "main" && main_used(active, at, main)))
+        ask.push("closed", .Bool(active[at].place.closed))
+        let bot = active[at].bot.clone()
+        let guest = folder_begin(mut active[at].place.run, mut desk, pool.tools.socket, bot, ask.finish(), now + PLACE_MS)
+        if guest.is_empty() {
+            std.sys.Stdio.eprintln("Tico runner: $bot: its commits could not be pushed; the next turn tries again")
+            active[at].place.publish = "done"
+            return true
+        }
+        active[at].place.guest = guest
+        active[at].place.publish = "pushing"
+        return false
+    }
+    let .Some(said) = folder_said(mut active[at].place.run, mut desk, mut active[at].place.guest, now) else { return false }
+    push_notes(mut pool, active[at], said, now)
+    if flag(said, "removed") {
+        // A kept command cannot go on in a folder that is gone.
+        runner.lifecycle.end_attempt(mut pool.keeper, active[at].id)
+        retire(mut pool)
+    }
+    active[at].place.publish = "done"
+    true
+}
+
+// The same trouble with one folder is worth one line an hour.
+priv fn push_notes(mut pool: Pool, t: Turn, said: std.json.Value, now: u64) needs { std.sys.Stdio } {
+    let words = if said.is_object() { field(said, "notes") } else { json(std.json.encode(["${t.bot}: pushing its commits took too long; the next turn tries again"])) }
+    for row in rows(words) {
+        let .Str(note) = row else { continue }
+        let key = "${t.place.folder}\n$note"
+        if pool.push_said.lookup(key) is .Some(when) { if now < when + 3600000 { continue } }
+        pool.push_said.insert(key, now)
+        std.sys.Stdio.eprintln("Tico runner: $note")
+    }
+}
+
+test "one bot's tasks run side by side and its own folder has one turn at a time" {
+    let main = real_sample("codex")
+    main.id = "m"
+    main.attempt = json(r#"{"id":"m","lane":"main"}"#)
+    let one = real_sample("codex")
+    one.id = "t1"
+    one.attempt = json(r#"{"id":"t1","lane":"task:t1"}"#)
+    let two = real_sample("codex")
+    two.id = "t2"
+    two.attempt = json(r#"{"id":"t2","lane":"task:t2"}"#)
+    let active: Vec<Turn> = [main, one, two]
+    active[0].awaiting_lane = false
+    assert !lane_occupied(active, 1) && !lane_occupied(active, 2)
+    // Without a worktree a task waits for the folder like anyone else.
+    active[2].place.fallback = true
+    assert lane_occupied(active, 2) && !lane_occupied(active, 1)
+    active[0].awaiting_lane = true
+    active[2].place.stage = "asking"
+    assert lane_occupied(active, 0) && !lane_occupied(active, 2)
+}

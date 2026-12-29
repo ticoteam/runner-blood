@@ -146,6 +146,49 @@ pub fn prompt(attempt: std.json.Value) -> str {
     render(attempt, Held {})
 }
 
+// A repository that several branches of one bot work in together.
+priv fn shared_lines(mut standing: Vec<str>, mut turn: Vec<str>, bot: str, cfg: std.json.Value, problem: str) {
+    let source = text(cfg, "shared_from")
+    let forgets = yes(cfg, "stateless")
+    if !forgets { standing.push("Other people run branches from this same repository. Every branch reads and writes the same AGENTS.md, knowledge and memory. Follow those files on every computer.") }
+    if !source.is_empty() {
+        standing.push("You run as `$bot`, a branch of `$source`. Where your files name `$source` as yourself, they mean you; use `$bot` in tico commands about your own work.")
+    }
+    if !forgets { standing.push("Save only lessons about the code, designs and work to the repository, never who asked or one person's preferences, messages or attachments. Commit lessons, then `git pull --rebase` and `git push`, keeping both sides' lessons on a conflict.") }
+    if problem.is_empty() { return }
+    let (both, before) = if forgets { ("", "doing the work") } else { (" keeping both sides' lessons", "reading AGENTS.md and memory") }
+    turn.push("Before anything else: the checkout could not sync with the original repository ($problem). Commit or preserve unfinished changes, run `git pull --rebase`, resolve conflicts$both, and push before $before.")
+}
+
+// A task's own checkout, and where its commits go.
+priv fn worktree_lines(mut standing: Vec<str>, mut turn: Vec<str>, cfg: std.json.Value, session: std.json.Value, problem: str) {
+    let lead = "This task has its own checkout of your repository, `${text(session, "path")}` on branch `${text(session, "branch")}`"
+    if yes(cfg, "memory_pass") {
+        standing.push("$lead. This is a nightly memory tidy pass: read your memory and knowledge, and change nothing in the checkout. Do not commit or push; what you change there is discarded when the turn ends.")
+        return
+    }
+    standing.push("$lead; your other tasks run at the same time in theirs. Commit here, then `git pull --rebase` and `git push`, which sends to `${text(session, "upstream")}`.")
+    if problem.is_empty() || yes(cfg, "shared") || !text(cfg, "shared_from").is_empty() { return }
+    turn.push("The checkout could not sync before this turn ($problem): commit or keep what is there, run `git pull --rebase`, and resolve conflicts first.")
+}
+
+test "a turn is told of its worktree and of a branch's shared repository" {
+    let lines: Vec<str> = []
+    let turn: Vec<str> = []
+    let session = decode(r#"{"path":"/w/t1","branch":"tico-session/t1","upstream":"origin/main"}"#)
+    worktree_lines(mut lines, mut turn, decode("{}"), session, "it diverged")
+    assert lines[0].contains("`/w/t1` on branch `tico-session/t1`") && lines[0].contains("sends to `origin/main`")
+    assert turn.len() == 1 && turn[0].contains("could not sync before this turn (it diverged)")
+    worktree_lines(mut lines, mut turn, decode(r#"{"memory_pass":true}"#), session, "")
+    assert lines[1].contains("Do not commit or push")
+    lines.clear()
+    shared_lines(mut lines, mut turn, "ops-ana", decode(r#"{"shared_from":"ops"}"#), "")
+    assert lines.len() == 3 && lines[1].contains("a branch of `ops`") && turn.len() == 1
+    lines.clear()
+    shared_lines(mut lines, mut turn, "ops-ana", decode(r#"{"shared":true,"stateless":true}"#), "it diverged")
+    assert lines.is_empty() && !turn[1].contains("memory")
+}
+
 // Session routing and checkpoint visibility must agree on shared bot sessions.
 pub fn task_session_key(attempt: std.json.Value) -> str {
     let task = child(attempt, "task")
@@ -218,18 +261,24 @@ priv fn compose_parts(attempt: std.json.Value, held: Held, mut omitted: Vec<str>
             if yes(attempt, "systemd") { standing.push("Use systemd-run --user for authorized work that must outlive a command.") }
         }
         if yes(cfg, "stateless") { standing.push("This role keeps no persistent memory.") }
-        if yes(cfg, "shared") && !yes(cfg, "stateless") {
-            standing.push("Every branch reads and writes the same memory. Save only lessons that apply across branches.")
-        }
         let problem = text(attempt, "branch_sync_problem")
-        if !problem.is_empty() { turn.push("This branch could not sync with the original repository ($problem).") }
+        let session = child(attempt, "_session")
+        if yes(cfg, "shared") || !text(cfg, "shared_from").is_empty() { shared_lines(mut standing, mut turn, bot, cfg, problem) }
+        else {
+            let apart = text(attempt, "repo_sync_problem")
+            if !apart.is_empty() { turn.push(apart) }
+            if !problem.is_empty() && text(session, "path").is_empty() {
+                turn.push("This branch could not sync with the original repository ($problem).")
+            }
+        }
         if setup {
             standing.push("Onboarding is still in progress. Learn about the company, goals and role in that order. Ask one question at a time. Do not take work, run routines or send messages to others.")
         }
         if room.is_empty() { turn.push("Run $run_id.") }
         else { turn.push("Run $run_id. Read conversation with tico conversation show $room.") }
-        let branch = text(child(attempt, "_session"), "branch")
-        if !branch.is_empty() { turn.push("The current worktree branch is $branch.") }
+        let branch = text(session, "branch")
+        if !text(session, "path").is_empty() { worktree_lines(mut standing, mut turn, cfg, session, problem) }
+        else if !branch.is_empty() { turn.push("The current worktree branch is $branch.") }
         if !personal && !yes(cfg, "stateless") {
             turn.push("Memory and knowledge commit trailer Tico-Run: $run_id")
             if !branch.is_empty() { turn.push("Changes in memory/ or knowledge/ are committed for you when the turn ends.") }

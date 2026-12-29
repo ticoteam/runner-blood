@@ -95,7 +95,11 @@ priv fn scrub_reply(text: str) -> str {
 priv fn completion_reply(t: Turn) -> str {
     if t.yielded { return "" }
     let reply = empty_or(t.text, t.deltas)
-    if t.outcome == "completed" { return scrub_reply(reply) }
+    if t.outcome == "completed" { reply = scrub_reply(reply) }
+    for note in t.place.notes {
+        if !reply.is_empty() { reply.push("\n\n") }
+        reply.push(note)
+    }
     reply
 }
 
