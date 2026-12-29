@@ -15,6 +15,8 @@ import tempfile
 import time
 
 RUNNER = Path(sys.argv[1]).resolve()
+ANA = {f"GIT_{role}_{key}": value for role in ("AUTHOR", "COMMITTER")
+       for key, value in (("NAME", "Ana"), ("EMAIL", "ana@acme.example"))}
 SECRET = "synthetic-secret-value-0123456789"
 
 
@@ -25,14 +27,15 @@ class Place:
         self.root = Path(root)
         self.home, self.projects = self.root / "home", self.root / "projects"
         self.home.mkdir(), self.projects.mkdir()
-        (self.home / ".gitconfig").write_text("[user]\nname = Ana\nemail = ana@acme.example\n[init]\ndefaultBranch = main\n")
+        # The computer has no name for commits, so the runner must bring the bot's.
+        (self.home / ".gitconfig").write_text("[user]\nuseConfigOnly = true\n[init]\ndefaultBranch = main\n")
         self.env = dict(HOME=str(self.home), PATH="/usr/bin:/bin", LANG="C.UTF-8", GIT_CONFIG_NOSYSTEM="1")
         self.remote, self.main = self.repository(name)
         self.other = self.root / "other"
         self.git("clone", "-q", self.remote, self.other, cwd=self.root)
 
     def git(self, *words, cwd=None, check=True):
-        return subprocess.run(["/usr/bin/git", *map(str, words)], cwd=cwd or self.main, env=self.env, check=check,
+        return subprocess.run(["/usr/bin/git", *map(str, words)], cwd=cwd or self.main, env={**self.env, **ANA}, check=check,
                               capture_output=True, text=True, timeout=30).stdout.strip()
 
     def repository(self, name, here=True):
@@ -327,10 +330,12 @@ def publish_task(place):
     (path / "memory/large.bin").write_text("held back")
     (path / "work.txt").write_text("unfinished\n")
     place.elsewhere("memory/other.md", "theirs\n")
-    said = ask(skip=["memory/large.bin"], closed=True)
+    said = ask(skip=["memory/large.bin"], closed=True, name="Ops")
     names = place.git("ls-tree", "-r", "--name-only", "main", cwd=place.remote).split()
     assert "memory/learned.md" in names and "memory/other.md" in names, (said, names)
     assert "memory/large.bin" not in names and "work.txt" not in names, names
+    author = place.git("log", "-1", "--format=%an <%ae>", "main", "--", "memory/learned.md", cwd=place.remote)
+    assert author == "Ops <ops@bots.tico.invalid>", author
     assert "Tico-Run: run-1" in place.git("log", "--format=%B", "main", cwd=place.remote)
     # The task is over, but this computer has the only copy of two files.
     assert not said["removed"] and (path / "work.txt").exists(), said

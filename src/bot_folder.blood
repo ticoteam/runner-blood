@@ -35,17 +35,19 @@ priv fn folder_access(url: str) -> FolderAccess
     let why = runner.commands.token_refused(socket, name, (std.time.wall_ns() / 1000000000).to_u64())
     if why == "no token" { return FolderAccess { env: own } }
     if !why.is_empty() { return FolderAccess { env: own, problem: why } }
-    let env = work_environment(false)
-    // That environment leaves out the computer's settings, and a commit still
-    // needs the name in them.
-    for pair in [("user.name", "NAME"), ("user.email", "EMAIL")] {
-        let said = work_git_for("/", own, ["config", "--get", pair.0.clone()], 15)
-        let value = said.out.trim().clone()
-        if !said.ok || value.is_empty() || value.contains("\n") { continue }
-        env.push("GIT_AUTHOR_${pair.1}=$value")
-        env.push("GIT_COMMITTER_${pair.1}=$value")
+    FolderAccess { env: work_environment(false) }
+}
+
+// A commit made for a bot carries the bot's name, as its own commits do. It
+// never needs or borrows the name of the person whose computer this is.
+priv fn folder_signed(mut access: FolderAccess, ask: std.json.Value) {
+    let bot = string(ask, "bot")
+    let shown = string(ask, "name").trim().clone()
+    let name = if shown.is_empty() || shown.contains("\n") { bot.clone() } else { shown }
+    for role in ["AUTHOR", "COMMITTER"] {
+        access.env.push("GIT_${role}_NAME=$name")
+        access.env.push("GIT_${role}_EMAIL=$bot@bots.tico.invalid")
     }
-    FolderAccess { env }
 }
 
 priv fn folder_origin(folder: str) -> str needs { Local, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
@@ -420,6 +422,7 @@ priv fn folder_place(ask: std.json.Value) -> std.json.Value
     let out = std.json.object()
     let access = FolderAccess {}
     if is_present("$main/.git") { access = folder_access(folder_origin(main)) } else { access.env = folder_alone() }
+    folder_signed(mut access, ask)
     let notes: Vec<str> = []
     let name = folder_leaf(main)
     if flag(ask, "refresh") {
@@ -853,6 +856,7 @@ priv fn folder_publish(ask: std.json.Value) -> std.json.Value
             if !why.is_empty() { notes.push("$bot: its history is not published ($why)") }
         }
         let access = folder_access(folder_origin(folder))
+        folder_signed(mut access, ask)
         if !task.is_empty() {
             let why = tree_finish(folder, access, ask)
             if !why.is_empty() { notes.push("$bot: task $task's commits stay in $folder ($why)") }

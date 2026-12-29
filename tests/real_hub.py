@@ -146,7 +146,14 @@ class Computer:
         if not held or held[0]["runner_id"] != self.id:
             self.hub.call("POST", "bots/assistant/assignment", dict(
                 runner_id=self.id, expected_generation=held[0]["generation"] if held else 0))
-        print("  assistant", self.hub.call("POST", "assistant/turn-on", {}))
+        # The hub waits for the runner to report the folder.
+        def on():
+            try:
+                return self.hub.call("POST", "assistant/turn-on", {})
+            except Refused as refused:
+                if "repository_missing" not in str(refused):
+                    raise
+        print("  assistant", eventually(on, 120, "the runner never reported the Assistant's folder"))
         return folder
 
 
