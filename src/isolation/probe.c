@@ -958,6 +958,12 @@ uint64_t dev_credential_ask(const char *path, size_t pn, const char *line, size_
     uint64_t deadline = now_ms() + timeout, answer = REFUSED;
     if (fd < 0) return REFUSED;
     int joined = !connect(fd, (struct sockaddr *)&address, sizeof address);
+    /* Linux answers EAGAIN while the queue of the desk is full, and poll()
+     * cannot wait for that. */
+    while (!joined && errno == EAGAIN && now_ms() < deadline) {
+        pause_ms(20);
+        joined = !connect(fd, (struct sockaddr *)&address, sizeof address);
+    }
     if (!joined && errno == EINPROGRESS && ready(fd, POLLOUT, deadline)) {
         int problem = 1;
         socklen_t size = sizeof problem;
