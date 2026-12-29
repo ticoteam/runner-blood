@@ -694,7 +694,10 @@ def a_finished_tasks_files(company):
     hub, computer = company.hub, company.computer("finish").enrol().start()
     computer.bot("finish", origin=computer.root / "finish.git")
     made = ("mkdir -p reports && for n in $(seq 1 8); do head -c 2000000 /dev/urandom > reports/r-$n.bin; done && git add -A reports && "
-            "git -c user.name=Acme -c user.email=acme@acme.example commit -qm Reports && pwd && tico task done \"$HUB_TASK_ID\"")
+            "git -c user.name=Acme -c user.email=acme@acme.example commit -qm Reports && pwd && "
+            "shown=$(tico task show \"$HUB_TASK_ID\") && "
+            "version=$(echo \"$shown\" | python3 -c 'import json, sys; row = json.load(sys.stdin); print(row.get(\"task\", row)[\"version\"])') && "
+            "tico task done \"$HUB_TASK_ID\" -m Written --version \"$version\"")
     task = hub.call("POST", "tasks", dict(title="Write the reports", owner="bot:finish",
                                           message=f"acme-do finish sh={quote(made, safe='')}"))["task"]
     run = eventually(lambda: hub.rows("SELECT * FROM attempts WHERE task_id=? AND finished_at IS NOT NULL", task["id"]), 120,
