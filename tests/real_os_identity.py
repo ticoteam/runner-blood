@@ -36,6 +36,11 @@ def as_bot(root, words, uid=ONE, prefix=(), **extra):
     return row
 
 
+def python(*words):
+    """Python for a bot user, with what it complains about in its answer."""
+    return ["/bin/sh", "-c", 'exec "$@" 2>&1', "sh", PYTHON, "-I", "-c", *map(str, words)]
+
+
 def folder(root, name, uid):
     path = root / name
     path.mkdir()
@@ -69,7 +74,7 @@ def for_good(root):
         prefixes += [("/usr/bin/setpriv", "--groups=4,27,0", "--inh-caps=+all", "--ambient-caps=+all"),
                      ("/usr/bin/setpriv", "--securebits=+no_setuid_fixup", "--inh-caps=+all")]
     for prefix in prefixes:
-        row = as_bot(root, [PYTHON, "-I", "-c", BACK], path="one", prefix=prefix)
+        row = as_bot(root, python(BACK), path="one", prefix=prefix)
         assert row["code"] == 0 and row["isolated"] is True, (prefix, row)
         assert row["stdout"].splitlines() == [f"{ONE} {ONE} {ONE} {ONE} []"], (prefix, row["stdout"])
         if not LINUX:
@@ -135,11 +140,11 @@ def private(root):
                   outside / "state", outside / "state/token", outside / "theirs", outside / "theirs/file"]
         if LINUX:
             closed += [f"/proc/{holder.pid}/{name}" for name in ("environ", "cwd/runner.json", "root/etc", "mem", "fd")]
-        row = as_bot(root, [PYTHON, "-I", "-c", READS, str(holder.pid), *map(str, closed)], path="one")
+        row = as_bot(root, python(READS, holder.pid, *closed), path="one")
         lines = row["stdout"].splitlines()
         assert row["code"] == 0 and lines[0].startswith("mine ") and lines[0].endswith(str(one)), row
         assert lines[1] == "held []" and len(lines) == 2, row
-        again = as_bot(root, [PYTHON, "-I", "-c", READS, str(holder.pid), str(outside / "mine/file")], path="one")
+        again = as_bot(root, python(READS, holder.pid, outside / "mine/file"), path="one")
         assert again["stdout"].splitlines()[0] == f"OPEN {outside / 'mine/file'}", "the check itself cannot read anything"
         # It has no write access either, and what it makes is its own.
         wrote = as_bot(root, ["/bin/sh", "-c", f"echo x > made; echo x > ../new; echo x > {outside}/state/new; "
@@ -226,6 +231,7 @@ def sweeping(root):
     """Root stops one bot user's leftovers, and a bot user cannot get another's stopped by borrowing a mark."""
     program = Path("/usr/local/bin/real-os-stray")
     shutil.copy(built_stray(), program)
+    program.chmod(0o755)
     pids = Path(tempfile.mkdtemp(prefix="real-os-pids-", dir="/tmp"))
     pids.chmod(0o777)
     folder(root, "one", ONE)

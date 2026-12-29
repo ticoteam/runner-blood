@@ -147,7 +147,8 @@ class Bench:
             (root / name).mkdir()
         (root / "journal").mkdir()
         self.work = work or root / "work"
-        self.work.mkdir(exist_ok=True)
+        # The folder of the bot is made by whoever adds the bot to a computer.
+        (self.work / "bot-demo").mkdir(parents=True)
         pi = root / "bin/pi"
         pi.write_text(f"#!{os.path.realpath(sys.executable)} -I\n" + (HERE / "real_os_pi.py").read_text())
         pi.chmod(0o755)

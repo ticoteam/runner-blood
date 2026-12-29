@@ -6,6 +6,7 @@ namespace runner
 
 priv const SPACE_EVERY: u64 = 600000
 priv const CLEAN_EVERY: u64 = 3600000
+priv const NO_ROOM: u64 = 67108864
 priv const MARKS: str = "turn-marks.json"
 
 priv struct Chores {
@@ -100,7 +101,7 @@ priv fn sweep_note(reply: str) -> str {
     let row = json(reply)
     let stopped = number(row, "stopped", 0)
     let left = number(row, "left", 0)
-    if left > 0 { return "$left process(es) of a finished turn could not be stopped" }
+    if left > 0 { return "$left process(es) of a finished turn could not be stopped, after signals to $stopped" }
     if stopped > 0 { return "stopped $stopped process(es) that a finished turn left running" }
     let error = string(row, "error")
     if !error.is_empty() { return "could not look for processes that turns left running ($error)" }
@@ -166,6 +167,27 @@ priv fn chores_tick(mut chores: Chores, mut pool: Pool, active: Vec<Turn>, now: 
         chores.clean_at = now + CLEAN_EVERY
         chore_start(mut chores, "disk", ["disk"], home, now)
     }
+}
+
+// The store cannot be opened on a full disk, and without the store no chore
+// ever runs. So a start with next to no room first removes old package caches.
+priv fn make_room(config: std.json.Value) needs { Local, std.sys.Process, std.sys.Stdio, runner.isolation.Probe } {
+    let home = host_env("HOME")
+    if !chores_for(config, true).caches || !home.starts_with("/") { return }
+    let (level, _, free) = runner.worktrees.disk_state(home)
+    if level != "low" || free >= NO_ROOM { return }
+    let clean = std.sys.command(own_program())
+    clean.args = ["housekeeping", "disk"]
+    clean.cwd = home
+    clean.timeout_ns = 300000000000
+    let done = std.sys.Process.run(clean) catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => {
+            std.sys.Stdio.eprintln("Tico runner: the disk is full and old package caches could not be removed")
+            return
+        }
+    }
+    let freed = number(json(done.stdout.trim()), "freed", 0) / 1048576
+    std.sys.Stdio.eprintln("Tico runner: the disk was full; removed $freed MB of old package caches before starting")
 }
 
 // The run loop is over and its children are gone, so nothing waits for this.

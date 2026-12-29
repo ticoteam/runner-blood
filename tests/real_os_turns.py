@@ -120,6 +120,7 @@ def scopes(suite):
         plain = stray(bench, "plain")
         limited(bench, name, user=True, TICO_TURN_LIMITS="1", TICO_SYSTEMD_UNIT=name, TICO_TURN_MEMORY_MAX="512M",
                 TICO_TURN_CPU_QUOTA="150%", XDG_RUNTIME_DIR=f"/run/user/{os.getuid()}")
+        bench.beat()
         main = int(call("systemctl", "--user", "show", "-p", "MainPID", "--value", name).stdout)
         rows = bench.ran("show", leave=True)["out"].splitlines()
         assert "/tico-turn-" in rows[0] and rows[0].endswith(".scope"), (rows, bench.said()[-1500:])

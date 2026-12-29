@@ -101,6 +101,21 @@ def running(suite, blood, check):
             service.clear()
 
 
+def watched(root, began):
+    """Prints every change among the processes that were started from this folder."""
+    def look():
+        seen = None
+        while time.monotonic() - began < 25:
+            rows = [row.split(None, 3) for row in call("/bin/ps", "-axo", "pid=,ppid=,stat=,command=").stdout.splitlines()]
+            now = [f"{pid}<{parent} {state} {words.split('/')[-1][:24]}" for pid, parent, state, words in
+                   (row for row in rows if len(row) == 4) if str(root) in words]
+            if now != seen:
+                print(f"       {time.monotonic() - began:5.1f} s", now, flush=True)
+                seen = now
+            time.sleep(.25)
+    threading.Thread(target=look, daemon=True).start()
+
+
 def lifecycle(suite):
     """Loaded as printed, started again after a crash without the old turn's processes, and stopped for good."""
     def check(service, bench):
@@ -111,6 +126,7 @@ def lifecycle(suite):
         bench.send("hang-here")
         mine = [bench.pid("soft"), bench.pid("hard")]
         began = time.monotonic()
+        watched(bench.root, began)
         os.kill(first, signal.SIGKILL)
         second = service.pid(first, 200)
         took = time.monotonic() - began

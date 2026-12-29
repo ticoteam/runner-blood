@@ -163,7 +163,7 @@ def commit(where, name, size=0, message=None):
 TURN = """set -u
 git() { command git -c user.name=Bot -c user.email=bot@example.invalid "$@"; }
 cd @/work && rm -rf clone && mkdir -p clone && cd clone
-say() { echo "$1 $2"; }
+say() { echo "$1 $2"; { echo "$1 $2"; cat err 2>/dev/null; } >> @/progress; }
 git clone --quiet https://github.com/acme/one.git one 2>err; say clone $?
 cd one
 echo work > work.txt; git add work.txt; git commit --quiet -m "Bot work"
@@ -197,6 +197,8 @@ def whole_turn(suite):
         SITE.seen()
         attempt = bench.send("work")
         bench.wait(lambda: (bench.root / "pids/pushed").exists(), 120, "the turn's first push")
+        progress = (bench.root / "progress").read_text()
+        assert "\npush 0\n" in progress, progress
         assert git(bare, "log", "-1", "--format=%an %s", "task") == "Bot Bot work"
         # Somebody else puts a commit on the bot's branch and rewrites main.
         git(peer, "fetch", "--quiet", "origin", "task")
@@ -251,7 +253,7 @@ def fixture(suite):
             return row["error"]["detail"] if refused else row
 
         private("runner.json", dict(url="http://127.0.0.1:9", token="synthetic", runner_id="r1", git_credentials="socket"))
-        private(".credential-service.json", dict(requests=1000, timeout_ms=60000, grants=[
+        private(".credential-service.json", dict(requests=64, timeout_ms=60000, grants=[
             dict(attempt="bearer-one", token="", tokens=[dict(token="synthetic-project-token", repositories=["fixture/project"])])]))
         service = subprocess.Popen([suite.runner, "worktree", "credential-serve", "fixture/project"], cwd=root, env=GIT,
                                    stdout=subprocess.DEVNULL)

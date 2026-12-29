@@ -127,18 +127,21 @@ def full(suite):
             if not alive:
                 bench.process = None
                 bench.start(**home)
+            bench.wait(lambda: not bench.turns, 60, "the runner to ask for work again")
             for name in attempts:
+                # One that was handed out and never started comes back when
+                # its lease ends, which is the hub's part.
                 if name in bench.started or name in bench.completions:
                     bench.ended(name, 120)
             assert bench.ran("say")["code"] == 0
-            suite.expect(alive, "a full disk ends the runner")
-            suite.expect(all(value == "completed" for value in told.values()), f"turns on a full disk ended as {told}")
             bench.stop()
             one_story(bench)
             databases(bench.state)
             assert json.loads(bench.config.read_text())["token"] == RUNNER_TOKEN and bench.config.stat().st_mode & 0o777 == 0o600
             after = contents(disk.path / "home")
             assert {name: after.get(name) for name in before} == before, "something precious is gone"
+            suite.expect(alive, "a full disk ends the runner")
+            suite.expect(all(value == "completed" for value in told.values()), f"turns on a full disk ended as {told}")
 
 
 def restarted(suite):
@@ -169,6 +172,54 @@ def restarted(suite):
             databases(bench.state)
 
 
+def makes_room(suite):
+    """A runner that starts on a disk filled by old package caches frees them and takes work."""
+    with volume("real-os-room-", 64) as disk:
+        home = disk.path / "home"
+        with suite.bench(registration=disk.path / "registration", work=disk.path / "work") as bench:
+            before = precious(home)
+            cache(home, ".cache/pip", 30, 8)
+            bench.script("say", "echo fine\n")
+            bench.start(HOME=str(home))
+            assert bench.ran("say")["out"] == "fine\n"
+            bench.stop()
+            assert (home / ".cache/pip/blob").exists(), "the cache went before the disk was full"
+            disk.fill()
+            attempt = bench.send("say")
+            bench.start(HOME=str(home))
+            end = time.monotonic() + 60
+            while attempt not in bench.completions and time.monotonic() < end and bench.process.poll() is None:
+                time.sleep(.2)
+            done = bench.completions.get(attempt, {}).get("outcome")
+            print(f"       {done}: {bench.said()[-300:].strip()}", flush=True)
+            suite.expect(done == "completed", "a runner that starts on a disk filled by old caches never frees them")
+            if bench.process.poll() is not None:
+                bench.process = None
+            after = contents(home)
+            assert {name: after.get(name) for name in before} == before, "something precious is gone"
+
+
+def unreadable():
+    """This user's processes whose open files it may not see."""
+    found = []
+    for path in Path("/proc").glob("[0-9]*"):
+        try:
+            if path.stat().st_uid == os.getuid():
+                name = (path / "comm").read_text().strip()
+                os.readlink(path / "cwd")
+        except PermissionError:
+            found.append(name)
+        except OSError:
+            pass
+    return found
+
+
+def cache(home, name, days, megabytes=1):
+    (home / name).mkdir(parents=True)
+    (home / name / "blob").write_bytes(os.urandom(megabytes << 20))
+    age(home / name, days * DAY)
+
+
 def low(suite):
     """On a nearly full disk only old package caches go, and everything a person would miss stays."""
     with volume("real-os-low-", 256) as disk:
@@ -176,10 +227,7 @@ def low(suite):
         with suite.bench(registration=disk.path / "registration", work=disk.path / "work") as bench:
             before = precious(home)
             for name, days in ((".cache/pip", 30), (".npm/_cacache", 0), (".cache/google-chrome", 30), (".cache/mine", 30)):
-                (home / name).mkdir(parents=True)
-                (home / name / "blob").write_bytes(os.urandom(1 << 20))
-                age(home / name, days * DAY)
-            # The rules look at the parents' ages too, so they are set last.
+                cache(home, name, days)
             disk.fill(leave=30 << 20)
             bench.start(HOME=str(home))
             bench.beat()
@@ -187,10 +235,14 @@ def low(suite):
             end = time.monotonic() + 60
             while (pip / "blob").exists() and time.monotonic() < end:
                 time.sleep(.2)
-            suite.expect(not (pip / "blob").exists(), "a full disk's old package cache stays")
             time.sleep(3)
-            for name in (".npm/_cacache", ".cache/google-chrome", ".cache/mine"):
+            for path in bench.state.glob("disk-*.json"):
+                print("      ", path.name, path.read_text()[:500], flush=True)
+            print("       processes nobody may look into:", unreadable(), flush=True)
+            suite.expect(not (pip / "blob").exists(), "a full disk's old package cache stays")
+            for name in (".cache/google-chrome", ".cache/mine"):
                 assert (home / name / "blob").exists(), f"{name} was removed"
+            suite.expect((home / ".npm/_cacache/blob").exists(), "a cache that was filled a moment ago is removed too")
             after = contents(home)
             assert {name: after.get(name) for name in before} == before, "something precious is gone"
             assert disk.filler.exists()
@@ -199,7 +251,7 @@ def low(suite):
 
 def worktrees(suite):
     """A worktree that does not fit is refused whole, the others keep their unsaved work, and it fits later."""
-    with volume("blood-runner-", 48) as disk:
+    with volume("blood-runner-", 96) as disk:
         root = disk.path
         (root / ".synthetic").touch(mode=0o600)
 
@@ -236,4 +288,4 @@ def worktrees(suite):
 if __name__ == "__main__":
     this = suite()
     eventually(lambda: Path("/dev/loop-control").exists(), 5, "loop devices")
-    this.run(*([full, restarted, low] if this.rust else [full, restarted, low, worktrees]))
+    this.run(*([full, restarted, makes_room, low] if this.rust else [full, restarted, makes_room, low, worktrees]))

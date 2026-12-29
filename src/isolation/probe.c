@@ -354,6 +354,20 @@ static int link_below(int dir, const char *name, const char *folder, size_t size
 }
 #endif
 
+#ifdef __linux__
+/* The user's service manager and its helper hold rights this process lacks, so
+ * nobody may read what they use. Neither ever works inside a cache, and they
+ * run on every computer where the runner is a user service. */
+static int service_manager(int pid) {
+    char name[32];
+    int fd = openat(pid, "comm", O_RDONLY | O_CLOEXEC);
+    ssize_t n = fd >= 0 ? read(fd, name, sizeof name - 1) : -1;
+    if (fd >= 0) close(fd);
+    name[n > 0 ? n : 0] = 0;
+    return !strcmp(name, "systemd\n") || !strcmp(name, "(sd-pam)\n");
+}
+#endif
+
 /* Whether a running process uses the folder: 1 yes, 0 no, -1 unknown. Only
  * Linux can answer. Unknown must keep the folder. */
 int32_t dev_disk_held(const char *path, size_t n) {
@@ -370,7 +384,7 @@ int32_t dev_disk_held(const char *path, size_t n) {
         int pid = openat(dirfd(all), entry->d_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         struct stat info;
         if (pid < 0) continue;
-        int mine = !fstat(pid, &info) && info.st_uid == geteuid();
+        int mine = !fstat(pid, &info) && info.st_uid == geteuid() && !service_manager(pid);
         static const char *const links[] = {"cwd", "root", "exe"};
         for (int i = 0; i < 3 && answer != 1; ++i) {
             int used = link_below(pid, links[i], full, size);
@@ -845,6 +859,11 @@ static int write_table(FILE *out, const char *mark, const char *group, uint64_t 
     if (!rows || sysctl(key, 3, rows, &size, NULL, 0)) { free(rows); return 0; }
     for (size_t i = 0; ok && i < size / sizeof *rows; ++i) {
         struct task t;
+        size_t before = 0;
+        /* A process that ends during the call is listed among the living and
+         * again among the dead. */
+        while (before < i && rows[before].kp_proc.p_pid != rows[i].kp_proc.p_pid) ++before;
+        if (before < i) continue;
         fill_task(&rows[i], &t);
         if (t.pid > 0) ok = table_row(out, &t, mark, group, uid);
     }

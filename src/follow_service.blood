@@ -40,6 +40,9 @@ priv fn systemd_unit(plan: ServicePlan) -> str {
         "[Unit]", "Description=$title", "StartLimitIntervalSec=0", "",
         "[Service]", "Type=simple", "WorkingDirectory=$root",
         "ExecStart=$program \"--config\" $config \"run\"", "Restart=always", "RestartSec=10",
+        // The runner ends its own turns. What is left once it is gone goes at
+        // once, or one stubborn process would hold up the next start.
+        "KillMode=mixed",
     ]
     for item in plan.variables {
         // Environment= has no $$ expansion, so a dollar sign stays single.
@@ -90,6 +93,10 @@ priv fn launchd_plist(plan: ServicePlan) -> str {
     lines.push("    <true/>")
     lines.push("    <key>ThrottleInterval</key>")
     lines.push("    <integer>10</integer>")
+    // Launchd kills after five seconds unless told otherwise, while a turn
+    // that ignores a polite stop takes longer than that to end and sweep.
+    lines.push("    <key>ExitTimeOut</key>")
+    lines.push("    <integer>60</integer>")
     for key in ["StandardOutPath", "StandardErrorPath"] {
         lines.push("    <key>$key</key>")
         lines.push("    <string>${xml_text(plan.log)}</string>")
@@ -104,11 +111,12 @@ test "service definitions quote every value for their own format" {
     let plan = ServicePlan { label: service_name("test", true), program: "/opt/a b/100%$$x", config: "/c/\"q\".json",
         root: "/c/50%", log: "/c/logs/tico-bot.log", environment: "test", variables: ["HOME=/h$$&<x>", "TICO_SUPERVISED=1"] }
     let unit = systemd_unit(plan)
-    assert unit.contains("ExecStart=\"/opt/a b/100%%$$$$x\" \"--config\" \"/c/\\\"q\\\".json\" \"run\"\nRestart=always\nRestartSec=10\n")
+    assert unit.contains("ExecStart=\"/opt/a b/100%%$$$$x\" \"--config\" \"/c/\\\"q\\\".json\" \"run\"\nRestart=always\nRestartSec=10\nKillMode=mixed\n")
     assert unit.contains("Description=Tico runner (test)\nStartLimitIntervalSec=0\n") && unit.contains("WorkingDirectory=/c/50%%\n")
     assert unit.contains("Environment=\"HOME=/h$$&<x>\"\n") && unit.ends_with("[Install]\nWantedBy=default.target\n")
     let plist = launchd_plist(plan)
     assert plist.contains("<string>team.tico.tico-test-bot</string>") && plist.contains("<string>/h$$&amp;&lt;x&gt;</string>")
+    assert plist.contains("<key>ExitTimeOut</key>\n    <integer>60</integer>")
     assert plist.contains("<string>/opt/a b/100%$$x</string>") && plist.ends_with("</dict>\n</plist>\n")
     assert service_name("", true) == "team.tico.tico-bot" && service_name("", false) == "tico-bot.service"
     assert !plain_line("a\nExecStart=x") && !plain_line("") && plain_line("/a b")
