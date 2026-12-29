@@ -6,6 +6,7 @@ the shapes recorded in Tico's contracts/runner/fixtures."""
 from collections import Counter
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import itertools
 import json
 import math
 import struct
@@ -53,7 +54,7 @@ class Hub(ThreadingHTTPServer):
         self.waiting, self.turns, self.errors = [], {}, []
         self.pushed, self.over = [], False
         self.beats, self.claims, self.streams = [], [], 0
-        self.ready_bots = {}
+        self.ready_bots, self.newest = {}, {}
         self.routes, self.served = Counter(), []
         threading.Thread(target=self.serve_forever, args=(.05,), daemon=True).start()
 
@@ -62,6 +63,9 @@ class Hub(ThreadingHTTPServer):
         error = sys.exc_info()[1]
         if not isinstance(error, OSError):
             self.errors.append(repr(error))
+
+    def reported(self, bot):
+        return (self.ready_bots.get(bot) or {}).get("ready") is True
 
     def offer(self, turns):
         """Queue turns and say so on the event stream, as the hub does."""
@@ -86,15 +90,25 @@ class Hub(ThreadingHTTPServer):
             return 404, dict(detail="Not found")
         if path == "jobs/claim":
             self.claims.append(seen)
-            if not self.waiting:
+            # Like the real hub, it gives out no turn of a bot that this
+            # computer has not yet reported ready (readiness_unknown). What a
+            # computer reported before a restart still counts.
+            if not self.waiting or not self.reported(self.waiting[0]["bot"]):
                 return 200, dict(attempt=None)
             given = self.waiting.pop(0)
             self.turns[given["id"]] = dict(bot=given["bot"], asked=seen, claimed=now(), events=[], uploads=0, again=0,
-                                           last=0, started=0, completed=0, completion=None)
+                                           last=0, started=0, completed=0, completion=None, asks=[])
+            self.newest[given["bot"]] = given["id"]
             return 200, dict(attempt=given)
         if path == "runners/heartbeat":
             self.beats.append(seen)
+            held = [turn["bot"] for turn in self.waiting if not self.reported(turn["bot"])]
             self.ready_bots = (body.get("readiness") or {}).get("bots") or self.ready_bots
+            freed = [bot for bot in held if self.reported(bot)]
+            if freed:
+                with self.changed:
+                    self.pushed.append((now(), freed))
+                    self.changed.notify_all()
             return 200, dict(turns_at_once=64, start_places=True, browser_exit=False, browser_exit_bots=[],
                              performance=True, runtime_credential_source=True, subscription_accounts=True,
                              subscription_usage_models=True, subscription_usage_sources=True, worktree_actions=[],
@@ -176,8 +190,15 @@ class Handler(BaseHTTPRequestHandler):
                 hub.errors.append(f"{path}: {error!r}")
                 raise
             hub.routes[f"{route} {status}"] += 1
+            # Whose turn a request serves. A GitHub token is asked for by bot.
+            about = (path.split("/")[1] if route.startswith("attempts/") else token.removeprefix("turn-")
+                     if token.startswith("turn-") else hub.newest.get(body.get("bot")) if path == "github/token" else None)
+            turn = hub.turns.get(about)
         self.say(status, reply)
-        hub.served.append((seen, now() - seen))
+        ended = now()
+        hub.served.append((seen, ended - seen))
+        if turn and route != "attempts/ID/events":
+            turn["asks"].append((route, seen, ended))
 
     do_POST = do_GET
     do_PUT = do_GET
@@ -223,6 +244,21 @@ def pieces(aid, count):
     return [f"{aid:<6}/{i:05d}." for i in range(count)]
 
 
+ADMISSION = ("github/token", "attempts/ID/start-place")
+
+
+def admission(asks, begin, end):
+    """How many token and start-place requests a turn made between two moments, and how many milliseconds passed
+    with one of them open and no other request of that turn: the wait that is theirs alone."""
+    inside = [(route in ADMISSION, max(a, begin), min(b, end)) for route, a, b in asks if a < end and b > begin]
+    edges, alone = sorted({edge for _, a, b in inside for edge in (a, b)}), 0
+    for a, b in itertools.pairwise(edges):
+        open_now = [mine for mine, start, stop in inside if start <= a and stop >= b]
+        if open_now and all(open_now):
+            alone += b - a
+    return sum(mine for mine, _, _ in inside), alone / 1e6
+
+
 def check(aid, turn, path, plan):
     """Everything the provider wrote arrived once, in order, and the turn ended with its answer. Then: when."""
     fragments, interval, every = plan
@@ -255,7 +291,9 @@ def check(aid, turn, path, plan):
 
     delays = ms(arrived, sent) + ms([row[0] for row in seen_tools], controls)
     assert min(delays) >= 0, f"{aid}: something arrived before it was written"
-    return dict(spawn=(entered - turn["claimed"]) / 1e6, prompt=(prompted - turn["claimed"]) / 1e6,
+    asked, alone = admission(turn["asks"], turn["claimed"], entered)
+    return dict(spawn=(entered - turn["claimed"]) / 1e6, asked=asked,
+                spawn_alone=(entered - turn["claimed"]) / 1e6 - alone, prompt=(prompted - turn["claimed"]) / 1e6,
                 first=delays[0], text=delays[:fragments], tool=delays[fragments:],
                 ending=(turn["completed"] - last) / 1e6, late=ms(sent, due), blocked=blocked / 1e6,
                 began=began, last=last, provider_cpu=cpu / 1e6, uploads=turn["uploads"], again=turn["again"])

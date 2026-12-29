@@ -1,8 +1,8 @@
 """What the runner's own processes use, from /proc and the kernel's fsync tracepoints.
 
 It runs as root, because a runner may hide its files in /proc from its own user.
-The stand-in provider is recognised by its program file and left out, with
-everything it starts. One command a line on stdin: `mark` answers with a full
+The stand-in provider is recognised by its program file and kept apart, with
+everything it starts: only its memory is reported, in a number of its own. One command a line on stdin: `mark` answers with a full
 reading, `stop` answers with every sample taken since the start."""
 import json
 import os
@@ -71,12 +71,12 @@ class Tree:
         rows = [row for row in map(stat, self.own) if row]
         return sum(row[1] for row in rows) * 1000 / TICK, sum(row[2] for row in rows) * 1000 / TICK
 
-    def memory(self):
-        return sum(int(line.split()[1]) for pid in self.own
+    def memory(self, pids):
+        return sum(int(line.split()[1]) for pid in pids
                    for line in read(f"/proc/{pid}/smaps_rollup").splitlines() if line.startswith("Pss:"))
 
     def size(self):
-        return dict(pss_kib=self.memory(), descriptors=sum(len(listed(f"/proc/{pid}/fd")) for pid in self.own),
+        return dict(pss_kib=self.memory(self.own), provider_pss_kib=self.memory(self.providers), descriptors=sum(len(listed(f"/proc/{pid}/fd")) for pid in self.own),
                     threads=sum(len(listed(f"/proc/{pid}/task")) for pid in self.own))
 
     def full(self):

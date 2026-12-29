@@ -236,6 +236,9 @@ def burst(build, scratch, size, kind):
             work_to_claim_ms=statistics.median(asked) / 1e6,
             claim_to_provider_p50_ms=rank([row["spawn"] for row in rows], 50),
             claim_to_provider_p95_ms=rank([row["spawn"] for row in rows], 95),
+            claim_to_provider_alone_p50_ms=rank([row["spawn_alone"] for row in rows], 50),
+            claim_to_provider_alone_p95_ms=rank([row["spawn_alone"] for row in rows], 95),
+            admission_requests=sum(row["asked"] for row in rows) / turns,
             claim_to_prompt_p95_ms=rank([row["prompt"] for row in rows], 95),
             uploads_per_turn=sum(row["uploads"] for row in rows) / turns, events_per_turn=events / turns,
             syncs_per_turn=None if synced is None else synced / turns,
@@ -243,7 +246,9 @@ def burst(build, scratch, size, kind):
             streaming_cpu_percent=100 * sum(row[0] for row in streams) / sum(row[1] for row in streams),
             cpu_ms_per_turn=(whole_cpu - ended) / turns,
             idle_pss_mib=idle["pss_kib"] / 1024, peak_pss_mib=max(row["pss_kib"] for row in peak) / 1024,
-            after_pss_mib=after["pss_kib"] / 1024, kept_providers=after["providers"], idle_descriptors=idle["descriptors"], idle_threads=idle["threads"],
+            after_pss_mib=after["pss_kib"] / 1024, kept_providers=after["providers"],
+            peak_total_pss_mib=max(row["pss_kib"] + row["provider_pss_kib"] for row in peak) / 1024,
+            after_total_pss_mib=(after["pss_kib"] + after["provider_pss_kib"]) / 1024, idle_descriptors=idle["descriptors"], idle_threads=idle["threads"],
             peak_descriptors=max(row["descriptors"] for row in peak), peak_threads=max(row["threads"] for row in peak),
             stop_ms=stop_ms),
         harness=dict(
@@ -268,7 +273,7 @@ def warm(build, scratch):
 
 
 def cold(build, scratch):
-    """A new registration with one turn already waiting."""
+    """A new registration with one turn already waiting. The hub gives it out once the computer reports its bot ready."""
     plan = (20, INTERVAL, 0)
     with computer(build, 1, plan, scratch) as c:
         c.hub.offer([attempt("w0t00", "bench00", c.turns)])
@@ -279,7 +284,7 @@ def cold(build, scratch):
         row = check("w0t00", c.hub.turns["w0t00"], c.turns / "stamps-w0t00", plan)
         turn = c.hub.turns["w0t00"]
         c.stop()
-        return dict(cold_heartbeat_ms=(c.hub.beats[0] - c.launched) / 1e6, cold_claim_ms=(c.hub.claims[0] - c.launched) / 1e6,
+        return dict(cold_heartbeat_ms=(c.hub.beats[0] - c.launched) / 1e6, cold_claim_ms=(turn["asked"] - c.launched) / 1e6,
                     cold_provider_ms=(turn["claimed"] - c.launched) / 1e6 + row["spawn"])
 
 
