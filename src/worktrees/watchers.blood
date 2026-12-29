@@ -41,13 +41,62 @@ priv fn watch_event(line: str) -> Option<str> {
     .Some(result)
 }
 
+priv fn cleanup_watcher_running(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv fn scrub_watcher_prefix(raw: str, prefix: str) -> str {
+    if !raw.contains(prefix) { return raw.clone() }
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = raw
+    let pbytes: [u8] = prefix
+    let i: u64 = 0
+    while i < bytes.len() {
+        let matched = i + pbytes.len() <= bytes.len()
+        if matched {
+            for j in 0..pbytes.len() {
+                if bytes[i + j] != pbytes[j] { matched = false; break }
+            }
+        }
+        if matched {
+            out.push_str("[redacted]")
+            i += pbytes.len()
+            while i < bytes.len() {
+                let c = bytes[i]
+                let tok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+                if !tok { break }
+                i += 1
+            }
+        } else {
+            out.push_byte(bytes[i])
+            i += 1
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn scrub_watcher_text(raw: str) -> str {
+    let text = raw.replace("synthetic-private", "[redacted]")
+    text = scrub_watcher_prefix(text, "tpx1.")
+    text = scrub_watcher_prefix(text, "sk-ant-")
+    scrub_watcher_prefix(text, "sk-proj-")
+}
+
 priv fn watch(base: str, key: str, task: str) -> str
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
     let opts = options()?
     if opts.every < 60 || opts.every > 86400 || opts.timeout < 1 || opts.timeout > 300 {
         fail Refusal { detail: "invalid watcher interval" }
     }
-    if !opts.enabled { return "{\"state\":\"disabled\"}" }
+    let running = "watchers/$key/$task.running"
+    if !opts.enabled {
+        if entry_exists(running)? {
+            std.sys.Fs.remove(running)?
+            return "{\"state\":\"disabled\",\"cleaned\":true}"
+        }
+        return "{\"state\":\"disabled\"}"
+    }
     directory("watchers")?
     directory("watchers/$key")?
     let path = "watchers/$key/$task.json"
@@ -64,6 +113,10 @@ priv fn watch(base: str, key: str, task: str) -> str
     let file = "watcher-$task.txt"
     let expected = read("$base/$file")?
     if expected.len() > 262144 { fail Refusal { detail: "watcher output too large" } }
+    // Record an active run marker and always tear it down on exit, timeout or failure.
+    if entry_exists(running)? { std.sys.Fs.remove(running)? }
+    std.sys.write_text(running, "${opts.now_ms}")?
+    defer cleanup_watcher_running(running)
     // Only fixed fixture programs, never arbitrary commands from the checkout.
     let cmd = std.sys.command(if opts.fixture_timeout { "/bin/sleep" } else { "/bin/cat" })
     cmd.args = if opts.fixture_timeout { ["301"] } else { [file] }
@@ -72,7 +125,7 @@ priv fn watch(base: str, key: str, task: str) -> str
     cmd.timeout_ns = opts.timeout * 1000000000
     let result = std.sys.Process.run(cmd) catch { _ => fail Refusal { detail: "watcher unsuccessful" } }
     if result.stdout != expected { fail Refusal { detail: "watcher output changed" } }
-    let scrubbed = result.stdout.replace("synthetic-private", "[redacted]")
+    let scrubbed = scrub_watcher_text(result.stdout)
     let events: Vec<str> = []
     let log: Vec<str> = []
     for line in scrubbed.replace("\r\n", "\n").lines() {
@@ -101,4 +154,11 @@ test "watcher only relays an explicitly true incident" {
     assert other == r#"{"op":"comment","key":"b"}"#
     assert disabled == r#"{"op":"task","key":"c"}"#
     assert watch_event(r#"tico-event {"op":"task","key":" "}"#) is .None
+}
+
+test "watcher scrubber masks relay and provider token shapes alongside synthetic sentinel" {
+    let raw = "leak synthetic-private and tpx1.abc_def.sig and sk-ant-secret123 plus sk-proj-xyz987!"
+    let clean = scrub_watcher_text(raw)
+    assert !clean.contains("synthetic-private") && !clean.contains("tpx1.") && !clean.contains("sk-ant-") && !clean.contains("sk-proj-")
+    assert clean == "leak [redacted] and [redacted] and [redacted] plus [redacted]!"
 }
