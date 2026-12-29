@@ -133,11 +133,11 @@ priv fn job_key(op: str, id: str, stamp: str) -> str {
 }
 
 priv fn job_dir(path: str) -> bool needs { std.sys.Fs } {
-    let exists = std.sys.Fs.exists(path) catch { _ => return false }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return false }
     if !exists {
-        std.sys.Fs.create_dir_mode(path, 448) catch { _ => return false }
+        std.sys.Fs.create_dir_mode(path, 448) catch { std.sys.IoError { .. } => return false }
     }
-    let info = std.sys.Fs.lstat(path) catch { _ => return false }
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
     info.kind == .Dir
 }
 
@@ -145,21 +145,24 @@ priv fn job_folder(id: str) -> bool needs { std.sys.Fs } {
     let folder = "jobs/$id"
     if !job_dir(folder) || !job_dir("$folder/work") || !job_dir("$folder/tmp") || !job_dir("$folder/out") { return false }
     let file = "$folder/tmp/output.log"
-    let exists = std.sys.Fs.exists(file) catch { _ => return false }
+    let exists = std.sys.Fs.exists(file) catch { std.sys.IoError { .. } => return false }
     if !exists { return true }
-    let stat = std.sys.Fs.lstat(file) catch { _ => return false }
+    let stat = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => return false }
     stat.kind == .File && stat.nlink == 1
 }
 
 priv fn job_text(path: str) -> str needs { std.sys.Fs } {
-    let stat = std.sys.Fs.lstat(path) catch { _ => return "" }
-    if stat.kind != .File || stat.nlink != 1 || stat.len > 1000000 { return "" }
-    std.sys.Fs.read_text(path) ?? ""
+    if (try std.sys.Fs.lstat(path)) is .Ok(stat) {
+        if stat.kind == .File && stat.nlink == 1 && stat.len <= 1000000 { return std.sys.Fs.read_text(path) ?? "" }
+    }
+    ""
 }
 
 priv fn job_log(id: str) -> str needs { std.sys.Fs } {
     let path = "jobs/$id"
-    let home = std.sys.Fs.resolve(path) catch { _ => return "" }
+    // Without the resolved home the log could not hide its own path.
+    let home = std.sys.Fs.resolve(path) ?? ""
+    if home.is_empty() { return "" }
     let text = job_text("$path/tmp/output.log").replace(home, "<job>")
     if text.len() <= 16000 { return text }
     let offset = text.len() - 16000
@@ -177,8 +180,8 @@ priv fn job_replace(path: str, data: str) -> bool needs { std.sys.Fs } {
     for i in 0..8 {
         let next = "$path.next-$i"
         if (try std.sys.Fs.lstat(next)) is .Ok(_) { continue }
-        std.sys.Fs.write_durable(next, data, .Stable) catch { _ => return false }
-        std.sys.Fs.rename(next, path) catch { _ => return false }
+        std.sys.Fs.write_durable(next, data, .Stable) catch { std.sys.IoError { .. } => return false }
+        std.sys.Fs.rename(next, path) catch { std.sys.IoError { .. } => return false }
         return true
     }
     false
@@ -239,7 +242,7 @@ priv fn job_launch(mut j: Compute, port: u64, now: u64, closing: bool, fixture_r
     let path = "runners/compute/$id"
     let marker = "compute-jobs/$id.json"
     if std.sys.Fs.exists(marker) ?? true {
-        let old = std.json.decode<JobRecord>(job_text(marker)) catch { _ => return }
+        let old = std.json.decode<JobRecord>(job_text(marker)) catch { std.json.Bad { .. } => return }
         // Settle the old assignment under its original fence even when
         // the next heartbeat has already named a replacement.
         if !old.accepted {
@@ -267,7 +270,7 @@ priv fn job_launch(mut j: Compute, port: u64, now: u64, closing: bool, fixture_r
     j.assigned = at.clone()
     j.restartable = flag(reply.body, "restartable")
     if !at.is_empty() && (std.sys.Fs.exists(marker) ?? true) {
-        let old = std.json.decode<JobRecord>(job_text(marker)) catch { _ => return }
+        let old = std.json.decode<JobRecord>(job_text(marker)) catch { std.json.Bad { .. } => return }
         if old.assigned_at == at || !old.accepted { return }
     }
     if closing && !j.restartable && !at.is_empty() { return }

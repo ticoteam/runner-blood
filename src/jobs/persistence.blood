@@ -31,7 +31,7 @@ priv fn persist_batch(db: runner.storage.Db, port: u64, batch: std.json.Value)
 }
 
 priv fn stamp_seconds(value: str) -> f64 {
-    let date = std.time.parse_rfc3339(value) catch { _ => return 0.0 }
+    let date = std.time.parse_rfc3339(value) catch { std.Malformed { .. } => return 0.0 }
     date.ns.to_f64() / 1000000000.0
 }
 
@@ -78,10 +78,10 @@ priv fn jobs_persist(db: runner.storage.Db, mut jobs: JobPool, port: u64, event:
     needs { Local, runner.storage.SQLite } {
     if !flag(event, "side_jobs") || jobs.closed || flag(event, "restart") { return }
     for batch in rows(field(event, "fixture_imports")) {
-        persist_batch(db, port, batch) catch { _ => { jobs.errors += 1 } }
+        if (try persist_batch(db, port, batch)) is .Err(_) { jobs.errors += 1 }
     }
     let calls = field(event, "fixture_calls")
     if calls.is_object() {
-        persist_calls(db, port, calls) catch { _ => { jobs.errors += 1 } }
+        if (try persist_calls(db, port, calls)) is .Err(_) { jobs.errors += 1 }
     }
 }

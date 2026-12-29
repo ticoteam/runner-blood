@@ -28,8 +28,7 @@ priv fn check_burst(name: str, allow_publish: bool) -> bool
     if !object_id(head) || !object_id(tip) { return false }
     // Check reachability in the mirror itself. A stale cached tracking ref
     // or a branch kept only on this worker cannot vouch for publication.
-    let published = git(mirror, ["merge-base", head.clone(), tip.clone()]) catch { _ => "" }
-    if published == head { return true }
+    if contains_commit(mirror, head, tip)? { return true }
     if !allow_publish { return false }
     if git(base, ["merge-base", tip.clone(), head.clone()])? != tip { return false }
     let entries = git(base, ["ls-tree", "-r", head.clone()])?
@@ -42,17 +41,17 @@ priv fn check_burst(name: str, allow_publish: bool) -> bool
 }
 
 pub fn burst_ready(name: str) -> bool needs { std.sys.Fs, std.sys.Process } {
-    check_burst(name, false) catch { _ => false }
+    check_burst(name, false) catch { Refusal { .. } | std.sys.IoError { .. } => false }
 }
 
 pub fn burst_publish(name: str) -> bool needs { std.sys.Fs, std.sys.Process } {
-    check_burst(name, true) catch { _ => false }
+    check_burst(name, true) catch { Refusal { .. } | std.sys.IoError { .. } => false }
 }
 
 // Called only for a start-confirmed row that still has no saved completion.
 // Absence of a burst repository is ordinary non-burst work.
 pub fn burst_unpublished(payload: str) -> bool needs { std.sys.Fs, std.sys.Process } {
-    let attempt = std.json.decode<std.json.Value>(payload) catch { _ => return false }
+    let attempt = std.json.decode<std.json.Value>(payload) catch { std.json.Bad { .. } => return false }
     let repository = attempt.get("burst_repository") ?? .Null
     let owner = attempt.get("bot") ?? .Null
     let .Str(name) = repository else { return false }

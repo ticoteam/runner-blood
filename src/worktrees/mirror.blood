@@ -29,7 +29,7 @@ priv fn mirror_problem(mirror: str, expected: str) -> str
     let candidates = std.sys.Fs.list("repos")?
     if candidates.len() <= 128 {
         for item in candidates {
-            let used = depends_on_mirror(item.name, absolute, relative) catch { _ => false }
+            let used = depends_on_mirror(item.name, absolute, relative) catch { Refusal { .. } | std.sys.IoError { .. } => false }
             if used { return "another repository uses this mirror's objects" }
         }
     }

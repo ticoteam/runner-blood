@@ -10,7 +10,7 @@ priv fn push_count(log: str, since: u64) -> u64 {
         let fields = parts[0].split(" ")
         let n = fields.len()
         if n < 6 || !object_id(fields[0]) || !object_id(fields[1]) || !fields[n - 3].ends_with(">") { continue }
-        let at = std.num.parse_u64(fields[n - 2]) catch { _ => 0u64 }
+        let at = std.num.parse_u64(fields[n - 2]) catch { std.Malformed { .. } | std.Overflow {} => 0u64 }
         if at != 0 && at >= since {
             count += 1
             if count == 1000 { break }
@@ -34,7 +34,8 @@ priv fn checked_pushes(path: str, since: u64) -> u64 needs { std.sys.Fs } fails 
     }
     let name = read("$base/.git/tico-managed")?
     if turn_path(name, lane) != path { return 0 }
-    let link = std.json.decode<Link>(read("tasks/.checkout-state/$lane/$key.json")?) catch { _ => return 0 }
+    let proof = read("tasks/.checkout-state/$lane/$key.json")?
+    let link = std.json.decode<Link>(proof) catch { std.json.Bad { .. } => fail Refusal { detail: "invalid checkout proof" } }
     let branch = link.branch.clone()
     if link.path != path || link.repo != name || link.task_id != lane || link.expected_base != base ||
         (branch != "task/$lane/$key" && !turn_branch(branch)) { return 0 }
@@ -51,7 +52,7 @@ pub fn pushes(paths: Vec<str>, since: u64) -> str needs { std.sys.Fs } {
         if path.is_empty() || seen.contains(path) { continue }
         if seen.len() >= 256 { break }
         let _ = seen.insert(path.clone())
-        let count = checked_pushes(path, since) catch { _ => 0u64 }
+        let count = checked_pushes(path, since) catch { Refusal { .. } | std.sys.IoError { .. } => 0u64 }
         if count > 0 {
             if !reports.is_empty() { reports.push(",") }
             let encoded = std.json.encode(path)

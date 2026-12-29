@@ -122,7 +122,7 @@ priv fn lease(mut w: World, e: Input) -> str needs { Probe } {
 }
 
 priv fn systemd_fixture() -> bool needs { std.sys.Fs } {
-    let info = std.sys.Fs.lstat("systemd-fixture") catch { _ => return false }
+    let info = std.sys.Fs.lstat("systemd-fixture") catch { std.sys.IoError { .. } => return false }
     info.kind == .Dir
 }
 
@@ -153,8 +153,8 @@ priv fn sandbox(mut w: World, e: Input) -> str needs { std.sys.Fs } {
 
 priv fn marked(e: Input) -> bool needs { std.sys.Fs, Probe } {
     if e.user.is_empty() || Probe.marker(if e.foreign_owner { 1 } else { 0 }) != 1 { return false }
-    let contents = std.sys.Fs.read_text("base/cloud-machine.json") catch { _ => return false }
-    let doc = std.json.decode<std.json.Value>(contents) catch { _ => return false }
+    let contents = std.sys.Fs.read_text("base/cloud-machine.json") catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
+    let doc = std.json.decode<std.json.Value>(contents) catch { std.json.Bad { .. } => return false }
     if !doc.is_object() { return false }
     if (doc.get("user") ?? .Null) is .Str(user) {
         if !user.is_empty() { return user == e.user }
@@ -190,7 +190,7 @@ pub fn run(input: str) -> str needs { std.sys.Fs, Probe } {
     for line in input.lines() {
         if line.trim().is_empty() { continue }
         let e = std.json.decode<Input>(line) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 out.push("{\"error\":\"invalid_command\"}\n")
                 continue
             }

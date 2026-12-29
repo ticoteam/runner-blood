@@ -21,13 +21,13 @@ pub fn run_cli(action: str, name: str, task: str) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let result = run(action, name, task)
     if !result.contains("git lock present ") { return result }
-    let doc = std.json.decode<std.json.Value>(result) catch { _ => return result }
+    let doc = std.json.decode<std.json.Value>(result) catch { std.json.Bad { .. } => return result }
     let failure = doc.get("error") ?? .Null
     let detail = (failure.get("detail") ?? .Null).as_str() ?? ""
     let parts = detail.split("git lock present ")
     if parts.len() != 2 || !reportable_lock(parts[1]) { return result }
     let lock = parts[1].clone()
-    let info = std.sys.Fs.lstat(lock) catch { _ => return result }
+    let info = std.sys.Fs.lstat(lock) catch { std.sys.IoError { .. } => return result }
     if info.kind != .File || info.nlink != 1 { return result }
     let now = std.time.wall_ns()
     if info.modified.ns > now || info.modified.ns < 0 { return result }

@@ -20,7 +20,7 @@ priv fn merge_profiles(start: std.json.Value, disk: std.json.Value) -> std.json.
 }
 
 pub fn reload_profiles(config: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
-    let info = std.sys.Fs.lstat("runner.json") catch { _ => return config.clone() }
+    let info = std.sys.Fs.lstat("runner.json") catch { std.sys.IoError { .. } => return config.clone() }
     if !(info.kind is .File) || info.nlink != 1 || info.len > 1_048_576 { return config.clone() }
     let disk = json(std.sys.Fs.read_text("runner.json") ?? "")
     if !disk.is_object() || text(disk, "runner_id") != text(config, "runner_id") { return config.clone() }
@@ -110,24 +110,24 @@ priv fn remove_skeleton(name: str, entry: std.json.Value) -> bool needs { std.sy
         paths.push("$dir/codex")
     }
     for i in 0..paths.len() {
-        let meta = std.sys.Fs.lstat(paths[i]) catch { _ => return false }
+        let meta = std.sys.Fs.lstat(paths[i]) catch { std.sys.IoError { .. } => return false }
         if !(meta.kind is .Dir) || (meta.mode & 63u16) != 0 { return false }
         if i == 0 { continue }
-        let files = std.sys.Fs.list(paths[i]) catch { _ => return false }
+        let files = std.sys.Fs.list(paths[i]) catch { std.sys.IoError { .. } => return false }
         let expected: u64 = if i == 1 { if shared { 1 } else { 3 } } else if i == 2 { 1 } else { 0 }
         if files.len() != expected { return false }
     }
     let path = "$dir/profile.json"
-    let info = std.sys.Fs.lstat(path) catch { _ => return false }
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
     if !(info.kind is .File) || info.nlink != 1 || info.len > 4096 { return false }
-    let body = std.sys.Fs.read_text(path) catch { _ => return false }
+    let body = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
     if body != "{\"name\":\"$name\",\"share_operator\":$shared}" { return false }
     if !shared {
         for relative in ["claude/.claude", "claude", "codex"] {
-            std.sys.Fs.remove("$dir/$relative") catch { _ => return false }
+            std.sys.Fs.remove("$dir/$relative") catch { std.sys.IoError { .. } => return false }
         }
     }
-    std.sys.Fs.remove(path) catch { _ => return false }
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return false }
     (try std.sys.Fs.remove(dir)) is .Ok(_)
 }
 

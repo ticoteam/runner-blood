@@ -100,7 +100,7 @@ priv fn marker_shape(text: str) -> str {
 }
 
 priv fn split_nul_utf8(raw: std.bytes.Bytes) -> Option<Vec<str>> {
-    let text = raw.to_str() catch { _ => return .None }
+    let text = raw.to_str() catch { std.Malformed { .. } => return .None }
     let out: Vec<str> = []
     if text.is_empty() { return .Some(out) }
     let sep = std.text.from_scalar(0)
@@ -149,7 +149,7 @@ priv fn safe_conflict_file(root_dir: str, rel: str) -> Option<str> needs { std.s
             return .None
         }
         current = std.path.join(current, part)
-        let meta = std.sys.Fs.lstat(current) catch { _ => return .None }
+        let meta = std.sys.Fs.lstat(current) catch { std.sys.IoError { .. } => return .None }
         if i + 1 < parts.len() {
             if meta.kind != .Dir { return .None }
         } else {
@@ -169,18 +169,18 @@ priv fn cleanup_scratch(dir: str) needs { std.sys.Fs } {
 priv fn untouched_conflict(path: str, gitdir: str, name: str, slot: u64) -> bool
     needs { std.sys.Fs, MergeGit } fails { std.sys.IoError, Refusal } {
     let .Some(file_path) = safe_conflict_file(path, name) else { return false }
-    let disk_bytes = std.sys.Fs.read(file_path) catch { _ => return false }
-    let file_text = std.text.from_utf8_slice(disk_bytes.view_of()) catch { _ => return false }
+    let disk_bytes = std.sys.Fs.read(file_path) catch { std.sys.IoError { .. } => return false }
+    let file_text = std.text.from_utf8_slice(disk_bytes.view_of()) catch { std.Malformed { .. } => return false }
     let stage1 = git_raw(path, ["show", ":1:$name"], 2097152)
     let stage2 = git_raw(path, ["show", ":2:$name"], 2097152)
     let stage3 = git_raw(path, ["show", ":3:$name"], 2097152)
     if !stage2.ok || stage2.code != 0 || !stage3.ok || stage3.code != 0 { return false }
     // Strict UTF-8 check on every stage: non-UTF-8 binary stages cannot be
     // safely compared with text marker shapes and must stay untouched.
-    let ours_text = stage2.raw.to_str() catch { _ => return false }
-    let theirs_text = stage3.raw.to_str() catch { _ => return false }
+    let ours_text = stage2.raw.to_str() catch { std.Malformed { .. } => return false }
+    let theirs_text = stage3.raw.to_str() catch { std.Malformed { .. } => return false }
     let base_text = if stage1.ok && stage1.code == 0 {
-        stage1.raw.to_str() catch { _ => return false }
+        stage1.raw.to_str() catch { std.Malformed { .. } => return false }
     } else { "" }
     let scratch = "$gitdir/tico-merge-check-$slot"
     // A directory left by another operation is not ours to remove.

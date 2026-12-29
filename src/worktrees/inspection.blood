@@ -29,7 +29,7 @@ priv fn measure_tree(root: str, depth: u64, mut size: Measurement)
 priv fn distance(path: str, branch: str) -> (u64, u64)
     needs { std.sys.Process } fails { Refusal } {
     let remote = "refs/remotes/origin/$branch"
-    let found = git(path, ["show-ref", "--verify", "--hash", remote.clone()]) catch { _ => "" }
+    let found = tracked_ref(path, remote)?
     if !found.is_empty() {
         let left = git(path, ["rev-list", "--count", "$remote..HEAD"])?
         let right = git(path, ["rev-list", "--count", "HEAD..$remote"])?
@@ -116,7 +116,8 @@ priv fn read_checkout(name: str, task: str, legacy_branch: str, recorded: bool, 
     report.push("branch", .Str(branch))
     report.push("last_commit", .Str(head))
     if ready && !legacy && !link.kept_owner.is_empty() {
-        let note = kept_note(link) catch { _ => "" }
+        // Advertise the kept folder only when its identity was proven.
+        let note = kept_note(link) ?? ""
         if !note.is_empty() { report.push("restore_source", .Str(note)) }
     }
     // A proof file alone cannot establish a copy. Verify the exact local
@@ -125,7 +126,7 @@ priv fn read_checkout(name: str, task: str, legacy_branch: str, recorded: bool, 
     if !legacy && link.backup.starts_with(prefix) {
         let saved = link.backup[prefix.len()..].clone()
         if object_id(saved) {
-            let copied = git(path, ["rev-parse", "--verify", link.backup.clone()]) catch { _ => "" }
+            let copied = tracked_ref(path, link.backup)?
             if copied == saved { report.push("backed_up", .Str(saved)) }
             else { report.push("backup_error", .Str("Recovery copy is unavailable")) }
         }

@@ -90,7 +90,7 @@ priv fn rewrite_start(mut w: Rewrite, job: std.json.Value, now: u64) -> bool nee
     w.folder = true
     let instructions = string(job, "system")
     let request = rewrite_input(w.runtime, w.model, instructions, source)
-    std.sys.write_text("jobs/inbox/work/source.json", request) catch { _ => return false }
+    std.sys.write_text("jobs/inbox/work/source.json", request) catch { std.sys.IoError { .. } => return false }
     let mode: i32 = if w.runtime == "codex" { 9 } else if w.runtime == "antigravity" { 10 }
         else if rewrite_effort(w.model) { 8 } else { 7 }
     w.child = JobProcess.rewrite(mode, w.model, instructions)
@@ -122,7 +122,7 @@ priv fn rewrite_result(w: Rewrite) -> str needs { std.sys.Fs } {
 priv fn rewrite_cleanup(mut w: Rewrite) needs { JobProcess, std.sys.Fs } {
     if w.child > 0 { let _ = JobProcess.poll(w.child, 1); w.child = 0 }
     if w.folder {
-        std.sys.Fs.remove_tree("jobs/inbox") catch { _ => return }
+        std.sys.Fs.remove_tree("jobs/inbox") catch { std.sys.IoError { .. } => return }
         w.folder = false
     }
 }

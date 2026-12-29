@@ -46,7 +46,7 @@ priv fn identifier(name: str) -> bool {
 }
 
 priv fn save(config: std.json.Value) -> bool needs { std.sys.Fs } {
-    let stat = std.sys.Fs.lstat("runner.json") catch { _ => return false }
+    let stat = std.sys.Fs.lstat("runner.json") catch { std.sys.IoError { .. } => return false }
     if !(stat.kind is .File) || stat.nlink != 1 { return false }
     let body = config.encode()
     (try std.sys.Fs.write_durable("runner.json", body, .Stable)) is .Ok(_)

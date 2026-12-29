@@ -9,7 +9,7 @@ priv fn cache_folder(path: str, name: str) -> bool needs { std.sys.Fs } {
     if (try std.sys.Fs.lstat("$path/pyvenv.cfg")) is .Ok(meta) {
         if meta.kind == .File && meta.nlink == 1 && meta.len <= 1048576 { return true }
     }
-    let tag = read("$path/CACHEDIR.TAG") catch { _ => return false }
+    let tag = read("$path/CACHEDIR.TAG") catch { Refusal { .. } | std.sys.IoError { .. } => return false }
     tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55")
 }
 
@@ -42,8 +42,8 @@ priv fn cache_contents(folder: str, depth: u64, mut sweep: Scratch) -> bool
 
 priv fn park_extra(path: str, name: str, checkout: bool, mut sweep: Scratch)
     needs { std.sys.Fs, std.sys.Process } fails { Refusal, std.sys.IoError } {
+    let parent = sweep.archive.clone()
     for n in 0..64 {
-        let parent = sweep.archive.clone()
         let folder = "$parent/.scratch-$n"
         if entry_exists(folder)? { continue }
         directory(folder)?
@@ -71,14 +71,13 @@ priv fn scan_scratch(folder: str, depth: u64, tree: str, mut sweep: Scratch)
         if entry_exists("$path/.git")? {
             if !tree.is_empty() || sweep.checkouts >= 8 || std.sys.Fs.lstat("$path/.git")?.kind != .File { continue }
             sweep.checkouts += 1
-            linked(sweep.base, path) catch { _ => continue }
+            linked(sweep.base, path) catch { Refusal { .. } | std.sys.IoError { .. } => continue }
             scan_scratch(path, depth + 1, path, mut sweep)?
             if git(path, ["rev-parse", "--abbrev-ref", "HEAD"])? != "HEAD" ||
                 !git(path, ["status", "--porcelain"])?.is_empty() ||
                 !git(path, ["ls-files", "--others", "-z"])?.is_empty() { continue }
             let head = git(path, ["rev-parse", "--verify", "HEAD"])?
-            let published = git(sweep.mirror, ["merge-base", head.clone(), sweep.main.clone()]) catch { _ => "" }
-            if published != head { continue }
+            if !contains_commit(sweep.mirror, head, sweep.main)? { continue }
             // The mirror lookup can take time. Recheck the detached checkout
             // before acting. A change even later survives the whole-tree move.
             if git(path, ["rev-parse", "--verify", "HEAD"])? != head ||
@@ -120,6 +119,12 @@ priv fn park_scratch(name: str, task: str)
     scan_scratch("tasks/$task", 1, "", mut sweep)?
 }
 
-pub fn finish_scratch(name: str, task: str) needs { std.sys.Fs, std.sys.Process } {
-    park_scratch(name, task) catch { _ => return }
+// Parking caches is best effort. A refusal leaves every file where it was,
+// so the finished task is still correct. The answer names what was refused.
+pub fn finish_scratch(name: str, task: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    park_scratch(name, task) catch {
+        Refusal { detail } => return detail,
+        std.sys.IoError { .. } => return "scratch folder unavailable",
+    }
+    ""
 }

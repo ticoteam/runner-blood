@@ -22,7 +22,8 @@ priv fn attached_branch(name: str, lane: str) -> str
 }
 
 pub fn attachment(name: str, lane: str) -> str needs { std.sys.Fs, std.sys.Process } {
-    attached_branch(name, lane) catch { _ => "" }
+    // An empty answer means no verified branch is attached.
+    attached_branch(name, lane) ?? ""
 }
 
 priv fn proof_matches(name: str, lane: str, id: str, branch: str) -> bool
@@ -35,13 +36,14 @@ priv fn proof_matches(name: str, lane: str, id: str, branch: str) -> bool
     let key = name.replace("/", "__")
     let marker = "tasks/.checkout-state/$lane/$key.json"
     if !entry_exists(marker)? { return true }
-    let link = std.json.decode<Link>(read(marker)?) catch { _ => return false }
+    let proof = read(marker)?
+    let link = std.json.decode<Link>(proof) catch { std.json.Bad { .. } => fail Refusal { detail: "invalid checkout proof" } }
     link.repo == name && link.task_id == lane && link.path == turn_path(name, lane) &&
         (link.registered.is_empty() || link.registered == id) && (branch.is_empty() || branch == link.branch)
 }
 
 pub fn matches_record(name: str, lane: str, id: str, branch: str) -> bool needs { std.sys.Fs } {
-    proof_matches(name, lane, id, branch) catch { _ => false }
+    proof_matches(name, lane, id, branch) catch { Refusal { .. } | std.sys.IoError { .. } => false }
 }
 
 priv fn fixture_setup(link: Link, mode: str) -> bool needs { std.sys.Process, std.sys.Fs }
@@ -54,7 +56,7 @@ priv fn fixture_setup(link: Link, mode: str) -> bool needs { std.sys.Process, st
     child.cwd = link.path.clone()
     child.env = .Some(["HOME=/dev/null", "PATH=/usr/bin:/bin", "LC_ALL=C"])
     child.timeout_ns = 5000000000
-    let output = std.sys.Process.run(child) catch { _ => return false }
+    let output = std.sys.Process.run(child) catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => return false }
     if mode != "pass" || output.stdout != "ok\n" { return false }
     let lane = link.task_id.clone()
     let file = "tasks/$lane/setup-ran"
@@ -168,14 +170,15 @@ priv fn transition(action: str, name: str, lane: str, registration: str, branch:
 pub fn registration_step(action: str, name: str, lane: str, registration: str, branch: str, phase: str, mode: str,
                          binding: str, advancing: bool) -> str
     needs { std.sys.Fs, std.sys.Process } {
-    transition(action, name, lane, registration, branch, phase, mode, binding, advancing) catch { _ => "" }
+    // An empty answer is a refusal. The caller reports the registration failed.
+    transition(action, name, lane, registration, branch, phase, mode, binding, advancing) ?? ""
 }
 
 // Compare the complete recorded transition, so that an acknowledgement
 // cannot release another phase or a replaced local registration.
 priv fn release_patch(name: str, lane: str, binding: str, encoded: str) -> str
     needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
-    let link = std.json.decode<Link>(encoded) catch { _ => return "" }
+    let link = std.json.decode<Link>(encoded) catch { std.json.Bad { .. } => fail Refusal { detail: "invalid registration proof" } }
     if binding.is_empty() || link.pending_for != binding || link.registered.is_empty() ||
         !proof_matches(name, lane, link.registered, link.branch)? { return "" }
     let key = name.replace("/", "__")
@@ -188,5 +191,6 @@ priv fn release_patch(name: str, lane: str, binding: str, encoded: str) -> str
 }
 
 pub fn acknowledge(name: str, lane: str, binding: str, encoded: str) -> str needs { std.sys.Fs } {
-    release_patch(name, lane, binding, encoded) catch { _ => "" }
+    // Without a proven match there is nothing to release. The hold remains.
+    release_patch(name, lane, binding, encoded) ?? ""
 }

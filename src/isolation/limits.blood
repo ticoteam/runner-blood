@@ -1,7 +1,7 @@
 namespace runner.isolation
 
 priv fn decimal(value: str, fallback: u64) -> u64 {
-    let n = std.num.parse_u64(value.trim()) catch { _ => return fallback }
+    let n = std.num.parse_u64(value.trim()) catch { std.Malformed { .. } | std.Overflow {} => return fallback }
     n
 }
 
@@ -82,7 +82,7 @@ priv fn scope_name(stem: str, pid: u64) -> str {
 
 priv fn ceiling(e: Input) -> u64 {
     if decimal(e.max_swap, 1) != 0 { return 0 }
-    let _ = std.num.parse_u64(e.max_pids.trim()) catch { _ => return 0 }
+    let _ = std.num.parse_u64(e.max_pids.trim()) catch { std.Malformed { .. } | std.Overflow {} => return 0 }
     decimal(e.max_memory, 0)
 }
 

@@ -20,7 +20,7 @@ priv fn refresh_mirror(key: str, bundle: str, expected: str)
     git_metadata(mirror, 0)?
     if entry_exists("$mirror/worktrees")? { fail Refusal { detail: "mirror has registered worktrees" } }
     if read("$mirror/config")? != BARE {
-        let reason = mirror_problem(mirror, expected) catch { _ => "repository format cannot be read safely" }
+        let reason = mirror_problem(mirror, expected) catch { Refusal { .. } | std.sys.IoError { .. } => "repository format cannot be read safely" }
         fail Refusal { detail: reason }
     }
     let refs = git(mirror, ["for-each-ref", "--format=%(refname)"])?
@@ -68,7 +68,7 @@ priv fn record_repository(name: str, base: str, revision: str, inspect_orphan: b
     }
     let row = Repository { full_name: name.clone(), path: base.clone(), head: revision.clone(), dirty, worktrees: count }
     if inspect_orphan {
-        row.orphan_review = review_orphan(base, name.replace("/", "__"), row) catch { _ => "unverified" }
+        row.orphan_review = review_orphan(base, name.replace("/", "__"), row) catch { Refusal { .. } | std.sys.IoError { .. } => "unverified" }
     }
     let path = "repositories.json"
     let records: Map<str, Repository> = []
@@ -137,16 +137,12 @@ pub fn fetch_at(name: str, turn: str, at: u64, chat: bool, pushed: bool) -> bool
     if name.len() > 72 || !valid_name(name) || !valid_part(turn, false) { return false }
     let key = name.replace("/", "__")
     let base = "repos/$key"
-    directory("repos") catch { _ => return false }
-    directory("mirrors") catch { _ => return false }
-    managed(base, name) catch { _ => return false }
+    directory("repos") catch { Refusal { .. } | std.sys.IoError { .. } => return false }
+    directory("mirrors") catch { Refusal { .. } | std.sys.IoError { .. } => return false }
+    managed(base, name) catch { Refusal { .. } | std.sys.IoError { .. } => return false }
     let request = Request { now_ms: at, chat, pushed }
-    let _ = fetch_core(base, key, turn, request) catch { _ => return false }
+    let _ = fetch_core(base, key, turn, request) catch { Refusal { .. } | std.sys.IoError { .. } => return false }
     true
-}
-
-priv fn tracked_ref(base: str, name: str) -> str needs { std.sys.Process } {
-    git(base, ["show-ref", "--hash", "--verify", name.clone()]) catch { _ => "" }
 }
 
 // Reuse a deferred ref only in its recorded repository and only when it
@@ -184,8 +180,8 @@ priv fn fetch_core(base: str, key: str, turn: str, opts: Request) -> str
     let path = "mirrors/$key.fetch.json"
     let live = "refs/remotes/origin/main"
     let parked = "refs/tico/fetched/origin/main"
-    let tracked = tracked_ref(base, live)
-    let deferred = tracked_ref(base, parked)
+    let tracked = tracked_ref(base, live)?
+    let deferred = tracked_ref(base, parked)?
     let chat = opts.chat && !turn.is_empty() && !opts.read_first
     let mode = "foreground"
     let cache = Freshness { turn: turn.clone(), fetched_ms: opts.now_ms, tracked: tracked.clone() }
@@ -218,7 +214,7 @@ priv fn fetch_core(base: str, key: str, turn: str, opts: Request) -> str
         cache.stale = true
         cache.behind = prior.clone()
         remember_fetch(path, cache)?
-        let tip = tracked_ref(base, "refs/heads/main")
+        let tip = tracked_ref(base, "refs/heads/main")?
         if mode != "background" {
             if !object_id(tip) { fail Refusal { detail: "local upstream unavailable" } }
             cache.tracked = tip.clone()
@@ -276,5 +272,5 @@ priv fn import_tip(name: str, revision: str, id: str) -> bool
 }
 
 pub fn snapshot(name: str, revision: str, id: str) -> bool needs { std.sys.Fs, std.sys.Process } {
-    import_tip(name, revision, id) catch { _ => false }
+    import_tip(name, revision, id) catch { Refusal { .. } | std.sys.IoError { .. } => false }
 }

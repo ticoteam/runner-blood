@@ -193,7 +193,7 @@ priv fn execute_checkout(action: str, name: str, task: str, scoped: bool, retire
             // mirror. Initialize its tracking ref once without resetting a
             // ref that another fetch has updated independently.
             let remote = "refs/remotes/origin/main"
-            let existing = git(base, ["show-ref", "--verify", "--hash", remote.clone()]) catch { _ => "" }
+            let existing = tracked_ref(base, remote)?
             if existing.is_empty() {
                 let _ = git(base, ["update-ref", remote, revision.clone(), ""])?
             }
@@ -376,7 +376,7 @@ pub fn run(action: str, name: str, task: str) -> str needs { std.sys.Fs, std.sys
         return "{\"error\":{\"detail\":\"burst checkout unavailable\"}}"
     }
     if action == "session" {
-        let request = options() catch { _ => return "{\"error\":{\"detail\":\"invalid session options\"}}" }
+        let request = options() catch { Refusal { .. } | std.sys.IoError { .. } => return "{\"error\":{\"detail\":\"invalid session options\"}}" }
         return session(name, task, request.capacity, request.free_bytes)
     }
     if action == "fetchrepo" {
@@ -392,36 +392,36 @@ pub fn run(action: str, name: str, task: str) -> str needs { std.sys.Fs, std.sys
 }
 
 pub fn lend(name: str, task: str) -> bool needs { std.sys.Fs, std.sys.Process } {
-    let _ = execute("grant", name, task, true) catch { _ => return false }
+    let _ = execute("grant", name, task, true) catch { Refusal { .. } | std.sys.IoError { .. } => return false }
     true
 }
 
 // The scheduler owns the exclusive workspace lock. A previous turn cannot
 // still be running in this process. CLI grants remain explicitly managed.
 pub fn recover_grants() -> bool needs { std.sys.Fs, std.sys.Process } {
-    let _ = group_table(true) catch { _ => return false }
+    let _ = group_table(true) catch { Refusal { .. } | std.sys.IoError { .. } => return false }
     let state = "tasks/.checkout-state"
     if !(entry_exists("tasks") ?? true) { return true }
-    let root = std.sys.Fs.lstat("tasks") catch { _ => return false }
+    let root = std.sys.Fs.lstat("tasks") catch { std.sys.IoError { .. } => return false }
     if root.kind != .Dir { return false }
     if !(entry_exists(state) ?? true) { return true }
-    let parent = std.sys.Fs.lstat(state) catch { _ => return false }
+    let parent = std.sys.Fs.lstat(state) catch { std.sys.IoError { .. } => return false }
     if parent.kind != .Dir { return false }
-    let tasks = std.sys.Fs.list(state) catch { _ => return false }
+    let tasks = std.sys.Fs.list(state) catch { std.sys.IoError { .. } => return false }
     for item in tasks {
         if !valid_part(item.name, false) { return false }
         let path = std.path.join(state, item.name)
-        let info = std.sys.Fs.lstat(path) catch { _ => return false }
+        let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
         if info.kind != .Dir { return false }
-        let proofs = std.sys.Fs.list(path) catch { _ => return false }
+        let proofs = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return false }
         for proof in proofs {
             if !proof.name.ends_with(".json") { continue }
-            let raw = read(std.path.join(path, proof.name)) catch { _ => return false }
-            let link = std.json.decode<Link>(raw) catch { _ => return false }
+            let raw = read(std.path.join(path, proof.name)) catch { Refusal { .. } | std.sys.IoError { .. } => return false }
+            let link = std.json.decode<Link>(raw) catch { std.json.Bad { .. } => return false }
             if !link.turn_grant { continue }
             let key = link.repo.replace("/", "__")
             if item.name != link.task_id || proof.name != "$key.json" { return false }
-            let _ = execute("revoke", link.repo, link.task_id, true) catch { _ => return false }
+            let _ = execute("revoke", link.repo, link.task_id, true) catch { Refusal { .. } | std.sys.IoError { .. } => return false }
         }
     }
     true
