@@ -129,6 +129,8 @@ priv fn plans_recover(mut p: RealPlans) needs { std.sys.Fs } {
         if !plan_name(plan) { continue }
         let base = "${p.root}/$plan"
         let entries = std.sys.Fs.list(base) catch { _ => continue }
+        let names: Vec<str> = []
+        for item in entries { names.push(item.name.clone()) }
         for item in entries {
             let name = item.name.clone()
             let path = "$base/$name"
@@ -141,7 +143,7 @@ priv fn plans_recover(mut p: RealPlans) needs { std.sys.Fs } {
             let job = json(std.sys.Fs.read_text("$path/job.json") ?? "")
             let lease = string(job, "lease")
             // Without its job nothing was refreshed there.
-            if !plan_name(lease) || string(job, "subscription") != plan || entries.contains("pending-$lease.json") {
+            if !plan_name(lease) || string(job, "subscription") != plan || names.contains("pending-$lease.json") {
                 let _ = try std.sys.Fs.remove_tree(path)
                 continue
             }
@@ -269,7 +271,7 @@ priv fn plans_running(mut p: RealPlans, now: u64) needs { Local, std.sys.Fs, std
             plans_settle(mut p, verdict, value)
         } else {
             let complete = p.talk.list && p.talk.complete
-            let limits = if state == "done" { p.talk.result.clone() } else { .Null }
+            let limits = if state == "done" { p.talk.result.clone() } else { std.json.Value.Null }
             let body = runner.accounts.codex_job_report(string(p.job, "id"), limits, seconds, p.talk.models, complete)
             let _ = try std.sys.Fs.remove_tree(p.folder)
             plans_reported(mut p, body)
