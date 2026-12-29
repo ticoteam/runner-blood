@@ -16,6 +16,7 @@ Parts of the contract are adapted from Tico's Apache-2.0 runner at c4cf6bd113. E
 | Child environment from an allow list, grants, removed operator keys, key files and `op://` values | `src/providers/real_env.blood`, `src/providers/real_launch.blood` | Native tests. `launches` |
 | Attempt token passed through a descriptor and masked output | `src/providers/real_launch.blood` | `launches` |
 | Private homes per plan and bot for Codex and Antigravity, token sign-in for Claude | `src/providers/real_launch.blood` | `launches`, `antigravity` |
+| Conversations of a plan lent to one attempt. Its home and sign-in go away with the turn. The folders that hold its transcripts are links to a lasting place: the computer's own `.claude` and `.gemini` folders, and the plan's folder for Codex | `src/turn_homes.blood`, `src/turn_homes.c`, `src/providers/real_launch.blood` | Native test. `lent_plans` |
 | MCP servers a harness can receive | `src/providers/real_mcp.blood` | Native tests |
 | Tico's own tool server named in the settings of all four commands, with the lease descriptor and never the token. The server itself is not there yet, see below | `src/providers/real_mcp.blood`, `src/providers/real_launch.blood` | Native tests. `launches` and `antigravity` check the entry, not a tool call |
 | Antigravity usage after a turn, once in ten minutes for each plan, with a private copy of the sign-in | `src/accounts/agy_usage.blood` | Native tests. `antigravity` |
@@ -41,7 +42,6 @@ Parts of the contract are adapted from Tico's Apache-2.0 runner at c4cf6bd113. E
 * A Claude login refreshed during a turn is not written into that turn.
 * The Claude model list for a plan is not reported. A Codex model list is not checked for being cached.
 * Sign-in progress lines and trace are empty. A Codex device code is read from standard output only.
-* A lent Codex plan that signs in from a file keeps no session history after its turn.
 
 ### Launch
 

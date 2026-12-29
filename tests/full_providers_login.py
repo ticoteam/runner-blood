@@ -36,6 +36,15 @@ def journal(**fields):
         log.write(json.dumps(row) + "\n")
 
 
+def remember(resumes, transcript):
+    """Whether the command found the conversation it was asked to go on with, before it saves its own."""
+    with (HOME / "memory").open("a") as log:
+        log.write(json.dumps(dict(command=NAME, resumes=resumes, found=transcript.exists())) + "\n")
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    if not resumes:
+        transcript.touch()
+
+
 def marker():
     """The attempt token as Tico's own tools read it: through its lease file."""
     name = os.environ["HUB_TOKEN"]
@@ -137,10 +146,21 @@ def claude():
         return signed_in("claude").unlink()
     if sys.argv[1] in ("auth", "setup-token"):
         return claude_sign_in()
-    journal(marker=marker())
     flags = sys.argv[1:]
+    resumes = "--resume" in flags
+    session = flags[flags.index("--resume" if resumes else "--session-id") + 1]
+    config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
+    transcript = config / "projects/work" / f"{session}.jsonl"
+    journal(marker=marker())
+    remember(resumes, transcript)
     tico_server(json.loads(flags[flags.index("--mcp-config") + 1])["mcpServers"]["tico"], False)
-    session = flags[flags.index("--session-id") + 1] if "--session-id" in flags else "synthetic-session"
+    if resumes and not transcript.exists():
+        send(type="result", subtype="error_during_execution", is_error=True, num_turns=0,
+             errors=[f"No conversation found with session ID: {session}"])
+        raise SystemExit(1)
+    if "CLAUDE_CONFIG_DIR" in os.environ and not (config / "elsewhere").is_symlink():
+        # A command may link to anything. Removing its home must not follow that.
+        (config / "elsewhere").symlink_to(HOME / "bin")
     for line in sys.stdin:
         frame = json.loads(line)
         if frame["type"] == "control_request":
@@ -233,6 +253,7 @@ def codex():
                 result["nextCursor"] = "more"
         elif method in ("thread/start", "thread/resume"):
             tico_server(params["config"]["mcp_servers"]["tico"], True)
+            remember(method == "thread/resume", home / "sessions" / f"{thread}.jsonl")
             result = dict(thread=dict(id=thread))
         elif method == "turn/start":
             result = dict(turn=dict(id="turn-real"))
@@ -298,6 +319,8 @@ def agy():
         elif method in ("session/new", "session/resume"):
             servers = row["params"]["mcpServers"]
             if turn:
+                folder = Path(sys.argv[sys.argv.index("--gemini-dir") + 1]) / "antigravity-cli/conversations"
+                remember(method == "session/resume", folder / f"{thread}.db")
                 server, = servers
                 assert server["name"] == "tico"
                 tico_server(server, True)
@@ -608,6 +631,43 @@ def antigravity():
         assert "agy-access-token" not in log and "agy-refresh-token" not in log
 
 
+def lent_plans():
+    """A plan lent to one attempt leaves no sign-in behind, and the next turn still finds its conversation."""
+    logins = {
+        "claude-code": ("claude_login", dict(claudeAiOauth=dict(accessToken="lent-claude-access", expiresAt=9))),
+        "codex": ("codex_login", dict(auth_mode="apikey", OPENAI_API_KEY="lent-codex-key")),
+        "antigravity": ("antigravity_login", dict(access_token="lent-agy-access"))}
+    for harness, (kind, login) in logins.items():
+        with fixture() as hub:
+            runtime = "claude" if harness == "claude-code" else harness
+
+            def lend(name):
+                row = attempt(name, harness)
+                offer = dict(id=f"plan-{runtime}", runtime=runtime, kind=kind, revision=2)
+                row.update(attempt_credential_required=True, subscriptions=[dict(offer, source="agent")],
+                           attempt_credential=dict(offer, value=json.dumps(login)))
+                hub.grants[f"{name}-attempt-token"] = dict(credentials=[])
+                hub.turns.append(row)
+
+            def second():
+                if "t1" in hub.completions and len(hub.grants) == 1:
+                    lend("t2")
+                return "t2" in hub.completions
+
+            lend("t1")
+            log = runs(hub, second)
+            # A restart keeps it too.
+            lend("t3")
+            log += runs(hub, lambda: "t3" in hub.completions)
+            assert {row["outcome"] for row in hub.completions.values()} == {"completed"}, (hub.completions, log[-2000:])
+            rows = [json.loads(line) for line in (hub.root / "memory").read_text().splitlines()]
+            assert [(row["resumes"], row["found"]) for row in rows] == [
+                (False, False), (True, True), (True, True)], (harness, rows)
+            assert not list((hub.state / "real-turns").glob("*")), "a lent home must not stay"
+            assert (hub.root / "bin/claude").exists(), "removing a home followed a link out of it"
+            absent(hub, log, "lent-claude-access", "lent-codex-key", "lent-agy-access")
+
+
 def refusals():
     """An old or missing command, and refused credentials, fail in plain words."""
     with fixture() as hub:
@@ -817,7 +877,7 @@ def quiet():
 
 
 if __name__ == "__main__":
-    for case in (launches, antigravity, refusals, plan_jobs, sign_ins, renewal, terminals, own_accounts,
+    for case in (launches, antigravity, lent_plans, refusals, plan_jobs, sign_ins, renewal, terminals, own_accounts,
                  imports, quiet):
         case()
         print("PASS", case.__name__, flush=True)
