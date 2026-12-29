@@ -694,7 +694,7 @@ def a_finished_tasks_files(company):
     hub, computer = company.hub, company.computer("finish").enrol().start()
     computer.bot("finish", origin=computer.root / "finish.git")
     made = ("mkdir -p reports && for n in $(seq 1 8); do head -c 2000000 /dev/urandom > reports/r-$n.bin; done && git add -A reports && "
-            "git -c user.name=Acme -c user.email=acme@acme.example commit -qm Reports && pwd && "
+            "git -c user.name=Acme -c user.email=acme@acme.example commit -qm Reports && "
             "version=$(tico task show \"$HUB_TASK_ID\" | grep -oE 'version [0-9]+' | head -n 1 | cut -d' ' -f2) && "
             "tico task done \"$HUB_TASK_ID\" -m Written --version \"$version\"")
     task = hub.call("POST", "tasks", dict(title="Write the reports", owner="bot:finish",
@@ -704,7 +704,8 @@ def a_finished_tasks_files(company):
     assert run["state"] in real_hub.GOOD, run
     step, = computer.journal("sh", "finish")
     assert step["code"] == 0, step
-    place = Path(step["out"].splitlines()[0])
+    start, = computer.journal("start", "finish")
+    place = Path(start["cwd"])
     print("  worked in", place.relative_to(computer.root))
     assert place != computer.projects / "bot-finish", "the task had no worktree"
     eventually(lambda: not place.exists(), 120, lambda: "the worktree of a finished task stayed\n" + computer.log.read_text(errors="replace")[-2000:])

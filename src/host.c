@@ -902,8 +902,11 @@ enum { MODEL_LANES = 8 };
 struct child {
     pid_t pid;
     int input, output, lease, tool_fd;
-    /* What the command said on its error output, and how much of it was read. */
+    /* The file with what the command said on its error output, and how much of
+     * it was read. It is open only while the command starts, because hundreds
+     * of turns would otherwise use up the runner's open files. */
     int errors;
+    char *errors_file;
     off_t told;
     char *lease_file;
     /* Inherited sockets. A browser has the first, a model child up to all. */
@@ -1481,16 +1484,20 @@ int32_t dev_read(struct child *c, uint8_t *out, size_t cap) {
  * cannot fill the disk. */
 int64_t dev_said_wrong(struct child *c, int32_t over, uint8_t *out, size_t cap) {
     struct stat st;
-    if (!c || c->errors < 0) return -1;
-    if (over) { (void)!ftruncate(c->errors, 0); c->told = 0; return -1; }
-    if (fstat(c->errors, &st) || st.st_size == c->told || !st.st_size) return -1;
+    if (!c || !c->errors_file || lstat(c->errors_file, &st) || !S_ISREG(st.st_mode)) return -1;
+    if (!st.st_size || (!over && st.st_size == c->told)) return -1;
+    int fd = open(c->errors_file, O_RDWR | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return -1;
+    if (over) { (void)!ftruncate(fd, 0); c->told = 0; close(fd); return -1; }
     size_t size = (size_t)st.st_size < cap ? (size_t)st.st_size : cap;
-    ssize_t n = pread(c->errors, out, size, st.st_size - (off_t)size);
-    if (n <= 0) return -1;
-    c->told = st.st_size;
-    if (st.st_size > 1048576 && !ftruncate(c->errors, 0))
-        c->told = write(c->errors, out, (size_t)n) == n ? (off_t)n : 0;
-    return (int64_t)n;
+    ssize_t n = pread(fd, out, size, st.st_size - (off_t)size);
+    if (n > 0) {
+        c->told = st.st_size;
+        if (st.st_size > 1048576 && !ftruncate(fd, 0))
+            c->told = write(fd, out, (size_t)n) == n ? (off_t)n : 0;
+    }
+    close(fd);
+    return n > 0 ? (int64_t)n : -1;
 }
 
 /* Every variable of this process, one per line. A value with a newline is left out. */
@@ -1661,7 +1668,8 @@ int64_t dev_reap(struct child *c) {
     (void)dev_lease(c, "", 0);
     close_fd(&c->lease);
     if (c->lease_file) { unlink(c->lease_file); free(c->lease_file); c->lease_file = NULL; }
-    close_fd(&c->input); close_fd(&c->output); close_fd(&c->errors); close_lanes(c->lanes);
+    if (c->errors_file) { unlink(c->errors_file); free(c->errors_file); c->errors_file = NULL; }
+    close_fd(&c->input); close_fd(&c->output); close_lanes(c->lanes);
     int status = 0;
     /* The group leader remains unreaped until its descendants are stopped. */
     kill(-c->pid, SIGKILL);
@@ -2366,16 +2374,21 @@ int32_t dev_become(const char *exe, size_t xn, const char *args, size_t n, const
     return 0;
 }
 
-/* A file without a name for a command's error output. A pipe would have to be
- * emptied all the time, and a full one would stop the command. */
-static int errors_file(void) {
+/* A file for a command's error output. A pipe would have to be emptied all the
+ * time, and a full one would stop the command. It goes with the command, and
+ * the next start removes those of a runner that was killed. */
+static void errors_open(struct child *c) {
     char state[PATH_MAX], path[PATH_MAX + 32];
-    if (!getcwd(state, sizeof state)) return -1;
+    if (!getcwd(state, sizeof state)) return;
     snprintf(path, sizeof path, "%s/.said-XXXXXX", state);
-    int fd = mkstemp(path);
-    if (fd < 0) return -1;
-    if (unlink(path) || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_APPEND) < 0) close_fd(&fd);
-    return fd;
+    c->errors = mkstemp(path);
+    if (c->errors < 0) return;
+    c->errors_file = strdup(path);
+    if (c->errors_file && fcntl(c->errors, F_SETFD, FD_CLOEXEC) >= 0 && fcntl(c->errors, F_SETFL, O_APPEND) >= 0) return;
+    unlink(path);
+    free(c->errors_file);
+    c->errors_file = NULL;
+    close_fd(&c->errors);
 }
 
 /* Shared with the provider lane: start a real provider command. The result is
@@ -2447,14 +2460,16 @@ void *dev_spawn_at(const char *exe, size_t xn, const char *args, size_t n,
     }
     env[count] = NULL;
     /* Without the file the command runs as before and its errors are lost. */
-    if (mn > 0) c->errors = errors_file();
+    if (mn > 0) errors_open(c);
     if (!launch(c, work, argv, env)) goto fail;
+    close_fd(&c->errors);
     free(words); free(vars);
     close(work);
     return c;
 fail:
     close_fd(&work); close_fd(&c->lease); close_fd(&c->errors);
     if (c->lease_file) { unlink(c->lease_file); free(c->lease_file); }
+    if (c->errors_file) { unlink(c->errors_file); free(c->errors_file); }
     free(words); free(vars); free(c);
     return NULL;
 }
