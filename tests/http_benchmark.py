@@ -84,12 +84,19 @@ class Endpoint(BaseHTTPRequestHandler):
                 pass
 
 
+class PersistentEndpoint(Endpoint):
+    """Keep each connection open, as the HTTP/1.0 default never does."""
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True  # Headers and body leave in separate writes.
+
+
 class Hub(ThreadingHTTPServer):
     request_queue_size = 128
     daemon_threads = False
 
-    def __init__(self, turns):
-        super().__init__(("127.0.0.1", 0), Endpoint)
+    def __init__(self, turns, keep_alive=False):
+        super().__init__(("127.0.0.1", 0), PersistentEndpoint if keep_alive else Endpoint)
+        self.connections = 0
         self.writer = threading.Lock()
         self.ids = [f"a-bench-{i:02}" for i in range(turns)]
         self.events = {aid: [] for aid in self.ids}
@@ -101,6 +108,10 @@ class Hub(ThreadingHTTPServer):
         self.body_bytes = []
         self.batch_sizes = []
         self.errors = []
+
+    def process_request(self, request, client_address):
+        self.connections += 1  # Only the accept loop gets here.
+        super().process_request(request, client_address)
 
     def accept_request(self, path, body, key, arrived, length):
         parts = path.split("/")
@@ -184,6 +195,7 @@ def metrics(hub, result):
     events = turns * len(EXPECTED)
     return dict(events=events, deltas=2000 * turns, elapsed_us=elapsed,
                 events_per_second=events * 1_000_000 / elapsed, uploads=len(hub.upload_us),
+                connections=hub.connections,
                 uploads_per_turn=len(hub.upload_us) / turns, polls=len(hub.poll_us),
                 first_count=len(first), control_count=len(controls),
                 first_p50_us=percentile(first, 50), first_p95_us=percentile(first, 95),
@@ -226,7 +238,7 @@ def sample(args):
     with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as work:
         root = Path(work)
         (root / ".synthetic").touch()
-        with Hub(args.turns) as hub:
+        with Hub(args.turns, args.keep_alive) as hub:
             config = root / "runner.json"
             config.write_text(json.dumps(dict(runner_id="test", token="synthetic",
                                               url=f"http://127.0.0.1:{hub.server_port}")))
@@ -262,6 +274,7 @@ def main():
     options.add_argument("--turns", type=int, choices=[1, 10, 30], required=True)
     options.add_argument("--rounds", type=int, default=5)
     options.add_argument("--policy", choices=["adaptive", "fixed"], required=True)
+    options.add_argument("--keep-alive", action="store_true", help="serve HTTP/1.1 and count reused connections")
     options.add_argument("--sample", type=int, help=argparse.SUPPRESS)
     args = options.parse_args()
     if args.rounds < 1:
@@ -274,12 +287,15 @@ def main():
 
     # A new interpreter resets the RSS high-water mark at every round.
     meta = dict(mode="http", turns=args.turns, policy=args.policy, fixed=args.policy == "fixed",
+                keep_alive=args.keep_alive,
                 revision=os.environ["GITHUB_SHA"], run=os.environ["GITHUB_RUN_ID"],
                 binary_bytes=args.binary.stat().st_size)
     rounds = []
     for cycle in range(1, args.rounds + 1):
         command = [sys.executable, str(Path(__file__).resolve()), str(args.binary.resolve(strict=True)),
                    "--turns", str(args.turns), "--policy", args.policy, "--sample", str(cycle)]
+        if args.keep_alive:
+            command.append("--keep-alive")
         row = json.loads(subprocess.check_output(command, timeout=210))
         rounds.append(row)
         emit(dict(meta, **row, round=cycle, lossless=True))

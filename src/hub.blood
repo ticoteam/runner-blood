@@ -12,7 +12,8 @@ priv extern service Local {
     fn allocated(path: [u8]) -> i64 = "dev_allocated"
     fn guard(exclusive: i32) -> i32 = "dev_guard"
     fn stopping() -> i32 = "dev_stopping"
-    fn request(port: u64, path: [u8], body: [u8], key: [u8], mut out: [u8]) -> u64 = "dev_request"
+    fn exchange(port: u64, path: [u8], body: [u8], key: [u8], limit: u64) -> Option<std.ffi.MutPtr<u8>> = "dev_exchange"
+    fn lane_reuse() -> u64 = "dev_lane_reuse"
     fn browser_read(child: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "dev_browser_read"
     fn browser_write(child: std.ffi.MutPtr<u8>, data: [u8]) -> i32 = "dev_browser_write"
     fn browser_done(child: std.ffi.MutPtr<u8>) = "dev_browser_done"
@@ -78,17 +79,45 @@ priv fn query_quote(name: str) -> str {
     encoded.to_str() ?? ""
 }
 
-priv fn request(port: u64, path: str, body: str, key: str) -> Reply needs { Local } {
-    let buf = std.bytes.Bytes.zeroed(2_000_000)
-    let result = Local.request(port, path, body, key, mut buf.slice_mut(0, 2_000_000))
-    decode_reply(result, buf)
+// A finished blocking exchange. Its transfer holds the whole reply, and closing
+// it hands the connection to the next request.
+priv linear struct Answer {
+    priv handle: std.ffi.MutPtr<u8>
 }
 
-priv fn decode_reply(result: u64, buf: std.bytes.Bytes) -> Reply {
+priv fn Answer.close(move answer: Answer) needs { Local } {
+    let Answer { handle } = move answer
+    Local.drop_transfer(handle)
+}
+
+// The raw bytes matter only until they are parsed, so they live in the arena.
+// The parsed reply owns its text. A size of n + 1 means an n byte body.
+priv fn Answer.read(answer: Answer) -> Reply needs { Local } {
+    let size = Local.poll_size(answer.handle)
+    provide { std.mem.Arena } {
+        let bytes = std.slice.new<u8>(size, 0)
+        let result = Local.copy_reply(answer.handle, mut bytes)
+        decode_reply(result, bytes)
+    }
+}
+
+// A failed exchange, or a reply above the limit, reads as status zero.
+priv fn exchange(port: u64, path: str, body: [u8], key: str, limit: u64) -> Reply needs { Local } {
+    let .Some(handle) = Local.exchange(port, path, body, key, limit) else { return Reply {} }
+    let answer = Answer { handle }
+    defer Answer.close(move answer)
+    answer.read()
+}
+
+priv fn request(port: u64, path: str, body: str, key: str) -> Reply needs { Local } {
+    exchange(port, path, body, key, 2_000_000)
+}
+
+priv fn decode_reply(result: u64, buf: [u8]) -> Reply {
     let n = result % 4294967296
     let status = result / 4294967296
     if n == 0 { return Reply { status } }
-    let value = std.json.Value.parse_bytes(buf.view_of()[0..n]) ?? .Null
+    let value = std.json.Value.parse_bytes(buf[0..n]) ?? .Null
     Reply { status, body: value }
 }
 

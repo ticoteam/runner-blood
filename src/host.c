@@ -152,22 +152,85 @@ struct cadence {
 struct transfer {
     struct cadence *clock;
     CURL *easy;
-    CURLM *multi;
+    /* The lane owns the connection cache. multi stays NULL until the transfer
+     * joins it, which is how the timer tells a started request apart. */
+    CURLM *lane, *multi;
     struct curl_slist *headers;
     struct sink reply;
-    int scheduled;
+    int scheduled, finished, exclusive;
     uint64_t due, result;
     struct transfer *next;
 };
 
 static void timer_cancel(struct transfer *);
 
-static void release_transfer(struct transfer *t) {
-    if (t->multi) {
-        if (t->easy) curl_multi_remove_handle(t->multi, t->easy);
-        curl_multi_cleanup(t->multi);
+/* Idle handles, most recently used first. A multi handle owns its connection,
+ * so the pair travels together and the next request can skip the TCP and TLS
+ * handshakes. The timer thread also prepares transfers, hence the lock. Take
+ * it after timer_lock, never before. */
+enum { IDLE_LANES = 16 };
+static pthread_mutex_t lane_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { CURL *easy; CURLM *multi; } idle[IDLE_LANES];
+static size_t idle_count;
+static uint64_t lane_reuse;
+
+static int take_lane(struct transfer *t) {
+    pthread_mutex_lock(&lane_lock);
+    if (idle_count) {
+        --idle_count;
+        t->easy = idle[idle_count].easy;
+        t->lane = idle[idle_count].multi;
+        ++lane_reuse;
+    }
+    pthread_mutex_unlock(&lane_lock);
+    if (t->easy) return 1;
+    t->easy = curl_easy_init();
+    t->lane = curl_multi_init();
+    return t->easy && t->lane && curl_multi_setopt(t->lane, CURLMOPT_MAXCONNECTS, 1L) == CURLM_OK;
+}
+
+/* Requests served by an existing lane, counted for the native tests. */
+uint64_t dev_lane_reuse(void) {
+    pthread_mutex_lock(&lane_lock);
+    uint64_t count = lane_reuse;
+    pthread_mutex_unlock(&lane_lock);
+    return count;
+}
+
+/* Only a transfer that never started or read its whole reply leaves a clean
+ * connection. Cancelling any other one must close it. */
+static void return_lane(struct transfer *t) {
+    if (t->multi) curl_multi_remove_handle(t->multi, t->easy);
+    if (t->easy && t->lane && !t->exclusive && (!t->multi || t->finished)) {
+        curl_easy_reset(t->easy);
+        pthread_mutex_lock(&lane_lock);
+        int kept = idle_count < IDLE_LANES;
+        if (kept) {
+            idle[idle_count].easy = t->easy;
+            idle[idle_count++].multi = t->lane;
+        }
+        pthread_mutex_unlock(&lane_lock);
+        if (kept) return;
     }
     if (t->easy) curl_easy_cleanup(t->easy);
+    if (t->lane) curl_multi_cleanup(t->lane);
+}
+
+static int start(struct transfer *t) {
+    if (curl_multi_add_handle(t->lane, t->easy) != CURLM_OK) return 0;
+    t->multi = t->lane;
+    return 1;
+}
+
+/* An idle connection outlives its request. A provider started meanwhile must
+ * not inherit it. */
+static int private_socket(void *unused, curl_socket_t fd, curlsocktype purpose) {
+    (void)unused; (void)purpose;
+    return fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ? CURL_SOCKOPT_ERROR : CURL_SOCKOPT_OK;
+}
+
+static void release_transfer(struct transfer *t) {
+    return_lane(t);
     curl_slist_free_all(t->headers);
     free(t->reply.p);
     free(t->clock);
@@ -228,8 +291,7 @@ static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
     if (!t) return NULL;
     t->reply.p = malloc(cap);
     t->reply.cap = cap;
-    t->easy = curl_easy_init();
-    if (!t->easy || !t->reply.p) goto fail;
+    if (!take_lane(t) || !t->reply.p) goto fail;
     int binary = (pn >= 14 && !memcmp(path, "files/uploads?", 14)) || browser_file(path, pn);
     if (!add_header(t, binary ? "Content-Type: application/octet-stream" : "Content-Type: application/json") ||
         !add_header(t, "Authorization: Bearer synthetic")) goto fail;
@@ -257,7 +319,13 @@ static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
     SET(PROXY, "");
     SET(NOPROXY, "*");
     SET(NOSIGNAL, 1L);
+    SET(SOCKOPTFUNCTION, private_socket);
     SET(TIMEOUT_MS, 2000L);
+    /* A hub can close an idle connection just as a request leaves. libcurl then
+     * sends that request once more. Allow this for reads and for keys chosen by
+     * the caller, which stay stable across retries. Other POSTs connect afresh
+     * and are sent at most once. */
+    if (!kn && (bn || binary)) SET(FRESH_CONNECT, 1L);
     SET(HTTPHEADER, t->headers);
     SET(WRITEFUNCTION, receive);
     SET(WRITEDATA, &t->reply);
@@ -279,15 +347,6 @@ static uint64_t collect(struct transfer *t, uint8_t *out, size_t cap) {
     if (t->reply.n > cap || curl_easy_getinfo(t->easy, CURLINFO_RESPONSE_CODE, &status)) return 0;
     memcpy(out, t->reply.p, t->reply.n);
     return ((uint64_t)status << 32) | t->reply.n;
-}
-
-uint64_t dev_request(uint64_t port, const char *path, size_t pn, const char *body, size_t bn,
-                     const char *key, size_t kn, uint8_t *out, size_t cap) {
-    struct transfer *t = prepare(port, path, pn, body, bn, key, kn, cap);
-    if (!t) return 0;
-    uint64_t result = curl_easy_perform(t->easy) ? 0 : collect(t, out, cap);
-    dev_drop(t);
-    return result;
 }
 
 void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, size_t bn,
@@ -314,8 +373,7 @@ void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, s
         dev_drop(t);
         return NULL;
     }
-    t->multi = curl_multi_init();
-    if (!t->multi || curl_multi_add_handle(t->multi, t->easy) != CURLM_OK) {
+    if (!start(t)) {
         dev_drop(t);
         return NULL;
     }
@@ -323,13 +381,31 @@ void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, s
 }
 
 static uint64_t perform(struct transfer *t) {
+    if (t->finished) return 1;
     int active = 0;
     if (curl_multi_perform(t->multi, &active) != CURLM_OK) return 0;
     if (active) return UINT64_MAX;
     int left = 0;
     CURLMsg *result = curl_multi_info_read(t->multi, &left);
     if (!result || result->msg != CURLMSG_DONE || result->data.result != CURLE_OK) return 0;
+    t->finished = 1;
     return 1;
+}
+
+/* Block until the whole reply is in memory. The caller asks for its size,
+ * copies it once, then drops the transfer. NULL means the exchange failed. */
+void *dev_exchange(uint64_t port, const char *path, size_t pn, const char *body, size_t bn,
+                   const char *key, size_t kn, uint64_t cap) {
+    struct transfer *t = prepare(port, path, pn, body, bn, key, kn, (size_t)cap);
+    if (!t) return NULL;
+    uint64_t state = start(t) ? UINT64_MAX : 0;
+    while (state == UINT64_MAX) {
+        state = perform(t);
+        if (state == UINT64_MAX && curl_multi_poll(t->multi, NULL, 0, 1000, NULL) != CURLM_OK) state = 0;
+    }
+    if (state == 1) return t;
+    dev_drop(t);
+    return NULL;
 }
 
 /* CONNECT_ONLY uses the same numeric loopback address, TLS verification,
@@ -339,7 +415,9 @@ void *dev_channel(uint64_t port) {
     static const char route[] = "runners/me/browser-exit/tunnels";
     struct transfer *t = dev_submit(port, route, sizeof route - 1, "", 0, "", 0);
     if (!t) return NULL;
+    t->exclusive = 1;
     if (curl_easy_setopt(t->easy, CURLOPT_CONNECT_ONLY, 1L) ||
+        curl_easy_setopt(t->easy, CURLOPT_FRESH_CONNECT, 1L) ||
         curl_easy_setopt(t->easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1)) {
         dev_drop(t);
         return NULL;
@@ -429,7 +507,7 @@ static void repeat_transfer(struct cadence *c, uint64_t now) {
     struct transfer *t = prepare(c->port, c->path, c->pn, c->body, c->bn, key, (size_t)n, 65536);
     if (!t) return;
     t->clock = malloc(sizeof *t->clock);
-    if (!t->clock) { release_transfer(t); return; }
+    if (!t->clock || curl_easy_setopt(t->easy, CURLOPT_FRESH_CONNECT, 1L)) { release_transfer(t); return; }
     *t->clock = *c;
     t->clock->next = now + c->period;
     t->due = now;
@@ -459,13 +537,7 @@ static void *time_transfers(void *unused) {
             }
             if (now >= t->due) {
                 if (now >= c->until) { t->result = 0; c->next = 0; continue; }
-                if (!t->multi) {
-                    t->multi = curl_multi_init();
-                    if (!t->multi || curl_multi_add_handle(t->multi, t->easy) != CURLM_OK) {
-                        t->result = 0;
-                        continue;
-                    }
-                }
+                if (!t->multi && !start(t)) { t->result = 0; continue; }
                 t->result = perform(t);
                 if (t->result != UINT64_MAX) {
                     long status = 0;

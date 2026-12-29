@@ -43,8 +43,17 @@ the development runner. A single loop batches currently due rows for each turn.
 Its monotonic sample before forming that batch defines emission, so scheduling
 lag before this sample is excluded. Commit is sampled on return from SQLite.
 The receiver records arrival after decoding the request and before taking the
-shared lock. Python uses HTTP/1.0 and a thread per connection. Timing and HTTP
-overheads differ from the upstream runtime.
+shared lock. Python uses HTTP/1.0 by default and a thread per connection.
+Timing and HTTP overheads differ from the upstream runtime.
+
+The runner keeps up to 16 idle libcurl handle pairs, each with at most one
+open connection. An HTTP/1.0 hub closes after every reply, so the default study
+shows handle reuse only. Add `--keep-alive` to serve HTTP/1.1. Each row then
+reports `connections` beside `uploads` and `polls`. No keep-alive run has been
+recorded yet. If a hub closes an idle connection just as a request leaves,
+libcurl sends that request once more. The runner allows this for reads and for
+requests with a key chosen by the caller, such as event uploads. Other POSTs
+open a new connection and are sent at most once.
 
 Turns start 7 ms apart, with 2,000 deltas at 10 ms intervals, tool pairs before
 400, 800, 1200 and 1600 and 2,012 events total. Sequence 1, deltas and tokens
