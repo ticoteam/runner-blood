@@ -15,11 +15,22 @@ import managed_pressure as pressure
 
 
 # Codex starts are serialized so each peer sees a distinct plan. The four
-# simultaneous Pi peers identify their own attempts in the prompt.
+# simultaneous Pi peers identify their own attempts in the prompt. Keep
+# their final settlement behind a13's receipt. Otherwise the two-second
+# empty-claim backoff can outlast the 1.99 s stream and parking the first
+# Pi child can evict the oldest Codex group from the eight-slot keeper.
+# Leave the measured writes, tool frames and the shared workload unchanged.
+stream, settle, tail = pressure.PEER.partition('emit(type="agent_settled")')
+assert settle and settle not in tail
+stream += '''deadline = time.monotonic() + 10
+while not Path("survivor-complete").exists():
+    assert time.monotonic() < deadline, "survivor did not complete"
+    time.sleep(.002)
+'''
 PEER = """#!/usr/bin/python3 -B
 import sys
 if sys.argv[1] == "pi":
-""" + indent(pressure.PEER, "    ") + "\n    sys.exit()\n" + keeper.PEER
+""" + indent(stream + settle + tail, "    ") + "\n    sys.exit()\n" + keeper.PEER
 
 
 def trial(stop):
@@ -57,6 +68,11 @@ def trial(stop):
                 if aid in streaming and any(row["kind"] == "delta" for row in data["events"]):
                     arrival.setdefault(aid, now)
             status, answer = normal(path, data, key)
+            if path == "attempts/a13/complete" and status == 200:
+                times["survivor_complete"] = now
+                (root / "survivor-complete").touch()
+            if path.endswith("/complete") and path.split("/")[1] in streaming:
+                assert "survivor_complete" in times
             if path == "jobs/claim" and answer["attempt"]:
                 attempt = answer["attempt"]
                 attempt["start_reservation_seconds"] = 180
@@ -113,8 +129,11 @@ def trial(stop):
         assert set(starts.values()) == set(finishes.values()) == {1}
         assert not stop or "updated" in times
         log = [json.loads(row) for row in (root / "journal").read_text().splitlines()]
-        assert [r["launch"] for r in keeper.select(log, "turn")] == [*range(1, 9), 1]
-        assert set(keeper.select(log, "turn")[-1]["held"]) == expected
+        turns = keeper.select(log, "turn")
+        launches = [r["launch"] for r in turns]
+        assert launches == [*range(1, 9), 1], (stop, launches, (times["survivor"]-go)/1e6)
+        assert turns[-1]["attempt"] == "a13" and turns[-1]["thread"] == turns[0]["thread"]
+        assert set(turns[-1]["held"]) == expected
         first, lag, blocked = [], [], []
         with closing(sqlite3.connect((root / "runner.sqlite").as_uri() + "?mode=ro", uri=True)) as db:
             for aid, result in hub.completions.items():
@@ -132,7 +151,8 @@ def trial(stop):
                 blocked.append(marks["longest"]/1e6)
         print(json.dumps(dict(groups_stopped=stop, all_released_ms=(now-go)/1e6, probe_gap_ms=gap/1e6,
                               next_heartbeat_ms=(times["updated"]-go)/1e6 if stop else None,
-                              survivor_claim_ms=(times["survivor"]-go)/1e6, first_hub_ms=first,
+                              survivor_claim_ms=(times["survivor"]-go)/1e6,
+                              survivor_complete_ms=(times["survivor_complete"]-go)/1e6, first_hub_ms=first,
                               emit_lag_ms=lag, longest_emit_ms=blocked)), flush=True)
 
 

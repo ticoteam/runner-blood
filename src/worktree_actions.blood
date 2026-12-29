@@ -3,6 +3,9 @@ namespace runner
 priv struct WorktreeRetry {
     target: str = ""
     problem: str = ""
+    // Only fixed labels reach the opt-in local bridge snapshot. The hub
+    // still receives the generic history-preserved refusal.
+    reason: str = ""
     generation: str = ""
     failures: u64 = 0
     until_us: u64 = 0
@@ -197,6 +200,16 @@ priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value, mu
         previous.failures = std.num.min<u64>(8, previous.failures + 1)
         previous.until_us = Local.elapsed_us() + worktree_wait(previous.failures)
         previous.problem = "Worktree action failed; history kept"
+        previous.reason = match detail {
+            "missing handoff repository" | "handoff target changed" | "invalid handoff repository" |
+            "handoff repository needs review" | "unverified handoff branch" | "unfinished handoff index" |
+            "invalid handoff tree" | "task publication failed" | "WIP copy refused" |
+            "handoff changed before parking" | "local checkout unavailable" | "handoff unavailable" |
+            "local git fsck failed" | "local git worktree failed" | "local git add failed" |
+            "local git read-tree failed" | "local git write-tree failed" | "local git commit-tree failed" |
+            "unsupported git metadata" | "destination already exists" => detail.clone(),
+            _ => "other refusal",
+        }
         if detail == "kept: ignored files" { previous.problem = detail.clone() }
         if op == "cleanup" && detail == runner.worktrees.merge_refusal(false) {
             previous.problem = runner.worktrees.merge_refusal(flag(action, "release"))
@@ -208,6 +221,7 @@ priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value, mu
         return worktree_observation(row, name, task, previous.problem)
     }
     previous.problem = ""
+    previous.reason = ""
     previous.until_us = 0
     previous.failures = 0
     let report = json(runner.worktrees.inspection(name, task))

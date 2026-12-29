@@ -30,7 +30,8 @@ def scenario(case, unresolved):
     with fixture([], "stream-events") as hub:
         root = hub.root
         cfg = root / "runner.json"
-        cfg.write_text(json.dumps(dict(json.loads(cfg.read_text()), synthetic=dict(departed=dict(handoff=True)))))
+        cfg.write_text(json.dumps(dict(json.loads(cfg.read_text()), synthetic=dict(
+            departed=dict(handoff=True), observe_bridge=True))))
         invoke(root, "sync", name="fixture/ops")
         base = root / "repos" / KEY
         bare = destination(root)
@@ -133,8 +134,14 @@ def scenario(case, unresolved):
                     git(base, "for-each-ref"), git(bare, "for-each-ref"))
 
         before = state()
-        listing = dict(id="old", owner="bot:ops", repo="fixture/ops", task_id=TASK, branch=BRANCH,
-                       path=relative, state="present", task_status="open", detail_json=json.dumps(dict(left_behind="r2")))
+        # Use the same verified session row as the managed handoff driver.
+        # A present row without checkout_state is a legacy observation.
+        proof = json.loads(marker.read_bytes())
+        detail = {key: proof[key] for key in ("expected_head", "checkout_target", "expected_base", "checkout_state")}
+        assert detail["checkout_state"] == "ready" and proof["session"]
+        listing = dict(id="old", owner="bot:ops", repo="fixture/ops", full_name="fixture/ops", task_id=TASK,
+                       branch=BRANCH, path=relative, state="present", task_status="open",
+                       detail_json=json.dumps(dict(detail, left_behind="r2")))
         report = drive(hub, listing, "remove")
         assert report["state"] == "present" and report["error"] == unresolved, case
         assert report["dirty_files"] and "backed_up" not in report and state() == before, case
@@ -149,8 +156,15 @@ def scenario(case, unresolved):
         assert (tree / "other").read_bytes() == edited
         assert git(tree, "status", "--porcelain") == "M other"
         index = git(tree, "ls-files", "--stage")
+        assert git(tree, "symbolic-ref", "HEAD") == REF and git(tree, "rev-parse", "HEAD") == tip
+        assert git(bare, "rev-parse", REF) == tip and git(bare, "rev-parse", "main") == main
+        assert not git(bare, "for-each-ref", WIP) and json.loads(marker.read_bytes()) == proof
         report = drive(hub, listing, "remove")
-        assert report["state"] == "removed" and not tree.exists()
+        assert report.get("state") == "removed" and not tree.exists(), dict(
+            case=case, state=report.get("state"), error=report.get("error"),
+            refusals=json.loads((root / "bridge.json").read_text()).get("worktree_refusals", []),
+            active=tree.exists(), parked=parked.exists(), proof=json.loads(marker.read_bytes())["state"],
+            saved=bool(git(bare, "for-each-ref", WIP)), index_pending=(root / "handoffs" / f"{KEY}.index").exists())
         assert not registration(base, tree, REF) and len(registration(base, parked, REF)) == 1
         assert git(parked, "ls-files", "--stage") == index and (parked / "other").read_bytes() == edited
         assert git(parked, "symbolic-ref", "HEAD") == REF and git(parked, "rev-parse", "HEAD") == tip
