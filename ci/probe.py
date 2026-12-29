@@ -18,9 +18,39 @@ sys.dont_write_bytecode = True
 import trial  # noqa: E402
 from hub import attempt, now  # noqa: E402
 
+DELAY_MS = 0
+
+
+class Computer(trial.Computer):
+    """The benchmark's computer, a delay to its hub if asked for, and a stop timed without Python's polling wait."""
+
+    def __init__(self, *rest):
+        super().__init__(*rest)
+        self.link = None
+        if DELAY_MS:
+            self.link = subprocess.Popen([sys.executable, "-B", HERE / "link.py", str(self.hub.server_port), str(DELAY_MS)],
+                                         stdout=subprocess.PIPE, text=True)
+            config = json.loads(self.config.read_text())
+            config["url"] = f"http://127.0.0.1:{int(self.link.stdout.readline())}"
+            self.config.write_text(json.dumps(config))
+
+    def stop(self):
+        begin = now()
+        self.process.terminate()
+        assert self.process.wait() == 0, "the runner failed to stop cleanly"
+        return (now() - begin) / 1e6
+
+    def close(self):
+        super().close()
+        if self.link:
+            self.link.kill()
+            self.link.wait()
+
+
+trial.Computer = Computer
 ROWS = ["work_to_claim_ms", "first_p50_ms", "first_p95_ms", "tool_p95_ms", "text_p50_ms", "text_p95_ms", "ending_p95_ms",
-        "uploads_per_turn", "events_per_turn", "syncs_per_turn", "streaming_cpu_percent", "cpu_ms_per_turn", "stop_ms",
-        "peak_pss_mib", "idle_pss_mib"]
+        "uploads_per_turn", "events_per_turn", "syncs_per_turn", "streaming_cpu_percent", "cpu_ms_per_turn", "stop_ms", "hub_cpu_percent",
+        "claim_to_provider_p50_ms", "claim_to_provider_p95_ms", "claim_to_prompt_p95_ms", "peak_pss_mib", "idle_pss_mib"]
 
 
 def traced(build, out, scratch):
@@ -81,6 +111,7 @@ def main():
         nonlocal failed
         try:
             row = work(build, *rest) or {}
+            row.get("metrics", {}).update(hub_cpu_percent=row.get("harness", {}).get("hub_cpu_percent"))
         except Exception as error:
             failed += 1
             traceback.print_exc()
@@ -95,9 +126,12 @@ def main():
             values = [columns[label].get(key) for label in columns]
             print(f"{key:26}" + "".join(f"{'-' if v is None else format(v, '.2f'):>12}" for v in values), flush=True)
 
+    global DELAY_MS
     for number, cell in enumerate(cells):
         order = builds[number % len(builds):] + builds[:number % len(builds)]
-        kind, _, rest = cell.partition(":")
+        far, place = cell.startswith("remote-"), cell.removeprefix("remote-")
+        DELAY_MS = 20 if far else 0
+        kind, _, rest = place.partition(":")
         if kind == "warm":
             for build in order:
                 run(cell, build, trial.warm, scratch)
