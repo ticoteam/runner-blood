@@ -22,6 +22,8 @@ from faultlab import Hub, Lab, MODEL_KEY, RUNNER_TOKEN, until
 # What a measure may rise by from the first third to the last: a share of it and a fixed part.
 ALLOWED = dict(rss_kb=(.08, 2048), anon_kb=(.08, 2048), descriptors=(0, 4), threads=(0, 2), children=(0, 4),
                database_kb=(.1, 512), state_kb=(.1, 1024), state_files=(.05, 5), temporary_files=(0, 3))
+# The runner's record of its turns grows by design up to five files of 10 MB, so its measure is that limit.
+RECORDS, RECORD_LIMIT = "flight.ndjson", 5 * 10 * 1024
 
 
 def descendants(pid):
@@ -41,11 +43,13 @@ def descendants(pid):
     return found
 
 
-def sizes(folder):
+def sizes(folder, only=""):
     """Bytes and number of files. The runner may remove one while this looks."""
     total = count = 0
     for place, _, names in os.walk(folder):
         for name in names:
+            if not name.startswith(only):
+                continue
             try:
                 total += os.lstat(os.path.join(place, name)).st_size
                 count += 1
@@ -61,10 +65,12 @@ def sample(lab):
     for path in lab.databases():
         database += sum(os.stat(f"{path}{ending}").st_size for ending in ("", "-wal") if os.path.exists(f"{path}{ending}"))
     state, files = sizes(lab.state)
+    records, _ = sizes(lab.state, RECORDS)
     return dict(rss_kb=int(status["VmRSS"].split()[0]), anon_kb=int(status["RssAnon"].split()[0]),
                 descriptors=len(os.listdir(here / "fd")), threads=int(status["Threads"]),
-                children=descendants(lab.process.pid), database_kb=database // 1024, state_kb=state // 1024,
-                state_files=files, temporary_files=sizes(lab.root / "tmp")[1])
+                children=descendants(lab.process.pid), database_kb=database // 1024,
+                state_kb=(state - records) // 1024, record_kb=records // 1024, state_files=files,
+                temporary_files=sizes(lab.root / "tmp")[1])
 
 
 def growth(samples):
@@ -77,6 +83,10 @@ def growth(samples):
         table[name] = [first, middle, last, max(row[name] for row in samples)]
         if first < middle < last and last - first > max(first * share, fixed):
             found.append(f"{name} rose from {first} to {middle} to {last}")
+    record = [row["record_kb"] for row in samples]
+    table["record_kb"] = [statistics.median(row["record_kb"] for row in part) for part in parts] + [max(record)]
+    if max(record) > RECORD_LIMIT:
+        found.append(f"the record of turns reached {max(record)} kB, over its limit of {RECORD_LIMIT}")
     return found, table
 
 
@@ -112,6 +122,8 @@ def main():
             except AssertionError:
                 found["lost"] = [f"{len(hub.open)} jobs never ended"]
             turns = hub.settled
+            time.sleep(15)
+            print(f"15 seconds after the last turn: {json.dumps(sample(lab))}", flush=True)
             lab.stop()
             grown, table = growth(samples[len(samples) // 5:])
             found["growth"] = grown

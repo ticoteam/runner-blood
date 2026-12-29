@@ -8,8 +8,8 @@ on:
 permissions:
   contents: read
 jobs:
-  # The Rust runner keeps attempt tokens in its state, so that check is a known failure there. Its login
-  # switch, its heavy network faults and its soak are left out: each has a defect or a question that is still open.
+  # Two Rust cases are left out: a login switch can leave a moment without its sign-in file, and that runner has no
+  # worktree command.
   faults:
     if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma'
     strategy:
@@ -38,25 +38,29 @@ jobs:
         if: matrix.part == 'kills'
         run: |
           python3 -B tests/real_crash.py "$RUNNER_TEMP/under-test" --seed ${{ github.run_id }} --labs 4 --kills 60 \
-            ${{ matrix.runner == 'blood' && '--switches 25 --worktrees 25' || '--known secrets' }}
+            ${{ matrix.runner == 'blood' && '--switches 25 --worktrees 25' || '' }}
       - name: Break its network
-        if: matrix.part == 'network' && matrix.runner == 'blood'
+        if: matrix.part == 'network'
         run: python3 -B tests/real_network_faults.py "$RUNNER_TEMP/under-test" --seed ${{ github.run_id }} --seconds 120
       - name: Break its network and move its clock
         if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 'network'"
         run: |
           python3 -B tests/real_network_faults.py "$RUNNER_TEMP/under-test" --seed ${{ github.run_id }} --seconds 60 --rate .05 \
-            --clock /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1 ${{ matrix.runner == 'rust' && '--known secrets' || '' }}
+            --clock /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1
       - name: Show that the soak measures
-        if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 'network' && matrix.runner == 'blood'"
+        if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 'network'"
         run: python3 -B tests/real_soak.py "$RUNNER_TEMP/under-test" --seed ${{ github.run_id }} --minutes 2
   # Half an hour of load on every push to the main branch of this work, and elsewhere when a commit asks for it.
   soak:
     if: >-
       github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' &&
       (github.ref == 'refs/heads/mchusma/runner-blood' || contains(github.event.head_commit.message, '[soak]'))
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [blood, rust]
     concurrency:
-      group: soak-blood-${{ github.ref }}
+      group: soak-${{ matrix.runner }}-${{ github.ref }}
       cancel-in-progress: true
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -65,7 +69,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/blood-runner
-      - run: python3 -B tests/real_soak.py "$BLOOD_RUNNER" --seed ${{ github.run_id }} --minutes 32
+        if: matrix.runner == 'blood'
+      - uses: ./.github/actions/rust-runner
+        if: matrix.runner == 'rust'
+      - run: python3 -B tests/real_soak.py "${BLOOD_RUNNER:-$RUST_RUNNER}" --seed ${{ github.run_id }} --minutes 32
   sanitizers:
     if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma'
     concurrency:

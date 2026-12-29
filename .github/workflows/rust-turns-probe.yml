@@ -1,12 +1,12 @@
 name: Rust turns probe
-# Temporary: compares revisions of the Rust runner under heavy faults and a long load.
+# Temporary: says whether the Rust runner's memory grows with its turns or with the allocator's per-thread arenas.
 on:
   push:
     branches: [mchusma/prod-next-rust-turns]
 permissions:
   contents: read
 concurrency:
-  group: rust-turns-garbled
+  group: rust-turns-memory
   cancel-in-progress: false
 jobs:
   build:
@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        revision: &revisions [975f3542995bfadd5a729e461fe0a5568e2b037e, fb3fb1333ae0ba0444cd7424ed73a11c315fc0be]
+        revision: &revisions [975f3542995bfadd5a729e461fe0a5568e2b037e, 61a610b532ec97833ca4b8433c62d571c0e35f48]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -24,15 +24,15 @@ jobs:
       - uses: ./.github/actions/rust-runner
         with:
           revision: ${{ matrix.revision }}
-  faults:
+  soak:
     needs: build
     strategy:
       fail-fast: false
       matrix:
         revision: *revisions
-        seed: [11, 12]
+        arenas: ["", "1"]
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 130
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -41,5 +41,9 @@ jobs:
         with:
           revision: ${{ matrix.revision }}
       - run: |
-          cp "$RUST_RUNNER" "$RUNNER_TEMP/under-test"
-          python3 -B tests/real_network_faults.py "$RUNNER_TEMP/under-test" --seed ${{ matrix.seed }} --seconds 90 --rate .2 --faults malformed_after,empty_after --known secrets
+          cp "$RUST_RUNNER" "$RUNNER_TEMP/tico-runner"
+          printf '#!/bin/sh\nexec env %s "%s" "$@"\n' "${ARENAS:+MALLOC_ARENA_MAX=$ARENAS}" "$RUNNER_TEMP/tico-runner" > "$RUNNER_TEMP/under-test"
+          chmod +x "$RUNNER_TEMP/under-test"
+          python3 -B tests/real_soak.py "$RUNNER_TEMP/under-test" --seed 11 --minutes 90
+        env:
+          ARENAS: ${{ matrix.arenas }}
