@@ -328,15 +328,17 @@ def task_turn_with_a_worktree(company):
     in_order(hub, run)
     made = computer.journal("sh", "paint")
     assert made and made[0]["code"] == 0, made
-    answer = json.loads(made[0]["out"].strip().splitlines()[-1]) if made[0]["out"].strip().endswith("}") else {}
-    links = [link for link in hub.call("GET", f"tasks/{task['id']}/links").get("links", []) if link.get("kind") == "worktree"]
+    answer = json.loads(made[0]["out"])
+    links = hub.rows("SELECT id, state, branch, path, computer_id FROM task_links WHERE task_id=? AND kind='worktree'", task["id"])
     print("  worktree", json.dumps(answer)[:600], json.dumps(links)[:600])
-    assert len(links) == 1, links
+    assert links == [dict(id=answer["link_id"], state="present", branch=answer["branch"], path=answer["path"],
+                          computer_id=computer.id)], links
     assert run["state"] in GOOD, run
     kept = [path for path in computer.root.rglob("README.md") if path.parent != origin and (path.parent / ".git").exists()]
     assert len(kept) == 1, kept
     branch = subprocess.run(["git", "branch", "--show-current"], cwd=kept[0].parent, capture_output=True, text=True).stdout.strip()
-    assert branch and branch != "main", branch
+    assert branch == answer["branch"] and branch != "main", branch
+    assert kept[0].parent.resolve() == Path(answer["workspace_path"]).resolve(), kept
 
 
 @case
