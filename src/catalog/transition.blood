@@ -32,7 +32,7 @@ priv fn tools_settled(t: Turn) -> bool {
 // Do not resend any work a provider might have begun outside this runner.
 priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64) -> bool
     needs { Local, std.sys.Fs, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
-    if t.outcome != "failed" || t.lease.stopped || t.lease.lost || t.provider.state.steered ||
+    if t.outcome != "failed" || t.over || t.lease.stopped || t.lease.lost || t.provider.state.steered ||
         !tools_settled(t) || t.acted || !t.deltas.is_empty() || (t.provider.compacting && !t.provider.state.after_compact.is_some()) || t.provider.interrupted ||
         !t.provider.state.reply.is_empty() || now >= t.lease.deadline_ms { return false }
     let cfg = field(t.attempt, "config")

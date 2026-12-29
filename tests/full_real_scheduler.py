@@ -70,6 +70,8 @@ def pi():
         journal("prompt", case=case)
         if case == "ticks":
             threading.Thread(target=pi_ticks, args=(stopped,), daemon=True).start()
+        elif case == "stuck":
+            pi_say("so far")
         elif case == "limited":
             pi_end("", stopReason="error", errorMessage="429 Rate limit exceeded")
         elif case == "split":
@@ -121,6 +123,8 @@ def codex():
         result = {}
         if method in ("thread/start", "thread/resume"):
             result = dict(thread=dict(id="th-real"))
+        elif method == "account/login/start":
+            result = dict(type="chatgptAuthTokens")
         elif method == "turn/start":
             result = dict(turn=dict(id="turn-real"))
         send(id=frame["id"], result=result)
@@ -181,6 +185,7 @@ if NAME in VERSIONS:
 from collections import defaultdict  # noqa: E402
 from contextlib import contextmanager  # noqa: E402
 import shutil  # noqa: E402
+import traceback  # noqa: E402
 
 import full_providers_login as base  # noqa: E402
 
@@ -381,9 +386,28 @@ def long_line():
         assert len(json.dumps(hub.events["image"])) < 1_000_000, "the picture went to the hub"
 
 
-CASES = dict(pieces=pieces, silence=silence, long_answer=long_answer, long_line=long_line)
+def run_limit():
+    """A provider that never ends is stopped at its bot's limit, in the words the hub looks for."""
+    with fixture() as hub:
+        hub.turns = [attempt(hub, "endless", "pi", "stuck", dict(max_run_minutes=.05)), attempt(hub, "next", "pi", "hello")]
+        base.runs(hub, lambda: len(hub.completions) == 2, 60)
+        assert hub.completions["endless"]["outcome"] == "interrupted", hub.completions
+        assert hub.completions["next"]["outcome"] == "completed", hub.completions
+        reasons = [dict(row, **(row.get("payload") or {})).get("end_reason") for row in hub.events["endless"]]
+        assert [why for why in reasons if why] == ["Timeout: max_run_minutes (0.05 minutes)"], hub.events["endless"]
+        assert said(hub, "abort"), "the provider was not asked to stop"
+
+
+CASES = dict(pieces=pieces, silence=silence, long_answer=long_answer, long_line=long_line, run_limit=run_limit)
 
 if __name__ == "__main__":
+    failed = []
     for case in sys.argv[2:] or CASES:
-        CASES[case]()
-        print("PASS", case, flush=True)
+        try:
+            CASES[case]()
+            print("PASS", case, flush=True)
+        except Exception:
+            traceback.print_exc()
+            print("FAIL", case, flush=True)
+            failed.append(case)
+    raise SystemExit(f"failed: {', '.join(failed)}" if failed else 0)

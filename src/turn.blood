@@ -96,6 +96,9 @@ priv struct Turn {
     yielded: bool = false
     drain_capped: bool = false
     admitted: bool = false
+    // When this run has used its time, and whether it was told so.
+    run_until: u64 = 0
+    over: bool = false
     awaiting_host: bool = false
     waiting_fallback: bool = false
     allocation_sample: u64 = 0
@@ -580,6 +583,9 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     t.timing.mark("acknowledged", now_us() / 1000)
     t.port = port
     t.admitted = true
+    // Its fallbacks share this limit.
+    let limit = run_limit(field(t.attempt, "config"))
+    t.run_until = stamp + limit.ms
     t.poll_ms = stamp + 250
     if now_us() / 1000 >= t.lease.deadline_ms { return }
     db.phase(id, "running")?

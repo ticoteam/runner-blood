@@ -147,6 +147,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             }
         }
     }
+    enforce_limit(db, mut t, now)?
     if t.hop.is_some() {
         if !hop_step(db, mut pool, mut t, now)? {
             if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
@@ -184,9 +185,9 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
                 return true
             } else { return false }
         }
-        if t.admitted && t.lease.stopped && t.interrupt_ms == 0 {
+        if t.admitted && (t.lease.stopped || t.over) && t.interrupt_ms == 0 {
             abandon(mut t.polling)
-            if !t.lease.reason.is_empty() && t.lease.reason != "Stopped" {
+            if !t.over && !t.lease.reason.is_empty() && t.lease.reason != "Stopped" {
                 let reason = std.json.encode(diagnostic_line(t.lease.reason, []))
                 record_events(db, mut t, ["{\"kind\":\"diagnostic\",\"end_reason\":$reason}"], at)?
             }
@@ -207,7 +208,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             let _ = stop_child(mut t)
             t.outcome = "interrupted"
         }
-        if t.admitted && !t.stopping && !t.lease.stopped && !t.lease.lost && (now >= t.poll_ms || t.polling.handle.is_some()) {
+        if t.admitted && !t.stopping && !t.lease.stopped && !t.over && !t.lease.lost && (now >= t.poll_ms || t.polling.handle.is_some()) {
             if t.polling.handle.is_none() { t.poll_ms = now + 1000 }
             if !t.voice.call.is_empty() { poll_call(db, port, mut t, now, mut scratch)? }
             else if t.polling.handle.is_some() || ask_turn(mut t.inputs_clock, now, t.id) {
@@ -236,7 +237,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
         }
     }
     if t.outcome == "completed" && t.completion.is_empty() && !t.followups.is_empty() &&
-        !closing && !t.lease.stopped && !t.lease.lost && t.child.is_some() && !t.stopping {
+        !closing && !t.lease.stopped && !t.over && !t.lease.lost && t.child.is_some() && !t.stopping {
         let ids: Vec<str> = []
         for mid in t.followups.keys_view() {
             if db.input_phase(t.id, mid, .None)? == .Some("carried") { ids.push(mid.clone()) }
@@ -298,7 +299,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
             return worked
         }
-        if t.lease.stopped { t.outcome = "interrupted" }
+        if t.lease.stopped || (t.over && t.outcome != "completed") { t.outcome = "interrupted" }
         let burst = bridge_settle(mut bridge, mut t)
         if !t.lease.lost && !t.continuation_lost && t.voice.call.is_empty() && !ephemeral(t.attempt) && t.provider.confirmed && !t.provider.session_id.is_empty() {
             finish_session(db, mut t)?
