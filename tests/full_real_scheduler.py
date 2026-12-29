@@ -373,6 +373,9 @@ class Hub(base.Hub):
             return 200, dict(stored=True, revision=body["revision"] + 1)
         if path == "credential-runtime" and token.removesuffix("-attempt-token") in self.unready:
             return 503, {}
+        if path == "github/token":
+            # No GitHub App, so Git reaches a remote with the computer's own access.
+            return 200, dict(configured=False)
         if path == "runners/heartbeat":
             super().answer(path, body, token, key)
             return 200, dict(turns_at_once=8, subscription_accounts=True)
