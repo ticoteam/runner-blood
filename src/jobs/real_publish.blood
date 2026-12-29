@@ -59,7 +59,7 @@ priv fn publish_after(mut p: RealPublish, t: Turn) {
     order.push("attempt", .Str(t.id.clone()))
     order.push("root", .Str(t.real.folder.clone()))
     order.push("folders", field(field(field(t.attempt, "config"), "files"), "publish"))
-    order.push("secrets", .List(secrets))
+    order.push("secrets", json(std.json.encode(secrets)))
     p.waiting.push(order.finish().encode())
 }
 
@@ -270,7 +270,8 @@ priv fn yaml_flow(raw: str) -> PublishPlan {
     if !text.starts_with("[") { return PublishPlan {} }
     if !text.ends_with("]") { return PublishPlan { problem: "its list of folders cannot be read" } }
     let plan = PublishPlan { told: true }
-    for item in text[1..text.len()-1].split(",") {
+    let inner = text[1..text.len()-1].clone()
+    for item in inner.split(",") {
         let .Some(word) = yaml_word(item) else { return PublishPlan { problem: "its list of folders cannot be read" } }
         if !word.is_empty() { plan.folders.push(word) }
     }
@@ -428,7 +429,7 @@ priv fn publish_book_text(book: PublishBook) -> str {
     out.push("refused", publish_pairs(book.refused))
     out.push("secret", publish_pairs(book.secret))
     out.push("failed", publish_pairs(book.failed))
-    out.push("queue", .List(queue))
+    out.push("queue", json(std.json.encode(queue)))
     out.finish().encode()
 }
 
@@ -790,7 +791,7 @@ test "a bot's own description names the folders" {
 
 test "a file is sent under a key of its bot, path and content" {
     let digest = publish_digest("x")
-    let row = PublishRow { rel: "reports/q 3.md", digest, attempt: "at", root: "/r", modified: "12.050" }
+    let row = PublishRow { rel: "reports/q 3.md", digest: digest.clone(), attempt: "at", root: "/r", modified: "12.050" }
     assert publish_key("b", row).ends_with(":${digest[0..32]}:t")
     assert publish_route("b", row, false) == "files/uploads?bot=b&attempt=at&path=reports%2Fq+3.md&name=q+3.md&modified=12.050"
     assert publish_route("b", row, true).ends_with("&sync=failed")
