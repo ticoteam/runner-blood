@@ -1298,6 +1298,10 @@ static int launch(struct child *c, int work, char *const *argv, char *const *env
         if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(126);
 #endif
         signal(SIGPIPE, SIG_DFL);
+        /* The runner's own ends go first, so that a runner at its limit of open
+         * files still leaves room for this one. */
+        close(in[1]);
+        close(out[0]);
         int nullfd = open("/dev/null", O_WRONLY);
         if (dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0 || dup2(nullfd, 2) < 0) _exit(126);
         close(nullfd);

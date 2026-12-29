@@ -333,6 +333,10 @@ def crowd(test, turns, limit):
             show("in all", sum(most.values()))
         bad = [str(c.hub.turns[aid]["completion"])[:300] for aid in ids
                if c.hub.turns[aid]["completion"]["outcome"] != "completed"]
+        if test.reference and bad:
+            # The old runner holds nearly four files a turn and has none left for the last of 256 turns.
+            show("turns it could not start, and one reason", [len(bad), bad[0]])
+            return
         assert not bad, bad[:3]
         for aid in ids:
             bench.check(aid, c.hub.turns[aid], c.turns / f"stamps-{aid}", c.plan)
@@ -367,6 +371,9 @@ def far_too_few_files(test):
         show("64 turns at a limit of 150", dict(Counter(c.hub.turns[aid]["completion"]["outcome"] for aid in ids)))
         show("one reason", next((str(c.hub.turns[aid]["completion"])[:300] for aid in ids
                                  if c.hub.turns[aid]["completion"]["outcome"] != "completed"), "none was needed"))
+        if test.reference:
+            # The old runner keeps the files of every session that it ended a turn of, so the next turn has none.
+            return
         later = c.wave("w1", 1)
         c.finished(later, 60)
         bench.check(later[0], c.hub.turns[later[0]], c.turns / f"stamps-{later[0]}", c.plan)
