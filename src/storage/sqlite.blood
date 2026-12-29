@@ -3,6 +3,8 @@ namespace runner.storage
 pub extern service SQLite {
     priv fn connect(path: [u8], readonly: i32) -> Option<std.ffi.MutPtr<u8>> = "blood_store_open"
     priv fn disconnect(db: std.ffi.MutPtr<u8>) = "blood_store_close"
+    priv fn timeout(db: std.ffi.MutPtr<u8>, ms: i32) = "blood_store_timeout"
+    priv fn compiled(db: std.ffi.MutPtr<u8>) -> u64 = "blood_store_compiled"
     priv fn prepare(db: std.ffi.MutPtr<u8>, sql: [u8]) -> Option<std.ffi.MutPtr<u8>> = "blood_store_prepare"
     priv fn bind(stmt: std.ffi.MutPtr<u8>, slot: i32, text: [u8]) -> i32 = "blood_store_bind"
     priv fn step(stmt: std.ffi.MutPtr<u8>) -> i32 = "blood_store_step"
@@ -33,37 +35,79 @@ pub fn Db.close(move db: Db) needs { SQLite } {
     SQLite.disconnect(writer)
 }
 
+// One use of a compiled statement. The connection keeps the compiled form of
+// repeated SQL. Closing resets it, which ends its read snapshot, and clears the
+// bound text, so a use that forgets to close would hold a lock and leak values.
+priv linear struct Statement {
+    priv handle: std.ffi.MutPtr<u8>
+}
+
+priv fn Statement.open(conn: std.ffi.MutPtr<u8>, sql: str) -> Statement needs { SQLite } fails { Error } {
+    let .Some(handle) = SQLite.prepare(conn, sql) else { fail Error.Prepare }
+    Statement { handle }
+}
+
+priv fn Statement.close(move statement: Statement) needs { SQLite } {
+    let Statement { handle } = move statement
+    SQLite.finalize(handle)
+}
+
+priv fn Statement.bind(statement: Statement, slot: i32, text: str) needs { SQLite } fails { Error } {
+    let rc = SQLite.bind(statement.handle, slot, text)
+    if rc != 0 { fail Error.Sql(rc) }
+}
+
+// True when a row is ready, false when the statement is done.
+priv fn Statement.step(statement: Statement) -> bool needs { SQLite } fails { Error } {
+    let code = SQLite.step(statement.handle)
+    if code != 100 && code != 101 { fail Error.Sql(code) }
+    code == 100
+}
+
 // SQL queries that can encounter NULL select a discriminator or coalesce it
 // explicitly. Unexpected NULL and malformed text must not turn into an ack.
-priv fn field(stmt: std.ffi.MutPtr<u8>, index: i32) -> str needs { SQLite } fails { Error } {
-    let buf = std.bytes.Bytes.new()
-    let size = SQLite.column(stmt, index, mut buf.slice_mut(0, 0))
+// The caller lends one buffer to every cell. It grows to the largest.
+priv fn Statement.text(statement: Statement, index: i32, mut cell: std.bytes.Bytes) -> str
+    needs { SQLite } fails { Error } {
+    let room = cell.len()
+    let size = SQLite.column(statement.handle, index, mut cell.slice_mut(0, room))
     if size < 0 { fail Error.Invalid }
     if size == 0 { return "" }
     let n = size.to_u64()
-    let data = std.bytes.Bytes.zeroed(n)
-    if SQLite.column(stmt, index, mut data.slice_mut(0, n)) != size { fail Error.Invalid }
-    data.to_str() catch { _ => fail Error.Invalid }
+    if n > room {
+        let grown: u64 = if n < 256 { 256 } else { n }
+        cell.clear()
+        cell.resize(grown, 0)
+        if SQLite.column(statement.handle, index, mut cell.slice_mut(0, grown)) != size { fail Error.Invalid }
+    }
+    std.text.from_utf8_slice(cell.view_of()[0..n]) catch { _ => fail Error.Invalid }
 }
 
 priv fn run(conn: std.ffi.MutPtr<u8>, sql: str, args: [str]) -> Vec<Vec<str>> needs { SQLite } fails { Error } {
-    let .Some(stmt) = SQLite.prepare(conn, sql) else { fail Error.Prepare }
-    defer SQLite.finalize(stmt)
-    for i in 0..args.len() {
-        let rc = SQLite.bind(stmt, (i + 1).to_i32(), args[i])
-        if rc != 0 { fail Error.Sql(rc) }
-    }
-    let columns = SQLite.columns(stmt).to_u64()
+    let statement = Statement.open(conn, sql)?
+    defer Statement.close(move statement)
+    for i in 0..args.len() { statement.bind((i + 1).to_i32(), args[i])? }
+    let columns = SQLite.columns(statement.handle).to_u64()
     let rows: Vec<Vec<str>> = []
-    loop {
-        let code = SQLite.step(stmt)
-        if code == 101 { break }
-        if code != 100 { fail Error.Sql(code) }
-        let cells: Vec<str> = []
-        for i in 0..columns { cells.push(field(stmt, i.to_i32())?) }
+    let cell = std.bytes.Bytes.new()
+    while statement.step()? {
+        let cells = Vec.with_capacity<str>(columns)
+        for i in 0..columns { cells.push(statement.text(i.to_i32(), mut cell)?) }
         rows.push(move cells)
     }
     rows
+}
+
+// The insert behind every streamed event. It binds the caller's text directly,
+// so a large payload is not cloned into an argument list first.
+priv fn insert_event(db: Db, aid: str, seq: i64, row: Row) needs { SQLite } fails { Error } {
+    let statement = Statement.open(db.writer, "INSERT INTO events VALUES(?,?,?,?)")?
+    defer Statement.close(move statement)
+    statement.bind(1, aid)?
+    statement.bind(2, "$seq")?
+    statement.bind(3, row.kind)?
+    statement.bind(4, row.payload)?
+    if statement.step()? { fail Error.Invalid }
 }
 
 priv fn query(db: Db, sql: str, args: [str]) -> Vec<Vec<str>> needs { SQLite } fails { Error } {
@@ -96,14 +140,14 @@ pub fn open(path: str) -> Db needs { SQLite } fails { Error } {
     open_with_wait(path, false)?
 }
 
-priv fn writer_timeout(long_wait: bool) -> str {
-    if long_wait { "PRAGMA busy_timeout=20000" } else { "PRAGMA busy_timeout=10000" }
+priv fn writer_timeout(long_wait: bool) -> i32 {
+    if long_wait { 20000 } else { 10000 }
 }
 
 pub fn open_with_wait(path: str, long_wait: bool) -> Db needs { SQLite } fails { Error } {
     let .Some(writer) = SQLite.connect(path, 0) else { fail Error.Open }
     errdefer SQLite.disconnect(writer)
-    let _ = run(writer, writer_timeout(long_wait), [])?
+    SQLite.timeout(writer, writer_timeout(long_wait))
     let journal = run(writer, "PRAGMA journal_mode=WAL", [])?
     if journal.is_empty() || journal[0][0] != "wal" { fail Error.Open }
     let _ = run(writer, "PRAGMA synchronous=FULL", [])?
@@ -115,6 +159,6 @@ pub fn open_with_wait(path: str, long_wait: bool) -> Db needs { SQLite } fails {
     }
     let .Some(reader) = SQLite.connect(path, 1) else { fail Error.Open }
     errdefer SQLite.disconnect(reader)
-    let _ = run(reader, "PRAGMA busy_timeout=10000", [])?
+    SQLite.timeout(reader, 10000)
     Db { writer, reader, long_wait }
 }
