@@ -6,6 +6,8 @@ See [managed recovery results](review-results.md) for repeated verification, fai
 
 ## What the candidate must exercise
 
+The [managed merge and tool checks](tools-results.md) track later changes, failed jobs and the separate teardown experiment. Their results are outside the comparison freeze.
+
 * The normal runner accepts loopback claims and launches independent fake provider processes. The [ten recording comparisons](peer.md) test the peer boundary. They do not start a managed process for each recording. The separate managed suites cover claims, interruption, pressure, failed uploads, refusal, saved sessions and restart.
 * [SQLite interchange](storage.md) uses temporary databases. The test removes the partial expression index, inserts interleaved terminal and unfinished rows, then requires recreation, the query plan, insertion order, Python expression metadata and writes in both directions. The storage fixture reopens after a clean exit. Separate managed tests kill the runner during delivery. Linux and macOS check WAL handling. No existing installation is opened.
 * [Git recovery](worktrees.md#interrupted-creation-and-publication) uses temporary Git objects and real operations. Active edits, unpublished tips and ignored notes require explicit checks. A local bare repository can test publication refusal. It cannot prove survival of actual disk loss. Successful handoffs park local data. The [fresh workspace test](worktrees.md#receiving-a-moved-task) exercises selection from disposable task and WIP refs.
