@@ -639,7 +639,42 @@ def web_sockets(b):
         server.shutdown()
 
 
-OWN_CASES = [names_that_lead_inside, certificates_are_checked, tools_take_every_method, web_sockets]
+def slow_uploads_through_a_web_socket(b):
+    """Only the way to the server is full. It reads late and in small steps, and gets every byte in order."""
+    from websockets.sync.client import connect
+    from websockets.sync.server import serve
+
+    def handler(link):
+        time.sleep(3)
+        made, count = hashlib.sha256(), 0
+        for message in link:
+            if message == "that is all":
+                link.send("%d %s" % (count, made.hexdigest()))
+                continue
+            made.update(message)
+            count += len(message)
+            if count % 7 == 0:
+                time.sleep(.02)
+
+    with serve(handler, "127.0.0.1", 0, ssl=b.tls, max_size=None, compression=None) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        lease = b.tool(server.socket.getsockname()[1])
+        address = lease["base"].replace("http", "ws", 1) + "/api/v2/tool-proxy/mail/live"
+        for size in (1000, 16384, 70001):
+            with connect(address, compression=None, max_size=None, open_timeout=20,
+                         additional_headers={"Authorization": "Bearer " + lease["token"]}) as link:
+                made, count = hashlib.sha256(), 0
+                while count < 24000000:
+                    message = os.urandom(size)
+                    made.update(message)
+                    count += size
+                    link.send(message)
+                link.send("that is all")
+                assert link.recv(60) == "%d %s" % (count, made.hexdigest()), size
+
+
+OWN_CASES = [names_that_lead_inside, certificates_are_checked, tools_take_every_method, web_sockets,
+             slow_uploads_through_a_web_socket]
 
 
 def run_cases(cases, subject, names=()):
