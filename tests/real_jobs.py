@@ -20,6 +20,7 @@ import tarfile
 import threading
 import time
 import urllib.error
+from urllib.parse import quote
 import urllib.request
 
 sys.dont_write_bytecode = True
@@ -685,6 +686,29 @@ def a_bots_files_after_its_turn(company):
     assert set(listed("folders")) == {("out/a.md", 1)}, sorted(listed("folders"))
     log = computer.log.read_text(errors="replace")
     assert log.count("not publishing reports/api_keys.csv") == 1, "a refusal is said once"
+
+
+@case
+def a_finished_tasks_files(company):
+    """A task that its own turn finishes loses its worktree, but only after the files in it are in Tico."""
+    hub, computer = company.hub, company.computer("finish").enrol().start()
+    computer.bot("finish", origin=computer.root / "finish.git")
+    made = ("mkdir -p reports && for n in $(seq 1 8); do head -c 2000000 /dev/urandom > reports/r-$n.bin; done && git add -A reports && "
+            "git -c user.name=Acme -c user.email=acme@acme.example commit -qm Reports && pwd && tico task done \"$HUB_TASK_ID\"")
+    task = hub.call("POST", "tasks", dict(title="Write the reports", owner="bot:finish",
+                                          message=f"acme-do finish sh={quote(made, safe='')}"))["task"]
+    run = eventually(lambda: hub.rows("SELECT * FROM attempts WHERE task_id=? AND finished_at IS NOT NULL", task["id"]), 120,
+                     "the task never ran")[0]
+    assert run["state"] in real_hub.GOOD, run
+    step, = computer.journal("sh", "finish")
+    assert step["code"] == 0, step
+    place = Path(step["out"].splitlines()[0])
+    print("  worked in", place.relative_to(computer.root))
+    assert place != computer.projects / "bot-finish", "the task had no worktree"
+    eventually(lambda: not place.exists(), 120, lambda: "the worktree of a finished task stayed\n" + computer.log.read_text(errors="replace")[-2000:])
+    rows = hub.rows("SELECT v.repo_path, f.state FROM bot_file_versions v JOIN bot_files f ON f.id=v.file_id JOIN bots b ON b.id=f.bot_id "
+                    "WHERE b.slug='finish'")
+    assert sorted((row["repo_path"], row["state"]) for row in rows) == [(f"reports/r-{n}.bin", "ready") for n in range(1, 9)], rows
 
 
 @case

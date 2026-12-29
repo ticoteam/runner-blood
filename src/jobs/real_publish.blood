@@ -19,12 +19,21 @@ priv const PUBLISH_ROUTE: u64 = 3000
 priv const PUBLISH_AGAIN: u64 = 60000
 priv const PUBLISH_GIT: str = r#"exec git "$@""#
 
+priv struct PublishOrder {
+    attempt: str
+    text: str
+}
+
 priv struct RealPublish {
     registration: str = ""
     folder: str = ""
     run: RealRun = RealRun {}
     running: bool = false
-    waiting: Vec<str> = []
+    waiting: Vec<PublishOrder> = []
+    // The turn whose files are sent now, and the last one whose folder holds
+    // nothing more to send.
+    current: str = ""
+    clear: str = ""
     // When to try again what the hub did not take, or zero.
     due: u64 = 0
 }
@@ -48,8 +57,9 @@ priv fn publish_turn(attempt: std.json.Value) -> bool {
     personal_room(attempt).is_empty() && !burst_turn(attempt) && !turn_lane(attempt).starts_with("entity:")
 }
 
-priv fn publish_after(mut p: RealPublish, t: Turn) {
-    if p.registration.is_empty() || !t.real.folder.starts_with("/") || !publish_turn(t.attempt) { return }
+// False when nothing of this turn is ever listed.
+priv fn publish_after(mut p: RealPublish, t: Turn) -> bool {
+    if p.registration.is_empty() || !t.real.folder.starts_with("/") || !publish_turn(t.attempt) { return false }
     let secrets: Vec<std.json.Value> = []
     let known = t.veil.forms.clone()
     for form in known { secrets.push(.Str(form.clone())) }
@@ -60,7 +70,29 @@ priv fn publish_after(mut p: RealPublish, t: Turn) {
     order.push("root", .Str(t.real.folder.clone()))
     order.push("folders", field(field(field(t.attempt, "config"), "files"), "publish"))
     order.push("secrets", json(std.json.encode(secrets)))
-    p.waiting.push(order.finish().encode())
+    p.waiting.push(PublishOrder { attempt: t.id.clone(), text: order.finish().encode() })
+    true
+}
+
+// "waiting", "clear" when the turn's folder may go, or "kept" when it still
+// holds a file to send.
+priv fn publish_state(p: RealPublish, attempt: str) -> str {
+    if p.running && p.current == attempt { return "waiting" }
+    for order in p.waiting { if order.attempt == attempt { return "waiting" } }
+    if p.clear == attempt { "clear" } else { "kept" }
+}
+
+test "a turn's folder may go only once its own files were sent" {
+    let p = RealPublish { waiting: [PublishOrder { attempt: "a", text: "" }] }
+    assert publish_state(p, "a") == "waiting" && publish_state(p, "b") == "kept"
+    p.waiting.clear()
+    p.current = "a"
+    p.running = true
+    assert publish_state(p, "a") == "waiting"
+    p.running = false
+    assert publish_state(p, "a") == "kept"
+    p.clear = "a"
+    assert publish_state(p, "a") == "clear" && publish_state(p, "b") == "kept"
 }
 
 // A closing runner still lists the files of the turns it finished, and leaves
@@ -76,6 +108,7 @@ priv fn publish_watch(mut p: RealPublish, now: u64, closing: bool) needs { Local
             if !note.is_empty() { std.sys.Stdio.eprintln("Tico runner: $note") }
             if flag(line, "over") {
                 told = true
+                if flag(line, "clear") { p.clear = p.current.clone() }
                 if flag(line, "left") { p.due = now + PUBLISH_AGAIN }
             }
         }
@@ -85,8 +118,10 @@ priv fn publish_watch(mut p: RealPublish, now: u64, closing: bool) needs { Local
         p.running = false
     }
     let order = ""
+    p.current = ""
     if !p.waiting.is_empty() {
-        order = p.waiting[0].clone()
+        order = p.waiting[0].text.clone()
+        p.current = p.waiting[0].attempt.clone()
         let _ = p.waiting.try_remove(0)
     } else if p.due != 0 && now >= p.due && !closing { order = "{}" }
     if order.is_empty() { return }
@@ -616,40 +651,49 @@ priv fn publish_known(k: Keep, bot: str, attempt: str, found: Vec<PublishFound>)
     known
 }
 
-priv fn publish_turn_files(mut k: Keep, order: std.json.Value) needs { Local, std.sys.Fs, std.sys.Stdio } {
+// True when every file that may go was found and noted.
+priv fn publish_turn_files(mut k: Keep, order: std.json.Value) -> bool needs { Local, std.sys.Fs, std.sys.Stdio } {
     let bot = string(order, "bot")
     let root = string(order, "root")
     let attempt = string(order, "attempt")
-    if !identifier(bot) || bot.starts_with(".") || !root.starts_with("/") { return }
+    if !identifier(bot) || bot.starts_with(".") || !root.starts_with("/") { return false }
     // A folder made for one page is not the bot's.
     let page = std.sys.Fs.exists("$root/.tico-make-page-attempt") ?? true
-    if page { return }
+    if page { return true }
     let plan = publish_plan(field(order, "folders"), root)
-    if !plan.problem.is_empty() { keep_note("$bot: not publishing files: ${plan.problem}"); return }
+    if !plan.problem.is_empty() { keep_note("$bot: not publishing files: ${plan.problem}"); return true }
     let secrets: Vec<str> = []
     for secret in rows(field(order, "secrets")) { if secret is .Str(text) { secrets.push(text.clone()) } }
     let book = publish_load(bot)
     let before = publish_book_text(book)
     let found = publish_scan(mut k, mut book, root, plan.folders, secrets)
-    if k.quit { return }
+    if k.quit { return false }
     let count: u64 = 0
+    let whole = true
     if !found.is_empty() {
         publish_dates(mut k, root, plan.folders, mut found)
-        if k.quit { return }
+        if k.quit { return false }
         let known = publish_known(k, bot, attempt, found)
         for item in found {
             if known.contains(item.rel) { book.done.insert(item.rel.clone(), item.digest.clone()); continue }
-            if count >= PUBLISH_TURN { continue }
+            if count >= PUBLISH_TURN { whole = false; continue }
             count += 1
             book.queue.push(PublishRow { rel: item.rel.clone(), digest: item.digest.clone(), attempt: attempt.clone(), root: root.clone(),
                 commit: item.commit.clone(), modified: item.time.clone() })
         }
     }
     keep_hear(mut k)
-    if k.quit || publish_book_text(book) == before { return }
-    if !publish_save(book) { keep_note("$bot: its files could not be noted for publishing; its next turn looks again"); return }
+    if k.quit { return false }
+    if publish_book_text(book) == before { return whole }
+    if !publish_save(book) { keep_note("$bot: its files could not be noted for publishing; its next turn looks again"); return false }
     let noun = if count == 1 { "file" } else { "files" }
     if count > 0 { keep_note("$bot: publishing $count $noun") }
+    whole
+}
+
+priv fn publish_waits(book: PublishBook, root: str) -> bool {
+    for row in book.queue { if row.root == root { return true } }
+    false
 }
 
 // --- Sending
@@ -749,10 +793,12 @@ priv fn publish_files(args: Vec<str>, named: str) -> u8 needs { Local, std.sys.F
     let k = Keep { id: "publish", port: r.port, home }
     let order = publish_heard(mut k)
     if k.quit || !order.is_object() { return 1 }
-    if !string(order, "bot").is_empty() { publish_turn_files(mut k, order) }
+    let bot = string(order, "bot")
+    let whole = !bot.is_empty() && publish_turn_files(mut k, order)
     if k.quit { return 1 }
     let left = publish_drain(mut k)
-    keep_say("{\"over\":true,\"left\":$left}")
+    let clear = whole && !k.quit && !publish_waits(publish_load(bot), string(order, "root"))
+    keep_say("{\"over\":true,\"left\":$left,\"clear\":$clear}")
     0
 }
 

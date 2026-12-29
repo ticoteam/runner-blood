@@ -17,6 +17,8 @@ priv struct CheckRun {
 priv struct Checkup {
     on: bool = false
     base: RealTurn = RealTurn {}
+    // Why a bot's repository is not here yet. See bot_checkouts.
+    folders: Map<str, str> = []
     began: u64 = 0
     due: u64 = 0
     signing: bool = false
@@ -198,6 +200,8 @@ priv fn trust_tick(mut c: Checkup, port: u64, now: u64, mut scratch: std.bytes.B
 // The folder below the projects folder that is a bot's own. An older checkout
 // may still have the emp- name.
 priv fn bot_folder(projects: str, bot: str, config: std.json.Value) -> str needs { std.sys.Fs } {
+    let shared = shared_folder(projects, config)
+    if !shared.is_empty() { return shared }
     let named = string(config, "folder")
     if identifier(named) && !named.starts_with(".") { return std.path.join(projects, named) }
     let path = std.path.join(projects, "bot-$bot")
@@ -229,6 +233,7 @@ priv fn checkup_assignments(c: Checkup, config: std.json.Value, assignments: std
         let item = command_row(entry, "probe", json(c.found.lookup(id) ?? CHECK_UNKNOWN))
         let present = c.base.projects.starts_with("/") && identifier(bot) && bot_present(bot_folder(c.base.projects, bot, cfg))
         item = command_row(item, "repository_present", .Bool(present))
+        if !present { item = command_row(item, "repository_problem", .Str(c.folders.lookup(bot) ?? "")) }
         if id == "pi" {
             if c.grants.is_object() {
                 let held = false

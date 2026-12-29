@@ -348,15 +348,20 @@ priv fn left_tick(mut work: LeftWork, active: Vec<Turn>, port: u64, now: u64, mu
     needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if work.runs.is_empty() && work.strays.is_empty() && !work.dirty { return }
     let leaving = false
+    let settled = false
     for run in mut work.runs {
         let here = false
         for t in active {
-            if t.id != run.record.aid { continue }
+            // A turn whose result the hub has can stay for its last push.
+            if t.id != run.record.aid || t.done { continue }
             here = true
             if t.child.is_some() { leaving = true }
         }
-        if !here && !run.record.settled { run.record.settled = true; work.dirty = true }
+        if !here && !run.record.settled { run.record.settled = true; settled = true }
     }
+    // At once: a runner that restarts ends the commands of a turn it cannot
+    // tell from one that was cut off.
+    if settled { work.dirty = !left_save(work) || work.dirty }
     if !leaving && work.adopting {
         // Claude is gone, and what it left belongs to this runner now.
         work.adopting = false

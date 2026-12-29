@@ -1,0 +1,188 @@
+// A bot given to this computer needs its repository here before it can take a
+// turn. One that is missing is cloned beside other work, with that bot's own
+// access. Until it is here, Health says what is under way or why it failed.
+namespace runner
+
+priv struct CheckoutRun {
+    bot: str
+    target: str
+    named: str
+    guest: str = ""
+    // It is here without its instructions, which its remote may have by now.
+    behind: bool = false
+    run: RealRun = RealRun {}
+}
+
+priv struct CheckoutDesk {
+    runs: Vec<CheckoutRun> = []
+    problems: Map<str, str> = []
+    again: Map<str, u64> = []
+    look: u64 = 0
+}
+
+priv const CLONES_LOOK: u64 = 2000
+priv const CLONES_AGAIN: u64 = 120000
+priv const CLONES_MS: u64 = 900000
+priv const CLONES_AT_ONCE: u64 = 3
+
+priv fn shared_config(config: std.json.Value) -> bool {
+    truthy(field(config, "shared")) || !string(config, "shared_from").is_empty()
+}
+
+// Where a branch's original repository is, or nothing when only its name is
+// known.
+priv fn shared_address(config: std.json.Value) -> str {
+    let repo = string(config, "repo").trim().clone()
+    let url = if repo.contains("/") || repo.contains(":") { repo } else { string(config, "repo_url").trim().clone() }
+    if url.is_empty() || url.contains(":") { return url }
+    if url.starts_with("/") || url.starts_with("./") || url.starts_with("../") { return url }
+    "https://github.com/$url"
+}
+
+// The one folder that a bot's branches work in together, or nothing for a bot
+// with a repository of its own.
+priv fn shared_folder(projects: str, config: std.json.Value) -> str needs { std.sys.Fs } {
+    let source = string(config, "shared_from")
+    if source.is_empty() { return "" }
+    let named = string(config, "repo").trim().clone()
+    while named.ends_with("/") { named = named[0..named.len()-1].clone() }
+    let leaf = folder_leaf(named.replace(":", "/"))
+    if leaf.ends_with(".git") { leaf = leaf[0..leaf.len()-4].clone() }
+    if identifier(leaf) && !leaf.starts_with(".") {
+        let path = std.path.join(projects, leaf)
+        if !shared_address(config).is_empty() || is_present(path) { return path }
+        let slug = if leaf.starts_with("bot-") || leaf.starts_with("emp-") { leaf[4..leaf.len()].clone() } else { leaf.clone() }
+        for prefix in ["bot-", "emp-"] {
+            let other = std.path.join(projects, "$prefix$slug")
+            if bot_present(other) { return other }
+        }
+        return path
+    }
+    let slug = std.text.strip_prefix(source, "bot:") ?? source.clone()
+    if !identifier(slug) || slug.starts_with(".") { return "" }
+    bot_folder(projects, slug, .Null)
+}
+
+test "a branch works in its original's folder and finds the address of its repository" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        assert shared_folder(root, json(r#"{"repo":"Acme/bot-ops"}"#)).is_empty()
+        let far = json(r#"{"shared_from":"ops","repo":"Acme/bot-ops.git"}"#)
+        assert shared_folder(root, far) == "$root/bot-ops" && shared_address(far) == "https://github.com/Acme/bot-ops.git"
+        assert bot_folder(root, "ops-ana", far) == "$root/bot-ops"
+        let near = json(r#"{"shared_from":"ops","repo":"emp-ops"}"#)
+        assert shared_folder(root, near) == "$root/emp-ops" && shared_address(near).is_empty()
+        std.sys.Fs.create_dir_mode("$root/bot-ops", 448)?
+        std.sys.Fs.write_durable("$root/bot-ops/AGENTS.md", "rules", .Stable)?
+        assert shared_folder(root, near) == "$root/bot-ops"
+        assert shared_folder(root, json(r#"{"shared_from":"ops"}"#)) == "$root/bot-ops"
+        assert shared_folder(root, json(r#"{"shared_from":"../up","repo":".."}"#)).is_empty()
+    }
+}
+
+priv fn clones_stop(mut desk: CheckoutDesk) needs { Local } {
+    for run in mut desk.runs { real_run_stop(mut run.run) }
+    desk.runs.clear()
+}
+
+// True when what is known of a bot's folder changed and the hub should hear.
+priv fn clones_tick(mut c: CheckoutDesk, mut desk: CredentialDesk, socket: str, projects: str, assignments: std.json.Value,
+    own: str, active: Vec<Turn>, now: u64) -> bool needs { Local, std.sys.Fs, std.sys.Stdio } {
+    let changed = false
+    let i: u64 = 0
+    while i < c.runs.len() {
+        let .Some(said) = folder_said(mut c.runs[i].run, mut desk, mut c.runs[i].guest, now) else { i += 1; continue }
+        let .Some(done) = c.runs.try_remove(i) else { break }
+        let why = clone_words(done.named, said, done.behind, bot_present(done.target))
+        if clone_noted(mut c, done.bot, why) { changed = true }
+        c.again.insert(done.target.clone(), now + CLONES_AGAIN)
+        c.look = 0
+    }
+    if now < c.look || !projects.starts_with("/") { return changed }
+    c.look = now + CLONES_LOOK
+    let wanted: Vec<str> = []
+    for entry in harness_entries(assignments) {
+        let bot = string(entry, "bot")
+        if !identifier(bot) || bot == "relationship-worker" || flag(entry, "burst_guest") { continue }
+        let runner = string(entry, "runner_id")
+        if runner.is_empty() || runner != own { continue }
+        let cfg = field(entry, "config")
+        let target = bot_folder(projects, bot, cfg)
+        wanted.push(bot.clone())
+        if bot_present(target) {
+            if c.problems.remove(bot).is_some() { changed = true }
+            continue
+        }
+        let named = string(entry, "repository")
+        if named.is_empty() && shared_config(cfg) { named = shared_address(cfg) }
+        let running = false
+        for run in c.runs { if run.target == target { running = true } }
+        if running || c.runs.len() >= CLONES_AT_ONCE || now < (c.again.lookup(target) ?? 0) { continue }
+        let url = if github_name(named) { "https://github.com/$named.git" } else { named.clone() }
+        if url.is_empty() {
+            if shared_config(cfg) && clone_noted(mut c, bot, "The original repository's address is unknown") { changed = true }
+            continue
+        }
+        let behind = is_present("$target/.git")
+        // A turn in this folder may be writing its instructions now.
+        if behind && (main_used(active, active.len(), target) || folder_busy(active, active.len(), target)) { continue }
+        let ask = std.json.object()
+        ask.push("what", .Str(if behind { "place" } else { "clone" }))
+        ask.push("main", .Str(target.clone()))
+        ask.push("bot", .Str(bot.clone()))
+        ask.push("refresh", .Bool(true))
+        ask.push("url", .Str(url))
+        let shown = if string(cfg, "shared_from").is_empty() { named.clone() } else { "the original repository $named" }
+        let run = CheckoutRun { bot: bot.clone(), target: target.clone(), named: shown, behind }
+        run.guest = folder_begin(mut run.run, mut desk, socket, bot, ask.finish(), now + CLONES_MS)
+        if run.guest.is_empty() {
+            c.again.insert(target, now + CLONES_AGAIN)
+            if clone_noted(mut c, bot, "Could not clone $named: Git could not be started") { changed = true }
+            continue
+        }
+        // An earlier failure stays in sight while it is tried again.
+        if !behind && !c.problems.contains(bot) {
+            c.problems.insert(bot, "Its repository $named is being downloaded to this computer")
+            changed = true
+        }
+        c.runs.push(move run)
+    }
+    if !assignments.is_null() {
+        let gone: Vec<str> = []
+        for bot in c.problems.keys_view() { if !wanted.contains(bot) { gone.push(bot.clone()) } }
+        for bot in gone { let _ = c.problems.remove(bot) }
+    }
+    changed
+}
+
+priv fn clone_words(named: str, said: std.json.Value, behind: bool, present: bool) -> str {
+    if present { return "" }
+    if behind { return "$named is checked out here but has no AGENTS.md" }
+    if !said.is_object() { return "Could not clone $named: Git gave no answer" }
+    let why = string(said, "problem")
+    if why.is_empty() { return "$named was cloned but has no AGENTS.md" }
+    if why == "empty" { return "GitHub's $named is empty: the computer that built the bot has not published its history yet; it is cloned once it has" }
+    if why.starts_with("token: ") { return "Cannot fetch $named onto this computer: ${why[7..why.len()]}" }
+    "Could not clone $named: $why"
+}
+
+priv fn clone_noted(mut c: CheckoutDesk, bot: str, why: str) -> bool needs { std.sys.Stdio } {
+    if why.is_empty() { return c.problems.remove(bot).is_some() }
+    let shown = short_line(why.replace("\n", " "), 500)
+    if c.problems.lookup(bot) == .Some(shown.clone()) { return false }
+    std.sys.Stdio.eprintln("Tico runner: $bot: $shown")
+    c.problems.insert(bot.clone(), shown)
+    true
+}
+
+test "a clone that failed says why and one that worked says nothing" {
+    let failed = json(r#"{"problem":"repository not found"}"#)
+    assert clone_words("Acme/bot-a", failed, false, false) == "Could not clone Acme/bot-a: repository not found"
+    assert clone_words("Acme/bot-a", failed, false, true).is_empty()
+    assert clone_words("Acme/bot-a", json(r#"{"problem":""}"#), false, false) == "Acme/bot-a was cloned but has no AGENTS.md"
+    assert clone_words("Acme/bot-a", json(r#"{"problem":"token: not allowed"}"#), false, false).starts_with("Cannot fetch Acme/bot-a")
+    assert clone_words("Acme/bot-a", json(r#"{"problem":"empty"}"#), false, false).contains("is empty")
+    assert clone_words("Acme/bot-a", .Null, false, false).starts_with("Could not clone")
+}

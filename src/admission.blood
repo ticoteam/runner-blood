@@ -75,11 +75,12 @@ priv fn shared_checkout(a: std.json.Value) -> bool {
 // Once bound, the owner holds through settlement, even across async starts.
 priv fn lane_occupied(active: Vec<Turn>, index: u64) -> bool {
     if !lane_head(active, index) { return true }
-    if !shared_checkout(active[index].attempt) { return false }
+    // Once its folder is being prepared it is this turn's.
+    if !needs_main(active[index]) || holds_main(active[index]) { return false }
     let person = personal(active[index].attempt)
     for i in 0..active.len() {
-        if i == index || active[i].bot != active[index].bot || !shared_checkout(active[i].attempt) { continue }
-        if !active[i].awaiting_lane { return true }
+        if i == index || active[i].bot != active[index].bot || !needs_main(active[i]) { continue }
+        if holds_main(active[i]) { return true }
         if active[i].lease.stopped || active[i].lease.lost || !active[i].outcome.is_empty() { continue }
         let other = personal(active[i].attempt)
         if ((other && !person) || (other == person && i < index)) && lane_head(active, i) { return true }

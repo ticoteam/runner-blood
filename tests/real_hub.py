@@ -119,15 +119,19 @@ class Computer:
     def release(self, word):
         (self.root / f"release-{word}").touch()
 
-    def bot(self, slug, origin=None, **more):
-        """A new agent of Acme on this computer, with the checkout its operator would have made.
-        With `origin`, its history is also in that bare repository, so another computer could fetch it."""
+    def folder(self, slug):
         folder = self.projects / f"bot-{slug}"
         folder.mkdir()
         (folder / "AGENTS.md").write_text(f"# {slug}\n\nYou help Acme.\n")
         git("init", "-q", "-b", "main", ".", cwd=folder)
         git("add", "-A", cwd=folder)
         git("commit", "-q", "-m", "Start", cwd=folder)
+        return folder
+
+    def bot(self, slug, origin=None, **more):
+        """A new agent of Acme on this computer, with the checkout its operator would have made.
+        With `origin`, its history is also in that bare repository, so another computer could fetch it."""
+        folder = self.folder(slug)
         if origin:
             git("init", "-q", "--bare", "-b", "main", str(origin), cwd=folder)
             git("remote", "add", "origin", str(origin), cwd=folder)
@@ -135,6 +139,23 @@ class Computer:
         self.hub.call("POST", "bots", dict(slug=slug, display_name=slug.title(), status="active", runner_id=self.id,
                                            **{"harness": "codex", **more}))
         return Bot(self.hub, slug, self)
+
+    def assistant(self):
+        """The company has its Assistant from the start. Its owner puts it here and turns it on."""
+        folder = self.folder("assistant")
+        held = self.hub.rows("SELECT a.* FROM assignments a JOIN bots b ON b.id=a.bot WHERE b.slug='assistant'")
+        if not held or held[0]["runner_id"] != self.id:
+            self.hub.call("POST", "bots/assistant/assignment", dict(
+                runner_id=self.id, expected_generation=held[0]["generation"] if held else 0))
+        # The hub waits for the runner to report the folder.
+        def on():
+            try:
+                return self.hub.call("POST", "assistant/turn-on", {})
+            except Refused as refused:
+                if "repository_missing" not in str(refused):
+                    raise
+        print("  assistant", eventually(on, 120, "the runner never reported the Assistant's folder"))
+        return folder
 
 
 class Bot:
@@ -521,6 +542,220 @@ def second_process_on_one_folder(company):
                           capture_output=True, text=True, timeout=40)
     assert done.returncode != 0, done.stdout + done.stderr
     one_answer(hub, bot.do("still"), "still")
+
+
+def github(computer):
+    """This company has no GitHub App, so the computer's own Git sign-in is used, which finds GitHub in a folder."""
+    remotes = computer.root / "github"
+    remotes.mkdir()
+    (computer.home / ".gitconfig").write_text(
+        f'[user]\nname = Acme\nemail = computer@acme.example\n[url "file://{remotes}/"]\ninsteadOf = https://github.com/\n')
+    return remotes
+
+
+def published(remotes, slug):
+    """A bot's repository on GitHub. Its commits come from another computer, whose folder is the answer."""
+    remote, folder = remotes / f"acme/bot-{slug}.git", remotes / f"elsewhere-{slug}"
+    folder.mkdir()
+    (folder / "AGENTS.md").write_text(f"# {slug}\n\nYou help Acme.\n")
+    (folder / "knowledge").mkdir()
+    (folder / "knowledge/plan.md").write_text("The plan\n")
+    git("init", "-q", "-b", "main", ".", cwd=folder)
+    git("add", "-A", cwd=folder)
+    git("commit", "-q", "-m", "Start", cwd=folder)
+    git("init", "-q", "--bare", "-b", "main", str(remote), cwd=folder)
+    git("remote", "add", "origin", str(remote), cwd=folder)
+    git("push", "-q", "-u", "origin", "main", cwd=folder)
+    return remote, folder
+
+
+def push(folder, name, text):
+    (folder / name).parent.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text(text)
+    git("add", "-A", cwd=folder)
+    git("commit", "-q", "-m", "From another computer", cwd=folder)
+    git("push", "-q", "origin", "HEAD:main", cwd=folder)
+
+
+def on_github(remote, name):
+    done = subprocess.run(["git", "show", f"main:{name}"], cwd=remote, capture_output=True, text=True)
+    return done.stdout if done.returncode == 0 else None
+
+
+def problems(hub, computer):
+    row = hub.rows("SELECT readiness FROM runner_states WHERE runner_id=?", computer.id)
+    return json.dumps((json.loads(row[0]["readiness"] or "{}").get("bots") or {}) if row else {})
+
+
+@case
+def own_chat_with_the_assistant(company):
+    """A person's own chat works in a copy that nobody else sees and that goes nowhere."""
+    hub, computer = company.hub, company.computer("own").enrol().start()
+    main = computer.assistant()
+    (main / "draft.md").write_text("unsaved work of the bot\n")
+    second = hub.call("POST", "assistant/threads", dict(title="Another"))
+    second = second.get("id") or second["thread"]["id"]
+
+    def own(name, thread=None, **steps):
+        text = " ".join([f"acme-do {name}", *(f"{key}={quote(value, safe='')}" for key, value in steps.items())])
+        message = hub.call("POST", "assistant/messages", dict(text=text, **(dict(thread=thread) if thread else {})))["message"]
+        one_answer(hub, message, name, f"done {name}" + " sh=0" * len(steps))
+        return computer.journal("start", name)[0]["cwd"], computer.journal("sh", name)
+
+    mark = "written in the private copy"
+    look = f"ls; echo remotes:$(git remote); echo '{mark}' > left.md; echo '{mark}' >> AGENTS.md"
+    first, said = own("first", sh=look)
+    assert first != str(main) and "AGENTS.md" in said[0]["out"] and "remotes:\n" in said[0]["out"], (first, said)
+    assert "draft.md" not in said[0]["out"], said
+    # A runner may bring the shared folder's own instructions up to date meanwhile, so only the chat's line counts.
+    assert mark not in (main / "AGENTS.md").read_text() and not (main / "left.md").exists()
+    other, said = own("other", second, sh=look)
+    assert other != first and "left.md" not in said[0]["out"], (first, other, said)
+    again, said = own("again", sh=look)
+    assert again == first and "left.md" not in said[0]["out"], (again, said)
+    assert (main / "draft.md").read_text() == "unsaved work of the bot\n"
+
+
+@case
+def bot_new_to_the_computer(company):
+    """Its repository is cloned from GitHub. Until then the hub knows why it takes no work."""
+    hub, computer = company.hub, company.computer("fresh").enrol()
+    remotes = github(computer)
+    (remotes / "acme").mkdir()
+    computer.start()
+    hub.call("POST", "bots", dict(slug="fresh", display_name="Fresh", status="active", harness="codex",
+                                  runner_id=computer.id, repo="acme/bot-fresh"))
+    message = Bot(hub, "fresh", computer).do("fresh", sh="head -n 3 AGENTS.md")
+    eventually(lambda: "ould not clone acme/bot-fresh" in problems(hub, computer), 90,
+               lambda: "the hub was not told: " + problems(hub, computer))
+    print("  told", problems(hub, computer)[:600])
+    assert not attempts(hub, message) and not (computer.projects / "bot-fresh").exists()
+    published(remotes, "fresh")
+    one_answer(hub, message, "fresh", "done fresh sh=0", seconds=420)
+    assert computer.journal("start", "fresh")[0]["cwd"] == str(computer.projects / "bot-fresh")
+    assert "You help Acme" in computer.journal("sh", "fresh")[0]["out"]
+    assert sorted(path.name for path in computer.projects.iterdir()) == ["bot-fresh"]
+
+
+@case
+def folder_before_and_after_a_turn(company):
+    hub, computer = company.hub, company.computer("sync").enrol()
+    remotes = github(computer)
+    (remotes / "acme").mkdir()
+
+    def ready(slug, **more):
+        remote, elsewhere = published(remotes, slug)
+        folder = computer.projects / f"bot-{slug}"
+        git("clone", "-q", str(remote), str(folder), cwd=remotes)
+        git("remote", "set-url", "origin", f"https://github.com/acme/bot-{slug}.git", cwd=folder)
+        return remote, elsewhere, folder, lambda: hub.call("POST", "bots", dict(
+            slug=slug, display_name=slug.title(), status="active", harness="codex", runner_id=computer.id,
+            repo=f"acme/bot-{slug}", **more)) and Bot(hub, slug, computer)
+
+    commit = "git add -A memory && git commit -qm Learned"
+    # Unsaved work: nothing is pulled over it, and it is not committed for the bot. The file is not AGENTS.md, because
+    # Rust keeps a section of its own in that one and commits it.
+    remote, elsewhere, folder, add = ready("dirty")
+    (folder / "knowledge/plan.md").write_text("Half a sentence\n")
+    push(elsewhere, "knowledge/plan.md", "From elsewhere\n")
+    computer.start()
+    one_answer(hub, add().do("dirty", sh="true"), "dirty", "done dirty sh=0", seconds=120)
+    time.sleep(5)
+    assert (folder / "knowledge/plan.md").read_text() == "Half a sentence\n"
+    assert on_github(remote, "knowledge/plan.md") == "From elsewhere\n"
+
+    # Histories that went apart in one file: each side keeps its own until the bot joins them.
+    remote, elsewhere, folder, add = ready("apart")
+    push(elsewhere, "memory/state.md", "theirs\n")
+    (folder / "memory").mkdir()
+    (folder / "memory/state.md").write_text("ours\n")
+    git("add", "-A", cwd=folder)
+    git("commit", "-q", "-m", "Ours", cwd=folder)
+    one_answer(hub, add().do("apart", sh="git status --porcelain"), "apart", "done apart sh=0", seconds=120)
+    time.sleep(5)
+    assert (folder / "memory/state.md").read_text() == "ours\n" and on_github(remote, "memory/state.md") == "theirs\n"
+    assert not (folder / ".git/rebase-merge").exists() and computer.journal("sh", "apart")[0]["out"] == ""
+
+    # A secret the turn was given goes to no remote.
+    remote, elsewhere, folder, add = ready("secret")
+    secret, bot = "fixture-9f31c7d2ab", add()
+    key = hub.call("POST", "credentials", dict(name="Acme key", kind="api_key", env="ACME_KEY", secret=secret))
+    print("  key", {name: value for name, value in key.items() if name in ("id", "credential")})
+    hub.call("POST", f"credentials/{key['id']}/grants", dict(subject="bot:secret"))
+    message = bot.do("secret", sh=f'mkdir -p memory && echo "$ACME_KEY" > memory/a.md && {commit}')
+    runs = answered(hub, message, 120)
+    assert len(runs) == 1 and runs[0]["state"] in GOOD and computer.journal("sh", "secret")[0]["code"] == 0, runs
+    # The file is the proof that the turn had the key. A runner that masks the file on the disk keeps it from GitHub too.
+    time.sleep(8)
+    print("  secret here", (folder / "memory/a.md").read_text() == secret + "\n", "on GitHub", on_github(remote, "memory/a.md"))
+    kept = subprocess.run(["git", "log", "--all", "-p"], cwd=folder, capture_output=True, text=True, check=True).stdout
+    assert secret in kept, "the turn never had its key"
+    sent = subprocess.run(["git", "log", "--all", "-p"], cwd=remote, capture_output=True, text=True, check=True).stdout
+    assert secret not in sent, "a commit with the turn's key was pushed"
+
+    # The usual way: the turn sees the newest files, and what it learned is on GitHub after it.
+    remote, elsewhere, folder, add = ready("usual")
+    push(elsewhere, "knowledge/new.md", "forty two\n")
+    message = add().do("usual", sh=f"cat knowledge/new.md && mkdir -p memory && echo learned > memory/a.md && {commit}")
+    one_answer(hub, message, "usual", "done usual sh=0", seconds=120)
+    assert "forty two" in computer.journal("sh", "usual")[0]["out"]
+    eventually(lambda: on_github(remote, "memory/a.md") == "learned\n", 60, "what the bot learned never reached GitHub")
+
+    # A folder that people's branches share puts its own commits on top of theirs.
+    remote, elsewhere, folder, add = ready("shared", shared=True)
+    push(elsewhere, "memory/theirs.md", "theirs\n")
+    (folder / "memory").mkdir()
+    (folder / "memory/ours.md").write_text("ours\n")
+    git("add", "-A", cwd=folder)
+    git("commit", "-q", "-m", "Ours", cwd=folder)
+    one_answer(hub, add().do("shared", sh="cat memory/ours.md memory/theirs.md"), "shared", "done shared sh=0", seconds=120)
+    eventually(lambda: on_github(remote, "memory/ours.md") == "ours\n", 60, "the shared folder's commit never reached GitHub")
+    assert on_github(remote, "memory/theirs.md") == "theirs\n"
+
+
+@case
+def several_turns_of_one_bot(company):
+    """Each task has a worktree of its own, and the bot's own folder still has one turn at a time."""
+    hub, computer = company.hub, company.computer("many").enrol().start()
+    bot = computer.bot("many", origin=company.root / "many.git")
+    main = str(computer.projects / "bot-many")
+
+    def task(name):
+        steps = f"sh={quote(f'mkdir -p memory && echo {name} > memory/{name}.md', safe='')} hold=both"
+        return hub.call("POST", "tasks", dict(title=f"Task {name}", owner="bot:many", message=f"acme-do {name} {steps}"))["task"]
+
+    one, two = task("one"), task("two")
+    eventually(lambda: computer.journal("hold", "one") and computer.journal("hold", "two"), 120,
+               "the two tasks did not run side by side")
+    folders = [computer.journal("start", name)[0]["cwd"] for name in ("one", "two")]
+    print("  folders", folders)
+    assert len({*folders, main}) == 3, folders
+    # A person's word in the chat waits for neither of them. A second one goes into the first one's turn, whose answer
+    # holds both.
+    first = bot.do("first", hold="chat")
+    eventually(lambda: computer.journal("hold", "first"), 90, "the chat waited for the tasks")
+    assert computer.journal("start", "first")[0]["cwd"] == main
+    bot.do("second")
+    time.sleep(5)
+    assert not computer.journal("start", "second"), "two turns were in the bot's own folder at once"
+    computer.release("chat")
+    runs = answered(hub, first, 120)
+    assert len(runs) == 1 and runs[0]["state"] in GOOD, runs
+    in_order(hub, runs[0])
+    assert replies(hub, first, "first") == ["done first\n\ndone second"], (runs[0]["final_text"], replies(hub, first, "second"))
+    assert computer.journal("start", "second")[0]["cwd"] == main
+    assert len(hub.rows("SELECT id FROM attempts WHERE bot_id=? AND task_id IS NULL", runs[0]["bot_id"])) == 1
+    computer.release("both")
+    for row in (one, two):
+        run = eventually(lambda: hub.rows("SELECT * FROM attempts WHERE task_id=? AND finished_at IS NOT NULL", row["id"]), 90,
+                         "a task never ended")[0]
+        assert run["state"] in GOOD, run
+        in_order(hub, run)
+    # Both wrote to the bot's memory, and both are kept.
+    for name in ("one", "two"):
+        eventually(lambda: on_github(company.root / "many.git", f"memory/{name}.md") == f"{name}\n", 60,
+                   f"what task {name} learned never reached the remote")
+    assert not (Path(main) / ".git/index.lock").exists()
 
 
 @case

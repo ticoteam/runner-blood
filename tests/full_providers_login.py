@@ -448,7 +448,9 @@ class Hub(ThreadingHTTPServer):
     def claimed(self, body):
         """The next turn for a bot that is free, in the words of the claim."""
         busy, lanes = body["busy_bots"], body.get("busy_lanes")
-        if self.offered is None or not self.turns or (lanes is None and self.turns[0]["bot"] in busy):
+        if self.offered is None or not self.turns or self.turns[0]["bot"] in busy:
+            return None
+        if "|".join((self.turns[0]["bot"], self.turns[0].get("lane") or "main")) in (lanes or []):
             return None
         return self.turns.pop(0)
 
