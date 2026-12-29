@@ -2,7 +2,7 @@
 
 The runner has two sets of rules. A `.synthetic` file in the working folder keeps every command inside that folder's fixture, exactly as before, whatever `--config` or the environment say. Without the mark, `enroll`, `run`, `status`, `doctor`, `adopt`, `update`, `service`, `live`, `gh`, `git-credential` and `fixture-tools` are real. All other commands still need a fixture. One binary holds everything.
 
-This is experimental. It has only been written against local fixtures. No live enrollment, hub, account, release or service manager has been used, and this repository publishes no binary. The evidence is `tests/full_transport_auth.py` for the registration and `tests/full_e2e_real_mode.py` for a whole turn. Their hosted steps decide the outcome on each revision. The second one, and everything under "During a turn", was written without a compiler and has not run yet.
+This is experimental. No live enrollment, hub, account or release has been used, and this repository publishes no binary. The evidence is `tests/full_transport_auth.py` for the registration, `tests/full_e2e_real_mode.py` for a whole turn, and the `tests/real_os_*.py` drivers for services, updates, cgroups, users and full disks on real machines, see [real hosts](real-host.md). Their hosted steps decide the outcome on each revision.
 
 | Command | Behavior |
 | --- | --- |
@@ -25,8 +25,9 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 | Git | Git and `gh` in a turn ask over a private socket. The attempt's token names the turn and the hub decides which repositories its bot may use. A finished turn is refused. `gh` is offered only where the computer has one. |
 | Model gateway | The gateway key stays in the runner. The turn gets a loopback address and a token of its own from one `live relay` child, and both end with the turn. |
 | Browser | The hub's browser commands go to a `live browser` child for each profile, eight at most. Profiles are in `state-RUNNER_ID/browsers`. Stopping the runner closes every browser. |
-| Leftovers | A process that a turn moved out of its group is found by the turn's mark and stopped after the turn. |
-| Disk | Free space is checked every ten minutes and written to `disk-space.json`. When it is low, old package caches in the home folder are removed at most once an hour, with the result in `disk-cleanup.json`. |
+| Leftovers | A process that a turn moved out of its group is found by the turn's mark and stopped after the turn. Marks not yet swept are in `turn-marks.json`, so the next runner stops what a killed one left. |
+| Limits | With `TICO_TURN_LIMITS=1` on Linux with a user service manager, each turn runs in a scope of its own. `TICO_TURN_MEMORY_MAX` and `TICO_TURN_CPU_QUOTA` set its limits. Anything in the scope ends with the turn, also a process that dropped its mark. |
+| Disk | Free space is checked every ten minutes and written to `disk-space.json`. When it is low, old package caches in the home folder are removed at most once an hour, with the result in `disk-cleanup.json`. A runner that starts with less than 64 MB free removes them first, because its store cannot open on a full disk. |
 | Hub outage | Lease, claim, event and heartbeat transfers run without blocking. Once the hub is known to be unreachable, blocking calls fail at once until one of these transfers reaches it again. |
 
 ## Files and settings
@@ -50,10 +51,13 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 * A blocking call on a connection that was open and went silent can still hold the scheduler once, for up to 15 seconds, or 3 seconds while connecting. Jobs, skills, attempt starts and a few smaller requests still block.
 * The binary has no embedded root list. On macOS it reads `/etc/ssl/cert.pem`, so a CA that exists only in the keychain needs `TICO_CA_BUNDLE`.
 * Updates start only from the command. There is no polling, deferral or default release source, and releases carry a checksum but no signature.
-* Capacity is measured from the whole computer. cgroup CPU limits are ignored.
+* Capacity respects CPU affinity and the CPU and memory limits of cgroup v2, for the runner's own group and those above it. cgroup v1 is not read.
+* A turn that runs out of its memory limit ends with the exit code of its program. Nothing says that memory was the reason.
 * Installed provider CLIs, GitHub, a real Chrome and a real gateway have never been used. The tests use fakes for all four.
 * If the relay stops during a turn, that turn's gateway calls fail. The next turn starts a new one.
 * Tool connections go to the hub's own proxy with the token the hub gave, so a turn never uses the relay's `tool` leases.
-* A voice turn's processes carry no mark. Marks left by a runner that crashed are not swept.
+* A voice turn's processes carry no mark.
+* On a full disk the store fails and the runner ends. Its supervisor starts it again, and turns continue once there is room. The Rust runner stays up.
+* An update is checked before it is installed, not after. A new version that starts and then fails needs `update --rollback`.
 * macOS removes no caches, because it cannot say whether one is in use. It also hides the environment of its own programs, so a sweep can miss those.
 * `doctor` reports a bot as not ready until login facts exist for its account.

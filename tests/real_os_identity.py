@@ -11,7 +11,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import uuid
 
@@ -61,7 +60,11 @@ for name, call in dict(setuid=lambda: os.setuid(0), seteuid=lambda: os.seteuid(0
         print("OPEN", name)
     except OSError:
         pass
-print(os.getuid(), os.geteuid(), os.getgid(), os.getegid(), sorted(set(os.getgroups()) - {os.getgid()}))
+# The process's own groups. On macOS Python asks the user database instead.
+held = (ctypes.c_uint32 * 64)()
+count = c.getgroups(64, held)
+assert count >= 0, ctypes.get_errno()
+print(os.getuid(), os.geteuid(), os.getgid(), os.getegid(), sorted(set(held[:count]) - {os.getgid()}))
 """
 
 
@@ -106,7 +109,7 @@ try:
     print("OPEN signal")
 except OSError:
     pass
-print(open("own").read().strip(), sorted(int(n) for n in os.listdir("/dev/fd"))[:3], os.getcwd())
+print(open("own").read().strip(), sorted(int(n) for n in os.listdir("/dev/fd"))[:3], os.stat(".").st_ino)
 extra = []
 for n in range(3, 256):
     try:
@@ -142,7 +145,7 @@ def private(root):
             closed += [f"/proc/{holder.pid}/{name}" for name in ("environ", "cwd/runner.json", "root/etc", "mem", "fd")]
         row = as_bot(root, python(READS, holder.pid, *closed), path="one")
         lines = row["stdout"].splitlines()
-        assert row["code"] == 0 and lines[0].startswith("mine ") and lines[0].endswith(str(one)), row
+        assert row["code"] == 0 and lines[0].startswith("mine ") and lines[0].endswith(f" {one.stat().st_ino}"), row
         assert lines[1] == "held []" and len(lines) == 2, row
         again = as_bot(root, python(READS, holder.pid, outside / "mine/file"), path="one")
         assert again["stdout"].splitlines()[0] == f"OPEN {outside / 'mine/file'}", "the check itself cannot read anything"

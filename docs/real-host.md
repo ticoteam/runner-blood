@@ -2,7 +2,7 @@
 
 This page covers the code that can act on a real computer, and what still separates it from the [pinned runner](https://github.com/ticoteam/tico/tree/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src). The commands on this page still need the guarded fixture directory. A runner in [real mode](real-mode.md) uses the same code in its run loop for Git credentials, `gh`, disk space and leftover processes.
 
-**Evidence:** none so far. This code was written without a compiler, as builds run only on hosted workers. Until a hosted run passes, read each row as intent. The Linux-only C branches have not been syntax checked either.
+**Evidence:** the `full_*` drivers named below run in fixtures. The `real_os_*` drivers act on the real system of a throwaway hosted machine, and refuse to start anywhere else. [`real-os.yml`](../.github/workflows/real-os.yml) runs them on Ubuntu and macOS for this runner, and on Ubuntu for the Rust one where both can do the same thing.
 
 ## Credentials and gh
 
@@ -27,7 +27,7 @@ Requests come from `.remote-request.json`. One lock per repository is held acros
 | `push-remote` | Refuses `main` and `master`, and any remote commit the checkout lacks. Uses a lease and reads the branch back. | `remotes` |
 | `adopt-remote` | Records an existing clone without changing it. Refuses hooks, shared objects, locks, links, another origin and any setting outside a short list. | `adoption` |
 
-`local` transport reaches only bare repositories in the fixture's `remotes/` folder. `https` reaches only `github.com` and needs `git_credentials`. No test uses `https`.
+`local` transport reaches only bare repositories in the fixture's `remotes/` folder. `https` reaches only `github.com` and needs `git_credentials`. No passing test uses `https`: a first driver with `git http-backend` failed in its own setup and is not part of the suite.
 
 Merge recovery already proves a conflict is untouched before it acts, see [worktrees](worktrees.md). Whether a bot recovers without being asked is still a per-bot setting in the scheduler.
 
@@ -35,7 +35,7 @@ Merge recovery already proves a conflict is untouched before it acts, see [workt
 
 `worktree clean-disk` reads `.disk-request.json`. A `total` of zero asks `statvfs`. Cleaning starts below 35% free and gets stricter below 15%, with limits for small and large volumes. Finished task checkouts go first, through their existing proof, and only when space is low. Then temporary folders and package caches go, oldest first, until there is enough room.
 
-These always stay: listed paths, links, hidden entries, sign-ins and keys, mounts, sockets, Git checkouts, other users' files, recent files, and anything a process uses. The C side checks again at the moment of removal. The `disk` check covers these except mounts and other users' files.
+These always stay: listed paths, links, hidden entries, sign-ins and keys, mounts, sockets, Git checkouts, other users' files, recent files, and anything a process uses. The C side checks again at the moment of removal. The `disk` check covers these except mounts and other users' files. `tests/real_os_disk.py` runs the runner on small ext4 volumes that are nearly or completely full: turns, a start, cache cleaning and a worktree that does not fit.
 
 Gaps:
 
@@ -51,8 +51,8 @@ These are operations of the `isolation` command.
 | Operation | Rule | Check in `tests/full_os_isolation.py` |
 | --- | --- | --- |
 | `launch` | Starts a program with only the allowed settings, in its own session, and ends its group afterwards. | `launching` |
-| `launch` with `uid` | Root drops to the bot user for good. Any other user runs as itself and says `unprivileged`, or refuses when `strict`. | `identity`, for the fallback and refusal only |
-| `sweep_turn` | Finds what a turn left by its mark, asks it to stop, then insists. Each process is matched by number and start time. | `sweeping` |
-| `adopt` | Hands a tree to the bot user, or only sets permissions without root. Refuses hard links and never follows links. | `adopting`, without root |
+| `launch` with `uid` | Root drops to the bot user for good, with no groups or capabilities left. Any other user runs as itself and says `unprivileged`, or refuses when `strict`. | `identity` for the fallback and refusal. `for_good` and `private` in `tests/real_os_identity.py` as root |
+| `sweep_turn` | Finds what a turn left by its mark or its cgroup, asks it to stop, then insists. Each process is matched by number and start time. | `sweeping`, there and as root. `tests/real_os_turns.py` for whole turns |
+| `adopt` | Hands a tree to the bot user, or only sets permissions without root. Never follows links. A file with a second name, a special file and another volume stay as they are and are counted in `kept`. | `adopting` without root. `handover` as root, while the bot user swaps entries |
 
-Gaps: dropping to a bot user, changing owners and cgroup tracking need root and have no test. Group 0 is refused for a bot user, although the reference allows it. No access control lists are written: sharing uses the group and the setgid bit. On macOS the system hides the environment of its own programs, so a sweep leaves those running.
+Gaps: the run loop cannot start turns as a bot user. A runner that is asked to with `TICO_RUNNER_BOT_UID` refuses to take work. Group 0 is refused for a bot user, although the reference allows it. No access control lists are written: sharing uses the group and the setgid bit. On macOS the system hides the environment of its own programs, so a sweep leaves those running.

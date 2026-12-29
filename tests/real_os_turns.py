@@ -27,7 +27,10 @@ def ended_turn(suite):
         bench.start()
         assert bench.ran("leave", leave=True)["code"] == 0
         mine = [bench.pid("left-soft"), bench.pid("left-hard")]
-        eventually(lambda: not any(map(alive, mine)), 60, "the leftovers to end")
+        end = time.monotonic() + 60
+        while any(map(alive, mine)) and time.monotonic() < end:
+            time.sleep(.2)
+        suite.expect(not any(map(alive, mine)), "a finished pi turn's processes in other sessions are left running")
         assert all(map(alive, others)), "a process of another turn was stopped"
         bench.stop()
         assert all(map(alive, others)), "a process of another turn was stopped at the end"
@@ -124,7 +127,8 @@ def scopes(suite):
         main = int(call("systemctl", "--user", "show", "-p", "MainPID", "--value", name).stdout)
         rows = bench.ran("show", leave=True)["out"].splitlines()
         assert "/tico-turn-" in rows[0] and rows[0].endswith(".scope"), (rows, bench.said()[-1500:])
-        assert rows[1:3] == [str(512 << 20), "0"] and rows[3] == "150000 100000" and rows[4] == "500", rows
+        assert rows[1] == str(512 << 20) and rows[3] == "150000 100000" and rows[4] == "500", rows
+        suite.expect(rows[2] == "0", f"a turn over its memory limit may go on in swap ({rows[2]})")
 
         # This one left its parent, its session and its environment. Only the
         # cgroup still says whose it is.
@@ -133,7 +137,7 @@ def scopes(suite):
         end = time.monotonic() + 60
         while any(map(alive, pids)) and time.monotonic() < end:
             time.sleep(.2)
-        assert not alive(pids[1]), "a marked process outlived its turn"
+        suite.expect(not alive(pids[1]), "a marked process outlives its turn inside the turn's cgroup")
         suite.expect(not alive(pids[0]), "a process that cleared its environment outlives its turn inside the turn's cgroup")
         if not alive(pids[0]):
             eventually(lambda: not os.path.exists("/sys/fs/cgroup" + scope), 20, "the turn's scope to end")
@@ -170,7 +174,8 @@ def crashed_service(suite):
 LOOK = """id -u; id -g; id -G
 grep -E '^(Uid|Gid|Groups|CapInh|CapPrm|CapEff|CapAmb|NoNewPrivs)' /proc/self/status
 for path in {config} {folder} /proc/{pid}/environ /proc/{pid}/root/etc /proc/{pid}/cwd/; do
-  if head -c 1 "$path" >/dev/null 2>&1 || ls "$path" >/dev/null 2>&1; then echo "OPEN $path"; fi
+  if [ -d "$path" ]; then ls "$path" >/dev/null 2>&1 && echo "OPEN $path"
+  elif [ "$(head -c 1 "$path" 2>/dev/null | wc -c)" -gt 0 ]; then echo "OPEN $path"; fi
 done
 kill -0 {pid} 2>/dev/null && echo "OPEN signal"
 /usr/bin/python3 -c 'import os
@@ -195,7 +200,7 @@ def bot_user(suite):
             assert not bench.beats, "a refused runner still spoke to the hub"
             return
         bench.beat()
-        pid = int(call("pgrep", "-f", f"^{bench.runner} --config {bench.config}").stdout.split()[0])
+        pid = int(call("pgrep", "-o", "-f", f"^{bench.runner} --config {bench.config}").stdout.split()[0])
         bench.script("look", LOOK.format(config=bench.config, folder=bench.config.parent, pid=pid))
         rows = bench.ran("look")["out"].splitlines()
         print("      ", rows, flush=True)
