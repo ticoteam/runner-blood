@@ -22,7 +22,7 @@ import traceback
 from urllib.parse import quote
 
 sys.dont_write_bytecode = True
-from real_hub_server import Hub, eventually  # noqa: E402
+from real_hub_server import Hub, Refused, eventually  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 SOURCE = Path(os.environ["TICO_SOURCE"]).resolve()
@@ -166,12 +166,14 @@ def in_order(hub, attempt):
     return found
 
 
-def answered(hub, message, seconds=60):
-    """Wait until the message's job is over, and return its runs."""
+def answered(hub, message, seconds=60, cut_off=False):
+    """Wait until the message's job is over, and return its runs. A run that was cut off leaves its job uncertain
+    until the hub's next sweep gives it out again, so with `cut_off` that is not over either."""
+    still = (*OPEN, "uncertain") if cut_off else OPEN
     def over():
         jobs = hub.rows("SELECT * FROM jobs WHERE message_id=?", message["id"])
         runs = attempts(hub, message)
-        done = jobs and jobs[0]["state"] not in OPEN and runs and all(run["state"] not in OPEN for run in runs)
+        done = jobs and jobs[0]["state"] not in still and runs and all(run["state"] not in OPEN for run in runs)
         return runs if done else None
     return eventually(over, seconds, lambda: "not answered: " + json.dumps(dict(
         jobs=hub.rows("SELECT * FROM jobs WHERE message_id=?", message["id"]), runs=attempts(hub, message)), default=str))
@@ -334,7 +336,8 @@ def task_turn_with_a_worktree(company):
     assert links == [dict(id=answer["link_id"], state="present", branch=answer["branch"], path=answer["path"],
                           computer_id=computer.id)], links
     assert run["state"] in GOOD, run
-    kept = [path for path in computer.root.rglob("README.md") if path.parent != origin and (path.parent / ".git").exists()]
+    # The computer also keeps one checkout of its own under repos, which every task's worktree comes from.
+    kept = [path for path in (computer.projects / "tasks").rglob("README.md") if (path.parent / ".git").exists()]
     assert len(kept) == 1, kept
     branch = subprocess.run(["git", "branch", "--show-current"], cwd=kept[0].parent, capture_output=True, text=True).stdout.strip()
     assert branch == answer["branch"] and branch != "main", branch
@@ -404,15 +407,15 @@ def runner_killed_mid_turn(company):
     began = time.monotonic()
     computer.start()
     computer.release("crash")
-    # A lease is 90 seconds. A run that was cut off is over when that ends at the latest, and the person has an answer.
-    runs = answered(hub, message, 300)
+    # A lease is 90 seconds. The hub then gives the message out again, and the person gets one answer.
+    runs = answered(hub, message, 300, cut_off=True)
     print("  settled after %.1f s" % (time.monotonic() - began), [(run["state"], run["outcome"], run["result"]) for run in runs],
           "turns", len(computer.journal("start", "crash")))
     for run in runs:
         in_order(hub, run)
     good = [run for run in runs if run["state"] in GOOD]
     said = replies(hub, message, "crash")
-    assert len(good) <= 1 and len(said) == len(good), (runs, said)
+    assert len(good) == 1 and len(said) == 1, (runs, said)
     assert not hub.rows("SELECT id FROM attempts WHERE bot_id=? AND state IN ('leased','running')", runs[0]["bot_id"])
     after = one_answer(hub, bot.do("after"), "after", seconds=120)
     print("  thread kept", after["thread_id"] == before["thread_id"])
@@ -454,18 +457,33 @@ def two_runners_for_one_bot(company):
     shutil.copytree(left.projects / "bot-moves", right.projects / "bot-moves")
     right.start()
     known = one_answer(hub, bot.do("first"), "first")["bot_id"]
+    def move(target):
+        generation = hub.rows("SELECT generation FROM assignments WHERE bot=?", known)[0]["generation"]
+        hub.call("POST", "bots/moves/assignment", dict(runner_id=target.id, expected_generation=generation))
+
     for number in range(4):
         name = f"move{number}"
         message = bot.do(name, stream=5)
         target = right if number % 2 == 0 else left
-        generation = hub.rows("SELECT generation FROM assignments WHERE bot=?", known)[0]["generation"]
-        hub.call("POST", "bots/moves/assignment", dict(runner_id=target.id, expected_generation=generation))
+        busy = False
+        try:
+            move(target)
+        except Refused as error:
+            # The computer that the bot is on was quicker. The hub never moves a bot away from its running turn.
+            assert error.status == 409 and '"busy"' in str(error), error
+            busy = True
         runs = answered(hub, message, 200)
         good = [run for run in runs if run["state"] in GOOD]
         for run in runs:
             in_order(hub, run)
         print("  ", name, [(run["state"], run["outcome"], "left" if run["runner_id"] == left.id else "right") for run in runs])
         assert len(good) == 1 and len(replies(hub, message, name)) == 1, runs
+        if busy:
+            assert good[0]["runner_id"] != target.id, runs
+            move(target)
+    # The bot is on the left now. Moved while nothing runs, its next turn is on the right and nowhere else.
+    move(right)
+    assert one_answer(hub, bot.do("settled"), "settled")["runner_id"] == right.id
     assert {run["runner_id"] for run in hub.rows("SELECT runner_id FROM attempts WHERE bot_id=?", known)} == {
         left.id, right.id}
 
@@ -515,12 +533,12 @@ def handed_over_after_a_kill(company):
     computer.use(company.other)
     computer.start()
     computer.release("cut")
-    runs = answered(hub, message, 300)
+    runs = answered(hub, message, 300, cut_off=True)
     for run in runs:
         in_order(hub, run)
     good = [run for run in runs if run["state"] in GOOD]
     print("  runs", [(run["state"], run["outcome"], run["result"]) for run in runs])
-    assert len(good) <= 1 and len(replies(hub, message, "cut")) == len(good), runs
+    assert len(good) == 1 and len(replies(hub, message, "cut")) == 1, runs
     one_answer(hub, bot.do("after"), "after", seconds=120)
 
 
