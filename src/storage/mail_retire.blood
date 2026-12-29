@@ -14,7 +14,10 @@ priv fn operator_files() -> Vec<str> needs { Local } {
     for name in ["GOOGLE_SA_KEY", "GOOGLE_OAUTH_GRANTS"] {
         let path = host_env(name)
         if path.is_empty() { continue }
-        if path.starts_with("~/") { path = std.path.join(host_env("HOME"), path[2..path.len()]) }
+        if path.starts_with("~/") {
+            let rest = path[2..path.len()].to_owned()
+            path = std.path.join(host_env("HOME"), rest)
+        }
         kept.push(absolute(path))
     }
     kept
@@ -106,7 +109,7 @@ test "retired mail leaves once while linked targets and operator files stay" {
         let old = std.path.join(root, "state-old")
         let mail = std.path.join(root, "projects/runtime/mail")
         let secrets = std.path.join(root, "projects/secrets")
-        for path in [state, old, "$mail/venv/bin", secrets] { std.sys.Fs.make_dir_all(path)? }
+        for path in [state.clone(), old.clone(), "$mail/venv/bin", secrets.clone()] { std.sys.Fs.make_dir_all(path)? }
         for path in ["$state/google-sa.json", "$old/.mail-key-carried", "$old/runner.sqlite", "$mail/mail.db",
                      "$mail/venv/bin/tool", "$secrets/google-oauth.json", "$secrets/google-sa.json", "$secrets/other.json"] {
             std.sys.Fs.write_durable(path, "x", .Stable)?

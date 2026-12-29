@@ -68,6 +68,7 @@ test "an older database keeps its rows and gains the later columns" {
         ] { let _ = run(old, statement, [])? }
         SQLite.disconnect(old)
         let db = open(path)?
+        defer Db.close(move db)
         assert db.unfinished()?.len() == 1
         assert db.pending_stderr(.Some("a"))?[0].text == "last words"
         assert db.pending_failed_tools(.Some("a"))?.len() == 1
@@ -75,9 +76,8 @@ test "an older database keeps its rows and gains the later columns" {
         db.ack("a", 0)?
         assert scalar(db, "SELECT body FROM operator_notes", [])? == .Some("mine")
         assert scalar(db, "SELECT count(*) FROM pragma_table_info('imports') WHERE name='meeting_id'", [])? == .Some("1")
-        Db.close(move db)
         let again = open(path)?
+        defer Db.close(move again)
         assert again.pending_stderr(.Some("a"))?[0].text == "later words"
-        Db.close(move again)
     }
 }

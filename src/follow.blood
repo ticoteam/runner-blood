@@ -68,7 +68,8 @@ priv fn unpack(archive: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     unzip.args = ["-d", "-f", archive.clone()]
     unzip.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
     unzip.timeout_ns = 60000000000
-    (try std.sys.Process.run(unzip)) is .Ok(_)
+    let _ = std.sys.Process.run(unzip) catch { _ => return false }
+    true
 }
 
 // The new binary has to start here and call itself the requested version.
