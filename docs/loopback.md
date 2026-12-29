@@ -46,8 +46,8 @@ The receiver records arrival after decoding the request and before taking the
 shared lock. Python uses HTTP/1.0 by default and a thread per connection.
 Timing and HTTP overheads differ from the upstream runtime.
 
-The runner keeps up to 16 idle libcurl handle pairs, each with at most one
-open connection. An HTTP/1.0 hub closes after every reply, so the default study
+The runner keeps up to 40 idle libcurl handle pairs, each with at most one
+open connection, and drops those that no request used for a minute. An HTTP/1.0 hub closes after every reply, so the default study
 shows handle reuse only. Add `--keep-alive` to serve HTTP/1.1. Each row then
 reports `connections` beside `uploads` and `polls`. No keep-alive run has been
 recorded yet. If a hub closes an idle connection just as a request leaves,

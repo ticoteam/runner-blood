@@ -191,9 +191,13 @@ static void timer_cancel(struct transfer *);
  * so the pair travels together and the next request can skip the TCP and TLS
  * handshakes. The timer thread also prepares transfers, hence the lock. Take
  * it after timer_lock, never before. */
-enum { IDLE_LANES = 16 };
+/* Thirty turns can all have a first text at once, and a new connection costs
+ * each of them a round trip or more. A lane unused for longer than libcurl
+ * would reuse its connection is closed, so a burst does not hold them on. */
+enum { IDLE_LANES = 40 };
+static const uint64_t LANE_REST_US = 60000000;
 static pthread_mutex_t lane_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct { CURL *easy; CURLM *multi; } idle[IDLE_LANES];
+static struct lane { CURL *easy; CURLM *multi; uint64_t since; } idle[IDLE_LANES];
 static size_t idle_count;
 static uint64_t lane_reuse;
 
@@ -226,13 +230,23 @@ static void return_lane(struct transfer *t) {
     if (t->multi) curl_multi_remove_handle(t->multi, t->easy);
     if (t->easy && t->lane && !t->exclusive && (!t->multi || t->finished)) {
         curl_easy_reset(t->easy);
+        struct lane rested[IDLE_LANES];
+        size_t gone = 0;
+        uint64_t at = dev_elapsed_us();
         pthread_mutex_lock(&lane_lock);
-        int kept = idle_count < IDLE_LANES;
-        if (kept) {
-            idle[idle_count].easy = t->easy;
-            idle[idle_count++].multi = t->lane;
+        /* The least recently used lanes are the first ones. */
+        while (gone < idle_count && at > idle[gone].since && at - idle[gone].since > LANE_REST_US) {
+            rested[gone] = idle[gone];
+            ++gone;
         }
+        if (gone) memmove(idle, idle + gone, (idle_count -= gone) * sizeof *idle);
+        int kept = idle_count < IDLE_LANES;
+        if (kept) idle[idle_count++] = (struct lane){t->easy, t->lane, at};
         pthread_mutex_unlock(&lane_lock);
+        for (size_t i = 0; i < gone; ++i) {
+            curl_easy_cleanup(rested[i].easy);
+            curl_multi_cleanup(rested[i].multi);
+        }
         if (kept) return;
     }
     if (t->easy) curl_easy_cleanup(t->easy);
