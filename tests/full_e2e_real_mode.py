@@ -171,7 +171,7 @@ SITES = ["example.test"]
 OFFERED = """task_lanes_v2 session_roots_v1 task_goals_v1 capacity_continue_v1 source_continue_v1
     model_sign_out_v1 model_connect_v1 claude_login_v1 turns_at_once_v1 private_lanes_v1 model_subscriptions_v1
     attempt_credentials_v1 model_subscription_activation_v1 threads_v1 harness_allocation_v1 make_page
-    fork_session_v1 fresh_session_v1 plan_switch_resume_v1 browser_v1 plan_usage_v1""".split()
+    fork_session_v1 fresh_session_v1 plan_switch_resume_v1 push_hints_v1 browser_v1 plan_usage_v1""".split()
 # An older hub answers these with 404. Without push the runner asks on a timer,
 # and without the wanted release it leaves out a result's optional fields. Other
 # drivers serve them. Any other route this hub does not know is a fault.

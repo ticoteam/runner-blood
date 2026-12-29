@@ -136,8 +136,8 @@ priv fn folder_made(ask: std.json.Value) -> std.json.Value
 // it. True while its refreshed files are only here. A task's worktree starts
 // from the remote, so for a task they are pushed at once. Any other turn
 // pushes them with its own work.
-priv fn template_refreshed(ask: std.json.Value, main: str, access: FolderAccess, mut notes: Vec<str>) -> bool
-    needs { Local, std.sys.Fs, std.sys.Process } {
+priv fn template_refreshed(ask: std.json.Value, main: str, mut access: FolderAccess, mut notes: Vec<str>) -> bool
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Process, runner.isolation.Probe } {
     let catalog = field(ask, "catalog")
     let waiting = flag(ask, "unpushed")
     if catalog.is_object() {
@@ -145,6 +145,9 @@ priv fn template_refreshed(ask: std.json.Value, main: str, access: FolderAccess,
         if field(done, "changed").len() > 0 { waiting = true }
     }
     if !waiting { return false }
-    if !string(ask, "task").is_empty() && flag(ask, "refresh") { return !folder_push(main, access).error.is_empty() }
+    if !string(ask, "task").is_empty() && flag(ask, "refresh") {
+        folder_reach(mut access, ask)
+        return !folder_push(main, access).error.is_empty()
+    }
     folder_count(main, access.env, ["@{u}..HEAD"]) != .Some(0)
 }

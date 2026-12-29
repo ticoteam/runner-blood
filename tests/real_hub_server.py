@@ -4,14 +4,17 @@ The hub's own `docker/entrypoint.sh prepare` makes the data folder, so a schema 
 start-up change in Tico reaches this suite unchanged. The hub listens on loopback,
 keeps everything under the folder it is given, and has every outgoing service off.
 Killing it is a real SIGKILL of the whole process group, on a real database file."""
+import http.client
 import json
 import os
 from pathlib import Path
+import queue
 import secrets
 import signal
 import socket
 import sqlite3
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -148,3 +151,91 @@ class Hub:
                 store.execute(sql, values)
         finally:
             store.close()
+
+
+class Line:
+    """A way to the hub that carries everything `delay` seconds later, in both directions."""
+
+    def __init__(self, port, delay):
+        self.port, self.delay = port, delay
+        self.door = socket.create_server(("127.0.0.1", 0))
+        self.url = f"http://127.0.0.1:{self.door.getsockname()[1]}"
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                near, _ = self.door.accept()
+            except OSError:
+                return  # closed below
+            try:
+                far = socket.create_connection(("127.0.0.1", self.port))
+            except OSError:
+                near.close()
+                continue
+            for source, target in ((near, far), (far, near)):
+                target.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sent = queue.Queue()
+                threading.Thread(target=self.take, args=(source, sent), daemon=True).start()
+                threading.Thread(target=self.give, args=(target, sent), daemon=True).start()
+
+    def take(self, source, sent):
+        data = b"."
+        while data:
+            try:
+                data = source.recv(1 << 16)
+            except OSError:
+                data = b""
+            sent.put((time.monotonic() + self.delay, data))
+
+    def give(self, target, sent):
+        while True:
+            due, data = sent.get()
+            time.sleep(max(0, due - time.monotonic()))
+            try:
+                if not data:
+                    target.shutdown(socket.SHUT_WR)
+                    return
+                target.sendall(data)
+            except OSError:
+                return
+
+    def close(self):
+        self.door.close()
+
+
+class Viewer:
+    """A person with a conversation open: what the hub's live stream shows, and when."""
+
+    def __init__(self, hub, conversation):
+        self.seen = []
+        self.line = http.client.HTTPConnection("127.0.0.1", hub.port, timeout=120)
+        self.line.request("GET", "/api/v2/events?topics=bots,needs,threads,calendar,setup,screen,messages,runs&needs=changes"
+                          f"&output=compact&client=acme&conversation={conversation}",
+                          headers={"Authorization": "Bearer " + hub.owner, "Accept": "text/event-stream"})
+        self.answer = self.line.getresponse()
+        assert self.answer.status == 200, self.answer.read(500)
+        threading.Thread(target=self.read, daemon=True).start()
+        eventually(lambda: any(topic == "ready" for _, topic, _ in self.seen), 30, "the live stream never began")
+
+    def read(self):
+        rest = b""
+        try:
+            while data := self.answer.read1(1 << 18):
+                at = time.time()
+                *frames, rest = (rest + data).split(b"\n\n")
+                for frame in frames:
+                    fields = dict(line.split(b": ", 1) for line in frame.split(b"\n") if b": " in line and line[:1] != b":")
+                    if b"event" in fields:
+                        self.seen.append((at, fields[b"event"].decode(), json.loads(fields[b"data"])))
+        except (OSError, ValueError, AttributeError, http.client.HTTPException):
+            pass  # closed below
+
+    def ended(self, run, still):
+        """When this run was first shown in a state that is not one of `still`."""
+        return next((at for at, topic, data in list(self.seen) if topic == "runs" and data.get("run_id") == run["id"]
+                     and data.get("state", still[0]) not in still), None)
+
+    def close(self):
+        if self.line.sock:
+            self.line.sock.shutdown(socket.SHUT_RDWR)

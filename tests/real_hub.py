@@ -26,7 +26,7 @@ import traceback
 from urllib.parse import quote
 
 sys.dont_write_bytecode = True
-from real_hub_server import Hub, Refused, eventually  # noqa: E402
+from real_hub_server import Hub, Line, Refused, Viewer, eventually  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 SOURCE = Path(os.environ["TICO_SOURCE"]).resolve()
@@ -62,7 +62,7 @@ class Computer:
             folder.mkdir(parents=True)
         shutil.copy(HERE / "fake-codex-hub", self.bin / "codex")
         (self.bin / "tico-runner").symlink_to(self.runner)
-        self.config = self.home / ".config/tico/runner.json"
+        self.config, self.url = self.home / ".config/tico/runner.json", hub.url
         self.log, self.process, self.id = self.root / "runner.log", None, ""
         self.env = {
             "HOME": str(self.home), "PATH": f"{self.bin}:{PYTHON.parent}:/usr/bin:/bin", "USER": "acme", "LOGNAME": "acme",
@@ -84,7 +84,7 @@ class Computer:
     def enrol_with(self, code, label=None, config=None):
         path = self.root / "code.json"
         path.write_text(json.dumps(dict(code=code)))
-        return self.command("enroll", "--url", self.hub.url, "--code-file", str(path), "--label", label or self.label,
+        return self.command("enroll", "--url", self.url, "--code-file", str(path), "--label", label or self.label,
                             "--projects", str(self.projects), config=config)
 
     def enrol(self):
@@ -712,6 +712,43 @@ def cancel_mid_turn(company):
 
 
 @case
+def a_stop_shows_at_once(company):
+    """The runner is 40 ms there and back from the hub. A stopped turn is over for the person who watches it as soon as its
+    command is: the hub gathers what follows a first change for a quarter of a second, so the result must be the first."""
+    hub, computer = company.hub, company.computer("prompt")
+    line = Line(hub.port, .02)
+    computer.url = line.url
+    computer.enrol().start()
+    bot = computer.bot("prompt")
+    first = bot.do("prompt")
+    one_answer(hub, first, "prompt")
+    viewer, waits = Viewer(hub, first["conversation_id"]), dict(stopped=[], finished=[])
+    try:
+        for number in range(5):
+            for how in waits:
+                name = f"{how}{number}"
+                message = bot.do(name, stream=3, command=name)
+                eventually(lambda: computer.journal("hold", name), 60, "the command never began")
+                run = attempts(hub, message)[0]
+                time.sleep(1)
+                if how == "stopped":
+                    hub.call("POST", "bots/prompt/stop", dict(run_id=run["id"]))
+                else:
+                    computer.release(name)
+                shown = eventually(lambda: viewer.ended(run, OPEN), 60, f"{name} was never shown as over")
+                over = computer.journal("stopped" if how == "stopped" else "done", name)[0]["at"]
+                waits[how].append(round((shown - over) * 1000))
+                [run] = answered(hub, message)
+                in_order(hub, run)
+                assert (run["state"] in GOOD) == (how == "finished"), run
+    finally:
+        viewer.close()
+        line.close()
+        print("  ms from the model's end until the person sees the turn as over:", waits)
+    assert sorted(waits["stopped"])[2] < 200, waits
+
+
+@case
 def hub_killed_mid_turn(company):
     hub, computer = company.hub, company.computer("outage").enrol().start()
     bot = computer.bot("outage")
@@ -1045,6 +1082,43 @@ def built_in_bot_from_its_template(company):
     made = tip(folder)
     one_answer(hub, bot.do("third"), "third")
     assert tip(folder) == made, git_log(folder)
+
+
+@case
+def a_turn_with_a_slow_remote(company):
+    """How soon a turn begins when every fetch takes 300 ms longer: printed for both runners, from the hub's claim to
+    the provider's start. What another computer pushed is there for the second turn after it at the latest."""
+    hub, computer = company.hub, company.computer("slow").enrol()
+    remotes = github(computer)
+    (remotes / "acme").mkdir()
+    remote, elsewhere = published(remotes, "slow")
+    folder = computer.projects / "bot-slow"
+    git("clone", "-q", str(remote), str(folder), cwd=remotes)
+    git("remote", "set-url", "origin", "https://github.com/acme/bot-slow.git", cwd=folder)
+    pack, fetches = remotes / "slow-upload-pack", remotes / "fetches"
+    pack.write_text(f"#!/bin/sh\necho >> '{fetches}'\nsleep 0.3\nexec git-upload-pack \"$@\"\n")
+    pack.chmod(0o755)
+    git("config", "remote.origin.uploadpack", str(pack), cwd=folder)
+    computer.start()
+    hub.call("POST", "bots", dict(slug="slow", display_name="Slow", status="active", harness="codex",
+                                  runner_id=computer.id, repo="acme/bot-slow"))
+    bot, waits = Bot(hub, "slow", computer), []
+    for number in range(8):
+        if number == 2:
+            # The runner has committed and pushed Tico's section of AGENTS.md by now.
+            git("pull", "-q", "origin", "main", cwd=elsewhere)
+            push(elsewhere, "knowledge/new.md", "forty two\n")
+        said = time.time()
+        run = one_answer(hub, bot.do(f"slow{number}", sh="cat knowledge/new.md || true"), f"slow{number}",
+                         f"done slow{number} sh=0", seconds=120)
+        began = computer.journal("start", f"slow{number}")[0]["at"]
+        waits.append((round(began - datetime.fromisoformat(run["created_at"]).timestamp(), 3), round(began - said, 3)))
+        time.sleep(3)
+    print("  seconds to the provider's start, from the claim and from the message:", waits)
+    claim, message = (sorted(column[1:])[len(column) // 2 - 1] for column in zip(*waits))
+    print(f"  median after the first {claim:.3f} from the claim and {message:.3f} from the message, "
+          f"fetches {len(fetches.read_text().splitlines())}")
+    assert "forty two" in computer.journal("sh", "slow3")[0]["out"]
 
 
 @case
