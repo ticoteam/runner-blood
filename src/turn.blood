@@ -19,6 +19,10 @@ priv struct Turn {
     reporting: Reporting = Reporting {}
     claimed_wall: f64 = 0.0
     start_body: str = ""
+    // The provider thread the hub knows this turn by.
+    told_thread: str = ""
+    // The one its provider confirmed.
+    own_thread: str = ""
     session_unsaved: bool = false
     continuation_lost: bool = false
     refused_thread: str = ""
@@ -200,6 +204,7 @@ priv fn store_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: u
             let thread = empty_or(t.provider.session_id, t.provider.thread_id)
             if !t.lease.lost && !ephemeral(t.attempt) && !thread.is_empty() && !t.conversation.is_empty() {
                 stage_session(db, mut t, thread)?
+                t.own_thread = thread.clone()
             }
             continue
         }
@@ -443,6 +448,18 @@ priv fn bind_lane(db: runner.storage.Db, mut t: Turn, config: std.json.Value)
     if t.outcome.is_empty() { let _ = bind_acp(db, mut t)? }
 }
 
+// Codex names its own session after the start. The hub keeps the name as the
+// bot's session, and another computer would otherwise be asked to continue one
+// that never existed. A lost note costs little: the next start names it too.
+priv fn tell_thread(mut t: Turn) needs { Local } {
+    if t.own_thread.is_empty() || t.own_thread == t.told_thread { return }
+    if !t.real.active || !t.admitted || t.told_thread.is_empty() { return }
+    // A fallback's session is not the bot's own.
+    if !t.tried.is_empty() || !field(t.attempt, "source_continuation").is_null() { return }
+    t.told_thread = t.own_thread.clone()
+    tell(t.port, "attempts/${t.id}/thread", "{\"thread_id\":${std.json.encode(t.own_thread)}}", "thread:${t.id}")
+}
+
 // Allocate a process independently from sending the first provider frame.
 // A retry of the start acknowledgement must retain the same allocation.
 priv fn launch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, stamp: u64)
@@ -559,6 +576,7 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     if !t.uncertain_start {
         let sample = snapshot(t.reporting)
         t.start_body = "{\"thread_id\":${std.json.encode(thread)}$allocation$sample}"
+        t.told_thread = thread.clone()
     }
     let .Some(started) = ask(port, "attempts/$id/started", t.start_body, key) else {
         // Until the hub answers, this may already be a start.

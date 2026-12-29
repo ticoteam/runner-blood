@@ -192,6 +192,8 @@ def codex():
         text = f"before {SECRET} after" if case == "split" else "hello from codex"
         if case == "renew":
             text = codex_renews()
+        if case == "slow":
+            time.sleep(1)
         for piece in ["before ", *PIECES, " after"] if case == "split" else []:
             send(method="item/agentMessage/delta", params=dict(ids, itemId="answer", delta=piece))
             time.sleep(.12)
@@ -286,6 +288,7 @@ class Hub(base.Hub):
         self.captures = {}
         self.settled = defaultdict(list)   # when each completion arrived
         self.started, self.refused = [], []
+        self.threads = defaultdict(list)   # the provider threads the hub was told, in order
         self.unready = set()               # attempts whose credentials cannot be read yet
         self.models = []                   # who each call to the model gateway said it was
         self.tokens = {}                   # the newer sign-ins for a turn that holds a revision
@@ -313,6 +316,10 @@ class Hub(base.Hub):
                 return 200, {}
             elif action == "started":
                 self.started.append(name)
+                self.threads[name].append(body["thread_id"])
+            elif action == "thread":
+                self.threads[name].append(body["thread_id"])
+                return 200, {}
             elif action == "start-place":
                 return 200, dict(reserved=True)
             elif action == "complete":
@@ -668,6 +675,14 @@ def killed_turns():
         assert len(said(hub, "prompt")) == 2, "a provider was started a second time for a killed turn"
 
 
+def named_thread():
+    """The hub learns the session a provider really has, once, and is told nothing it knows already."""
+    with fixture() as hub:
+        hub.turns = [attempt(hub, "codex", "codex", "slow", dict(model="gpt-test")), attempt(hub, "pi", "pi", "hello")]
+        base.runs(hub, lambda: len(hub.completions) == 2, 60)
+        assert hub.threads["codex"][1:] == ["th-real"] and len(hub.threads["pi"]) == 1, hub.threads
+
+
 def line_break():
     """An argument no command can be given ends its own turn, not the runner with every other turn."""
     with fixture() as hub:
@@ -682,7 +697,7 @@ def line_break():
 CASES = dict(pieces=pieces, silence=silence, long_answer=long_answer, long_line=long_line, run_limit=run_limit,
              handed_back=handed_back, container_stop=container_stop, claude_login=claude_login,
              stopping_renewal=stopping_renewal, relay_restart=relay_restart, killed_switch=killed_switch,
-             killed_turns=killed_turns, line_break=line_break)
+             killed_turns=killed_turns, named_thread=named_thread, line_break=line_break)
 
 if __name__ == "__main__":
     failed = []
