@@ -10,13 +10,13 @@ priv fn turn_record(slot: TurnHome) -> str {
 
 priv fn turn_binding(slot: TurnHome) -> str needs { std.sys.Fs } {
     if slot.written == 0 || home_revision(slot) != slot.written { return "" }
-    let file = std.sys.Fs.lstat("${slot.path}/revision.json") catch { _ => return "" }
+    let file = std.sys.Fs.lstat("${slot.path}/revision.json") catch { std.sys.IoError { .. } => return "" }
     if file.kind != .File || file.nlink != 1 || (file.mode & 63u16) != 0 { return "" }
     digest_bytes("${slot.path}:${slot.owner}:${file.dev}:${file.inode}:${slot.written}")
 }
 
 priv fn turn_record_read(path: str) -> str needs { std.sys.Fs } {
-    let stat = std.sys.Fs.lstat(path) catch { _ => return "" }
+    let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return "" }
     if stat.kind != .File || stat.len != 64 || stat.nlink != 1 || (stat.mode & 63u16) != 0 { return "" }
     std.sys.Fs.read_text(path) ?? ""
 }
@@ -26,7 +26,7 @@ priv fn record_turn_home(slot: TurnHome) -> bool needs { std.sys.Fs } {
     if (try std.sys.Fs.lstat(path)) is .Ok(_) { return false }
     let binding = turn_binding(slot)
     if binding.is_empty() { return false }
-    std.sys.Fs.write_durable(path, binding, .Stable) catch { _ => return false }
+    std.sys.Fs.write_durable(path, binding, .Stable) catch { std.sys.IoError { .. } => return false }
     turn_record_read(path) == binding
 }
 
@@ -35,7 +35,7 @@ priv fn record_turn_home(slot: TurnHome) -> bool needs { std.sys.Fs } {
 priv fn recover_turn_homes() needs { std.sys.Fs } {
     let root = "subscription-fixture"
     if home_owner(root).is_empty() { return }
-    let entries = std.sys.Fs.list(root) catch { _ => return }
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return }
     for entry in entries {
         if entry.kind != .Dir || (!entry.name.starts_with("turn-") && !entry.name.starts_with("shell-")) { continue }
         let path = "$root/${entry.name}"
@@ -46,7 +46,7 @@ priv fn recover_turn_homes() needs { std.sys.Fs } {
         if record.is_empty() { continue }
         slot.written = home_revision(slot)
         if turn_binding(slot) != record { continue }
-        let files = std.sys.Fs.list(path) catch { _ => continue }
+        let files = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => continue }
         if files.len() != 1 || files[0].name != "revision.json" { continue }
         if turn_binding(slot) == record { retire_home(slot) }
     }

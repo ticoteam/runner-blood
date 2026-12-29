@@ -1,0 +1,191 @@
+// Contract adapted from Tico runner-rs/src/login.rs at c4cf6bd113.
+namespace runner
+
+// A Google sign-in counts only once Antigravity can start a session on it.
+// A sign-out is a request too. Both are one short talk with a private
+// `agy acp`, and neither sends a prompt.
+priv struct AgyTalk {
+    run: RealRun = RealRun {}
+    seen: u64 = 0
+    pending: u64 = 0
+    leaving: bool = false
+    folder: str = ""
+    // What it answered to the last request, kept only to choose a sentence.
+    refusal: str = ""
+    offered: bool = true
+}
+
+priv fn agy_names(mut vars: Map<str, str>, home: str) {
+    let _ = vars.remove("BROWSER")
+    vars.insert("GEMINI_HOME", home.clone())
+    vars.insert("PYTHONUNBUFFERED", "1")
+}
+
+priv fn agy_talk_open(mut talk: AgyTalk, program: str, home: str, settings: Map<str, str>, until: u64) -> bool needs { Local } {
+    let vars = settings_copy(settings)
+    agy_names(mut vars, home)
+    let args: Vec<str> = ["acp", "--gemini-dir", home.clone(), "--app-data-dir", "antigravity-cli"]
+    let folder = talk.folder.clone()
+    if !real_run_begin(mut talk.run, program, args, folder, vars, until) { return false }
+    talk.pending = 1
+    let hello = r#"{"protocolVersion":1,"clientInfo":{"name":"tico","title":"Tico","version":"0.5.4"},"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false}}"#
+    agy_talk_send(talk, talk_line(1, "initialize", hello))
+}
+
+priv fn agy_talk_send(talk: AgyTalk, frame: str) -> bool needs { Local } {
+    let .Some(c) = talk.run.child else { return false }
+    Local.frame(c, frame) >= 0
+}
+
+// The next request after one good answer. Empty when nothing follows. The
+// refusal says why when the answer was not good enough.
+priv fn agy_talk_next(mut talk: AgyTalk, result: std.json.Value) -> str {
+    let step = talk.pending
+    talk.pending += 1
+    if step == 1 && talk.leaving {
+        let logout = field(field(field(result, "agentCapabilities"), "auth"), "logout")
+        if logout.is_null() || logout is .Bool(false) {
+            talk.offered = false
+            talk.refusal = "no logout"
+            return ""
+        }
+        return talk_line(2, "logout", "{}")
+    }
+    if step == 1 { return talk_line(2, "authenticate", r#"{"methodId":"oauth-personal"}"#) }
+    if step == 2 && !talk.leaving {
+        let folder = std.json.encode(talk.folder)
+        return talk_line(3, "session/new", "{\"cwd\":$folder,\"mcpServers\":[]}")
+    }
+    if step == 3 && !connect_models(result) { talk.refusal = "no models" }
+    ""
+}
+
+// waiting, done, timeout or failed.
+priv fn agy_talk_step(mut talk: AgyTalk, now: u64) -> str needs { Local } {
+    let state = real_run_step(mut talk.run, now)
+    let text = real_run_text(talk.run)
+    while talk.seen < text.len() {
+        let end = text.find_from("\n", talk.seen) ?? text.len()
+        if end == text.len() { break }
+        let reply = json(text[talk.seen..end])
+        talk.seen = end + 1
+        if number(reply, "id", 0) != talk.pending || !string(reply, "method").is_empty() { continue }
+        let error = field(reply, "error")
+        let frame = ""
+        if error.is_null() { frame = agy_talk_next(mut talk, field(reply, "result")) } else { talk.refusal = error.encode() }
+        if !frame.is_empty() && agy_talk_send(talk, frame) { continue }
+        if !frame.is_empty() { talk.refusal = "stopped" }
+        real_run_stop(mut talk.run)
+        return if talk.refusal.is_empty() { "done" } else { "failed" }
+    }
+    if state == "waiting" { return "waiting" }
+    real_run_stop(mut talk.run)
+    if state == "timeout" { "timeout" } else { "failed" }
+}
+
+// The stored sign-in, as the file the command itself reads. Newer versions
+// name the file in use with an empty file beside it.
+priv fn agy_saved(home: str) -> str needs { std.sys.Fs } {
+    let old = "$home/antigravity-cli/antigravity-oauth-token"
+    let unified = (try std.sys.Fs.lstat("$old-unified-session")) is .Ok(_)
+    let first = if unified { "$old-unified" } else { old.clone() }
+    let value = std.sys.Fs.read_text(first) ?? ""
+    if value.trim().is_empty() && !unified { value = std.sys.Fs.read_text("$old-unified") ?? "" }
+    if value.len() <= 65536 && json(value).is_object() { value } else { "" }
+}
+
+// True when the computer's own Google sign-in is in files. Then its commands
+// must be told to look there and not in the system's keychain.
+priv fn agy_files(home: str) -> bool needs { std.sys.Fs } {
+    let base = "$home/antigravity-cli/antigravity-oauth-token"
+    (try std.sys.Fs.lstat(base)) is .Ok(_) || (try std.sys.Fs.lstat("$base-unified")) is .Ok(_)
+}
+
+priv fn agy_old_command(text: str) -> bool {
+    let said = std.text.ascii_lower_str(text)
+    said.contains("unknown command \"login\"") || said.contains("unexpected argument \"login\"") ||
+        said.contains("unknown flag: --no-browser") || said.contains("unknown flag: -no-browser") ||
+        said.contains("flag provided but not defined: -no-browser") || said.contains("flag provided but not defined: --no-browser")
+}
+
+// Nobody can answer this question from the hub, so waiting for it is useless.
+priv fn agy_wants_plan(text: str) -> bool {
+    let said = std.text.ascii_lower_str(text)
+    said.contains("billing plan selection is required") || said.contains("select a plan:") ||
+        said.contains("select a plan for") || said.contains("enter plan number")
+}
+
+priv fn agy_plan_words(connect: bool) -> str {
+    if connect { return "This Google account has multiple Antigravity billing plans and needs a default plan chosen before connecting." }
+    "Antigravity needs a billing plan chosen for this account. Run `agy login` in a terminal to choose one, then try again."
+}
+
+// A fixed sentence for each reason. `checked` is what the session check found
+// and `code` how the command ended. Its own words stay on this computer.
+priv fn agy_failure_words(text: str, checked: str, code: i64, connect: bool) -> str {
+    let said = std.text.ascii_lower_str("$checked $text")
+    if said.contains("subscription_required") { return "Google requires an eligible Antigravity subscription for this account." }
+    if said.contains("unified google session is active") {
+        if connect { return "Antigravity sign-in on this computer hit an existing unified Google session. Update the runner or try another computer." }
+        return "Antigravity is signed in with a unified Google session. Run `agy login` in a terminal to sign in again."
+    }
+    if agy_wants_plan(said) { return agy_plan_words(connect) }
+    if said.contains("onboarding failed") || said.contains("ineligible") { return "This Google account is not eligible for Antigravity." }
+    for word in ["no such host", "dial tcp", "connection refused", "i/o timeout", "network is unreachable",
+                 "temporary failure in name resolution", "tls: "] {
+        if said.contains(word) { return "Antigravity could not reach Google. Check this machine's network connection, then start sign-in again." }
+    }
+    let unusable = "Antigravity authenticated, but could not initialize a session or load models."
+    if !checked.is_empty() { return unusable }
+    if said.contains("invalid_grant") { return "Google didn't accept that code. Start sign-in again to get a new one." }
+    if said.contains("access_denied") || said.contains("denied access") || said.contains("cancelled") {
+        return "Google sign-in was not approved. Start sign-in again."
+    }
+    if said.contains("expired") { return "Google sign-in expired. Start sign-in again." }
+    if code == 0 { unusable } else { "Antigravity could not finish Google sign-in. Start sign-in again." }
+}
+
+test "a Google sign-in must start a session that offers a model" {
+    let talk = AgyTalk { pending: 1, folder: "/work" }
+    assert agy_talk_next(mut talk, .Null).contains("oauth-personal")
+    let session = agy_talk_next(mut talk, .Null)
+    assert session.contains("session/new") && session.contains("/work") && session.contains("\"id\":3")
+    let none = AgyTalk { pending: 3 }
+    assert agy_talk_next(mut none, json(r#"{"sessionId":"s"}"#)).is_empty() && !none.refusal.is_empty()
+    let offered = json(r#"{"models":{"availableModels":[{"modelId":"one"}]}}"#)
+    assert agy_talk_next(mut talk, offered).is_empty() && talk.refusal.is_empty()
+}
+
+test "a Google sign-out is asked for only where it is offered" {
+    let talk = AgyTalk { pending: 1, leaving: true }
+    let able = json(r#"{"agentCapabilities":{"auth":{"logout":{}}}}"#)
+    assert agy_talk_next(mut talk, able).contains("\"logout\"") && talk.offered
+    assert agy_talk_next(mut talk, .Null).is_empty() && talk.refusal.is_empty()
+    let old = AgyTalk { pending: 1, leaving: true }
+    assert agy_talk_next(mut old, json(r#"{"agentCapabilities":{}}"#)).is_empty() && !old.offered
+}
+
+test "an Antigravity failure becomes a fixed sentence" {
+    assert agy_old_command("Error: unknown command \"login\" for \"agy\"") && !agy_old_command("login failed")
+    assert agy_wants_plan("Select a plan:\n1. Private") && !agy_wants_plan("Your plan is ready")
+    assert agy_failure_words("oauth2: \"invalid_grant\" private", "", 1, true).contains("didn't accept that code")
+    assert agy_failure_words("invalid_grant", "no models", 0, true).contains("could not initialize a session")
+    assert agy_failure_words("dial tcp: no such host", "", 1, true).contains("could not reach Google")
+    assert !agy_failure_words("private words", "", 1, false).contains("private")
+}
+
+test "a saved Google sign-in is the one the command would use" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = "${dir.path()}"
+        std.sys.Fs.create_dir_mode("$home/antigravity-cli", 448)?
+        assert agy_saved(home).is_empty() && !agy_files(home)
+        let base = "$home/antigravity-cli/antigravity-oauth-token"
+        std.sys.Fs.write_durable(base, r#"{"access_token":"old"}"#, .Stable)?
+        std.sys.Fs.write_durable("$base-unified", r#"{"access_token":"new"}"#, .Stable)?
+        assert agy_saved(home).contains("old") && agy_files(home)
+        std.sys.Fs.write_durable("$base-unified-session", "", .Stable)?
+        assert agy_saved(home).contains("new")
+    }
+}

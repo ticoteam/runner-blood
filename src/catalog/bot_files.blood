@@ -16,7 +16,7 @@ priv fn bot_path(bot: str, relative: str, create: bool) -> str needs { std.sys.F
         if create {
             if !skill_dir(directory) { return "" }
         } else {
-            let meta = std.sys.Fs.lstat(directory) catch { _ => return "" }
+            let meta = std.sys.Fs.lstat(directory) catch { std.sys.IoError { .. } => return "" }
             if !(meta.kind is .Dir) { return "" }
         }
     }
@@ -26,10 +26,10 @@ priv fn bot_path(bot: str, relative: str, create: bool) -> str needs { std.sys.F
 priv fn bot_read(bot: str, relative: str) -> Option<str> needs { std.sys.Fs } {
     let path = bot_path(bot, relative, false)
     if path.is_empty() { return .None }
-    let before = std.sys.Fs.lstat(path) catch { _ => return .None }
+    let before = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
     if !(before.kind is .File) || before.nlink != 1 || before.len > 1000000 { return .None }
-    let body = std.sys.Fs.read_text(path) catch { _ => return .None }
-    let after = std.sys.Fs.lstat(path) catch { _ => return .None }
+    let body = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let after = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
     if before.inode != after.inode || before.changed != after.changed || body.len() != after.len { return .None }
     .Some(body)
 }
@@ -43,8 +43,8 @@ priv fn bot_write(bot: str, path: str, value: str) -> bool needs { std.sys.Fs } 
     }
     let staging = "$file.fixture-tmp"
     if (try std.sys.Fs.lstat(staging)) is .Ok(_) { return false }
-    std.sys.Fs.write_durable(staging, value, .Stable) catch { _ => return false }
-    std.sys.Fs.rename(staging, file) catch { _ => {
+    std.sys.Fs.write_durable(staging, value, .Stable) catch { std.sys.IoError { .. } => return false }
+    std.sys.Fs.rename(staging, file) catch { std.sys.IoError { .. } => {
         let _ = try std.sys.Fs.remove(staging)
         return false
     } }
@@ -55,7 +55,7 @@ priv fn bot_remove(bot: str, path: str) -> bool needs { std.sys.Fs } {
     if !path.ends_with(".md") { return false }
     let file = bot_path(bot, path, false)
     if file.is_empty() { return false }
-    let existing = std.sys.Fs.lstat(file) catch { _ => return false }
+    let existing = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => return false }
     if !(existing.kind is .File) && !(existing.kind is .Symlink) { return false }
     (try std.sys.Fs.remove(file)) is .Ok(_)
 }
@@ -63,7 +63,7 @@ priv fn bot_remove(bot: str, path: str) -> bool needs { std.sys.Fs } {
 priv fn checkout_present(bot: str) -> bool needs { std.sys.Fs } {
     let path = bot_path(bot, ".git", false)
     if path.is_empty() { return false }
-    let entry = std.sys.Fs.lstat(path) catch { _ => return false }
+    let entry = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
     (entry.kind is .File && entry.nlink == 1) || entry.kind is .Dir
 }
 
@@ -75,7 +75,7 @@ priv fn product_candidate(bot: str, cfg: std.json.Value) -> bool {
 // Once a tree is provided we need a successful read of the preferred file.
 // A symlink (including a broken one) is never a reason to try another file.
 priv fn instruction_hash(bot: str) -> str needs { std.sys.Fs } {
-    let tree = std.sys.Fs.lstat("instructions") catch { _ => return "builtin" }
+    let tree = std.sys.Fs.lstat("instructions") catch { std.sys.IoError { .. } => return "builtin" }
     if !(tree.kind is .Dir) { return "" }
     let preferred = bot_path(bot, "AGENTS.md", false)
     if preferred.is_empty() { return "" }

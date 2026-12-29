@@ -21,15 +21,15 @@ priv fn instruction_file(bot: str) -> Option<Notice> needs { std.sys.Fs } {
     let empty = Notice { bot: bot.clone(), version: "missing", encoded: "\"$bot\":\"\"" }
     let dir = "instructions/$bot"
     for path in ["instructions", dir.clone()] {
-        let info = std.sys.Fs.lstat(path) catch { _ => return .Some(empty.clone()) }
+        let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .Some(empty.clone()) }
         if !(info.kind is .Dir) { return .None }
     }
     for name in ["AGENTS.md", "AGENT.md"] {
         let path = "$dir/$name"
-        let info = std.sys.Fs.lstat(path) catch { _ => continue }
+        let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
         if !(info.kind is .File) || info.nlink != 1 || info.len > 100000 { return .None }
-        let content = std.sys.Fs.read_text(path) catch { _ => return .None }
-        let latest = std.sys.Fs.lstat(path) catch { _ => return .None }
+        let content = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+        let latest = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
         if latest.inode != info.inode || latest.changed != info.changed || content.len() != info.len { return .None }
         let version = "${info.modified.ns}:${info.len}"
         let body = std.json.encode(content)

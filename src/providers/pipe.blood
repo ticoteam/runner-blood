@@ -92,7 +92,7 @@ pub fn pipe_replay() -> bool needs { std.sys.Stdio } {
     let partial = std.bytes.Bytes.new()
     let total: u64 = 0
     loop {
-        let n = std.sys.Stdio.read_in(mut chunk) catch { _ => return false }
+        let n = std.sys.Stdio.read_in(mut chunk) catch { std.sys.IoError { .. } => return false }
         if n == 0 || n > 64000000 - total { return false }
         total += n
         let bytes = chunk.view_of()
@@ -100,12 +100,12 @@ pub fn pipe_replay() -> bool needs { std.sys.Stdio } {
         for i in 0..n {
             if bytes[i] != 10 { continue }
             partial.push_bytes(bytes[offset..i])
-            let row = std.json.Value.parse_bytes(partial.view_of()) catch { _ => return false }
+            let row = std.json.Value.parse_bytes(partial.view_of()) catch { std.json.Bad { .. } => return false }
             partial.clear()
             offset = i + 1
             let response = pipe_step(mut p, row)
             if response.is_empty() { return false }
-            std.sys.Stdio.write_out(response) catch { _ => return false }
+            std.sys.Stdio.write_out(response) catch { std.sys.IoError { .. } => return false }
             if field(row, "dir") == "end" { return offset == n }
         }
         partial.push_bytes(bytes[offset..n])

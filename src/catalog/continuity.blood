@@ -70,6 +70,12 @@ priv fn can_hold(a: std.json.Value, harness: str) -> bool {
         !visible(child(refs, "command")) && !visible(child(refs, "goal_action"))
 }
 
+priv fn note_kept(mut notes: Map<str, str>, key: str, previous: str, offered: str) {
+    if previous.is_empty() { return }
+    if offered.is_empty() { notes.insert(key.clone(), "retracted") }
+    else if previous == offered { notes.insert(key.clone(), "held") }
+}
+
 priv fn shortened(a: std.json.Value, held: Held, mut notes: Map<str, str>, mut restore: str) -> str {
     restore = ""
     notes = []
@@ -81,13 +87,8 @@ priv fn shortened(a: std.json.Value, held: Held, mut notes: Map<str, str>, mut r
         restore.push(std.text.join(omitted, "\n\n"))
     }
     let current = snapshot(a)
-    for key in ["pipeline", "stage"] {
-        let previous = if key == "pipeline" { held.pipeline.clone() } else { held.stage.clone() }
-        let offered = if key == "pipeline" { current.pipeline.clone() } else { current.stage.clone() }
-        if previous.is_empty() { continue }
-        if offered.is_empty() { notes.insert(key.clone(), "retracted") }
-        else if previous == offered { notes.insert(key.clone(), "held") }
-    }
+    note_kept(mut notes, "pipeline", held.pipeline, current.pipeline)
+    note_kept(mut notes, "stage", held.stage, current.stage)
     delivered
 }
 

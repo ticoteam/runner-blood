@@ -41,7 +41,7 @@ priv fn refused_reason(root: str, rel: str) -> str needs { std.sys.Fs } {
     let name = std.path.file_name(rel) ?? ""
     let reason = document_name(name)
     if !reason.is_empty() { return reason }
-    let meta = std.sys.Fs.lstat("$root/$rel") catch { _ => return "unavailable" }
+    let meta = std.sys.Fs.lstat("$root/$rel") catch { std.sys.IoError { .. } => return "unavailable" }
     if meta.kind is .Symlink { return "symbolic link" }
     if meta.nlink != 1 { return "hard link" }
     if meta.len == 0 { return "empty" }
@@ -50,9 +50,9 @@ priv fn refused_reason(root: str, rel: str) -> str needs { std.sys.Fs } {
 }
 
 priv fn document_bytes(root: str, rel: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let parent = std.sys.Fs.lstat("publish") catch { _ => return .None }
+    let parent = std.sys.Fs.lstat("publish") catch { std.sys.IoError { .. } => return .None }
     if !(parent.kind is .Dir) { return .None }
-    let folder = std.sys.Fs.lstat(root) catch { _ => return .None }
+    let folder = std.sys.Fs.lstat(root) catch { std.sys.IoError { .. } => return .None }
     if !(folder.kind is .Dir) || folder.dev != parent.dev { return .None }
     if (try std.sys.Fs.lstat("$root/.tico-make-page-attempt")) is .Ok(_) { return .None }
     let parts = rel.split("/")
@@ -62,7 +62,7 @@ priv fn document_bytes(root: str, rel: str) -> Option<Vec<u8>> needs { std.sys.F
         if i + 1 < parts.len() && !session_slug(parts[i]) { return .None }
         if i + 1 == parts.len() && !document_name(parts[i]).is_empty() { return .None }
         path = std.path.join(path, parts[i])
-        let meta = std.sys.Fs.lstat(path) catch { _ => return .None }
+        let meta = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
         if meta.dev != parent.dev { return .None }
         if i + 1 < parts.len() {
             if !(meta.kind is .Dir) { return .None }
@@ -71,7 +71,7 @@ priv fn document_bytes(root: str, rel: str) -> Option<Vec<u8>> needs { std.sys.F
                 meta.len == 0 || meta.len > 26214400 { return .None }
         }
     }
-    let data = std.sys.Fs.read(path) catch { _ => return .None }
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
     if data.is_empty() || data.len() > 26214400 { return .None }
     if data.len() >= 2 && data[0] == '#' && data[1] == '!' && !rel.ends_with(".py") { return .None }
     if data.len() >= 4 {
@@ -85,9 +85,9 @@ priv fn document_bytes(root: str, rel: str) -> Option<Vec<u8>> needs { std.sys.F
 
 priv fn publish_paths(root: str, fixture: std.json.Value) -> Vec<str> needs { std.sys.Fs } {
     let paths: Vec<str> = []
-    let parent = std.sys.Fs.lstat("publish") catch { _ => return paths }
+    let parent = std.sys.Fs.lstat("publish") catch { std.sys.IoError { .. } => return paths }
     if !(parent.kind is .Dir) { return paths }
-    let folder = std.sys.Fs.lstat(root) catch { _ => return paths }
+    let folder = std.sys.Fs.lstat(root) catch { std.sys.IoError { .. } => return paths }
     if !(folder.kind is .Dir) || folder.dev != parent.dev { return paths }
     if (try std.sys.Fs.lstat("$root/.tico-make-page-attempt")) is .Ok(_) { return paths }
     let stack: Vec<str> = []
@@ -105,11 +105,11 @@ priv fn publish_paths(root: str, fixture: std.json.Value) -> Vec<str> needs { st
     }
     let budget: u64 = 2000
     while !stack.is_empty() && budget > 0 {
-        let rel = stack.pop() catch { _ => break }
+        let rel = stack.pop() catch { std.NotFound {} => break }
         let path = "$root/$rel"
-        let info = std.sys.Fs.lstat(path) catch { _ => continue }
+        let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
         if !(info.kind is .Dir) || info.dev != parent.dev { continue }
-        let children = std.sys.Fs.list(path) catch { _ => continue }
+        let children = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => continue }
         for child in children {
             if budget == 0 { break }
             budget -= 1
@@ -166,7 +166,7 @@ priv fn scan_publications(db: runner.storage.Db, port: u64, bot: str, aid: str, 
         let hash = digest_bytes(data.view_of())
         let path_hash = digest_bytes(rel)
         let key = "file:$bot:${path_hash[0..16]}:${hash[0..32]}:t"
-        let stat = std.sys.Fs.lstat("$root/$rel") catch { _ => continue }
+        let stat = std.sys.Fs.lstat("$root/$rel") catch { std.sys.IoError { .. } => continue }
         let modified = std.json.encode(stat.modified.ns.to_f64() / 1_000_000_000.0)
         let file = runner.storage.Publication {
             key, bot: bot.clone(), attempt: aid.clone(), root: root.clone(), rel: rel.clone(), digest: hash, modified,

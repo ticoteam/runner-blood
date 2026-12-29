@@ -275,3 +275,15 @@ test "a stalled turn settles its commands before it fails" {
     assert end.events.len() == 2 && end.events[0].contains("interrupted") && end.events[1].contains("10 minutes")
     assert !s.active && !codex_turn_running(s)
 }
+
+test "only a borrowed plan sign-in may be renewed in the middle of a turn" {
+    let ask = r#"{"id":"r1","method":"account/chatgptAuthTokens/refresh","params":{"reason":"unauthorized"}}"#
+    let s = retrying_session()
+    let refused = receive(mut s, ask)
+    assert refused.frames.len() == 1 && refused.frames[0].contains("-32601") && s.state.renewals.is_empty()
+    s.codex_login = "{}"
+    let held = receive(mut s, ask)
+    // The turn goes on. The runner answers once the hub has a newer sign-in.
+    assert held.frames.is_empty() && held.events.is_empty() && s.active
+    assert s.state.renewals.len() == 1 && s.state.renewals[0] == "\"r1\""
+}

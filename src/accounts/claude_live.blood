@@ -19,12 +19,13 @@ priv fn claude_home(path: str) -> str needs { std.sys.Fs } {
         path[prefix.len()..path.len()].contains("/") || page_identity("subscription-fixture").is_empty() { return "" }
     let owner = page_identity(path)
     if owner.is_empty() { return "" }
-    let marker = std.sys.Fs.lstat("$path/revision.json") catch { _ => return "" }
+    let marker = std.sys.Fs.lstat("$path/revision.json") catch { std.sys.IoError { .. } => return "" }
     if !(marker.kind is .File) || marker.nlink != 1 || marker.len > 20 || (marker.mode & 63u16) != 0 { return "" }
     owner
 }
 
-priv fn claude_sync(mut host: ClaudeLogins, turns: Vec<Turn>) needs { std.sys.Fs } {
+priv fn claude_sync(mut host: ClaudeLogins, turns: Vec<Turn>) needs { Local, std.sys.Fs } {
+    renewals_sync(mut host.renewals, turns)
     if !host.enabled { return }
     let live: Vec<ClaudeLive> = []
     for t in turns {
@@ -66,9 +67,9 @@ priv fn claude_rotate(mut live: Vec<ClaudeLive>, id: str, revision: u64, pending
         }
         let stage = "$path/next-revision"
         if (try std.sys.Fs.lstat(stage)) is .Ok(_) { continue }
-        std.sys.Fs.write_durable(stage, "$value", .Stable) catch { _ => continue }
+        std.sys.Fs.write_durable(stage, "$value", .Stable) catch { std.sys.IoError { .. } => continue }
         if claude_home(path) != live[i].owner { continue }
-        std.sys.Fs.rename(stage, "$path/revision.json") catch { _ => continue }
+        std.sys.Fs.rename(stage, "$path/revision.json") catch { std.sys.IoError { .. } => continue }
         if !pending { live[i].revision = revision }
     }
 }

@@ -25,7 +25,7 @@ priv fn claude_probe_open(mut p: ClaudeProbe, job: ClaudeJob, now: u64, timeout:
     needs { Local, std.sys.Fs } {
     let hash = digest_bytes("claude-refresh:${job.id}:$now")
     let folder = ".page-$hash"
-    std.sys.Fs.create_dir_mode(folder, 448) catch { _ => return false }
+    std.sys.Fs.create_dir_mode(folder, 448) catch { std.sys.IoError { .. } => return false }
     let identity = page_identity(folder)
     if identity.is_empty() { return false }
     p.home = PageScratch { path: folder.clone(), identity }

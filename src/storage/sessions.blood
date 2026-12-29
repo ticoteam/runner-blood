@@ -144,8 +144,9 @@ pub struct Stamp {
 }
 
 // Replace the complete manifest for this bot, so a file that disappears
-// and later returns becomes reportable even at its former stamp.
-pub fn Db.unreported(db: Db, bot: str, files: [Stamp]) -> Vec<str> needs { SQLite } fails { Error } {
+// and later returns becomes reportable even at its former stamp. No turn
+// calls this yet. Only the tests here do.
+priv fn unreported_files(db: Db, bot: str, files: [Stamp]) -> Vec<str> needs { SQLite } fails { Error } {
     exec(db, "BEGIN IMMEDIATE", [])?
     errdefer rollback(db)
     let old = query(db, "SELECT path,stamp FROM left_out_reported WHERE bot=?", [bot.clone()])?

@@ -7,6 +7,9 @@ priv struct RealServers {
     problems: Vec<str> = []
 }
 
+// One of Tico's tools may wait an hour for a person or a build.
+priv const HUB_TOOL_MS: u64 = 3900000
+
 priv fn server_name(service: str, mut used: Set<str>) -> str {
     let base = std.bytes.Bytes.new()
     let bytes: [u8] = service
@@ -32,8 +35,8 @@ priv fn header_variables(value: str) -> Vec<str> {
     let open = r#"${"#
     let at: u64 = 0
     while true {
-        let start = value.find_from(open, at) catch { _ => break }
-        let end = value.find_from("}", start) catch { _ => break }
+        let start = value.find_from(open, at) catch { std.NotFound {} => break }
+        let end = value.find_from("}", start) catch { std.NotFound {} => break }
         names.push(value[start+2..end].clone())
         at = end + 1
     }
@@ -83,6 +86,10 @@ priv fn real_servers(real: RealTurn, harness: str) -> RealServers {
     let used: Set<str> = Set.new()
     let result = std.json.object()
     let count: u64 = 0
+    if !real.hub_tools.is_empty() && harness != "antigravity" {
+        result.push("tico", hub_entry(real, harness))
+        count += 1
+    }
     for row in rows(field(real.granted, "mcp_servers")) {
         let label = empty_or(string(row, "name"), empty_or(string(row, "tool"), "tool"))
         let key = string(row, "env")
@@ -116,7 +123,63 @@ priv fn real_servers(real: RealTurn, harness: str) -> RealServers {
         count += 1
     }
     if count > 0 { out.config = result.finish().encode() }
+    // Antigravity takes a list, and only Tico's own server is in it.
+    if !real.hub_tools.is_empty() && harness == "antigravity" { out.config = "[${hub_entry(real, harness).encode()}]" }
     out
+}
+
+// Tico's own tools, served by this program over the turn's lease. The token
+// is named and never written: Claude and Pi replace the names themselves, and
+// for the others the runner puts the lease's file in once the child runs.
+priv fn hub_entry(real: RealTurn, harness: str) -> std.json.Value {
+    let lease = variable_mark("HUB_TOKEN")
+    let vars: Map<str, str> = []
+    for name in ["HUB_API_URL", "HUB_BOT", "HUB_EMPLOYEE", "HUB_DIR"] {
+        let value = real.vars.lookup(name) ?? ""
+        if value.is_empty() { continue }
+        vars.insert(name.clone(), if harness == "claude-code" || harness == "pi" { variable_mark(name) } else { value })
+    }
+    vars.insert("HUB_TOKEN", lease.clone())
+    if harness == "antigravity" {
+        for name in ["SSL_CERT_FILE", "SSL_CERT_DIR"] {
+            let value = real.vars.lookup(name) ?? ""
+            if !value.is_empty() { vars.insert(name.clone(), value) }
+        }
+    }
+    if harness == "pi" {
+        // Pi starts a server with everything it has itself.
+        for name in ["OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "XAI_API_KEY", "GEMINI_API_KEY", "TICOAI_GATEWAY_KEY"] {
+            vars.insert(name.clone(), "")
+        }
+    }
+    let words: Vec<str> = ["fixture-tools", lease]
+    let row = std.json.object()
+    if harness == "antigravity" { row.push("name", .Str("tico")) }
+    if harness == "claude-code" {
+        row.push("type", .Str("stdio"))
+        row.push("timeout", std.json.Value.from_u64(HUB_TOOL_MS))
+    }
+    row.push("command", .Str(real.hub_tools.clone()))
+    row.push("args", json(std.json.encode(words)))
+    if harness == "antigravity" {
+        let listed: Vec<std.json.Value> = []
+        for name in vars.keys_view() {
+            let pair = std.json.object()
+            pair.push("name", .Str(name.clone()))
+            pair.push("value", .Str(vars.lookup(name) ?? ""))
+            listed.push(pair.finish())
+        }
+        row.push("env", json(std.json.encode(listed)))
+    } else {
+        let named = std.json.object()
+        for name in vars.keys_view() { named.push(name, .Str(vars.lookup(name) ?? "")) }
+        row.push("env", named.finish())
+    }
+    if harness == "pi" {
+        row.push("exposure", .Str("deferred"))
+        row.push("description", .Str("Tico: tasks, messages, files and teammates of this bot"))
+    }
+    row.finish()
 }
 
 priv fn headers_usable(headers: std.json.Value, names: Vec<str>) -> bool {
@@ -208,4 +271,40 @@ test "Codex reads header variables from its own environment" {
 test "Antigravity takes no servers and says so for each one" {
     let agy = real_servers(sample_servers(), "antigravity")
     assert agy.config.is_empty() && agy.problems.len() == 4
+}
+
+test "Tico's own server is named for each command and never holds a token" {
+    let t = real_sample("claude-code")
+    t.real = sample_servers()
+    t.real.token = "attempt-token"
+    t.real.hub_tools = "/opt/tico runner"
+    t.real.vars.insert("HUB_API_URL", "https://hub.example")
+    t.real.vars.insert("HUB_BOT", "demo")
+    t.real.vars.insert("SSL_CERT_FILE", "/etc/ca.pem")
+    let lease = r#"${HUB_TOKEN}"#
+    for harness in ["claude-code", "codex", "pi", "antigravity"] {
+        t.provider.harness = harness.clone()
+        let found = turn_servers(t).servers
+        let all = json(found)
+        let row = if harness == "antigravity" { rows(all)[0].clone() } else { field(all, "tico") }
+        assert string(row, "command") == "/opt/tico runner" && !found.contains("attempt-token")
+        let words = rows(field(row, "args"))
+        assert words.len() == 2 && words[0].as_str() == .Some("fixture-tools") && (words[1].as_str() ?? "") == lease
+    }
+    let claude = field(field(json(real_servers(t.real, "claude-code").config), "tico"), "env")
+    assert string(claude, "HUB_BOT") == r#"${HUB_BOT}"# && field(claude, "SSL_CERT_FILE").is_null()
+    let codex = field(field(json(real_servers(t.real, "codex").config), "tico"), "env")
+    assert string(codex, "HUB_BOT") == "demo" && string(codex, "HUB_TOKEN") == lease
+    let agy = real_servers(t.real, "antigravity")
+    assert agy.config.contains(r#"{"name":"SSL_CERT_FILE","value":"/etc/ca.pem"}"#) && agy.problems.len() == 4
+    let pi = field(json(real_servers(t.real, "pi").config), "tico")
+    assert field(field(pi, "env"), "OPENROUTER_API_KEY").as_str() == .Some("") && string(pi, "exposure") == "deferred"
+    t.attempt = json(r#"{"make_page":{"task":{"id":"example"}}}"#)
+    assert turn_servers(t).servers.is_empty()
+}
+
+test "Tico's server needs no grant" {
+    let t = real_sample("codex")
+    t.real.hub_tools = "/opt/runner"
+    assert json(turn_servers(t).servers).len() == 1 && turn_servers(t).problems.is_empty()
 }

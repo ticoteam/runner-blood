@@ -337,6 +337,9 @@ priv fn codex_frame(mut s: Session, mut b: Batch, m: std.json.Value) {
     let p = value(m, "params")
     if !value(m, "id").is_null() {
         if method.is_empty() { codex_response(mut s, mut b, m) }
+        else if method == "account/chatgptAuthTokens/refresh" && !s.codex_login.is_empty() {
+            s.state.renewals.push(value(m, "id").encode())
+        }
         else { codex_answer(mut b, method, value(m, "id").encode(), p) }
         return
     }

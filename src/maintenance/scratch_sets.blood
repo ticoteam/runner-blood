@@ -89,18 +89,18 @@ priv fn scratch_private(dir: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn scratch_inspect(mut item: ScratchEntry) -> str needs { Local, std.sys.Fs } {
-    let base = std.sys.Fs.lstat("scratch") catch { _ => return "unreadable" }
+    let base = std.sys.Fs.lstat("scratch") catch { std.sys.IoError { .. } => return "unreadable" }
     if base.kind != .Dir { return "unreadable" }
     let path = ""
     for part in item.path.split("/") {
         path = if path.is_empty() { part.clone() } else { std.path.join(path, part) }
-        let stat = std.sys.Fs.lstat(path) catch { _ => return "unreadable" }
+        let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return "unreadable" }
         if stat.kind != .Dir { return "live_file" }
         if stat.dev != base.dev { return "mounted" }
         if !scratch_private(path) { return "git_checkout" }
     }
-    let dir = std.sys.Fs.lstat(path) catch { _ => return "unreadable" }
-    let files = std.sys.Fs.list(path) catch { _ => return "unreadable" }
+    let dir = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return "unreadable" }
+    let files = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return "unreadable" }
     if files.len() > 128 { return "too_many_entries" }
     for file in files {
         if file.name == "fixture-cache.tmp" { continue }
@@ -108,7 +108,7 @@ priv fn scratch_inspect(mut item: ScratchEntry) -> str needs { Local, std.sys.Fs
     }
     if files.len() != 1 || files[0].name != "fixture-cache.tmp" { return "unreadable" }
     let child = "$path/fixture-cache.tmp"
-    let meta = std.sys.Fs.lstat(child) catch { _ => return "unreadable" }
+    let meta = std.sys.Fs.lstat(child) catch { std.sys.IoError { .. } => return "unreadable" }
     if meta.kind != .File || meta.nlink != 1 || (meta.mode & 73u16) != 0 { return "live_file" }
     if meta.dev != base.dev { return "mounted" }
     let allocated = Local.allocated(child)

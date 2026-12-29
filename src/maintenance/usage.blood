@@ -16,39 +16,39 @@ priv fn scan_space() -> Option<Vec<BotSpace>> needs { Local, std.sys.Fs } {
     let result: Vec<BotSpace> = []
     let root = "sessions"
     if !(std.sys.Fs.exists(root) ?? true) { return .Some(result) }
-    let info = std.sys.Fs.lstat(root) catch { _ => return .None }
+    let info = std.sys.Fs.lstat(root) catch { std.sys.IoError { .. } => return .None }
     if !(info.kind is .Dir) { return .Some(result) }
-    let owners = std.sys.Fs.list(root) catch { _ => return .None }
+    let owners = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return .None }
     for owner in owners {
         if !(owner.kind is .Dir) || !owner.name.starts_with("bot-") { continue }
         let bot = owner.name[4..owner.name.len()].clone()
         if !session_slug(bot) { continue }
         let folder = "$root/bot-$bot"
-        let stat = std.sys.Fs.lstat(folder) catch { _ => return .None }
+        let stat = std.sys.Fs.lstat(folder) catch { std.sys.IoError { .. } => return .None }
         if !(stat.kind is .Dir) || stat.dev != info.dev { continue }
         let usage = BotSpace { bot }
         let seen: Set<u64> = Set.new()
-        let trees = std.sys.Fs.list(folder) catch { _ => return .None }
+        let trees = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return .None }
         let stack: Vec<str> = []
         for tree in trees {
             if !(tree.kind is .Dir) { continue }
             let path = std.path.join(folder, tree.name)
-            let entry = std.sys.Fs.lstat(path) catch { _ => return .None }
+            let entry = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
             if entry.kind is .Dir && entry.dev == info.dev {
                 usage.count += 1
                 stack.push(move path)
             }
         }
         while !stack.is_empty() {
-            let path = stack.pop() catch { _ => return .None }
-            let current = std.sys.Fs.lstat(path) catch { _ => return .None }
+            let path = stack.pop() catch { std.NotFound {} => return .None }
+            let current = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
             if current.dev != info.dev || current.kind is .Symlink { continue }
             if !(current.kind is .Dir) && current.nlink > 1 && !seen.insert(current.inode) { continue }
             let blocks = Local.allocated(path)
             if blocks < 0 { return .None }
             usage.size += std.num.min<u64>(blocks.to_u64(), std.u64.MAX - usage.size)
             if current.kind is .Dir {
-                let children = std.sys.Fs.list(path) catch { _ => return .None }
+                let children = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return .None }
                 for child in children { stack.push(std.path.join(path, child.name)) }
             }
         }
@@ -68,7 +68,7 @@ priv fn session_usage(cached: bool) -> std.json.Value needs { Local, std.sys.Fs,
         }
     }
     let .Some(groups) = scan_space() else {
-        let stat = std.sys.Fs.lstat(cache) catch { _ => return .Null }
+        let stat = std.sys.Fs.lstat(cache) catch { std.sys.IoError { .. } => return .Null }
         if !(stat.kind is .File) || stat.nlink != 1 || stat.len > 65536 { return .Null }
         return json(std.sys.Fs.read_text(cache) ?? "")
     }
@@ -100,7 +100,7 @@ priv fn reserve_sweep(now: u64, low: bool) -> bool needs { std.sys.Fs } {
     let path = if low { ".low-disk-sweep" } else { ".daily-sweep" }
     if (try std.sys.Fs.lstat(path)) is .Ok(stat) {
         if !(stat.kind is .File) || stat.nlink != 1 || stat.len > 32 { return false }
-        let saved = std.sys.Fs.read_text(path) catch { _ => return false }
+        let saved = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
         let previous = json(saved).as_u64() ?? 0
         if !sweep_due(previous, now, low) { return false }
     }
@@ -149,7 +149,7 @@ priv fn scratch_cleanup(fixture: std.json.Value, scheduled: bool) -> std.json.Va
                 }
                 if scratch_sensitive(name) { disk_note(mut tally, kind, "credential_name", 0); continue }
                 let path = "scratch/$name"
-                let stat = std.sys.Fs.lstat(path) catch { _ => continue }
+                let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
                 if !(stat.kind is .File) || stat.nlink != 1 || stat.dev != root.dev {
                     disk_note(mut tally, kind, "live_file", 0)
                     continue
@@ -164,12 +164,12 @@ priv fn scratch_cleanup(fixture: std.json.Value, scheduled: bool) -> std.json.Va
                     disk_note(mut tally, kind, "recent", bytes.to_u64())
                     continue
                 }
-                let latest = std.sys.Fs.lstat(path) catch { _ => continue }
+                let latest = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
                 if stat.inode != latest.inode || stat.changed != latest.changed || stat.dev != latest.dev {
                     disk_note(mut tally, kind, "changed", bytes.to_u64())
                     continue
                 }
-                std.sys.Fs.remove(path) catch { _ => { disk_note(mut tally, kind, "unreadable", 0); continue } }
+                std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => { disk_note(mut tally, kind, "unreadable", 0); continue } }
                 disk_note(mut tally, kind, "", bytes.to_u64())
             }
             scratch_sets(mut tally, fixture, now, free < low)

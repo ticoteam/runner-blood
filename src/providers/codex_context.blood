@@ -3,15 +3,15 @@ namespace runner.providers;
 // A server without an explicit supported version can silently discard this
 // field when compacting. Keep the role in regular input for such peers.
 priv fn retains_instructions(agent: str) -> bool {
-    let slash = agent.find("/") catch { _ => return false }
+    let slash = agent.find("/") catch { std.NotFound {} => return false }
     let rest = agent[slash+1..].trim()
     let bytes: [u8] = rest
     let n: u64 = 0
     while n < bytes.len() && bytes[n] > 32 { n += 1 }
     let parts = rest[..n].clone().replace("-", ".").split(".")
     if parts.len() < 2 { return false }
-    let major = std.num.parse_u64(parts[0]) catch { _ => return false }
-    let minor = std.num.parse_u64(parts[1]) catch { _ => return false }
+    let major = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } | std.Overflow {} => return false }
+    let minor = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow {} => return false }
     major > 0 || minor >= 171
 }
 

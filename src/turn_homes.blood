@@ -12,9 +12,9 @@ priv struct TurnHome {
 }
 
 priv fn home_owner(path: str) -> str needs { std.sys.Fs } {
-    let root = std.sys.Fs.lstat("subscription-fixture") catch { _ => return "" }
+    let root = std.sys.Fs.lstat("subscription-fixture") catch { std.sys.IoError { .. } => return "" }
     if root.kind != .Dir || (root.mode & 63u16) != 0 { return "" }
-    let dir = std.sys.Fs.lstat(path) catch { _ => return "" }
+    let dir = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return "" }
     if dir.kind != .Dir || (dir.mode & 63u16) != 0 || dir.dev != root.dev { return "" }
     "${root.dev}:${root.inode}:${dir.inode}"
 }
@@ -22,9 +22,9 @@ priv fn home_owner(path: str) -> str needs { std.sys.Fs } {
 priv fn home_revision(slot: TurnHome) -> u64 needs { std.sys.Fs } {
     if slot.owner.is_empty() || home_owner(slot.path) != slot.owner { return 0 }
     let marker = "${slot.path}/revision.json"
-    let stat = std.sys.Fs.lstat(marker) catch { _ => return 0 }
+    let stat = std.sys.Fs.lstat(marker) catch { std.sys.IoError { .. } => return 0 }
     if stat.kind != .File || stat.len > 20 || stat.nlink != 1 || (stat.mode & 63u16) != 0 { return 0 }
-    let raw = std.sys.Fs.read_text(marker) catch { _ => return 0 }
+    let raw = std.sys.Fs.read_text(marker) catch { std.sys.IoError { .. } | std.Malformed { .. } => return 0 }
     let n = std.num.parse_u64(raw) ?? 0
     if raw == "$n" { n } else { 0 }
 }
@@ -38,7 +38,7 @@ priv fn retire_home(slot: TurnHome) needs { std.sys.Fs } {
     if home_revision(slot) == 0 { return }
     let _ = try std.sys.Fs.remove("${slot.path}/revision.json")
     if home_owner(slot.path) != slot.owner { return }
-    std.sys.Fs.remove(slot.path) catch { _ => return }
+    std.sys.Fs.remove(slot.path) catch { std.sys.IoError { .. } => return }
     let record = turn_record(slot)
     if !turn_record_read(record).is_empty() { let _ = try std.sys.Fs.remove(record) }
 }
@@ -170,11 +170,11 @@ priv fn materialize_plan(mut pool: Pool, mut t: Turn, host: str) -> bool needs {
         }
     }
     t.written_revision = write
-    let root = std.sys.Fs.resolve(".") catch { _ => return false }
+    let root = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => return false }
     if root.contains("\n") || root.contains("\r") { return false }
     let parent = "subscription-fixture"
     if !(std.sys.Fs.exists(parent) ?? true) {
-        std.sys.Fs.create_dir_mode(parent, 448) catch { _ => return false }
+        std.sys.Fs.create_dir_mode(parent, 448) catch { std.sys.IoError { .. } => return false }
     }
     if home_owner(parent).is_empty() { return false }
     for slot in pool.homes {
@@ -198,10 +198,10 @@ priv fn materialize_plan(mut pool: Pool, mut t: Turn, host: str) -> bool needs {
     }
     let path = "$parent/turn-${t.id}-$runtime-$id-$rev"
     if path.len() - parent.len() > 256 || (try std.sys.Fs.lstat(path)) is .Ok(_) { return false }
-    std.sys.Fs.create_dir_mode(path, 448) catch { _ => return false }
+    std.sys.Fs.create_dir_mode(path, 448) catch { std.sys.IoError { .. } => return false }
     let owner = home_owner(path)
     if owner.is_empty() { return false }
-    std.sys.Fs.write_durable("$path/revision.json", "$write", .Stable) catch { _ => return false }
+    std.sys.Fs.write_durable("$path/revision.json", "$write", .Stable) catch { std.sys.IoError { .. } => return false }
     let slot = TurnHome { path: path.clone(), owner, bot: t.bot.clone(), runtime, plan: id.clone(), written: write }
     if !record_turn_home(slot) { return false }
     t.plan_home = path.clone()
@@ -309,17 +309,17 @@ priv fn prepare_shell(mut pool: Pool, mut t: Turn, runtime: str) -> bool needs {
     }
     let parent = "subscription-fixture"
     if !(std.sys.Fs.exists(parent) ?? true) {
-        std.sys.Fs.create_dir_mode(parent, 448) catch { _ => return false }
+        std.sys.Fs.create_dir_mode(parent, 448) catch { std.sys.IoError { .. } => return false }
     }
     if home_owner(parent).is_empty() { return false }
-    let root = std.sys.Fs.resolve(".") catch { _ => return false }
+    let root = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => return false }
     if root.contains("\n") || root.contains("\r") { return false }
     let path = "$parent/shell-${t.id}-$id-$rev"
     if path.len() - parent.len() > 256 || (try std.sys.Fs.lstat(path)) is .Ok(_) { return shell.is_null() }
-    std.sys.Fs.create_dir_mode(path, 448) catch { _ => return false }
+    std.sys.Fs.create_dir_mode(path, 448) catch { std.sys.IoError { .. } => return false }
     let owner = home_owner(path)
     if owner.is_empty() { return false }
-    std.sys.Fs.write_durable("$path/revision.json", "$write", .Stable) catch { _ => return false }
+    std.sys.Fs.write_durable("$path/revision.json", "$write", .Stable) catch { std.sys.IoError { .. } => return false }
     let slot = TurnHome { path: path.clone(), owner, bot: t.bot.clone(), runtime: "codex", plan: id.clone(), written: write }
     if !record_turn_home(slot) { return false }
     t.shell_home = path.clone()
@@ -332,7 +332,7 @@ priv fn prepare_shell(mut pool: Pool, mut t: Turn, runtime: str) -> bool needs {
 // refreshed is returned while this attempt can still be settled.
 priv fn real_rotation(mut t: Turn) needs { std.sys.Fs } {
     if t.real.plan_file.is_empty() || !t.rotation.subscription.is_empty() || t.lease.lost { return }
-    let now = std.sys.Fs.read_text(t.real.plan_file) catch { _ => return }
+    let now = std.sys.Fs.read_text(t.real.plan_file) catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
     if now == t.real.plan_written || !complete_login(now) { return }
     t.real.plan_written = now.clone()
     t.rotation = Rotation { subscription: t.real.plan.clone(), version: t.real.plan_revision, value: 0, attempt_only: true, login: now }

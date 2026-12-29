@@ -72,9 +72,9 @@ priv fn command_header(body: str) -> Map<str,str> {
 priv fn command_entries(bot: str, parent: str, folders: bool) -> Vec<str> needs { std.sys.Fs } {
     let path = bot_path(bot, parent, false)
     if path.is_empty() { return [] }
-    let record = std.sys.Fs.lstat(path) catch { _ => return [] }
+    let record = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return [] }
     if !(record.kind is .Dir) { return [] }
-    let entries = std.sys.Fs.list(path) catch { _ => return [] }
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return [] }
     let names: Vec<str> = []
     for item in entries {
         if !identifier(item.name) { continue }

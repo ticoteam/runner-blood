@@ -10,9 +10,9 @@ test "the upload budget stops before a second megabyte row and never strands a s
         let chunk = "x"
         for i in 0..20 { chunk = "$chunk$chunk" }
         let payload = "{\"text\":\"$chunk\"}"
-        let _ = db.append("big", "delta", payload)?
-        let _ = db.append("big", "delta", payload)?
-        let _ = db.append("big", "message", "{\"text\":\"$chunk$chunk\"}")?
+        let _ = append_event(db, "big", "delta", payload)?
+        let _ = append_event(db, "big", "delta", payload)?
+        let _ = append_event(db, "big", "message", "{\"text\":\"$chunk$chunk\"}")?
         for seq in 1..4 {
             let prefix = db.batch("big", 3)?
             assert prefix.last == seq.to_i64()
@@ -53,7 +53,7 @@ test "write reservation rolls back a broken batch, snapshots are bounded, ack ne
         let sent = db.batch("a", 150)?
         assert sent.rows.len() == 100 && sent.key == "events:a:1:100"
         assert db.batch_limit("a", 150, 50, false)?.last == 50
-        assert db.append("a", "status", r#"{"planned_drain":true,"ok":1}"#)? == 151
+        assert append_event(db, "a", "status", r#"{"planned_drain":true,"ok":1}"#)? == 151
         db.ack("a", 100)?
         db.ack("a", 40)?
         assert (try db.ack("a", 152)) is .Err(_)
@@ -199,10 +199,10 @@ test "diagnostic revisions, retention and forgotten file stamps" {
         db.failed_tool("b", r#"{"item_id":"kept"}"#)?
         assert db.pending_failed_tools(.None)?.len() == 1
         let files = [Stamp { path: "sample", stamp: "one" }]
-        assert db.unreported("a", files)?.len() == 1
-        assert db.unreported("a", files)?.is_empty()
-        assert db.unreported("a", [])?.is_empty()
-        assert db.unreported("a", files)?.len() == 1
+        assert unreported_files(db, "a", files)?.len() == 1
+        assert unreported_files(db, "a", files)?.is_empty()
+        assert unreported_files(db, "a", [])?.is_empty()
+        assert unreported_files(db, "a", files)?.len() == 1
     }
 }
 
@@ -213,7 +213,7 @@ test "a receipt skips its own flush and restores full durability for the next co
         let db = open(std.path.join(dir.path(), "runner.sqlite"))?
         defer Db.close(move db)
         db.record("a", "{}")?
-        let last = db.append("a", "delta", r#"{"text":"one"}"#)?
+        let last = append_event(db, "a", "delta", r#"{"text":"one"}"#)?
         assert run(db.writer, "PRAGMA synchronous", [])?[0][0] == "2"
         assert db.try_ack("a", last)?
         assert run(db.writer, "PRAGMA synchronous", [])?[0][0] == "2"
