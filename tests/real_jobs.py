@@ -181,13 +181,13 @@ def what_went_wrong_in_a_run(company):
     bot = computer.bot("wrong")
 
     def kept(run, ready):
+        def held():
+            rows = hub.rows("SELECT stderr_tail, failed_tools FROM attempt_diagnostics WHERE attempt_id=?", run["id"])
+            return dict(stderr_tail=rows[0]["stderr_tail"] or "", failed_tools=json.loads(rows[0]["failed_tools"] or "[]")) if rows else {}
         def look():
-            try:
-                found = hub.call("GET", f"attempts/{run['id']}/capture")
-            except Refused:
-                return None
-            return found if ready(found) else None
-        return eventually(look, 90, "what the hub keeps of the run")
+            found = held()
+            return found if found and ready(found) else None
+        return eventually(look, 90, lambda: f"the hub keeps of the run only {held()}")
 
     run = one_answer(hub, bot.do("wrong", complain="the disk is nearly full", shown="echo no such plan >&2; exit 4"), "wrong")
     found = kept(run, lambda row: row["failed_tools"] and row["stderr_tail"])
@@ -452,11 +452,12 @@ def commands_that_outlive_their_turn(company):
     hub.call("PUT", "providers", dict(enabled=["openai", "anthropic"], runtime="", model="",
                                       expected_revision=providers.get("revision", 0)))
     computer.start()
-    bot = computer.bot("outlive", harness="claude-code")
+    bot = computer.bot("outlive", harness="claude-code", model="claude-opus-5-6")
     # The hub takes this setting from an agent's own file and has no request for it. Five minutes is the usual wait.
     hub.stop()
     with contextlib.closing(sqlite3.connect(hub.data / "hub.sqlite")) as store, store:
-        done = store.execute("UPDATE bot_settings SET extra=json_set(extra,'$.background_wait_s',3) WHERE bot_id='outlive'")
+        done = store.execute("UPDATE bot_settings SET extra=json_set(extra,'$.background_wait_s',3) "
+                             "WHERE bot_id=(SELECT id FROM bots WHERE slug='outlive')")
         assert done.rowcount == 1
     hub.start()
 
@@ -869,7 +870,7 @@ def tico_models_on_a_cloud_machine(company):
         subprocess.run(["sudo", "-n", "rm", str(MARK)], check=True)
         computer.start()
         count = len(gateway.calls)
-        eventually(lambda: '"trust"' not in hub.rows("SELECT readiness FROM runner_states WHERE runner_id=?", computer.id)[0]["readiness"], 60,
+        eventually(lambda: not json.loads(hub.rows("SELECT readiness FROM runner_states WHERE runner_id=?", computer.id)[0]["readiness"]).get("trust"), 60,
                    "the hub still takes it for a cloud machine")
         bot.say("acme-pi never")
         time.sleep(15)
