@@ -372,6 +372,11 @@ def attempt(hub, name, harness, case, config=None, **refs):
     return row
 
 
+def apart(rows):
+    """Turns of one bot that run side by side, which the hub allows only in lanes of their own."""
+    return [dict(row, lane=f"entity:{row['id']}") for row in rows]
+
+
 @contextmanager
 def runner(hub, **settings):
     """A runner that a case stops, or kills, by itself."""
@@ -434,7 +439,7 @@ def silence():
     hangs = dict(harness="codex", runtime="codex", model="gpt-test")
     marks = {}
     with fixture() as hub:
-        hub.turns = [attempt(hub, "watch", "pi", "ticks"), attempt(hub, "stopped", "pi", "ticks")]
+        hub.turns = apart([attempt(hub, "watch", "pi", "ticks"), attempt(hub, "stopped", "pi", "ticks")])
         gates = {part: threading.Event() for part in held}
 
         def step():
@@ -445,13 +450,13 @@ def silence():
                     (hub.root / "claude-waits").write_text("4")
                     (hub.root / "codex-waits").write_text("60")
                     hub.stops.add("stopped")
-                    hub.turns += [
+                    hub.turns += apart([
                         attempt(hub, "skills", "pi", "hello"), attempt(hub, "start", "pi", "hello"),
                         attempt(hub, "goal", "pi", "hello", goal_action="set", goal_id="goal", goal_revision=1,
                                 goal_objective="a goal"),
                         attempt(hub, "last", "pi", "hello"),
                         attempt(hub, "slow", "pi", "limited", dict(model="fixture/one", fallback=fallback)),
-                        attempt(hub, "stuck", "pi", "limited", dict(model="fixture/one", fallback=hangs))]
+                        attempt(hub, "stuck", "pi", "limited", dict(model="fixture/one", fallback=hangs))])
                     marks["began"] = now
             elif "ended" not in marks:
                 busy = {part for part in held if part != "skills/bundles/"} <= hub.waiting and hub.told
@@ -570,17 +575,18 @@ def claude_login():
         row = attempt(hub, "long", "claude-code", "login")
         hub.grants[row["token"]]["subscriptions"] = [base.plan("claude", json.dumps(login("claude-access-1")))]
         hub.turns = [row]
-        hub.tokens[3] = [dict(subscription="plan-claude", revision=4, value=json.dumps(login(THIRD_LOGIN)))]
 
         def step():
             if said(hub, "login") and not hub.reports and not hub.plans:
                 hub.plans = dict(refreshes=[dict(lease="lease-one", subscription="plan-claude", provider="claude",
                                                  revision=2, value=json.dumps(signed))])
+            if said(hub, "login", token="claude-access-2"):
+                hub.tokens[3] = [dict(subscription="plan-claude", revision=4, value=json.dumps(login(THIRD_LOGIN)))]
             return hub.completions
 
-        log = base.runs(hub, step, 120)
+        log = base.runs(hub, step, 200)
         assert [(row["token"], row["renewable"]) for row in said(hub, "login")] == [
-            ("claude-access-1", False), ("claude-access-2", False), (THIRD_LOGIN, False)], hub.live
+            ("claude-access-1", False), ("claude-access-2", False), (THIRD_LOGIN, False)], (said(hub, "login"), hub.live)
         wire = json.dumps([hub.events, hub.completions])
         assert hub.completions["long"]["outcome"] == "completed" and "now holding [redacted]" in wire, wire
         assert THIRD_LOGIN not in wire + log
@@ -656,7 +662,7 @@ def killed_turns():
     """Each turn of a killed runner is given back once at the next start, whether or not its start was acknowledged."""
     with fixture() as hub:
         gate = hub.held["attempts/claimed/started"] = threading.Event()
-        hub.turns = [attempt(hub, "running", "pi", "stuck"), attempt(hub, "claimed", "pi", "hello")]
+        hub.turns = apart([attempt(hub, "running", "pi", "stuck"), attempt(hub, "claimed", "pi", "hello")])
         with runner(hub) as process:
             until(hub, lambda: said(hub, "prompt") and "attempts/claimed/started" in hub.waiting, process=process)
             process.kill()
