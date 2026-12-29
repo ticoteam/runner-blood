@@ -24,13 +24,18 @@ THIRD_LOGIN = "third-access-token-of-the-plan"
 THREAD = "00000000-0000-4000-8000-000000000001"
 
 
+def clock():
+    """One clock for every process here. Python's own monotonic() starts with its process on some macOS versions."""
+    return time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
 def send(**fields):
     print(json.dumps(fields), flush=True)
 
 
 def journal(what, **fields):
     with (HOME / "journal").open("a") as log:
-        log.write(json.dumps(dict(what=what, command=NAME, at=time.monotonic(), **fields)) + "\n")
+        log.write(json.dumps(dict(what=what, command=NAME, at=clock(), **fields)) + "\n")
 
 
 def case_of(frame):
@@ -51,7 +56,7 @@ def pi_end(text, **more):
 def pi_ticks(stopped):
     """Each piece carries the moment it was written."""
     while not stopped.is_set() and not (HOME / "finish").exists():
-        pi_say(f"[{time.monotonic():.4f}]")
+        pi_say(f"[{clock():.4f}]")
         time.sleep(.05)
     if not stopped.is_set():
         pi_end("the watch is over")
@@ -252,7 +257,8 @@ import traceback  # noqa: E402
 
 import full_providers_login as base  # noqa: E402
 
-SILENCE = 12
+# Longer than the 15 seconds one request may take.
+SILENCE = 16
 
 
 class Patient(base.API):
@@ -295,7 +301,7 @@ class Hub(base.Hub):
         self.padding = {}                  # how much longer the hub's answer to one is
 
     def answer(self, path, body, token, key):
-        now = time.monotonic()
+        now = clock()
         parts = path.split("/")
         if parts[0] == "attempts" and token == base.RUNNER_TOKEN:
             name, action = parts[1], "/".join(parts[2:])
@@ -394,11 +400,11 @@ def runner(hub, **settings):
 
 
 def until(hub, done, seconds=40, process=None):
-    deadline = time.monotonic() + seconds
+    deadline = clock() + seconds
     while not done():
         state = ((hub.root / "run.log").read_text()[-2000:], hub.errors, dict(hub.reports), hub.completions)
         assert process is None or process.poll() is None, (process.returncode, state)
-        assert time.monotonic() < deadline, state
+        assert clock() < deadline, state
         time.sleep(.05)
 
 
@@ -443,7 +449,7 @@ def silence():
         gates = {part: threading.Event() for part in held}
 
         def step():
-            now = time.monotonic()
+            now = clock()
             if "began" not in marks:
                 if len(hub.arrived["watch"]) > 20 and len(hub.arrived["stopped"]) > 20:
                     hub.held.update(gates)
@@ -489,10 +495,12 @@ def silence():
         # A blocked loop would show the whole silence here.
         assert delays[-1] < 2 and gap < 2 and cancel < 1 and beat < 12
         ends = {name: row["outcome"] for name, row in hub.completions.items()}
+        # A goal command that cannot be checked in time ends in plain words, and holds up nobody else.
         assert ends == dict(watch="completed", stopped="interrupted", skills="completed", start="completed",
-                            goal="completed", last="completed", slow="completed", stuck="failed"), (
+                            goal="failed", last="completed", slow="completed", stuck="failed"), (
                                 hub.completions, log[-2000:])
         assert "hello from the fallback" in json.dumps(hub.completions["slow"])
+        assert hub.completions["goal"]["text"] == "Could not verify the current goal", hub.completions["goal"]
 
 
 def long_answer():
@@ -500,7 +508,7 @@ def long_answer():
     with fixture() as hub:
         hub.padding["long"] = 300_000
         hub.turns = [attempt(hub, "long", "pi", "hello"), attempt(hub, "next", "pi", "hello")]
-        base.runs(hub, lambda: "next" in hub.completions and time.monotonic() > hub.settled["long"][0] + 3, 60)
+        base.runs(hub, lambda: "next" in hub.completions and clock() > hub.settled["long"][0] + 3, 60)
         assert len(hub.settled["long"]) == 1, hub.settled
 
 

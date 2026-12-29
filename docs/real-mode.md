@@ -56,6 +56,7 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 * A turn on a Tico model needs the Gateway's key from `runner-gateway-credentials`. This runner never asks for it, because it does not run a bot as a user of its own, and the Rust runner refuses such a turn for the same reason.
 * A limit above 24 hours is kept. The Rust runner shortens it for a turn on a Tico model.
 * A credential read that the hub refuses for good fails its turn in plain words. The Rust runner gives the turn back. Both give it back when the hub cannot answer.
+* A goal command fails if the hub does not answer its check within 15 seconds.
 * One event over two million bytes is refused by the hub, and the turn is then dropped here. The Rust runner loses the same event.
 * One frame to a provider is at most four million bytes. What a provider writes to its error output is not kept.
 * The binary has no embedded root list. On macOS it reads `/etc/ssl/cert.pem`, so a CA that exists only in the keychain needs `TICO_CA_BUNDLE`.
