@@ -75,6 +75,9 @@ def exchange(case):
             if path == "runners/me/browser-exit/tunnels":
                 assert data == {"bot": "bot1", "host": "fixture.invalid", "port": 443}
                 return 200, {"tunnel_id": "sample", "ticket": ticket}
+            if path == "attempts/a1/complete" and data["outcome"] == "failed" and "a1" not in hub.starts:
+                # The real hub refuses "failed" for a turn whose start it never saw.
+                return 409, {"error": {"code": "not_started"}}
             status, response = original(path, data, key)
             if path == "jobs/claim" and response["attempt"] and hub.claims == 1:
                 response["attempt"].update(browser_exit={"name": "fixture"},
@@ -90,7 +93,7 @@ def exchange(case):
         assert sent == ([(130, b"fixture-request")] if case in ("good", "wrong-body") else []), case
         assert hub.completions["a2"]["text"] == "parallel"
         assert ("a1" in hub.starts) == (case == "good")
-        expected = "completed" if case == "good" else "failed"
+        expected = "completed" if case == "good" else "interrupted"
         assert hub.completions["a1"]["outcome"] == expected, case
         print("PASS synthetic WebSocket", case, flush=True)
 

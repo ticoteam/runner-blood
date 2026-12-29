@@ -257,7 +257,9 @@ priv fn place_checkout(mut bridge: Bridge, port: u64, mut t: Turn, at: u64) -> b
         }
     }
     if !t.checkout_ready {
-        t.outcome = "failed"
+        // The hub refuses "failed" for a turn that has not started. Handing
+        // it back lets the hub try again at once.
+        t.outcome = "interrupted"
         t.text = "Fixture preparation failed"
         return false
     }
@@ -289,7 +291,7 @@ priv fn prepare_start(mut bridge: Bridge, mut pressure: Pressure, port: u64, mut
     if !place_checkout(mut bridge, port, mut t, at) { return false }
     if !prepare_browser_exit(mut bridge, port, t.attempt, at, mut t.channel) {
         t.prepared = false
-        t.outcome = "failed"
+        t.outcome = "interrupted"
         t.text = "Browser exit unavailable for this turn"
         return false
     }
@@ -304,7 +306,7 @@ priv fn browser_connected(mut t: Turn, at: u64) -> bool needs { Local } {
     abandon(mut t.channel.transfer)
     t.channel = Channel {}
     if progress > 0 { return true }
-    t.outcome = "failed"
+    t.outcome = "interrupted"
     t.text = "Browser exit unavailable for this turn"
     false
 }
