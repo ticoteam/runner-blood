@@ -291,7 +291,6 @@ priv fn execute_checkout(action: str, name: str, task: str, scoped: bool, retire
     }
     let fresh_add = link.checkout_state == "initializing" && action == "add" && !entry_exists(path)?
     if fresh_add {
-        let root = std.sys.Fs.resolve(".")?
         let target = git(base, ["rev-parse", "--verify", "refs/heads/main"])?
         if link.branch != branch || (!scoped && link.checkout_target != target) {
             fail Refusal { detail: "checkout target changed during initialization" }
@@ -299,7 +298,7 @@ priv fn execute_checkout(action: str, name: str, task: str, scoped: bool, retire
         if scoped && link.session {
             session_add(base, path, branch, target, marker, mut link)?
         } else {
-            let _ = git(base, ["worktree", "add", "--quiet", "-b", branch, "$root/$path", target])?
+            branch_add(base, path, branch, target)?
         }
     }
     if link.session && !fresh_add && (action == "add" || action == "cleanup" || action == "grant") {
