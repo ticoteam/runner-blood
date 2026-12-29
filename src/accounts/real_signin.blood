@@ -761,19 +761,24 @@ priv fn signins_post(mut host: RealSignIns, port: u64, now: u64, mut scratch: st
 
 priv fn signins_tick(mut host: RealSignIns, base: RealTurn, word: HubWord, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool
     needs { Local, std.sys.Fs } {
+    // The question comes first, so a new sign-in begins in the same pass.
+    signins_poll(mut host, base, word, port, now, mut scratch)
     for i in 0..host.sessions.len() { signin_step(mut host.sessions[i], now) }
-    let ended = now >= host.retry && signins_post(mut host, port, now, mut scratch)
+    now >= host.retry && signins_post(mut host, port, now, mut scratch)
+}
+
+priv fn signins_poll(mut host: RealSignIns, base: RealTurn, word: HubWord, port: u64, now: u64, mut scratch: std.bytes.Bytes)
+    needs { Local, std.sys.Fs } {
     if host.poll.handle.is_none() {
         // One under way is followed closely: a pasted code or a cancel.
         let followed = HubWord { pushed: word.pushed && host.sessions.is_empty(), away: word.away }
-        if !poll_due(mut host.asks, followed, now, 2000) { return ended }
+        if !poll_due(mut host.asks, followed, now, 2000) { return }
         poll_asked(mut host.asks, now)
     }
     if browser_http(mut host.poll, port, "runner-logins", "", "", now, mut scratch) is .Some(r) {
         host.asks.failed = retryable(r)
         if success(r) { signins_received(mut host, base, r.body, now) }
     }
-    ended
 }
 
 priv fn signins_stop(mut host: RealSignIns) needs { Local, std.sys.Fs } {

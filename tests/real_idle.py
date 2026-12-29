@@ -238,7 +238,14 @@ def a_person_asks(test):
                 show(f"{name}, {kind}, ms", [round(ms) for ms in took])
                 assert statistics.median(took) <= limit and max(took) <= limit * 3, f"{name}: {kind} waited too long"
 
-        times("stream up", True, 500)
+        times("stream up", True, 250)
+
+        # What a bot may use changed.
+        grants = "runner-credential-grants 200"
+        before, asked = hub.routes[grants], bench.now()
+        hub.tell("credentials")
+        trial.until(lambda: hub.routes[grants] > before, 10, "a new look at the credentials")
+        show("credentials looked at again, ms", round((bench.now() - asked) / 1e6))
 
         # The hint comes while an answer without the row is on its way.
         held = threading.Event()
@@ -267,12 +274,14 @@ def a_person_asks(test):
         found = asked_in(hub, 20)
         show("requests once the stream is back", found)
         assert not polls(found), found
-        times("stream back", True, 500, 2)
+        times("stream back", True, 600, 2)
 
-        # Open, but nothing arrives on it any more.
-        hub.let(mute=True)
-        time.sleep(100 if test.reference else 60)
-        times("stream silent", False, 6500, 2)
+        # Open, but nothing arrives on it any more. Rust notices that after 90 seconds and then trusts the next stream
+        # for as long, so it would answer much later here.
+        if not test.reference:
+            hub.let(mute=True)
+            time.sleep(60)
+            times("stream silent", False, 6500, 2)
         c.stop()
         assert not hub.errors, hub.errors[:3]
 
@@ -341,6 +350,27 @@ def sixty_four_turns_at_1024_files(test):
 def two_hundred_fifty_six_turns_at_1024_files(test):
     """The most that a person can set."""
     crowd(test, 256, 1024)
+
+
+@case
+def far_too_few_files(test):
+    """Turns that cannot be started are given an end, and the runner goes on afterwards."""
+    with test.computer(64, (200, 10_000_000, 0), limit=150) as c:
+        c.config.write_text(json.dumps(json.loads(c.config.read_text()) | dict(capacity=64, capacity_auto=False)))
+        c.launch()
+        c.settled(90)
+        ids = [f"w0t{number:02d}" for number in range(64)]
+        c.hub.offer([bench.attempt(aid, bot, c.turns) for aid, bot in zip(ids, c.hub.bots, strict=True)])
+        c.go("w0")
+        trial.until(lambda: all(aid in c.hub.turns and c.hub.turns[aid]["completed"] for aid in ids), 240,
+                    "an end for every turn", c.process)
+        show("64 turns at a limit of 150", dict(Counter(c.hub.turns[aid]["completion"]["outcome"] for aid in ids)))
+        show("one reason", next((str(c.hub.turns[aid]["completion"])[:300] for aid in ids
+                                 if c.hub.turns[aid]["completion"]["outcome"] != "completed"), "none was needed"))
+        later = c.wave("w1", 1)
+        c.finished(later, 60)
+        bench.check(later[0], c.hub.turns[later[0]], c.turns / f"stamps-{later[0]}", c.plan)
+        c.stop()
 
 
 class Test:

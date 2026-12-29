@@ -574,6 +574,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 call_hints(mut t, feed, voice_release, at / 1000)
             }
             if feed.wake.contains("config") { browsers.asks.wake = true }
+            if feed.wake.contains("sync") { checkup.asks.wake = true }
             feed_taken(mut feed, at / 1000)
             feed.bots.clear()
             feed.voice.clear()
@@ -616,7 +617,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         }
         if stop_at == 0 {
             let signing = !accounts.real.signins.sessions.is_empty()
-            if checkup_tick(mut checkup, port, at / 1000, signing, feed.wake.contains("sync"), mut scratch) { beat_at = 0 }
+            if checkup_tick(mut checkup, port, at / 1000, signing, word, mut scratch) { beat_at = 0 }
             // The first report waits for the first answers, and so does leaving.
             if !checkup_settled(checkup, at / 1000) { idle_since = at }
         }
@@ -894,6 +895,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             watch_turns(active)
             if round.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             if negotiation.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+            real_accounts_watch(accounts.real)
             let limit_us: u64 = if active.is_empty() && pool.reaping.is_empty() { 25000 } else { 2000 }
             let _ = Local.wait(wait_floor(active.len()), limit_us)
         }

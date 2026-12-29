@@ -522,6 +522,55 @@ def second_process_on_one_folder(company):
     one_answer(hub, bot.do("still"), "still")
 
 
+@case
+def a_person_asks_a_quiet_computer(company):
+    """A sign-in and a credential import begin at once though the computer asks for neither while its stream is up.
+
+    The stand-in knows no `login`, so the sign-in fails as soon as it has begun. That is all this case needs."""
+    hub, computer = company.hub, company.computer("asks").enrol().start()
+    bot = computer.bot("asks")
+    one_answer(hub, bot.do("settled"), "settled")
+    secrets = computer.projects / "secrets"
+    secrets.mkdir(mode=0o700, exist_ok=True)
+    (secrets / "asks.env").write_text("ANVIL_KEY=forty-two-anvils\n")
+    (secrets / "asks.env").chmod(0o600)
+
+    def began():
+        return [row["at"] for row in computer.journal("unknown") if row["argv"][:1] == ["login"]]
+
+    def sign_in(limit):
+        before, asked = len(began()), time.time()
+        path = f"computers/{computer.id}/logins"
+        login = hub.call("POST", path, dict(runtime="codex"))["id"]
+        eventually(lambda: len(began()) > before, 60, lambda: "never began: " + json.dumps(hub.call("GET", f"{path}/{login}")))
+        took = began()[before] - asked
+        eventually(lambda: hub.call("GET", f"{path}/{login}")["state"] == "failed", 60, "the sign-in never ended")
+        print("  the sign-in began after %.2f s" % took)
+        assert took < limit, took
+
+    def bring_in(limit):
+        asked = time.time()
+        made = hub.call("POST", "credential-imports", dict(bot="asks", env="ANVIL_KEY", name="Anvils"))["id"]
+        done = eventually(lambda: (row := hub.call("GET", "credential-imports/" + made))["state"] != "requested" and row, 60,
+                          "the import never ended")
+        took = time.time() - asked
+        print("  the import took %.2f s" % took, done["state"], done["message"])
+        assert done["state"] == "done" and took < limit, (done, took)
+
+    # Past the first round of questions after a connection, only a hint is this quick.
+    time.sleep(45)
+    for _ in range(2):
+        sign_in(1.5)
+        bring_in(1.5)
+        time.sleep(7)
+    # The hub goes away and comes back, and is asked at once.
+    hub.kill()
+    time.sleep(3)
+    hub.start()
+    sign_in(20)
+    bring_in(20)
+
+
 def handed_over_after_a_kill(company):
     """The first binary dies in a turn, and the other one finds what it left."""
     hub, computer = company.hub, company.computer("hand-crash").enrol().start()

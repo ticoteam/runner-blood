@@ -42,6 +42,14 @@ priv fn real_accounts_tick(mut host: RealAccounts, mut renewals: CodexRenewals, 
     signins_tick(mut host.signins, host.base, word, port, now, mut scratch)
 }
 
+// An answer to one of these ends the run loop's wait.
+priv fn real_accounts_watch(host: RealAccounts) needs { Local } {
+    if host.signins.poll.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+    if host.signins.post.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+    if host.imports.poll.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+    if host.imports.post.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+}
+
 // While the last turns run on, only their plans are looked after. A refresh
 // the hub leases to this computer meanwhile is done, or it would wait there.
 priv fn real_accounts_renew(mut host: RealAccounts, mut renewals: CodexRenewals, word: HubWord, port: u64, now: u64, mut scratch: std.bytes.Bytes)

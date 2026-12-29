@@ -65,6 +65,8 @@ priv fn imports_done(mut host: RealImports) {
 
 priv fn imports_tick(mut host: RealImports, base: RealTurn, word: HubWord, port: u64, now: u64, mut scratch: std.bytes.Bytes)
     needs { Local, std.sys.Fs } {
+    if host.id.is_empty() && host.queue.is_empty() { imports_poll(mut host, word, port, now, mut scratch) }
+    if host.id.is_empty() && host.queue.try_remove(0) is .Some(item) { import_begin(mut host, base, item, now) }
     if !host.id.is_empty() {
         if host.body.is_empty() {
             let state = real_run_step(mut host.run, now)
@@ -80,9 +82,10 @@ priv fn imports_tick(mut host: RealImports, base: RealTurn, word: HubWord, port:
             if !success(r) { host.asks.failed = true }
             imports_done(mut host)
         }
-        return
     }
-    if host.queue.try_remove(0) is .Some(item) { import_begin(mut host, base, item, now); return }
+}
+
+priv fn imports_poll(mut host: RealImports, word: HubWord, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
     if host.poll.handle.is_none() {
         if !poll_due(mut host.asks, word, now, 5000) { return }
         poll_asked(mut host.asks, now)
