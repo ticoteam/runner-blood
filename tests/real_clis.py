@@ -206,7 +206,7 @@ class Bench:
         return 404, {}
 
     def setup(self):
-        return dict(runtime=self.harness, harness=self.harness, model=MODELS[self.harness])
+        return dict(runtime=self.runtime, model=MODELS[self.harness])
 
     def grant(self, key):
         """How the hub lends this harness its sign-in, and the authority its command must trust."""
@@ -216,7 +216,8 @@ class Bench:
         if self.harness == "claude-code":
             return dict(credentials=items, subscriptions=[dict(plan, value=key, env="CLAUDE_CODE_OAUTH_TOKEN")])
         if self.harness == "codex":
-            return dict(credentials=items, subscriptions=[dict(plan, value=codex_login(key))])
+            return dict(credentials=items, subscriptions=[
+                dict(plan, kind="codex_login", file="auth.json", value=codex_login(key))])
         if self.harness == "pi":
             return dict(credentials=items + [dict(id="router", name="Router", env="OPENROUTER_API_KEY", value=key)])
         return dict(credentials=items)
@@ -301,7 +302,8 @@ class Bench:
             assert secret not in wire, f"{secret[:16]} was published by {name}"
             assert secret not in log, f"{secret[:16]} is in the runner's log"
         with self.vendors.guard:
-            sent = [(row["host"] + row["path"], row["authorization"] + row["raw"]) for row in self.vendors.requests]
+            sent = [(row["host"] + row["path"], row["authorization"] + row["raw"]) for row in self.vendors.requests
+                    if row["host"] != "api.github.com"]  # A Git token is for GitHub.
         for secret in [GIT_TOKEN, GH_TOKEN, RUNNER_TOKEN] + [f"{name}-attempt-token" for name in self.grants]:
             assert not [where for where, text in sent if secret in text], f"{secret} was sent to a vendor"
 

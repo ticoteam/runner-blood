@@ -125,14 +125,16 @@ def anthropic_call(body):
 
 
 def openai_call(body):
-    items, tools = [], []
+    items, tools, offered = [], [], list(body.get("tools", []))
     for item in body.get("input", []):
+        # Newer models are told of their tools inside the conversation.
+        offered += item.get("tools") or []
         kind = item.get("type", "message")
         if kind == "message":
             items.append((item["role"], flat(item["content"])))
         elif kind.endswith("_output"):
             items.append(("result", flat(item.get("output") or item.get("tools"))))
-    for tool in body.get("tools", []):
+    for tool in offered:
         inside = tool.get("tools") if tool.get("type") == "namespace" else None
         for each in inside or [tool]:
             tools.append(dict(name=each.get("name") or each["type"], kind=each["type"], schema=each.get("parameters"),

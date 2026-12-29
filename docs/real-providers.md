@@ -51,7 +51,7 @@ Parts of the contract are adapted from Tico's Apache-2.0 runner at c4cf6bd113. E
 * A bot's existing Claude or Gemini settings are not linked into a plan's home.
 * An environment grant with several lines is refused. A file grant is not.
 * Browser variables are not passed to a real turn.
-* A secret split across two streamed pieces is not masked.
+* A secret the model writes in pieces is masked only when the pieces belong to the same stream of text.
 * A claim recorded before a restart has no token on disk, so it cannot start again.
 * Finding and checking a fallback command can hold the scheduler for up to five seconds.
 * Reading an Antigravity reply back from its step database is not part of this work.

@@ -67,6 +67,66 @@ priv fn gather_push(mut g: Gather, mut rows: Vec<str>, raw: str, now: u64, voice
     if g.bytes >= JOIN_BYTES { gather_drain(mut g, mut rows) }
 }
 
+// A secret can arrive in several streamed pieces, and no single line then holds
+// all of it. The end of the text that could still become one waits here.
+priv struct Unsent {
+    head: std.json.Value = .Null
+    text: str = ""
+}
+
+priv fn unfinished_secret(text: str, masks: Vec<str>) -> u64 {
+    let longest: u64 = 0
+    for secret in masks {
+        if secret.len() < 8 { continue }
+        let n = std.num.min(secret.len() - 1, text.len())
+        while n > longest {
+            let from = text.len() - n
+            let same: u64 = 0
+            while same < n && text.byte(from + same) == secret.byte(same) { same += 1 }
+            if same == n { longest = n; break }
+            n -= 1
+        }
+    }
+    longest
+}
+
+priv fn unsent_drain(mut u: Unsent, mut rows: Vec<str>) {
+    if u.text.is_empty() { return }
+    rows.push(command_row(u.head, "text", .Str(u.text.clone())).encode())
+    u.head = .Null
+    u.text = ""
+}
+
+priv fn hide_split(mut u: Unsent, masks: Vec<str>, events: Vec<str>) -> Vec<str> {
+    let rows: Vec<str> = []
+    for raw in events {
+        let event = json(raw)
+        if string(event, "kind") != "delta" || field(event, "text").as_str().is_none() {
+            unsent_drain(mut u, mut rows)
+            // A whole reply can be put together from pieces too.
+            rows.push(real_mask(raw, masks))
+            continue
+        }
+        if !u.text.is_empty() && !same_delta(u.head, event) { unsent_drain(mut u, mut rows) }
+        let text = real_mask("${u.text}${string(event, "text")}", masks)
+        let ready = text.len() - unfinished_secret(text, masks)
+        u.text = text[ready..text.len()].clone()
+        u.head = event.clone()
+        if ready > 0 { rows.push(command_row(event, "text", .Str(text[0..ready].clone())).encode()) }
+    }
+    rows
+}
+
+// The turn writes no more, so what is still waiting never became a secret.
+priv fn release_unsent(db: runner.storage.Db, mut t: Turn)
+    needs { runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let rows: Vec<str> = []
+    unsent_drain(mut t.unsent, mut rows)
+    if rows.is_empty() { return }
+    flush_gather(db, mut t, now_us())?
+    store_events(db, mut t, rows, now_us())?
+}
+
 priv fn flush_gather(db: runner.storage.Db, mut t: Turn, at: u64)
     needs { runner.storage.SQLite } fails { runner.storage.Error } {
     if t.gather.due == 0 { return }
@@ -80,7 +140,8 @@ priv fn record_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: 
     if events.is_empty() { return }
     let ready: Vec<str> = []
     let voice = !t.voice.call.is_empty()
-    for raw in events { gather_push(mut t.gather, mut ready, raw, at, voice) }
+    let shown = if t.real.active { hide_split(mut t.unsent, t.real.masks, events) } else { events.clone() }
+    for raw in shown { gather_push(mut t.gather, mut ready, raw, at, voice) }
     if !ready.is_empty() { store_events(db, mut t, ready, at)? }
 }
 
@@ -150,4 +211,18 @@ test "a ready first batch joins adjacent words and thoughts but not tools or voi
     for i in 0..expected.len() { assert string(json(rows[i]), "text") == expected[i] }
     assert string(json(rows[1]), "delta_kind") == "thought"
     assert string(json(rows[3]), "kind") == "tool"
+}
+
+test "a secret split across streamed pieces is hidden and ordinary text is not lost" {
+    let u = Unsent {}
+    let masks: Vec<str> = ["sk-example-secret"]
+    let pieces: Vec<str> = [r#"{"kind":"delta","text":"Key sk-exa"}"#, r#"{"kind":"delta","text":"mple-sec"}"#,
+        r#"{"kind":"delta","text":"ret, then s"}"#, r#"{"kind":"delta","text":"o on β s"}"#, r#"{"kind":"tool"}"#]
+    let rows = hide_split(mut u, masks, pieces)
+    let text = ""
+    for row in rows { text.push(string(json(row), "text")) }
+    assert text == "Key [redacted], then so on β s"
+    assert string(json(rows[rows.len()-1]), "kind") == "tool" && u.text.is_empty()
+    let other = hide_split(mut u, masks, [r#"{"kind":"delta","text":"sk-ex","item":"a"}"#, r#"{"kind":"delta","text":"b","item":"b"}"#])
+    assert other.len() == 2 && string(json(other[0]), "text") == "sk-ex" && string(json(other[0]), "item") == "a"
 }
