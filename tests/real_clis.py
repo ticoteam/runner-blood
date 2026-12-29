@@ -339,6 +339,11 @@ def script(bench):
                 return dict(text=["Looking ", "first."], call=shell(call, f"{place} work"))
             if any("Fixture Team" in result for result in results):
                 return dict(text=SAYS)
+            code = call.tool("exec")
+            if code and code.get("kind") == "custom" and len(results) == 1:
+                # Codex has its model reach a server's tools from a program.
+                return dict(call=(code, 'const r = await tools.mcp__tico__tico_team_show({team: "R&D"}); '
+                                        'text(JSON.stringify(r));'))
             tool = call.tool("tico_team_show")
             if len(results) == 1 and (not tool or tool.get("deferred")):
                 search = call.tool("ToolSearch", "tool_search")
@@ -465,7 +470,7 @@ def failing(case):
         done = bench.ended(name, 90)
         kinds = [(event["kind"], event["payload"]) for event in bench.events[name]]
         print("      ", json.dumps(done)[:900], "\n      ", json.dumps(kinds)[-900:], flush=True)
-        assert done["outcome"] == "failed", done
+        assert done["outcome"] == "failed" and bool(done.get("limited")) == (case == "limit"), done
     check.__doc__ = f"The vendor's {case} answer ends the turn as failed."
     check.__name__ = case
     return check

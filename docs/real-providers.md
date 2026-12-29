@@ -45,8 +45,7 @@ Parts of the contract are adapted from Tico's Apache-2.0 runner at c4cf6bd113. E
 
 ### Launch
 
-* A real turn still has no working hub tools. Each command is told to start `fixture-tools` with its lease, but that program accepts only a synthetic fixture and the host takes only fixture lease names. In a real turn it exits at once and the command reports a failed server. The other half belongs in `src/main.blood` and `src/host.c`.
-* Codex and the Node commands may close inherited descriptors before they start an MCP server. If one does, the lease name leads nowhere. This has not been checked against the real commands.
+* The published Claude Code 2.1.358, Codex 0.180.0 and Pi 1.12.0 start Tico's hub tools with the turn's lease and get an answer. This is checked on Linux by `tests/real_clis.py`. Other versions, macOS and Antigravity are not checked.
 * Third-party MCP connections that need the hub's relay are not offered.
 * A bot's existing Claude or Gemini settings are not linked into a plan's home.
 * An environment grant with several lines is refused. A file grant is not.

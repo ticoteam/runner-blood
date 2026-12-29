@@ -1,6 +1,6 @@
 name: Real provider commands
-# The published Claude Code, Codex and Pi, driven by each runner on a
-# machine that has no network while they run. See tests/real_clis.py.
+# The published Claude Code, Codex and Pi, driven by this runner on
+# a machine that has no network while they run. See tests/real_clis.py.
 on:
   push:
     branches: [mchusma/prod-real-clis, mchusma/runner-blood]
@@ -13,11 +13,6 @@ concurrency:
 jobs:
   turns:
     if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && !contains(github.event.head_commit.message, '[no real]')
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [blood, rust]
-    name: ${{ matrix.runner }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -30,10 +25,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - if: matrix.runner == 'blood'
-        uses: ./.github/actions/blood-runner
-      - if: matrix.runner == 'rust'
-        uses: ./.github/actions/rust-runner
+      - uses: ./.github/actions/blood-runner
       - name: Install the published commands
         run: |
           mkdir -p "$RUNNER_TEMP/clis/bin"
@@ -47,9 +39,6 @@ jobs:
             "bin/$name" --version
           done
       - name: Whole turns with no network
-        run: |
-          case ${{ matrix.runner }} in
-            blood) set -- "$BLOOD_RUNNER" ;;
-            rust) set -- "$RUST_RUNNER" --tico "$TICO_SOURCE" ;;
-          esac
-          ci/offline.sh python3 -B tests/real_clis.py "$@" --clis "$RUNNER_TEMP/clis/bin" claude-code codex pi
+        run: >
+          ci/offline.sh python3 -B tests/real_clis.py "$BLOOD_RUNNER"
+          --clis "$RUNNER_TEMP/clis/bin" claude-code codex pi

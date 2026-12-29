@@ -51,7 +51,7 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 * The binary has no embedded root list. On macOS it reads `/etc/ssl/cert.pem`, so a CA that exists only in the keychain needs `TICO_CA_BUNDLE`.
 * Updates start only from the command. There is no polling, deferral or default release source, and releases carry a checksum but no signature.
 * Capacity is measured from the whole computer. cgroup CPU limits are ignored.
-* Installed provider CLIs, GitHub, a real Chrome and a real gateway have never been used. The tests use fakes for all four.
+* GitHub, a real Chrome and a real gateway have never been used. The tests use fakes for all three. The published Claude Code, Codex and Pi commands run whole turns against [made-up vendors](../tests/real_clis.py) on Linux only. Antigravity and every live vendor are untested.
 * If the relay stops during a turn, that turn's gateway calls fail. The next turn starts a new one.
 * Tool connections go to the hub's own proxy with the token the hub gave, so a turn never uses the relay's `tool` leases.
 * A voice turn's processes carry no mark. Marks left by a runner that crashed are not swept.
