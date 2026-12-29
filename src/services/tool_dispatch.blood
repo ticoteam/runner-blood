@@ -1024,7 +1024,7 @@ test "general managed tool compilation enforces required fields, coercion and ro
     let .Some(update_task) = td_find_spec("tico_task_update") else { assert false; return }
     let missing = td_compile_tool(update_task, json(r#"{"bogus":1}"#))
     assert missing.error_code == "usage" && missing.error_detail.contains("task_id") && missing.error_detail.contains("bogus")
-    let patched = td_compile_tool(update_task, json(r#"{"task_id":"#42","status":"done","version":3.0}"#))
+    let patched = td_compile_tool(update_task, json("{\"task_id\":\"#42\",\"status\":\"done\",\"version\":3.0}"))
     assert patched.error_code.is_empty() && patched.method == "PATCH" && patched.path == "tasks/%2342"
     assert patched.body.contains(r#""version":3"#)
     let bad_route = td_compile_route("POST", "org", json("{}"), json("{}"), "")
