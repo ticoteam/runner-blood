@@ -8,7 +8,13 @@ one in the text is obeyed in order:
   sh=COMMAND      runs a shell command in the turn's folder, with the turn's environment
   stream=N        sends N pieces of text
   hold=WORD       waits until the file `release-WORD` exists beside the journal
+  command=WORD    the same, shown as a command that the turn runs
   fail=TEXT       ends the turn as failed
+  shown=COMMAND   runs a shell command and reports it as a tool call of the turn
+  complain=TEXT   writes a line to the error output
+  die=CODE        ends the whole process
+  note=N          says N characters on the way, in one message that is not the answer
+  long=N          makes the answer N characters longer
 
 Threads are files under CODEX_HOME, so a thread that was never started here cannot be
 resumed. A server gets only the variables the real Codex passes on. Everything that
@@ -110,18 +116,41 @@ class Server:
                 for number in range(int(value)):
                     piece(f"piece {number}. ")
                     time.sleep(.02)
-            elif key == "hold":
+            elif key in ("hold", "command"):
+                item = {"type": "commandExecution", "id": "c" + turn, "command": "make anvils", "processId": "7"}
+                if key == "command":
+                    send({"method": "item/started", "params": {"threadId": thread, "turnId": turn, "item": item}})
                 journal("hold", name=name, word=value)
                 while not (ROOT / f"release-{value}").exists() and not stop.is_set():
-                    time.sleep(.05)
+                    time.sleep(.005 if key == "command" else .05)
+                # Codex ends a turn that is stopped without a word about the command it ran.
+                if key == "command" and not stop.is_set():
+                    send({"method": "item/completed", "params": {"threadId": thread, "turnId": turn, "item": dict(
+                        item, status="completed", exitCode=0)}})
             elif key == "sh":
                 done = subprocess.run(["bash", "-c", value], cwd=cwd, env=env, capture_output=True, text=True, timeout=120)
                 journal("sh", name=name, code=done.returncode, out=done.stdout[-3000:], err=done.stderr[-3000:])
                 said.append(f"sh={done.returncode}")
             elif key == "tool":
                 said.append("tool=" + self.tool(name, (config.get("mcp_servers") or {}), value, cwd))
+            elif key == "shown":
+                item = {"type": "commandExecution", "id": "c" + turn, "command": value, "status": "inProgress"}
+                send({"method": "item/started", "params": {"threadId": thread, "turnId": turn, "item": item}})
+                done = subprocess.run(["bash", "-c", value], cwd=cwd, env=env, capture_output=True, text=True, timeout=120)
+                item = {**item, "status": "failed" if done.returncode else "completed", "exitCode": done.returncode,
+                        "aggregatedOutput": done.stdout + done.stderr}
+                send({"method": "item/completed", "params": {"threadId": thread, "turnId": turn, "item": item}})
+            elif key == "complain":
+                print(value, file=sys.stderr, flush=True)
+            elif key == "die":
+                os._exit(int(value))
             elif key == "fail":
                 failed = value
+            elif key == "note":
+                send({"method": "item/completed", "params": {"threadId": thread, "turnId": turn, "item": {
+                    "type": "agentMessage", "id": "n" + turn, "text": "n" * int(value), "phase": "commentary"}}})
+            elif key == "long":
+                said.append("\u00e9" * int(value))
         if stop.is_set():
             journal("stopped", name=name)
             send({"method": "turn/completed", "params": {"threadId": thread,

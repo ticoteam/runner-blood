@@ -152,6 +152,56 @@ def pull(place):
     assert "memory/state.md" in said["repo_sync_problem"] and "1 commits" in said["repo_sync_problem"], said
 
 
+def earlier_fetch(place):
+    """A chat may start on a fetch from before, which it takes only forward."""
+    tracked, behind = "refs/remotes/origin/main", "refs/tico/fetched/origin/main"
+    ref = lambda name: place.git("rev-parse", "--verify", "-q", name, check=False)
+    recent = lambda **more: place.place(recent=tracked, own=True, **more)
+    old = place.head()
+    said = place.place()
+    assert said["fetched"] == tracked and said["own"] and not said["skipped"], said
+    new = place.elsewhere("knowledge/new.md", "new\n")
+    said = recent()
+    assert said["skipped"] and said["fetched"] == "" and place.head() == old, said
+    # The fetch beside a turn moves its own ref alone.
+    said = place.ask("behind")
+    assert said["fetched"] == tracked and said["problem"] == "" and ref(behind) == new and ref(tracked) == old, said
+    # Unsaved work stays, and so does what the turn would have started on.
+    (place.main / "draft.md").write_text("unsaved\n")
+    said = recent()
+    assert not said["skipped"] and place.head() == old and ref(tracked) == old, said
+    (place.main / "draft.md").unlink()
+    said = recent()
+    assert said["skipped"] and place.head() == new == ref(tracked), said
+    # What came from another branch than the one it follows now does not count.
+    said = place.place(recent="refs/remotes/origin/next", own=True)
+    assert not said["skipped"] and said["fetched"] == tracked, said
+    # This turn's own later commits and pushes are ahead of the last fetch beside one.
+    place.commit(place.main, "memory/a.md", "ours\n")
+    said = request(place, "publish")
+    assert said["fetched"] == tracked and place.remote_head() == place.head(), said
+    assert recent()["skipped"] and ref(tracked) == place.head()
+    assert "fetched" not in request(place, "publish"), "nothing was pushed"
+    # A copy for a person's own chat takes nothing of it along.
+    copy = place.home / "copy"
+    said = recent(copy=str(copy))
+    assert said["skipped"] and place.git("for-each-ref", "refs/tico", cwd=copy) == "", said
+    # The remote's branch is replaced: this turn fetches, and the old record is gone.
+    place.git("fetch", "-q", cwd=place.other)
+    place.git("reset", "-q", "--hard", old, cwd=place.other)
+    rewritten = place.commit(place.other, "knowledge/other.md", "other\n")
+    place.git("push", "-q", "--force", cwd=place.other)
+    place.ask("behind")
+    assert ref(behind) == rewritten
+    said = recent()
+    assert said["rewritten"] and not said["skipped"] and said["fetched"] == tracked, said
+    assert ref(tracked) == rewritten and ref(behind) == "", said
+    # A remote that is away gives a reason and moves nothing.
+    place.git("remote", "set-url", "origin", place.root / "gone.git")
+    said = place.ask("behind")
+    assert said["problem"] and not said.get("fetched") and ref(behind) == "", said
+
+
 def shared(place):
     # A folder that several branches use puts its own commits on top.
     ours = place.commit(place.main, "memory/state.md", "ours\n")
@@ -296,6 +346,21 @@ def scrub(place):
     said = request(place, "publish")
     assert place.remote_head() == clean and said["notes"] == [], said
 
+    # A rebase or an amend that keeps the secret does not free its commit. One without it does.
+    since = place.head()
+    place.commit(place.main, "memory/token.md", SECRET)
+    assert ask()["committed"] == "secret"
+    theirs = place.elsewhere("memory/theirs.md", "theirs\n")
+    for words in (("pull", "-q", "--rebase"), ("commit", "-q", "--amend", "-m", "Another name")):
+        place.git(*words)
+        said = request(place, "publish")
+        assert place.remote_head() == theirs, ("the secret went out", words, said)
+        assert "contains a secret" in said["notes"][0], said
+    (place.main / "memory/token.md").write_text("none\n")
+    place.git("commit", "-q", "-a", "--amend", "-m", "Without it")
+    said = request(place, "publish")
+    assert place.remote_head() == place.head() and said["notes"] == [], said
+
 
 def publish(place):
     # A remote that is away leaves the commits for next time.
@@ -326,6 +391,7 @@ def publish_task(place):
     place.task("t-1")
     path = place.projects / "sessions/bot-ops/t-1"
     ask = lambda **more: request(place, "publish", folder=str(path), task="t-1", **more)
+    remove = lambda: request(place, "remove", folder=str(path), task="t-1")["removed"]
     (path / "memory/learned.md").write_text("learned\n")
     (path / "memory/large.bin").write_text("held back")
     (path / "work.txt").write_text("unfinished\n")
@@ -338,15 +404,17 @@ def publish_task(place):
     assert author == "Ops <ops@bots.tico.invalid>", author
     assert "Tico-Run: run-1" in place.git("log", "--format=%B", "main", cwd=place.remote)
     # The task is over, but this computer has the only copy of two files.
-    assert not said["removed"] and (path / "work.txt").exists(), said
+    assert said["finished"] and not remove() and (path / "work.txt").exists(), said
     (path / "work.txt").unlink(), (path / "memory/large.bin").unlink()
     # An ignored file is as much a person's as any other.
     (place.main / ".git/info/exclude").write_text("*.local\n")
     (path / "mine.local").write_text("mine")
-    assert not ask(closed=True)["removed"] and (path / "mine.local").exists()
+    assert ask(closed=True)["finished"] and not remove() and (path / "mine.local").exists()
     (path / "mine.local").unlink()
-    assert not ask()["removed"] and path.exists()
-    assert ask(closed=True)["removed"] and not path.exists()
+    assert not ask()["finished"]
+    # The push alone removes nothing, because the reports in it are still to be listed.
+    assert ask(closed=True)["finished"] and path.exists()
+    assert remove() and not path.exists()
     assert "tico-session/t-1" not in place.git("branch", "--list")
 
 
@@ -465,7 +533,7 @@ def full_disk(place):
 
 def main():
     failed = []
-    for case in (pull, shared, beside, private_copy, task_trees, scrub, publish, publish_task, clone, killed, full_disk):
+    for case in (pull, earlier_fetch, shared, beside, private_copy, task_trees, scrub, publish, publish_task, clone, killed, full_disk):
         with tempfile.TemporaryDirectory(prefix="tico-folder-", dir=os.environ.get("RUNNER_TEMP")) as root:
             try:
                 case(Place(Path(root).resolve()))
