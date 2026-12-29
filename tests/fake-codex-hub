@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""A stand-in for `codex` whose turns do what the prompt says, and nothing else.
+
+A prompt holds `acme-do NAME [key=value]...`, with values in URL quoting, and the last
+one in the text is obeyed in order:
+  env=VAR         puts the value of a variable of the turn in the answer
+  tool=TOOL:JSON  calls one of Tico's own tools through the MCP server the runner configured
+  sh=COMMAND      runs a shell command in the turn's folder, with the turn's environment
+  stream=N        sends N pieces of text
+  hold=WORD       waits until the file `release-WORD` exists beside the journal
+  fail=TEXT       ends the turn as failed
+
+Threads are files under CODEX_HOME, so a thread that was never started here cannot be
+resumed. A server gets only the variables the real Codex passes on. Everything that
+happens is written to a journal the suite reads."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import unquote
+import uuid
+
+ROOT = Path(sys.argv[0]).absolute().parent.parent
+ASK = re.compile(r"acme-do (\S+)((?: [a-z]+=\S+)*)")
+# A server inherits these from Codex, plus what its own entry names.
+PASSED_ON = ["HOME", "LOGNAME", "PATH", "SHELL", "USER", "LANG", "LC_ALL", "TERM", "TMPDIR", "TZ"]
+USAGE = dict(inputTokens=1000, cachedInputTokens=400, outputTokens=50, totalTokens=1050)
+WRITING = threading.Lock()
+
+
+def send(message):
+    with WRITING:
+        sys.stdout.write(json.dumps(message) + "\n")
+        sys.stdout.flush()
+
+
+def journal(what, **fields):
+    line = json.dumps(dict(what=what, pid=os.getpid(), at=time.time(), **fields)) + "\n"
+    with (ROOT / "journal").open("a") as log:
+        log.write(line)
+
+
+def threads():
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    folder = home / "acme-threads"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+class Tools:
+    """Tico's tools, started the way Codex starts a server and spoken to in MCP."""
+
+    def __init__(self, entry, cwd):
+        env = {name: os.environ[name] for name in PASSED_ON if name in os.environ}
+        env.update({name: os.environ[name] for name in entry.get("env_vars") or [] if name in os.environ})
+        env.update(entry.get("env") or {})
+        self.process = subprocess.Popen([entry["command"], *entry.get("args", [])], cwd=entry.get("cwd") or cwd, env=env,
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.serial = 0
+        self.rpc("initialize", dict(protocolVersion="2025-06-18", capabilities={},
+                                    clientInfo=dict(name="codex", version="1")))
+        self.process.stdin.write(json.dumps(dict(jsonrpc="2.0", method="notifications/initialized")) + "\n")
+        self.names = [tool["name"] for tool in self.rpc("tools/list", {})["tools"]]
+
+    def rpc(self, method, params):
+        self.serial += 1
+        self.process.stdin.write(json.dumps(dict(jsonrpc="2.0", id=self.serial, method=method, params=params)) + "\n")
+        self.process.stdin.flush()
+        line = self.process.stdout.readline()
+        if not line:
+            raise RuntimeError("the tool server ended: " + self.process.stderr.read()[-1500:])
+        answer = json.loads(line)
+        if "error" in answer:
+            raise RuntimeError(json.dumps(answer["error"]))
+        return answer["result"]
+
+
+class Server:
+    def __init__(self):
+        self.configs, self.resumed, self.stops, self.goals = {}, set(), {}, {}
+
+    def work(self, thread, turn, text, cwd):
+        stop = self.stops[turn]
+        asks = ASK.findall(text)
+        name, steps = asks[-1] if asks else ("plain", "")
+        said, failed = [f"done {name}"], ""
+        config = self.configs.get(thread) or {}
+        env = {**os.environ, **((config.get("shell_environment_policy") or {}).get("set") or {})}
+        journal("start", name=name, thread=thread, turn=turn, resumed=thread in self.resumed, cwd=cwd,
+                prompt=text[-3000:], servers=sorted(config.get("mcp_servers") or {}))
+
+        def piece(value):
+            send({"method": "item/agentMessage/delta", "params": {"threadId": thread, "turnId": turn,
+                                                                  "itemId": "m" + turn, "delta": value}})
+
+        for key, value in (step.split("=", 1) for step in steps.split()):
+            value = unquote(value)
+            if stop.is_set():
+                break
+            if key == "env":
+                said.append(f"{value}={env.get(value, 'missing')}")
+            elif key == "stream":
+                for number in range(int(value)):
+                    piece(f"piece {number}. ")
+                    time.sleep(.02)
+            elif key == "hold":
+                journal("hold", name=name, word=value)
+                while not (ROOT / f"release-{value}").exists() and not stop.is_set():
+                    time.sleep(.05)
+            elif key == "sh":
+                done = subprocess.run(["bash", "-c", value], cwd=cwd, env=env, capture_output=True, text=True, timeout=120)
+                journal("sh", name=name, code=done.returncode, out=done.stdout[-3000:], err=done.stderr[-3000:])
+                said.append(f"sh={done.returncode}")
+            elif key == "tool":
+                said.append("tool=" + self.tool(name, (config.get("mcp_servers") or {}), value, cwd))
+            elif key == "fail":
+                failed = value
+        if stop.is_set():
+            journal("stopped", name=name)
+            send({"method": "turn/completed", "params": {"threadId": thread,
+                                                         "turn": {"id": turn, "status": "interrupted"}}})
+            return
+        # Codex counts a thread's tokens from its beginning, whoever started its process.
+        ledger = threads() / thread
+        before = json.loads(ledger.read_text() or "{}")
+        total = {key: before.get(key, 0) + count for key, count in USAGE.items()}
+        ledger.write_text(json.dumps(total))
+        send({"method": "thread/tokenUsage/updated", "params": {"threadId": thread, "turnId": turn,
+                                                                "tokenUsage": {"total": total, "last": USAGE}}})
+        if failed:
+            journal("failed", name=name)
+            send({"method": "turn/completed", "params": {"threadId": thread, "turn": {
+                "id": turn, "status": "failed", "error": {"message": failed}}}})
+            return
+        reply = " ".join(said)
+        piece(reply)
+        send({"method": "item/completed", "params": {"threadId": thread, "turnId": turn, "item": {
+            "type": "agentMessage", "id": "m" + turn, "text": reply, "phase": "final_answer"}}})
+        goal = self.goals.get(thread)
+        if goal and goal["status"] == "active":
+            goal["status"] = "complete"
+            send({"method": "thread/goal/updated", "params": {"threadId": thread, "goal": dict(goal)}})
+        journal("done", name=name, reply=reply)
+        send({"method": "turn/completed", "params": {"threadId": thread, "turn": {"id": turn, "status": "completed"}}})
+
+    def tool(self, name, servers, value, cwd):
+        tool, args = value.split(":", 1)
+        try:
+            tools = Tools(servers["tico"], cwd)
+            result = tools.rpc("tools/call", dict(name=tool, arguments=json.loads(args)))
+            tools.process.stdin.close()
+            code = tools.process.wait(20)
+        except Exception as error:
+            journal("tool", name=name, tool=tool, broken=repr(error)[-2000:])
+            return "broken"
+        journal("tool", name=name, tool=tool, result=result, names=tools.names, code=code)
+        return "refused" if result.get("isError") else "ok"
+
+    def answer(self, method, params):
+        thread = str(params.get("threadId") or "")
+        if method in ("thread/start", "thread/fork"):
+            thread = str(uuid.uuid4())
+            (threads() / thread).write_text("{}")
+            self.configs[thread] = params.get("config") or {}
+            return {"thread": {"id": thread}}
+        if method == "thread/resume":
+            if not re.fullmatch(r"[0-9a-f-]{36}", thread) or not (threads() / thread).exists():
+                raise LookupError("no rollout found for thread id " + thread)
+            self.configs[thread] = params.get("config") or {}
+            self.resumed.add(thread)
+            return {"thread": {"id": thread}}
+        if method == "turn/start":
+            turn = str(uuid.uuid4())
+            self.stops[turn] = threading.Event()
+            text = " ".join(part.get("text", "") for part in params.get("input", []))
+            return {"turn": {"id": turn}}, lambda: self.begin(thread, turn, text, params.get("cwd") or os.getcwd())
+        if method == "turn/steer":
+            journal("steer", text=json.dumps(params.get("input"))[-2000:])
+            return {"turnId": params.get("expectedTurnId")}
+        if method == "turn/interrupt":
+            journal("interrupt", turn=params.get("turnId"))
+            if stop := self.stops.get(params.get("turnId")):
+                stop.set()
+            return {}
+        if method == "thread/goal/set":
+            goal = self.goals.setdefault(thread, dict(threadId=thread, objective="", status="active"))
+            goal.update({key: params[key] for key in ("objective", "status") if params.get(key)})
+            return {"goal": dict(goal)}
+        if method == "thread/goal/clear":
+            self.goals.pop(thread, None)
+            return {"cleared": True}
+        if method == "thread/backgroundTerminals/list":
+            return {"data": []}
+        return {}
+
+    def begin(self, thread, turn, text, cwd):
+        send({"method": "turn/started", "params": {"threadId": thread, "turn": {"id": turn}}})
+
+        def run():
+            try:
+                self.work(thread, turn, text, cwd)
+            except BaseException as error:
+                journal("broken", error=repr(error))
+                os._exit(3)
+        threading.Thread(target=run, daemon=True).start()
+
+    def serve(self):
+        for line in sys.stdin:
+            message = json.loads(line)
+            if message.get("id") is None or "method" not in message:
+                continue
+            try:
+                result = self.answer(message["method"], message.get("params") or {})
+            except LookupError as error:
+                send({"id": message["id"], "error": {"code": -32600, "message": str(error)}})
+                continue
+            result, after = result if isinstance(result, tuple) else (result, None)
+            send({"id": message["id"], "result": result})
+            if after:
+                after()
+        journal("eof")
+
+
+if "--version" in sys.argv:
+    print("codex-cli 99.0.0")
+elif sys.argv[1:3] == ["login", "status"]:
+    print("Logged in using an API key")
+elif "app-server" in sys.argv:
+    Server().serve()
+else:
+    journal("unknown", argv=sys.argv[1:])
+    sys.exit(2)
