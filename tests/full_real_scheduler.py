@@ -20,6 +20,7 @@ SECRET = "fixture-router-key-0123456789-and-its-end"
 # No cut leaves a part that is short enough to be shown on purpose.
 PIECES = [SECRET[:12], SECRET[12:27], SECRET[27:]]
 VERSIONS = {"claude": "2.1.200 (Claude Code)", "codex": "codex-cli 0.154.0", "pi": "0.80.1", "agy": "1.5.22"}
+THIRD_LOGIN = "third-access-token-of-the-plan"
 THREAD = "00000000-0000-4000-8000-000000000001"
 
 
@@ -91,6 +92,19 @@ def pi():
             pi_end("hello")
 
 
+def claude_logins():
+    """The sign-ins this turn's file holds one after the other, up to the last one of the case."""
+    path = Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".credentials.json"
+    held = [""]
+    while held[-1] != THIRD_LOGIN:
+        oauth = json.loads(path.read_text())["claudeAiOauth"]
+        if oauth["accessToken"] != held[-1]:
+            held.append(oauth["accessToken"])
+            journal("login", token=held[-1], renewable="refreshToken" in oauth)
+        time.sleep(.02)
+    return held[-1]
+
+
 def claude():
     flags = sys.argv[1:]
     session = flags[flags.index("--session-id") + 1] if "--session-id" in flags else "synthetic-session"
@@ -106,6 +120,8 @@ def claude():
         text = f"before {SECRET} after" if case == "split" else "hello from the fallback"
         send(type="system", subtype="init", session_id=session)
         send(type="user", uuid=frame.get("uuid"), message=frame["message"], isReplay=True, session_id=session)
+        if case == "login":
+            text = f"now holding {claude_logins()}"
         if case == "image":
             picture = dict(type="image", source=dict(type="base64", media_type="image/png", data="A" * 5_000_000))
             send(type="assistant", message=dict(id="t", model="claude-opus-5-6", content=[
@@ -224,6 +240,7 @@ class Hub(base.Hub):
         self.settled = defaultdict(list)   # when each completion arrived
         self.started, self.refused = [], []
         self.unready = set()               # attempts whose credentials cannot be read yet
+        self.tokens = {}                   # the newer sign-ins for a turn that holds a revision
         self.padding = {}                  # how much longer the hub's answer to one is
 
     def answer(self, path, body, token, key):
@@ -257,6 +274,13 @@ class Hub(base.Hub):
                     return 409, dict(code="not_started", detail="Acknowledge start before completing work")
                 super().answer(path, body, token, key)
                 return 200, dict(message=dict(text="x" * self.padding.get(name, 0)))
+        if path == "runner-claude-logins":
+            _, reply = super().answer(path, body, token, key)
+            newer = [row for held in body["live"] for row in self.tokens.get(held["revision"], [])]
+            return 200, dict(reply, tokens=newer) if newer else reply
+        if path.endswith("/refreshed"):
+            super().answer(path, body, token, key)
+            return 200, dict(stored=True, revision=body["revision"] + 1)
         if path == "credential-runtime" and token.removesuffix("-attempt-token") in self.unready:
             return 503, {}
         if path == "runners/heartbeat":
@@ -480,8 +504,35 @@ def container_stop():
         assert not said(hub, "abort") and len(hub.turns) == 1, "a stopping runner took new work"
 
 
+def claude_login():
+    """A running Claude turn takes the login renewed on this computer, then the one renewed on another."""
+    def login(token):
+        return dict(claudeAiOauth=dict(accessToken=token, expiresAt=5))
+
+    signed = dict(claudeAiOauth=dict(accessToken="claude-access-1", refreshToken="claude-refresh-1", expiresAt=5),
+                  oauthAccount=dict(emailAddress="plan@example.invalid"))
+    with fixture() as hub:
+        row = attempt(hub, "long", "claude-code", "login")
+        hub.grants[row["token"]]["subscriptions"] = [base.plan("claude", json.dumps(login("claude-access-1")))]
+        hub.turns = [row]
+        hub.tokens[3] = [dict(subscription="plan-claude", revision=4, value=json.dumps(login(THIRD_LOGIN)))]
+
+        def step():
+            if said(hub, "login") and not hub.reports and not hub.plans:
+                hub.plans = dict(refreshes=[dict(lease="lease-one", subscription="plan-claude", provider="claude",
+                                                 revision=2, value=json.dumps(signed))])
+            return hub.completions
+
+        log = base.runs(hub, step, 120)
+        assert [(row["token"], row["renewable"]) for row in said(hub, "login")] == [
+            ("claude-access-1", False), ("claude-access-2", False), (THIRD_LOGIN, False)], hub.live
+        wire = json.dumps([hub.events, hub.completions])
+        assert hub.completions["long"]["outcome"] == "completed" and "now holding [redacted]" in wire, wire
+        assert THIRD_LOGIN not in wire + log
+
+
 CASES = dict(pieces=pieces, silence=silence, long_answer=long_answer, long_line=long_line, run_limit=run_limit,
-             handed_back=handed_back, container_stop=container_stop)
+             handed_back=handed_back, container_stop=container_stop, claude_login=claude_login)
 
 if __name__ == "__main__":
     failed = []
