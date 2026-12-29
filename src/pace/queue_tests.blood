@@ -5,7 +5,7 @@ test "control events flush previous text and the queue keeps only the unacknowle
     for kind in ["status", "tool", "message", "error", "diagnostic", "goal"] {
         let q = Queue {}
         q.push(1, "delta", 5, 0)
-        q.sent(1, 0)
+        q.sent(load, 1, 0)
         for seq in 2..27 { q.push(seq.to_i64(), "delta", 40, 5_000) }
         q.push(27, "tokens", 20, 5_000)
         assert !q.due(load, 10_000)
@@ -15,12 +15,12 @@ test "control events flush previous text and the queue keeps only the unacknowle
         let total: u64 = 0
         for mark in q.pending { total += mark.bytes }
         assert total == 1030
-        q.sent(25, 30_000)
+        q.sent(load, 25, 30_000)
         assert q.pending.len() == 3 && q.pending[0].seq == 26 && q.pending[0].at == 5_000
         let left: u64 = 0
         for mark in q.pending { left += mark.bytes }
         assert left == 70 && q.due(load, 30_000)
-        q.sent(28, 40_000)
+        q.sent(load, 28, 40_000)
         assert q.pending.is_empty() && !q.due(load, 50_000)
     }
 }
@@ -57,7 +57,7 @@ test "a failed upload keeps its rows and urgent traffic respects retry" {
     assert !q.due(load, 0)
     q.push(1, "status", 2, 1)
     assert q.due(load, 1)
-    q.sent(1, 10)
+    q.sent(load, 1, 10)
     q.push(2, "tokens", 10, 12)
     assert !q.due(load, 12)
     q.push(3, "delta", 1, 13)
@@ -66,9 +66,9 @@ test "a failed upload keeps its rows and urgent traffic respects retry" {
     q.push(4, "tool", 5, 15)
     assert !q.due(load, 1_000_013)
     assert q.due(load, 1_000_014)
-    q.sent(3, 1_000_015)
+    q.sent(load, 3, 1_000_015)
     assert q.shown && q.pending.len() == 1 && q.due(load, 1_000_015)
-    q.sent(4, 1_000_016)
+    q.sent(load, 4, 1_000_016)
     assert q.active(2_000_015) && !q.active(2_000_016)
 }
 
@@ -82,12 +82,13 @@ test "custom retries rearm from each failure without changing other pacing clock
     q.failed(130_000)
     assert !q.due(load, 254_999) && q.due(load, 255_000)
     assert q.pending.len() == 2 && q.pending[0].seq == 1
-    q.sent(1, 255_001)
+    q.sent(load, 1, 255_001)
     assert q.retry_at == 0 && q.due(load, 255_001)
-    q.sent(2, 255_002)
+    q.sent(load, 2, 255_002)
     assert q.active(1_255_001) && !q.active(1_255_002)
     q.push(3, "delta", 8, 255_003)
-    assert !q.due(load, 305_001) && q.due(load, 305_002)
+    // One window beside the steady second: 1 / (1 / 50 + 1 / 1100) ms.
+    assert !q.due(load, 302_800) && q.due(load, 302_840)
     q.failed(std.u64.MAX - 1)
     assert !q.due(load, std.u64.MAX - 1) && q.due(load, std.u64.MAX)
 }
@@ -97,15 +98,15 @@ test "delta thresholds cover an old in-flight row, byte budget and full batch" {
     let q = Queue {}
     q.push(1, "delta", 1, 0)
     q.push(2, "delta", 1, 20)
-    q.sent(1, 900_000)
+    q.sent(load, 1, 900_000)
     assert !q.due(load, 1_000_019)
     assert q.due(load, 1_000_020)
-    q.sent(2, 1_000_030)
+    q.sent(load, 2, 1_000_030)
     q.push(3, "delta", 65_535, 1_000_031)
     assert !q.due(load, 1_000_031)
     q.push(4, "tokens", 1, 1_000_032)
     assert q.due(load, 1_000_032)
-    q.sent(4, 1_000_040)
+    q.sent(load, 4, 1_000_040)
     for i in 5..104 { q.push(i.to_i64(), "delta", 1, 1_000_041) }
     assert !q.due(load, 1_000_041)
     q.push(104, "delta", 1, 1_000_042)
@@ -119,4 +120,47 @@ test "two thousand deltas, four tool pairs, final message and usage" {
     assert steps[401].row.kind == "tool"
     assert steps[2008].row.payload.contains("01999")
     assert steps[2011].at == 20_090_000
+}
+
+test "text goes out once a window and once more a second, whatever urgent rows do in between" {
+    for every in [0u64, 400_000] {
+        let load = Load { turns: 10 }
+        let q = Queue {}
+        let seq: i64 = 0
+        let plain: u64 = 0
+        let now: u64 = 0
+        while now <= 20_000_000 {
+            seq += 1
+            q.push(seq, "delta", 40, now)
+            if every != 0 && now % every == 200_000 {
+                seq += 1
+                q.push(seq, "tool", 40, now)
+                assert q.due(load, now) && !q.paced(load, now)
+                q.sent(load, seq, now)
+            } else if q.due(load, now) {
+                if now != 0 {
+                    plain += 1
+                    assert q.paced(load, now)
+                }
+                q.sent(load, seq, now)
+            }
+            now += 10_000
+        }
+        // Forty windows and eighteen steady seconds. A tool that comes before
+        // each window is over leaves only the steady ones.
+        if every == 0 { assert plain >= 54 && plain <= 58 }
+        else { assert plain >= 14 && plain <= 20 }
+    }
+}
+
+test "text after a pause goes at once and does not save up more than one upload" {
+    let load = Load { turns: 20 }
+    let q = Queue {}
+    q.push(1, "delta", 4, 0)
+    q.sent(load, 1, 0)
+    q.push(2, "delta", 4, 9_000_000)
+    assert q.due(load, 9_000_000) && q.paced(load, 9_000_000)
+    q.sent(load, 2, 9_000_000)
+    q.push(3, "delta", 4, 9_000_001)
+    assert !q.due(load, 9_500_000) && q.due(load, 9_600_000)
 }

@@ -141,7 +141,7 @@ def groups(*launches):
     return {f"{role}-{launch}" for launch in launches for role in ("leader", "child")}
 
 
-def exercise(turns, on_heartbeat=None):
+def exercise(turns, on_heartbeat=None, capacity=4):
     """Run (bot, model, kind) turns in order, the last ones released by a heartbeat."""
     ready = len(turns) if on_heartbeat is None else len(turns) - 1
     with integration.fixture(["synthetic"] * ready, mode="resume") as hub:
@@ -149,7 +149,7 @@ def exercise(turns, on_heartbeat=None):
         (hub.root / "locks").mkdir()
         settings = hub.root / "runner.json"
         # An empty claim can back off for up to two seconds.
-        settings.write_text(json.dumps(dict(json.loads(settings.read_text()), idle_exit_ms=4000)))
+        settings.write_text(json.dumps(dict(json.loads(settings.read_text()), capacity=capacity, idle_exit_ms=4000)))
         original = hub.handle
         parked = []
 
@@ -233,6 +233,17 @@ def past_the_limit():
     print("PASS stuck oldest evicted alone, eight kept groups gone at shutdown", flush=True)
 
 
+def larger_computer():
+    # Room for eleven turns at once is room for eleven idle groups, so the
+    # first bot is still warm after ten others. All of them leave at the stop.
+    log, parked = exercise([(f"bot{i}", "gpt-5.5", "plain") for i in range(1, 12)] + [("bot1", "gpt-5.5", "plain")],
+                           capacity=11)
+    assert [row["launch"] for row in select(log, "turn")] == [*range(1, 12), 1], log
+    assert not select(log, "thread/resume"), log
+    assert parked == groups(*range(1, 12)), parked
+    print("PASS eleven groups kept, the oldest reused warm, all gone at shutdown", flush=True)
+
+
 def named_stop():
     # Two groups keep background work and a third is quiet. The hub ends a1
     # and also names a2, whose thread a4 has since taken back.
@@ -302,4 +313,5 @@ if __name__ == "__main__":
     replacement("plain")
     replacement("stuck")
     past_the_limit()
+    larger_computer()
     named_stop()

@@ -31,6 +31,7 @@ priv struct BeatRound {
     busy: bool = false
     began: u64 = 0
     periodic: bool = false
+    listed: bool = false
     readied: bool = false
     call: Flight = Flight {}
     posted: bool = false
@@ -77,7 +78,10 @@ priv fn claim_next(mut n: Negotiation, port: u64, active: Vec<Turn>, at: u64, bl
         if !n.replay {
             n.body = claims(active, offers(n, "busy_lanes", at), n.managed)
             n.sent_at = at
-            n.unanswered = "claim:$at"
+            // The hub answers a repeated name with the same turn. Two copies of
+            // one registration wake at the same moment, and uptime begins
+            // again after a restart of the computer, so no clock can name it.
+            n.unanswered = "claim:${random_name()}"
         }
     }
     loop {
@@ -88,7 +92,7 @@ priv fn claim_next(mut n: Negotiation, port: u64, active: Vec<Turn>, at: u64, bl
             // The older form names no lanes, so this happens at most once.
             n.replay = false
             n.body = claims(active, false, false)
-            n.unanswered = "claim:$at:legacy"
+            n.unanswered = "claim:${random_name()}"
             n.sent_at = at
             continue
         }
@@ -205,6 +209,23 @@ priv fn heartbeat(mut n: Negotiation, mut book: Instructions, mut r: BeatRound, 
         r.posted = false
         let last = heartbeat_answered(mut n, mut book, mut r, answer)
         if last.is_some() { return last }
+    }
+}
+
+test "two runners that ask for work at the same moment do not share a name" {
+    provide { Local } {
+        let scratch = std.bytes.Bytes.zeroed(2000000)
+        let one = Negotiation {}
+        let two = Negotiation {}
+        let none: Vec<Turn> = []
+        // No hub listens on port zero, so both questions stay unanswered.
+        let _ = claim_next(mut one, 0, none, 1000, false, mut scratch)
+        let _ = claim_next(mut two, 0, none, 1000, false, mut scratch)
+        assert !one.unanswered.is_empty() && one.unanswered != two.unanswered
+        // A question that got no answer keeps its name when it is asked again.
+        let first = one.unanswered.clone()
+        let _ = claim_next(mut one, 0, none, 2000, false, mut scratch)
+        assert one.unanswered == first
     }
 }
 
