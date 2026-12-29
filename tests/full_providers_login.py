@@ -922,5 +922,10 @@ def quiet():
 if __name__ == "__main__":
     for case in (launches, antigravity, lent_plans, refusals, plan_jobs, garbled_logins, garbled_result, sign_ins,
                  renewal, terminals, own_accounts, imports, quiet):
-        case()
-        print("PASS", case.__name__, flush=True)
+        try:
+            case()
+            print("PASS", case.__name__, flush=True)
+        except AssertionError as error:
+            print("FAIL", case.__name__, str(error)[-700:], flush=True)
+            RUNNER_FAILED = True
+    assert "RUNNER_FAILED" not in globals()
