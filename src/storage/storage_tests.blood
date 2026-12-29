@@ -176,3 +176,21 @@ test "diagnostic revisions, retention and forgotten file stamps" {
         assert db.unreported("a", files)?.len() == 1
     }
 }
+
+test "a receipt skips its own flush and restores full durability for the next commit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        db.record("a", "{}")?
+        let last = db.append("a", "delta", r#"{"text":"one"}"#)?
+        assert run(db.writer, "PRAGMA synchronous", [])?[0][0] == "2"
+        assert db.try_ack("a", last)?
+        assert run(db.writer, "PRAGMA synchronous", [])?[0][0] == "2"
+        assert db.pending("a")?.is_empty()
+        // A refused receipt restores the setting as well.
+        assert (try db.try_ack("a", last + 1)) is .Err(_)
+        assert run(db.writer, "PRAGMA synchronous", [])?[0][0] == "2"
+    }
+}

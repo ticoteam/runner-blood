@@ -2,9 +2,108 @@ namespace runner
 
 priv struct Reaping {
     child: std.ffi.MutPtr<u8>
-    watch: runner.providers.ReapWatch
-    kill_ms: u64
+    watch: runner.providers.ReapWatch = runner.providers.ReapWatch {}
+    kill_ms: u64 = 0
     signalled: bool = false
+    // What the dying group can still touch. No launch may share any of it.
+    thread: str = ""
+    checkout: str = ""
+    homes: Vec<str> = []
+    // The background session the hub still counts, until the group is gone.
+    working: str = ""
+    // The attempt whose parking displaced this group.
+    owner: str = ""
+}
+
+priv fn same_place(left: str, right: str) -> bool { !left.is_empty() && left == right }
+
+priv fn fences(job: Reaping, t: Turn) -> bool {
+    if same_place(job.thread, t.provider.thread_id) || same_place(job.thread, t.provider.session_id) ||
+        same_place(job.checkout, turn_checkout(t.attempt)) { return true }
+    for home in job.homes {
+        if same_place(home, t.plan_home) || same_place(home, t.shell_home) { return true }
+    }
+    false
+}
+
+// A dying group keeps its thread, checkout and homes. Only a turn that needs
+// one of them waits. Every other claim and stream continues.
+priv fn fenced(pool: Pool, t: Turn) -> bool {
+    for job in pool.reaping { if fences(job, t) { return true } }
+    false
+}
+
+// Parking can evict an older host. Do not report the turn as complete while
+// the group it displaced is still alive.
+priv fn displacing(pool: Pool, attempt: str) -> bool {
+    for job in pool.reaping { if same_place(job.owner, attempt) { return true } }
+    false
+}
+
+// A session leaves the heartbeat report only after its group is gone.
+priv fn kept_working(pool: Pool) -> Vec<str> {
+    let ids = runner.lifecycle.working(pool.keeper)
+    for job in pool.reaping {
+        if !job.working.is_empty() && !ids.contains(job.working) { ids.push(job.working.clone()) }
+    }
+    ids.sort()
+    ids
+}
+
+// Revoke the marker, close stdin and kill the whole group. This never waits.
+// The leader stays waitable, so its process ID cannot be reused before reap.
+priv fn end_group(child: std.ffi.MutPtr<u8>) needs { Local } {
+    let _ = Local.lease(child, "")
+    Local.signal_child(child, 0)
+    Local.signal_child(child, 2)
+}
+
+// End a turn's child without blocking the scheduler. The turn keeps its
+// checkout, homes, page and lease until this returns true.
+priv fn stop_child(mut t: Turn) -> bool needs { Local } {
+    let .Some(child) = t.child else { return true }
+    if !t.stopping {
+        end_group(child)
+        t.stopping = true
+    }
+    if Local.exited(child) != 1 { return false }
+    close_child(mut t)
+    true
+}
+
+// A finished turn leaves the table at once. Its child moves to the reaper
+// together with everything that child can still touch.
+priv fn detach_child(mut pool: Pool, mut t: Turn) needs { Local } {
+    if stop_child(mut t) { return }
+    let .Some(child) = t.child else { return }
+    pool.reaping.push(Reaping {
+        child, signalled: true, thread: empty_or(t.provider.session_id, t.provider.thread_id),
+        checkout: turn_checkout(t.attempt), homes: [t.plan_home.clone(), t.shell_home.clone()],
+    })
+    t.child = .None
+    t.stopping = false
+}
+
+// For a caller that cannot return to the scheduler first. Every group here
+// already has SIGKILL, so only the rest of its exit remains.
+priv fn finish_fence(mut pool: Pool, t: Turn) needs { Local } {
+    let i = pool.reaping.len()
+    while i > 0 {
+        i -= 1
+        if !fences(pool.reaping[i], t) { continue }
+        if pool.reaping.try_remove(i) is .Some(job) { let _ = Local.reap(job.child) }
+    }
+}
+
+// An update replaces this program. Nothing is active then, so waiting here
+// cannot delay a stream.
+priv fn finish_signalled(mut pool: Pool) needs { Local } {
+    let i = pool.reaping.len()
+    while i > 0 {
+        i -= 1
+        if !pool.reaping[i].signalled { continue }
+        if pool.reaping.try_remove(i) is .Some(job) { let _ = Local.reap(job.child) }
+    }
 }
 
 // The detached owner can neither be borrowed nor write to a later outbox.
@@ -27,13 +126,17 @@ priv fn finish_reaps(mut pool: Pool, now: u64) needs { Local } {
 }
 
 // Only unshared stateless peers without a checkout, plan or relay can
-// outlive a turn here. All other paths retain their original teardown.
+// outlive a turn here. Every other turn waits for its own child in stop_child.
+priv fn watched_reap(t: Turn) -> bool {
+    t.provider.harness == "codex" && ephemeral(t.attempt) &&
+        turn_checkout(t.attempt).is_empty() && t.plan_home.is_empty() && t.shell_home.is_empty() &&
+        !t.channel.endpoint.enabled && t.voice.call.is_empty()
+}
+
 priv fn await_reap(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64) -> bool
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     let .Some(child) = t.child else { return true }
-    if t.provider.harness != "codex" || !ephemeral(t.attempt) ||
-        !turn_checkout(t.attempt).is_empty() || !t.plan_home.is_empty() || !t.shell_home.is_empty() ||
-        t.channel.endpoint.enabled || !t.voice.call.is_empty() { return true }
+    if t.stopping || !watched_reap(t) { return true }
     let pending = pool.reap_probe == "pending"
     let disconnect = pool.reap_probe == "disconnect"
     if !t.reap.started {
@@ -53,4 +156,33 @@ priv fn await_reap(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64)
     t.child = .None
     if !report.is_empty() { record_events(db, mut t, [report], now_us())? }
     true
+}
+
+test "a dying group fences only its own thread, checkout and homes" {
+    let t = Turn { id: "a2", bot: "fixture", conversation: "bot", lease: runner.lifecycle.lease(0, 60000),
+        provider: runner.providers.Session { harness: "codex", thread_id: "thread-1" } }
+    let child: std.ffi.MutPtr<u8> = std.ffi.MutPtr.null()
+    let job = Reaping { child, signalled: true }
+    // Empty names never match, or every fresh turn would wait.
+    assert !fences(job, t)
+    job.thread = "thread-2"
+    assert !fences(job, t)
+    job.thread = "thread-1"
+    assert fences(job, t)
+    job.thread = ""
+    job.homes = ["", "subscription-fixture/turn-a1"]
+    assert !fences(job, t)
+    t.shell_home = "subscription-fixture/turn-a1"
+    assert fences(job, t)
+}
+
+test "a retired session stays reported and its displacer waits until the reap" {
+    let pool = Pool {}
+    assert !displacing(pool, "a9") && kept_working(pool).is_empty()
+    pool.reaping.push(Reaping { child: std.ffi.MutPtr.null(), signalled: true, working: "a1", owner: "a9" })
+    pool.reaping.push(Reaping { child: std.ffi.MutPtr.null(), signalled: true })
+    assert displacing(pool, "a9") && !displacing(pool, "a1") && !displacing(pool, "")
+    assert kept_working(pool) == ["a1"]
+    pool.reaping.clear()
+    assert !displacing(pool, "a9") && kept_working(pool).is_empty()
 }

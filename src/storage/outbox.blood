@@ -84,10 +84,18 @@ pub fn Db.batch_limit(db: Db, aid: str, through: i64, cap: u64, strip_planned_dr
 
 // One pending high water mark per turn is sufficient. On contention keep
 // sending from that mark, but leave the previous durable receipt for replay.
+//
+// A receipt does not need its own disk flush. If power fails before the next
+// flushed commit, the older receipt repeats rows the hub already holds. Every
+// event and completion commit still flushes, and flushes earlier receipts too.
 pub fn Db.try_ack(db: Db, aid: str, seq: i64) -> bool needs { SQLite } fails { Error } {
+    let _ = run(db.writer, "PRAGMA synchronous=NORMAL", [])?
     let _ = run(db.writer, "PRAGMA busy_timeout=0", [])?
     let result = try db.ack(aid, seq)
+    // Restore both before looking at the result. A failure here is fatal to
+    // the caller, so no event can commit under the weaker setting.
     let _ = run(db.writer, writer_timeout(db.long_wait), [])?
+    let _ = run(db.writer, "PRAGMA synchronous=FULL", [])?
     if result is .Err(problem) {
         if problem == Error.Sql(5) { return false }
         fail problem

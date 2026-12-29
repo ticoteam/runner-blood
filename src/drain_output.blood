@@ -1,0 +1,133 @@
+namespace runner
+
+// Take one complete line from this read. `partial` holds only a line that
+// spans two reads, so a whole frame is copied once, straight into its text.
+priv fn take_line(mut partial: std.bytes.Bytes, bytes: [u8], mut from: u64, to: u64) -> Option<str> {
+    let end = bytes.find_byte(from, to, '\n')
+    if end == to {
+        partial.push_bytes(bytes[from..to])
+        from = to
+        return .None
+    }
+    if partial.len() == 0 {
+        let whole = std.text.from_utf8_slice(bytes[from..end]) ?? ""
+        from = end + 1
+        return .Some(whole)
+    }
+    partial.push_bytes(bytes[from..end])
+    from = end + 1
+    let joined = partial.to_str() ?? ""
+    partial.clear()
+    .Some(joined)
+}
+
+// Output that can still be saved after the turn's result is decided. Terminal
+// and session events are not in this list, so they cannot change that result.
+priv fn closing_output(kind: str) -> bool {
+    match kind {
+        "delta" | "message" | "tool" | "tokens" | "error" | "diagnostic" | "status" => true,
+        _ => false,
+    }
+}
+
+priv fn salvage_line(db: runner.storage.Db, mut t: Turn, line: str)
+    needs { runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let at = now_us()
+    if t.capture.enabled { capture_frame(mut t.capture, "in", line, at / 1000) }
+    // Replies the decoder wants to send are dropped. The peer is leaving.
+    let batch = receive_frame(mut t, line)
+    let events: Vec<str> = []
+    for raw in batch.events {
+        if closing_output(string(json(raw), "kind")) { events.push(raw.clone()) }
+    }
+    record_events(db, mut t, events, at)?
+}
+
+// Save what the provider already wrote before its pipe is closed. Reads never
+// wait, and the count is bounded, so a flooding peer cannot hold the scheduler.
+priv fn salvage_output(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes)
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    if !t.admitted || t.stopping || !t.voice.call.is_empty() { return }
+    let .Some(child) = t.child else { return }
+    let decided = !t.outcome.is_empty()
+    let text = t.text.clone()
+    for i in 0..16 {
+        let n = Local.read(child, mut scratch.slice_mut(0, 65536))
+        if n == 0 { break }
+        if n < 0 {
+            // The peer closed its pipe, so its last line may lack a newline.
+            if t.partial.len() > 0 {
+                let line = t.partial.to_str() ?? ""
+                t.partial.clear()
+                salvage_line(db, mut t, line)?
+            }
+            break
+        }
+        let bytes = scratch.view_of()
+        let to = n.to_u64()
+        let from: u64 = 0
+        while true {
+            let .Some(line) = take_line(mut t.partial, bytes, mut from, to) else { break }
+            salvage_line(db, mut t, line)?
+        }
+        if t.partial.len() > 4000000 { break }
+    }
+    flush_gather(db, mut t, now_us())?
+    if decided { t.text = text }
+}
+
+// Runs before the turns are torn down, on every exit from the scheduler. A
+// restarted runner uploads these rows with the rest of the saved outbox.
+priv fn save_unread(db: runner.storage.Db, mut active: Vec<Turn>)
+    needs { Local, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } {
+    if active.is_empty() { return }
+    let scratch = std.bytes.Bytes.zeroed(65536)
+    let failed = false
+    for t in mut active {
+        if failed { break }
+        if !t.completion.is_empty() { continue }
+        if t.outcome.is_empty() && (try salvage_output(db, mut t, mut scratch)) is .Err(_) { failed = true }
+        if !failed && (try flush_gather(db, mut t, now_us())) is .Err(_) { failed = true }
+    }
+    if failed { std.sys.Stdio.eprintln("Could not save all provider output at shutdown") }
+}
+
+test "lines split at any read boundary are rebuilt once and in order" {
+    let source = "{\"a\":1}\n\nλ-two\r\nlast"
+    let whole = std.bytes.Bytes.new()
+    whole.push_str(source)
+    let size = whole.len()
+    for cut in 0..(size + 1) {
+        let partial = std.bytes.Bytes.new()
+        let lines: Vec<str> = []
+        let from: u64 = 0
+        while true {
+            let .Some(line) = take_line(mut partial, whole.view_of(), mut from, cut) else { break }
+            lines.push(line)
+        }
+        assert from == cut
+        while true {
+            let .Some(line) = take_line(mut partial, whole.view_of(), mut from, size) else { break }
+            lines.push(line)
+        }
+        assert lines == ["{\"a\":1}", "", "λ-two\r"]
+        assert (partial.to_str() ?? "") == "last"
+    }
+}
+
+test "an invalid line becomes empty and does not damage the next one" {
+    let data = std.bytes.Bytes.new()
+    data.push_byte(255)
+    data.push_str("\nnext\n")
+    let partial = std.bytes.Bytes.new()
+    let from: u64 = 0
+    assert take_line(mut partial, data.view_of(), mut from, data.len()) == .Some("")
+    assert take_line(mut partial, data.view_of(), mut from, data.len()) == .Some("next")
+    assert take_line(mut partial, data.view_of(), mut from, data.len()) is .None
+    assert partial.len() == 0
+}
+
+test "late output can be saved but cannot change a decided result" {
+    for kind in ["delta", "message", "tool", "tokens", "error", "diagnostic", "status"] { assert closing_output(kind) }
+    for kind in ["turn_completed", "turn_failed", "thread_confirmed", "goal", "rate_limits", ""] { assert !closing_output(kind) }
+}

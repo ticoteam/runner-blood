@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -1045,6 +1046,67 @@ int32_t dev_read(struct child *c, uint8_t *out, size_t cap) {
     ssize_t n = read(c->output, out, cap);
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
     return n > 0 ? (int32_t)n : -1;
+}
+
+/* One bounded wait per scheduler pass. Blood names the descriptors it is
+ * ready to service, then waits. Entries last for a single wait, so a closed
+ * child or dropped transfer cannot leave a stale descriptor behind. Only the
+ * scheduler thread uses this table. Scheduled renewals belong to the timer. */
+static struct pollfd *watched;
+static size_t watch_count, watch_cap;
+static int watch_ready;
+
+static void watch_fd(int fd, short events) {
+    if (fd < 0) return;
+    if (watch_count == watch_cap) {
+        size_t cap = watch_cap ? watch_cap * 2 : 64;
+        struct pollfd *more = realloc(watched, cap * sizeof *more);
+        /* The time limit still bounds a wait that misses this descriptor. */
+        if (!more) return;
+        watched = more;
+        watch_cap = cap;
+    }
+    watched[watch_count++] = (struct pollfd){.fd = fd, .events = events};
+}
+
+void dev_watch_child(struct child *c) {
+    watch_fd(c->output, POLLIN);
+    if (c->sent < c->length) watch_fd(c->input, POLLOUT);
+}
+
+void dev_watch_transfer(struct transfer *t) {
+    if (t->scheduled || !t->multi) return;
+    long ms = -1;
+    if (curl_multi_timeout(t->multi, &ms) == CURLM_OK && ms == 0) watch_ready = 1;
+    fd_set in, out, err;
+    int max = -1;
+    FD_ZERO(&in); FD_ZERO(&out); FD_ZERO(&err);
+    if (curl_multi_fdset(t->multi, &in, &out, &err, &max) != CURLM_OK) return;
+    for (int fd = 0; fd <= max; ++fd) {
+        short events = (short)((FD_ISSET(fd, &in) ? POLLIN : 0) | (FD_ISSET(fd, &out) ? POLLOUT : 0));
+        if (events) watch_fd(fd, events);
+    }
+}
+
+/* Sleep for the floor, then until a watched descriptor is ready or the limit
+ * passes. The floor joins events that arrive together and prevents a spin on
+ * a descriptor that stays ready. Nonzero means something became ready. */
+int32_t dev_wait(uint64_t floor_us, uint64_t limit_us) {
+    if (limit_us > 1000000) limit_us = 1000000;
+    if (floor_us > limit_us) floor_us = limit_us;
+    if (floor_us) {
+        struct timespec pause = {0, (long)floor_us * 1000};
+        if (floor_us == 1000000) pause = (struct timespec){1, 0};
+        nanosleep(&pause, NULL);
+    }
+    int ready = watch_ready;
+    if (!ready) {
+        int ms = (int)((limit_us - floor_us + 999) / 1000);
+        ready = poll(watched, (nfds_t)watch_count, ms) > 0;
+    }
+    watch_count = 0;
+    watch_ready = 0;
+    return ready;
 }
 
 void dev_signal(struct child *c, int32_t how) {

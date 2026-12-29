@@ -126,7 +126,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
         abandon(mut t.reservation)
         if !t.admitted {
             abandon(mut t.flight)
-            close_child(mut t)
+            if !stop_child(mut t) { return false }
             close_page(mut t)
             db.phase(t.id, "historical")?
             t.done = true
@@ -164,6 +164,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
                 blocked_preparation(port, mut t, now, can_start)
                 return false
             } else if (can_start || t.uncertain_start) && now >= t.start_at {
+                if fenced(pool, t) { return false }
                 if !prepare_start(mut bridge, mut pressure, port, mut t, now) { return true }
                 prepare_history(bridge, mut t)
                 if !ensure_place(port, mut t, mut scratch) { return true }
@@ -195,10 +196,11 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             else if t.provider.harness == "antigravity" && !t.drain_capped { 15000u64 }
             else { 10000u64 }
         if t.interrupt_ms != 0 && now >= t.interrupt_ms + grace {
-            close_child(mut t)
+            salvage_output(db, mut t, mut scratch)?
+            let _ = stop_child(mut t)
             t.outcome = "interrupted"
         }
-        if t.admitted && !t.lease.stopped && !t.lease.lost && (now >= t.poll_ms || t.polling.handle.is_some()) {
+        if t.admitted && !t.stopping && !t.lease.stopped && !t.lease.lost && (now >= t.poll_ms || t.polling.handle.is_some()) {
             if t.polling.handle.is_none() { t.poll_ms = now + 1000 }
             if !t.voice.call.is_empty() { poll_call(db, port, mut t, now, mut scratch)? }
             else if t.polling.handle.is_some() || ask_turn(mut t.inputs_clock, now, t.id) {
@@ -218,10 +220,12 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             drive_endpoint(mut t.channel, mut bridge, port, t.bot, child, now, mut scratch)
             model_progress(mut t.channel, mut bridge.services)
         }
-        if t.queue.pending.len() < 1000 { worked = pump(db, mut t, mut scratch)? }
+        if t.queue.pending.len() < 1000 && !(t.stopping && !t.outcome.is_empty()) {
+            if pump(db, mut t, mut scratch)? { worked = true }
+        }
     }
     if t.outcome == "completed" && t.completion.is_empty() && !t.followups.is_empty() &&
-        !closing && !t.lease.stopped && !t.lease.lost && t.child.is_some() {
+        !closing && !t.lease.stopped && !t.lease.lost && t.child.is_some() && !t.stopping {
         let ids: Vec<str> = []
         for mid in t.followups.keys_view() {
             if db.input_phase(t.id, mid, .None)? == .Some("carried") { ids.push(mid.clone()) }
@@ -251,6 +255,18 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
         // Only the final host reaches this listing. While it is in flight,
         // keep draining uploads and renewing the lease without parking twice.
         if t.push_listing.handle.is_none() {
+            // Retry, parking, publication and completion all need this child
+            // gone. Wait here without holding up any other turn.
+            if t.input_closed {
+                t.input_closed = false
+                salvage_output(db, mut t, mut scratch)?
+            }
+            if !t.voice.call.is_empty() || (!watched_reap(t) && !kept_host(pool, t)) {
+                if !stop_child(mut t) {
+                    if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
+                    return worked
+                }
+            }
             if t.voice.call.is_empty() {
                 if !t.reap.started {
                     settle_login(mut harnesses.holds, harnesses.profiles, t, windows, std.time.wall_ns().to_u64())
@@ -311,6 +327,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     }
     if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
     if t.done { return true }
+    if !t.completion.is_empty() && displacing(pool, t.id) { return worked }
     if !t.completion.is_empty() && !send_rotation(mut pool, mut t, now, mut scratch) { return worked }
     let renewing = t.renewal.handle.is_some() && now >= t.lease.renew_ms
     if (t.settlement.handle.is_none() || t.capturing) && !renewing && t.accepted == 0 && !t.need_ack && !t.completion.is_empty() && t.queue.pending.is_empty() && at >= t.retry {
@@ -320,6 +337,8 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
 }
 
 priv fn clean(mut active: Vec<Turn>) needs { Local, std.sys.Fs } {
+    // Signal every group before waiting for the first one.
+    for t in active { if t.child is .Some(c) { Local.signal_child(c, 2) } }
     for t in mut active {
         abandon(mut t.flight)
         abandon(mut t.reservation)
@@ -332,6 +351,27 @@ priv fn clean(mut active: Vec<Turn>) needs { Local, std.sys.Fs } {
         abandon(mut t.rotation.poll)
         close_child(mut t)
         close_page(mut t)
+    }
+}
+
+// More streams already take longer to visit, so join more of their events into
+// each pass. From sixteen turns this is the previous fixed two milliseconds.
+priv fn wait_floor(turns: u64) -> u64 { std.num.min<u64>(turns * 125, 2000) }
+
+test "one stream wakes promptly and many streams keep the two millisecond pass" {
+    assert wait_floor(0) == 0 && wait_floor(1) == 125
+    assert wait_floor(16) == 2000 && wait_floor(1000) == 2000
+}
+
+// Wake for the pipes and transfers that the next pass will read. A source the
+// pass would skip must not be watched, or its ready descriptor would spin.
+priv fn watch_turns(active: Vec<Turn>) needs { Local } {
+    for t in active {
+        if t.flight.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+        if t.settlement.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+        if !t.admitted || t.awaiting_host || t.stopping || !t.outcome.is_empty() { continue }
+        if !t.lease.stopped && !t.lease.lost && t.polling.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+        if t.queue.pending.len() < 1000 && t.child is .Some(child) { Local.watch_child(child) }
     }
 }
 
@@ -408,6 +448,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     restore_acp_wakes(db, mut pool, port)?
     let active: Vec<Turn> = []
     defer clean(mut active)
+    defer save_unread(db, mut active)
     let recovering = recovered_turns(db, config)?
     defer clean(mut recovering)
     let load = runner.pace.Load {}
@@ -544,7 +585,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     if flag(cleanup_spec, "managed") {
                         let quiet = bridge.recovered && !bridge.closing && restart.since.is_empty() &&
                             bridge.publishing.is_empty() && bridge.burst_holders.is_empty() && pool.children.is_empty() &&
-                            active.is_empty() && recovering.is_empty() && jobs.active.is_empty() && jobs.after.is_empty() &&
+                            pool.reaping.is_empty() && active.is_empty() && recovering.is_empty() && jobs.active.is_empty() && jobs.after.is_empty() &&
                             !jobs.rewrites.busy && !jobs_hold_restart(jobs)
                         observe_departures(mut departures, cleanup_spec, assignments.body, quiet)
                     }
@@ -570,7 +611,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let reports = bridge.reports.clone()
                 reports.push(runner.lifecycle.update_fields(bridge.follow))
                 reports.push(restart_field(restart))
-                let kept = runner.lifecycle.working(pool.keeper)
+                let kept = kept_working(pool)
                 if !kept.is_empty() { reports.push(",\"kept_sessions\":${std.json.encode(kept)}") }
                 let reply = heartbeat(mut negotiation, mut book, port, capacity, ready, jobs_readiness(jobs, false), running, reports, at)
                 let ms = (now_us() - at) / 1000
@@ -682,6 +723,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 abandon(mut active[i].confirmation)
                 abandon(mut active[i].channel.transfer)
                 abandon(mut active[i].rotation.poll)
+                detach_child(mut pool, mut active[i])
                 if active[i].synced { parked_synced(mut pool, active[i].id) }
                 else {
                     runner.lifecycle.end_attempt(mut pool.keeper, active[i].id)
@@ -715,8 +757,11 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         }
         if !pool.homes.is_empty() { unused_homes(mut pool, active) }
         if !worked {
-            let delay: i64 = if active.is_empty() { 25 } else { 2 }
-            std.sys.Clock.sleep(std.time.millis(delay))
+            // Timers, exits and idle work have no descriptor. The limit keeps
+            // their previous polling interval.
+            watch_turns(active)
+            let limit_us: u64 = if active.is_empty() && pool.reaping.is_empty() { 25000 } else { 2000 }
+            let _ = Local.wait(wait_floor(active.len()), limit_us)
         }
     }
 }
