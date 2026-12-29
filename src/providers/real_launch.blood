@@ -669,8 +669,14 @@ priv fn provider_spawn(mut t: Turn, argv: str, folder: str, settings: str) needs
     // These two read a server's settings as they are. The number of the lease
     // is known only now, and it never changes for this child.
     if t.child is .Some(child) {
-        let lease = Local.tool_fd(child)
-        t.provider.mcp = turn_servers(t).servers.replace(variable_mark("HUB_TOKEN"), "tico-file:/dev/fd/$lease")
+        let room = std.bytes.Bytes.zeroed(4096)
+        let n = Local.tool_lease(child, mut room.slice_mut(0, 4096))
+        if n > 0 {
+            let lease = std.text.from_utf8_slice(room.view_of()[0..n.to_u64()]) ?? ""
+            if !lease.is_empty() {
+                t.provider.mcp = turn_servers(t).servers.replace(variable_mark("HUB_TOKEN"), lease)
+            }
+        }
     }
 }
 

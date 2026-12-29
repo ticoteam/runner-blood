@@ -755,6 +755,14 @@ static void close_lanes(int *fds) {
 
 int32_t dev_tool_fd(struct child *c) { return c->tool_fd; }
 
+int32_t dev_tool_lease(struct child *c, uint8_t *out, size_t cap) {
+    if (!c || !cap) return 0;
+    int n = 0;
+    if (c->lease_file) n = snprintf((char *)out, cap, "tico-file:%s", c->lease_file);
+    else if (c->tool_fd >= 3) n = snprintf((char *)out, cap, "tico-file:/dev/fd/%d", c->tool_fd);
+    return n > 0 && (size_t)n < cap ? (int32_t)n : 0;
+}
+
 int32_t dev_self_path(uint8_t *dst, size_t cap) {
 #ifdef __APPLE__
     if (cap < PROC_PIDPATHINFO_MAXSIZE) return 0;
