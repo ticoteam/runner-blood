@@ -167,11 +167,13 @@ beside the times.
 - `update` starts the same build again, and lets running turns end first
   (`TICO_STOP_DRAIN`), as an update does. Without that both runners end the turns
   they have, which is not measured.
-- **Stop waits for the hub.** The hub tells a computer of a Stop in its answer to
-  the next renewal of the turn (`request_stop` in `backend/execution.py`), and
-  both runners renew every ten seconds. So a person waits up to ten seconds,
-  whatever the runner. The presses are spread evenly over those ten seconds, and
-  the runner's own part has a row.
+- **Stop is told in the answer to a renewal.** A runner renews its hold on a turn
+  every ten seconds. A hub with `renew_hints_v1` also hints on the event stream
+  that a renewal is worth making now, and only to a runner that says it knows the
+  hint. A runner from before it still waits up to ten seconds on the same hub.
+  That is what its users have, so the difference is real and not a fault of the
+  test. The presses are spread evenly over ten seconds, and the runner's own part
+  after it was told has a row.
 - After a crash each runner gives its cut turn back as it starts, and the hub gives
   it out again. In two small runs text came again after 3.3 to 10.4 seconds, and the
   same build had both ends of that. The cause was not looked for, so only a large

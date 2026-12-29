@@ -253,8 +253,9 @@ class Case:
                                 connections=opened, kept_providers=kept / len(rows), up_mb=up / 1e6, down_mb=down / 1e6))
 
     def stop(self, agent, number):
-        """A person presses Stop while the agent runs a command. The hub tells a runner so when it next renews its hold on the
-        turn, which it does every RENEWS seconds, so the presses are spread evenly over that time."""
+        """A person presses Stop while the agent runs a command. A runner hears so from its next renewal of the turn. The hub
+        hints at that at once, but a runner that does not know the hint renews every RENEWS seconds, so the presses are spread
+        evenly over that time."""
         name = f"s{self.worker}x{number}"
         row = agent.begin("stop", name)
         tool = int(appears(self.computer.root / f"turns/{name}.tools", "the command never began")[0])

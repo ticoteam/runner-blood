@@ -36,8 +36,8 @@ PAGE = [
     (("near", "back"), "A question to an agent that was quiet while eleven others worked", "", [
         ("Delay before the first words, usually", "added", 50, MS), ("Memory of runner and agents at its peak", "peak_total_pss_mib", None, SIZE)]),
     (("far", "file"), "An answer with a picture", "", [("Wait until the picture is there, usually", "stored", 50, MS)]),
-    ("stop", "Pressing Stop", "While the agent runs a command. Tico tells a computer so only when the computer next renews its hold on "
-     "the turn, every ten seconds. That wait is most of the time and the same for every runner.", [
+    ("stop", "Pressing Stop", "While the agent runs a command. Tico asks the computer to look at once. A runner from before that hint "
+     "finds out when it next renews its hold on the turn, every ten seconds, and that wait is most of its time.", [
         ("Until the turn is shown as stopped, usually", "stopped", 50, MS), ("Until the command is really gone, usually", "tool_gone", 50, MS),
         ("Of that, from the moment the runner was told", "obeyed", 50, MS),
         ("Delay before the first words of the next answer", "after_first", 50, MS)]),
