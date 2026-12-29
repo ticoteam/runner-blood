@@ -128,6 +128,11 @@ priv fn real_fail(mut real: RealTurn, why: str, unavailable: bool) {
 // True once this harness can start or has a reason it cannot. False means a
 // request or a probe is still running and the turn should be looked at again.
 priv fn real_prepared(mut pool: Pool, mut t: Turn, harness: str, now: u64) -> bool needs { Local, std.sys.Fs } {
+    real_prepared_until(mut pool, mut t, harness, "", now)
+}
+
+// The same, but it goes no further than the named stage.
+priv fn real_prepared_until(mut pool: Pool, mut t: Turn, harness: str, last: str, now: u64) -> bool needs { Local, std.sys.Fs } {
     if t.real.harness != harness {
         real_run_stop(mut t.real.run)
         t.real.harness = harness.clone()
@@ -138,6 +143,7 @@ priv fn real_prepared(mut pool: Pool, mut t: Turn, harness: str, now: u64) -> bo
     }
     for _ in 0..32 {
         if t.real.stage == "ready" { return true }
+        if t.real.stage == last { return false }
         if !real_stage(mut pool, mut t, now) { return false }
     }
     false
@@ -165,10 +171,7 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         return true
     }
     if t.real.stage == "credentials" {
-        let state = real_run_step(mut t.real.run, now)
-        if state == "waiting" { return false }
-        let reply = if state == "done" { fetch_reply(real_run_text(t.real.run)) } else { Fetched {} }
-        t.real.run = RealRun {}
+        let .Some(reply) = fetch_step(mut t.real.run, now) else { return false }
         let granted: std.json.Value = .Null
         if fetch_ok(reply) { granted = json(reply.body) }
         if !granted.is_object() && real_again(mut t.real, reply, "open", now) { return false }
@@ -200,10 +203,7 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         return true
     }
     if t.real.stage == "activate" {
-        let state = real_run_step(mut t.real.run, now)
-        if state == "waiting" { return false }
-        let reply = if state == "done" { fetch_reply(real_run_text(t.real.run)) } else { Fetched {} }
-        t.real.run = RealRun {}
+        let .Some(reply) = fetch_step(mut t.real.run, now) else { return false }
         let body: std.json.Value = if fetch_ok(reply) { json(reply.body) } else { .Null }
         if !body.is_object() && real_again(mut t.real, reply, "plan", now) { return false }
         if !fetch_ok(reply) || !real_activated(mut t.real, runtime, body) {
@@ -253,6 +253,10 @@ priv fn truthy(value: std.json.Value) -> bool {
 }
 
 priv fn real_ask(mut real: RealTurn, path: str, stage: str, now: u64) needs { Local, std.sys.Fs } {
+    if live_mode() && grant_open(mut real.run, path, real.token) {
+        real.stage = stage.clone()
+        return
+    }
     let request = RealFetch { url: "${real.url}/api/v2/$path", token: real.token.clone(),
         ca: host_env("TICO_CA_BUNDLE"), total_s: 15 }
     if real.token.is_empty() || !fetch_open(mut real.run, request, real.root, now) {
