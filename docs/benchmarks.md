@@ -52,7 +52,7 @@ The file holds the final comparison. Fill in the commits of `rust-final` and
   "workers": 6,
   "passes": 2,
   "build_repeats": 3,
-  "tico": {"hub": "975f3542995bfadd5a729e461fe0a5568e2b037e", "workers": 6, "rounds": 2, "turns": {"short": 10, "long": 2, "tools": 3, "file": 2, "cut": 2, "back": 4}},
+  "tico": {"hub": "FULL COMMIT OF TICO", "workers": 6, "rounds": 2, "turns": {"short": 10, "long": 2, "tools": 3, "file": 2, "cut": 2, "back": 4}},
   "cases": {"workers": 6, "turns": 48, "seconds": 120, "things": 4}
 }
 ```
