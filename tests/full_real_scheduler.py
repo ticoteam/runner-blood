@@ -203,6 +203,8 @@ class Hub(base.Hub):
         self.arrived = defaultdict(list)
         self.renewals = defaultdict(list)
         self.captures = {}
+        self.settled = defaultdict(list)   # when each completion arrived
+        self.padding = {}                  # how much longer the hub's answer to one is
 
     def answer(self, path, body, token, key):
         now = time.monotonic()
@@ -224,6 +226,10 @@ class Hub(base.Hub):
             elif action == "capture":
                 self.captures[name] = body
                 return 200, {}
+            elif action == "complete":
+                self.settled[name].append(now)
+                super().answer(path, body, token, key)
+                return 200, dict(message=dict(text="x" * self.padding.get(name, 0)))
         if path == "runners/heartbeat":
             self.beats.append(json.dumps(body))
             return 200, dict(turns_at_once=8, subscription_accounts=True)
@@ -351,7 +357,16 @@ def silence():
         assert "hello from the fallback" in json.dumps(hub.completions["slow"])
 
 
-CASES = dict(pieces=pieces, silence=silence)
+def long_answer():
+    """The hub answers a completion with the whole message. A long one settles once."""
+    with fixture() as hub:
+        hub.padding["long"] = 300_000
+        hub.turns = [attempt(hub, "long", "pi", "hello"), attempt(hub, "next", "pi", "hello")]
+        base.runs(hub, lambda: "next" in hub.completions and time.monotonic() > hub.settled["long"][0] + 3, 60)
+        assert len(hub.settled["long"]) == 1, hub.settled
+
+
+CASES = dict(pieces=pieces, silence=silence, long_answer=long_answer)
 
 if __name__ == "__main__":
     for case in sys.argv[2:] or CASES:

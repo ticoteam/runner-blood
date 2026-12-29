@@ -397,7 +397,8 @@ void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, s
     /* A real run asks these three without waiting. Their replies carry whole
      * assignments and turns. */
     static const char *const large[] = {worktrees, "runners/assignments", "runners/heartbeat", "jobs/claim"};
-    int listing = 0;
+    /* A settled turn is answered with the whole message it posted. */
+    int listing = pn >= 9 && !memcmp(path + pn - 9, "/complete", 9);
     for (size_t i = 0; i < sizeof large / sizeof *large; ++i)
         listing |= pn == strlen(large[i]) && !memcmp(path, large[i], pn);
     /* One 25 MB binary upload requires over 33 MB of base64 plus JSON.
