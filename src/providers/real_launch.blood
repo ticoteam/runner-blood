@@ -38,6 +38,7 @@ priv struct RealTurn {
     plan_written: str = ""
     // This runner's own program when the turn may use Tico's tools.
     hub_tools: str = ""
+    hub_script: str = ""
 }
 
 priv fn without_field(row: std.json.Value, key: str) -> std.json.Value {
@@ -437,10 +438,17 @@ priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
             return
         }
     }
-    vars.insert("PATH", std.text.join(search, ":"))
+    let tools = tico_tools(search)
+    vars.insert("PATH", std.text.join(tico_search(tools, search), ":"))
     real_hub_names(mut vars, t)
+    if !tools.root.is_empty() { vars.insert("HUB_DIR", tools.root.clone()) }
     t.real.vars = move vars
-    t.real.hub_tools = if page_request(t.attempt) || hub_tools_off(t.attempt) { "" } else { team_program() }
+    t.real.hub_tools = ""
+    t.real.hub_script = ""
+    if page_request(t.attempt) || hub_tools_off(t.attempt) { return }
+    // Without an installation this program serves its own smaller set.
+    t.real.hub_tools = if tools.root.is_empty() { team_program() } else { tools.python.clone() }
+    if !tools.root.is_empty() { t.real.hub_script = "${tools.root}/$TOOL_SERVER" }
 }
 
 priv fn real_hub_names(mut vars: Map<str, str>, t: Turn) {

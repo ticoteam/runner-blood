@@ -1,0 +1,70 @@
+namespace runner
+
+// Where this computer keeps Tico itself: its tool server for providers and its
+// tico command for shells. The hub and these files change together, so a turn
+// uses them wherever they exist.
+priv struct TicoTools {
+    root: str = ""
+    python: str = ""
+}
+
+priv const TOOL_SERVER: str = "clients/hubmcp.py"
+
+// The folder and each one above it, nearest first.
+priv fn folders_above(path: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let here = std.path.parent(path) ?? ""
+    while here.starts_with("/") && here.len() > 1 {
+        found.push(here.clone())
+        let up = std.path.parent(here) ?? ""
+        if up == here { break }
+        here = up
+    }
+    found
+}
+
+// TICO_ROOT names the installation. Without it, the first folder above this
+// program that holds the tool server is the one.
+priv fn tico_tools(search: Vec<str>) -> TicoTools needs { Local, std.sys.Fs } {
+    let places: Vec<str> = []
+    let named = absolute(host_env("TICO_ROOT"))
+    if named.is_empty() {
+        let own = std.sys.Fs.resolve(team_program()) catch { std.sys.IoError { .. } => return TicoTools {} }
+        places = folders_above(own)
+    } else { places.push(named) }
+    for root in places {
+        if !(std.sys.Fs.exists("$root/$TOOL_SERVER") ?? false) { continue }
+        let python = absolute(host_env("TICO_RUNNER_PYTHON"))
+        for made in ["runner-venv", "cloud-venv"] {
+            let candidate = "$root/runtime/$made/bin/python"
+            if python.is_empty() && (std.sys.Fs.exists(candidate) ?? false) { python = candidate }
+        }
+        if python.is_empty() { python = runner.catalog.locate("python3", search) }
+        if python.is_empty() { return TicoTools {} }
+        return TicoTools { root: root.clone(), python }
+    }
+    TicoTools {}
+}
+
+// The tico command and the Python it needs come first, so instructions that
+// name them work in every shell the turn opens.
+priv fn tico_search(tools: TicoTools, search: Vec<str>) -> Vec<str> {
+    if tools.root.is_empty() { return search.clone() }
+    let folder = std.path.parent(tools.python) ?? ""
+    let order: Vec<str> = [folder.clone(), "${tools.root}/scripts"]
+    for place in search { if !order.contains(place) { order.push(place.clone()) } }
+    order
+}
+
+test "the installation is looked for in every folder above the program" {
+    let above = folders_above("/opt/tico/runner/bin/tico-runner")
+    assert above.len() == 4 && above[0] == "/opt/tico/runner/bin" && above[3] == "/opt"
+    assert folders_above("tico-runner").is_empty()
+}
+
+test "Tico's own command is found before anything else of that name" {
+    let tools = TicoTools { root: "/opt/tico", python: "/opt/py/bin/python3" }
+    let order = tico_search(tools, ["/usr/bin", "/opt/tico/scripts"])
+    assert order.len() == 3 && order[0] == "/opt/py/bin" && order[1] == "/opt/tico/scripts" && order[2] == "/usr/bin"
+    assert tico_search(TicoTools {}, ["/usr/bin"]).len() == 1
+}
