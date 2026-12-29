@@ -41,6 +41,7 @@ AGENTS = 12
 SHARES = {"code": 8, "short": 4, "follow": 4, "reply": 2, "file": 2}
 MIXES = {"hour": ("h", "far"), "busy": ("b", "far"), "home": ("l", "home")}  # the letter of its names, and its road
 PATIENCE = 120
+RENEWS = 10
 OVER = 240  # a turn cut by a crash is given out again when its lease of 90 s has run out
 STILL = ("queued", "leased", "running", "pending", "held", "uncertain")
 MS = 1e6
@@ -252,11 +253,12 @@ class Case:
                                 connections=opened, kept_providers=kept / len(rows), up_mb=up / 1e6, down_mb=down / 1e6))
 
     def stop(self, agent, number):
-        """A person presses Stop while the agent runs a command."""
+        """A person presses Stop while the agent runs a command. The hub tells a runner so when it next renews its hold on the
+        turn, which it does every RENEWS seconds, so the presses are spread evenly over that time."""
         name = f"s{self.worker}x{number}"
         row = agent.begin("stop", name)
         tool = int(appears(self.computer.root / f"turns/{name}.tools", "the command never began")[0])
-        time.sleep(random.Random(name).uniform(.6, 1.4))
+        time.sleep(.5 + RENEWS * (number + random.Random(name).random()) / self.config["things"])
         [run] = agent.runs(row["message"])
         ended = []
 
@@ -283,7 +285,8 @@ class Case:
         if len(runs) != 1 or runs[0]["state"] in ("completed", "done", "succeeded") or model["status"] != "interrupted":
             wrong.append(f"the stopped turn ended as {[one['state'] for one in runs]}, the model's as {model['status']}")
         after = agent.post("short", name + "n")
-        return dict(times=dict(stopped=[(shown - pressed) / MS], tool_gone=[(ended[0] - pressed) / MS]), after=after, wrong=wrong)
+        return dict(times=dict(stopped=[(shown - pressed) / MS], tool_gone=[(ended[0] - pressed) / MS]), after=after, wrong=wrong,
+                    press=(run["id"], pressed, ended[0]))
 
     def steer(self, agent, number):
         """A person sends three messages while a turn runs. How soon does the agent have each?"""
@@ -397,6 +400,10 @@ class Case:
             time.sleep(tico.QUIET)
             requests = self.relay.take()[0]
             for one in made:
+                if "press" in one:
+                    run, pressed, gone = one.pop("press")
+                    told = [request["answered"] for request in requests if request["path"].endswith(f"/attempts/{run}/renew") and request["arrived"] > pressed]
+                    one["times"]["obeyed"] = [(gone - min(told)) / MS] if told and min(told) < gone else []
                 for key, who in (("row", agent), ("after", agent), ("other", other)):
                     if key in one:
                         found = who.measured(one.pop(key), requests)
@@ -418,7 +425,7 @@ class Case:
                          totals=dict(cpu_ms=used / count, up_kb=up / 1000 / count), between=(before["at"], after["at"]),
                          samples=self.computer.seen()))
         row("update", [self.update(agent, other, number) for number in range(max(1, count - 1))])
-        row("crash", [self.crash(agent, 0)])
+        row("crash", [self.crash(agent, number) for number in range(max(1, count // 2))])
         return rows
 
 

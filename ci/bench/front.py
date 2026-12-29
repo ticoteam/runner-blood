@@ -36,8 +36,10 @@ PAGE = [
     (("near", "back"), "A question to an agent that was quiet while eleven others worked", "", [
         ("Delay before the first words, usually", "added", 50, MS), ("Memory of runner and agents at its peak", "peak_total_pss_mib", None, SIZE)]),
     (("far", "file"), "An answer with a picture", "", [("Wait until the picture is there, usually", "stored", 50, MS)]),
-    ("stop", "Pressing Stop", "While the agent runs a command.", [
+    ("stop", "Pressing Stop", "While the agent runs a command. Tico tells a computer so only when the computer next renews its hold on "
+     "the turn, every ten seconds. That wait is most of the time and the same for every runner.", [
         ("Until the turn is shown as stopped, usually", "stopped", 50, MS), ("Until the command is really gone, usually", "tool_gone", 50, MS),
+        ("Of that, from the moment the runner was told", "obeyed", 50, MS),
         ("Delay before the first words of the next answer", "after_first", 50, MS)]),
     ("steer", "Writing to an agent while it works", "", [
         ("Until the agent has the message, usually", "got", 50, MS), ("Until the agent has the message, slowest", "got", 100, MS)]),
@@ -63,7 +65,7 @@ KINDS = {"code": "coding turn", "short": "short question", "follow": "follow-up"
 TIMES = {"first": "Message posted to first text", "added": "The same without the model's own time", "complete": "Message posted to finished reply", "ending": "Model's end to finished reply",
          "started": "Message posted to turn shown as started", "asked": "Message posted to model asked", "piece": "A piece of text written to shown",
          "tool": "A tool step written to shown", "stored": "Message posted to picture stored", "stopped": "Stop pressed to shown as stopped",
-         "tool_gone": "Stop pressed to the command gone", "after_first": "Next message: delay before first text",
+         "tool_gone": "Stop pressed to the command gone", "obeyed": "Runner told of the Stop to the command gone", "after_first": "Next message: delay before first text",
          "got": "Message posted to read by the agent", "away": "Asked to end until ended", "silence": "Longest silence in the turn",
          "other_first": "Other agent's message: delay before first text", "text_again": "Killed until text flows",
          "reply": "Signal until the finished reply"}
@@ -112,6 +114,14 @@ def numbers(rows, labels, place, name, percent):
     return {label: found.get(label, {}) for label in labels}
 
 
+def left_out(rows, place):
+    """The builds that sent no picture where the work has one. They did less work, so no lower number of theirs is
+    better there. A higher one is still worse."""
+    wanted = reader(place, "", None)[0]
+    return {row["build"] for row in rows if "failed" not in row and wanted(row)
+            and (row.get("no_picture") or row.get("work") == "file" and not row["times"]["stored"])}
+
+
 def verdict(each, label, old, again, digits):
     """(+1 worse, -1 better, 0 the same or None unknown, the difference, the noise)."""
     for sign in (1, -1):
@@ -146,7 +156,7 @@ def page(config, rows):
             print(f"**{names.get(row['build'], 'Old Rust')} did not finish on machine {row['worker']} ({what}). See the end of the tables.**\n")
     totals = {label: ([], []) for label in names}
     for place, title, story, lines in PAGE:
-        shown = []
+        shown, less_done = [], left_out(rows, place)
         for text, name, percent, (digits, higher, lower, write) in lines:
             each = numbers(rows, labels, place, name, percent)
             if not any(each.values()):
@@ -167,10 +177,12 @@ def page(config, rows):
                     said.append(f"{names[label]}: no result")
                     continue
                 sign, gap, _ = verdict(each, label, old, again, digits)
-                if sign:
+                if sign == -1 and label in less_done:
+                    said.append(f"{names[label]}: not judged, it did less")
+                elif sign:
                     word = higher if sign * 1 > 0 else lower
                     said.append(f"**{names[label]} {write(abs(gap))} {word}**")
-                    totals[label][sign > 0].append(f"{title.lower()}: {text[0].lower()}{text[1:]}")
+                    totals[label][sign > 0].append(f"{title[0].lower()}{title[1:]}: {text[0].lower()}{text[1:]}")
                 elif sign is None:
                     said.append("cannot tell")
             shown.append([text, *cells, "not judged" if mark else "; ".join(dict.fromkeys(said)) or "no difference"])
@@ -180,6 +192,9 @@ def page(config, rows):
         print("| | Old Rust | " + " | ".join(names.values()) + " | Beyond the noise |\n|" + " --- |" * (len(names) + 3))
         for line in shown:
             print("| " + " | ".join(line) + " |")
+        for label in names:
+            if label in less_done:
+                print(f"\n**{names[label]} sent no picture, so it did less work than the others here. No lower number of it counts as better.**")
         bad = {}
         for row in rows:
             if row.get("wrong") and reader(place, "", None)[0](row):
@@ -227,7 +242,9 @@ def details(config, rows):
             said = []
             for label in judged if judge else []:
                 sign, gap, noise = verdict(each, label, old, again, digits)
-                if sign:
+                if sign == -1 and label in left_out(good, case):
+                    said.append(f"{label}: not judged, no pictures")
+                elif sign:
                     said.append(f"**{label}** {'worse' if sign > 0 else 'better'}, {number(gap, digits, True)}, noise {number(noise, digits)}")
             cells.append("; ".join(said))
         print("| " + " | ".join(cells) + " |")

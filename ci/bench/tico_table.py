@@ -114,9 +114,12 @@ def show(config, rows, short):
             return (max(each) if name.startswith("peak") else sum(each) / len(each)) if each else None
         return read
 
-    def word(each, label, digits):
-        """better, worse or nothing, and by how much, against the old runner and beyond the noise."""
-        for sign, said in ((1, "worse"), (-1, "better")):
+    no_picture = {(row["build"], row["road"]) for row in turns if row["work"] == "file" and not row["times"]["stored"]}
+
+    def word(each, label, digits, cell):
+        """better, worse or nothing, and by how much, against the old runner and beyond the noise. A build that sent no
+        picture did less work in that cell, so nothing there is better."""
+        for sign, said in ((1, "worse"), (-1, "better"))[:1 if cell[1] == "file" and (label, cell[0]) in no_picture else 2]:
             found = worse(each[label], each[old], each[again], digits, sign)
             if found and found[0]:
                 return said, f"{number(found[1], digits, True)}, noise {number(found[2], digits)}"
@@ -142,7 +145,7 @@ def show(config, rows, short):
         for label in labels:
             line = [label]
             for name, digits, _, each in [(row[0], 0, *row[2:]) for row in fast] + dear:
-                said = word(each, label, digits)[0] if label in judged else ""
+                said = word(each, label, digits, cell)[0] if label in judged else ""
                 line.append((number(median(each[label].values()), digits) if each[label] else "no result") + (f" {said}" if said else ""))
             if judged:
                 line.append("")
@@ -150,7 +153,7 @@ def show(config, rows, short):
                 found = {"better": ([], []), "worse": ([], [])}
                 for side, group in enumerate(([(row[2], 0, row[3]) for row in speeds[cell]], [(row[2], row[1], row[3]) for row in costs[cell]])):
                     for title, digits, each in group:
-                        said, how = word(each, label, digits)
+                        said, how = word(each, label, digits, cell)
                         if said:
                             found[said][side].append(f"{title} ({how})")
                 (quicker, cheaper), (slower, dearer) = found["better"], found["worse"]
@@ -182,7 +185,7 @@ def show(config, rows, short):
                 line = [title, WORKS[cell[1]], cell[0], *(spread(list(each[label].values()), digits) for label in labels)]
                 line += [compared(each[a], each[b], digits) for a, b in pairs]
                 if old:
-                    said = [(label, *word(each, label, digits)) for label in judged] if counts else []
+                    said = [(label, *word(each, label, digits, cell)) for label in judged] if counts else []
                     line.append("; ".join(f"**{label}** {kind}, {how}" for label, kind, how in said if kind)
                                 + "".join(f"; {label}: no result" for label in judged if counts and not each[label]))
                     noise = worse(each[old], each[old], each[again], digits, 1)
