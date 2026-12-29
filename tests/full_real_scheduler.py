@@ -97,6 +97,12 @@ def claude():
         text = f"before {SECRET} after" if case == "split" else "hello from the fallback"
         send(type="system", subtype="init", session_id=session)
         send(type="user", uuid=frame.get("uuid"), message=frame["message"], isReplay=True, session_id=session)
+        if case == "image":
+            picture = dict(type="image", source=dict(type="base64", media_type="image/png", data="A" * 5_000_000))
+            send(type="assistant", message=dict(id="t", model="claude-opus-5-6", content=[
+                dict(type="tool_use", id="look", name="Read", input=dict(file_path="picture.png"))]))
+            send(type="user", message=dict(role="user", content=[
+                dict(type="tool_result", tool_use_id="look", content=[picture])]))
         for piece in ["before ", *PIECES, " after"] if case == "split" else []:
             send(type="stream_event", event=dict(type="content_block_delta", index=0,
                                                  delta=dict(type="text_delta", text=piece)))
@@ -366,7 +372,16 @@ def long_answer():
         assert len(hub.settled["long"]) == 1, hub.settled
 
 
-CASES = dict(pieces=pieces, silence=silence, long_answer=long_answer)
+def long_line():
+    """A tool result of five megabytes on one line does not end its turn."""
+    with fixture() as hub:
+        hub.turns = [attempt(hub, "image", "claude-code", "image")]
+        base.runs(hub, lambda: hub.completions, 60)
+        assert hub.completions["image"]["outcome"] == "completed", hub.completions
+        assert len(json.dumps(hub.events["image"])) < 1_000_000, "the picture went to the hub"
+
+
+CASES = dict(pieces=pieces, silence=silence, long_answer=long_answer, long_line=long_line)
 
 if __name__ == "__main__":
     for case in sys.argv[2:] or CASES:

@@ -2,6 +2,10 @@ namespace runner
 
 // Take one complete line from this read. `partial` holds only a line that
 // spans two reads, so a whole frame is copied once, straight into its text.
+// Commands print a tool's result on one line, and a screenshot or a document
+// is a few megabytes. Only a line that never ends should reach this.
+priv const LONGEST_LINE: u64 = 67108864
+
 priv fn take_line(mut partial: std.bytes.Bytes, bytes: [u8], mut from: u64, to: u64) -> Option<str> {
     let end = bytes.find_byte(from, to, '\n')
     if end == to {
@@ -71,7 +75,7 @@ priv fn salvage_output(db: runner.storage.Db, mut t: Turn, mut scratch: std.byte
             let .Some(line) = take_line(mut t.partial, bytes, mut from, to) else { break }
             salvage_line(db, mut t, line)?
         }
-        if t.partial.len() > 4000000 { break }
+        if t.partial.len() > LONGEST_LINE { break }
     }
     flush_gather(db, mut t, now_us())?
     if decided { t.text = text }
