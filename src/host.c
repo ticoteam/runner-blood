@@ -30,6 +30,7 @@
 #include <sys/prctl.h>
 #include <sys/random.h>
 #elif defined(__APPLE__)
+#include <crt_externs.h>
 #include <libproc.h>
 #endif
 
@@ -730,6 +731,34 @@ int32_t dev_self_path(uint8_t *dst, size_t cap) {
     ssize_t n = readlink("/proc/self/exe", (char *)dst, cap);
 #endif
     return n > 0 && (size_t)n < cap && dst[0] == '/' ? (int32_t)n : 0;
+}
+
+/* The name this process was started by, or 0. A turn's folder holds a link
+ * called gh that leads here, and only the name tells the two apart. */
+int32_t dev_invoked_as(uint8_t *dst, size_t cap) {
+    char name[PATH_MAX];
+    size_t n = 0;
+#ifdef __APPLE__
+    char ***words = _NSGetArgv();
+    if (!words || !*words || !(*words)[0]) return 0;
+    n = strnlen((*words)[0], sizeof name);
+    if (n < sizeof name) memcpy(name, (*words)[0], n);
+#else
+    int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    while (n < sizeof name) {
+        ssize_t got = read(fd, name + n, sizeof name - n);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) break;
+        n += (size_t)got;
+        if (memchr(name, 0, n)) break;
+    }
+    close(fd);
+    n = strnlen(name, n);
+#endif
+    if (!n || n >= sizeof name || n > cap) return 0;
+    memcpy(dst, name, n);
+    return (int32_t)n;
 }
 
 /* Only a read-only, private, unlinked fixture inode can convey a numeric

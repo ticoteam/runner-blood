@@ -28,7 +28,7 @@ priv fn command_reply(reply: (u8, str)) -> u8 needs { std.sys.Stdio } {
 
 priv fn help(command: str, action: str) -> u8 needs { std.sys.Stdio } {
     let form = match command {
-        "" | "--help" | "-h" => "enroll|run|status|doctor|adopt|update|service|profile|flight|screen|worktree|git-credential\nOptions: --version --release --build-id\nFixtures: accounts|isolation|config|login|jobs|bot-context|services|maintenance|storage-fixture|bench|bench-http|catalog|provider-replay|provider-pipe|fv-trace|lifecycle",
+        "" | "--help" | "-h" => "enroll|run|status|doctor|adopt|update|service|profile|flight|screen|worktree|git-credential|gh|live\nOptions: --version --release --build-id\nFixtures: accounts|isolation|config|login|jobs|bot-context|services|maintenance|storage-fixture|bench|bench-http|catalog|provider-replay|provider-pipe|fv-trace|lifecycle",
         "run" | "status" | "doctor" => command.clone(),
         "adopt" => "adopt [--team TEAM] [--bot BOT]...",
         "enroll" => "enroll --url URL --code-file FILE --label LABEL --projects DIR [--environment ENV]",
@@ -45,6 +45,8 @@ priv fn help(command: str, action: str) -> u8 needs { std.sys.Stdio } {
         "maintenance" => "maintenance sizes|clean|scan|pending|drain|diagnostics|all|health|imports|instructions|retire-mail|departed|low-sessions",
         "worktree" => "worktree add|attach|setup REPO_OR_PATH [--task TASK]",
         "git-credential" => "git-credential [--socket PATH] [--bot BOT] [ACTION]",
+        "gh" => "gh ARGS...",
+        "live" => "live browser|relay",
         _ => return usage_error("unknown command"),
     }
     if output("Usage: tico-runner [--config PATH] $form\nExperimental development runner. A folder marked .synthetic keeps every command inside its fixture.") { 0 } else { 1 }
@@ -53,7 +55,7 @@ priv fn help(command: str, action: str) -> u8 needs { std.sys.Stdio } {
 priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.isolation.Probe, runner.storage.SQLite, runner.worktrees.MergeGit, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let command = arg(args, 0)
     if command == "help" { return help(arg(args, 1), arg(args, 2)) }
-    if args.contains("--help") || args.contains("-h") { return help(command, arg(args, 1)) }
+    if command != "gh" && (args.contains("--help") || args.contains("-h")) { return help(command, arg(args, 1)) }
     if command == "--release" || command == "--build-id" {
         let value = if command == "--release" { "dev" } else { BUILD_ID }
         return if output(value) { 0 } else { 1 }
@@ -185,25 +187,55 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.isolati
     command_reply(reply)
 }
 
+// The last part of the name this program was started by.
+priv fn invoked_name() -> str needs { Local } {
+    let room = std.bytes.Bytes.zeroed(4096)
+    let size = Local.invoked_as(mut room.slice_mut(0, 4096))
+    if size <= 0 { return "" }
+    let parts = (std.text.from_utf8_slice(room.view_of()[0..size.to_u64()]) ?? "").split("/")
+    parts[parts.len()-1].clone()
+}
+
+// Git and gh start these inside a turn, in whatever folder the turn works in.
+// They read no registration. The turn's own variables name the socket and its
+// bearer, and without them the only answer is that there is no token.
+priv fn turn_command(args: Vec<str>) -> u8
+    needs { runner.isolation.Probe, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let config = json(r#"{"git_credentials":"socket"}"#)
+    if arg(args, 0) == "gh" { return command_reply(runner.commands.run(args, config, "")) }
+    let .Some(verb) = runner.commands.git_action(args) else { return usage_error("invalid Git arguments") }
+    if verb != "get" { return 0 }
+    command_reply(runner.commands.run(args, config, input()))
+}
+
 // The .synthetic mark in the working folder decides which rules apply. With it,
 // or for a fixture command, nothing outside the private fixture is used.
 priv fn route(args: Vec<str>, named: str) -> u8 needs { Local, JobProcess, runner.isolation.Probe, runner.storage.SQLite, runner.worktrees.MergeGit, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let command = arg(args, 0)
+    if command == "gh" {
+        // Every word after gh belongs to gh, --help included.
+        return if is_synthetic() { dispatch(args) } else { turn_command(args) }
+    }
     let asks_help = args.contains("--help") || args.contains("-h")
-    if !asks_help && real_command(arg(args, 0)) && !is_synthetic() {
+    if !asks_help && command == "git-credential" && !is_synthetic() {
+        return turn_command(split_options(args, ["--socket", "--bot"]))
+    }
+    if !asks_help && real_command(command) && !is_synthetic() {
         return live_dispatch(split_options(args, ["--team", "--bot"]), named)
     }
     if !named.is_empty() && named != "runner.json" { return usage_error("expected --config runner.json") }
     dispatch(split_options(args, ["--team", "--bot", "--socket", "--dir", "--since", "--task"]))
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn start() -> u8 needs { Local, JobProcess, runner.isolation.Probe, runner.storage.SQLite, runner.worktrees.MergeGit, runner.live.Sys, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let args: Vec<str> = []
+    if invoked_name() == "gh" { args.push("gh") }
     let i: u64 = 0
     let configured = false
     let named = ""
     while std.sys.Env.arg(i) is .Some(a) {
         i += 1
-        if a == "--config" || a.starts_with("--config=") {
+        if arg(args, 0) != "gh" && (a == "--config" || a.starts_with("--config=")) {
             if configured { return usage_error("repeated --config") }
             configured = true
             if a == "--config" {
@@ -215,5 +247,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         }
         args.push(a.clone())
     }
-    provide { Local, JobProcess, runner.isolation.Probe, runner.storage.SQLite, runner.worktrees.MergeGit } { route(args, named) }
+    // The live services read their own commands from stdin and touch no
+    // registration, so they take the mode and nothing else.
+    if arg(args, 0) == "live" && !args.contains("--help") && !args.contains("-h") {
+        return runner.live.serve(if args.len() == 2 { arg(args, 1) } else { "" })
+    }
+    route(args, named)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    provide { Local, JobProcess, runner.isolation.Probe, runner.storage.SQLite, runner.worktrees.MergeGit, runner.live.Sys } { start() }
 }

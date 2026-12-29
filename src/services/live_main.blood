@@ -1,9 +1,10 @@
 namespace runner.live
 
-// The live browser and relay program. It is a program of its own, so nothing
-// here can run as part of the synthetic runner. One JSON command a line comes
-// in on stdin and one JSON answer a line goes out on stdout. Secrets arrive on
-// stdin only, and no answer repeats one. When stdin ends, everything ends.
+// The live browser and relay process. `tico-runner live MODE` runs it as a
+// process of its own, and runner.live.main is the same thing as a program of
+// its own. One JSON command a line comes in on stdin and one JSON answer a line
+// goes out on stdout. Secrets arrive on stdin only, and no answer repeats one.
+// When stdin ends, everything ends.
 priv const LINE_MOST: u64 = 1048576
 
 priv struct Command {
@@ -173,20 +174,21 @@ priv fn serve_relays(mut console: Stream) needs { Sys, std.sys.Env, std.sys.Fs }
     relay_end(mut r)
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
-    provide { Sys } {
-        let mode = std.sys.Env.arg(1) ?? ""
-        if mode != "browser" && mode != "relay" {
-            std.sys.Stdio.eprintln("usage: live browser|relay")
-            return 2
-        }
-        if Sys.prepare() != 1 { return 1 }
-        let .Some(handle) = Sys.stdio() else { return 1 }
-        let console = Stream { handle: .Some(handle) }
-        if mode == "browser" { serve_browsers(mut console) } else { serve_relays(mut console) }
-        Sys.close(handle)
+pub fn serve(mode: str) -> u8 needs { Sys, std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    if mode != "browser" && mode != "relay" {
+        std.sys.Stdio.eprintln("usage: live browser|relay")
+        return 2
     }
+    if Sys.prepare() != 1 { return 1 }
+    let .Some(handle) = Sys.stdio() else { return 1 }
+    let console = Stream { handle: .Some(handle) }
+    if mode == "browser" { serve_browsers(mut console) } else { serve_relays(mut console) }
+    Sys.close(handle)
     0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    provide { Sys } { serve(std.sys.Env.arg(1) ?? "") }
 }
 
 test "a reply carries the command's id and nothing it was not given" {
