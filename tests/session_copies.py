@@ -228,7 +228,8 @@ def source_refresh():
 
         def fresh(room):
             assert (room / ".git/objects/info/from-source").is_file()
-            assert git(room, "status", "--porcelain", "--ignored") == ""
+            changed = git(room, "status", "--porcelain", "--ignored")
+            assert changed == "", changed
             assert git(room, "rev-parse", "HEAD") == git(base, "rev-parse", "HEAD")
             assert git(room, "remote") == ""
             assert (room / "AGENTS.md").read_text() == "Synthetic rules\n"

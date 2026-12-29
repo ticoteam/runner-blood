@@ -477,6 +477,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let immediate = false
     let negotiation = Negotiation { browser: browsers.chrome, unavailable: if live { unsupported_actions(config) } else { unavailable_actions(config) }, device: runner.commands.device_id(config) ?? "" }
     defer abandon(mut negotiation.call)
+    let checkup = open_checkup(config, live)
+    defer checkup_stop(mut checkup)
     let round = BeatRound {}
     let pressing = false
     defer abandon(mut round.call)
@@ -568,6 +570,12 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             chores_tick(mut chores, mut pool, active, at / 1000)
             relay_tick(mut pool.relay, active, at / 1000, mut scratch)
         }
+        if stop_at == 0 {
+            let signing = !accounts.real.signins.sessions.is_empty()
+            if checkup_tick(mut checkup, port, at / 1000, signing, feed.wake.contains("sync"), mut scratch) { beat_at = 0 }
+            // The first report waits for the first answers, and so does leaving.
+            if !checkup_settled(checkup, at / 1000) { idle_since = at }
+        }
         if at >= job_poll_at {
             jobs_tick(mut jobs, port, .Null, at / 1000, bridge.closing || stop_at != 0 || !restart.since.is_empty())
             job_poll_at = at + 250000
@@ -607,7 +615,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         // A real hub that stopped answering is asked again at once, so the
         // outage is known before anything else depends on it.
         if live && !round.busy && !hub_away(outage) && Local.hub_watch(0) == 1 { beat_at = std.num.min<u64>(beat_at, at) }
-        if (at >= beat_at || round.busy) && stop_at == 0 {
+        if (at >= beat_at || round.busy) && stop_at == 0 && checkup_settled(checkup, at / 1000) {
             if !round.busy {
                 if live && supervised && restart.since.is_empty() && update_handed_off() {
                     request_restart(mut restart, now_us(), flag(reporting.features, "runner_drain"))
@@ -656,7 +664,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     let running = jobs_running(jobs)
                     latest_profiles = runner.commands.reload_profiles(latest_profiles)
                     harnesses.profiles = field(latest_profiles, "profiles")
-                    let summary = maintenance_readiness(runner.commands.readiness(account_config(accounts, latest_profiles, negotiation.computer_logins), harness_assignments(harnesses, assignments.body)), report, mut disk, browsers.details)
+                    let summary = maintenance_readiness(runner.commands.readiness(account_config(accounts, latest_profiles, negotiation.computer_logins), checkup_assignments(checkup, config, harness_assignments(harnesses, assignments.body))), report, mut disk, browsers.details)
                     let prepared = bridge_readiness(bridge, bot_command_readiness(summary, assignments.body))
                     let usage = usage_readiness(mut windows, prepared, config, assignments.body)
                     let ready = harness_readiness(harnesses, screen_readiness(bridge, browser_readiness(browsers, usage)))

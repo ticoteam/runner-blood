@@ -166,9 +166,9 @@ OFFERED = """task_lanes_v2 session_roots_v1 task_goals_v1 capacity_continue_v1 s
     model_sign_out_v1 model_connect_v1 claude_login_v1 turns_at_once_v1 private_lanes_v1 model_subscriptions_v1
     attempt_credentials_v1 model_subscription_activation_v1 threads_v1 harness_allocation_v1 make_page
     fork_session_v1 fresh_session_v1 plan_switch_resume_v1 browser_v1 plan_usage_v1""".split()
-# Routes the runner may ask for on its own. This hub does not serve them, as an
-# older one would not. Any other route is a fault.
-UNSERVED = re.compile(r"NOTHING")
+# A hub without push answers this with 404 and the runner asks on a timer. The
+# transport driver serves it. Any other route this hub does not know is a fault.
+UNSERVED = re.compile(r"runners/me/events\?kind=(mac|linux)")
 
 
 class API(BaseHTTPRequestHandler):
@@ -282,6 +282,14 @@ class Hub(Quiet):
             return 200, dict(turns_at_once=2)
         if path == "jobs/claim":
             return 200, dict(attempt=self.claimed(body))
+        if path == "runner-claude-logins":
+            return 200, {}
+        if path == "runner-logins":
+            return 200, dict(logins=[])
+        if path == "runner-credential-imports":
+            return 200, dict(imports=[])
+        if path == "runner-credential-grants":
+            return 200, dict(bots=dict(demo=["OPENROUTER_API_KEY"]))
         if path == "github/token":
             self.git_asks.append(body)
             ends = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
@@ -303,6 +311,8 @@ class Hub(Quiet):
         if action == "complete":
             self.completions[attempt] = body
             return 200, {}
+        if action == "skills":
+            return 200, dict(skills=[])
         return (200, {}) if action in ("started", "inputs", "renew") else self.unknown(path)
 
     def browse(self, name, verb, **more):
@@ -463,6 +473,7 @@ def check_turn(root, hub, models, state, wait):
     start = one(root, "start")
     env = start["env"]
     assert start["marker"] == ATTEMPT and env["HUB_API_URL"] == hub.url
+    assert Path(start["cwd"]) == root / "work/bot-demo", "a turn works in its bot's own folder"
     # A turn starts with none of the secrets it can ask for.
     shown = json.dumps(start | {"marker": ""})
     for secret in (ATTEMPT, RUNNER_TOKEN, MODEL_KEY, GIT_TOKEN, GH_TOKEN, "operator-gh-token", PASSWORD):
@@ -564,6 +575,9 @@ def check_run(root, hub, models, config, trusted):
                 os.kill(pid, signal.SIGKILL)
 
     assert hub.offered == OFFERED, hub.offered
+    ready = json.loads(hub.beats[-1])["readiness"]
+    assert {name: row["installed"] for name, row in ready["runtimes"].items() if row["installed"]} == {"pi": True}, ready
+    assert ready["bots"]["demo"]["ready"] and ready["bots"]["demo"]["repository_present"], ready
     assert not hub.strange, sorted(hub.strange)
     kept = said.encode() + b"\n".join(path.read_bytes() for path in state.rglob("*") if path.is_file())
     for secret in (ATTEMPT, RUNNER_TOKEN, MODEL_KEY, GIT_TOKEN, GH_TOKEN, lent):
@@ -575,8 +589,9 @@ def check_run(root, hub, models, config, trusted):
 def main():
     with tempfile.TemporaryDirectory(prefix="runner-e2e-") as scratch:
         root = Path(scratch).resolve()
-        for name in ("bin", "work/secrets"):
+        for name in ("bin", "work/secrets", "work/bot-demo"):
             (root / name).mkdir(parents=True)
+        (root / "work/bot-demo/AGENTS.md").write_text("# Demo\n")
         for name in ("pi", "gh"):
             shutil.copy(__file__, root / "bin" / name)
             (root / "bin" / name).chmod(0o700)

@@ -350,9 +350,9 @@ OFFERED = """task_lanes_v2 session_roots_v1 task_goals_v1 capacity_continue_v1 s
 # Accounts are left alone until the registration takes work.
 WITH_WORK = {"model_sign_out_v1", "model_connect_v1", "claude_login_v1", "model_subscriptions_v1", "plan_usage_v1",
              "attempt_credentials_v1", "model_subscription_activation_v1", "antigravity_acp_v1"}
-# Routes the runner may ask for on its own. This hub does not serve them, as an
-# older one would not. Any other route is a fault.
-UNSERVED = re.compile(r"NOTHING")
+# A hub without push answers this with 404 and the runner asks on a timer. The
+# transport driver serves it. Any other route this hub does not know is a fault.
+UNSERVED = re.compile(r"runners/me/events\?kind=(mac|linux)")
 # The person's own sign-ins. No case may read or change them.
 OWN = (".codex/auth.json", ".claude/.credentials.json", ".gemini/antigravity-cli/antigravity-oauth-token")
 
@@ -451,6 +451,8 @@ class Hub(ThreadingHTTPServer):
             return 200, reply
         if path == "runner-logins":
             return 200, dict(logins=self.logins if self.offers("model_connect_v1", "model_sign_out_v1") else [])
+        if path == "runner-credential-grants":
+            return 200, dict(bots=dict(demo=["OPENROUTER_API_KEY"]))
         if path == "runner-credential-imports":
             return 200, dict(imports=self.imports)
         if path.startswith(("runner-claude-logins/", "runner-logins/", "runner-credential-imports/")):
@@ -464,6 +466,8 @@ class Hub(ThreadingHTTPServer):
         if action == "complete":
             self.completions[attempt_id] = body
             return 200, {}
+        if action == "skills":
+            return 200, dict(skills=[])
         return (200, {}) if action in ("started", "inputs", "renew") else self.unknown(path)
 
     def unknown(self, path):
@@ -499,6 +503,8 @@ def fixture(**registration):
             (root / "bin" / name).chmod(0o700)
         secrets = root / "work/secrets"
         secrets.mkdir(parents=True)
+        (root / "work/bot-demo").mkdir()
+        (root / "work/bot-demo/AGENTS.md").write_text("# Demo\n")
         (secrets / "_shared.env").write_text("OP_SERVICE_ACCOUNT_TOKEN=vault-key\n")
         (secrets / "demo.env").write_text("# synthetic\nPLAIN=plain-value\nVAULT=op://synthetic/item/field\n")
         for path in OWN:
@@ -586,7 +592,14 @@ def check_child(hub, row, name):
     assert f"{hub.root}/bin" in env["PATH"].split(":")
     assert not {"TICO_SYNTHETIC", "UNRELATED", "HUB_INGEST_TOKEN"} & env.keys()
     assert not set(OPERATOR.values()) & set(env.values()) and RUNNER_TOKEN not in json.dumps(row)
-    assert Path(row["cwd"]) != hub.state, "a provider must not work in the state folder"
+    assert Path(row["cwd"]) == hub.root / "work/bot-demo", "a turn works in its bot's own folder"
+
+
+def readiness(hub):
+    """The newest report about this computer: each runtime and each bot."""
+    report = json.loads(hub.beats[-1])["readiness"]
+    signed = {name: (row["installed"], row["authenticated"]) for name, row in report["runtimes"].items()}
+    return signed, report["bots"]["demo"], report
 
 
 def launches():
@@ -627,6 +640,13 @@ def launches():
         assert row["login"]["accessToken"] == "lent-access" and row["login"]["chatgptAccountId"] == "acct"
         assert "OPENAI_API_KEY" not in row["env"] and row["env"]["CODEX_HOME"].startswith(str(hub.state))
         assert "codex said hello" in wire
+
+        # The person at this computer is not signed in, and the report says so.
+        signed, bot, report = readiness(hub)
+        assert signed == {name: (True, "ready" if name == "pi" else "missing") for name in signed}, signed
+        assert len(signed) == 4 and report["runtimes"]["claude"]["version"] == VERSIONS["claude"], report
+        assert bot["ready"] and bot["repository_present"] and bot["problems"] == [], bot
+        assert not report["worktrees"] and not report["isolated"], report
         absent(hub, log, "granted-router", "resolved-word", "line two", "granted-claude-token", "lent-access",
                "vault-key", "-attempt-token")
 
@@ -663,7 +683,23 @@ def refusals():
         words = {name: json.dumps(row) for name, row in hub.completions.items()}
         assert "is older than" in words["old"] and "Codex is not installed" in words["gone"], words
         assert "HTTP 403" in words["refused"], words
+        signed, _, _ = readiness(hub)
+        assert signed["claude"] == (True, "failed") and signed["codex"] == (False, "missing"), signed
         assert not (hub.root / "journal").exists()
+
+
+def unprepared():
+    """A bot without its command, its key or its repository is not called ready."""
+    with fixture() as hub:
+        (hub.root / "bin/pi").unlink()
+        (hub.root / "work/bot-demo/AGENTS.md").unlink()
+        (hub.root / "claude-signed-in").touch()
+        runs(hub, lambda: hub.beats)
+        signed, bot, _ = readiness(hub)
+        assert signed["pi"] == (False, "missing") and signed["claude"] == (True, "ready"), signed
+        assert not bot["ready"] and not bot["repository_present"], bot
+        assert bot["problems"] == ["Missing bot repository or AGENTS.md", "Runtime executable is not on PATH"], bot
+        assert len(hub.beats) == 1 or json.loads(hub.beats[0])["readiness"]["bots"]["demo"] == bot, "the first report"
 
 
 def plan_jobs():
@@ -860,7 +896,7 @@ def quiet():
 
 
 if __name__ == "__main__":
-    for case in (launches, antigravity, refusals, plan_jobs, sign_ins, renewal, terminals, own_accounts,
+    for case in (launches, antigravity, refusals, unprepared, plan_jobs, sign_ins, renewal, terminals, own_accounts,
                  imports, quiet):
         case()
         print("PASS", case.__name__, flush=True)
