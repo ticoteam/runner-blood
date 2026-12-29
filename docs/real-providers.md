@@ -36,7 +36,7 @@ Parts of the contract are adapted from Tico's Apache-2.0 runner at c4cf6bd113. E
 * A terminal sign-in needs `/usr/bin/script`. Its macOS form was tried by hand with a fake prompt. Its Linux form has not been tried.
 * A sign-in reads only the link and the token from the terminal. It reports a fixed sentence for each failure and never the command's own words, so an unusual failure is less clear to the person.
 * A sign-out leaves no lasting mark that this computer was signed out on purpose.
-* If the runner is killed in the middle of a switch, the old login stays in `login-kept` and is not put back by itself.
+* If the runner is killed in the middle of a switch, the next start puts the old login back from `login-kept`, unless someone has signed in to the computer since. The hub shows the switch as failed. A login that cannot be put back stays in `login-kept` and is tried again at each start.
 * A Codex turn cannot get a new token while the runner is stopping. The token is held in memory only.
 * A Claude login refreshed during a turn is not written into that turn.
 * The Claude model list for a plan is not reported. A Codex model list is not checked for being cached.

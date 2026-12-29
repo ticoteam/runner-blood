@@ -7,9 +7,6 @@ on:
     paths-ignore: ['docs/**', '*.md']
 permissions:
   contents: read
-concurrency:
-  group: crash-soak-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
   faults:
     if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma'
@@ -17,6 +14,10 @@ jobs:
       fail-fast: false
       matrix:
         runner: [blood, rust]
+        part: [kills, network]
+    concurrency:
+      group: faults-${{ matrix.runner }}-${{ matrix.part }}-${{ github.ref }}
+      cancel-in-progress: true
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -32,23 +33,49 @@ jobs:
           sudo apt-get -qq update && sudo apt-get -qq install --no-install-recommends -y faketime
           cp "${BLOOD_RUNNER:-$RUST_RUNNER}" "$RUNNER_TEMP/under-test"
       - name: Kill it hundreds of times
-        if: "!cancelled() && steps.ready.outcome == 'success'"
+        if: matrix.part == 'kills'
         run: |
           python3 -B tests/real_crash.py "$RUNNER_TEMP/under-test" --seed ${{ github.run_id }} --labs 4 --kills 60 --switches 25 \
             ${{ matrix.runner == 'blood' && '--worktrees 25' || '' }}
       - name: Break its network
-        if: "!cancelled() && steps.ready.outcome == 'success'"
+        if: matrix.part == 'network'
         run: python3 -B tests/real_network_faults.py "$RUNNER_TEMP/under-test" --seed ${{ github.run_id }} --seconds 120
       - name: Break its network and move its clock
-        if: "!cancelled() && steps.ready.outcome == 'success'"
+        if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 'network'"
         run: |
           python3 -B tests/real_network_faults.py "$RUNNER_TEMP/under-test" --seed ${{ github.run_id }} --seconds 60 --rate .05 \
             --clock /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1
       - name: Show that the soak measures
-        if: "!cancelled() && steps.ready.outcome == 'success'"
+        if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 'network'"
         run: python3 -B tests/real_soak.py "$RUNNER_TEMP/under-test" --seed ${{ github.run_id }} --minutes 2
+  # Half an hour of load on every push to the main branch of this work, and elsewhere when a commit asks for it.
+  soak:
+    if: >-
+      github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' &&
+      (github.ref == 'refs/heads/mchusma/runner-blood' || contains(github.event.head_commit.message, '[soak]'))
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [blood, rust]
+    concurrency:
+      group: soak-${{ matrix.runner }}-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood-runner
+        if: matrix.runner == 'blood'
+      - uses: ./.github/actions/rust-runner
+        if: matrix.runner == 'rust'
+      - run: python3 -B tests/real_soak.py "${BLOOD_RUNNER:-$RUST_RUNNER}" --seed ${{ github.run_id }} --minutes 32
   sanitizers:
     if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma'
+    concurrency:
+      group: sanitizers-${{ github.ref }}
+      cancel-in-progress: true
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -57,12 +84,15 @@ jobs:
           persist-credentials: false
       - run: bash ci/bootstrap.sh
       - run: |
-          find /usr/lib/llvm-*/lib/clang -name "libclang_rt.*san*" -name "*x86_64*.a" | head -20
           export BLOOD_CC="$PWD/ci/sanitized-clang" SANITIZER_LOG="$RUNNER_TEMP/clang.log"
           blood build --release runner.main -o "$RUNNER_TEMP/runner" || { cut -c1-1500 "$SANITIZER_LOG"; exit 1; }
-          cut -c1-1500 "$SANITIZER_LOG"
           nm "$RUNNER_TEMP/runner" | grep -c __asan_report
           "$RUNNER_TEMP/runner" --version
-      - run: |
+      - name: Fuzz the C that parses outside input
+        run: bash ci/native_fuzz.sh ${{ github.run_id }} 60
+      - name: Break the instrumented runner
+        if: "!cancelled()"
+        run: |
           export ASAN_OPTIONS=detect_leaks=0
-          python3 -B tests/real_crash.py "$RUNNER_TEMP/runner" --seed ${{ github.run_id }} --labs 2 --kills 10 --switches 3 --worktrees 3
+          python3 -B tests/real_crash.py "$RUNNER_TEMP/runner" --seed ${{ github.run_id }} --labs 2 --kills 12 --switches 4 --worktrees 4
+          python3 -B tests/real_network_faults.py "$RUNNER_TEMP/runner" --seed ${{ github.run_id }} --seconds 60

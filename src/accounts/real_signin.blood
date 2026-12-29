@@ -240,7 +240,7 @@ priv fn signin_close(mut s: RealSignIn) needs { Local, std.sys.Fs } {
 priv fn signin_abandon(mut s: RealSignIn) needs { Local, std.sys.Fs } {
     if s.phase == "placed" {
         let kept = kept_folder(s.id)
-        if login_restore(s.home, kept, signin_files(s.runtime)) { let _ = try std.sys.Fs.remove_tree(kept) }
+        if login_restore(s.home, kept, signin_files(s.runtime)) { kept_drop(kept) }
     }
     signin_close(mut s)
 }
@@ -536,13 +536,23 @@ priv fn signin_checked(mut s: RealSignIn, state: str, now: u64) needs { Local, s
     s.until = now + 30000
 }
 
-// Copies of the old login. Nothing sweeps this folder, so a runner that stops
-// in the middle of a switch leaves the old account where a person finds it.
+// Copies of the old login. A runner that is killed in the middle of a switch
+// leaves them here, and the next one puts them back.
 priv fn kept_folder(id: str) -> str { "login-kept/$id" }
+
+// Names the login that these copies belong to. It is written once they are all
+// here and removed before any of them, so a folder without it is not needed.
+priv fn kept_note(kept: str) -> str { "$kept/switch.json" }
+
+priv fn kept_drop(kept: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(kept_note(kept))
+    let _ = try std.sys.Fs.remove_tree(kept)
+}
 
 priv fn kept_name(file: str) -> str { file.replace("/", "-") }
 
-priv fn login_keep(home: str, kept: str, files: Vec<str>) -> bool needs { std.sys.Fs } {
+priv fn login_keep(home: str, kept: str, runtime: str) -> bool needs { std.sys.Fs } {
+    let files = signin_files(runtime)
     if !skill_dir("login-kept") || !skill_dir(kept) { return false }
     for file in files {
         let path = "$home/$file"
@@ -553,7 +563,7 @@ priv fn login_keep(home: str, kept: str, files: Vec<str>) -> bool needs { std.sy
             if !plan_file(kept, kept_name(file), old) { return false }
         }
     }
-    true
+    plan_file(kept, "switch.json", "{\"home\":${std.json.encode(home)},\"runtime\":${std.json.encode(runtime)}}")
 }
 
 priv fn login_place(side: str, home: str, files: Vec<str>) -> bool needs { std.sys.Fs } {
@@ -581,11 +591,32 @@ priv fn login_restore(home: str, kept: str, files: Vec<str>) -> bool needs { std
     whole
 }
 
+priv fn login_text(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+// Finish the switches that a killed runner left half done. The old login goes
+// back, unless someone has signed in to this computer since.
+priv fn logins_recover() needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("login-kept") catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        let kept = kept_folder(entry.name)
+        let note = json(login_text(kept_note(kept)))
+        let home = string(note, "home")
+        if !home.is_empty() {
+            let files = signin_files(string(note, "runtime"))
+            let login = files[0].clone()
+            let current = login_text("$home/$login")
+            let ours = current == login_text("$kept/${kept_name(login)}") || current == login_text("login-homes/${entry.name}/$login")
+            if ours && !login_restore(home, kept, files) { continue }
+        }
+        kept_drop(kept)
+    }
+}
+
 priv fn signin_place(mut s: RealSignIn, now: u64) needs { Local, std.sys.Fs } {
     let files = signin_files(s.runtime)
     let kept = kept_folder(s.id)
-    if !login_keep(s.home, kept, files) {
-        let _ = try std.sys.Fs.remove_tree(kept)
+    if !login_keep(s.home, kept, s.runtime) {
+        kept_drop(kept)
         signin_fail(mut s, "The new account could not be put in place, so the old one stays")
         return
     }
@@ -598,12 +629,12 @@ priv fn signin_settled(mut s: RealSignIn, works: bool) needs { Local, std.sys.Fs
     let kept = kept_folder(s.id)
     let runtime = s.runtime.clone()
     if works {
-        let _ = try std.sys.Fs.remove_tree(kept)
+        kept_drop(kept)
         signin_done(mut s, "signed_in", "Switched account")
         return
     }
     if login_restore(s.home, kept, signin_files(runtime)) {
-        let _ = try std.sys.Fs.remove_tree(kept)
+        kept_drop(kept)
         signin_fail(mut s, "The new account did not work in place of the old one, so the old one is back on $runtime")
         return
     }

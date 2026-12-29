@@ -53,25 +53,32 @@ def plan(dice):
         return dict(name="while starting", after=dice.uniform(0, .4))
     point, moment, most = dice.choice(MOMENTS)
     delay = dice.uniform(0, .02) if moment == "answered" else 0
-    return dict(name=f"{point} {moment}", point=point, moment=moment, skip=dice.randint(0, most), delay=delay)
+    # A lease is first renewed ten seconds into a turn.
+    return dict(name=f"{point} {moment}", point=point, moment=moment, skip=dice.randint(0, most), delay=delay,
+                after=14 if point == "renew" else 8)
 
 
 def crash_turns(runner, root, seed, number, kills, findings):
-    dice = random.Random(f"{seed}/turns/{number}")
-    hub = Hub()
+    # The sizes of the jobs have dice of their own, because how many are needed depends on speed.
+    dice, sizes = random.Random(f"{seed}/turns/{number}"), random.Random(f"{seed}/sizes/{number}")
+    # Blood gives a lease up 15 seconds early, so a shorter one than this never starts a turn. A killed
+    # claim holds its lane until the lease runs out, so there are more lanes than places.
+    hub = Hub(lanes=24, lease=28)
     lab = Lab(runner, root, hub)
     tally = Counter()
     try:
         for step in range(kills):
-            while hub.waiting() < hub.places:
-                # One in six is long enough to need its lease renewed.
-                hub.add(*((dice.randint(30, 60), .2) if dice.random() < .17 else (dice.randint(3, 60), dice.uniform(.002, .03))))
+            for lane in hub.idle():
+                if hub.waiting() < hub.places:
+                    # One in six is long enough to need its lease renewed.
+                    hub.add(*((sizes.randint(60, 90), .2) if sizes.random() < .17
+                              else (sizes.randint(3, 60), sizes.uniform(.002, .03))), lane)
             chosen = plan(dice)
             if "point" in chosen:
                 hub.trap = chosen | dict(spring=lab.kill)
             lab.start()
             try:
-                lab.process.wait(chosen.get("after", 8))
+                lab.process.wait(chosen["after"])
             except subprocess.TimeoutExpired:
                 if "point" in chosen:
                     chosen["name"] += " (never reached)"
@@ -89,7 +96,7 @@ def crash_turns(runner, root, seed, number, kills, findings):
 
         def left():
             rows = [(job.id, job.state, [(a.id, a.state, a.last_seq) for a in job.attempts]) for job in hub.open.values()]
-            return f"work the hub is still waiting for after a clean run: {rows[:12]}\n{lab.said()}"
+            return f"{len(rows)} jobs have no end after a clean run: {str(rows[:3])[:900]}\n{lab.said()}"
 
         try:
             until(lambda: not hub.open, 120, left)
@@ -121,11 +128,15 @@ def crash_switches(runner, root, seed, rounds, findings):
     lab = Lab(runner, root, hub)
     home = lab.root / ".codex"
     home.mkdir()
-    tally = Counter()
+    tally, seen = Counter(), set()
+
+    def sign_in(who):
+        (home / "auth.json").write_text(json.dumps(dict(tokens=dict(
+            access_token=f"{who}-access", refresh_token=f"{who}-refresh", account_id="acct"))))
+
     try:
         for step in range(rounds):
-            (home / "auth.json").write_text(json.dumps(dict(tokens=dict(
-                access_token="old-access", refresh_token="old-refresh", account_id="acct"))))
+            sign_in("old")
             name, begun = f"switch-{step}", time.monotonic()
             hub.logins = [dict(id=name, kind="switch", runtime="codex")]
             moment = dice.choice(["kept", "placed", "agreed", "any time"])
@@ -143,18 +154,23 @@ def crash_switches(runner, root, seed, rounds, findings):
             lab.reap()
             at_kill = login(home)
             tally[f"{moment}, {at_kill}"] += 1
+            allowed = ("old-refresh", "new-refresh")
+            if dice.random() < .25:
+                # A person who signs in before the runner is back keeps that login.
+                sign_in("own")
+                allowed = ("own-refresh",)
             # The hub gives up on a sign-in whose runner went away.
             hub.logins = []
             before = hub.counts["runner-logins"]
             lab.start()
             until(lambda: hub.counts["runner-logins"] >= before + 2, 40, lambda: f"no sign-in poll: {lab.said()}")
             after = login(home)
-            if after not in ("old-refresh", "new-refresh"):
+            if after not in allowed:
                 findings.add("login", f"switch {step} killed at {moment}: the login is now {after}")
             lab.stop()
-            for what in lab.holding("old-refresh", "new-refresh"):
+            for what in set(lab.holding("old-refresh", "new-refresh")) - seen:
+                seen.add(what)
                 findings.add("login", f"switch {step} killed at {moment}: {what} after a restart, signed in as {after}")
-                break
         return tally
     finally:
         lab.close()
@@ -173,7 +189,7 @@ def crash_worktrees(runner, root, seed, rounds, findings):
         process = subprocess.Popen([runner, "worktree", action, NAME, task], cwd=root, env=ENV, text=True,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         try:
-            said, _ = process.communicate(timeout=after or 60)
+            said, problem = process.communicate(timeout=after or 60)
         except subprocess.TimeoutExpired:
             if whole:
                 os.killpg(process.pid, signal.SIGKILL)
@@ -182,6 +198,7 @@ def crash_worktrees(runner, root, seed, rounds, findings):
             process.communicate()
             tally[f"{action} killed"] += 1
             return None
+        assert said.startswith("{"), f"{action} ended with {process.returncode}, said {said[:200]!r} and {problem[-600:]!r}"
         return process.returncode, json.loads(said)
 
     def finish(action, task, step):

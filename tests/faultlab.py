@@ -159,11 +159,11 @@ class Hub(ThreadingHTTPServer):
         with self.guard:
             self.violations.append(what)
 
-    def add(self, count, gap):
+    def add(self, count, gap, lane=None):
         with self.guard:
             self.counts["jobs"] += 1
             number = self.counts["jobs"]
-            job = Job(number, number % self.lanes, count, gap)
+            job = Job(number, number % self.lanes if lane is None else lane, count, gap)
             self.jobs.append(job)
             self.open[job.id] = job
             return job
@@ -171,6 +171,11 @@ class Hub(ThreadingHTTPServer):
     def waiting(self):
         with self.guard:
             return sum(job.state == "queued" for job in self.open.values())
+
+    def idle(self):
+        """Lanes with no work at all, so that a job there can start at once."""
+        with self.guard:
+            return sorted(set(range(self.lanes)) - {job.lane for job in self.open.values()})
 
     def lapse(self):
         """Leases run out here. Work that never started is handed out again."""
