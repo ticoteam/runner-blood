@@ -155,10 +155,21 @@ static int live_url(char *out, size_t cap, const char *path, size_t pn);
 static int live_headers(struct transfer *t, const char *path, size_t pn, const char *bearer);
 static int live_options(CURL *easy);
 
-struct sink { uint8_t *p; size_t n, cap; };
+/* A reply may be as long as cap, but most are short and many wait at once, so
+ * the room for one grows with what arrives. */
+struct sink { uint8_t *p; size_t n, room, cap; };
 static size_t receive(void *data, size_t sz, size_t count, void *ctx) {
     struct sink *s = ctx;
     if (sz && count > (s->cap - s->n) / sz) return 0;
+    if (s->n + sz * count > s->room) {
+        size_t room = s->room ? s->room : 4096;
+        while (room < s->n + sz * count) room *= 2;
+        if (room > s->cap) room = s->cap;
+        uint8_t *more = realloc(s->p, room);
+        if (!more) return 0;
+        s->p = more;
+        s->room = room;
+    }
     memcpy(s->p + s->n, data, sz * count);
     s->n += sz * count;
     return sz * count;
@@ -362,9 +373,8 @@ static struct transfer *prepare_as(const char *bearer, uint64_t port, const char
     for (size_t i = 0; i < kn; ++i) if (key[i] <= 32 || key[i] >= 127) return NULL;
     struct transfer *t = calloc(1, sizeof *t);
     if (!t) return NULL;
-    t->reply.p = malloc(cap);
     t->reply.cap = cap;
-    if (!take_easy(t) || !t->reply.p) goto fail;
+    if (!take_easy(t)) goto fail;
     int binary = (pn >= 14 && !memcmp(path, "files/uploads?", 14)) || browser_file(path, pn);
     if (!add_header(t, binary ? "Content-Type: application/octet-stream" : "Content-Type: application/json") ||
         !(live.active ? live_headers(t, path, pn, bearer) : add_header(t, "Authorization: Bearer synthetic"))) goto fail;
@@ -439,7 +449,7 @@ static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
 static uint64_t collect(struct transfer *t, uint8_t *out, size_t cap) {
     long status = 0;
     if (t->reply.n > cap || curl_easy_getinfo(t->easy, CURLINFO_RESPONSE_CODE, &status)) return 0;
-    memcpy(out, t->reply.p, t->reply.n);
+    if (t->reply.n) memcpy(out, t->reply.p, t->reply.n);
     return ((uint64_t)status << 32) | t->reply.n;
 }
 

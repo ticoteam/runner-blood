@@ -321,6 +321,37 @@ def first_texts_at_once(test):
 
 
 @case
+def room_for_answers(test):
+    """Turns that wait for the hub hold room for the answers that came, not for the longest there could be."""
+    if not LINUX:
+        return
+
+    def own():
+        status = Path(f"/proc/{c.process.pid}/status").read_text()
+        return int(status.partition("RssAnon:")[2].split()[0])
+
+    with test.computer(12, (100, 10_000_000, 0)) as c:
+        c.launch()
+        c.settled()
+        before, most = own(), 0
+        c.hub.slow = .3
+        for wave in ("w0", "w1", "w2"):
+            ids = [f"{wave}t{number:02d}" for number in range(12)]
+            c.hub.offer([bench.attempt(aid, bot, c.turns) for aid, bot in zip(ids, c.hub.bots, strict=True)])
+            c.go(wave)
+            end = time.monotonic() + 60
+            while not all(aid in c.hub.turns and c.hub.turns[aid]["completed"] for aid in ids):
+                assert c.process.poll() is None, "the runner ended"
+                assert time.monotonic() < end, "not every turn ended"
+                most = max(most, own())
+                time.sleep(.02)
+        show("own memory before, at most and after, kB", dict(before=before, most=most, after=own()))
+        # The longest answer is two million bytes, and twelve turns wait at once.
+        assert test.reference or most - before < 8000, "each waiting turn holds room it does not use"
+        c.stop()
+
+
+@case
 def files_of_thirty_turns(test):
     """What the descriptors of thirty turns at once are, and that they are gone afterwards."""
     if not LINUX:
