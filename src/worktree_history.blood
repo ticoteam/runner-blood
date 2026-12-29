@@ -10,11 +10,6 @@ priv const ROOM_NEEDED: u64 = 5368709120
 
 priv fn kept_text(reply: str) -> str { string(field(json(reply), "error"), "detail") }
 
-priv fn shorter(text: str, bytes: u64) -> str {
-    if text.len() <= bytes { return text.clone() }
-    text[0..text.floor_char_boundary(bytes)].clone()
-}
-
 priv fn commit_id(text: str) -> bool {
     if text.len() != 40 && text.len() != 64 { return false }
     let bytes: [u8] = text
@@ -33,19 +28,14 @@ priv fn nul_names(text: str) -> Vec<str> {
 priv fn unreadable_name(name: str) -> bool { name.contains(std.text.from_scalar(65533)) }
 
 priv fn git_lines(folder: str, env: Vec<str>, args: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { Kept } {
-    let lines: Vec<str> = []
-    for line in asked_git(folder, env, args)?.lines() {
-        let word = line.trim()
-        if !word.is_empty() { lines.push(word) }
-    }
-    lines
+    folder_lines(asked_git(folder, env, args)?)
 }
 
 priv fn contains_commit(folder: str, env: Vec<str>, old: str, new: str) -> bool needs { std.sys.Process } {
     work_git(folder, env, ["merge-base", "--is-ancestor", old.clone(), new.clone()]).ok
 }
 
-priv fn wip_branch(w: TaskCheckout) -> str { "wip/${shorter(w.task, 8)}-${shorter(w.link, 6)}" }
+priv fn wip_branch(w: TaskCheckout) -> str { "wip/${short_line(w.task, 8)}-${short_line(w.link, 6)}" }
 
 // Commits on HEAD that no branch of origin has. One whose change a published
 // branch already carries is not counted, because a rebase or a merge brought
@@ -69,10 +59,9 @@ priv fn unpushed(path: str, env: Vec<str>, places: Vec<str>) -> u64 needs { std.
 
 priv fn published_places(path: str, env: Vec<str>, branch: str, defaults: Vec<str>) -> Vec<str> needs { std.sys.Process } {
     let places: Vec<str> = ["refs/remotes/origin/$branch"]
-    let up = work_git(path, env, ["rev-parse", "--symbolic-full-name", "@{upstream}"])
-    let named = up.out.trim()
+    let up = folder_upstream(path, env)
     // A branch that follows its own wip/ copy has published nothing.
-    if up.ok && named.starts_with("refs/remotes/origin/") && !named.starts_with("refs/remotes/origin/wip/") { places.push(named) }
+    if up.starts_with("origin/") && !up.starts_with("origin/wip/") { places.push("refs/remotes/$up") }
     for name in defaults { places.push("refs/remotes/origin/$name") }
     places
 }
@@ -139,7 +128,7 @@ priv fn saved_history(base: str, mut w: TaskCheckout, published: bool) -> str ne
     let floors: Vec<str> = []
     let copies: Vec<str> = []
     if local { floors.push(mine.clone()) }
-    let names: Vec<str> = [w.branch.clone(), wip_branch(w), "wip/${shorter(w.task, 8)}"]
+    let names: Vec<str> = [w.branch.clone(), wip_branch(w), "wip/${short_line(w.task, 8)}"]
     for i in 0..names.len() {
         if !problem.is_empty() { break }
         let found = ""
@@ -250,7 +239,7 @@ priv fn work_room(workspace: str) needs { runner.isolation.Probe } fails { Kept 
 test "short names and commit ids are taken as they are" {
     let w = TaskCheckout { task: "0123456789ab", link: "abcdef123456" }
     assert wip_branch(w) == "wip/01234567-abcdef"
-    assert shorter("abc", 5) == "abc" && shorter("aé", 2) == "a"
+    assert short_line("abc", 5) == "abc" && short_line("aé", 2) == "a"
     assert commit_id("0123456789abcdef0123456789abcdef01234567") && !commit_id("0123") && !commit_id("0123456789ABCDEF0123456789abcdef01234567")
     let names = nul_names("one${std.text.from_scalar(0)}two words${std.text.from_scalar(0)}")
     assert names.len() == 2 && names[1] == "two words" && !unreadable_name(names[1])

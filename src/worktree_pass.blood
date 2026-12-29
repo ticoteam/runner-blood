@@ -183,7 +183,7 @@ priv fn look_inside(mut out: std.json.Value, mut step: str, mut w: TaskCheckout,
     let dirty: u64 = 0
     for line in changes.out.split("\n") { if !line.is_empty() { dirty += 1 } }
     put(mut out, "dirty_files", std.json.Value.from_u64(dirty))
-    put(mut out, "last_commit", .Str(shorter(asked_git(full, w.env, ["rev-parse", "HEAD"])?, 100)))
+    put(mut out, "last_commit", .Str(short_line(asked_git(full, w.env, ["rev-parse", "HEAD"])?, 100)))
     if !branch.is_empty() {
         if branch_name(branch) { put(mut out, "branch", .Str(branch.clone())) }
         else { put(mut out, "error", .Str("Invalid or oversized worktree branch")) }
@@ -230,7 +230,7 @@ priv fn look_inside(mut out: std.json.Value, mut step: str, mut w: TaskCheckout,
 priv fn look_at(workspace: str, row: std.json.Value, mut memory: PassLink, weighed: bool) -> std.json.Value
     needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let start = std.json.object()
-    start.push("link_id", .Str(shorter(string(row, "id"), 100)))
+    start.push("link_id", .Str(short_line(string(row, "id"), 100)))
     start.push("state", .Str("unknown"))
     start.push("branch", .Null)
     let out = start.finish()
@@ -242,7 +242,7 @@ priv fn look_at(workspace: str, row: std.json.Value, mut memory: PassLink, weigh
     w.env = work_basis(true)
     let step = "find it"
     look_inside(mut out, mut step, mut w, row, mut memory, weighed) catch {
-        Kept { reply } => { put(mut out, "error", .Str(shorter("Could not $step: ${kept_text(reply)}", 300))) }
+        Kept { reply } => { put(mut out, "error", .Str(short_line("Could not $step: ${kept_text(reply)}", 300))) }
     }
     out
 }
@@ -280,7 +280,7 @@ priv fn copy_note(metadata: str) -> CopyNote needs { std.sys.Fs } {
     if metadata.is_empty() { return CopyNote {} }
     let (first, rest) = cut_at(std.sys.Fs.read_text("$metadata/tico-backup") ?? "", "\n")
     let (at, mark) = cut_at(first.trim(), " ")
-    let note = CopyNote { at: std.num.parse_u64(at) ?? 0, late: mark == "timed-out", trouble: shorter(rest.trim(), 300) }
+    let note = CopyNote { at: std.num.parse_u64(at) ?? 0, late: mark == "timed-out", trouble: short_line(rest.trim(), 300) }
     // The other runner writes only the first file. A head that belongs to an
     // older copy than the last one says nothing.
     let (when, head) = cut_at((std.sys.Fs.read_text("$metadata/tico-backup-head") ?? "").trim(), " ")
@@ -350,7 +350,7 @@ priv fn copy_git(folder: str, env: Vec<str>, args: Vec<str>, mut c: CopyClock) -
         c.late = true
         return GitSaid { why: "out of time" }
     }
-    let said = timed_git(folder, env, args, c.end - now)
+    let said = work_git_for(folder, env, args, (c.end - now + 999999999) / 1000000000)
     if !said.ok && std.sys.Clock.now() >= c.end { c.late = true }
     said
 }
@@ -402,7 +402,7 @@ priv fn worktree_copy(ask: std.json.Value) -> u8 needs { Local, std.sys.Clock, s
     let trouble = ""
     copy_out(mut w, head, string(row, "known"), mut c) catch { Kept { reply } => { trouble = empty_or(kept_text(reply), "no reason given") } }
     if c.late { trouble = "the remote did not answer within 60 s" }
-    if !trouble.is_empty() { trouble = shorter("Unpushed commits not backed up: ${trouble.replace("\n", " ")}", 300) }
+    if !trouble.is_empty() { trouble = short_line("Unpushed commits not backed up: ${trouble.replace("\n", " ")}", 300) }
     let metadata = checkout_metadata(w.workspace, "${w.workspace}/${w.path}")
     let saved = if trouble.is_empty() { head } else { string(row, "known") }
     save_copy_note(metadata, trouble, c.late, saved)
@@ -427,8 +427,8 @@ priv fn note_action(w: TaskCheckout, op: str) needs { Local, std.sys.Clock } fai
     body.push("setup_pending", .Bool(restored))
     let row = body.finish()
     if restored { row = restore_fields(w, row) }
-    if !w.skipped.is_empty() { row = command_row(row, "snapshot_skipped", .Str(shorter(w.skipped, 200))) }
-    if !w.source.is_empty() { row = command_row(row, "restore_source", .Str(shorter(w.source, 100))) }
+    if !w.skipped.is_empty() { row = command_row(row, "snapshot_skipped", .Str(short_line(w.skipped, 200))) }
+    if !w.source.is_empty() { row = command_row(row, "restore_source", .Str(short_line(w.source, 100))) }
     let _ = work_ask("tasks/${w.task}/links/${w.link}", row.encode())?
 }
 
@@ -543,7 +543,7 @@ priv fn take_action(mut p: WorkPass, action: std.json.Value)
     let failures = std.num.min<u64>(8, p.memory.links[slot].failures + 1)
     p.memory.links[slot].failures = failures
     p.memory.links[slot].retry_at = wall_s() + order_wait(failures)
-    p.memory.links[slot].error = shorter("Worktree action failed; history kept. $trouble", 300)
+    p.memory.links[slot].error = short_line("Worktree action failed; history kept. $trouble", 300)
 }
 
 // What the hub already wanted gone. With the disk low the run loop asks for it

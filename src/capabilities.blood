@@ -40,8 +40,6 @@ priv fn unsupported_actions(config: std.json.Value) -> Vec<str> {
         "inbox_rewrites_v1", "inbox_rewrites_v2",
         "voice_sessions_v1", "voice_session_resume_v1", "voice_inputs_v1",
         "relay_hints_v1", "push_hints_v1",
-        // Lanes of one bot share its folder, so the bot takes one turn at a time.
-        "busy_lanes",
     ]
     if !flag(config, "claim_work") {
         // Accounts are left alone until the registration takes work.
@@ -166,7 +164,8 @@ test "a real computer offers only what it can do" {
     }
     assert working.len() == base.len() + 7 && !working.contains("antigravity_acp_v1")
     assert offered(r#"{"claim_work":true,"synthetic":{"installed":{"antigravity":true}}}"#).contains("antigravity_acp_v1")
-    assert !offers(Negotiation { unavailable: unsupported_actions(.Null) }, "busy_lanes", 0)
+    // Each task of one bot has a worktree, so they run side by side.
+    assert offers(Negotiation { unavailable: unsupported_actions(.Null) }, "busy_lanes", 0)
 }
 
 priv fn check_drop(names: Vec<str>, index: u64, expected: str) {

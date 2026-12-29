@@ -140,6 +140,8 @@ def other_end(mode):
         assert history.read_text().splitlines() == ["process", "turn", "steer"] + expected
         assert len(replies) == hub.claims == len(hub.starts) == 1
         assert replies[0]["outcome"] == ("completed" if mode == "normal" else "interrupted")
+        if mode == "normal":
+            assert replies[0]["text"] == "June is ready.\n\nJuly is included.", replies[0]["text"]
         if mode == "crash":
             assert phase() == ("carried",) and not acks and replies[0]["undelivered"] == ["m-late"]
         else:

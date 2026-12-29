@@ -127,21 +127,21 @@ priv fn private_key_in(text: str) -> bool {
     }
 }
 
-priv fn holds_secret(text: str, forms: Vec<str>) -> bool {
-    for form in forms { if text.contains(form) { return true } }
+priv fn looks_secret(text: str, forms: Vec<str>) -> bool {
+    if holds_secret(text, forms) { return true }
     for mark in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"] { if token_follows(text, mark, 20, "word") { return true } }
     token_follows(text, "AKIA", 16, "upper") || token_follows(text, "sk-", 24, "dash") || private_key_in(text)
 }
 
 test "key shapes and granted values are found and ordinary text is not" {
     let letters = "abcdefghijklmnopqrstuvwxyz"
-    assert holds_secret("x ghp_$letters y", []) && !holds_secret("ghp_short ghp_", [])
-    assert holds_secret("AKIA0123456789ABCDEF", []) && !holds_secret("AKIA0123456789abcdef", [])
-    assert holds_secret("sk-proj-$letters", []) && !holds_secret("task-list sk-abc", [])
+    assert looks_secret("x ghp_$letters y", []) && !looks_secret("ghp_short ghp_", [])
+    assert looks_secret("AKIA0123456789ABCDEF", []) && !looks_secret("AKIA0123456789abcdef", [])
+    assert looks_secret("sk-proj-$letters", []) && !looks_secret("task-list sk-abc", [])
     let dashes = "-----"
-    assert holds_secret("${dashes}BEGIN RSA PRIVATE KEY$dashes", []) && holds_secret("${dashes}BEGIN PRIVATE KEY$dashes", [])
-    assert !holds_secret("${dashes}BEGIN PUBLIC KEY$dashes", []) && !holds_secret("${dashes}BEGIN MYPRIVATE KEY", [])
-    assert holds_secret("a granted-value b", ["granted-value"]) && !holds_secret("a b", ["granted-value"])
+    assert looks_secret("${dashes}BEGIN RSA PRIVATE KEY$dashes", []) && looks_secret("${dashes}BEGIN PRIVATE KEY$dashes", [])
+    assert !looks_secret("${dashes}BEGIN PUBLIC KEY$dashes", []) && !looks_secret("${dashes}BEGIN MYPRIVATE KEY", [])
+    assert looks_secret("a granted-value b", ["granted-value"]) && !looks_secret("a b", ["granted-value"])
 }
 
 // Everything that would be committed, what is staged included, because a
@@ -154,7 +154,7 @@ priv fn unsaved_secret(path: str, env: Vec<str>, names: Vec<str>, forms: Vec<str
         args.push("HEAD")
         let said = work_git(path, env, args)
         if !said.ok { fail kept("Git diff failed: ${said.why}") }
-        if holds_secret(said.out, forms) { return true }
+        if looks_secret(said.out, forms) { return true }
     }
     for name in names {
         let file = "$path/$name"
@@ -163,7 +163,7 @@ priv fn unsaved_secret(path: str, env: Vec<str>, names: Vec<str>, forms: Vec<str
         let stat = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => fail kept(unread) }
         if !(stat.kind is .File) || stat.len > SAVED_BYTES { fail kept(unread) }
         let bytes = std.sys.Fs.read(file) catch { std.sys.IoError { .. } => fail kept(unread) }
-        if holds_secret(std.text.from_utf8_lossy(bytes.view_of()), forms) { return true }
+        if looks_secret(std.text.from_utf8_lossy(bytes.view_of()), forms) { return true }
     }
     false
 }
@@ -271,7 +271,7 @@ priv fn note_kept_folder(mut w: TaskCheckout, full: str) needs { std.sys.Fs } {
     if found.is_empty() { return }
     let note = "Kept earlier files in $LEFT_BEHIND/$found"
     if !w.source.is_empty() { note = "$note; ${w.source}" }
-    w.source = shorter(note, 100)
+    w.source = short_line(note, 100)
 }
 
 priv fn move_aside(w: TaskCheckout, full: str) needs { std.sys.Clock, std.sys.Fs } fails { Kept } {
@@ -361,8 +361,8 @@ priv fn save_files(w: TaskCheckout, path: str, current: str, own: bool, mut o: W
         if refused { unsafe_names.push(name.clone()) }
     }
     if !unsafe_names.is_empty() {
-        for name in unsafe_names { if o.skipped.len() < 100 { o.skipped.push(shorter(name, 1000)) } }
-        fail kept("kept: skipped unsafe or oversized files: ${shorter(std.text.join(unsafe_names, ", "), 150)}")
+        for name in unsafe_names { if o.skipped.len() < 100 { o.skipped.push(short_line(name, 1000)) } }
+        fail kept("kept: skipped unsafe or oversized files: ${short_line(std.text.join(unsafe_names, ", "), 150)}")
     }
     let mine = "refs/heads/${w.branch}"
     if work_git(path, w.env, ["show-ref", "--verify", mine.clone()]).ok && !contains_commit(path, w.env, mine, "HEAD") {
@@ -480,7 +480,7 @@ priv fn act_remove(mut w: TaskCheckout, full: str, mut o: WorkOrder)
 priv fn holds_checkout(full: str, env: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } fails { Kept } {
     if !is_folder(full) || !is_present("$full/.git") { return false }
     let said = work_git(full, env, ["rev-parse", "--git-dir"])
-    if !said.ok && said.why.starts_with("Git could not be run") { fail kept("could not check it with Git; left as it is") }
+    if said.late { fail kept("could not check it with Git; left as it is") }
     said.ok
 }
 

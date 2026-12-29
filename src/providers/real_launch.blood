@@ -486,7 +486,8 @@ priv fn real_hub_names(mut vars: Map<str, str>, t: Turn) {
     let cfg = field(t.attempt, "config")
     let shown = string(cfg, "display_name").trim().clone()
     if shown.is_empty() || !variable_value(shown) { shown = bot.clone() }
-    let projects = empty_or(t.real.projects, t.real.root)
+    // A turn in a private folder finds no other bot's folder through these.
+    let projects = if t.place.kind == "scratch" { t.place.folder.clone() } else { empty_or(t.real.projects, t.real.root) }
     vars.insert("HUB_API_URL", t.real.url.clone())
     vars.insert("HUB_BOT", bot.clone())
     vars.insert("HUB_EMPLOYEE", bot.clone())
@@ -610,15 +611,18 @@ priv fn plan_folder(id: str, bot: str, runtime: str) -> bool needs { std.sys.Fs 
 // The folder a turn works in: its checkout, else the bot's own folder. The
 // runner's state folder is never one, because it holds plans and claims.
 priv fn real_folder(t: Turn) -> str needs { std.sys.Fs } {
+    if !t.place.folder.is_empty() {
+        // Nothing else will do: the bot's own folder is not this turn's.
+        let found = std.sys.Fs.resolve(t.place.folder) catch { std.sys.IoError { .. } => return "" }
+        return if is_folder(found) && found != t.real.root { found } else { "" }
+    }
     let checkout = turn_checkout(t.attempt)
     if !checkout.is_empty() {
         let found = std.sys.Fs.resolve(checkout) catch { std.sys.IoError { .. } => return "" }
         return found
     }
-    let named = string(field(t.attempt, "config"), "folder")
-    let leaf = if identifier(named) && !named.starts_with(".") { named } else { "bot-${t.bot}" }
-    if t.real.projects.starts_with("/") && identifier(leaf) {
-        let path = std.path.join(t.real.projects, leaf)
+    if t.real.projects.starts_with("/") && identifier(t.bot) {
+        let path = bot_folder(t.real.projects, t.bot, field(t.attempt, "config"))
         if (try std.sys.Fs.resolve(path)) is .Ok(found) {
             if (try std.sys.Fs.lstat(found)) is .Ok(stat) {
                 if stat.kind is .Dir && found != t.real.root { return found }
@@ -654,6 +658,8 @@ priv fn real_session(mut t: Turn) needs { Local } {
 }
 
 priv fn real_memory(t: Turn) -> str {
+    // What a private folder holds is gone after the turn.
+    if t.place.kind == "copy" || t.place.kind == "scratch" { return "" }
     if page_request(t.attempt) || flag(field(t.attempt, "config"), "stateless") || t.real.folder.is_empty() { return "" }
     "${t.real.folder}/memory/claude"
 }
@@ -680,7 +686,7 @@ priv fn launch_settings(t: Turn) -> str {
 // their digest is compared.
 priv fn settings_identity(t: Turn, settings: str) -> str {
     if !t.real.active { return settings.clone() }
-    let body = digest_bytes("$settings\n${t.real.login}\n${t.real.program}")
+    let body = digest_bytes("$settings\n${t.real.login}\n${t.real.program}\n${t.real.folder}")
     "real:$body"
 }
 
