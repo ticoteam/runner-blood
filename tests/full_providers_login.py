@@ -748,6 +748,17 @@ def garbled_logins():
         absent(hub, log, "claude-refresh", "connected-refresh")
 
 
+def garbled_result():
+    """A finished turn is sent again when a 200 did not come from the hub."""
+    with fixture() as hub:
+        hub.turns = [attempt("t1", "pi")]
+        hub.grants = {"t1-attempt-token": dict(credentials=[])}
+        hub.garbled = {"attempts/t1/complete"}
+        log = runs(hub, lambda: hub.completions)
+        assert not hub.garbled and hub.completions["t1"]["outcome"] == "completed", (hub.completions, log[-2000:])
+        assert "refused and kept locally" not in log
+
+
 def sign_ins():
     """A Connect signs in privately, shows its code and hands the login over once."""
     with fixture() as hub:
@@ -903,7 +914,7 @@ def quiet():
 
 
 if __name__ == "__main__":
-    for case in (launches, antigravity, lent_plans, refusals, plan_jobs, garbled_logins, sign_ins, renewal, terminals,
-                 own_accounts, imports, quiet):
+    for case in (launches, antigravity, lent_plans, refusals, plan_jobs, garbled_logins, garbled_result, sign_ins,
+                 renewal, terminals, own_accounts, imports, quiet):
         case()
         print("PASS", case.__name__, flush=True)
