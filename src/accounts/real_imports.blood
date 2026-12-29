@@ -4,7 +4,7 @@ namespace runner
 // An administrator asked for one variable of one bot's secrets file. The
 // value goes into that one report. It is never written or logged here.
 priv struct RealImports {
-    next: u64 = 0
+    asks: HintPoll = HintPoll {}
     poll: Flight = Flight {}
     post: Flight = Flight {}
     queue: Vec<std.json.Value> = []
@@ -63,7 +63,7 @@ priv fn imports_done(mut host: RealImports) {
     host.body = ""
 }
 
-priv fn imports_tick(mut host: RealImports, base: RealTurn, port: u64, now: u64, mut scratch: std.bytes.Bytes)
+priv fn imports_tick(mut host: RealImports, base: RealTurn, word: HubWord, port: u64, now: u64, mut scratch: std.bytes.Bytes)
     needs { Local, std.sys.Fs } {
     if !host.id.is_empty() {
         if host.body.is_empty() {
@@ -74,17 +74,26 @@ priv fn imports_tick(mut host: RealImports, base: RealTurn, port: u64, now: u64,
             host.body = import_answer(host.key, value, true)
         }
         let path = "runner-credential-imports/${host.id}/report"
-        // A failed report is not kept. The hub lists the import again.
-        if browser_http(mut host.post, port, path, host.body, "", now, mut scratch) is .Some(_) { imports_done(mut host) }
+        // A failed report is not kept. The hub lists the import again, but it
+        // gives no second hint.
+        if browser_http(mut host.post, port, path, host.body, "", now, mut scratch) is .Some(r) {
+            if !success(r) { host.asks.failed = true }
+            imports_done(mut host)
+        }
         return
     }
     if host.queue.try_remove(0) is .Some(item) { import_begin(mut host, base, item, now); return }
-    if now < host.next { return }
+    if host.poll.handle.is_none() {
+        if !poll_due(mut host.asks, word, now, 5000) { return }
+        poll_asked(mut host.asks, now)
+    }
     if browser_http(mut host.poll, port, "runner-credential-imports", "", "", now, mut scratch) is .Some(r) {
-        host.next = now + 5000
+        host.asks.failed = retryable(r)
         if !success(r) { return }
         for item in rows(field(r.body, "imports")) {
-            if host.queue.len() < 64 && plan_name(string(item, "id")) { host.queue.push(item.clone()) }
+            if !plan_name(string(item, "id")) { continue }
+            // What does not fit is listed again.
+            if host.queue.len() < 64 { host.queue.push(item.clone()) } else { host.asks.failed = true }
         }
     }
 }
@@ -93,6 +102,7 @@ priv fn imports_stop(mut host: RealImports) needs { Local } {
     real_run_stop(mut host.run)
     abandon(mut host.poll)
     abandon(mut host.post)
+    host.asks.wake = true
     host.queue = []
     imports_done(mut host)
 }

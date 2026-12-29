@@ -1,0 +1,84 @@
+namespace runner
+
+// The event stream says when the hub has work for a computer. While it does,
+// a question is only a backup for a hint that never came.
+priv const BACKUP_POLL_MS: u64 = 300000
+// A line reaches a healthy stream at least every fifty seconds.
+priv const STREAM_QUIET_MS: u64 = 55000
+
+// What a poll has to know about the hub on this pass.
+priv struct HubWord {
+    pushed: bool = false
+    away: bool = false
+}
+
+// One question that a hint can answer sooner.
+priv struct HintPoll {
+    // Kept until a question starts after it, because one already on its way
+    // may have been read before the change that caused the hint.
+    wake: bool = true
+    // The last question or its work did not get through.
+    failed: bool = false
+    asked: u64 = 0
+    pushed: u64 = 0
+}
+
+priv fn hub_word(feed: Feed, outage: Outage, now: u64) -> HubWord {
+    HubWord { pushed: feed.live && job_elapsed(now, feed.heard) < STREAM_QUIET_MS, away: hub_away(outage) && !feed.live }
+}
+
+// The usual delay counts from the last moment the stream was well, so a
+// reconnection within it costs no question. The hub replays what it missed.
+priv fn poll_due(mut p: HintPoll, word: HubWord, now: u64, every: u64) -> bool {
+    if word.pushed { p.pushed = now }
+    if word.away { return job_elapsed(now, p.asked) >= std.num.max<u64>(every, 30000) }
+    if p.wake { return true }
+    if p.failed { return job_elapsed(now, p.asked) >= every }
+    if word.pushed { return job_elapsed(now, p.asked) >= std.num.max<u64>(every, BACKUP_POLL_MS) }
+    job_elapsed(now, std.num.max<u64>(p.asked, p.pushed)) >= every
+}
+
+priv fn poll_asked(mut p: HintPoll, now: u64) {
+    p.wake = false
+    p.failed = false
+    p.asked = now
+}
+
+test "a pushed poll waits for its hint and a lost stream brings the usual delay back" {
+    let up = HubWord { pushed: true }
+    let down = HubWord {}
+    let p = HintPoll {}
+    assert poll_due(mut p, up, 1000, 2000)
+    poll_asked(mut p, 1000)
+    assert !poll_due(mut p, up, 300999, 2000) && poll_due(mut p, up, 301000, 2000)
+    // A hint that arrives while a question is on its way asks once more.
+    p.wake = true
+    assert poll_due(mut p, up, 1001, 2000)
+    poll_asked(mut p, 200000)
+    assert !poll_due(mut p, up, 250000, 2000)
+    assert !poll_due(mut p, down, 251999, 2000) && poll_due(mut p, down, 252000, 2000)
+    poll_asked(mut p, 252000)
+    assert !poll_due(mut p, down, 253999, 2000) && poll_due(mut p, down, 254000, 2000)
+}
+
+test "a failed poll is asked again soon and an absent hub is asked seldom" {
+    let p = HintPoll {}
+    poll_asked(mut p, 1000)
+    p.failed = true
+    assert !poll_due(mut p, HubWord { pushed: true }, 5999, 5000) && poll_due(mut p, HubWord { pushed: true }, 6000, 5000)
+    poll_asked(mut p, 6000)
+    p.wake = true
+    let away = HubWord { away: true }
+    assert !poll_due(mut p, away, 35999, 5000) && poll_due(mut p, away, 36000, 5000)
+    assert poll_due(mut p, HubWord {}, 6001, 5000)
+}
+
+test "a stream counts only while the hub is heard on it" {
+    let outage = Outage {}
+    let feed = Feed { live: true, heard: 1000 }
+    assert hub_word(feed, outage, 55999).pushed && !hub_word(feed, outage, 56000).pushed
+    outage.failures = 1
+    assert !hub_word(feed, outage, 2000).away
+    feed.live = false
+    assert hub_word(feed, outage, 2000).away && !hub_word(feed, outage, 2000).pushed
+}

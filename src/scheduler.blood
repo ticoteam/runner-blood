@@ -561,7 +561,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if urgent_beat && beat_at != 0 { beat_at = at }
             for kind in feed.wake {
                 if urgent_beat && kind == "heartbeat" { continue }
-                if kind != "claim" && kind != "importers" { beat_at = 0 }
+                // The rest have readers of their own.
+                if kind == "sync" || kind == "heartbeat" { beat_at = 0 }
             }
             for t in mut active {
                 t.inputs_clock.live = feed.live
@@ -572,15 +573,16 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 if feed.voice_catchup && !t.voice.call.is_empty() { t.poll_ms = 0 }
                 call_hints(mut t, feed, voice_release, at / 1000)
             }
-            if browsers.disk && feed.wake.contains("config") { browsers.config_at = 0 }
+            if feed.wake.contains("config") { browsers.asks.wake = true }
             feed_taken(mut feed, at / 1000)
             feed.bots.clear()
             feed.voice.clear()
             feed.wake_all = false
         }
+        let word = hub_word(feed, outage, at / 1000)
         if !bridge.closing && stop_at == 0 && restart.since.is_empty() {
             claude_sync(mut accounts.claude, mut active)
-            if account_tick(mut accounts, port, at / 1000, mut scratch) { beat_at = 0 }
+            if account_tick(mut accounts, word, port, at / 1000, mut scratch) { beat_at = 0 }
             while !accounts.invalidated.is_empty() {
                 if accounts.invalidated.try_remove(0) is .Some(slot) {
                     let parts = slot.split(":")
@@ -591,15 +593,15 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             }
             if agy_usage_busy(accounts.agy) && agy_usage_take(mut accounts.agy, mut windows,
                 (std.time.wall_ns() / 1000000000).to_u64()) { beat_at = 0 }
-            if browser_tick(mut browsers, port, at / 1000, mut scratch) { beat_at = 0 }
+            if browser_tick(mut browsers, word, port, at / 1000, mut scratch) { beat_at = 0 }
             if harness_tick(mut harnesses, port, at / 1000, negotiation.clock.snapshot, negotiation.clock.fetched,
                             feed.live, relay_pushed(jobs), active, mut scratch) { beat_at = 0 }
         } else if live && !active.is_empty() && !immediate && (stop_at == 0 || at < stop_at) {
             // The last turns may run on for minutes. Their plans still expire
             // and they still use the browser. Nothing new begins for others.
             claude_sync(mut accounts.claude, mut active)
-            real_accounts_renew(mut accounts.real, mut accounts.claude.renewals, port, at / 1000, mut scratch)
-            let _ = browser_tick(mut browsers, port, at / 1000, mut scratch)
+            real_accounts_renew(mut accounts.real, mut accounts.claude.renewals, word, port, at / 1000, mut scratch)
+            let _ = browser_tick(mut browsers, word, port, at / 1000, mut scratch)
             harness_shutdown(mut harnesses)
         } else {
             account_shutdown(mut accounts)
