@@ -46,7 +46,9 @@ def prepare(folder):
         "subjectAltName=IP:127.0.0.1," + ",".join("DNS:" + name for name in names) + "\n")
 
     def openssl(*args):
-        subprocess.run(["openssl", *args], cwd=folder, check=True, capture_output=True, timeout=30)
+        # The system's own. Another one's settings can add an extension a second time.
+        subprocess.run(["openssl", *args], cwd=folder, check=True, capture_output=True, timeout=30,
+                       env={"HOME": str(folder), "PATH": "/usr/bin:/bin"})
 
     curve = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-pkeyopt", "ec_param_enc:named_curve", "-nodes"]
     openssl("req", "-x509", *curve, "-days", "2", "-subj", "/CN=Tico fixture authority", "-addext",
