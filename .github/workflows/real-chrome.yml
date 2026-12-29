@@ -1,0 +1,52 @@
+name: Real browser and relays
+# The Chrome these machines come with, and real HTTP clients, against local sites.
+on:
+  push:
+    branches: [mchusma/prod-real-chrome, mchusma/runner-blood]
+    paths-ignore: ['docs/**', '*.md']
+permissions:
+  contents: read
+concurrency:
+  group: real-chrome-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  real:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma'
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 45
+    env:
+      FIXTURE: ${{ github.workspace }}/../fixture
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood-runner
+      - name: Made-up names and an authority this machine trusts until it is thrown away
+        run: |
+          python3 tests/real_fixture.py prepare "$FIXTURE"
+          sudo tee -a /etc/hosts > /dev/null <<< "$(cat "$FIXTURE/hosts")"
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo cp "$FIXTURE/ca.pem" /usr/local/share/ca-certificates/tico-fixture.crt
+            sudo update-ca-certificates
+            command -v certutil || { sudo apt-get update -q; sudo apt-get install -qy libnss3-tools; }
+            mkdir -p "$HOME/.pki/nssdb"
+            certutil -d "sql:$HOME/.pki/nssdb" -N --empty-password
+            certutil -d "sql:$HOME/.pki/nssdb" -A -t C,, -n tico-fixture -i "$FIXTURE/ca.pem"
+            google-chrome --version
+          else
+            sudo security authorizationdb write com.apple.trust-settings.admin allow
+            sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$FIXTURE/ca.pem"
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --version
+          fi
+          python3 -m venv "$RUNNER_TEMP/clients"
+          "$RUNNER_TEMP/clients/bin/pip" install -q websockets==15.0.1
+          curl --version
+      - name: The live browser with real Chrome
+        run: python3 tests/real_chrome.py "$BLOOD_RUNNER" "$FIXTURE"
+      - name: The live relays with real clients
+        if: "!cancelled() && env.BLOOD_RUNNER != ''"
+        run: '"$RUNNER_TEMP/clients/bin/python" tests/real_relay.py "$BLOOD_RUNNER" "$FIXTURE"'
