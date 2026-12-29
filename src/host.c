@@ -763,17 +763,29 @@ int32_t dev_tool_lease(struct child *c, uint8_t *out, size_t cap) {
     return n > 0 && (size_t)n < cap ? (int32_t)n : 0;
 }
 
+/* The path is read once. After an update the kernel names the file this
+ * process started from, which is gone, and not the one that took its place. */
 int32_t dev_self_path(uint8_t *dst, size_t cap) {
 #ifdef __APPLE__
-    if (cap < PROC_PIDPATHINFO_MAXSIZE) return 0;
-    /* Darwin also rejects buffers larger than PROC_PIDPATHINFO_MAXSIZE. */
-    if (proc_pidpath(getpid(), dst, PROC_PIDPATHINFO_MAXSIZE) <= 0) return 0;
-    size_t n = strnlen((const char *)dst, PROC_PIDPATHINFO_MAXSIZE);
-    if (n == PROC_PIDPATHINFO_MAXSIZE) return 0;
+    static char kept[PROC_PIDPATHINFO_MAXSIZE];
 #else
-    ssize_t n = readlink("/proc/self/exe", (char *)dst, cap);
+    static char kept[PATH_MAX];
 #endif
-    return n > 0 && (size_t)n < cap && dst[0] == '/' ? (int32_t)n : 0;
+    static size_t size;
+    if (!size) {
+#ifdef __APPLE__
+        /* Darwin rejects buffers larger than PROC_PIDPATHINFO_MAXSIZE. */
+        if (proc_pidpath(getpid(), kept, sizeof kept) <= 0) return 0;
+        size_t n = strnlen(kept, sizeof kept);
+#else
+        ssize_t n = readlink("/proc/self/exe", kept, sizeof kept);
+#endif
+        if (n <= 0 || (size_t)n >= sizeof kept || kept[0] != '/') return 0;
+        size = (size_t)n;
+    }
+    if (size >= cap) return 0;
+    memcpy(dst, kept, size);
+    return (int32_t)size;
 }
 
 /* The name this process was started by, or 0. A turn's folder holds a link
@@ -1716,6 +1728,9 @@ int32_t dev_live_state(const char *dir, size_t n) {
     close(home);
     if (!ok) return -1;
     umask(077);
+    /* An update can come at any time from here on. */
+    uint8_t own[PATH_MAX + 1];
+    (void)dev_self_path(own, sizeof own);
     int held = hold("runner.lock");
     return held == 1 && !catch_signals() ? -1 : held;
 }
