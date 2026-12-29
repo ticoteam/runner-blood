@@ -101,7 +101,8 @@ priv fn perf_load_at(r: Reporting, at: f64) -> std.json.Value {
     let raw = field(r.sample, "perf")
     let reading = if raw.is_object() { perf_snapshot(raw) } else { r.sample.clone() }
     let sample = std.json.object()
-    sample.push("at", std.json.Value.from_f64(at))
+    let taken = field(r.sample, "at")
+    sample.push("at", if taken is .Number(_) { taken } else { std.json.Value.from_f64(at) })
     sample.push("running_turns", std.json.Value.from_u64(std.num.min<u64>(r.active, 10000)))
     sample.push("cpu_pct", reading_percent(reading, "cpu_pct", 1000000.0))
     sample.push("mem_pct", reading_percent(reading, "mem_pct", 100.0))

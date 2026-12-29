@@ -431,6 +431,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     defer abandon(mut discovery)
     let perf = Perf {}
     defer abandon(mut perf.upload)
+    defer real_run_stop(mut perf.run)
     let _ = runner.accounts.clean_homes()
     recover_turn_homes()
     if !is_synthetic() { sweep_real_homes(".") }
@@ -452,6 +453,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     }
     let jobs = JobPool {}
     configure_rewrites(mut jobs, config)
+    if live_mode() { jobs.work = open_work(config) }
     defer jobs_shutdown(mut jobs)
     let job_poll_at: u64 = 0
     let accounts = account_host(config)
@@ -623,12 +625,14 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             job_poll_at = at + 250000
         }
         finish_reaps(mut pool, at / 1000)
-        if !active.is_empty() || !pool.reaping.is_empty() || !pool.wakes.is_empty() || browser_waiting(browsers) || account_busy(accounts) || harness_busy(harnesses) || !jobs.active.is_empty() || jobs.rewrites.busy || !jobs.after.is_empty() { idle_since = at }
+        if !active.is_empty() || !pool.reaping.is_empty() || !pool.wakes.is_empty() || browser_waiting(browsers) || account_busy(accounts) || harness_busy(harnesses) || !jobs.active.is_empty() || !jobs.work.keepers.is_empty() || jobs.rewrites.busy || !jobs.after.is_empty() { idle_since = at }
         if !recovering.is_empty() {
             replay_output(db, port, mut pool, mut recovering, mut scratch)?
         }
         if recovering.is_empty() && !bridge.closing && !account_reading(accounts) && !harness_reading(harnesses) && idle_ms > 0 && at >= idle_since + idle_ms * 1000 && active.is_empty() && !outstanding(negotiation, at) { return 0 }
-        if stop_at != 0 && active.is_empty() && !jobs.rewrites.busy && !jobs_hold_restart(jobs) && !outstanding(negotiation, at) {
+        // A real stop does not wait for a job, which can run for a day. The next
+        // start tells the hub what was cut off.
+        if stop_at != 0 && active.is_empty() && !jobs.rewrites.busy && (live || !jobs_hold_restart(jobs)) && !outstanding(negotiation, at) {
             if bridge.drain.stopping && flag(field(config, "synthetic"), "observe_bridge") {
                 let running = runner.lifecycle.running_count(bridge.drain)
                 let returned = bridge.drain.handed_back
@@ -698,7 +702,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     }
                     let report = negotiation.clock.report.clone()
                     prepare_instructions(mut book, config, assignments.body)
-                    negotiation.compute = !live && Local.darwin() == 0
+                    negotiation.compute = if live { jobs.work.enabled } else { Local.darwin() == 0 }
                     negotiation.plain = flag(field(config, "synthetic"), "plain_probe")
                     negotiation.burst = bridge.drain.burst
                     negotiation.screen = flag(json(runner.services.screen_report(bridge.services)), "available")
@@ -770,6 +774,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             }
         }
         if stop_at == 0 { perf_tick(mut perf, port, config, reporting.enabled, active.len(), at / 1000, mut scratch) }
+        if live { reporting.sample = perf.reading.clone() }
         let worked = false
         if !restart.since.is_empty() && active.is_empty() && !jobs_hold_restart(jobs) &&
             !bridge.follow.main_busy && !outstanding(negotiation, at) { return 0 }
@@ -891,6 +896,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             // Timers, exits and idle work have no descriptor. The limit keeps
             // their previous polling interval.
             watch_turns(active)
+            watch_run(perf.run)
+            for k in jobs.work.keepers { watch_run(k.run) }
             if round.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             if negotiation.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             let limit_us: u64 = if active.is_empty() && pool.reaping.is_empty() { 25000 } else { 2000 }

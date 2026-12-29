@@ -4,8 +4,13 @@
     TICO_SOURCE=... TICO_PYTHON=... tests/real_jobs.py RUNNER [CASE...]
 
 The company, the computers and the provider are those of `real_hub.py`."""
+import base64
+import io
+import os
+from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import time
 
 sys.dont_write_bytecode = True
@@ -16,6 +21,118 @@ from real_hub_server import eventually  # noqa: E402
 real_hub.CASES.clear()
 LONGEST = 200_000  # characters the hub takes in one reply
 CUT = "\n\n(This reply was too long to post whole. The rest is in the run's own log.)"
+
+
+def packed(**files):
+    held = io.BytesIO()
+    with tarfile.open(fileobj=held, mode="w:gz") as tar:
+        for name, text in files.items():
+            entry = tarfile.TarInfo(name.replace("__", "."))
+            entry.size = len(text.encode())
+            tar.addfile(entry, io.BytesIO(text.encode()))
+    return base64.b64encode(held.getvalue()).decode()
+
+
+def unpacked(text):
+    with tarfile.open(fileobj=io.BytesIO(base64.b64decode(text))) as tar:
+        return {entry.name.removeprefix("./"): tar.extractfile(entry).read().decode() for entry in tar if entry.isfile()}
+
+
+def processes(words):
+    """The commands on this computer that hold these words, without this search."""
+    found = []
+    for folder in Path("/proc").iterdir():
+        if folder.name.isdigit() and int(folder.name) != os.getpid():
+            try:
+                line = (folder / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+            except OSError:
+                continue
+            if words in line:
+                found.append(line[:200])
+    return found
+
+
+class Job:
+    """One command that Ana asks to run on a computer of the Pool."""
+
+    def __init__(self, hub, command, **asked):
+        self.hub = hub
+        self.id = hub.call("POST", "compute/jobs", dict(command=command, **{"memory_gb": .25, "disk_gb": .1, **asked}))["id"]
+
+    def row(self):
+        return self.hub.rows("SELECT * FROM compute_jobs WHERE id=?", self.id)[0]
+
+    def log(self):
+        return self.hub.call("GET", "compute/jobs/" + self.id)["log"]
+
+    def runs(self, seconds=90):
+        return eventually(lambda: self.row()["started_at"], seconds, lambda: f"it did not start: {self.row()}")
+
+    def ended(self, state, seconds=120):
+        row = eventually(lambda: self.row()["ended_at"] and self.row(), seconds, lambda: f"it did not end: {self.row()}")
+        print("  job", row["name"], "->", row["state"], row["exit_code"], row["reason"])
+        assert row["state"] == state, (row, self.log())
+        return row
+
+
+@case
+def readings_and_jobs_of_the_pool(company):
+    """The hub sees how busy the computer is, and by that gives it commands to run. One case, because the hub takes a
+    computer that left for online for two minutes and could give it the next job."""
+    hub, computer = company.hub, company.computer("pool").enrol().start()
+    print("  waiting for the first readings")
+    seen = eventually(lambda: hub.rows("SELECT * FROM runner_load_samples WHERE runner_id=?", computer.id), 150,
+                      "the hub was told no readings")[0]
+    point = hub.rows("SELECT * FROM perf_points WHERE runner_id=? AND disk_total>0", computer.id)[0]
+    total = int(Path("/proc/meminfo").read_text().split()[1]) * 1024
+    assert seen["mem_total"] == total and total * .02 < seen["mem_used"] < total and 0 <= seen["cpu_pct"] <= 100, seen
+    assert 0 < point["disk_free"] < point["disk_total"], point
+    named = [row["key"] for row in hub.rows("SELECT * FROM perf_usage WHERE runner_id=? AND kind='proc'", computer.id)]
+    print("  busiest", named)
+    assert named
+
+    # Files in, files out, the log and the exit code. A command can have many lines.
+    good = Job(hub, "read word < in.txt\necho \"read $word\"\nprintf '%s' \"$word\" | tr a-z A-Z > \"$OUT/up.txt\"\nenv > \"$OUT/env.txt\"",
+               name="good", files_base64=packed(in__txt="acme\n"))
+    bad = Job(hub, "echo before; exit 3", name="bad")
+    late = Job(hub, "sleep 3171", name="late", hours=.001)
+    good.ended("done")
+    assert good.row()["exit_code"] == 0 and good.log().strip() == "read acme", (good.row(), good.log())
+    out = unpacked(hub.call("GET", f"compute/jobs/{good.id}/output")["output_base64"])
+    assert out["up.txt"] == "ACME", out
+    token = computer.settings()["token"]
+    assert token not in out["env.txt"] and "fixture-openai-key" not in out["env.txt"], "a job was given a key"
+    assert bad.ended("failed")["exit_code"] == 3 and bad.log().strip() == "before", bad.log()
+    assert "limit" in late.ended("failed")["reason"], late.row()
+
+    large = Job(hub, "exec python3 -c \"import time; held = b'x' * (900 << 20); time.sleep(3172)\"", name="large")
+    stopped = Job(hub, "sleep 3173 & echo started; wait", name="stopped")
+    stopped.runs()
+    eventually(lambda: processes("sleep 3173"), 30, "the command did not begin")
+    hub.call("POST", f"compute/jobs/{stopped.id}/stop", {})
+    stopped.ended("stopped")
+    assert "memory" in large.ended("failed")["reason"], large.row()
+    eventually(lambda: not processes("sleep 317"), 20, lambda: processes("sleep 317"))
+
+    # The runner is killed under two commands. One may run again and finds what it left. The other may not.
+    once = Job(hub, "echo began; sleep 3174", name="once")
+    again = Job(hub, "if [ -e mark ]; then echo again; exit 0; fi; touch mark; sleep 3175", name="again", restartable=True)
+    once.runs(), again.runs()
+    eventually(lambda: processes("sleep 3174") and processes("sleep 3175"), 30, "the commands did not begin")
+    computer.kill()
+    computer.start()
+    assert "unknown outcome" in once.ended("failed", 180)["reason"], once.row()
+    again.ended("done", 240)
+    assert again.log().strip() == "again" and again.row()["starts"] == 2, (again.row(), again.log())
+    eventually(lambda: not processes("sleep 317"), 20, lambda: processes("sleep 317"))
+
+    def left():
+        return [str(path) for name in ("jobs", "compute-jobs") for folder in computer.home.rglob(name)
+                if folder.is_dir() for path in folder.iterdir()]
+    eventually(lambda: not left(), 60, left)
+    assert token not in computer.log.read_text(errors="replace")
+    bot = computer.bot("pool")
+    one_answer(hub, bot.do("after"), "after")
 
 
 @case

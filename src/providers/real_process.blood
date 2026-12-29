@@ -70,6 +70,12 @@ priv fn real_run_step(mut run: RealRun, now: u64) -> str needs { Local } {
     "waiting"
 }
 
+// The next wait ends when this child writes.
+priv fn watch_run(run: RealRun) needs { Local } {
+    if run.ended { return }
+    if run.child is .Some(c) { Local.watch_child(c) }
+}
+
 priv fn real_run_text(run: RealRun) -> str { run.output.to_str() ?? "" }
 
 // An HTTPS request made with one attempt's own token or a plan's own token.

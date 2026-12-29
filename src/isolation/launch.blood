@@ -312,6 +312,19 @@ priv fn sweep_turn(e: Input) -> str needs { Probe } {
     "{\"stopped\":$count,\"left\":$left,$report}"
 }
 
+// The live processes that carry this mark, or none when the table is unreadable.
+pub fn marked(mark: str) -> Vec<u64> needs { Probe } {
+    let none: Vec<u64> = []
+    if !turn_mark(mark) { return none }
+    let buf = std.bytes.Bytes.zeroed(4194304)
+    let n = Probe.table(mark, "", Probe.identity(0), Probe.identity(1), mut buf.slice_mut(0, 4194304))
+    if n == std.u64.MAX { return none }
+    let text = std.text.from_utf8_slice(buf.view_of()[0..n]) catch { std.Malformed { .. } => return none }
+    let .Some(rows) = table_rows(text) else { return none }
+    let (_, chosen) = leftover(rows, Input { op: "sweep_turn" }, 0)
+    chosen
+}
+
 // Hand a folder to the bot user. Without root only its permissions change.
 // "kept" counts what stays as it was: files with a second name, other volumes
 // and anything that is neither a file nor a folder.

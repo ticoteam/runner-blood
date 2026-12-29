@@ -1,0 +1,609 @@
+// One compute job, from its files to the hub's word on its end. The run loop
+// starts this program again for each job (see work.blood), so everything here
+// may wait. The loop's end of the input closing means the runner is gone: the
+// command is ended, and nothing is said about it.
+//
+// `compute-jobs/ID.json` holds the assignment, and later its end with the key
+// it is sent under. It is written before the command begins, so a command that
+// may run only once is never begun twice. The same file and folders are used
+// by the runner this one replaces.
+namespace runner
+
+priv const KEEP_TICK: u64 = 5000
+priv const KEEP_TELL: u64 = 60000
+priv const KEEP_SILENT: u64 = 1500000
+priv const KEEP_LOG: u64 = 16000
+priv const KEEP_OUTPUT: u64 = 10000000
+priv const KEEP_REPLY: u64 = 20000000
+
+// $1 is the job's folder, $2 its packed files or nothing, $3 is 1 when a
+// checkout already lies in "new". Files are complete once "work" exists.
+priv const KEEP_UNPACK: str = r#"exec 2>&1; mkdir -p "$1/out" "$1/tmp" && { [ -d "$1/work" ] || { { [ "$3" = 1 ] || { rm -rf "$1/new" && mkdir "$1/new"; }; } && { [ -z "$2" ] || tar -xzf "$2" -C "$1/new"; } && mv "$1/new" "$1/work"; }; }"#
+priv const KEEP_PACK: str = r#"[ -z "$(ls -A "$1/out")" ] || exec tar -czf - -C "$1/out" ."#
+priv const KEEP_CLEAR: str = r#"[ -L "$1" ] || chmod -R u+rwX "$1" 2>/dev/null; rm -rf "$1""#
+// The command comes from a file, because it may be long and have many lines.
+// The kernel ends a job before a turn, and turns come first on the processor.
+priv const KEEP_RUN: str = r#"exec </dev/null 2>&1; command=$(cat "$1") && rm -f "$1" || exit 126; echo 900 2>/dev/null >/proc/self/oom_score_adj; exec nice -n 10 /bin/sh -c "$command""#
+priv const KEEP_GIT: str = r#"exec 2>&1; exec git "$@""#
+
+priv struct Keep {
+    id: str
+    port: u64
+    home: str
+    // The runner is gone, or this job should not run on.
+    quit: bool = false
+    stopped: bool = false
+    answer: str = ""
+    evicted: str = ""
+    inbox: str = ""
+    tail: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv struct JobTerms {
+    assigned: str = ""
+    command: str = ""
+    memory: str = "0"
+    hours: str = "0"
+    disk: str = ""
+    repo: str = ""
+    revision: str = ""
+    restartable: bool = false
+    files: str = ""
+}
+
+priv struct JobEnd {
+    state: str
+    code: std.json.Value = .Null
+    reason: str = ""
+    kind: str = ""
+}
+
+priv fn job_failed(reason: str) -> JobEnd { JobEnd { state: "failed", reason: reason.clone() } }
+priv fn job_stopped() -> JobEnd { JobEnd { state: "stopped", reason: "Stopped" } }
+
+priv fn job_ended(code: i64) -> JobEnd {
+    if code < 0 {
+        let caught = -code
+        return job_failed("Ended by signal $caught")
+    }
+    let exit = std.json.Value.from_u64(code.to_u64())
+    if code == 0 { return JobEnd { state: "done", code: exit } }
+    JobEnd { state: "failed", code: exit, reason: "Exit code $code" }
+}
+
+priv fn json_amount(row: std.json.Value, key: str) -> str {
+    let .Number(n) = field(row, key) else { return "" }
+    if n.text.ends_with(".0") { return n.text[0..n.text.len()-2].clone() }
+    n.text.clone()
+}
+
+priv fn amount(text: str) -> f64 { std.num.parse_f64(text) ?? 0.0 }
+
+priv fn read_job(row: std.json.Value) -> JobTerms {
+    JobTerms {
+        assigned: string(row, "assigned_at"), command: string(row, "command"),
+        memory: json_amount(row, "memory_gb"), hours: json_amount(row, "hours"), disk: json_amount(row, "disk_gb"),
+        repo: string(row, "repo"), revision: string(row, "ref"),
+        restartable: flag(row, "restartable"), files: string(row, "files_base64"),
+    }
+}
+
+// Why a running command must end now, or nothing.
+priv fn job_excess(job: JobTerms, ran_ms: u64, memory: u64) -> str {
+    if ran_ms.to_f64() >= amount(job.hours) * 3600000.0 { return "It reached its limit of ${job.hours} hours" }
+    if memory.to_f64() <= amount(job.memory) * 1073741824.0 { return "" }
+    let tenths = (memory.to_f64() * 10.0 / 1073741824.0 + 0.5).to_u64()
+    "It used ${tenths / 10}.${tenths % 10} GB of memory and asked for ${job.memory}; ask for more with --memory"
+}
+
+priv fn repo_name(repo: str) -> bool {
+    let parts = repo.split("/")
+    if parts.len() != 2 { return false }
+    for part in parts {
+        if !identifier(part) || part.starts_with(".") || part.starts_with("-") { return false }
+    }
+    true
+}
+
+priv fn commit_name(revision: str) -> bool {
+    if revision.len() != 40 { return false }
+    for i in 0..40 {
+        let c = revision.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { return false }
+    }
+    true
+}
+
+priv fn keep_say(row: str) needs { std.sys.Stdio } { let _ = output(row) }
+
+priv fn keep_note(text: str) needs { std.sys.Stdio } {
+    let note = std.json.encode(text)
+    keep_say("{\"note\":$note}")
+}
+
+priv fn keep_hear(mut k: Keep) needs { Local } {
+    let room = std.bytes.Bytes.zeroed(1024)
+    while !k.quit {
+        let n = Local.heard(mut room.slice_mut(0, 1024))
+        if n == 0 { break }
+        if n < 0 { k.quit = true; break }
+        k.inbox.push(std.text.from_utf8_slice(room.view_of()[0..n.to_u64()]) ?? "")
+    }
+    let words = k.inbox.split("\n")
+    k.inbox = words[words.len()-1].clone()
+    for i in 0..words.len()-1 { keep_word(mut k, words[i]) }
+}
+
+priv fn keep_word(mut k: Keep, word: str) {
+    if word == "stop" { k.stopped = true }
+    else if word == "go" || word == "no" { k.answer = word.clone() }
+    else if word == "disk_quota" || word == "host_disk_pressure" { k.evicted = word.clone() }
+}
+
+priv fn keep_now() -> u64 needs { Local } { Local.elapsed_us() / 1000 }
+
+// Run one short tool to its end. The code is -1 when it could not start, wrote
+// more than `limit`, took too long, or the runner went away.
+priv fn keep_tool(mut k: Keep, script: str, args: Vec<str>, folder: str, vars: Map<str, str>, limit: u64, minutes: u64)
+    -> (i64, std.bytes.Bytes) needs { Local } {
+    let out = std.bytes.Bytes.new()
+    let words: Vec<str> = ["-c", script.clone(), "sh"]
+    for arg in args { words.push(arg.clone()) }
+    let run = RealRun {}
+    if !real_run_begin(mut run, "/bin/sh", words, folder, vars, 0) { return (-1, out) }
+    let .Some(c) = run.child else { return (-1, out) }
+    Local.signal_child(c, 0)
+    let until = keep_now() + minutes * 60000
+    let room = std.bytes.Bytes.zeroed(65536)
+    let ended = false
+    let code: i64 = -1
+    loop {
+        while !ended {
+            let n = Local.read(c, mut room.slice_mut(0, 65536))
+            if n == 0 { break }
+            if n < 0 { ended = true; break }
+            out.push_bytes(room.view_of()[0..n.to_u64()])
+            if out.len() > limit { break }
+        }
+        if ended && Local.exited(c) != 0 {
+            code = Local.reap(c)
+            run.child = .None
+            break
+        }
+        keep_hear(mut k)
+        if k.quit || out.len() > limit || keep_now() >= until { break }
+        if !ended { Local.watch_child(c) }
+        let _ = Local.wait(500, 100000)
+    }
+    real_run_stop(mut run)
+    (code, out)
+}
+
+priv fn keep_first_line(out: std.bytes.Bytes, otherwise: str) -> str {
+    let text = std.text.from_utf8_lossy(out.view_of()).trim()
+    if text.is_empty() { return otherwise.clone() }
+    text.split("\n")[0].clone()
+}
+
+priv fn keep_last_line(out: std.bytes.Bytes, otherwise: str) -> str {
+    let text = std.text.from_utf8_lossy(out.view_of()).trim()
+    if text.is_empty() { return otherwise.clone() }
+    let lines = text.split("\n")
+    lines[lines.len()-1].clone()
+}
+
+priv fn keep_folder(k: Keep) -> str { "${k.home}/jobs/${k.id}" }
+priv fn keep_path(k: Keep, tail: str) -> str { "${k.home}/compute-jobs/${k.id}$tail" }
+
+// A record appears whole or not at all, also when the power fails.
+priv fn keep_save(k: Keep, assigned: str, end: std.json.Value) -> bool needs { std.sys.Fs } {
+    if !job_dir("compute-jobs") { return false }
+    let record = std.json.object()
+    record.push("assigned_at", .Str(assigned.clone()))
+    record.push("end", end)
+    let next = keep_path(k, ".next")
+    std.sys.Fs.write_durable(next, record.finish().encode(), .Stable) catch { std.sys.IoError { .. } => return false }
+    std.sys.Fs.rename(next, keep_path(k, ".json")) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn keep_receipt(k: Keep, op: str, job: JobTerms, end: JobEnd, log: str, packed: str) -> std.json.Value {
+    let reason = end.reason.clone()
+    if reason.len() > 300 { reason = reason[0..reason.floor_char_boundary(300)].clone() }
+    let body = std.json.object()
+    body.push("state", .Str(end.state.clone()))
+    body.push("exit_code", end.code.clone())
+    body.push("reason", .Str(reason))
+    body.push("log", .Str(log.clone()))
+    body.push("output_base64", .Str(packed.clone()))
+    body.push("assigned_at", .Str(job.assigned.clone()))
+    if !end.kind.is_empty() { body.push("failure_kind", .Str(end.kind.clone())) }
+    let receipt = std.json.object()
+    receipt.push("key", .Str(job_key(op, k.id, job.assigned)))
+    receipt.push("body", body.finish())
+    receipt.finish()
+}
+
+// Until the hub answers. A refusal is an answer too: it has settled the job.
+priv fn keep_report(mut k: Keep, receipt: std.json.Value) -> bool needs { Local, std.sys.Stdio } {
+    let body = field(receipt, "body").encode()
+    loop {
+        let answer = exchange(k.port, "POST", "runners/compute/${k.id}", body, string(receipt, "key"), 2000000)
+        if success(answer) { return true }
+        if !retryable(answer) && answer.status >= 400 && answer.status < 500 {
+            keep_note("its end was refused: ${failure_field(answer, "detail")}")
+            return true
+        }
+        let until = keep_now() + KEEP_TELL
+        while keep_now() < until {
+            keep_hear(mut k)
+            if k.quit { return false }
+            let _ = Local.wait(250000, 250000)
+        }
+    }
+}
+
+// True once no process of this job is left.
+priv fn keep_sweep(k: Keep) -> bool needs { std.sys.Fs, runner.isolation.Probe } {
+    let reply = json(runner.isolation.run(sweep_request(k.id)).trim())
+    string(reply, "error").is_empty() && number(reply, "left", 1) == 0
+}
+
+priv fn keep_clear(mut k: Keep) -> bool needs { Local, std.sys.Fs, runner.isolation.Probe } {
+    let _ = keep_sweep(k)
+    let gone = true
+    for path in [keep_folder(k), keep_path(k, ".checkout"), keep_path(k, ".files"), keep_path(k, ".command"), keep_path(k, ".next")] {
+        if (try std.sys.Fs.lstat(path)) is .Err(_) { continue }
+        let (code, _) = keep_tool(mut k, KEEP_CLEAR, [path.clone()], "/", real_inherited(), 65536, 30)
+        if code != 0 { gone = false }
+    }
+    // The record goes last, so what could not be deleted is still known.
+    if gone { let _ = try std.sys.Fs.remove(keep_path(k, ".json")) }
+    gone
+}
+
+// Git reads no settings of this computer, and only the fetch has the token.
+priv fn keep_git_vars(token: str) -> Map<str, str> needs { Local } {
+    let vars = real_inherited()
+    for name in ["SSH_AUTH_SOCK", "CODEX_HOME"] { let _ = vars.remove(name) }
+    vars.insert("GIT_CONFIG_GLOBAL", "/dev/null")
+    vars.insert("GIT_CONFIG_SYSTEM", "/dev/null")
+    vars.insert("GIT_CONFIG_NOSYSTEM", "1")
+    vars.insert("GIT_TERMINAL_PROMPT", "0")
+    vars.insert("GIT_LFS_SKIP_SMUDGE", "1")
+    if token.is_empty() { return vars }
+    vars.insert("GIT_CONFIG_COUNT", "1")
+    vars.insert("GIT_CONFIG_KEY_0", "credential.https://github.com.helper")
+    vars.insert("GIT_CONFIG_VALUE_0", r#"!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f"#)
+    vars.insert("GH_TOKEN", token.clone())
+    vars
+}
+
+// Exactly one commit, in "new" beside the job's files. The word "later" means
+// that the hub did not answer. Any other word is why it can never work.
+priv fn keep_checkout(mut k: Keep, job: JobTerms) -> str needs { Local, std.sys.Fs, std.sys.Stdio } {
+    if !repo_name(job.repo) || !commit_name(job.revision) { return "It names no repository and commit" }
+    let at = std.json.encode(job.assigned)
+    let grant = exchange(k.port, "POST", "runners/compute/${k.id}/repo-token", "{\"assigned_at\":$at}", "", 2000000)
+    if !success(grant) {
+        if retryable(grant) || grant.status < 400 { return "later" }
+        return "Its repository could not be read: ${failure_field(grant, "detail")}"
+    }
+    let token = string(grant.body, "token")
+    let private_folder = keep_path(k, ".checkout")
+    let (made, _) = keep_tool(mut k, r#"rm -rf "$1" && mkdir -p "$1""#, [private_folder.clone()], "/", real_inherited(), 65536, 10)
+    if made != 0 { return "Its repository could not be fetched: no folder for it" }
+    let steps: Vec<Vec<str>> = [
+        ["init", "--quiet"],
+        ["fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "https://github.com/${job.repo}.git", job.revision.clone()],
+        ["checkout", "--quiet", "--detach", job.revision.clone()],
+        ["rev-parse", "HEAD"],
+    ]
+    let said = ""
+    for i in 0..steps.len() {
+        let secret = if i == 1 { token.clone() } else { "" }
+        let vars = keep_git_vars(secret)
+        let (code, out) = keep_tool(mut k, KEEP_GIT, steps[i], private_folder, vars, 1048576, 15)
+        said = keep_last_line(out, "git failed")
+        if !token.is_empty() { said = said.replace(token, "***") }
+        if code != 0 { return "Its repository could not be fetched: $said" }
+    }
+    if said.trim() != header_lower(job.revision) { return "Its repository could not be fetched: GitHub gave another commit" }
+    let place = r#"rm -f "$1/.git/FETCH_HEAD" && mkdir -p "$2" && rm -rf "$2/new" && mv "$1" "$2/new""#
+    let (moved, _) = keep_tool(mut k, place, [private_folder.clone(), keep_folder(k)], "/", real_inherited(), 65536, 10)
+    if moved == 0 { "" } else { "Its repository could not be fetched: its files could not be copied" }
+}
+
+// Files, checkout and folders. Empty when all is in place.
+priv fn keep_prepare(mut k: Keep, job: JobTerms) -> str needs { Local, std.sys.Fs, std.sys.Stdio } {
+    if !job_dir("jobs") || !job_dir("compute-jobs") { return "No folder for it" }
+    let folder = keep_folder(k)
+    let there = std.sys.Fs.exists("$folder/work") ?? false
+    let checked = "0"
+    if !there && !job.repo.is_empty() && !job.revision.is_empty() {
+        let problem = keep_checkout(mut k, job)
+        if !problem.is_empty() { return problem }
+        checked = "1"
+    }
+    let packed = ""
+    if !there && !job.files.is_empty() {
+        let data = std.enc.base64_decode_vec(job.files, .Standard) catch { std.Malformed { .. } => return "Its files could not be read" }
+        packed = keep_path(k, ".files")
+        let _ = try std.sys.Fs.remove(packed)
+        std.sys.Fs.write(packed, data) catch { std.sys.IoError { .. } => return "Its files could not be saved" }
+    }
+    let (code, out) = keep_tool(mut k, KEEP_UNPACK, [folder, packed.clone(), checked], "/", real_inherited(), 1048576, 30)
+    if !packed.is_empty() { let _ = try std.sys.Fs.remove(packed) }
+    if code == 0 { "" } else { "Its files could not be unpacked: ${keep_first_line(out, "tar failed")}" }
+}
+
+// The files the command left in $OUT, packed, or why they are not there.
+priv fn keep_pack(mut k: Keep) -> (str, str) needs { Local } {
+    let folder = keep_folder(k)
+    let (code, out) = keep_tool(mut k, KEEP_PACK, [folder], "/", real_inherited(), KEEP_OUTPUT, 30)
+    if out.len() > KEEP_OUTPUT { return ("", "The files in $$OUT are over 10 MB, so they were not kept") }
+    if code != 0 { return ("", "The files in $$OUT could not be read") }
+    (std.enc.base64_str(out.view_of(), .Standard), "")
+}
+
+priv fn keep_log(k: Keep) -> str {
+    let bytes = k.tail.view_of()
+    let from = if bytes.len() > KEEP_LOG { bytes.len() - KEEP_LOG } else { 0 }
+    std.text.from_utf8_lossy(bytes[from..bytes.len()]).replace("\0", "")
+}
+
+// Cutting only now and then keeps a command that writes a lot cheap.
+priv fn keep_tail(mut k: Keep, bytes: [u8]) {
+    k.tail.push_bytes(bytes)
+    if k.tail.len() < KEEP_LOG * 8 { return }
+    let kept = std.bytes.Bytes.new()
+    kept.push_bytes(k.tail.view_of()[k.tail.len()-KEEP_LOG..k.tail.len()])
+    k.tail = kept
+}
+
+// Memory that only this process holds, in bytes. Shared pages are not counted
+// once for each process that has them.
+priv fn keep_held(pid: u64) -> u64 needs { Local } {
+    let room = std.bytes.Bytes.zeroed(16384)
+    let n = Local.host_text("/proc/$pid/status", mut room.slice_mut(0, 16384))
+    if n <= 0 { return 0 }
+    held_memory(std.text.from_utf8_lossy(room.view_of()[0..n.to_u64()]))
+}
+
+priv fn held_memory(status: str) -> u64 {
+    for line in status.lines() {
+        if !line.starts_with("RssAnon:") { continue }
+        let text = line[8..line.len()].replace("kB", "").trim()
+        return (std.num.parse_u64(text) ?? 0) * 1024
+    }
+    0
+}
+
+priv fn keep_memory(k: Keep) -> u64 needs { Local, runner.isolation.Probe } {
+    let total: u64 = 0
+    for pid in runner.isolation.marked(k.id) { total += keep_held(pid) }
+    total
+}
+
+priv fn keep_vars(k: Keep) -> Map<str, str> needs { Local } {
+    let folder = keep_folder(k)
+    let vars: Map<str, str> = []
+    vars.insert("HOME", "$folder/work")
+    vars.insert("TMPDIR", "$folder/tmp")
+    vars.insert("OUT", "$folder/out")
+    vars.insert("TICO_JOB_ID", k.id.clone())
+    vars.insert("TICO_TURN_MARK", k.id.clone())
+    for name in ["LANG", "TZ", "DOCKER_HOST"] {
+        let value = host_env(name)
+        if !value.is_empty() { vars.insert(name.clone(), value) }
+    }
+    vars.insert("PATH", empty_or(host_env("PATH"), "/usr/bin:/bin"))
+    vars
+}
+
+priv fn keep_disk(mut k: Keep, job: JobTerms) needs { Local, std.sys.Stdio } {
+    let (_, out) = keep_tool(mut k, r#"exec du -sk "$1" 2>/dev/null"#, [keep_folder(k)], "/", real_inherited(), 65536, 2)
+    let words = keep_first_line(out, "0").replace("\t", " ").split(" ")
+    let bytes = (std.num.parse_u64(words[0]) ?? 0) * 1024
+    let asked = if job.disk.is_empty() { std.u64.MAX } else { (amount(job.disk) * 1073741824.0).to_u64() }
+    let over = if bytes > asked { bytes - asked } else { 0 }
+    keep_say("{\"bytes\":$bytes,\"over\":$over}")
+}
+
+// Run the command to its end. Nothing means that the hub may have given the
+// job away, or that the runner is gone, so there is nothing to report.
+priv fn keep_watch(mut k: Keep, job: JobTerms) -> Option<JobEnd>
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio, runner.isolation.Probe } {
+    let folder = keep_folder(k)
+    let file = keep_path(k, ".command")
+    std.sys.Fs.write_durable(file, job.command, .Stable) catch { std.sys.IoError { .. } => return .Some(job_failed("It could not start: no room for its command")) }
+    let run = RealRun {}
+    let words: Vec<str> = ["-c", KEEP_RUN.clone(), "sh", file.clone()]
+    if !real_run_begin(mut run, "/bin/sh", words, "$folder/work", keep_vars(k), 0) { return .Some(job_failed("It could not start")) }
+    let .Some(c) = run.child else { return .Some(job_failed("It could not start")) }
+    Local.signal_child(c, 0)
+    keep_say("{\"running\":true}")
+    let began = keep_now()
+    let heard = began
+    let told = began
+    let tick = began + KEEP_TICK
+    let measured: u64 = 0
+    let awake = (std.time.wall_ns() / 1000000).to_u64()
+    let ended = false
+    let room = std.bytes.Bytes.zeroed(65536)
+    let result: Option<JobEnd> = .None
+    let exited = false
+    loop {
+        // A command that never stops writing still has to be looked at.
+        for _ in 0..64 {
+            if ended { break }
+            let n = Local.read(c, mut room.slice_mut(0, 65536))
+            if n == 0 { break }
+            if n < 0 { ended = true; break }
+            keep_tail(mut k, room.view_of()[0..n.to_u64()])
+        }
+        if Local.exited(c) != 0 { exited = true; break }
+        keep_hear(mut k)
+        if k.quit { break }
+        if k.stopped { result = .Some(job_stopped()); break }
+        if !k.evicted.is_empty() {
+            result = .Some(JobEnd { state: "failed", reason: "Its computer ran short of disk space", kind: k.evicted.clone() })
+            break
+        }
+        let now = keep_now()
+        if now >= tick {
+            tick = now + KEEP_TICK
+            // A computer that slept this long has lost the job already.
+            let wall = (std.time.wall_ns() / 1000000).to_u64()
+            if wall >= awake + KEEP_SILENT { break }
+            awake = wall
+            let excess = job_excess(job, now - began, keep_memory(k))
+            if !excess.is_empty() { result = .Some(job_failed(excess)); break }
+            let total = runner.isolation.Probe.space(folder, 0)
+            let free = runner.isolation.Probe.space(folder, 1)
+            if total != std.u64.MAX && disk_short(total, free) && (measured == 0 || now >= measured + KEEP_TELL) {
+                measured = now
+                keep_disk(mut k, job)
+            }
+            if now >= told + KEEP_TELL {
+                told = now
+                let log = std.json.encode(keep_log(k))
+                let at = std.json.encode(job.assigned)
+                let answer = exchange(k.port, "POST", "runners/compute/${k.id}", "{\"state\":\"running\",\"log\":$log,\"assigned_at\":$at}", "", 2000000)
+                if answer.status == 404 || (success(answer) && flag(answer.body, "stop")) { result = .Some(job_stopped()); break }
+                if success(answer) { heard = keep_now() }
+                else if keep_now() >= heard + KEEP_SILENT { break }
+            }
+        }
+        if !ended { Local.watch_child(c) }
+        let _ = Local.wait(500, 250000)
+    }
+    // Whatever it started ends with it. What they still wrote is kept.
+    let _ = keep_sweep(k)
+    let until = keep_now() + 5000
+    while !ended && keep_now() < until {
+        let n = Local.read(c, mut room.slice_mut(0, 65536))
+        if n < 0 { ended = true }
+        else if n > 0 { keep_tail(mut k, room.view_of()[0..n.to_u64()]) }
+        else { Local.watch_child(c); let _ = Local.wait(500, 50000) }
+    }
+    let code = Local.reap(c)
+    run.child = .None
+    let _ = try std.sys.Fs.remove(file)
+    keep_say("{\"ended\":true}")
+    if exited { .Some(job_ended(code)) } else { result }
+}
+
+// Whether the command may begin: the loop may be closing for a restart.
+priv fn keep_ready(mut k: Keep, job: JobTerms) -> bool needs { Local, std.sys.Stdio } {
+    let restartable = job.restartable
+    keep_say("{\"ready\":true,\"restartable\":$restartable}")
+    while !k.quit && k.answer.is_empty() {
+        keep_hear(mut k)
+        let _ = Local.wait(20000, 20000)
+    }
+    k.answer == "go"
+}
+
+// Nothing means that this run of the keeper has no end to report. The next
+// list from the hub starts another, which finds what this one left.
+priv fn keep_start(mut k: Keep, job: JobTerms) -> Option<JobEnd>
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio, runner.isolation.Probe } {
+    let problem = keep_prepare(mut k, job)
+    if k.quit || problem == "later" { return .None }
+    if !problem.is_empty() { return .Some(job_failed(problem)) }
+    if !keep_ready(mut k, job) { return .None }
+    let at = std.json.encode(job.assigned)
+    let answer = exchange(k.port, "POST", "runners/compute/${k.id}", "{\"state\":\"running\",\"starting\":true,\"assigned_at\":$at}",
+        job_key("start", k.id, job.assigned), 2000000)
+    if answer.status == 404 || (success(answer) && flag(answer.body, "stop")) { return .Some(job_stopped()) }
+    if !success(answer) { return .None }
+    if !keep_save(k, job.assigned, .Null) { return .Some(job_failed("It did not start: no record of it could be kept")) }
+    keep_watch(mut k, job)
+}
+
+priv fn keep_note_end(end: JobEnd, why: str) -> JobEnd {
+    let noted = end.clone()
+    if !why.is_empty() { noted.reason = if end.reason.is_empty() { why.clone() } else { "${end.reason}. $why" } }
+    noted
+}
+
+priv fn keep_job(mut k: Keep) -> u8
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio, runner.isolation.Probe } {
+    let found = exchange(k.port, "", "runners/compute/${k.id}", "", "", KEEP_REPLY)
+    if found.status == 404 { return if keep_clear(mut k) { 0 } else { 1 } }
+    if !success(found) { return 0 }
+    let job = read_job(found.body)
+    if job.assigned.is_empty() { return 0 }
+    let at = std.json.encode(job.assigned)
+    keep_say("{\"assigned_at\":$at}")
+    let quiet = keep_sweep(k)
+    let record = json(std.sys.Fs.read_text(keep_path(k, ".json")) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" })
+    let ours = string(record, "assigned_at") == job.assigned
+    let receipt = field(record, "end")
+    if ours && !receipt.is_object() {
+        // It had begun, and whatever watched it is gone.
+        if job.restartable && !quiet { return 0 }
+        let end = JobEnd { state: "failed", reason: "Its computer's runner restarted", kind: "runner_restart" }
+        if !keep_report(mut k, keep_receipt(k, "cut", job, end, "", "")) { return 0 }
+        // A command that may run again finds its files where it left them.
+        if !job.restartable { return if keep_clear(mut k) { 0 } else { 1 } }
+        let _ = try std.sys.Fs.remove(keep_path(k, ".json"))
+        return 0
+    }
+    if !ours {
+        let .Some(end) = keep_start(mut k, job) else { return 0 }
+        let (packed, why) = keep_pack(mut k)
+        if k.quit { return 0 }
+        receipt = keep_receipt(k, "end", job, keep_note_end(end, why), keep_log(k), packed)
+        if keep_save(k, job.assigned, receipt) { keep_say("{\"saved\":true}") }
+        else { keep_note("its end could not be saved") }
+    }
+    if !keep_report(mut k, receipt) { return 0 }
+    if keep_clear(mut k) { 0 } else { 1 }
+}
+
+// The child side. It is not in the help, because only the run loop starts it,
+// in the private state folder.
+priv fn compute_job(args: Vec<str>, named: str) -> u8
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio, runner.isolation.Probe } {
+    if args.len() != 3 || !job_id(args[2]) || !named.starts_with("/") { return usage_error("expected compute-job keep or clear and a job") }
+    let home = absolute(".")
+    if home.ends_with("/.") { home = home[0..home.len()-2].clone() }
+    if home.is_empty() { return 1 }
+    let k = Keep { id: args[2].clone(), port: 0, home }
+    if args[1] == "clear" { return if keep_clear(mut k) { 0 } else { 1 } }
+    let r = read_registration(named)
+    if !r.problem.is_empty() { return 1 }
+    if !connect_hub(r.origin, string(r.data, "token"), false).is_empty() { return 1 }
+    k.port = r.port
+    keep_job(mut k)
+}
+
+test "a job ends for its time or its memory and says which" {
+    let job = read_job(json(r#"{"hours":1.0,"memory_gb":0.5,"command":"true","assigned_at":"a"}"#))
+    assert job_excess(job, 3599999, 536870912).is_empty()
+    assert job_excess(job, 3600000, 0) == "It reached its limit of 1 hours"
+    assert job_excess(job, 0, 1610612736) == "It used 1.5 GB of memory and asked for 0.5; ask for more with --memory"
+}
+
+test "exit codes and signals become the hub's words" {
+    assert job_ended(0).state == "done" && job_ended(0).reason.is_empty()
+    assert job_ended(3).reason == "Exit code 3" && job_ended(-9).reason == "Ended by signal 9"
+    let end = keep_note_end(job_ended(3), "No files")
+    assert end.reason == "Exit code 3. No files" && keep_note_end(job_ended(0), "No files").reason == "No files"
+}
+
+test "only a plain repository and a whole commit are fetched" {
+    assert repo_name("acme/app.js") && !repo_name("acme") && !repo_name("--upload-pack=x/y") && !repo_name("acme/../x") && !repo_name("acme/a b")
+    assert commit_name("0123456789abcdef0123456789ABCDEF01234567") && !commit_name("main") && !commit_name("--upload-pack=touch-a-file-somewhere-now")
+}
+
+test "the log is the end of what the command wrote" {
+    let k = Keep { id: "a", port: 0, home: "/x" }
+    keep_tail(mut k, std.text.repeat("a", 200000))
+    keep_tail(mut k, "end\0")
+    let log = keep_log(k)
+    assert log.len() <= KEEP_LOG && log.ends_with("aend")
+    assert held_memory("Name:\tsh\nRssAnon:\t    2048 kB\nRssFile:\t 9 kB\n") == 2097152 && held_memory("") == 0
+}

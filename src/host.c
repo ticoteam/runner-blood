@@ -484,6 +484,13 @@ void *dev_exchange(uint64_t port, const char *method, size_t mn, const char *pat
     /* Every turn waits here with the caller, so a silent network gets less
      * time to connect than an operator's command gives it. */
     if (live.active && watch_armed) curl_easy_setopt(t->easy, CURLOPT_CONNECTTIMEOUT_MS, 3000L);
+    /* A job's files can be many megabytes. They may take minutes, as long as
+     * bytes still move. */
+    if (live.active && (cap > 2000000 || bn > 1000000)) {
+        curl_easy_setopt(t->easy, CURLOPT_TIMEOUT_MS, 900000L);
+        curl_easy_setopt(t->easy, CURLOPT_LOW_SPEED_LIMIT, 1L);
+        curl_easy_setopt(t->easy, CURLOPT_LOW_SPEED_TIME, 60L);
+    }
     uint64_t state = start(t) ? UINT64_MAX : 0;
     while (state == UINT64_MAX) {
         state = perform(t);
@@ -1408,6 +1415,16 @@ int32_t dev_read(struct child *c, uint8_t *out, size_t cap) {
     return n > 0 ? (int32_t)n : -1;
 }
 
+/* What this process's own input holds now: its size, 0 for nothing yet, or -1
+ * once whoever held the other end is gone. */
+int32_t dev_heard(uint8_t *out, size_t cap) {
+    struct pollfd input = {.fd = 0, .events = POLLIN};
+    if (poll(&input, 1, 0) <= 0) return 0;
+    ssize_t n = read(0, out, cap);
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
+    return n > 0 ? (int32_t)n : -1;
+}
+
 /* One bounded wait per scheduler pass. Blood names the descriptors it is
  * ready to service, then waits. Entries last for a single wait, so a closed
  * child or dropped transfer cannot leave a stale descriptor behind. Only the
@@ -1938,6 +1955,11 @@ static uint64_t cgroup_limit(int cpus) {
     (void)cpus;
 #endif
     return least;
+}
+
+uint64_t dev_page_size(void) {
+    long n = sysconf(_SC_PAGESIZE);
+    return n > 0 ? (uint64_t)n : 4096;
 }
 
 uint64_t dev_cpus(void) {
