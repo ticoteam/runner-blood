@@ -10,6 +10,7 @@ turns do what their prompt says. Every outcome is read from the hub: its API or 
 database, never the runner's own word. `--other` adds the case where RUNNER dies in a
 turn and the other binary takes over its state folder. `--reference` is for the Rust
 runner: how soon it answers a person is printed, not judged."""
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -635,6 +636,40 @@ def bot_new_to_the_computer(company):
     assert computer.journal("start", "fresh")[0]["cwd"] == str(computer.projects / "bot-fresh")
     assert "You help Acme" in computer.journal("sh", "fresh")[0]["out"]
     assert sorted(path.name for path in computer.projects.iterdir()) == ["bot-fresh"]
+
+
+@case
+def a_turn_with_a_slow_remote(company):
+    """How soon a turn begins when every fetch takes 300 ms longer: printed for both runners, from the hub's claim to
+    the provider's start. What another computer pushed is there for the second turn after it at the latest."""
+    hub, computer = company.hub, company.computer("slow").enrol()
+    remotes = github(computer)
+    (remotes / "acme").mkdir()
+    remote, elsewhere = published(remotes, "slow")
+    folder = computer.projects / "bot-slow"
+    git("clone", "-q", str(remote), str(folder), cwd=remotes)
+    git("remote", "set-url", "origin", "https://github.com/acme/bot-slow.git", cwd=folder)
+    pack, fetches = remotes / "slow-upload-pack", remotes / "fetches"
+    pack.write_text(f"#!/bin/sh\necho >> '{fetches}'\nsleep 0.3\nexec git-upload-pack \"$@\"\n")
+    pack.chmod(0o755)
+    git("config", "remote.origin.uploadpack", str(pack), cwd=folder)
+    computer.start()
+    hub.call("POST", "bots", dict(slug="slow", display_name="Slow", status="active", harness="codex",
+                                  runner_id=computer.id, repo="acme/bot-slow"))
+    bot, waits = Bot(hub, "slow", computer), []
+    for number in range(8):
+        if number == 2:
+            push(elsewhere, "knowledge/new.md", "forty two\n")
+        said = time.time()
+        run = one_answer(hub, bot.do(f"slow{number}", sh="cat knowledge/new.md || true"), f"slow{number}",
+                         f"done slow{number} sh=0", seconds=120)
+        began = computer.journal("start", f"slow{number}")[0]["at"]
+        waits.append((round(began - datetime.fromisoformat(run["created_at"]).timestamp(), 3), round(began - said, 3)))
+        time.sleep(3)
+    print("  seconds to the provider's start, from the claim and from the message:", waits)
+    later = sorted(wait for wait, _ in waits[1:])
+    print(f"  median after the first {later[len(later) // 2]:.3f}, fetches {len(fetches.read_text().splitlines())}")
+    assert "forty two" in computer.journal("sh", "slow3")[0]["out"]
 
 
 @case
