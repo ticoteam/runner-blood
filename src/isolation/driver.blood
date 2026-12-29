@@ -5,6 +5,25 @@ pub extern service Probe {
     fn slot(id: u64, clean: i32) -> i32 = "dev_isolation_slot"
     fn limits() -> i32 = "dev_isolation_limits"
     fn cleanup() -> i32 = "dev_isolation_cleanup"
+    fn identity(group: i32) -> u64 = "dev_identity"
+    fn launch(cwd: [u8], args: [u8], env: [u8], uid: u64, gid: u64, timeout: u64, mut out: [u8]) -> u64 = "dev_isolated_run"
+    fn adopt(path: [u8], uid: u64, gid: u64, shared: i32) -> u64 = "dev_tree_adopt"
+    fn table(mark: [u8], cgroup: [u8], uid: u64, gid: u64, mut out: [u8]) -> u64 = "dev_process_table"
+    fn signal(pid: u64, start: u64, uid: u64, number: i32) -> i32 = "dev_process_signal"
+    fn pause(ms: u64) = "dev_isolation_pause"
+    fn space(path: [u8], which: i32) -> u64 = "dev_disk_space"
+    fn survey(path: [u8], mut out: [u8]) -> u64 = "dev_disk_survey"
+    fn held(path: [u8]) -> i32 = "dev_disk_held"
+    fn remove(path: [u8], device: u64, inode: u64, cutoff: u64, assume_free: i32) -> u64 = "dev_disk_remove"
+    fn lock(path: [u8], timeout: u64) -> i32 = "dev_lock_take"
+    fn unlock(held: i32) = "dev_lock_free"
+    fn setting(name: [u8], mut out: [u8]) -> u64 = "dev_credential_setting"
+    fn ask(path: [u8], line: [u8], timeout: u64, mut out: [u8]) -> u64 = "dev_credential_ask"
+    fn listen(path: [u8], uid: u64, gid: u64) -> i32 = "dev_credential_listen"
+    fn next(server: i32, uid: u64, timeout: u64, mut out: [u8]) -> u64 = "dev_credential_next"
+    fn reply(connection: u64, line: [u8]) -> i32 = "dev_credential_reply"
+    fn hang_up(server: i32, path: [u8]) = "dev_credential_close"
+    fn gh(program: [u8], args: [u8], token: [u8]) -> i32 = "dev_gh_exec"
 }
 
 @derive(std.Json)
@@ -51,6 +70,14 @@ priv struct Input {
     idle_secs: str = ""
     now: u64 = 0
     activity: str = "idle"
+    env: Vec<str> = []
+    grants: Vec<str> = []
+    path: str = ""
+    home: str = ""
+    turn_mark: str = ""
+    timeout_ms: u64 = 10000
+    shared: bool = false
+    strict: bool = false
 }
 
 priv struct World {
@@ -122,7 +149,7 @@ priv fn lease(mut w: World, e: Input) -> str needs { Probe } {
 }
 
 priv fn systemd_fixture() -> bool needs { std.sys.Fs } {
-    let info = std.sys.Fs.lstat("systemd-fixture") catch { _ => return false }
+    let info = std.sys.Fs.lstat("systemd-fixture") catch { std.sys.IoError { .. } => return false }
     info.kind == .Dir
 }
 
@@ -153,8 +180,8 @@ priv fn sandbox(mut w: World, e: Input) -> str needs { std.sys.Fs } {
 
 priv fn marked(e: Input) -> bool needs { std.sys.Fs, Probe } {
     if e.user.is_empty() || Probe.marker(if e.foreign_owner { 1 } else { 0 }) != 1 { return false }
-    let contents = std.sys.Fs.read_text("base/cloud-machine.json") catch { _ => return false }
-    let doc = std.json.decode<std.json.Value>(contents) catch { _ => return false }
+    let contents = std.sys.Fs.read_text("base/cloud-machine.json") catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
+    let doc = std.json.decode<std.json.Value>(contents) catch { std.json.Bad { .. } => return false }
     if !doc.is_object() { return false }
     if (doc.get("user") ?? .Null) is .Str(user) {
         if !user.is_empty() { return user == e.user }
@@ -172,6 +199,9 @@ priv fn step(mut w: World, e: Input) -> str needs { std.sys.Fs, Probe } {
     if e.op == "pool" { return pool(mut w, e) }
     if e.op == "take" || e.op == "release" { return lease(mut w, e) }
     if e.op == "sweep" { return sweep(e) }
+    if e.op == "launch" { return launch(e) }
+    if e.op == "sweep_turn" { return sweep_turn(e) }
+    if e.op == "adopt" { return adopt_tree(e) }
     if e.op == "searches" { return searches(mut w, e) }
     if e.op == "limits" { return limits(e) }
     if e.op == "wrapper" { return wrapper(e) }
@@ -190,7 +220,7 @@ pub fn run(input: str) -> str needs { std.sys.Fs, Probe } {
     for line in input.lines() {
         if line.trim().is_empty() { continue }
         let e = std.json.decode<Input>(line) catch {
-            _ => {
+            std.json.Bad { .. } => {
                 out.push("{\"error\":\"invalid_command\"}\n")
                 continue
             }

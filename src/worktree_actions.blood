@@ -75,7 +75,7 @@ priv fn demoted_checkout(row: std.json.Value, detail: std.json.Value) -> bool {
     let bytes: [u8] = last
     for c in bytes { if !std.enc.is_lower_hex_byte(c) { return false } }
     let .Number(n) = field(detail, "dirty_files") else { return false }
-    let _ = std.num.parse_u64(n.text) catch { _ => return false }
+    let _ = std.num.parse_u64(n.text) catch { std.Malformed { .. } | std.Overflow {} => return false }
     true
 }
 
@@ -259,7 +259,8 @@ priv fn worktree_actions(mut b: Bridge, actions: Vec<std.json.Value>, stamp: boo
                 if string(other, "id") != id && string(other, "state") != "removed" &&
                     string(other, "path").starts_with("tasks/$task/") { shared = true; break }
             }
-            if !shared { runner.worktrees.finish_scratch(string(row, "repo"), task) }
+            // A refusal leaves the caches in place. It never fails the cleanup.
+            if !shared { let _ = runner.worktrees.finish_scratch(string(row, "repo"), task) }
         }
         if !previous.problem.is_empty() || !previous.generation.is_empty() { retained.insert(id.clone(), previous) }
         let updated = field(row, "updated")
@@ -298,7 +299,15 @@ priv fn registration_request(port: u64, path: str, body: str, operation: str, fa
 // A loopback turn can register a single fixture lane with its test hub. The
 // transport is selected only by the guarded runner.json, never by a link.
 priv fn worktree_cli(action: str, repo: str, task: str) -> str
-    needs { Local, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.worktrees.MergeGit } {
+    needs { Local, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.worktrees.MergeGit, runner.isolation.Probe } {
+    if action == "credential-serve" { return runner.commands.credential_serve() }
+    if action == "clean-disk" { return runner.worktrees.clean_disk() }
+    if action == "fetch-remote" || action == "push-remote" || action == "adopt-remote" {
+        // Only a runner that hands out real credentials may leave the fixture.
+        let settings = json(std.sys.Fs.read_text("runner.json") ?? "")
+        let real = string(settings, "git_credentials") == "socket"
+        return runner.worktrees.remote_action(action, repo, task, real, if real { runner.commands.git_bearer() } else { [] })
+    }
     if action == "recover-merge" {
         return runner.worktrees.recover_merge_cli(repo, task, false)
     }
@@ -312,7 +321,7 @@ priv fn worktree_cli(action: str, repo: str, task: str) -> str
         return runner.worktrees.run_cli(action, repo, task)
     }
     let refused = "{\"error\":{\"detail\":\"invalid worktree turn\"}}"
-    let info = std.sys.Fs.lstat("runner.json") catch { _ => return runner.worktrees.run_cli(action, repo, task) }
+    let info = std.sys.Fs.lstat("runner.json") catch { std.sys.IoError { .. } => return runner.worktrees.run_cli(action, repo, task) }
     if info.kind != .File || info.nlink != 1 || info.len > 1048576 { return refused }
     let config = json(std.sys.Fs.read_text("runner.json") ?? "")
     let turn = field(field(config, "synthetic"), "worktree_turn")
@@ -325,7 +334,7 @@ priv fn worktree_cli(action: str, repo: str, task: str) -> str
     let lane = string(turn, "lane")
     let name = string(turn, "repo")
     let path = runner.worktrees.turn_path(name, lane)
-    let root = std.sys.Fs.resolve(".") catch { _ => return refused }
+    let root = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => return refused }
     if !identifier(canonical) || path.is_empty() {
         return "{\"error\":{\"detail\":\"Task worktrees need a bot run and a task; use --task when this run has no current task\"}}"
     }

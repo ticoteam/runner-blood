@@ -5,7 +5,7 @@ priv fn identity_number(raw: std.json.Value, fallback: u64) -> u64 {
     if raw.is_null() { return fallback }
     if raw is .Str(value) {
         if value.is_empty() { return fallback }
-        let n = std.num.parse_i64(value.trim()) catch { _ => return 4294967296 }
+        let n = std.num.parse_i64(value.trim()) catch { std.Malformed { .. } | std.Overflow {} => return 4294967296 }
         if n < 0 { return 4294967296 }
         return n.to_u64()
     }

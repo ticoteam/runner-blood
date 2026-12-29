@@ -232,7 +232,8 @@ priv fn reclaim_clean(name: str, id: str) -> u64
     let root = reclaim_root(id, key)?
     let marker = "tasks/.checkout-state/$id/$key.json"
     let path = "retired/$id/$key"
-    let link = std.json.decode<Link>(read(marker)?) catch { _ => return 0 }
+    let proof = read(marker)?
+    let link = std.json.decode<Link>(proof) catch { std.json.Bad { .. } => fail Refusal { detail: "invalid checkout proof" } }
     if link.reclaim_intent { return 0 }
     let stamp = confirm_parked(name, id, key, marker, path, link)?
     let allocated = parked_allocated(path)?
@@ -249,5 +250,5 @@ priv fn reclaim_clean(name: str, id: str) -> u64
 }
 
 pub fn reclaim_parked(name: str, task: str) -> u64 needs { std.sys.Fs, std.sys.Process } {
-    reclaim_clean(name, task) catch { _ => 0 }
+    reclaim_clean(name, task) catch { Refusal { .. } | std.sys.IoError { .. } => 0 }
 }

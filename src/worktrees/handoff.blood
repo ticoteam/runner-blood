@@ -53,7 +53,8 @@ priv fn send_commit(path: str, key: str, revision: str, branch: str) -> bool
     // the peer. Never interpolate a path or ref into the receiver command.
     let receiver = "--receive-pack=/usr/bin/git -c receive.autogc=false receive-pack"
     let _ = git_call(path, ["push", "--quiet", receiver, "$root/$bare", "$revision:refs/heads/$branch"], true) catch {
-        _ => return false
+        // Nothing was accepted. The caller keeps its own copy and retries.
+        Refusal { .. } => return false
     }
     local_branch(handoff_target(key)?, branch)? == revision
 }

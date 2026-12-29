@@ -21,9 +21,9 @@ priv fn job_allocated(path: str, depth: u64) -> u64 needs { Local, std.sys.Fs } 
     let own = Local.allocated(path)
     if own < 0 { return 0 }
     let total = own.to_u64()
-    let info = std.sys.Fs.lstat(path) catch { _ => return 0 }
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return 0 }
     if info.kind == .Dir {
-        let entries = std.sys.Fs.list(path) catch { _ => return 0 }
+        let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return 0 }
         for entry in entries {
             let bytes = job_allocated(std.path.join(path, entry.name), depth + 1)
             if std.u64.MAX - total < bytes { return std.u64.MAX }

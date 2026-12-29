@@ -101,11 +101,11 @@ priv fn descriptor_list(data: std.json.Value) -> str {
 priv fn existing_profile(name: str, entry: std.json.Value) -> bool needs { std.sys.Fs } {
     if !profile_name(name) || text(entry, "dir") != "profiles/$name" { return false }
     for path in ["profiles", "profiles/$name"] {
-        let info = std.sys.Fs.lstat(path) catch { _ => return false }
+        let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
         if !(info.kind is .Dir) || (info.mode & 63u16) != 0 { return false }
     }
     let meta = "profiles/$name/profile.json"
-    let info = std.sys.Fs.lstat(meta) catch { _ => return false }
+    let info = std.sys.Fs.lstat(meta) catch { std.sys.IoError { .. } => return false }
     if !(info.kind is .File) || info.nlink != 1 || info.len > 4096 || (info.mode & 63u16) != 0 { return false }
     let old = json(std.sys.Fs.read_text(meta) ?? "")
     text(old, "name") == name && yes(old, "share_operator") == yes(entry, "share_operator")

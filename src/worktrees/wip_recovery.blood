@@ -24,7 +24,7 @@ priv fn classify_wip(bare: str, remote: str, snapshot: str) -> WipState
         return WipState { kind: "branch_ahead", remote: remote.clone(), snapshot: snapshot.clone(),
             merge_base: remote.clone(), selected: remote.clone() }
     }
-    let common = git(bare, ["merge-base", remote.clone(), snapshot.clone()]) catch { _ => "" }
+    let common = shared_commit(bare, remote, snapshot)?
     if common == remote {
         return WipState { kind: "wip_ahead", remote: remote.clone(), snapshot: snapshot.clone(),
             merge_base: common, selected: snapshot.clone() }
@@ -65,7 +65,7 @@ priv fn recover_divergent_wip(name: str, task: str) -> str
     verify_saved_tree(base, diagnosis.remote)?
     verify_saved_tree(base, diagnosis.snapshot)?
     let preserved = "refs/tico/divergent-wip/$task/${diagnosis.snapshot}"
-    let existing = git(base, ["show-ref", "--hash", "--verify", preserved.clone()]) catch { _ => "" }
+    let existing = tracked_ref(base, preserved)?
     if !existing.is_empty() {
         if existing != diagnosis.snapshot {
             fail Refusal { detail: "conflicting divergent recovery ref" }

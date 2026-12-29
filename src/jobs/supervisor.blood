@@ -95,7 +95,7 @@ priv fn job_wanted(j: Compute, listed: Vec<std.json.Value>) -> bool {
 priv fn job_forget(id: str) needs { JobProcess, std.sys.Fs } {
     if !job_id(id) || JobProcess.clear(id, 1) == 0 || JobProcess.clear(id, 0) == 0 { return }
     let record = "compute-jobs/$id.json"
-    let info = std.sys.Fs.lstat(record) catch { _ => return }
+    let info = std.sys.Fs.lstat(record) catch { std.sys.IoError { .. } => return }
     if info.kind == .File && info.nlink == 1 { let _ = try std.sys.Fs.remove(record) }
 }
 
@@ -110,7 +110,7 @@ priv fn prune_jobs(mut pool: JobPool, listed: Vec<std.json.Value>) needs { JobPr
     }
     for job in pool.active { let _ = keep.insert(job.id.clone()) }
     for dir in ["jobs", "compute-jobs"] {
-        let items = std.sys.Fs.list(dir) catch { _ => { pool.errors += 1; return } }
+        let items = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { pool.errors += 1; return } }
         for item in items {
             let id = item.name.clone()
             if dir == "compute-jobs" {
@@ -164,7 +164,7 @@ priv fn jobs_tick(mut pool: JobPool, port: u64, heartbeat: std.json.Value, now_m
                 for item in listed {
                     if string(item, "id") != id { continue }
                     let words = std.json.decode<Vec<str>>(field(item, "fixture_search").encode()) catch {
-                        _ => continue
+                        std.json.Bad { .. } => continue
                     }
                     if runner.isolation.broad_search(words) { broad = true }
                 }

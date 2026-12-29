@@ -36,15 +36,15 @@ pub fn checkout_rules(links: std.json.Value) -> str needs { std.sys.Fs } {
         let path = (item.get("path") ?? .Null).as_str() ?? ""
         let label = (item.get("repo") ?? .Null).as_str() ?? ""
         if !label.is_empty() && !valid_name(label) { continue }
-        rule_directory(path) catch { _ => continue }
+        rule_directory(path) catch { Refusal { .. } | std.sys.IoError { .. } => continue }
         if label.is_empty() { label = path.split("/")[2].clone() }
         for name in ["AGENTS.md", "CLAUDE.md"] {
             let file = "$path/$name"
-            let info = std.sys.Fs.lstat(file) catch { _ => continue }
+            let info = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => continue }
             if info.kind != .File || info.nlink != 1 { continue }
             if !seen.insert("${info.dev}:${info.inode}") { break }
-            let raw = read(file) catch { _ => break }
-            let current = std.sys.Fs.lstat(file) catch { _ => break }
+            let raw = read(file) catch { Refusal { .. } | std.sys.IoError { .. } => break }
+            let current = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => break }
             if current.kind != .File || current.inode != info.inode || current.dev != info.dev ||
                 current.changed != info.changed || current.nlink != 1 { break }
             let cut = raw.len() > room
@@ -71,17 +71,17 @@ priv fn room_key(key: str) -> bool {
 
 pub fn recorded_rooms() -> Map<str, str> needs { std.sys.Fs } {
     let result: Map<str, str> = []
-    let root = std.sys.Fs.lstat("personal-copies") catch { _ => return result }
+    let root = std.sys.Fs.lstat("personal-copies") catch { std.sys.IoError { .. } => return result }
     if root.kind != .Dir { return result }
-    let records = std.sys.Fs.list("personal-copies") catch { _ => return result }
+    let records = std.sys.Fs.list("personal-copies") catch { std.sys.IoError { .. } => return result }
     for record in records {
         let key = record.name.clone()
         if record.kind != .File || !room_key(key) { continue }
-        let stamp = read("personal-copies/$key") catch { _ => continue }
+        let stamp = read("personal-copies/$key") catch { Refusal { .. } | std.sys.IoError { .. } => continue }
         let parts = stamp.split(":")
         if parts.len() != 2 { continue }
-        let device = std.num.parse_u64(parts[0]) catch { _ => continue }
-        let inode = std.num.parse_u64(parts[1]) catch { _ => continue }
+        let device = std.num.parse_u64(parts[0]) catch { std.Malformed { .. } | std.Overflow {} => continue }
+        let inode = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow {} => continue }
         if inode > 0 && stamp == "$device:$inode" { result.insert(key, stamp) }
     }
     result
@@ -91,7 +91,7 @@ pub fn forget_room(key: str, owner: str) needs { std.sys.Fs } {
     if !room_key(key) { return }
     let marker = "personal-copies/$key"
     if (read(marker) ?? "") == owner {
-        let _ = retire_stage(key) catch { _ => false }
+        let _ = retire_stage(key) catch { Refusal { .. } | std.sys.IoError { .. } => false }
         let _ = try std.sys.Fs.remove(marker)
     }
 }
@@ -116,16 +116,17 @@ priv fn prepare_room(key: str) -> str needs { std.sys.Fs } fails { std.sys.IoErr
 }
 
 pub fn room_owner(key: str) -> str needs { std.sys.Fs } {
-    prepare_room(key) catch { _ => "" }
+    // An empty answer means the room has no proven owner and must not be used.
+    prepare_room(key) ?? ""
 }
 
 pub fn room_current(key: str) -> bool needs { std.sys.Fs } {
     if !room_key(key) { return false }
     for dir in ["tasks", "tasks/.personal-copies", "personal-copies"] {
-        let info = std.sys.Fs.lstat(dir) catch { _ => return false }
+        let info = std.sys.Fs.lstat(dir) catch { std.sys.IoError { .. } => return false }
         if info.kind != .Dir { return false }
     }
-    let owner = read("personal-copies/$key") catch { _ => return false }
+    let owner = read("personal-copies/$key") catch { Refusal { .. } | std.sys.IoError { .. } => return false }
     let path = "tasks/.personal-copies/$key"
     !owner.is_empty() && (lane_owner(path) ?? "") == owner
 }
@@ -176,9 +177,9 @@ priv fn stage_room(key: str, repo: str) -> str
     std.sys.Fs.create_dir_mode(path, 448)?
     let owner = lane_owner(path)?
     std.sys.Fs.write_durable("$path.owner", "stage:$key:$owner", .Stable)?
-    let copied = transfer_room(path, base, head, owner) catch { _ => false }
+    let copied = transfer_room(path, base, head, owner) catch { Refusal { .. } | std.sys.IoError { .. } => false }
     if !copied {
-        let _ = retire_stage(key) catch { _ => false }
+        let _ = retire_stage(key) catch { Refusal { .. } | std.sys.IoError { .. } => false }
         return ""
     }
     owner
@@ -279,7 +280,8 @@ priv fn transfer_room(path: str, base: str, head: str, owner: str) -> bool
     let key = std.text.strip_prefix(base, "repos/") ?? ""
     if !valid_part(key, false) { return false }
     let source = "personal-sources/$key.git"
-    let cached = refresh_room_source(base, source, head) catch { _ => "" }
+    // The cache is only a shortcut. Without it the room fetches its own objects.
+    let cached = refresh_room_source(base, source, head) ?? ""
     if lane_owner(path)? != owner { return false }
     if !cached.is_empty() {
         cache_identity(source, base, cached)?
@@ -311,5 +313,6 @@ priv fn transfer_room(path: str, base: str, head: str, owner: str) -> bool
 }
 
 pub fn copy_source(key: str, repo: str) -> str needs { std.sys.Fs, std.sys.Process } {
-    stage_room(key, repo) catch { _ => "" }
+    // An empty answer means nothing was staged. The caller starts without a copy.
+    stage_room(key, repo) ?? ""
 }

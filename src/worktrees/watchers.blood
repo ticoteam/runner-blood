@@ -21,7 +21,7 @@ priv fn watch_clip(s: str, maximum: u64) -> str {
 priv fn watch_event(line: str) -> Option<str> {
     if !line.starts_with("tico-event ") { return .None }
     let body: str = line[11..line.len()].clone()
-    let event = std.json.decode<Map<str, std.json.Value>>(body) catch { _ => return .None }
+    let event = std.json.decode<Map<str, std.json.Value>>(body) catch { std.json.Bad { .. } => return .None }
     let .Some(.Str(op)) = event.lookup("op") else { return .None }
     if op != "task" && op != "comment" && op != "done" { return .None }
     let .Some(.Str(key)) = event.lookup("key") else { return .None }

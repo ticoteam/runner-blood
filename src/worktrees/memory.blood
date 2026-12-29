@@ -40,9 +40,9 @@ priv fn memory_commit(path: str, attempt: str) needs { std.sys.Fs, std.sys.Proce
 }
 
 pub fn finish_memory(name: str, task: str, attempt: str) -> bool needs { std.sys.Fs, std.sys.Process } {
-    let proof = execute("inspect", name, task, false) catch { _ => return false }
-    let link = std.json.decode<Link>(proof) catch { _ => return false }
+    let proof = execute("inspect", name, task, false) catch { Refusal { .. } | std.sys.IoError { .. } => return false }
+    let link = std.json.decode<Link>(proof) catch { std.json.Bad { .. } => return false }
     if link.checkout_state != "ready" || !link.turn_grant { return false }
-    memory_commit(link.path, attempt) catch { _ => return false }
+    memory_commit(link.path, attempt) catch { Refusal { .. } | std.sys.IoError { .. } => return false }
     true
 }

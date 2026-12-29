@@ -20,13 +20,13 @@ priv fn rotate(dir: str) -> bool needs { std.sys.Fs } {
     }
     let last = flight_path(dir, 4)
     if std.sys.Fs.exists(last) ?? true {
-        std.sys.Fs.remove(last) catch { _ => return false }
+        std.sys.Fs.remove(last) catch { std.sys.IoError { .. } => return false }
     }
     for i in 0..4 {
         let source = flight_path(dir, 3 - i)
         let target = flight_path(dir, 4 - i)
         if std.sys.Fs.exists(source) ?? true {
-            std.sys.Fs.rename(source, target) catch { _ => return false }
+            std.sys.Fs.rename(source, target) catch { std.sys.IoError { .. } => return false }
         }
     }
     true
@@ -37,7 +37,7 @@ priv fn write_line(dir: str, line: str, limit: u64) -> bool needs { std.sys.Fs }
     let path = flight_path(dir, 0)
     let .Some(size) = regular_size(path) else { return false }
     if size > limit - line.len() && !rotate(dir) { return false }
-    let file = std.sys.Fs.open(path, .Append) catch { _ => return false }
+    let file = std.sys.Fs.open(path, .Append) catch { std.sys.IoError { .. } => return false }
     defer std.sys.Fs.close_quiet(move file)
     (try std.sys.Fs.write_all(file, line)) is .Ok(_)
 }

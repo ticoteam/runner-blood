@@ -18,15 +18,15 @@ pub fn returning(name: str, generation: u64) -> bool needs { std.sys.Fs, std.sys
     if !valid_name(name) || name.len() > 72 { return false }
     let key = name.replace("/", "__")
     let base = "repos/$key"
-    directory("repos") catch { _ => return false }
-    directory("mirrors") catch { _ => return false }
+    directory("repos") catch { Refusal { .. } | std.sys.IoError { .. } => return false }
+    directory("mirrors") catch { Refusal { .. } | std.sys.IoError { .. } => return false }
     if !(entry_exists("mirrors/$key.git") ?? true) { return true }
     if !(entry_exists(base) ?? true) {
-        let _ = fetch_repository(base, name, key) catch { _ => return false }
+        let _ = fetch_repository(base, name, key) catch { Refusal { .. } | std.sys.IoError { .. } => return false }
     }
-    managed(base, name) catch { _ => return false }
-    let row = place(base, key, "$generation") catch { _ => return false }
-    let placement = std.json.decode<Placement>(row) catch { _ => return false }
+    managed(base, name) catch { Refusal { .. } | std.sys.IoError { .. } => return false }
+    let row = place(base, key, "$generation") catch { Refusal { .. } | std.sys.IoError { .. } => return false }
+    let placement = std.json.decode<Placement>(row) catch { std.json.Bad { .. } => return false }
     placement.state != "kept"
 }
 
@@ -147,7 +147,7 @@ priv fn place(base: str, key: str, generation: str) -> str
     let freshness = "mirrors/$key.fetch.json"
     if entry_exists(freshness)? { std.sys.Fs.remove(freshness)? }
     let head = git(base, ["rev-parse", "--verify", "HEAD"])?
-    let shared = git(base, ["merge-base", "HEAD", tip.clone()]) catch { _ => "" }
+    let shared = shared_commit(base, "HEAD", tip)?
     let record = Placement { generation: generation.clone(), state: "kept", head: head.clone() }
     if tip == shared {
         record.state = "current"

@@ -16,12 +16,14 @@ pub struct InitialHistory {
 priv fn tracks_history(base: str, branch: str) -> bool needs { std.sys.Process } fails { Refusal } {
     let tracking = "refs/remotes/handoff/$branch"
     let binding = "refs/tico/upstreams/$branch"
-    let upstream = git(base, ["symbolic-ref", "--quiet", "--no-recurse", binding]) catch { _ => "" }
+    let upstream = git_answer(base, ["symbolic-ref", "--quiet", "--no-recurse", binding])? ?? ""
     if upstream.is_empty() { return false }
     if upstream != tracking { fail Refusal { detail: "unexpected history upstream" } }
+    // A binding can outlive its fetched ref. There is no upstream to resolve then.
+    if tracked_ref(base, tracking)?.is_empty() { return false }
     let resolved = git(base, ["-c", "remote.handoff.url=.", "-c", "remote.handoff.fetch=+refs/heads/*:refs/remotes/handoff/*",
         "-c", "branch.${branch}.remote=handoff", "-c", "branch.${branch}.merge=refs/heads/$branch",
-        "rev-parse", "--symbolic-full-name", "@{u}"]) catch { _ => "" }
+        "rev-parse", "--symbolic-full-name", "@{u}"])?
     resolved == tracking
 }
 
@@ -45,7 +47,7 @@ priv fn inspect_history(name: str) -> InitialHistory
 }
 
 pub fn initial_history(name: str) -> InitialHistory needs { std.sys.Fs, std.sys.Process } {
-    inspect_history(name) catch { _ => InitialHistory { state: "failed" } }
+    inspect_history(name) catch { Refusal { .. } | std.sys.IoError { .. } => InitialHistory { state: "failed" } }
 }
 
 priv fn send_history(name: str, planned: InitialHistory) -> str
@@ -60,7 +62,7 @@ priv fn send_history(name: str, planned: InitialHistory) -> str
     let head = latest.head.clone()
     let tracking = "refs/remotes/handoff/$branch"
     let binding = "refs/tico/upstreams/$branch"
-    let prior = tracked_ref(base, tracking)
+    let prior = tracked_ref(base, tracking)?
     if !prior.is_empty() && git(base, ["merge-base", prior.clone(), head.clone()])? != prior { return "failed" }
     let old = git(base, ["for-each-ref", "--format=%(refname) %(symref)", binding.clone()])?
     if !old.is_empty() && old != "$binding $tracking" { return "failed" }
@@ -76,5 +78,5 @@ priv fn send_history(name: str, planned: InitialHistory) -> str
 // Called by the single scheduler only after obtaining a fresh place.
 // A refusal leaves the checkout in place, including its index and drafts.
 pub fn publish_initial(name: str, planned: InitialHistory) -> str needs { std.sys.Fs, std.sys.Process } {
-    send_history(name, planned) catch { _ => "failed" }
+    send_history(name, planned) catch { Refusal { .. } | std.sys.IoError { .. } => "failed" }
 }

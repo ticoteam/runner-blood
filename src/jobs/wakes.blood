@@ -18,8 +18,8 @@ priv fn watch_tail(w: Watch, index: u64) -> str needs { std.sys.Fs } {
     let folder = "jobs/$name"
     let tmp = "$folder/tmp"
     for path in ["jobs", folder, tmp.clone()] {
-        let dir = std.sys.Fs.lstat(path) catch { _ => return "" }
-        if dir.kind != .Dir { return "" }
+        let real = if (try std.sys.Fs.lstat(path)) is .Ok(dir) { dir.kind == .Dir } else { false }
+        if !real { return "" }
     }
     // The report preserves a final newline if the command wrote one.
     let raw = job_text("$tmp/output.log")
@@ -111,11 +111,11 @@ priv fn watch_done(mut w: Watch, port: u64, now: u64, scripted: bool) -> str nee
 }
 
 priv fn watch_clean(w: Watch) needs { std.sys.Fs } {
-    let dir = std.sys.Fs.lstat("jobs") catch { _ => return }
+    let dir = std.sys.Fs.lstat("jobs") catch { std.sys.IoError { .. } => return }
     if dir.kind != .Dir { return }
     for i in 0..w.record.commands.len() {
         let name = watch_folder(w.record.aid, i)
-        let info = std.sys.Fs.lstat("jobs/$name") catch { _ => continue }
+        let info = std.sys.Fs.lstat("jobs/$name") catch { std.sys.IoError { .. } => continue }
         if info.kind == .Dir { let _ = try std.sys.Fs.remove_tree("jobs/$name") }
     }
 }
