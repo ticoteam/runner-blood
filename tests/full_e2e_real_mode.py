@@ -520,6 +520,8 @@ def check_run(root, hub, models, config, trusted):
             # macOS hides the environment of its own programs, and with it the mark.
             wait(lambda: gone(stray[0]), 40, "the sweep after the turn")
             wait(lambda: "that a finished turn left running" in output.read_text(), 10, "the note about the sweep")
+        else:
+            print("NOT CHECKED here: the sweep of a program a turn left behind", flush=True)
 
         # The browser is still open, so stopping has to end it too.
         browser = pages(state, "start")[-1]["pid"]

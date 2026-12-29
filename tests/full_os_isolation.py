@@ -86,8 +86,8 @@ def launching(root):
 def identity(root):
     mark = uuid.uuid4().hex
     launch = dict(op="launch", turn_mark=mark, args=["/usr/bin/id", "-u"], uid=10100)
-    if os.geteuid() == 0:
-        return "skipped as root"
+    # As root this program would really change user, which is another check.
+    assert os.geteuid(), "run this driver as an ordinary user: it checks the refusals root never sees"
     open_, strict = operations(root, launch, dict(launch, strict=True))
     assert open_["isolated"] is False and open_["fallback"] == "unprivileged"
     assert int(open_["stdout"]) == os.geteuid()
