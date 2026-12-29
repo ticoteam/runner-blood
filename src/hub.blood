@@ -15,6 +15,12 @@ pub extern service Local {
     fn guard(exclusive: i32) -> i32 = "dev_guard"
     fn stopping() -> i32 = "dev_stopping"
     fn exchange(port: u64, method: [u8], path: [u8], body: [u8], key: [u8], limit: u64) -> Option<std.ffi.MutPtr<u8>> = "dev_exchange"
+    fn ask(port: u64, path: [u8], body: [u8], key: [u8], limit: u64) -> Option<std.ffi.MutPtr<u8>> = "dev_ask"
+    fn ask_size(ask: std.ffi.MutPtr<u8>) -> u64 = "dev_ask_size"
+    fn ask_reply(ask: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 = "dev_ask_reply"
+    fn ask_close(ask: std.ffi.MutPtr<u8>) = "dev_ask_close"
+    fn tell(port: u64, path: [u8], body: [u8], key: [u8]) = "dev_tell"
+    fn asks_open() -> u64 = "dev_asks_open"
     fn lane_reuse() -> u64 = "dev_lane_reuse"
     fn browser_read(child: std.ffi.MutPtr<u8>, lane: u64, mut out: [u8]) -> i32 = "dev_browser_read"
     fn browser_write(child: std.ffi.MutPtr<u8>, lane: u64, data: [u8]) -> i32 = "dev_browser_write"
@@ -200,6 +206,45 @@ priv fn hub_ask(mut f: Flight, blocks: bool, port: u64, path: str, body: str, ke
     if packed == std.u64.MAX { return .None }
     abandon(mut f)
     .Some(decode_reply(packed, scratch))
+}
+
+// The same for a caller that keeps no transfer. It returns later with the same
+// words and gets the answer to the call it already made.
+priv fn ask(port: u64, path: str, body: str, key: str) -> Option<Reply> needs { Local } {
+    ask_bytes(port, path, body, key, 2_000_000)
+}
+
+priv fn ask_bytes(port: u64, path: str, body: [u8], key: str, limit: u64) -> Option<Reply> needs { Local } {
+    if !live_mode() { return .Some(exchange(port, "", path, body, key, limit)) }
+    let .Some(handle) = Local.ask(port, path, body, key, limit) else { return .Some(Reply {}) }
+    let size = Local.ask_size(handle)
+    if size == std.u64.MAX { return .None }
+    let reply = if size == 0 { Reply {} } else { asked_reply(handle, size) }
+    Local.ask_close(handle)
+    .Some(reply)
+}
+
+priv fn asked_reply(handle: std.ffi.MutPtr<u8>, size: u64) -> Reply needs { Local } {
+    provide { std.mem.Arena } {
+        let bytes = std.slice.new<u8>(size, 0)
+        let result = Local.ask_reply(handle, mut bytes)
+        decode_reply(result, bytes)
+    }
+}
+
+// A note to the hub that nothing depends on.
+priv fn tell(port: u64, path: str, body: str, key: str) needs { Local } {
+    if live_mode() {
+        Local.tell(port, path, body, key)
+        return
+    }
+    let _ = request(port, path, body, key)
+}
+
+// What was sent without waiting gets a moment to leave before this process ends.
+priv fn tells_finish() needs { Local } {
+    let until = Local.elapsed_us() + 3000000
+    while Local.asks_open() > 0 && Local.elapsed_us() < until { let _ = Local.wait(1000, 100000) }
 }
 
 priv fn get(port: u64, path: str) -> Reply needs { Local } {

@@ -1,0 +1,128 @@
+// Contract adapted from Tico runner-rs/src/claude_login.rs and
+// model_subscriptions.rs at c4cf6bd113.
+namespace runner
+
+// A turn on a full Claude login holds a copy without the part that renews it.
+// A renewal anywhere makes that copy useless, so the new one is written over
+// it while the turn runs. The command reads the file again by itself.
+priv struct ClaudeHome {
+    folder: str
+    plan: str
+    revision: u64
+}
+
+priv struct ClaudeNewer {
+    plan: str
+    // Zero for a login the hub has not given a number yet.
+    revision: u64
+    // Empty when the hub kept another login. Its own is asked for next.
+    value: str
+}
+
+priv const CLAUDE_LOGIN: str = ".credentials.json"
+
+// What a turn gets of a whole login. It can use it and never renew it.
+priv fn claude_turn_login(value: str) -> str {
+    let oauth = field(json(value), "claudeAiOauth")
+    if string(oauth, "accessToken").is_empty() { return "" }
+    let row = std.json.object()
+    row.push("claudeAiOauth", without_field(oauth, "refreshToken"))
+    row.finish().encode()
+}
+
+priv fn claude_newer(mut r: CodexRenewals, plan: str, revision: u64, value: str) {
+    r.newer.push(ClaudeNewer { plan: plan.clone(), revision, value: claude_turn_login(value) })
+}
+
+// The hub's answer to a renewal this computer made. The turns here already
+// have that login. Only the answer says which revision it became.
+priv fn claude_acknowledged(mut r: CodexRenewals, plan: str, sent: std.json.Value, stored: bool, revision: u64) {
+    if string(sent, "state") != "succeeded" { return }
+    let value = if stored && revision > 0 { string(sent, "value") } else { "" }
+    claude_newer(mut r, plan, revision, value)
+}
+
+priv fn claude_homes_sync(mut r: CodexRenewals, mut turns: Vec<Turn>) needs { std.sys.Fs } {
+    let homes: Vec<ClaudeHome> = []
+    for t in turns {
+        if !t.real.active || t.done || t.provider.harness != "claude-code" || t.real.home.is_empty() ||
+            t.real.plan.is_empty() || t.real.plan_revision == 0 { continue }
+        let known = false
+        for home in homes { if home.folder == t.real.home { known = true } }
+        if known { continue }
+        let revision = t.real.plan_revision
+        for home in r.homes { if home.folder == t.real.home && home.plan == t.real.plan { revision = home.revision } }
+        homes.push(ClaudeHome { folder: t.real.home.clone(), plan: t.real.plan.clone(), revision })
+    }
+    r.homes = move homes
+    let newer = std.mem.take(mut r.newer)
+    for login in newer {
+        // Hidden first. The command may print what it finds at any moment.
+        for t in mut turns {
+            if !t.real.active || t.done || login.value.is_empty() || t.real.plan != login.plan { continue }
+            for secret in secret_parts(login.value) {
+                if !t.real.masks.contains(secret) { t.real.masks.push(secret.clone()) }
+            }
+        }
+        for i in 0..r.homes.len() {
+            if r.homes[i].plan != login.plan { continue }
+            if login.value.is_empty() { r.homes[i].revision = 0; continue }
+            if login.revision > 0 && login.revision <= r.homes[i].revision { continue }
+            // A file that could not be written is asked for again.
+            if !claude_place(r.homes[i].folder, login.value, login.revision) { continue }
+            if login.revision > 0 { r.homes[i].revision = login.revision }
+        }
+    }
+}
+
+priv fn claude_place(folder: str, value: str, revision: u64) -> bool needs { std.sys.Fs } {
+    // A home that was never signed in with a file keeps its own way.
+    let stat = std.sys.Fs.lstat("$folder/$CLAUDE_LOGIN") catch { std.sys.IoError { .. } => return false }
+    if !(stat.kind is .File) || !plan_file(folder, CLAUDE_LOGIN, value) { return false }
+    revision == 0 || plan_file(folder, ".tico-revision", "$revision")
+}
+
+test "a turn never gets the part of a login that renews it" {
+    let whole = r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"r","expiresAt":9},"oauthAccount":{"emailAddress":"one@example.invalid"}}"#
+    assert claude_turn_login(whole) == r#"{"claudeAiOauth":{"accessToken":"a","expiresAt":9}}"#
+    assert claude_turn_login("{}").is_empty() && claude_turn_login("not json").is_empty()
+}
+
+test "a running Claude turn takes each newer login once, hidden before it is written" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = "${dir.path()}"
+        let path = "$folder/$CLAUDE_LOGIN"
+        std.sys.Fs.write_durable(path, r#"{"claudeAiOauth":{"accessToken":"first-access-token"}}"#, .Stable)?
+        let t = Turn { id: "a", bot: "demo", conversation: "bot", lease: runner.lifecycle.lease(0, 60000),
+            provider: runner.providers.Session { harness: "claude-code" } }
+        t.real = RealTurn { active: true, home: folder.clone(), plan: "plan", plan_revision: 4 }
+        let turns: Vec<Turn> = []
+        turns.push(move t)
+        let r = CodexRenewals {}
+        claude_homes_sync(mut r, mut turns)
+        assert renewals_live(r) == r#"{"live":[{"subscription":"plan","revision":4}]}"#
+        // Renewed here. The hub has not numbered it yet.
+        claude_newer(mut r, "plan", 0, r#"{"claudeAiOauth":{"accessToken":"second-access-token","refreshToken":"second-renewal-key"}}"#)
+        claude_homes_sync(mut r, mut turns)
+        let second = std.sys.Fs.read_text(path)?
+        assert second.contains("second-access-token") && !second.contains("second-renewal-key")
+        assert turns[0].real.masks.contains("second-access-token") && r.newer.is_empty() && r.homes[0].revision == 4
+        claude_acknowledged(mut r, "plan", json(r#"{"state":"succeeded","value":"{\"claudeAiOauth\":{\"accessToken\":\"second-access-token\"}}"}"#), true, 5)
+        claude_homes_sync(mut r, mut turns)
+        assert r.homes[0].revision == 5 && std.sys.Fs.read_text("$folder/.tico-revision")? == "5"
+        // An older one that arrives late changes nothing.
+        claude_newer(mut r, "plan", 5, r#"{"claudeAiOauth":{"accessToken":"stale-access-token"}}"#)
+        claude_newer(mut r, "other", 9, r#"{"claudeAiOauth":{"accessToken":"other-access-token"}}"#)
+        claude_homes_sync(mut r, mut turns)
+        assert std.sys.Fs.read_text(path)?.contains("second-access-token") && r.homes[0].revision == 5
+        // The hub kept another login, so its own is asked for.
+        claude_acknowledged(mut r, "plan", json(r#"{"state":"succeeded","value":"{}"}"#), false, 0)
+        claude_homes_sync(mut r, mut turns)
+        assert renewals_live(r) == r#"{"live":[{"subscription":"plan","revision":0}]}"#
+        turns[0].done = true
+        claude_homes_sync(mut r, mut turns)
+        assert renewals_live(r) == r#"{"live":[]}"#
+    }
+}

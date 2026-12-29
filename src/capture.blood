@@ -12,8 +12,8 @@ priv struct Capture {
     dropped: u64 = 0
     limit: u64 = 5000000
     forms: Vec<str> = []
-    // The turn's secrets whose forms are already in the list.
-    known: Vec<str> = []
+    // How many of the turn's own forms are already in the list.
+    learned: u64 = 0
 }
 
 // The fixture markers in each form a harness may write them. JSON frames are
@@ -226,28 +226,18 @@ priv fn capture_frame(mut c: Capture, direction: str, line: str, at: u64) {
     capture_append(mut c, "{\"dir\":\"$direction\",\"ms\":$now,\"frame\":$frame}\n", now, raw.len())
 }
 
-// A real turn's own secrets join the fixture markers. A fallback brings new
-// ones, so every frame compares the list. Longer forms go first, because a
-// secret found inside another one would leave the rest of it readable.
-priv fn capture_learn(mut c: Capture, masks: Vec<str>) {
-    if c.known == masks { return }
-    for secret in masks {
-        if secret.len() < 8 || c.known.contains(secret) { continue }
-        let forms = runner.commands.secret_forms(secret)
-        forms.push(capture_quoted(capture_quoted(secret)))
-        for form in forms {
-            if form.len() >= 8 && !c.forms.contains(form) { c.forms.push(form.clone()) }
-        }
-    }
-    c.known = masks.clone()
-    c.forms.sort_by { a, b => b.len().cmp(a.len()) }
-}
-
-// One line between a turn and its command, with the turn's secrets hidden.
+// One line between a turn and its command, with the turn's secrets hidden. The
+// frame is looked at again once it is decoded, where one may be escaped deeper.
 priv fn capture_line(mut t: Turn, direction: str, line: str, at: u64) {
     if !t.capture.enabled { return }
-    capture_learn(mut t.capture, t.real.masks)
-    let shown = child_line(t, line)
+    let shown = capture_shown(mut t, line)
+    if t.capture.learned != t.veil.forms.len() {
+        t.capture.forms = capture_forms()
+        let own = t.veil.forms.clone()
+        for form in own { t.capture.forms.push(form.clone()) }
+        t.capture.forms.sort_by { a, b => b.len().cmp(a.len()) }
+        t.capture.learned = t.veil.forms.len()
+    }
     capture_frame(mut t.capture, direction, shown, at)
 }
 

@@ -1,0 +1,726 @@
+#!/usr/bin/python3 -B
+"""One hub call or one command that hangs never holds up another turn.
+
+Every provider here is a copy of this file on a private PATH, and what it does
+is named in its prompt. The hub, homes, plans and tokens are synthetic."""
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+sys.dont_write_bytecode = True
+NAME = Path(sys.argv[0]).name
+HOME = Path(sys.argv[0]).resolve().parent.parent
+SECRET = "fixture-router-key-0123456789-and-its-end"
+# No cut leaves a part that is short enough to be shown on purpose.
+PIECES = [SECRET[:12], SECRET[12:27], SECRET[27:]]
+VERSIONS = {"claude": "2.1.200 (Claude Code)", "codex": "codex-cli 0.154.0", "pi": "0.80.1", "agy": "1.5.22"}
+THIRD_LOGIN = "third-access-token-of-the-plan"
+THREAD = "00000000-0000-4000-8000-000000000001"
+
+
+def clock():
+    """One clock for every process here. Python's own monotonic() starts with its process on some macOS versions."""
+    return time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
+def send(**fields):
+    print(json.dumps(fields), flush=True)
+
+
+def journal(what, **fields):
+    with (HOME / "journal").open("a") as log:
+        log.write(json.dumps(dict(what=what, command=NAME, at=clock(), **fields)) + "\n")
+
+
+def case_of(frame):
+    found = re.findall(r"case=([a-z]+)", json.dumps(frame))
+    return found[-1] if found else ""
+
+
+def pi_say(text):
+    send(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": text})
+
+
+def pi_end(text, **more):
+    send(type="message_end", message={"role": "assistant", "content": [{"type": "text", "text": text}],
+                                      "usage": {"input": 10, "output": 4, "totalTokens": 14}, **more})
+    send(type="agent_settled")
+
+
+def pi_ticks(stopped):
+    """Each piece carries the moment it was written."""
+    while not stopped.is_set() and not (HOME / "finish").exists():
+        pi_say(f"[{clock():.4f}]")
+        time.sleep(.05)
+    if not stopped.is_set():
+        pi_end("the watch is over")
+
+
+def model_call():
+    """One call to the model gateway through the address and token this turn was given at its start."""
+    import urllib.request
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(os.environ["TICOAI_GATEWAY_URL"] + "/chat/completions", b'{"model":"synthetic"}',
+                                     {"Authorization": "Bearer " + os.environ["TICOAI_GATEWAY_KEY"],
+                                      "Content-Type": "application/json"})
+    try:
+        with opener.open(request, timeout=20) as answer:
+            return answer.status
+    except OSError as error:
+        return repr(error)
+
+
+def pi():
+    stopped = threading.Event()
+    for line in sys.stdin:
+        frame = json.loads(line)
+        if frame["type"] == "abort":
+            journal("abort")
+            stopped.set()
+            send(type="agent_settled", aborted=True)
+            return
+        send(type="response", id=frame["id"], success=True, command=frame["type"])
+        if frame["type"] != "prompt":
+            continue
+        case = case_of(frame)
+        journal("prompt", case=case)
+        if case == "ticks":
+            threading.Thread(target=pi_ticks, args=(stopped,), daemon=True).start()
+        elif case == "stuck":
+            pi_say("so far")
+        elif case == "gateway":
+            journal("model", said=model_call())
+            while not (HOME / "finish").exists():
+                time.sleep(.05)
+            journal("model", said=model_call())
+            pi_end("two calls")
+        elif case == "waits":
+            pi_say("so far")
+            while not (HOME / "finish").exists():
+                time.sleep(.05)
+            pi_end("done in the end")
+        elif case == "limited":
+            pi_end("", stopReason="error", errorMessage="429 Rate limit exceeded")
+        elif case == "split":
+            for piece in ["before ", *PIECES, " after"]:
+                pi_say(piece)
+                time.sleep(.12)
+            pi_end(f"before {SECRET} after")
+        else:
+            pi_say("hello")
+            pi_end("hello")
+
+
+def claude_logins():
+    """The sign-ins this turn's file holds one after the other, up to the last one of the case."""
+    path = Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".credentials.json"
+    held = [""]
+    while held[-1] != THIRD_LOGIN:
+        oauth = json.loads(path.read_text())["claudeAiOauth"]
+        if oauth["accessToken"] != held[-1]:
+            held.append(oauth["accessToken"])
+            journal("login", token=held[-1], renewable="refreshToken" in oauth)
+        time.sleep(.02)
+    return held[-1]
+
+
+def claude():
+    flags = sys.argv[1:]
+    session = flags[flags.index("--session-id") + 1] if "--session-id" in flags else "synthetic-session"
+    for line in sys.stdin:
+        frame = json.loads(line)
+        if frame["type"] == "control_request":
+            send(type="control_response",
+                 response=dict(subtype="success", request_id=frame["request_id"], response={}))
+        if frame["type"] != "user":
+            continue
+        case = case_of(frame)
+        journal("prompt", case=case)
+        text = f"before {SECRET} after" if case == "split" else "hello from the fallback"
+        send(type="system", subtype="init", session_id=session)
+        send(type="user", uuid=frame.get("uuid"), message=frame["message"], isReplay=True, session_id=session)
+        if case == "login":
+            text = f"now holding {claude_logins()}"
+        if case == "image":
+            picture = dict(type="image", source=dict(type="base64", media_type="image/png", data="A" * 5_000_000))
+            send(type="assistant", message=dict(id="t", model="claude-opus-5-6", content=[
+                dict(type="tool_use", id="look", name="Read", input=dict(file_path="picture.png"))]))
+            send(type="user", message=dict(role="user", content=[
+                dict(type="tool_result", tool_use_id="look", content=[picture])]))
+        for piece in ["before ", *PIECES, " after"] if case == "split" else []:
+            send(type="stream_event", event=dict(type="content_block_delta", index=0,
+                                                 delta=dict(type="text_delta", text=piece)))
+            time.sleep(.12)
+        send(type="assistant", message=dict(id="m", model="claude-opus-5-6", content=[dict(type="text", text=text)]))
+        send(type="result", subtype="success", stop_reason="end_turn", result=text,
+             usage=dict(input_tokens=2, output_tokens=1))
+
+
+def codex_renews():
+    """Codex asks for a newer sign-in once the case says so, and waits as long as the real one."""
+    while not (HOME / "ask").exists():
+        time.sleep(.02)
+    send(id="renew-1", method="account/chatgptAuthTokens/refresh", params=dict(reason="unauthorized"))
+    for line in sys.stdin:
+        frame = json.loads(line)
+        if frame.get("id") == "renew-1":
+            return "renewed" if frame.get("result", {}).get("accessToken") == "newer-access" else json.dumps(frame)
+    return "no answer"
+
+
+def codex():
+    for line in sys.stdin:
+        frame = json.loads(line)
+        method = frame.get("method")
+        if "id" not in frame or method is None:
+            continue
+        result = {}
+        if method in ("thread/start", "thread/resume"):
+            result = dict(thread=dict(id="th-real"))
+        elif method == "account/login/start":
+            result = dict(type="chatgptAuthTokens")
+        elif method == "turn/start":
+            result = dict(turn=dict(id="turn-real"))
+        send(id=frame["id"], result=result)
+        if method != "turn/start":
+            continue
+        case = case_of(frame)
+        journal("prompt", case=case)
+        ids = dict(threadId="th-real", turnId="turn-real")
+        send(method="turn/started", params=dict(threadId="th-real", turn=dict(id="turn-real")))
+        text = f"before {SECRET} after" if case == "split" else "hello from codex"
+        if case == "renew":
+            text = codex_renews()
+        if case == "slow":
+            time.sleep(1)
+        for piece in ["before ", *PIECES, " after"] if case == "split" else []:
+            send(method="item/agentMessage/delta", params=dict(ids, itemId="answer", delta=piece))
+            time.sleep(.12)
+        item = dict(type="agentMessage", phase="final_answer", id="answer", text=text)
+        send(method="item/completed", params=dict(ids, item=item))
+        send(method="turn/completed", params=dict(threadId="th-real", turn=dict(id="turn-real", status="completed")))
+
+
+def agy():
+    for line in sys.stdin:
+        row = json.loads(line)
+        if "id" not in row or "method" not in row:
+            continue
+        method, result = row["method"], {}
+        if method == "initialize":
+            result = dict(agentInfo=dict(version="1.5.22"),
+                          agentCapabilities=dict(sessionCapabilities=dict(resume={}), auth=dict(logout={})))
+        elif method in ("session/new", "session/resume"):
+            result = dict(sessionId=THREAD, configOptions=[
+                dict(id="model", currentValue="gemini-4-neon", options=[dict(value="gemini-4-neon")]),
+                dict(id="thinking_level", category="thought_level", currentValue="high")])
+        elif method == "session/prompt":
+            case = case_of(row)
+            journal("prompt", case=case)
+            for piece in ["before ", *PIECES, " after"] if case == "split" else ["hello"]:
+                send(jsonrpc="2.0", method="session/update", params=dict(sessionId=THREAD, update=dict(
+                    sessionUpdate="agent_message_chunk", messageId="m-1", content=dict(type="text", text=piece))))
+                time.sleep(.12)
+            result = dict(stopReason="end_turn", usage=dict(inputTokens=8, outputTokens=2))
+        send(jsonrpc="2.0", id=row["id"], result=result)
+
+
+if NAME in VERSIONS:
+    if sys.argv[1:] == ["--version"]:
+        waits = HOME / f"{NAME}-waits"
+        if waits.exists():
+            journal("version")
+            time.sleep(float(waits.read_text()))
+        print(VERSIONS[NAME])
+    elif "HUB_TOKEN" not in os.environ:
+        # The check of a login that was just put in place of the person's own.
+        if sys.argv[1:] == ["login", "status"] and "CODEX_HOME" not in os.environ and (HOME / "check-waits").exists():
+            journal("placed")
+            time.sleep(60)
+        # Usage reads and sign-in checks are the other driver's stand-ins.
+        plain = HOME / "plain/bin" / NAME
+        os.execv(plain, [str(plain), *sys.argv[1:]])
+    else:
+        dict(pi=pi, claude=claude, codex=codex, agy=agy)[NAME]()
+    raise SystemExit
+
+from collections import defaultdict  # noqa: E402
+from contextlib import contextmanager  # noqa: E402
+import shutil  # noqa: E402
+import traceback  # noqa: E402
+
+import full_providers_login as base  # noqa: E402
+
+# Longer than the 15 seconds one request may take.
+SILENCE = 16
+
+
+class Patient(base.API):
+    """A held route is a connection that was accepted and stays silent."""
+
+    def do_GET(self):
+        path = self.path[8:]
+        for part, gate in list(self.server.held.items()):
+            if part in path:
+                self.server.waiting.add(part)
+                gate.wait(60)
+        super().do_GET()
+
+    def do_POST(self):
+        if self.path != "/v1/chat/completions":
+            return self.do_GET()
+        # The model gateway of the case that lends one.
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.server.models.append(self.headers["Authorization"])
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+
+class Hub(base.Hub):
+    def __init__(self):
+        super().__init__()
+        self.held, self.waiting = {}, set()
+        self.stops, self.told = set(), {}
+        self.arrived = defaultdict(list)
+        self.renewals = defaultdict(list)
+        self.captures = {}
+        self.settled = defaultdict(list)   # when each completion arrived
+        self.started, self.refused = [], []
+        self.threads = defaultdict(list)   # the provider threads the hub was told, in order
+        self.unready = set()               # attempts whose credentials cannot be read yet
+        self.models = []                   # who each call to the model gateway said it was
+        self.tokens = {}                   # the newer sign-ins for a turn that holds a revision
+        self.padding = {}                  # how much longer the hub's answer to one is
+
+    def answer(self, path, body, token, key):
+        now = clock()
+        parts = path.split("/")
+        if parts[0] == "attempts" and token == base.RUNNER_TOKEN:
+            name, action = parts[1], "/".join(parts[2:])
+            if action == "events":
+                for event in body["events"]:
+                    self.arrived[name] += [(now, float(at)) for at in re.findall(r"\[(\d+\.\d+)\]", json.dumps(event))]
+            elif action == "renew":
+                self.renewals[name].append(now)
+                if name in self.stops:
+                    self.told.setdefault(name, now)
+                    return 200, dict(stop=True, stop_reason="Stopped")
+            elif action == "skills":
+                return 200, dict(skills=[dict(name="held", sha256="0" * 64)] if name == "skills" else [])
+            elif action == "goal":
+                return 200, dict(goal=dict(id="another-goal", updated_at=2))
+            elif action == "capture":
+                self.captures[name] = body
+                return 200, {}
+            elif action == "started":
+                self.started.append(name)
+                self.threads[name].append(body["thread_id"])
+            elif action == "thread":
+                self.threads[name].append(body["thread_id"])
+                return 200, {}
+            elif action == "start-place":
+                return 200, dict(reserved=True)
+            elif action == "complete":
+                self.settled[name].append(now)
+                if name not in self.started and body["outcome"] != "interrupted":
+                    self.refused.append((name, body))
+                    return 409, dict(code="not_started", detail="Acknowledge start before completing work")
+                super().answer(path, body, token, key)
+                return 200, dict(message=dict(text="x" * self.padding.get(name, 0)))
+        if path == "runner-claude-logins":
+            _, reply = super().answer(path, body, token, key)
+            newer = [row for held in body["live"] for row in self.tokens.get(held["revision"], [])]
+            return 200, dict(reply, tokens=newer) if newer else reply
+        if path.endswith("/refreshed"):
+            super().answer(path, body, token, key)
+            return 200, dict(stored=True, revision=body["revision"] + 1)
+        if path == "credential-runtime" and token.removesuffix("-attempt-token") in self.unready:
+            return 503, {}
+        if path == "runners/heartbeat":
+            self.beats.append(json.dumps(body))
+            return 200, dict(turns_at_once=8, subscription_accounts=True)
+        return super().answer(path, body, token, key)
+
+
+base.API, base.Hub = Patient, Hub
+
+
+@contextmanager
+def fixture(**registration):
+    with base.fixture(capacity=8, **registration) as hub:
+        (hub.root / "plain/bin").mkdir(parents=True)
+        for name in VERSIONS:
+            shutil.move(hub.root / "bin" / name, hub.root / "plain/bin" / name)
+            shutil.copy(__file__, hub.root / "bin" / name)
+            (hub.root / "bin" / name).chmod(0o700)
+        yield hub
+
+
+def attempt(hub, name, harness, case, config=None, **refs):
+    """Every turn holds the key, and a plan for each provider that needs one."""
+    row = base.attempt(name, harness)
+    row["message"].update(body=f"case={case}", refs=refs)
+    row["config"].update(config or {})
+    codex = dict(auth_mode="chatgptAuthTokens", tokens=dict(access_token="lent-access", account_id="acct"))
+    google = dict(access_token="agy-access-token", refresh_token="agy-refresh-token")
+    hub.grants[row["token"]] = dict(
+        credentials=[dict(id=1, name="Router", env="OPENROUTER_API_KEY", value=SECRET)],
+        subscriptions=[base.plan("claude", "granted-claude-token", env="CLAUDE_CODE_OAUTH_TOKEN"),
+                       base.plan("codex", json.dumps(codex)), base.plan("antigravity", json.dumps(google))])
+    return row
+
+
+def apart(rows):
+    """Turns of one bot that run side by side, which the hub allows only in lanes of their own."""
+    return [dict(row, lane=f"entity:{row['id']}") for row in rows]
+
+
+@contextmanager
+def runner(hub, **settings):
+    """A runner that a case stops, or kills, by itself."""
+    env = dict(HOME=str(hub.root), PATH=f"{hub.root}/bin:/usr/bin:/bin", USER="tester", LOGNAME="tester",
+               LANG="C.UTF-8", **base.OPERATOR, **settings)
+    with (hub.root / "run.log").open("a") as log:
+        process = subprocess.Popen([base.RUNNER, "--config", hub.config, "run"], cwd=hub.root, env=env,
+                                   stdout=log, stderr=log)
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+
+
+def until(hub, done, seconds=40, process=None):
+    deadline = clock() + seconds
+    while not done():
+        state = ((hub.root / "run.log").read_text()[-2000:], hub.errors, dict(hub.reports), hub.completions)
+        assert process is None or process.poll() is None, (process.returncode, state)
+        assert clock() < deadline, state
+        time.sleep(.05)
+
+
+def said(hub, what, **fields):
+    path = hub.root / "journal"
+    rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+    return [row for row in rows if row["what"] == what and fields.items() <= row.items()]
+
+
+def streamed(events):
+    """The pieces of an answer joined again, wherever an event keeps its text."""
+    rows = [dict(event, **(event.get("payload") or {})) for event in events]
+    return "".join(row.get("text") or "" for row in rows if row.get("kind") == "delta")
+
+
+def pieces():
+    """A key cut over several pieces is hidden for each provider and in a saved stream."""
+    with fixture() as hub:
+        hosts = dict(pi="pi", claude="claude-code", codex="codex", agy="antigravity")
+        hub.turns = [attempt(hub, name, host, "split", dict(capture_stream="on")) for name, host in hosts.items()]
+        log = base.runs(hub, lambda: len(hub.completions) == 4, 90)
+        for name in hosts:
+            assert hub.completions[name]["outcome"] == "completed", (name, hub.completions[name], log[-2000:])
+            text = streamed(hub.events[name])
+            assert "before [redacted] after" in text, (name, text, hub.events[name])
+            wire = json.dumps([hub.events[name], hub.completions[name], hub.captures[name]])
+            for part in PIECES:
+                assert part not in wire, (name, part)
+            assert "bytes of a stream left out" in json.dumps(hub.captures[name]), name
+        base.absent(hub, log, *PIECES)
+
+
+def silence():
+    """While the hub is silent and a command hangs, output, a stop and renewals stay on time."""
+    held = ("attempts/skills/skills", "skills/bundles/", "attempts/start/started", "attempts/goal/goal",
+            "attempts/last/complete")
+    fallback = dict(harness="claude-code", runtime="claude", model="claude-opus-5-6")
+    hangs = dict(harness="codex", runtime="codex", model="gpt-test")
+    marks = {}
+    with fixture() as hub:
+        hub.turns = apart([attempt(hub, "watch", "pi", "ticks"), attempt(hub, "stopped", "pi", "ticks")])
+        gates = {part: threading.Event() for part in held}
+
+        def step():
+            now = clock()
+            if "began" not in marks:
+                if len(hub.arrived["watch"]) > 20 and len(hub.arrived["stopped"]) > 20:
+                    hub.held.update(gates)
+                    (hub.root / "claude-waits").write_text("4")
+                    (hub.root / "codex-waits").write_text("60")
+                    hub.stops.add("stopped")
+                    hub.turns += apart([
+                        attempt(hub, "skills", "pi", "hello"), attempt(hub, "start", "pi", "hello"),
+                        attempt(hub, "goal", "pi", "hello", goal_action="set", goal_id="goal", goal_revision=1,
+                                goal_objective="a goal"),
+                        attempt(hub, "last", "pi", "hello"),
+                        attempt(hub, "slow", "pi", "limited", dict(model="fixture/one", fallback=fallback)),
+                        attempt(hub, "stuck", "pi", "limited", dict(model="fixture/one", fallback=hangs))])
+                    marks["began"] = now
+            elif "ended" not in marks:
+                busy = {part for part in held if part != "skills/bundles/"} <= hub.waiting and hub.told
+                assert now < marks["began"] + 60, (hub.waiting, hub.told, sorted(hub.completions))
+                if busy:
+                    marks.setdefault("busy", now)
+                if "busy" in marks and now > marks["busy"] + SILENCE:
+                    marks["ended"] = now
+                    for part, gate in gates.items():
+                        del hub.held[part]
+                        gate.set()
+            elif len(hub.completions) == 7 and "finish" not in marks:
+                marks["finish"] = now
+                (hub.root / "finish").touch()
+            return len(hub.completions) == 8
+
+        log = base.runs(hub, step, 150)
+        window = [row for row in hub.arrived["watch"] if marks["began"] <= row[1] <= marks["ended"]]
+        delays = sorted(arrived - written for arrived, written in window)
+        steps = [row[0] for row in hub.arrived["watch"] if marks["began"] <= row[0] <= marks["ended"]]
+        gap = max(after - before for before, after in zip(steps, steps[1:]))
+        abort, = said(hub, "abort")
+        cancel = abort["at"] - hub.told["stopped"]
+        beats = hub.renewals["watch"]
+        beat = max(after - before for before, after in zip(beats, beats[1:]))
+        print(f"  hub silent for {marks['ended'] - marks['began']:.1f} s, {len(delays)} pieces: delay median "
+              f"{delays[len(delays) // 2] * 1000:.0f} ms, worst {delays[-1] * 1000:.0f} ms, longest pause "
+              f"{gap * 1000:.0f} ms, stop after {cancel * 1000:.0f} ms, renewals {beat:.1f} s apart", flush=True)
+        assert said(hub, "version", command="claude") and said(hub, "version", command="codex"), "no command was slow"
+        # A blocked loop would show the whole silence here.
+        assert delays[-1] < 2 and gap < 2 and cancel < 1 and beat < 12
+        ends = {name: row["outcome"] for name, row in hub.completions.items()}
+        # A goal command that cannot be checked in time ends in plain words, and holds up nobody else.
+        assert ends == dict(watch="completed", stopped="interrupted", skills="completed", start="completed",
+                            goal="failed", last="completed", slow="completed", stuck="failed"), (
+                                hub.completions, log[-2000:])
+        assert "hello from the fallback" in json.dumps(hub.completions["slow"])
+        assert hub.completions["goal"]["text"] == "Could not verify the current goal", hub.completions["goal"]
+
+
+def long_answer():
+    """The hub answers a completion with the whole message. A long one settles once."""
+    with fixture() as hub:
+        hub.padding["long"] = 300_000
+        hub.turns = [attempt(hub, "long", "pi", "hello"), attempt(hub, "next", "pi", "hello")]
+        base.runs(hub, lambda: "next" in hub.completions and clock() > hub.settled["long"][0] + 3, 60)
+        assert len(hub.settled["long"]) == 1, hub.settled
+
+
+def long_line():
+    """A tool result of five megabytes on one line does not end its turn."""
+    with fixture() as hub:
+        hub.turns = [attempt(hub, "image", "claude-code", "image")]
+        base.runs(hub, lambda: hub.completions, 60)
+        assert hub.completions["image"]["outcome"] == "completed", hub.completions
+        assert len(json.dumps(hub.events["image"])) < 1_000_000, "the picture went to the hub"
+
+
+def run_limit():
+    """A provider that never ends is stopped at its bot's limit, in the words the hub looks for."""
+    with fixture() as hub:
+        hub.turns = [attempt(hub, "endless", "pi", "stuck", dict(max_run_minutes=.05)), attempt(hub, "next", "pi", "hello")]
+        base.runs(hub, lambda: len(hub.completions) == 2, 60)
+        assert hub.completions["endless"]["outcome"] == "interrupted", hub.completions
+        assert hub.completions["next"]["outcome"] == "completed", hub.completions
+        reasons = [dict(row, **(row.get("payload") or {})).get("end_reason") for row in hub.events["endless"]]
+        assert [why for why in reasons if why] == ["Timeout: max_run_minutes (0.05 minutes)"], hub.events["endless"]
+        assert said(hub, "abort"), "the provider was not asked to stop"
+
+
+def handed_back():
+    """What stops a turn before its start gives it back. A missing command reaches its fallback."""
+    fallback = dict(harness="claude-code", runtime="claude", model="claude-opus-5-6")
+    with fixture() as hub:
+        (hub.root / "bin/codex").unlink()
+        hub.unready.add("unread")
+        hub.turns = [attempt(hub, "unread", "pi", "hello"),
+                     attempt(hub, "covered", "codex", "hello", dict(model="gpt-test", fallback=fallback)),
+                     attempt(hub, "missing", "codex", "hello", dict(model="gpt-test"))]
+        for row in hub.turns:
+            row["start_reservation_seconds"] = 30
+        base.runs(hub, lambda: len(hub.completions) == 3, 60)
+        assert not hub.refused, hub.refused
+        assert hub.completions["unread"]["outcome"] == "interrupted" and "unread" not in hub.started, hub.completions
+        assert "HTTP 503" in json.dumps(hub.events["unread"]), hub.events
+        assert hub.completions["covered"]["outcome"] == "completed", hub.completions
+        assert "hello from the fallback" in json.dumps(hub.completions["covered"])
+        assert hub.completions["missing"]["outcome"] == "failed", hub.completions
+        assert "Codex is not installed" in json.dumps(hub.completions["missing"])
+
+
+def container_stop():
+    """The stop of a container lets a turn end, still tells the hub, and takes nothing new."""
+    with fixture() as hub:
+        hub.turns = [attempt(hub, "running", "pi", "waits")]
+        with runner(hub, TICO_STOP_DRAIN="1") as process:
+            until(hub, lambda: said(hub, "prompt"), process=process)
+            process.send_signal(signal.SIGTERM)
+            time.sleep(1)
+            beats = len(hub.beats)
+            hub.turns.append(attempt(hub, "late", "pi", "hello"))
+            until(hub, lambda: len(hub.beats) > beats, 60, process)
+            (hub.root / "finish").touch()
+            assert process.wait(30) == 0, hub.completions
+        assert {name: row["outcome"] for name, row in hub.completions.items()} == dict(running="completed"), (
+            hub.completions)
+        assert not said(hub, "abort") and len(hub.turns) == 1, "a stopping runner took new work"
+
+
+def claude_login():
+    """A running Claude turn takes the login renewed on this computer, then the one renewed on another."""
+    def login(token):
+        return dict(claudeAiOauth=dict(accessToken=token, expiresAt=5))
+
+    signed = dict(claudeAiOauth=dict(accessToken="claude-access-1", refreshToken="claude-refresh-1", expiresAt=5),
+                  oauthAccount=dict(emailAddress="plan@example.invalid"))
+    with fixture() as hub:
+        row = attempt(hub, "long", "claude-code", "login")
+        hub.grants[row["token"]]["subscriptions"] = [base.plan("claude", json.dumps(login("claude-access-1")))]
+        hub.turns = [row]
+
+        def step():
+            if said(hub, "login") and not hub.reports and not hub.plans:
+                hub.plans = dict(refreshes=[dict(lease="lease-one", subscription="plan-claude", provider="claude",
+                                                 revision=2, value=json.dumps(signed))])
+            if said(hub, "login", token="claude-access-2"):
+                hub.tokens[3] = [dict(subscription="plan-claude", revision=4, value=json.dumps(login(THIRD_LOGIN)))]
+            return hub.completions
+
+        log = base.runs(hub, step, 200)
+        assert [(row["token"], row["renewable"]) for row in said(hub, "login")] == [
+            ("claude-access-1", False), ("claude-access-2", False), (THIRD_LOGIN, False)], (said(hub, "login"), hub.live)
+        wire = json.dumps([hub.events, hub.completions])
+        assert hub.completions["long"]["outcome"] == "completed" and "now holding [redacted]" in wire, wire
+        assert THIRD_LOGIN not in wire + log
+
+
+def stopping_renewal():
+    """A Codex turn that runs on while its container stops still gets its plan's newer sign-in."""
+    newer = dict(auth_mode="chatgptAuthTokens", tokens=dict(access_token="newer-access", account_id="acct"))
+    with fixture() as hub:
+        hub.turns = [attempt(hub, "last", "codex", "renew", dict(model="gpt-test"))]
+        with runner(hub, TICO_STOP_DRAIN="1") as process:
+            until(hub, lambda: said(hub, "prompt"), process=process)
+            process.send_signal(signal.SIGTERM)
+            time.sleep(2)
+            hub.tokens[2] = [dict(subscription="plan-codex", revision=3, value=json.dumps(newer))]
+            (hub.root / "ask").touch()
+            assert process.wait(40) == 0, hub.completions
+        assert hub.completions["last"]["outcome"] == "completed", hub.completions
+        assert "renewed" in json.dumps(hub.completions["last"]), hub.completions
+
+
+def relay_restart():
+    """A relay that stops in the middle of a turn comes back at the same address, with the same token."""
+    def relays(parent):
+        listed = subprocess.run(["ps", "-axo", "pid=,ppid=,args="], capture_output=True, text=True, check=True).stdout
+        rows = [line.split(None, 2) for line in listed.splitlines()]
+        return [int(pid) for pid, owner, args in rows if int(owner) == parent and args.endswith("live relay")]
+
+    with fixture() as hub:
+        row = attempt(hub, "calls", "pi", "gateway")
+        hub.grants[row["token"]]["credentials"] = [
+            dict(id=1, name="Models", env="TICOAI_GATEWAY_KEY", value="fixture-model-key"),
+            dict(id=2, name="Address", env="TICOAI_GATEWAY_URL", value=f"http://127.0.0.1:{hub.server_port}/v1")]
+        hub.turns = [row]
+        with runner(hub) as process:
+            until(hub, lambda: said(hub, "model"), process=process)
+            for _ in range(2):
+                first, = relays(process.pid)
+                os.kill(first, signal.SIGKILL)
+                until(hub, lambda: relays(process.pid) not in ([], [first]), process=process)
+            time.sleep(1)
+            (hub.root / "finish").touch()
+            until(hub, lambda: hub.completions, process=process)
+            process.send_signal(signal.SIGTERM)
+            assert process.wait(30) == 0
+        assert [row["said"] for row in said(hub, "model")] == [200, 200], said(hub, "model")
+        assert hub.models == ["Bearer fixture-model-key"] * 2, hub.models
+
+
+def killed_switch():
+    """A runner killed while it changes the account of this computer puts the old login back when it starts again."""
+    with fixture() as hub:
+        own = hub.root / ".codex/auth.json"
+        (hub.root / "check-waits").touch()
+        (hub.root / "plain/approved").touch()
+        hub.logins = [dict(id="switch", kind="switch", runtime="codex")]
+        with runner(hub) as process:
+            until(hub, lambda: said(hub, "placed"), process=process)
+            assert "connected-refresh" in own.read_text(), "the new login was not in place yet"
+            process.kill()
+            process.wait()
+        (hub.root / "check-waits").unlink()
+        hub.logins = []
+        with runner(hub) as process:
+            until(hub, lambda: own.read_text() == "operator-login", process=process)
+            until(hub, lambda: not list((hub.state / "login-kept").glob("*")), process=process)
+            process.send_signal(signal.SIGTERM)
+            assert process.wait(30) == 0
+        base.absent(hub, (hub.root / "run.log").read_text(), "connected-refresh")
+
+
+def killed_turns():
+    """Each turn of a killed runner is given back once at the next start, whether or not its start was acknowledged."""
+    with fixture() as hub:
+        gate = hub.held["attempts/claimed/started"] = threading.Event()
+        hub.turns = apart([attempt(hub, "running", "pi", "stuck"), attempt(hub, "claimed", "pi", "hello")])
+        with runner(hub) as process:
+            until(hub, lambda: said(hub, "prompt") and "attempts/claimed/started" in hub.waiting, process=process)
+            process.kill()
+            process.wait()
+        assert not hub.completions, hub.completions
+        del hub.held["attempts/claimed/started"]
+        gate.set()
+        with runner(hub) as process:
+            until(hub, lambda: len(hub.completions) == 2, process=process)
+            hub.turns.append(attempt(hub, "next", "pi", "hello"))
+            until(hub, lambda: len(hub.completions) == 3, process=process)
+            process.send_signal(signal.SIGTERM)
+            assert process.wait(30) == 0
+        assert {name: (row["outcome"], len(hub.settled[name])) for name, row in hub.completions.items()} == dict(
+            running=("interrupted", 1), claimed=("interrupted", 1), next=("completed", 1)), hub.completions
+        assert len(said(hub, "prompt")) == 2, "a provider was started a second time for a killed turn"
+
+
+def named_thread():
+    """The hub learns the session a provider really has, once, and is told nothing it knows already."""
+    with fixture() as hub:
+        hub.turns = [attempt(hub, "codex", "codex", "slow", dict(model="gpt-test")), attempt(hub, "pi", "pi", "hello")]
+        base.runs(hub, lambda: len(hub.completions) == 2, 60)
+        assert hub.threads["codex"][1:] == ["th-real"] and len(hub.threads["pi"]) == 1, hub.threads
+
+
+def line_break():
+    """An argument no command can be given ends its own turn, not the runner with every other turn."""
+    with fixture() as hub:
+        hub.turns = [attempt(hub, "broken", "pi", "hello", dict(model="fixture/one\ntwo")),
+                     attempt(hub, "other", "pi", "hello")]
+        base.runs(hub, lambda: len(hub.completions) == 2, 60)
+        assert {name: row["outcome"] for name, row in hub.completions.items()} == dict(
+            broken="failed", other="completed"), hub.completions
+        assert "holds a line break" in json.dumps(hub.completions["broken"]), hub.completions
+
+
+CASES = dict(pieces=pieces, silence=silence, long_answer=long_answer, long_line=long_line, run_limit=run_limit,
+             handed_back=handed_back, container_stop=container_stop, claude_login=claude_login,
+             stopping_renewal=stopping_renewal, relay_restart=relay_restart, killed_switch=killed_switch,
+             killed_turns=killed_turns, named_thread=named_thread, line_break=line_break)
+
+if __name__ == "__main__":
+    failed = []
+    for case in sys.argv[2:] or CASES:
+        try:
+            CASES[case]()
+            print("PASS", case, flush=True)
+        except Exception:
+            traceback.print_exc()
+            print("FAIL", case, flush=True)
+            failed.append(case)
+    raise SystemExit(f"failed: {', '.join(failed)}" if failed else 0)

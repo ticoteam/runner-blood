@@ -400,7 +400,8 @@ void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, s
     /* A real run asks these three without waiting. Their replies carry whole
      * assignments and turns. */
     static const char *const large[] = {worktrees, "runners/assignments", "runners/heartbeat", "jobs/claim"};
-    int listing = 0;
+    /* A settled turn is answered with the whole message it posted. */
+    int listing = pn >= 9 && !memcmp(path + pn - 9, "/complete", 9);
     for (size_t i = 0; i < sizeof large / sizeof *large; ++i)
         listing |= pn == strlen(large[i]) && !memcmp(path, large[i], pn);
     /* One 25 MB binary upload requires over 33 MB of base64 plus JSON.
@@ -490,6 +491,103 @@ void *dev_exchange(uint64_t port, const char *method, size_t mn, const char *pat
     if (state == 1) return t;
     dev_drop(t);
     return NULL;
+}
+
+/* A call from code that keeps no transfer of its own. Asking again with the
+ * same path, key and body finds the one already on its way, so the caller can
+ * leave and come back. dev_wait moves these along. Main thread only. */
+struct ask {
+    struct transfer *t;
+    char *words;
+    size_t size, pn, kn;
+    int told;
+    uint64_t result, asked;
+    struct ask *next;
+};
+static struct ask *asks;
+
+/* An answer no one came back for is dropped, and a read is only good while it
+ * is fresh. A write keeps its answer longer, because its caller may look again
+ * minutes later and must not send it twice. */
+enum { ASK_KEEP_US = 600000000, ASK_FRESH_US = 60000000 };
+
+void dev_ask_close(struct ask *a) {
+    struct ask **at = &asks;
+    while (*at && *at != a) at = &(*at)->next;
+    if (!*at) return;
+    *at = a->next;
+    dev_drop(a->t);
+    free(a->words);
+    free(a);
+}
+
+static void ask_move(struct ask *a) {
+    if (a->result == UINT64_MAX) a->result = perform(a->t);
+}
+
+static struct ask *ask_send(uint64_t port, const char *path, size_t pn, const char *body, size_t bn,
+                            const char *key, size_t kn, size_t cap) {
+    struct ask *a = calloc(1, sizeof *a);
+    if (!a) return NULL;
+    a->size = pn + kn + bn;
+    a->words = malloc(a->size + 1);
+    a->t = a->words ? prepare(port, path, pn, body, bn, key, kn, cap) : NULL;
+    if (!a->t || !start(a->t)) {
+        if (a->t) dev_drop(a->t);
+        free(a->words);
+        free(a);
+        return NULL;
+    }
+    memcpy(a->words, path, pn);
+    if (kn) memcpy(a->words + pn, key, kn);
+    if (bn) memcpy(a->words + pn + kn, body, bn);
+    a->pn = pn;
+    a->kn = kn;
+    a->result = UINT64_MAX;
+    a->asked = dev_elapsed_us();
+    a->next = asks;
+    asks = a;
+    return a;
+}
+
+void *dev_ask(uint64_t port, const char *path, size_t pn, const char *body, size_t bn,
+              const char *key, size_t kn, uint64_t cap) {
+    uint64_t now = dev_elapsed_us();
+    struct ask *found = NULL;
+    for (struct ask *a = asks, *next; a; a = next) {
+        next = a->next;
+        int same = !a->told && a->size == pn + kn + bn && a->pn == pn && a->kn == kn && !memcmp(a->words, path, pn) &&
+                   (!kn || !memcmp(a->words + pn, key, kn)) && (!bn || !memcmp(a->words + pn + kn, body, bn));
+        uint64_t keep = same && !kn && !bn ? ASK_FRESH_US : ASK_KEEP_US;
+        if (a->result != UINT64_MAX && now - a->asked > keep) dev_ask_close(a);
+        else if (same) found = a;
+    }
+    if (!found) return ask_send(port, path, pn, body, bn, key, kn, (size_t)cap);
+    found->asked = now;
+    return found;
+}
+
+/* The same without anyone who wants the answer. */
+void dev_tell(uint64_t port, const char *path, size_t pn, const char *body, size_t bn, const char *key, size_t kn) {
+    struct ask *a = ask_send(port, path, pn, body, bn, key, kn, 65536);
+    if (a) a->told = 1;
+}
+
+/* UINT64_MAX means pending, zero failed, n + 1 an answer of n bytes. */
+uint64_t dev_ask_size(struct ask *a) {
+    ask_move(a);
+    return a->result == 1 ? a->t->reply.n + 1 : a->result;
+}
+
+uint64_t dev_ask_reply(struct ask *a, uint8_t *out, size_t cap) {
+    return collect(a->t, out, cap);
+}
+
+/* How many are still on their way. */
+uint64_t dev_asks_open(void) {
+    uint64_t count = 0;
+    for (struct ask *a = asks; a; a = a->next) count += a->result == UINT64_MAX;
+    return count;
 }
 
 /* CONNECT_ONLY uses the same numeric loopback address, TLS verification,
@@ -1355,6 +1453,16 @@ void dev_watch_transfer(struct transfer *t) {
 int32_t dev_wait(uint64_t floor_us, uint64_t limit_us) {
     if (limit_us > 1000000) limit_us = 1000000;
     if (floor_us > limit_us) floor_us = limit_us;
+    /* A new answer ends the wait once. After that it stays unwatched until
+     * its caller comes back for it. */
+    for (struct ask *a = asks, *next; a; a = next) {
+        next = a->next;
+        if (a->result != UINT64_MAX) continue;
+        ask_move(a);
+        if (a->result == UINT64_MAX) dev_watch_transfer(a->t);
+        else if (a->told) dev_ask_close(a);
+        else watch_ready = 1;
+    }
     if (floor_us) {
         struct timespec pause = {0, (long)floor_us * 1000};
         if (floor_us == 1000000) pause = (struct timespec){1, 0};

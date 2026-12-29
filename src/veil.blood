@@ -1,0 +1,298 @@
+namespace runner
+
+// A provider sends its answer in small pieces, and a secret can be cut between
+// two of them. The end of a stream waits here for as long as it could still
+// become a secret, so no piece leaves before the whole of it was looked at.
+priv struct Veil {
+    head: std.json.Value = .Null
+    text: str = ""
+    // Every written form of each secret this turn ever held, the longest first.
+    forms: Vec<str> = []
+    known: Vec<str> = []
+}
+
+// A secret shorter than this is left alone, as in whole lines: hiding a value
+// such as "on" would only damage the text.
+priv const VEIL_BYTES: u64 = 8
+
+// Every secret as a tool may write it: plain, inside a JSON string or one
+// nested in another, percent encoded, and in base64. The longest goes first,
+// or a secret that begins another one would leave its end readable.
+priv fn veil_forms(masks: Vec<str>) -> Vec<str> {
+    let forms: Vec<str> = []
+    for secret in masks {
+        if secret.len() < VEIL_BYTES { continue }
+        let written = runner.commands.secret_forms(secret)
+        let quoted = capture_quoted(secret)
+        written.push(secret.clone())
+        written.push(capture_quoted(quoted))
+        written.push(quoted)
+        for form in written {
+            if form.len() >= VEIL_BYTES && !forms.contains(form) { forms.push(form.clone()) }
+        }
+    }
+    forms.sort_by { a, b => b.len().cmp(a.len()) }
+    forms
+}
+
+// A fallback replaces the list of secrets, and a late line may still hold an
+// old one, so nothing is ever forgotten.
+priv fn veil_learn(mut v: Veil, masks: Vec<str>) {
+    if v.known == masks { return }
+    for form in veil_forms(masks) { if !v.forms.contains(form) { v.forms.push(form.clone()) } }
+    v.forms.sort_by { a, b => b.len().cmp(a.len()) }
+    v.known = masks.clone()
+}
+
+// The forms come with the longest first.
+priv fn veil_hide(text: str, forms: Vec<str>) -> str {
+    let shown = text.clone()
+    for form in forms { if shown.contains(form) { shown = shown.replace(form, "[redacted]") } }
+    shown
+}
+
+priv fn token_byte(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.'
+}
+
+// How long the secret at this byte is, and whether the text ends inside a
+// longer one. The longest wins, because one secret can begin with another.
+priv fn veil_at(text: str, at: u64, forms: Vec<str>, signed: bool) -> (u64, bool) {
+    let bytes: [u8] = text
+    let left = bytes.len() - at
+    let whole: u64 = 0
+    let open = false
+    for form in forms {
+        let secret: [u8] = form
+        if secret[0] != bytes[at] { continue }
+        let n = std.num.min<u64>(left, secret.len())
+        let i: u64 = 1
+        while i < n && secret[i] == bytes[at + i] { i += 1 }
+        if i < n { continue }
+        if n < secret.len() { open = true } else if n > whole { whole = n }
+    }
+    if !signed || bytes[at] != 'e' { return (whole, open) }
+    // A signed token is known by its shape. See signed_token_mask.
+    let mark: [u8] = "eyJ"
+    for i in 1..3 {
+        if at + i < bytes.len() && bytes[at + i] != mark[i] { return (whole, open) }
+    }
+    let end = at
+    let dots: u64 = 0
+    while end < bytes.len() && token_byte(bytes[end]) {
+        if bytes[end] == '.' { dots += 1 }
+        end += 1
+    }
+    if end == bytes.len() { return (whole, true) }
+    if dots >= 2 && end - at >= 40 && end - at > whole { whole = end - at }
+    (whole, open)
+}
+
+// What may be shown now, and the end that has to wait. Nothing waits once the
+// stream is over: a long enough start of a secret is hidden like a whole one.
+priv fn veil_split(text: str, forms: Vec<str>, signed: bool, over: bool) -> (str, str) {
+    let shown = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let (whole, open) = veil_at(text, at, forms, signed)
+        let hidden = whole
+        if open && !over {
+            shown.push(text[from..at].clone())
+            return (shown, text[at..text.len()].clone())
+        }
+        if open && text.len() - at >= VEIL_BYTES && !veil_word(text, at, forms) { hidden = text.len() - at }
+        if hidden == 0 { at += 1; continue }
+        shown.push(text[from..at].clone())
+        shown.push("[redacted]")
+        at += hidden
+        from = at
+    }
+    shown.push(text[from..text.len()].clone())
+    (shown, "")
+}
+
+// Text that ends in a word beginning with an e only looks like the start of a
+// signed token until it has the shape of one.
+priv fn veil_word(text: str, at: u64, forms: Vec<str>) -> bool {
+    let (whole, open) = veil_at(text, at, forms, false)
+    let rest = text[at..text.len()].clone()
+    whole == 0 && !open && !(rest.starts_with("eyJ") && rest.len() >= 20)
+}
+
+priv fn veil_drain(mut v: Veil, mut out: Vec<str>, signed: bool) {
+    if v.text.is_empty() { return }
+    let (shown, rest) = veil_split(v.text, v.forms, signed, true)
+    if !shown.is_empty() { out.push(command_row(v.head, "text", .Str(shown)).encode()) }
+    v.text = rest
+    v.head = .Null
+}
+
+// Some notes arrive in the middle of a sentence and end nothing.
+priv fn veil_aside(kind: str) -> bool {
+    kind == "tokens" || kind == "rate_limits" || kind == "status" || kind == "thread_confirmed" || kind == "goal"
+}
+
+priv fn veil_events(mut v: Veil, masks: Vec<str>, signed: bool, events: Vec<str>) -> Vec<str> {
+    veil_learn(mut v, masks)
+    let out: Vec<str> = []
+    for raw in events {
+        let event = json(raw)
+        let kind = string(event, "kind")
+        let piece = string(event, "text")
+        if kind == "delta" && !piece.is_empty() {
+            if !v.text.is_empty() && !same_delta(v.head, event) { veil_drain(mut v, mut out, signed) }
+            let (shown, rest) = veil_split("${v.text}$piece", v.forms, signed, false)
+            v.text = rest
+            v.head = if v.text.is_empty() { .Null } else { event.clone() }
+            if shown == piece { out.push(raw.clone()) }
+            else if !shown.is_empty() { out.push(command_row(event, "text", .Str(shown)).encode()) }
+            continue
+        }
+        if kind != "delta" && !veil_aside(kind) { veil_drain(mut v, mut out, signed) }
+        // A provider's own state joins the pieces again, so a finished message
+        // can hold a secret that no line had whole.
+        let shown = veil_hide(raw, v.forms)
+        out.push(if signed { signed_token_mask(shown) } else { shown })
+    }
+    out
+}
+
+priv fn veil_batch(mut t: Turn, batch: runner.providers.Batch) -> runner.providers.Batch {
+    let shown = batch.clone()
+    if t.real.active && !batch.events.is_empty() {
+        let signed = !t.provider.codex_login.is_empty()
+        shown.events = veil_events(mut t.veil, t.real.masks, signed, batch.events)
+    }
+    shown
+}
+
+// The stream ended without saying so.
+priv fn veil_finish(db: runner.storage.Db, mut t: Turn)
+    needs { runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    if t.veil.text.is_empty() { return }
+    let out: Vec<str> = []
+    veil_drain(mut t.veil, mut out, !t.provider.codex_login.is_empty())
+    record_events(db, mut t, out, now_us())?
+    flush_gather(db, mut t, now_us())?
+}
+
+// A saved stream keeps each line as it came, so a secret cut between two lines
+// cannot be hidden there. The pieces are left out and the whole lines stay.
+priv fn capture_shown(mut t: Turn, line: str) -> str {
+    let shown = child_line(mut t, line)
+    if !t.real.active { return shown }
+    let row = json(shown)
+    if !stream_piece(row) { return shown }
+    capture_outline(row, 0).encode()
+}
+
+priv fn stream_piece(row: std.json.Value) -> bool {
+    let kind = string(row, "type")
+    let method = string(row, "method")
+    let update = string(field(field(row, "params"), "update"), "sessionUpdate")
+    kind == "stream_event" || kind.ends_with("_update") || kind.ends_with("_delta") ||
+        method.ends_with("elta") || update.ends_with("_chunk") || update == "tool_call_update"
+}
+
+priv fn capture_outline(value: std.json.Value, depth: u64) -> std.json.Value {
+    if depth > 16 { return .Null }
+    if value is .Object { keys, values } {
+        let out = std.json.object()
+        for i in 0..keys.len() {
+            let name = keys[i]
+            let plain = name == "type" || name == "method" || name == "sessionUpdate" || name == "status" ||
+                name == "id" || name.ends_with("Id") || name.ends_with("_id")
+            out.push(name.clone(), if plain && values[i] is .Str(_) { values[i].clone() } else { capture_outline(values[i], depth + 1) })
+        }
+        return out.finish()
+    }
+    if value is .List(items) {
+        let parts: Vec<str> = []
+        for i in 0..items.len() { parts.push(capture_outline(items[i], depth + 1).encode()) }
+        let body = std.text.join(parts, ",")
+        return json("[$body]")
+    }
+    if value is .Str(text) {
+        let n = text.len()
+        return .Str("[$n bytes of a stream left out]")
+    }
+    value.clone()
+}
+
+priv fn veil_pieces(parts: Vec<str>, masks: Vec<str>, signed: bool) -> str {
+    let v = Veil {}
+    let said = ""
+    for part in parts {
+        let event = "{\"kind\":\"delta\",\"text\":${std.json.encode(part)}}"
+        for raw in veil_events(mut v, masks, signed, [event]) { said.push(string(json(raw), "text")) }
+    }
+    let rest: Vec<str> = []
+    veil_drain(mut v, mut rest, signed)
+    for raw in rest { said.push(string(json(raw), "text")) }
+    said
+}
+
+test "a secret cut anywhere between two pieces never shows" {
+    let masks: Vec<str> = ["fixture-secret-value", "fixture-secret-value-and-more", "short", "λμ-second-key"]
+    for whole in ["before fixture-secret-value after", "x fixture-secret-value-and-more.", "fixture-secret-value",
+                  "a λμ-second-key b"] {
+        let expected = veil_hide(whole, veil_forms(masks))
+        assert expected.contains("[redacted]") && !expected.contains("secret-value") && !expected.contains("second")
+        for cut in 0..whole.len() + 1 {
+            if !whole.is_char_boundary(cut) { continue }
+            let parts: Vec<str> = [whole[0..cut].clone(), whole[cut..whole.len()].clone()]
+            assert veil_pieces(parts, masks, false) == expected
+        }
+        let single: Vec<str> = []
+        for c in whole.chars() {
+            single.push(std.text.from_scalar(c))
+        }
+        assert veil_pieces(single, masks, false) == expected
+    }
+}
+
+test "text that only looks like the start of a secret arrives whole and in order" {
+    let masks: Vec<str> = ["fixture-secret-value"]
+    assert veil_pieces(["a fix", "ture is not a secret, fixture-s", "o this stays"], masks, false) ==
+        "a fixture is not a secret, fixture-so this stays"
+    assert veil_pieces(["the end: fix"], masks, false) == "the end: fix"
+    // The start of one is as private as the whole of it.
+    assert veil_pieces(["the end: fixture-sec"], masks, false) == "the end: [redacted]"
+    let v = Veil {}
+    let thought = r#"{"kind":"delta","text":"fix","delta_kind":"thought"}"#
+    let said = r#"{"kind":"delta","text":"ture-secret-value"}"#
+    let tool = r#"{"kind":"tool","name":"x"}"#
+    let out = veil_events(mut v, masks, false, [thought, said, r#"{"kind":"tokens","input":1}"#, tool.clone()])
+    assert out.len() == 4 && string(json(out[0]), "text") == "fix" && string(json(out[1]), "text") == "ture-secret-value"
+    assert out[3] == tool && v.text.is_empty()
+}
+
+test "a signed token cut into pieces is hidden by its shape" {
+    let part = std.text.repeat("aB3_", 6)
+    let token = "eyJ$part.eyJ$part.$part"
+    for cut in 1..token.len() {
+        let parts: Vec<str> = ["the ", token[0..cut].clone(), token[cut..token.len()].clone(), " end"]
+        assert veil_pieces(parts, [], true) == "the [redacted] end"
+    }
+    assert veil_pieces(["we", " agree", " eyJ no", "te"], [], true) == "we agree eyJ note"
+    assert veil_pieces(["the cut ", token[0..30].clone()], [], true) == "the cut [redacted]"
+}
+
+test "a finished message joined from pieces is hidden and a saved stream leaves the pieces out" {
+    let v = Veil {}
+    let masks: Vec<str> = ["fixture-secret-value"]
+    let out = veil_events(mut v, masks, false, [r#"{"kind":"message","text":"it is fixture-secret-value"}"#])
+    assert out.len() == 1 && string(json(out[0]), "text") == "it is [redacted]"
+    let t = Turn { id: "a", bot: "demo", conversation: "bot", lease: runner.lifecycle.lease(0, 60000),
+        provider: runner.providers.Session { harness: "pi" } }
+    t.real = RealTurn { active: true, masks: masks.clone() }
+    for piece in [r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"fixture-sec"}}"#,
+                  r#"{"method":"item/agentMessage/delta","params":{"itemId":"i","delta":"fixture-sec"}}"#,
+                  r#"{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"fixture-sec"}}}"#,
+                  r#"{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"fixture-sec"}}}}"#] {
+        let kept = capture_shown(mut t, piece)
+        assert !kept.contains("fixture-sec") && kept.contains("left out") && json(kept).is_object()
+    }
+    assert capture_shown(mut t, r#"{"type":"result","text":"fixture-secret-value"}"#) == r#"{"type":"result","text":"[redacted]"}"#
+}

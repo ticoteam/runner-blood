@@ -25,6 +25,9 @@ priv struct CodexAsker {
 priv struct CodexRenewals {
     held: Vec<CodexHeld> = []
     askers: Vec<CodexAsker> = []
+    // The same for turns on a full Claude login (claude_renewals.blood).
+    homes: Vec<ClaudeHome> = []
+    newer: Vec<ClaudeNewer> = []
 }
 
 // Codex gives up after ten seconds. A late answer would go unread.
@@ -116,8 +119,17 @@ priv fn renewals_sync(mut r: CodexRenewals, turns: Vec<Turn>) needs { Local } {
 }
 
 // What this computer says it is using. The hub takes at most fifty at once.
+// A plan is named once, at the oldest revision any of its homes has.
 priv fn renewals_live(r: CodexRenewals) -> str {
     let items: Vec<str> = []
+    let plans: Vec<str> = []
+    for home in r.homes {
+        if items.len() == 50 || plans.contains(home.plan) { continue }
+        let oldest = home.revision
+        for other in r.homes { if other.plan == home.plan { oldest = std.num.min<u64>(oldest, other.revision) } }
+        plans.push(home.plan.clone())
+        items.push("{\"subscription\":${std.json.encode(home.plan)},\"revision\":$oldest}")
+    }
     for held in r.held {
         if items.len() == 50 { break }
         items.push("{\"subscription\":${std.json.encode(held.plan)},\"revision\":${held.revision}}")
@@ -131,6 +143,10 @@ priv fn renewals_received(mut r: CodexRenewals, body: std.json.Value) {
         let plan = string(row, "subscription")
         let revision = number(row, "revision", 0)
         let value = json(string(row, "value"))
+        if revision > 0 && field(value, "claudeAiOauth").is_object() {
+            claude_newer(mut r, plan, revision, string(row, "value"))
+            continue
+        }
         let tokens = field(value, "tokens")
         let login = codex_login_params(string(tokens, "access_token"), string(tokens, "account_id"))
         if login.is_empty() || string(value, "auth_mode") != "chatgptAuthTokens" { continue }

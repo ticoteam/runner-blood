@@ -291,10 +291,15 @@ static struct sockaddr_in local(uint64_t port) {
 }
 
 /* Only ever this computer's own loopback, on a port the system picks. */
-void *dev_live_listen(void) {
+/* A port of the system's choice, or the one a relay that stopped had. */
+void *dev_live_listen(uint64_t port) {
+    if (port > 65535) return NULL;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return NULL;
-    struct sockaddr_in at = local(0);
+    struct sockaddr_in at = local(port);
+    /* Connections that ended with the old relay still hold the port. */
+    int again = 1;
+    if (port && setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &again, sizeof again)) { close(fd); return NULL; }
     if (bind(fd, (struct sockaddr *)(void *)&at, sizeof at) || listen(fd, 128)) { close(fd); return NULL; }
     return own_socket(fd, LISTENER);
 }

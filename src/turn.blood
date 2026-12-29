@@ -3,6 +3,7 @@ namespace runner
 priv struct Turn {
     reap: runner.providers.ReapWatch = runner.providers.ReapWatch {}
     gather: Gather = Gather {}
+    veil: Veil = Veil {}
     real: RealTurn = RealTurn {}
     loan: RelayLoan = RelayLoan {}
     // More model sockets of the same child, for calls that overlap.
@@ -18,6 +19,10 @@ priv struct Turn {
     reporting: Reporting = Reporting {}
     claimed_wall: f64 = 0.0
     start_body: str = ""
+    // The provider thread the hub knows this turn by.
+    told_thread: str = ""
+    // The one its provider confirmed.
+    own_thread: str = ""
     session_unsaved: bool = false
     continuation_lost: bool = false
     refused_thread: str = ""
@@ -95,6 +100,9 @@ priv struct Turn {
     yielded: bool = false
     drain_capped: bool = false
     admitted: bool = false
+    // When this run has used its time, and whether it was told so.
+    run_until: u64 = 0
+    over: bool = false
     awaiting_host: bool = false
     waiting_fallback: bool = false
     allocation_sample: u64 = 0
@@ -106,6 +114,12 @@ priv struct Turn {
     returning: str = ""
     wait_count: u64 = 0
     uncertain_start: bool = false
+    // What the hub answers before the start receipt. See admit.
+    skills: SkillStage = SkillStage {}
+    goal_reply: Option<Reply> = .None
+    // A fallback that waits for its command, and one that could not start.
+    hop: Option<Hop> = .None
+    hop_failed: bool = false
     synced: bool = false
     done: bool = false
 }
@@ -190,6 +204,7 @@ priv fn store_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: u
             let thread = empty_or(t.provider.session_id, t.provider.thread_id)
             if !t.lease.lost && !ephemeral(t.attempt) && !thread.is_empty() && !t.conversation.is_empty() {
                 stage_session(db, mut t, thread)?
+                t.own_thread = thread.clone()
             }
             continue
         }
@@ -242,7 +257,8 @@ priv fn store_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: u
 
 priv fn apply_batch(db: runner.storage.Db, mut t: Turn, incoming: runner.providers.Batch)
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
-    let batch = voice_batch(db, mut t, incoming)?
+    let shown = veil_batch(mut t, incoming)
+    let batch = voice_batch(db, mut t, shown)?
     if t.gather.due != 0 && (batch.close || batch.terminate || !batch.frames.is_empty() ||
         !batch.steered_inputs.is_empty() || !batch.accepted_inputs.is_empty() || !batch.refused_inputs.is_empty()) {
         flush_gather(db, mut t, now_us())?
@@ -306,7 +322,7 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
         t.stopping = false
         if t.partial.len() > 0 {
             let line = t.partial.to_str() ?? ""
-            if t.capture.enabled { capture_line(mut t, "in", line, now_us() / 1000) }
+            capture_line(mut t, "in", line, now_us() / 1000)
             let final_line = receive_frame(mut t, line)
             apply_batch(db, mut t, final_line)?
             if !t.lease.lost && t.provider.reopen_prompt.is_some() { reopen_compacted(db, mut t)?; return true }
@@ -324,7 +340,7 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
     let from: u64 = 0
     while true {
         let .Some(line) = take_line(mut t.partial, bytes, mut from, to) else { break }
-        if t.capture.enabled { capture_line(mut t, "in", line, now_us() / 1000) }
+        capture_line(mut t, "in", line, now_us() / 1000)
         let batch = receive_frame(mut t, line)
         apply_batch(db, mut t, batch)?
         if !t.lease.lost && t.provider.reopen_prompt.is_some() {
@@ -338,7 +354,7 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
         t.gather.first_read = false
         flush_gather(db, mut t, now_us())?
     }
-    if t.partial.len() > 4000000 { t.outcome = "failed"; t.text = "Oversized provider frame" }
+    if t.partial.len() > LONGEST_LINE { t.outcome = "failed"; t.text = "Oversized provider frame" }
     true
 }
 
@@ -431,6 +447,18 @@ priv fn bind_lane(db: runner.storage.Db, mut t: Turn, config: std.json.Value)
     if t.outcome.is_empty() { let _ = bind_acp(db, mut t)? }
 }
 
+// Codex names its own session after the start. The hub keeps the name as the
+// bot's session, and another computer would otherwise be asked to continue one
+// that never existed. A lost note costs little: the next start names it too.
+priv fn tell_thread(mut t: Turn) needs { Local } {
+    if t.own_thread.is_empty() || t.own_thread == t.told_thread { return }
+    if !t.real.active || !t.admitted || t.told_thread.is_empty() { return }
+    // A fallback's session is not the bot's own.
+    if !t.tried.is_empty() || !field(t.attempt, "source_continuation").is_null() { return }
+    t.told_thread = t.own_thread.clone()
+    tell(t.port, "attempts/${t.id}/thread", "{\"thread_id\":${std.json.encode(t.own_thread)}}", "thread:${t.id}")
+}
+
 // Allocate a process independently from sending the first provider frame.
 // A retry of the start acknowledgement must retain the same allocation.
 priv fn launch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, stamp: u64)
@@ -443,15 +471,27 @@ priv fn launch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Tur
         return
     }
     if !agy_plan_prepare(mut t) { return }
-    if !page_request(t.attempt) { t.provider.skills = skill_folder(stage_skills(port, t.id, t.bot), turn_checkout(t.attempt)) }
+    if !page_request(t.attempt) {
+        // admit already asked a real hub. Only the fixture hub is asked here.
+        if !t.real.active { t.skills.folder = stage_skills(port, t.id, t.bot) }
+        t.provider.skills = skill_folder(t.skills.folder, turn_checkout(t.attempt))
+    }
     real_session(mut t)
+    // The host reads one argument a line. What cannot be passed that way ends
+    // this turn and never the runner, which may hold others.
     let arguments = runtime.clone()
+    let whole = identifier(runtime)
     for a in runner.providers.arguments(t.provider) {
-        if a.contains("\n") { fail runner.storage.Error.Invalid }
+        if a.contains("\n") { whole = false }
         arguments.push("\n")
         arguments.push(a)
     }
-    if !identifier(runtime) { fail runner.storage.Error.Invalid }
+    if !whole {
+        t.outcome = "failed"
+        t.text = "The provider was not started: one of its arguments holds a line break"
+        t.fallback_reason = "unavailable"
+        return
+    }
     t.timing.mark("skills_ready", now_us() / 1000)
     load_cost(db, mut t)?
     if string(field(t.attempt, "config"), "fixture_spawn_failure") != runtime {
@@ -485,6 +525,20 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
         t.start_at = stamp + 25
         return
     }
+    if t.real.unread && !t.uncertain_start {
+        // Nothing was acknowledged, so the hub can give this turn out again.
+        t.outcome = "failed"
+        t.text = t.real.problem.clone()
+        return
+    }
+    if t.real.active && !t.continuation_lost && !t.uncertain_start {
+        let skilled = page_request(t.attempt) || skills_ready(mut t.skills, port, t.id, t.bot)
+        // Both calls run side by side.
+        if !goal_known(port, mut t) || !skilled {
+            t.start_at = stamp + 5
+            return
+        }
+    }
     let key = if t.wait_count == 0 { "started:$id" } else { "started:$id:${t.wait_count}" }
     if runtime == "codex" && !t.continuation_lost && !burst_turn(t.attempt) && !held_primary(t.attempt) &&
         t.child.is_none() {
@@ -500,20 +554,35 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
                 }
             }
         }
+        // A command that cannot start is reported after the acknowledgement,
+        // like every other provider's, where a fallback may still take over.
+        if !t.real.problem.is_empty() { allocate = false }
         if allocate {
             launch_host(db, port, mut pool, mut t, stamp)?
+            if t.real.active && t.child.is_none() && t.outcome == "failed" && now_us() / 1000 < t.lease.deadline_ms {
+                allocate = false
+                t.outcome = ""
+                t.text = ""
+                t.fallback_reason = ""
+            }
             // A refused start never enters start_goal, which normally clears
             // the preceding turn's usage. Keep the session baseline only.
             if t.provider.warm { t.provider.state = runner.providers.TurnState {} }
-            if t.child.is_none() || now_us() / 1000 >= t.lease.deadline_ms { return }
+            if (allocate && t.child.is_none()) || now_us() / 1000 >= t.lease.deadline_ms { return }
         }
     }
     let allocation = if t.child.is_some() { ",\"harness_allocated\":true" } else { "" }
     if !t.uncertain_start {
         let sample = snapshot(t.reporting)
         t.start_body = "{\"thread_id\":${std.json.encode(thread)}$allocation$sample}"
+        t.told_thread = thread.clone()
     }
-    let started = request(port, "attempts/$id/started", t.start_body, key)
+    let .Some(started) = ask(port, "attempts/$id/started", t.start_body, key) else {
+        // Until the hub answers, this may already be a start.
+        t.uncertain_start = true
+        t.start_at = stamp + 5
+        return
+    }
     t.uncertain_start = retryable(started)
     if t.uncertain_start { t.start_at = stamp + 1000; return }
     // The hub has already taken this delivery back. Record that decision
@@ -541,6 +610,7 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
         let waits: Vec<u64> = [1000, 2000, 4000, 8000]
         t.start_at = stamp + waits[t.wait_count]
         t.wait_count += 1
+        t.goal_reply = .None
         t.reserved_until = 0
         t.placing = false
         return
@@ -553,6 +623,9 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     t.timing.mark("acknowledged", now_us() / 1000)
     t.port = port
     t.admitted = true
+    // Its fallbacks share this limit.
+    let limit = run_limit(field(t.attempt, "config"))
+    t.run_until = stamp + limit.ms
     t.poll_ms = stamp + 250
     if now_us() / 1000 >= t.lease.deadline_ms { return }
     db.phase(id, "running")?

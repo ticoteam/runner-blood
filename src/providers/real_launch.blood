@@ -18,6 +18,8 @@ priv struct RealTurn {
     stage: str = ""
     problem: str = ""
     unavailable: bool = false
+    // The hub could not be read. Another try can still succeed.
+    unread: bool = false
     granted: std.json.Value = .Null
     offers: Vec<std.json.Value> = []
     references: Vec<str> = []
@@ -122,6 +124,7 @@ priv fn real_prepared(mut pool: Pool, mut t: Turn, harness: str, now: u64) -> bo
         t.real.harness = harness.clone()
         t.real.problem = ""
         t.real.unavailable = false
+        t.real.unread = false
         t.real.stage = "open"
     }
     for _ in 0..32 {
@@ -161,6 +164,7 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         if !granted.is_object() {
             let why = if reply.status == 0 { "the hub did not answer" } else { "HTTP ${reply.status}" }
             real_fail(mut t.real, "credential-runtime: $why", false)
+            t.real.unread = retryable(Reply { status: reply.status })
             return true
         }
         t.real.offers = rows(field(granted, "subscriptions"))
@@ -599,20 +603,6 @@ priv fn real_authorized(mut t: Turn, harness: str) -> bool {
     false
 }
 
-// A fallback replaces a provider in the middle of a turn. Its grants are
-// already here, so only a plan activation or a first version probe can wait.
-priv fn real_hop(mut pool: Pool, mut t: Turn, harness: str) needs { Local, std.sys.Fs, std.sys.Clock } {
-    let until = now_us() / 1000 + 5000
-    while !real_prepared(mut pool, mut t, harness, now_us() / 1000) {
-        if now_us() / 1000 >= until {
-            real_run_stop(mut t.real.run)
-            real_fail(mut t.real, "The fallback provider was not ready in time", false)
-            return
-        }
-        std.sys.Clock.sleep(std.time.millis(5))
-    }
-}
-
 // The parts of a provider session that name real places on this computer.
 priv fn real_session(mut t: Turn) {
     if !t.real.active { return }
@@ -693,9 +683,10 @@ priv fn provider_spawn(mut t: Turn, argv: str, folder: str, settings: str) needs
 }
 
 // A child that prints a value it was given must not publish it.
-priv fn child_line(t: Turn, line: str) -> str {
+priv fn child_line(mut t: Turn, line: str) -> str {
     if !t.real.active { return line.clone() }
-    let shown = real_mask(line, t.real.masks)
+    veil_learn(mut t.veil, t.real.masks)
+    let shown = veil_hide(line, t.veil.forms)
     if t.provider.codex_login.is_empty() { shown } else { signed_token_mask(shown) }
 }
 
