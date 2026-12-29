@@ -409,6 +409,21 @@ test "a turn with anything but output to handle waits for a whole pass" {
     assert !streaming(t)
 }
 
+// As many idle providers stay for their next turn as this computer runs turns
+// at once, and never fewer than eight, as the old runner keeps them. A computer
+// short of memory goes back to eight, and each one holds three open files.
+priv fn kept_limit(capacity: u64, open_files: u64, memory_used: u64) -> u64 {
+    if memory_used >= 85 { return 8 }
+    let room = if open_files > 128 { (open_files - 128) / 3 } else { 0u64 }
+    std.num.max<u64>(std.num.min<u64>(capacity, room), 8)
+}
+
+test "idle providers are kept by the size of the computer and let go when memory is short" {
+    assert kept_limit(4, 1024, 0) == 8 && kept_limit(20, 1024, 84) == 20 && kept_limit(64, 1024, 0) == 64
+    assert kept_limit(64, 256, 0) == 42 && kept_limit(64, 64, 0) == 8
+    assert kept_limit(20, 1024, 85) == 8
+}
+
 priv fn watch_run(run: RealRun) needs { Local } {
     if !run.ended && run.child is .Some(child) { Local.watch_child(child) }
     if run.transfer is .Some(handle) { Local.watch_transfer(handle) }
@@ -568,6 +583,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let scratch = std.bytes.Bytes.zeroed(2000000)
     let capacity = runner.commands.capacity(config)
     let limit = capacity
+    pool.keeper.limit = kept_limit(capacity, Local.open_files(), 0)
     let claims_clock = ClaimClock {}
     let beat_at: u64 = 0
     let prune_at: u64 = 0
@@ -724,6 +740,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         }
         if parked_tick(db, mut pool, mut scratch, at / 1000)? { beat_at = 0 }
         if at >= prune_at {
+            pool.keeper.limit = kept_limit(capacity, Local.open_files(), if live { Local.memory_used() } else { 0u64 })
             runner.lifecycle.prune(mut pool.keeper, at / 1000, false)
             retire(mut pool)
             prune_at = at + 15000000

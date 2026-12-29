@@ -23,6 +23,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -2040,6 +2041,26 @@ uint64_t dev_cpus(void) {
         cpus = (uint64_t)CPU_COUNT(&usable);
 #endif
     return limit && limit < cpus ? limit : cpus;
+}
+
+/* How much of this computer's memory is in use, in percent. Zero when the
+ * system does not say, which is always so on macOS. */
+uint64_t dev_memory_used(void) {
+    unsigned long long total = 0, available = 0;
+#ifdef __linux__
+    FILE *file = fopen("/proc/meminfo", "re");
+    char line[256];
+    while (file && !(total && available) && fgets(line, sizeof line, file)) {
+        (void)(sscanf(line, "MemTotal: %llu", &total) == 1 || sscanf(line, "MemAvailable: %llu", &available));
+    }
+    if (file) fclose(file);
+#endif
+    return total && available && available < total ? (total - available) * 100 / total : 0;
+}
+
+uint64_t dev_open_files(void) {
+    struct rlimit most;
+    return getrlimit(RLIMIT_NOFILE, &most) ? 256 : (uint64_t)most.rlim_cur;
 }
 
 uint64_t dev_memory_mb(void) {

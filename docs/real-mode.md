@@ -70,6 +70,7 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 * A credential read that the hub refuses for good fails its turn in plain words. The Rust runner gives the turn back. Both give it back when the hub cannot answer.
 * A goal command fails if the hub does not answer its check within 15 seconds.
 * One event over two million bytes is refused by the hub, and the turn is then dropped here. The Rust runner loses the same event.
+* As many idle providers are kept for their next turn as this computer runs turns at once, eight at least. The Rust runner counts Pi apart from the others, this one counts them together. It also goes back to eight on Linux while 85% of the memory is in use, or when the open file limit leaves no room.
 * One frame to a provider is at most four million bytes. What a provider writes to its error output is not kept.
 * A person's own chat with the Assistant is given back before it starts, because the runner cannot yet prepare its private folder. The hub ends it after a few tries.
 * A bot that is new to this computer does not get a clone of its repository.
