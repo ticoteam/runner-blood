@@ -290,14 +290,17 @@ priv fn worktree_desk_tick(mut d: WorktreeDesk, active: Vec<Turn>, open: bool, l
         return changed
     }
     if !open || !d.heard || now < d.next { return false }
+    // Whoever makes or attaches a checkout, with either runner, takes a lock in
+    // this folder first. Without it there is nothing to ask the hub about.
+    if d.listed == 0 && d.actions.is_empty() && !is_folder("${d.workspace}/tasks") {
+        d.wanted = false
+        d.next = now + PASS_BUSY
+        return false
+    }
     if !d.wanted {
         let quiet = if active.is_empty() { PASS_QUIET } else { PASS_BUSY }
         let hurry = low && !d.waiting.is_empty() && now >= d.urgent_at
         if !hurry && now < d.next + quiet - PASS_BUSY { return false }
-        if d.listed == 0 && !is_folder("${d.workspace}/tasks") {
-            d.next = now + PASS_BUSY
-            return false
-        }
     }
     let words = pass_words(mut d, active, low, now)
     d.wanted = false

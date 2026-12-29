@@ -528,6 +528,19 @@ def finished_worktree_that_must_stay(company):
 
 
 @case
+def default_branch_with_a_new_name(company):
+    """The next worktree starts from the origin's default branch, also after somebody renamed it."""
+    hub, computer = company.hub, company.computer("renamed").enrol().start()
+    computer.bot("renamed")
+    origin = shared_origin(computer.root)
+    worktree_task(hub, computer, "renamed", "Before the change", in_worktree(origin, "ls"))
+    git("branch", "-m", "main", "trunk", cwd=origin)
+    git("commit", "-q", "--allow-empty", "-m", "On trunk", cwd=origin)
+    task, link, folder = worktree_task(hub, computer, "renamed", "After the change", in_worktree(origin, "ls"))
+    assert tip(folder) == tip(origin, "trunk"), (tip(folder), tip(origin, "trunk"))
+
+
+@case
 def worktree_follows_its_bot(company):
     """A bot moves to another computer in the middle of a task. The old computer saves the checkout and gives it up,
     and the new one has it ready. Later that computer is retired, and a third one goes on from its last copy."""
