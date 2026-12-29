@@ -721,7 +721,9 @@ def plan_jobs():
         paths = {name: f"runner-claude-logins/{name}/refreshed" for name in ("one", "two", "three")}
         usage = "runner-claude-logins/two/usage"
         hub.lost = {paths["one"], usage}
-        log = runs(hub, lambda: all(hub.reports.get(path) for path in [*paths.values(), usage]))
+        # The runner first asks before its first heartbeat, when the hub cannot
+        # know what it takes. It asks again after a minute.
+        log = runs(hub, lambda: all(hub.reports.get(path) for path in [*paths.values(), usage]), 120)
         reports = {}
         for name, path in paths.items():
             (_, reports[name]), = hub.reports[path]
