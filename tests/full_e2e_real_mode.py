@@ -385,10 +385,7 @@ def check_live_commands(root, models):
         assert MODEL_KEY.encode() not in relay.finish()
     finally:
         relay.kill()
-    try:
-        check_full_relay(folder, models, real)
-    except AssertionError as problem:
-        print("the full relay:", problem, flush=True)
+    check_full_relay(folder, models, real)
     models.seen.clear()
 
 

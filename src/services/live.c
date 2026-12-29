@@ -309,7 +309,12 @@ uint64_t dev_live_port(struct live *h) {
 void *dev_live_accept(struct live *h) {
     if (h->kind != LISTENER) return NULL;
     int fd = accept(h->in, NULL, NULL);
-    if (fd < 0) { h->want_read = 1; return NULL; }
+    if (fd < 0) {
+        /* Without a free descriptor the caller stays in the queue and poll()
+         * reports it at once, so only the time limit of the wait may wake us. */
+        h->want_read = errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNABORTED;
+        return NULL;
+    }
     return own_socket(fd, SOCKET);
 }
 
