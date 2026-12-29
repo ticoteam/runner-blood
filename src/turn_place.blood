@@ -424,6 +424,10 @@ priv fn place_publish(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: 
     if stage == "asking" {
         let .Some(reply) = fetch_step(mut active[at].real.run, now) else { return false }
         let status = if fetch_ok(reply) { string(field(json(reply.body), "task"), "status") } else { "" }
+        if status.is_empty() {
+            let task = active[at].place.task.clone()
+            std.sys.Stdio.eprintln("Tico runner: ${active[at].bot}: could not ask whether task $task is finished (${reply.status}); its worktree stays")
+        }
         active[at].place.closed = status == "done" || status == "closed" || status == "declined"
         active[at].place.publish = "waiting"
         return false
@@ -461,7 +465,11 @@ priv fn place_publish(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: 
         // command that runs on works in it, so either keeps it.
         let state = publish_state(files, active[at].id)
         if state == "waiting" && now < active[at].place.filing { return false }
-        if state != "clear" || left_holds(pool.left, active[at].mark) {
+        let used = left_holds(pool.left, active[at].mark)
+        if state != "clear" || used {
+            let why = if used { "a command of its turn still runs" } else { "a file in it could not be published yet" }
+            let task = active[at].place.task.clone()
+            std.sys.Stdio.eprintln("Tico runner: ${active[at].bot}: task $task is finished; its worktree stays, because $why")
             active[at].place.publish = "done"
             return true
         }
