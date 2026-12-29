@@ -35,11 +35,16 @@ priv struct TurnPlace {
     notes: Vec<str> = []
     publish: str = ""
     closed: bool = false
+    // Its reports were handed over to be listed in Tico, and until when a
+    // finished task's worktree waits for that.
+    filed: bool = false
+    filing: u64 = 0
 }
 
 priv const PLACE_MS: u64 = 400000
 priv const PLACE_AGAIN: u64 = 10000
 priv const PLACE_GIVE_UP: u64 = 120000
+priv const PLACE_FILES_MS: u64 = 300000
 
 // A folder's child reaches GitHub as its bot, with a word that only this
 // runner and that child know.
@@ -332,6 +337,8 @@ priv fn scrub_turn(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         ask.push("folder", .Str(t.place.folder.clone()))
         ask.push("masks", json(std.json.encode(t.real.masks)))
         ask.push("since", .Str(t.place.head.clone()))
+        ask.push("run", .Str(t.id.clone()))
+        ask.push("granted", json(std.json.encode(granted_ids(t.real))))
         let program = own_program()
         if program.is_empty() || !real_run_open(mut t.place.run, program, ["folder"], "/", real_inherited(), ask.finish().encode(), now + 180000) {
             scrub_failed(mut t)
@@ -358,18 +365,51 @@ priv fn scrub_turn(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         changed = true
     }
     if changed { let _ = try std.sys.Fs.write_durable(LEFT_OUT, left_text(pool.left_out), .Stable) }
-    let committed = string(said, "committed")
-    if committed.is_empty() { return true }
-    t.place.held = true
-    if committed == "secret" {
+    let earlier = string(said, "earlier")
+    if string(said, "committed") == "secret" {
+        t.place.held = true
         t.place.notes.push("not pushed: a commit made this turn contains a secret")
         std.sys.Stdio.eprintln("Tico runner: ${t.bot}: a commit made this turn contains a granted secret; it was not pushed")
-    } else { std.sys.Stdio.eprintln("Tico runner: ${t.bot}: a commit made this turn could not be read; it was not pushed") }
+    } else if earlier == "secret" { t.place.notes.push("not pushed: an earlier commit contains a secret") }
+    else if earlier == "unchecked" { t.place.notes.push(CUT_OFF.clone()) }
     true
+}
+
+priv const CUT_OFF: str = "not pushed: what a turn that was cut off committed is not checked for secrets yet"
+
+// The hub's ids of the secrets that a later turn may be given again. The token
+// of a proxied tool is made for one attempt.
+priv fn granted_ids(real: RealTurn) -> Vec<str> {
+    let ids: Vec<str> = []
+    for item in rows(field(real.granted, "credentials")) {
+        if string(item, "kind") == "setting" || string(item, "value").starts_with("tpx1.") { continue }
+        let id = field(item, "id")
+        ids.push(if id is .Str(text) { text.clone() } else { id.encode() })
+    }
+    ids
+}
+
+// On disk before the provider is asked anything: what this turn commits goes
+// nowhere until it was looked over, even when this runner ends first.
+priv fn mark_turn(t: Turn) needs { std.sys.Fs, std.sys.Stdio } {
+    if !t.real.active || (t.place.kind != "main" && t.place.kind != "task") || t.place.folder.is_empty() { return }
+    let place = shared_git(t.place.folder)
+    if place.is_empty() { return }
+    let file = "$place/${mark_name(t.place.folder)}${t.id}"
+    // The first start of a turn is the one its commits count from.
+    if is_present(file) { return }
+    let mark = std.json.object()
+    mark.push("run", .Str(t.id.clone()))
+    mark.push("since", .Str(t.place.head.clone()))
+    mark.push("granted", json(std.json.encode(granted_ids(t.real))))
+    std.sys.Fs.write_durable(file, mark.finish().encode(), .Stable) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("Tico runner: ${t.bot}: could not mark this turn's commits as unchecked")
+    }
 }
 
 priv fn scrub_failed(mut t: Turn) needs { std.sys.Stdio } {
     t.place.held = true
+    t.place.notes.push(CUT_OFF.clone())
     std.sys.Stdio.eprintln("Tico runner: ${t.bot}: what this turn changed could not be looked over; nothing was committed or pushed")
 }
 
@@ -390,9 +430,23 @@ priv fn left_saved() -> Map<str, str> needs { std.sys.Fs } {
     left
 }
 
+// Empty when the hub does not name the task: it leaves out one it will not speak of.
+priv fn task_status(body: std.json.Value, bot: str, task: str) -> str {
+    for row in rows(field(body, "sessions")) {
+        if string(row, "bot") == bot && string(row, "task") == task { return string(row, "status") }
+    }
+    ""
+}
+
+test "only the hub's word about this bot's task says that it is finished" {
+    let body = json(r#"{"sessions":[{"bot":"b","task":"t1","status":"done"},{"bot":"a","task":"t1","status":"open"}]}"#)
+    assert task_status(body, "b", "t1") == "done" && task_status(body, "a", "t1") == "open"
+    assert task_status(body, "a", "t2").is_empty() && task_status(.Null, "a", "t1").is_empty()
+}
+
 // What a finished turn committed goes to the remote. True once nothing is
 // left to do. The turn keeps its folder until then.
-priv fn place_publish(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: CredentialDesk, mut fetches: FetchDesk, leaving: bool, now: u64) -> bool
+priv fn place_publish(port: u64, mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: CredentialDesk, mut files: RealPublish, mut fetches: FetchDesk, leaving: bool, now: u64) -> bool
     needs { Local, std.sys.Fs, std.sys.Stdio } {
     let stage = active[at].place.publish.clone()
     if stage == "done" { return true }
@@ -416,20 +470,21 @@ priv fn place_publish(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: 
         abandon(mut active[at].renewal)
         abandon(mut active[at].polling)
         active[at].place.publish = "waiting"
-        let task = field(active[at].attempt, "task")
-        let named = empty_or(string(task, "session_task_id"), string(task, "id"))
-        if kind == "task" && identifier(named) {
-            real_ask(mut active[at].real, "tasks/$named", "closed", now)
-            if active[at].real.stage == "closed" { active[at].place.publish = "asking" }
-        }
+        if kind == "task" { active[at].place.publish = "asking" }
         return false
     }
     if stage == "asking" {
-        let state = real_run_step(mut active[at].real.run, now)
-        if state == "waiting" { return false }
-        let reply = if state == "done" { fetch_reply(real_run_text(active[at].real.run)) } else { Fetched {} }
-        active[at].real.run = RealRun {}
-        let status = if fetch_ok(reply) { string(field(json(reply.body), "task"), "status") } else { "" }
+        // The turn's own token ended with its result, so the runner asks as itself.
+        let task = active[at].place.task.clone()
+        let row = std.json.object()
+        row.push("bot", .Str(active[at].bot.clone()))
+        row.push("task", .Str(task.clone()))
+        let one = row.finish().encode()
+        let .Some(reply) = ask(port, "runners/me/session-tasks", "{\"sessions\":[$one]}", "") else { return false }
+        let status = if success(reply) { task_status(reply.body, active[at].bot, task) } else { "" }
+        if status.is_empty() {
+            std.sys.Stdio.eprintln("Tico runner: ${active[at].bot}: could not ask whether task $task is finished (${reply.status}); its worktree stays")
+        }
         active[at].place.closed = status == "done" || status == "closed" || status == "declined"
         active[at].place.publish = "waiting"
         return false
@@ -463,9 +518,48 @@ priv fn place_publish(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: 
         active[at].place.publish = "pushing"
         return false
     }
+    if stage == "files" {
+        // Files that wait for another try are read from the worktree, and a
+        // command that runs on works in it, so either keeps it.
+        let state = publish_state(files, active[at].id)
+        if state == "waiting" && now < active[at].place.filing { return false }
+        let used = left_holds(pool.left, active[at].mark)
+        if state != "clear" || used {
+            let why = if used { "a command of its turn still runs" } else { "a file in it could not be published yet" }
+            let task = active[at].place.task.clone()
+            std.sys.Stdio.eprintln("Tico runner: ${active[at].bot}: task $task is finished; its worktree stays, because $why")
+            active[at].place.publish = "done"
+            return true
+        }
+        active[at].place.publish = "finished"
+        return false
+    }
+    if stage == "finished" {
+        let main = active[at].place.main.clone()
+        if folder_busy(active, at, main) { return false }
+        let ask = std.json.object()
+        ask.push("what", .Str("remove"))
+        ask.push("main", .Str(main))
+        ask.push("folder", .Str(active[at].place.folder.clone()))
+        ask.push("task", .Str(active[at].place.task.clone()))
+        ask.push("bot", .Str(active[at].bot.clone()))
+        let bot = active[at].bot.clone()
+        let guest = folder_begin(mut active[at].place.run, mut desk, pool.tools.socket, bot, ask.finish(), now + PLACE_MS)
+        active[at].place.guest = guest.clone()
+        active[at].place.publish = if guest.is_empty() { "done" } else { "removing" }
+        return guest.is_empty()
+    }
     let .Some(said) = folder_said(mut active[at].place.run, mut desk, mut active[at].place.guest, now) else { return false }
-    push_notes(mut pool, active[at], said, now)
-    fetch_noted(mut fetches, active[at].place.main, active[at].bot, said, active[at].place.asked, number(active[at].attempt, "generation", 0))
+    if stage == "pushing" || said.is_object() { push_notes(mut pool, active[at], said, now) }
+    if stage == "pushing" {
+        fetch_noted(mut fetches, active[at].place.main, active[at].bot, said, active[at].place.asked, number(active[at].attempt, "generation", 0))
+    }
+    if stage == "pushing" && flag(said, "finished") {
+        active[at].place.filed = true
+        active[at].place.filing = now + PLACE_FILES_MS
+        active[at].place.publish = if publish_after(mut files, active[at]) { "files" } else { "finished" }
+        return false
+    }
     if flag(said, "removed") {
         // A kept command cannot go on in a folder that is gone.
         runner.lifecycle.end_attempt(mut pool.keeper, active[at].id)

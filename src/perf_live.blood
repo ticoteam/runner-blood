@@ -1,0 +1,186 @@
+// The readings a real computer sends each minute while the hub asks for them.
+// The Computers page shows them, and the hub holds back turns and places
+// compute jobs by them. Reading every process takes a while on a busy
+// computer, so a short child does it. It keeps the last counters in a file,
+// because a rate needs two readings.
+namespace runner
+
+priv const PERF_EVERY: u64 = 60000
+priv const PERF_KEEP: str = "perf-counters.json"
+// Counters older than this belong to a stopped runner or a computer that slept.
+priv const PERF_OLD: u64 = 300000
+
+priv fn perf_measure(mut perf: Perf, port: u64, config: std.json.Value, active: u64, at: u64) needs { Local } {
+    if perf.run.child.is_some() {
+        let step = real_run_step(mut perf.run, at)
+        if step == "waiting" { return }
+        let sample = json(real_run_text(perf.run).trim())
+        real_run_stop(mut perf.run)
+        if step != "done" || !sample.is_object() { return }
+        perf.reading = perf_glance(sample)
+        perf.batch.push(sample)
+        // Ten minutes of readings outlast a short outage.
+        if perf.batch.len() > 10 { let _ = perf.batch.try_remove(0) }
+        let payload = "{\"samples\":${std.json.encode(perf.batch)}}"
+        perf.upload.handle = Local.submit(port, "runners/performance", payload, "")
+        return
+    }
+    if at < perf.next { return }
+    perf.next = at + PERF_EVERY
+    if perf.skipped > 0 { perf.skipped -= 1; return }
+    let registration = string(field(config, "synthetic"), "registration")
+    let folder = absolute(".")
+    if !registration.starts_with("/") || folder.is_empty() { return }
+    let words: Vec<str> = ["--config", registration, "perf-reading", "$active"]
+    let _ = real_run_open(mut perf.run, own_program(), words, folder, real_inherited(), "", at + 30000)
+}
+
+// What a turn's receipts say of the computer: the same reading, with its time.
+priv fn perf_glance(sample: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("at", field(sample, "at"))
+    let cores = field(sample, "cores").as_f64() ?? 1.0
+    let load = rows(field(sample, "load"))
+    if load.len() == 3 && cores >= 1.0 { out.push("cpu_pct", perf_decimal(100.0 * (load[0].as_f64() ?? 0.0) / cores)) }
+    let total = field(sample, "mem_total").as_f64() ?? 0.0
+    if total > 0.0 { out.push("mem_pct", perf_decimal(100.0 * (field(sample, "mem_used").as_f64() ?? 0.0) / total)) }
+    out.finish()
+}
+
+priv fn perf_tool(exe: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let tool = std.sys.command(exe)
+    tool.args = args.clone()
+    tool.env = .Some(["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C"])
+    tool.timeout_ns = 10000000000
+    let done = std.sys.Process.run(tool) catch { _ => return "" }
+    done.stdout.clone()
+}
+
+priv fn perf_numbers(text: str) -> std.json.Value {
+    let found: Vec<std.json.Value> = []
+    for word in perf_words(text) {
+        let value = std.num.parse_f64(word) catch { _ => continue }
+        if found.len() < 3 { found.push(std.json.Value.from_f64(value)) }
+    }
+    json(std.json.encode(found))
+}
+
+priv fn perf_volume(path: str) -> std.json.Value needs { runner.isolation.Probe } {
+    let total = runner.isolation.Probe.space(path, 0)
+    let free = runner.isolation.Probe.space(path, 1)
+    if total == std.u64.MAX || free == std.u64.MAX { return .Null }
+    json("{\"total_bytes\":$total,\"free_bytes\":$free}")
+}
+
+// Command names only. No argument or environment of a process is read.
+priv fn perf_processes() -> std.json.Value needs { Local, std.sys.Fs, std.sys.Process } {
+    let found: Vec<std.json.Value> = []
+    if Local.darwin() == 1 {
+        for line in perf_tool("/bin/ps", ["-axo", "pid=,ppid=,rss=,time=,comm="]).lines() { found.push(.Str(line.clone())) }
+        return json(std.json.encode(found))
+    }
+    let names = std.sys.Fs.list("/proc") catch { _ => return .Null }
+    for entry in names {
+        if perf_uint(entry.name).is_none() { continue }
+        let line = kernel_text("/proc/${entry.name}/stat")
+        if !line.is_empty() { found.push(.Str(line)) }
+    }
+    json(std.json.encode(found))
+}
+
+priv fn perf_raw(home: str, projects: str) -> std.json.Value
+    needs { Local, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
+    let raw = json("{}")
+    if Local.darwin() == 1 {
+        raw = command_row(raw, "platform", .Str("darwin"))
+        raw = command_row(raw, "memsize", json(perf_tool("/usr/sbin/sysctl", ["-n", "hw.memsize"]).trim()))
+        raw = command_row(raw, "swapusage", .Str(perf_tool("/usr/sbin/sysctl", ["-n", "vm.swapusage"])))
+        raw = command_row(raw, "vm_stat", .Str(perf_tool("/usr/bin/vm_stat", [])))
+        raw = command_row(raw, "load", perf_numbers(perf_tool("/usr/sbin/sysctl", ["-n", "vm.loadavg"])))
+    } else {
+        raw = field(memory_sources(), "perf")
+        let group = field(raw, "cgroup")
+        if flag(raw, "docker") {
+            group = command_row(group, "cpu.stat", .Str(kernel_text("/sys/fs/cgroup/cpu.stat")))
+            group = command_row(group, "cpu.max", .Str(kernel_text("/sys/fs/cgroup/cpu.max")))
+        }
+        raw = command_row(raw, "cgroup", group)
+        raw = command_row(raw, "io_psi", .Str(kernel_text("/proc/pressure/io")))
+        raw = command_row(raw, "cpu", .Str(kernel_text("/proc/stat").split("\n")[0].clone()))
+        raw = command_row(raw, "load", perf_numbers(kernel_text("/proc/loadavg").replace("/", " ")))
+    }
+    raw = command_row(raw, "cores", std.json.Value.from_u64(Local.cpus()))
+    raw = command_row(raw, "page_size", std.json.Value.from_u64(Local.page_size()))
+    let disk = std.json.object()
+    disk.push("state", perf_volume(home))
+    disk.push("projects", perf_volume(projects))
+    raw = command_row(raw, "disk", disk.finish())
+    command_row(raw, "processes", perf_processes())
+}
+
+priv fn perf_counters(b: PerfBaseline) -> str {
+    let kept = std.json.object()
+    kept.push("at", std.json.Value.from_u64(b.at_ms))
+    kept.push("busy", std.json.Value.from_u64(b.cpu.busy))
+    kept.push("total", std.json.Value.from_u64(b.cpu.total))
+    if b.usage is .Some(n) { kept.push("usage", std.json.Value.from_u64(n)) }
+    let procs: Vec<str> = []
+    for p in b.procs { procs.push("${p.pid} ${p.start} ${p.ms}") }
+    kept.push("procs", .Str(std.text.join(procs, ",")))
+    kept.finish().encode()
+}
+
+priv fn perf_kept(text: str) -> PerfBaseline {
+    let row = json(text)
+    let b = PerfBaseline { at_ms: number(row, "at", 0), cpu: PerfCpu { busy: number(row, "busy", 0), total: number(row, "total", 0) } }
+    b.usage = field(row, "usage").as_u64()
+    for part in string(row, "procs").split(",") {
+        let words = part.split(" ")
+        if words.len() != 3 { continue }
+        let .Some(pid) = perf_uint(words[0]) else { continue }
+        let .Some(start) = perf_uint(words[1]) else { continue }
+        let .Some(ms) = perf_uint(words[2]) else { continue }
+        b.procs.push(PerfProc { pid, start, ms, rss: 0, name: "" })
+    }
+    b
+}
+
+// The child side, in the state folder. The first reading prints nothing.
+priv fn perf_reading(args: Vec<str>, named: str) -> u8
+    needs { Local, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, runner.isolation.Probe } {
+    if args.len() != 2 { return usage_error("expected perf-reading and the number of turns") }
+    let r = read_registration(named)
+    if !r.problem.is_empty() { return 1 }
+    let raw = perf_raw(absolute("."), string(r.data, "projects_dir"))
+    let current = perf_base(raw)
+    current.at_ms = Local.elapsed_us() / 1000
+    let prior = perf_kept(std.sys.Fs.read_text(PERF_KEEP) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" })
+    std.sys.write_text(PERF_KEEP, perf_counters(current)) catch { std.sys.IoError { .. } => return 1 }
+    if prior.at_ms == 0 || current.at_ms <= prior.at_ms || current.at_ms - prior.at_ms > PERF_OLD { return 0 }
+    let wall = (std.time.wall_ns() / 1000000000).to_f64()
+    let sample = perf_sample(raw, prior, current, std.num.parse_u64(args[1]) ?? 0, wall)
+    if output(sample.encode()) { 0 } else { 1 }
+}
+
+test "counters come back as they were kept" {
+    let b = PerfBaseline { at_ms: 9, cpu: PerfCpu { busy: 1, total: 5 }, usage: .Some(7), procs: [PerfProc { pid: 3, start: 4, ms: 8, rss: 1, name: "a" }] }
+    let back = perf_kept(perf_counters(b))
+    assert back.at_ms == 9 && back.cpu.total == 5 && back.usage == .Some(7) && back.procs.len() == 1
+    assert back.procs[0].pid == 3 && back.procs[0].start == 4 && back.procs[0].ms == 8
+    assert perf_kept("").at_ms == 0 && perf_kept("{}").usage.is_none()
+}
+
+test "a rate is over the time that really passed" {
+    let before = PerfBaseline { at_ms: 1000, procs: [PerfProc { pid: 3, ms: 0, rss: 1, name: "a" }] }
+    let after = PerfBaseline { at_ms: 31000, procs: [PerfProc { pid: 3, ms: 15000, rss: 1, name: "a" }] }
+    let rate = 0.0
+    let _ = perf_top(before, after, 1.0, mut rate)
+    assert rate == 50.0
+}
+
+test "a turn's receipt has the reading of the last minute with its time" {
+    let glance = perf_glance(json(r#"{"at":100.0,"cores":2,"load":[3,1,1],"mem_total":200,"mem_used":50}"#))
+    let sent = perf_load_at(Reporting { active: 1, sample: glance }, 130.0)
+    assert field(sent, "at").as_f64() == .Some(100.0) && field(sent, "cpu_pct").as_f64() == .Some(150.0)
+    assert field(sent, "mem_pct").as_f64() == .Some(25.0)
+}

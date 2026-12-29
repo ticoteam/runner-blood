@@ -142,6 +142,10 @@ priv fn signin_begin(mut s: RealSignIn, base: RealTurn, profile: str, now: u64) 
     if s.kind == "connect" { drop_competing(mut vars, usage_runtime(s.runtime)) }
     s.program = account_program(base, s.runtime, mut vars)
     if s.program.is_empty() { signin_fail(mut s, "$name is not installed on this computer"); return }
+    if !own_login(mut vars, base.registration, s.runtime) {
+        signin_fail(mut s, "This computer's own login could not be read from its registration")
+        return
+    }
     let operator = vars.lookup("HOME") ?? ""
     if !operator.starts_with("/") { signin_fail(mut s, "This computer's home folder is not known"); return }
     let folder = "login-homes/${s.id}"

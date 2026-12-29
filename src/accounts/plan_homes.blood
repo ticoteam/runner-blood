@@ -98,9 +98,10 @@ priv fn plan_login_returned(mut pool: Pool, t: Turn, stored: bool) needs { std.s
 // whatever is here belongs to one that stopped without cleaning up.
 priv fn sweep_real_homes(root: str) needs { std.sys.Fs } {
     if plain_folder(root, "real-turns") { let _ = try std.sys.Fs.remove_tree("$root/real-turns") }
-    // The files a stopped runner's commands read their attempt token from.
+    // The files a stopped runner's commands read their attempt token from, and
+    // those they wrote their error output to.
     for entry in folder_entries(root, "") {
-        if entry.kind == .File && entry.name.len() == 12 && entry.name.starts_with(".turn-") {
+        if entry.kind == .File && entry.name.len() == 12 && (entry.name.starts_with(".turn-") || entry.name.starts_with(".said-")) {
             let _ = try std.sys.Fs.remove("$root/${entry.name}")
         }
     }
@@ -132,7 +133,7 @@ test "a plan's sign-in leaves its home and its sessions stay" {
         }
         let base = "subscriptions/p/demo"
         let files = ["$base/codex/auth.json", "$base/claude/.credentials.json",
-            "$base/antigravity/antigravity-cli/antigravity-oauth-token", ".turn-aB3xYz", "real-turns/t1/KEY"]
+            "$base/antigravity/antigravity-cli/antigravity-oauth-token", ".turn-aB3xYz", ".said-aB3xYz", "real-turns/t1/KEY"]
         for file in files { assert plan_file(root, file, if file.ends_with(".json") { codex.clone() } else { "synthetic" }) }
         assert plan_file(root, files[1], claude) && plan_file(root, "$base/codex/history", "kept")
         assert login_note(root, "$base/codex", "codex", codex) && login_note(root, "$base/claude", "claude", claude)

@@ -1,0 +1,33 @@
+namespace runner
+
+// A computer that sleeps between turns ends its runner once there is no work,
+// and wakes it again for the next turn. Its supervisor reads exit code 0 as
+// "asleep", so every other clean end carries the code that supervisor names.
+priv fn idle_limit_us(config: std.json.Value, live: bool) -> u64 needs { Local } {
+    if live { return idle_seconds(host_env("TICO_IDLE_EXIT_SECS")) * 1000000 }
+    std.num.min<u64>(number(config, "idle_exit_ms", 0), 86400000) * 1000
+}
+
+// Ten years are as good as never, and still fit in microseconds.
+priv fn idle_seconds(value: str) -> u64 {
+    std.num.min<u64>(std.num.parse_u64(value.trim()) ?? 0, 315360000)
+}
+
+priv fn clean_exit(live: bool) -> u8 needs { Local } {
+    if live { restart_code(host_env("TICO_RESTART_EXIT_CODE")) } else { 0 }
+}
+
+priv fn restart_code(value: str) -> u8 {
+    let code = std.num.parse_u64(value.trim()) ?? 0
+    if code <= 125 { code.to_u8() } else { 0 }
+}
+
+test "a runner sleeps only after whole seconds it was given" {
+    assert idle_seconds(" 300 ") == 300 && idle_seconds("18446744073709551615") == 315360000
+    for never in ["", "0", "-5", "1.5", "soon"] { assert idle_seconds(never) == 0 }
+}
+
+test "a clean end carries the code of the supervisor, and none that a shell uses" {
+    assert restart_code("75") == 75 && restart_code("1") == 1 && restart_code("125") == 125
+    for other in ["", "0", "126", "-1", "300", "x"] { assert restart_code(other) == 0 }
+}

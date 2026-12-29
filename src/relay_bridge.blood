@@ -79,7 +79,8 @@ priv fn relay_request(t: Turn, key: str) -> str {
     ask.push("attempt", .Str(t.id.clone()))
     ask.push("ttl_ms", std.json.Value.from_u64(RELAY_DAY))
     ask.push("key", .Str(key.clone()))
-    ask.push("bot", .Str(t.bot.clone()))
+    // The hub names the bot by an opaque id beside the key, or not at all.
+    ask.push("bot", .Str(if t.real.gateway_key.is_empty() { t.bot.clone() } else { t.real.gateway_bot.clone() }))
     ask.push("upstream", .Str(real_gateway(t.real)))
     ask.push("token", .Str(t.loan.token.clone()))
     // The key goes to https or to this computer, and nowhere else.
