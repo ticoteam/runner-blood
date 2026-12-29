@@ -8,7 +8,7 @@ from compare import compared, number, spread, worse
 
 ROADS = {"near": "no delay", "far": "40 ms round trip, 20 Mbit/s up"}
 WORKS = {"short": "Short reply", "long": "Long reply", "tools": "30 tool calls", "file": "Reply with a picture",
-         "cut": "Long reply, road lost for 5 s"}
+         "cut": "Long reply, road lost for 5 s", "back": "Short reply, after 11 other agents had a turn"}
 # Name, percentile, what it says. All are milliseconds a person waits.
 SPEED = [("started", 50, "Message posted to turn shown as started"), ("started", 95, "Message posted to turn shown as started"),
          ("first", 50, "Message posted to first text"), ("first", 95, "Message posted to first text"),
@@ -27,7 +27,8 @@ COST = [("cpu_ms", "Device CPU, ms", 0), ("peak_pss_mib", "Peak memory, runner, 
 # Neither good nor bad by themselves. They say where the time went.
 PARTS = [("asked", 50, "Message posted to model asked"), ("piece_to_hub", 50, "A piece of text written to received by the hub"),
          ("piece_to_hub", 95, "A piece of text written to received by the hub"), ("model", 50, "The scripted model's own time")]
-PART_COUNTS = [("event_uploads", "Uploads of events", 1), ("not_live", "Pieces first shown with a whole message", 1)]
+PART_COUNTS = [("event_uploads", "Uploads of events", 1), ("not_live", "Pieces first shown with a whole message", 1),
+               ("kept_provider", "Share of turns whose provider was kept from the agent's last one", 2)]
 BRIEF = [("first", 50), ("piece", 95), ("complete", 50), ("stored", 50), ("catch_up", 50)]
 BRIEF_COST = ("cpu_ms", "peak_total_pss_mib", "requests", "up_kb", "down_kb", "hub_cpu_ms")
 

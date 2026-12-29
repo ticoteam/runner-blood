@@ -43,6 +43,9 @@ PATIENCE = 60
 TICK = os.sysconf("SC_CLK_TCK")
 # This work ends with a request that comes after the reply, and a turn is over only once it was answered.
 LAST = {"file": "file"}
+# `back` is a short turn of an agent after this many others had theirs: more than the 8 providers Blood keeps for the next
+# turn, fewer than the 20 the first Rust runner keeps on four processors.
+OTHERS = 11
 
 
 class Watch:
@@ -246,7 +249,7 @@ class Session:
 
     def __init__(self, relay, computer, bot, place, road="near"):
         self.relay, self.computer, self.bot, self.place, self.road = relay, computer, bot, place, road
-        self.watch, self.count = None, 0
+        self.watch, self.count, self.provider = None, 0, None
 
     def turn(self, work, warm=False, last=None):
         """Post, watch and check one turn. All times are from the moment before the message is posted."""
@@ -259,6 +262,7 @@ class Session:
             message = self.bot.say(f"bench-do {name} {work}")
             self.watch = Watch(hub, message["conversation_id"])
             self.wait_for_reply(message, work, 0)
+            self.provider = self.played(name)["process"]
             time.sleep(QUIET)
             self.relay.take()
             return None
@@ -268,12 +272,8 @@ class Session:
         message = self.bot.say(f"bench-do {name} {work}")
         gone = self.lose_the_road(name) if work == "cut" else None
         run, done = self.wait_for_reply(message, work, since)
-        path = self.computer.root / f"turns/{name}.json"
-        end = time.monotonic() + 10
-        while not path.exists():
-            assert time.monotonic() < end, "the scripted model never ended the turn"
-            time.sleep(.01)
-        model = json.loads(path.read_text())
+        model = self.played(name)
+        kept, self.provider = model["process"] == self.provider, model["process"]
         requests, opened, up, down = [], 0, 0, 0
 
         def more():
@@ -295,9 +295,18 @@ class Session:
         if warm:
             return None
         found = self.numbers(work, posted, run, done, since, model, stored, requests, opened, up, down)
+        found["count"]["kept_provider"] = int(kept)
         if gone:
             self.after_the_cut(found, gone, model, requests)
         return found
+
+    def played(self, name):
+        """The scripted model's own account of a turn."""
+        path, end = self.computer.root / f"turns/{name}.json", time.monotonic() + 10
+        while not path.exists():
+            assert time.monotonic() < end, "the scripted model never ended the turn"
+            time.sleep(.01)
+        return json.loads(path.read_text())
 
     def lose_the_road(self, name):
         """(lost, back): the road is gone from one moment of the model's turn to another."""
@@ -491,10 +500,12 @@ def main():
                          cpu=cpu and cpu[1]))
         keep()
         link.choose("near")
-        bots = {}
+        bots, others = {}, {}
         for build in builds:
             computer = computer_of(real_hub, company, build, python).enrol().start()
             bots[build["label"]] = computer, computer.bot(build["label"]), computer.bot(build["label"] + "-raw")
+            others[build["label"]] = [computer.bot(f"{build['label']}-{index}")
+                                      for index in range(OTHERS + 1 if "back" in plan["turns"] else 0)]
             # The transcript is off unless an owner turns it on, so only its size is of interest.
             revision = next(bot for bot in company.hub.call("GET", "bots") if bot["slug"] == build["label"] + "-raw")["revision"]
             company.hub.call("POST", f"bots/{build['label']}-raw/definition", dict(capture_stream="on", expected_revision=revision))
@@ -521,13 +532,27 @@ def main():
                         for work, count in plan["turns"].items():
                             if work == "cut" and not link.ROADS[road]:
                                 continue  # nobody loses the way to a hub on the same machine
+                            playing = [session] * count
+                            if work == "back":
+                                if link.ROADS[road]:
+                                    continue  # starting a provider does not use the road
+                                playing = [Session(relay, computer, one, f"b{number}x{index}")
+                                           for index, one in enumerate(others[label])]
+                                for index, one in enumerate(playing):
+                                    one.turn("short")
+                                    if index >= count:
+                                        one.watch.close()
+                                playing = playing[:count]
                             before, hub_before, mine = computer.mark(), hub_cpu(company.hub), []
-                            for _ in range(count):
-                                mine.append(session.turn(work))
+                            for one in playing:
+                                mine.append(one.turn("short" if work == "back" else work))
                                 if work == "file" and not mine[-1]["times"]["stored"]:
                                     break  # this runner sends no file, and each wait for one is ten seconds
                             after, hub_after = computer.mark(), hub_cpu(company.hub)
                             used = after["cpu_ms"] + after["gone_ms"] - before["cpu_ms"] - before["gone_ms"]
+                            for one in playing:
+                                if one is not session:
+                                    one.watch.close()
                             for one in mine:
                                 bodies += one["bodies"]
                             rows.append(dict(

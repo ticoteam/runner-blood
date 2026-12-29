@@ -25,7 +25,8 @@ tico = config.get("tico") or dict(workers=0, hub="")
 assert config["workers"] + tico["workers"] <= 18, "too many hosted machines at once"
 if tico["workers"]:
     assert re.fullmatch(r"[0-9a-f]{40}", tico["hub"]) and 1 <= tico["rounds"] <= 4, "one hub commit serves every build"
-    assert tico["turns"].keys() <= {"short", "long", "tools", "file", "cut"} and all(1 <= n <= 50 for n in tico["turns"].values())
+    assert tico["turns"].keys() <= {"short", "long", "tools", "file", "cut", "back"} and all(1 <= n <= 50 for n in tico["turns"].values())
+    assert tico["turns"].get("back", 1) <= 12, "`back` has twelve agents, and each has one turn that counts"
 assert 0 <= config["workers"] <= 10 and 1 <= config["passes"] <= 2 and 1 <= config["build_repeats"] <= 5
 sources = " ".join(sorted({f"{build['kind']}={build['sha']}" for build in config["builds"]}))
 rust = " ".join(f"{build['label']}={build['sha']}" for build in config["builds"] if build["kind"] == "rust")

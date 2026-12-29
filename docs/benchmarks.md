@@ -42,7 +42,7 @@ For the final comparison, replace the file with this and fill in the commits of
     "hub": "975f3542995bfadd5a729e461fe0a5568e2b037e",
     "workers": 8,
     "rounds": 2,
-    "turns": {"short": 10, "long": 2, "tools": 3, "file": 2, "cut": 2}
+    "turns": {"short": 10, "long": 2, "tools": 3, "file": 2, "cut": 2, "back": 4}
   }
 }
 ```
@@ -53,7 +53,7 @@ out from the first run, the middle one from the length of the scripted turns.
 
 **First prove the harness with a small run.** Use the same file with
 `"workers": 1, "passes": 1, "build_repeats": 1`, and in `tico`
-`"workers": 1, "rounds": 1, "turns": {"short": 2, "long": 1, "tools": 1, "file": 1, "cut": 1}`.
+`"workers": 1, "rounds": 1, "turns": {"short": 2, "long": 1, "tools": 1, "file": 1, "cut": 1, "back": 2}`.
 Expect about 25 minutes on two machines after the build. It is good when every
 job is green, each road measures what it claims, every cell of all four builds
 has a number (but a picture from a runner that sends none), and no line says that
@@ -118,6 +118,15 @@ connections, and a road that is not what it claims stops the session.
 | tools | 30 commands of 60 ms with 2 KB of output each, some text between them, then a reply |
 | file | writes a 600 kB picture into the bot's `artifacts` folder, then a short reply |
 | cut | the long reply on the far road, which loses every packet from 3.5 to 8.5 seconds |
+| back | the short reply again, by an agent whose last turn was before those of 11 others, near road only |
+
+`back` shows what an idle provider kept for the next turn buys. Blood keeps 8. The
+old Rust runner keeps as many as the computer may run turns at once and at least 8,
+which is 20 on these machines. Compare it with `short`, whose provider is always
+kept. The row "share of turns whose provider was kept" says which runner had to
+start one, and the peak memory beside it what keeping them costs. The scripted
+model starts in a few hundredths of a second and the published provider commands
+take longer, so the row shows less than a person gains.
 
 | Row | From | To |
 | --- | --- | --- |
