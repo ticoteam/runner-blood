@@ -25,7 +25,7 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 | Git | Git and `gh` in a turn ask over a private socket. The attempt's token names the turn and the hub decides which repositories its bot may use. A finished turn is refused. `gh` is offered only where the computer has one. |
 | Model gateway | The gateway key stays in the runner. The turn gets a loopback address and a token of its own from one `live relay` child, and both end with the turn. |
 | Browser | The hub's browser commands go to a `live browser` child for each profile, eight at most. Profiles are in `state-RUNNER_ID/browsers`. Stopping the runner closes every browser. |
-| Leftovers | A process that a turn moved out of its group is found by the turn's mark and stopped after the turn. |
+| Leftovers | A process that a turn moved out of its group is found by the turn's mark and stopped after the turn. The token files of a killed runner go at the next start. |
 | Disk | Free space is checked every ten minutes and written to `disk-space.json`. When it is low, old package caches in the home folder are removed at most once an hour, with the result in `disk-cleanup.json`. |
 | Hub outage | Lease, claim, event and heartbeat transfers run without blocking. Once the hub is known to be unreachable, blocking calls fail at once until one of these transfers reaches it again. |
 
@@ -35,7 +35,7 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 * State lives beside it in `state-RUNNER_ID`, with the lock, SQLite store and update status.
 * The hub URL must be an HTTPS origin. Plain HTTP is accepted only for loopback and private one-label hosts.
 * TLS is 1.2 or later with certificate and host checks always on. Roots come from `TICO_CA_BUNDLE`, then the system store, then `tico-ca-bundle.pem` beside the binary. A named bundle that cannot be read is an error, not a reason to fall back.
-* `TICO_RUNNER_PINNED` and `TICO_RUNNER_SELF_UPDATE=0` refuse `--apply`. A running supervised runner sees an applied update, finishes its work and exits so its manager starts the new binary.
+* `TICO_RUNNER_PINNED` and `TICO_RUNNER_SELF_UPDATE=0` refuse `--apply`. A running supervised runner sees an applied update, finishes its work and exits so its manager starts the new binary. Until then, and without a manager, the running process keeps its own version and starts its helpers from the updated file.
 
 * `"clean_caches": false` keeps every cache. `"browser": false` turns the browser off, and `"browser_window": true` shows its window.
 
