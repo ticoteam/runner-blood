@@ -5,18 +5,26 @@ studies in this folder, including [measurements](measurements.md), used a
 separate Rust rewrite and Blood's synthetic mode. Their numbers do not answer
 this question.
 
-It has two parts. **Through Tico** measures what a person waits for, from the
-message they post to the reply on their screen, with Tico's own server in
-between. It decides. **The runner alone** measures one computer closely against
-a stand-in hub, and says why a time is what it is.
+It has three parts. **Use cases** plays what a company's people do in a working
+day: an hour of twelve agents, the same hour on a busy computer and on a home
+line, and what happens to a turn when somebody stops it, writes into it, or
+updates the runner. **Through Tico** takes one turn at a time and measures it
+closely. Both have Tico's own server in between, from the message a person posts
+to the reply on their screen, and these two decide. **The runner alone** measures
+one computer against a stand-in hub, and says why a time is what it is.
 
-A [small run](https://github.com/ticoteam/runner-blood/actions/runs/52553197068)
-on 29 December 2026 proved the harness on hosted machines with all four builds: 52
-turns through Tico and 40 trials of the runner alone, none failed, no text lost or
-repeated. Its times are not results. The table of what compression would save was
-rewritten after it and has run only on a development machine, so the `plan` job
-tries its libraries before anything is built. The
-[first run](#first-run-29-december-2026) below is of the runner alone, with an
+The result opens with a front page in plain words: for each use case what a person
+waits, what it costs the computer, and whether a difference is beyond the noise.
+All other tables follow it.
+
+A [small run](https://github.com/ticoteam/runner-blood/actions/runs/52588916467)
+on 29 December 2026 proved the harness on hosted machines with the old Rust runner
+twice, new Rust `2a1812a` and Blood `7212e3a`: 652 turns in the use cases, 52 one at
+a time and 40 trials of the runner alone. None failed, and no text was lost, repeated
+or refused. Its times are not results, as one machine cannot tell a difference from
+noise. The only empty cells are Blood's pictures, which that revision does not send.
+
+The [first run](#first-run-29-december-2026) below is of the runner alone, with an
 older harness.
 
 ## Run it
@@ -39,30 +47,28 @@ The file holds the final comparison. Fill in the commits of `rust-final` and
   ],
   "old": "rust-base",
   "again": "rust-again",
+  "invalid": {},
   "compare": [["rust-final", "rust-base"], ["blood-final", "rust-base"], ["blood-final", "rust-final"], ["rust-again", "rust-base"]],
-  "workers": 8,
+  "workers": 6,
   "passes": 2,
   "build_repeats": 3,
-  "tico": {
-    "hub": "975f3542995bfadd5a729e461fe0a5568e2b037e",
-    "workers": 8,
-    "rounds": 2,
-    "turns": {"short": 10, "long": 2, "tools": 3, "file": 2, "cut": 2, "back": 4}
-  }
+  "tico": {"hub": "975f3542995bfadd5a729e461fe0a5568e2b037e", "workers": 6, "rounds": 2, "turns": {"short": 10, "long": 2, "tools": 3, "file": 2, "cut": 2, "back": 4}},
+  "cases": {"workers": 6, "turns": 48, "seconds": 120, "things": 4}
 }
 ```
 
-Expect about 45 minutes: about 10 to build, then about 33 through Tico and 30 for
-the runner alone, side by side on 16 machines. These are worked out from the small
-run, which took 9, 9 and 16.
+Expect about an hour: about 13 minutes to build, then about 43 for the use cases, 33
+for one turn at a time and 30 for the runner alone, side by side on 18 machines. The
+first two were measured in the small run, which does the same work there. The others
+are worked out from it.
 
 **First prove the harness with a small run.** Use the same file with
-`"workers": 1, "passes": 1, "build_repeats": 1`, and in `tico`
-`"workers": 1, "rounds": 1, "turns": {"short": 2, "long": 1, "tools": 1, "file": 1, "cut": 1, "back": 2}`.
-It took 25 minutes in all. It is good when every
-job is green, each road measures what it claims, every cell of all four builds
-has a number (but a picture from a runner that sends none), and no line says that
-text was lost, repeated or refused. Its times mean nothing: one worker is never judged.
+`"workers": 1, "passes": 1, "build_repeats": 1`, in `tico`
+`"workers": 1, "rounds": 1, "turns": {"short": 2, "long": 1, "tools": 1, "file": 1, "cut": 1, "back": 2}`,
+and in `cases` `"workers": 1`. It is good when every job is green, each road
+measures what it claims, every cell of all four builds has a number, and no line
+says that text was lost, repeated or refused. Its times mean nothing: one worker is
+never judged. It takes as long as the final one, because the use cases are the same.
 
 The table is in the log and summary of the `table` job. The `benchmark` artifact
 holds it with the raw JSON. To print it again, from the revision that ran, as
@@ -93,7 +99,85 @@ little, and the same row on both roads or at every size proves much.
 A row whose old value is itself wrong is no target. The old runner's 30 ms from a
 cold start to its first claim was such a row: the stand-in hub gave work to a
 computer that had never reported its bots ready, which the real hub refuses
-(`readiness_unknown`). The stand-in now refuses it too.
+(`readiness_unknown`). The stand-in now refuses it too, so in this harness the
+number is a fair one. If another old value turns out to be wrong, name its measure
+(as `PAGE` in `ci/bench/front.py` does) in `"invalid"` in `ci/bench.json`, for
+instance `{"cold_claim_ms": "why it is wrong"}`. The front page then marks the
+number and judges nothing against it.
+
+## Use cases
+
+The same path as in the next section, with the same checks of every turn, by
+`ci/bench/cases.py`. The turns are scripted and their settings are shaped from a
+sample of real sessions, of which only counts were taken.
+
+| Case | What happens |
+| --- | --- |
+| hour | 12 agents on one computer get 49 messages at random moments within two minutes, up to six turns at once, on the `far` road |
+| busy | the same hour, while a thirteenth agent runs a build that keeps every processor of the runner's computer loaded |
+| home | the same hour on a home line |
+| stop | a person presses Stop while the agent runs a command |
+| steer | a person writes three more messages while a turn runs |
+| big | one command prints 400 kB |
+| update | the runner is asked to end during a turn, as an update does, and is started again. Another agent gets a message meanwhile |
+| crash | the runner is killed during a turn and started again at once |
+
+An hour's messages are, of twenty: 8 coding turns (4 to 44 commands, about 23 in
+the middle, printing 100 bytes to 40 kB each, about 5 kB in the middle, and a
+reply of 500 to 2,000 characters), 4 short questions, 4 questions right after an
+answer with two commands each, 2 long written answers and 2 answers with a
+picture. The moments, the kinds and every word come from a seed that is the same
+for every build and for all three hours, so each build gets exactly the same work.
+
+**The home line** has 40 ms each way with 8 ms of jitter, 5 Mbit/s up and 25
+down, and loses one packet in 200 at random. Both directions send single packets
+there, as the kernel would else lose 64 kB at once. The result says how many
+packets were really lost.
+
+**The runner has a computer of its own**, two of the machine's four processors.
+The hub, the road and the person have the others. So the build in `busy` slows the
+runner and its agents and not the hub.
+
+| Row | From | To |
+| --- | --- | --- |
+| shown as stopped | Stop pressed | the person's stream says the turn has ended |
+| command gone | Stop pressed | the command's process is gone |
+| the runner's part of that | the hub has told the runner | the command's process is gone |
+| the agent has the message | message posted | the running model gets it, or a new turn with it begins |
+| longest silence | the runner is asked to end | the longest time without new text until the reply is there |
+| text again | the runner is killed | the first new text on the person's stream |
+
+The rest of a turn is checked as in the next section. Beyond that: a stopped turn
+must end as stopped and keep all text written before the stop, the next message
+must be answered, each message sent into a turn must reach the agent exactly once,
+and after an update or a crash the person must have the finished reply once, with
+all of its text, whatever number of runs it took. How often a turn was begun
+again and how much text of a killed runner never reached the hub are reported
+beside the times.
+
+### What the use cases do not show
+
+- **An hour in two minutes.** Commands follow each other every 270 ms and not about
+  every 8 seconds, and a turn of minutes takes seconds. So what a runner does for
+  each turn, command and byte adds up as in an hour, but what it does by the clock
+  (heartbeats, looking for work) counts for two minutes only, and more turns run at
+  once than in most hours. Providers are never idle for long, so they stay kept.
+- The scripted model takes a message into its turn at once. A real one looks at it
+  after its current step.
+- `update` starts the same build again, and lets running turns end first
+  (`TICO_STOP_DRAIN`), as an update does. Without that both runners end the turns
+  they have, which is not measured.
+- **Stop waits for the hub.** The hub tells a computer of a Stop in its answer to
+  the next renewal of the turn (`request_stop` in `backend/execution.py`), and
+  both runners renew every ten seconds. So a person waits up to ten seconds,
+  whatever the runner. The presses are spread evenly over those ten seconds, and
+  the runner's own part has a row.
+- After a crash each runner gives its cut turn back as it starts, and the hub gives
+  it out again. In two small runs text came again after 3.3 to 10.4 seconds, and the
+  same build had both ends of that. The cause was not looked for, so only a large
+  difference there means anything. The new run writes its text from the beginning.
+- **A build that sends no pictures does less work.** Its lower numbers in the hours
+  and in `file` are shown and never called better. Higher ones still count as worse.
 
 ## Through Tico
 
@@ -153,13 +237,14 @@ twice as live text, and the reply must be word for word what the model said. In 
 `cut` turn no request may arrive while the road is lost. A turn that breaks a rule
 is named under the table and the job fails.
 
-**Turns needed.** The configuration above gives 160 short turns for each build and
-road, 32 long, 48 with tools, 32 with a picture and 32 cut. In a simulation of
-the chain (upload pacing, the road, the hub's 250 ms steps) that finds a build
-which is 5% slower in 88 to 100 of 100 runs for the medians, and for the p95 of
-the first text in 94 or more with short turns but only 62 to 74 with the others.
-The simulation guesses the noise of a hosted machine. The last column of the full
-table has the noise the run really had, which is the smallest difference it can show.
+**Turns needed.** The configuration above gives 120 short turns for each build and
+road, 24 long, 36 with tools, 24 with a picture and 24 cut. In a simulation of
+the chain (upload pacing, the road, the hub's 250 ms steps) with eight workers, a
+build which is 5% slower was found in 88 to 100 of 100 runs for the medians, and
+for the p95 of the first text in 94 or more with short turns but only 62 to 74 with
+the others. Six workers find somewhat less. The simulation guesses the noise of a
+hosted machine. The last column of the full table has the noise the run really had,
+which is the smallest difference it can show.
 
 ### What to know before reading it
 
@@ -171,7 +256,7 @@ table has the noise the run really had, which is the smallest difference it can 
   sends it a little sooner, and "turn shown as started" is usually about 280 ms for every
   runner, because the hub has just shown the person's own message. The row "written
   to received by the hub" shows the runner's own part.
-- Hub CPU includes whatever else the hub does at that moment. In the small run one
+- Hub CPU includes whatever else the hub does at that moment. In an earlier small run one
   row had 3.7 s instead of about 0.6, five minutes after the hub had started. The
   cause was not looked for. Trust that row only over many workers.
 - **The hub takes no compressed request.** Nothing in it reads a request's
@@ -182,8 +267,8 @@ table has the noise the run really had, which is the smallest difference it can 
   processor time for both sides and the sending time saved at 20 and 5 Mbit/s for
   each kind of request. **The saved time is a calculation from bytes and speed, not a
   measured gain.** The far road has 20 Mbit/s; nothing ran at 5.
-- Blood at `d7dcd38` publishes no files on a real hub, so it has no result for
-  `file` until that is built. The scripted transcript is uploaded only by a bot
+- Blood at `7212e3a` publishes no files on a real hub ([real mode](real-mode.md)
+  says so), so it has no result for `file` until that is merged. The scripted transcript is uploaded only by a bot
   with `capture_stream` on, and only its size is reported.
 - The road carries plain HTTP. With TLS each new connection costs at least one
   more round trip, which is why connections have a row. The hub's own proxy could
@@ -246,8 +331,9 @@ busy the machine is.
 ## First run, 29 December 2026
 
 This run is of the runner alone, before the second old copy, the paired build
-times and the readiness rule. Cold start to first claim is no fair comparison in
-it, and build times came from different machines.
+times and the readiness rule. **Rust's cold start to first claim and to a provider
+are invalid in it**: it was given work the real hub would have refused. Build times
+came from different machines.
 
 [Run 52539619468](https://github.com/ticoteam/runner-blood/actions/runs/52539619468): six workers, two passes, 288 trials, none failed.
 Rust `975f354` (base) and `fb3fb13` (final), Blood `195823f`. A cell is the median
@@ -391,8 +477,8 @@ and range over workers.
 | Clean stop, ms | 10 tools | 9 (7 to 16) | 11 (7 to 16) | 48 (32 to 64) | +0 (-0 to +4) +20%, 3/6 | +36 (+24 to +52) +402%, 6/6 = | +36 (+24 to +48) +317%, 6/6 = |
 | Clean stop, ms | 30 tools | 16 (15 to 16) | 16 (15 to 16) | 64 (32 to 64) | -0 (-0 to +0) +0%, 3/6 | +48 (+16 to +48) +311%, 6/6 = | +48 (+16 to +48) +311%, 6/6 = |
 | Cold start to first heartbeat, ms |  | 106 (103 to 119) | 106 (103 to 119) | 64 (63 to 74) | +0 (-1 to +1) -0%, 5/6 | -41 (-45 to -40) -40%, 6/6 = | -42 (-46 to -41) -39%, 6/6 = |
-| Cold start to first claim, ms |  | 30 (27 to 41) | 30 (28 to 39) | 65 (63 to 74) | -0 (-2 to +1) -1%, 4/6 | +35 (+33 to +36) +114%, 6/6 = | +35 (+34 to +35) +117%, 6/6 = |
-| Cold start to a provider running, ms |  | 92 (86 to 110) | 91 (89 to 106) | 131 (127 to 143) | -1 (-4 to +2) -1%, 5/6 | +39 (+33 to +41) +43%, 6/6 = | +39 (+37 to +41) +45%, 6/6 = |
+| Cold start to first claim, ms (Rust's numbers are invalid, see above) |  | 30 (27 to 41) | 30 (28 to 39) | 65 (63 to 74) | -0 (-2 to +1) -1%, 4/6 | +35 (+33 to +36) +114%, 6/6 = | +35 (+34 to +35) +117%, 6/6 = |
+| Cold start to a provider running, ms (Rust's numbers are invalid, see above) |  | 92 (86 to 110) | 91 (89 to 106) | 131 (127 to 143) | -1 (-4 to +2) -1%, 5/6 | +39 (+33 to +41) +43%, 6/6 = | +39 (+37 to +41) +45%, 6/6 = |
 | Restart after a crash to first heartbeat, ms |  | 222 (220 to 349) | 221 (217 to 240) | 102 (95 to 115) | -2 (-127 to +1) -0%, 4/6 | -125 (-243 to -114) -54%, 6/6 = | -122 (-125 to -116) -54%, 6/6 = |
 | Restart after a crash to first claim, ms |  | 40 (37 to 167) | 39 (35 to 55) | 102 (96 to 115) | -1 (-126 to +0) -0%, 4/6 | +59 (-61 to +68) +157%, 5/6 | +60 (+59 to +67) +159%, 6/6 = |
 | Restart after a crash to a new turn claimed, ms |  | 40 (37 to 167) | 39 (35 to 55) | 102 (96 to 115) | -1 (-126 to +0) -1%, 4/6 | +59 (-61 to +68) +157%, 5/6 | +60 (+59 to +67) +158%, 6/6 = |
