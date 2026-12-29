@@ -296,6 +296,21 @@ def scrub(place):
     said = request(place, "publish")
     assert place.remote_head() == clean and said["notes"] == [], said
 
+    # A rebase or an amend that keeps the secret does not free its commit. One without it does.
+    since = place.head()
+    place.commit(place.main, "memory/token.md", SECRET)
+    assert ask()["committed"] == "secret"
+    theirs = place.elsewhere("memory/theirs.md", "theirs\n")
+    for words in (("pull", "-q", "--rebase"), ("commit", "-q", "--amend", "-m", "Another name")):
+        place.git(*words)
+        said = request(place, "publish")
+        assert place.remote_head() == theirs, ("the secret went out", words, said)
+        assert "contains a secret" in said["notes"][0], said
+    (place.main / "memory/token.md").write_text("none\n")
+    place.git("commit", "-q", "-a", "--amend", "-m", "Without it")
+    said = request(place, "publish")
+    assert place.remote_head() == place.head() and said["notes"] == [], said
+
 
 def publish(place):
     # A remote that is away leaves the commits for next time.
