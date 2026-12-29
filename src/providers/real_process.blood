@@ -172,9 +172,11 @@ priv fn grant_open(mut run: RealRun, path: str, token: str) -> bool needs { Loca
 // .None until the answer is complete, however it was asked for.
 priv fn fetch_step(mut run: RealRun, now: u64) -> Option<Fetched> needs { Local } {
     if run.transfer is .Some(handle) {
-        let room = std.bytes.Bytes.zeroed(1000000)
-        let packed = Local.progress(handle, mut room.slice_mut(0, 1000000))
-        if packed == std.u64.MAX { return .None }
+        // Many turns ask at once and look often, so an unfinished answer costs no room.
+        let size = Local.poll_size(handle)
+        if size == std.u64.MAX { return .None }
+        let room = std.bytes.Bytes.zeroed(size)
+        let packed = if size == 0 { 0u64 } else { Local.copy_reply(handle, mut room.slice_mut(0, size)) }
         let wait = if packed == 0 { 0u64 } else { Local.retry_after(handle) }
         real_run_stop(mut run)
         let body = std.text.from_utf8_slice(room.view_of()[0..(packed % 4294967296)]) ?? ""
