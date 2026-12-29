@@ -41,6 +41,7 @@ from orders import orders  # noqa: E402
 now = time.monotonic_ns
 QUIET = .9  # after a turn: longer than either gathering window of the hub, so that no turn starts in the last one's
 PATIENCE = 60
+WAYS = ("near", "far")  # the roads of this half of the benchmark; cases.py has one more
 TICK = os.sysconf("SC_CLK_TCK")
 # This work ends with a request that comes after the reply, and a turn is over only once it was answered.
 LAST = {"file": "file"}
@@ -171,6 +172,17 @@ def computer_of(real_hub, company, build, python):
             self.probe.stdin.flush()
             return json.loads(self.probe.stdout.readline())
 
+        def seen(self):
+            """What the probe has seen so far."""
+            self.probe.stdin.write("seen\n")
+            self.probe.stdin.flush()
+            return json.loads(self.probe.stdout.readline())
+
+        def leave_probe(self):
+            """It cleans up and ends, and nobody reads its last answer."""
+            self.probe.stdout.close()
+            self.probe.stdin.close()
+
         def stop(self):
             """The exit code. What the probe saw meanwhile is in `samples`."""
             self.samples = json.loads(self.probe.communicate("stop\n", timeout=20)[0])
@@ -181,7 +193,7 @@ def computer_of(real_hub, company, build, python):
 
         def kill(self):
             if self.probe:
-                self.probe.stdin.close()  # it cleans up and ends
+                self.leave_probe()
             if self.pid is None:
                 link.root("kill", "-KILL", self.process.pid, check=False)  # it never got as far as the runner
             else:
@@ -262,7 +274,7 @@ class Session:
             # The person's first message opens the conversation, and with it the page.
             message = self.bot.say(f"bench-do {name} {work}")
             self.watch = Watch(hub, message["conversation_id"])
-            self.wait_for_reply(message, work, 0)
+            self.wait_for_reply(message, work, 0, name)
             self.provider = self.played(name)["process"]
             time.sleep(QUIET)
             self.relay.take()
@@ -272,7 +284,7 @@ class Session:
         posted = now()
         message = self.bot.say(f"bench-do {name} {work}")
         gone = self.lose_the_road(name) if work == "cut" else None
-        run, done = self.wait_for_reply(message, work, since)
+        run, done = self.wait_for_reply(message, work, since, name)
         model = self.played(name)
         kept, self.provider = model["process"] == self.provider, model["process"]
         requests, opened, up, down = [], 0, 0, 0
@@ -295,7 +307,7 @@ class Session:
             more()
         if warm:
             return None
-        found = self.numbers(work, posted, run, done, since, model, stored, requests, opened, up, down)
+        found = self.numbers(work, name, posted, run, done, since, model, stored, requests, opened, up, down)
         found["count"]["kept_provider"] = int(kept)
         if gone:
             self.after_the_cut(found, gone, model, requests)
@@ -337,9 +349,9 @@ class Session:
         found["times"]["catch_up"] = [(max(waiting) - back) / 1e6]
         found["times"]["away"] = [(back - lost) / 1e6]
 
-    def wait_for_reply(self, message, work, since):
+    def wait_for_reply(self, message, work, since, name, patience=PATIENCE):
         """(run, when the finished reply was on the stream)."""
-        hub, watch, wanted = self.bot.hub, self.watch, script.answer(work).strip()
+        hub, watch, wanted = self.bot.hub, self.watch, script.answer(work, name).strip()
         runs = lambda: hub.rows("SELECT a.id, a.state FROM attempts a JOIN jobs j ON j.id=a.job_id WHERE j.message_id=?",
                                 message["id"])
         if not since:
@@ -359,7 +371,7 @@ class Session:
                     return at
             return None
 
-        at = watch.until(reply, since, "the finished reply")
+        at = watch.until(reply, since, "the finished reply", patience)
         found = runs()
         assert len(found) == 1, f"{len(found)} runs for one message"
         return found[0]["id"], at
@@ -376,12 +388,12 @@ class Session:
                 return request["answered"]
         return None
 
-    def numbers(self, work, posted, run, done, since, model, stored, requests, opened, up, down):
-        plan = [(what, detail) for _, what, detail in script.parts(work) if what != "picture"]
+    def numbers(self, work, name, posted, run, done, since, model, stored, requests, opened, up, down):
+        plan = [(what, detail) for _, what, detail in script.parts(work, name) if what != "picture"]
         assert len(model["stamps"]) == len(plan), "the scripted model did not play its whole turn"
         wrote = {}
         for (what, detail), (_, at) in zip(plan, model["stamps"], strict=True):
-            wrote[what, int(detail[1][:4]) if what == "piece" else detail if what in ("tool", "told") else detail[0]] = at
+            wrote[what, int(detail[1][:4]) if what == "piece" else detail[0]] = at
         written = {number: at for (what, number), at in wrote.items() if what == "piece"}
         mine = [(at, data) for at, topic, data in self.watch.events[since:] if topic == "runs" and data.get("run_id") == run]
         steps = [(at, data["output"]) for at, data in mine if data.get("output")]
@@ -416,12 +428,14 @@ class Session:
             (here.keys() - written.keys(), "text nobody wrote reached the person"),
             (numbers != list(range(1, len(numbers) + 1)), "the run's steps in the hub's database have gaps")) if bad]
         tools = [at for at, step in steps if step["kind"] == "tool"]
-        calls = [at for (what, _), at in sorted(wrote.items(), key=lambda item: item[1]) if what in ("tool", "told")]
+        calls = [at for (what, _), at in sorted(wrote.items(), key=lambda item: item[1]) if what in ("tool", "told", "hold", "burn")]
         if len(tools) != len(calls):
             wrong.append(f"{len(calls)} tool steps were written and {len(tools)} reached the person")
         ms = lambda later, earlier: (later - earlier) / 1e6
         times = dict(
             started=[ms(started, posted)], asked=[ms(model["asked"], posted)], first=[ms(here[min(written)], posted)],
+            # What the model's own pace does not explain, so that turns of every kind compare.
+            added=[ms(here[min(written)], posted) - ms(written[min(written)], model["asked"])],
             piece=[ms(here[number], at) for number, at in written.items()],
             piece_to_hub=[ms(there[number], at) for number, at in written.items() if number in there],
             tool=[ms(there_at, at) for there_at, at in zip(tools, calls)] if len(tools) == len(calls) else [],
@@ -477,7 +491,7 @@ def main():
     relay = Relay(company.hub)
     try:
         roads = {}
-        for road in link.ROADS:
+        for road in WAYS:
             link.choose(road)
             roads[road] = link.check(road)
             print("road", road, {name: round(value, 2) for name, value in roads[road].items()}, flush=True)
@@ -500,7 +514,7 @@ def main():
             assert computer.stop() == 0, "the runner did not stop cleanly"
         places = orders(len(builds))
         for number in range(plan["rounds"]):
-            roads = list(link.ROADS)[::1 if (worker + number) % 2 else -1]
+            roads = list(WAYS)[::1 if (worker + number) % 2 else -1]
             for step, road in enumerate(roads):
                 for place, index in enumerate(places[(worker + number * 2 + step) % len(places)]):
                     label = builds[index]["label"]

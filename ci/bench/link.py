@@ -6,7 +6,7 @@ sits on that cable alone, so connecting, sending and waiting for an answer all p
 real road. The person's side of the hub never touches the cable.
 
   link.py relay HUB_PORT     run the relay; `take` on stdin answers with everything since the last one
-  link.py measure            run inside the namespace: the round trip and the speed, over real connections
+  link.py measure BYTES      run inside the namespace: the round trip and the speed, over real connections
   link.py enter SPEC         run as root: become the user inside the namespace, then the program in SPEC"""
 import asyncio
 import json
@@ -22,9 +22,11 @@ import time
 SPACE, OUTSIDE, INSIDE = "bench", "bench-hub", "bench-run"
 HERE, THERE, NAME = "10.203.0.1", "10.203.0.2", "hub"  # a runner takes plain HTTP only from loopback or a one-word name
 PORT, ECHO = 8400, 8401
-# Milliseconds each way, then megabits a second up and down. `far` is a home or office line to a hub in the same
-# part of the world: 40 ms there and back.
-ROADS = {"near": None, "far": (20, 20, 100)}
+# Milliseconds each way, megabits a second up and down, milliseconds of jitter, and the percentage of packets lost.
+# `far` is an office line to a hub in the same part of the world: 40 ms there and back. `home` is a home line that
+# others in the house use too.
+ROADS = {"near": None, "far": (20, 20, 100, 0, 0), "home": (40, 5, 25, 8, .5)}
+CPUS = None  # the processors of everything started inside; None is all of them
 
 
 def root(*command, check=True):
@@ -44,22 +46,40 @@ def build():
         root("sh", "-c", f"echo '{HERE} {NAME}' >> /etc/hosts")
 
 
+def shape(road, way, lost=None):
+    """The kernel's words for one direction of a road. With a speed set, netem never lets a packet overtake another."""
+    delay, *speeds, jitter, loss = ROADS[road]
+    return (f"root netem delay {delay}ms {f'{jitter}ms' if jitter else ''} rate {speeds[way == 'down']}mbit limit 20000 "
+            f"loss {loss if lost is None else lost}%")
+
+
 def choose(road):
     root("tc", "qdisc", "del", "dev", OUTSIDE, "root", check=False)
     root("tc", "-n", SPACE, "qdisc", "del", "dev", INSIDE, "root", check=False)
+    # The kernel hands this cable up to 64 kB as one packet. Where packets get lost, each must be a real one.
+    single = 1 if ROADS[road] and ROADS[road][4] else 65535
+    root("ip", "link", "set", "dev", OUTSIDE, "gso_max_segs", single)
+    root("ip", "-n", SPACE, "link", "set", "dev", INSIDE, "gso_max_segs", single)
     if ROADS[road]:
-        delay, up, down = ROADS[road]
-        shape = lambda speed: ("root", "netem", "delay", f"{delay}ms", "rate", f"{speed}mbit", "limit", 20000)
-        root("tc", "-n", SPACE, "qdisc", "add", "dev", INSIDE, *shape(up))
-        root("tc", "qdisc", "add", "dev", OUTSIDE, *shape(down))
+        root("tc", "-n", SPACE, "qdisc", "add", "dev", INSIDE, *shape(road, "up").split())
+        root("tc", "qdisc", "add", "dev", OUTSIDE, *shape(road, "down").split())
+
+
+def packets():
+    """(sent, lost) on the cable since the road was chosen, both ways together."""
+    sent = lost = 0
+    for where in (("tc", "-s", "-j", "qdisc", "show", "dev", OUTSIDE), ("tc", "-n", SPACE, "-s", "-j", "qdisc", "show", "dev", INSIDE)):
+        for row in json.loads(root(*where).stdout):
+            sent, lost = sent + row.get("packets", 0), lost + row.get("drops", 0)
+    return sent, lost
 
 
 def cut(road, off):
     """Lose every packet both ways, or none again. Nobody is told, as when a laptop leaves its network: each side
     finds out by its own time limits and the kernel's repeats."""
-    delay, up, down = ROADS[road]
-    shape = lambda speed: f"root netem delay {delay}ms rate {speed}mbit limit 20000 loss {100 if off else 0}%"
-    root("sh", "-c", f"tc -n {SPACE} qdisc change dev {INSIDE} {shape(up)} && tc qdisc change dev {OUTSIDE} {shape(down)}")
+    lost = 100 if off else None
+    root("sh", "-c", f"tc -n {SPACE} qdisc change dev {INSIDE} {shape(road, 'up', lost)} && "
+                     f"tc qdisc change dev {OUTSIDE} {shape(road, 'down', lost)}")
 
 
 def inside(command, env, cwd, pid=None, **options):
@@ -67,22 +87,24 @@ def inside(command, env, cwd, pid=None, **options):
     spec = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
     with spec:
         json.dump(dict(command=[str(word) for word in command], env=env, cwd=str(cwd), uid=os.getuid(), gid=os.getgid(),
-                       groups=os.getgroups(), pid=pid and str(pid)), spec)
+                       groups=os.getgroups(), pid=pid and str(pid), cpus=CPUS), spec)
     return subprocess.Popen(["sudo", "-n", sys.executable, "-B", str(Path(__file__).resolve()), "enter", spec.name], **options)
 
 
 def check(road):
     """Measure the road from inside. A road that is not what it claims to be ends the benchmark."""
-    asked = inside([sys.executable, "-B", Path(__file__).resolve(), "measure"], dict(PATH="/usr/bin:/bin"), "/",
+    asked = inside([sys.executable, "-B", Path(__file__).resolve(), "measure", 500_000 if ROADS[road] and ROADS[road][4] else 3_000_000], dict(PATH="/usr/bin:/bin"), "/",
                    stdout=subprocess.PIPE, text=True)
     said = asked.communicate(timeout=60)[0]
     assert asked.returncode == 0, "the road could not be measured"
     found = json.loads(said)
     want = ROADS[road]
-    trip, up = (2 * want[0], want[1]) if want else (0, None)
-    assert trip <= found["round_trip_ms"] <= trip + 2, (road, found)
-    assert trip <= found["connect_ms"] <= trip + 2, (road, found)
-    assert up is None or .8 * up <= found["up_mbit"] <= 1.1 * up, (road, found)
+    trip, up, jitter, loss = (2 * want[0], want[1], want[3], want[4]) if want else (0, None, 0, 0)
+    # Jitter moves a round trip by twice its size at most, but for one in twenty. Lost packets keep a connection far
+    # below the speed of its road: that is what they do to a runner too.
+    assert trip - 2 * jitter <= found["round_trip_ms"] <= trip + 2 + 3 * jitter, (road, found)
+    assert trip - 2 * jitter <= found["connect_ms"] <= trip + 2 + 3 * jitter, (road, found)
+    assert up is None or (.1 if loss else .8) * up <= found["up_mbit"] <= 1.1 * up, (road, found)
     return found
 
 
@@ -100,7 +122,7 @@ def measure():
             line.sendall(b"\1")
             assert line.recv(1) == b"\1"
             trips.append((time.monotonic() - begin) * 1000)
-        size = 3_000_000
+        size = int(sys.argv[2])
         begin = time.monotonic()
         line.sendall(b"\2" + size.to_bytes(8, "big") + bytes(size))
         assert line.recv(1) == b"\2"
@@ -114,6 +136,8 @@ def enter(path):
     space = os.open(f"/run/netns/{SPACE}", os.O_RDONLY)
     os.setns(space, os.CLONE_NEWNET)
     os.close(space)
+    if spec["cpus"]:
+        os.sched_setaffinity(0, spec["cpus"])
     os.setgroups(spec["groups"])
     os.setgid(spec["gid"])
     os.setuid(spec["uid"])

@@ -8,14 +8,16 @@ has the same sign. `=` marks one that has the same sign in every worker.
 
 With `old` and `again` in bench.json, two copies of the old runner, the last
 column names every build that is worse than the old runner beyond the noise.
-`worse` in compare.py has the rule. The benchmark through Tico comes first, from
-tico_table.py: it decides, and the table of the runner alone says why."""
+`worse` in compare.py has the rule. The front page and the use cases come first,
+from front.py, then the benchmark through Tico, from tico_table.py: these decide,
+and the table of the runner alone says why."""
 import json
 from pathlib import Path
 from statistics import median
 import sys
 
 from compare import compared, number, spread, worse
+import front
 import tico_table
 
 # Name, what it says, digits, and whether the short table has it.
@@ -76,8 +78,11 @@ def main():
     config = json.loads((Path(__file__).resolve().parent.parent / "bench.json").read_text())
     labels = [build["label"] for build in config["builds"]]
     rows = [row for path in sorted(folder.rglob("worker-*.json")) for row in json.loads(path.read_text())]
+    front.page(config, rows)
+    if not short:
+        front.details(config, rows)
     tico_table.show(config, rows, short)
-    rows = [row for row in rows if row["kind"] not in ("tico", "bodies", "road")]
+    rows = [row for row in rows if row["kind"] not in ("tico", "bodies", "road", "case")]
     built = [json.loads(path.read_text()) for path in sorted(folder.rglob("build.json"))]
     pairs = config["compare"]
     old, again = config.get("old"), config.get("again")

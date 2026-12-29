@@ -2,7 +2,8 @@
 
 `old` names the build that no other may be worse than, and `again` a second copy
 of it. How far the two copies differ is the noise that table.py allows for.
-`tico` is the part through a real hub, and `workers` that of the runner alone; either may be left out or 0."""
+`tico` is the part through a real hub, `cases` the use cases through the same hub, and `workers` that of the runner
+alone; each may be left out or have 0 workers."""
 import json
 from pathlib import Path
 import re
@@ -22,7 +23,11 @@ if "old" in config or "again" in config:
 assert len({build["sha"] for build in config["builds"] if build["kind"] == "blood"}) <= 1, "one Blood revision at a time"
 # Other branches need the hosted machines too.
 tico = config.get("tico") or dict(workers=0, hub="")
-assert config["workers"] + tico["workers"] <= 18, "too many hosted machines at once"
+cases = config.get("cases") or dict(workers=0)
+assert config["workers"] + tico["workers"] + cases["workers"] <= 18, "too many hosted machines at once"
+if cases["workers"]:
+    assert re.fullmatch(r"[0-9a-f]{40}", tico["hub"]), "the use cases run on the hub of `tico`"
+    assert 20 <= cases["turns"] <= 60 and 40 <= cases["seconds"] <= 180 and 1 <= cases["things"] <= 5, cases
 if tico["workers"]:
     assert re.fullmatch(r"[0-9a-f]{40}", tico["hub"]) and 1 <= tico["rounds"] <= 4, "one hub commit serves every build"
     assert tico["turns"].keys() <= {"short", "long", "tools", "file", "cut", "back"} and all(1 <= n <= 50 for n in tico["turns"].values())
@@ -34,5 +39,7 @@ print("repeats=" + json.dumps(list(range(1, config["build_repeats"] + 1))))
 print("sources=" + sources)
 print("workers=" + json.dumps(list(range(config["workers"]))))
 print("rust=" + rust)
-print("tico_workers=" + json.dumps(list(range(tico["workers"]))))
+jobs = [dict(part=part, worker=worker) for part, count in (("tico", tico["workers"]), ("cases", cases["workers"]))
+        for worker in range(count)]
+print("tico_jobs=" + json.dumps(jobs))
 print("hub=" + tico["hub"])

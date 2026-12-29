@@ -22,7 +22,7 @@ jobs:
       sources: ${{ steps.plan.outputs.sources }}
       workers: ${{ steps.plan.outputs.workers }}
       rust: ${{ steps.plan.outputs.rust }}
-      tico_workers: ${{ steps.plan.outputs.tico_workers }}
+      tico_jobs: ${{ steps.plan.outputs.tico_jobs }}
       hub: ${{ steps.plan.outputs.hub }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -82,7 +82,7 @@ jobs:
   # The hub's public listener is a small Rust program from the hub's source.
   relay:
     needs: plan
-    if: needs.plan.outputs.tico_workers != '[]'
+    if: needs.plan.outputs.tico_jobs != '[]'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -101,20 +101,22 @@ jobs:
           path: ${{ runner.temp }}/relay/release/tico-screen-relay
           if-no-files-found: error
 
+  # `tico` is one turn at a time, `cases` a working hour and what happens in it.
   tico:
     needs: [plan, build, relay]
-    if: needs.plan.outputs.tico_workers != '[]'
+    if: needs.plan.outputs.tico_jobs != '[]'
     strategy:
       fail-fast: false
-      max-parallel: 10
+      max-parallel: 14
       matrix:
-        worker: ${{ fromJSON(needs.plan.outputs.tico_workers) }}
-    name: through Tico ${{ matrix.worker }}
+        include: ${{ fromJSON(needs.plan.outputs.tico_jobs) }}
+    name: through Tico, ${{ matrix.part }} ${{ matrix.worker }}
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
       RUST: ${{ needs.plan.outputs.rust }}
       HUB: ${{ needs.plan.outputs.hub }}
+      PART: ${{ matrix.part }}
       WORKER: ${{ matrix.worker }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -155,11 +157,11 @@ jobs:
           export TICO_SOURCE="$RUNNER_TEMP/hub" TICO_PYTHON="$RUNNER_TEMP/hub-venv/bin/python"
           export TICO_SCREEN_RELAY_BIN="$RUNNER_TEMP/relay/tico-screen-relay"
           # The system's own Python, which root can also run: it enters the namespace and reads /proc for the harness.
-          /usr/bin/python3 -B ci/bench/tico.py "$WORKER" "$RUNNER_TEMP/builds" "$RUNNER_TEMP/results"
+          /usr/bin/python3 -B "ci/bench/$PART.py" "$WORKER" "$RUNNER_TEMP/builds" "$RUNNER_TEMP/results"
       - if: "!cancelled()"
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: tico-results-${{ matrix.worker }}
+          name: ${{ matrix.part }}-results-${{ matrix.worker }}
           path: ${{ runner.temp }}/results
           if-no-files-found: error
 

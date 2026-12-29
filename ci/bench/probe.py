@@ -3,8 +3,8 @@
 It runs as root, because a runner may hide its files in /proc from its own user.
 The stand-in provider is recognised by its program file and kept apart, with
 everything it starts: only its memory is reported, in a number of its own. One
-command a line on stdin: `mark` answers with a full reading, `stop` answers with
-every sample taken since the start."""
+command a line on stdin: `mark` answers with a full reading, `seen` with
+every sample taken since the start, and `stop` does the same and ends."""
 import json
 import os
 from pathlib import Path
@@ -132,9 +132,10 @@ def main():
         print("ready", flush=True)
         while True:
             if select.select([sys.stdin], [], [], .1)[0]:
-                if sys.stdin.readline().strip() != "mark":
+                word = sys.stdin.readline().strip()
+                if word not in ("mark", "seen"):
                     break
-                print(json.dumps(tree.full()), flush=True)
+                print(json.dumps(tree.full() if word == "mark" else samples), flush=True)
                 continue
             count += 1
             if count % 5 == 0:
