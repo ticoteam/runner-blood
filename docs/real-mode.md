@@ -56,4 +56,6 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 * Tool connections go to the hub's own proxy with the token the hub gave, so a turn never uses the relay's `tool` leases.
 * A voice turn's processes carry no mark. Marks left by a runner that crashed are not swept.
 * macOS removes no caches, because it cannot say whether one is in use. It also hides the environment of its own programs, so a sweep can miss those.
+* The heartbeat does not say whether a bot's repository is present, at which commit, or published. The hub then lets a person move a bot whose history exists only on this computer. The Rust runner reports it and the hub refuses the move.
+* A state folder last used by the Rust runner opens, and so does the reverse, but a conversation starts a new provider session after the switch.
 * `doctor` reports a bot as not ready until login facts exist for its account.

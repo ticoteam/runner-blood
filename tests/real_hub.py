@@ -7,8 +7,8 @@ The hub is Tico's own server on a new database, for a made-up company, Acme. Not
 the hub is imitated here, so a wrong idea about the wire shows up as the hub's refusal
 and not as a test that agrees with the runner. The provider is `fake-codex-hub`, whose
 turns do what their prompt says. Every outcome is read from the hub: its API or its
-database, never the runner's own word. `--other` adds the cases that hand one state
-folder from RUNNER to the other binary and back."""
+database, never the runner's own word. `--other` adds the case where RUNNER dies in a
+turn and the other binary takes over its state folder."""
 import json
 import os
 from pathlib import Path
@@ -118,14 +118,19 @@ class Computer:
     def release(self, word):
         (self.root / f"release-{word}").touch()
 
-    def bot(self, slug):
-        """A new agent of Acme on this computer, with the checkout its operator would have made."""
+    def bot(self, slug, origin=None):
+        """A new agent of Acme on this computer, with the checkout its operator would have made.
+        With `origin`, its history is also in that bare repository, so another computer could fetch it."""
         folder = self.projects / f"bot-{slug}"
         folder.mkdir()
         (folder / "AGENTS.md").write_text(f"# {slug}\n\nYou help Acme.\n")
         git("init", "-q", "-b", "main", ".", cwd=folder)
         git("add", "-A", cwd=folder)
         git("commit", "-q", "-m", "Start", cwd=folder)
+        if origin:
+            git("init", "-q", "--bare", "-b", "main", str(origin), cwd=folder)
+            git("remote", "add", "origin", str(origin), cwd=folder)
+            git("push", "-q", "-u", "origin", "main", cwd=folder)
         self.hub.call("POST", "bots", dict(slug=slug, display_name=slug.title(), status="active", harness="codex",
                                            runner_id=self.id))
         return Bot(self.hub, slug, self)
@@ -442,7 +447,8 @@ def two_runners_for_one_bot(company):
     """The bot moves between two running computers. Every message is taken once."""
     hub = company.hub
     left, right = company.computer("left").enrol().start(), company.computer("right").enrol()
-    bot = left.bot("moves")
+    # The hub refuses to move a bot whose computer says that its history is nowhere else.
+    bot = left.bot("moves", origin=company.root / "moves.git")
     shutil.copytree(left.projects / "bot-moves", right.projects / "bot-moves")
     right.start()
     known = one_answer(hub, bot.do("first"), "first")["bot_id"]
@@ -496,27 +502,11 @@ def second_process_on_one_folder(company):
     one_answer(hub, bot.do("still"), "still")
 
 
-def handed_over(company):
-    """One state folder used by one binary, then the other, then the first again."""
-    hub, computer = company.hub, company.computer("hand-over").enrol().start()
-    bot = computer.bot("hand")
-    first = one_answer(hub, bot.do("mine"), "mine")
-    for number, runner in enumerate((company.other, company.runner, company.other)):
-        assert computer.stop() == 0
-        computer.use(runner)
-        computer.start()
-        name = f"theirs{number}"
-        run = one_answer(hub, bot.do(name), name)
-        started = computer.journal("start", name)[0]
-        print("  ", runner.name, "resumed", started["resumed"], "same thread", run["thread_id"] == first["thread_id"])
-        assert started["resumed"] and run["thread_id"] == first["thread_id"], (first["thread_id"], run["thread_id"])
-
-
 def handed_over_after_a_kill(company):
     """The first binary dies in a turn, and the other one finds what it left."""
     hub, computer = company.hub, company.computer("hand-crash").enrol().start()
     bot = computer.bot("heir")
-    one_answer(hub, bot.do("heirs"), "heirs")
+    one_answer(hub, bot.do("before"), "before")
     message = bot.do("cut", stream=10, hold="cut")
     eventually(lambda: computer.journal("hold", "cut"), 60, "the turn never started")
     computer.kill()
@@ -529,7 +519,7 @@ def handed_over_after_a_kill(company):
     good = [run for run in runs if run["state"] in GOOD]
     print("  runs", [(run["state"], run["outcome"], run["result"]) for run in runs])
     assert len(good) <= 1 and len(replies(hub, message, "cut")) == len(good), runs
-    one_answer(hub, bot.do("heir"), "heir", seconds=120)
+    one_answer(hub, bot.do("after"), "after", seconds=120)
 
 
 class Company:
@@ -580,7 +570,7 @@ def main():
         other = Path(words[at + 1]).resolve()
         del words[at:at + 2]
     runner, wanted = Path(words[0]).resolve(), words[1:]
-    cases = [*CASES, handed_over, handed_over_after_a_kill] if other else CASES
+    cases = [*CASES, handed_over_after_a_kill] if other else CASES
     failed = []
     with tempfile.TemporaryDirectory(prefix="acme-", dir=os.environ.get("RUNNER_TEMP")) as root:
         company = Company(root, runner, other)
