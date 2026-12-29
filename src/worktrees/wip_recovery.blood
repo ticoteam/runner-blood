@@ -93,6 +93,7 @@ priv struct CleanupFingerprint {
     branch: str = ""
     dir_owner: str = ""
     index_hash: str = ""
+    message_hash: str = ""
     tree_hash: str = ""
     untracked: u64 = 0
     ignored: u64 = 0
@@ -137,11 +138,8 @@ priv fn capture_cleanup_fingerprint(name: str, base: str, path: str) -> CleanupF
         std.sys.IoError { .. } => fail Refusal { detail: "concurrent_dir_replaced" },
     }
     let metadata = linked_metadata(base, path)?
-    checkout_admin(metadata, false) catch {
-        Refusal { detail } => {
-            if detail.contains("locked") { fail Refusal { detail: "concurrent_lock" } }
-            fail Refusal { detail }
-        },
+    checkout_admin(metadata, .Fingerprint) catch {
+        Refusal { detail } => fail Refusal { detail },
         std.sys.IoError { .. } => fail Refusal { detail: "concurrent_dir_replaced" },
     }
     let dir_owner = lane_owner(path)?
@@ -149,6 +147,13 @@ priv fn capture_cleanup_fingerprint(name: str, base: str, path: str) -> CleanupF
     let head = git(path, ["rev-parse", "--verify", "HEAD"])?
     let index_bytes = std.sys.Fs.read("$metadata/index")?
     let index_hash = std.enc.hex_32(std.crypto.sha256(index_bytes.view_of()))
+    // A successful commit leaves this file behind. Only read-only inspection
+    // admits it, and a later edit must invalidate the proof.
+    let message = "$metadata/COMMIT_EDITMSG"
+    let message_hash = if entry_exists(message)? {
+        let bytes = std.sys.Fs.read(message)?
+        std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    } else { "" }
     let tree_hash = tree_content_digest(path) catch {
         Refusal { detail } => {
             if detail == "parked file has another owner" || detail == "unsupported parked entry" {
@@ -160,13 +165,14 @@ priv fn capture_cleanup_fingerprint(name: str, base: str, path: str) -> CleanupF
     }
     let untracked = count_nul_entries(git(path, ["ls-files", "--others", "--exclude-standard", "-z"])?)
     let ignored = count_nul_entries(git(path, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])?)
-    CleanupFingerprint { head, branch, dir_owner, index_hash, tree_hash, untracked, ignored }
+    CleanupFingerprint { head, branch, dir_owner, index_hash, message_hash, tree_hash, untracked, ignored }
 }
 
 priv fn diff_cleanup_fingerprint(before: CleanupFingerprint, after: CleanupFingerprint) -> str {
     if before.dir_owner != after.dir_owner { return "concurrent_dir_replaced" }
     if before.branch != after.branch || before.head != after.head { return "concurrent_ref_change" }
     if before.index_hash != after.index_hash { return "concurrent_index_change" }
+    if before.message_hash != after.message_hash { return "concurrent_message_change" }
     if before.untracked != after.untracked { return "concurrent_untracked_file" }
     if before.ignored != after.ignored { return "concurrent_ignored_file" }
     if before.tree_hash != after.tree_hash { return "concurrent_content_change" }
@@ -223,6 +229,7 @@ test "cleanup fingerprint diff names the exact concurrent mutation class" {
     assert diff_cleanup_fingerprint(base, CleanupFingerprint { dir_owner: "1:101", ..sample_cleanup_fp() }) == "concurrent_dir_replaced"
     assert diff_cleanup_fingerprint(base, CleanupFingerprint { head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", ..sample_cleanup_fp() }) == "concurrent_ref_change"
     assert diff_cleanup_fingerprint(base, CleanupFingerprint { index_hash: "idx2", ..sample_cleanup_fp() }) == "concurrent_index_change"
+    assert diff_cleanup_fingerprint(base, CleanupFingerprint { message_hash: "draft", ..sample_cleanup_fp() }) == "concurrent_message_change"
     assert diff_cleanup_fingerprint(base, CleanupFingerprint { tree_hash: "tree2", ..sample_cleanup_fp() }) == "concurrent_content_change"
     assert diff_cleanup_fingerprint(base, CleanupFingerprint { untracked: 1, tree_hash: "tree2", ..sample_cleanup_fp() }) == "concurrent_untracked_file"
     assert diff_cleanup_fingerprint(base, CleanupFingerprint { ignored: 1, tree_hash: "tree2", ..sample_cleanup_fp() }) == "concurrent_ignored_file"

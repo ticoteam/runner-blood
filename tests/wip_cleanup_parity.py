@@ -174,6 +174,17 @@ def test_concurrent_cleanup_verification():
         expect_drift(lambda: ignored.write_text("ignored\n"), "concurrent_ignored_file",
                      lambda: ignored.unlink(missing_ok=True))
 
+        # Inspect Git's ordinary commit message but reject a changed draft.
+        meta_dir = Path(git(work, "rev-parse", "--absolute-git-dir"))
+        message = meta_dir / "COMMIT_EDITMSG"
+        saved = message.read_bytes()
+        assert b"add gitignore" in saved
+        expect_drift(lambda: message.write_bytes(b"next draft\n"), "concurrent_message_change",
+                     lambda: message.write_bytes(saved))
+        unknown = meta_dir / "extra-draft"
+        expect_drift(lambda: unknown.write_bytes(b"keep me"), "parked metadata needs review",
+                     lambda: unknown.unlink())
+
         # 4. Staged index change.
         def stage_change():
             tracked.write_bytes(bytes(mutated))
@@ -192,9 +203,6 @@ def test_concurrent_cleanup_verification():
                      lambda: git(work, "reset", "-q", "--hard", prev_head))
 
         # 6. Concurrent .git/index.lock.
-        meta_dir = Path(git(work, "rev-parse", "--git-dir"))
-        if not meta_dir.is_absolute():
-            meta_dir = (work / meta_dir).resolve()
         lock = meta_dir / "index.lock"
         expect_drift(lambda: lock.write_text("locked"), "concurrent_lock",
                      lambda: lock.unlink(missing_ok=True))

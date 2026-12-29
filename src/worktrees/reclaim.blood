@@ -154,7 +154,15 @@ priv fn reclaim_root(id: str, key: str) -> str needs { std.sys.Fs } fails { Refu
     root
 }
 
-priv fn checkout_admin(metadata: str, interrupted: bool) needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+priv enum CheckoutInspection {
+    Parked
+    Interrupted
+    Fingerprint
+}
+
+priv fn checkout_admin(metadata: str, mode: CheckoutInspection) needs { std.sys.Fs } fails { Refusal, std.sys.IoError } {
+    let interrupted = mode is .Interrupted
+    let inspecting = mode is .Fingerprint
     for item in std.sys.Fs.list(metadata)? {
         let name = item.name.clone()
         let path = std.path.join(metadata, name)
@@ -167,8 +175,13 @@ priv fn checkout_admin(metadata: str, interrupted: bool) needs { std.sys.Fs } fa
             }
         } else if item.kind != .File || std.sys.Fs.lstat(path)?.nlink != 1 ||
             (name != "HEAD" && name != "commondir" && name != "gitdir" &&
+                !(inspecting && name == "COMMIT_EDITMSG") &&
                 !(interrupted && (name == "index.lock" || name == "locked")) &&
                 !(!interrupted && (name == "index" || name == "ORIG_HEAD"))) {
+            if inspecting {
+                if name.ends_with(".lock") || name == "locked" { fail Refusal { detail: "concurrent_lock" } }
+                fail Refusal { detail: "parked metadata needs review" }
+            }
             fail Refusal { detail: "parked checkout locked or unfinished" }
         }
     }
@@ -185,7 +198,7 @@ priv fn confirm_parked(name: str, id: str, key: str, marker: str, path: str, lin
     }
     managed(base, name)?
     let metadata = linked_metadata(base, path)?
-    checkout_admin(metadata, false)?
+    checkout_admin(metadata, .Parked)?
     let table = group_load()?
     if table.filtered || entry_exists("turn-groups.lost")? || table.ids.lookup(link.path) != .Some(link.group) {
         fail Refusal { detail: "parked checkout group changed" }

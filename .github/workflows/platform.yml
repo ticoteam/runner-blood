@@ -2,7 +2,7 @@ name: Optimized platform checks
 on:
   push:
     branches: [mchusma/runner-blood]
-    paths: ['.github/workflows/platform.yml', 'ci/bootstrap.sh', 'ci/review.txt', 'src/worktrees/**', 'src/jobs/**', 'tests/jobs.py', 'tests/jobs_reminders.py', 'tests/jobs_push.py', 'tests/providers/replay.py', 'src/**/*.c', 'tests/providers/acp_detached.py', 'tests/keeper_process.py', 'tests/agy_identity.py', 'tests/agy_tools.py', 'src/services/team_tool.blood', 'src/services/team_routes.blood', 'src/services/pi_tools.blood', 'tests/pi_tools.py', 'src/providers/acp_*.blood', 'tests/providers/fake-provider', 'tests/closed_wal.py', 'tests/burst_recovery.py']
+    paths: ['tests/services_teardown.py', 'tests/wip_cleanup_parity.py', 'tests/cli_manifest_parity.py', 'src/services/relay.blood', 'src/services/browser.blood', 'src/services/exits.blood', 'src/commands/flight.blood', 'src/commands/record.blood', 'src/commands/diagnostics.blood', 'src/catalog/manifest.blood', '.github/workflows/platform.yml', 'ci/bootstrap.sh', 'ci/review.txt', 'src/worktrees/**', 'src/jobs/**', 'tests/jobs.py', 'tests/jobs_reminders.py', 'tests/jobs_push.py', 'tests/providers/replay.py', 'src/**/*.c', 'tests/providers/acp_detached.py', 'tests/keeper_process.py', 'tests/agy_identity.py', 'tests/agy_tools.py', 'src/services/team_tool.blood', 'src/services/team_routes.blood', 'src/services/pi_tools.blood', 'tests/pi_tools.py', 'src/providers/acp_*.blood', 'tests/providers/fake-provider', 'tests/closed_wal.py', 'tests/burst_recovery.py']
 permissions:
   contents: read
 jobs:
@@ -21,6 +21,15 @@ jobs:
       - run: bash ci/bootstrap.sh
       - id: compile
         run: blood build --release runner.main -o "$RUNNER_TEMP/runner"
+      - name: Check relay, browser, proxy and watcher teardown
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/services_teardown.py "$RUNNER_TEMP/runner"
+      - name: Preserve divergent WIP and detect checkout changes
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/wip_cleanup_parity.py "$RUNNER_TEMP/runner"
+      - name: Check flight redaction, Git records and manifest ranges
+        if: "!cancelled() && steps.compile.outcome == 'success'"
+        run: python3 tests/cli_manifest_parity.py "$RUNNER_TEMP/runner"
       - name: Measure sixty five-millisecond waits without queue traffic
         run: |
           python3 - "$RUNNER_TEMP/runner" <<'PY'
