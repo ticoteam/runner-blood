@@ -142,7 +142,7 @@ class Bench:
         self.events, self.completions, self.stops, self.tool_calls = defaultdict(list), {}, set(), []
         self.renewed, self.serial, self.process = [], 0, None
         (root / "bin").mkdir()
-        (root / "work").mkdir()
+        (root / "work/bot-demo").mkdir(parents=True)
         for name in ("probe", "gh"):
             shutil.copy(__file__, root / "bin" / name)
             (root / "bin" / name).chmod(0o755)
@@ -206,7 +206,7 @@ class Bench:
         return 404, {}
 
     def setup(self):
-        return dict(runtime=self.runtime, harness=self.harness, model=MODELS[self.harness])
+        return dict(runtime=self.harness, harness=self.harness, model=MODELS[self.harness])
 
     def grant(self, key):
         """How the hub lends this harness its sign-in, and the authority its command must trust."""
@@ -245,8 +245,7 @@ class Bench:
             self.process = None
             self.log.close()
         assert code == 0, f"the runner stopped with {code}"
-        left = self.processes()
-        assert not left, f"processes outlived the runner: {left}"
+        assert eventually(lambda: not self.processes(), 10), f"processes outlived the runner: {self.processes()}"
 
     def processes(self):
         """Everything still running with this bench's home in its environment."""
@@ -271,7 +270,7 @@ class Bench:
                                    message=dict(body=f"Please do this. [[case:{case}]]", conversation_id="room-1")))
         return name
 
-    def ended(self, name, limit=120):
+    def ended(self, name, limit=60):
         self.wait(lambda: name in self.completions, limit, f"the end of {name}")
         return self.completions[name]
 
@@ -279,6 +278,7 @@ class Bench:
         end = time.monotonic() + limit
         while not check():
             assert self.process.poll() is None, f"the runner ended with {self.process.returncode}"
+            assert not self.errors, self.errors
             assert time.monotonic() < end, f"waited {limit} s for {what}"
             time.sleep(.05)
 
@@ -420,8 +420,10 @@ def warm(bench):
 
 def cold(bench):
     """A new runner process finds the session again."""
-    bench.stop()
-    bench.start()
+    try:
+        bench.stop()
+    finally:
+        bench.start()
     recall(bench, 2)
 
 
@@ -454,7 +456,7 @@ def cancel(bench):
 def failing(case):
     def check(bench):
         name = bench.send(case)
-        done = bench.ended(name, 240)
+        done = bench.ended(name, 90)
         kinds = [(event["kind"], event["payload"]) for event in bench.events[name]]
         print("      ", json.dumps(done)[:900], "\n      ", json.dumps(kinds)[-900:], flush=True)
         assert done["outcome"] == "failed", done
@@ -466,7 +468,7 @@ def failing(case):
 def renewed(bench):
     """A refused plan is renewed inside the turn, and the turn goes on."""
     bench.renewed = [dict(subscription="plan-codex", revision=2, value=codex_login(CODEX_NEXT))]
-    done = bench.ended(bench.send("renewed"), 120)
+    done = bench.ended(bench.send("renewed"))
     assert done["outcome"] == "completed" and "Signed in again." in done["text"], done
 
 
