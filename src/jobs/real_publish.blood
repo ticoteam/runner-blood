@@ -286,7 +286,7 @@ priv fn yaml_indent(line: str) -> u64 {
     n
 }
 
-priv fn yaml_word(raw: str) -> Option<str> {
+priv fn yaml_scalar(raw: str) -> Option<str> {
     let text = raw.trim().clone()
     if text.len() >= 2 {
         let first = text.byte(0)
@@ -307,7 +307,7 @@ priv fn yaml_flow(raw: str) -> PublishPlan {
     let plan = PublishPlan { told: true }
     let inner = text[1..text.len()-1].clone()
     for item in inner.split(",") {
-        let .Some(word) = yaml_word(item) else { return PublishPlan { problem: "its list of folders cannot be read" } }
+        let .Some(word) = yaml_scalar(item) else { return PublishPlan { problem: "its list of folders cannot be read" } }
         if !word.is_empty() { plan.folders.push(word) }
     }
     plan
@@ -351,7 +351,7 @@ priv fn yaml_publish(text: str) -> PublishPlan {
     while at < lines.len() && yaml_indent(lines[at]) >= indent {
         let line = lines[at].trim().clone()
         if !line.starts_with("- ") { break }
-        let .Some(word) = yaml_word(line[2..line.len()]) else { return PublishPlan { problem: "its list of folders cannot be read" } }
+        let .Some(word) = yaml_scalar(line[2..line.len()]) else { return PublishPlan { problem: "its list of folders cannot be read" } }
         plan.told = true
         plan.folders.push(word)
         at += 1
