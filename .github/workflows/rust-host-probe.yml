@@ -1,0 +1,39 @@
+name: Rust host probe
+# Temporary: revisions of the Rust runner, and Blood, against the parts of the real system a Rust branch changes.
+on:
+  push:
+    branches: [mchusma/prod-next-host]
+permissions:
+  contents: read
+concurrency:
+  group: rust-host-probe
+  cancel-in-progress: true
+jobs:
+  system:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma'
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [8757d9c6aa3c48382b61704d98f208de17d77f8d]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood-runner
+      - if: matrix.revision != 'blood'
+        uses: ./.github/actions/rust-runner
+        with:
+          revision: ${{ matrix.revision }}
+      - run: |
+          if [ ${{ matrix.revision }} = blood ]; then set -- "$BLOOD_RUNNER"; else set -- "$RUST_RUNNER" "$TICO_SOURCE"; fi
+          failed=0
+          for name in git disk turns; do
+            echo "::group::$name"
+            python3 -B "tests/real_os_$name.py" "$@" || { failed=1; echo "::error::$name failed"; }
+            echo "::endgroup::"
+          done
+          # Whether a store opens on a full disk can depend on where its last blocks fell.
+          python3 -B -c 'import sys; sys.path.insert(0, "tests"); import real_os_disk as disk; disk.suite().run(*[disk.makes_room] * 8)' "$@" || failed=1
+          exit $failed
