@@ -36,7 +36,7 @@ priv fn playbook_ratio(left: str, right: str) -> f64 {
     let regions: Vec<ComparisonRange> = [ComparisonRange { left: 0, end_left: a.len(), right: 0, end_right: b.len() }]
     let matches: u64 = 0
     while !regions.is_empty() {
-        let span = regions.pop() catch { _ => break }
+        let span = regions.pop() catch { std.NotFound {} => break }
         let best: u64 = 0
         let x = span.left
         let y = span.right
@@ -106,10 +106,10 @@ priv fn playbook_note(bot: str, a: std.json.Value) -> str needs { std.sys.Fs } {
     let score = -1.0
     let folder = bot_path(bot, "playbooks", false)
     if folder.is_empty() { return "" }
-    let meta = std.sys.Fs.lstat(folder) catch { _ => return "" }
+    let meta = std.sys.Fs.lstat(folder) catch { std.sys.IoError { .. } => return "" }
     if !(meta.kind is .Dir) { return "" }
     let paths: Vec<str> = []
-    let entries = std.sys.Fs.list(folder) catch { _ => return "" }
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return "" }
     for item in entries {
         if item.kind is .File && item.name.ends_with(".md") && identifier(item.name) {
             paths.push("playbooks/${item.name}")

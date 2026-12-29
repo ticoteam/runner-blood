@@ -34,16 +34,16 @@ priv fn marker(folder: str, revision: u64) -> bool needs { std.sys.Fs } {
 
 pub fn clean_homes() -> u64 needs { std.sys.Fs } {
     let root = "subscription-fixture"
-    let stat = std.sys.Fs.lstat(root) catch { _ => return 0 }
+    let stat = std.sys.Fs.lstat(root) catch { std.sys.IoError { .. } => return 0 }
     if !(stat.kind is .Dir) || (stat.mode & 63u16) != 0 { return 0 }
-    let entries = std.sys.Fs.list(root) catch { _ => return 0 }
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return 0 }
     let removed: u64 = 0
     for folder in entries {
         if !(folder.kind is .Dir) || !folder.name.starts_with("slot-") { continue }
         let path = "$root/${folder.name}"
-        let meta = std.sys.Fs.lstat(path) catch { _ => continue }
+        let meta = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
         if !(meta.kind is .Dir) || meta.dev != stat.dev || (meta.mode & 63u16) != 0 { continue }
-        let record = std.sys.Fs.lstat("$path/revision.json") catch { _ => continue }
+        let record = std.sys.Fs.lstat("$path/revision.json") catch { std.sys.IoError { .. } => continue }
         if record.kind is .File && marker(path, 0) { removed += 1 }
     }
     removed

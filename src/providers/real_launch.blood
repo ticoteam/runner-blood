@@ -325,8 +325,8 @@ priv fn real_find(mut pool: Pool, mut real: RealTurn, now: u64) needs { Local, s
 
 // An update replaces the file, so the old answer is not asked for again.
 priv fn banner_identity(program: str) -> str needs { std.sys.Fs } {
-    let path = std.sys.Fs.resolve(program) catch { _ => return program.clone() }
-    let stat = std.sys.Fs.lstat(path) catch { _ => return program.clone() }
+    let path = std.sys.Fs.resolve(program) catch { std.sys.IoError { .. } => return program.clone() }
+    let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return program.clone() }
     "$path:${stat.dev}:${stat.inode}:${stat.len}"
 }
 
@@ -478,7 +478,7 @@ priv fn real_private(mut pool: Pool, mut t: Turn, folder: str, files: Vec<SkillF
         pool.homes.push(TurnHome { path: folder.clone(), owner: "real", bot: t.bot.clone(), runtime: "", plan: t.id.clone() })
     }
     for file in files {
-        std.sys.Fs.write_durable("$folder/${file.path}", file.content, .Stable) catch { _ => return false }
+        std.sys.Fs.write_durable("$folder/${file.path}", file.content, .Stable) catch { std.sys.IoError { .. } => return false }
     }
     true
 }
@@ -489,7 +489,7 @@ priv fn real_open_folder(mut pool: Pool) -> bool needs { std.sys.Fs } {
     if pool.real_swept { return skill_dir("real-turns") }
     pool.real_swept = true
     if (try std.sys.Fs.lstat("real-turns")) is .Ok(_) {
-        std.sys.Fs.remove_tree("real-turns") catch { _ => return false }
+        std.sys.Fs.remove_tree("real-turns") catch { std.sys.IoError { .. } => return false }
     }
     skill_dir("real-turns")
 }
@@ -527,10 +527,10 @@ priv fn real_sign_in(mut pool: Pool, mut t: Turn, mut vars: Map<str, str>, plan:
         if !missing && revision > 0 && current == "$revision" { continue }
         let parent = std.path.parent(path) ?? folder
         if parent != folder && !skill_dir(parent) { return refused }
-        std.sys.Fs.write_durable(path, file.content, .Stable) catch { _ => return refused }
+        std.sys.Fs.write_durable(path, file.content, .Stable) catch { std.sys.IoError { .. } => return refused }
     }
     if external { let _ = try std.sys.Fs.remove("$folder/auth.json") }
-    std.sys.Fs.write_durable(marker, "$revision", .Stable) catch { _ => return refused }
+    std.sys.Fs.write_durable(marker, "$revision", .Stable) catch { std.sys.IoError { .. } => return refused }
     if !pays {
         // A shell has no protocol to take a token over. It needs the file.
         if external { return refused }
@@ -558,7 +558,7 @@ priv fn plan_folder(id: str, bot: str, runtime: str) -> bool needs { std.sys.Fs 
 priv fn real_folder(t: Turn) -> str needs { std.sys.Fs } {
     let checkout = turn_checkout(t.attempt)
     if !checkout.is_empty() {
-        let found = std.sys.Fs.resolve(checkout) catch { _ => return "" }
+        let found = std.sys.Fs.resolve(checkout) catch { std.sys.IoError { .. } => return "" }
         return found
     }
     let named = string(field(t.attempt, "config"), "folder")

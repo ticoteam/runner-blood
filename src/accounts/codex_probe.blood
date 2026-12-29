@@ -93,14 +93,14 @@ priv fn codex_job_response(mut p: ClaudeProbe, job: ClaudeJob, reply: std.json.V
 priv fn codex_job_cached(home: PageScratch) -> u64 needs { std.sys.Fs } {
     if home.identity.is_empty() || page_identity(home.path) != home.identity { return 0 }
     let path = "${home.path}/models_cache.json"
-    let meta = std.sys.Fs.lstat(path) catch { _ => return 0 }
+    let meta = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return 0 }
     if meta.kind != .File || meta.nlink != 1 || meta.len > 8192 || (meta.mode & 63u16) != 0 { return 0 }
-    let text = std.sys.Fs.read_text(path) catch { _ => return 0 }
-    let current = std.sys.Fs.lstat(path) catch { _ => return 0 }
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return 0 }
+    let current = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return 0 }
     if current.inode != meta.inode || current.dev != meta.dev || current.nlink != 1 ||
         text.len() != meta.len || page_identity(home.path) != home.identity { return 0 }
     let fetched = string(json(text), "fetched_at")
-    let at = std.time.parse_rfc3339(fetched) catch { _ => return 0 }
+    let at = std.time.parse_rfc3339(fetched) catch { std.Malformed { .. } => return 0 }
     if at.ns <= 0 { return 0 }
     (at.ns.to_u64() + 500000) / 1000000
 }

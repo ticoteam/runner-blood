@@ -8,8 +8,8 @@ namespace runner.catalog;
 // chooses its program from its own name.
 pub fn runnable(path: str) -> bool needs { std.sys.Fs } {
     if !path.starts_with("/") || path.contains("\n") || path.contains("\r") { return false }
-    let real = std.sys.Fs.resolve(path) catch { _ => return false }
-    let stat = std.sys.Fs.lstat(real) catch { _ => return false }
+    let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return false }
+    let stat = std.sys.Fs.lstat(real) catch { std.sys.IoError { .. } => return false }
     if stat.kind != .File { return false }
     (stat.mode & 73u16) != 0
 }

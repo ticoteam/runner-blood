@@ -16,10 +16,10 @@ priv fn agy_scratch_bound(base: str, name: str) -> PageScratch needs { std.sys.F
     let root = std.path.join(base, ".agy-scratch")
     if page_identity(root).is_empty() { return PageScratch {} }
     let record = std.path.join(root, name)
-    let before = std.sys.Fs.lstat(record) catch { _ => return PageScratch {} }
+    let before = std.sys.Fs.lstat(record) catch { std.sys.IoError { .. } => return PageScratch {} }
     if before.kind != .File || before.nlink != 1 || before.len > 160 { return PageScratch {} }
-    let line = std.sys.Fs.read_text(record) catch { _ => return PageScratch {} }
-    let after = std.sys.Fs.lstat(record) catch { _ => return PageScratch {} }
+    let line = std.sys.Fs.read_text(record) catch { std.sys.IoError { .. } | std.Malformed { .. } => return PageScratch {} }
+    let after = std.sys.Fs.lstat(record) catch { std.sys.IoError { .. } => return PageScratch {} }
     if after.kind != .File || after.inode != before.inode || after.dev != before.dev || after.nlink != 1 ||
         line.len() != before.len { return PageScratch {} }
     let home = claude_binding(line)
@@ -34,12 +34,12 @@ priv fn agy_scratch_hold(base: str, home: PageScratch) -> bool needs { std.sys.F
     if name.is_empty() || page_identity(std.path.join(base, home.path)) != home.identity { return false }
     let root = std.path.join(base, ".agy-scratch")
     if (try std.sys.Fs.lstat(root)) is .Err(_) {
-        std.sys.Fs.create_dir_mode(root, 448) catch { _ => return false }
+        std.sys.Fs.create_dir_mode(root, 448) catch { std.sys.IoError { .. } => return false }
     }
     if page_identity(root).is_empty() { return false }
     let record = std.path.join(root, name)
     if (try std.sys.Fs.lstat(record)) is .Ok(_) { return false }
-    std.sys.Fs.write_durable(record, "${home.path}:${home.identity}", .Stable) catch { _ => return false }
+    std.sys.Fs.write_durable(record, "${home.path}:${home.identity}", .Stable) catch { std.sys.IoError { .. } => return false }
     let bound = agy_scratch_bound(base, name)
     bound.path == home.path && bound.identity == home.identity
 }
@@ -50,7 +50,7 @@ priv fn agy_scratch_close(base: str, home: PageScratch) needs { std.sys.Fs } {
     if home.identity.is_empty() { return }
     let folder = std.path.join(base, home.path)
     if page_identity(folder) == home.identity {
-        std.sys.Fs.remove_tree(folder) catch { _ => return }
+        std.sys.Fs.remove_tree(folder) catch { std.sys.IoError { .. } => return }
     }
     let name = agy_scratch_name(home)
     let bound = agy_scratch_bound(base, name)
@@ -63,7 +63,7 @@ priv fn agy_scratch_close(base: str, home: PageScratch) needs { std.sys.Fs } {
 priv fn agy_scratch_sweep(base: str) -> u64 needs { std.sys.Fs } {
     let root = std.path.join(base, ".agy-scratch")
     if page_identity(root).is_empty() { return 0 }
-    let entries = std.sys.Fs.list(root) catch { _ => return 0 }
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return 0 }
     let cleared: u64 = 0
     for entry in entries {
         let home = agy_scratch_bound(base, entry.name)

@@ -74,7 +74,7 @@ priv fn skill_json(files: Vec<SkillFile>) -> str {
 
 priv fn skill_dir(path: str) -> bool needs { std.sys.Fs } {
     if (try std.sys.Fs.lstat(path)) is .Ok(meta) { return meta.kind is .Dir }
-    std.sys.Fs.create_dir_mode(path, 448) catch { _ => return false }
+    std.sys.Fs.create_dir_mode(path, 448) catch { std.sys.IoError { .. } => return false }
     true
 }
 
@@ -117,17 +117,17 @@ priv fn materialize(root: str, plan: Vec<SkillFile>) -> bool needs { std.sys.Fs 
                 if !paths.insert(path.clone()) { return false }
                 if fresh {
                     if (try std.sys.Fs.lstat(path)) is .Ok(_) { return false }
-                    std.sys.Fs.write_durable(path, f.content, .Stable) catch { _ => return false }
+                    std.sys.Fs.write_durable(path, f.content, .Stable) catch { std.sys.IoError { .. } => return false }
                 }
-                let stat = std.sys.Fs.lstat(path) catch { _ => return false }
+                let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
                 if !(stat.kind is .File) || stat.nlink != 1 || stat.len != f.content.len() || (stat.mode & 73u16) != 0 { return false }
-                let actual = std.sys.Fs.read_text(path) catch { _ => return false }
+                let actual = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
                 if actual != f.content { return false }
             }
         }
     }
     for dir in dirs {
-        let entries = std.sys.Fs.list(dir) catch { _ => return false }
+        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return false }
         for entry in entries {
             if !(entry.kind is .Dir) && !(entry.kind is .File) { return false }
             if !paths.contains(std.path.join(dir, entry.name)) { return false }
@@ -138,7 +138,7 @@ priv fn materialize(root: str, plan: Vec<SkillFile>) -> bool needs { std.sys.Fs 
 
 // Remove a staged entry without following a link that replaced it.
 priv fn discard_skills(path: str) -> bool needs { std.sys.Fs } {
-    let entry = std.sys.Fs.lstat(path) catch { _ => return true }
+    let entry = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return true }
     if entry.kind is .Dir { return (try std.sys.Fs.remove_tree(path)) is .Ok(_) }
     (try std.sys.Fs.remove(path)) is .Ok(_)
 }
@@ -160,11 +160,11 @@ priv fn skill_stage_name(name: str) -> bool {
     true
 }
 priv fn prune_skills(base: str, keep: str, now: i64) needs { std.sys.Fs } {
-    let entries = std.sys.Fs.list(base) catch { _ => return }
+    let entries = std.sys.Fs.list(base) catch { std.sys.IoError { .. } => return }
     for entry in entries {
         if entry.name == keep || !skill_stage_name(entry.name) { continue }
         let path = std.path.join(base, entry.name)
-        let found = std.sys.Fs.lstat(path) catch { _ => continue }
+        let found = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
         if entry.name.starts_with(".") || (now > 172_800_000_000_000 && found.modified.ns < now - 172_800_000_000_000) {
             let _ = discard_skills(path)
         }
@@ -194,12 +194,12 @@ priv fn place_skills(base: str, leaf: str, plan: Vec<SkillFile>, now: i64) -> bo
         return false
     }
     if (try std.sys.Fs.lstat(folder)) is .Ok(_) {
-        std.sys.Fs.rename(folder, aside) catch { _ => {
+        std.sys.Fs.rename(folder, aside) catch { std.sys.IoError { .. } => {
             let _ = discard_skills(fresh)
             return false
         } }
     }
-    std.sys.Fs.rename(fresh, folder) catch { _ => {
+    std.sys.Fs.rename(fresh, folder) catch { std.sys.IoError { .. } => {
         let _ = discard_skills(fresh)
         return false
     } }
@@ -210,7 +210,7 @@ priv fn place_skills(base: str, leaf: str, plan: Vec<SkillFile>, now: i64) -> bo
 // A process started in a checkout cannot use a path relative to the runner.
 priv fn skill_folder(folder: str, checkout: str) -> str needs { std.sys.Fs } {
     if folder.is_empty() || checkout.is_empty() { return folder.clone() }
-    std.sys.Fs.resolve(folder) catch { _ => "" }
+    std.sys.Fs.resolve(folder) ?? ""
 }
 
 priv fn stage_skills(port: u64, aid: str, bot: str) -> str needs { Local, std.sys.Fs, std.sys.Clock } {

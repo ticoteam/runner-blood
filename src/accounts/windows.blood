@@ -14,7 +14,7 @@ priv fn stamp(seconds: u64) -> std.json.Value {
 
 priv fn epoch(value: std.json.Value) -> u64 {
     if value is .Str(raw) {
-        let ts = std.time.parse_rfc3339(raw) catch { _ => return 0 }
+        let ts = std.time.parse_rfc3339(raw) catch { std.Malformed { .. } => return 0 }
         if ts.ns <= 0 { return 0 }
         return ts.ns.to_u64() / 1_000_000_000
     }
@@ -147,9 +147,12 @@ priv fn claude(mut windows: Windows, events: std.json.Value, now: u64) -> str {
         let info = get(items[i], "rate_limit_info")
         let unified = get(info, "unifiedWindows")
         for period in ["five_hour", "seven_day"] {
-            let value = if text(info, "rateLimitType") == period && get(unified, period).is_null() { info.clone() } else { get(unified, period) }
-            let used = get(value, "utilization").as_f64() ?? -1.0
-            let reset = epoch(get(value, "resetsAt"))
+            let value = get(unified, period)
+            let whole = value.is_null() && text(info, "rateLimitType") == period
+            let share = if whole { get(info, "utilization") } else { get(value, "utilization") }
+            let resets = if whole { get(info, "resetsAt") } else { get(value, "resetsAt") }
+            let used = share.as_f64() ?? -1.0
+            let reset = epoch(resets)
             if used < 0.0 || used > 1.0 || reset == 0 { continue }
             let w = reading(std.json.Value.from_f64(used * 100.0), reset, now)
             if period == "seven_day" { windows.weekly = w.clone(); result = "succeeded" }

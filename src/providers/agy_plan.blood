@@ -25,19 +25,19 @@ priv fn agy_plan_row(a: std.json.Value) -> std.json.Value {
 // an old plan never discards the bot's synthetic conversation.
 priv fn agy_plan_store(bot: str) -> bool needs { std.sys.Fs } {
     if !identifier(bot) { return false }
-    let base = std.sys.Fs.lstat("subscription-fixture") catch { _ => return false }
+    let base = std.sys.Fs.lstat("subscription-fixture") catch { std.sys.IoError { .. } => return false }
     if base.kind != .Dir || (base.mode & 63u16) != 0 { return false }
     let folder = "subscription-fixture/conversation-$bot"
     if (try std.sys.Fs.lstat(folder)) is .Err(_) {
-        std.sys.Fs.create_dir_mode(folder, 448) catch { _ => return false }
+        std.sys.Fs.create_dir_mode(folder, 448) catch { std.sys.IoError { .. } => return false }
     }
-    let dir = std.sys.Fs.lstat(folder) catch { _ => return false }
+    let dir = std.sys.Fs.lstat(folder) catch { std.sys.IoError { .. } => return false }
     if dir.kind != .Dir || (dir.mode & 63u16) != 0 || dir.dev != base.dev { return false }
-    let entries = std.sys.Fs.list(folder) catch { _ => return false }
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return false }
     if entries.len() > 256 { return false }
     for entry in entries {
         if !identifier(entry.name) { return false }
-        let meta = std.sys.Fs.lstat("$folder/${entry.name}") catch { _ => return false }
+        let meta = std.sys.Fs.lstat("$folder/${entry.name}") catch { std.sys.IoError { .. } => return false }
         if meta.kind != .File || meta.nlink != 1 || meta.dev != dir.dev { return false }
     }
     true
@@ -50,7 +50,7 @@ priv fn agy_plan_temp(bot: str) -> bool needs { std.sys.Fs } {
     if !identifier(bot) { return false }
     let folder = "subscription-fixture/temp-$bot"
     if (try std.sys.Fs.lstat(folder)) is .Err(_) {
-        std.sys.Fs.create_dir_mode(folder, 448) catch { _ => return false }
+        std.sys.Fs.create_dir_mode(folder, 448) catch { std.sys.IoError { .. } => return false }
     }
     // This also requires a private parent on the same device.
     !home_owner(folder).is_empty()
@@ -61,7 +61,7 @@ priv fn agy_plan_prepare(mut t: Turn) -> bool needs { std.sys.Fs } {
     let plan = agy_plan_row(t.attempt)
     let id = string(plan, "id")
     let revision = number(plan, "revision", 0)
-    let root = std.sys.Fs.resolve(".") catch { _ => "" }
+    let root = std.sys.Fs.resolve(".") ?? ""
     let parts = t.plan_home.split("/")
     if plan.is_null() || root.is_empty() || root.contains("\n") || root.contains("\r") ||
         parts.len() != 2 || parts[0] != "subscription-fixture" || !parts[1].starts_with("turn-") ||

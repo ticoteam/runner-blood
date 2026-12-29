@@ -27,13 +27,13 @@ priv fn operator_files() -> Vec<str> needs { Local } {
 // folders and never the entry itself, so a link and its target stay distinct.
 priv fn same_entry(a: str, b: str) -> bool needs { std.sys.Fs } {
     if a == b { return true }
-    let first = std.sys.Fs.lstat(a) catch { _ => return false }
-    let second = std.sys.Fs.lstat(b) catch { _ => return false }
+    let first = std.sys.Fs.lstat(a) catch { std.sys.IoError { .. } => return false }
+    let second = std.sys.Fs.lstat(b) catch { std.sys.IoError { .. } => return false }
     first.dev == second.dev && first.inode == second.inode
 }
 
 priv fn retire_file(path: str, kept: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
-    let stat = std.sys.Fs.lstat(path) catch { _ => return false }
+    let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
     if stat.kind is .Dir { return false }
     for named in kept { if same_entry(named, path) { return false } }
     if (try std.sys.Fs.remove(path)) is .Ok(_) {
@@ -47,10 +47,10 @@ priv fn retire_file(path: str, kept: Vec<str>) -> bool needs { std.sys.Fs, std.s
 // A link found inside the folder is removed itself. Nothing behind it is read.
 priv fn remove_folder(path: str, depth: u64) -> bool needs { std.sys.Fs } {
     if depth > 64 { return false }
-    let entries = std.sys.Fs.list(path) catch { _ => return false }
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return false }
     for entry in entries {
         let child = std.path.join(path, entry.name)
-        let stat = std.sys.Fs.lstat(child) catch { _ => return false }
+        let stat = std.sys.Fs.lstat(child) catch { std.sys.IoError { .. } => return false }
         if stat.kind is .Dir {
             if !remove_folder(child, depth + 1) { return false }
         } else if (try std.sys.Fs.remove(child)) is .Err(_) { return false }
@@ -59,7 +59,7 @@ priv fn remove_folder(path: str, depth: u64) -> bool needs { std.sys.Fs } {
 }
 
 priv fn retire_mail_folder(folder: str, kept: Vec<str>) -> u64 needs { Local, std.sys.Fs, std.sys.Stdio } {
-    let stat = std.sys.Fs.lstat(folder) catch { _ => return 0 }
+    let stat = std.sys.Fs.lstat(folder) catch { std.sys.IoError { .. } => return 0 }
     if !(stat.kind is .Dir) { return if retire_file(folder, kept) { 1 } else { 0 } }
     let removed: u64 = 0
     for name in ["mail.db", "mail.db-wal", "mail.db-shm", "mail.db-journal", "audit.jsonl"] {

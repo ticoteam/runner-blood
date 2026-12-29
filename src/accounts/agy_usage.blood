@@ -89,7 +89,7 @@ priv fn agy_usage_real(mut host: AgyUsage, t: Turn, now: u64) needs { std.sys.Fs
 }
 
 priv fn agy_usage_launch(job: AgyUsageJob, folder: str, until: u64) -> Option<std.ffi.MutPtr<u8>> needs { Local, std.sys.Fs } {
-    let root = std.sys.Fs.resolve(folder) catch { _ => return .None }
+    let root = std.sys.Fs.resolve(folder) catch { std.sys.IoError { .. } => return .None }
     let gemini = "$folder/.gemini"
     if !skill_dir(gemini) || !skill_dir("$gemini/antigravity-cli") { return .None }
     for file in agy_sign_in(job.login) { if !plan_file(gemini, file.path, file.content) { return .None } }
@@ -108,7 +108,7 @@ priv fn agy_usage_launch(job: AgyUsageJob, folder: str, until: u64) -> Option<st
 }
 
 priv fn agy_usage_private(path: str) -> bool needs { std.sys.Fs } {
-    let stat = std.sys.Fs.lstat(path) catch { _ => return false }
+    let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
     stat.kind == .File && stat.nlink == 1 && (stat.mode & 63u16) == 0
 }
 
@@ -117,17 +117,17 @@ priv fn agy_usage_private(path: str) -> bool needs { std.sys.Fs } {
 priv fn agy_usage_marker(home: str, revision: u64, unified: bool) -> bool needs { std.sys.Fs } {
     let parent = "$home/.gemini"
     let folder = "$parent/antigravity-cli"
-    std.sys.Fs.create_dir_mode(parent, 448) catch { _ => return false }
-    std.sys.Fs.create_dir_mode(folder, 448) catch { _ => return false }
+    std.sys.Fs.create_dir_mode(parent, 448) catch { std.sys.IoError { .. } => return false }
+    std.sys.Fs.create_dir_mode(folder, 448) catch { std.sys.IoError { .. } => return false }
     if page_identity(parent).is_empty() || page_identity(folder).is_empty() { return false }
     let legacy = "$folder/antigravity-oauth-token"
     let file = if unified { "$legacy-unified" } else { legacy.clone() }
     let body = "{\"fixture\":true,\"unified\":$unified,\"revision\":$revision}"
-    std.sys.write_text(file, body) catch { _ => return false }
+    std.sys.write_text(file, body) catch { std.sys.IoError { .. } => return false }
     if !agy_usage_private(file) { return false }
     if !unified { return true }
     let session = "$legacy-unified-session"
-    std.sys.write_text(session, "") catch { _ => return false }
+    std.sys.write_text(session, "") catch { std.sys.IoError { .. } => return false }
     agy_usage_private(session)
 }
 
@@ -143,7 +143,7 @@ priv fn agy_usage_open(mut host: AgyUsage, job: AgyUsageJob, now: u64) -> str ne
     let hash = digest_bytes("agy-usage:${job.plan}:${job.attempt}:$now")
     let folder = ".page-$hash"
     if (try std.sys.Fs.lstat(folder)) is .Ok(_) { return refused }
-    std.sys.Fs.create_dir_mode(folder, 448) catch { _ => return refused }
+    std.sys.Fs.create_dir_mode(folder, 448) catch { std.sys.IoError { .. } => return refused }
     let identity = page_identity(folder)
     if identity.is_empty() { return refused }
     host.home = PageScratch { path: folder.clone(), identity }

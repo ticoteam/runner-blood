@@ -3,15 +3,15 @@ namespace runner
 // The active retirement pass never opens a data file. Its one permitted
 // root is a synthetic directory, independent of projects_dir and HOME.
 priv fn mail_dir(path: str) -> bool needs { std.sys.Fs } {
-    let stat = std.sys.Fs.lstat(path) catch { _ => return false }
+    let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
     stat.kind is .Dir
 }
 
 priv fn retire_entry(path: str, keep: Set<str>) -> u64 needs { std.sys.Fs } {
     if keep.contains(path) { return 0 }
-    let stat = std.sys.Fs.lstat(path) catch { _ => return 0 }
+    let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return 0 }
     if !(stat.kind is .Symlink) && (!(stat.kind is .File) || stat.nlink != 1) { return 0 }
-    std.sys.Fs.remove(path) catch { _ => return 0 }
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => return 0 }
     1
 }
 
@@ -24,7 +24,7 @@ priv fn retire_mail(config: std.json.Value) -> u64 needs { std.sys.Fs } {
     }
     let removed: u64 = 0
     let targets: Vec<str> = []
-    let folders = std.sys.Fs.list(root) catch { _ => return 0 }
+    let folders = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return 0 }
     for dir in folders {
         if dir.kind is .Dir && dir.name.starts_with("state-") && session_slug(dir.name) {
             targets.push("$root/${dir.name}")

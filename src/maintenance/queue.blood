@@ -14,10 +14,12 @@ pub struct Publication {
     pub tries: i64 = 0
 }
 
+// A queue that cannot be read counts as pending, so its files are kept.
 pub fn Db.pending_under(db: Db, root: str) -> bool needs { SQLite } {
-    db.enable_files() catch { _ => return true }
-    let held = scalar(db, "SELECT 1 FROM file_outbox WHERE phase='pending' AND root=? LIMIT 1", [root.clone()]) catch { _ => return true }
-    held.is_some()
+    if (try db.enable_files()) is .Err(_) { return true }
+    let held = try scalar(db, "SELECT 1 FROM file_outbox WHERE phase='pending' AND root=? LIMIT 1", [root.clone()])
+    if held is .Ok(found) { return found.is_some() }
+    true
 }
 
 pub fn Db.enable_files(db: Db) needs { SQLite } fails { Error } {

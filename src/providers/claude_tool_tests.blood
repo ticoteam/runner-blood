@@ -30,15 +30,14 @@ test "a moved Claude agent ends once by task or call, retaining its private fail
         let _ = receive(mut s, r#"{"type":"user","isReplay":true}"#)
         let _ = receive(mut s, r#"{"type":"system","subtype":"task_started","task_id":"t1","tool_use_id":"worker","is_backgrounded":false}"#)
         let update_first = order == "update" || order == "plain"
-        let first = if update_first { moved.clone() } else { launch.clone() }
-        let second = if order == "plain" { plain.clone() } else if update_first { launch.clone() } else { moved.clone() }
-        let change = receive(mut s, first)
+        let change = if update_first { receive(mut s, moved) } else { receive(mut s, launch) }
         assert change.events.len() == 1
         let background = std.json.Value.parse(change.events[0]) ?? .Null
         assert field(background, "item_id") == "worker" && field(background, "status") == "backgrounded"
-        assert flag(background, "background") && receive(mut s, second).events.is_empty()
-        let done = if order == "task" { end_by_task.clone() } else { end_by_call.clone() }
-        let failed = receive(mut s, done)
+        let second = if order == "plain" { receive(mut s, plain) } else if update_first { receive(mut s, launch) } else { receive(mut s, moved) }
+        assert flag(background, "background") && second.events.is_empty()
+        let by_task = order == "task"
+        let failed = if by_task { receive(mut s, end_by_task) } else { receive(mut s, end_by_call) }
         assert failed.events.len() == 2
         let tool = std.json.Value.parse(failed.events[0]) ?? .Null
         assert field(tool, "item_id") == "worker" && field(tool, "status") == "failed" && flag(tool, "background")
@@ -46,6 +45,7 @@ test "a moved Claude agent ends once by task or call, retaining its private fail
         let detail = std.json.Value.parse(failed.events[1]) ?? .Null
         assert field(detail, "kind") == "diagnostic" && field(value(detail, "failed_tool"), "item_id") == "worker"
         assert field(value(detail, "failed_tool"), "output_tail") == "Agent stopped."
-        assert receive(mut s, done).events.is_empty()
+        let again = if by_task { receive(mut s, end_by_task) } else { receive(mut s, end_by_call) }
+        assert again.events.is_empty()
     }
 }

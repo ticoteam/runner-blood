@@ -25,12 +25,12 @@ priv fn claude_binding(line: str) -> PageScratch {
 priv fn claude_bound(job: ClaudeJob) -> PageScratch needs { std.sys.Fs } {
     if page_identity(".claude-pending").is_empty() { return PageScratch {} }
     let path = claude_working(job)
-    let before = std.sys.Fs.lstat(path) catch { _ => return PageScratch {} }
+    let before = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return PageScratch {} }
     if before.kind != .File || before.nlink != 1 || before.len > 160 || (before.mode & 63u16) != 0 {
         return PageScratch {}
     }
-    let line = std.sys.Fs.read_text(path) catch { _ => return PageScratch {} }
-    let after = std.sys.Fs.lstat(path) catch { _ => return PageScratch {} }
+    let line = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return PageScratch {} }
+    let after = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return PageScratch {} }
     if after.kind != .File || after.inode != before.inode || after.dev != before.dev || after.nlink != 1 ||
         line.len() != before.len { return PageScratch {} }
     claude_binding(line)
@@ -43,7 +43,7 @@ priv fn claude_begin(job: ClaudeJob, home: PageScratch) -> bool needs { std.sys.
         page_identity(".claude-pending").is_empty() { return false }
     let path = claude_working(job)
     if (try std.sys.Fs.lstat(path)) is .Ok(_) { return false }
-    std.sys.Fs.write_durable(path, "${home.path}:${home.identity}", .Stable) catch { _ => return false }
+    std.sys.Fs.write_durable(path, "${home.path}:${home.identity}", .Stable) catch { std.sys.IoError { .. } => return false }
     claude_binds(job, home)
 }
 
@@ -69,10 +69,10 @@ priv fn claude_settle(job: ClaudeJob, home: PageScratch) needs { std.sys.Fs } {
 // opened nor removed, whether it is a link, a login or a replaced folder.
 priv fn claude_scratch(home: PageScratch) -> str needs { std.sys.Fs } {
     if home.identity.is_empty() || page_identity(home.path) != home.identity { return "foreign" }
-    let entries = std.sys.Fs.list(home.path) catch { _ => return "foreign" }
+    let entries = std.sys.Fs.list(home.path) catch { std.sys.IoError { .. } => return "foreign" }
     if entries.is_empty() { return "empty" }
     if entries.len() != 1 || entries[0].name != "rotated" { return "foreign" }
-    let proof = std.sys.Fs.lstat("${home.path}/rotated") catch { _ => return "foreign" }
+    let proof = std.sys.Fs.lstat("${home.path}/rotated") catch { std.sys.IoError { .. } => return "foreign" }
     if proof.kind != .File || proof.nlink != 1 || proof.len != 0 || (proof.mode & 63u16) != 0 ||
         page_identity(home.path) != home.identity { return "foreign" }
     "rotated"
@@ -82,7 +82,7 @@ priv fn claude_scratch(home: PageScratch) -> str needs { std.sys.Fs } {
 // its folder goes, and the working marker goes last, so a second crash can
 // only repeat cleanup.
 priv fn claude_resume(mut host: ClaudeLogins, now: u64) -> bool needs { std.sys.Fs } {
-    let entries = std.sys.Fs.list(".claude-pending") catch { _ => return false }
+    let entries = std.sys.Fs.list(".claude-pending") catch { std.sys.IoError { .. } => return false }
     for entry in entries {
         let fields = entry.name.split(".")
         let codex = fields.len() == 5 && fields[4] == "codex"

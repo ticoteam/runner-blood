@@ -42,7 +42,7 @@ priv fn open_connect(mut probe: AcpConnect, id: str, fixture: std.json.Value, no
     let hash = digest_bytes("acp-connect:$id:$now")
     let path = ".page-$hash"
     if (try std.sys.Fs.lstat(path)) is .Ok(_) { return false }
-    std.sys.Fs.create_dir_mode(path, 448) catch { _ => return false }
+    std.sys.Fs.create_dir_mode(path, 448) catch { std.sys.IoError { .. } => return false }
     let identity = page_identity(path)
     if identity.is_empty() { return false }
     probe.home = PageScratch { path: path.clone(), identity }

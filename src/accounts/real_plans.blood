@@ -105,7 +105,7 @@ priv fn plans_settle(mut p: RealPlans, state: str, value: str) needs { std.sys.F
     let body = plan_receipt(p.job, state, value)
     p.kind = ""
     p.folder = ""
-    std.sys.Fs.write_durable("${p.root}/$path", body, .Stable) catch { _ => return }
+    std.sys.Fs.write_durable("${p.root}/$path", body, .Stable) catch { std.sys.IoError { .. } => return }
     if !p.owed.contains(path) { p.owed.push(path) }
     let _ = try std.sys.Fs.remove_tree(folder)
 }
@@ -125,12 +125,12 @@ priv fn plans_outcome(kind: str, job: std.json.Value, folder: str, status: std.j
 // Workspaces and receipts a stopped runner left. A receipt wins over the
 // workspace it came from.
 priv fn plans_recover(mut p: RealPlans) needs { std.sys.Fs } {
-    let plans = std.sys.Fs.list(p.root) catch { _ => return }
+    let plans = std.sys.Fs.list(p.root) catch { std.sys.IoError { .. } => return }
     for entry in plans {
         let plan = entry.name.clone()
         if !plan_name(plan) { continue }
         let base = "${p.root}/$plan"
-        let entries = std.sys.Fs.list(base) catch { _ => continue }
+        let entries = std.sys.Fs.list(base) catch { std.sys.IoError { .. } => continue }
         let names: Vec<str> = []
         for item in entries { names.push(item.name.clone()) }
         for item in entries {

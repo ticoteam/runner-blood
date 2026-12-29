@@ -67,7 +67,7 @@ priv fn claude_record(job: ClaudeJob) -> str {
 
 priv fn claude_owned(path: str) -> bool needs { std.sys.Fs } {
     if page_identity(".claude-pending").is_empty() { return false }
-    let meta = std.sys.Fs.lstat(path) catch { _ => return false }
+    let meta = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
     meta.kind is .File && meta.nlink == 1 && meta.len == 1 && (meta.mode & 63u16) == 0
 }
 
@@ -75,16 +75,16 @@ priv fn claude_keep(job: ClaudeJob) -> bool needs { std.sys.Fs } {
     if page_identity(".claude-pending").is_empty() { return false }
     let file = claude_record(job)
     if (try std.sys.Fs.lstat(file)) is .Ok(_) { return false }
-    std.sys.Fs.write_durable(file, "1", .Stable) catch { _ => return false }
+    std.sys.Fs.write_durable(file, "1", .Stable) catch { std.sys.IoError { .. } => return false }
     claude_owned(file)
 }
 
 priv fn claude_recover(mut host: ClaudeLogins, now: u64) needs { std.sys.Fs } {
     if (try std.sys.Fs.lstat(".claude-pending")) is .Err(_) {
-        std.sys.Fs.create_dir_mode(".claude-pending", 448) catch { _ => return }
+        std.sys.Fs.create_dir_mode(".claude-pending", 448) catch { std.sys.IoError { .. } => return }
     }
     if page_identity(".claude-pending").is_empty() { return }
-    let entries = std.sys.Fs.list(".claude-pending") catch { _ => return }
+    let entries = std.sys.Fs.list(".claude-pending") catch { std.sys.IoError { .. } => return }
     let states: Vec<str> = ["succeeded", "rejected", "failed"]
     for entry in entries {
         let fields = entry.name.split(".")

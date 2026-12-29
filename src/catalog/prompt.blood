@@ -350,10 +350,12 @@ priv fn compose_parts(attempt: std.json.Value, held: Held, mut omitted: Vec<str>
     let notes = child(attempt, "pipeline_notes")
     for key in ["pipeline", "stage"] {
         let note = text(notes, key)
-        let prior = if key == "pipeline" { held.pipeline.clone() } else { held.stage.clone() }
+        let mark = digest(note)
+        let had = if key == "pipeline" { !held.pipeline.is_empty() } else { !held.stage.is_empty() }
+        let same = if key == "pipeline" { held.pipeline == mark } else { held.stage == mark }
         if note.trim().is_empty() {
-            if held.room && !prior.is_empty() { lines.push("Earlier $key notes are retired. Stop following them.") }
-        } else if !held.room || digest(note) != prior { lines.push(note) }
+            if held.room && had { lines.push("Earlier $key notes are retired. Stop following them.") }
+        } else if !held.room || !same { lines.push(note) }
         else { omitted.push(note) }
     }
     let id = text(msg, "id")

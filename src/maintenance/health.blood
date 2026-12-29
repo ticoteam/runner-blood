@@ -72,8 +72,8 @@ priv fn health_sample(sample: std.json.Value) -> Map<str,Finding> {
             if !part.is_empty() { parts.push(part.clone()) }
         }
         if parts.len() < 4 || (parts[2].len() == 5 && parts[2].starts_with("00:")) { continue }
-        let cpu = std.num.parse_f64(parts[0]) catch { _ => continue }
-        let rss = std.num.parse_u64(parts[1]) catch { _ => continue }
+        let cpu = std.num.parse_f64(parts[0]) catch { std.Malformed { .. } => continue }
+        let rss = std.num.parse_u64(parts[1]) catch { std.Malformed { .. } | std.Overflow {} => continue }
         if !(cpu >= 0.0 && cpu <= 1_000_000_000.0) { continue }
         let command = ""
         for i in 3..parts.len() { command.push(parts[i]) }
@@ -90,7 +90,7 @@ priv fn health_sample(sample: std.json.Value) -> Map<str,Finding> {
     for line in string(sample, "docker").lines() {
         let parts = line.split("\t")
         if parts.len() < 3 { continue }
-        let cpu = std.num.parse_f64(parts[1].replace("%", "").trim()) catch { _ => continue }
+        let cpu = std.num.parse_f64(parts[1].replace("%", "").trim()) catch { std.Malformed { .. } => continue }
         if !(cpu >= 0.0 && cpu <= 1_000_000_000.0) { continue }
         let base = health_name(parts[0])
         let name = "container:$base"

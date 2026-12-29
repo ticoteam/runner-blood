@@ -95,9 +95,9 @@ priv fn refresh_standing(bot: str, app: str, stateless: bool) -> bool needs { st
     let text = ""
     let old = ""
     for path in [current.clone(), legacy.clone()] {
-        let meta = std.sys.Fs.lstat(path) catch { _ => continue }
+        let meta = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
         if !(meta.kind is .File) || meta.nlink != 1 || meta.len > 100000 { return false }
-        let data = std.sys.Fs.read_text(path) catch { _ => return false }
+        let data = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
         if path == current { text = data.clone() } else { old = data.clone() }
     }
     if text.is_empty() && old.is_empty() { return false }
@@ -109,7 +109,7 @@ priv fn refresh_standing(bot: str, app: str, stateless: bool) -> bool needs { st
     }
     let next = insert_standing(retire_steps(merged), standing(app, stateless))
     if next.len() > 100000 || next == text { return false }
-    std.sys.Fs.write_durable(current, next, .Stable) catch { _ => return false }
+    std.sys.Fs.write_durable(current, next, .Stable) catch { std.sys.IoError { .. } => return false }
     if !old.is_empty() { let _ = try std.sys.Fs.remove(legacy) }
     true
 }
