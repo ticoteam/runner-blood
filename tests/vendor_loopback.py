@@ -206,6 +206,12 @@ class Vendor(BaseHTTPRequestHandler):
             if path == "/backend-api/codex/models":
                 row["answer"] = 200
                 return self.reply(200, dict(models=[]))
+            if path == "/backend-api/wham/accounts/check":
+                # Codex asks which address serves its workspace before each model call.
+                row["answer"] = 200
+                account = dict(id=self.headers.get("ChatGPT-Account-Id", ""), account_routing_override="NO_CONSTRAINT",
+                               workspace_backend_origin="https://chatgpt.com")
+                return self.reply(200, dict(accounts=[account]))
             self.reply(404, dict(error=dict(type="not_found_error", message="Not found")))
         except Cut:
             # A reset, not a clean end: what a dropped network looks like.

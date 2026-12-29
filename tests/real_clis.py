@@ -3,7 +3,7 @@
 
     ci/offline.sh python3 tests/real_clis.py RUNNER --clis FOLDER [--tico SOURCE] HARNESS...
 
-Claude Code, Codex, Pi and Antigravity are the published programs. The vendors are
+Claude Code, Codex and Pi are the published programs. The vendors are
 tests/vendor_loopback.py, the hub is below, and every key, token and home is made
 up. It refuses to start on a computer that can reach anything but itself."""
 import argparse
@@ -97,8 +97,8 @@ CODEX_KEY = signed("first", time.time() + 86400)
 CODEX_NEXT = signed("second", time.time() + 86400)
 KEYS = {"claude-code": CLAUDE_KEY, "codex": CODEX_KEY, "pi": ROUTER_KEY}
 SECRETS = [CLAUDE_KEY, CODEX_KEY, CODEX_NEXT, ROUTER_KEY, GIT_TOKEN, GH_TOKEN, RUNNER_TOKEN]
-MODELS = {"claude-code": "claude-opus-5-6", "codex": "gpt-6.2-sol", "pi": "deepseek-v4.1-flash", "antigravity": ""}
-COMMANDS = {"claude-code": "claude", "codex": "codex", "pi": "pi", "antigravity": "agy"}
+MODELS = {"claude-code": "claude-opus-5-6", "codex": "gpt-6.2-sol", "pi": "deepseek-v4.1-flash"}
+COMMANDS = {"claude-code": "claude", "codex": "codex", "pi": "pi"}
 SAYS = ["The probe ", "ran and the ", "chart names Fixture Team."]
 
 
@@ -137,7 +137,7 @@ class Bench:
     def __init__(self, options, harness, vendors, root):
         self.options, self.harness, self.vendors, self.root = options, harness, vendors, root
         self.runtime = "claude" if harness == "claude-code" else harness
-        self.guard = threading.Lock()
+        self.guard, self.began = threading.Lock(), time.time()
         self.errors, self.turns, self.grants, self.unknown = [], [], {}, set()
         self.events, self.completions, self.stops, self.tool_calls = defaultdict(list), {}, set(), []
         self.renewed, self.serial, self.process = [], 0, None
@@ -292,6 +292,10 @@ class Bench:
         return "".join(row["payload"].get("text", "") for row in self.events[name]
                        if row["kind"] == "delta" and row["payload"].get("delta_kind") != "thought")
 
+    def models(self, case):
+        """The model requests of this harness alone. The vendors are shared."""
+        return [row for row in self.vendors.models(case) if row["at"] >= self.began]
+
     def secrets(self):
         return SECRETS + [f"{name}-attempt-token" for name in self.grants]
 
@@ -400,11 +404,11 @@ def work(bench):
     left, = bench.rows("gh-exit")
     assert left["code"] == 0 and bench.rows("gh")[-1]["token"] == GH_TOKEN, (left, bench.rows("gh"))
     assert (name, "org?team=R%26D") in bench.tool_calls, bench.tool_calls
-    results = bench.vendors.models("work")[-1]["call"].results
+    results = bench.models("work")[-1]["call"].results
     assert any("probe finished" in result for result in results), results
     tools = [event["payload"] for event in bench.events[name] if event["kind"] == "tool"]
     assert any("tico_team_show" in json.dumps(tool) for tool in tools) and len(tools) >= 4, tools
-    signs = {request["authorization"] for request in bench.vendors.models("work")}
+    signs = {request["authorization"] for request in bench.models("work")}
     assert signs == {"Bearer " + lent}, signs
 
 
@@ -412,7 +416,7 @@ def recall(bench, count):
     name = bench.send("recall")
     done = bench.ended(name)
     assert done["outcome"] == "completed" and f"I remember {count} earlier." in done["text"], done
-    assert bench.vendors.models("recall")[-1]["call"].earlier[0] == "work"
+    assert bench.models("recall")[-1]["call"].earlier[0] == "work"
 
 
 def warm(bench):

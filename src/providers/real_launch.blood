@@ -725,14 +725,16 @@ test "real sessions use a stable UUID and synthetic ones keep their local name" 
 }
 
 test "no two real Claude processes share a message ID" {
-    let seen: Vec<str> = []
-    for _ in 0..2 {
-        let t = real_sample("claude-code")
-        real_session(mut t)
-        let _ = runner.providers.start(mut t.provider, "Hello")
-        let id = t.provider.last_input.clone()
-        assert id.len() == 36 && id.byte(23) == '-' && !seen.contains(id)
-        seen.push(id)
+    provide { Local } {
+        let seen: Vec<str> = []
+        for i in 0..2 {
+            let t = real_sample("claude-code")
+            real_session(mut t)
+            let _ = runner.providers.start(mut t.provider, "Hello")
+            let id = t.provider.last_input.clone()
+            assert id.len() == 36 && id.byte(23) == '-' && !seen.contains(id)
+            seen.push(id)
+        }
     }
 }
 
