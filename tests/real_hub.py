@@ -481,13 +481,16 @@ def until_link(hub, task, test, why, seconds=240):
     return link
 
 
-def copied(hub, task, head):
-    """Both runners look for commits to copy when a turn ends or at their next regular pass, five minutes apart."""
-    until_link(hub, task, lambda row: row["detail"].get("backed_up") == head, "the commit has no copy", 420)
-
-
 def saved_branch(task, link):
     return f"wip/{task[:8]}-{link['id'][:6]}"
+
+
+def copied(origin, task, link, head):
+    """Waits for the copy itself. An idle Rust runner makes it at its next pass, up to five minutes later, and tells
+    the hub about it only at the pass after that."""
+    began, copy = time.monotonic(), saved_branch(task, link)
+    eventually(lambda: tip(origin, copy) == head, 420, lambda: f"the commit has no copy, {copy} is at {tip(origin, copy)!r}")
+    print(f"  {time.monotonic() - began:5.1f} s until the commit had a copy")
 
 
 @case
@@ -500,8 +503,8 @@ def finished_worktree_saved_and_brought_back(company):
     task, link, folder = worktree_task(hub, computer, "tidy", "Polish the anvil", in_worktree(
         origin, "echo one > work.txt", COMMIT.format("work.txt"), "echo draft > draft.txt"))
     head, copy = tip(folder), saved_branch(task, link)
-    copied(hub, task, head)
-    assert tip(origin, copy) == head and "draft.txt" not in branch_files(origin, copy)
+    copied(origin, task, link, head)
+    assert "draft.txt" not in branch_files(origin, copy)
     assert folder.is_dir() and not tip(origin, link["branch"]), "the copy published the task's branch"
     hub.call("POST", f"tasks/{task}/move", dict(to="closed", why="The anvil is sold"))
     until_link(hub, task, lambda row: row["state"] == "removed", "the finished task keeps its checkout")
@@ -620,7 +623,7 @@ def worktree_of_a_retired_computer(company):
     task, link, folder = worktree_task(hub, old, "scout", "Weigh the anvil", in_worktree(
         origin, "echo one > work.txt", COMMIT.format("work.txt")))
     head = tip(folder)
-    copied(hub, task, head)
+    copied(origin, task, link, head)
     assert not tip(origin, link["branch"]), "the copy published the task's branch"
     known = hub.rows("SELECT bot_id FROM attempts WHERE task_id=?", task)[0]["bot_id"]
     go = give_bot(hub, "scout", known, old, new)
