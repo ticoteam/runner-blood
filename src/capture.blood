@@ -12,6 +12,8 @@ priv struct Capture {
     dropped: u64 = 0
     limit: u64 = 5000000
     forms: Vec<str> = []
+    // The turn's secrets whose forms are already in the list.
+    known: Vec<str> = []
 }
 
 // The fixture markers in each form a harness may write them. JSON frames are
@@ -224,6 +226,31 @@ priv fn capture_frame(mut c: Capture, direction: str, line: str, at: u64) {
     capture_append(mut c, "{\"dir\":\"$direction\",\"ms\":$now,\"frame\":$frame}\n", now, raw.len())
 }
 
+// A real turn's own secrets join the fixture markers. A fallback brings new
+// ones, so every frame compares the list. Longer forms go first, because a
+// secret found inside another one would leave the rest of it readable.
+priv fn capture_learn(mut c: Capture, masks: Vec<str>) {
+    if c.known == masks { return }
+    for secret in masks {
+        if secret.len() < 8 || c.known.contains(secret) { continue }
+        let forms = runner.commands.secret_forms(secret)
+        forms.push(capture_quoted(capture_quoted(secret)))
+        for form in forms {
+            if form.len() >= 8 && !c.forms.contains(form) { c.forms.push(form.clone()) }
+        }
+    }
+    c.known = masks.clone()
+    c.forms.sort_by { a, b => b.len().cmp(a.len()) }
+}
+
+// One line between a turn and its command, with the turn's secrets hidden.
+priv fn capture_line(mut t: Turn, direction: str, line: str, at: u64) {
+    if !t.capture.enabled { return }
+    capture_learn(mut t.capture, t.real.masks)
+    let shown = child_line(t, line)
+    capture_frame(mut t.capture, direction, shown, at)
+}
+
 priv fn capture_finish(c: Capture) -> str {
     if !c.enabled || c.frames.is_empty() { return "" }
     let frames = std.json.encode(c.frames)
@@ -317,4 +344,30 @@ test "a fallback adds its own start and keeps the first provider" {
     assert lines.len() == 2 && string(json(lines[0]), "provider") == "codex"
     assert string(json(lines[1]), "provider") == "pi" && number(json(lines[1]), "ms", 0) == 2
     assert string(json(capture_finish(c)), "provider") == "codex"
+}
+
+test "a real turn's own secrets never reach its capture in any written form" {
+    let t = real_sample("claude-code")
+    let short = "db/pass \"9"
+    t.real.masks = [short.clone(), "db/pass \"9-and-more"]
+    capture_start(mut t.capture, json(r#"{"config":{"capture_stream":"on"}}"#), "claude-code", 1)
+    let quoted = capture_quoted(short)
+    let forms = [short.clone(), "db/pass \"9-and-more", quoted.clone(), capture_quoted(quoted), "db%2Fpass%20%229",
+        "db%2Fpass+%229", std.enc.base64_str(short, .Standard)]
+    for direction in ["in", "out"] {
+        for form in forms {
+            t.capture.frames = ""
+            let body = std.json.encode("before $form after")
+            capture_line(mut t, direction, "{\"text\":$body}", 2)
+            assert string(field(json(t.capture.frames), "frame"), "text") == "before [redacted] after"
+            t.capture.frames = ""
+            capture_line(mut t, direction, "before $form after", 3)
+            assert string(json(t.capture.frames), "frame") == "before [redacted] after"
+        }
+    }
+    // A fallback replaces the list, and a late line may still hold an old one.
+    t.real.masks = ["another-secret"]
+    t.capture.frames = ""
+    capture_line(mut t, "in", "another-secret and $short", 4)
+    assert string(json(t.capture.frames), "frame") == "[redacted] and [redacted]"
 }

@@ -253,7 +253,7 @@ priv fn apply_batch(db: runner.storage.Db, mut t: Turn, incoming: runner.provide
             if t.capture.enabled {
                 let at = now_us() / 1000
                 capture_start(mut t.capture, t.attempt, t.provider.harness, at)
-                capture_frame(mut t.capture, "out", frame, at)
+                capture_line(mut t, "out", frame, at)
             }
             acp_before_frame(mut t, frame)
             if Local.frame(c, frame) < 0 {
@@ -306,7 +306,7 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
         t.stopping = false
         if t.partial.len() > 0 {
             let line = t.partial.to_str() ?? ""
-            if t.capture.enabled { capture_frame(mut t.capture, "in", line, now_us() / 1000) }
+            if t.capture.enabled { capture_line(mut t, "in", line, now_us() / 1000) }
             let final_line = receive_frame(mut t, line)
             apply_batch(db, mut t, final_line)?
             if !t.lease.lost && t.provider.reopen_prompt.is_some() { reopen_compacted(db, mut t)?; return true }
@@ -324,7 +324,7 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
     let from: u64 = 0
     while true {
         let .Some(line) = take_line(mut t.partial, bytes, mut from, to) else { break }
-        if t.capture.enabled { capture_frame(mut t.capture, "in", line, now_us() / 1000) }
+        if t.capture.enabled { capture_line(mut t, "in", line, now_us() / 1000) }
         let batch = receive_frame(mut t, line)
         apply_batch(db, mut t, batch)?
         if !t.lease.lost && t.provider.reopen_prompt.is_some() {

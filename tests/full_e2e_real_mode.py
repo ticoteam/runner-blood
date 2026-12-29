@@ -480,11 +480,14 @@ def check_browsing(hub, state, wait):
     hub.browse("open", "open", args=dict(url="https://example.test/in"), sites=SITES)
     hub.browse("fill", "fill", args=dict(field="password"), value=PASSWORD, sites=SITES)
     hub.browse("read", "read", args={})
-    wait(lambda: len(hub.pages) == 3, 40, "browser reports")
+    # A login form that sends its password in the address shows it on the next page.
+    hub.browse("next", "open", args=dict(url=f"https://example.test/in?word={PASSWORD}"), sites=SITES)
+    wait(lambda: len(hub.pages) == 4, 40, "browser reports")
     assert all(report["ok"] for report in hub.pages.values()), hub.pages
     assert hub.pages["open"]["url"] == "https://example.test/in" and 'button "Go"' in hub.pages["read"]["text"]
     assert [row["text"] for row in pages(state, "typed")] == [PASSWORD]
     assert PASSWORD not in json.dumps(hub.pages)
+    assert hub.pages["next"]["url"] == "https://example.test/in?word=[redacted]"
     wait(lambda: any('"chrome": true' in beat and '"open": 1' in beat for beat in hub.beats), 40, "browser readiness")
 
 

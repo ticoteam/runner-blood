@@ -3,6 +3,7 @@
 
 Every provider here is a copy of this file on a private PATH. The hub, homes,
 plans and tokens are synthetic. No installed provider or vendor host is used."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -605,7 +606,37 @@ def antigravity():
         assert usage["argv"] == ["--log-file", f"{home}/usage.log", "usage", "--json"]
         assert usage["login"] == login and usage["private"] and "HUB_TOKEN" not in usage["env"]
         assert home.parent == hub.state and not home.exists()
-        assert "agy-access-token" not in log and "agy-refresh-token" not in log
+        # The plan's sign-in goes with the last command that could use it.
+        absent(hub, log, "agy-access-token", "agy-refresh-token")
+
+
+def leftovers():
+    """A killed runner's sign-ins and leases go at the next start. Sessions stay, and a link is not followed."""
+    with fixture() as hub:
+        runs(hub, lambda: hub.beats)
+        def planted(refresh):
+            return json.dumps(dict(tokens=dict(access_token="old-access", refresh_token=refresh)))
+        homes = hub.state / "subscriptions/plan-codex/demo"
+        for home, held in ((homes / "codex", "left-behind"), (homes.with_name("other") / "codex", "older")):
+            home.mkdir(parents=True)
+            (home / "auth.json").write_text(planted("left-behind"))
+            (home / "history").write_text("session")
+            (home / ".tico-login").write_text(hashlib.sha256(held.encode()).hexdigest())
+        own = hub.root / "own"
+        own.mkdir()
+        (own / "auth.json").write_text("mine")
+        (homes.with_name("linked")).mkdir()
+        (homes.with_name("linked") / "codex").symlink_to(own)
+        (hub.state / "real-turns/dead").mkdir(parents=True)
+        (hub.state / "real-turns/dead/KEY").write_text("granted-key")
+        (hub.state / ".turn-aB3xYz").write_text("dead-attempt-token")
+        before = len(hub.beats)
+        log = runs(hub, lambda: len(hub.beats) > before)
+        absent(hub, log, "granted-key", "dead-attempt-token")
+        assert not (homes / "codex/auth.json").exists() and (homes / "codex/history").read_text() == "session"
+        # The hub never got this one, so it is the only copy that works.
+        assert (homes.with_name("other") / "codex/auth.json").read_text() == planted("left-behind")
+        assert (own / "auth.json").read_text() == "mine"
 
 
 def refusals():
@@ -817,7 +848,7 @@ def quiet():
 
 
 if __name__ == "__main__":
-    for case in (launches, antigravity, refusals, plan_jobs, sign_ins, renewal, terminals, own_accounts,
+    for case in (launches, antigravity, leftovers, refusals, plan_jobs, sign_ins, renewal, terminals, own_accounts,
                  imports, quiet):
         case()
         print("PASS", case.__name__, flush=True)

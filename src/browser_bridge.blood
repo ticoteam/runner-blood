@@ -33,6 +33,10 @@ priv struct BridgeSeat {
     child: std.ffi.MutPtr<u8>
     input: std.bytes.Bytes = std.bytes.Bytes.new()
     used: u64
+    // Written forms of the login values typed here, the longest first. The
+    // page's own list of filled fields ends with the page, and a website may
+    // repeat a value on the next one or in its address.
+    typed: Vec<str> = []
 }
 
 // A child whose stdin is closed. It ends its browser politely, then itself.
@@ -172,6 +176,28 @@ priv fn bridge_failure(reply: std.json.Value) -> str {
     browser_error(if identifier(code) { code } else { "page_error" }, string(reply, "message"))
 }
 
+priv fn bridge_typed(mut typed: Vec<str>, step: std.json.Value) {
+    let value = string(step, "value")
+    if string(step, "op") != "fill" || value.len() < 4 { return }
+    let forms = runner.commands.secret_forms(value)
+    // A common word is still this website's password.
+    forms.push(value)
+    for form in forms { if !typed.contains(form) { typed.push(form.clone()) } }
+    typed.sort_by { a, b => b.len().cmp(a.len()) }
+}
+
+// An answer in which no login value typed in this browser is left to read.
+priv fn bridge_masked(typed: Vec<str>, reply: std.json.Value) -> std.json.Value {
+    let shown = reply.clone()
+    for key in ["title", "url", "text", "message"] {
+        let text = string(reply, key)
+        let clean = text.clone()
+        for form in typed { if clean.contains(form) { clean = clean.replace(form, "[redacted]") } }
+        if clean != text { shown = with_words(shown, key, clean) }
+    }
+    shown
+}
+
 priv fn bridge_seat(b: BrowserBridge, profile: str) -> Option<u64> {
     for i in 0..b.seats.len() { if b.seats[i].profile == profile { return .Some(i) } }
     .None
@@ -271,7 +297,7 @@ priv fn bridge_advance(mut b: BrowserBridge, i: u64, now: u64, mut scratch: std.
         b.queue[i].waiting = false
         let started = b.queue[i].launching
         b.queue[i].launching = false
-        let reply = json(said.line)
+        let reply = bridge_masked(b.seats[at].typed, json(said.line))
         if !string(reply, "version").is_empty() { b.version = string(reply, "version") }
         let last = b.queue[i].steps.is_empty()
         if !flag(reply, "ok") {
@@ -290,6 +316,7 @@ priv fn bridge_advance(mut b: BrowserBridge, i: u64, now: u64, mut scratch: std.
         }
     }
     let .Some(step) = b.queue[i].steps.try_remove(0) else { b.queue[i].report = bridge_report(b.queue[i].shown); return }
+    if b.queue[i].verb == "fill" { bridge_typed(mut b.seats[at].typed, json(step)) }
     if Local.frame(b.seats[at].child, step) < 0 {
         bridge_leave(mut b, profile, now)
         b.queue[i].report = lost
@@ -384,4 +411,20 @@ test "answers keep only page fields and a lost browser asks for a new page" {
     assert flag(report, "ok") && string(report, "url") == "https://a.test/" && field(report, "pid").is_null() && field(report, "tab").is_null()
     assert string(json(bridge_failure(json(r#"{"ok":false,"code":"not_running","message":"x"}"#))), "error") == "session_lost"
     assert string(json(bridge_failure(json(r#"{"ok":false,"code":"no_field","message":"x"}"#))), "error") == "no_field"
+}
+
+test "a login value typed in a browser is hidden on every later page" {
+    let typed: Vec<str> = []
+    let login = bridge_work(json(r#"{"id":"1","profile":"p","verb":"fill","value":"p@ss word","args":{"field":"password"}}"#), 0)
+    for step in login.steps { bridge_typed(mut typed, json(step)) }
+    bridge_typed(mut typed, json(r#"{"op":"fill","value":"password"}"#))
+    bridge_typed(mut typed, json(r#"{"op":"type","value":"not-a-login"}"#))
+    bridge_typed(mut typed, json(r#"{"op":"fill","value":"no"}"#))
+    let page = json(r#"{"ok":true,"url":"https://a.test/?a=p%40ss+word&b=p%40ss%20word","title":"p@ss word","text":"e1 not-a-login no password","tab":"T1"}"#)
+    let report = json(bridge_report(bridge_shown(.Null, bridge_masked(typed, page))))
+    assert string(report, "url") == "https://a.test/?a=[redacted]&b=[redacted]" && string(report, "title") == "[redacted]"
+    assert string(report, "text") == "e1 not-a-login no [redacted]"
+    let failed = bridge_failure(bridge_masked(typed, json(r#"{"ok":false,"code":"page_error","message":"at p@ss word"}"#)))
+    assert !failed.contains("p@ss") && failed.contains("[redacted]")
+    assert bridge_masked([], page).encode() == page.encode()
 }

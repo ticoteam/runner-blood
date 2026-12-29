@@ -495,9 +495,9 @@ priv fn real_open_folder(mut pool: Pool) -> bool needs { std.sys.Fs } {
 }
 
 // A plan the bot keeps has one private home per bot, so its command finds its
-// sessions again. A login written there is replaced only by a newer revision:
-// the command may have rotated it since. A plan lent to one attempt is not
-// kept past that attempt.
+// sessions again. Its sign-in file is there only while a command can use it.
+// A login the command rotated and the hub does not have yet is replaced only
+// by a newer revision. A plan lent to one attempt is not kept past it.
 priv fn real_sign_in(mut pool: Pool, mut t: Turn, mut vars: Map<str, str>, plan: std.json.Value, runtime: str, pays: bool) -> str
     needs { std.sys.Fs } {
     let refused = "The selected subscription could not be prepared"
@@ -521,13 +521,23 @@ priv fn real_sign_in(mut pool: Pool, mut t: Turn, mut vars: Map<str, str>, plan:
     let revision = number(plan, "revision", 0)
     let marker = "$folder/.tico-revision"
     let current = std.sys.Fs.read_text(marker) ?? ""
+    let held = value.clone()
+    if !lent && !external {
+        plan_home_open(mut pool, folder, bot, runtime, id)
+        // This claim may be older than the login another turn returned.
+        if pool.returned.lookup(folder) is .Some(back) {
+            if back.revision == revision { held = back.value.clone() }
+        }
+        if !login_note(".", folder, runtime, held) { return refused }
+    }
     for file in result.files {
         let path = "$folder/${file.path}"
         let missing = !((try std.sys.Fs.lstat(path)) is .Ok(_))
         if !missing && revision > 0 && current == "$revision" { continue }
         let parent = std.path.parent(path) ?? folder
         if parent != folder && !skill_dir(parent) { return refused }
-        std.sys.Fs.write_durable(path, file.content, .Stable) catch { std.sys.IoError { .. } => return refused }
+        let content = if file.path == "auth.json" { held.clone() } else { file.content.clone() }
+        std.sys.Fs.write_durable(path, content, .Stable) catch { std.sys.IoError { .. } => return refused }
     }
     if external { let _ = try std.sys.Fs.remove("$folder/auth.json") }
     std.sys.Fs.write_durable(marker, "$revision", .Stable) catch { std.sys.IoError { .. } => return refused }
@@ -542,8 +552,10 @@ priv fn real_sign_in(mut pool: Pool, mut t: Turn, mut vars: Map<str, str>, plan:
     t.real.login = result.login.clone()
     if runtime == "codex" && !external {
         t.real.plan_file = "$folder/auth.json"
-        t.real.plan_written = std.sys.Fs.read_text(t.real.plan_file) ?? ""
-        for secret in secret_parts(t.real.plan_written) { t.real.masks.push(secret.clone()) }
+        let saved = std.sys.Fs.read_text(t.real.plan_file) ?? ""
+        for secret in secret_parts(saved) { t.real.masks.push(secret.clone()) }
+        // A login an earlier turn could not return is returned by this one.
+        t.real.plan_written = if login_refresh(runtime, saved) == login_refresh(runtime, held) { saved } else { held }
     }
     ""
 }

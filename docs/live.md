@@ -39,6 +39,7 @@ python3 tests/full_gateway_relay.py "$RUNNER_TEMP/live"
 | WebSocket | Masked client frames, fragments, pings between fragments, several messages in a read, close codes, size limit | `live_frames` native, `full_browser_cdp.py` |
 | Calls | Answers matched by number in any order. A dead browser or failed send releases every waiter at once | `live_cdp` native, `full_browser_cdp.py` |
 | Site login | HTTPS on the named site or its subdomains, same port. Plain HTTP only when the login's site says `http://`. The field's own frame is checked too, twice. A password enters a password field only | `live_fill` native, `full_browser_cdp.py` |
+| Reports | A real runner hides every login value typed in a browser from the title, address, text and errors of that browser's later answers. Values under four characters are not hidden | `browser_bridge` native, `full_e2e_real_mode.py` |
 | Picture | Filled fields are drawn as dots first. If that fails there is no picture | `full_browser_cdp.py` |
 | Model relay | One route, one turn token, one upstream. Key and bot header added here. Redirects refused | `live_relay` native, `full_gateway_relay.py` |
 | Tool relay | A stand-in token opens its own tool's folder. It is replaced in the address, a header or Basic credentials. WebSocket upgrades pass | both |
