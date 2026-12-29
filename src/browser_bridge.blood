@@ -7,6 +7,8 @@ namespace runner
 priv const BRIDGE_SEATS: u64 = 8
 priv const BRIDGE_IDLE: u64 = 900000
 priv const BRIDGE_LINE: u64 = 8388608
+// Kept back from a command's time, for the answer to arrive and be reported.
+priv const BRIDGE_SPARE: u64 = 2000
 
 // A command in hand. Typed text and login values live in `steps` until sent.
 priv struct BridgeWork {
@@ -113,6 +115,10 @@ priv fn bridge_work(row: std.json.Value, now: u64) -> BridgeWork {
             if url.is_empty() { task.steps.push(live_step("state", at).encode()) }
             else {
                 let step = with_words(live_step("open", at), "url", url)
+                // No list at all allows nothing.
+                let asked = json("[]")
+                if !rows(field(row, "sites")).is_empty() { asked = field(row, "sites").clone() }
+                step = command_row(step, "asked_sites", asked)
                 if flag(args, "keep") {
                     step = command_row(command_row(step, "keep", .Bool(true)), "keep_sites", field(row, "sites").clone())
                 }
@@ -316,7 +322,11 @@ priv fn bridge_advance(mut b: BrowserBridge, i: u64, now: u64, mut scratch: std.
     }
     let .Some(step) = b.queue[i].steps.try_remove(0) else { b.queue[i].report = bridge_report(b.queue[i].shown); return }
     if b.queue[i].verb == "fill" { bridge_typed(mut b.seats[at].typed, json(step)) }
-    if Local.frame(b.seats[at].child, step) < 0 {
+    // The page's own limit ends before ours, so a slow page never costs the session.
+    let left = b.queue[i].deadline - now
+    let within: u64 = if left > BRIDGE_SPARE + 1000 { left - BRIDGE_SPARE } else { 1000 }
+    let timed = command_row(json(step), "within", json("$within")).encode()
+    if Local.frame(b.seats[at].child, timed) < 0 {
         bridge_leave(mut b, profile, now)
         b.queue[i].report = lost
         return
@@ -394,6 +404,10 @@ test "hub commands become live lines without losing what a page needs" {
     assert string(json(typed.steps[2]), "op") == "state" && typed.looks
     let login = bridge_work(json(r#"{"id":"1","profile":"p","verb":"fill","value":"secret","sites":["a.test"],"args":{"field":"password"}}"#), 0)
     assert string(json(login.steps[0]), "value") == "secret" && rows(field(json(login.steps[0]), "sites")).len() == 1
+    let open = bridge_work(json(r#"{"id":"1","profile":"p","verb":"open","args":{"url":"https://a.test/"},"sites":["a.test"]}"#), 0)
+    assert rows(field(json(open.steps[0]), "asked_sites")).len() == 1 && field(json(open.steps[0]), "sites").is_null()
+    let nowhere = bridge_work(json(r#"{"id":"1","profile":"p","verb":"open","args":{"url":"https://a.test/"}}"#), 0)
+    assert field(json(nowhere.steps[0]), "asked_sites") == json("[]")
     let bare = bridge_work(json(r#"{"id":"1","profile":"p","verb":"open","args":{"url":""}}"#), 0)
     assert bare.steps.len() == 1 && string(json(bare.steps[0]), "op") == "state"
     for raw in [r#"{"id":"1","profile":"../x","verb":"read"}"#, r#"{"id":"1","profile":"p","verb":"download"}"#,

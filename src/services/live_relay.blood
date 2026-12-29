@@ -386,7 +386,7 @@ priv fn step_reply(mut call: Call, mut l: Lease) needs { Sys } {
     else if !(content.framing is .Empty) {
         call.rechunk = true
         call.client.output.push_str("Transfer-Encoding: chunked\r\n")
-    }
+    } else if absent_length(head, call.method) is .Some(n) { call.client.output.push_str("Content-Length: $n\r\n") }
     call.client.output.push_str("Connection: close\r\n\r\n")
     call.content = content
     l.served += 1

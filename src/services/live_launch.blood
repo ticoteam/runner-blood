@@ -300,11 +300,56 @@ priv fn launch(s: Settings, h: Host) -> Launched needs { Sys, std.sys.Env, std.s
         let id = cdp_send(mut out.cdp, "Browser.getVersion", "", "")
         let answer = cdp_wait(mut out.cdp, id, 30000)
         if answer.ok { out.version = browser_version(text(answer.value, "product")) }
+        // Without this a page could fill the person's own folder with files.
+        if !out.version.is_empty() && !downloads_ready(mut out.cdp, folder) { out.version = "" }
     }
     if !out.version.is_empty() { return out }
     let said = last_words(child)
     end_browser(mut out, s.port, false)
     launch_failed("launch_failed", if said.is_empty() { "The browser started but did not answer" } else { said.clone() })
+}
+
+priv fn downloads_folder(folder: str) -> str { std.path.join(folder, "downloads") }
+
+// Files a page sends go to a folder of this profile, under names the browser
+// makes up. What an earlier session left there is removed first.
+priv fn downloads_ready(mut c: Cdp, folder: str) -> bool needs { Sys, std.sys.Fs } {
+    let path = downloads_folder(folder)
+    if Sys.private_dir(path) != 1 { return false }
+    let old = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return false }
+    for entry in old {
+        if entry.kind is .Dir { continue }
+        let _ = try std.sys.Fs.remove(std.path.join(path, entry.name))
+    }
+    let params = "{\"behavior\":\"allowAndName\",\"downloadPath\":${quote(path)},\"eventsEnabled\":true}"
+    let id = cdp_send(mut c, "Browser.setDownloadBehavior", params, "")
+    cdp_wait(mut c, id, 10000).ok
+}
+
+priv const DOWNLOAD_LIMIT: u64 = 50000000
+priv const DOWNLOAD_WAIT: u64 = 20000
+
+// The newest file of this session, once it is whole. The page's name for it is
+// only a label. The answer says where it lies under the profile.
+priv fn page_download(mut c: Cdp, folder: str) -> Verdict needs { Sys, std.sys.Fs } {
+    let until = Sys.now() + cdp_left(c, DOWNLOAD_WAIT, 1000)
+    while !c.stopped && Sys.stopping() == 0 {
+        let at: Option<u64> = .None
+        for i in 0..c.files.len() { if c.files[i].state != "canceled" { at = .Some(i) } }
+        let .Some(newest) = at else { return faulted("no_download", "No download has started") }
+        let file = c.files[newest].clone()
+        if file.state == "completed" {
+            if !plain_name(file.guid) { return faulted("page_error", "The download has no usable name") }
+            let path = "downloads/${file.guid}"
+            let info = std.sys.Fs.lstat(std.path.join(folder, path)) catch { _ => return faulted("no_download", "The file is no longer there") }
+            if !(info.kind is .File) || info.nlink != 1 { return faulted("no_download", "The file is no longer there") }
+            if info.len > DOWNLOAD_LIMIT { return faulted("too_large", "The file is over 50 MB") }
+            return Verdict { fields: "\"name\":${quote(file.name)},\"path\":${quote(path)},\"size\":${info.len}" }
+        }
+        if Sys.now() >= until { break }
+        if !cdp_step(mut c) { Sys.wait(100) }
+    }
+    faulted("browser_timeout", "The download is still running")
 }
 
 priv fn browser_version(product: str) -> str {

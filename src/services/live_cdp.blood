@@ -5,6 +5,12 @@ namespace runner.live
 // The same code reads NUL-separated messages from the inherited pipe and
 // WebSocket messages from a loopback DevTools port.
 priv const CALL_MS: u64 = 120000
+// The longest one answer may take that needs the page's own process.
+priv const PAGE_MS: u64 = 10000
+priv const CRASHED: str = "the page crashed"
+priv const CLOSED: str = "the tab was closed"
+priv const FILES_KEPT: u64 = 100
+priv const FRAMES_KEPT: u64 = 1000
 priv const NOT_RUNNING: str = "the browser is not running"
 priv const STOPPED: str = "the browser stopped"
 
@@ -12,6 +18,28 @@ priv struct Answer {
     ok: bool = false
     value: std.json.Value = .Null
     error: str = ""
+    // Nothing came in time. What was asked for may still happen.
+    late: bool = false
+}
+
+priv struct Asked {
+    // Named in an error.
+    method: str = ""
+    session: str = ""
+}
+
+// A question the page put to a person: nobody is there to answer it.
+priv struct Dialog {
+    session: str
+    accept: bool
+}
+
+priv struct Fetched {
+    guid: str
+    // As the page named it. Never a path.
+    name: str
+    state: str = "inProgress"
+    size: u64 = 0
 }
 
 priv struct Cdp {
@@ -19,12 +47,23 @@ priv struct Cdp {
     pipe: bool = true
     frames: Frames = Frames {}
     next: u64 = 1
-    // Calls without an answer yet, by number, with the method to name in an error.
-    waiting: Map<u64, str> = []
+    // Calls without an answer yet, by number.
+    waiting: Map<u64, Asked> = []
     answers: Map<u64, Answer> = []
     // Bytes already searched for the pipe's separator.
     scanned: u64 = 0
     stopped: bool = false
+    // When the command in hand has to be over, 0 between commands.
+    until: u64 = 0
+    dialogs: Vec<Dialog> = []
+    // Sessions whose page process died.
+    crashed: Map<str, bool> = []
+    // What the browser says about each frame: whether it loads now, and how
+    // often it set out for another page.
+    loading: Map<str, bool> = []
+    moves: Map<str, u64> = []
+    // Downloads of this browser, oldest first.
+    files: Vec<Fetched> = []
 }
 
 priv fn failure(message: str) -> Answer { Answer { error: message.clone() } }
@@ -37,12 +76,82 @@ priv fn cdp_stop(mut c: Cdp) {
     c.waiting = []
 }
 
-// Take one message. Events, answers nobody waits for and text that is no
-// protocol message are dropped: none of them may reach a waiter.
+// Release the waiters of one session. The others go on.
+priv fn cdp_lose(mut c: Cdp, session: str, why: str) {
+    let ids: Vec<u64> = []
+    for id in c.waiting.keys_view() {
+        let asked = c.waiting.lookup(id) ?? Asked {}
+        if asked.session == session { ids.push(id) }
+    }
+    for id in ids {
+        let _ = c.waiting.remove(id)
+        c.answers.insert(id, failure(why))
+    }
+}
+
+// Remember what the browser reports by itself. Nothing here can answer a call,
+// and a page that causes many events cannot make these lists grow for ever.
+priv fn cdp_event(mut c: Cdp, message: std.json.Value) {
+    let params = field(message, "params")
+    let session = text(message, "sessionId")
+    let frame = text(params, "frameId")
+    if c.moves.len() > FRAMES_KEPT { c.moves = [] }
+    if c.loading.len() > FRAMES_KEPT { c.loading = [] }
+    match text(message, "method") {
+        "Page.javascriptDialogOpening" => {
+            // There is nothing to decide in an alert, and leaving a page is
+            // what the command asked for. Any other question gets a no.
+            let kind = text(params, "type")
+            c.dialogs.push(Dialog { session, accept: kind == "alert" || kind == "beforeunload" })
+        },
+        "Page.frameRequestedNavigation" => {
+            // The same event announces a new tab or a download.
+            if text(params, "disposition") == "currentTab" { cdp_moved(mut c, frame) }
+        },
+        "Page.frameScheduledNavigation" | "Page.frameStartedNavigating" => { cdp_moved(mut c, frame) },
+        "Page.frameStartedLoading" => { c.loading.insert(frame, true) },
+        "Page.frameStoppedLoading" => { let _ = c.loading.remove(frame) },
+        "Inspector.targetCrashed" => {
+            c.crashed.insert(session.clone(), true)
+            cdp_lose(mut c, session, CRASHED)
+        },
+        "Inspector.targetReloadedAfterCrash" => { let _ = c.crashed.remove(session) },
+        "Target.detachedFromTarget" => { cdp_lose(mut c, text(params, "sessionId"), CLOSED) },
+        "Browser.downloadWillBegin" => {
+            if c.files.len() >= FILES_KEPT { let _ = c.files.try_remove(0) }
+            c.files.push(Fetched { guid: text(params, "guid"), name: text(params, "suggestedFilename") })
+        },
+        "Browser.downloadProgress" => {
+            let guid = text(params, "guid")
+            for i in 0..c.files.len() {
+                if c.files[i].guid != guid { continue }
+                c.files[i].state = text(params, "state")
+                c.files[i].size = whole_number(field(params, "receivedBytes"))
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn cdp_moved(mut c: Cdp, frame: str) {
+    let before = c.moves.lookup(frame) ?? 0
+    c.moves.insert(frame.clone(), before + 1)
+}
+
+// Chrome writes a large byte count as 3e+06 or 300000.0 when it likes.
+priv fn whole_number(v: std.json.Value) -> u64 {
+    let n = v.as_f64() ?? 0.0
+    if n < 0.0 || n > 1000000000000000.0 { return 0 }
+    n.to_u64()
+}
+
+// Take one message. Answers nobody waits for and text that is no protocol
+// message are dropped: neither may reach a waiter.
 priv fn cdp_accept(mut c: Cdp, data: [u8]) {
     let message = std.json.Value.parse_bytes(data) ?? .Null
     let id = number(message, "id", 0)
-    if id == 0 || !c.waiting.contains(id) { return }
+    if id == 0 { cdp_event(mut c, message); return }
+    if !c.waiting.contains(id) { return }
     let _ = c.waiting.remove(id)
     let error = field(message, "error")
     if error is .Null {
@@ -98,6 +207,9 @@ priv fn cdp_step(mut c: Cdp) -> bool needs { Sys } {
     let sent = stream_push(mut c.link)
     let got = stream_pull(mut c.link, c.frames.limit + 1024)
     if got { cdp_read(mut c) }
+    while c.dialogs.try_remove(0) is .Some(asked) {
+        cdp_post(mut c, "Page.handleJavaScriptDialog", "{\"accept\":${asked.accept}}", asked.session)
+    }
     if c.link.failed || c.link.ended { cdp_stop(mut c) }
     sent || got
 }
@@ -117,7 +229,7 @@ priv fn cdp_send(mut c: Cdp, method: str, params: str, session: str) -> u64 need
         c.answers.insert(id, failure(NOT_RUNNING))
         return id
     }
-    c.waiting.insert(id, method.clone())
+    c.waiting.insert(id, Asked { method: method.clone(), session: session.clone() })
     let message = cdp_message(id, method, params, session)
     let queued = true
     if c.pipe {
@@ -141,12 +253,12 @@ priv fn cdp_wait(mut c: Cdp, id: u64, ms: u64) -> Answer needs { Sys } {
             let _ = c.answers.remove(id)
             return answer.clone()
         }
-        let .Some(method) = c.waiting.lookup(id) else { return failure(NOT_RUNNING) }
+        let .Some(asked) = c.waiting.lookup(id) else { return failure(NOT_RUNNING) }
         let now = Sys.now()
         if now >= until || Sys.stopping() != 0 {
             // A late answer finds nobody waiting and is dropped.
             let _ = c.waiting.remove(id)
-            return failure("$method did not answer")
+            return Answer { error: "${asked.method} did not answer", late: true }
         }
         if !cdp_step(mut c) { Sys.wait(std.num.min<u64>(until - now, 200)) }
     }
@@ -155,7 +267,39 @@ priv fn cdp_wait(mut c: Cdp, id: u64, ms: u64) -> Answer needs { Sys } {
 
 priv fn cdp_call(mut c: Cdp, method: str, params: str, session: str) -> Answer needs { Sys } {
     let id = cdp_send(mut c, method, params, session)
-    cdp_wait(mut c, id, CALL_MS)
+    // Late in a command there is still time for a browser that is well.
+    let ms = cdp_left(c, CALL_MS, 2000)
+    cdp_wait(mut c, id, ms)
+}
+
+// What the command in hand leaves for one wait.
+priv fn cdp_left(c: Cdp, most: u64, least: u64) -> u64 needs { Sys } {
+    if c.until == 0 { return most }
+    let now = Sys.now()
+    let left: u64 = if c.until > now { c.until - now } else { 0 }
+    std.num.max<u64>(least, std.num.min<u64>(most, left))
+}
+
+// The command in hand has used up its time.
+priv fn cdp_spent(c: Cdp) -> bool needs { Sys } { c.until != 0 && Sys.now() >= c.until }
+
+// Say something without waiting for the answer.
+priv fn cdp_post(mut c: Cdp, method: str, params: str, session: str) needs { Sys } {
+    let id = cdp_send(mut c, method, params, session)
+    let _ = c.waiting.remove(id)
+    let _ = c.answers.remove(id)
+}
+
+// Ask what only the page's own process can answer. A page that crashed cannot,
+// and one that is busy with a script gets a limit: after it the script is
+// ended, or it would hold up every later command too.
+priv fn page_call(mut c: Cdp, method: str, params: str, session: str) -> Answer needs { Sys } {
+    if c.crashed.contains(session) { return failure(CRASHED) }
+    let id = cdp_send(mut c, method, params, session)
+    let ms = cdp_left(c, PAGE_MS, 500)
+    let answer = cdp_wait(mut c, id, ms)
+    if answer.late { cdp_post(mut c, "Runtime.terminateExecution", "", session) }
+    answer
 }
 
 // The first two lines Chrome writes to its profile: a port, then the path of
@@ -276,7 +420,7 @@ priv fn cdp_connect(at: DevTools, until: u64) -> Option<Cdp> needs { Sys } {
 
 test "answers reach their own call in any order and strays reach nobody" {
     let c = Cdp {}
-    for id in [1u64, 2u64, 3u64] { c.waiting.insert(id, "Fixture.call") }
+    for id in [1u64, 2u64, 3u64] { c.waiting.insert(id, Asked { method: "Fixture.call" }) }
     let one = "{\"id\":3,\"result\":{\"n\":3}}"
     let two = "{\"method\":\"Target.created\",\"params\":{}}"
     let long = std.text.repeat("e", 300)
@@ -302,7 +446,7 @@ test "answers reach their own call in any order and strays reach nobody" {
 test "a stopped browser fails every waiter and each later call at once" {
     provide { Sys } {
         let c = Cdp {}
-        for id in [1u64, 2u64] { c.waiting.insert(id, "Fixture.call") }
+        for id in [1u64, 2u64] { c.waiting.insert(id, Asked { method: "Fixture.call" }) }
         c.next = 3
         cdp_stop(mut c)
         assert cdp_wait(mut c, 1, 60000).error == STOPPED
@@ -311,6 +455,27 @@ test "a stopped browser fails every waiter and each later call at once" {
         assert cdp_wait(mut c, late, 60000).error == NOT_RUNNING
         assert c.waiting.len() == 0 && c.answers.len() == 0
     }
+}
+
+test "a crash ends the waits of its own page and events are remembered" {
+    let c = Cdp {}
+    c.waiting.insert(1, Asked { method: "Fixture.call", session: "A" })
+    c.waiting.insert(2, Asked { method: "Fixture.call", session: "B" })
+    for event in [r#"{"method":"Inspector.targetCrashed","params":{},"sessionId":"A"}"#,
+        r#"{"method":"Page.javascriptDialogOpening","params":{"type":"confirm"},"sessionId":"B"}"#,
+        r#"{"method":"Page.javascriptDialogOpening","params":{"type":"beforeunload"},"sessionId":"B"}"#,
+        r#"{"method":"Page.frameRequestedNavigation","params":{"frameId":"F","disposition":"currentTab"},"sessionId":"B"}"#,
+        r#"{"method":"Page.frameRequestedNavigation","params":{"frameId":"F","disposition":"newTab"},"sessionId":"B"}"#,
+        r#"{"method":"Page.frameStartedLoading","params":{"frameId":"F"},"sessionId":"B"}"#,
+        r#"{"method":"Browser.downloadWillBegin","params":{"guid":"g1","suggestedFilename":"a.bin"}}"#,
+        r#"{"method":"Browser.downloadProgress","params":{"guid":"g1","receivedBytes":2000,"state":"completed"}}"#] {
+        cdp_accept(mut c, event)
+    }
+    let .Some(ended) = c.answers.lookup(1) else { fail std.NotFound {} }
+    assert ended.error == CRASHED && c.waiting.contains(2) && c.crashed.contains("A") && !c.crashed.contains("B")
+    assert c.dialogs.len() == 2 && !c.dialogs[0].accept && c.dialogs[1].accept
+    assert c.moves.lookup("F") == .Some(1) && c.loading.contains("F")
+    assert c.files.len() == 1 && c.files[0].state == "completed" && c.files[0].size == 2000 && c.files[0].name == "a.bin"
 }
 
 test "a DevTools endpoint is this port's browser and nothing else" {
