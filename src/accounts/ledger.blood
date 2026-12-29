@@ -57,6 +57,15 @@ priv fn plan_action(mut ledger: Ledger, event: std.json.Value, runtime: str, sub
     out.finish()
 }
 
+priv fn clear_slot_refusals(mut ledger: Ledger, key: str) {
+    let stale: Vec<str> = []
+    let prefix = "$key:"
+    for entry in ledger.refusals.keys_view() {
+        if entry == key || entry.starts_with(prefix) { stale.push(entry.clone()) }
+    }
+    for entry in stale { let _ = ledger.refusals.remove(entry) }
+}
+
 priv fn step(mut ledger: Ledger, event: std.json.Value, now: u64) -> std.json.Value {
     let action = text(event, "op")
     let original = get(event, "runtime").as_str() ?? "codex"
@@ -75,6 +84,7 @@ priv fn step(mut ledger: Ledger, event: std.json.Value, now: u64) -> std.json.Va
     let slot = "$key:$bot"
     if !bot.is_empty() && !safe_label(bot) { return reply("invalid") }
     let account = ledger.logins.lookup(key) ?? Login {}
+    let prev_gen = account.generation
     expire(mut account, runtime, now)
     let named = !name.is_empty()
     let other = if runtime == "codex" { "claude" } else { "codex" }
@@ -113,6 +123,9 @@ priv fn step(mut ledger: Ledger, event: std.json.Value, now: u64) -> std.json.Va
         ledger.refusals.insert(slot.clone(), now + 300)
     } else {
         state = change(mut account, runtime, event, now)
+    }
+    if account.generation != prev_gen {
+        clear_slot_refusals(mut ledger, key)
     }
     if named && state == "ok" && (action == "login" || action == "logout") {
         let _ = ledger.registered.insert(profile.clone())

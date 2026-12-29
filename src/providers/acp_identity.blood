@@ -16,8 +16,19 @@ priv fn acp_thread() -> str needs { Local } fails { runner.storage.Error } {
     id.to_str() ?? ""
 }
 
+// Recognize an older remote-only Antigravity conversation ID stored directly
+// in `sessions.thread` before local/remote pairing existed. Excludes local
+// runner-synthesized placeholders.
+priv fn acp_legacy_remote_id(id: str) -> bool {
+    if !identifier(id) { return false }
+    if id.starts_with("local-") || id.starts_with("fresh-") || id.starts_with("side-") { return false }
+    true
+}
+
 // Allocate the local thread before /started. A silent first refusal leaves
-// this row without a conversation. Never send an unpaired ID to the peer.
+// this row without a conversation. Never send an unpaired local ID to the peer.
+// Older remote-only rows (never marked as local) migrate atomically to a fresh
+// local UUID bound to the preserved remote conversation.
 priv fn bind_acp(db: runner.storage.Db, mut t: Turn) -> bool
     needs { Local, runner.storage.SQLite } fails { runner.storage.Error } {
     if t.provider.harness != "antigravity" { return true }
@@ -31,6 +42,19 @@ priv fn bind_acp(db: runner.storage.Db, mut t: Turn) -> bool
             t.provider.thread_id = saved
             t.provider.acp_conversation = remote
             return true
+        }
+        // Durable migration for older remote-only rows: only when `saved` was
+        // never created as a local thread and is not awaiting a broken-transcript
+        // replacement.
+        if remote.is_empty() && !t.provider.acp_owed && !ephemeral(t.attempt) &&
+            !t.conversation.is_empty() && acp_legacy_remote_id(saved) && !db.is_acp_local(saved)? {
+            let fresh = acp_thread()?
+            if db.migrate_acp_legacy(t.bot, t.conversation, saved, fresh)? {
+                t.provider.session_id = fresh.clone()
+                t.provider.thread_id = fresh
+                t.provider.acp_conversation = saved
+                return true
+            }
         }
     }
     if !string(t.attempt, "continue_thread").is_empty() || flag(t.attempt, "require_existing_session") ||
@@ -48,6 +72,17 @@ priv fn bind_acp(db: runner.storage.Db, mut t: Turn) -> bool
     t.provider.thread_id = acp_thread()?
     if !ephemeral(t.attempt) && !t.conversation.is_empty() {
         db.save_session(t.bot, t.conversation, "antigravity", t.provider.thread_id)?
+        db.mark_acp_local(t.provider.thread_id)?
     }
     true
+}
+
+test "legacy remote-only Antigravity IDs exclude runner placeholders" {
+    assert acp_legacy_remote_id("a9000000-0000-4000-8000-000000000001")
+    assert acp_legacy_remote_id("legacy-conv-1")
+    assert !acp_legacy_remote_id("local-a1")
+    assert !acp_legacy_remote_id("fresh-a1")
+    assert !acp_legacy_remote_id("side-a1-1")
+    assert !acp_legacy_remote_id("")
+    assert !acp_legacy_remote_id("../bad")
 }

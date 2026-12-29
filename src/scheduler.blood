@@ -391,7 +391,7 @@ test "only bounded positive integer milliseconds override the queue default" {
 }
 
 priv fn run_loop(port: u64, config: std.json.Value) -> u8
-    needs { Local, JobProcess, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.storage.SQLite, std.sys.Stdio } fails { runner.storage.Error } {
+    needs { Local, JobProcess, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.storage.SQLite, std.sys.Stdio, runner.worktrees.MergeGit } fails { runner.storage.Error } {
     let long_wait = flag(field(config, "synthetic"), "extended_writer_wait")
     let db = runner.storage.open_with_wait("runner.sqlite", long_wait)?
     defer runner.storage.Db.close(move db)
@@ -411,6 +411,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let _ = retire_mail(config)
     let _ = try maintenance_tick(db, port, config, "drain")
     let bridge = Bridge { port, handoff: flag(field(field(config, "synthetic"), "departed"), "handoff"),
+        recover_merge: flag(field(field(config, "synthetic"), "departed"), "recover_untouched_merge"),
         history_repository: string(field(config, "synthetic"), "history_repository") }
     let screens = screen_host(config)
     defer abandon(mut screens.listing)
@@ -519,6 +520,14 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         if !bridge.closing && stop_at == 0 && restart.since.is_empty() {
             claude_sync(mut accounts.claude, active)
             if account_tick(mut accounts, port, at / 1000, mut scratch) { beat_at = 0 }
+            while !accounts.invalidated.is_empty() {
+                if accounts.invalidated.try_remove(0) is .Some(slot) {
+                    let parts = slot.split(":")
+                    if parts.len() == 2 {
+                        invalidate_login_pool(mut pool, parts[0], parts[1])
+                    }
+                }
+            }
             if agy_usage_busy(accounts.agy) && agy_usage_take(mut accounts.agy, mut windows,
                 (std.time.wall_ns() / 1000000000).to_u64()) { beat_at = 0 }
             if browser_tick(mut browsers, port, at / 1000, mut scratch) { beat_at = 0 }

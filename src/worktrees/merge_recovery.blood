@@ -1,0 +1,347 @@
+namespace runner.worktrees
+
+// Untouched-conflict merge proof and `git merge-tree --write-tree` parser.
+// Matches Tico runner-rs/src/worktrees.rs (clear_merge, untouched_conflict,
+// marker_shape, merge_tree_oid) without ever risking hand-edited conflicts.
+
+pub extern service MergeGit {
+    fn capture(cwd: [u8], args: [u8], mut out: [u8]) -> u64 = "dev_git_capture"
+}
+
+priv struct GitRaw {
+    ok: bool = false
+    code: u64 = 255
+    raw: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv struct MergeRecoveryResult {
+    aborted: bool = false
+    conflicted_paths: u64 = 0
+    tree: str = ""
+}
+
+priv fn git_raw(cwd: str, args: Vec<str>, cap: u64) -> GitRaw needs { MergeGit } {
+    let encoded = std.bytes.Bytes.new()
+    for i in 0..args.len() {
+        if i > 0 { encoded.push_byte(0u8) }
+        encoded.push_str(args[i])
+    }
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let packed = MergeGit.capture(cwd, encoded.view_of(), mut buf.slice_mut(0, cap))
+    if packed == std.u64.MAX { return GitRaw {} }
+    let n = packed % 4294967296
+    let code = packed / 4294967296
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(buf.view_of()[0..n])
+    GitRaw { ok: true, code, raw: move out }
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+// Parse the tree OID written by `git merge-tree --write-tree HEAD MERGE_HEAD`.
+// Accepts exit code 0 (clean) or 1 (conflicts, tree still written), and only a
+// 40-char SHA-1 or 64-char SHA-256 hex OID on the first line. Older Git
+// versions returning 129 or non-OID output yield `.None` and keep the worktree.
+priv fn merge_tree_oid(code: u64, stdout: str) -> Option<str> {
+    if code != 0 && code != 1 { return .None }
+    let bytes: [u8] = stdout
+    let end: u64 = 0
+    while end < bytes.len() && bytes[end] != '\n' { end += 1 }
+    let first = stdout[0..end].trim()
+    if first.len() != 40 && first.len() != 64 { return .None }
+    let fbytes: [u8] = first
+    for b in fbytes {
+        if !is_ascii_hex(b) { return .None }
+    }
+    .Some(first.clone())
+}
+
+// Strip conflict-marker labels (`<<<<<<< ...`, `||||||| ...`, `>>>>>>> ...`)
+// while preserving exact line endings (`\n` vs `\r\n`) so any CRLF edit or
+// content edit changes the comparison shape.
+priv fn marker_shape(text: str) -> str {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let start = pos
+        while pos < bytes.len() && bytes[pos] != '\n' { pos += 1 }
+        let line_end = pos
+        let has_lf = pos < bytes.len()
+        if has_lf { pos += 1 }
+        let has_cr = line_end > start && bytes[line_end - 1] == '\r'
+        let content_end = if has_cr { line_end - 1 } else { line_end }
+        let content_len = content_end - start
+        let is_marker = false
+        if content_len >= 7 {
+            let lead = bytes[start]
+            if lead == '<' || lead == '|' || lead == '>' {
+                let all_seven = true
+                for k in 1..7 {
+                    if bytes[start + k] != lead { all_seven = false; break }
+                }
+                if all_seven && (content_len == 7 || bytes[start + 7] == ' ') {
+                    is_marker = true
+                }
+            }
+        }
+        if is_marker {
+            let seven = start + 7
+            out.push_bytes(bytes[start..seven])
+            if has_cr { out.push_byte('\r') }
+            if has_lf { out.push_byte('\n') }
+        } else {
+            out.push_bytes(bytes[start..pos])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn split_nul_utf8(raw: std.bytes.Bytes) -> Option<Vec<str>> {
+    let text = raw.to_str() catch { _ => return .None }
+    let out: Vec<str> = []
+    if text.is_empty() { return .Some(out) }
+    let sep = std.text.from_scalar(0)
+    for part in text.split(sep) {
+        if !part.is_empty() { out.push(part.clone()) }
+    }
+    .Some(out)
+}
+
+priv fn split_ws_tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\n' || bytes[i] == '\r') {
+            i += 1
+        }
+        let start = i
+        while i < bytes.len() && bytes[i] != ' ' && bytes[i] != '\t' && bytes[i] != '\n' && bytes[i] != '\r' {
+            i += 1
+        }
+        if i > start { out.push(text[start..i].clone()) }
+    }
+    out
+}
+
+priv fn parse_ls_files_mode_oid(stdout: str) -> Vec<str> {
+    let toks = split_ws_tokens(stdout)
+    if toks.len() < 2 { return [] }
+    [toks[0].clone(), toks[1].clone()]
+}
+
+priv fn parse_ls_tree_mode_oid(stdout: str) -> Vec<str> {
+    let toks = split_ws_tokens(stdout)
+    if toks.len() < 3 { return [] }
+    [toks[0].clone(), toks[2].clone()]
+}
+
+priv fn safe_conflict_file(root_dir: str, rel: str) -> Option<str> needs { std.sys.Fs } {
+    if rel.is_empty() || rel.starts_with("/") || rel.len() > 512 { return .None }
+    let current = root_dir.clone()
+    let parts = rel.split("/")
+    for i in 0..parts.len() {
+        let part = parts[i].clone()
+        if part.is_empty() || part == "." || part == ".." || lowercase_name(part) == ".git" {
+            return .None
+        }
+        current = std.path.join(current, part)
+        let meta = std.sys.Fs.lstat(current) catch { _ => return .None }
+        if i + 1 < parts.len() {
+            if meta.kind != .Dir { return .None }
+        } else {
+            if meta.kind != .File || meta.nlink != 1 || meta.len > 2097152 { return .None }
+        }
+    }
+    .Some(current)
+}
+
+priv fn cleanup_scratch(dir: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+// Prove that a conflicted file on disk is still bit-for-bit identical (up to
+// conflict marker labels) to Git's own 3-way merge of its index stages 1/2/3.
+// Any binary/non-UTF-8 content, CRLF change, or hand edit returns false.
+priv fn untouched_conflict(path: str, gitdir: str, name: str, slot: u64) -> bool
+    needs { std.sys.Fs, MergeGit } fails { std.sys.IoError, Refusal } {
+    let .Some(file_path) = safe_conflict_file(path, name) else { return false }
+    let disk_bytes = std.sys.Fs.read(file_path) catch { _ => return false }
+    let file_text = std.text.from_utf8_slice(disk_bytes.view_of()) catch { _ => return false }
+    let stage1 = git_raw(path, ["show", ":1:$name"], 2097152)
+    let stage2 = git_raw(path, ["show", ":2:$name"], 2097152)
+    let stage3 = git_raw(path, ["show", ":3:$name"], 2097152)
+    if !stage2.ok || stage2.code != 0 || !stage3.ok || stage3.code != 0 { return false }
+    // Strict UTF-8 check on every stage: non-UTF-8 binary stages cannot be
+    // safely compared with text marker shapes and must stay untouched.
+    let ours_text = stage2.raw.to_str() catch { _ => return false }
+    let theirs_text = stage3.raw.to_str() catch { _ => return false }
+    let base_text = if stage1.ok && stage1.code == 0 {
+        stage1.raw.to_str() catch { _ => return false }
+    } else { "" }
+    let scratch = "$gitdir/tico-merge-check-$slot"
+    if entry_exists(scratch)? { cleanup_scratch(scratch) }
+    std.sys.Fs.create_dir_mode(scratch, 448)?
+    defer cleanup_scratch(scratch)
+    let o_rel = "$scratch/ours"
+    let b_rel = "$scratch/base"
+    let t_rel = "$scratch/theirs"
+    std.sys.write_text(o_rel, ours_text)?
+    std.sys.write_text(b_rel, base_text)?
+    std.sys.write_text(t_rel, theirs_text)?
+    let root = std.sys.Fs.resolve(".")?
+    let o = "$root/$o_rel"
+    let b = "$root/$b_rel"
+    let t = "$root/$t_rel"
+    let shaped = marker_shape(file_text)
+    let std_merge = git_raw(path, ["merge-file", "-p", o.clone(), b.clone(), t.clone()], 2097152)
+    if std_merge.ok && std_merge.code >= 1 && std_merge.code <= 127 {
+        if (try std_merge.raw.to_str()) is .Ok(m_text) {
+            if marker_shape(m_text) == shaped { return true }
+        }
+    }
+    let diff3_merge = git_raw(path, ["merge-file", "-p", "--diff3", o, b, t], 2097152)
+    if diff3_merge.ok && diff3_merge.code >= 1 && diff3_merge.code <= 127 {
+        if (try diff3_merge.raw.to_str()) is .Ok(m_text) {
+            if marker_shape(m_text) == shaped { return true }
+        }
+    }
+    false
+}
+
+// Verify whether a worktree's open merge has ONLY untouched conflicts and
+// unmodified merge-touched entries. Only when every proof succeeds does this
+// abort the merge so normal retirement can save unrelated edits into WIP.
+priv fn recover_untouched_merge(name: str, task: str, release: bool, keep_ignored: bool) -> MergeRecoveryResult
+    needs { std.sys.Fs, std.sys.Process, MergeGit } fails { std.sys.IoError, Refusal } {
+    let path = turn_path(name, task)
+    if path.is_empty() { fail Refusal { detail: "invalid repository or task" } }
+    let key = name.replace("/", "__")
+    let base = "repos/$key"
+    managed(base, name)?
+    let metadata = linked_metadata(base, path)?
+    if !entry_exists("$metadata/MERGE_HEAD")? {
+        return MergeRecoveryResult {}
+    }
+    if release {
+        fail Refusal { detail: merge_refusal(true) }
+    }
+    if keep_ignored &&
+        !git(path, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])?.is_empty() {
+        fail Refusal { detail: "kept: ignored files" }
+    }
+    for marker in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"] {
+        if entry_exists("$metadata/$marker")? { fail Refusal { detail: merge_refusal(false) } }
+    }
+    let unmerged_raw = git_raw(path, ["ls-files", "-u", "-z"], 262144)
+    if !unmerged_raw.ok || unmerged_raw.code != 0 { fail Refusal { detail: merge_refusal(false) } }
+    let .Some(unmerged_entries) = split_nul_utf8(unmerged_raw.raw) else {
+        fail Refusal { detail: merge_refusal(false) }
+    }
+    let unmerged: Set<str> = []
+    let unmerged_list: Vec<str> = []
+    for entry in unmerged_entries {
+        let parts = entry.split("\t")
+        if parts.len() < 2 { continue }
+        let fname = parts[1].clone()
+        if !fname.is_empty() && unmerged.insert(fname.clone()) {
+            unmerged_list.push(fname)
+        }
+    }
+    if unmerged_list.is_empty() {
+        fail Refusal { detail: merge_refusal(false) }
+    }
+    for i in 0..unmerged_list.len() {
+        if !untouched_conflict(path, metadata, unmerged_list[i], i)? {
+            fail Refusal { detail: merge_refusal(false) }
+        }
+    }
+    let mt = git_raw(path, ["merge-tree", "--write-tree", "HEAD", "MERGE_HEAD"], 262144)
+    if !mt.ok { fail Refusal { detail: merge_refusal(false) } }
+    let mt_text = mt.raw.to_str() catch { _ => fail Refusal { detail: merge_refusal(false) } }
+    let .Some(tree) = merge_tree_oid(mt.code, mt_text) else {
+        fail Refusal { detail: merge_refusal(false) }
+    }
+    let d1 = git_raw(path, ["diff", "--no-renames", "--name-only", "-z", "HEAD", "MERGE_HEAD"], 262144)
+    let d2 = git_raw(path, ["diff", "--no-renames", "--cached", "--name-only", "-z"], 262144)
+    if !d1.ok || d1.code != 0 || !d2.ok || d2.code != 0 { fail Refusal { detail: merge_refusal(false) } }
+    let .Some(d1_names) = split_nul_utf8(d1.raw) else { fail Refusal { detail: merge_refusal(false) } }
+    let .Some(d2_names) = split_nul_utf8(d2.raw) else { fail Refusal { detail: merge_refusal(false) } }
+    let touched: Set<str> = []
+    let touched_list: Vec<str> = []
+    for n in d1_names {
+        if touched.insert(n.clone()) { touched_list.push(n.clone()) }
+    }
+    for n in d2_names {
+        if touched.insert(n.clone()) { touched_list.push(n.clone()) }
+    }
+    let ch = git_raw(path, ["diff", "--no-renames", "--name-only", "-z", "HEAD", tree.clone()], 262144)
+    let ed = git_raw(path, ["diff", "--no-renames", "--name-only", "-z"], 262144)
+    if !ch.ok || ch.code != 0 || !ed.ok || ed.code != 0 { fail Refusal { detail: merge_refusal(false) } }
+    let .Some(changed_names) = split_nul_utf8(ch.raw) else { fail Refusal { detail: merge_refusal(false) } }
+    let .Some(edited_names) = split_nul_utf8(ed.raw) else { fail Refusal { detail: merge_refusal(false) } }
+    let changed: Set<str> = []
+    for n in changed_names { let _ = changed.insert(n.clone()) }
+    for n in edited_names {
+        if changed.contains(n) && !unmerged.contains(n) {
+            fail Refusal { detail: merge_refusal(false) }
+        }
+    }
+    // Every path the merge touched (except unmerged conflicts) must hold Git's
+    // exact merge-tree mode and blob OID in the index.
+    for fname in touched_list {
+        if unmerged.contains(fname) { continue }
+        let ours_raw = git_raw(path, ["--literal-pathspecs", "ls-files", "-s", "--", fname.clone()], 65536)
+        let exp_raw = git_raw(path, ["--literal-pathspecs", "ls-tree", tree.clone(), "--", fname.clone()], 65536)
+        if !ours_raw.ok || !exp_raw.ok { fail Refusal { detail: merge_refusal(false) } }
+        let ours_text = ours_raw.raw.to_str() catch { _ => fail Refusal { detail: merge_refusal(false) } }
+        let exp_text = exp_raw.raw.to_str() catch { _ => fail Refusal { detail: merge_refusal(false) } }
+        if parse_ls_files_mode_oid(ours_text) != parse_ls_tree_mode_oid(exp_text) {
+            fail Refusal { detail: merge_refusal(false) }
+        }
+    }
+    let _ = git(path, ["merge", "--abort"])?
+    MergeRecoveryResult { aborted: true, conflicted_paths: unmerged_list.len(), tree }
+}
+
+pub fn recover_merge_cli(name: str, task: str, keep_ignored: bool) -> str needs { std.sys.Fs, std.sys.Process, MergeGit } {
+    let result = recover_untouched_merge(name, task, false, keep_ignored) catch {
+        Refusal { detail } => return "{\"error\":{\"detail\":${std.json.encode(detail)}}}",
+        std.sys.IoError { .. } => return r#"{"error":{"detail":"local checkout unavailable"}}"#,
+    }
+    "{\"aborted\":${result.aborted},\"conflicted_paths\":${result.conflicted_paths},\"tree\":${std.json.encode(result.tree)}}"
+}
+
+test "the merge result tree is read only when git wrote one" {
+    let oid = "0123456789abcdef0123456789abcdef01234567"
+    let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert merge_tree_oid(129, "usage: git merge-tree") is .None
+    assert merge_tree_oid(0, "not a tree\n") is .None
+    assert merge_tree_oid(2, "$oid\n") is .None
+    assert merge_tree_oid(0, "$oid\n") == .Some(oid.clone())
+    assert merge_tree_oid(1, "$oid\nCONFLICT (content): file\n") == .Some(oid)
+    assert merge_tree_oid(1, "$sha256\nCONFLICT (content): file\n") == .Some(sha256)
+}
+
+test "marker shape strips conflict labels while preserving line endings and non-marker lines" {
+    let a = "<<<<<<< HEAD\ntask file\n=======\nmain file\n>>>>>>> origin/main\n"
+    let b = "<<<<<<< /tmp/ours\ntask file\n=======\nmain file\n>>>>>>> /tmp/theirs\n"
+    assert marker_shape(a) == marker_shape(b)
+    let crlf = "<<<<<<< HEAD\r\ntask file\r\n=======\r\nmain file\r\n>>>>>>> origin/main\r\n"
+    assert marker_shape(crlf) != marker_shape(a)
+    let diff3_a = "<<<<<<< HEAD\ntask\n||||||| base\norig\n=======\nmain\n>>>>>>> origin/main\n"
+    let diff3_b = "<<<<<<< /tmp/o\ntask\n||||||| /tmp/b\norig\n=======\nmain\n>>>>>>> /tmp/t\n"
+    assert marker_shape(diff3_a) == marker_shape(diff3_b)
+    // A line with 8 angle brackets is not a Git marker and stays untouched.
+    assert marker_shape("<<<<<<<< keep\n") == "<<<<<<<< keep\n"
+}
+
+test "ls-files and ls-tree mode and oid extractors match identical entries and detect mode drift" {
+    let oid = "0123456789abcdef0123456789abcdef01234567"
+    assert parse_ls_files_mode_oid("100644 $oid 0\tmainonly\n") == parse_ls_tree_mode_oid("100644 blob $oid\tmainonly\n")
+    assert parse_ls_files_mode_oid("100755 $oid 0\tmainonly\n") != parse_ls_tree_mode_oid("100644 blob $oid\tmainonly\n")
+    assert parse_ls_files_mode_oid("").is_empty() && parse_ls_tree_mode_oid("").is_empty()
+}

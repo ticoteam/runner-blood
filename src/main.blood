@@ -47,7 +47,7 @@ priv fn help(command: str, action: str) -> u8 needs { std.sys.Stdio } {
     if output("Usage: tico-runner [--config runner.json] $form\nDevelopment fixtures only. Enrollment and installation disabled.") { 0 } else { 1 }
 }
 
-priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.isolation.Probe, runner.storage.SQLite, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.isolation.Probe, runner.storage.SQLite, runner.worktrees.MergeGit, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let command = arg(args, 0)
     if command == "help" { return help(arg(args, 1), arg(args, 2)) }
     if args.contains("--help") || args.contains("-h") { return help(command, arg(args, 1)) }
@@ -210,5 +210,5 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         }
         if !split { args.push(a.clone()) }
     }
-    provide { Local, JobProcess, runner.isolation.Probe, runner.storage.SQLite } { dispatch(args) }
+    provide { Local, JobProcess, runner.isolation.Probe, runner.storage.SQLite, runner.worktrees.MergeGit } { dispatch(args) }
 }

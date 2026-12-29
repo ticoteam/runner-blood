@@ -13,6 +13,7 @@ priv extern service Local {
     fn guard(exclusive: i32) -> i32 = "dev_guard"
     fn stopping() -> i32 = "dev_stopping"
     fn request(port: u64, path: [u8], body: [u8], key: [u8], mut out: [u8]) -> u64 = "dev_request"
+    fn request_method(port: u64, method: [u8], path: [u8], body: [u8], key: [u8], mut out: [u8]) -> u64 = "dev_request_method"
     fn browser_read(child: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "dev_browser_read"
     fn browser_write(child: std.ffi.MutPtr<u8>, data: [u8]) -> i32 = "dev_browser_write"
     fn browser_done(child: std.ffi.MutPtr<u8>) = "dev_browser_done"
@@ -81,6 +82,12 @@ priv fn query_quote(name: str) -> str {
 priv fn request(port: u64, path: str, body: str, key: str) -> Reply needs { Local } {
     let buf = std.bytes.Bytes.zeroed(2_000_000)
     let result = Local.request(port, path, body, key, mut buf.slice_mut(0, 2_000_000))
+    decode_reply(result, buf)
+}
+
+priv fn request_with(port: u64, method: str, path: str, body: str, key: str) -> Reply needs { Local } {
+    let buf = std.bytes.Bytes.zeroed(2_000_000)
+    let result = Local.request_method(port, method, path, body, key, mut buf.slice_mut(0, 2_000_000))
     decode_reply(result, buf)
 }
 

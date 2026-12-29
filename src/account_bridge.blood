@@ -10,6 +10,7 @@ priv struct AccountHost {
     refreshes: std.json.Value
     model: runner.accounts.Managed
     sessions: Vec<runner.accounts.Session> = []
+    invalidated: Vec<str> = []
     started: u64 = 0
     next_poll: u64 = 0
     next_refresh: u64 = 0
@@ -155,7 +156,12 @@ priv fn account_logins(mut host: AccountHost, port: u64, now: u64, mut scratch: 
     let .Some(r) = response else { return false }
     let _ = host.sessions.try_remove(0)
     let status = if !success(r) && r.status >= 200 && r.status < 300 { 0 } else { r.status }
+    let runtime = s.runtime.clone()
+    let profile = s.profile.clone()
     let beat = runner.accounts.delivered(mut host.model, mut s, status, string(r.body, "state"), seconds)
+    if beat {
+        host.invalidated.push("$runtime:$profile")
+    }
     if !s.state.is_empty() || s.save {
         if !success(r) { s.due = now + 250 }
         host.sessions.push(move s)

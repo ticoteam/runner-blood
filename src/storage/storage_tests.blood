@@ -144,6 +144,35 @@ test "an ACP refusal preserves the thread and cursor and releases only its own c
     }
 }
 
+test "legacy remote-only Antigravity identity migrates atomically with cursor and sizes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        let remote = "a9000000-0000-4000-8000-000000000099"
+        let local = "11111111-2222-4333-8444-555555555555"
+        db.save_session("bot", "chat", "antigravity", remote)?
+        let _ = db.cursor(remote, .Some("m-42"))?
+        let _ = db.repo_rules(remote, .Some("digest-abc"))?
+        exec(db, "INSERT INTO session_sizes VALUES(?,7,1200)", [remote.clone()])?
+        assert !db.is_acp_local(remote)?
+        assert db.migrate_acp_legacy("bot", "chat", remote, local)?
+        assert db.session("bot", "chat", "antigravity")? == .Some(local.clone())
+        assert db.repo_rules("acp-conversation:$local", .None)? == .Some(remote.clone())
+        assert db.is_acp_local(local)?
+        assert db.cursor(local, .None)? == .Some("m-42")
+        assert db.cursor(remote, .None)? is .None
+        assert db.repo_rules(local, .None)? == .Some("digest-abc")
+        assert db.repo_rules(remote, .None)? is .None
+        assert scalar(db, "SELECT turns FROM session_sizes WHERE thread=?", [local.clone()])? == .Some("7")
+        assert scalar(db, "SELECT turns FROM session_sizes WHERE thread=?", [remote.clone()])? is .None
+        // A thread already marked local whose pairing is removed must NOT migrate.
+        exec(db, "DELETE FROM session_repo_rules WHERE thread=?", ["acp-conversation:$local"])?
+        assert !db.migrate_acp_legacy("bot", "chat", local, "22222222-2222-4333-8444-555555555555")?
+    }
+}
+
 test "diagnostic revisions, retention and forgotten file stamps" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
         let dir = std.r#test.TempDir.new()?

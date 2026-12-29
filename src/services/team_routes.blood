@@ -1,12 +1,18 @@
 namespace runner
 
-// The two fixture reads use the core pack. As in the local MCP client, a
-// successful identity read lasts for this stdio server. A failed read is
-// retried. An enabled listing is separate from permission to call a tool.
+// Managed Tico tool caller state and dispatch. A successful identity read
+// lasts for this stdio server; a failed read is retried. An enabled listing
+// is separate from permission to call a tool, and extended packs honor
+// company module toggles without adding overhead to core-only callers.
 priv struct ToolCaller {
     loaded: bool = false,
     kind: str = "",
     core: bool = true,
+    packs: Vec<str> = [],
+    disabled_modules: Vec<str> = [],
+    config_checked: bool = false,
+    openapi_loaded: bool = false,
+    openapi_ops: Vec<TdOpenApiOp> = [],
 }
 
 priv fn tool_caller(me: std.json.Value) -> ToolCaller {
@@ -31,7 +37,12 @@ priv fn tool_caller(me: std.json.Value) -> ToolCaller {
     if field(me, "tool_packs") is .List(packs) {
         caller.core = false
         for i in 0..packs.len() {
-            if !packs[i].is_str() || packs[i].as_str() == .Some("core") { caller.core = true }
+            if !packs[i].is_str() {
+                caller.core = true
+            } else if packs[i].as_str() is .Some(pack) {
+                if !caller.packs.contains(pack) { caller.packs.push(pack.clone()) }
+                if pack == "core" || pack == "all" || pack == "extended" { caller.core = true }
+            }
         }
     }
     caller
@@ -41,12 +52,24 @@ priv fn team_listing(caller: ToolCaller) -> str {
     if !caller.core || caller.kind == "counsel" { return r#"{"tools":[]}"# }
     let closed = if caller.kind == "assistant" { "" } else { ",\"additionalProperties\":false" }
     let tools: Vec<str> = []
-    let dispatch = r#"{"tool":{"type":"string"},"arguments":{"type":"object"},"method":{"type":"string","enum":["GET"]},"path":{"type":"string","enum":["org","mentions","/api/v2/org","/api/v2/mentions"]},"query":{"type":"object"}}"#
+    let extended = td_has_extended_packs(caller)
+    let dispatch = if extended {
+        r#"{"tool":{"type":"string"},"arguments":{"type":"object"},"method":{"type":"string","enum":["GET","POST","PUT","PATCH","DELETE"]},"path":{"type":"string"},"query":{"type":"object"},"body":{"type":"object"},"operation_id":{"type":"string"}}"#
+    } else {
+        r#"{"tool":{"type":"string"},"arguments":{"type":"object"},"method":{"type":"string","enum":["GET"]},"path":{"type":"string","enum":["org","mentions","/api/v2/org","/api/v2/mentions"]},"query":{"type":"object"}}"#
+    }
     let mentions = r#"{"q":{"type":"string"},"task":{"type":"string"},"thread":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50}}"#
     let chart = r#"{"person":{"type":"string"},"team":{"type":"string"}}"#
     tools.push(team_schema("tico_call", "Run a listed fixture read by name or GET route.", dispatch, closed))
     tools.push(team_schema("tico_mention_search", "Find people and agents to mention.", mentions, closed))
     tools.push(team_schema("tico_team_show", "Read the synthetic team chart.", chart, closed))
+    if extended {
+        for spec in td_extended_tools() {
+            if !td_pack_enabled(caller, spec.pack) { continue }
+            if td_module_off(caller, spec.module) { continue }
+            tools.push(td_schema_with_req(spec, closed))
+        }
+    }
     let body = std.text.join(tools, ",")
     "{\"tools\":[$body]}"
 }
@@ -76,10 +99,7 @@ priv fn team_path(name: str, args: std.json.Value) -> str {
         let raw = field(args, key)
         if raw.is_null() { continue }
         if key == "limit" {
-            let .Some(n) = raw.as_f64() else { return "" }
-            if n < 1.0 || n > 50.0 { return "" }
-            let limit = n.to_u64()
-            if limit.to_f64() != n { return "" }
+            let .Some(limit) = td_int_range(raw, 1, 50) else { return "" }
             query.push("limit=$limit")
         } else {
             let text = string(args, key)
@@ -96,56 +116,90 @@ priv fn team_path(name: str, args: std.json.Value) -> str {
     url
 }
 
-priv fn team_call(port: u64, fd: u64, turn: i32, id: str, caller: ToolCaller, params: std.json.Value) -> str
+priv fn team_call(port: u64, fd: u64, turn: i32, id: str, mut caller: ToolCaller, params: std.json.Value) -> str
     needs { Local } {
     if !field(params, "name").is_str() { return team_error(id, -32602, "name must be a string") }
     let name = string(params, "name")
     let args = params.get("arguments") ?? json("{}")
     if !args.is_object() { return team_error(id, -32602, "arguments must be an object") }
     if caller.kind == "counsel" { return team_problem(id, "forbidden", "This tool is not available to you") }
+    if name == "tico_find" {
+        return td_run_find(port, fd, turn, id, mut caller, args)
+    }
     if name == "tico_call" {
         if caller.kind.is_empty() {
             return team_data(id, json(r#"{"error":"unavailable","detail":"Could not verify caller identity for tico_call","retryable":true}"#), true)
         }
+        let coerced = td_coerce_args(args, ["arguments", "query", "body"], [])
         let tool = false
         let route = false
-        if args is .Object { keys, values } {
+        if coerced is .Object { keys, values } {
             for i in 0..keys.len() {
                 let key = keys[i]
-                if (key == "arguments" || key == "query") && !values[i].is_object() {
+                if (key == "arguments" || key == "query" || key == "body") && !values[i].is_object() {
                     return team_problem(id, "validation", "Expected an object")
                 }
                 if key == "tool" || key == "arguments" { tool = true }
-                else if key == "method" || key == "path" || key == "query" { route = true }
+                else if key == "method" || key == "path" || key == "query" || key == "body" { route = true }
+                else if key == "operation_id" { continue }
                 else { return team_problem(id, "validation", "Unsupported tico_call argument") }
             }
         }
         if tool == route { return team_problem(id, "usage", "Choose one tool or GET route") }
+        let .Some(op_id) = td_op_id(coerced) else {
+            return team_problem(id, "validation", "Invalid operation_id")
+        }
         if tool {
-            name = string(args, "tool").trim().clone()
+            name = string(coerced, "tool").trim().clone()
             if name.is_empty() || name == "tico_call" || name == "tico_find" {
                 return team_problem(id, "usage", "Choose a concrete tool")
             }
-            args = args.get("arguments") ?? json("{}")
-        } else {
-            if string(args, "method") != "GET" { return team_problem(id, "usage", "Only fixture reads are available") }
-            name = match string(args, "path") {
-                "org" => "tico_team_show", "/api/v2/org" => "tico_team_show",
-                "mentions" => "tico_mention_search", "/api/v2/mentions" => "tico_mention_search",
-                _ => return team_problem(id, "usage", "Unknown fixture route"),
+            args = coerced.get("arguments") ?? json("{}")
+            if !op_id.is_empty() && field(args, "operation_id").is_null() {
+                if td_find_spec(name) is .Some(spec) {
+                    if spec.accepts_op_id { args = command_row(args, "operation_id", .Str(op_id)) }
+                }
             }
-            args = args.get("query") ?? json("{}")
+        } else {
+            let method = string(coerced, "method")
+            let raw_path = string(coerced, "path")
+            let query = coerced.get("query") ?? json("{}")
+            let body = coerced.get("body") ?? json("{}")
+            let compiled = td_compile_route(method, raw_path, query, body, op_id)
+            if !compiled.error_code.is_empty() {
+                return team_problem(id, compiled.error_code, compiled.error_detail)
+            }
+            let first = compiled.path.split("?")[0].split("/")[0].clone()
+            let module = td_route_module(first)
+            if !module.is_empty() {
+                if !td_load_off(port, fd, turn, mut caller) {
+                    return team_data(id, json(r#"{"error":"no_active_turn"}"#), true)
+                }
+                if td_module_off(caller, module) {
+                    return team_problem(id, "module_off", "${td_title(module)} is off for this company")
+                }
+            }
+            return td_execute_route(port, fd, turn, id, compiled)
         }
     }
-    if name != "tico_team_show" && name != "tico_mention_search" { return team_error(id, -32602, "Unknown tool") }
-    let path = team_path(name, args)
-    if path.is_empty() { return team_problem(id, "validation", "Invalid tool arguments") }
-    if turn != Local.tool_turn(fd) { return team_data(id, json(r#"{"error":"no_active_turn"}"#), true) }
-    let reply = request(port, path, "", "fixture-tool:a$turn")
-    if turn != Local.tool_turn(fd) || !success(reply) {
-        return team_data(id, json(r#"{"error":"team_unavailable"}"#), true)
+    if name == "tico_team_show" || name == "tico_mention_search" {
+        let path = team_path(name, args)
+        if path.is_empty() { return team_problem(id, "validation", "Invalid tool arguments") }
+        return td_execute_route(port, fd, turn, id, TdRoute { method: "GET", path })
     }
-    team_data(id, reply.body, false)
+    let .Some(spec) = td_find_spec(name) else {
+        return team_error(id, -32602, "Unknown tool")
+    }
+    if !spec.module.is_empty() {
+        if !td_load_off(port, fd, turn, mut caller) {
+            return team_data(id, json(r#"{"error":"no_active_turn"}"#), true)
+        }
+        if td_module_off(caller, spec.module) {
+            return team_problem(id, "module_off", "${td_title(spec.module)} is off for this company")
+        }
+    }
+    let compiled = td_compile_tool(spec, args)
+    td_execute_route(port, fd, turn, id, compiled)
 }
 
 test "a fixture tool route has only fixed names and encoded query fields" {
@@ -163,4 +217,14 @@ test "a core pack decision uses the first valid me response" {
     assert tool_caller(json(r#"{"kind":"bot","tool_packs":[1]}"#)).core
     assert !tool_caller(json(r#"{"kind":"bot","tool_packs":[]}"#)).core
     assert tool_caller(json(r#"{"role":"bot","actor":"bot:rules-owner"}"#)).kind == "counsel"
+}
+
+test "extended tool packs expose managed tools while honoring disabled company modules" {
+    let core_only = tool_caller(json(r#"{"kind":"bot","tool_packs":["core"]}"#))
+    let core_tools = field(json(team_listing(core_only)), "tools")
+    assert core_tools.len() == 3
+    let extended = tool_caller(json(r#"{"kind":"bot","tool_packs":["core","find","tasks","notes"]}"#))
+    extended.disabled_modules.push("notes")
+    let listed = team_listing(extended)
+    assert listed.contains("tico_find") && listed.contains("tico_task_create") && !listed.contains("tico_note_create")
 }

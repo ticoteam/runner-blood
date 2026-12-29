@@ -133,7 +133,7 @@ priv fn receive_handoff(enabled: bool, row: std.json.Value, info: std.json.Value
 }
 
 priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value, mut previous: WorktreeRetry) -> str
-    needs { Local, std.sys.Fs, std.sys.Process } {
+    needs { Local, std.sys.Fs, std.sys.Process, runner.worktrees.MergeGit } {
     let id = string(row, "id")
     let owner = string(row, "owner")
     let bot = std.text.strip_prefix(owner, "bot:") ?? owner.clone()
@@ -179,7 +179,16 @@ priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value, mu
     } else if op == "cleanup" && departed && !b.handoff {
         json(r#"{"error":{"detail":"handoff unavailable"}}"#)
     } else if op == "cleanup" && action_closed(row, info) {
-        json(runner.worktrees.retire_listed(name, task, departed))
+        let merge_error = ""
+        if b.recover_merge && !flag(action, "release") {
+            let outcome = runner.worktrees.recover_merge_cli(name, task, !departed)
+            merge_error = string(field(json(outcome), "error"), "detail")
+        }
+        if !merge_error.is_empty() {
+            json("{\"error\":{\"detail\":${std.json.encode(merge_error)}}}")
+        } else {
+            json(runner.worktrees.retire_listed(name, task, departed))
+        }
     } else if op == "add" && !field(info, "recovery").is_null() {
         receive_handoff(b.handoff, row, info, true)
     } else if op == "restore" && b.handoff && string(row, "state") == "pending" {
@@ -216,7 +225,7 @@ priv fn action_report(b: Bridge, row: std.json.Value, action: std.json.Value, mu
 }
 
 priv fn worktree_actions(mut b: Bridge, actions: Vec<std.json.Value>, stamp: bool)
-    needs { Local, std.sys.Fs, std.sys.Process } {
+    needs { Local, std.sys.Fs, std.sys.Process, runner.worktrees.MergeGit } {
     b.reports = ""
     if b.port == 0 || b.repositories.is_empty() { return }
     let listing = get(b.port, "runners/me/worktrees")
@@ -289,7 +298,10 @@ priv fn registration_request(port: u64, path: str, body: str, operation: str, fa
 // A loopback turn can register a single fixture lane with its test hub. The
 // transport is selected only by the guarded runner.json, never by a link.
 priv fn worktree_cli(action: str, repo: str, task: str) -> str
-    needs { Local, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    needs { Local, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.worktrees.MergeGit } {
+    if action == "recover-merge" {
+        return runner.worktrees.recover_merge_cli(repo, task, false)
+    }
     if action != "add" && action != "attach" && action != "setup" {
         return runner.worktrees.run_cli(action, repo, task)
     }
