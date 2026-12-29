@@ -545,9 +545,12 @@ class Lab:
     def databases(self):
         found = []
         for path in self.files():
-            with path.open("rb") as file:
-                if file.read(16) == b"SQLite format 3\0":
-                    found.append(path)
+            try:
+                with path.open("rb") as file:
+                    if file.read(16) == b"SQLite format 3\0":
+                        found.append(path)
+            except FileNotFoundError:
+                pass  # The runner removed it after it was listed.
         return found
 
     def check_databases(self):

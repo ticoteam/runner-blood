@@ -3,8 +3,8 @@
 
     real_soak.py RUNNER [--seed N] [--minutes N] [--places N] [--known NAME,NAME]
 
-Every ten seconds it reads the runner's own memory, descriptors, threads and
-children, and the size of its state. The first part of the run is warm-up. After
+Every ten seconds, and more often in a short run, it reads the runner's own memory,
+descriptors, threads and children, and the size of its state. The first part of the run is warm-up. After
 it, a measure fails when it rises through all three thirds of the run and by more
 than its allowance. Linux only, because it reads /proc."""
 import argparse
@@ -106,15 +106,17 @@ def main():
         try:
             lab.start()
             began = time.monotonic()
-            end, due, samples = began + args.minutes * 60, began + 10, []
+            # What is open changes with the turns of the moment, so a third of a short run needs more than three looks.
+            every = min(10, args.minutes * 60 / 90)
+            end, due, samples = began + args.minutes * 60, began + every, []
             while (now := time.monotonic()) < end:
                 assert lab.process.poll() is None, f"the runner ended by itself with {lab.process.returncode}: {lab.said()}"
                 while hub.waiting() < 2 * args.places:
                     hub.add(dice.randint(3, 40), dice.uniform(.005, .05))
                 if now >= due:
-                    due += 10
+                    due += every
                     samples.append(sample(lab))
-                    if len(samples) % 6 == 0:
+                    if len(samples) % round(60 / every) == 0:
                         print(f"{(now - began) / 60:5.0f} min, {hub.settled} turns, {json.dumps(samples[-1])}", flush=True)
                 time.sleep(.05)
             try:
