@@ -401,6 +401,7 @@ priv fn watch_turns(active: Vec<Turn>) needs { Local } {
     for t in active {
         if t.flight.handle is .Some(transfer) { Local.watch_transfer(transfer) }
         if t.settlement.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+        if !t.place.run.ended && t.place.run.child is .Some(child) { Local.watch_child(child) }
         if !t.admitted || t.awaiting_host || t.stopping || !t.outcome.is_empty() { continue }
         if !t.lease.stopped && !t.lease.lost && t.polling.handle is .Some(transfer) { Local.watch_transfer(transfer) }
         if t.queue.pending.len() < 1000 && t.child is .Some(child) { Local.watch_child(child) }
@@ -917,6 +918,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             // Timers, exits and idle work have no descriptor. The limit keeps
             // their previous polling interval.
             watch_turns(active)
+            for c in clones.runs { if !c.run.ended && c.run.child is .Some(child) { Local.watch_child(child) } }
             if round.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             if negotiation.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             let limit_us: u64 = if active.is_empty() && pool.reaping.is_empty() { 25000 } else { 2000 }
