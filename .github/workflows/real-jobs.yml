@@ -1,0 +1,49 @@
+name: Real jobs
+# What a runner does around its turns, for both runners against Tico's own server.
+on:
+  push:
+    branches: [mchusma/prod-next-jobs, mchusma/prod-merge, mchusma/runner-blood]
+    paths-ignore: ['docs/**', '*.md']
+permissions:
+  contents: read
+jobs:
+  jobs:
+    # On the job, so that a push which skips this suite leaves a running one alone.
+    concurrency:
+      group: real-jobs-${{ github.ref }}
+      cancel-in-progress: true
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && !contains(github.event.head_commit.message, '[no real]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-runner
+      - uses: ./.github/actions/blood-runner
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+      - name: Install what the hub needs
+        run: |
+          python3 -m venv "$RUNNER_TEMP/hub-venv"
+          python3 -m pip install --disable-pip-version-check -q uv==0.13.9
+          python3 -m uv pip install -q --python "$RUNNER_TEMP/hub-venv/bin/python" -r "$TICO_SOURCE/backend/requirements.txt"
+          {
+            echo "TICO_PYTHON=$RUNNER_TEMP/hub-venv/bin/python"
+            echo "TICO_SCREEN_RELAY_BIN=$RUNNER_TEMP/relay/release/tico-screen-relay"
+            echo "RELAY_KEY=$(cat "$TICO_SOURCE"/relay-rs/Cargo.* "$TICO_SOURCE"/relay-rs/build.rs "$TICO_SOURCE"/relay-rs/src/* | sha256sum | cut -c1-24)"
+          } >> "$GITHUB_ENV"
+      # The hub's public listener is a small Rust program from the same source.
+      - id: relay
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.TICO_SCREEN_RELAY_BIN }}
+          key: hub-relay-${{ runner.os }}-${{ runner.arch }}-${{ env.RELAY_KEY }}
+      - if: steps.relay.outputs.cache-hit != 'true'
+        run: cd "$TICO_SOURCE/relay-rs" && cargo build --release --locked --target-dir "$RUNNER_TEMP/relay"
+      - name: Rust runner
+        run: python3 tests/real_jobs.py "$RUST_RUNNER"
+      - name: Blood runner
+        if: "!cancelled()"
+        run: python3 tests/real_jobs.py "$BLOOD_RUNNER"

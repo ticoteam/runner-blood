@@ -7,6 +7,7 @@ namespace runner
 priv struct Reporting {
     enabled: bool = false
     features: std.json.Value = .Null
+    answered: bool = false
     sample: std.json.Value = .Null
     active: u64 = 0
     next: u64 = 0
@@ -18,7 +19,28 @@ priv fn follow_us(synthetic: std.json.Value) -> u64 {
 }
 
 priv fn accept_features(mut r: Reporting, reply: Reply) {
-    if success(reply) { r.features = field(reply.body, "features") }
+    if success(reply) {
+        r.features = field(reply.body, "features")
+        r.answered = true
+    }
+}
+
+// What a real heartbeat says of the program, once the hub has named a release.
+// This build has no release number of its own, and "dev" is the name for that.
+// An invented number would be compared with Tico's releases and could pause
+// the computer.
+priv fn release_fields(r: Reporting, kind: str) -> str {
+    if !r.answered { return "" }
+    ",\"release\":\"dev\",\"kind\":${std.json.encode(kind)}"
+}
+
+test "a build without a release number says so, and only to a hub that names a release" {
+    let r = Reporting {}
+    assert release_fields(r, "linux") == ""
+    accept_features(mut r, Reply { status: 404 })
+    assert release_fields(r, "linux") == ""
+    accept_features(mut r, Reply { status: 200, body: json("{}") })
+    assert release_fields(r, "docker") == ",\"release\":\"dev\",\"kind\":\"docker\""
 }
 
 priv fn discover(mut r: Reporting, mut pending: Flight, port: u64, config: std.json.Value, at: u64,

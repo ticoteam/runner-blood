@@ -1957,6 +1957,26 @@ uint64_t dev_memory_mb(void) {
     return (limit && (!bytes || limit < bytes) ? limit : bytes) / 1048576;
 }
 
+/* The text of a file the kernel writes as it is read, whose size is not known
+ * before. Its length, or -1 when it cannot be read or does not fit. */
+int64_t dev_host_text(const char *path, size_t pn, uint8_t *out, size_t cap) {
+    char name[256];
+    if (!pn || pn >= sizeof name || memchr(path, 0, pn)) return -1;
+    memcpy(name, path, pn);
+    name[pn] = 0;
+    int fd = open(name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    size_t used = 0;
+    while (used < cap) {
+        ssize_t got = read(fd, out + used, cap - used);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) { close(fd); return got < 0 ? -1 : (int64_t)used; }
+        used += (size_t)got;
+    }
+    close(fd);
+    return -1;
+}
+
 struct download { int fd; uint64_t size, limit; };
 static size_t save_download(void *data, size_t size, size_t count, void *ctx) {
     struct download *d = ctx;

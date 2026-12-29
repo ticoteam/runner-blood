@@ -9,6 +9,8 @@ one in the text is obeyed in order:
   stream=N        sends N pieces of text
   hold=WORD       waits until the file `release-WORD` exists beside the journal
   fail=TEXT       ends the turn as failed
+  note=N          says N characters on the way, in one message that is not the answer
+  long=N          makes the answer N characters longer
 
 Threads are files under CODEX_HOME, so a thread that was never started here cannot be
 resumed. A server gets only the variables the real Codex passes on. Everything that
@@ -122,6 +124,11 @@ class Server:
                 said.append("tool=" + self.tool(name, (config.get("mcp_servers") or {}), value, cwd))
             elif key == "fail":
                 failed = value
+            elif key == "note":
+                send({"method": "item/completed", "params": {"threadId": thread, "turnId": turn, "item": {
+                    "type": "agentMessage", "id": "n" + turn, "text": "n" * int(value), "phase": "commentary"}}})
+            elif key == "long":
+                said.append("\u00e9" * int(value))
         if stop.is_set():
             journal("stopped", name=name)
             send({"method": "turn/completed", "params": {"threadId": thread,
