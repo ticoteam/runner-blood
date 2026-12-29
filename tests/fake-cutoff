@@ -19,6 +19,11 @@ def emit(**row):
     print(json.dumps(dict(jsonrpc="2.0", **row)), flush=True)
 
 
+def say(turn, text):
+    emit(method="item/completed", params=dict(threadId=thread, turnId=turn, item=dict(
+        type="agentMessage", id="said-" + turn, text=text, phase="final_answer")))
+
+
 record("process")
 message = None
 for line in sys.stdin:
@@ -41,6 +46,7 @@ for line in sys.stdin:
             record("carry")
             emit(id=seq, result={"turn": {"id": "follow-turn"}})
             emit(method="turn/started", params={"threadId": thread, "turn": {"id": "follow-turn"}})
+            say("follow-turn", "July is included.")
             emit(method="turn/completed", params={"threadId": thread, "turn": {"id": "follow-turn", "status": "completed"}})
             continue
         record("turn")
@@ -58,6 +64,7 @@ for line in sys.stdin:
             emit(method="item/started", params=dict(threadId=thread, turnId=turn, item=message))
         emit(id=seq, result={"turnId": turn})
         if Path("cut-normal").exists():
+            say(turn, "June is ready.")
             emit(method="turn/completed", params={"threadId": thread, "turn": {"id": turn, "status": "completed"}})
     elif method == "turn/interrupt":
         assert (message or Path("cut-idle").is_file()) and params == {"threadId": thread, "turnId": turn}

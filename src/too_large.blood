@@ -1,0 +1,109 @@
+namespace runner
+
+// The hub refuses a request over 2 MB, and a reply over 200,000 characters.
+// Either refusal loses the whole turn, so what is too long is cut here, and
+// the text says that it was.
+priv const EVENT_MOST: u64 = 1700000
+priv const REPLY_MOST: u64 = 200000
+priv const REPLY_CUT: str = "\n\n(This reply was too long to post whole. The rest is in the run's own log.)"
+priv const EVENT_CUT: str = "\n\n(Cut here: this was too large to send whole.)"
+
+// The byte offset after `count` characters, or the length of a shorter text.
+priv fn characters_end(text: str, count: u64) -> u64 {
+    if text.len() <= count { return text.len() }
+    let seen: u64 = 0
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte >= 128 && byte < 192 { continue }
+        if seen == count { return i }
+        seen += 1
+    }
+    text.len()
+}
+
+priv fn postable(reply: str) -> str {
+    if characters_end(reply, REPLY_MOST) == reply.len() { return reply.clone() }
+    let kept = reply[0..characters_end(reply, REPLY_MOST - REPLY_CUT.len())].clone()
+    kept.push(REPLY_CUT)
+    kept
+}
+
+// Every text in the value longer than `most` bytes, cut to that.
+priv fn cut_texts(value: std.json.Value, most: u64, depth: u64) -> std.json.Value {
+    if depth > 32 { return .Null }
+    if value is .Object { keys, values } {
+        let out = std.json.object()
+        for i in 0..keys.len() { out.push(keys[i].clone(), cut_texts(values[i], most, depth + 1)) }
+        return out.finish()
+    }
+    if value is .List(items) {
+        let parts: Vec<str> = []
+        for i in 0..items.len() { parts.push(cut_texts(items[i], most, depth + 1).encode()) }
+        let body = std.text.join(parts, ",")
+        return json("[$body]")
+    }
+    if value is .Str(text) {
+        if text.len() <= most { return value.clone() }
+        let kept = text[0..text.floor_char_boundary(most)].clone()
+        kept.push(EVENT_CUT)
+        return .Str(kept)
+    }
+    value.clone()
+}
+
+// An event's payload as the hub takes it. What identifies it stays whole:
+// only its long texts are cut, and no shorter than they must be.
+priv fn sendable(payload: str) -> str {
+    if payload.len() <= EVENT_MOST { return payload.clone() }
+    let value = json(payload)
+    let most: u64 = 800000
+    while most >= 100 {
+        let cut = cut_texts(value, most, 0).encode()
+        if cut.len() <= EVENT_MOST { return cut }
+        most = most / 4
+    }
+    r#"{"text":"(This was too large to send.)"}"#
+}
+
+priv fn repeated(piece: str, size: u64) -> str {
+    let text = ""
+    while text.len() < size { text.push(piece) }
+    text
+}
+
+test "a reply of the hub's longest length is whole, and one character more is cut with a note" {
+    let whole = repeated("a", REPLY_MOST)
+    assert postable(whole) == whole
+    let long = postable("${whole}a")
+    assert long.len() == REPLY_MOST && long.ends_with(REPLY_CUT)
+    // Characters are counted, not bytes, and none is split.
+    let wide = repeated("é", REPLY_MOST * 2)
+    assert postable(wide) == wide
+    let cut = postable("${wide}é")
+    assert cut.ends_with(REPLY_CUT) && characters_end(cut, REPLY_MOST) == cut.len()
+    assert characters_end(cut, REPLY_MOST - 1) < cut.len()
+}
+
+test "an event the hub would refuse keeps its names and loses only the end of its long texts" {
+    let small = r#"{"text":"short"}"#
+    assert sendable(small) == small
+    let long = std.json.encode(repeated("line of output\n", 3000000))
+    let sent = sendable("{\"id\":\"call-1\",\"status\":\"completed\",\"result\":{\"parts\":[$long,\"kept\"]}}")
+    assert sent.len() <= EVENT_MOST && sent.len() > EVENT_MOST / 4
+    let row = json(sent)
+    assert string(row, "id") == "call-1" && string(row, "status") == "completed"
+    let parts = field(field(row, "result"), "parts")
+    let first = parts.at(0) ?? .Null
+    let second = parts.at(1) ?? .Null
+    assert first is .Str(_) && second is .Str(_)
+    if first is .Str(text) { assert text.starts_with("line of output\n") && text.ends_with(EVENT_CUT) }
+    if second is .Str(text) { assert text == "kept" }
+}
+
+test "an event of very many small texts is replaced by a note that fits" {
+    let parts: Vec<str> = []
+    for _ in 0..200000 { parts.push("\"0123456789\"") }
+    let body = std.text.join(parts, ",")
+    let sent = sendable("{\"parts\":[$body]}")
+    assert sent.contains("too large to send") && sent.len() < 100
+}

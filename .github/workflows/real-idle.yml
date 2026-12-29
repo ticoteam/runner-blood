@@ -1,0 +1,38 @@
+name: Real idle
+# What a runner asks and holds while nothing happens, and how fast it still acts. The Rust runner is the reference.
+on:
+  push:
+    branches: [mchusma/prod-merge, mchusma/runner-blood]
+    paths-ignore: ['docs/**', '*.md']
+permissions:
+  contents: read
+jobs:
+  idle:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [blood, rust]
+    # On the job, so that a push which skips this suite leaves a running one alone.
+    concurrency:
+      group: real-idle-${{ matrix.runner }}-${{ github.ref }}
+      cancel-in-progress: true
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && !contains(github.event.head_commit.message, '[no real]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+      - if: matrix.runner == 'blood'
+        uses: ./.github/actions/blood-runner
+      - if: matrix.runner == 'blood'
+        run: python3 tests/real_idle.py "$BLOOD_RUNNER"
+      - if: matrix.runner == 'rust'
+        uses: ./.github/actions/rust-runner
+        with:
+          revision: 975f3542995bfadd5a729e461fe0a5568e2b037e
+      - if: matrix.runner == 'rust'
+        run: python3 tests/real_idle.py "$RUST_RUNNER" --reference

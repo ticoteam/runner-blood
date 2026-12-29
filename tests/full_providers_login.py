@@ -369,11 +369,15 @@ OPERATOR = dict(OPENROUTER_API_KEY="operator-router", ANTHROPIC_API_KEY="operato
 # acts on every name, so one more name here is a promise somebody has to keep.
 OFFERED = """task_lanes_v2 session_roots_v1 task_goals_v1 capacity_continue_v1 source_continue_v1
     model_sign_out_v1 model_connect_v1 claude_login_v1 turns_at_once_v1 private_lanes_v1 model_subscriptions_v1
-    attempt_credentials_v1 model_subscription_activation_v1 threads_v1 harness_allocation_v1 make_page
-    fork_session_v1 fresh_session_v1 plan_switch_resume_v1 antigravity_acp_v1 plan_usage_v1""".split()
-# Accounts are left alone until the registration takes work.
+    inbox_rewrites_v1 inbox_rewrites_v2 attempt_credentials_v1 model_subscription_activation_v1 threads_v1 harness_allocation_v1 make_page
+    fork_session_v1 fresh_session_v1 plan_switch_resume_v1 push_hints_v1 antigravity_acp_v1 compute_jobs_v1
+    plan_usage_v1""".split()
+if sys.platform == "darwin":
+    OFFERED.remove("compute_jobs_v1")  # jobs of the Pool run on Linux only
+# Jobs, prompts and accounts are left alone until the registration takes work.
 WITH_WORK = {"model_sign_out_v1", "model_connect_v1", "claude_login_v1", "model_subscriptions_v1", "plan_usage_v1",
-             "attempt_credentials_v1", "model_subscription_activation_v1", "antigravity_acp_v1"}
+             "attempt_credentials_v1", "model_subscription_activation_v1", "antigravity_acp_v1", "compute_jobs_v1",
+             "inbox_rewrites_v1", "inbox_rewrites_v2", "push_hints_v1"}
 # A hub without push answers this with 404 and the runner asks on a timer. The
 # transport driver serves it. Any other route this hub does not know is a fault.
 UNSERVED = re.compile(r"runners/me/events\?kind=(mac|linux)")
@@ -444,7 +448,9 @@ class Hub(ThreadingHTTPServer):
     def claimed(self, body):
         """The next turn for a bot that is free, in the words of the claim."""
         busy, lanes = body["busy_bots"], body.get("busy_lanes")
-        if self.offered is None or not self.turns or (lanes is None and self.turns[0]["bot"] in busy):
+        if self.offered is None or not self.turns or self.turns[0]["bot"] in busy:
+            return None
+        if "|".join((self.turns[0]["bot"], self.turns[0].get("lane") or "main")) in (lanes or []):
             return None
         return self.turns.pop(0)
 
@@ -1016,7 +1022,8 @@ def imports():
     with fixture() as hub:
         hub.imports = [dict(id="i1", bot="demo", env="PLAIN"), dict(id="i2", bot="demo", env="VAULT"),
                        dict(id="i3", bot="demo", env="ABSENT"), dict(id="i4", bot="../demo", env="PLAIN")]
-        log = runs(hub, lambda: not hub.imports)
+        # The imports can be over before the first heartbeat, which the fixture looks at too.
+        log = runs(hub, lambda: not hub.imports and hub.offered is not None)
         said = {path.split("/")[1]: rows[0][1] for path, rows in hub.reports.items()}
         assert said["i1"] == dict(value="plain-value") and said["i2"] == dict(value="resolved-field"), said
         assert "ABSENT is not in that bot's secrets file" in said["i3"]["error"], said
@@ -1026,9 +1033,9 @@ def imports():
 
 def quiet():
     """Without permission to take work, nothing is asked for or handed over."""
-    with fixture(claim_work=False, idle_exit_ms=1500) as hub:
+    with fixture(claim_work=False) as hub:
         hub.imports = [dict(id="i1", bot="demo", env="PLAIN")]
-        env = dict(HOME=str(hub.root), PATH=f"{hub.root}/bin:/usr/bin:/bin")
+        env = dict(HOME=str(hub.root), PATH=f"{hub.root}/bin:/usr/bin:/bin", TICO_IDLE_EXIT_SECS="2")
         subprocess.run([RUNNER, "--config", hub.config, "run"], cwd=hub.root, env=env, check=True, timeout=40)
         assert not hub.reports and hub.imports and not (hub.root / "journal").exists()
 

@@ -330,6 +330,64 @@ priv fn codex_item(mut s: Session, mut b: Batch, entry: std.json.Value, done: bo
     s.state.seen.push(key)
     if !done && kind != "subAgentActivity" { extra.push(",\"summary\":${q(summary)}") }
     emit(s, mut b, "tool", ",\"tool\":${q(name)},\"item_id\":${q(id)},\"status\":${q(status)},\"parent_id\":${optional(parent)}$extra")
+    if done && kind != "subAgentActivity" { codex_failed(mut b, entry, id, name, summary, status) }
+}
+
+// Why a call failed: what it ran and the end of what it printed. The runner
+// keeps this apart from the turn's events.
+priv fn codex_failed(mut b: Batch, entry: std.json.Value, id: str, name: str, summary: str, status: str) {
+    let exit_code = value(entry, "exitCode")
+    let code = if exit_code.is_number() { exit_code.encode() } else { "null" }
+    if status != "failed" && (code == "null" || code == "0") { return }
+    let ran = field(entry, "command")
+    if ran.is_empty() { ran = summary.clone() }
+    for key in ["arguments", "input"] {
+        let given = value(entry, key)
+        if ran.is_empty() && !given.is_null() { ran = if given is .Str(text) { text.clone() } else { given.encode() } }
+    }
+    let said = ""
+    for key in ["aggregatedOutput", "error", "output", "result", "contentItems"] {
+        if said.trim().is_empty() { said = codex_printed(value(entry, key), 0) }
+    }
+    let command = diagnostic_line(ran.trim().replace("\n", " "), [])
+    let end = command.floor_char_boundary(std.num.min<u64>(command.len(), 1000))
+    let shown = command[..end].clone()
+    let tail = diagnostic_tail(said, [], 40, 4096)
+    b.events.push("{\"kind\":\"diagnostic\",\"failed_tool\":{\"item_id\":${q(id)},\"tool\":${q(name)},\"command\":${q(shown)},\"exit_code\":$code,\"output_tail\":${q(tail)}}}")
+}
+
+// The text a result carries: a string, a message, or the texts of a list.
+priv fn codex_printed(result: std.json.Value, depth: u64) -> str {
+    if depth > 8 { return "" }
+    if result is .Str(text) { return text.clone() }
+    if result.is_array() {
+        let parts: Vec<str> = []
+        for i in 0..result.len() {
+            let part = codex_printed(item(result, i), depth + 1)
+            if !part.is_empty() { parts.push(part) }
+        }
+        return std.text.join(parts, "\n")
+    }
+    if !result.is_object() { return "" }
+    for key in ["message", "text", "content"] {
+        let part = codex_printed(value(result, key), depth + 1)
+        if !part.is_empty() { return part }
+    }
+    ""
+}
+
+test "a failed Codex call says what it ran and how it ended" {
+    let b = Batch {}
+    codex_failed(mut b, std.json.Value.parse(r#"{"command":"cat plan.txt","exitCode":0}"#)?, "a", "shell", "cat", "completed")
+    assert b.events.is_empty()
+    codex_failed(mut b, std.json.Value.parse(r#"{"command":"cat plan.txt","exitCode":1,"aggregatedOutput":"cat: plan.txt: No such file"}"#)?, "a", "shell", "cat", "completed")
+    codex_failed(mut b, std.json.Value.parse(r#"{"arguments":{"page":3},"error":{"message":"no such page"}}"#)?, "b", "mcp__docs__read", "", "failed")
+    let first = value(std.json.Value.parse(b.events[0])?, "failed_tool")
+    assert field(first, "command") == "cat plan.txt" && field(first, "output_tail") == "cat: plan.txt: No such file"
+    assert value(first, "exit_code").encode() == "1"
+    let second = value(std.json.Value.parse(b.events[1])?, "failed_tool")
+    assert field(second, "command") == r#"{"page":3}"# && field(second, "output_tail") == "no such page"
+    assert value(second, "exit_code").is_null()
 }
 
 priv fn codex_frame(mut s: Session, mut b: Batch, m: std.json.Value) {

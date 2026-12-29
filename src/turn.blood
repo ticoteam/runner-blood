@@ -4,7 +4,11 @@ priv struct Turn {
     reap: runner.providers.ReapWatch = runner.providers.ReapWatch {}
     gather: Gather = Gather {}
     veil: Veil = Veil {}
+    // The end of the provider's error output, with secrets hidden.
+    errors: str = ""
+    errors_at: u64 = 0
     real: RealTurn = RealTurn {}
+    place: TurnPlace = TurnPlace {}
     loan: RelayLoan = RelayLoan {}
     // More model sockets of the same child, for calls that overlap.
     lanes: Vec<Channel> = []
@@ -69,6 +73,10 @@ priv struct Turn {
     outcome: str = ""
     text: str = ""
     deltas: str = ""
+    // The answers given before a late message opened a follow-up on the same thread.
+    earlier: str = ""
+    // What its worktrees pushed, once the hub has listed them.
+    pushes: Option<str> = .None
     completion: str = ""
     retry: u64 = 0
     batch_end: i64 = 0
@@ -150,6 +158,20 @@ priv fn close_child(mut t: Turn) needs { Local } {
     t.stopping = false
 }
 
+// Once a person's stop has been passed on, the end of a command, a state or a
+// count is no news: the result says the turn is over. The hub shows the first
+// change at once and gathers what follows it for a quarter of a second, so a
+// row uploaded ahead of the result would hold the result back that long.
+// Text is still kept, and the counts still go with the result.
+priv fn winding_down(t: Turn, event: std.json.Value) -> bool {
+    if !t.lease.stopped || t.interrupt_ms == 0 { return false }
+    match string(event, "kind") {
+        "tool" | "tokens" => true,
+        "status" => field(event, "yielded").is_null(),
+        _ => false,
+    }
+}
+
 priv fn store_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: u64)
     needs { runner.storage.SQLite } fails { runner.storage.Error } {
     let writes: Vec<runner.storage.Row> = []
@@ -228,6 +250,7 @@ priv fn store_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: u
         if kind == "delta" && string(event, "delta_kind") != "thought" { t.deltas.push(string(event, "text")) }
         if kind == "tool" { t.tools_ran = true }
         if kind == "error" { t.text = string(event, "error") }
+        if winding_down(t, event) { continue }
         match kind {
             "delta" | "message" | "tokens" | "status" | "error" | "tool" | "diagnostic" | "goal" => {
                 let payload = std.json.object()
@@ -236,7 +259,7 @@ priv fn store_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: u
                         if keys[i] != "kind" { payload.push(keys[i], values[i]) }
                     }
                 }
-                writes.push(runner.storage.Row { kind, payload: std.json.ObjectBuilder.finish(move payload).encode() })
+                writes.push(runner.storage.Row { kind, payload: sendable(std.json.ObjectBuilder.finish(move payload).encode()) })
             },
             _ => {}
         }
@@ -318,6 +341,7 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
             }
             return false
         }
+        hear_errors(db, mut t, now_us() / 1000, true, mut scratch)?
         let exit_code = Local.reap(c)
         t.child = .None
         t.stopping = false
@@ -328,7 +352,7 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
             apply_batch(db, mut t, final_line)?
             if !t.lease.lost && t.provider.reopen_prompt.is_some() { reopen_compacted(db, mut t)?; return true }
         }
-        let result = runner.providers.exited(mut t.provider, exit_code, "")
+        let result = runner.providers.exited(mut t.provider, exit_code, t.errors)
         apply_batch(db, mut t, result)?
         if t.outcome.is_empty() && !t.voice.restart { t.outcome = "failed" }
         return true
@@ -403,6 +427,7 @@ priv fn bind_lane(db: runner.storage.Db, mut t: Turn, config: std.json.Value)
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     t.awaiting_lane = false
     real_bind(mut t.real, config)
+    gateway_offer(mut t, config)
     if !compatible_provider(mut t) { return }
     let attempt = t.attempt.clone()
     let runtime = t.provider.harness.clone()
@@ -500,6 +525,17 @@ priv fn launch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Tur
     t.timing.mark("harness_spawned", now_us() / 1000)
 }
 
+// While the turn's folder is made ready, ask for what does not depend on it.
+// Choosing a plan can change what the hub has active, so it waits until the
+// turn is sure to have a folder.
+priv fn prepare_beside(port: u64, mut pool: Pool, mut t: Turn, now: u64) needs { Local, std.sys.Fs, std.sys.Clock } {
+    if !t.real.active || t.place.stage != "asking" || t.continuation_lost || t.uncertain_start { return }
+    let _ = skills_ready(mut t.skills, port, t.id, t.bot)
+    let _ = goal_known(port, mut t)
+    let runtime = t.provider.harness.clone()
+    let _ = real_prepared_until(mut pool, mut t, runtime, "plan", now)
+}
+
 // Waits release the scheduler. Other leases, uploads and child pipes keep moving.
 priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, stamp: u64, mut drain: runner.lifecycle.Drain)
     needs { Local, std.sys.Fs, std.sys.Process, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
@@ -508,26 +544,22 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     let runtime = t.provider.harness.clone()
     if now_us() / 1000 >= t.lease.deadline_ms { return }
     // Grants, plan, command and version come first. Other turns keep moving
-    // while a request or a probe of this one is still running.
-    if t.real.active && !t.continuation_lost &&
-        (!real_prepared(mut pool, mut t, runtime, stamp) || !relay_lent(mut pool.relay, mut t, stamp)) {
-        t.start_at = stamp + 25
-        return
+    // while a request or a probe of this one is still running. What else the hub has to say is asked for beside them.
+    let skilled = true
+    let known = true
+    if t.real.active && !t.continuation_lost && !t.uncertain_start {
+        skilled = page_request(t.attempt) || skills_ready(mut t.skills, port, t.id, t.bot)
+        known = goal_known(port, mut t)
     }
+    if t.real.active && !t.continuation_lost &&
+        (!real_prepared(mut pool, mut t, runtime, stamp) || !relay_lent(mut pool.relay, mut t, stamp)) { return }
     if t.real.unread && !t.uncertain_start {
         // Nothing was acknowledged, so the hub can give this turn out again.
         t.outcome = "failed"
         t.text = t.real.problem.clone()
         return
     }
-    if t.real.active && !t.continuation_lost && !t.uncertain_start {
-        let skilled = page_request(t.attempt) || skills_ready(mut t.skills, port, t.id, t.bot)
-        // Both calls run side by side.
-        if !goal_known(port, mut t) || !skilled {
-            t.start_at = stamp + 5
-            return
-        }
-    }
+    if !skilled || !known { return }
     let key = if t.wait_count == 0 { "started:$id" } else { "started:$id:${t.wait_count}" }
     if runtime == "codex" && !t.continuation_lost && !burst_turn(t.attempt) && !held_primary(t.attempt) &&
         t.child.is_none() {
@@ -569,7 +601,6 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     let .Some(started) = ask(port, "attempts/$id/started", t.start_body, key) else {
         // Until the hub answers, this may already be a start.
         t.uncertain_start = true
-        t.start_at = stamp + 5
         return
     }
     t.uncertain_start = retryable(started)
@@ -612,6 +643,7 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     t.timing.mark("acknowledged", now_us() / 1000)
     t.port = port
     t.admitted = true
+    mark_turn(t)
     // Its fallbacks share this limit.
     let limit = run_limit(field(t.attempt, "config"))
     t.run_until = stamp + limit.ms
@@ -672,7 +704,8 @@ priv fn dispatch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: T
     if begin_call(mut t) { return }
     if !page_request(t.attempt) { t.attempt = with_instruction_hash(t.attempt) }
     let links = field(t.attempt, "worktrees")
-    if links.is_array() && !page_request(t.attempt) {
+    // A person's own chat is told of no other checkout.
+    if links.is_array() && !page_request(t.attempt) && !(t.real.active && flag(t.attempt, "personal")) {
         let rules = runner.worktrees.checkout_rules(links)
         let digest = if rules.is_empty() { "" } else { std.enc.hex_32(std.crypto.sha256(rules)) }
         t.attempt = command_row(t.attempt, "_repo_rules", .Str(rules))

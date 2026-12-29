@@ -22,6 +22,32 @@ priv fn real_inherited() -> Map<str, str> needs { Local } {
     vars
 }
 
+// gVisor is the isolation itself and gives Chrome nothing to build its own
+// sandbox from, so a browser starts there only without one.
+priv fn gvisor(runtime: str) -> bool { std.text.eq_ignore_ascii_case(runtime.trim(), "gvisor") }
+
+// Browsers a turn starts by itself: Chromium reads the first of these and
+// Playwright's tool server the second.
+priv fn browsers_in(mut vars: Map<str, str>, runtime: str) {
+    if !gvisor(runtime) { return }
+    let flags = (vars.lookup("CHROMIUM_FLAGS") ?? "").trim().clone()
+    if !" $flags ".contains(" --no-sandbox ") { flags = "$flags --no-sandbox".trim().clone() }
+    vars.insert("CHROMIUM_FLAGS", flags)
+    vars.insert("PLAYWRIGHT_MCP_SANDBOX", "false")
+}
+
+test "a turn's browser starts without a sandbox only under gVisor" {
+    let vars: Map<str, str> = []
+    browsers_in(mut vars, "")
+    assert vars.is_empty()
+    browsers_in(mut vars, " gVisor ")
+    browsers_in(mut vars, "gvisor")
+    assert vars.lookup("CHROMIUM_FLAGS") == .Some("--no-sandbox") && vars.lookup("PLAYWRIGHT_MCP_SANDBOX") == .Some("false")
+    let set = env_file("CHROMIUM_FLAGS=--proxy-server=x")
+    browsers_in(mut set, "gvisor")
+    assert set.lookup("CHROMIUM_FLAGS") == .Some("--proxy-server=x --no-sandbox")
+}
+
 // A bot's secrets file: KEY=value lines and comments. A value is taken as
 // written, because the other runner sharing this file does the same.
 priv fn env_file(text: str) -> Map<str, str> {

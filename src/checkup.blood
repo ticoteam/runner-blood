@@ -17,6 +17,8 @@ priv struct CheckRun {
 priv struct Checkup {
     on: bool = false
     base: RealTurn = RealTurn {}
+    // Why a bot's repository is not here yet. See bot_checkouts.
+    folders: Map<str, str> = []
     began: u64 = 0
     due: u64 = 0
     signing: bool = false
@@ -25,9 +27,15 @@ priv struct Checkup {
     found: Map<str, str> = []
     // The variable names each bot was granted, once the hub has said.
     grants: std.json.Value = .Null
-    grants_due: u64 = 0
+    asks: HintPoll = HintPoll {}
     grants_asked: bool = false
     call: Flight = Flight {}
+    // On a cloud machine only: whether the hub takes the report's word for it.
+    cloud: bool = false
+    trust: bool = false
+    trust_due: u64 = 0
+    trust_asked: bool = false
+    trust_call: Flight = Flight {}
 }
 
 priv const CHECK_EVERY: u64 = 300000
@@ -41,19 +49,20 @@ priv fn open_checkup(config: std.json.Value, live: bool) -> Checkup needs { Loca
     let base = RealTurn { active: true }
     real_bind(mut base, config)
     base.root = std.sys.Fs.resolve(".") ?? "/"
-    Checkup { on: true, base }
+    Checkup { on: true, base, cloud: flag(field(config, "synthetic"), "cloud_machine") }
 }
 
 priv fn checkup_settled(c: Checkup, now: u64) -> bool {
     if !c.on { return true }
     if c.began == 0 { return false }
-    now >= c.began + CHECK_FIRST || (c.runs.is_empty() && !c.found.is_empty() && c.grants_asked)
+    now >= c.began + CHECK_FIRST || (c.runs.is_empty() && !c.found.is_empty() && c.grants_asked && (!c.cloud || c.trust_asked))
 }
 
 priv fn checkup_stop(mut c: Checkup) needs { Local } {
     for i in 0..c.runs.len() { real_run_stop(mut c.runs[i].run) }
     c.runs = []
     abandon(mut c.call)
+    abandon(mut c.trust_call)
 }
 
 // Start with the version. The sign-in question follows on the same program.
@@ -62,6 +71,10 @@ priv fn check_begin(mut c: Checkup, id: str, now: u64) needs { Local, std.sys.Fs
     let program = account_program(c.base, id, mut vars)
     if program.is_empty() {
         c.found.insert(id.clone(), r#"{"installed":false}"#)
+        return
+    }
+    if !own_login(mut vars, c.base.registration, id) {
+        c.found.insert(id.clone(), CHECK_UNKNOWN.clone())
         return
     }
     let home = vars.lookup("HOME") ?? ""
@@ -130,15 +143,15 @@ priv fn check_reply(text: str) -> std.json.Value {
 }
 
 // True when an answer changed and the hub should hear of it. A sign-in that
-// just ended, or a change at the hub, is looked at again without waiting.
-priv fn checkup_tick(mut c: Checkup, port: u64, now: u64, signing: bool, woken: bool, mut scratch: std.bytes.Bytes) -> bool
+// just ended is looked at again without waiting.
+priv fn checkup_tick(mut c: Checkup, port: u64, now: u64, signing: bool, word: HubWord, mut scratch: std.bytes.Bytes) -> bool
     needs { Local, std.sys.Fs } {
     if !c.on { return false }
     if c.began == 0 { c.began = now }
     if c.signing && !signing { c.due = now }
     c.signing = signing
-    if woken && c.grants_due > now + CHECK_AGAIN { c.grants_due = now }
-    let changed = grants_tick(mut c, port, now, mut scratch)
+    let changed = grants_tick(mut c, word, port, now, mut scratch)
+    if trust_tick(mut c, port, now, mut scratch) { changed = true }
     if c.runs.is_empty() && now >= c.due {
         c.due = now + CHECK_EVERY
         for id in runner.catalog.harnesses() { check_begin(mut c, id, now) }
@@ -158,20 +171,37 @@ priv fn checkup_tick(mut c: Checkup, port: u64, now: u64, signing: bool, woken: 
     changed && checkup_settled(c, now)
 }
 
-priv fn grants_tick(mut c: Checkup, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
-    if c.call.handle.is_none() && now < c.grants_due { return false }
+priv fn grants_tick(mut c: Checkup, word: HubWord, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
+    if c.call.handle.is_none() {
+        if !poll_due(mut c.asks, word, now, 15000) { return false }
+        poll_asked(mut c.asks, now)
+    }
     let .Some(answer) = hub_ask(mut c.call, false, port, "runner-credential-grants", "", "", mut scratch) else { return false }
     c.grants_asked = true
-    c.grants_due = now + (if success(answer) { CHECK_EVERY } else { CHECK_AGAIN })
+    c.asks.failed = retryable(answer)
     let bots = field(answer.body, "bots")
     if !success(answer) || !bots.is_object() || bots == c.grants { return false }
     c.grants = bots
     true
 }
 
+// A hub that does not know the word would refuse the whole heartbeat for it.
+priv fn trust_tick(mut c: Checkup, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
+    if !c.cloud || (c.trust_call.handle.is_none() && now < c.trust_due) { return false }
+    let .Some(answer) = hub_ask(mut c.trust_call, false, port, "config", "", "", mut scratch) else { return false }
+    c.trust_asked = true
+    c.trust_due = now + (if success(answer) { CHECK_EVERY } else { CHECK_AGAIN })
+    let takes = flag(answer.body, "readiness_trust")
+    if !success(answer) || takes == c.trust { return false }
+    c.trust = takes
+    true
+}
+
 // The folder below the projects folder that is a bot's own. An older checkout
 // may still have the emp- name.
 priv fn bot_folder(projects: str, bot: str, config: std.json.Value) -> str needs { std.sys.Fs } {
+    let shared = shared_folder(projects, config)
+    if !shared.is_empty() { return shared }
     let named = string(config, "folder")
     if identifier(named) && !named.starts_with(".") { return std.path.join(projects, named) }
     let path = std.path.join(projects, "bot-$bot")
@@ -203,6 +233,7 @@ priv fn checkup_assignments(c: Checkup, config: std.json.Value, assignments: std
         let item = command_row(entry, "probe", json(c.found.lookup(id) ?? CHECK_UNKNOWN))
         let present = c.base.projects.starts_with("/") && identifier(bot) && bot_present(bot_folder(c.base.projects, bot, cfg))
         item = command_row(item, "repository_present", .Bool(present))
+        if !present { item = command_row(item, "repository_problem", .Str(c.folders.lookup(bot) ?? "")) }
         if id == "pi" {
             if c.grants.is_object() {
                 let held = false
@@ -219,6 +250,8 @@ priv fn checkup_assignments(c: Checkup, config: std.json.Value, assignments: std
     out.push("probes", probes.finish())
     out.push("default_profile", field(config, "default_profile"))
     out.push("measured", .Bool(true))
+    out.push("cloud_machine", .Bool(c.cloud))
+    out.push("readiness_trust", .Bool(c.trust))
     out.finish()
 }
 

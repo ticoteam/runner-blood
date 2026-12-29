@@ -327,6 +327,15 @@ priv fn credential(socket: str, repository: str, now: u64) -> Credential needs {
     Credential { reason }
 }
 
+// Why this repository has no token here, or nothing when it has one. "no token"
+// says that the company gives none and the computer's own access is used.
+pub fn token_refused(socket: str, repository: str, now: u64) -> str needs { runner.isolation.Probe } {
+    let given = credential(socket, repository, now)
+    if given.token.is_empty() { empty_reason(given.reason) } else { "" }
+}
+
+priv fn empty_reason(reason: str) -> str { if reason.is_empty() { "no token" } else { reason.clone() } }
+
 priv fn missing_token_line(reason: str) -> str {
     let words: Vec<str> = []
     for word in reason.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") {

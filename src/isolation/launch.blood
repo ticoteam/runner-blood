@@ -152,7 +152,7 @@ priv fn fixture_folder(path: str) -> bool needs { std.sys.Fs } {
     true
 }
 
-priv fn turn_mark(mark: str) -> bool {
+pub fn turn_mark(mark: str) -> bool {
     if mark.len() < 8 || mark.len() > 128 { return false }
     let bytes: [u8] = mark
     for c in bytes {
@@ -218,7 +218,10 @@ priv fn table_rows(text: str) -> Option<Vec<Member>> {
 // named by its number and start time, so a reused number is never signalled.
 priv fn signal_turn(e: Input, uid: u64, gid: u64, number: i32, mut stopped: Map<str, str>) -> Option<u64> needs { Probe } {
     let buf = std.bytes.Bytes.zeroed(4194304)
-    let n = Probe.table(e.turn_mark, e.cgroup, uid, gid, mut buf.slice_mut(0, 4194304))
+    // Only a request that names groups or processes to spare has to know how
+    // the processes of other users hang together.
+    let whole = if e.keep.is_empty() && e.keep_trees.is_empty() && e.groups.is_empty() { 0u64 } else { 1u64 }
+    let n = Probe.table(e.turn_mark, e.cgroup, uid, gid, whole, mut buf.slice_mut(0, 4194304))
     if n == std.u64.MAX { return .None }
     let text = std.text.from_utf8_slice(buf.view_of()[0..n]) catch { std.Malformed { .. } => return .None }
     let .Some(rows) = table_rows(text) else { return .None }
@@ -284,8 +287,9 @@ test "without a readable mark only the turn's own group decides" {
 
 // Ask first, wait up to a second, then insist. New children can appear while
 // a tree is going down, so every pass reads the process table again.
+// The request may name several turns, with a space between their marks.
 priv fn sweep_turn(e: Input) -> str needs { Probe } {
-    if !turn_mark(e.turn_mark) { return error("invalid_mark") }
+    for mark in e.turn_mark.split(" ") { if !turn_mark(mark) { return error("invalid_mark") } }
     let bot = bot_target(e)
     if !bot.problem.is_empty() { return error(bot.problem) }
     let uid = if bot.uid > 0 { bot.uid } else { bot.me }
@@ -310,6 +314,19 @@ priv fn sweep_turn(e: Input) -> str needs { Probe } {
     if count == 0 { return "{\"stopped\":0,\"left\":$left}" }
     let report = leftover_report(stopped.values())
     "{\"stopped\":$count,\"left\":$left,$report}"
+}
+
+// The live processes that carry this mark, or none when the table is unreadable.
+pub fn mark_pids(mark: str) -> Vec<u64> needs { Probe } {
+    let none: Vec<u64> = []
+    if !turn_mark(mark) { return none }
+    let buf = std.bytes.Bytes.zeroed(4194304)
+    let n = Probe.table(mark, "", Probe.identity(0), Probe.identity(1), 0u64, mut buf.slice_mut(0, 4194304))
+    if n == std.u64.MAX { return none }
+    let text = std.text.from_utf8_slice(buf.view_of()[0..n]) catch { std.Malformed { .. } => return none }
+    let .Some(rows) = table_rows(text) else { return none }
+    let (_, chosen) = leftover(rows, Input { op: "sweep_turn" }, 0)
+    chosen
 }
 
 // Hand a folder to the bot user. Without root only its permissions change.

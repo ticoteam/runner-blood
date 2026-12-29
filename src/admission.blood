@@ -3,6 +3,50 @@ namespace runner
 priv struct Pressure {
     memory: bool = false
     psi: bool = false
+    read_ms: u64 = 0
+    reading: std.json.Value = .Null
+}
+
+priv fn kernel_text(path: str) -> str needs { Local } {
+    let room = std.bytes.Bytes.zeroed(65536)
+    let size = Local.host_text(path, mut room.slice_mut(0, 65536))
+    if size <= 0 { return "" }
+    std.text.from_utf8_slice(room.view_of()[0..size.to_u64()]) ?? ""
+}
+
+// What this computer's kernel says of its memory now. A container has its own
+// limit and its own waiting time; without systemd or a container the waiting
+// time read here can belong to some other host.
+priv fn memory_sources() -> std.json.Value needs { Local, std.sys.Fs } {
+    if Local.darwin() != 0 { return .Null }
+    let docker = host_env("TICO_RUNNER_KIND") == "docker" || (std.sys.Fs.exists("/.dockerenv") ?? false)
+    let cgroup = std.json.object()
+    if docker {
+        for name in ["memory.max", "memory.current", "memory.stat", "memory.pressure"] {
+            cgroup.push(name, .Str(kernel_text("/sys/fs/cgroup/$name")))
+        }
+    }
+    let raw = std.json.object()
+    raw.push("platform", .Str("linux"))
+    raw.push("docker", .Bool(docker))
+    raw.push("systemd", .Bool(std.sys.Fs.exists("/run/systemd/system") ?? false))
+    raw.push("meminfo", .Str(kernel_text("/proc/meminfo")))
+    raw.push("memory_psi", .Str(kernel_text("/proc/pressure/memory")))
+    raw.push("cgroup", cgroup.finish())
+    let out = std.json.object()
+    out.push("perf", raw.finish())
+    out.finish()
+}
+
+// Why a real start must wait, or "". Every waiting turn shares one reading a second.
+priv fn host_pressure(mut p: Pressure, now: u64) -> str needs { Local, std.sys.Fs } {
+    if !live_mode() || Local.darwin() != 0 { return "" }
+    if p.read_ms == 0 || now >= p.read_ms + 1000 {
+        p.reading = memory_sources()
+        p.read_ms = now
+    }
+    let reading = p.reading.clone()
+    read_pressure(mut p, reading)
 }
 
 priv fn personal(a: std.json.Value) -> bool {
@@ -31,11 +75,12 @@ priv fn shared_checkout(a: std.json.Value) -> bool {
 // Once bound, the owner holds through settlement, even across async starts.
 priv fn lane_occupied(active: Vec<Turn>, index: u64) -> bool {
     if !lane_head(active, index) { return true }
-    if !shared_checkout(active[index].attempt) { return false }
+    // Once its folder is being prepared it is this turn's.
+    if !needs_main(active[index]) || holds_main(active[index]) { return false }
     let person = personal(active[index].attempt)
     for i in 0..active.len() {
-        if i == index || active[i].bot != active[index].bot || !shared_checkout(active[i].attempt) { continue }
-        if !active[i].awaiting_lane { return true }
+        if i == index || active[i].bot != active[index].bot || !needs_main(active[i]) { continue }
+        if holds_main(active[i]) { return true }
         if active[i].lease.stopped || active[i].lease.lost || !active[i].outcome.is_empty() { continue }
         let other = personal(active[i].attempt)
         if ((other && !person) || (other == person && i < index)) && lane_head(active, i) { return true }
@@ -87,7 +132,7 @@ priv fn ensure_place(port: u64, mut t: Turn, mut scratch: std.bytes.Bytes) -> bo
         return false
     }
     let packed = Local.progress(handle, mut scratch.slice_mut(0, 65536))
-    if packed == std.u64.MAX { t.start_at = now + 5; return false }
+    if packed == std.u64.MAX { return false }
     abandon(mut t.reservation)
     let answer = decode_reply(packed, scratch)
     t.reserved_until = 0
@@ -276,6 +321,13 @@ priv fn prepare_start(mut bridge: Bridge, mut pressure: Pressure, port: u64, mut
         let reading = samples.at(t.sample) ?? .Null
         t.sample += 1
         let reason = read_pressure(mut pressure, reading)
+        if !reason.is_empty() {
+            defer_start(port, mut t, reason, at)
+            return false
+        }
+    }
+    if t.child.is_none() {
+        let reason = host_pressure(mut pressure, at)
         if !reason.is_empty() {
             defer_start(port, mut t, reason, at)
             return false

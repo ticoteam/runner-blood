@@ -51,7 +51,9 @@ priv fn gather_push(mut g: Gather, mut rows: Vec<str>, raw: str, now: u64, voice
         return
     }
     let text = string(event, "text")
-    if g.due != 0 && now >= g.due { gather_drain(mut g, mut rows) }
+    // The window is over, but text that is here already need not wait for the
+    // next one.
+    let over = g.due != 0 && now >= g.due
     if g.due != 0 && (g.text.len() + text.len() > JOIN_BYTES || !same_delta(g.head, event)) {
         // Distinct metadata starts another row within the same time window.
         let due = g.due
@@ -64,7 +66,7 @@ priv fn gather_push(mut g: Gather, mut rows: Vec<str>, raw: str, now: u64, voice
     if g.head.is_null() { g.head = event.clone() }
     g.text.push(text)
     g.bytes += text.len()
-    if g.bytes >= JOIN_BYTES { gather_drain(mut g, mut rows) }
+    if over || g.bytes >= JOIN_BYTES { gather_drain(mut g, mut rows) }
 }
 
 priv fn flush_gather(db: runner.storage.Db, mut t: Turn, at: u64)
@@ -94,10 +96,11 @@ test "first output has no wait and the deadline follows the oldest uncommitted f
     gather_push(mut g, mut rows, r#"{"item":"one","kind":"delta","text":"β"}"#, 50099, false)
     assert g.due == 50100 && g.bytes == 3 && rows.len() == 1
     gather_push(mut g, mut rows, a, 50100, false)
-    assert rows.len() == 2 && string(json(rows[1]), "text") == "aβ"
+    // Text that arrives as the window ends still belongs to it.
+    assert rows.len() == 2 && string(json(rows[1]), "text") == "aβa" && g.due == 0
     let stop = r#"{"kind":"tool"}"#
     gather_push(mut g, mut rows, stop, 50101, false)
-    assert g.due == 0 && rows.len() == 4 && rows[3] == stop
+    assert g.due == 0 && rows.len() == 3 && rows[2] == stop
 }
 
 test "item changes, null metadata, voice, and thought boundaries preserve order" {

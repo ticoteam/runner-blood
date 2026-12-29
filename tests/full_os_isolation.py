@@ -118,6 +118,12 @@ def sweeping(root):
         kept, = operations(root, dict(op="sweep_turn", turn_mark=other, keep=[theirs]))
         assert kept == {"stopped": 0, "left": 0} and alive(theirs)
         assert operations(root, dict(op="sweep_turn", turn_mark="x")) == [{"error": "invalid_mark"}]
+        # One request can name several turns and still spares every other one.
+        third, fourth = uuid.uuid4().hex, uuid.uuid4().hex
+        mine += [escaped(third, "d", "polite"), escaped(fourth, "e", "polite")]
+        both, = operations(root, dict(op="sweep_turn", turn_mark=f"{third} {fourth}"))
+        assert both["stopped"] == 2 and both["left"] == 0, both
+        assert all(gone(pid) for pid in mine) and alive(theirs) and plain.poll() is None
     finally:
         plain.kill()
         plain.wait()

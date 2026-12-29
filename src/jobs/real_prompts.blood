@@ -1,0 +1,439 @@
+// Short background prompts of the hub, such as an Inbox summary, answered on
+// the asking person's own plan. The run loop starts this program again to empty
+// the queue, one drain at a time. Closing its input ends it: the prompt it is
+// on is given back without an answer, so the hub does not wait for one.
+//
+// Every prompt gets a home of its own that is deleted after it. The CLI has no
+// tools, reads no settings of this computer and sees no other sign-in.
+namespace runner
+
+priv const PROMPTS_MOST: u64 = 24
+priv const PROMPTS_BUDGET: u64 = 80000
+priv const PROMPT_TIME: u64 = 25000
+priv const PROMPT_OUTPUT: u64 = 262144
+priv const PROMPT_TALK: u64 = 2097152
+priv const PROMPT_FOLDER: str = "pool-prompts"
+
+// $1 holds the instructions and $2 the source. Neither fits on a line, and the
+// source must not show in the process table.
+priv const PROMPT_CLAUDE: str = r#"s=$(cat "$1"; echo x); s=${s%x}; in=$2; m=$3; v=$4; shift 4; exec "$@" -p --output-format json --model "$m" --system-prompt "$s" --tools "" --disable-slash-commands --setting-sources "" --strict-mcp-config --no-session-persistence --max-turns 1 --settings "$v" <"$in""#
+
+priv struct RealPrompts {
+    registration: str = ""
+    folder: str = ""
+    run: RealRun = RealRun {}
+    running: bool = false
+    again: bool = false
+    told: bool = false
+}
+
+priv fn open_prompts(config: std.json.Value) -> RealPrompts needs { Local, std.sys.Fs } {
+    let registration = string(field(config, "synthetic"), "registration")
+    if !registration.starts_with("/") || !flag(config, "claim_work") { return RealPrompts {} }
+    // A drain that was killed leaves a home with a sign-in in it.
+    let _ = try std.sys.Fs.remove_tree(PROMPT_FOLDER)
+    let folder = absolute(".")
+    if folder.ends_with("/.") { folder = folder[0..folder.len()-2].clone() }
+    RealPrompts { registration, folder }
+}
+
+// `hint` is the hub's word that prompts wait. One that comes during a drain
+// starts another after it. A closing runner takes no more, and lets the prompt
+// it is on finish.
+priv fn prompts_watch(mut p: RealPrompts, mut hint: bool, tools: str, now: u64, closing: bool) needs { Local } {
+    if hint { p.again = true }
+    hint = false
+    if p.registration.is_empty() || closing { p.again = false }
+    if p.running {
+        if real_run_step(mut p.run, now) == "waiting" {
+            if closing && !p.told {
+                p.told = true
+                if p.run.child is .Some(c) { let _ = Local.frame(c, "stop") }
+            }
+            return
+        }
+        real_run_stop(mut p.run)
+        p.running = false
+    }
+    if !p.again { return }
+    p.again = false
+    p.told = false
+    let words: Vec<str> = ["--config", p.registration.clone(), "pool-prompts", empty_or(tools, "-")]
+    p.running = real_run_begin(mut p.run, own_program(), words, p.folder, real_inherited(), std.u64.MAX)
+}
+
+priv fn prompts_finish(mut p: RealPrompts) needs { Local } {
+    if p.run.child is .Some(c) { Local.signal_child(c, 0) }
+    let until = Local.elapsed_us() / 1000 + 3000
+    while p.running && real_run_step(mut p.run, Local.elapsed_us() / 1000) == "waiting" {
+        if Local.elapsed_us() / 1000 >= until { break }
+        let _ = Local.wait(20000, 20000)
+    }
+    real_run_stop(mut p.run)
+    p.running = false
+}
+
+// The plan is one of the three kinds that carry nothing which could renew it.
+priv fn prompt_plan(plan: std.json.Value) -> bool {
+    let billing = field(plan, "billing")
+    if !(billing is .Null) && string(plan, "billing") != "subscription" { return false }
+    let runtime = string(plan, "runtime")
+    let kind = string(plan, "kind")
+    if runtime == "claude" && kind == "claude_token" {
+        return string(plan, "env") == "CLAUDE_CODE_OAUTH_TOKEN" && string(plan, "file").is_empty()
+    }
+    if !string(plan, "env").is_empty() { return false }
+    let held = json(string(plan, "value"))
+    if runtime == "claude" && kind == "claude_login" {
+        let login = field(held, "claudeAiOauth")
+        return string(plan, "file") == ".credentials.json" && !string(login, "accessToken").is_empty() && (field(login, "refreshToken") is .Null)
+    }
+    if runtime == "codex" && kind == "codex_login" {
+        let tokens = field(held, "tokens")
+        return string(plan, "file") == "auth.json" && string(held, "auth_mode") == "chatgptAuthTokens" &&
+            (field(held, "OPENAI_API_KEY") is .Null) && (field(tokens, "refresh_token") is .Null) &&
+            !string(tokens, "access_token").is_empty() && !string(tokens, "account_id").is_empty()
+    }
+    false
+}
+
+priv fn prompt_vars(folder: str) -> Map<str, str> needs { Local } {
+    let vars: Map<str, str> = []
+    for name in ["PATH", "SHELL", "USER", "LOGNAME", "LANG", "TZ", "TERM", "COLORTERM", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY",
+        "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "https_proxy", "http_proxy", "no_proxy",
+        "LC_ALL", "LC_CTYPE", "LC_COLLATE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME"] {
+        let value = host_env(name)
+        if !value.is_empty() { vars.insert(name.clone(), value) }
+    }
+    vars.insert("HOME", "$folder/home")
+    vars.insert("USERPROFILE", "$folder/home")
+    vars.insert("TMPDIR", "$folder/tmp")
+    vars.insert("XDG_CONFIG_HOME", "$folder/xdg-config")
+    vars.insert("XDG_CACHE_HOME", "$folder/xdg-cache")
+    vars
+}
+
+// Settings given to Claude's command line outrank whatever it finds, so they
+// are set in both places.
+priv fn prompt_switches() -> Map<str, str> {
+    let vars: Map<str, str> = []
+    vars.insert("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+    vars.insert("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
+    vars.insert("ENABLE_CLAUDEAI_MCP_SERVERS", "false")
+    for name in ["BEDROCK", "VERTEX", "FOUNDRY", "MANTLE", "ANTHROPIC_AWS", "ANTHROPIC_GOOGLE_CLOUD", "GATEWAY"] {
+        vars.insert("CLAUDE_CODE_USE_$name", "0")
+    }
+    vars
+}
+
+priv fn prompt_settings() -> str {
+    let switches = prompt_switches()
+    let held = std.json.object()
+    for name in switches.keys_view() { held.push(name.clone(), .Str(switches.lookup(name) ?? "")) }
+    let out = std.json.object()
+    out.push("disableAllHooks", .Bool(true))
+    out.push("env", held.finish())
+    out.finish().encode()
+}
+
+priv fn prompt_claude(mut k: Keep, folder: str, program: str, model: str, vars: Map<str, str>) -> str needs { Local } {
+    let words: Vec<str> = ["$folder/system", "$folder/source", model.clone(), prompt_settings(), program.clone()]
+    if rewrite_effort(model) { words.push("--effort"); words.push("low") }
+    let (code, out) = keep_tool_until(mut k, PROMPT_CLAUDE, words, "$folder/work", vars, PROMPT_OUTPUT, PROMPT_TIME)
+    if code != 0 || out.len() > PROMPT_OUTPUT { return "" }
+    rewrite_claude(out.to_str() ?? "")
+}
+
+priv struct PromptTalk {
+    run: RealRun = RealRun {}
+    lines: Vec<str> = []
+    next: u64 = 0
+    total: u64 = 0
+    count: u64 = 0
+    thread: str = ""
+    turn: str = ""
+    ended_turn: str = ""
+    ended: bool = false
+    text: str = ""
+    delta: str = ""
+}
+
+// The next message, or nothing when the talk is over for any reason.
+priv fn prompt_hear(mut k: Keep, mut t: PromptTalk) -> Option<std.json.Value> needs { Local } {
+    loop {
+        if t.next < t.lines.len() {
+            let line = t.lines[t.next].clone()
+            t.next += 1
+            t.total += line.len() + 1
+            if line.trim().is_empty() { continue }
+            t.count += 1
+            if line.len() > PROMPT_OUTPUT || t.total > PROMPT_TALK || t.count > 4096 { return .None }
+            let message = json(line)
+            return if message.is_object() { .Some(message) } else { .None }
+        }
+        let step = real_run_step(mut t.run, keep_now())
+        t.lines = whole_lines(mut t.run)
+        t.next = 0
+        if !t.lines.is_empty() { continue }
+        if step != "waiting" { return .None }
+        keep_hear(mut k)
+        if k.quit { return .None }
+        watch_run(t.run)
+        let _ = Local.wait(500, 100000)
+    }
+}
+
+// Nothing here may use a tool, ask for permission or start another agent. The
+// first sign of one ends the prompt, so a false answer never reaches the hub.
+priv fn prompt_note(mut t: PromptTalk, message: std.json.Value) -> bool {
+    let method = string(message, "method")
+    let body = field(message, "params")
+    if method == "thread/started" {
+        let thread = field(body, "thread")
+        if !(field(thread, "parentThreadId") is .Null) || !(field(field(thread, "source"), "subAgent") is .Null) { return false }
+        return t.thread.is_empty() || string(thread, "id") == t.thread
+    }
+    if method == "item/started" || method == "item/completed" {
+        let item = field(body, "item")
+        let kind = string(item, "type")
+        if kind != "userMessage" && kind != "agentMessage" && kind != "reasoning" { return false }
+        if method == "item/completed" && kind == "agentMessage" && string(item, "phase") != "commentary" { t.text = string(item, "text") }
+        return true
+    }
+    if method == "item/agentMessage/delta" {
+        t.delta.push(string(body, "delta"))
+        return t.delta.len() <= PROMPT_OUTPUT
+    }
+    if method == "error" { return flag(body, "willRetry") }
+    if method == "turn/completed" {
+        let turn = field(body, "turn")
+        let thread = string(body, "threadId")
+        if !t.thread.is_empty() && !thread.is_empty() && thread != t.thread { return false }
+        t.ended_turn = string(turn, "id")
+        t.ended = true
+        return string(turn, "status") == "completed" && (field(turn, "error") is .Null)
+    }
+    true
+}
+
+// One message, taken in. False ends the talk.
+priv fn prompt_step(mut k: Keep, mut t: PromptTalk) -> bool needs { Local } {
+    let .Some(message) = prompt_hear(mut k, mut t) else { return false }
+    if !(field(message, "id") is .Null) || string(message, "method").is_empty() { return false }
+    prompt_note(mut t, message)
+}
+
+// Ask, and take in what is said before the answer. Null when it is refused.
+priv fn prompt_ask(mut k: Keep, mut t: PromptTalk, id: u64, method: str, params: str) -> std.json.Value needs { Local } {
+    let .Some(c) = t.run.child else { return .Null }
+    if Local.frame(c, talk_line(id, method, params)) < 0 { return .Null }
+    loop {
+        let .Some(message) = prompt_hear(mut k, mut t) else { return .Null }
+        if string(message, "method").is_empty() {
+            if number(message, "id", 0) != id || !(field(message, "error") is .Null) { return .Null }
+            return field(message, "result")
+        }
+        // A question from Codex is about a tool or a new token.
+        if !(field(message, "id") is .Null) || !prompt_note(mut t, message) { return .Null }
+    }
+}
+
+priv fn prompt_features() -> Vec<str> {
+    ["shell_tool", "unified_exec", "apps", "plugins", "remote_plugin", "memories", "hooks", "multi_agent", "multi_agent_v2",
+        "computer_use", "browser_use", "in_app_browser", "image_generation", "view_image", "sleep_tool", "goals"]
+}
+
+priv fn prompt_codex_words(work: str) -> Vec<str> {
+    let words: Vec<str> = ["app-server", "--listen", "stdio://"]
+    let place = std.json.encode(work)
+    let settings: Vec<str> = ["thread_unload_delay_secs=0", "model_provider=\"openai\"", "chatgpt_base_url=\"https://chatgpt.com/backend-api\"",
+        "forced_login_method=\"chatgpt\"", "cli_auth_credentials_store=\"ephemeral\"", "web_search=\"disabled\"", "analytics.enabled=false",
+        "check_for_update_on_startup=false", "projects={ $place={ trust_level=\"untrusted\" } }", "mcp_servers={}",
+        "apps._default.enabled=false", "apps._default.destructive_enabled=false", "apps._default.open_world_enabled=false",
+        "features.tool_suggest=false", "features.skill_mcp_dependency_install=false", "features.unbounded_connection_retries=false"]
+    for name in prompt_features() { settings.push("features.$name=false") }
+    for setting in settings { words.push("-c"); words.push(setting.clone()) }
+    words
+}
+
+priv fn prompt_thread(work: str, model: str, system_text: str) -> str {
+    let config = std.json.object()
+    config.push("mcp_servers", std.json.object().finish())
+    config.push("web_search", .Str("disabled"))
+    for name in prompt_features() { config.push("features.$name", .Bool(false)) }
+    let out = std.json.object()
+    out.push("cwd", .Str(work.clone()))
+    out.push("model", .Str(model.clone()))
+    out.push("modelProvider", .Str("openai"))
+    out.push("ephemeral", .Bool(true))
+    out.push("sandbox", .Str("read-only"))
+    out.push("approvalPolicy", .Str("untrusted"))
+    out.push("approvalsReviewer", .Str("user"))
+    out.push("developerInstructions", .Str(system_text.clone()))
+    out.push("config", config.finish())
+    out.finish().encode()
+}
+
+// Codex says what it really set up, and only the closed set-up is used.
+priv fn prompt_closed(thread: std.json.Value, model: str) -> bool {
+    let sandbox = field(thread, "sandbox")
+    let network = field(sandbox, "networkAccess")
+    let reviewer = field(thread, "approvalsReviewer")
+    string(thread, "model") == model && string(thread, "modelProvider") == "openai" && string(sandbox, "type") == "readOnly" &&
+        ((network is .Null) || (network is .Bool(false))) && string(thread, "approvalPolicy") == "untrusted" &&
+        ((reviewer is .Null) || string(thread, "approvalsReviewer") == "user")
+}
+
+priv fn prompt_turn(work: str, model: str, source: str, thread: str) -> str {
+    let given = std.json.encode(source)
+    let place = std.json.encode(work)
+    let id = std.json.encode(thread)
+    "{\"threadId\":$id,\"input\":[{\"type\":\"text\",\"text\":$given}],\"model\":\"$model\",\"effort\":\"low\",\"cwd\":$place,\"approvalPolicy\":\"untrusted\",\"approvalsReviewer\":\"user\",\"sandboxPolicy\":{\"type\":\"readOnly\",\"networkAccess\":false},\"summary\":\"none\"}"
+}
+
+priv fn prompt_codex_talk(mut k: Keep, mut t: PromptTalk, work: str, model: str, login: str, system_text: str, source: str) -> str
+    needs { Local } {
+    let hello = r#"{"clientInfo":{"name":"tico-keeper","title":"Tico","version":"0.5.4"},"capabilities":{"experimentalApi":true,"optOutNotificationMethods":["turn/diff/updated"]}}"#
+    let told = prompt_ask(mut k, mut t, 1, "initialize", hello)
+    if !told.is_object() { return "" }
+    let agent = string(told, "userAgent").split("/")
+    if agent.len() > 1 {
+        let release = agent[1].split(" ")[0].clone()
+        if runner.catalog.version_problem("codex", "codex-cli $release", .Null).contains("known-broken") { return "" }
+    }
+    let .Some(c) = t.run.child else { return "" }
+    if Local.frame(c, r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#) < 0 { return "" }
+    if string(prompt_ask(mut k, mut t, 2, "account/login/start", login), "type") != "chatgptAuthTokens" { return "" }
+    let started = prompt_ask(mut k, mut t, 3, "thread/start", prompt_thread(work, model, system_text))
+    let thread = string(field(started, "thread"), "id")
+    if thread.is_empty() || !prompt_closed(started, model) { return "" }
+    t.thread = thread.clone()
+    let turn = string(field(prompt_ask(mut k, mut t, 4, "turn/start", prompt_turn(work, model, source, thread)), "turn"), "id")
+    if turn.is_empty() { return "" }
+    while !t.ended { if !prompt_step(mut k, mut t) { return "" } }
+    if !t.ended_turn.is_empty() && t.ended_turn != turn { return "" }
+    if t.text.trim().is_empty() { t.delta.clone() } else { t.text.clone() }
+}
+
+priv fn prompt_codex(mut k: Keep, folder: str, program: str, model: str, vars: Map<str, str>, login: str, system_text: str, source: str) -> str
+    needs { Local, std.sys.Fs } {
+    let work = std.sys.Fs.resolve("$folder/work") ?? ""
+    let t = PromptTalk {}
+    if !work.starts_with("/") || !real_run_begin(mut t.run, program, prompt_codex_words(work), work, vars, keep_now() + PROMPT_TIME) { return "" }
+    let answer = prompt_codex_talk(mut k, mut t, work, model, login, system_text, source)
+    real_run_stop(mut t.run)
+    answer
+}
+
+// Empty for anything that went wrong. The hub shows its own words then, and
+// what went wrong could hold a part of the source.
+priv fn prompt_answer(mut k: Keep, job: std.json.Value, managed: str) -> str needs { Local, std.sys.Fs } {
+    let plan = field(job, "subscription")
+    let runtime = string(plan, "runtime")
+    let model = string(job, "model")
+    let system_text = string(job, "system")
+    let source = string(job, "source")
+    if !prompt_plan(plan) || !rewrite_model(runtime, model) || !rewrite_content(system_text, 65536) ||
+        !rewrite_content(source, 262144) || (json(source) is .Null) { return "" }
+    let folder = "${k.home}/$PROMPT_FOLDER/one"
+    if !job_dir(PROMPT_FOLDER) || !job_dir(folder) { return "" }
+    for name in ["home", "work", "config", "tmp", "xdg-config", "xdg-cache"] { if !job_dir("$folder/$name") { return "" } }
+    let vars = prompt_vars(folder)
+    let order = runner.catalog.search_order(vars.lookup("PATH") ?? "/usr/bin:/bin", managed)
+    let program = runner.catalog.locate(runner.catalog.executable(runtime), order)
+    if program.is_empty() { return "" }
+    vars.insert("PATH", std.text.join(order, ":"))
+    let entry = plan_sign_in(mut vars, plan, runtime, "$folder/config")
+    if !entry.problem.is_empty() { return "" }
+    if runtime == "claude" {
+        vars.insert("CLAUDE_CONFIG_DIR", "$folder/config")
+        let switches = prompt_switches()
+        for name in switches.keys_view() { vars.insert(name.clone(), switches.lookup(name) ?? "") }
+        entry.files.push(SkillFile { path: ".claude.json", content: "{\"hasCompletedOnboarding\":true}" })
+    } else {
+        // Only a sign-in over the protocol, which leaves nothing on the disk.
+        if entry.login.is_empty() || !entry.files.is_empty() { return "" }
+        vars.insert("CODEX_INTERNAL_ORIGINATOR_OVERRIDE", "tico-keeper")
+    }
+    for file in entry.files {
+        std.sys.write_text("$folder/config/${file.path}", file.content) catch { std.sys.IoError { .. } => return "" }
+    }
+    let answer = ""
+    if runtime == "claude" {
+        std.sys.write_text("$folder/system", system_text) catch { std.sys.IoError { .. } => return "" }
+        std.sys.write_text("$folder/source", source) catch { std.sys.IoError { .. } => return "" }
+        answer = prompt_claude(mut k, folder, program, model, vars)
+    } else {
+        answer = prompt_codex(mut k, folder, program, model, vars, entry.login, system_text, source)
+    }
+    if rewrite_content(answer, 4096) { answer } else { "" }
+}
+
+priv fn prompts_drain(mut k: Keep, managed: str) needs { Local, std.sys.Fs } {
+    let began = keep_now()
+    let route = "runner-pool-prompts"
+    for i in 0..PROMPTS_MOST {
+        keep_hear(mut k)
+        if k.quit || k.stopped || (i > 0 && keep_now() >= began + PROMPTS_BUDGET) { return }
+        let found = exchange(k.port, "POST", "$route/claim", "{}", "", 2000000)
+        if i == 0 && (found.status == 404 || found.status == 405) {
+            // A hub from before the prompts had a name of their own.
+            route = "runner-inbox-rewrites"
+            found = exchange(k.port, "POST", "$route/claim", "{}", "", 2000000)
+        }
+        let job = field(found.body, "job")
+        let id = string(job, "id")
+        if !success(found) || id.is_empty() || id.len() > 256 { return }
+        let answer = prompt_answer(mut k, job, managed)
+        let _ = try std.sys.Fs.remove_tree(PROMPT_FOLDER)
+        let result = if answer.is_empty() { "null" } else { std.json.encode(answer) }
+        let named = std.json.encode(id)
+        if !success(exchange(k.port, "POST", "$route/complete", "{\"id\":$named,\"result\":$result}", "", 2000000)) { return }
+    }
+}
+
+// The child side. It is not in the help, because only the run loop starts it,
+// in the private state folder.
+priv fn pool_prompts(args: Vec<str>, named: str) -> u8 needs { Local, std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 2 || !named.starts_with("/") { return usage_error("expected pool-prompts and a tools folder") }
+    let home = absolute(".")
+    if home.ends_with("/.") { home = home[0..home.len()-2].clone() }
+    if home.is_empty() { return 1 }
+    let r = read_registration(named)
+    if !r.problem.is_empty() { return 1 }
+    if !connect_hub(r.origin, string(r.data, "token"), false).is_empty() { return 1 }
+    let k = Keep { id: "prompts", port: r.port, home }
+    let _ = try std.sys.Fs.remove_tree(PROMPT_FOLDER)
+    prompts_drain(mut k, if args[1].starts_with("/") { args[1].clone() } else { "" })
+    0
+}
+
+test "a prompt takes a plan that cannot renew itself and nothing else" {
+    assert prompt_plan(json(r#"{"runtime":"claude","kind":"claude_token","env":"CLAUDE_CODE_OAUTH_TOKEN","value":"t"}"#))
+    assert !prompt_plan(json(r#"{"runtime":"claude","kind":"claude_token","env":"ANTHROPIC_API_KEY","value":"t"}"#))
+    assert !prompt_plan(json(r#"{"runtime":"claude","kind":"claude_token","env":"CLAUDE_CODE_OAUTH_TOKEN","value":"t","billing":"api"}"#))
+    assert prompt_plan(json(r#"{"runtime":"claude","kind":"claude_login","file":".credentials.json","value":"{\"claudeAiOauth\":{\"accessToken\":\"a\"}}"}"#))
+    assert !prompt_plan(json(r#"{"runtime":"claude","kind":"claude_login","file":".credentials.json","value":"{\"claudeAiOauth\":{\"accessToken\":\"a\",\"refreshToken\":\"r\"}}"}"#))
+    assert prompt_plan(json(r#"{"runtime":"codex","kind":"codex_login","file":"auth.json","value":"{\"auth_mode\":\"chatgptAuthTokens\",\"tokens\":{\"access_token\":\"a\",\"account_id\":\"b\"}}"}"#))
+    assert !prompt_plan(json(r#"{"runtime":"codex","kind":"codex_login","file":"auth.json","value":"{\"OPENAI_API_KEY\":\"k\"}"}"#))
+    assert !prompt_plan(json(r#"{"runtime":"antigravity","kind":"antigravity_login","value":"{}"}"#))
+}
+
+test "a prompt ends at the first sign of a tool or another agent" {
+    let t = PromptTalk { thread: "a" }
+    assert prompt_note(mut t, json(r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","text":"x","phase":"commentary"}}}"#)) && t.text.is_empty()
+    assert prompt_note(mut t, json(r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","text":"{}"}}}"#)) && t.text == "{}"
+    assert !prompt_note(mut t, json(r#"{"method":"item/started","params":{"item":{"type":"commandExecution"}}}"#))
+    assert !prompt_note(mut t, json(r#"{"method":"thread/started","params":{"thread":{"id":"b"}}}"#))
+    assert !prompt_note(mut t, json(r#"{"method":"error","params":{}}"#))
+    assert prompt_note(mut t, json(r#"{"method":"turn/completed","params":{"threadId":"a","turn":{"id":"u","status":"completed"}}}"#)) && t.ended
+    assert !prompt_note(mut t, json(r#"{"method":"turn/completed","params":{"turn":{"id":"u","status":"failed"}}}"#))
+}
+
+test "a Codex prompt runs only in the closed set-up it asked for" {
+    let good = json(r#"{"model":"gpt-6","modelProvider":"openai","sandbox":{"type":"readOnly","networkAccess":false},"approvalPolicy":"untrusted","approvalsReviewer":"user"}"#)
+    assert prompt_closed(good, "gpt-6") && !prompt_closed(good, "gpt-5")
+    assert !prompt_closed(json(r#"{"model":"gpt-6","modelProvider":"openai","sandbox":{"type":"readOnly","networkAccess":true},"approvalPolicy":"untrusted"}"#), "gpt-6")
+    assert prompt_codex_words("/a b").contains("projects={ \"/a b\"={ trust_level=\"untrusted\" } }")
+    assert flag(json(prompt_settings()), "disableAllHooks")
+}

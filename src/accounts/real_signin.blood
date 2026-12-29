@@ -46,7 +46,7 @@ priv struct RealSignIn {
 }
 
 priv struct RealSignIns {
-    next: u64 = 0
+    asks: HintPoll = HintPoll {}
     retry: u64 = 0
     poll: Flight = Flight {}
     post: Flight = Flight {}
@@ -142,6 +142,10 @@ priv fn signin_begin(mut s: RealSignIn, base: RealTurn, profile: str, now: u64) 
     if s.kind == "connect" { drop_competing(mut vars, usage_runtime(s.runtime)) }
     s.program = account_program(base, s.runtime, mut vars)
     if s.program.is_empty() { signin_fail(mut s, "$name is not installed on this computer"); return }
+    if !own_login(mut vars, base.registration, s.runtime) {
+        signin_fail(mut s, "This computer's own login could not be read from its registration")
+        return
+    }
     let operator = vars.lookup("HOME") ?? ""
     if !operator.starts_with("/") { signin_fail(mut s, "This computer's home folder is not known"); return }
     let folder = "login-homes/${s.id}"
@@ -702,6 +706,8 @@ priv fn signins_drop(mut host: RealSignIns, index: u64) needs { Local, std.sys.F
     host.ended.push(host.sessions[index].id.clone())
     if host.ended.len() > 64 { let _ = host.ended.try_remove(0) }
     let _ = host.sessions.try_remove(index)
+    // Another may have waited for its place.
+    host.asks.wake = true
 }
 
 // True when a computer sign-in ended and its state should be seen at once.
@@ -757,21 +763,32 @@ priv fn signins_post(mut host: RealSignIns, port: u64, now: u64, mut scratch: st
     over
 }
 
-priv fn signins_tick(mut host: RealSignIns, base: RealTurn, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool
+priv fn signins_tick(mut host: RealSignIns, base: RealTurn, word: HubWord, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool
     needs { Local, std.sys.Fs } {
+    // The question comes first, so a new sign-in begins in the same pass.
+    signins_poll(mut host, base, word, port, now, mut scratch)
     for i in 0..host.sessions.len() { signin_step(mut host.sessions[i], now) }
-    let ended = now >= host.retry && signins_post(mut host, port, now, mut scratch)
-    if now < host.next { return ended }
+    now >= host.retry && signins_post(mut host, port, now, mut scratch)
+}
+
+priv fn signins_poll(mut host: RealSignIns, base: RealTurn, word: HubWord, port: u64, now: u64, mut scratch: std.bytes.Bytes)
+    needs { Local, std.sys.Fs } {
+    if host.poll.handle.is_none() {
+        // One under way is followed closely: a pasted code or a cancel.
+        let followed = HubWord { pushed: word.pushed && host.sessions.is_empty(), away: word.away }
+        if !poll_due(mut host.asks, followed, now, 2000) { return }
+        poll_asked(mut host.asks, now)
+    }
     if browser_http(mut host.poll, port, "runner-logins", "", "", now, mut scratch) is .Some(r) {
-        host.next = now + 2000
+        host.asks.failed = retryable(r)
         if success(r) { signins_received(mut host, base, r.body, now) }
     }
-    ended
 }
 
 priv fn signins_stop(mut host: RealSignIns) needs { Local, std.sys.Fs } {
     for i in 0..host.sessions.len() { signin_abandon(mut host.sessions[i]) }
     host.sessions = []
+    host.asks.wake = true
     abandon(mut host.poll)
     abandon(mut host.post)
 }

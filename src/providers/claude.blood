@@ -135,6 +135,10 @@ priv fn tool_begin(mut s: Session, mut b: Batch, block: std.json.Value, parent: 
     }
     if !update { s.state.calls.push(call.clone()) }
     call.background = requested_background
+    if requested_background {
+        let ci = ci_watch(command)
+        if !ci.is_empty() { s.state.claude_wait.watches.insert(id.clone(), move ci) }
+    }
     let extra = ",\"summary\":${q(summary)}"
     if name == "Bash" && value(input, "command").is_str() && s.mode != "legacy" { extra.push(shell_fields(command)) }
     if name == "Skill" && skill_name(field(input, "skill")) {

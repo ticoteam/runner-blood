@@ -23,6 +23,8 @@ priv struct Pool {
     marks: Vec<str> = []
     // The one a child is sweeping now.
     sweeping: str = ""
+    // Commands that ended turns left running. Their marks wait for them.
+    left: LeftWork = LeftWork {}
     limits: str = ""
     reap_probe: str = ""
     reaping: Vec<Reaping> = []
@@ -34,6 +36,10 @@ priv struct Pool {
     // files of an earlier runner's turns are gone.
     banners: Map<str, str> = []
     real_swept: bool = false
+    // Files that a reply already named as left out of a commit, and what this
+    // computer's log said about pushing.
+    left_out: Map<str, str> = []
+    push_said: Map<str, u64> = []
     kept: Map<str, Revision> = []
     returned: Map<str, ReturnedLogin> = []
     keeper: runner.lifecycle.Keeper = runner.lifecycle.Keeper {}
@@ -323,6 +329,8 @@ priv fn borrow_child(db: runner.storage.Db, mut pool: Pool, mut t: Turn, argv: s
                         (!acp && Local.read(saved.child, mut probe.slice_mut(0, 1)) == 0)) &&
                     ((!t.admitted && saved.session.harness == "codex") || Local.lease(saved.child, lease_marker(t)) == 0) {
                     t.child = .Some(saved.child)
+                    // What it said for its last turn is not this one's.
+                    let _ = Local.said_wrong(saved.child, 1, mut probe.slice_mut(0, 1))
                     t.mark = saved.mark.clone()
                     if !t.mark.is_empty() { t.real.vars.insert("TICO_TURN_MARK", t.mark.clone()) }
                     let requested = t.provider.effort.clone()
