@@ -590,7 +590,7 @@ priv fn worktree_pass(name: str) -> u8
     if name == "copy" { return worktree_copy(ask) }
     let listing = registration_request(0, "runners/me/worktrees", "", "", false)
     if !success(listing) { return give_up("the hub did not list this computer's worktrees") }
-    let p = WorkPass { workspace, ask, links: rows(field(listing.body, "worktrees")) }
+    let p = WorkPass { workspace: workspace.clone(), ask, links: rows(field(listing.body, "worktrees")) }
     let known = std.json.decode<PassMemory>(std.sys.Fs.read_text(PASS_MEMORY) ?? "{}") ?? PassMemory {}
     for link in known.links {
         for row in p.links { if string(row, "id") == link.id { p.memory.links.push(link.clone()); break } }

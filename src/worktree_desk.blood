@@ -54,7 +54,7 @@ priv fn open_worktree_desk(config: std.json.Value, base: RealTurn, live: bool) -
     if !live || !base.projects.starts_with("/") { return WorktreeDesk {} }
     // A new process tries what the last one was still waiting to try again.
     let _ = try std.sys.Fs.remove(PASS_MEMORY)
-    WorktreeDesk { on: true, url: string(config, "url"), token: string(config, "token"), root: base.root, workspace: base.projects }
+    WorktreeDesk { on: true, url: string(config, "url"), token: string(config, "token"), root: base.root.clone(), workspace: base.projects.clone() }
 }
 
 priv fn worktree_desk_busy(d: WorktreeDesk) -> bool { d.busy || !d.copies.is_empty() }
@@ -92,9 +92,9 @@ priv fn checkout_held(d: WorktreeDesk, t: Turn) -> bool {
 }
 
 test "a removal waits for turns that could be in the checkout and for no other" {
-    let task = Turn { id: "a", bot: "dev", attempt: json(r#"{"task":{"id":"t1"},"config":{"session":"task"}}"#),
+    let task = Turn { id: "a", bot: "dev", conversation: "task:t1", attempt: json(r#"{"task":{"id":"t1"},"config":{"session":"task"}}"#),
         lease: runner.lifecycle.lease(0, 60000) }
-    let room = Turn { id: "b", bot: "dev", attempt: json(r#"{"config":{"session":"bot"}}"#), lease: runner.lifecycle.lease(0, 60000) }
+    let room = Turn { id: "b", bot: "dev", conversation: "bot", attempt: json(r#"{"config":{"session":"bot"}}"#), lease: runner.lifecycle.lease(0, 60000) }
     let own = json(r#"{"action":"remove","task_id":"t1","owner":"bot:dev"}"#)
     let next = json(r#"{"action":"remove","task_id":"t2","owner":"bot:dev"}"#)
     let restore = json(r#"{"action":"restore","task_id":"t2","owner":"bot:dev"}"#)
