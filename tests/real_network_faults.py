@@ -159,7 +159,8 @@ def run(runner, root, seed, seconds, rate, clock):
             until(lambda: not hub.open, 180, lambda: "")
         except AssertionError:
             found["lost"] = [f"{job.id} is {job.state}: {[(a.id, a.state, a.last_seq) for a in job.attempts]}"
-                             for job in list(hub.open.values())[:12]] + [lab.said()]
+                             for job in list(hub.open.values())[:12]]
+            found["lost"] += lab.about([a.id for job in hub.open.values() for a in job.attempts]) + [lab.said()]
         lab.check_prompts()
         lab.stop()
         lab.check_databases()
@@ -196,7 +197,7 @@ def main():
     known = {name for name in args.known.split(",") if name}
     for name, rows in sorted(found.items()):
         print(f"{'KNOWN' if name in known else 'FAIL'} {name}: {len(rows)}")
-        for row in rows[:15]:
+        for row in rows[:40]:
             print("   ", row)
     gone, fresh = known - found.keys(), found.keys() - known
     if gone:
