@@ -66,6 +66,9 @@ priv fn real_claim(raw: std.json.Value) -> (std.json.Value, RealTurn) {
         if shell.is_object() { shown = command_row(shown, "shell", without_field(shell, "value")) }
         clean = command_row(clean, "attempt_credential", shown)
     }
+    // This hub's `config.profile` names the agent's kind of work, for the hub's
+    // own use. Nothing here may take it for the name of a sign-in.
+    if flag(raw, "computer_logins_v1") { clean = command_row(clean, "config", without_field(field(raw, "config"), "profile")) }
     let plans = field(raw, "subscriptions")
     if plans.is_array() {
         let shown: Vec<std.json.Value> = []
@@ -750,6 +753,10 @@ test "a claim is recorded without its token or any plan value" {
     for secret in ["attempt-token", "plan-value", "payer-value", "shell-value"] { assert !text.contains(secret) }
     assert string(clean, "id") == "a" && string(field(field(clean, "attempt_credential"), "shell"), "id") == "s"
     assert real.active && real.token == "attempt-token" && string(real.credential, "value") == "payer-value"
+    let work = json(r#"{"id":"a","computer_logins_v1":true,"config":{"model":"m","profile":"doer"}}"#)
+    assert field(real_claim(work).0, "config").encode() == r#"{"model":"m"}"#
+    let named = json(r#"{"id":"a","config":{"profile":"desk"}}"#)
+    assert string(field(real_claim(named).0, "config"), "profile") == "desk"
 }
 
 priv fn real_sample(harness: str) -> Turn {

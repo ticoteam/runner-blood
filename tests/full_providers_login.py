@@ -568,7 +568,11 @@ def fixture(**registration):
 
 
 def runs(hub, done, seconds=45):
-    """Run until the hub has what a case waits for, then stop in the normal way."""
+    """Run until the hub has what a case waits for, then stop in the normal way.
+
+    The fixture checks what the runner offered, so the first report must be in
+    too. Work that needs no turn can end before it.
+    """
     env = dict(HOME=str(hub.root), PATH=f"{hub.root}/bin:/usr/bin:/bin", USER="tester", LOGNAME="tester",
                LANG="C.UTF-8", **OPERATOR)
     output = hub.root / "run.log"
@@ -577,7 +581,7 @@ def runs(hub, done, seconds=45):
                                    stdout=log, stderr=log)
         try:
             deadline = time.monotonic() + seconds
-            while not done():
+            while hub.offered is None or not done():
                 state = (output.read_text()[-2000:], hub.errors, sorted(hub.reports), hub.completions)
                 assert process.poll() is None, (process.returncode, state)
                 assert time.monotonic() < deadline, state

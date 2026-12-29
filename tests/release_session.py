@@ -28,12 +28,12 @@ def read_sessions(hub):
 
 def sequence(has_room, cases):
     rooms = {f"{name}-session": name for name in ("latest", "gone", "acted", "wrong", "other", "stale")}
-    sources = {("fixture", f"conversation:{name}", "claude-code", f"{name}-session")
+    sources = {("fixture", f"conversation:{name}", "claude", f"{name}-session")
                for name in ("latest", "gone", "acted", "wrong")}
-    sources.add(("other-bot", "conversation:other", "claude-code", "other-session"))
-    sources.add(("fixture", "conversation:stale", "claude-code", "changed-session"))
-    sources.add(("fixture", "conversation:hidden", "claude-code", "hidden-session"))
-    ordinary = ("fixture", "bot", "claude-code", ROOM)
+    sources.add(("other-bot", "conversation:other", "claude", "other-session"))
+    sources.add(("fixture", "conversation:stale", "claude", "changed-session"))
+    sources.add(("fixture", "conversation:hidden", "claude", "hidden-session"))
+    ordinary = ("fixture", "bot", "claude", ROOM)
     with integration.fixture((), "resume") as hub:
         settings = hub.root / "runner.json"
         synthetic = dict(follow=True, fork_rooms=dict(fixture=rooms))
@@ -71,7 +71,7 @@ def sequence(has_room, cases):
         sessions = read_sessions(hub)
         assert sources <= sessions
         first = ROOM if has_room else hub.starts["a1"]
-        assert sessions == sources | {("fixture", "bot", "claude-code", first)}
+        assert sessions == sources | {("fixture", "bot", "claude", first)}
         launches = hub.root / "launches"
         args = [json.loads(line) for line in launches.read_text().splitlines()] if launches.exists() else []
         return args, hub.starts, [hub.completions[f"a{i+1}"] for i in range(len(cases))]

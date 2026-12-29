@@ -1,0 +1,584 @@
+// What the hub may ask of a task's checkout: take it away once its task is
+// over, put it back, or prepare it before its bot arrives. Nothing here ends
+// with work that exists nowhere else: a checkout goes only after its commits
+// and files are on origin, and anything unclear leaves it as it is.
+namespace runner
+
+priv const LEFT_BEHIND: str = ".left-behind"
+priv const LATER: str = "Task reopened or bot is running; retry cleanup later"
+priv const NOT_RESTORED: str = "Restore path already exists and is not a worktree; "
+priv const SAVED_BYTES: u64 = 20971520
+
+priv struct WorkOrder {
+    // The hub's row with its detail read, and the action as it came.
+    row: std.json.Value = .Null
+    detail: std.json.Value = .Null
+    action: std.json.Value = .Null
+    // Every written form of each secret that saved files must not hold.
+    forms: Vec<str> = []
+    skipped: Vec<str> = []
+}
+
+// ---- Credentials for one action ----
+
+// The token goes to Git by its environment and only for GitHub. A helper that
+// the repository's own settings name is dropped first and never sees it.
+priv fn lent_environment(token: str) -> Vec<str> needs { Local, std.sys.Fs } {
+    let env = work_basis(false)
+    let helper = "!f() { [ \"$$1\" = get ] || exit 0; echo username=x-access-token; echo \"password=$$TICO_LENT_TOKEN\"; }; f"
+    let rows: Vec<str> = ["GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_COUNT=3",
+        "GIT_CONFIG_KEY_0=credential.https://github.com.helper", "GIT_CONFIG_VALUE_0=",
+        "GIT_CONFIG_KEY_1=credential.https://github.com.helper", "GIT_CONFIG_VALUE_1=$helper",
+        "GIT_CONFIG_KEY_2=credential.https://github.com.useHttpPath", "GIT_CONFIG_VALUE_2=true",
+        "TICO_LENT_TOKEN=$token"]
+    for row in rows { env.push(row.clone()) }
+    env
+}
+
+priv fn order_repository(mut w: TaskCheckout, listing: bool) needs { Local, std.sys.Clock, std.sys.Fs } fails { Kept } {
+    w.env = work_basis(false)
+    w.machine = false
+    if w.name.is_empty() { return }
+    let lent = work_ask("runners/me/worktrees/${w.link}/token", "{}")?
+    if field(lent, "configured") == .Bool(false) {
+        w.machine = true
+        w.env = work_basis(true)
+        return
+    }
+    let token = string(lent, "token")
+    if token.is_empty() || token.contains("\n") { fail kept("No repository credential for this worktree") }
+    w.net = lent_environment(token)
+    if !listing { return }
+    for row in rows(field(work_ask("runners/me/repositories", "")?, "repositories")) {
+        if std.text.ascii_lower_str(string(row, "full_name")) != std.text.ascii_lower_str(w.name) { continue }
+        w.default_branch = string(row, "default_branch")
+        w.setup = string(row, "setup_command")
+        break
+    }
+}
+
+// ---- What a checkout holds ----
+
+priv fn git_names(folder: str, env: Vec<str>, args: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { Kept } {
+    let said = work_git(folder, env, args)
+    if !said.ok {
+        let verb = args[0].clone()
+        fail kept("Git $verb failed: ${said.why}")
+    }
+    nul_names(said.out)
+}
+
+// Only a clear answer that nothing is there counts as absent.
+priv fn maybe_there(path: str) -> bool needs { std.sys.Fs } { is_present(path) || (std.sys.Fs.exists(path) ?? true) }
+
+// Git does not show edits of a file somebody marked assume-unchanged or
+// skip-worktree, and would remove the checkout with them.
+priv fn hides_edits(path: str, env: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+    for entry in git_names(path, env, ["ls-files", "-v", "-z"])? {
+        if entry.len() < 3 { continue }
+        let mark = entry.byte(0)
+        if mark != 'S' && !(mark >= 'a' && mark <= 'z') { continue }
+        let name = entry[2..entry.len()].clone()
+        if unreadable_name(name) || maybe_there("$path/$name") { return true }
+    }
+    false
+}
+
+priv fn kept_ignored(path: str, env: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { Kept } {
+    let own: Vec<str> = []
+    for name in git_names(path, env, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])? {
+        if !runner.worktrees.generated_output(name) { own.push(name.clone()) }
+    }
+    own
+}
+
+priv fn token_follows(text: str, mark: str, least: u64, kind: str) -> bool {
+    let bytes: [u8] = text
+    let from: u64 = 0
+    loop {
+        let at = text.find_from(mark, from) ?? text.len()
+        if at >= text.len() { return false }
+        let next = at + mark.len()
+        let end = next
+        while end < bytes.len() && end - next < least {
+            let c = bytes[end]
+            let upper = (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            let fits = upper || (kind != "upper" && c >= 'a' && c <= 'z') || (kind != "upper" && c == '_') || (kind == "dash" && c == '-')
+            if !fits { break }
+            end += 1
+        }
+        if end - next >= least { return true }
+        from = next
+    }
+}
+
+priv fn private_key_in(text: str) -> bool {
+    let bytes: [u8] = text
+    let from: u64 = 0
+    loop {
+        let at = text.find_from("-----BEGIN ", from) ?? text.len()
+        if at >= text.len() { return false }
+        let next = at + 11
+        let end = next
+        while end < bytes.len() && ((bytes[end] >= 'A' && bytes[end] <= 'Z') || bytes[end] == ' ') { end += 1 }
+        let named = text[next..end].clone()
+        if (named == "PRIVATE KEY" || named.ends_with(" PRIVATE KEY")) && end + 5 <= text.len() && text[end..end+5] == "-----" { return true }
+        from = next
+    }
+}
+
+priv fn holds_secret(text: str, forms: Vec<str>) -> bool {
+    for form in forms { if text.contains(form) { return true } }
+    for mark in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"] { if token_follows(text, mark, 20, "word") { return true } }
+    token_follows(text, "AKIA", 16, "upper") || token_follows(text, "sk-", 24, "dash") || private_key_in(text)
+}
+
+test "key shapes and granted values are found and ordinary text is not" {
+    let letters = "abcdefghijklmnopqrstuvwxyz"
+    assert holds_secret("x ghp_$letters y", []) && !holds_secret("ghp_short ghp_", [])
+    assert holds_secret("AKIA0123456789ABCDEF", []) && !holds_secret("AKIA0123456789abcdef", [])
+    assert holds_secret("sk-proj-$letters", []) && !holds_secret("task-list sk-abc", [])
+    let dashes = "-----"
+    assert holds_secret("${dashes}BEGIN RSA PRIVATE KEY$dashes", []) && holds_secret("${dashes}BEGIN PRIVATE KEY$dashes", [])
+    assert !holds_secret("${dashes}BEGIN PUBLIC KEY$dashes", []) && !holds_secret("${dashes}BEGIN MYPRIVATE KEY", [])
+    assert holds_secret("a granted-value b", ["granted-value"]) && !holds_secret("a b", ["granted-value"])
+}
+
+// Everything that would be committed, what is staged included, because a
+// staged edit can differ from the file.
+priv fn unsaved_secret(path: str, env: Vec<str>, names: Vec<str>, forms: Vec<str>) -> bool
+    needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+    for args in [["diff", "--no-ext-diff", "--no-textconv", "HEAD"], ["diff", "--no-ext-diff", "--no-textconv", "--cached", "HEAD"]] {
+        let said = work_git(path, env, args)
+        if !said.ok { fail kept("Git diff failed: ${said.why}") }
+        if holds_secret(said.out, forms) { return true }
+    }
+    for name in names {
+        let file = "$path/$name"
+        if !maybe_there(file) { continue }
+        let unread = "Could not inspect changed or untracked file safely; kept worktree"
+        let stat = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => fail kept(unread) }
+        if !(stat.kind is .File) || stat.len > SAVED_BYTES { fail kept(unread) }
+        let bytes = std.sys.Fs.read(file) catch { std.sys.IoError { .. } => fail kept(unread) }
+        if holds_secret(std.text.from_utf8_lossy(bytes.view_of()), forms) { return true }
+    }
+    false
+}
+
+// ---- Folders kept beside a checkout ----
+
+// The checkout's own name when it is short and plain, else its start and a
+// number made from all of it. The other runner uses the same form.
+priv fn kept_name(name: str) -> str {
+    let plain = true
+    let start = ""
+    let count: u64 = 0
+    for c in name.chars() {
+        let fits = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+        if !fits { plain = false }
+        if count < 31 { start.push(if fits { std.text.from_scalar(c) } else { "_" }) }
+        count += 1
+    }
+    if plain && count <= 40 { return name.clone() }
+    let sum: u64 = 2166136261
+    let bytes: [u8] = name
+    for b in bytes { sum = ((sum ^ b.to_u64()) * 16777619) % 4294967296 }
+    let digits = "0123456789abcdef"
+    let hex = ""
+    let unit: u64 = 268435456
+    while unit > 0 {
+        let at = (sum / unit) % 16
+        hex.push(digits[at..at+1])
+        unit = unit / 16
+    }
+    "$start~$hex"
+}
+
+priv fn last_part(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len()-1].clone()
+}
+
+// A new name in the kept folder beside this checkout, with that folder made.
+priv fn kept_slot(w: TaskCheckout, full: str) -> str needs { std.sys.Fs } fails { Kept } {
+    let parent = std.path.parent(full) ?? w.workspace
+    let holder = "$parent/$LEFT_BEHIND"
+    if is_present(holder) && !is_folder(holder) { fail kept("$LEFT_BEHIND is a symlink; left as it is") }
+    let at = parent.clone()
+    while at.starts_with("${w.workspace}/") {
+        if runner.worktrees.cache_folder(at, last_part(at)) {
+            fail kept("$at is a rebuildable folder cleanup may delete; left as it is")
+        }
+        at = std.path.parent(at) ?? ""
+    }
+    if !is_present(holder) { std.sys.Fs.create_dir_mode(holder, 493) catch { std.sys.IoError { .. } => fail kept("could not make $LEFT_BEHIND") } }
+    let ns = std.time.wall_ns()
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: ns - ns % 1000000000 })
+    let stamp = whole.replace("-", "").replace(":", "")
+    let stem = "$holder/${kept_name(last_part(full))}-$stamp"
+    let target = stem.clone()
+    let n: u64 = 1
+    while is_present(target) {
+        n += 1
+        target = "$stem-$n"
+    }
+    target
+}
+
+priv fn comes_after(a: str, b: str) -> bool { a.cmp(b) == .Greater }
+
+// The time and number in a kept folder's name, or nothing for another name.
+priv fn kept_order(rest: str) -> str {
+    let bytes: [u8] = rest
+    if bytes.len() < 17 || bytes[0] != '-' || bytes[9] != 'T' || bytes[16] != 'Z' { return "" }
+    for i in 1..16 { if i != 9 && !(bytes[i] >= '0' && bytes[i] <= '9') { return "" } }
+    if bytes.len() == 17 { return "${rest[1..17]}-0000000001" }
+    let number = rest[18..rest.len()].clone()
+    if bytes[17] != '-' || number.is_empty() || number.len() > 10 || (std.num.parse_u64(number) catch { _ => return "" }) == 0 { return "" }
+    while number.len() < 10 { number = "0$number" }
+    "${rest[1..17]}-$number"
+}
+
+test "kept folders are named and ordered as the other runner does" {
+    assert kept_name("web") == "web" && kept_name("a b").starts_with("a_b~") && kept_name("a b").len() == 12
+    assert kept_name("a") == "a" && kept_name("é") == "_~1e9de8c1"
+    let long = "0123456789012345678901234567890123456789x"
+    assert kept_name(long).len() == 40 && kept_name(long).starts_with("0123456789012345678901234567890~")
+    assert comes_after(kept_order("-20260102T030405Z-2"), kept_order("-20260102T030405Z"))
+    assert comes_after(kept_order("-20260102T030405Z-10"), kept_order("-20260102T030405Z-2"))
+    assert comes_after(kept_order("-20260102T030406Z"), kept_order("-20260102T030405Z-10"))
+    assert kept_order("-web").is_empty() && kept_order("-20260102T030405Z-x").is_empty() && kept_order("").is_empty()
+}
+
+// Read from the disk, so that a restore which stopped after the move still
+// names the folder when a later try succeeds.
+priv fn note_kept_folder(mut w: TaskCheckout, full: str) needs { std.sys.Fs } {
+    let holder = "${std.path.parent(full) ?? w.workspace}/$LEFT_BEHIND"
+    if !is_folder(holder) { return }
+    let short = kept_name(last_part(full))
+    let best = ""
+    let found = ""
+    for item in std.sys.Fs.list(holder) ?? [] {
+        let .Some(rest) = std.text.strip_prefix(item.name, short) else { continue }
+        let order = kept_order(rest)
+        if order.is_empty() || !comes_after(order, best) || !is_folder("$holder/${item.name}") { continue }
+        best = order
+        found = item.name.clone()
+    }
+    if found.is_empty() { return }
+    let note = "Kept earlier files in $LEFT_BEHIND/$found"
+    if !w.source.is_empty() { note = "$note; ${w.source}" }
+    w.source = shorter(note, 100)
+}
+
+priv fn move_aside(w: TaskCheckout, full: str) needs { std.sys.Fs } fails { Kept } {
+    if !is_folder(full) { fail kept("it is not a folder; left as it is") }
+    let target = kept_slot(w, full)?
+    std.sys.Fs.rename(full, target) catch { std.sys.IoError { .. } => fail kept("could not move it aside") }
+}
+
+// An ignored file may be work that only this disk has. It never goes to
+// origin and does not go away with the checkout either.
+priv fn keep_files(w: TaskCheckout, full: str, names: Vec<str>) needs { std.sys.Fs } fails { Kept } {
+    let target = kept_slot(w, full)?
+    let trouble = "could not keep ignored files"
+    for name in names {
+        if unreadable_name(name) { fail kept("$trouble: a name is not valid UTF-8") }
+        let from = "$full/$name"
+        if !maybe_there(from) { continue }
+        let to = "$target/$name"
+        std.sys.Fs.make_dir_all(std.path.parent(to) ?? target) catch { std.sys.IoError { .. } => fail kept(trouble) }
+        std.sys.Fs.rename(from, to) catch { std.sys.IoError { .. } => fail kept(trouble) }
+    }
+}
+
+// ---- Taking a checkout away ----
+
+priv fn prune_records(base: str, env: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+    let records = "$base/.git/worktrees"
+    if is_present(records) && !is_folder(records) { fail kept("Worktree registrations point outside the base clone; left as they are") }
+    let _ = asked_git(base, env, ["worktree", "prune", "--expire", "now"])?
+}
+
+// The folder is gone already. Only Git's record of it is left to drop.
+priv fn remove_record(w: TaskCheckout) needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+    if repository_address(w.name).is_empty() { return }
+    let holder = "${w.workspace}/repos"
+    let base = "$holder/${repository_folder(w.name)}"
+    if !is_present(base) { return }
+    if !is_folder(holder) || !is_folder(base) || !is_folder("$base/.git") { fail kept("Worktree base points outside repos") }
+    prune_records(base, w.env)?
+}
+
+// The hub's word now, and not when the action was queued.
+priv fn still_wanted(w: TaskCheckout, o: WorkOrder) -> bool needs { Local, std.sys.Clock } {
+    let listing = registration_request(0, "runners/me/worktrees", "", "", false)
+    if !success(listing) { return false }
+    for row in rows(field(listing.body, "worktrees")) {
+        if string(row, "id") == w.link { return !worktree_op(row, o.action).is_empty() }
+    }
+    false
+}
+
+priv fn save_commit(path: str, env: Vec<str>, message: str) needs { std.sys.Process } fails { Kept } {
+    let said = work_git(path, env, ["-c", "user.name=Tico", "-c", "user.email=bot@example.com", "-c", "commit.gpgsign=false",
+        "commit", "--quiet", "-m", message.clone()])
+    if !said.ok { fail kept("Git commit failed: ${said.why}") }
+}
+
+priv fn push_head(w: TaskCheckout, path: str, branch: str) needs { std.sys.Process } fails { Kept } {
+    let _ = asked_git(path, net_env(w), ["push", "--quiet", "origin", "HEAD:refs/heads/$branch"])?
+}
+
+// The task branch takes over what its saved copy holds, so that the copy is
+// never the only place for a commit of this computer.
+priv fn back_to_branch(w: TaskCheckout, path: str) needs { std.sys.Process } fails { Kept } {
+    let problem = ""
+    branch_forward(path, w.env, w.branch, "HEAD") catch { Kept { reply } => { problem = reply.clone() } }
+    let _ = asked_git(path, w.env, ["switch", "--quiet", w.branch.clone()])?
+    if !problem.is_empty() { fail Kept { reply: problem } }
+}
+
+// Files that were never committed go to the saved copy of this checkout, each
+// one looked at first. One that must not leave the computer keeps all of it.
+priv fn save_files(w: TaskCheckout, path: str, current: str, own: bool, mut o: WorkOrder)
+    needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+    let wip = wip_branch(w)
+    let names = git_names(path, w.env, ["diff", "HEAD", "--name-only", "-z"])?
+    for name in git_names(path, w.env, ["ls-files", "--others", "--exclude-standard", "-z"])? { names.push(name.clone()) }
+    let unsafe_names: Vec<str> = []
+    for name in names {
+        if unreadable_name(name) {
+            fail kept("kept: a changed or untracked file name is not valid UTF-8; nothing was saved, committed or pushed")
+        }
+        let refused = runner.worktrees.sensitive_file(name)
+        if (try std.sys.Fs.lstat("$path/$name")) is .Ok(stat) {
+            if !(stat.kind is .File) || stat.len > SAVED_BYTES { refused = true }
+        }
+        if refused { unsafe_names.push(name.clone()) }
+    }
+    if !unsafe_names.is_empty() {
+        for name in unsafe_names { if o.skipped.len() < 100 { o.skipped.push(shorter(name, 1000)) } }
+        fail kept("kept: skipped unsafe or oversized files: ${shorter(std.text.join(unsafe_names, ", "), 150)}")
+    }
+    let mine = "refs/heads/${w.branch}"
+    if work_git(path, w.env, ["show-ref", "--verify", mine.clone()]).ok && !contains_commit(path, w.env, mine, "HEAD") {
+        fail kept("Task branch has separate history; kept worktree to preserve unpushed commits")
+    }
+    if unsaved_secret(path, w.env, names, o.forms)? { fail kept("Possible secret in unsaved changes; kept worktree") }
+    if current != wip {
+        let saved = "refs/heads/$wip"
+        if work_git(path, w.env, ["show-ref", "--verify", saved.clone()]).ok && !contains_commit(path, w.env, saved, "HEAD") {
+            fail kept("Saved work has separate history; kept worktree")
+        }
+        let _ = asked_git(path, w.env, ["switch", "--quiet", "-C", wip.clone()])?
+    }
+    // The index goes first, as it is: adding every file would replace a staged
+    // edit with a different one of the same file.
+    if !work_git(path, w.env, ["diff", "--cached", "--quiet"]).ok { save_commit(path, w.env, "Save staged task work before cleanup")? }
+    let _ = asked_git(path, w.env, ["add", "--all"])?
+    if !work_git(path, w.env, ["diff", "--cached", "--quiet"]).ok { save_commit(path, w.env, "Save task work before cleanup")? }
+    push_head(w, path, wip)?
+    if own { back_to_branch(w, path)? }
+}
+
+priv fn act_remove(mut w: TaskCheckout, full: str, mut o: WorkOrder)
+    needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process, runner.worktrees.MergeGit } fails { Kept } {
+    if !still_wanted(w, o) { fail kept(LATER) }
+    if !maybe_there(full) {
+        remove_record(w)?
+        return
+    }
+    if w.name.is_empty() { fail kept("Repository not identified; kept worktree") }
+    if !branch_name(w.branch) { fail kept("Invalid worktree branch") }
+    let link = std.sys.Fs.lstat("$full/.git") catch { std.sys.IoError { .. } => fail kept("Tracked path is not a worktree; left as it is") }
+    if !(link.kind is .File) { fail kept("Tracked path is not a worktree; left as it is") }
+    let common = common_folder(full, w.env)?
+    if !common.starts_with("${w.workspace}/") { fail kept("Worktree base is outside the team workspace") }
+    let base = std.path.parent(common) ?? common
+    let defaults: Vec<str> = []
+    let head = work_git(base, w.env, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).out.trim()
+    for name in [empty_or(w.default_branch, string(o.row, "default_branch")), std.text.strip_prefix(head, "origin/") ?? head] {
+        if !name.is_empty() && !defaults.contains(name) { defaults.push(name.clone()) }
+    }
+    if defaults.is_empty() { fail kept("Repository default branch is unknown; refresh Repositories before cleanup") }
+    prune_records(base, w.env)?
+    if hides_edits(full, w.env)? {
+        fail kept("kept: files marked assume-unchanged or skip-worktree, whose edits Git does not show")
+    }
+    let release = flag(o.action, "release")
+    let metadata = asked_git(full, w.env, ["rev-parse", "--path-format=absolute", "--git-dir"])?
+    let merge = runner.worktrees.clear_merge(full, metadata, release)
+    if !merge.is_empty() { fail kept(merge) }
+    // A tree left on a computer its bot no longer runs on is never worked in
+    // here again. What Git ignores in it is moved beside it just before it
+    // goes. For any other tree such files are a reason to keep it.
+    let moved = moved_checkout(o.detail)
+    let ignored = kept_ignored(full, w.env)?
+    if !moved && !ignored.is_empty() { fail kept("kept: ignored files") }
+    catch_up_branch(full, w.env)
+    let dirty = !asked_git(full, w.env, ["status", "--porcelain"])?.is_empty()
+    let wip = wip_branch(w)
+    if defaults.contains(wip) { fail kept("Snapshot branch matches the default branch; kept worktree") }
+    let named = work_git(full, w.env, ["symbolic-ref", "--short", "HEAD"])
+    let current = if named.ok { named.out.trim() } else { "" }
+    let places = published_places(full, w.env, w.branch, defaults)
+    let own = !defaults.contains(w.branch)
+    let over = flag(o.action, "prs_finished") || flag(o.action, "task_closed")
+    // Left behind with its task still open: the commits belong on the task
+    // branch, where the bot's new computer picks them up.
+    let left_open = moved && !over && current == w.branch && own
+    let onward: Vec<str> = ["push", "--quiet", "origin", "refs/heads/${w.branch}:refs/heads/${w.branch}"]
+    if left_open && dirty && unpushed(full, w.env, places)? > 0 { let _ = work_git(full, net_env(w), onward) }
+    if release {
+        // Its task is open and the bot may still use it, so nothing is saved
+        // on the bot's behalf.
+        if dirty { fail kept("kept: unsaved changes; commit and push them, or discard them, to free this worktree") }
+        if unpushed(full, w.env, places)? > 0 { fail kept("kept: unpushed commits; push them to free this worktree") }
+    } else if dirty {
+        save_files(w, full, current, own, mut o)?
+    } else if current == wip {
+        // A push that failed last time still has to save this history.
+        push_head(w, full, wip)?
+        if own {
+            if !contains_commit(full, w.env, "refs/heads/${w.branch}", "HEAD") { fail kept(SEPARATE) }
+            back_to_branch(w, full)?
+        }
+    } else if unpushed(full, w.env, places)? > 0 {
+        if over || current.is_empty() {
+            // The task branch is not pushed to again after its task or its
+            // pull requests are over.
+            push_head(w, full, wip)?
+        } else if current != w.branch || !own {
+            fail kept("Unpushed history on another or default branch; kept worktree")
+        } else {
+            let pushed = work_git(full, net_env(w), onward)
+            if !pushed.ok && !left_open { fail kept("Git push failed: ${pushed.why}") }
+            // The branch refused them, after a rebase here for example.
+            if !pushed.ok { push_head(w, full, wip)? }
+        }
+    }
+    if !still_wanted(w, o) {
+        if own && work_git(full, w.env, ["symbolic-ref", "--short", "HEAD"]).out.trim() == wip {
+            let _ = asked_git(full, w.env, ["switch", "--quiet", w.branch.clone()])?
+        }
+        fail kept(LATER)
+    }
+    if moved && !ignored.is_empty() {
+        keep_files(w, full, ignored)?
+        note_kept_folder(mut w, full)
+    }
+    // Without force, Git itself refuses a checkout that changed since.
+    let _ = asked_git(base, w.env, ["worktree", "remove", full.clone()])?
+}
+
+// ---- Putting a checkout back ----
+
+priv fn holds_checkout(full: str, env: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+    if !is_folder(full) || !is_present("$full/.git") { return false }
+    let said = work_git(full, env, ["rev-parse", "--git-dir"])
+    if !said.ok && said.why.starts_with("Git could not be run") { fail kept("could not check it with Git; left as it is") }
+    said.ok
+}
+
+priv fn act_restore(mut w: TaskCheckout, full: str, seen: str)
+    needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process, runner.isolation.Probe } fails { Kept } {
+    work_room(w.workspace)?
+    if !branch_name(w.branch) { fail kept("Invalid worktree branch") }
+    let foreign = false
+    if maybe_there(full) && seen != "present" {
+        let holds = holds_checkout(full, w.env) catch { Kept { reply } => fail kept("$NOT_RESTORED${kept_text(reply)}") }
+        // Perhaps an earlier try of this restore made it. It counts only once
+        // it proves to be this task's own, and it is never moved.
+        if holds { foreign = true }
+        else { move_aside(w, full) catch { Kept { reply } => fail kept("$NOT_RESTORED${kept_text(reply)}") } }
+    }
+    // The base clone may have been made again since this row was written.
+    w.base = ""
+    if maybe_there(full) {
+        work_verify(w, full) catch {
+            Kept { reply } => {
+                if !foreign { fail Kept { reply: reply.clone() } }
+                fail kept("${NOT_RESTORED}it holds another Git checkout (${kept_text(reply)}); left as it is")
+            }
+        }
+        note_kept_folder(mut w, full)
+        return
+    }
+    let base = work_base(mut w)?
+    w.source = w.warning.clone()
+    prune_records(base, w.env)?
+    let parent = std.path.parent(w.path) ?? ""
+    if !parent.is_empty() && parent != "." { work_folder(w.workspace, parent, false)? }
+    let mine = "refs/heads/${w.branch}"
+    let local = work_git(base, w.env, ["show-ref", "--verify", mine.clone()]).ok
+    let start = empty_or(saved_history(base, mut w, false)?, "refs/remotes/origin/${w.default_branch}")
+    if local {
+        if start != mine { branch_forward(base, w.env, w.branch, start)? }
+        let _ = asked_git(base, w.env, ["worktree", "add", full.clone(), w.branch.clone()])?
+    } else {
+        let _ = asked_git(base, w.env, ["worktree", "add", "--no-track", "-b", w.branch.clone(), full.clone(), start])?
+    }
+    note_kept_folder(mut w, full)
+}
+
+// What the restored checkout starts from, kept here before the hub hears it.
+// Its setup is still to run.
+priv fn restore_proof(mut w: TaskCheckout, full: str) needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+    let base = "${w.workspace}/repos/${repository_folder(w.name)}"
+    w.base = std.enc.hex_32(std.crypto.sha256(common_folder(base, w.env)?))
+    work_verify(w, full)?
+    w.head = asked_git(full, w.env, ["rev-parse", "HEAD"])?
+    w.target = "refs/heads/${w.branch}"
+    if !work_git(base, w.env, ["show-ref", "--verify", w.target.clone()]).ok {
+        fail kept("Restored task branch is missing from its managed base; kept worktree")
+    }
+    write_proof(w, "restored")?
+    w.state = "checkout_ready"
+}
+
+priv fn restore_fields(w: TaskCheckout, given: std.json.Value) -> std.json.Value {
+    let row = command_row(given, "checkout_state", .Str("checkout_ready"))
+    row = command_row(row, "setup_pending", .Bool(true))
+    row = command_row(row, "expected_head", .Str(w.head.clone()))
+    row = command_row(row, "checkout_target", .Str(w.target.clone()))
+    command_row(row, "expected_base", .Str(w.base.clone()))
+}
+
+// ---- What a finished task's bot built beside its checkout ----
+
+priv fn find_scratch(folder: str, depth: u64, mut caches: Vec<str>, mut trees: Vec<str>) needs { std.sys.Fs } {
+    for item in std.sys.Fs.list(folder) ?? [] {
+        let path = "$folder/${item.name}"
+        if item.name == ".git" || item.name == LEFT_BEHIND || !is_folder(path) { continue }
+        if runner.worktrees.cache_folder(path, item.name) {
+            caches.push(path)
+            continue
+        }
+        if (try std.sys.Fs.lstat("$path/.git")) is .Ok(link) { if link.kind is .File { trees.push(path.clone()) } }
+        if depth < 6 { find_scratch(path, depth + 1, mut caches, mut trees) }
+    }
+}
+
+priv fn spare_tree(w: TaskCheckout, folder: str, tree: str) needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+    let common = common_folder(tree, w.env)?
+    if !common.starts_with("${w.workspace}/") || common.starts_with("$folder/") { return }
+    if !asked_git(tree, w.env, ["status", "--porcelain"])?.is_empty() || hides_edits(tree, w.env)? ||
+        !kept_ignored(tree, w.env)?.is_empty() || unpushed(tree, w.env, [])? > 0 { return }
+    let _ = asked_git(std.path.parent(common) ?? common, w.env, ["worktree", "remove", tree.clone()])?
+}
+
+// Rebuildable folders go, and spare checkouts with nothing of their own. Logs,
+// notes and anything else stay.
+priv fn clear_scratch(w: TaskCheckout) needs { std.sys.Fs, std.sys.Process } {
+    let parts = w.path.split("/")
+    if parts.len() < 2 || parts[0] != "tasks" || !identifier(parts[1]) || parts[1].starts_with(".") { return }
+    let folder = "${w.workspace}/tasks/${parts[1]}"
+    if !is_folder("${w.workspace}/tasks") || !is_folder(folder) { return }
+    let caches: Vec<str> = []
+    let trees: Vec<str> = []
+    find_scratch(folder, 1, mut caches, mut trees)
+    for tree in trees { spare_tree(w, folder, tree) catch { Kept { .. } => {} } }
+    for cache in caches { if is_folder(cache) { let _ = try std.sys.Fs.remove_tree(cache) } }
+    if (try std.sys.Fs.list(folder)) is .Ok(left) { if left.is_empty() { let _ = try std.sys.Fs.remove(folder) } }
+}

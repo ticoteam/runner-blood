@@ -1,0 +1,650 @@
+// One look at every checkout that the hub knows on this computer, in a
+// process of its own: first the actions the hub asked for, then what each
+// checkout holds now. Git and the network may take minutes, and the run loop
+// goes on with its turns meanwhile.
+namespace runner
+
+priv const PASS_MEMORY: str = "worktree-pass.json"
+priv const SIZE_KEPT: u64 = 600
+priv const COPY_EVERY: u64 = 300
+priv const COPY_AGAIN: u64 = 3600
+priv const COPY_LIMIT: u64 = 60000000000
+
+// What one pass leaves for the next about a checkout.
+@derive(std.Json)
+priv struct PassLink {
+    id: str = ""
+    error: str = ""
+    failures: u64 = 0
+    // Seconds since 1970, before which the hub's wish is not tried again.
+    retry_at: u64 = 0
+    // The explicit request that was already answered.
+    generation: str = ""
+    size_at: u64 = 0
+    // In tenths of a MiB.
+    size: u64 = 0
+    // The newest file, in thousandths of a second since 1970.
+    newest: u64 = 0
+}
+
+@derive(std.Json)
+priv struct PassMemory {
+    links: Vec<PassLink> = []
+}
+
+priv struct WorkPass {
+    workspace: str = ""
+    links: Vec<std.json.Value> = []
+    memory: PassMemory = PassMemory {}
+    ask: std.json.Value = .Null
+    forms: Vec<str> = []
+}
+
+priv fn wall_s() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1000000000).to_u64() }
+
+priv fn read_detail(row: std.json.Value) -> std.json.Value {
+    let detail = field(row, "detail_json")
+    if detail is .Str(text) { return json(text) }
+    if detail.is_object() { detail } else { field(row, "detail") }
+}
+
+priv fn listed_words(v: std.json.Value) -> Vec<str> {
+    let words: Vec<str> = []
+    for item in rows(v) { if item is .Str(word) { words.push(word.clone()) } }
+    words
+}
+
+priv fn bot_of(row: std.json.Value) -> str {
+    let owner = string(row, "owner")
+    std.text.strip_prefix(owner, "bot:") ?? owner.clone()
+}
+
+priv fn row_checkout(workspace: str, row: std.json.Value) -> TaskCheckout {
+    let w = TaskCheckout { workspace: workspace.clone(), task: string(row, "task_id"), name: string(row, "repo") }
+    work_row(mut w, command_row(row, "detail", read_detail(row)), string(row, "id"))
+    // Without the hub's record nothing is known of how far this computer got.
+    w.state = string(read_detail(row), "checkout_state")
+    w.machine = !w.name.is_empty() && !github_name(w.name)
+    w
+}
+
+// ---- What a checkout holds now ----
+
+priv fn put(mut out: std.json.Value, key: str, value: std.json.Value) { out = command_row(out, key, value) }
+
+priv fn counted(text: str) -> Vec<u64> {
+    let numbers: Vec<u64> = []
+    for part in text.replace("\t", " ").split(" ") {
+        if !part.trim().is_empty() { numbers.push(std.num.parse_u64(part.trim()) ?? 0) }
+    }
+    numbers
+}
+
+// Every file's size, links not followed. A folder that cannot be read counts
+// as nothing, because a size is only shown.
+priv fn weigh(root: str) -> (u64, u64) needs { std.sys.Fs } {
+    let size: u64 = 0
+    let newest: u64 = 0
+    let waiting: Vec<str> = [root.clone()]
+    while !waiting.is_empty() {
+        let folder = waiting.pop() catch { std.NotFound {} => break }
+        for item in std.sys.Fs.list(folder) ?? [] {
+            let path = "$folder/${item.name}"
+            let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
+            if stat.kind is .Dir { waiting.push(path) }
+            else if stat.kind is .File {
+                size += stat.len
+                if stat.modified.ns > 0 { newest = std.num.max<u64>(newest, (stat.modified.ns / 1000000).to_u64()) }
+            }
+        }
+    }
+    (size, newest)
+}
+
+priv fn look_inside(mut out: std.json.Value, mut step: str, mut w: TaskCheckout, row: std.json.Value, mut memory: PassLink, weighed: bool)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Kept } {
+    let detail = read_detail(row)
+    let state = string(row, "state")
+    let pending = flag(detail, "setup_pending")
+    let recorded = w.state == "legacy_present" && (state == "present" || state == "unknown")
+    let legacy = recorded || (((w.state.is_empty() && state == "present") || demoted_checkout(row, detail)) && !pending)
+    let unready = (w.state != "ready" && !recorded) || pending
+    put(mut out, "checkout_state", .Str(empty_or(w.state, "unverified")))
+    for key in ["expected_head", "checkout_target", "expected_base"] {
+        let value = field(detail, key)
+        if !value.is_null() { put(mut out, key, value) }
+    }
+    let full = work_path(w.workspace, w.path)?
+    if !maybe_there(full) {
+        put(mut out, "state", .Str(if state == "removed" { "removed" } else if unready { "pending" } else { "missing" }))
+        return
+    }
+    let link = std.sys.Fs.lstat("$full/.git") catch { std.sys.IoError { .. } => fail kept("Tracked path is not a Git worktree; left as it is") }
+    if !(link.kind is .File) { fail kept("Tracked path is not a Git worktree; left as it is") }
+    step = "read its remote"
+    let origin = asked_git(full, w.env, ["config", "--get", "remote.origin.url"])?
+    if w.name.is_empty() {
+        w.name = empty_or(runner.commands.repository_name(origin), origin)
+        w.machine = !github_name(w.name)
+    } else if w.state == "attached_pending" && !origin_matches(origin, w) {
+        fail kept("Attached worktree repository does not match its task link")
+    }
+    let named = !repository_address(w.name).is_empty()
+    put(mut out, "repo", if named { .Str(w.name.clone()) } else { .Null })
+    if !named && !w.name.is_empty() { put(mut out, "error", .Str("Invalid or oversized repository name")) }
+    step = "read its branch"
+    // A checkout of one commit, for a review, has no branch to report.
+    let head = work_git(full, w.env, ["symbolic-ref", "--short", "-q", "HEAD"])
+    let branch = if head.ok { head.out.trim() } else { "" }
+    step = "check its base clone"
+    let common = common_folder(full, w.env)?
+    if !w.base.is_empty() && std.enc.hex_32(std.crypto.sha256(common)) != w.base {
+        fail kept("Worktree is attached to a different managed base clone")
+    }
+    if legacy {
+        step = "verify the legacy worktree"
+        if string(row, "repo").is_empty() || w.branch.is_empty() {
+            fail kept("Legacy worktree has no registered repository or branch; kept unverified")
+        }
+        let task_branch = w.branch.clone()
+        if !branch.is_empty() { work_verify(w, full)? }
+        else {
+            if !origin_matches(origin, w) { fail kept("Worktree repository does not match its task link; left as it is") }
+            if !common.starts_with("${w.workspace}/") { fail kept("Worktree base must be inside the team workspace") }
+        }
+        w.branch = task_branch
+        if !git_names(full, w.env, ["ls-files", "--deleted", "-z"])?.is_empty() {
+            put(mut out, "state", .Str("pending"))
+            put(mut out, "checkout_state", .Str("unverified"))
+            put(mut out, "error", .Str("Legacy worktree has missing tracked files; kept unchanged and unverified"))
+            return
+        }
+        put(mut out, "checkout_state", .Str("legacy_present"))
+        unready = pending
+    }
+    if w.state == "ready" {
+        if w.base.is_empty() || w.head.is_empty() || w.target.is_empty() {
+            unready = true
+            put(mut out, "checkout_state", .Str("unverified"))
+        } else {
+            step = "verify its checkout"
+            let proof = read_proof(w)?
+            if !same_proof(proof, w, []) { fail kept("Worktree proof does not match this task registration; kept unchanged") }
+            if string(proof, "phase") != "ready" { fail kept("Ready worktree has no completed local setup record; kept unverified") }
+        }
+    }
+    if !unready {
+        step = "catch up its moved branch"
+        catch_up_branch(full, w.env)
+    }
+    step = "read its changes"
+    put(mut out, "state", .Str(if unready { "pending" } else { "present" }))
+    let changes = work_git(full, w.env, ["status", "--porcelain"])
+    if !changes.ok { fail kept("Git status failed: ${changes.why}") }
+    let dirty: u64 = 0
+    for line in changes.out.split("\n") { if !line.is_empty() { dirty += 1 } }
+    put(mut out, "dirty_files", std.json.Value.from_u64(dirty))
+    put(mut out, "last_commit", .Str(shorter(asked_git(full, w.env, ["rev-parse", "HEAD"])?, 100)))
+    if !branch.is_empty() {
+        if branch_name(branch) { put(mut out, "branch", .Str(branch.clone())) }
+        else { put(mut out, "error", .Str("Invalid or oversized worktree branch")) }
+    }
+    if w.state == "attached_pending" {
+        step = "record the attached checkout"
+        if !field(out, "error").is_null() { fail kept("Attached worktree metadata is invalid; left as it is") }
+        if !w.branch.is_empty() && w.branch != branch { fail kept("Attached worktree branch does not match its task link") }
+        if pending { fail kept("Attached worktree setup is still pending; kept unchanged") }
+        let task_branch = w.branch.clone()
+        w.branch = branch.clone()
+        work_certify(mut w, full)?
+        w.branch = task_branch
+        put(mut out, "checkout_state", .Str("ready"))
+        put(mut out, "expected_head", .Str(w.head.clone()))
+        put(mut out, "checkout_target", .Str(w.target.clone()))
+        put(mut out, "expected_base", .Str(w.base.clone()))
+        put(mut out, "state", .Str("present"))
+    }
+    step = "compare it with the remote"
+    let remote = "refs/remotes/origin/${w.branch}"
+    if !w.branch.is_empty() && work_git(full, w.env, ["show-ref", "--verify", remote.clone()]).ok {
+        let sides = counted(asked_git(full, w.env, ["rev-list", "--left-right", "--count", "HEAD...$remote"])?)
+        put(mut out, "ahead", std.json.Value.from_u64(if sides.len() > 0 { sides[0] } else { 0 }))
+        put(mut out, "behind", std.json.Value.from_u64(if sides.len() > 1 { sides[1] } else { 0 }))
+    } else {
+        let alone = asked_git(full, w.env, ["rev-list", "--count", "HEAD", "--not", NOT_A_BACKUP.clone(), "--remotes=origin"])?
+        put(mut out, "ahead", std.json.Value.from_u64(std.num.parse_u64(alone) ?? 0))
+        put(mut out, "behind", std.json.Value.from_u64(0))
+    }
+    if !weighed { return }
+    step = "measure its size"
+    let now = wall_s()
+    if memory.size_at == 0 || now >= memory.size_at + SIZE_KEPT {
+        let (size, newest) = weigh(full)
+        memory.size_at = now
+        memory.size = (size + 52428) / 104857
+        memory.newest = newest
+    }
+    put(mut out, "size_mb", std.json.Value.from_f64(memory.size.to_f64() / 10.0))
+    put(mut out, "last_activity", std.json.Value.from_f64(memory.newest.to_f64() / 1000.0))
+}
+
+priv fn look_at(workspace: str, row: std.json.Value, mut memory: PassLink, weighed: bool) -> std.json.Value
+    needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let start = std.json.object()
+    start.push("link_id", .Str(shorter(string(row, "id"), 100)))
+    start.push("state", .Str("unknown"))
+    start.push("branch", .Null)
+    let out = start.finish()
+    let stamp = string(row, "updated")
+    if !stamp.is_empty() && stamp.len() <= 40 { put(mut out, "record_updated", .Str(stamp)) }
+    let w = row_checkout(workspace, row)
+    // Nothing here reaches the remote, and the computer's own Git settings
+    // decide which files count as ignored, as they do for a person.
+    w.env = work_basis(true)
+    let step = "find it"
+    look_inside(mut out, mut step, mut w, row, mut memory, weighed) catch {
+        Kept { reply } => { put(mut out, "error", .Str(shorter("Could not $step: ${kept_text(reply)}", 300))) }
+    }
+    out
+}
+
+test "a report keeps the hub's own stamp and counts are read in order" {
+    assert counted("2\t5") == [2, 5] && counted("").is_empty()
+    let row = json(r#"{"id":"l1","task_id":"t1","repo":"acme/web","branch":"tico/t1","state":"present","detail_json":"{\"checkout_state\":\"ready\",\"expected_head\":\"a\"}"}"#)
+    let w = row_checkout("/w", row)
+    assert w.state == "ready" && w.head == "a" && !w.machine && w.link == "l1" && w.name == "acme/web"
+    assert row_checkout("/w", json(r#"{"id":"l1","repo":"file:///srv/web"}"#)).machine
+}
+
+// ---- Copies of commits that only this computer has ----
+
+// Git's own folder for the checkout, where the other runner keeps the time and
+// the trouble of the last copy. Never one outside the workspace.
+priv fn checkout_metadata(workspace: str, full: str) -> str needs { std.sys.Fs } {
+    let link = std.sys.Fs.lstat("$full/.git") catch { std.sys.IoError { .. } => return "" }
+    if !(link.kind is .File) || link.len > 8192 { return "" }
+    let pointer = std.sys.Fs.read_text("$full/.git") ?? ""
+    let given = (std.text.strip_prefix(pointer.trim(), "gitdir:") ?? "").trim()
+    if given.is_empty() { return "" }
+    let found = std.sys.Fs.resolve(if given.starts_with("/") { given } else { "$full/$given" }) ?? ""
+    if found.starts_with("$workspace/") { found } else { "" }
+}
+
+priv struct CopyNote {
+    at: u64 = 0
+    late: bool = false
+    trouble: str = ""
+    head: str = ""
+}
+
+priv fn copy_note(metadata: str) -> CopyNote needs { std.sys.Fs } {
+    if metadata.is_empty() { return CopyNote {} }
+    let (first, rest) = cut_at(std.sys.Fs.read_text("$metadata/tico-backup") ?? "", "\n")
+    let (at, mark) = cut_at(first.trim(), " ")
+    let note = CopyNote { at: std.num.parse_u64(at) ?? 0, late: mark == "timed-out", trouble: shorter(rest.trim(), 300) }
+    // The other runner writes only the first file. A head that belongs to an
+    // older copy than the last one says nothing.
+    let (when, head) = cut_at((std.sys.Fs.read_text("$metadata/tico-backup-head") ?? "").trim(), " ")
+    if when == at && commit_id(head) { note.head = head }
+    note
+}
+
+priv fn save_copy_note(metadata: str, trouble: str, late: bool, head: str) needs { std.sys.Clock, std.sys.Fs } {
+    if metadata.is_empty() { return }
+    let at = wall_s()
+    let mark = if late { " timed-out" } else { "" }
+    let _ = try std.sys.write_text("$metadata/tico-backup-head", "$at $head")
+    let _ = try std.sys.write_text("$metadata/tico-backup", "$at$mark\n$trouble")
+}
+
+// The report with what the last copy came to, and the copy to make now, if any.
+priv fn copy_wanted(workspace: str, row: std.json.Value, mut report: std.json.Value) -> std.json.Value
+    needs { std.sys.Clock, std.sys.Fs } {
+    if string(report, "state") != "present" { return .Null }
+    let path = string(row, "path")
+    let metadata = checkout_metadata(workspace, "$workspace/$path")
+    let note = copy_note(metadata)
+    let ahead = number(report, "ahead", 0)
+    if !note.trouble.is_empty() && ahead == 0 {
+        // The work reached the task branch since, so nothing is left to warn of.
+        save_copy_note(metadata, "", false, note.head)
+        note.trouble = ""
+    }
+    if !note.head.is_empty() { put(mut report, "backed_up", .Str(note.head.clone())) }
+    if !note.trouble.is_empty() { put(mut report, "backup_error", .Str(note.trouble.clone())) }
+    let known = empty_or(note.head, string(read_detail(row), "backed_up"))
+    let head = string(report, "last_commit")
+    if metadata.is_empty() || !copy_due(note, known, head, ahead, wall_s()) { return .Null }
+    let due = std.json.object()
+    due.push("id", field(row, "id"))
+    due.push("task_id", field(row, "task_id"))
+    due.push("repo", field(row, "repo"))
+    due.push("path", .Str(path))
+    due.push("head", .Str(head))
+    due.push("known", .Str(known))
+    due.finish()
+}
+
+priv fn copy_due(note: CopyNote, known: str, head: str, ahead: u64, now: u64) -> bool {
+    if ahead == 0 || !commit_id(head) || head == known { return false }
+    let wait = if !note.trouble.is_empty() && !note.late { COPY_AGAIN } else { COPY_EVERY }
+    now >= note.at + wait
+}
+
+test "a copy waits longer after a refusal than after a slow remote" {
+    let head = "0123456789abcdef0123456789abcdef01234567"
+    assert copy_due(CopyNote {}, "", head, 1, 1000) && !copy_due(CopyNote {}, "", head, 0, 1000) && !copy_due(CopyNote {}, head, head, 1, 1000)
+    assert !copy_due(CopyNote { at: 900 }, "", head, 1, 1000) && copy_due(CopyNote { at: 700 }, "", head, 1, 1000)
+    assert !copy_due(CopyNote { at: 700, trouble: "no" }, "", head, 1, 1000)
+    assert copy_due(CopyNote { at: 700, trouble: "no", late: true }, "", head, 1, 1000)
+}
+
+priv struct CopyClock {
+    end: u64
+    late: bool = false
+}
+
+// Git gets what is left of the copy's time.
+priv fn copy_git(folder: str, env: Vec<str>, args: Vec<str>, mut c: CopyClock) -> GitSaid needs { std.sys.Clock, std.sys.Process } {
+    let now = std.sys.Clock.now().to_u64()
+    if now >= c.end {
+        c.late = true
+        return GitSaid { why: "out of time" }
+    }
+    let said = timed_git(folder, env, args, c.end - now)
+    if !said.ok && std.sys.Clock.now().to_u64() >= c.end { c.late = true }
+    said
+}
+
+// Whether every place where Git sends this checkout's fetches and pushes is
+// the task's repository, after each rewrite in the clone's settings.
+priv fn copy_destination(w: TaskCheckout, full: str) -> bool needs { std.sys.Process } fails { Kept } {
+    if !origin_matches(work_git(full, w.env, ["config", "--get", "remote.origin.url"]).out.trim(), w) { return false }
+    let from = git_lines(full, w.env, ["remote", "get-url", "--all", "origin"])?
+    let to = git_lines(full, w.env, ["remote", "get-url", "--all", "--push", "origin"])?
+    from.len() == 1 && from == to && origin_matches(from[0], w)
+}
+
+// Only the checkout's own wip/ branch is written, and only forward from what
+// is there: nothing, the last copy, or an older commit of this history.
+priv fn copy_out(mut w: TaskCheckout, head: str, known: str, mut c: CopyClock)
+    needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Kept } {
+    let full = work_path(w.workspace, w.path)?
+    if !commit_id(head) { fail kept("Not a commit") }
+    let place = "refs/heads/${wip_branch(w)}"
+    if !branch_name(wip_branch(w)) { fail kept("Invalid worktree branch") }
+    order_repository(mut w, false)?
+    if !copy_destination(w, full)? { fail kept("Origin is not this task's repository; nothing pushed") }
+    let listed = copy_git(full, net_env(w), ["ls-remote", "origin", place.clone()], mut c)
+    if !listed.ok { fail kept("Git ls-remote failed: ${listed.why}") }
+    let there = ""
+    for line in listed.out.lines() {
+        // ls-remote also answers with a longer name that ends the same way.
+        let (commit, name) = cut_at(line, "\t")
+        if name.trim() == place && commit_id(commit) { there = commit }
+    }
+    if there == head { return }
+    if !there.is_empty() && there != known && !contains_commit(full, w.env, there, head) {
+        fail kept("its wip/ branch holds other work, kept as it is")
+    }
+    let pushed = copy_git(full, net_env(w), ["push", "--quiet", "--force-with-lease=$place:$there", "origin", "$head:$place"], mut c)
+    // A tracking ref of the copy would make its commits count as published.
+    let _ = work_git(full, w.env, ["update-ref", "-d", "refs/remotes/origin/${wip_branch(w)}"])
+    if !pushed.ok { fail kept("Git push failed: ${pushed.why}") }
+}
+
+// One checkout's copy, in a process of its own, so that a remote which does
+// not answer holds up neither an action nor another copy.
+priv fn worktree_copy(ask: std.json.Value) -> u8 needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let row = field(ask, "row")
+    let w = row_checkout(string(ask, "workspace"), row)
+    let head = string(row, "head")
+    let c = CopyClock { end: std.sys.Clock.now().to_u64() + COPY_LIMIT }
+    let trouble = ""
+    copy_out(mut w, head, string(row, "known"), mut c) catch { Kept { reply } => { trouble = empty_or(kept_text(reply), "no reason given") } }
+    if c.late { trouble = "the remote did not answer within 60 s" }
+    if !trouble.is_empty() { trouble = shorter("Unpushed commits not backed up: ${trouble.replace("\n", " ")}", 300) }
+    let metadata = checkout_metadata(w.workspace, "${w.workspace}/${w.path}")
+    let saved = if trouble.is_empty() { head } else { string(row, "known") }
+    save_copy_note(metadata, trouble, c.late, saved)
+    if output("{\"copied\":${trouble.is_empty()}}") { 0 } else { 1 }
+}
+
+// ---- The hub's actions ----
+
+priv fn memory_of(mut m: PassMemory, id: str) -> u64 {
+    for i in 0..m.links.len() { if m.links[i].id == id { return i } }
+    m.links.push(PassLink { id: id.clone() })
+    m.links.len() - 1
+}
+
+priv fn order_wait(failures: u64) -> u64 { worktree_wait(failures) / 1000000 }
+
+priv fn note_action(w: TaskCheckout, op: str) needs { Local, std.sys.Clock } fails { Kept } {
+    let body = std.json.object()
+    let restored = op == "restore"
+    body.push("state", .Str(if restored { "pending" } else { "removed" }))
+    body.push("cleanup", .Bool(!restored))
+    body.push("setup_pending", .Bool(restored))
+    let row = body.finish()
+    if restored { row = restore_fields(w, row) }
+    if !w.skipped.is_empty() { row = command_row(row, "snapshot_skipped", .Str(shorter(w.skipped, 200))) }
+    if !w.source.is_empty() { row = command_row(row, "restore_source", .Str(shorter(w.source, 100))) }
+    let _ = work_ask("tasks/${w.task}/links/${w.link}", row.encode())?
+}
+
+// One action under this checkout's lock. The answer is the row as the hub has
+// it afterwards.
+priv fn act_on(p: WorkPass, row: std.json.Value, op: str, mut o: WorkOrder) -> std.json.Value
+    needs { Local, runner.isolation.Probe, std.sys.Clock, std.sys.Fs, std.sys.Process, runner.worktrees.MergeGit } fails { Kept } {
+    let w = row_checkout(p.workspace, row)
+    order_repository(mut w, true)?
+    let full = work_path(w.workspace, w.path)?
+    let seen = ""
+    let unused = PassLink {}
+    if op == "restore" && maybe_there(full) { seen = string(look_at(p.workspace, row, mut unused, false), "state") }
+    let held = work_lock(w)?
+    let problem = ""
+    act_locked(mut w, full, op, seen, mut o) catch { Kept { reply } => { problem = reply.clone() } }
+    runner.isolation.Probe.unlock(held)
+    if !problem.is_empty() { fail Kept { reply: problem } }
+    if op == "add" {
+        let detail = restore_fields(w, read_detail(row))
+        detail = command_row(detail, "checkout_state", .Str("ready"))
+        detail = command_row(detail, "setup_pending", .Bool(false))
+        let after = command_row(row, "state", .Str("present"))
+        after = command_row(after, "branch", .Str(w.branch.clone()))
+        return command_row(after, "detail_json", detail)
+    }
+    note_action(w, op)?
+    if op == "cleanup" { return command_row(row, "state", .Str("removed")) }
+    command_row(command_row(row, "state", .Str("pending")), "detail_json", restore_fields(w, read_detail(row)))
+}
+
+priv fn act_locked(mut w: TaskCheckout, full: str, op: str, seen: str, mut o: WorkOrder)
+    needs { Local, runner.isolation.Probe, std.sys.Clock, std.sys.Fs, std.sys.Process, runner.worktrees.MergeGit } fails { Kept } {
+    if op == "cleanup" {
+        act_remove(mut w, full, mut o)?
+        return
+    }
+    if op == "restore" {
+        act_restore(mut w, full, seen)?
+        restore_proof(mut w, full)?
+        return
+    }
+    w.state = empty_or(w.state, "queued")
+    let known: Vec<str> = ["queued", "initializing", "checkout_ready", "setup_running"]
+    if !known.contains(w.state) { fail kept("Worktree is not waiting to be prepared; kept unchanged") }
+    if !branch_name(w.branch) { fail kept("Invalid worktree branch") }
+    work_continue(mut w, full, true)?
+}
+
+// Scratch of a finished task goes with its last checkout.
+priv fn last_of_task(p: WorkPass, at: u64) -> bool {
+    let own = string(p.links[at], "path").split("/")
+    for i in 0..p.links.len() {
+        if i == at || string(p.links[i], "state") == "removed" { continue }
+        let other = string(p.links[i], "path").split("/")
+        if own.len() > 1 && other.len() > 1 && own[0] == other[0] && own[1] == other[1] { return false }
+    }
+    true
+}
+
+priv fn take_action(mut p: WorkPass, action: std.json.Value)
+    needs { Local, runner.isolation.Probe, std.sys.Clock, std.sys.Fs, std.sys.Process, runner.worktrees.MergeGit } {
+    let id = string(action, "link_id")
+    let at = p.links.len()
+    for i in 0..p.links.len() { if string(p.links[i], "id") == id { at = i } }
+    if at == p.links.len() || !identifier(id) { return }
+    let row = p.links[at].clone()
+    let op = worktree_op(row, action)
+    if op.is_empty() || op == "backup" { return }
+    let slot = memory_of(mut p.memory, id)
+    let given = field(action, "cleanup_retry_generation")
+    let generation = if given.is_null() { "" } else { given.encode() }
+    let asked = !generation.is_empty() && p.memory.links[slot].generation != generation
+    let task = string(row, "task_id")
+    let urgent = listed_words(field(p.ask, "urgent")).contains(task)
+    if !asked && !urgent && wall_s() < p.memory.links[slot].retry_at { return }
+    // A turn may be using the checkout. A removal waits only for turns on its
+    // own task, and the others for anything in the bot's own folder too.
+    if listed_words(field(p.ask, "busy_tasks")).contains(task) { return }
+    if op != "cleanup" && listed_words(field(p.ask, "busy_bots")).contains(bot_of(row)) { return }
+    if asked {
+        p.memory.links[slot].generation = generation
+        p.memory.links[slot].failures = 0
+        p.memory.links[slot].retry_at = 0
+    }
+    let o = WorkOrder { row: row.clone(), detail: read_detail(row), action: action.clone(), forms: p.forms.clone() }
+    let trouble = ""
+    let after = act_on(p, row, op, mut o) catch {
+        Kept { reply } => {
+            trouble = empty_or(kept_text(reply), "Check repository access, network, disk space and permissions")
+            .Null
+        }
+    }
+    if trouble == LATER { return }
+    if trouble.is_empty() {
+        p.links[at] = after
+        p.memory.links[slot].error = ""
+        p.memory.links[slot].failures = 0
+        p.memory.links[slot].retry_at = 0
+        if op == "cleanup" && !flag(action, "release") && last_of_task(p, at) {
+            let w = row_checkout(p.workspace, row)
+            w.env = work_basis(true)
+            clear_scratch(w)
+        }
+        return
+    }
+    if !o.skipped.is_empty() {
+        let body = std.json.object()
+        body.push("skipped_files", json(std.json.encode(o.skipped)))
+        let _ = registration_request(0, "tasks/$task/links/$id", body.finish().encode(), "", false)
+    }
+    let failures = std.num.min<u64>(8, p.memory.links[slot].failures + 1)
+    p.memory.links[slot].failures = failures
+    p.memory.links[slot].retry_at = wall_s() + order_wait(failures)
+    p.memory.links[slot].error = shorter("Worktree action failed; history kept. $trouble", 300)
+}
+
+// With the disk low, what the hub already wanted gone is tried at once and not
+// after this computer's own wait.
+priv fn urgent_action(row: std.json.Value) -> std.json.Value {
+    let detail = read_detail(row)
+    if !action_closed(row, detail) || string(row, "state") == "removed" || !flag(detail, "cleanup_requested") ||
+        flag(detail, "cleanup_gave_up") { return .Null }
+    let action = std.json.object()
+    action.push("link_id", field(row, "id"))
+    action.push("action", .Str("remove"))
+    action.finish()
+}
+
+// What an agent's own file on this computer keeps under a name that says it is
+// a secret. A checkout that holds one is not saved to the hub.
+priv fn stored_secrets(workspace: str, bot: str, mut masks: Vec<str>) needs { std.sys.Fs } {
+    if bot.is_empty() || bot.contains("/") || bot.starts_with(".") { return }
+    let vars = env_file(std.sys.Fs.read_text("$workspace/secrets/$bot.env") ?? "")
+    for name in vars.keys_view() {
+        let value = vars.lookup(name) ?? ""
+        if secret_variable(name) && !value.starts_with("op://") && !masks.contains(value) { masks.push(value) }
+    }
+}
+
+priv fn secret_variable(name: str) -> bool {
+    for part in ["KEY", "TOKEN", "SECRET", "PASS", "CREDENTIAL"] { if name.contains(part) { return true } }
+    false
+}
+
+priv fn save_memory(p: WorkPass) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.write_durable(PASS_MEMORY, std.json.encode(p.memory), .Stable)
+}
+
+// Started by the run loop alone, in the state folder. Its input holds the
+// token, so nothing of it is in the process table.
+priv fn worktree_pass(name: str) -> u8
+    needs { Local, runner.isolation.Probe, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, runner.worktrees.MergeGit } {
+    let ask = json(input())
+    let workspace = std.sys.Fs.resolve(string(ask, "workspace")) ?? ""
+    let trouble = connect_hub(string(ask, "url"), string(ask, "token"), false)
+    if !trouble.is_empty() || !workspace.starts_with("/") || workspace == "/" { return give_up("the worktree check could not start: $trouble") }
+    ask = command_row(ask, "workspace", .Str(workspace.clone()))
+    if name == "copy" { return worktree_copy(ask) }
+    let listing = registration_request(0, "runners/me/worktrees", "", "", false)
+    if !success(listing) { return give_up("the hub did not list this computer's worktrees") }
+    let p = WorkPass { workspace, ask, links: rows(field(listing.body, "worktrees")) }
+    let known = std.json.decode<PassMemory>(std.sys.Fs.read_text(PASS_MEMORY) ?? "{}") ?? PassMemory {}
+    for link in known.links {
+        for row in p.links { if string(row, "id") == link.id { p.memory.links.push(link.clone()); break } }
+    }
+    let masks = listed_words(field(p.ask, "masks"))
+    for row in p.links { stored_secrets(workspace, bot_of(row), mut masks) }
+    stored_secrets(workspace, "_shared", mut masks)
+    p.forms = veil_forms(masks)
+    let urgent = listed_words(field(p.ask, "urgent"))
+    let actions = rows(field(p.ask, "actions"))
+    let queued: Vec<str> = []
+    for action in actions { queued.push(string(action, "link_id")) }
+    for row in p.links {
+        if !urgent.contains(string(row, "task_id")) || queued.contains(string(row, "id")) { continue }
+        let extra = urgent_action(row)
+        if !extra.is_null() { actions.push(extra) }
+    }
+    for action in actions { take_action(mut p, action) }
+    save_memory(p)
+    // From here on nothing is changed that a turn could be using.
+    if !output("{\"acted\":true}") { return 1 }
+    let reports: Vec<str> = []
+    let due: Vec<str> = []
+    let waiting: Vec<str> = []
+    for row in p.links {
+        let id = string(row, "id")
+        if !identifier(id) { continue }
+        let slot = memory_of(mut p.memory, id)
+        let report = look_at(p.workspace, row, mut p.memory.links[slot], true)
+        let error = p.memory.links[slot].error.clone()
+        // What this look found is newer than the last failed action. A refused
+        // restore says more than the look at the folder it left alone.
+        if !error.is_empty() && (field(report, "error").is_null() || error.contains(NOT_RESTORED)) { put(mut report, "error", .Str(error)) }
+        let copy = copy_wanted(p.workspace, row, mut report)
+        if !copy.is_null() { due.push(copy.encode()) }
+        if !flag(p.ask, "stamp") { report = without_field(report, "record_updated") }
+        reports.push(report.encode())
+        if !urgent_action(row).is_null() { waiting.push(string(row, "task_id")) }
+    }
+    save_memory(p)
+    let told = "{\"reports\":[${std.text.join(reports, ",")}],\"due\":[${std.text.join(due, ",")}],\"waiting\":${std.json.encode(waiting)},\"rows\":${p.links.len()}}"
+    if output(told) { 0 } else { 1 }
+}
+
+test "a low disk hurries only removals the hub asked for and did not give up" {
+    let row = r#"{"id":"l1","task_status":"done","state":"present","detail_json":{"cleanup_requested":true}}"#
+    assert string(urgent_action(json(row)), "action") == "remove"
+    assert urgent_action(json(row.replace("done", "open"))).is_null()
+    assert urgent_action(json(row.replace("present", "removed"))).is_null()
+    assert urgent_action(json(row.replace("true}", "true,\"cleanup_gave_up\":true}"))).is_null()
+}
+
+test "scratch stays while another checkout of its task is there" {
+    let p = WorkPass { links: rows(json(r#"[{"path":"tasks/t1/web","state":"removed"},{"path":"tasks/t1/api","state":"present"},{"path":"tasks/t2/web","state":"present"}]"#)) }
+    assert !last_of_task(p, 0) && last_of_task(p, 1) && last_of_task(p, 2)
+}

@@ -5,7 +5,11 @@ namespace runner
 priv fn source_profile(a: std.json.Value) -> str {
     let profile = field(a, "profile")
     if profile.is_object() { return string(profile, "name") }
-    empty_or(string(a, "profile"), string(field(a, "config"), "profile"))
+    let named = string(a, "profile")
+    // Such a hub's `config.profile` is the kind of work an agent does. Its
+    // turns run on the computer's own sign-in, which has no name.
+    if !named.is_empty() || flag(a, "computer_logins_v1") { return named }
+    string(field(a, "config"), "profile")
 }
 
 priv fn source_scope(a: std.json.Value) -> str {
@@ -113,6 +117,8 @@ priv fn source_binding(a: std.json.Value, bot: str) -> str {
     "saved:$bot:${source_scope(a)}:${conversation_key(a)}:fence:$fence"
 }
 
+priv fn source_owner(a: std.json.Value, bot: str) -> str { "saved-here:$bot:${source_scope(a)}" }
+
 // Validate explicit requests before normal lookup can migrate a legacy key or
 // advance an epoch. An invalid handoff must leave the original sessions intact.
 priv fn source_previous(db: runner.storage.Db, a: std.json.Value, bot: str, key: str, runtime: str, replayed: bool, mut cleared: bool) -> str
@@ -142,7 +148,10 @@ priv fn source_allowed(db: runner.storage.Db, a: std.json.Value, previous: str, 
     let host = runner.catalog.resolve(saved)
     let expected = source_identity(a, previous, host, string(saved, "model"), string(saved, "reasoning_effort"))
     let pinned = db.repo_rules(source_binding(a, string(a, "bot")), .None)? ?? ""
-    expected == pinned
+    if !pinned.is_empty() { return expected == pinned }
+    // Tico's other runner keeps the session alone. One it saved for this job
+    // is accepted, unless this runner has pinned the job under another fence.
+    (db.repo_rules(source_owner(a, string(a, "bot")), .None)? ?? "").is_empty()
 }
 
 // Whether the hub follows a fallback while it runs. Without these reports a
@@ -188,6 +197,7 @@ priv fn pin_source(db: runner.storage.Db, t: Turn, source: str)
     }
     db.fence_session(t.bot, scope, field(t.attempt, "session_fence").as_i64())?
     let _ = db.repo_rules(source_binding(t.attempt, t.bot), .Some(source.clone()))?
+    let _ = db.repo_rules(source_owner(t.attempt, t.bot), .Some("1"))?
     db.save_session(t.bot, scope, t.provider.harness, t.provider.session_id)?
 }
 
@@ -229,4 +239,11 @@ priv fn save_source(db: runner.storage.Db, t: Turn) -> str
     let source = source_identity(t.attempt, t.provider.session_id, t.provider.harness, t.provider.model, t.provider.effort)
     if !pinned { pin_source(db, t, source)? }
     ",\"source_continuation\":$source"
+}
+
+test "an agent's kind of work is not a sign-in" {
+    let work = json(r#"{"job_id":"j","computer_logins_v1":true,"config":{"profile":"doer"}}"#)
+    assert source_profile(work).is_empty() && source_scope(work) == "source:j"
+    let named = json(r#"{"job_id":"j","config":{"profile":"desk"},"profile_binding":"v1"}"#)
+    assert source_scope(named) == "source:j:profile:desk:v1"
 }

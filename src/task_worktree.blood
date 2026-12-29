@@ -36,7 +36,17 @@ priv struct TaskCheckout {
     target: str = ""
     base: str = ""
     warning: str = ""
+    // How Git reaches the remote, when that differs from `env`.
+    net: Vec<str> = []
+    // Set when this checkout takes over a retired computer's.
+    recovery: std.json.Value = .Null
+    // What a restore tells the hub: where the files came from, and a saved
+    // copy that is not part of them.
+    source: str = ""
+    skipped: str = ""
 }
+
+priv fn net_env(w: TaskCheckout) -> Vec<str> { if w.net.is_empty() { w.env.clone() } else { w.net.clone() } }
 
 priv fn work_ask(path: str, body: str) -> std.json.Value needs { Local, std.sys.Clock } fails { Kept } {
     let stamp = std.time.wall_ns()
@@ -191,9 +201,9 @@ priv fn origin_matches(origin: str, w: TaskCheckout) -> bool {
 
 // ---- Git ----
 
-// A repository the hub lent is reached only through the turn's credential
-// socket. Any other uses the Git sign-in this computer already has.
-priv fn work_environment(machine: bool) -> Vec<str> needs { Local, std.sys.Fs, runner.isolation.Probe } {
+// What Git sees without any credential, except that a repository the hub
+// does not know uses the Git sign-in this computer already has.
+priv fn work_basis(machine: bool) -> Vec<str> needs { Local, std.sys.Fs } {
     let env: Vec<str> = ["GIT_OPTIONAL_LOCKS=0"]
     let names: Vec<str> = ["HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "LOGNAME", "SSH_AUTH_SOCK", "SSL_CERT_FILE", "SSL_CERT_DIR",
         "GIT_SSL_CAINFO", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "all_proxy", "no_proxy"]
@@ -220,6 +230,14 @@ priv fn work_environment(machine: bool) -> Vec<str> needs { Local, std.sys.Fs, r
     }
     env.push("GIT_CONFIG_GLOBAL=/dev/null")
     env.push("GIT_CONFIG_NOSYSTEM=1")
+    env
+}
+
+// A repository the hub lent is reached only through the turn's credential
+// socket.
+priv fn work_environment(machine: bool) -> Vec<str> needs { Local, std.sys.Fs, runner.isolation.Probe } {
+    let env = work_basis(machine)
+    if machine { return env }
     let socket = host_env("TICO_CRED_SOCKET")
     for row in runner.commands.git_environment(team_program(), socket, host_env("HUB_BOT")) { env.push(row.clone()) }
     for row in runner.commands.git_bearer() { env.push(row.clone()) }
@@ -230,11 +248,20 @@ priv struct GitSaid {
     ok: bool = false
     out: str = ""
     why: str = ""
+    // Exit 1 and exit 2, which some commands use as an answer.
+    no: bool = false
+    none: bool = false
 }
+
+priv const GIT_LIMIT: u64 = 300000000000
 
 // No repository hook or monitor program runs for these, and only the listed
 // transports are used, whatever the repository's own settings say.
 priv fn work_git(folder: str, env: Vec<str>, args: Vec<str>) -> GitSaid needs { std.sys.Process } {
+    timed_git(folder, env, args, GIT_LIMIT)
+}
+
+priv fn timed_git(folder: str, env: Vec<str>, args: Vec<str>, limit_ns: u64) -> GitSaid needs { std.sys.Process } {
     let cmd = std.sys.command("/usr/bin/git")
     cmd.cwd = folder.clone()
     cmd.args = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "status.showUntrackedFiles=normal",
@@ -242,13 +269,18 @@ priv fn work_git(folder: str, env: Vec<str>, args: Vec<str>) -> GitSaid needs { 
         "-c", "protocol.file.allow=always", "-c", "http.followRedirects=false"]
     for arg in args { cmd.args.push(arg.clone()) }
     cmd.env = .Some(env.clone())
-    cmd.timeout_ns = 300000000000
+    cmd.timeout_ns = limit_ns
     let done = std.sys.Process.run(cmd) catch {
         std.sys.Nonzero { output } => {
             let lines = output.stderr.trim().split("\n")
             let last = lines[lines.len()-1].trim().clone()
             if last.len() > 240 { last = "Git gave a long error" }
-            return GitSaid { out: output.stdout.clone(), why: empty_or(last, "no reason given") }
+            let said = GitSaid { out: output.stdout.clone(), why: empty_or(last, "no reason given") }
+            if output.status is .Code { code } {
+                said.no = code == 1
+                said.none = code == 2
+            }
+            return said
         },
         std.sys.IoError { .. } => return GitSaid { why: "Git could not be run or took too long" },
     }
@@ -413,7 +445,7 @@ priv fn work_base(mut w: TaskCheckout) -> str needs { std.sys.Process, std.sys.F
         args.push("--")
         args.push(url.clone())
         args.push(path.clone())
-        let said = work_git(w.workspace, w.env, args)
+        let said = work_git(w.workspace, net_env(w), args)
         if !said.ok { fail kept("Git clone of ${w.name} failed: ${said.why}") }
         let mark = std.json.object()
         mark.push("full_name", .Str(w.name.clone()))
@@ -428,7 +460,7 @@ priv fn work_base(mut w: TaskCheckout) -> str needs { std.sys.Process, std.sys.F
     if !branch_name(w.default_branch) { fail kept("Repository default branch is missing; refresh Repositories") }
     let branch = w.default_branch.clone()
     let tracking = "refs/remotes/origin/$branch"
-    let fetched = work_git(path, w.env, ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", "origin", "+refs/heads/$branch:$tracking"])
+    let fetched = work_git(path, net_env(w), ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", "origin", "+refs/heads/$branch:$tracking"])
     if !fetched.ok {
         if !work_git(path, w.env, ["show-ref", "--verify", tracking.clone()]).ok {
             fail kept("Git fetch of ${w.name} failed: ${fetched.why}")
@@ -607,6 +639,8 @@ priv fn work_row(mut w: TaskCheckout, row: std.json.Value, link: str) {
     w.head = told(row, detail, "expected_head")
     w.target = told(row, detail, "checkout_target")
     w.base = told(row, detail, "expected_base")
+    w.recovery = field(detail, "recovery")
+    if w.recovery.is_null() { w.recovery = field(row, "recovery") }
 }
 
 priv fn work_answer(w: TaskCheckout, row: std.json.Value, full: str) -> str {
@@ -614,6 +648,8 @@ priv fn work_answer(w: TaskCheckout, row: std.json.Value, full: str) -> str {
     out = command_row(out, "checkout_state", .Str("ready"))
     out = command_row(out, "setup_pending", .Bool(false))
     out = command_row(out, "workspace_path", .Str(full.clone()))
+    // Taking over from a retired computer may have needed a new branch.
+    if string(row, "branch") != w.branch { out = command_row(out, "branch", .Str(w.branch.clone())) }
     if !w.warning.is_empty() { out = command_row(out, "warning", .Str(w.warning.clone())) }
     out.encode()
 }
@@ -627,7 +663,7 @@ priv fn work_lock(w: TaskCheckout) -> i32 needs { std.sys.Fs, runner.isolation.P
 }
 
 priv fn work_continue(mut w: TaskCheckout, full: str, only_setup: bool)
-    needs { Local, std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Kept } {
+    needs { Local, std.sys.Clock, std.sys.Process, std.sys.Fs, runner.isolation.Probe } fails { Kept } {
     if w.state == "ready" {
         if !is_present(full) { fail kept("Missing worktree is not in a resumable initialization state") }
         work_verify(w, full)?
@@ -644,7 +680,9 @@ priv fn work_continue(mut w: TaskCheckout, full: str, only_setup: bool)
         fail kept("Worktree path already exists without an initialization record; kept unchanged")
     }
     if w.state == "queued" || w.state == "initializing" {
+        work_room(w.workspace)?
         let base = work_base(mut w)?
+        work_recover(base, mut w)?
         work_create(mut w, full, base)?
     }
     if !is_present(full) { fail kept("Worktree is missing; restore it before setup") }
@@ -670,6 +708,8 @@ priv fn work_add(workspace: str, task: str, value: str) -> str
             fail Kept { reply: reply.clone() }
         }
     }
+    let past = retired_note(row)
+    if !past.is_empty() { w.warning = if w.warning.is_empty() { past } else { "${w.warning} $past" } }
     work_answer(w, row, full)
 }
 
@@ -734,13 +774,14 @@ priv fn work_attach(workspace: str, task: str, value: str) -> str
     work_certify(mut w, full) catch { Kept { reply } => { problem = reply.clone() } }
     runner.isolation.Probe.unlock(held)
     if !problem.is_empty() { fail Kept { reply: problem } }
+    work_report(w, "ready")?
     work_answer(w, row, full)
 }
 
 // A checkout made by hand is recorded as it stands: complete, on its own
 // branch and known to its base clone. An earlier proof is kept, because later
 // commits must not move the starting point.
-priv fn work_certify(mut w: TaskCheckout, full: str) needs { Local, std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Kept } {
+priv fn work_certify(mut w: TaskCheckout, full: str) needs { std.sys.Process, std.sys.Fs } fails { Kept } {
     let common = common_folder(full, w.env)?
     w.base = std.enc.hex_32(std.crypto.sha256(common))
     work_verify(w, full)?
@@ -762,7 +803,6 @@ priv fn work_certify(mut w: TaskCheckout, full: str) needs { Local, std.sys.Cloc
         w.target = "refs/heads/${w.branch}"
         write_proof(w, "ready")?
     }
-    work_report(w, "ready")?
 }
 
 priv fn work_task(given: str) -> str needs { Local, std.sys.Clock } fails { Kept } {

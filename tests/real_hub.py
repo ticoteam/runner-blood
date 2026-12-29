@@ -119,7 +119,7 @@ class Computer:
     def release(self, word):
         (self.root / f"release-{word}").touch()
 
-    def bot(self, slug, origin=None):
+    def bot(self, slug, origin=None, harness="codex"):
         """A new agent of Acme on this computer, with the checkout its operator would have made.
         With `origin`, its history is also in that bare repository, so another computer could fetch it."""
         folder = self.projects / f"bot-{slug}"
@@ -132,7 +132,7 @@ class Computer:
             git("init", "-q", "--bare", "-b", "main", str(origin), cwd=folder)
             git("remote", "add", "origin", str(origin), cwd=folder)
             git("push", "-q", "-u", "origin", "main", cwd=folder)
-        self.hub.call("POST", "bots", dict(slug=slug, display_name=slug.title(), status="active", harness="codex",
+        self.hub.call("POST", "bots", dict(slug=slug, display_name=slug.title(), status="active", harness=harness,
                                            runner_id=self.id))
         return Bot(self.hub, slug, self)
 
@@ -310,11 +310,14 @@ def follow_up_and_resume(company):
 
 @case
 def spent_plan(company):
-    """The hub learns when a spent plan is back, so it can wait for that and not guess."""
+    """The hub learns when a spent plan is back, so it can wait for that and not guess.
+
+    The hub waits at most 30 minutes, whatever it is told, and stores the end of its own wait. So the plan
+    here is back sooner than that: a runner that names no time, or a wrong one, leaves half an hour."""
     hub, computer = company.hub, company.computer("spent").enrol().start()
     bot = computer.bot("spent")
-    back = time.time() + 5400
-    run = ended(hub, bot.do("spent", limit=5400))
+    back = time.time() + 1200
+    run = ended(hub, bot.do("spent", limit=1200))
     told = result(run)
     print("  result", run["state"], json.dumps({key: told.get(key) for key in ("limited", "limit_resets_at", "failure")}))
     assert run["state"] == "failed" and told["limited"] is True, run
@@ -632,6 +635,38 @@ def second_process_on_one_folder(company):
     one_answer(hub, bot.do("still"), "still")
 
 
+def handed_over(company):
+    """One state folder used by one binary, then the other, then the first again. The provider goes on with
+    the same session each time, whoever saved it."""
+    hub, computer = company.hub, company.computer("hand-over").enrol()
+    shutil.copy(HERE / "fake-claude-hub", computer.bin / "claude")
+    computer.start()
+    settings = hub.call("GET", "providers")
+    choice = dict(enabled=settings["enabled"], runtime="", model="")
+    hub.call("PUT", "providers", dict(choice, enabled=["openai", "anthropic"], expected_revision=settings["revision"]))
+    computer.release("claude")
+    try:
+        codex, claude = computer.bot("hand"), computer.bot("hand-claude", harness="claude")
+        sessions = {}
+        for number, runner in enumerate((company.runner, company.other, company.runner, company.other)):
+            if number:
+                assert computer.stop() == 0
+                computer.use(runner)
+                computer.start()
+            name = f"turn{number}"
+            run = one_answer(hub, codex.do(name), name)
+            started = computer.journal("start", name)[0]
+            other = answered(hub, claude.do(name))[-1]
+            assert other["state"] in GOOD and "claude did " + name in other["final_text"], other
+            here = dict(codex=run["thread_id"], claude=computer.journal("claude", name)[0]["session"])
+            print("  ", number, "resumed", started["resumed"], here, result(other).get("session"))
+            sessions = sessions or here
+            assert here == sessions and started["resumed"] == bool(number), (sessions, here)
+    finally:
+        settings = hub.call("GET", "providers")
+        hub.call("PUT", "providers", dict(choice, expected_revision=settings["revision"]))
+
+
 def handed_over_after_a_kill(company):
     """The first binary dies in a turn, and the other one finds what it left."""
     hub, computer = company.hub, company.computer("hand-crash").enrol().start()
@@ -700,7 +735,7 @@ def main():
         other = Path(words[at + 1]).resolve()
         del words[at:at + 2]
     runner, wanted = Path(words[0]).resolve(), words[1:]
-    cases = [*CASES, handed_over_after_a_kill] if other else CASES
+    cases = [*CASES, handed_over, handed_over_after_a_kill] if other else CASES
     failed = []
     with tempfile.TemporaryDirectory(prefix="acme-", dir=os.environ.get("RUNNER_TEMP")) as root:
         company = Company(root, runner, other)
