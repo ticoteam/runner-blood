@@ -193,10 +193,11 @@ priv fn untouched_conflict(path: str, gitdir: str, name: str, slot: u64) -> bool
     std.sys.write_text(o_rel, ours_text)?
     std.sys.write_text(b_rel, base_text)?
     std.sys.write_text(t_rel, theirs_text)?
-    let root = std.sys.Fs.resolve(".")?
-    let o = "$root/$o_rel"
-    let b = "$root/$b_rel"
-    let t = "$root/$t_rel"
+    // Git runs in the checkout, so it needs these in full.
+    let root = if scratch.starts_with("/") { "" } else { "${std.sys.Fs.resolve(".")?}/" }
+    let o = "$root$o_rel"
+    let b = "$root$b_rel"
+    let t = "$root$t_rel"
     let shaped = marker_shape(file_text)
     let std_merge = git_raw(path, ["merge-file", "-p", o.clone(), b.clone(), t.clone()], 2097152)
     if std_merge.ok && std_merge.code >= 1 && std_merge.code <= 127 {
@@ -234,6 +235,25 @@ priv fn recover_untouched_merge(name: str, task: str, release: bool, keep_ignore
         !git(path, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"])?.is_empty() {
         fail Refusal { detail: "kept: ignored files" }
     }
+    clear_untouched(path, metadata)?
+}
+
+// A checkout of a real task. Its two folders may be named in full. An empty
+// answer means that no merge is open any more; other text says why it stays.
+pub fn clear_merge(path: str, metadata: str, release: bool) -> str needs { std.sys.Fs, std.sys.Process, MergeGit } {
+    if !(std.sys.Fs.exists("$metadata/MERGE_HEAD") ?? true) { return "" }
+    if release { return merge_refusal(true) }
+    let _ = clear_untouched(path, metadata) catch {
+        Refusal { detail } => return detail.clone(),
+        std.sys.IoError { .. } => return merge_refusal(false),
+    }
+    ""
+}
+
+// The caller has seen MERGE_HEAD. Only when every proof below succeeds does
+// this abort the merge.
+priv fn clear_untouched(path: str, metadata: str) -> MergeRecoveryResult
+    needs { std.sys.Fs, std.sys.Process, MergeGit } fails { std.sys.IoError, Refusal } {
     for marker in ["CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"] {
         if entry_exists("$metadata/$marker")? { fail Refusal { detail: merge_refusal(false) } }
     }

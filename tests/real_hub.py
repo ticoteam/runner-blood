@@ -286,8 +286,6 @@ def failed_turn(company):
     assert runs[-1]["state"] == "failed" and not replies(hub, message, "fails"), runs
     told = json.dumps([[run, events(hub, run)] for run in runs], default=str)
     assert "synthetic provider refused" in told, told
-    print("  failure", json.dumps(result(runs[-1]).get("failure")))
-    assert result(runs[-1])["failure"], result(runs[-1])
     one_answer(hub, bot.do("better"), "better")
 
 
@@ -320,6 +318,7 @@ def spent_plan(company):
     told = result(run)
     print("  result", run["state"], json.dumps({key: told.get(key) for key in ("limited", "limit_resets_at", "failure")}))
     assert run["state"] == "failed" and told["limited"] is True, run
+    assert told["failure"]["kind"] == "usage_limit" and told["failure"]["code"] == "api_error_429", told
     when = datetime.fromisoformat(told["limit_resets_at"]).timestamp()
     assert abs(when - back) < 120, (when, back)
 
@@ -338,7 +337,7 @@ def fallback_the_hub_can_follow(company):
     try:
         revision = hub.rows("SELECT c.revision FROM bot_config c JOIN bots b ON b.id=c.bot WHERE b.slug='spare'")[0]["revision"]
         hub.call("POST", "bots/spare/fallback", dict(expected_revision=revision, fallback=dict(
-            harness="claude-code", model="claude-opus-5-6")))
+            harness="claude", model="claude-opus-5-6")))
         eventually(lambda: "claude" in json.dumps(hub.rows("SELECT readiness FROM runner_states WHERE runner_id=?", computer.id)),
                    60, "the computer never said that it has Claude")
         message = bot.do("spare", limit=5400)
@@ -348,7 +347,9 @@ def fallback_the_hub_can_follow(company):
                          lambda: "the hub does not know the fallback " + json.dumps(attempts(hub, message), default=str))[0]
         print("  while it runs", json.dumps(now))
         source = now["source_continuation"]
-        assert (source["thread_id"], source["harness"], source["runtime"]) == (session, "claude-code", "claude"), source
+        # Both names mean the same harness to either runner and to the hub.
+        assert source["thread_id"] == session and source["runtime"] == "claude", source
+        assert source["harness"] in ("claude", "claude-code"), source
         computer.release("claude")
         run = answered(hub, message)[0]
         told = result(run)

@@ -124,8 +124,13 @@ class Server:
             elif key == "fail":
                 failed = value
             elif key == "limit":
-                failed, spent = "You've hit your usage limit.", "usageLimitExceeded"
-                window = dict(usedPercent=100, windowDurationMins=300, resetsAt=int(time.time()) + int(value))
+                back = int(time.time()) + int(value)
+                # Codex names the time in the computer's own zone, and only there when its login has no saved readings.
+                day = time.localtime(back)
+                ending = "th" if 10 < day.tm_mday < 14 else {1: "st", 2: "nd", 3: "rd"}.get(day.tm_mday % 10, "th")
+                named = time.strftime(f"%b {day.tm_mday}{ending}, %Y %I:%M %p", day)
+                failed, spent = f"You've hit your usage limit. Try again at {named}.", "usageLimitExceeded"
+                window = dict(usedPercent=100, windowDurationMins=300, resetsAt=back)
                 send({"method": "account/rateLimits/updated", "params": {"rateLimits": {
                     "limitId": "codex", "planType": "pro", "primary": window}}})
         if stop.is_set():
