@@ -414,9 +414,53 @@ def killed(place):
     assert place.remote_head() == made and said["notes"] == [], said
 
 
+def full_disk(place):
+    """Only where a small disk can be mounted, which is a disposable Linux machine."""
+    small = place.root / "small"
+    small.mkdir()
+    mount = ["sudo", "-n", "mount", "-t", "tmpfs", "-o", f"size=80m,uid={os.getuid()},mode=700", "tmpfs", str(small)]
+    if sys.platform != "linux" or subprocess.run(mount, capture_output=True).returncode:
+        print("not run: no small disk can be mounted here")
+        return
+    try:
+        main = small / "bot-ops"
+        place.git("clone", "-q", place.remote, main, cwd=place.root)
+        new = place.elsewhere("knowledge/new.md", "from elsewhere\n")
+        before = place.head(main)
+        (small / "filler").write_bytes(b"x" * 60_000_000)
+        said = place.ask("place", folder=main, refresh=True)
+        assert "disk is full" in said["notes"][0] and place.head(main) == before, said
+        said = place.ask("place", folder=main, refresh=True, shared=True)
+        assert "disk is full" in said["branch_sync_problem"] and place.head(main) == before, said
+        # Masking a secret writes the file again, which could cut it short.
+        text = f"token {SECRET} end\n"
+        (main / "note.md").write_text(text)
+        said = request(place, "scrub", main=str(main), folder=str(main), masks=[SECRET], since=before)
+        assert (main / "note.md").read_text() == text and said["left"][0]["name"] == "note.md", said
+        (main / "note.md").unlink()
+        said = place.ask("place", folder=main, task="t-1", projects=str(small))
+        assert "GB free" in said["problem"] and not (small / "sessions/bot-ops/t-1").exists(), said
+        # Not a byte is left: a clone and a private copy fail whole.
+        with (small / "filler").open("ab", buffering=0) as file:
+            try:
+                while file.write(b"x" * 4096):
+                    pass
+            except OSError:
+                pass
+        said = place.ask("clone", folder=small / "bot-new", url=str(place.remote))
+        assert said["problem"] and not (small / "bot-new").exists() and not (small / ".bot-new.part").exists(), said
+        said = place.ask("place", folder=main, copy=str(small / "copy"))
+        assert said["problem"] and not (small / "copy").exists(), said
+        (small / "filler").unlink()
+        said = place.ask("place", folder=main, refresh=True)
+        assert place.head(main) == new and said["notes"] == [], said
+    finally:
+        subprocess.run(["sudo", "-n", "umount", str(small)], check=True)
+
+
 def main():
     failed = []
-    for case in (pull, shared, beside, private_copy, task_trees, scrub, publish, publish_task, clone, killed):
+    for case in (pull, shared, beside, private_copy, task_trees, scrub, publish, publish_task, clone, killed, full_disk):
         with tempfile.TemporaryDirectory(prefix="tico-folder-", dir=os.environ.get("RUNNER_TEMP")) as root:
             try:
                 case(Place(Path(root).resolve()))
