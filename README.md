@@ -46,7 +46,7 @@ Start with the [managed recovery results](docs/review-results.md), [five CI pair
 | Real transport and enrollment | [Behavior, settings and gaps](docs/real-mode.md), [registration driver](tests/full_transport_auth.py), [whole-turn driver](tests/full_e2e_real_mode.py) |
 | Persistence and resources | [SQLite and pacing](docs/storage.md), [worktrees](docs/worktrees.md), [maintenance](docs/maintenance.md), [isolation](docs/isolation.md), [scope and identity audit](docs/isolation-audit.md) |
 | Integrations | [Compute and side jobs](docs/jobs.md), [optional services](docs/services.md), [joint scenarios](tests/bridge.py) |
-| Engineering study | [Progress and failures](docs/progress.md), [elapsed HTTP](docs/loopback.md), [paired CI](docs/paired.md), [worker variability](docs/variance.md), [concurrent process memory](docs/overlap.md), [retry study](docs/retry.md), [modeled workload and resources](docs/measurements.md) |
+| Engineering study | [Progress and failures](docs/progress.md), [elapsed HTTP](docs/loopback.md), [paired CI](docs/paired.md), [worker variability](docs/variance.md), [concurrent process memory](docs/overlap.md), [retry study](docs/retry.md), [modeled workload and resources](docs/measurements.md), [benchmark against the production Rust runner](docs/benchmarks.md) |
 
 Use the [hosted verification workflow](.github/workflows/verify.yml) on
 the trusted development branch. It checks the pinned compiler archive,
