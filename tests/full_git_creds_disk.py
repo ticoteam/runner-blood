@@ -36,7 +36,7 @@ def git(path, *args, check=True, **options):
 
 def configure(root, **extra):
     path = root / "runner.json"
-    path.write_text(json.dumps(dict(url="http://127.0.0.1:9", token="synthetic", runner_id="r1", **extra)))
+    path.write_text(json.dumps(dict(url="http://127.0.0.1:9999", token="synthetic", runner_id="r1", **extra)))
     path.chmod(0o600)
 
 
