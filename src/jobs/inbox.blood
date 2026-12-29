@@ -98,20 +98,25 @@ priv fn rewrite_start(mut w: Rewrite, job: std.json.Value, now: u64) -> bool nee
     w.child > 0
 }
 
+// Claude's own word that it finished well, and its answer.
+priv fn rewrite_claude(raw: str) -> str {
+    let value = json(raw)
+    if string(value, "type") != "result" || string(value, "subtype") != "success" { return "" }
+    if !(field(value, "api_error_status") is .Null) { return "" }
+    if !(field(value, "is_error") is .Null) && !(field(value, "is_error") is .Bool(false)) { return "" }
+    let errors = field(value, "errors")
+    if !(errors is .Null) && (!(errors is .List) || !rows(errors).is_empty()) { return "" }
+    let reason = string(value, "terminal_reason")
+    if !reason.is_empty() && reason != "completed" && reason != "end_turn" { return "" }
+    string(value, "result")
+}
+
 priv fn rewrite_result(w: Rewrite) -> str needs { std.sys.Fs } {
     let raw = job_text("jobs/inbox/tmp/output.log")
     if raw.len() > 262144 { return "null" }
-    let value = json(raw)
     let answer = ""
     if w.runtime == "claude" {
-        if string(value, "type") != "result" || string(value, "subtype") != "success" { return "null" }
-        if !(field(value, "api_error_status") is .Null) { return "null" }
-        if !(field(value, "is_error") is .Null) && !(field(value, "is_error") is .Bool(false)) { return "null" }
-        let errors = field(value, "errors")
-        if !(errors is .Null) && (!(errors is .List) || !rows(errors).is_empty()) { return "null" }
-        let reason = string(value, "terminal_reason")
-        if !reason.is_empty() && reason != "completed" && reason != "end_turn" { return "null" }
-        answer = string(value, "result")
+        answer = rewrite_claude(raw)
     } else {
         answer = rewrite_rpc(raw, w.runtime, w.model)
     }

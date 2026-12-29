@@ -146,6 +146,11 @@ priv fn keep_now() -> u64 needs { Local } { Local.elapsed_us() / 1000 }
 // more than `limit`, took too long, or the runner went away.
 priv fn keep_tool(mut k: Keep, script: str, args: Vec<str>, folder: str, vars: Map<str, str>, limit: u64, minutes: u64)
     -> (i64, std.bytes.Bytes) needs { Local } {
+    keep_tool_until(mut k, script, args, folder, vars, limit, minutes * 60000)
+}
+
+priv fn keep_tool_until(mut k: Keep, script: str, args: Vec<str>, folder: str, vars: Map<str, str>, limit: u64, most_ms: u64)
+    -> (i64, std.bytes.Bytes) needs { Local } {
     let out = std.bytes.Bytes.new()
     let words: Vec<str> = ["-c", script.clone(), "sh"]
     for arg in args { words.push(arg.clone()) }
@@ -153,7 +158,7 @@ priv fn keep_tool(mut k: Keep, script: str, args: Vec<str>, folder: str, vars: M
     if !real_run_begin(mut run, "/bin/sh", words, folder, vars, 0) { return (-1, out) }
     let .Some(c) = run.child else { return (-1, out) }
     Local.signal_child(c, 0)
-    let until = keep_now() + minutes * 60000
+    let until = keep_now() + most_ms
     let room = std.bytes.Bytes.zeroed(65536)
     let ended = false
     let code: i64 = -1

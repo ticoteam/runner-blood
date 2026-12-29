@@ -456,6 +456,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     if live_mode() {
         jobs.work = open_work(config)
         jobs.side = open_side(config)
+        jobs.prompts = open_prompts(config)
     }
     defer jobs_shutdown(mut jobs)
     let job_poll_at: u64 = 0
@@ -628,7 +629,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             job_poll_at = at + 250000
         }
         finish_reaps(mut pool, at / 1000)
-        if !active.is_empty() || !pool.reaping.is_empty() || !pool.wakes.is_empty() || browser_waiting(browsers) || account_busy(accounts) || harness_busy(harnesses) || !jobs.active.is_empty() || !jobs.work.keepers.is_empty() || jobs.rewrites.busy || !jobs.after.is_empty() { idle_since = at }
+        if !active.is_empty() || !pool.reaping.is_empty() || !pool.wakes.is_empty() || browser_waiting(browsers) || account_busy(accounts) || harness_busy(harnesses) || !jobs.active.is_empty() || !jobs.work.keepers.is_empty() || jobs.rewrites.busy || jobs.prompts.running || !jobs.after.is_empty() { idle_since = at }
         if !recovering.is_empty() {
             replay_output(db, port, mut pool, mut recovering, mut scratch)?
         }
@@ -781,6 +782,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             reporting.sample = perf.reading.clone()
             let hinted = relay_pushed(jobs)
             side_watch(mut jobs.side, mut jobs.importer_hint, hinted, port, config, at / 1000, stop_at != 0)
+            let closing = bridge.closing || stop_at != 0 || !restart.since.is_empty()
+            prompts_watch(mut jobs.prompts, mut accounts.real.plans.prompts, accounts.real.base.tools, at / 1000, closing)
         }
         let worked = false
         if !restart.since.is_empty() && active.is_empty() && !jobs_hold_restart(jobs) &&
@@ -906,6 +909,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             watch_run(perf.run)
             for k in jobs.work.keepers { watch_run(k.run) }
             for k in jobs.side.children { watch_run(k.run) }
+            watch_run(jobs.prompts.run)
             if round.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             if negotiation.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             let limit_us: u64 = if active.is_empty() && pool.reaping.is_empty() { 25000 } else { 2000 }

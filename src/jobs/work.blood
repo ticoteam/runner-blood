@@ -52,19 +52,6 @@ priv fn work_say(k: Keeper, word: str) needs { Local } {
     if k.run.child is .Some(c) { let _ = Local.frame(c, word) }
 }
 
-// Whole lines only. The rest of a line stays until its end arrives.
-priv fn keeper_lines(mut k: Keeper) -> Vec<str> {
-    let text = real_run_text(k.run)
-    let cut: u64 = 0
-    for i in 0..text.len() { if text.byte(i) == '\n' { cut = i + 1 } }
-    let none: Vec<str> = []
-    if cut == 0 { return none }
-    k.run.output = std.bytes.Bytes.new()
-    k.run.output.push_str(text[cut..text.len()])
-    let whole = text[0..cut-1].clone()
-    whole.split("\n")
-}
-
 // One line from a keeper, and the word to answer it with, if any.
 priv fn keeper_heard(mut k: Keeper, line: std.json.Value, now: u64, closing: bool) -> str {
     let assigned = string(line, "assigned_at")
@@ -178,7 +165,7 @@ priv fn work_tick(mut w: Work, jobs: std.json.Value, now: u64, closing: bool) ne
     while i < w.keepers.len() {
         let step = real_run_step(mut w.keepers[i].run, now)
         let id = w.keepers[i].id.clone()
-        for text in keeper_lines(mut w.keepers[i]) {
+        for text in whole_lines(mut w.keepers[i].run) {
             let line = json(text)
             let note = string(line, "note")
             if !note.is_empty() { std.sys.Stdio.eprintln("Tico runner: job $id: $note") }
@@ -258,9 +245,9 @@ test "a command that runs once is not begun while the runner is closing" {
 test "a keeper's words are taken line by line" {
     let k = Keeper { id: "a" }
     k.run.output.push_str("{\"a\":1}\n{\"b\":2}\n{\"c\"")
-    let lines = keeper_lines(mut k)
+    let lines = whole_lines(mut k.run)
     assert lines.len() == 2 && lines[1] == "{\"b\":2}" && real_run_text(k.run) == "{\"c\""
-    assert keeper_lines(mut k).is_empty()
+    assert whole_lines(mut k.run).is_empty()
 }
 
 test "only what a job left behind is cleared" {

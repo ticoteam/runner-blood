@@ -21,6 +21,7 @@ priv struct JobPool {
     // Commands for a real hub. The list above belongs to fixtures.
     work: Work = Work {}
     side: RealSide = RealSide {}
+    prompts: RealPrompts = RealPrompts {}
     container_fixture: bool = false
     residue: u64 = 0
     victim: str = ""
@@ -113,7 +114,7 @@ priv fn container_ready(pool: JobPool) -> bool {
 }
 
 priv fn jobs_hold_restart(pool: JobPool) -> bool {
-    if pool.rewrites.busy || work_holds(pool.work) { return true }
+    if pool.rewrites.busy || pool.prompts.running || work_holds(pool.work) { return true }
     for j in pool.active {
         if !j.restartable && !j.assigned.is_empty() && !j.stored && !j.finished { return true }
     }

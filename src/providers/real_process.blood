@@ -76,6 +76,19 @@ priv fn watch_run(run: RealRun) needs { Local } {
     if run.child is .Some(c) { Local.watch_child(c) }
 }
 
+// Whole lines only, taken once. The rest of a line stays until its end arrives.
+priv fn whole_lines(mut run: RealRun) -> Vec<str> {
+    let text = real_run_text(run)
+    let cut: u64 = 0
+    for i in 0..text.len() { if text.byte(i) == '\n' { cut = i + 1 } }
+    let none: Vec<str> = []
+    if cut == 0 { return none }
+    run.output = std.bytes.Bytes.new()
+    run.output.push_str(text[cut..text.len()])
+    let whole = text[0..cut-1].clone()
+    whole.split("\n")
+}
+
 priv fn real_run_text(run: RealRun) -> str { run.output.to_str() ?? "" }
 
 // An HTTPS request made with one attempt's own token or a plan's own token.

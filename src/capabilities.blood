@@ -39,7 +39,6 @@ priv fn unsupported_actions(config: std.json.Value) -> Vec<str> {
         "compute_jobs_v2",
         // Prepared checkouts run in fixtures only.
         "burst_preparation_v1", "burst_lease_v1",
-        "inbox_rewrites_v1", "inbox_rewrites_v2",
         "voice_sessions_v1", "voice_session_resume_v1", "voice_inputs_v1",
         "relay_hints_v1", "push_hints_v1",
         // Lanes of one bot share its folder, so the bot takes one turn at a time.
@@ -47,6 +46,8 @@ priv fn unsupported_actions(config: std.json.Value) -> Vec<str> {
     ]
     if !flag(config, "claim_work") {
         missing.push("compute_jobs_v1")
+        missing.push("inbox_rewrites_v1")
+        missing.push("inbox_rewrites_v2")
         // Accounts are left alone until the registration takes work.
         for name in ["model_sign_out_v1", "model_connect_v1", "claude_login_v1", "model_subscriptions_v1",
             "attempt_credentials_v1", "model_subscription_activation_v1", "plan_usage_v1"] {
@@ -167,7 +168,7 @@ test "a real computer offers only what it can do" {
         "attempt_credentials_v1", "model_subscription_activation_v1", "plan_usage_v1"] {
         assert working.contains(name)
     }
-    assert working.contains("compute_jobs_v1") && !working.contains("compute_jobs_v2") && working.len() == base.len() + 8 && !working.contains("antigravity_acp_v1")
+    assert working.contains("compute_jobs_v1") && working.contains("inbox_rewrites_v2") && !working.contains("compute_jobs_v2") && working.len() == base.len() + 10 && !working.contains("antigravity_acp_v1")
     assert offered(r#"{"claim_work":true,"synthetic":{"installed":{"antigravity":true}}}"#).contains("antigravity_acp_v1")
     assert !offers(Negotiation { unavailable: unsupported_actions(.Null) }, "busy_lanes", 0)
 }

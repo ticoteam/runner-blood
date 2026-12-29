@@ -92,6 +92,8 @@ def readings_and_jobs_of_the_pool(company):
     print("  busiest", named)
     assert named
 
+    hub.call("POST", "pools", dict(name="Default", slug="default"))
+    hub.call("POST", "pools/default/members", dict(runner_id=computer.id))
     # Files in, files out, the log and the exit code. A command can have many lines.
     good = Job(hub, "read word < in.txt\necho \"read $word\"\nprintf '%s' \"$word\" | tr a-z A-Z > \"$OUT/up.txt\"\nenv > \"$OUT/env.txt\"",
                name="good", files_base64=packed(in__txt="acme\n"))
@@ -269,6 +271,82 @@ def importers_run_where_the_hub_wants_them(company):
     assert computer.stop() == 0
     assert notes("close-calls", "stop"), "the Close import was not asked to stop"
     assert not processes("side-bin/python"), processes("side-bin/python")
+
+
+# Stands in for Claude Code. It notes what it was given and answers as its print mode does.
+CLAUDE = """#!{python}
+import json, os, sys, time
+from pathlib import Path
+root = Path({root!r})
+if "-p" not in sys.argv:
+    print("2.9.9 (Claude Code)")
+    sys.exit(0)
+given = sys.stdin.read()
+with open(root / "prompts", "a") as out:
+    out.write(json.dumps(dict(args=sys.argv[1:], env=dict(os.environ), given=given)) + chr(10))
+while (root / "hold").exists():
+    time.sleep(.05)
+print(json.dumps(dict(type="result", subtype="success", is_error=False, result=json.dumps(dict(ask={ask!r})))))
+"""
+
+
+@case
+def an_inbox_summary_on_the_persons_own_plan(company):
+    """Ana's Inbox is summed up by Claude on her own computer, with her own plan and nothing else of the computer's."""
+    hub, computer = company.hub, company.computer("sums").enrol()
+    ask, plan = "Say whether forty two anvils are enough.", "sk-ant-oat01-" + "fixture" * 6
+    claude = computer.bin / "claude"
+    claude.write_text(CLAUDE.format(python=sys.executable, root=str(computer.root), ask=ask))
+    claude.chmod(0o755)
+    computer.env["ANTHROPIC_API_KEY"] = "fixture-ambient-key"
+    computer.start()
+    bot = computer.bot("sums")
+    hub.call("POST", "model-subscriptions", dict(kind="claude_token", name="Ana's plan", secret=plan))
+    one_answer(hub, bot.do("first"), "first")
+    hub.call("PUT", "inbox/rules", dict(rewrite=dict(enabled=True, model="claude-haiku-5-5", pool="claude-plan")))
+
+    def prompts():
+        path = computer.root / "prompts"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def summed(count):
+        # A person's open Inbox asks. The answer is kept for the next time.
+        hub.call("GET", "inbox")
+        kept = hub.rows("SELECT * FROM inbox_rewrites WHERE person_id='human:ana' AND ask=?", ask)
+        return len(prompts()) >= count and kept
+
+    def left():
+        """Files of this computer that hold the plan's token."""
+        return [str(path) for top in (computer.home, computer.projects) for path in top.rglob("*")
+                if path.is_file() and not path.is_symlink() and plan.encode() in path.read_bytes()]
+
+    began = time.monotonic()
+    first = eventually(lambda: summed(1), 90, lambda: f"no summary, prompts {len(prompts())}")
+    print("  summed up after %.1f s" % (time.monotonic() - began))
+    seen = prompts()[0]
+    assert "done first" in seen["given"], seen["given"]
+    assert seen["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == plan and plan not in json.dumps(seen["args"])
+    foreign = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "HUB_AGENT_TOKEN"} & set(seen["env"])
+    assert not foreign and seen["env"]["HOME"] != str(computer.home), (foreign, seen["env"]["HOME"])
+    assert computer.settings()["token"] not in json.dumps(seen)
+    eventually(lambda: not left(), 20, left)
+
+    # The runner is killed in the middle of one. Nothing of it stays, and the next one is answered.
+    (computer.root / "hold").touch()
+    one_answer(hub, bot.do("second"), "second")
+    count = len(prompts())
+    eventually(lambda: hub.call("GET", "inbox") and len(prompts()) > count, 90, "no second prompt")
+    computer.kill()
+    (computer.root / "hold").unlink()
+    computer.start()
+    one_answer(hub, bot.do("third"), "third")
+    def newer():
+        kept = summed(count + 2)
+        return kept and any(row["rewritten_at"] > first[0]["rewritten_at"] for row in kept)
+    eventually(newer, 120, lambda: f"no summary after the crash, prompts {len(prompts())}")
+    eventually(lambda: not left(), 20, left)
+    assert plan not in computer.log.read_text(errors="replace")
+    hub.call("PUT", "inbox/rules", dict(rewrite=dict(enabled=False)))
 
 
 if __name__ == "__main__":
