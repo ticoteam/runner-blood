@@ -19,7 +19,7 @@ priv fn confirm_inputs(db: runner.storage.Db, port: u64, mut t: Turn, now: u64, 
     if packed == std.u64.MAX { return }
     abandon(mut t.confirmation)
     let answer = decode_reply(packed, buf)
-    if retryable(answer) || unread(answer) { t.ack_at = now + 1000; return }
+    if retryable(answer) { t.ack_at = now + 1000; return }
     let state = if success(answer) { "acked" } else { "refused" }
     let _ = db.input_phase(id, t.confirming, .Some(state))?
     t.confirming = ""
@@ -53,7 +53,7 @@ priv fn settle_turn(db: runner.storage.Db, port: u64, mut t: Turn, at: u64, mut 
         if !success(answer) { std.sys.Stdio.eprintln("Stream capture for $id was refused") }
         return true
     }
-    if retryable(answer) || unread(answer) { t.retry = at + 1000000; return true }
+    if retryable(answer) { t.retry = at + 1000000; return true }
     t.synced = success(answer)
     t.done = true
     if t.synced {

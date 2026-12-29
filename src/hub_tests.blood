@@ -11,6 +11,14 @@ test "a reply decodes from an arena slice and outlives it" {
     assert string(reply.body, "note") == "a reply long enough to need its own storage"
 }
 
+test "a reply that is not JSON counts as lost unless it is a refusal" {
+    let page: [u8] = "<html>Sign in to this network</html>"
+    let ok: u64 = 200 * 4294967296
+    assert retryable(decode_reply(ok + page.len(), page)) && retryable(decode_reply(ok, page))
+    assert decode_reply(404 * 4294967296 + page.len(), page).status == 404
+    assert !retryable(decode_reply(204 * 4294967296, page))
+}
+
 // The delay keeps the request from ever starting, so this needs no hub.
 test "the next transfer reuses the handles of one that never started" {
     provide { Local } {

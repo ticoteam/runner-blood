@@ -16,6 +16,9 @@ priv struct RealTurn {
     root: str = ""
     harness: str = ""
     stage: str = ""
+    // When the hub first failed to answer this request, and when to ask again.
+    asked: u64 = 0
+    again: u64 = 0
     problem: str = ""
     unavailable: bool = false
     // The hub could not be read. Another try can still succeed.
@@ -138,6 +141,7 @@ priv fn real_prepared(mut pool: Pool, mut t: Turn, harness: str, now: u64) -> bo
 
 priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local, std.sys.Fs } {
     let runtime = usage_runtime(t.real.harness)
+    if now < t.real.again { return false }
     if t.real.stage == "open" {
         if t.real.root.is_empty() { t.real.root = std.sys.Fs.resolve(".") ?? "" }
         if !t.real.root.starts_with("/") || t.real.root.contains("\n") {
@@ -163,12 +167,14 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         t.real.run = RealRun {}
         let granted: std.json.Value = .Null
         if fetch_ok(reply) { granted = json(reply.body) }
+        if !granted.is_object() && real_again(mut t.real, reply, "open", now) { return false }
         if !granted.is_object() {
             let why = if reply.status == 0 { "the hub did not answer" } else { "HTTP ${reply.status}" }
             real_fail(mut t.real, "credential-runtime: $why", false)
-            t.real.unread = retryable(Reply { status: reply.status })
+            t.real.unread = fetch_ok(reply) || retryable(Reply { status: reply.status })
             return true
         }
+        t.real.asked = 0
         t.real.offers = rows(field(granted, "subscriptions"))
         t.real.granted = move granted
         let items = rows(field(t.real.granted, "credentials"))
@@ -194,7 +200,9 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         if state == "waiting" { return false }
         let reply = if state == "done" { fetch_reply(real_run_text(t.real.run)) } else { Fetched {} }
         t.real.run = RealRun {}
-        if !fetch_ok(reply) || !real_activated(mut t.real, runtime, json(reply.body)) {
+        let body: std.json.Value = if fetch_ok(reply) { json(reply.body) } else { .Null }
+        if !body.is_object() && real_again(mut t.real, reply, "plan", now) { return false }
+        if !fetch_ok(reply) || !real_activated(mut t.real, runtime, body) {
             real_fail(mut t.real, "Automatic fallback subscription could not be activated", false)
             return true
         }
@@ -220,6 +228,18 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         return true
     }
     real_fail(mut t.real, "The provider could not be prepared", false)
+    true
+}
+
+// A busy hub, a lost reply and a page from something in between say nothing
+// about the grants, so the turn asks again. Its lease is renewed meanwhile.
+priv fn real_again(mut real: RealTurn, reply: Fetched, stage: str, now: u64) -> bool {
+    let refused = reply.status >= 300 && reply.status < 500 && reply.status != 408 && reply.status != 429
+    if real.asked == 0 { real.asked = now }
+    let wait = std.num.max<u64>(reply.retry_s, 1) * 1000
+    if refused || now + wait > real.asked + 60000 { return false }
+    real.again = now + wait
+    real.stage = stage.clone()
     true
 }
 
@@ -771,6 +791,19 @@ test "an unprepared or refused provider never starts and only a missing one fall
     real_fail(mut t.real, "Codex is not installed on this computer", true)
     assert !real_authorized(mut t, "codex") && t.fallback_reason == "unavailable"
     assert t.text == "Codex is not installed on this computer"
+}
+
+test "a lost credential read is asked again for a minute and a refused one is not" {
+    let real = RealTurn { active: true, stage: "credentials" }
+    assert !real_again(mut real, Fetched { status: 403 }, "open", 1000)
+    real = RealTurn { active: true, stage: "credentials" }
+    let lost: Vec<u64> = [0, 200, 429, 502]
+    for status in lost {
+        assert real_again(mut real, Fetched { status }, "open", 1000) && real.again == 2000 && real.stage == "open"
+    }
+    assert real_again(mut real, Fetched { status: 429, retry_s: 20 }, "open", 5000) && real.again == 25000
+    assert !real_again(mut real, Fetched { status: 429, retry_s: 90 }, "open", 5000)
+    assert !real_again(mut real, Fetched {}, "open", 61000)
 }
 
 test "an activation must return the plan that was offered" {

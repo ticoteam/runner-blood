@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Names this file in BLOOD_CC to build the runner with its C sources under AddressSanitizer
+# and UndefinedBehaviorSanitizer. Blood's own code is not instrumented, but its heap comes
+# from the same malloc, so C that steps outside a Blood buffer is caught as well.
+set -euo pipefail
+printf '%q ' "$@" >> "${SANITIZER_LOG:-/dev/null}"
+echo >> "${SANITIZER_LOG:-/dev/null}"
+# Blood ends its options with --, so these come first.
+exec clang -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=undefined "$@"

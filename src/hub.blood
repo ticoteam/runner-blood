@@ -131,10 +131,6 @@ priv fn retryable(r: Reply) -> bool {
     r.status == 0 || r.status >= 500 || r.status == 408 || r.status == 429
 }
 
-// The hub answers every report with an object. A page from something in between
-// is no word from the hub, so what was sent has to be kept and sent again.
-priv fn unread(r: Reply) -> bool { r.status >= 200 && r.status < 300 && r.body is .Null }
-
 priv fn query_quote(name: str) -> str {
     let encoded = std.bytes.Bytes.new()
     let hex = "0123456789ABCDEF"
@@ -192,11 +188,17 @@ priv fn request_with(port: u64, method: str, path: str, body: str, key: str) -> 
     exchange(port, method, path, body, key, 2_000_000)
 }
 
+// The hub answers a request it took with JSON. Anything else with a status of
+// success came from something in between, or was cut short, so the reply counts
+// as lost and the request is made again with the same key.
 priv fn decode_reply(result: u64, buf: [u8]) -> Reply {
     let n = result % 4294967296
     let status = result / 4294967296
-    if n == 0 { return Reply { status } }
-    let value = std.json.Value.parse_bytes(buf[0..n]) ?? .Null
+    let taken = status >= 200 && status < 300 && status != 204
+    if n == 0 { return if taken { Reply {} } else { Reply { status } } }
+    let value = std.json.Value.parse_bytes(buf[0..n]) catch {
+        std.json.Bad { .. } => return if taken { Reply {} } else { Reply { status } }
+    }
     Reply { status, body: value }
 }
 
