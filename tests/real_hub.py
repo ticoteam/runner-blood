@@ -659,6 +659,8 @@ def a_turn_with_a_slow_remote(company):
     bot, waits = Bot(hub, "slow", computer), []
     for number in range(8):
         if number == 2:
+            # The Rust runner has committed and pushed its own section of AGENTS.md by now.
+            git("pull", "-q", "origin", "main", cwd=elsewhere)
             push(elsewhere, "knowledge/new.md", "forty two\n")
         said = time.time()
         run = one_answer(hub, bot.do(f"slow{number}", sh="cat knowledge/new.md || true"), f"slow{number}",

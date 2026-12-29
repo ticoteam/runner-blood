@@ -71,8 +71,10 @@ test "only a chat that a person waits for may start on an earlier fetch" {
     }
 }
 
+// The hub hears of a push only after it is there, so a fetch that starts in the
+// very millisecond the word arrives already sees it.
 priv fn fetch_counts(f: FolderFetch, generation: u64, span: u64, now: u64) -> bool {
-    f.at != 0 && !f.tracked.is_empty() && now < f.at + span && f.at > f.pushed && f.generation == generation
+    f.at != 0 && !f.tracked.is_empty() && now < f.at + span && f.at >= f.pushed && f.generation == generation
 }
 
 // What the child that prepares a turn's folder may take from earlier ones.
@@ -102,7 +104,7 @@ priv fn fetch_noted(mut desk: FetchDesk, main: str, bot: str, said: std.json.Val
     if field(said, "own") is .Bool(own) { desk.folders[i].own = own }
 }
 
-test "a fetch counts for five minutes, for one placement, and only when no push came after it began" {
+test "a fetch counts for five minutes, for one placement, and only when the hub told of no push since it began" {
     let desk = FetchDesk {}
     let said = json(r#"{"fetched":"refs/remotes/origin/main","own":true}"#)
     fetch_noted(mut desk, "/p/bot-a", "a", said, 1000, 3)
@@ -113,6 +115,8 @@ test "a fetch counts for five minutes, for one placement, and only when no push 
     fetch_noted(mut desk, "/p/bot-a", "a", said, 500, 3)
     assert desk.folders[0].at == 1000
     desk.folders[0].pushed = 1000
+    assert fetch_counts(desk.folders[0], 3, desk.span, 1001)
+    desk.folders[0].pushed = 1001
     assert !fetch_counts(desk.folders[0], 3, desk.span, 1001)
     fetch_noted(mut desk, "/p/bot-a", "a", said, 1001, 3)
     assert fetch_counts(desk.folders[0], 3, desk.span, 1002)
