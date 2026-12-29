@@ -521,7 +521,7 @@ def check_browsing(hub, state, wait):
     assert hub.pages["open"]["url"] == "https://example.test/in" and 'button "Go"' in hub.pages["read"]["text"]
     assert [row["text"] for row in pages(state, "typed")] == [PASSWORD]
     assert PASSWORD not in json.dumps(hub.pages)
-    assert hub.pages["next"]["url"] == "https://example.test/in?word=[redacted]"
+    assert hub.pages["next"]["url"] == "https://example.test/[filled]"
     wait(lambda: any('"chrome": true' in beat and '"open": 1' in beat for beat in hub.beats), 40, "browser readiness")
 
 

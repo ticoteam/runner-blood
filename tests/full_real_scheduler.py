@@ -548,7 +548,8 @@ def handed_back():
                      attempt(hub, "missing", "codex", "hello", dict(model="gpt-test"))]
         for row in hub.turns:
             row["start_reservation_seconds"] = 30
-        base.runs(hub, lambda: len(hub.completions) == 3, 60)
+        # A bot runs one turn at a time, and the first asks for its grants for a minute.
+        base.runs(hub, lambda: len(hub.completions) == 3, 120)
         assert not hub.refused, hub.refused
         assert hub.completions["unread"]["outcome"] == "interrupted" and "unread" not in hub.started, hub.completions
         assert "HTTP 503" in json.dumps(hub.events["unread"]), hub.events

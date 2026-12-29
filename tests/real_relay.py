@@ -637,7 +637,9 @@ def web_sockets(b):
         opened = dict(additional_headers={"Authorization": "Bearer " + lease["token"]}, max_size=None, open_timeout=20)
         for compression in ("deflate", None):
             with connect(address, compression=compression, **opened) as link:
-                assert kept["headers"]["Authorization"] == "Bearer " + REAL
+                # The server answers the handshake before it runs its handler.
+                assert eventually(lambda: "headers" in kept), "the server never saw the socket"
+                assert kept.pop("headers")["Authorization"] == "Bearer " + REAL
                 assert bool(link.protocol.extensions) == (compression is not None), "the extension was not agreed end to end"
                 for message in ("", "caf\u00e9 \U0001f600", b"\x00\xff" * 3, os.urandom(65536), os.urandom(9000001), "w" * 200000):
                     link.send(message)
