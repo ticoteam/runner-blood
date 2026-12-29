@@ -313,6 +313,9 @@ def check_run_migrations():
         assert (secrets / "unrelated.json").read_text() == "unrelated"
         beat = hub.requests("runners/heartbeat")[0]
         assert beat[2]["platform"] == PLATFORM and beat[3]["Authorization"] == "Bearer " + TOKEN
+        # These run only fixture workloads, so a real hub must never send them work.
+        offers = set(beat[2]["capabilities"])
+        assert offers and not offers & {"compute_jobs_v1", "compute_jobs_v2", "inbox_rewrites_v1", "inbox_rewrites_v2"}
         assert not hub.requests("jobs/claim")
         db = sqlite3.connect(state / "runner.sqlite")
         assert db.execute("SELECT ack FROM attempts WHERE id='old'").fetchone() == (0,)
