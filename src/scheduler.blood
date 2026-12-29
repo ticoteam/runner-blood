@@ -106,6 +106,8 @@ priv fn inputs(db: runner.storage.Db, port: u64, mut t: Turn, mut scratch: std.b
 
 priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressure: Pressure, mut pool: Pool, mut t: Turn, windows: Windows, mut harnesses: HarnessHost, can_start: bool, closing: bool, mut load: runner.pace.Load, mut scratch: std.bytes.Bytes) -> bool
     needs { Local, std.sys.Process, std.sys.Fs, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
+    // A refused upload can end a turn between two passes.
+    if t.done { return true }
     let at = now_us()
     let now = at / 1000
     let worked = false
@@ -378,24 +380,83 @@ priv fn clean(mut active: Vec<Turn>) needs { Local, std.sys.Fs } {
     }
 }
 
-// More streams already take longer to visit, so join more of their events into
-// each pass. From sixteen turns this is the previous fixed two milliseconds.
-priv fn wait_floor(turns: u64) -> u64 { std.num.min<u64>(turns * 125, 2000) }
+// Only its own events move this turn. Anything else about it, like a stop, an
+// ending or a changed host, belongs to a whole pass.
+priv fn streaming(t: Turn) -> bool {
+    t.admitted && !t.awaiting_host && !t.stopping && !t.done && t.hop.is_none() && t.outcome.is_empty() && t.completion.is_empty() &&
+        !t.lease.stopped && !t.lease.lost && !t.over && t.interrupt_ms == 0
+}
 
-test "one stream wakes promptly and many streams keep the two millisecond pass" {
-    assert wait_floor(0) == 0 && wait_floor(1) == 125
-    assert wait_floor(16) == 2000 && wait_floor(1000) == 2000
+test "a turn with anything but output to handle waits for a whole pass" {
+    let t = Turn {
+        id: "a", bot: "b", conversation: "", lease: runner.lifecycle.lease(0, 0),
+        provider: runner.providers.Session { harness: "codex" }, admitted: true,
+    }
+    assert streaming(t)
+    t.lease.stopped = true
+    assert !streaming(t)
+    t.lease.stopped = false
+    t.outcome = "completed"
+    assert !streaming(t)
+    t.outcome = ""
+    t.stopping = true
+    assert !streaming(t)
+    t.stopping = false
+    t.admitted = false
+    assert !streaming(t)
+}
+
+priv fn watch_stream(t: Turn) needs { Local } {
+    if t.flight.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+    if t.queue.pending.len() < 1000 && t.child is .Some(child) { Local.watch_child(child) }
 }
 
 // Wake for the pipes and transfers that the next pass will read. A source the
 // pass would skip must not be watched, or its ready descriptor would spin.
+// Owner zero is a whole pass and owner i + 1 is stream i alone.
 priv fn watch_turns(active: Vec<Turn>) needs { Local } {
-    for t in active {
-        if t.flight.handle is .Some(transfer) { Local.watch_transfer(transfer) }
-        if t.settlement.handle is .Some(transfer) { Local.watch_transfer(transfer) }
-        if !t.admitted || t.awaiting_host || t.stopping || !t.outcome.is_empty() { continue }
-        if !t.lease.stopped && !t.lease.lost && t.polling.handle is .Some(transfer) { Local.watch_transfer(transfer) }
-        if t.queue.pending.len() < 1000 && t.child is .Some(child) { Local.watch_child(child) }
+    for i in 0..active.len() {
+        if streaming(active[i]) {
+            Local.watch_for(i + 1)
+            watch_stream(active[i])
+            Local.watch_for(0)
+            if active[i].polling.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+        } else {
+            if active[i].flight.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+            if active[i].settlement.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+        }
+    }
+}
+
+// What a whole pass does for a stream that has something to read or an answer
+// to collect, without the pass. False means the turn now needs one.
+priv fn serve_stream(db: runner.storage.Db, port: u64, mut t: Turn, mut load: runner.pace.Load, mut scratch: std.bytes.Bytes) -> bool
+    needs { Local, std.sys.Clock, std.sys.Stdio, runner.storage.SQLite } fails { runner.storage.Error } {
+    let at = now_us()
+    if t.gather.due != 0 && at >= t.gather.due { flush_gather(db, mut t, at)? }
+    if t.queue.pending.len() < 1000 { let _ = pump(db, mut t, mut scratch)? }
+    if !streaming(t) { return false }
+    let _ = upload(db, port, mut t, mut load, mut scratch)?
+    streaming(t)
+}
+
+// Most wakes are one stream's output. Each is served as it comes, and the
+// timers of all turns keep the pace of whole passes. Two means that something
+// other than a stream ended the wait.
+priv fn serve_streams(db: runner.storage.Db, port: u64, mut active: Vec<Turn>, mut load: runner.pace.Load, mut scratch: std.bytes.Bytes, limit_us: u64) -> i32
+    needs { Local, std.sys.Clock, std.sys.Stdio, runner.storage.SQLite } fails { runner.storage.Error } {
+    let until = now_us() + limit_us
+    loop {
+        let at = now_us()
+        if at >= until { return 0 }
+        let woke = Local.serve(until - at)
+        if woke != 1 { return woke }
+        for i in 0..active.len() {
+            if Local.served(i + 1) == 0 { continue }
+            if !serve_stream(db, port, mut active[i], mut load, mut scratch)? { return 1 }
+            Local.watch_for(i + 1)
+            watch_stream(active[i])
+        }
     }
 }
 
@@ -527,6 +588,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let drains = flag(field(config, "synthetic"), "drain_on_stop") ||
         (live && (host_env("TICO_STOP_DRAIN") == "1" || host_env("TICO_RUNNER_KIND") == "docker"))
     let mutating = true
+    let fruitless: u64 = 0
     // From here on no call may hold up a turn because the hub is unreachable.
     if live { let _ = Local.hub_watch(1) }
     loop {
@@ -886,14 +948,26 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             } else { i += 1 }
         }
         if !pool.homes.is_empty() { unused_homes(mut pool, active) }
-        if !worked {
+        if worked { fruitless = 0 }
+        else {
             // Timers, exits and idle work have no descriptor. The limit keeps
             // their previous polling interval.
+            Local.watch_new()
+            Local.watch_asks()
             watch_turns(active)
+            for t in recovering {
+                if t.flight.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+                if t.settlement.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+            }
+            if heard && feed.stream is .Some(transfer) { Local.watch_transfer(transfer) }
             if round.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             if negotiation.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             let limit_us: u64 = if active.is_empty() && pool.reaping.is_empty() { 25000 } else { 2000 }
-            let _ = Local.wait(wait_floor(active.len()), limit_us)
+            // A pass may leave a ready source for later. Without this pause
+            // that source would keep the loop spinning until then.
+            if fruitless >= 8 { std.sys.Clock.sleep(std.time.millis(2)); fruitless = 0 }
+            let woke = serve_streams(db, port, mut active, mut load, mut scratch, limit_us)?
+            fruitless = if woke == 2 { fruitless + 1 } else { 0 }
         }
     }
 }

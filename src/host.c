@@ -496,7 +496,7 @@ void *dev_exchange(uint64_t port, const char *method, size_t mn, const char *pat
 
 /* A call from code that keeps no transfer of its own. Asking again with the
  * same path, key and body finds the one already on its way, so the caller can
- * leave and come back. dev_wait moves these along. Main thread only. */
+ * leave and come back. dev_watch_asks moves these along. Main thread only. */
 struct ask {
     struct transfer *t;
     char *words;
@@ -1408,36 +1408,60 @@ int32_t dev_read(struct child *c, uint8_t *out, size_t cap) {
     return n > 0 ? (int32_t)n : -1;
 }
 
-/* One bounded wait per scheduler pass. Blood names the descriptors it is
- * ready to service, then waits. Entries last for a single wait, so a closed
- * child or dropped transfer cannot leave a stale descriptor behind. Only the
- * scheduler thread uses this table. Scheduled renewals belong to the timer. */
+/* One bounded wait at a time. Blood names the descriptors it is ready to
+ * service, each for one owner, then waits. Owner zero is everything that takes
+ * a whole scheduler pass. Any other owner is one stream, which can be served
+ * alone and named again. dev_watch_new forgets the lot, so a closed child or
+ * dropped transfer leaves no stale descriptor behind. Only the scheduler
+ * thread uses this table. Scheduled renewals belong to the timer. */
 static struct pollfd *watched;
+static uint64_t *watched_by;
 static size_t watch_count, watch_cap;
-static int watch_ready;
+static uint64_t watch_owner;
 
 static void watch_fd(int fd, short events) {
-    if (fd < 0) return;
     if (watch_count == watch_cap) {
         size_t cap = watch_cap ? watch_cap * 2 : 64;
         struct pollfd *more = realloc(watched, cap * sizeof *more);
         /* The time limit still bounds a wait that misses this descriptor. */
         if (!more) return;
         watched = more;
+        uint64_t *owners = realloc(watched_by, cap * sizeof *owners);
+        if (!owners) return;
+        watched_by = owners;
         watch_cap = cap;
     }
+    watched_by[watch_count] = watch_owner;
     watched[watch_count++] = (struct pollfd){.fd = fd, .events = events};
 }
 
+/* Work that waits for no descriptor. poll skips a negative number, and the
+ * events it asks for say that it is ready already. */
+static void watch_now(void) { watch_fd(-1, POLLIN); }
+
+void dev_watch_new(void) { watch_count = 0; watch_owner = 0; }
+
+/* What follows belongs to this owner, in place of what it had. */
+void dev_watch_for(uint64_t owner) {
+    size_t kept = 0;
+    for (size_t i = 0; owner && i < watch_count; ++i) {
+        if (watched_by[i] == owner) continue;
+        watched[kept] = watched[i];
+        watched_by[kept++] = watched_by[i];
+    }
+    if (owner) watch_count = kept;
+    watch_owner = owner;
+}
+
 void dev_watch_child(struct child *c) {
-    watch_fd(c->output, POLLIN);
-    if (c->sent < c->length) watch_fd(c->input, POLLOUT);
+    if (c->output >= 0) watch_fd(c->output, POLLIN);
+    if (c->input >= 0 && c->sent < c->length) watch_fd(c->input, POLLOUT);
 }
 
 void dev_watch_transfer(struct transfer *t) {
     if (t->scheduled || !t->multi) return;
     long ms = -1;
-    if (curl_multi_timeout(t->multi, &ms) == CURLM_OK && ms == 0) watch_ready = 1;
+    if (curl_multi_timeout(t->multi, &ms) == CURLM_OK && ms == 0) watch_now();
     fd_set in, out, err;
     int max = -1;
     FD_ZERO(&in); FD_ZERO(&out); FD_ZERO(&err);
@@ -1448,12 +1472,7 @@ void dev_watch_transfer(struct transfer *t) {
     }
 }
 
-/* Sleep for the floor, then until a watched descriptor is ready or the limit
- * passes. The floor joins events that arrive together and prevents a spin on
- * a descriptor that stays ready. Nonzero means something became ready. */
-int32_t dev_wait(uint64_t floor_us, uint64_t limit_us) {
-    if (limit_us > 1000000) limit_us = 1000000;
-    if (floor_us > limit_us) floor_us = limit_us;
+void dev_watch_asks(void) {
     /* A new answer ends the wait once. After that it stays unwatched until
      * its caller comes back for it. */
     for (struct ask *a = asks, *next; a; a = next) {
@@ -1462,20 +1481,53 @@ int32_t dev_wait(uint64_t floor_us, uint64_t limit_us) {
         ask_move(a);
         if (a->result == UINT64_MAX) dev_watch_transfer(a->t);
         else if (a->told) dev_ask_close(a);
-        else watch_ready = 1;
+        else watch_now();
     }
+}
+
+static int entry_ready(size_t i) { return watched[i].fd < 0 || watched[i].revents; }
+
+/* Wait until something named is ready or the limit passes. Zero means time
+ * passed, one that only streams are ready, two that a whole pass is needed.
+ * A signal ends the wait too, and its pass looks at dev_stopping. */
+int32_t dev_serve(uint64_t limit_us) {
+    if (limit_us > 1000000) limit_us = 1000000;
+    int ms = (int)((limit_us + 999) / 1000);
+    for (size_t i = 0; i < watch_count; ++i) if (watched[i].fd < 0) ms = 0;
+    if (poll(watched, (nfds_t)watch_count, ms) < 0) {
+        /* Nothing was looked at, so no entry may still show the last answer. */
+        for (size_t i = 0; i < watch_count; ++i) watched[i].revents = 0;
+        return 2;
+    }
+    int found = 0;
+    for (size_t i = 0; i < watch_count; ++i) {
+        if (!entry_ready(i)) continue;
+        if (!watched_by[i]) return 2;
+        found = 1;
+    }
+    return found;
+}
+
+int32_t dev_served(uint64_t owner) {
+    for (size_t i = 0; i < watch_count; ++i) if (watched_by[i] == owner && entry_ready(i)) return 1;
+    return 0;
+}
+
+/* Sleep for the floor, then until a watched descriptor is ready or the limit
+ * passes. The floor prevents a spin on a descriptor that stays ready.
+ * Nonzero means something became ready. */
+int32_t dev_wait(uint64_t floor_us, uint64_t limit_us) {
+    if (limit_us > 1000000) limit_us = 1000000;
+    if (floor_us > limit_us) floor_us = limit_us;
+    watch_owner = 0;
+    dev_watch_asks();
     if (floor_us) {
         struct timespec pause = {0, (long)floor_us * 1000};
         if (floor_us == 1000000) pause = (struct timespec){1, 0};
         nanosleep(&pause, NULL);
     }
-    int ready = watch_ready;
-    if (!ready) {
-        int ms = (int)((limit_us - floor_us + 999) / 1000);
-        ready = poll(watched, (nfds_t)watch_count, ms) > 0;
-    }
-    watch_count = 0;
-    watch_ready = 0;
+    int ready = dev_serve(limit_us - floor_us) != 0;
+    dev_watch_new();
     return ready;
 }
 
