@@ -230,20 +230,26 @@ def frames(b):
 
 @case
 def downloads(b):
-    """A download does not break the page, and its file stays inside the profile root."""
+    """A download does not break the page, stays inside the profile, and is found by name."""
+    home = Path(os.environ["HOME"]) / "Downloads"
+    before = set(home.glob("*")) if home.exists() else set()
     b.launch()
+    b.refuse("no_download", "download")
     b.open("/downloads")
-    home = Path(os.environ["HOME"])
-    before = set((home / "Downloads").glob("*")) if (home / "Downloads").exists() else set()
-    shown = b.click("Get the file")
-    assert shown["title"] == "Downloads"
-    b.live("open", profile="one", url=b.tls.at("/file?n=2000"), limit=IN_TIME)
-    assert "# Files" in b.do("read")["text"] or b.do("open", url=b.tls.at("/"))
-    time.sleep(2)
-    after = set((home / "Downloads").glob("*")) if (home / "Downloads").exists() else set()
+    for wanted, start in ((300000, lambda: b.click("Get the file")),
+                          (2000, lambda: b.live("open", profile="one", url=b.tls.at("/file?n=2000"), limit=IN_TIME))):
+        start()
+        assert "# Files" in b.do("read")["text"], "a download leads away from the page"
+        got = b.do("download")
+        assert got["name"] == "report.bin" and got["size"] == wanted, got
+        path = (b.browsers / "one" / got["path"]).resolve()
+        assert b.browsers / "one" in path.parents and path.read_bytes() == b"d" * wanted, path
+    after = set(home.glob("*")) if home.exists() else set()
     assert after == before, ("a page put files into the person's own folder", [p.name for p in after - before])
-    kept = sorted(p.stat().st_size for p in (b.browsers / "one").rglob("*") if p.is_file() and p.name.startswith("report"))
-    assert kept == [2000, 300000], kept
+    b.do("close")
+    b.launch()
+    b.refuse("no_download", "download")
+    assert not list((b.browsers / "one/downloads").glob("*")), "files of an earlier session are left"
 
 
 @case
@@ -286,10 +292,8 @@ def busy_page(b):
     """A script that never returns costs its own command and not the browser."""
     b.launch()
     b.open("/busy")
-    element = b.ref("Hang")
-    b.live("click", profile="one", element=element, limit=IN_TIME)
-    answer = b.live("read", profile="one", limit=IN_TIME)
-    assert answer["ok"] is False, answer
+    b.refuse("page_error", "click", element=b.ref("Hang"))
+    assert "# Busy page" in b.do("read")["text"], "the script still holds the page"
     assert b.open("/")["title"] == "Home of the fixture"
 
 
@@ -453,6 +457,8 @@ def login_in_frames(b):
         b.do("fill", field="password", value=SECRET, sites=sites)
     enter("other")
     b.refuse("not_on_site", "fill", field="password", value=SECRET, sites=sites)
+    # The same frame, for a login that belongs to both sites.
+    b.do("fill", field="password", value=SECRET, sites=sites + [b.tls.site(OTHER)])
     for style in ("opacity:0", "visibility:hidden", "width:0;height:0;border:0", "position:absolute;left:-9000px", "transform:scale(0)"):
         b.open("/framed-login?from=login&style=" + style.replace(":", "%3A").replace(";", "%3B"))
         b.click('button "Enter"')

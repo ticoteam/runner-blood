@@ -80,12 +80,23 @@ priv fn page_allowed(url: str, sites: Vec<str>) -> bool {
 }
 
 // Focus the field and report what it is. A frame answers for itself in the
-// next round, inside its own page.
+// next round, inside its own page. A page can lay a frame of the right site
+// over itself where nobody sees it, so such a frame takes nothing. Fields are
+// not judged like that: many honest forms draw their own picture over one.
 priv const TAKE: str = r#"function () {
   const e = this;
+  const seen = () => {
+    const box = e.getBoundingClientRect();
+    if (box.width < 10 || box.height < 10 || getComputedStyle(e).visibility !== 'visible') return false;
+    // To the left of the page or above it no scrolling leads.
+    if (box.right <= 0 && box.right + scrollX <= 0 || box.bottom <= 0 && box.bottom + scrollY <= 0) return false;
+    let clear = 1;
+    for (let p = e; p; p = p.parentElement || p.getRootNode().host || null) clear *= +getComputedStyle(p).opacity;
+    return clear > 0.1;
+  };
   if (!e || !e.isConnected) return { kind: 'gone' };
   const tag = e.tagName;
-  if (tag === 'IFRAME' || tag === 'FRAME') { e.focus(); return { kind: 'frame' }; }
+  if (tag === 'IFRAME' || tag === 'FRAME') { e.focus(); return { kind: seen() ? 'frame' : 'hidden' }; }
   if (tag !== 'INPUT' && tag !== 'TEXTAREA') return { kind: 'none' };
   const type = tag === 'INPUT' ? (e.type || 'text').toLowerCase() : 'textarea';
   if (!['text', 'email', 'tel', 'url', 'number', 'search', 'password', 'textarea'].includes(type) || e.disabled || e.readOnly) return { kind: 'none' };
@@ -118,6 +129,17 @@ priv struct Login {
 }
 
 priv const LOGIN_LIMIT: u64 = 4096
+priv const SECRETS_KEPT: u64 = 50
+
+// A name to sign in with may be shown. A password or a code may not, wherever
+// the page repeats it.
+priv fn remember_secret(mut t: Tab, login: Login) {
+    if login.field == "username" { return }
+    let sites = std.text.join(login.sites, " ")
+    for known in t.secrets { if known.value == login.value && std.text.join(known.sites, " ") == sites { return } }
+    if t.secrets.len() >= SECRETS_KEPT { let _ = t.secrets.try_remove(0) }
+    t.secrets.push(Secret { value: login.value.clone(), sites: login.sites.clone() })
+}
 
 priv fn login_fault(login: Login) -> Verdict {
     if login.field != "username" && login.field != "password" && login.field != "code" {
@@ -165,18 +187,20 @@ priv fn fill(mut t: Tab, mut c: Cdp, login: Login) -> Verdict needs { Sys } {
         spot = inner
         object = focused_object(mut c, spot)
     }
+    if text(taken, "kind") == "hidden" { return faulted("no_field", "The field is in a frame that nobody can see") }
     if text(taken, "kind") != "field" { return faulted("no_field", "No field that takes text has the focus") }
     let judged = field_fault(login, tab_url(mut t, mut c), taken)
     if !judged.code.is_empty() { return judged }
     // Later pictures cover this field, so remember its world before typing.
     remember_world(mut t, spot)
+    remember_secret(mut t, login)
     // The page has run since. Everything is checked once more, last the field.
     let where_now = tab_url(mut t, mut c)
     let still = evaluate(mut c, spot, STILL)
     if !still.is_object() { return faulted("focus_changed", "The page moved the focus. Nothing was typed") }
     let settled = field_fault(login, where_now, still)
     if !settled.code.is_empty() { return settled }
-    let typed = cdp_call(mut c, "Input.insertText", "{\"text\":${quote(login.value)}}", spot.session)
+    let typed = page_call(mut c, "Input.insertText", "{\"text\":${quote(login.value)}}", spot.session)
     if !typed.ok { return faulted("page_error", "The value could not be typed") }
     Verdict {}
 }

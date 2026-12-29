@@ -6,6 +6,9 @@ namespace runner.live
 // goes out on stdout. Secrets arrive on stdin only, and no answer repeats one.
 // When stdin ends, everything ends.
 priv const LINE_MOST: u64 = 1048576
+// The hub gives a browser command about thirty seconds. One that does not end
+// by itself before that costs the whole session, so a slow page is given up first.
+priv const COMMAND_MS: u64 = 22000
 
 priv struct Command {
     ended: bool = false
@@ -78,7 +81,28 @@ priv fn browser_start(mut list: Vec<Running>, command: std.json.Value) -> Verdic
     Verdict { fields }
 }
 
-priv fn browser_verb(mut one: Running, op: str, command: std.json.Value) -> Verdict needs { Sys } {
+// The verbs that need the page itself, and not only its browser.
+priv fn page_verb(op: str) -> bool {
+    match op {
+        "read" | "click" | "type" | "key" | "scroll" | "back" | "screenshot" | "fill" => true,
+        _ => false,
+    }
+}
+
+// One verb within its time, on a tab that is still there.
+priv fn browser_timed(mut one: Running, op: str, command: std.json.Value) -> Verdict needs { Sys, std.sys.Fs } {
+    let within = std.num.min<u64>(COMMAND_MS, std.num.max<u64>(1000, number(command, "within", COMMAND_MS)))
+    one.browser.cdp.until = Sys.now() + within
+    let result = faulted("page_error", "The page closed and no other could be shown")
+    if tab_follow(mut one.tab, mut one.browser.cdp) {
+        if page_verb(op) && one.browser.cdp.crashed.contains(one.tab.session) { result = faulted("page_error", PAGE_CRASHED) }
+        else { result = browser_verb(mut one, op, command) }
+    }
+    one.browser.cdp.until = 0
+    result
+}
+
+priv fn browser_verb(mut one: Running, op: str, command: std.json.Value) -> Verdict needs { Sys, std.sys.Fs } {
     match op {
         "open" => {
             // A page already on one of these sites may stay as it is.
@@ -86,7 +110,12 @@ priv fn browser_verb(mut one: Running, op: str, command: std.json.Value) -> Verd
             if flag(command, "keep") && !known.is_empty() && page_allowed(tab_url(mut one.tab, mut one.browser.cdp), known) {
                 return tab_shown(mut one.tab, mut one.browser.cdp)
             }
-            page_open(mut one.tab, mut one.browser.cdp, text(command, "url"), texts(command, "sites"))
+            // Where the caller asks to go is judged. Where a sign-in service leads from there is not.
+            let url = text(command, "url")
+            if field(command, "asked_sites") != .Null && !page_allowed(url, texts(command, "asked_sites")) {
+                return faulted("not_on_site", "This address is not on an allowed site")
+            }
+            page_open(mut one.tab, mut one.browser.cdp, url, texts(command, "sites"))
         },
         "tabs" => tab_list(one.tab, mut one.browser.cdp),
         "tab_open" => tab_open(mut one.tab, mut one.browser.cdp),
@@ -105,6 +134,7 @@ priv fn browser_verb(mut one: Running, op: str, command: std.json.Value) -> Verd
             element: text(command, "element"),
             sites: texts(command, "sites"),
         }),
+        "download" => page_download(mut one.browser.cdp, std.path.join(one.settings.root, one.settings.profile)),
         "state" => tab_shown(mut one.tab, mut one.browser.cdp),
         _ => faulted("bad_request", "Unknown command"),
     }
@@ -120,7 +150,7 @@ priv fn browser_command(mut list: Vec<Running>, command: std.json.Value) -> Verd
         end_browser(mut one.browser, one.settings.port, true)
         return Verdict {}
     }
-    let result = browser_verb(mut one, op, command)
+    let result = browser_timed(mut one, op, command)
     if one.browser.cdp.stopped {
         end_browser(mut one.browser, one.settings.port, false)
         return faulted("browser_stopped", "The browser stopped. Launch it again")

@@ -2,7 +2,7 @@
 
 `tico-runner live browser` and `tico-runner live relay` are part of the one runner binary. They start a real Chrome or Chromium for a bot, drive it over the DevTools protocol, fill site logins, and relay model and tool calls to a real upstream. A runner in [real mode](real-mode.md) starts them as children of its run loop and speaks to them over pipes. The synthetic run loop never does. The code keeps its own namespace and C file, and `runner.live.main` still builds it alone.
 
-**State:** written in December 2026. The hosted steps of each revision decide whether a row below passes. The link to the run loop has not been compiled or run yet. No real browser or remote upstream has been tried.
+**State:** written in December 2026. The hosted steps of each revision decide whether a row below passes. [Real browser and relays](../.github/workflows/real-chrome.yml) drives Google Chrome and real HTTP and WebSocket clients against local HTTPS sites on Ubuntu and macOS. The run loop has only met a made-up browser. No remote upstream has been tried.
 
 ## To build and test it
 
@@ -14,13 +14,15 @@ python3 tests/full_browser_cdp.py "$RUNNER_TEMP/live"
 python3 tests/full_gateway_relay.py "$RUNNER_TEMP/live"
 ```
 
+`tests/real_chrome.py` and `tests/real_relay.py` need a machine that can be thrown away. It has to trust a made-up authority and resolve made-up names.
+
 ## Commands
 
 `live browser` and `live relay` read one JSON command a line on stdin and write one JSON answer a line on stdout. Passwords and keys arrive on stdin only. No answer repeats one, and none is put in an argument or a variable. When stdin ends or SIGTERM arrives, every browser, port and call ends.
 
 | Mode | Commands |
 | --- | --- |
-| `browser` | `probe`, `launch`, `open`, `read`, `click`, `type`, `key`, `scroll`, `back`, `screenshot`, `fill`, `state`, `tabs`, `tab_open`, `tab_close`, `tab_focus`, `close` |
+| `browser` | `probe`, `launch`, `open`, `read`, `click`, `type`, `key`, `scroll`, `back`, `screenshot`, `fill`, `download`, `state`, `tabs`, `tab_open`, `tab_close`, `tab_focus`, `close` |
 | `relay` | `gateway`, `tool`, `pause`, `resume`, `revoke`, `stats` |
 
 `probe` says whether a browser is here, without starting it. `open` with `keep` stays on the page when it already belongs to one of `keep_sites`.
@@ -38,8 +40,11 @@ python3 tests/full_gateway_relay.py "$RUNNER_TEMP/live"
 | Teardown | `Browser.close`, then SIGKILL to the browser's own process group, then reap | `full_browser_cdp.py` |
 | WebSocket | Masked client frames, fragments, pings between fragments, several messages in a read, close codes, size limit | `live_frames` native, `full_browser_cdp.py` |
 | Calls | Answers matched by number in any order. A dead browser or failed send releases every waiter at once | `live_cdp` native, `full_browser_cdp.py` |
+| Pages | A click, a key or `back` waits for the page it leads to. A tab the page opens is followed, and so is the one left when it closes. A page has 22 seconds at most, or less when the caller sends `within`. A script that never ends is stopped | `real_chrome.py` |
+| Dialogs | An alert and a warning about leaving are accepted. A confirm or a prompt gets a no | `real_chrome.py` |
+| Downloads | Files go to `downloads` in the profile, never to the person's own folder. They are cleared at each launch. `download` waits for the newest one and names it | `real_chrome.py` |
 | Site login | HTTPS on the named site or its subdomains, same port. Plain HTTP only when the login's site says `http://`. The field's own frame is checked too, twice. A password enters a password field only | `live_fill` native, `full_browser_cdp.py` |
-| Picture | Filled fields are drawn as dots first. If that fails there is no picture | `full_browser_cdp.py` |
+| Picture | Filled fields are drawn as dots first, and so is a page text that repeats a filled password or code. If that fails there is no picture | `full_browser_cdp.py`, `real_chrome.py` |
 | Model relay | One route, one turn token, one upstream. Key and bot header added here. Redirects refused | `live_relay` native, `full_gateway_relay.py` |
 | Tool relay | A stand-in token opens its own tool's folder. It is replaced in the address, a header or Basic credentials. WebSocket upgrades pass | both |
 | Addresses | HTTPS to public addresses only, judged on the address really dialled. Loopback needs `local` | `live_sys` native, `full_gateway_relay.py` |
@@ -58,10 +63,10 @@ python3 tests/full_gateway_relay.py "$RUNNER_TEMP/live"
 ## Gaps
 
 * The run loop uses `browser` for the hub's browser commands and `relay` for the model gateway. Nothing in it uses `tool`, and `screen`, `voice` and `files_publish` stay synthetic.
-* No downloads, uploads, clipboard, page dialogs or live screen stream. A page dialog can hold a command until its two-minute limit.
+* No uploads, clipboard or live screen stream. The run loop does not offer `download` to the hub yet, so a bot cannot get the file.
+* A page of another site that repeats a filled password is not covered in pictures.
 * `key` knows named keys and Shift. Letters go through `type`. Screenshots show the visible part of the page at its own scale.
 * A login is typed only into the main page and up to three frames inside it.
 * macOS cannot tell which user connects to a loopback port. A lease for another user is refused there, and the token alone protects the others.
 * A browser helper that starts a session of its own could outlive the browser.
 * Timeouts, the 64 and 128 call limits and slow clients have no test.
-* No name that resolves to a private address is tested, only addresses written out.

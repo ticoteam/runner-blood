@@ -515,7 +515,13 @@ def names_that_lead_inside(b):
                 began = time.monotonic()
                 reply = door.post(ask("echo"))
                 said = reply.read()
-                assert reply.status == 502 and b"not allowed" in said and time.monotonic() - began < 10, (name, reply.status, said)
+                why = b"not allowed"
+                try:
+                    socket.getaddrinfo(name, model.port, type=socket.SOCK_STREAM)
+                except OSError:
+                    # This system knows no address for such a name, so there is none to judge.
+                    why = b"could not be reached"
+                assert reply.status == 502 and why in said and time.monotonic() - began < 10, (name, reply.status, said)
                 b.live.good("revoke", attempt=b.attempt)
             assert model.accepted == 0, "a connection reached a private address"
         # The very same servers answer when they are asked for as this computer itself.

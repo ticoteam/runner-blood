@@ -239,6 +239,14 @@ priv fn answer_content(head: Head, method: str) -> Option<Content> {
     request_content(head)
 }
 
+// An answer to HEAD, or one that says nothing changed, names the length of a
+// body that is not coming. A client that asked for just that must hear it.
+priv fn absent_length(head: Head, method: str) -> Option<u64> {
+    if method != "HEAD" && head.status != 304 { return .None }
+    if header_count(head, "content-length") != 1 || header_count(head, "transfer-encoding") != 0 { return .None }
+    length(header(head, "content-length"))
+}
+
 priv fn hex_value(s: str) -> Option<u64> {
     if s.is_empty() || s.len() > 8 { return .None }
     let n: u64 = 0
@@ -440,7 +448,11 @@ test "an answer without a length lasts until the connection ends" {
     let .Some(body) = answer_content(open, "POST") else { fail std.NotFound {} }
     assert body.framing is .UntilClose
     let .Some(none) = answer_content(open, "HEAD") else { fail std.NotFound {} }
-    assert none.done
+    assert none.done && absent_length(open, "HEAD") is .None
+    let .Some(sized_head) = parse_answer("HTTP/1.1 200 OK\r\nContent-Length: 77\r\n\r\n") else { fail std.NotFound {} }
+    assert absent_length(sized_head, "HEAD") == .Some(77) && absent_length(sized_head, "GET") is .None
+    let .Some(twice) = parse_answer("HTTP/1.1 304 Not Modified\r\nContent-Length: 7\r\nContent-Length: 8\r\n\r\n") else { fail std.NotFound {} }
+    assert absent_length(twice, "GET") is .None
     for bad in ["HTTP/1.1 20 OK\r\n\r\n", "HTTP/1.1 999 X\r\n\r\n", "ICY 200 OK\r\n\r\n", "HTTP/1.1 200OK\r\n\r\n"] {
         assert parse_answer(bad) is .None
     }

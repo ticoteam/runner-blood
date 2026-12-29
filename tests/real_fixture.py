@@ -52,7 +52,8 @@ def prepare(folder):
     openssl("req", "-x509", *curve, "-days", "2", "-subj", "/CN=Tico fixture authority", "-addext",
             "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign", "-keyout", "ca.key", "-out", "ca.pem")
     openssl("req", *curve, "-subj", "/CN=" + SITE, "-keyout", "leaf.key", "-out", "leaf.csr")
-    openssl("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2",
+    # LibreSSL would otherwise sign with SHA-1, which no TLS client takes.
+    openssl("x509", "-req", "-sha256", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2",
             "-extfile", "leaf.ext", "-out", "leaf.pem")
     rows = [("127.0.0.1", name) for name in WEB]
     rows += [(address, name) for name, found in PRIVATE.items() for address in found]
