@@ -240,7 +240,7 @@ priv fn signin_close(mut s: RealSignIn) needs { Local, std.sys.Fs } {
 priv fn signin_abandon(mut s: RealSignIn) needs { Local, std.sys.Fs } {
     if s.phase == "placed" {
         let kept = kept_folder(s.id)
-        if login_restore(s.home, kept, signin_files(s.runtime)) { let _ = try std.sys.Fs.remove_tree(kept) }
+        if login_restore(s.home, kept, signin_files(s.runtime)) { login_forget(kept) }
     }
     signin_close(mut s)
 }
@@ -536,9 +536,55 @@ priv fn signin_checked(mut s: RealSignIn, state: str, now: u64) needs { Local, s
     s.until = now + 30000
 }
 
-// Copies of the old login. Nothing sweeps this folder, so a runner that stops
-// in the middle of a switch leaves the old account where a person finds it.
+// Copies of the old login. A runner that stops in the middle of a switch puts
+// them back when it starts again (logins_recover).
 priv fn kept_folder(id: str) -> str { "login-kept/$id" }
+
+// Written once the copies are whole and before anything is replaced. Without
+// it nothing was replaced, or the switch is over.
+priv const KEPT_RECORD: str = "switch.json"
+
+// What marks the account a file holds. Empty when there is no such file.
+priv fn login_mark(path: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
+    std.enc.hex_32(std.crypto.sha256(text))
+}
+
+priv fn login_record(s: RealSignIn, kept: str) -> bool needs { std.sys.Fs } {
+    let row = std.json.object()
+    row.push("runtime", .Str(s.runtime.clone()))
+    row.push("home", .Str(s.home.clone()))
+    row.push("placed", .Str(login_mark("${s.folder}/${signin_files(s.runtime)[0]}")))
+    plan_file(kept, KEPT_RECORD, row.finish().encode())
+}
+
+// The record goes first. Copies without one are never put back, so a stop
+// between the two cannot undo a switch that worked.
+priv fn login_forget(kept: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove("$kept/$KEPT_RECORD")
+    if (try std.sys.Fs.lstat("$kept/$KEPT_RECORD")) is .Ok(_) { return }
+    let _ = try std.sys.Fs.remove_tree(kept)
+}
+
+// Finish what a stopped runner left of a switch. The new account was never
+// known to work, so the old one goes back.
+priv fn logins_recover(shelf: str) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(shelf) catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        if !plan_name(entry.name) { continue }
+        let kept = "$shelf/${entry.name}"
+        let record = json(std.sys.Fs.read_text("$kept/$KEPT_RECORD") ?? "")
+        let runtime = string(record, "runtime")
+        let home = string(record, "home")
+        if !record.is_object() { login_forget(kept); continue }
+        if !home.starts_with("/") || (runtime != "codex" && runtime != "claude-code") { continue }
+        let files = signin_files(runtime)
+        let now = login_mark("$home/${files[0]}")
+        // Somebody signed in here since. That login is the one they want.
+        let theirs = !now.is_empty() && now != string(record, "placed") && now != login_mark("$kept/${kept_name(files[0])}")
+        if theirs || login_restore(home, kept, files) { login_forget(kept) }
+    }
+}
 
 priv fn kept_name(file: str) -> str { file.replace("/", "-") }
 
@@ -584,8 +630,8 @@ priv fn login_restore(home: str, kept: str, files: Vec<str>) -> bool needs { std
 priv fn signin_place(mut s: RealSignIn, now: u64) needs { Local, std.sys.Fs } {
     let files = signin_files(s.runtime)
     let kept = kept_folder(s.id)
-    if !login_keep(s.home, kept, files) {
-        let _ = try std.sys.Fs.remove_tree(kept)
+    if !login_keep(s.home, kept, files) || !login_record(s, kept) {
+        login_forget(kept)
         signin_fail(mut s, "The new account could not be put in place, so the old one stays")
         return
     }
@@ -598,12 +644,12 @@ priv fn signin_settled(mut s: RealSignIn, works: bool) needs { Local, std.sys.Fs
     let kept = kept_folder(s.id)
     let runtime = s.runtime.clone()
     if works {
-        let _ = try std.sys.Fs.remove_tree(kept)
+        login_forget(kept)
         signin_done(mut s, "signed_in", "Switched account")
         return
     }
     if login_restore(s.home, kept, signin_files(runtime)) {
-        let _ = try std.sys.Fs.remove_tree(kept)
+        login_forget(kept)
         signin_fail(mut s, "The new account did not work in place of the old one, so the old one is back on $runtime")
         return
     }
@@ -793,5 +839,31 @@ test "a switch puts the old login back whole" {
         assert login_restore(home, kept, files)
         assert std.sys.Fs.read_text("$home/.claude.json")? == "old settings"
         assert !(std.sys.Fs.exists("$home/.claude/.credentials.json") ?? true)
+    }
+}
+
+test "a switch cut short is undone, and a login somebody made since stays" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = "${dir.path()}"
+        let shelf = "$root/login-kept"
+        std.sys.Fs.create_dir_mode(shelf, 448)?
+        for name in ["cut", "since", "over"] {
+            let home = "$root/$name"
+            let side = "$root/side-$name"
+            let kept = "$shelf/$name"
+            for folder in [home.clone(), side.clone(), kept.clone()] { std.sys.Fs.create_dir_mode(folder, 448)? }
+            std.sys.Fs.write_durable("$side/auth.json", "new", .Stable)?
+            std.sys.Fs.write_durable("$home/auth.json", if name == "since" { "theirs" } else { "new" }, .Stable)?
+            std.sys.Fs.write_durable("$kept/auth.json", "old", .Stable)?
+            let s = RealSignIn { id: name.clone(), kind: "switch", runtime: "codex", folder: side.clone(), home: home.clone() }
+            if name != "over" { assert login_record(s, kept) }
+        }
+        logins_recover(shelf)
+        assert std.sys.Fs.read_text("$root/cut/auth.json")? == "old"
+        assert std.sys.Fs.read_text("$root/since/auth.json")? == "theirs"
+        assert std.sys.Fs.read_text("$root/over/auth.json")? == "new"
+        assert std.sys.Fs.list(shelf)?.is_empty()
     }
 }

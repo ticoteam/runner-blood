@@ -22,8 +22,9 @@ priv fn real_accounts_open(mut host: RealAccounts) -> bool needs { Local, std.sy
     real_bind(mut base, host.config)
     base.root = std.sys.Fs.resolve(".") ?? ""
     if !base.root.starts_with("/") || base.root.contains("\n") { return false }
-    // A sign-in that a stopped runner left half done cannot be finished. The
-    // old login of a switch is in login-kept, which is never removed here.
+    // A sign-in that a stopped runner left half done cannot be finished. A
+    // switch that had replaced a login is undone first.
+    logins_recover("login-kept")
     let _ = try std.sys.Fs.remove_tree("login-homes")
     host.base = base
     host.on = true

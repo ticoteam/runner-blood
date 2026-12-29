@@ -232,6 +232,10 @@ if NAME in VERSIONS:
             time.sleep(float(waits.read_text()))
         print(VERSIONS[NAME])
     elif "HUB_TOKEN" not in os.environ:
+        # The check of a login that was just put in place of the person's own.
+        if sys.argv[1:] == ["login", "status"] and "CODEX_HOME" not in os.environ and (HOME / "check-waits").exists():
+            journal("placed")
+            time.sleep(60)
         # Usage reads and sign-in checks are the other driver's stand-ins.
         plain = HOME / "plain/bin" / NAME
         os.execv(plain, [str(plain), *sys.argv[1:]])
@@ -619,9 +623,31 @@ def relay_restart():
         assert hub.models == ["Bearer fixture-model-key"] * 2, hub.models
 
 
+def killed_switch():
+    """A runner killed while it changes the account of this computer puts the old login back when it starts again."""
+    with fixture() as hub:
+        own = hub.root / ".codex/auth.json"
+        (hub.root / "check-waits").touch()
+        (hub.root / "plain/approved").touch()
+        hub.logins = [dict(id="switch", kind="switch", runtime="codex")]
+        with runner(hub) as process:
+            until(hub, lambda: said(hub, "placed"), process=process)
+            assert "connected-refresh" in own.read_text(), "the new login was not in place yet"
+            process.kill()
+            process.wait()
+        (hub.root / "check-waits").unlink()
+        hub.logins = []
+        with runner(hub) as process:
+            until(hub, lambda: own.read_text() == "operator-login", process=process)
+            until(hub, lambda: not list((hub.state / "login-kept").glob("*")), process=process)
+            process.send_signal(signal.SIGTERM)
+            assert process.wait(30) == 0
+        base.absent(hub, (hub.root / "run.log").read_text(), "connected-refresh")
+
+
 CASES = dict(pieces=pieces, silence=silence, long_answer=long_answer, long_line=long_line, run_limit=run_limit,
              handed_back=handed_back, container_stop=container_stop, claude_login=claude_login,
-             stopping_renewal=stopping_renewal, relay_restart=relay_restart)
+             stopping_renewal=stopping_renewal, relay_restart=relay_restart, killed_switch=killed_switch)
 
 if __name__ == "__main__":
     failed = []
