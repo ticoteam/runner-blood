@@ -1,5 +1,15 @@
 # Managed merge and tool checks
 
+## Round 2 on Blood 0.0.25
+
+All four jobs passed at [fe8753c](https://github.com/ticoteam/runner-blood/commit/fe8753cc42879a198a7f095344c897bc8e50febd). The [full debug run](https://github.com/ticoteam/runner-blood/actions/runs/52431888749/job/162193191287) passed all 426 native tests with no skips. It also passed managed tool dispatch, provider state, both merge drivers, delayed teardown, loopback integration and the model checks. Both post-abort removals succeeded on the first attempt. The [optimized platform jobs](https://github.com/ticoteam/runner-blood/actions/runs/52431888789) passed on Ubuntu x64, Ubuntu ARM and macOS ARM, including the SQLite expression-index upgrade and clean WAL reopen.
+
+* [Statement reuse](../src/storage/statement_tests.blood) added six native tests covering binding cleanup, reuse after failure, repeated PRAGMAs, eviction, read snapshots and variable cell sizes. The cache holds up to 32 statements per connection. PRAGMAs are prepared afresh.
+* [Hub transfers](../src/hub_tests.blood) added three native tests covering arena lifetime, handle reuse before submission and failed exchanges. The merge moved the explicit tool methods onto the same pooled transport and retained fresh connections for writes without caller-supplied keys, including bodyless DELETE requests. The managed driver checked the HTTP methods, keys and structured errors against the synthetic hub.
+* The debug job measured 2.45 s for checking, 11.86 s for building and 7.80 s for native tests. Advisory lint exited 1 after 0.45 s with the same counts by category as Round 1. The optional [HTTP/1.1 trial](loopback.md) did not run. The results establish neither a connection reuse rate nor a speedup.
+
+## Round 1
+
 **All seven jobs passed at [3250898](https://github.com/ticoteam/runner-blood/commit/3250898cb3841b46e8d09419b68ed7fcd755a5a2).** The [full debug run](https://github.com/ticoteam/runner-blood/actions/runs/52427258916) executed 417 native tests without skips or failures, passed the managed suite and inventory checks, and caught all seven deliberately broken model controls. The [three focused jobs](https://github.com/ticoteam/runner-blood/actions/runs/52427259311) and [three optimized platform jobs](https://github.com/ticoteam/runner-blood/actions/runs/52427259002) also passed. The only nonzero command exit in the debug measurements was advisory lint. This was one full debug trial with optimized subsets.
 
 These follow-ups extend the [development trials](follow-up.md). The comparison remains at [4c2e391](review-results.md#comparison-decision). Pi's first use of a settings directory now includes a server file even when there are no tools. No performance result from the earlier revision measures that extra work.
