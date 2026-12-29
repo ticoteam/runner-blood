@@ -457,6 +457,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         jobs.work = open_work(config)
         jobs.side = open_side(config)
         jobs.prompts = open_prompts(config)
+        jobs.publish = open_publish(config)
     }
     defer jobs_shutdown(mut jobs)
     let job_poll_at: u64 = 0
@@ -629,14 +630,14 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             job_poll_at = at + 250000
         }
         finish_reaps(mut pool, at / 1000)
-        if !active.is_empty() || !pool.reaping.is_empty() || !pool.wakes.is_empty() || browser_waiting(browsers) || account_busy(accounts) || harness_busy(harnesses) || !jobs.active.is_empty() || !jobs.work.keepers.is_empty() || jobs.rewrites.busy || jobs.prompts.running || !jobs.after.is_empty() { idle_since = at }
+        if !active.is_empty() || !pool.reaping.is_empty() || !pool.wakes.is_empty() || browser_waiting(browsers) || account_busy(accounts) || harness_busy(harnesses) || !jobs.active.is_empty() || !jobs.work.keepers.is_empty() || jobs.rewrites.busy || jobs.prompts.running || publish_busy(jobs.publish) || !jobs.after.is_empty() { idle_since = at }
         if !recovering.is_empty() {
             replay_output(db, port, mut pool, mut recovering, mut scratch)?
         }
         if recovering.is_empty() && !bridge.closing && !account_reading(accounts) && !harness_reading(harnesses) && idle_ms > 0 && at >= idle_since + idle_ms * 1000 && active.is_empty() && !outstanding(negotiation, at) { return 0 }
         // A real stop does not wait for a job, which can run for a day. The next
         // start tells the hub what was cut off.
-        if stop_at != 0 && active.is_empty() && !jobs.rewrites.busy && (live || !jobs_hold_restart(jobs)) && !outstanding(negotiation, at) {
+        if stop_at != 0 && active.is_empty() && !jobs.rewrites.busy && (at >= stop_at || !publish_busy(jobs.publish)) && (live || !jobs_hold_restart(jobs)) && !outstanding(negotiation, at) {
             if bridge.drain.stopping && flag(field(config, "synthetic"), "observe_bridge") {
                 let running = runner.lifecycle.running_count(bridge.drain)
                 let returned = bridge.drain.handed_back
@@ -784,6 +785,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             side_watch(mut jobs.side, mut jobs.importer_hint, hinted, port, config, at / 1000, stop_at != 0)
             let closing = bridge.closing || stop_at != 0 || !restart.since.is_empty()
             prompts_watch(mut jobs.prompts, mut accounts.real.plans.prompts, accounts.real.base.tools, at / 1000, closing)
+            publish_watch(mut jobs.publish, at / 1000, closing)
         }
         let worked = false
         if !restart.since.is_empty() && active.is_empty() && !jobs_hold_restart(jobs) &&
@@ -886,6 +888,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let _ = runner.commands.record(config, "runner.turn", report)
                 if active[i].synced && !active[i].lease.lost && active[i].outcome == "completed" {
                     after_keep(mut jobs, active[i].attempt, at / 1000)
+                    publish_after(mut jobs.publish, active[i])
                 }
                 // A capacity hint can race the completion response. Publish
                 // the actual display release even if that hint ran first.
@@ -910,6 +913,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             for k in jobs.work.keepers { watch_run(k.run) }
             for k in jobs.side.children { watch_run(k.run) }
             watch_run(jobs.prompts.run)
+            watch_run(jobs.publish.run)
             if round.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             if negotiation.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             let limit_us: u64 = if active.is_empty() && pool.reaping.is_empty() { 25000 } else { 2000 }

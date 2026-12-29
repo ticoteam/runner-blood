@@ -307,7 +307,7 @@ static int browser_file(const char *path, size_t n) {
 static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
                                 const char *body, size_t bn, const char *key, size_t kn,
                                 size_t cap) {
-    if ((!live.active && (port < 1024 || port > 65535)) || !pn || pn > 1024 || kn > 512) return NULL;
+    if ((!live.active && (port < 1024 || port > 65535)) || !pn || pn > 3000 || kn > 512) return NULL;
     for (size_t i = 0; i < pn; ++i) if (path[i] <= 32 || path[i] >= 127) return NULL;
     for (size_t i = 0; i < kn; ++i) if (key[i] <= 32 || key[i] >= 127) return NULL;
     struct transfer *t = calloc(1, sizeof *t);
@@ -770,7 +770,7 @@ static void *time_transfers(void *unused) {
 
 void *dev_schedule(uint64_t port, const char *path, size_t pn, const char *body, size_t bn,
                    uint64_t delay_ms, uint64_t period_ms, uint64_t span_ms) {
-    if (bn > sizeof(((struct cadence *)0)->body) || period_ms > 86400000 ||
+    if (pn > sizeof(((struct cadence *)0)->path) || bn > sizeof(((struct cadence *)0)->body) || period_ms > 86400000 ||
         span_ms > 86400000 || delay_ms > span_ms) return NULL;
     struct transfer *t = prepare(port, path, pn, body, bn, "", 0, 65536);
     if (!t) return NULL;

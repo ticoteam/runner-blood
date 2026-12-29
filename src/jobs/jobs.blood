@@ -22,6 +22,7 @@ priv struct JobPool {
     work: Work = Work {}
     side: RealSide = RealSide {}
     prompts: RealPrompts = RealPrompts {}
+    publish: RealPublish = RealPublish {}
     container_fixture: bool = false
     residue: u64 = 0
     victim: str = ""
@@ -114,7 +115,7 @@ priv fn container_ready(pool: JobPool) -> bool {
 }
 
 priv fn jobs_hold_restart(pool: JobPool) -> bool {
-    if pool.rewrites.busy || pool.prompts.running || work_holds(pool.work) { return true }
+    if pool.rewrites.busy || pool.prompts.running || publish_busy(pool.publish) || work_holds(pool.work) { return true }
     for j in pool.active {
         if !j.restartable && !j.assigned.is_empty() && !j.stored && !j.finished { return true }
     }

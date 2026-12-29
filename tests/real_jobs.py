@@ -349,5 +349,99 @@ def an_inbox_summary_on_the_persons_own_plan(company):
     hub.call("PUT", "inbox/rules", dict(rewrite=dict(enabled=False)))
 
 
+# What a bot leaves in its folders: work files, and files no one should ever find in Tico.
+LEFT = """set -e
+mkdir -p reports/deep artifacts notes
+echo Forty-two > reports/q3.md
+echo a,b > "artifacts/two words é.csv"
+echo {} > reports/deep/kit.json
+echo plain > notes/mine.md
+echo key > reports/api_keys.csv
+ln -s ../AGENTS.md reports/link.md
+printf '#!/bin/sh\\n' > reports/tool
+echo outside > notes/twice.md
+ln notes/twice.md reports/twice.md
+: > reports/empty.md
+case "$HUB_TOKEN" in
+  tico-file:*) cat "${HUB_TOKEN#tico-file:}" > reports/held.txt ;;
+  *) printf %s "$HUB_TOKEN" > reports/held.txt ;;
+esac
+sha256sum reports/held.txt
+"""
+
+
+@case
+def a_bots_files_after_its_turn(company):
+    """Reports and artifacts show in Tico as the bot's files, each with the time it was written. Keys, programs, links
+    and anything that holds a secret stay on the computer. What a crash or an outage held up arrives once."""
+    hub, computer = company.hub, company.computer("files").enrol().start()
+    bot = computer.bot("files", origin=computer.root / "files.git")
+    folder = computer.projects / "bot-files"
+    (folder / "reports").mkdir()
+    (folder / "reports" / "old.md").write_text("Forty one\n")
+    real_hub.git("add", "-A", cwd=folder)
+    subprocess.run(["git", "-c", "user.name=Ana", "-c", "user.email=ana@acme.example", "commit", "-q", "-m", "Report"], cwd=folder,
+                   check=True, env=dict(PATH="/usr/bin:/bin", HOME=str(folder), GIT_CONFIG_NOSYSTEM="1",
+                                        GIT_AUTHOR_DATE="2026-03-01T12:00:00Z", GIT_COMMITTER_DATE="2026-03-01T12:00:00Z"))
+    real_hub.git("push", "-q", cwd=folder)
+
+    def listed(slug="files"):
+        rows = hub.rows("SELECT v.repo_path, v.name, v.version, v.digest, v.commit_sha, f.state, f.first_activity_at FROM bot_file_versions v "
+                        "JOIN bot_files f ON f.id=v.file_id JOIN bots b ON b.id=f.bot_id WHERE b.slug=? ORDER BY v.repo_path, v.version", slug)
+        return {(row["repo_path"], row["version"]): row for row in rows}
+
+    one_answer(hub, bot.do("left", sh=LEFT), "left", "done left sh=0")
+    wanted = {"reports/old.md", "reports/q3.md", "reports/deep/kit.json", "artifacts/two words é.csv"}
+    eventually(lambda: wanted <= {path for path, _ in listed()}, 60, lambda: sorted(listed()))
+    print("  listed", sorted(listed()))
+    time.sleep(5)
+    seen = listed()
+    old = seen["reports/old.md", 1]
+    print("  the old report", old)
+    assert old["first_activity_at"].startswith("2026-03-01T12:00:00") and old["commit_sha"], old
+    assert seen["artifacts/two words é.csv", 1]["name"] == "two words é.csv"
+    held = computer.journal("sh", "left")[0]["out"].split()[0]
+    assert held not in {row["digest"] for row in seen.values()}, "a file with the turn's key was published"
+    assert {path for path, _ in seen} - {"reports/held.txt"} == wanted, sorted(seen)
+
+    # A changed file is a new version of the same one. Nothing else is sent again.
+    one_answer(hub, bot.do("edit", sh="echo Forty-three > reports/q3.md"), "edit", "done edit sh=0")
+    eventually(lambda: ("reports/q3.md", 2) in listed(), 60, lambda: sorted(listed()))
+    assert {key for key in listed() if key[1] > 1} == {("reports/q3.md", 2)}, sorted(listed())
+
+    # The hub goes away between the files of one turn, and the rest arrive without another turn.
+    many = "for n in $(seq 1 20); do head -c 2000000 /dev/urandom > artifacts/%s-$n.bin; done"
+    def arrived(word):
+        return [key for key in listed() if key[0].startswith(f"artifacts/{word}-")]
+    one_answer(hub, bot.do("many", sh=many % "outage"), "many", "done many sh=0")
+    eventually(lambda: arrived("outage"), 60, "none of the files arrived")
+    hub.kill()
+    time.sleep(3)
+    hub.start()
+    print("  before and after the outage", len(arrived("outage")), end=" ")
+    eventually(lambda: len(arrived("outage")) == 20, 200, lambda: sorted(arrived("outage")))
+    print(len(arrived("outage")))
+
+    # The runner is killed between them. A file it had not noted yet goes with the next turn.
+    one_answer(hub, bot.do("more", sh=many % "crash"), "more", "done more sh=0")
+    computer.kill()
+    print("  before the crash", len(arrived("crash")))
+    computer.start()
+    one_answer(hub, bot.do("last"), "last")
+    eventually(lambda: len(arrived("crash")) == 20, 200, lambda: sorted(arrived("crash")))
+    assert not [key for key in listed() if key[1] > 1 and key[0] != "reports/q3.md"], sorted(listed())
+    assert all(row["state"] == "ready" for row in listed().values()), listed()
+
+    # The bot's own description names other folders.
+    other = computer.bot("folders")
+    (computer.projects / "bot-folders" / "bot.yaml").write_text("files:\n  publish:  # what people see\n    - out\n")
+    one_answer(hub, other.do("folders", sh="mkdir out reports; echo a > out/a.md; echo b > reports/b.md"), "folders", "done folders sh=0")
+    eventually(lambda: ("out/a.md", 1) in listed("folders"), 60, lambda: sorted(listed("folders")))
+    time.sleep(3)
+    assert set(listed("folders")) == {("out/a.md", 1)}, sorted(listed("folders"))
+    log = computer.log.read_text(errors="replace")
+    assert log.count("not publishing reports/api_keys.csv") == 1, "a refusal is said once"
+
+
 if __name__ == "__main__":
     real_hub.main()

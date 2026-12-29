@@ -1,0 +1,810 @@
+// A bot's reports and artifacts, listed in Tico as its files once a turn is
+// over. The run loop starts this program again for each finished turn, one at a
+// time, and hands it the turn's folder and secrets through its input: neither a
+// secret nor a file's name shows in the process table.
+//
+// `publish/BOT.json` holds what the hub has, what is never sent and what waits.
+// A file is written there before it is sent and goes under a key made from its
+// bot, path and content, so after a crash it is sent again and lands once.
+namespace runner
+
+priv const PUBLISH_FOLDER: str = "publish"
+priv const PUBLISH_TURN: u64 = 40
+priv const PUBLISH_LOOK: u64 = 2000
+priv const PUBLISH_DATES: u64 = 500
+priv const PUBLISH_DEEP: u64 = 6
+priv const PUBLISH_TRIES: u64 = 20
+priv const PUBLISH_BYTES: u64 = 26214400
+priv const PUBLISH_ROUTE: u64 = 3000
+priv const PUBLISH_AGAIN: u64 = 60000
+priv const PUBLISH_GIT: str = r#"exec git "$@""#
+
+priv struct RealPublish {
+    registration: str = ""
+    folder: str = ""
+    run: RealRun = RealRun {}
+    running: bool = false
+    waiting: Vec<str> = []
+    // When to try again what the hub did not take, or zero.
+    due: u64 = 0
+}
+
+priv fn open_publish(config: std.json.Value) -> RealPublish needs { Local, std.sys.Fs } {
+    let registration = string(field(config, "synthetic"), "registration")
+    if !registration.starts_with("/") || !flag(config, "claim_work") { return RealPublish {} }
+    let folder = absolute(".")
+    if folder.ends_with("/.") { folder = folder[0..folder.len()-2].clone() }
+    // What an earlier run left is sent first.
+    let left = std.sys.Fs.exists(PUBLISH_FOLDER) ?? false
+    RealPublish { registration, folder, due: if left { 1 } else { 0 } }
+}
+
+priv fn publish_busy(p: RealPublish) -> bool { p.running || !p.waiting.is_empty() }
+
+// A page, a talk with one person and a talk about one customer use a folder
+// that is not the bot's own.
+priv fn publish_turn(attempt: std.json.Value) -> bool {
+    if field(field(attempt, "make_page"), "task").is_object() { return false }
+    personal_room(attempt).is_empty() && !burst_turn(attempt) && !turn_lane(attempt).starts_with("entity:")
+}
+
+priv fn publish_after(mut p: RealPublish, t: Turn) {
+    if p.registration.is_empty() || !t.real.folder.starts_with("/") || !publish_turn(t.attempt) { return }
+    let secrets: Vec<std.json.Value> = []
+    let known = t.veil.forms.clone()
+    for form in known { secrets.push(.Str(form.clone())) }
+    for form in veil_forms(t.real.masks) { if !known.contains(form) { secrets.push(.Str(form.clone())) } }
+    let order = std.json.object()
+    order.push("bot", .Str(t.bot.clone()))
+    order.push("attempt", .Str(t.id.clone()))
+    order.push("root", .Str(t.real.folder.clone()))
+    order.push("folders", field(field(field(t.attempt, "config"), "files"), "publish"))
+    order.push("secrets", .List(secrets))
+    p.waiting.push(order.finish().encode())
+}
+
+// A closing runner still lists the files of the turns it finished, and leaves
+// what the hub did not take to the next one.
+priv fn publish_watch(mut p: RealPublish, now: u64, closing: bool) needs { Local, std.sys.Stdio } {
+    if p.registration.is_empty() { return }
+    if p.running {
+        let step = real_run_step(mut p.run, now)
+        let told = false
+        for text in whole_lines(mut p.run) {
+            let line = json(text)
+            let note = string(line, "note")
+            if !note.is_empty() { std.sys.Stdio.eprintln("Tico runner: $note") }
+            if flag(line, "over") {
+                told = true
+                if flag(line, "left") { p.due = now + PUBLISH_AGAIN }
+            }
+        }
+        if step == "waiting" { return }
+        if !told { p.due = now + PUBLISH_AGAIN }
+        real_run_stop(mut p.run)
+        p.running = false
+    }
+    let order = ""
+    if !p.waiting.is_empty() {
+        order = p.waiting[0].clone()
+        let _ = p.waiting.try_remove(0)
+    } else if p.due != 0 && now >= p.due && !closing { order = "{}" }
+    if order.is_empty() { return }
+    p.due = 0
+    let words: Vec<str> = ["--config", p.registration.clone(), "publish-files"]
+    p.running = real_run_begin(mut p.run, own_program(), words, p.folder, real_inherited(), std.u64.MAX)
+    if p.running { if p.run.child is .Some(c) { let _ = Local.frame(c, order) } }
+    else {
+        p.due = now + PUBLISH_AGAIN
+        std.sys.Stdio.eprintln("Tico runner: files could not be published now; the bot's next turn looks again")
+    }
+}
+
+priv fn publish_finish(mut p: RealPublish) needs { Local } {
+    if p.run.child is .Some(c) { Local.signal_child(c, 0) }
+    let until = Local.elapsed_us() / 1000 + 3000
+    while p.running && real_run_step(mut p.run, Local.elapsed_us() / 1000) == "waiting" {
+        if Local.elapsed_us() / 1000 >= until { break }
+        let _ = Local.wait(20000, 20000)
+    }
+    real_run_stop(mut p.run)
+    p.running = false
+}
+
+// --- Which files may go
+
+// The ending of a name in small letters. The dots a name begins with make none.
+priv fn publish_ending(name: str) -> str {
+    let from: u64 = 0
+    while from < name.len() && name.byte(from) == '.' { from += 1 }
+    let at = name.len()
+    while at > from {
+        at -= 1
+        if name.byte(at) == '.' { return if at + 1 < name.len() { header_lower(name[at..name.len()]) } else { "" } }
+    }
+    ""
+}
+
+priv fn publish_gap(c: u8) -> bool { c == '.' || c == '_' || c == '-' || c == ' ' || c == 9 || c == 10 || c == 13 }
+
+// The word stands alone in the name, as in prod.env or api_keys.csv.
+priv fn publish_says(name: str, word: str) -> bool {
+    if word.len() > name.len() { return false }
+    for i in 0..name.len() - word.len() + 1 {
+        if i > 0 && !publish_gap(name.byte(i-1)) { continue }
+        let end = i + word.len()
+        if end < name.len() && !publish_gap(name.byte(end)) { continue }
+        let same = true
+        for j in 0..word.len() { if name.byte(i+j) != word.byte(j) { same = false; break } }
+        if same { return true }
+    }
+    false
+}
+
+// A name of a file that holds a key by its kind, whatever follows it.
+priv fn publish_key_file(name: str) -> bool {
+    if name.starts_with(".env") { return true }
+    let hidden: Vec<str> = ["credential", "credentials", "secret", "secrets", "password", "passwords", "passwd", "netrc", "npmrc", "pypirc"]
+    for word in hidden { if name == ".$word" || name.starts_with(".$word.") { return true } }
+    let plain: Vec<str> = ["id_rsa", "id_ed25519", "kubeconfig"]
+    for word in plain {
+        for start in ["$word", ".$word"] { if name == start || name.starts_with("$start.") { return true } }
+    }
+    let endings: Vec<str> = [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"]
+    for ending in endings { if name.ends_with(ending) { return true } }
+    false
+}
+
+priv fn publish_credential(raw: str) -> bool {
+    let name = header_lower(raw)
+    if publish_key_file(name) { return true }
+    // A text or a picture about passwords is not a list of them.
+    let shown: Vec<str> = [".html", ".md", ".pdf", ".txt", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".docx", ".pptx", ".mp4"]
+    if shown.contains(publish_ending(name)) { return false }
+    let words: Vec<str> = ["env", "credential", "credentials", "secret", "secrets", "password", "passwords", "passwd",
+        "id_rsa", "id_ed25519", "netrc", "npmrc", "pypirc", "kubeconfig"]
+    for first in ["api", "private"] {
+        for gap in ["", "-", "_", " "] { words.push("$first${gap}key"); words.push("$first${gap}keys") }
+    }
+    for word in words { if publish_says(name, word) { return true } }
+    false
+}
+
+// A file a computer would run: by its ending, by its first bytes, or a script
+// without an ending.
+priv fn publish_program(name: str, data: [u8]) -> bool {
+    let end = name.len()
+    while end > 0 && name.byte(end-1) == '.' { end -= 1 }
+    let ending = publish_ending(name[0..end])
+    let endings: Vec<str> = [".app", ".apk", ".appimage", ".bat", ".cmd", ".com", ".command", ".cpl", ".deb", ".dll", ".dmg",
+        ".dylib", ".elf", ".exe", ".hta", ".ipa", ".jar", ".lnk", ".msi", ".msp", ".mpkg", ".pif", ".pkg", ".ps1", ".psm1",
+        ".reg", ".rpm", ".run", ".scr", ".sh", ".bash", ".zsh", ".csh", ".ksh", ".so", ".sys", ".vbe", ".vbs", ".wsf", ".wsh"]
+    if endings.contains(ending) { return true }
+    if ending.is_empty() && data.len() >= 2 && data[0] == '#' && data[1] == '!' { return true }
+    if data.len() < 4 { return false }
+    let first = data[0].to_u64() * 16777216 + data[1].to_u64() * 65536 + data[2].to_u64() * 256 + data[3].to_u64()
+    // ELF, and Mach-O in both byte orders, for 32 and 64 bits and for several.
+    let magic: Vec<u64> = [2135247942, 4277009102, 4277009103, 3472551422, 3489328638, 3405691582, 3405691583, 3216703178]
+    magic.contains(first)
+}
+
+priv struct PublishFile {
+    why: str = ""
+    data: Vec<u8> = []
+    modified: i64 = 0
+}
+
+priv fn publish_no(why: str) -> PublishFile { PublishFile { why: why.clone() } }
+
+// The file as it is now, or why it is never sent. No part of its path below the
+// bot's folder is a link, so nothing outside that folder can be reached.
+priv fn publish_read(root: str, rel: str) -> PublishFile needs { std.sys.Fs } {
+    let parts = rel.split("/")
+    let path = root.clone()
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." { return publish_no("That path is outside the bot's checkout") }
+        path = "$path/$part"
+        let step = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return publish_no("$rel is not a regular file") }
+        if step.kind is .Symlink { return publish_no("$part is a symbolic link, which is never published") }
+    }
+    let name = parts[parts.len()-1].clone()
+    let found = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return publish_no("$rel is not a regular file") }
+    if !(found.kind is .File) { return publish_no("$rel is not a regular file") }
+    if publish_credential(name) { return publish_no("$name looks like a credential, so it is never published") }
+    if publish_program(name, "") { return publish_no("$name is a program, so it is never published") }
+    if found.nlink > 1 { return publish_no("$rel has more than one hard link, so it may be another file under a new name") }
+    if found.len == 0 { return publish_no("An empty file is not published") }
+    if found.len > PUBLISH_BYTES { return publish_no("A file is at most 25 MB; this one is ${found.len / 1048576} MB") }
+    if query_quote(rel).len() + query_quote(name).len() > PUBLISH_ROUTE - 700 { return publish_no("its name is too long") }
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return publish_no("$rel could not be read") }
+    if data.len() > PUBLISH_BYTES { return publish_no("A file is at most 25 MB") }
+    if publish_program(name, data) { return publish_no("$name is a program, so it is never published") }
+    PublishFile { data, modified: found.modified.ns }
+}
+
+// --- Which folders are looked at
+
+priv struct PublishPlan {
+    told: bool = false
+    folders: Vec<str> = []
+    problem: str = ""
+}
+
+// A line of YAML without its comment.
+priv fn yaml_code(line: str) -> str {
+    let quote: u8 = 0
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if quote != 0 {
+            if c == quote { quote = 0 }
+            continue
+        }
+        if c == '"' || c == 39 { quote = c }
+        else if c == '#' && (i == 0 || line.byte(i-1) == ' ' || line.byte(i-1) == 9) { return line[0..i].clone() }
+    }
+    line.clone()
+}
+
+priv fn yaml_indent(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == ' ' { n += 1 }
+    n
+}
+
+priv fn yaml_word(raw: str) -> Option<str> {
+    let text = raw.trim().clone()
+    if text.len() >= 2 {
+        let first = text.byte(0)
+        if (first == '"' || first == 39) && text.byte(text.len()-1) == first {
+            let inner = text[1..text.len()-1].clone()
+            return if inner.contains("\\") || inner.contains("\"") || inner.contains("'") { .None } else { .Some(inner) }
+        }
+    }
+    for odd in ["{", "}", "[", "]", "&", "*", "!", "|", ">", "\"", "'", ": "] { if text.contains(odd) { return .None } }
+    .Some(text)
+}
+
+priv fn yaml_flow(raw: str) -> PublishPlan {
+    let text = raw.trim().clone()
+    if text.is_empty() || text == "~" || text == "null" { return PublishPlan {} }
+    if !text.starts_with("[") { return PublishPlan {} }
+    if !text.ends_with("]") { return PublishPlan { problem: "its list of folders cannot be read" } }
+    let plan = PublishPlan { told: true }
+    for item in text[1..text.len()-1].split(",") {
+        let .Some(word) = yaml_word(item) else { return PublishPlan { problem: "its list of folders cannot be read" } }
+        if !word.is_empty() { plan.folders.push(word) }
+    }
+    plan
+}
+
+// `files: publish:` of a bot's own description, and nothing else of it. A list
+// this cannot read publishes nothing, because the person named folders there.
+priv fn yaml_publish(text: str) -> PublishPlan {
+    let lines: Vec<str> = []
+    for raw in text.split("\n") {
+        let line = yaml_code(raw.replace("\r", ""))
+        if !line.trim().is_empty() { lines.push(line) }
+    }
+    let at: u64 = 0
+    while at < lines.len() && !lines[at].starts_with("files:") { at += 1 }
+    if at == lines.len() { return PublishPlan {} }
+    let rest = lines[at][6..lines[at].len()].trim().clone()
+    if !rest.is_empty() {
+        if !rest.starts_with("{") { return PublishPlan {} }
+        let body = rest[1..rest.len()].trim().clone()
+        if !body.contains("publish") { return PublishPlan {} }
+        if !body.starts_with("publish:") || !body.ends_with("}") { return PublishPlan { problem: "its list of folders cannot be read" } }
+        return yaml_flow(body[8..body.len()-1])
+    }
+    at += 1
+    while at < lines.len() && yaml_indent(lines[at]) > 0 && !lines[at].trim().starts_with("publish:") { at += 1 }
+    if at == lines.len() || yaml_indent(lines[at]) == 0 { return PublishPlan {} }
+    let indent = yaml_indent(lines[at])
+    let named = lines[at].trim().clone()
+    let value = named[8..named.len()].trim().clone()
+    at += 1
+    if !value.is_empty() {
+        while value.starts_with("[") && !value.ends_with("]") && at < lines.len() {
+            value.push(" ")
+            value.push(lines[at].trim())
+            at += 1
+        }
+        return yaml_flow(value)
+    }
+    let plan = PublishPlan {}
+    while at < lines.len() && yaml_indent(lines[at]) >= indent {
+        let line = lines[at].trim().clone()
+        if !line.starts_with("- ") { break }
+        let .Some(word) = yaml_word(line[2..line.len()]) else { return PublishPlan { problem: "its list of folders cannot be read" } }
+        plan.told = true
+        plan.folders.push(word)
+        at += 1
+    }
+    plan
+}
+
+priv fn publish_folder_names(raw: Vec<str>) -> Vec<str> {
+    let kept: Vec<str> = []
+    for item in raw {
+        let name = item.trim().clone()
+        while name.starts_with("/") { name = name[1..name.len()].clone() }
+        while name.ends_with("/") { name = name[0..name.len()-1].clone() }
+        if !name.is_empty() && !kept.contains(name) { kept.push(name) }
+    }
+    kept
+}
+
+priv fn publish_plan(given: std.json.Value, root: str) -> PublishPlan needs { std.sys.Fs } {
+    if given is .List {
+        let named: Vec<str> = []
+        for item in rows(given) { if item is .Str(name) { named.push(name.clone()) } }
+        return PublishPlan { told: true, folders: publish_folder_names(named) }
+    }
+    for name in ["bot.yaml", "employee.yaml"] {
+        let found = std.sys.Fs.lstat("$root/$name") catch { std.sys.IoError { .. } => continue }
+        if !(found.kind is .File) || found.len > 1000000 { return PublishPlan { problem: "its $name cannot be read" } }
+        let text = std.sys.Fs.read_text("$root/$name") catch { _ => return PublishPlan { problem: "its $name cannot be read" } }
+        let plan = yaml_publish(text)
+        if !plan.problem.is_empty() { return plan }
+        if plan.told { return PublishPlan { told: true, folders: publish_folder_names(plan.folders) } }
+        break
+    }
+    PublishPlan { folders: ["reports", "artifacts"] }
+}
+
+// --- What was found and what is known
+
+priv struct PublishFound {
+    rel: str
+    why: str = ""
+    seen: bool = false
+    modified: i64 = 0
+    digest: str = ""
+    time: str = ""
+    commit: str = ""
+}
+
+priv struct PublishRow {
+    rel: str
+    digest: str
+    attempt: str
+    root: str
+    commit: str = ""
+    modified: str = ""
+    tries: u64 = 0
+}
+
+// Every map leads from a file's path: to the content the hub has, to why it is
+// refused, to the content that held a secret, and to the content given up on.
+priv struct PublishBook {
+    bot: str
+    done: Map<str, str> = []
+    refused: Map<str, str> = []
+    secret: Map<str, str> = []
+    failed: Map<str, str> = []
+    queue: Vec<PublishRow> = []
+}
+
+priv fn publish_map(value: std.json.Value) -> Map<str, str> {
+    let out: Map<str, str> = []
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() { if values[i] is .Str(text) { out.insert(keys[i].clone(), text.clone()) } }
+    }
+    out
+}
+
+priv fn publish_pairs(map: Map<str, str>) -> std.json.Value {
+    let out = std.json.object()
+    for key in map.keys_view() { out.push(key.clone(), .Str(map.lookup(key) ?? "")) }
+    out.finish()
+}
+
+priv fn publish_open_book(bot: str, held: std.json.Value) -> PublishBook {
+    let book = PublishBook { bot: bot.clone(), done: publish_map(field(held, "done")), refused: publish_map(field(held, "refused")),
+        secret: publish_map(field(held, "secret")), failed: publish_map(field(held, "failed")) }
+    for row in rows(field(held, "queue")) {
+        let entry = PublishRow { rel: string(row, "rel"), digest: string(row, "digest"), attempt: string(row, "attempt"),
+            root: string(row, "root"), commit: string(row, "commit"), modified: string(row, "modified"), tries: number(row, "tries", 0) }
+        if !entry.rel.is_empty() && entry.digest.len() == 64 && entry.root.starts_with("/") { book.queue.push(entry) }
+    }
+    book
+}
+
+priv fn publish_book_text(book: PublishBook) -> str {
+    let queue: Vec<std.json.Value> = []
+    for entry in book.queue {
+        let row = std.json.object()
+        row.push("rel", .Str(entry.rel.clone()))
+        row.push("digest", .Str(entry.digest.clone()))
+        row.push("attempt", .Str(entry.attempt.clone()))
+        row.push("root", .Str(entry.root.clone()))
+        row.push("commit", .Str(entry.commit.clone()))
+        row.push("modified", .Str(entry.modified.clone()))
+        row.push("tries", std.json.Value.from_u64(entry.tries))
+        queue.push(row.finish())
+    }
+    let out = std.json.object()
+    out.push("done", publish_pairs(book.done))
+    out.push("refused", publish_pairs(book.refused))
+    out.push("secret", publish_pairs(book.secret))
+    out.push("failed", publish_pairs(book.failed))
+    out.push("queue", .List(queue))
+    out.finish().encode()
+}
+
+// A lost book is not a lost file: the hub says which files it already has.
+priv fn publish_load(bot: str) -> PublishBook needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$PUBLISH_FOLDER/$bot.json") catch { _ => return PublishBook { bot: bot.clone() } }
+    publish_open_book(bot, json(text))
+}
+
+priv fn publish_save(book: PublishBook) -> bool needs { std.sys.Fs } {
+    if !job_dir(PUBLISH_FOLDER) { return false }
+    let place = "$PUBLISH_FOLDER/${book.bot}"
+    std.sys.Fs.write_durable("$place.next", publish_book_text(book), .Stable) catch { std.sys.IoError { .. } => return false }
+    std.sys.Fs.rename("$place.next", "$place.json") catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv struct PublishStop {
+    place: str
+    depth: u64 = 0
+}
+
+priv fn publish_walk(root: str, folders: Vec<str>, book: PublishBook) -> Vec<PublishFound> needs { std.sys.Fs } {
+    let found: Vec<PublishFound> = []
+    for folder in folders {
+        let real = true
+        let base = root.clone()
+        for part in folder.split("/") {
+            if part.is_empty() || part == "." || part == ".." { real = false; break }
+            base = "$base/$part"
+            let step = std.sys.Fs.lstat(base) catch { std.sys.IoError { .. } => { real = false; break } }
+            if !(step.kind is .Dir) { real = false; break }
+        }
+        if !real { continue }
+        let ahead: Vec<PublishStop> = [PublishStop { place: folder.clone() }]
+        while !ahead.is_empty() {
+            let stop = ahead[ahead.len()-1].clone()
+            let _ = ahead.try_remove(ahead.len()-1)
+            let inside = stop.place.clone()
+            let entries = std.sys.Fs.list("$root/$inside") catch { std.sys.IoError { .. } => continue }
+            for entry in entries {
+                // The Mac's folder settings are not anything the bot made.
+                if entry.name == ".DS_Store" { continue }
+                let rel = "$inside/${entry.name}"
+                let seen = book.done.contains(rel) || book.refused.contains(rel)
+                let at = std.sys.Fs.lstat("$root/$rel") catch { std.sys.IoError { .. } => continue }
+                if at.kind is .Dir {
+                    if stop.depth < PUBLISH_DEEP && !entry.name.starts_with(".") { ahead.push(PublishStop { place: rel, depth: stop.depth + 1 }) }
+                    continue
+                }
+                let why = if at.kind is .Symlink { "is a symbolic link" } else { "" }
+                found.push(PublishFound { rel, why, seen, modified: at.modified.ns })
+            }
+        }
+    }
+    publish_order_of(found)
+}
+
+// Files never looked at go first, because a new checkout gives all of them one
+// time. Then the newest, so an edit of this turn is among those looked at.
+priv fn publish_order_of(all: Vec<PublishFound>) -> Vec<PublishFound> {
+    let fresh: Vec<PublishFound> = []
+    let rest: Vec<PublishFound> = []
+    for item in all { if item.seen { rest.push(item.clone()) } else { fresh.push(item.clone()) } }
+    fresh.sort_by { a, b => if a.modified == b.modified { a.rel.cmp(b.rel) } else { b.modified.cmp(a.modified) } }
+    rest.sort_by { a, b => if a.modified == b.modified { a.rel.cmp(b.rel) } else { b.modified.cmp(a.modified) } }
+    let most = std.num.min<u64>(fresh.len(), PUBLISH_LOOK) + PUBLISH_TURN * 5
+    for item in rest { fresh.push(item.clone()) }
+    let kept: Vec<PublishFound> = []
+    for item in fresh { if kept.len() < most { kept.push(item.clone()) } }
+    kept
+}
+
+priv fn publish_digest(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+priv fn publish_refuse(mut book: PublishBook, rel: str, why: str) needs { std.sys.Stdio } {
+    // Said once for each file and reason, and remembered over a restart.
+    if (book.refused.lookup(rel) ?? "") == why { return }
+    book.refused.insert(rel.clone(), why.clone())
+    keep_note("${book.bot}: not publishing $rel: $why")
+}
+
+// Files the hub may not have as they are now.
+priv fn publish_scan(mut k: Keep, mut book: PublishBook, root: str, folders: Vec<str>, secrets: Vec<str>) -> Vec<PublishFound>
+    needs { Local, std.sys.Fs, std.sys.Stdio } {
+    let found: Vec<PublishFound> = []
+    for item in publish_walk(root, folders, book) {
+        keep_hear(mut k)
+        if k.quit { return [] }
+        if !item.why.is_empty() { publish_refuse(mut book, item.rel, item.why); continue }
+        let file = publish_read(root, item.rel)
+        if !file.why.is_empty() { publish_refuse(mut book, item.rel, file.why); continue }
+        let digest = publish_digest(file.data)
+        if (book.done.lookup(item.rel) ?? "") == digest || (book.failed.lookup(item.rel) ?? "") == digest { continue }
+        let waits = false
+        for row in book.queue { if row.rel == item.rel && row.digest == digest { waits = true } }
+        if waits { continue }
+        // A later turn may hold other secrets, so the content that held one of
+        // this turn's stays refused until it changes.
+        let holds = (book.secret.lookup(item.rel) ?? "") == digest
+        if !holds {
+            let text = std.text.from_utf8_lossy(file.data)
+            for secret in secrets { if text.contains(secret) { holds = true; break } }
+        }
+        if holds {
+            book.secret.insert(item.rel.clone(), digest)
+            publish_refuse(mut book, item.rel, "holds a secret")
+            continue
+        }
+        let _ = book.secret.remove(item.rel)
+        let _ = book.refused.remove(item.rel)
+        found.push(PublishFound { rel: item.rel.clone(), modified: file.modified, digest })
+    }
+    found
+}
+
+// Seconds with three places, or nothing when the time is unknown.
+priv fn publish_seconds(ns: i64) -> str {
+    if ns <= 0 { return "" }
+    let ms = (ns / 1000000).to_u64()
+    let part = "${ms % 1000}"
+    while part.len() < 3 { part = "0$part" }
+    "${ms / 1000}.$part"
+}
+
+priv fn publish_git(mut k: Keep, root: str, words: Vec<str>) -> (i64, str) needs { Local } {
+    let all: Vec<str> = ["--no-optional-locks", "--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+        "-c", "core.quotePath=false", "-c", "safe.directory=$root", "-C", root.clone()]
+    for word in words { all.push(word.clone()) }
+    let (code, out) = keep_tool_until(mut k, PUBLISH_GIT, all, root, keep_git_vars(""), 20000000, 120000)
+    (code, std.text.from_utf8_lossy(out.view_of()))
+}
+
+// A committed file is as old as the last commit that changed it, because a new
+// checkout dates every file today. Any other file has its own time. The commit
+// is named only when the bot's remote has it.
+priv fn publish_dates(mut k: Keep, root: str, folders: Vec<str>, mut found: Vec<PublishFound>) needs { Local } {
+    for item in mut found { item.time = publish_seconds(item.modified) }
+    let listing: Vec<str> = ["ls-files", "-z", "--"]
+    let changes: Vec<str> = ["diff", "--name-only", "--relative", "--no-ext-diff", "--no-textconv", "--no-renames", "-z", "HEAD", "--"]
+    for folder in folders { listing.push(folder.clone()); changes.push(folder.clone()) }
+    let (listed, names) = publish_git(mut k, root, listing)
+    let (compared, edits) = publish_git(mut k, root, changes)
+    if listed != 0 || compared != 0 { return }
+    let clean: Set<str> = []
+    for name in names.split("\0") { let _ = clean.insert(name.clone()) }
+    for name in edits.split("\0") { let _ = clean.remove(name) }
+    let (counted, unsent) = publish_git(mut k, root, ["rev-list", "--count", "@{u}..HEAD"])
+    let (headed, head) = publish_git(mut k, root, ["rev-parse", "HEAD"])
+    let commit = if counted == 0 && headed == 0 && unsent.trim() == "0" { head.trim().clone() } else { "" }
+    for item in mut found {
+        if k.quit { return }
+        if !clean.contains(item.rel) || item.rel.contains("\n") { continue }
+        item.commit = commit.clone()
+        let (code, said) = publish_git(mut k, root, ["log", "-1", "--format=%ct", "HEAD", "--", item.rel.clone()])
+        let seconds = std.num.parse_u64(said.trim()) ?? 0
+        if code == 0 && seconds > 0 { item.time = "$seconds.000" }
+    }
+}
+
+// Which of these files the hub already has. Only their times are sent. A hub
+// without the route has none, and then every file is sent.
+priv fn publish_known(k: Keep, bot: str, attempt: str, found: Vec<PublishFound>) -> Set<str> needs { Local } {
+    let known: Set<str> = []
+    let start: u64 = 0
+    while start < found.len() {
+        let end = std.num.min<u64>(found.len(), start + PUBLISH_DATES)
+        let files: Vec<str> = []
+        for i in start..end {
+            let path = std.json.encode(found[i].rel)
+            let time = empty_or(found[i].time, "null")
+            files.push("{\"path\":$path,\"digest\":\"${found[i].digest}\",\"modified\":$time}")
+        }
+        let who = std.json.encode(bot)
+        let run = std.json.encode(attempt)
+        let list = std.text.join(files, ",")
+        let body = "{\"bot\":$who,\"attempt\":$run,\"files\":[$list]}"
+        let digest = publish_digest(body)
+        let answer = exchange(k.port, "POST", "files/dates", body, "file-dates:$bot:${digest[0..32]}", 2000000)
+        if !success(answer) { break }
+        for path in rows(field(answer.body, "known")) { if path is .Str(name) { let _ = known.insert(name.clone()) } }
+        start = end
+    }
+    known
+}
+
+priv fn publish_turn_files(mut k: Keep, order: std.json.Value) needs { Local, std.sys.Fs, std.sys.Stdio } {
+    let bot = string(order, "bot")
+    let root = string(order, "root")
+    let attempt = string(order, "attempt")
+    if !identifier(bot) || bot.starts_with(".") || !root.starts_with("/") { return }
+    // A folder made for one page is not the bot's.
+    let page = std.sys.Fs.exists("$root/.tico-make-page-attempt") ?? true
+    if page { return }
+    let plan = publish_plan(field(order, "folders"), root)
+    if !plan.problem.is_empty() { keep_note("$bot: not publishing files: ${plan.problem}"); return }
+    let secrets: Vec<str> = []
+    for secret in rows(field(order, "secrets")) { if secret is .Str(text) { secrets.push(text.clone()) } }
+    let book = publish_load(bot)
+    let before = publish_book_text(book)
+    let found = publish_scan(mut k, mut book, root, plan.folders, secrets)
+    if k.quit { return }
+    let count: u64 = 0
+    if !found.is_empty() {
+        publish_dates(mut k, root, plan.folders, mut found)
+        if k.quit { return }
+        let known = publish_known(k, bot, attempt, found)
+        for item in found {
+            if known.contains(item.rel) { book.done.insert(item.rel.clone(), item.digest.clone()); continue }
+            if count >= PUBLISH_TURN { continue }
+            count += 1
+            book.queue.push(PublishRow { rel: item.rel.clone(), digest: item.digest.clone(), attempt: attempt.clone(), root: root.clone(),
+                commit: item.commit.clone(), modified: item.time.clone() })
+        }
+    }
+    keep_hear(mut k)
+    if k.quit || publish_book_text(book) == before { return }
+    if !publish_save(book) { keep_note("$bot: its files could not be noted for publishing; its next turn looks again"); return }
+    let noun = if count == 1 { "file" } else { "files" }
+    if count > 0 { keep_note("$bot: publishing $count $noun") }
+}
+
+// --- Sending
+
+priv fn publish_key(bot: str, row: PublishRow) -> str {
+    let place = publish_digest(row.rel)
+    "file:$bot:${place[0..16]}:${row.digest[0..32]}:t"
+}
+
+priv fn publish_route(bot: str, row: PublishRow, failed: bool) -> str {
+    let parts = row.rel.split("/")
+    let route = "files/uploads?bot=${query_quote(bot)}&attempt=${query_quote(row.attempt)}&path=${query_quote(row.rel)}&name=${query_quote(parts[parts.len()-1])}"
+    if !row.commit.is_empty() { route.push("&commit=${query_quote(row.commit)}") }
+    if !row.modified.is_empty() { route.push("&modified=${row.modified}") }
+    if failed { route.push("&sync=failed") }
+    route
+}
+
+// Empty when the hub has it. "changed" is left to the next turn, "away" and
+// "later" are tried again, and any other word is why it never goes.
+priv fn publish_send(k: Keep, bot: str, row: PublishRow) -> str needs { Local, std.sys.Fs } {
+    let file = publish_read(row.root, row.rel)
+    if !file.why.is_empty() { return file.why.clone() }
+    if publish_digest(file.data) != row.digest { return "changed" }
+    let answer = exchange(k.port, "POST", publish_route(bot, row, false), file.data, publish_key(bot, row), 2000000)
+    if success(answer) { return "" }
+    if answer.status == 0 { return "away" }
+    if retryable(answer) || answer.status < 400 { return "later" }
+    empty_or(failure_field(answer, "detail"), "the hub answered ${answer.status}")
+}
+
+// True when something still waits for another try.
+priv fn publish_drain(mut k: Keep) -> bool needs { Local, std.sys.Fs, std.sys.Stdio } {
+    let entries = std.sys.Fs.list(PUBLISH_FOLDER) catch { std.sys.IoError { .. } => return false }
+    let left = false
+    for entry in entries {
+        if !entry.name.ends_with(".json") { continue }
+        let bot = entry.name[0..entry.name.len()-5].clone()
+        if !identifier(bot) { continue }
+        let book = publish_load(bot)
+        let at: u64 = 0
+        while at < book.queue.len() {
+            keep_hear(mut k)
+            if k.quit { return true }
+            let row = book.queue[at].clone()
+            let told = publish_send(k, bot, row)
+            // The runner that takes over reads the same book, so one that was
+            // left behind during a slow upload writes nothing more in it.
+            keep_hear(mut k)
+            if k.quit || told == "away" { return true }
+            if told == "later" && row.tries + 1 < PUBLISH_TRIES {
+                book.queue[at].tries = row.tries + 1
+                at += 1
+                left = true
+            } else {
+                let _ = book.queue.try_remove(at)
+                if told.is_empty() { book.done.insert(row.rel.clone(), row.digest.clone()) }
+                else if told != "changed" {
+                    let why = if told == "later" { "the hub did not take it" } else { told.clone() }
+                    keep_note("$bot: could not publish ${row.rel} ($why); it shows as not synced")
+                    book.failed.insert(row.rel.clone(), row.digest.clone())
+                    // Its page then says so, and offers no link that opens nothing.
+                    let _ = exchange(k.port, "POST", publish_route(bot, row, true), "", "${publish_key(bot, row)}:not-synced", 2000000)
+                }
+            }
+            if !publish_save(book) { return true }
+        }
+    }
+    left
+}
+
+priv fn publish_heard(mut k: Keep) -> std.json.Value needs { Local } {
+    let held = std.bytes.Bytes.new()
+    let room = std.bytes.Bytes.zeroed(65536)
+    let until = keep_now() + 30000
+    while keep_now() < until {
+        let n = Local.heard(mut room.slice_mut(0, 65536))
+        if n < 0 { k.quit = true; return .Null }
+        if n == 0 { let _ = Local.wait(5000, 5000); continue }
+        let size = n.to_u64()
+        held.push_bytes(room.view_of()[0..size])
+        if room.view_of()[size-1] == '\n' { return json(held.to_str() ?? "") }
+    }
+    .Null
+}
+
+// The child side. It is not in the help, because only the run loop starts it,
+// in the private state folder.
+priv fn publish_files(args: Vec<str>, named: str) -> u8 needs { Local, std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 1 || !named.starts_with("/") { return usage_error("expected publish-files") }
+    let home = absolute(".")
+    if home.ends_with("/.") { home = home[0..home.len()-2].clone() }
+    if home.is_empty() { return 1 }
+    let r = read_registration(named)
+    if !r.problem.is_empty() { return 1 }
+    if !connect_hub(r.origin, string(r.data, "token"), false).is_empty() { return 1 }
+    let k = Keep { id: "publish", port: r.port, home }
+    let order = publish_heard(mut k)
+    if k.quit || !order.is_object() { return 1 }
+    if !string(order, "bot").is_empty() { publish_turn_files(mut k, order) }
+    if k.quit { return 1 }
+    let left = publish_drain(mut k)
+    keep_say("{\"over\":true,\"left\":$left}")
+    0
+}
+
+test "names of keys and programs are never published" {
+    for name in [".env", ".env.md", "prod.env", "api_keys.csv", "API-Key.json", "private key.csv", "id_ed25519.txt", "server.PEM", "a.key", ".npmrc", "credentials"] {
+        assert publish_credential(name)
+    }
+    for name in ["report.md", "prod.env.md", "passwords.html", "environment.csv", "monkey.csv", ".gitignore", "raw.bin", "Makefile"] {
+        assert !publish_credential(name)
+    }
+    for name in ["tool.exe", "tool.exe.", "run.SH", "a.dmg"] { assert publish_program(name, "") }
+    for name in ["Makefile", "captions.srt", "run", ".sh"] { assert !publish_program(name, "") }
+    let elf: Vec<u8> = [127, 69, 76, 70, 2]
+    let mach: Vec<u8> = [207, 250, 237, 254]
+    assert publish_program("tool", elf) && publish_program("tool.txt", mach)
+    let script = "#!/bin/sh"
+    assert publish_program("tool", script) && !publish_program("tool.txt", script)
+}
+
+test "a bot's own description names the folders" {
+    let block = yaml_publish("name: a\nfiles:\n  other: 1\n  publish:   # shown to people\n    - reports\n    - \"out/pages\"\nmodel: x\n")
+    assert block.told && block.folders == ["reports", "out/pages"]
+    let level = yaml_publish("files:\n  publish:\n  - a\n  - b\n")
+    assert level.folders == ["a", "b"]
+    let flow = yaml_publish("files: {publish: [a, 'b']}\n")
+    assert flow.told && flow.folders == ["a", "b"]
+    let split = yaml_publish("files:\n  publish: [a,\n    b]\n")
+    assert split.folders == ["a", "b"]
+    let none = yaml_publish("files:\n  publish: []\n")
+    assert none.told && none.folders.is_empty()
+    let silent = yaml_publish("name: files\nmodel: x\n")
+    assert !silent.told && silent.problem.is_empty()
+    assert !yaml_publish("files:\n  publish: [a, &b c]\n").problem.is_empty()
+    assert publish_folder_names(["/a/", " b ", "/"]) == ["a", "b"]
+}
+
+test "a file is sent under a key of its bot, path and content" {
+    let digest = publish_digest("x")
+    let row = PublishRow { rel: "reports/q 3.md", digest, attempt: "at", root: "/r", modified: "12.050" }
+    assert publish_key("b", row).ends_with(":${digest[0..32]}:t")
+    assert publish_route("b", row, false) == "files/uploads?bot=b&attempt=at&path=reports%2Fq+3.md&name=q+3.md&modified=12.050"
+    assert publish_route("b", row, true).ends_with("&sync=failed")
+    assert publish_seconds(12050999999) == "12.050" && publish_seconds(0).is_empty()
+}
+
+test "what was published is remembered over a restart" {
+    let book = PublishBook { bot: "b" }
+    book.done.insert("a.md", "1")
+    book.queue.push(PublishRow { rel: "b.md", digest: publish_digest("b"), attempt: "at", root: "/r", tries: 3 })
+    let back = publish_open_book("b", json(publish_book_text(book)))
+    assert (back.done.lookup("a.md") ?? "") == "1" && back.queue.len() == 1 && back.queue[0].tries == 3
+    let old = PublishFound { rel: "old", seen: true, modified: 9 }
+    let fresh = PublishFound { rel: "new", modified: 1 }
+    let order = publish_order_of([old, fresh])
+    assert order[0].rel == "new" && order.len() == 2
+}
