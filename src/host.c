@@ -386,10 +386,12 @@ static struct transfer *prepare_as(const char *bearer, uint64_t port, const char
     SET(NOSIGNAL, 1L);
     SET(SOCKOPTFUNCTION, private_socket);
     /* A hub can close an idle connection just as a request leaves. libcurl then
-     * sends that request once more. Allow this for reads and for keys chosen by
-     * the caller, which stay stable across retries. Other POSTs connect afresh
-     * and are sent at most once. */
-    if (!kn && (bn || binary)) SET(FRESH_CONNECT, 1L);
+     * sends that request once more, with the same key. A real hub answers a key
+     * it has seen before as it did the first time, so any request with a key may
+     * use an open connection. Without one, each input poll and lease renewal
+     * would pay for a handshake, and close a connection a first text could use.
+     * The development hub's own keys promise nothing, so there it connects afresh. */
+    if (!live.active && !kn && (bn || binary)) SET(FRESH_CONNECT, 1L);
     SET(HTTPHEADER, t->headers);
     SET(WRITEFUNCTION, receive);
     SET(WRITEDATA, &t->reply);
