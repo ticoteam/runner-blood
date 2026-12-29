@@ -320,6 +320,13 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             record_events(db, mut t, [notice], now_us())?
             t.outcome = "interrupted"
         }
+        if t.real.active && !t.admitted && t.outcome == "failed" && !held_result(t).contains("\"limited\":true") {
+            // The hub refuses a failure before the start, and the turn would
+            // wait for its lease to lapse. An interrupted one goes back at once.
+            let why = std.json.encode("Turn returned before start: ${t.text}")
+            record_events(db, mut t, ["{\"kind\":\"diagnostic\",\"text\":$why}"], now_us())?
+            t.outcome = "interrupted"
+        }
         // The last read of a closing child can have left a piece waiting.
         veil_finish(db, mut t)?
         settle_goal(db, mut t)?

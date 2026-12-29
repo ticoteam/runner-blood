@@ -215,6 +215,8 @@ class Hub(base.Hub):
         self.renewals = defaultdict(list)
         self.captures = {}
         self.settled = defaultdict(list)   # when each completion arrived
+        self.started, self.refused = [], []
+        self.unready = set()               # attempts whose credentials cannot be read yet
         self.padding = {}                  # how much longer the hub's answer to one is
 
     def answer(self, path, body, token, key):
@@ -237,10 +239,19 @@ class Hub(base.Hub):
             elif action == "capture":
                 self.captures[name] = body
                 return 200, {}
+            elif action == "started":
+                self.started.append(name)
+            elif action == "start-place":
+                return 200, dict(reserved=True)
             elif action == "complete":
                 self.settled[name].append(now)
+                if name not in self.started and body["outcome"] != "interrupted":
+                    self.refused.append((name, body))
+                    return 409, dict(code="not_started", detail="Acknowledge start before completing work")
                 super().answer(path, body, token, key)
                 return 200, dict(message=dict(text="x" * self.padding.get(name, 0)))
+        if path == "credential-runtime" and token.removesuffix("-attempt-token") in self.unready:
+            return 503, {}
         if path == "runners/heartbeat":
             self.beats.append(json.dumps(body))
             return 200, dict(turns_at_once=8, subscription_accounts=True)
@@ -398,7 +409,29 @@ def run_limit():
         assert said(hub, "abort"), "the provider was not asked to stop"
 
 
-CASES = dict(pieces=pieces, silence=silence, long_answer=long_answer, long_line=long_line, run_limit=run_limit)
+def handed_back():
+    """What stops a turn before its start gives it back. A missing command reaches its fallback."""
+    fallback = dict(harness="claude-code", runtime="claude", model="claude-opus-5-6")
+    with fixture() as hub:
+        (hub.root / "bin/codex").unlink()
+        hub.unready.add("unread")
+        hub.turns = [attempt(hub, "unread", "pi", "hello"),
+                     attempt(hub, "covered", "codex", "hello", dict(model="gpt-test", fallback=fallback)),
+                     attempt(hub, "missing", "codex", "hello", dict(model="gpt-test"))]
+        for row in hub.turns:
+            row["start_reservation_seconds"] = 30
+        base.runs(hub, lambda: len(hub.completions) == 3, 60)
+        assert not hub.refused, hub.refused
+        assert hub.completions["unread"]["outcome"] == "interrupted" and "unread" not in hub.started, hub.completions
+        assert "HTTP 503" in json.dumps(hub.events["unread"]), hub.events
+        assert hub.completions["covered"]["outcome"] == "completed", hub.completions
+        assert "hello from the fallback" in json.dumps(hub.completions["covered"])
+        assert hub.completions["missing"]["outcome"] == "failed", hub.completions
+        assert "Codex is not installed" in json.dumps(hub.completions["missing"])
+
+
+CASES = dict(pieces=pieces, silence=silence, long_answer=long_answer, long_line=long_line, run_limit=run_limit,
+             handed_back=handed_back)
 
 if __name__ == "__main__":
     failed = []

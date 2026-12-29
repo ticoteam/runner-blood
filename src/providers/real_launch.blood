@@ -18,6 +18,8 @@ priv struct RealTurn {
     stage: str = ""
     problem: str = ""
     unavailable: bool = false
+    // The hub could not be read. Another try can still succeed.
+    unread: bool = false
     granted: std.json.Value = .Null
     offers: Vec<std.json.Value> = []
     references: Vec<str> = []
@@ -122,6 +124,7 @@ priv fn real_prepared(mut pool: Pool, mut t: Turn, harness: str, now: u64) -> bo
         t.real.harness = harness.clone()
         t.real.problem = ""
         t.real.unavailable = false
+        t.real.unread = false
         t.real.stage = "open"
     }
     for _ in 0..32 {
@@ -161,6 +164,7 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         if !granted.is_object() {
             let why = if reply.status == 0 { "the hub did not answer" } else { "HTTP ${reply.status}" }
             real_fail(mut t.real, "credential-runtime: $why", false)
+            t.real.unread = retryable(Reply { status: reply.status })
             return true
         }
         t.real.offers = rows(field(granted, "subscriptions"))

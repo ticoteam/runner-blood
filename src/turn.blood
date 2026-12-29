@@ -501,6 +501,12 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
         t.start_at = stamp + 25
         return
     }
+    if t.real.unread && !t.uncertain_start {
+        // Nothing was acknowledged, so the hub can give this turn out again.
+        t.outcome = "failed"
+        t.text = t.real.problem.clone()
+        return
+    }
     if t.real.active && !t.continuation_lost && !t.uncertain_start {
         let skilled = page_request(t.attempt) || skills_ready(mut t.skills, port, t.id, t.bot)
         // Both calls run side by side.
@@ -524,12 +530,21 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
                 }
             }
         }
+        // A command that cannot start is reported after the acknowledgement,
+        // like every other provider's, where a fallback may still take over.
+        if !t.real.problem.is_empty() { allocate = false }
         if allocate {
             launch_host(db, port, mut pool, mut t, stamp)?
+            if t.real.active && t.child.is_none() && t.outcome == "failed" && now_us() / 1000 < t.lease.deadline_ms {
+                allocate = false
+                t.outcome = ""
+                t.text = ""
+                t.fallback_reason = ""
+            }
             // A refused start never enters start_goal, which normally clears
             // the preceding turn's usage. Keep the session baseline only.
             if t.provider.warm { t.provider.state = runner.providers.TurnState {} }
-            if t.child.is_none() || now_us() / 1000 >= t.lease.deadline_ms { return }
+            if (allocate && t.child.is_none()) || now_us() / 1000 >= t.lease.deadline_ms { return }
         }
     }
     let allocation = if t.child.is_some() { ",\"harness_allocated\":true" } else { "" }
