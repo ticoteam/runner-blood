@@ -313,7 +313,8 @@ priv fn plans_answer(mut p: RealPlans, port: u64, now: u64, mut scratch: std.byt
         }
     }
     let .Some(r) = browser_http(mut p.post, port, path, body, "", now, mut scratch) else { return }
-    if !success(r) && retryable(r) { p.retry = now + 5000; return }
+    // The receipt is the only copy of a renewed login until the hub has it.
+    if retryable(r) || (unread(r) && !file.is_empty()) { p.retry = now + 5000; return }
     p.report = ""
     if file.is_empty() { return }
     let _ = try std.sys.Fs.remove(file)

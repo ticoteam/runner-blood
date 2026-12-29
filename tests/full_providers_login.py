@@ -377,9 +377,13 @@ class API(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         assert self.path.startswith("/api/v2/"), self.path
         token = self.headers.get("Authorization", "").removeprefix("Bearer ")
+        path = self.path[8:]
         with hub.guard:
-            status, answer = hub.answer(self.path[8:], body, token, self.headers.get("Idempotency-Key"))
-        data = json.dumps(answer).encode()
+            garbled = path in hub.garbled
+            hub.garbled.discard(path)
+            status, answer = (200, None) if garbled else hub.answer(
+                path, body, token, self.headers.get("Idempotency-Key"))
+        data = b"<html>Sign in to this network</html>" if garbled else json.dumps(answer).encode()
         try:
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -405,6 +409,7 @@ class Hub(ThreadingHTTPServer):
         self.logins = []
         self.imports = []
         self.lost = set()      # paths whose next report fails once
+        self.garbled = set()   # paths a page from another server answers once, in place of the hub
         self.beats = []
         self.events = defaultdict(list)
         self.completions = {}
@@ -722,6 +727,27 @@ def plan_jobs():
         absent(hub, log, "claude-refresh", "codex-refresh", "codex-access", "usage-access")
 
 
+def garbled_logins():
+    """A login is kept until the hub has it. A 200 from something else is not the hub's word."""
+    signed = dict(claudeAiOauth=dict(accessToken="claude-access-1", refreshToken="claude-refresh-1", expiresAt=5))
+    with fixture() as hub:
+        renewed, saved = "runner-claude-logins/one/refreshed", "runner-logins/login-1/subscription"
+        hub.plans = dict(refreshes=[
+            dict(lease="lease-one", subscription="one", provider="claude", revision=3, value=json.dumps(signed))])
+        hub.logins = [dict(id="login-1", kind="connect", runtime="codex")]
+        hub.garbled = {renewed, saved}
+        (hub.root / "approved").touch()
+        log = runs(hub, lambda: hub.reports.get(renewed) and hub.reports.get(saved))
+        assert not hub.garbled
+        (_, answer), = hub.reports[renewed]
+        assert answer["state"] == "succeeded"
+        assert json.loads(answer["value"])["claudeAiOauth"]["refreshToken"] == "claude-refresh-2"
+        (key, body), = hub.reports[saved]
+        assert key == "connect:login-1"
+        assert json.loads(body["value"])["tokens"]["refresh_token"] == "connected-refresh"
+        absent(hub, log, "claude-refresh", "connected-refresh")
+
+
 def sign_ins():
     """A Connect signs in privately, shows its code and hands the login over once."""
     with fixture() as hub:
@@ -877,7 +903,7 @@ def quiet():
 
 
 if __name__ == "__main__":
-    for case in (launches, antigravity, lent_plans, refusals, plan_jobs, sign_ins, renewal, terminals, own_accounts,
-                 imports, quiet):
+    for case in (launches, antigravity, lent_plans, refusals, plan_jobs, garbled_logins, sign_ins, renewal, terminals,
+                 own_accounts, imports, quiet):
         case()
         print("PASS", case.__name__, flush=True)
