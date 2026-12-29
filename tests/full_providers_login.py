@@ -465,6 +465,8 @@ class Hub(ThreadingHTTPServer):
             return 200, [dict(bot="demo", runner_id="live-1", config=dict(runtime="pi", harness="pi"))]
         if path == "runners/eligible":
             return 200, []
+        if path == "config":
+            return 200, dict(company_name="Acme", app_name="Tico", assistant_name="Assistant", assistant_bot="assistant")
         if path == "runners/heartbeat":
             self.beats.append(json.dumps(body))
             self.offered = body["capabilities"]

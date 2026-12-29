@@ -167,7 +167,7 @@ test "each room has its own copy and keeps it" {
 priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: CredentialDesk, config: std.json.Value, now: u64) -> bool
     needs { Local, std.sys.Fs, std.sys.Stdio } {
     if !active[at].real.active || active[at].place.stage == "ready" { return true }
-    if active[at].place.stage == "asking" { return place_answer(mut active[at], mut desk, now) }
+    if active[at].place.stage == "asking" { return place_answer(mut active[at], mut desk, mut pool.care, now) }
     if now < active[at].place.again { return false }
     if active[at].place.since == 0 { active[at].place.since = now }
     if pool.care.on && pool.care.names.is_null() {
@@ -202,7 +202,6 @@ priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: Cre
         }
         active[at].place.folder = "$root/$copy"
         ask.push("copy", .Str(active[at].place.folder.clone()))
-        ask.push("refresh", .Bool(!main_used(active, at, main)))
     } else if turn_lane(attempt).starts_with("task:") && !active[at].place.fallback {
         let task = place_task(attempt)
         if task.is_empty() || !here { return place_fallback(mut active[at], if task.is_empty() { "its name cannot name a folder" } else { "" }) }
@@ -213,14 +212,12 @@ priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: Cre
         active[at].place.making = !made
         ask.push("task", .Str(task))
         ask.push("projects", .Str(projects.clone()))
-        ask.push("refresh", .Bool(!main_used(active, at, main) && !person_waits(active, at)))
     } else {
         active[at].place.kind = "main"
         if flag(cfg, "memory_pass") { return place_fail(mut active[at], "the nightly memory tidy pass has no checkout of its own, so it did not run") }
         if !here { return place_ready(mut active[at], "") }
         if folder_busy(active, at, main) { return false }
         active[at].place.folder = main.clone()
-        ask.push("refresh", .Bool(!main_used(active, at, main)))
     }
     ask.push("what", .Str("place"))
     ask.push("main", .Str(main))
@@ -234,7 +231,26 @@ priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: Cre
     let used: Vec<str> = []
     for i in 0..active.len() { if i != at && !active[i].place.main.is_empty() { used.push(active[i].place.main.clone()) } }
     ask.push("used", json(std.json.encode(used)))
-    let guest = folder_begin(mut active[at].place.run, mut desk, pool.tools.socket, bot, ask.finish(), now + PLACE_MS)
+    // Nobody works in the bot's folder, so its files may move. Another task
+    // leaves that to a person's turn that waits.
+    let quiet = !main_used(active, at, main) && (active[at].place.kind != "task" || !person_waits(active, at))
+    ask.push("refresh", .Bool(quiet))
+    if pool.care.unpushed.contains(bot) { ask.push("unpushed", .Bool(true)) }
+    let until = now + PLACE_MS
+    // Its template's files, once since the runner started. A branch works in
+    // its original's repository, which follows the template there.
+    if quiet && !pool.care.refreshed.contains(bot) && string(cfg, "shared_from").is_empty() && field(attempt, "burst_repository").is_null() {
+        pool.care.refreshed.insert(bot.clone(), true)
+        let row = std.json.object()
+        row.push("bot", .Str(bot.clone()))
+        row.push("config", cfg)
+        let catalog = template_ask(pool.care, bot, row.finish())
+        if catalog.is_object() {
+            ask.push("catalog", catalog)
+            until += TEMPLATE_SECONDS * 1000
+        }
+    }
+    let guest = folder_begin(mut active[at].place.run, mut desk, pool.tools.socket, bot, ask.finish(), until)
     if guest.is_empty() { return place_fail(mut active[at], "The turn's folder could not be prepared") }
     active[at].place.guest = guest
     active[at].place.stage = "asking"
@@ -261,10 +277,13 @@ priv fn place_fallback(mut t: Turn, why: str) -> bool needs { std.sys.Stdio } {
     false
 }
 
-priv fn place_answer(mut t: Turn, mut desk: CredentialDesk, now: u64) -> bool needs { Local, std.sys.Stdio } {
+priv fn place_answer(mut t: Turn, mut desk: CredentialDesk, mut care: BotCare, now: u64) -> bool needs { Local, std.sys.Stdio } {
     let .Some(said) = folder_said(mut t.place.run, mut desk, mut t.place.guest, now) else { return false }
     t.place.making = false
     folder_notes(said)
+    if said.is_object() {
+        if flag(said, "unpushed") { care.unpushed.insert(t.bot.clone(), true) } else { let _ = care.unpushed.remove(t.bot) }
+    }
     let problem = string(said, "problem")
     let kind = string(said, "kind")
     if !said.is_object() {

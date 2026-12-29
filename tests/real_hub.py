@@ -12,6 +12,7 @@ turn and the other binary takes over its state folder. `--reference` is for the 
 runner: how soon it answers a person is printed, not judged, and its known defects, listed
 below, have to show."""
 from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1008,6 +1009,41 @@ def bot_new_to_the_computer(company):
     assert computer.journal("start", "fresh")[0]["cwd"] == str(computer.projects / "bot-fresh")
     assert "You help Acme" in computer.journal("sh", "fresh")[0]["out"]
     assert sorted(path.name for path in computer.projects.iterdir()) == ["bot-fresh"]
+
+
+@case
+def built_in_bot_from_its_template(company):
+    """A bot of Tico's own that has no repository anywhere is set up from its template and answers. After a start of the
+    runner its files are those of the template again."""
+    hub, computer = company.hub, company.computer("built-in").enrol().start()
+    hub.call("POST", "bots", dict(slug="library", display_name="Library", status="active", harness="codex",
+                                  runner_id=computer.id, template="librarian"))
+    bot, folder = Bot(hub, "library", computer), computer.projects / "bot-library"
+    began = time.monotonic()
+    one_answer(hub, bot.do("first", sh="git log --format=%s"), "first", "done first sh=0", seconds=300)
+    print(f"  {time.monotonic() - began:5.1f} s until its first answer")
+    assert computer.journal("start", "first")[0]["cwd"] == str(folder)
+    said = computer.journal("sh", "first")[0]["out"]
+    assert "Set up library from the librarian template" in said, said
+    name = "playbooks/answer-a-question.md"
+    page, stamp = folder / name, folder / ".tico-template.json"
+    now = page.read_text()
+    # As a runner of an older release would have left it.
+    assert computer.stop() == 0
+    older = "An older way to answer.\n"
+    page.write_text(older)
+    given = json.loads(stamp.read_text())
+    given["files"][name] = hashlib.sha256(older.encode()).hexdigest()
+    stamp.write_text(json.dumps(given))
+    git("commit", "-q", "-a", "-m", "An older release", cwd=folder)
+    computer.start()
+    one_answer(hub, bot.do("second", sh="git log --format=%s; git status --porcelain"), "second", "done second sh=0", seconds=120)
+    said = computer.journal("sh", "second")[0]["out"]
+    assert page.read_text() == now and "Refresh 1 file from the librarian template" in said, said
+    # Once for each start.
+    made = tip(folder)
+    one_answer(hub, bot.do("third"), "third")
+    assert tip(folder) == made, git_log(folder)
 
 
 @case

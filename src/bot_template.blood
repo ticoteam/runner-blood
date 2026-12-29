@@ -1,0 +1,137 @@
+// A bot made from a template follows the catalog that Tico ships. This program
+// carries no templates: Tico's own Python does the work, with the request and
+// answer that the Rust runner uses (runner_support/catalog_job.py). It sets a
+// built-in bot up whose repository is nowhere yet, and brings a bot's files up
+// to date with its template. A failure is a line in the log, never a failed
+// turn.
+namespace runner
+
+// The settings of a bot that the catalog reads. The rest stays here, so the
+// request always fits into one variable.
+priv fn template_row(entry: std.json.Value) -> std.json.Value {
+    let config = std.json.object()
+    for key in ["template", "materialize", "display_name", "instructions", "description", "shared_from", "template_missing", "template_version"] {
+        let value = field(field(entry, "config"), key)
+        if !value.is_null() { config.push(key, value) }
+    }
+    let out = std.json.object()
+    for key in ["bot", "runner_id", "repository", "generation", "description"] {
+        let value = field(entry, key)
+        if !value.is_null() { out.push(key, value) }
+    }
+    out.push("config", config.finish())
+    out.finish()
+}
+
+// What a folder's child needs to ask the catalog about this bot, or null for
+// a bot that no template can know or a computer without Tico's own files.
+priv fn template_ask(care: BotCare, bot: str, entry: std.json.Value) -> std.json.Value needs { Local } {
+    if care.tools.root.is_empty() || care.registration.is_empty() || !product_candidate(bot, field(entry, "config")) { return .Null }
+    let row = template_row(entry)
+    if row.encode().len() > 30000 { return .Null }
+    let out = std.json.object()
+    out.push("bot", .Str(bot.clone()))
+    out.push("entry", row)
+    out.push("python", .Str(care.tools.python.clone()))
+    out.push("root", .Str(care.tools.root.clone()))
+    out.push("registration", .Str(care.registration.clone()))
+    out.push("release", .Str(host_env("TICO_VERSION")))
+    out.push("cards", .Str(host_env("TICO_CATALOG_DIR")))
+    out.finish()
+}
+
+test "the catalog hears of a bot only what it reads" {
+    let row = template_row(json(r#"{"bot":"botops","generation":2,"token":"no","config":{"template":"agent-ops","env":{"KEY":"no"}}}"#))
+    assert row.encode() == r#"{"bot":"botops","generation":2,"config":{"template":"agent-ops"}}"#
+    assert template_row(.Null).encode() == r#"{"config":{}}"#
+}
+
+// The shell hands the request over and becomes Python, so a time limit or a
+// stop reaches Python itself.
+priv const TEMPLATE_SHELL: str = "ask=$$TICO_CATALOG_REQUEST; unset TICO_CATALOG_REQUEST; exec \"$$@\" <<END\n$$ask\nEND\n"
+priv const TEMPLATE_SECONDS: u64 = 300
+
+// One question to the catalog, in a child of the run loop. The answer is the
+// bot's own row, or null with the reason in the notes.
+priv fn template_job(ask: std.json.Value, path: str, action: str, mut notes: Vec<str>) -> std.json.Value needs { Local, std.sys.Process } {
+    let bot = string(ask, "bot")
+    let item = std.json.object()
+    item.push("bot", .Str(bot.clone()))
+    item.push("entry", field(ask, "entry"))
+    item.push("path", .Str(path.clone()))
+    item.push("action", .Str(action.clone()))
+    let request = "{\"release\":${std.json.encode(string(ask, "release"))},\"bots\":[${item.finish().encode()}]}"
+    let root = string(ask, "root")
+    let cmd = std.sys.command("/bin/sh")
+    cmd.cwd = root.clone()
+    cmd.args = ["-c", TEMPLATE_SHELL.clone(), "sh", string(ask, "python"), "-m", "runner_support", "--config", string(ask, "registration"), "catalog"]
+    let env: Vec<str> = ["TICO_ROOT=$root", "PYTHONDONTWRITEBYTECODE=1", "PYTHONUTF8=1", "TICO_CATALOG_REQUEST=$request"]
+    let cards = string(ask, "cards")
+    if !cards.is_empty() { env.push("TICO_CATALOG_DIR=$cards") }
+    for name in inherited_names() {
+        let value = host_env(name)
+        if !value.is_empty() { env.push("$name=$value") }
+    }
+    cmd.env = .Some(env)
+    cmd.timeout_ns = TEMPLATE_SECONDS * 1000000000
+    let failed = false
+    let (said, told) = template_run(cmd, mut failed)
+    for line in folder_lines(told) {
+        if notes.len() >= 40 { break }
+        notes.push(short_line(std.text.strip_prefix(line, "Tico runner: ") ?? line, 500))
+    }
+    let lines = folder_lines(said)
+    let answer = if lines.is_empty() { std.json.Value.Null } else { json(lines[lines.len()-1]) }
+    if failed || !answer.is_object() { notes.push("$bot: the bot catalog job failed or did not finish in 5 minutes") }
+    field(answer, bot)
+}
+
+priv fn template_run(cmd: std.sys.Command, mut failed: bool) -> (str, str) needs { std.sys.Process } {
+    let done = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            failed = true
+            return (output.stdout.clone(), output.stderr.clone())
+        },
+        std.sys.IoError { .. } => {
+            failed = true
+            return ("", "")
+        },
+    }
+    (done.stdout.clone(), done.stderr.clone())
+}
+
+// A bot whose repository is not here. The template comes first: the catalog
+// leaves a bot alone whose history is on GitHub, and that is cloned then.
+priv fn folder_made(ask: std.json.Value) -> std.json.Value
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Process, runner.isolation.Probe } {
+    let main = string(ask, "main")
+    let url = string(ask, "url")
+    let catalog = field(ask, "catalog")
+    let out = std.json.object()
+    let notes: Vec<str> = []
+    if catalog.is_object() {
+        let made = template_job(catalog, main, "bootstrap", mut notes)
+        out.push("setup", .Str(string(made, "problem")))
+    }
+    let why = if url.is_empty() || bot_present(main) { "" } else { folder_clone(main, url, 600) }
+    out.push("problem", .Str(why))
+    out.push("notes", json(std.json.encode(notes)))
+    out.finish()
+}
+
+// Bring the bot's folder up to its template when this turn is the one to do
+// it. True while its refreshed files are only here. A task's worktree starts
+// from the remote, so for a task they are pushed at once. Any other turn
+// pushes them with its own work.
+priv fn template_refreshed(ask: std.json.Value, main: str, access: FolderAccess, mut notes: Vec<str>) -> bool
+    needs { Local, std.sys.Fs, std.sys.Process } {
+    let catalog = field(ask, "catalog")
+    let waiting = flag(ask, "unpushed")
+    if catalog.is_object() {
+        let done = template_job(catalog, main, "refresh", mut notes)
+        if field(done, "changed").len() > 0 { waiting = true }
+    }
+    if !waiting { return false }
+    if !string(ask, "task").is_empty() && flag(ask, "refresh") { return !folder_push(main, access).error.is_empty() }
+    folder_count(main, access.env, ["@{u}..HEAD"]) != .Some(0)
+}

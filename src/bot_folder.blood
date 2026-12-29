@@ -443,6 +443,8 @@ priv fn folder_place(ask: std.json.Value) -> std.json.Value
             if path != main && !used.contains(path) { folder_beside(path, base, mut notes) }
         }
     }
+    let waiting = template_refreshed(ask, main, access, mut notes)
+    out.push("unpushed", .Bool(waiting))
     let folder = main.clone()
     let ready = true
     if !copy.is_empty() {
@@ -452,7 +454,8 @@ priv fn folder_place(ask: std.json.Value) -> std.json.Value
         access.env = folder_alone()
         folder_signed(mut access, ask)
     } else if !task.is_empty() {
-        let tree = task_tree(string(ask, "projects"), main, string(ask, "bot"), task, access.env)
+        let tree = if waiting { tree_problem("other", "its refreshed product files are not pushed yet") }
+            else { task_tree(string(ask, "projects"), main, string(ask, "bot"), task, access.env) }
         folder = "${string(ask, "projects")}/sessions/bot-${string(ask, "bot")}/$task"
         if tree.problem.is_empty() {
             out.push("session_problem", .Str(folder_sync(folder, access)))
@@ -918,11 +921,7 @@ priv fn folder_command(text: str) -> u8
         "place" => folder_place(ask),
         "scrub" => folder_scrub(ask),
         "publish" => folder_publish(ask),
-        "clone" => {
-            let row = std.json.object()
-            row.push("problem", .Str(folder_clone(string(ask, "main"), string(ask, "url"), 600)))
-            row.finish()
-        },
+        "clone" => folder_made(ask),
         _ => std.json.Value.Null,
     }
     if reply.is_null() { return usage_error("expected a request from the runner") }

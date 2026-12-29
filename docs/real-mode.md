@@ -58,6 +58,7 @@ The run loop never waits for Git. It starts `tico-runner folder` for each step a
 * After a turn, secrets it was given are masked in changed text files. A file of more than 50 MB, or one with a secret that cannot be masked, stays out of the runner's own commit, and the reply names it. A task's `memory/` and `knowledge/` are committed for it.
 * Then the branch is pushed, never by force. A commit that holds a secret stays on this computer, with everything after it, until the history no longer contains it. A finished task's worktree is removed when all of it is on the remote.
 * Before each turn the runner brings `AGENTS.md` up to date in the folder that the turn uses: Tico's own section is the current one, an older `AGENT.md` becomes `AGENTS.md`, and a `state.md` moves to `memory/archive`. What changed is one commit, in the same words as the Rust runner's, so either runner leaves the other nothing to change. Without the installation's name from the hub, or when the file cannot be changed, the turn goes on and the log says why.
+* A bot made from a template follows the catalog that Tico ships. This program carries no templates: it asks Tico's own Python, `runner_support ... catalog`, with the request that the Rust runner sends. A built-in bot that has no repository anywhere is set up that way, and Health says why when it cannot be. The files of every such bot are compared with its template once per start of the runner, before its first turn in the folder. Refreshed files are pushed before a task's worktree starts from the origin. A computer without Tico's own files leaves the templates out. `TICO_VERSION` names the release and `TICO_CATALOG_DIR` another catalog. A failure is a line in the log, never a failed turn.
 * A move that was killed halfway is taken back at the next turn. A file that somebody changed since then stays as it is.
 
 ## Task worktrees
@@ -97,7 +98,6 @@ The run loop never waits for Git. It starts `tico-runner folder` for each step a
 * One frame to a provider is at most four million bytes. What a provider writes to its error output is not kept.
 * A bot's folder is fetched before every turn. The Rust runner skips that when it did so a few minutes ago.
 * A bot has at most 30 task worktrees. After that a new task works in the bot's folder until a finished task's worktree is removed. The Rust runner removes idle ones to make room.
-* A built-in bot such as the Assistant is not set up from its template, and its files are not brought up to date from it. Its folder must be on the computer already or be cloned from GitHub. The Rust runner asks a Python helper for both.
 * With a GitHub App, the Rust runner clones each repository of its bots into `repos` ahead of time, reports each clone to the hub, and removes one that nobody used for 30 days. This runner clones a repository for its first worktree, reports nothing about it, and keeps it.
 * No profile, screen or maintenance command works outside the fixture.
 * Memory and processor load do not hold back a new turn.

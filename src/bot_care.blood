@@ -1,5 +1,6 @@
 // What the run loop knows for the upkeep of its bots' folders: the names this
-// installation goes by, which Tico's section of AGENTS.md and the prompt use.
+// installation goes by, which Tico's section of AGENTS.md and the prompt use,
+// and which bots have the files of their template.
 namespace runner
 
 priv struct BotCare {
@@ -12,6 +13,18 @@ priv struct BotCare {
     wanted: bool = false
     again: u64 = 0
     call: Flight = Flight {}
+    // Where Tico's own Python and this computer's registration are.
+    tools: TicoTools = TicoTools {}
+    registration: str = ""
+    // Bots whose files were compared with their template since the start.
+    refreshed: Map<str, bool> = []
+    // Bots whose refreshed files no push has taken yet.
+    unpushed: Map<str, bool> = []
+}
+
+priv fn open_care(config: std.json.Value) -> BotCare needs { Local, std.sys.Fs } {
+    BotCare { on: true, tools: tico_tools(runner.catalog.search_order(host_env("PATH"), "")),
+        registration: string(field(config, "synthetic"), "registration") }
 }
 
 // A turn waits this long for the names and then goes without them.

@@ -1,6 +1,7 @@
 // A bot given to this computer needs its repository here before it can take a
 // turn. One that is missing is cloned beside other work, with that bot's own
-// access. Until it is here, Health says what is under way or why it failed.
+// access, or set up from its template when it is one of Tico's own and nobody
+// did that yet. Until it is here, Health says what is under way or why it failed.
 namespace runner
 
 priv struct CheckoutRun {
@@ -88,13 +89,14 @@ priv fn clones_stop(mut desk: CheckoutDesk) needs { Local } {
 }
 
 // True when what is known of a bot's folder changed and the hub should hear.
-priv fn clones_tick(mut c: CheckoutDesk, mut desk: CredentialDesk, socket: str, projects: str, assignments: std.json.Value,
+priv fn clones_tick(mut c: CheckoutDesk, mut desk: CredentialDesk, care: BotCare, socket: str, projects: str, assignments: std.json.Value,
     own: str, active: Vec<Turn>, now: u64) -> bool needs { Local, std.sys.Fs, std.sys.Stdio } {
     let changed = false
     let i: u64 = 0
     while i < c.runs.len() {
         let .Some(said) = folder_said(mut c.runs[i].run, mut desk, mut c.runs[i].guest, now) else { i += 1; continue }
         let .Some(done) = c.runs.try_remove(i) else { break }
+        folder_notes(said)
         let why = clone_words(done.named, said, done.behind, bot_present(done.target))
         if clone_noted(mut c, done.bot, why) { changed = true }
         c.again.insert(done.target.clone(), now + CLONES_AGAIN)
@@ -121,11 +123,13 @@ priv fn clones_tick(mut c: CheckoutDesk, mut desk: CredentialDesk, socket: str, 
         for run in c.runs { if run.target == target { running = true } }
         if running || c.runs.len() >= CLONES_AT_ONCE || now < (c.again.lookup(target) ?? 0) { continue }
         let url = if github_name(named) { "https://github.com/$named.git" } else { named.clone() }
-        if url.is_empty() {
+        let behind = is_present("$target/.git")
+        // A built-in bot that nobody set up yet comes from its template.
+        let catalog = if behind || shared_config(cfg) { std.json.Value.Null } else { template_ask(care, bot, entry) }
+        if url.is_empty() && !catalog.is_object() {
             if shared_config(cfg) && clone_noted(mut c, bot, "The original repository's address is unknown") { changed = true }
             continue
         }
-        let behind = is_present("$target/.git")
         // A turn in this folder may be writing its instructions now.
         if behind && (main_used(active, active.len(), target) || folder_busy(active, active.len(), target)) { continue }
         let ask = std.json.object()
@@ -134,17 +138,23 @@ priv fn clones_tick(mut c: CheckoutDesk, mut desk: CredentialDesk, socket: str, 
         ask.push("bot", .Str(bot.clone()))
         ask.push("refresh", .Bool(true))
         ask.push("url", .Str(url))
+        let until = now + CLONES_MS
+        if catalog.is_object() {
+            ask.push("catalog", catalog)
+            until += TEMPLATE_SECONDS * 1000
+        }
         let shown = if string(cfg, "shared_from").is_empty() { named.clone() } else { "the original repository $named" }
         let run = CheckoutRun { bot: bot.clone(), target: target.clone(), named: shown, behind }
-        run.guest = folder_begin(mut run.run, mut desk, socket, bot, ask.finish(), now + CLONES_MS)
+        run.guest = folder_begin(mut run.run, mut desk, socket, bot, ask.finish(), until)
         if run.guest.is_empty() {
             c.again.insert(target, now + CLONES_AGAIN)
-            if clone_noted(mut c, bot, "Could not clone $named: Git could not be started") { changed = true }
+            if clone_noted(mut c, bot, "Could not prepare its repository: Git could not be started") { changed = true }
             continue
         }
         // An earlier failure stays in sight while it is tried again.
-        if !behind && !c.problems.contains(bot) {
-            c.problems.insert(bot, "Its repository $named is being downloaded to this computer")
+        // Without a name for its repository only the first try is worth a word.
+        if !behind && !c.problems.contains(bot) && (!named.is_empty() || !c.again.contains(target)) {
+            c.problems.insert(bot, if named.is_empty() { "It is being set up from its template" } else { "Its repository $named is being downloaded to this computer" })
             changed = true
         }
         c.runs.push(move run)
@@ -160,6 +170,10 @@ priv fn clones_tick(mut c: CheckoutDesk, mut desk: CredentialDesk, socket: str, 
 priv fn clone_words(named: str, said: std.json.Value, behind: bool, present: bool) -> str {
     if present { return "" }
     if behind { return "$named is checked out here but has no AGENTS.md" }
+    let setup = string(said, "setup")
+    if !setup.is_empty() { return setup }
+    // The catalog knows no template to set it up from, and there is nothing to clone.
+    if named.is_empty() { return "" }
     if !said.is_object() { return "Could not clone $named: Git gave no answer" }
     let why = string(said, "problem")
     if why.is_empty() { return "$named was cloned but has no AGENTS.md" }
@@ -185,4 +199,8 @@ test "a clone that failed says why and one that worked says nothing" {
     assert clone_words("Acme/bot-a", json(r#"{"problem":"token: not allowed"}"#), false, false).starts_with("Cannot fetch Acme/bot-a")
     assert clone_words("Acme/bot-a", json(r#"{"problem":"empty"}"#), false, false).contains("is empty")
     assert clone_words("Acme/bot-a", .Null, false, false).starts_with("Could not clone")
+    let template = json(r#"{"setup":"Setting it up failed","problem":"not found"}"#)
+    assert clone_words("Acme/bot-a", template, false, false) == "Setting it up failed"
+    assert clone_words("", template, false, false) == "Setting it up failed" && clone_words("", template, false, true).is_empty()
+    assert clone_words("", json(r#"{"setup":"","problem":""}"#), false, false).is_empty() && clone_words("", .Null, false, false).is_empty()
 }

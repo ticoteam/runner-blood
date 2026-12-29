@@ -383,6 +383,93 @@ def instructions(place):
     assert place.git("status", "--porcelain", cwd=place.home / "copy") == ""
 
 
+CATALOG = """#!/usr/bin/env python3
+# Stands in for `python -m runner_support ... catalog`. It writes down what it was asked and does what `plan` says.
+import json, os, pathlib, subprocess, sys
+here = pathlib.Path(__file__).parent
+asked = json.loads(sys.stdin.read())
+seen = dict(argv=sys.argv[1:], cwd=os.getcwd(), asked=asked, env=dict(os.environ))
+(here / "seen").write_text(json.dumps(seen))
+plan = json.loads((here / "plan").read_text())
+row = asked["bots"][0]
+folder = pathlib.Path(row["path"])
+for name, text in plan.get("files", {}).items():
+    (folder / name).parent.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text(text)
+run = lambda *words: subprocess.run(["/usr/bin/git", "-c", "user.name=t", "-c", "user.email=t@acme.example", *words], cwd=folder, check=True)
+if plan.get("files"):
+    run("init", "-q", "-b", "main"), run("add", "-A"), run("commit", "-q", "-m", plan["message"])
+print("Tico runner: a word for the log", file=sys.stderr)
+print("not the answer")
+print(json.dumps({row["bot"]: plan["answer"]}) if "answer" in plan else "")
+sys.exit(plan.get("code", 0))
+"""
+
+
+def template(place):
+    """Tico's own Python sets a built-in bot up and refreshes its files. What it does to them is Tico's to test, and
+    `tests/real_hub.py` runs the real one. Here is what the runner asks it and does with the answer."""
+    root = place.root / "tico"
+    root.mkdir()
+    (root / "python").write_text(CATALOG)
+    (root / "python").chmod(0o755)
+    catalog = dict(bot="ops", python=str(root / "python"), root=str(root), registration="/acme/runner.json", release="1.2.3",
+                   cards=str(root / "cards"), entry=dict(bot="ops", config=dict(template="librarian", instructions="It's $HOME `x`\n")))
+
+    def plan(**steps):
+        (root / "plan").write_text(json.dumps(steps))
+
+    # Set up where there is nothing. A repository that is here then is not cloned over.
+    fresh = place.projects / "bot-fresh"
+    plan(files={"AGENTS.md": "# Fresh\n"}, message="Set up", answer=dict(materialized="yes", problem=""))
+    said = place.ask("clone", folder=fresh, url=str(place.remote), catalog=catalog)
+    assert said["problem"] == said["setup"] == "" and said["notes"] == ["a word for the log"], said
+    assert (fresh / "AGENTS.md").read_text() == "# Fresh\n"
+    seen = json.loads((root / "seen").read_text())
+    assert seen["argv"] == ["-m", "runner_support", "--config", "/acme/runner.json", "catalog"] and seen["cwd"] == str(root), seen
+    assert seen["asked"] == dict(release="1.2.3", bots=[dict(bot="ops", entry=catalog["entry"], path=str(fresh), action="bootstrap")]), seen
+    assert seen["env"]["TICO_ROOT"] == str(root) and seen["env"]["TICO_CATALOG_DIR"] == str(root / "cards"), seen["env"]
+    assert not {"HUB_TOKEN", "HUB_BOT", "TICO_CRED_SOCKET", "TICO_CATALOG_REQUEST"} & set(seen["env"]), seen["env"]
+    # The catalog leaves a bot alone whose history is elsewhere, and that is cloned.
+    plan(answer=dict(materialized="", problem=""))
+    said = place.ask("clone", folder=place.projects / "bot-known", url=str(place.remote), catalog=catalog)
+    assert said["problem"] == "" and (place.projects / "bot-known/AGENTS.md").read_text() == "# bot-ops\n", said
+    # Its reason is told, and so is a job that failed. Without an address there is nothing to clone.
+    plan(answer=dict(materialized="", problem="Setting it up failed"))
+    said = place.ask("clone", folder=place.projects / "bot-none", url="", catalog=catalog)
+    assert said["setup"] == "Setting it up failed" and said["problem"] == "", said
+    plan(code=3)
+    said = place.ask("clone", folder=place.projects / "bot-none", url="", catalog=catalog)
+    assert said["setup"] == "" and "the bot catalog job failed" in said["notes"][-1], said
+
+    # A refresh is on the remote before a task's worktree starts from there.
+    refreshed = dict(files={"playbooks/a.md": "new\n"}, message="Refresh", answer=dict(changed=["playbooks/a.md"], kept=[]))
+    plan(**refreshed)
+    said = place.task("t-1", catalog=catalog)
+    assert not said.get("problem") and said["unpushed"] is False and place.remote_head() == place.head(), said
+    assert (Path(said["folder"]) / "playbooks/a.md").read_text() == "new\n"
+    # While it cannot be pushed no worktree is made. The next try pushes it.
+    place.remote.rename(place.root / "away.git")
+    plan(**dict(refreshed, files={"playbooks/a.md": "newer\n"}))
+    said = place.task("t-2", catalog=catalog)
+    assert said["unpushed"] is True and "not pushed yet" in said["problem"] and said["kind"] == "other", said
+    assert not (place.projects / "sessions/bot-ops/t-2").exists()
+    (place.root / "away.git").rename(place.remote)
+    said = place.task("t-2", unpushed=True)
+    assert said["unpushed"] is False and not said.get("problem") and place.remote_head() == place.head(), said
+    # Any other turn pushes it with its own work.
+    plan(**dict(refreshed, files={"playbooks/a.md": "newest\n"}))
+    said = place.place(catalog=catalog)
+    assert said["unpushed"] is True and not said.get("problem") and place.remote_head() != place.head(), said
+    place.git("push", "-q")
+    assert place.place(unpushed=True)["unpushed"] is False
+    # Nothing changed, or no answer at all: the turn goes on.
+    for steps in (dict(answer=dict(changed=[], kept=["AGENTS.md"])), dict(code=1)):
+        plan(**steps)
+        said = place.place(catalog=catalog)
+        assert said["unpushed"] is False and not said.get("problem"), said
+
+
 def scrub(place):
     since = place.head()
     ask = lambda **more: request(place, "scrub", masks=[SECRET], since=since, **more)
@@ -589,7 +676,7 @@ def full_disk(place):
 
 def main():
     failed = []
-    for case in (pull, shared, beside, private_copy, task_trees, instructions, scrub, publish, publish_task, clone, killed, full_disk):
+    for case in (pull, shared, beside, private_copy, task_trees, instructions, template, scrub, publish, publish_task, clone, killed, full_disk):
         with tempfile.TemporaryDirectory(prefix="tico-folder-", dir=os.environ.get("RUNNER_TEMP")) as root:
             try:
                 case(Place(Path(root).resolve()))
