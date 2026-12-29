@@ -49,6 +49,23 @@ static int fixture_snapshot(const char *name, size_t n) {
     return 1;
 }
 
+/* One compiled statement. A kept one owns its text and returns to its slot.
+ * Any other is freed when its single use ends. */
+struct statement {
+    sqlite3_stmt *stmt;
+    char *text;
+    size_t n;
+    uint64_t used;
+    int busy;
+};
+
+enum { KEPT = 32 };
+struct store {
+    sqlite3 *db;
+    uint64_t clock, compiled;
+    struct statement kept[KEPT];
+};
+
 void *blood_store_open(const uint8_t *path, size_t n, int32_t readonly) {
     if (!n || n > INT_MAX || memchr(path, 0, n)) return NULL;
     char *name = malloc(n + 1);
@@ -56,6 +73,7 @@ void *blood_store_open(const uint8_t *path, size_t n, int32_t readonly) {
     memcpy(name, path, n);
     name[n] = 0;
     sqlite3 *db = NULL;
+    struct store *s = NULL;
     if (!readonly) {
         int fd = open(name, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (fd < 0) goto done;
@@ -93,32 +111,117 @@ void *blood_store_open(const uint8_t *path, size_t n, int32_t readonly) {
         }
     }
 #endif
+    if (db && !(s = calloc(1, sizeof *s))) sqlite3_close(db);
+    if (s) s->db = db;
 done:
     free(name);
-    return db;
+    return s;
 }
 
-void blood_store_close(void *db) { sqlite3_close_v2(db); }
+/* A statement left open would keep the connection and its locks alive. */
+void blood_store_close(void *handle) {
+    struct store *s = handle;
+    for (size_t i = 0; i < KEPT; i++) {
+        sqlite3_finalize(s->kept[i].stmt);
+        free(s->kept[i].text);
+    }
+    sqlite3_close_v2(s->db);
+    free(s);
+}
 
-void *blood_store_prepare(void *db, const uint8_t *text, size_t n) {
+void blood_store_timeout(void *handle, int32_t ms) {
+    sqlite3_busy_timeout(((struct store *)handle)->db, ms);
+}
+
+/* Statements compiled on this connection, counted for the native tests. */
+uint64_t blood_store_compiled(void *handle) { return ((struct store *)handle)->compiled; }
+
+/* SQLite may apply a PRAGMA while compiling it, so stepping a kept one again
+ * would silently change nothing. Keep only these verbs and compile the rest
+ * every time. */
+static int repeats(const char *text, size_t n) {
+    static const char *const verbs[] = {
+        "SELECT ", "INSERT ", "UPDATE ", "DELETE ", "BEGIN ", "COMMIT", "ROLLBACK"
+    };
+    while (n && (*text == ' ' || *text == '\n')) { text++; n--; }
+    for (size_t i = 0; i < sizeof verbs / sizeof *verbs; i++) {
+        size_t len = strlen(verbs[i]);
+        if (n >= len && !memcmp(text, verbs[i], len)) return 1;
+    }
+    return 0;
+}
+
+/* Reuse the idle statement with this exact text. Otherwise compile it into the
+ * least recently used idle slot. SQLite recompiles a kept statement itself
+ * after a schema change. */
+void *blood_store_prepare(void *handle, const uint8_t *text, size_t n) {
+    struct store *s = handle;
+    if (!n || n > INT_MAX) return NULL;
+    int keep = repeats((const char *)text, n);
+    struct statement *slot = NULL;
+    for (size_t i = 0; keep && i < KEPT; i++) {
+        struct statement *k = &s->kept[i];
+        if (k->n == n && !memcmp(k->text, text, n)) {
+            /* A nested use of the same text gets its own statement. */
+            if (k->busy) { keep = 0; break; }
+            k->busy = 1;
+            k->used = ++s->clock;
+            return k;
+        }
+        if (!k->busy && (!slot || k->used < slot->used)) slot = k;
+    }
+    char *copy = keep && slot ? malloc(n) : NULL;
     sqlite3_stmt *stmt = NULL;
-    if (n > INT_MAX || sqlite3_prepare_v2(db, (const char *)text, (int)n,
-                                        &stmt, NULL) != SQLITE_OK) return NULL;
-    return stmt;
+    unsigned int flags = copy ? SQLITE_PREPARE_PERSISTENT : 0;
+    if (sqlite3_prepare_v3(s->db, (const char *)text, (int)n, flags, &stmt, NULL) != SQLITE_OK || !stmt) {
+        free(copy);
+        return NULL;
+    }
+    s->compiled++;
+    if (copy) {
+        memcpy(copy, text, n);
+        sqlite3_finalize(slot->stmt);
+        free(slot->text);
+        *slot = (struct statement){.stmt = stmt, .text = copy, .n = n, .used = ++s->clock, .busy = 1};
+        return slot;
+    }
+    struct statement *once = calloc(1, sizeof *once);
+    if (!once) { sqlite3_finalize(stmt); return NULL; }
+    once->stmt = stmt;
+    return once;
 }
 
-int32_t blood_store_bind(void *stmt, int32_t slot, const uint8_t *p, size_t n) {
+int32_t blood_store_bind(void *handle, int32_t slot, const uint8_t *p, size_t n) {
     if (n > INT_MAX) return SQLITE_TOOBIG;
-    return sqlite3_bind_text(stmt, slot, n ? (const char *)p : "", (int)n, SQLITE_TRANSIENT);
+    return sqlite3_bind_text(((struct statement *)handle)->stmt, slot, n ? (const char *)p : "",
+                             (int)n, SQLITE_TRANSIENT);
 }
 
-int32_t blood_store_step(void *stmt) { return sqlite3_step(stmt); }
-void blood_store_finalize(void *stmt) { sqlite3_finalize(stmt); }
-int32_t blood_store_columns(void *stmt) { return sqlite3_column_count(stmt); }
+int32_t blood_store_step(void *handle) { return sqlite3_step(((struct statement *)handle)->stmt); }
 
-/* Query a length, then copy into exactly that much caller-owned storage.
+/* Reset ends the read snapshot and releases locks, exactly as finalize does.
+ * Clearing the bindings frees the copied text and leaves nothing for the next
+ * use to inherit. */
+void blood_store_finalize(void *handle) {
+    struct statement *k = handle;
+    if (!k->text) {
+        sqlite3_finalize(k->stmt);
+        free(k);
+        return;
+    }
+    sqlite3_reset(k->stmt);
+    sqlite3_clear_bindings(k->stmt);
+    k->busy = 0;
+}
+
+int32_t blood_store_columns(void *handle) {
+    return sqlite3_column_count(((struct statement *)handle)->stmt);
+}
+
+/* Return the length, and copy the text when the caller's storage can hold it.
  * No pointer into SQLite escapes the current step. NULL is distinct from "". */
-int32_t blood_store_column(void *stmt, int32_t i, uint8_t *out, size_t cap) {
+int32_t blood_store_column(void *handle, int32_t i, uint8_t *out, size_t cap) {
+    sqlite3_stmt *stmt = ((struct statement *)handle)->stmt;
     if (sqlite3_column_type(stmt, i) == SQLITE_NULL) return -1;
     const unsigned char *text = sqlite3_column_text(stmt, i);
     if (!text) return -2;

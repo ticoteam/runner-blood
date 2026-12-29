@@ -4,6 +4,8 @@ The [state schema](https://github.com/ticoteam/tico/blob/c4cf6bd11319fd042c6d215
 
 The reference uses a partial expression index on a constant to enumerate unfinished attempts. [Blood's SQLite package](https://github.com/anomalyco/blood/blob/v0.0.25/pkg/bsqlite/README.md) lists expression indexes among unsupported write schemas. The runner links system SQLite through a small POSIX C binding. It opens regular files owned by this user, applies mode 0600, binds copied text with explicit lengths and copies columns out before advancing a statement. Blood owns the two connections as one linear resource. The writer uses WAL and synchronous FULL. A separate read-only connection reads committed outbox rows. Both use a ten-second busy timeout.
 
+Each connection keeps up to 32 compiled statements, matched on their full text, and replaces the least recently used idle one. Only SELECT, INSERT, UPDATE, DELETE and transaction statements stay. SQLite can apply a PRAGMA while compiling it, so a kept one would do nothing the second time. Closing a statement resets it and clears its bindings. In Blood a statement is a linear value, so it cannot stay open by accident. src/storage/statement_tests.blood covers reuse, failure, PRAGMA, eviction and snapshot release. No timing for this change has been recorded yet.
+
 ### Evidence map
 
 | Function or contract | Evidence | Remaining limit |

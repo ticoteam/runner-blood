@@ -45,7 +45,7 @@ pub fn Db.append_handoff(db: Db, aid: str, rows: [Row], thread: str, prefix: str
     for row in rows {
         if (try std.json.Value.parse(row.payload)) is .Err(_) { fail Error.Invalid }
         seq += 1
-        exec(db, "INSERT INTO events VALUES(?,?,?,?)", [aid.clone(), "$seq", row.kind.clone(), row.payload.clone()])?
+        insert_event(db, aid, seq, row)?
     }
     exec(db, "COMMIT", [])?
     seq
@@ -90,11 +90,11 @@ pub fn Db.batch_limit(db: Db, aid: str, through: i64, cap: u64, strip_planned_dr
 // event and completion commit still flushes, and flushes earlier receipts too.
 pub fn Db.try_ack(db: Db, aid: str, seq: i64) -> bool needs { SQLite } fails { Error } {
     let _ = run(db.writer, "PRAGMA synchronous=NORMAL", [])?
-    let _ = run(db.writer, "PRAGMA busy_timeout=0", [])?
+    SQLite.timeout(db.writer, 0)
     let result = try db.ack(aid, seq)
     // Restore both before looking at the result. A failure here is fatal to
     // the caller, so no event can commit under the weaker setting.
-    let _ = run(db.writer, writer_timeout(db.long_wait), [])?
+    SQLite.timeout(db.writer, writer_timeout(db.long_wait))
     let _ = run(db.writer, "PRAGMA synchronous=FULL", [])?
     if result is .Err(problem) {
         if problem == Error.Sql(5) { return false }
@@ -106,32 +106,36 @@ pub fn Db.try_ack(db: Db, aid: str, seq: i64) -> bool needs { SQLite } fails { E
 pub fn Db.batch_after(db: Db, aid: str, accepted: i64, through: i64, cap: u64, strip_planned_drain: bool) -> Batch
     needs { SQLite } fails { Error } {
     if cap == 0 || accepted < 0 { fail Error.Invalid }
-    let available = db.pending_after(aid, accepted)?
-    let rows: Vec<Event> = []
-    let body = "{\"events\":["
-    let last: i64 = 0
-    for row in available {
-        if row.seq > through || rows.len() == cap { break }
-        let kind = std.json.encode(row.kind)
-        let payload = if strip_planned_drain { without(row.payload, "planned_drain")? } else { row.payload.clone() }
-        let seq = row.seq
-        let wire = "{\"seq\":$seq,\"kind\":$kind,\"payload\":$payload}"
-        if !rows.is_empty() {
-            if body.len() + wire.len() + 3 > 1_800_000 { break }
-            body.push(",")
+    let rows = db.pending_after(aid, accepted)?
+    // Write the body in one buffer and keep the prefix of rows that fits.
+    let out = std.bytes.Bytes.with_capacity(16384)
+    out.push_str("{\"events\":[")
+    let count: u64 = 0
+    while count < rows.len() && count < cap && rows[count].seq <= through {
+        if strip_planned_drain {
+            let payload = without(rows[count].payload, "planned_drain")?
+            rows[count].payload = move payload
         }
-        body.push(wire)
-        last = seq
-        rows.push(Event { seq, kind: row.kind.clone(), payload })
+        let seq = rows[count].seq
+        let kind = std.json.encode(rows[count].kind)
+        let head = "{\"seq\":$seq,\"kind\":$kind,\"payload\":"
+        if count > 0 {
+            // Four bytes: this comma and brace, then the closing pair.
+            if out.len() + head.len() + rows[count].payload.len() + 4 > 1_800_000 { break }
+            out.push_byte(',')
+        }
+        out.push_str(head)
+        out.push_str(rows[count].payload)
+        out.push_byte('}')
+        count += 1
     }
-    body.push("]}")
-    let key = if rows.is_empty() {
-        ""
-    } else {
-        let first = rows[0].seq
-        "events:$aid:$first:$last"
-    }
-    Batch { rows, key, body, last }
+    out.push_str("]}")
+    rows.truncate(count)
+    let body = std.bytes.Bytes.into_str(move out) catch { _ => fail Error.Invalid }
+    if rows.is_empty() { return Batch { rows, key: "", body, last: 0 } }
+    let first = rows[0].seq
+    let last = rows[count - 1].seq
+    Batch { rows, key: "events:$aid:$first:$last", body, last }
 }
 
 pub fn Db.batch(db: Db, aid: str, through: i64) -> Batch needs { SQLite } fails { Error } {
