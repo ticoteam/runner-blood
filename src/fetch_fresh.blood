@@ -1,0 +1,197 @@
+// When a bot's folder need not be fetched before a turn. The rule and its
+// times are the Rust runner's.
+//
+// A person's chat with a bot starts on this runner's last fetch or push of
+// that bot's folder when it began less than five minutes ago. Once the model
+// has its prompt, a fetch follows beside it for the next chat.
+//
+// Every other turn fetches first: a task's, one in a folder that several bots
+// share, and one that no person waits for. So does a chat after a restart,
+// after the bot was given to this computer anew, after a fetch beside a turn
+// failed, after the remote's branch was rewritten, and after the hub told of
+// a push that no fetch has followed yet.
+namespace runner
+
+priv const CHAT_FRESH: u64 = 300000
+priv const BEHIND_MS: u64 = 120000
+// The hub can tell of pushes to many bots at once.
+priv const BEHIND_AT_ONCE: u64 = 4
+
+priv struct FolderFetch {
+    main: str
+    bot: str = ""
+    // When the last fetch or push that worked was started, or never.
+    at: u64 = 0
+    // The ref it moved, and whether this computer's own sign-in did it.
+    tracked: str = ""
+    own: bool = false
+    // The hub counts how often the bot was given to a computer.
+    generation: u64 = 0
+    // When the hub last told of a push.
+    pushed: u64 = 0
+    want: bool = false
+    began: u64 = 0
+    guest: str = ""
+    run: RealRun = RealRun {}
+}
+
+priv struct FetchDesk {
+    folders: Vec<FolderFetch> = []
+    span: u64 = 300000
+}
+
+priv fn fetch_row(mut desk: FetchDesk, main: str) -> u64 {
+    for i in 0..desk.folders.len() { if desk.folders[i].main == main { return i } }
+    desk.folders.push(FolderFetch { main: main.clone() })
+    desk.folders.len() - 1
+}
+
+// A person waits for it, in a folder that only this bot uses. A person's own
+// chat with the Assistant counts too: its copy is made from that folder.
+priv fn chat_turn(attempt: std.json.Value) -> bool {
+    let cfg = field(attempt, "config")
+    let lane = turn_lane(attempt)
+    if lane.starts_with("entity:") || (lane.starts_with("task:") && !flag(attempt, "personal")) { return false }
+    string(field(attempt, "task"), "id").is_empty() && string(field(attempt, "message"), "from_actor").starts_with("human:") &&
+        !page_request(attempt) && !shared_config(cfg) && !flag(cfg, "memory_pass")
+}
+
+test "only a chat that a person waits for may start on an earlier fetch" {
+    assert chat_turn(json(r#"{"lane":"main","message":{"from_actor":"human:ana"}}"#))
+    assert chat_turn(json(r#"{"lane":"task:t1","personal":true,"message":{"from_actor":"human:ana"}}"#))
+    for other in [r#"{"lane":"main","message":{"from_actor":"bot:ops"}}"#,
+        r#"{"lane":"main","message":{"sender_id":"keeper","refs":{"carries":"m1","from":"human:ana"}}}"#,
+        r#"{"lane":"task:t1","message":{"from_actor":"human:ana"}}"#,
+        r#"{"lane":"main","task":{"id":"t1"},"message":{"from_actor":"human:ana"}}"#,
+        r#"{"lane":"entity:e1","message":{"from_actor":"human:ana"}}"#,
+        r#"{"lane":"main","config":{"shared":true},"message":{"from_actor":"human:ana"}}"#,
+        r#"{"lane":"main","config":{"shared_from":"ops"},"message":{"from_actor":"human:ana"}}"#,
+        r#"{"lane":"main","config":{"memory_pass":true},"message":{"from_actor":"human:ana"}}"#] {
+        assert !chat_turn(json(other))
+    }
+}
+
+priv fn fetch_counts(f: FolderFetch, generation: u64, span: u64, now: u64) -> bool {
+    f.at != 0 && !f.tracked.is_empty() && now < f.at + span && f.at > f.pushed && f.generation == generation
+}
+
+// What the child that prepares a turn's folder may take from earlier ones.
+priv fn fetch_words(mut desk: FetchDesk, main: str, attempt: std.json.Value, mut ask: std.json.ObjectBuilder, now: u64) {
+    let i = fetch_row(mut desk, main)
+    if desk.folders[i].tracked.is_empty() { return }
+    ask.push("own", .Bool(desk.folders[i].own))
+    if chat_turn(attempt) && fetch_counts(desk.folders[i], number(attempt, "generation", 0), desk.span, now) {
+        ask.push("recent", .Str(desk.folders[i].tracked.clone()))
+    }
+}
+
+// Take what a child says it fetched or pushed. It did so after it was
+// started, so the ref is at least as new as the remote was then.
+priv fn fetch_noted(mut desk: FetchDesk, main: str, bot: str, said: std.json.Value, began: u64, generation: u64) {
+    if main.is_empty() || !said.is_object() { return }
+    let i = fetch_row(mut desk, main)
+    desk.folders[i].bot = bot.clone()
+    if flag(said, "rewritten") { desk.folders[i].at = 0 }
+    let tracked = string(said, "fetched")
+    if !tracked.starts_with("refs/remotes/") { return }
+    if began > desk.folders[i].at || tracked != desk.folders[i].tracked || generation != desk.folders[i].generation {
+        desk.folders[i].at = began
+    }
+    desk.folders[i].tracked = tracked
+    desk.folders[i].generation = generation
+    if field(said, "own") is .Bool(own) { desk.folders[i].own = own }
+}
+
+test "a fetch counts for five minutes, for one placement, and only when no push came after it began" {
+    let desk = FetchDesk {}
+    let said = json(r#"{"fetched":"refs/remotes/origin/main","own":true}"#)
+    fetch_noted(mut desk, "/p/bot-a", "a", said, 1000, 3)
+    assert desk.folders.len() == 1 && desk.folders[0].own
+    assert fetch_counts(desk.folders[0], 3, desk.span, 300999) && !fetch_counts(desk.folders[0], 3, desk.span, 301000)
+    assert !fetch_counts(desk.folders[0], 4, desk.span, 1001)
+    // One that began earlier takes nothing back.
+    fetch_noted(mut desk, "/p/bot-a", "a", said, 500, 3)
+    assert desk.folders[0].at == 1000
+    desk.folders[0].pushed = 1000
+    assert !fetch_counts(desk.folders[0], 3, desk.span, 1001)
+    fetch_noted(mut desk, "/p/bot-a", "a", said, 1001, 3)
+    assert fetch_counts(desk.folders[0], 3, desk.span, 1002)
+    // A turn that fetched nothing changes nothing.
+    fetch_noted(mut desk, "/p/bot-a", "a", json(r#"{"fetched":"","skipped":true}"#), 9000, 3)
+    fetch_noted(mut desk, "/p/bot-a", "a", .Null, 9000, 3)
+    assert desk.folders[0].at == 1001
+    fetch_noted(mut desk, "/p/bot-a", "a", json(r#"{"rewritten":true}"#), 9000, 3)
+    assert !fetch_counts(desk.folders[0], 3, desk.span, 1002)
+}
+
+// The hub told of a push to these bots' repositories. No chat starts on a
+// fetch from before it, and one runs now. A shared folder is always fetched.
+priv fn fetch_hints(mut desk: FetchDesk, mut feed: Feed, projects: str, assignments: std.json.Value, own: str, now: u64)
+    needs { std.sys.Fs } {
+    if feed.pushed_bots.is_empty() { return }
+    for entry in harness_entries(assignments) {
+        let bot = string(entry, "bot")
+        let cfg = field(entry, "config")
+        if !feed.pushed_bots.contains(bot) || string(entry, "runner_id") != own || own.is_empty() || !projects.starts_with("/") ||
+            shared_config(cfg) || flag(entry, "burst_guest") { continue }
+        let main = bot_folder(projects, bot, cfg)
+        if !is_present("$main/.git") { continue }
+        let i = fetch_row(mut desk, main)
+        let generation = number(entry, "generation", 0)
+        if generation != desk.folders[i].generation { desk.folders[i].at = 0 }
+        desk.folders[i].generation = generation
+        desk.folders[i].bot = bot
+        desk.folders[i].pushed = now
+        // One under way may have missed the push, so another follows it.
+        desk.folders[i].want = true
+    }
+    feed.pushed_bots.clear()
+}
+
+priv fn fetch_wanted(mut desk: FetchDesk, main: str) {
+    let i = fetch_row(mut desk, main)
+    if desk.folders[i].guest.is_empty() { desk.folders[i].want = true }
+}
+
+// Step the fetches that run beside turns. True while there are any.
+priv fn fetch_tick(mut desk: FetchDesk, mut creds: CredentialDesk, socket: str, open: bool, now: u64) -> bool
+    needs { Local, std.sys.Stdio } {
+    let busy: u64 = 0
+    for i in 0..desk.folders.len() {
+        if desk.folders[i].guest.is_empty() { continue }
+        let .Some(said) = folder_said(mut desk.folders[i].run, mut creds, mut desk.folders[i].guest, now) else { busy += 1; continue }
+        let main = desk.folders[i].main.clone()
+        let bot = desk.folders[i].bot.clone()
+        let began = desk.folders[i].began
+        let generation = desk.folders[i].generation
+        if string(said, "fetched").is_empty() {
+            desk.folders[i].at = 0
+            let why = if said.is_object() { string(said, "problem") } else { "it took too long" }
+            if !why.is_empty() {
+                std.sys.Stdio.eprintln("Tico runner: $bot: a fetch beside a turn failed ($why); the next chat fetches before it starts")
+            }
+        } else { fetch_noted(mut desk, main, bot, said, began, generation) }
+    }
+    if !open { return busy != 0 }
+    for i in 0..desk.folders.len() {
+        if !desk.folders[i].want || !desk.folders[i].guest.is_empty() { continue }
+        if busy >= BEHIND_AT_ONCE { break }
+        desk.folders[i].want = false
+        let ask = std.json.object()
+        ask.push("what", .Str("behind"))
+        ask.push("main", .Str(desk.folders[i].main.clone()))
+        ask.push("bot", .Str(desk.folders[i].bot.clone()))
+        let bot = desk.folders[i].bot.clone()
+        let guest = folder_begin(mut desk.folders[i].run, mut creds, socket, bot, ask.finish(), now + BEHIND_MS)
+        if guest.is_empty() { desk.folders[i].at = 0; continue }
+        desk.folders[i].guest = guest
+        desk.folders[i].began = now
+        busy += 1
+    }
+    busy != 0
+}
+
+priv fn fetch_stop(mut desk: FetchDesk) needs { Local } {
+    for f in mut desk.folders { real_run_stop(mut f.run) }
+    desk.folders.clear()
+}

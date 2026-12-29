@@ -39,9 +39,11 @@ priv fn unsupported_actions(config: std.json.Value) -> Vec<str> {
         "compute_jobs_v1", "compute_jobs_v2", "burst_preparation_v1", "burst_lease_v1",
         "inbox_rewrites_v1", "inbox_rewrites_v2",
         "voice_sessions_v1", "voice_session_resume_v1", "voice_inputs_v1",
-        "relay_hints_v1", "push_hints_v1",
+        "relay_hints_v1",
     ]
     if !flag(config, "claim_work") {
+        // No bot's folder is brought up to date for a push until then.
+        missing.push("push_hints_v1")
         // Accounts are left alone until the registration takes work.
         for name in ["model_sign_out_v1", "model_connect_v1", "claude_login_v1", "model_subscriptions_v1",
             "attempt_credentials_v1", "model_subscription_activation_v1", "plan_usage_v1"] {
@@ -159,10 +161,10 @@ test "a real computer offers only what it can do" {
     assert offered("{}") == base
     let working = offered(r#"{"claim_work":true}"#)
     for name in ["model_sign_out_v1", "model_connect_v1", "claude_login_v1", "model_subscriptions_v1",
-        "attempt_credentials_v1", "model_subscription_activation_v1", "plan_usage_v1"] {
+        "attempt_credentials_v1", "model_subscription_activation_v1", "plan_usage_v1", "push_hints_v1"] {
         assert working.contains(name)
     }
-    assert working.len() == base.len() + 7 && !working.contains("antigravity_acp_v1")
+    assert working.len() == base.len() + 8 && !working.contains("antigravity_acp_v1")
     assert offered(r#"{"claim_work":true,"synthetic":{"installed":{"antigravity":true}}}"#).contains("antigravity_acp_v1")
     // Each task of one bot has a worktree, so they run side by side.
     assert offers(Negotiation { unavailable: unsupported_actions(.Null) }, "busy_lanes", 0)
