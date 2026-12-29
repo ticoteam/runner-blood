@@ -495,6 +495,9 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let prune_at: u64 = 0
     let stop_at: u64 = 0
     let immediate = false
+    // A real stop that waits for its turns. The hub hears from the runner and
+    // may reach those turns until the last of them ends.
+    let gentle = false
     let negotiation = Negotiation { browser: browsers.chrome, unavailable: unavailable_actions(config), device: runner.commands.device_id(config) ?? "" }
     defer abandon(mut negotiation.call)
     let round = BeatRound {}
@@ -510,7 +513,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     // A real registration takes work only once its operator allows it.
     let claims_open = !live || flag(config, "claim_work")
     let outage = Outage {}
-    let drains = flag(field(config, "synthetic"), "drain_on_stop")
+    // A container is stopped to be replaced, and its supervisor waits for it.
+    // A person who stops a runner on their own computer wants it to end now.
+    let drains = flag(field(config, "synthetic"), "drain_on_stop") ||
+        (live && (host_env("TICO_STOP_DRAIN") == "1" || host_env("TICO_RUNNER_KIND") == "docker"))
     let mutating = true
     // From here on no call may hold up a turn because the hub is unreachable.
     if live { let _ = Local.hub_watch(1) }
@@ -524,9 +530,11 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         }
         if signal == 1 && stop_at == 0 {
             stop_at = at + 840000000
+            gentle = live
             let _ = runner.lifecycle.drain(mut bridge.drain, "shutdown", "", at / 1000)
         }
-        if stop_at == 0 {
+        let heard = stop_at == 0 || (gentle && !immediate && at < stop_at)
+        if heard {
             // Send fault locations even if capability discovery stalls.
             health_tick(mut health, port, config, at / 1000)
             discover(mut reporting, mut discovery, port, config, at, mut scratch)
@@ -627,7 +635,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         // A real hub that stopped answering is asked again at once, so the
         // outage is known before anything else depends on it.
         if live && !round.busy && !hub_away(outage) && Local.hub_watch(0) == 1 { beat_at = std.num.min<u64>(beat_at, at) }
-        if (at >= beat_at || round.busy) && stop_at == 0 {
+        if (at >= beat_at || round.busy) && heard {
             if !round.busy {
                 if live && supervised && restart.since.is_empty() && update_handed_off() {
                     request_restart(mut restart, now_us(), flag(reporting.features, "runner_drain"))
@@ -720,8 +728,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                         request_restart(mut restart, now_us(), flag(reporting.features, "runner_drain"))
                         soon = true
                     }
-                    if !bridge.closing && restart.since.is_empty() { jobs_persist(db, mut jobs, port, reply.body) }
-                    jobs_tick(mut jobs, port, reply.body, at / 1000, bridge.closing || !restart.since.is_empty())
+                    if stop_at == 0 && !bridge.closing && restart.since.is_empty() { jobs_persist(db, mut jobs, port, reply.body) }
+                    jobs_tick(mut jobs, port, reply.body, at / 1000, bridge.closing || stop_at != 0 || !restart.since.is_empty())
                     for id in rows(field(reply.body, "end_kept")) {
                         if id is .Str(name) { runner.lifecycle.end_attempt(mut pool.keeper, name) }
                     }

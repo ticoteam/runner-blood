@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
+import subprocess
 import sys
 import threading
 import time
@@ -72,6 +74,11 @@ def pi():
             threading.Thread(target=pi_ticks, args=(stopped,), daemon=True).start()
         elif case == "stuck":
             pi_say("so far")
+        elif case == "waits":
+            pi_say("so far")
+            while not (HOME / "finish").exists():
+                time.sleep(.05)
+            pi_end("done in the end")
         elif case == "limited":
             pi_end("", stopReason="error", errorMessage="429 Rate limit exceeded")
         elif case == "split":
@@ -286,6 +293,31 @@ def attempt(hub, name, harness, case, config=None, **refs):
     return row
 
 
+@contextmanager
+def runner(hub, **settings):
+    """A runner that a case stops, or kills, by itself."""
+    env = dict(HOME=str(hub.root), PATH=f"{hub.root}/bin:/usr/bin:/bin", USER="tester", LOGNAME="tester",
+               LANG="C.UTF-8", **base.OPERATOR, **settings)
+    with (hub.root / "run.log").open("a") as log:
+        process = subprocess.Popen([base.RUNNER, "--config", hub.config, "run"], cwd=hub.root, env=env,
+                                   stdout=log, stderr=log)
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+
+
+def until(hub, done, seconds=40, process=None):
+    deadline = time.monotonic() + seconds
+    while not done():
+        state = ((hub.root / "run.log").read_text()[-2000:], hub.errors, dict(hub.reports), hub.completions)
+        assert process is None or process.poll() is None, (process.returncode, state)
+        assert time.monotonic() < deadline, state
+        time.sleep(.05)
+
+
 def said(hub, what, **fields):
     path = hub.root / "journal"
     rows = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
@@ -430,8 +462,26 @@ def handed_back():
         assert "Codex is not installed" in json.dumps(hub.completions["missing"])
 
 
+def container_stop():
+    """The stop of a container lets a turn end, still tells the hub, and takes nothing new."""
+    with fixture() as hub:
+        hub.turns = [attempt(hub, "running", "pi", "waits")]
+        with runner(hub, TICO_STOP_DRAIN="1") as process:
+            until(hub, lambda: said(hub, "prompt"), process=process)
+            process.send_signal(signal.SIGTERM)
+            time.sleep(1)
+            beats = len(hub.beats)
+            hub.turns.append(attempt(hub, "late", "pi", "hello"))
+            until(hub, lambda: len(hub.beats) > beats, 60, process)
+            (hub.root / "finish").touch()
+            assert process.wait(30) == 0, hub.completions
+        assert {name: row["outcome"] for name, row in hub.completions.items()} == dict(running="completed"), (
+            hub.completions)
+        assert not said(hub, "abort") and len(hub.turns) == 1, "a stopping runner took new work"
+
+
 CASES = dict(pieces=pieces, silence=silence, long_answer=long_answer, long_line=long_line, run_limit=run_limit,
-             handed_back=handed_back)
+             handed_back=handed_back, container_stop=container_stop)
 
 if __name__ == "__main__":
     failed = []
