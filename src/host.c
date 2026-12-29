@@ -850,6 +850,9 @@ enum { MODEL_LANES = 8 };
 struct child {
     pid_t pid;
     int input, output, lease, tool_fd;
+    /* What the command said on its error output, and how much of it was read. */
+    int errors;
+    off_t told;
     char *lease_file;
     /* Inherited sockets. A browser has the first, a model child up to all. */
     int lanes[MODEL_LANES];
@@ -1285,7 +1288,7 @@ static int launch(struct child *c, int work, char *const *argv, char *const *env
 #endif
         signal(SIGPIPE, SIG_DFL);
         int nullfd = open("/dev/null", O_WRONLY);
-        if (dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0 || dup2(nullfd, 2) < 0) _exit(126);
+        if (dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0 || dup2(c->errors < 0 ? nullfd : c->errors, 2) < 0) _exit(126);
         close(nullfd);
         if (fchdir(work)) _exit(126);
         execve(argv[0], argv, env);
@@ -1307,7 +1310,7 @@ void *dev_spawn(const char *args, size_t n, const char *cwd, size_t cn,
     if (!c) return NULL;
     char *copy = strndup(args, n);
     if (!copy) { free(c); return NULL; }
-    c->lease = -1;
+    c->lease = c->errors = -1;
     int read_lease = -1, work = -1, peers[MODEL_LANES];
     for (size_t i = 0; i < MODEL_LANES; ++i) c->lanes[i] = peers[i] = -1;
     char inherited[160];
@@ -1414,6 +1417,24 @@ int32_t dev_read(struct child *c, uint8_t *out, size_t cap) {
     ssize_t n = read(c->output, out, cap);
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
     return n > 0 ? (int32_t)n : -1;
+}
+
+/* The end of what a command said on its error output, when it said more since
+ * the last call. -1 means nothing new. A kept command starts over for its next
+ * turn. The file is cut back to that end now and then, so an endless complaint
+ * cannot fill the disk. */
+int64_t dev_said_wrong(struct child *c, int32_t over, uint8_t *out, size_t cap) {
+    struct stat st;
+    if (!c || c->errors < 0) return -1;
+    if (over) { (void)!ftruncate(c->errors, 0); c->told = 0; return -1; }
+    if (fstat(c->errors, &st) || st.st_size == c->told || !st.st_size) return -1;
+    size_t size = (size_t)st.st_size < cap ? (size_t)st.st_size : cap;
+    ssize_t n = pread(c->errors, out, size, st.st_size - (off_t)size);
+    if (n <= 0) return -1;
+    c->told = st.st_size;
+    if (st.st_size > 1048576 && !ftruncate(c->errors, 0))
+        c->told = write(c->errors, out, (size_t)n) == n ? (off_t)n : 0;
+    return (int64_t)n;
 }
 
 /* Every variable of this process, one per line. A value with a newline is left out. */
@@ -1532,7 +1553,7 @@ int64_t dev_reap(struct child *c) {
     (void)dev_lease(c, "", 0);
     close_fd(&c->lease);
     if (c->lease_file) { unlink(c->lease_file); free(c->lease_file); c->lease_file = NULL; }
-    close_fd(&c->input); close_fd(&c->output); close_lanes(c->lanes);
+    close_fd(&c->input); close_fd(&c->output); close_fd(&c->errors); close_lanes(c->lanes);
     int status = 0;
     /* The group leader remains unreaped until its descendants are stopped. */
     kill(-c->pid, SIGKILL);
@@ -2188,6 +2209,47 @@ int64_t dev_host_env(const char *name, size_t n, uint8_t *out, size_t cap) {
     return (int64_t)size;
 }
 
+/* Turn this process into another command, for a sign-in a person does in
+ * their own terminal. Each setting is one line: NAME=VALUE sets a variable and
+ * NAME alone removes it. Returns only when the command could not start. */
+int32_t dev_become(const char *exe, size_t xn, const char *args, size_t n, const char *settings, size_t sn) {
+    enum { WORDS = 32 };
+    char path[PATH_MAX], words[4096], vars[16384], *argv[WORDS];
+    if (dev_is_synthetic() || !xn || exe[0] != '/' || !copy_text(path, sizeof path, exe, xn) ||
+        !copy_text(words, sizeof words, args, n) || !copy_text(vars, sizeof vars, settings, sn)) return 0;
+    size_t argc = 0;
+    argv[argc++] = path;
+    for (char *word = n ? words : NULL; word; ) {
+        if (argc >= WORDS - 1) return 0;
+        argv[argc++] = word;
+        word = strchr(word, '\n');
+        if (word) *word++ = 0;
+    }
+    argv[argc] = NULL;
+    for (char *item = sn ? vars : NULL; item; ) {
+        char *next = strchr(item, '\n');
+        if (next) *next++ = 0;
+        char *value = strchr(item, '=');
+        if (value) *value++ = 0;
+        if (value ? setenv(item, value, 1) : unsetenv(item)) return 0;
+        item = next;
+    }
+    execv(path, argv);
+    return 0;
+}
+
+/* A file without a name for a command's error output. A pipe would have to be
+ * emptied all the time, and a full one would stop the command. */
+static int errors_file(void) {
+    char state[PATH_MAX], path[PATH_MAX + 32];
+    if (!getcwd(state, sizeof state)) return -1;
+    snprintf(path, sizeof path, "%s/.said-XXXXXX", state);
+    int fd = mkstemp(path);
+    if (fd < 0) return -1;
+    if (unlink(path) || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_APPEND) < 0) close_fd(&fd);
+    return fd;
+}
+
 /* Shared with the provider lane: start a real provider command. The result is
  * the same struct child as dev_spawn's, for the same frame, read, lease,
  * signal, wait and reap calls. The caller supplies the whole environment. The
@@ -2207,7 +2269,7 @@ void *dev_spawn_at(const char *exe, size_t xn, const char *args, size_t n,
     if (stat(path, &a) || !S_ISREG(a.st_mode) || access(path, X_OK)) return NULL;
     struct child *c = calloc(1, sizeof *c);
     if (!c) return NULL;
-    c->lease = c->input = c->output = c->tool_fd = -1;
+    c->lease = c->input = c->output = c->tool_fd = c->errors = -1;
     for (size_t i = 0; i < MODEL_LANES; ++i) c->lanes[i] = -1;
     words = malloc(n + 1);
     vars = malloc(sn + 1);
@@ -2256,12 +2318,14 @@ void *dev_spawn_at(const char *exe, size_t xn, const char *args, size_t n,
         }
     }
     env[count] = NULL;
+    /* Without the file the command runs as before and its errors are lost. */
+    if (mn > 0) c->errors = errors_file();
     if (!launch(c, work, argv, env)) goto fail;
     free(words); free(vars);
     close(work);
     return c;
 fail:
-    close_fd(&work); close_fd(&c->lease);
+    close_fd(&work); close_fd(&c->lease); close_fd(&c->errors);
     if (c->lease_file) { unlink(c->lease_file); free(c->lease_file); }
     free(words); free(vars); free(c);
     return NULL;

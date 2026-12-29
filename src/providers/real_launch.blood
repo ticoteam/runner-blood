@@ -14,6 +14,8 @@ priv struct RealTurn {
     projects: str = ""
     tools: str = ""
     root: str = ""
+    // This computer's registration file. It says where its own logins are.
+    registration: str = ""
     harness: str = ""
     stage: str = ""
     // When the hub first failed to answer this request, and when to ask again.
@@ -100,9 +102,10 @@ priv fn real_bind(mut real: RealTurn, config: std.json.Value) needs { Local } {
     real.projects = expand_home(string(config, "projects_dir"), home)
     let named = expand_home(host_env("TICO_TOOLS_DIR"), home)
     real.tools = empty_or(named, expand_home(string(config, "tools_dir"), home))
-    if real.tools.is_empty() {
-        let file = string(field(config, "synthetic"), "registration")
-        if file.starts_with("/") { real.tools = std.path.join(std.path.parent(file) ?? "/", "tools") }
+    let file = string(field(config, "synthetic"), "registration")
+    if file.starts_with("/") { real.registration = file.clone() }
+    if real.tools.is_empty() && file.starts_with("/") {
+        real.tools = std.path.join(std.path.parent(file) ?? "/", "tools")
     }
 }
 
@@ -398,6 +401,10 @@ priv fn payer_agrees(credential: std.json.Value, expected: std.json.Value, runti
 priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
     let runtime = usage_runtime(t.real.harness)
     let vars = real_inherited()
+    if !own_login(mut vars, t.real.registration, t.real.harness) {
+        real_fail(mut t.real, "This computer's own login could not be read from its registration", false)
+        return
+    }
     let operator = vars.lookup("HOME") ?? ""
     let search = runner.catalog.search_order(vars.lookup("PATH") ?? "", managed_bin(t.real))
     t.real.masks = [t.real.token.clone()]
@@ -587,7 +594,9 @@ priv fn real_sign_in(mut pool: Pool, mut t: Turn, mut vars: Map<str, str>, plan:
     }
     if lent && !external {
         let lasting = "${t.real.root}/subscriptions/$id/$bot/$runtime"
-        if !keep_conversations(folder, runtime, vars.lookup("HOME") ?? "", lasting) { return refused }
+        // Always beside the operator's own. A computer's login can move to
+        // another folder, and a bot's conversations must not change with it.
+        if !keep_conversations(folder, runtime, host_env("HOME"), lasting) { return refused }
     }
     if external { let _ = try std.sys.Fs.remove("$folder/auth.json") }
     std.sys.Fs.write_durable(marker, "$revision", .Stable) catch { std.sys.IoError { .. } => return refused }

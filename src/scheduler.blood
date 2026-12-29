@@ -432,6 +432,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let perf = Perf {}
     defer abandon(mut perf.upload)
     defer real_run_stop(mut perf.run)
+    let errors = ErrorPosts {}
+    defer abandon(mut errors.call)
     let _ = runner.accounts.clean_homes()
     recover_turn_homes()
     if !is_synthetic() { sweep_real_homes(".") }
@@ -635,7 +637,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             replay_output(db, port, mut pool, mut recovering, mut scratch)?
         }
         // Work may wait at a hub that does not answer, and an update must end first.
-        if live && (stop_at != 0 || !restart.since.is_empty() || bridge.follow.main_busy || !claims_open || hub_away(outage)) { idle_since = at }
+        if live && (stop_at != 0 || !restart.since.is_empty() || bridge.follow.main_busy || hub_away(outage)) { idle_since = at }
         if recovering.is_empty() && !bridge.closing && !account_reading(accounts) && !harness_reading(harnesses) && idle_us > 0 && at >= idle_since + idle_us && active.is_empty() && !outstanding(negotiation, at) {
             if live { std.sys.Stdio.eprintln("Tico runner: no work for TICO_IDLE_EXIT_SECS; exiting so this computer can sleep") }
             return 0
@@ -791,6 +793,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             let closing = bridge.closing || stop_at != 0 || !restart.since.is_empty()
             prompts_watch(mut jobs.prompts, mut accounts.real.plans.prompts, accounts.real.base.tools, at / 1000, closing)
             publish_watch(mut jobs.publish, at / 1000, closing)
+            for t in mut active { hear_errors(db, mut t, at / 1000, false, mut scratch)? }
+            // A hub that has not said what it takes answers an unknown address, and the row counts as sent.
+            let kept = reporting.features.is_null() || flag(reporting.features, "run_diagnostics")
+            errors_post(db, mut errors, port, kept, at / 1000, mut scratch)?
         }
         let worked = false
         if !restart.since.is_empty() && active.is_empty() && !jobs_hold_restart(jobs) &&
@@ -919,6 +925,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             for k in jobs.side.children { watch_run(k.run) }
             watch_run(jobs.prompts.run)
             watch_run(jobs.publish.run)
+            if errors.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             if round.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             if negotiation.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             let limit_us: u64 = if active.is_empty() && pool.reaping.is_empty() { 25000 } else { 2000 }

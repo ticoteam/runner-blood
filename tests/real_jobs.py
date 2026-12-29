@@ -172,6 +172,43 @@ def an_event_larger_than_the_hub_takes(company):
     one_answer(hub, bot.do("next"), "next")
 
 
+@case
+def what_went_wrong_in_a_run(company):
+    """The hub keeps a provider's error output and the calls that failed, apart from the run's events."""
+    hub, computer = company.hub, company.computer("wrong").enrol().start()
+    bot = computer.bot("wrong")
+
+    def kept(run, ready):
+        def look():
+            try:
+                found = hub.call("GET", f"attempts/{run['id']}/capture")
+            except Refused:
+                return None
+            return found if ready(found) else None
+        return eventually(look, 90, "what the hub keeps of the run")
+
+    run = one_answer(hub, bot.do("wrong", complain="the disk is nearly full", shown="echo no such plan >&2; exit 4"), "wrong")
+    found = kept(run, lambda row: row["failed_tools"] and row["stderr_tail"])
+    assert "the disk is nearly full" in found["stderr_tail"], found["stderr_tail"]
+    call, = found["failed_tools"]
+    assert call["exit_code"] == 4 and call["tool"] == "shell", call
+    assert "exit 4" in call["command"] and "no such plan" in call["output_tail"], call
+    assert not any("the disk is nearly full" in row["payload"] for row in events(hub, run))
+
+    # The next turn of a kept process starts with an empty page.
+    run = one_answer(hub, bot.do("clean", complain="one more thing"), "clean")
+    found = kept(run, lambda row: row["stderr_tail"])
+    assert "one more thing" in found["stderr_tail"] and "nearly full" not in found["stderr_tail"], found["stderr_tail"]
+
+    # A process that ends says why on its way out.
+    message = bot.do("gone", complain="the engine stopped", die="7")
+    run = eventually(lambda: next((row for row in attempts(hub, message) if row["state"] not in ("leased", "running")), None),
+                     120, "the run whose process ended")
+    assert run["state"] not in real_hub.GOOD, run["state"]
+    found = kept(run, lambda row: row["stderr_tail"])
+    assert "the engine stopped" in found["stderr_tail"], found["stderr_tail"]
+
+
 # Fills memory until the kernel says that nine tenths of it are in use, and holds it until its input closes.
 FILL = """
 import sys
@@ -315,11 +352,11 @@ def an_inbox_summary_on_the_persons_own_plan(company):
         path = computer.root / "prompts"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
-    def summed(count):
-        # A person's open Inbox asks. The answer is kept for the next time.
+    def summed(name):
+        # A person's open Inbox asks. The answer is kept for the next time. It also holds what the other cases left there.
         hub.call("GET", "inbox")
-        kept = hub.rows("SELECT * FROM inbox_rewrites WHERE person_id='human:ana' AND ask=?", ask)
-        return len(prompts()) >= count and kept
+        kept = hub.rows("SELECT * FROM inbox_rewrites WHERE person_id='human:ana' AND ask=? ORDER BY rewritten_at", ask)
+        return kept and [row for row in prompts() if f"done {name}" in row["given"]] and kept
 
     def left():
         """Files of this computer that hold the plan's token."""
@@ -327,10 +364,9 @@ def an_inbox_summary_on_the_persons_own_plan(company):
                 if path.is_file() and not path.is_symlink() and plan.encode() in path.read_bytes()]
 
     began = time.monotonic()
-    first = eventually(lambda: summed(1), 90, lambda: f"no summary, prompts {len(prompts())}")
+    first = eventually(lambda: summed("first"), 90, lambda: f"no summary, prompts {len(prompts())}")
     print("  summed up after %.1f s" % (time.monotonic() - began))
-    seen = prompts()[0]
-    assert "done first" in seen["given"], seen["given"]
+    seen = next(row for row in prompts() if "done first" in row["given"])
     assert seen["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == plan and plan not in json.dumps(seen["args"])
     foreign = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "HUB_AGENT_TOKEN"} & set(seen["env"])
     assert not foreign and seen["env"]["HOME"] != str(computer.home), (foreign, seen["env"]["HOME"])
@@ -347,12 +383,83 @@ def an_inbox_summary_on_the_persons_own_plan(company):
     computer.start()
     one_answer(hub, bot.do("third"), "third")
     def newer():
-        kept = summed(count + 2)
-        return kept and any(row["rewritten_at"] > first[0]["rewritten_at"] for row in kept)
+        kept = summed("third")
+        return kept and kept[-1]["rewritten_at"] > first[-1]["rewritten_at"]
     eventually(newer, 120, lambda: f"no summary after the crash, prompts {len(prompts())}")
     eventually(lambda: not left(), 20, left)
     assert plan not in computer.log.read_text(errors="replace")
     hub.call("PUT", "inbox/rules", dict(rewrite=dict(enabled=False)))
+
+
+# Codex with a login that can be made and dropped. It notes which folder each question was about.
+SIGNED = """#!{python}
+import json, os, sys
+from pathlib import Path
+root, words = Path({root!r}), [word for word in sys.argv[1:] if word in ("login", "logout", "status")]
+if not words:
+    os.execv(root / "bin/codex-acme", [str(root / "bin/codex-acme"), *sys.argv[1:]])
+home = Path(os.environ.get("CODEX_HOME") or Path(os.environ["HOME"]) / ".codex")
+with open(root / "logins", "a") as out:
+    out.write(json.dumps([words, str(home)]) + chr(10))
+if words == ["login"]:
+    (home / "signed-in").touch()
+elif words == ["logout"]:
+    (home / "signed-in").unlink()
+elif not (home / "signed-in").exists():
+    print("Not logged in")
+    sys.exit(1)
+else:
+    print("Logged in using ChatGPT")
+"""
+
+
+@case
+def a_computer_with_a_login_folder_of_its_own(company):
+    """A person gives the runner logins of its own. Its turns, its report and a sign-out use them, never the person's."""
+    hub, computer = company.hub, company.computer("apart").enrol()
+    computer.env.pop("OPENAI_API_KEY")
+    (computer.bin / "codex").rename(computer.bin / "codex-acme")
+    (computer.bin / "codex").write_text(SIGNED.format(python=sys.executable, root=str(computer.root)))
+    (computer.bin / "codex").chmod(0o755)
+    persons = computer.home / ".codex/signed-in"
+    persons.parent.mkdir()
+    persons.touch()
+    (computer.home / ".gitconfig").write_text("[user]\n\tname = Ana\n")
+
+    def said(*words, code=0):
+        done = computer.command("profile", *words)
+        assert done.returncode == code, (words, done.returncode, done.stdout, done.stderr)
+        return done.stdout
+
+    before = computer.settings()
+    said("login", "team", "codex", code=2)
+    added = json.loads(said("add", "team"))
+    folder = Path(added["dir"])
+    assert added["default_profile"] == "team" and folder.samefile(computer.config.parent / "profiles/team"), added
+    assert folder.stat().st_mode & 0o77 == 0 and (folder / "claude/.gitconfig").read_text().endswith("Ana\n")
+    said("add", "spare")
+    said("login", "spare", "codex", code=2)
+    listed = json.loads(said("list"))
+    assert listed["default_profile"] == "team" and set(listed["profiles"]) == {"team", "spare"}, listed
+    kept = computer.settings()
+    assert {name: kept[name] for name in before} == before, "another setting of the registration changed"
+    assert not (folder / "codex/signed-in").exists()
+    said("login", "team", "codex")
+    assert (folder / "codex/signed-in").exists()
+
+    computer.start()
+    bot = computer.bot("apart")
+    message = bot.do("first", env="CODEX_HOME")
+    answered(hub, message)
+    reply = computer.journal("done", "first")[0]["reply"]
+    assert str(folder / "codex") in reply, reply
+    one_answer(hub, message, "first", reply)
+    # A sign-out from Settings leaves the person's own login alone.
+    hub.call("POST", f"computers/{computer.id}/logouts", dict(runtime="codex"))
+    eventually(lambda: not (folder / "codex/signed-in").exists(), 60, "the computer is still signed in")
+    assert persons.exists(), "the person's own login was removed"
+    asked = {home for _, home in map(json.loads, (computer.root / "logins").read_text().splitlines())}
+    assert str(folder / "codex") in asked and str(persons.parent) not in asked, asked
 
 
 # What a bot leaves in its folders: work files, and files no one should ever find in Tico.

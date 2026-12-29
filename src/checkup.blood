@@ -71,6 +71,10 @@ priv fn check_begin(mut c: Checkup, id: str, now: u64) needs { Local, std.sys.Fs
         c.found.insert(id.clone(), r#"{"installed":false}"#)
         return
     }
+    if !own_login(mut vars, c.base.registration, id) {
+        c.found.insert(id.clone(), CHECK_UNKNOWN)
+        return
+    }
     let home = vars.lookup("HOME") ?? ""
     // A sign-in kept in the keychain is found only without this setting.
     if id == "antigravity" && !agy_files("$home/.gemini") { agy_keychain(mut vars) }

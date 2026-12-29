@@ -4,6 +4,9 @@ priv struct Turn {
     reap: runner.providers.ReapWatch = runner.providers.ReapWatch {}
     gather: Gather = Gather {}
     veil: Veil = Veil {}
+    // The end of the provider's error output, with secrets hidden.
+    errors: str = ""
+    errors_at: u64 = 0
     real: RealTurn = RealTurn {}
     loan: RelayLoan = RelayLoan {}
     // More model sockets of the same child, for calls that overlap.
@@ -318,6 +321,7 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
             }
             return false
         }
+        hear_errors(db, mut t, now_us() / 1000, true, mut scratch)?
         let exit_code = Local.reap(c)
         t.child = .None
         t.stopping = false
@@ -328,7 +332,7 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
             apply_batch(db, mut t, final_line)?
             if !t.lease.lost && t.provider.reopen_prompt.is_some() { reopen_compacted(db, mut t)?; return true }
         }
-        let result = runner.providers.exited(mut t.provider, exit_code, "")
+        let result = runner.providers.exited(mut t.provider, exit_code, t.errors)
         apply_batch(db, mut t, result)?
         if t.outcome.is_empty() && !t.voice.restart { t.outcome = "failed" }
         return true

@@ -1030,9 +1030,9 @@ def imports():
 
 def quiet():
     """Without permission to take work, nothing is asked for or handed over."""
-    with fixture(claim_work=False, idle_exit_ms=1500) as hub:
+    with fixture(claim_work=False) as hub:
         hub.imports = [dict(id="i1", bot="demo", env="PLAIN")]
-        env = dict(HOME=str(hub.root), PATH=f"{hub.root}/bin:/usr/bin:/bin")
+        env = dict(HOME=str(hub.root), PATH=f"{hub.root}/bin:/usr/bin:/bin", TICO_IDLE_EXIT_SECS="2")
         subprocess.run([RUNNER, "--config", hub.config, "run"], cwd=hub.root, env=env, check=True, timeout=40)
         assert not hub.reports and hub.imports and not (hub.root / "journal").exists()
 
