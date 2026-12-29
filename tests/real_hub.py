@@ -669,8 +669,9 @@ def a_turn_with_a_slow_remote(company):
         waits.append((round(began - datetime.fromisoformat(run["created_at"]).timestamp(), 3), round(began - said, 3)))
         time.sleep(3)
     print("  seconds to the provider's start, from the claim and from the message:", waits)
-    later = sorted(wait for wait, _ in waits[1:])
-    print(f"  median after the first {later[len(later) // 2]:.3f}, fetches {len(fetches.read_text().splitlines())}")
+    claim, message = (sorted(column[1:])[len(column) // 2 - 1] for column in zip(*waits))
+    print(f"  median after the first {claim:.3f} from the claim and {message:.3f} from the message, "
+          f"fetches {len(fetches.read_text().splitlines())}")
     assert "forty two" in computer.journal("sh", "slow3")[0]["out"]
 
 
