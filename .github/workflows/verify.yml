@@ -29,6 +29,13 @@ jobs:
       - name: Build ${{ matrix.profile }} binary
         id: build
         run: python3 ci/meter.py ${{ matrix.profile == 'dev' && 'debug' || 'optimized' }} blood build --${{ matrix.profile }} runner.main -o "$RUNNER_TEMP/runner"
+      - name: Advisory Blood lint
+        if: matrix.profile == 'dev' && matrix.trial == 1
+        continue-on-error: true
+        timeout-minutes: 5
+        run: |
+          set -o pipefail
+          python3 ci/meter.py lint blood lint 2>&1 | sed -e "s|$GITHUB_WORKSPACE/||g" -e "s|$RUNNER_TEMP|<temp>|g" -e "s|$HOME|<home>|g"
       - name: Unit tests
         id: unit
         run: python3 ci/meter.py unit blood test
@@ -36,6 +43,18 @@ jobs:
         run: python3 ci/meter.py startup env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP" "$RUNNER_TEMP/runner" --version
       - name: Idle runner resource sample
         run: python3 ci/idle.py "$RUNNER_TEMP/runner"
+      - name: Exercise managed tool dispatch and refusals
+        id: tool_dispatch
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py tool_dispatch python3 tests/tool_dispatch.py "$RUNNER_TEMP/runner"
+      - name: Check provider bindings and login changes
+        id: provider_state_parity
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py provider_state_parity python3 tests/provider_state_parity.py "$RUNNER_TEMP/runner"
+      - name: Recover untouched conflicts and preserve edited merges
+        id: merge_tree_recovery
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py merge_tree_recovery python3 tests/merge_tree_recovery.py "$RUNNER_TEMP/runner"
       - name: Check branch tracking and history publication before starting work
         id: initial_history
         if: "!cancelled() && steps.build.outcome == 'success'"
@@ -437,6 +456,9 @@ jobs:
         run: |
           python3 ci/meter.py inventory python3 tests/storage_inventory.py "$RUNNER_TEMP/reference" --out "$RUNNER_TEMP/evidence" \
             --unit '${{ steps.unit.outcome }}' --storage '${{ steps.storage.outcome }}' \
+            --tool_dispatch '${{ steps.tool_dispatch.outcome }}' \
+            --provider_state_parity '${{ steps.provider_state_parity.outcome }}' \
+            --merge_tree_recovery '${{ steps.merge_tree_recovery.outcome }}' \
             --browser '${{ steps.browser.outcome }}' --mcp_launch '${{ steps.mcp_launch.outcome }}' \
             --wire '${{ steps.wire.outcome }}' --pinned '${{ steps.pinned.outcome }}' --models '${{ steps.models.outcome }}' --providers '${{ steps.providers.outcome }}' \
             --lifecycle '${{ steps.lifecycle.outcome }}' --worktrees '${{ steps.worktrees.outcome }}' \
