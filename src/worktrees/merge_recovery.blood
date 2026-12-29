@@ -183,7 +183,8 @@ priv fn untouched_conflict(path: str, gitdir: str, name: str, slot: u64) -> bool
         stage1.raw.to_str() catch { _ => return false }
     } else { "" }
     let scratch = "$gitdir/tico-merge-check-$slot"
-    if entry_exists(scratch)? { cleanup_scratch(scratch) }
+    // A directory left by another operation is not ours to remove.
+    if entry_exists(scratch)? { return false }
     std.sys.Fs.create_dir_mode(scratch, 448)?
     defer cleanup_scratch(scratch)
     let o_rel = "$scratch/ours"
@@ -245,7 +246,7 @@ priv fn recover_untouched_merge(name: str, task: str, release: bool, keep_ignore
     let unmerged_list: Vec<str> = []
     for entry in unmerged_entries {
         let parts = entry.split("\t")
-        if parts.len() < 2 { continue }
+        if parts.len() != 2 { fail Refusal { detail: merge_refusal(false) } }
         let fname = parts[1].clone()
         if !fname.is_empty() && unmerged.insert(fname.clone()) {
             unmerged_list.push(fname)
@@ -296,7 +297,9 @@ priv fn recover_untouched_merge(name: str, task: str, release: bool, keep_ignore
         if unmerged.contains(fname) { continue }
         let ours_raw = git_raw(path, ["--literal-pathspecs", "ls-files", "-s", "--", fname.clone()], 65536)
         let exp_raw = git_raw(path, ["--literal-pathspecs", "ls-tree", tree.clone(), "--", fname.clone()], 65536)
-        if !ours_raw.ok || !exp_raw.ok { fail Refusal { detail: merge_refusal(false) } }
+        if !ours_raw.ok || ours_raw.code != 0 || !exp_raw.ok || exp_raw.code != 0 {
+            fail Refusal { detail: merge_refusal(false) }
+        }
         let ours_text = ours_raw.raw.to_str() catch { _ => fail Refusal { detail: merge_refusal(false) } }
         let exp_text = exp_raw.raw.to_str() catch { _ => fail Refusal { detail: merge_refusal(false) } }
         if parse_ls_files_mode_oid(ours_text) != parse_ls_tree_mode_oid(exp_text) {

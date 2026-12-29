@@ -89,6 +89,10 @@ def scenario(case):
                 exclude.parent.mkdir(exist_ok=True)
                 exclude.write_text("draft.tmp\n")
                 (tree / "draft.tmp").write_bytes(b"local only\n")
+        elif case == "scratch-occupied":
+            scratch = admin / "tico-merge-check-0"
+            scratch.mkdir()
+            (scratch / "draft").write_bytes(b"keep me")
         elif case == "hand-resolved":
             (tree / "file").write_text("resolved by hand\n")
         elif case in ("ours", "theirs"):
@@ -128,8 +132,9 @@ def scenario(case):
                     git(tree, "ls-files", "--stage"), git(bare, "for-each-ref"))
 
         if case == "cli-recover":
-            out = invoke(root, "recover-merge", name="fixture/ops", task=TASK, ok=has_merge_tree_write_tree())
-            if has_merge_tree_write_tree():
+            supported = has_merge_tree_write_tree()
+            out = invoke(root, "recover-merge", name="fixture/ops", task=TASK, refused=not supported)
+            if supported:
                 assert out["aborted"] is True and out["conflicted_paths"] == len(conflicts)
                 assert len(out["tree"]) in (40, 64)
                 assert not (admin / "MERGE_HEAD").exists()
@@ -168,6 +173,8 @@ def scenario(case):
         want_err = "kept: ignored files" if case == "closed-ignored" else UNRESOLVED
         assert report["state"] == "present" and report["error"] == want_err, (case, report)
         assert capture_state() == before, case
+        if case == "scratch-occupied":
+            assert (scratch / "draft").read_bytes() == b"keep me"
         print("PASS modified/unsafe merge kept untouched", case, flush=True)
 
 
@@ -176,6 +183,6 @@ if __name__ == "__main__":
         "cli-recover", "untouched", "unrelated-bytes", "diff3-untouched", "ignored-moved",
         "hand-resolved", "ours", "theirs", "all-resolved", "staged-extra",
         "unstaged-mainonly", "crlf", "mode", "bracket", "invalid", "lossy",
-        "closed-ignored",
+        "closed-ignored", "scratch-occupied",
     ):
         scenario(case)
