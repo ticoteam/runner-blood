@@ -93,8 +93,9 @@ priv fn checkout_held(d: WorktreeDesk, t: Turn) -> bool {
 
 test "a removal waits for turns that could be in the checkout and for no other" {
     let task = Turn { id: "a", bot: "dev", conversation: "task:t1", attempt: json(r#"{"task":{"id":"t1"},"config":{"session":"task"}}"#),
-        lease: runner.lifecycle.lease(0, 60000) }
-    let room = Turn { id: "b", bot: "dev", conversation: "bot", attempt: json(r#"{"config":{"session":"bot"}}"#), lease: runner.lifecycle.lease(0, 60000) }
+        provider: runner.providers.Session { harness: "codex" }, lease: runner.lifecycle.lease(0, 60000) }
+    let room = Turn { id: "b", bot: "dev", conversation: "bot", attempt: json(r#"{"config":{"session":"bot"}}"#),
+        provider: runner.providers.Session { harness: "codex" }, lease: runner.lifecycle.lease(0, 60000) }
     let own = json(r#"{"action":"remove","task_id":"t1","owner":"bot:dev"}"#)
     let next = json(r#"{"action":"remove","task_id":"t2","owner":"bot:dev"}"#)
     let restore = json(r#"{"action":"restore","task_id":"t2","owner":"bot:dev"}"#)

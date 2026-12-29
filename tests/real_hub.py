@@ -416,6 +416,187 @@ def task_turn_with_a_worktree(company):
     assert kept[0].parent.resolve() == Path(answer["workspace_path"]).resolve(), kept
 
 
+def shared_origin(root):
+    """A repository of the company that anybody here may push to."""
+    origin = root / "origin"
+    origin.mkdir()
+    (origin / "README.md").write_text("Anvils\n")
+    (origin / ".gitignore").write_text("*.local\n")
+    git("init", "-q", "-b", "main", ".", cwd=origin)
+    git("add", "-A", cwd=origin)
+    git("commit", "-q", "-m", "Start", cwd=origin)
+    return origin
+
+
+def branch_files(origin, branch):
+    """The files on a branch of the origin, or nothing when it has no such branch."""
+    done = subprocess.run(["git", "ls-tree", "-r", "--name-only", branch, "--"], cwd=origin, capture_output=True, text=True)
+    return done.stdout.split() if done.returncode == 0 else []
+
+
+def tip(folder, name="HEAD"):
+    done = subprocess.run(["git", "rev-parse", "--verify", "--quiet", name], cwd=folder, capture_output=True, text=True)
+    return done.stdout.strip()
+
+
+COMMIT = "git add {0} && git -c user.name=Ana -c user.email=ana@acme.example commit -qm {0}"
+
+
+def in_worktree(origin, *steps):
+    """The steps of a turn that makes its task's worktree and goes on in it."""
+    add = f'tico task worktree add file://{origin} --task "$HUB_TASK_ID"'
+    return " && ".join([f"MADE=$({add})", "cd \"$(printf %s \"$MADE\" | sed -n 's/.*\"workspace_path\": *\"\\([^\"]*\\)\".*/\\1/p')\"", *steps])
+
+
+def worktree_of(hub, task):
+    found = hub.rows("SELECT * FROM task_links WHERE task_id=? AND kind='worktree'", task)
+    return dict(found[0], detail=json.loads(found[0]["detail"] or "{}")) if found else {}
+
+
+def worktree_task(hub, computer, slug, title, steps):
+    """A task whose bot makes its worktree and works in it. Returns the task, its link and the folder."""
+    name = title.split()[0].lower()
+    ask = f"acme-do {name} sh={quote(steps, safe='')}"
+    task = hub.call("POST", "tasks", dict(title=title, owner="bot:" + slug, message=ask))["task"]["id"]
+    eventually(lambda: hub.rows("SELECT * FROM attempts WHERE task_id=? AND finished_at IS NOT NULL", task), 120,
+               lambda: "the task never ran " + json.dumps(hub.rows("SELECT * FROM attempts WHERE task_id=?", task), default=str))
+    did = computer.journal("sh", name)
+    assert did and did[0]["code"] == 0, did
+    link = worktree_of(hub, task)
+    assert link["state"] == "present", link
+    return task, link, computer.projects / link["path"]
+
+
+def until_link(hub, task, test, why, seconds=240):
+    began = time.monotonic()
+    link = eventually(lambda: (lambda row: row if row and test(row) else None)(worktree_of(hub, task)), seconds,
+                      lambda: why + " " + json.dumps(worktree_of(hub, task), default=str))
+    print(f"  {time.monotonic() - began:5.1f} s until not: {why}")
+    return link
+
+
+def saved_branch(task, link):
+    return f"wip/{task[:8]}-{link['id'][:6]}"
+
+
+@case
+def finished_worktree_saved_and_brought_back(company):
+    """Commits that are nowhere else are copied to the origin while their task is open. The checkout of a closed
+    task goes, and only after all of it is there. Reopening the task brings the same work back."""
+    hub, computer = company.hub, company.computer("tidy").enrol().start()
+    computer.bot("tidy")
+    origin = shared_origin(computer.root)
+    task, link, folder = worktree_task(hub, computer, "tidy", "Polish the anvil", in_worktree(
+        origin, "echo one > work.txt", COMMIT.format("work.txt"), "echo draft > draft.txt"))
+    head, copy = tip(folder), saved_branch(task, link)
+    until_link(hub, task, lambda row: row["detail"].get("backed_up") == head, "the commit has no copy")
+    assert tip(origin, copy) == head and "draft.txt" not in branch_files(origin, copy)
+    assert folder.is_dir() and not tip(origin, link["branch"]), "the copy published the task's branch"
+    hub.call("POST", f"tasks/{task}/move", dict(to="closed", why="The anvil is sold"))
+    until_link(hub, task, lambda row: row["state"] == "removed", "the finished task keeps its checkout")
+    assert not folder.exists()
+    assert {"work.txt", "draft.txt"} <= set(branch_files(origin, copy)), branch_files(origin, copy)
+    assert branch_files(origin, "main") == [".gitignore", "README.md"]
+    hub.call("POST", f"tasks/{task}/move", dict(to="reopen", why="It came back"))
+    back = until_link(hub, task, lambda row: row["state"] == "present", "the reopened task has no checkout")
+    assert (back["id"], back["path"], back["branch"]) == (link["id"], link["path"], link["branch"]), back
+    assert (folder / "work.txt").read_text() == "one\n" and (folder / "draft.txt").read_text() == "draft\n"
+    named = subprocess.run(["git", "branch", "--show-current"], cwd=folder, capture_output=True, text=True).stdout.strip()
+    assert named == link["branch"] and tip(folder, "HEAD~1") == head, named
+
+
+@case
+def finished_worktree_that_must_stay(company):
+    """A checkout stays when saving it would publish a secret, or when it holds what Git does not save."""
+    hub, computer = company.hub, company.computer("keeper").enrol().start()
+    computer.bot("keeper")
+    origin = shared_origin(computer.root)
+    made = {}
+    for title, name, text, why in (
+            ("Forge the key", "notes.txt", "ghp_" + "a1" * 18, "Possible secret in unsaved changes"),
+            ("Guard the settings", ".env", "MODE=plain", "skipped unsafe or oversized files: .env"),
+            ("List the prices", "prices.local", "one", "ignored files")):
+        task, link, folder = worktree_task(hub, computer, "keeper", title, in_worktree(origin, f"echo {text} > {name}"))
+        made[task] = (link, folder / name, text, why)
+    for task in made:
+        hub.call("POST", f"tasks/{task}/move", dict(to="closed", why="Not needed"))
+    for task, (link, file, text, why) in made.items():
+        row = until_link(hub, task, lambda row: row["detail"].get("error"), f"no word on {file.name}")
+        assert why in row["detail"]["error"] and row["state"] == "present", row
+        assert file.read_text() == text + "\n"
+        assert not tip(origin, saved_branch(task, link)), "something of a kept checkout was published"
+
+
+@case
+def worktree_follows_its_bot(company):
+    """A bot moves to another computer in the middle of a task. The old computer saves the checkout and gives it up,
+    and the new one has it ready. Later that computer is retired, and a third one goes on from its last copy."""
+    hub = company.hub
+    first, second, third = (company.computer(name).enrol() for name in ("first", "second", "third"))
+    first.start(), second.start(), third.start()
+    first.bot("rover", origin=company.root / "rover.git")
+    origin = shared_origin(company.root)
+    task, link, folder = worktree_task(hub, first, "rover", "Carry the anvil", in_worktree(
+        origin, "echo one > work.txt", COMMIT.format("work.txt"), "echo draft > draft.txt", "echo mine > own.local"))
+    known = hub.rows("SELECT bot_id FROM attempts WHERE task_id=?", task)[0]["bot_id"]
+
+    def give(source, target):
+        shutil.copytree(first.projects / "bot-rover", target.projects / "bot-rover")
+        eventually(lambda: reported(hub, source, known).get("repository_revision") == tip(source.projects / "bot-rover"), 90,
+                   lambda: "no word on the current commit " + json.dumps(reported(hub, source, known)))
+
+    give(first, second)
+    move(hub, "rover", second)
+    row = until_link(hub, task, lambda row: row["computer_id"] == second.id and row["state"] == "present",
+                     "the new computer has no checkout")
+    there = second.projects / row["path"]
+    assert (there / "work.txt").read_text() == "one\n" and (there / "draft.txt").read_text() == "draft\n"
+    assert not folder.exists()
+    aside = list(folder.parent.glob(".left-behind/*/own.local"))
+    assert len(aside) == 1 and aside[0].read_text() == "mine\n", aside
+    # The next turn is on the second computer, and its commit is published nowhere but in the copy.
+    more = in_worktree(origin, "echo two > more.txt", COMMIT.format("more.txt"))
+    hub.call("POST", f"tasks/{task}/comments", dict(text=f"acme-do onward sh={quote(more, safe='')}", to="bot:rover"))
+    did = eventually(lambda: second.journal("sh", "onward"), 120, "the comment woke nobody")
+    assert did[0]["code"] == 0, did
+    head = tip(there)
+    until_link(hub, task, lambda row: row["detail"].get("backed_up") == head, "the second computer made no copy")
+    give(second, third)
+    hub.call("POST", f"computers/{second.id}/revoke", dict(confirm_assigned=True))
+    move(hub, "rover", third)
+    hub.call("POST", f"tasks/{task}/comments", dict(text=f"acme-do again sh={quote(in_worktree(origin, 'ls'), safe='')}",
+                                                    to="bot:rover"))
+    did = eventually(lambda: third.journal("sh", "again"), 120, "the comment woke nobody")
+    assert did[0]["code"] == 0 and {"work.txt", "draft.txt", "more.txt"} <= set(did[0]["out"].split()), did
+    row = until_link(hub, task, lambda row: row["computer_id"] == third.id and row["state"] == "present",
+                     "the third computer has no checkout")
+    assert tip(third.projects / row["path"]) == head
+
+
+@case
+def worktree_prepared_for_a_waiting_task(company):
+    """A bot at its limit of worktrees is told to wait. Its computer prepares the checkout once there is a place."""
+    hub, computer = company.hub, company.computer("queue").enrol().start()
+    bot = computer.bot("queue")
+    one_answer(hub, bot.do("ready"), "ready")
+    origin = shared_origin(computer.root)
+    other = hub.call("POST", "tasks", dict(title="Everything else", owner="bot:queue"))["task"]["id"]
+    # A hundred earlier checkouts, on no computer in particular.
+    hub.change("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100) "
+               "INSERT INTO task_links(id,task_id,kind,url,title,state,added_by,created_at,repo,branch,path,detail) "
+               "SELECT 'old'||i,t.id,'worktree','worktree:old'||i,'Old','present','bot:queue',t.created_at,'acme/old',"
+               "'old'||i,'old/'||i,'{\"owner\":\"bot:queue\"}' FROM n, tasks t WHERE t.id=?", other)
+    ask = "acme-do waits sh=" + quote(f'tico task worktree add file://{origin} --task "$HUB_TASK_ID"', safe="")
+    task = hub.call("POST", "tasks", dict(title="Wait for a place", owner="bot:queue", message=ask))["task"]["id"]
+    did = eventually(lambda: computer.journal("sh", "waits"), 120, "the task never ran")
+    assert did[0]["code"] != 0 and "No room for another worktree now" in did[0]["out"], did
+    assert [row["state"] for row in hub.rows("SELECT state FROM worktree_waits WHERE task_id=?", task)] == ["waiting"]
+    hub.change("DELETE FROM task_links WHERE task_id=? AND id LIKE 'old%'", other)
+    row = until_link(hub, task, lambda row: row["state"] == "present", "the waiting task has no checkout")
+    assert row["detail"]["checkout_state"] == "ready" and (computer.projects / row["path"] / "README.md").exists(), row
+    eventually(lambda: hub.rows("SELECT 1 FROM worktree_waits WHERE task_id=? AND state='woken'", task), 60, "nobody told the task")
+
+
 @case
 def cancel_mid_turn(company):
     hub, computer = company.hub, company.computer("cancel").enrol().start()

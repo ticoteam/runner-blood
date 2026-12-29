@@ -233,12 +233,9 @@ pub fn readiness(assignments: std.json.Value) -> std.json.Value {
     result.push("runtimes", statuses.finish())
     result.push("bots", bots.finish())
     // The hub refuses `tico task worktree` on a computer that does not say it
-    // makes them. Holding a turn until there is room for one, and taking one
-    // over from another computer, run in a fixture only.
-    let fixture = !yes(assignments, "measured")
-    result.push("worktrees", .Bool(true))
-    result.push("worktree_waits", .Bool(fixture))
-    result.push("worktree_recovery", .Bool(fixture))
+    // makes them, that it prepares one for a waiting task, or that it takes one
+    // over from another computer.
+    for name in ["worktrees", "worktree_waits", "worktree_recovery"] { result.push(name, .Bool(true)) }
     let isolated = yes(assignments, "isolated")
     result.push("isolated", .Bool(isolated))
     if !isolated && yes(assignments, "cloud_machine") && yes(assignments, "readiness_trust") {

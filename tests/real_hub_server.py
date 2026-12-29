@@ -139,3 +139,12 @@ class Hub:
             return [dict(row) for row in store.execute(sql, values)]
         finally:
             store.close()
+
+    def change(self, sql, *values):
+        """Put something in the hub's database that would take a person too long to make by hand."""
+        store = sqlite3.connect(self.data / "hub.sqlite", timeout=20)
+        try:
+            with store:
+                store.execute(sql, values)
+        finally:
+            store.close()

@@ -680,7 +680,7 @@ def launches():
         assert signed == {name: (True, "ready" if name == "pi" else "missing") for name in signed}, signed
         assert len(signed) == 4 and report["runtimes"]["claude"]["version"] == VERSIONS["claude"], report
         assert bot["ready"] and bot["repository_present"] and bot["problems"] == [], bot
-        assert report["worktrees"] and not report["worktree_waits"] and not report["worktree_recovery"], report
+        assert report["worktrees"] and report["worktree_waits"] and report["worktree_recovery"], report
         assert not report["isolated"], report
         absent(hub, log, "granted-router", "resolved-word", "line two", "granted-claude-token", "lent-access",
                "vault-key", "-attempt-token")
