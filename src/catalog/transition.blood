@@ -75,8 +75,28 @@ priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: 
     if t.fallback_reason != "limit" && string(named, "harness").is_empty() { return false }
     let previous = runner.catalog.slot(t.provider.harness, t.provider.model)
     if t.tried.contains(previous) { return false }
+    let now_s = (std.time.wall_ns() / 1_000_000_000).to_u64()
+    if t.fallback_reason == "unavailable" &&
+        (string(t.failure, "class") == "permission_error" || flag(t.failure, "auth_rejected") ||
+            string(t.failure, "code") == "auth_rejected") {
+        let why = empty_or(string(t.failure, "class"), "auth_rejected")
+        runner.catalog.record_refusal(mut pool.refusals, usage_runtime(t.provider.harness),
+            profile_identity(t.attempt), t.bot, why, t.id, now_s, 0)
+    }
     t.tried.push(previous)
-    let next = runner.catalog.fallback(command_row(cfg, "bot", .Str(t.bot.clone())), t.tried)
+    let fallback_cfg = command_row(cfg, "bot", .Str(t.bot.clone()))
+    if field(fallback_cfg, "now_s").is_null() {
+        fallback_cfg = command_row(fallback_cfg, "now_s", std.json.Value.from_u64(now_s))
+    }
+    let live_refusals = runner.catalog.active_refusals_json(pool.refusals, number(fallback_cfg, "now_s", now_s))
+    if live_refusals.is_array() && live_refusals.len() > 0 {
+        let combined: Vec<str> = []
+        for row in rows(field(fallback_cfg, "login_refusals")) { combined.push(row.encode()) }
+        for row in rows(live_refusals) { combined.push(row.encode()) }
+        let body = std.text.join(combined, ",")
+        fallback_cfg = command_row(fallback_cfg, "login_refusals", json("[$body]"))
+    }
+    let next = runner.catalog.fallback(fallback_cfg, t.tried)
     if !next.is_object() { return false }
     // A named hop has no successor. Company defaults cover usage limits.
     let left_named = t.tried.len() > 1 && t.provider.harness == runner.catalog.resolve(named) &&

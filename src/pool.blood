@@ -24,6 +24,7 @@ priv struct Pool {
     children: Vec<ParkedChild> = []
     wakes: Vec<AcpWake> = []
     tails: Vec<AcpTail> = []
+    refusals: runner.catalog.RefusalHistory = runner.catalog.RefusalHistory {}
     poll_at: u64 = 0
     inspect_at: u64 = 0
     last_working: Vec<str> = []
@@ -41,6 +42,23 @@ priv fn detach_wake(mut pool: Pool, mut late: AcpWake) needs { Local } {
         pool.wakes.push(late.clone())
         late = AcpWake {}
     } else { abandon(mut late.watch.flight) }
+}
+
+// A confirmed login switch, sign-out or profile removal invalidates both
+// remembered fallback refusals and parked warm children for that runtime.
+priv fn invalidate_login_pool(mut pool: Pool, raw_runtime: str, profile: str) needs { Local } {
+    let _ = runner.catalog.invalidate_login(mut pool.refusals, raw_runtime, profile, "login_switch")
+    let harness_name = match raw_runtime {
+        "agy" | "antigravity" => "antigravity",
+        "claude" | "claude-code" => "claude-code",
+        _ => raw_runtime.clone(),
+    }
+    for saved in pool.children {
+        if saved.session.harness == harness_name {
+            runner.lifecycle.output_closed(mut pool.keeper, saved.handle)
+        }
+    }
+    retire(mut pool)
 }
 
 priv fn retire(mut pool: Pool) needs { Local } {

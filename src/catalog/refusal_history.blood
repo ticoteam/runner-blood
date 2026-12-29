@@ -1,0 +1,203 @@
+namespace runner.catalog;
+
+// Full fallback refusal history with 5-minute TTL, per-bot Pi scoping vs
+// shared login scoping, login-switch invalidation, and audit trail retention.
+@derive(std.Json)
+pub struct RefusalRecord {
+    pub runtime: str
+    pub profile: str = ""
+    pub bot: str = ""
+    pub reason: str = ""
+    pub attempt_id: str = ""
+    pub at_s: u64 = 0
+    pub expires_at_s: u64 = 0
+    pub generation: u64 = 0
+    pub active: bool = true
+    pub cleared_reason: str = ""
+}
+
+pub struct RefusalHistory {
+    pub entries: Vec<RefusalRecord> = []
+}
+
+priv fn refusal_runtime(raw: str) -> str {
+    let host = runtime(resolve(decode("{\"runtime\":${std.json.encode(raw)}}")))
+    if host.is_empty() { raw.trim().clone() } else { host }
+}
+
+priv fn refusal_matches(entry: RefusalRecord, host: str, profile: str, bot: str) -> bool {
+    if entry.runtime != host || entry.profile != profile { return false }
+    // Without a named profile, Pi authenticates with each bot's own key.
+    if host == "pi" && profile.is_empty() { return entry.bot == bot }
+    true
+}
+
+priv fn refusal_live(entry: RefusalRecord, now_s: u64) -> bool {
+    entry.active && (entry.at_s > now_s || now_s < entry.expires_at_s)
+}
+
+pub fn record_refusal(mut h: RefusalHistory, raw_runtime: str, profile: str, bot: str,
+                      reason: str, attempt_id: str, now_s: u64, generation: u64) {
+    let host = refusal_runtime(raw_runtime)
+    if host.is_empty() { return }
+    let expires = if now_s <= std.u64.MAX - 300 { now_s + 300 } else { std.u64.MAX }
+    if h.entries.len() >= 256 {
+        let _ = h.entries.try_remove(0)
+    }
+    h.entries.push(RefusalRecord {
+        runtime: host, profile: profile.clone(), bot: bot.clone(),
+        reason: if reason.is_empty() { "refused" } else { reason.clone() },
+        attempt_id: attempt_id.clone(), at_s: now_s, expires_at_s: expires,
+        generation, active: true, cleared_reason: "",
+    })
+}
+
+pub fn invalidate_login(mut h: RefusalHistory, raw_runtime: str, profile: str, reason: str) -> u64 {
+    let host = refusal_runtime(raw_runtime)
+    let cleared: u64 = 0
+    for entry in mut h.entries {
+        if entry.active && entry.runtime == host && entry.profile == profile {
+            entry.active = false
+            entry.cleared_reason = if reason.is_empty() { "login_switch" } else { reason.clone() }
+            cleared += 1
+        }
+    }
+    cleared
+}
+
+priv fn invalidate_bot_grants(mut h: RefusalHistory, raw_runtime: str, profile: str, bot: str) -> u64 {
+    let host = refusal_runtime(raw_runtime)
+    let cleared: u64 = 0
+    for entry in mut h.entries {
+        if entry.active && entry.runtime == host && entry.profile == profile && entry.bot == bot {
+            entry.active = false
+            entry.cleared_reason = "grants_changed"
+            cleared += 1
+        }
+    }
+    cleared
+}
+
+priv fn refusal_active(h: RefusalHistory, raw_runtime: str, profile: str, bot: str, now_s: u64) -> bool {
+    let host = refusal_runtime(raw_runtime)
+    for entry in h.entries {
+        if refusal_live(entry, now_s) && refusal_matches(entry, host, profile, bot) { return true }
+    }
+    false
+}
+
+pub fn active_refusals_json(h: RefusalHistory, now_s: u64) -> std.json.Value {
+    let rows: Vec<str> = []
+    for entry in h.entries {
+        if !refusal_live(entry, now_s) { continue }
+        let out = std.json.object()
+        out.push("runtime", .Str(entry.runtime.clone()))
+        if !entry.profile.is_empty() { out.push("profile", .Str(entry.profile.clone())) }
+        if !entry.bot.is_empty() { out.push("bot", .Str(entry.bot.clone())) }
+        out.push("at", std.json.Value.from_u64(entry.at_s))
+        out.push("reason", .Str(entry.reason.clone()))
+        if !entry.attempt_id.is_empty() { out.push("attempt_id", .Str(entry.attempt_id.clone())) }
+        rows.push(out.finish().encode())
+    }
+    let body = std.text.join(rows, ",")
+    decode("[$body]")
+}
+
+priv fn refusal_history_json(h: RefusalHistory, now_s: u64) -> std.json.Value {
+    let rows: Vec<str> = []
+    for entry in h.entries {
+        let state = if !entry.active { "cleared" }
+            else if refusal_live(entry, now_s) { "active" }
+            else { "expired" }
+        let out = std.json.object()
+        out.push("runtime", .Str(entry.runtime.clone()))
+        out.push("profile", .Str(entry.profile.clone()))
+        out.push("bot", .Str(entry.bot.clone()))
+        out.push("reason", .Str(entry.reason.clone()))
+        out.push("attempt_id", .Str(entry.attempt_id.clone()))
+        out.push("at", std.json.Value.from_u64(entry.at_s))
+        out.push("expires_at", std.json.Value.from_u64(entry.expires_at_s))
+        out.push("generation", std.json.Value.from_u64(entry.generation))
+        out.push("state", .Str(state))
+        if !entry.cleared_reason.is_empty() { out.push("cleared_reason", .Str(entry.cleared_reason.clone())) }
+        rows.push(out.finish().encode())
+    }
+    let body = std.text.join(rows, ",")
+    decode("[$body]")
+}
+
+// Scriptable driver action for synthetic multi-step refusal history verification.
+priv fn refusal_history_script(request: std.json.Value) -> std.json.Value {
+    let ops = child(request, "operations")
+    if !ops.is_array() { return decode("[]") }
+    let history = RefusalHistory {}
+    let results: Vec<str> = []
+    for i in 0..ops.len() {
+        let ev = at(ops, i)
+        let op = text(ev, "op")
+        let now = child(ev, "now").as_u64() ?? 0
+        let host = text(ev, "runtime")
+        let profile = text(ev, "profile")
+        let bot = text(ev, "bot")
+        let out = std.json.object()
+        if op == "record" {
+            let gen = child(ev, "generation").as_u64() ?? 0
+            record_refusal(mut history, host, profile, bot, text(ev, "reason"), text(ev, "attempt_id"), now, gen)
+            out.push("state", .Str("recorded"))
+            out.push("count", std.json.Value.from_u64(history.entries.len()))
+        } else if op == "invalidate_login" {
+            let cleared = invalidate_login(mut history, host, profile, text(ev, "reason"))
+            out.push("state", .Str("invalidated"))
+            out.push("cleared", std.json.Value.from_u64(cleared))
+        } else if op == "invalidate_grants" {
+            let cleared = invalidate_bot_grants(mut history, host, profile, bot)
+            out.push("state", .Str("invalidated"))
+            out.push("cleared", std.json.Value.from_u64(cleared))
+        } else if op == "check" {
+            out.push("refused", .Bool(refusal_active(history, host, profile, bot, now)))
+        } else if op == "select" {
+            let cfg = child(ev, "config")
+            let enriched = std.json.object()
+            if cfg is .Object { keys, values } {
+                for k in 0..keys.len() {
+                    if keys[k] != "login_refusals" && keys[k] != "now_s" {
+                        enriched.push(keys[k], values[k])
+                    }
+                }
+            }
+            enriched.push("now_s", std.json.Value.from_u64(now))
+            enriched.push("login_refusals", active_refusals_json(history, now))
+            let used: Vec<str> = []
+            let tried = child(ev, "used")
+            if tried.is_array() {
+                for j in 0..tried.len() { used.push(at(tried, j).as_str() ?? "") }
+            }
+            out.push("decision", fallback_trace(enriched.finish(), used))
+        } else if op == "history" {
+            out.push("history", refusal_history_json(history, now))
+            out.push("active", active_refusals_json(history, now))
+        } else {
+            out.push("state", .Str("invalid"))
+        }
+        results.push(out.finish().encode())
+    }
+    let joined = std.text.join(results, ",")
+    decode("[$joined]")
+}
+
+test "fallback refusal history tracks per-bot Pi vs shared logins, expiry, and login-switch clearing" {
+    let h = RefusalHistory {}
+    record_refusal(mut h, "pi", "", "alpha", "permission_error", "a1", 1000, 1)
+    assert refusal_active(h, "pi", "", "alpha", 1299)
+    assert !refusal_active(h, "pi", "", "beta", 1299)
+    assert !refusal_active(h, "pi", "", "alpha", 1300)
+    record_refusal(mut h, "codex", "work", "alpha", "auth_rejected", "a2", 1200, 2)
+    assert refusal_active(h, "codex", "work", "beta", 1499)
+    assert !refusal_active(h, "codex", "", "beta", 1499)
+    assert invalidate_login(mut h, "codex", "work", "login_switch") == 1
+    assert !refusal_active(h, "codex", "work", "beta", 1250)
+    let log = refusal_history_json(h, 1300)
+    assert log.len() == 2
+    assert text(at(log, 0), "state") == "expired"
+    assert text(at(log, 1), "state") == "cleared" && text(at(log, 1), "cleared_reason") == "login_switch"
+}

@@ -170,6 +170,109 @@ test "a fallback diagnostic names the spent harness and an automatic choice" {
     assert fallback_note("codex", named, "unavailable") == "codex unavailable; running this turn on claude"
 }
 
+priv fn skip_reason(config: std.json.Value, row: std.json.Value, used: Vec<str>, named: bool) -> str {
+    let id = resolve(row)
+    let host = runtime(id)
+    let model = text(row, "model").trim()
+    let bucket = slot(id, model)
+    let primary = text(config, "model").trim()
+    let own_pi = named && id == "pi" && resolve(config) == "pi" && bucket == "pi" &&
+        !primary.is_empty() && !primary.starts_with("tico-") && primary != model &&
+        (used.is_empty() || (used.len() == 1 && used[0] == "pi"))
+    if id.is_empty() || model.is_empty() { return "incomplete" }
+    if used.contains(bucket) && !own_pi { return "already_tried" }
+    if named && text(row, "harness").trim().is_empty() { return "incomplete" }
+    if !named && runtime(text(row, "runtime")) != host { return "wrong_runtime" }
+    if has(child(config, "blocked_fallback_runtimes"), host) { return "blocked_runtime" }
+    let relay = !named && bucket == "tico-gateway"
+    if !relay && !yes(row, "subscribed") {
+        if yes(row, "rejected") { return "rejected" }
+        if refused(config, host) { return "refused" }
+        if !named && held(config, host) { return "held" }
+    }
+    if child(row, "ready").as_bool() == .Some(false) { return "not_ready" }
+    if bucket == "tico-gateway" {
+        if id != "pi" || !yes(config, "gateway_ready") || text(config, "model").starts_with("tico-") {
+            return "gateway_unavailable"
+        }
+    } else {
+        if !own_pi && slot(resolve(config), text(config, "model")) == bucket { return "same_slot" }
+        if id == "pi" && !own_pi && !yes(row, "bot_key") && !yes(config, "bot_key") { return "no_bot_key" }
+    }
+    ""
+}
+
+priv fn skip_entry(row: std.json.Value, named: bool, reason: str) -> str {
+    let id = resolve(row)
+    let host = runtime(id)
+    let model = text(row, "model").trim()
+    let out = std.json.object()
+    out.push("runtime", .Str(host))
+    out.push("model", .Str(model.clone()))
+    out.push("slot", .Str(slot(id, model)))
+    out.push("named", .Bool(named))
+    out.push("reason", .Str(reason.clone()))
+    out.finish().encode()
+}
+
+// Explain every skipped fallback candidate alongside the selected fallback.
+priv fn fallback_trace(config: std.json.Value, used: Vec<str>) -> std.json.Value {
+    let skipped: Vec<str> = []
+    let named = child(config, "fallback")
+    if yes(named, "off") {
+        let out = std.json.object()
+        out.push("selected", .Null)
+        out.push("skipped", decode(r#"[{"named":true,"reason":"off"}]"#))
+        return out.finish()
+    }
+    let selected: std.json.Value = .Null
+    let stop_after_named = false
+    if !text(named, "harness").is_empty() {
+        if text(named, "model").trim().is_empty() {
+            skipped.push(skip_entry(named, true, "incomplete"))
+            stop_after_named = true
+        } else {
+            let preferred = candidate(config, named, used, true)
+            if !preferred.is_null() {
+                selected = preferred
+                stop_after_named = true
+            } else {
+                let why = skip_reason(config, named, used, true)
+                skipped.push(skip_entry(named, true, if why.is_empty() { "unavailable" } else { why }))
+                let id = resolve(named)
+                let shared = id == resolve(config) && id != "pi"
+                let bucket = slot(id, text(named, "model").trim())
+                let denied = !yes(named, "subscribed") && (yes(named, "rejected") || refused(config, runtime(id)))
+                if !shared && (denied || !used.contains(bucket)) { stop_after_named = true }
+            }
+        }
+    }
+    if selected.is_null() && !stop_after_named {
+        let defaults = child(config, "fallback_models")
+        if defaults.is_array() {
+            for gateway in [false, true] {
+                if !selected.is_null() { break }
+                for i in 0..defaults.len() {
+                    let row = at(defaults, i)
+                    if text(row, "model").starts_with("tico-") != gateway { continue }
+                    let next = candidate(config, row, used, false)
+                    if !next.is_null() {
+                        selected = next
+                        break
+                    }
+                    let why = skip_reason(config, row, used, false)
+                    skipped.push(skip_entry(row, false, if why.is_empty() { "unavailable" } else { why }))
+                }
+            }
+        }
+    }
+    let body = std.text.join(skipped, ",")
+    let out = std.json.object()
+    out.push("selected", selected)
+    out.push("skipped", decode("[$body]"))
+    out.finish()
+}
+
 pub fn run(body: str) -> str {
     let request = decode(body)
     let action = text(request, "action")
@@ -184,6 +287,17 @@ pub fn run(body: str) -> str {
             for i in 0..tried.len() { used.push(at(tried, i).as_str() ?? "") }
         }
         return fallback(child(request, "config"), used).encode()
+    }
+    if action == "fallback_trace" {
+        let tried = child(request, "used")
+        let used: Vec<str> = []
+        if tried.is_array() {
+            for i in 0..tried.len() { used.push(at(tried, i).as_str() ?? "") }
+        }
+        return fallback_trace(child(request, "config"), used).encode()
+    }
+    if action == "refusal_history" {
+        return refusal_history_script(request).encode()
     }
     if action == "update" {
         let current = text(request, "version")
