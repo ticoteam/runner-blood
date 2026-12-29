@@ -9,6 +9,8 @@ priv struct RealRun {
     until: u64 = 0
     ended: bool = false
     code: i64 = -1
+    // A request to the hub in place of a child.
+    transfer: Option<std.ffi.MutPtr<u8>> = .None
 }
 
 priv const RUN_OUTPUT: u64 = 1048576
@@ -41,6 +43,8 @@ priv fn real_run_open(mut run: RealRun, exe: str, args: Vec<str>, cwd: str, vars
 priv fn real_run_stop(mut run: RealRun) needs { Local } {
     if run.child is .Some(c) { let _ = Local.reap(c) }
     run.child = .None
+    if run.transfer is .Some(handle) { Local.drop_transfer(handle) }
+    run.transfer = .None
 }
 
 // waiting, done, timeout or failed. Output is complete only at done. A closed
@@ -68,12 +72,6 @@ priv fn real_run_step(mut run: RealRun, now: u64) -> str needs { Local } {
         return "timeout"
     }
     "waiting"
-}
-
-// The next wait ends when this child writes.
-priv fn watch_run(run: RealRun) needs { Local } {
-    if run.ended { return }
-    if run.child is .Some(c) { Local.watch_child(c) }
 }
 
 // Whole lines only, taken once. The rest of a line stays until its end arrives.
@@ -161,6 +159,32 @@ priv fn fetch_reply(output: str) -> Fetched {
     let body = if end > 0 { output[0..end-1].clone() } else { "" }
     let wait: u64 = if words.len() > 1 { std.num.parse_u64(words[1]) ?? 0 } else { 0 }
     Fetched { status, body, retry_s: wait }
+}
+
+// Ask the hub itself on one of this process's own connections, with a token
+// that is not the runner's.
+priv fn grant_open(mut run: RealRun, path: str, token: str) -> bool needs { Local } {
+    real_run_stop(mut run)
+    run = RealRun { transfer: Local.read_as(path, token) }
+    run.transfer.is_some()
+}
+
+// .None until the answer is complete, however it was asked for.
+priv fn fetch_step(mut run: RealRun, now: u64) -> Option<Fetched> needs { Local } {
+    if run.transfer is .Some(handle) {
+        let room = std.bytes.Bytes.zeroed(1000000)
+        let packed = Local.progress(handle, mut room.slice_mut(0, 1000000))
+        if packed == std.u64.MAX { return .None }
+        let wait = if packed == 0 { 0u64 } else { Local.retry_after(handle) }
+        real_run_stop(mut run)
+        let body = std.text.from_utf8_slice(room.view_of()[0..(packed % 4294967296)]) ?? ""
+        return .Some(Fetched { status: packed / 4294967296, body, retry_s: wait })
+    }
+    let state = real_run_step(mut run, now)
+    if state == "waiting" { return .None }
+    let reply = if state == "done" { fetch_reply(real_run_text(run)) } else { Fetched {} }
+    run = RealRun {}
+    .Some(reply)
 }
 
 priv fn fetch_ok(reply: Fetched) -> bool { reply.status >= 200 && reply.status < 300 }

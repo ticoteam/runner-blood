@@ -24,6 +24,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -153,7 +154,7 @@ static struct {
 struct transfer;
 static int live_key(char *out, size_t cap);
 static int live_url(char *out, size_t cap, const char *path, size_t pn);
-static int live_headers(struct transfer *t, const char *path, size_t pn);
+static int live_headers(struct transfer *t, const char *path, size_t pn, const char *bearer);
 static int live_options(CURL *easy);
 
 struct sink { uint8_t *p; size_t n, cap; };
@@ -193,8 +194,11 @@ static void timer_cancel(struct transfer *);
  * so the next request can skip the TCP and TLS handshakes. It also holds
  * descriptors of its own, connected or not, so a request takes one only when
  * it starts and unused ones are closed. The timer thread also prepares and
- * starts transfers, hence the lock. Take it after timer_lock, never before. */
-enum { IDLE_LANES = 16, LANE_KEEP_US = 90000000, LANE_SPARE_US = 15000000 };
+ * starts transfers, hence the lock. Take it after timer_lock, never before.
+ * Thirty turns can all have a first text at once, and a new connection costs
+ * each of them a round trip or more, so there is a lane for each. An idle
+ * lane costs three descriptors, so their number follows the last busy moment. */
+enum { IDLE_LANES = 32, LANE_KEEP_US = 90000000, LANE_SPARE_US = 15000000 };
 static pthread_mutex_t lane_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct { CURLM *multi; uint64_t at; } idle[IDLE_LANES];
 static CURL *spare[IDLE_LANES];
@@ -328,9 +332,10 @@ static int browser_file(const char *path, size_t n) {
     return end && end > path + start && (size_t)(path + n - end) >= size && !memcmp(end, suffix, size);
 }
 
-static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
-                                const char *body, size_t bn, const char *key, size_t kn,
-                                size_t cap) {
+/* A request carries the runner's own token unless the caller names another. */
+static struct transfer *prepare_as(const char *bearer, uint64_t port, const char *path, size_t pn,
+                                   const char *body, size_t bn, const char *key, size_t kn,
+                                   size_t cap) {
     if ((!live.active && (port < 1024 || port > 65535)) || !pn || pn > 3000 || kn > 512) return NULL;
     for (size_t i = 0; i < pn; ++i) if (path[i] <= 32 || path[i] >= 127) return NULL;
     for (size_t i = 0; i < kn; ++i) if (key[i] <= 32 || key[i] >= 127) return NULL;
@@ -341,7 +346,7 @@ static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
     if (!take_easy(t) || !t->reply.p) goto fail;
     int binary = (pn >= 14 && !memcmp(path, "files/uploads?", 14)) || browser_file(path, pn);
     if (!add_header(t, binary ? "Content-Type: application/octet-stream" : "Content-Type: application/json") ||
-        !(live.active ? live_headers(t, path, pn) : add_header(t, "Authorization: Bearer synthetic"))) goto fail;
+        !(live.active ? live_headers(t, path, pn, bearer) : add_header(t, "Authorization: Bearer synthetic"))) goto fail;
     char url[3700], header[544];
     if (live.active) {
         if (!live_url(url, sizeof url, path, pn)) goto fail;
@@ -400,6 +405,11 @@ static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
 fail:
     dev_drop(t);
     return NULL;
+}
+
+static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
+                                const char *body, size_t bn, const char *key, size_t kn, size_t cap) {
+    return prepare_as(NULL, port, path, pn, body, bn, key, kn, cap);
 }
 
 /* The upper word is the HTTP status, lower word the response length. */
@@ -527,7 +537,7 @@ void *dev_exchange(uint64_t port, const char *method, size_t mn, const char *pat
 
 /* A call from code that keeps no transfer of its own. Asking again with the
  * same path, key and body finds the one already on its way, so the caller can
- * leave and come back. dev_wait moves these along. Main thread only. */
+ * leave and come back. dev_watch_asks moves these along. Main thread only. */
 struct ask {
     struct transfer *t;
     char *words;
@@ -855,6 +865,25 @@ uint64_t dev_poll_size(struct transfer *t) {
 
 uint64_t dev_copy_reply(struct transfer *t, uint8_t *out, size_t cap) {
     return collect(t, out, cap);
+}
+
+/* A read with one attempt's own token. It shares the connections of the other
+ * requests, because a hub on another continent makes a new one expensive. */
+void *dev_read_as(const char *path, size_t pn, const char *token, size_t tn) {
+    char bearer[4200];
+    if (!live.active || !tn || tn >= sizeof bearer) return NULL;
+    for (size_t i = 0; i < tn; ++i) if (token[i] <= 32 || token[i] >= 127) return NULL;
+    memcpy(bearer, token, tn);
+    bearer[tn] = 0;
+    struct transfer *t = prepare_as(bearer, 0, path, pn, "", 0, "", 0, 1000000);
+    if (t && !start(t)) { dev_drop(t); return NULL; }
+    return t;
+}
+
+/* The seconds a finished reply asks to be left alone, or zero. */
+uint64_t dev_retry_after(struct transfer *t) {
+    curl_off_t wait = 0;
+    return !curl_easy_getinfo(t->easy, CURLINFO_RETRY_AFTER, &wait) && wait > 0 ? (uint64_t)wait : 0;
 }
 
 uint64_t dev_progress(struct transfer *t, uint8_t *out, size_t cap) {
@@ -1489,36 +1518,60 @@ int32_t dev_heard(uint8_t *out, size_t cap) {
     return n > 0 ? (int32_t)n : -1;
 }
 
-/* One bounded wait per scheduler pass. Blood names the descriptors it is
- * ready to service, then waits. Entries last for a single wait, so a closed
- * child or dropped transfer cannot leave a stale descriptor behind. Only the
- * scheduler thread uses this table. Scheduled renewals belong to the timer. */
+/* One bounded wait at a time. Blood names the descriptors it is ready to
+ * service, each for one owner, then waits. Owner zero is everything that takes
+ * a whole scheduler pass. Any other owner is one stream, which can be served
+ * alone and named again. dev_watch_new forgets the lot, so a closed child or
+ * dropped transfer leaves no stale descriptor behind. Only the scheduler
+ * thread uses this table. Scheduled renewals belong to the timer. */
 static struct pollfd *watched;
+static uint64_t *watched_by;
 static size_t watch_count, watch_cap;
-static int watch_ready;
+static uint64_t watch_owner;
 
 static void watch_fd(int fd, short events) {
-    if (fd < 0) return;
     if (watch_count == watch_cap) {
         size_t cap = watch_cap ? watch_cap * 2 : 64;
         struct pollfd *more = realloc(watched, cap * sizeof *more);
         /* The time limit still bounds a wait that misses this descriptor. */
         if (!more) return;
         watched = more;
+        uint64_t *owners = realloc(watched_by, cap * sizeof *owners);
+        if (!owners) return;
+        watched_by = owners;
         watch_cap = cap;
     }
+    watched_by[watch_count] = watch_owner;
     watched[watch_count++] = (struct pollfd){.fd = fd, .events = events};
 }
 
+/* Work that waits for no descriptor. poll skips a negative number, and the
+ * events it asks for say that it is ready already. */
+static void watch_now(void) { watch_fd(-1, POLLIN); }
+
+void dev_watch_new(void) { watch_count = 0; watch_owner = 0; }
+
+/* What follows belongs to this owner, in place of what it had. */
+void dev_watch_for(uint64_t owner) {
+    size_t kept = 0;
+    for (size_t i = 0; owner && i < watch_count; ++i) {
+        if (watched_by[i] == owner) continue;
+        watched[kept] = watched[i];
+        watched_by[kept++] = watched_by[i];
+    }
+    if (owner) watch_count = kept;
+    watch_owner = owner;
+}
+
 void dev_watch_child(struct child *c) {
-    watch_fd(c->output, POLLIN);
-    if (c->sent < c->length) watch_fd(c->input, POLLOUT);
+    if (c->output >= 0) watch_fd(c->output, POLLIN);
+    if (c->input >= 0 && c->sent < c->length) watch_fd(c->input, POLLOUT);
 }
 
 void dev_watch_transfer(struct transfer *t) {
     if (t->scheduled || !t->multi) return;
     long ms = -1;
-    if (curl_multi_timeout(t->multi, &ms) == CURLM_OK && ms == 0) watch_ready = 1;
+    if (curl_multi_timeout(t->multi, &ms) == CURLM_OK && ms == 0) watch_now();
     fd_set in, out, err;
     int max = -1;
     FD_ZERO(&in); FD_ZERO(&out); FD_ZERO(&err);
@@ -1529,12 +1582,7 @@ void dev_watch_transfer(struct transfer *t) {
     }
 }
 
-/* Sleep for the floor, then until a watched descriptor is ready or the limit
- * passes. The floor joins events that arrive together and prevents a spin on
- * a descriptor that stays ready. Nonzero means something became ready. */
-int32_t dev_wait(uint64_t floor_us, uint64_t limit_us) {
-    if (limit_us > 1000000) limit_us = 1000000;
-    if (floor_us > limit_us) floor_us = limit_us;
+void dev_watch_asks(void) {
     /* A new answer ends the wait once. After that it stays unwatched until
      * its caller comes back for it. */
     for (struct ask *a = asks, *next; a; a = next) {
@@ -1543,20 +1591,53 @@ int32_t dev_wait(uint64_t floor_us, uint64_t limit_us) {
         ask_move(a);
         if (a->result == UINT64_MAX) dev_watch_transfer(a->t);
         else if (a->told) dev_ask_close(a);
-        else watch_ready = 1;
+        else watch_now();
     }
+}
+
+static int entry_ready(size_t i) { return watched[i].fd < 0 || watched[i].revents; }
+
+/* Wait until something named is ready or the limit passes. Zero means time
+ * passed, one that only streams are ready, two that a whole pass is needed.
+ * A signal ends the wait too, and its pass looks at dev_stopping. */
+int32_t dev_serve(uint64_t limit_us) {
+    if (limit_us > 1000000) limit_us = 1000000;
+    int ms = (int)((limit_us + 999) / 1000);
+    for (size_t i = 0; i < watch_count; ++i) if (watched[i].fd < 0) ms = 0;
+    if (poll(watched, (nfds_t)watch_count, ms) < 0) {
+        /* Nothing was looked at, so no entry may still show the last answer. */
+        for (size_t i = 0; i < watch_count; ++i) watched[i].revents = 0;
+        return 2;
+    }
+    int found = 0;
+    for (size_t i = 0; i < watch_count; ++i) {
+        if (!entry_ready(i)) continue;
+        if (!watched_by[i]) return 2;
+        found = 1;
+    }
+    return found;
+}
+
+int32_t dev_served(uint64_t owner) {
+    for (size_t i = 0; i < watch_count; ++i) if (watched_by[i] == owner && entry_ready(i)) return 1;
+    return 0;
+}
+
+/* Sleep for the floor, then until a watched descriptor is ready or the limit
+ * passes. The floor prevents a spin on a descriptor that stays ready.
+ * Nonzero means something became ready. */
+int32_t dev_wait(uint64_t floor_us, uint64_t limit_us) {
+    if (limit_us > 1000000) limit_us = 1000000;
+    if (floor_us > limit_us) floor_us = limit_us;
+    watch_owner = 0;
+    dev_watch_asks();
     if (floor_us) {
         struct timespec pause = {0, (long)floor_us * 1000};
         if (floor_us == 1000000) pause = (struct timespec){1, 0};
         nanosleep(&pause, NULL);
     }
-    int ready = watch_ready;
-    if (!ready) {
-        int ms = (int)((limit_us - floor_us + 999) / 1000);
-        ready = poll(watched, (nfds_t)watch_count, ms) > 0;
-    }
-    watch_count = 0;
-    watch_ready = 0;
+    int ready = dev_serve(limit_us - floor_us) != 0;
+    dev_watch_new();
     return ready;
 }
 
@@ -1847,14 +1928,14 @@ static int live_token(char *out, size_t cap) {
     return to > from;
 }
 
-static int live_headers(struct transfer *t, const char *path, size_t pn) {
+static int live_headers(struct transfer *t, const char *path, size_t pn, const char *bearer) {
     static const char stream[] = "runners/me/events?";
     int events = pn >= sizeof stream - 1 && !memcmp(path, stream, sizeof stream - 1);
     if (!events && !add_header(t, "Accept: application/json")) return 0;
-    if (!live.token[0]) return 1;
+    if (!bearer && !live.token[0]) return 1;
     char token[4200], header[4232];
-    if (!live_token(token, sizeof token)) return 0;
-    snprintf(header, sizeof header, "Authorization: Bearer %s", token);
+    if (!bearer && !live_token(token, sizeof token)) return 0;
+    snprintf(header, sizeof header, "Authorization: Bearer %s", bearer ? bearer : token);
     return add_header(t, header);
 }
 
@@ -2035,6 +2116,26 @@ uint64_t dev_cpus(void) {
         cpus = (uint64_t)CPU_COUNT(&usable);
 #endif
     return limit && limit < cpus ? limit : cpus;
+}
+
+/* How much of this computer's memory is in use, in percent. Zero when the
+ * system does not say, which is always so on macOS. */
+uint64_t dev_memory_used(void) {
+    unsigned long long total = 0, available = 0;
+#ifdef __linux__
+    FILE *file = fopen("/proc/meminfo", "re");
+    char line[256];
+    while (file && !(total && available) && fgets(line, sizeof line, file)) {
+        (void)(sscanf(line, "MemTotal: %llu", &total) == 1 || sscanf(line, "MemAvailable: %llu", &available));
+    }
+    if (file) fclose(file);
+#endif
+    return total && available && available < total ? (total - available) * 100 / total : 0;
+}
+
+uint64_t dev_open_files(void) {
+    struct rlimit most;
+    return getrlimit(RLIMIT_NOFILE, &most) ? 256 : (uint64_t)most.rlim_cur;
 }
 
 uint64_t dev_memory_mb(void) {

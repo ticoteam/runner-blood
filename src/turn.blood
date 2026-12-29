@@ -75,6 +75,8 @@ priv struct Turn {
     deltas: str = ""
     // The answers given before a late message opened a follow-up on the same thread.
     earlier: str = ""
+    // What its worktrees pushed, once the hub has listed them.
+    pushes: Option<str> = .None
     completion: str = ""
     retry: u64 = 0
     batch_end: i64 = 0
@@ -508,6 +510,17 @@ priv fn launch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Tur
     t.timing.mark("harness_spawned", now_us() / 1000)
 }
 
+// While the turn's folder is made ready, ask for what does not depend on it.
+// Choosing a plan can change what the hub has active, so it waits until the
+// turn is sure to have a folder.
+priv fn prepare_beside(port: u64, mut pool: Pool, mut t: Turn, now: u64) needs { Local, std.sys.Fs, std.sys.Clock } {
+    if !t.real.active || t.place.stage != "asking" || t.continuation_lost || t.uncertain_start { return }
+    let _ = skills_ready(mut t.skills, port, t.id, t.bot)
+    let _ = goal_known(port, mut t)
+    let runtime = t.provider.harness.clone()
+    let _ = real_prepared_until(mut pool, mut t, runtime, "plan", now)
+}
+
 // Waits release the scheduler. Other leases, uploads and child pipes keep moving.
 priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, stamp: u64, mut drain: runner.lifecycle.Drain)
     needs { Local, std.sys.Fs, std.sys.Process, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
@@ -516,26 +529,22 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     let runtime = t.provider.harness.clone()
     if now_us() / 1000 >= t.lease.deadline_ms { return }
     // Grants, plan, command and version come first. Other turns keep moving
-    // while a request or a probe of this one is still running.
-    if t.real.active && !t.continuation_lost &&
-        (!real_prepared(mut pool, mut t, runtime, stamp) || !relay_lent(mut pool.relay, mut t, stamp)) {
-        t.start_at = stamp + 25
-        return
+    // while a request or a probe of this one is still running. What else the hub has to say is asked for beside them.
+    let skilled = true
+    let known = true
+    if t.real.active && !t.continuation_lost && !t.uncertain_start {
+        skilled = page_request(t.attempt) || skills_ready(mut t.skills, port, t.id, t.bot)
+        known = goal_known(port, mut t)
     }
+    if t.real.active && !t.continuation_lost &&
+        (!real_prepared(mut pool, mut t, runtime, stamp) || !relay_lent(mut pool.relay, mut t, stamp)) { return }
     if t.real.unread && !t.uncertain_start {
         // Nothing was acknowledged, so the hub can give this turn out again.
         t.outcome = "failed"
         t.text = t.real.problem.clone()
         return
     }
-    if t.real.active && !t.continuation_lost && !t.uncertain_start {
-        let skilled = page_request(t.attempt) || skills_ready(mut t.skills, port, t.id, t.bot)
-        // Both calls run side by side.
-        if !goal_known(port, mut t) || !skilled {
-            t.start_at = stamp + 5
-            return
-        }
-    }
+    if !skilled || !known { return }
     let key = if t.wait_count == 0 { "started:$id" } else { "started:$id:${t.wait_count}" }
     if runtime == "codex" && !t.continuation_lost && !burst_turn(t.attempt) && !held_primary(t.attempt) &&
         t.child.is_none() {
@@ -577,7 +586,6 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     let .Some(started) = ask(port, "attempts/$id/started", t.start_body, key) else {
         // Until the hub answers, this may already be a start.
         t.uncertain_start = true
-        t.start_at = stamp + 5
         return
     }
     t.uncertain_start = retryable(started)

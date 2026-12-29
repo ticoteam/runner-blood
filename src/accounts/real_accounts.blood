@@ -42,12 +42,14 @@ priv fn real_accounts_tick(mut host: RealAccounts, mut renewals: CodexRenewals, 
     signins_tick(mut host.signins, host.base, word, port, now, mut scratch)
 }
 
-// An answer to one of these ends the run loop's wait.
+// An answer to one of these, or word from a command, ends the run loop's wait.
 priv fn real_accounts_watch(host: RealAccounts) needs { Local } {
     if host.signins.poll.handle is .Some(transfer) { Local.watch_transfer(transfer) }
     if host.signins.post.handle is .Some(transfer) { Local.watch_transfer(transfer) }
     if host.imports.poll.handle is .Some(transfer) { Local.watch_transfer(transfer) }
     if host.imports.post.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+    if !host.imports.id.is_empty() && host.imports.body.is_empty() { watch_run(host.imports.run) }
+    for session in host.signins.sessions { if !signin_over(session) && session.phase != "commit" { watch_run(session.run) } }
 }
 
 // While the last turns run on, only their plans are looked after. A refresh

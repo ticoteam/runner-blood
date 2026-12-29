@@ -45,6 +45,32 @@ priv fn recovered_turns(db: runner.storage.Db, config: std.json.Value) -> Vec<Tu
     backlog
 }
 
+// What a killed runner left is told to the hub before new work is asked for.
+// A hub that failed to take it once is asked again beside the new work.
+priv fn recovery_tried(backlog: Vec<Turn>) -> bool {
+    for t in backlog { if t.retry == 0 && t.queue.retry_at == 0 && t.ack_at == 0 { return false } }
+    true
+}
+
+test "new work waits for every turn of a killed runner to be told once" {
+    let left = Turn {
+        id: "a", bot: "", conversation: "", lease: runner.lifecycle.lease(0, 0),
+        provider: runner.providers.Session { harness: "" },
+    }
+    let other = Turn {
+        id: "b", bot: "", conversation: "", lease: runner.lifecycle.lease(0, 0),
+        provider: runner.providers.Session { harness: "" }, retry: 5,
+    }
+    let backlog: Vec<Turn> = []
+    assert recovery_tried(backlog)
+    backlog.push(move other)
+    assert recovery_tried(backlog)
+    backlog.push(move left)
+    assert !recovery_tried(backlog)
+    backlog[1].queue.failed(7)
+    assert recovery_tried(backlog)
+}
+
 priv fn replay_output(db: runner.storage.Db, port: u64, mut pool: Pool, mut backlog: Vec<Turn>, mut scratch: std.bytes.Bytes)
     needs { Local, runner.storage.SQLite, std.sys.Clock, std.sys.Stdio } fails { runner.storage.Error } {
     let load = runner.pace.Load {}

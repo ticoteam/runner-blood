@@ -51,13 +51,18 @@ priv fn sweep_crashed(mut chores: Chores, mut pool: Pool) needs { Local, std.sys
     let text = std.sys.Fs.read_text(MARKS) catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
     let marks = saved_marks(text)
     if marks.is_empty() { return }
+    let sweep: Vec<str> = []
     for mark in marks {
-        if left_holds(pool.left, mark) { pool.marks.push(mark.clone()); continue }
-        let reply = runner.isolation.run(sweep_request(mark)).trim()
+        if left_holds(pool.left, mark) { pool.marks.push(mark.clone()) } else { sweep.push(mark.clone()) }
+    }
+    if !sweep.is_empty() {
+        let reply = runner.isolation.run(sweep_request(sweep)).trim()
         chores_say(mut chores, sweep_note(reply).replace("a finished turn", "a turn of the stopped runner"))
-        // The next chore tries once more. A mark no sweep accepts is dropped.
+        // The next chores try once more. A mark no sweep accepts is dropped.
         let row = json(reply)
-        if number(row, "left", 0) > 0 || string(row, "error") == "process_table_unavailable" { pool.marks.push(mark.clone()) }
+        if number(row, "left", 0) > 0 || string(row, "error") == "process_table_unavailable" {
+            for mark in sweep { pool.marks.push(mark.clone()) }
+        }
     }
     save_marks(pool)
 }
@@ -90,12 +95,21 @@ priv fn spent_mark(mut pool: Pool, active: Vec<Turn>) -> str {
     ""
 }
 
-priv fn sweep_request(mark: str) -> str {
+// One look at the processes of this computer serves any number of turns.
+priv fn sweep_request(marks: Vec<str>) -> str {
+    let names: Vec<str> = []
+    let scopes: Vec<str> = []
+    // One spoilt name must not cost the others their sweep.
+    for mark in marks {
+        if !runner.isolation.turn_mark(mark) { continue }
+        names.push(mark.clone())
+        scopes.push(turn_scope_stem(mark))
+    }
     let ask = std.json.object()
     ask.push("op", .Str("sweep_turn"))
-    ask.push("turn_mark", .Str(mark.clone()))
+    ask.push("turn_mark", .Str(std.text.join(names, " ")))
     // Where turns have limits this also finds a process that cleared its mark.
-    ask.push("cgroup", .Str(turn_scope_stem(mark)))
+    ask.push("cgroup", .Str(std.text.join(scopes, " ")))
     ask.finish().encode()
 }
 
@@ -200,11 +214,12 @@ priv fn chores_finish(mut chores: Chores, mut pool: Pool) needs { Local, std.sys
     chores.busy = ""
     let swept = !pool.marks.is_empty()
     let held: Vec<str> = []
+    let sweep: Vec<str> = []
     for mark in pool.marks {
         // The next runner watches these commands on, and sweeps after them.
-        if left_holds(pool.left, mark) { held.push(mark.clone()); continue }
-        chores_say(mut chores, sweep_note(runner.isolation.run(sweep_request(mark)).trim()))
+        if left_holds(pool.left, mark) { held.push(mark.clone()) } else { sweep.push(mark.clone()) }
     }
+    if !sweep.is_empty() { chores_say(mut chores, sweep_note(runner.isolation.run(sweep_request(sweep)).trim())) }
     pool.marks = held
     pool.sweeping = ""
     if swept { save_marks(pool) }
@@ -214,7 +229,7 @@ priv fn chores_finish(mut chores: Chores, mut pool: Pool) needs { Local, std.sys
 priv fn housekeeping(args: Vec<str>) -> u8
     needs { Local, runner.isolation.Probe, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     if args.len() == 3 && args[1] == "sweep" {
-        return if output(runner.isolation.run(sweep_request(args[2]))) { 0 } else { 1 }
+        return if output(runner.isolation.run(sweep_request([args[2].clone()]))) { 0 } else { 1 }
     }
     if args.len() != 2 || args[1] != "disk" { return usage_error("expected housekeeping disk or housekeeping sweep MARK") }
     // Cache names are relative, so standing anywhere else would be a mistake.
@@ -238,6 +253,12 @@ test "saved marks are read back once each and anything else is ignored" {
     let marks = saved_marks(r#"["one","two","one","",7,null]"#)
     assert marks.len() == 2 && marks[0] == "one" && marks[1] == "two"
     assert saved_marks("").is_empty() && saved_marks(r#"{"one":1}"#).is_empty() && saved_marks("[\"cut").is_empty()
+}
+
+test "one sweep names every turn and leaves out a spoilt name" {
+    let ask = json(sweep_request(["first-mark", "a b", "second-mark"]))
+    assert string(ask, "turn_mark") == "first-mark second-mark"
+    assert string(ask, "cgroup") == "tico-turn-first-mark tico-turn-second-mark"
 }
 
 test "sweep replies become one plain line" {
