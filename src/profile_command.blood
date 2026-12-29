@@ -1,0 +1,145 @@
+// Contract adapted from Tico runner-rs/src/profiles.rs at 975f354299.
+namespace runner
+
+// `profile add|list|login`: the folder that holds a computer's own logins. It
+// touches this computer alone and never asks the hub.
+
+priv fn profile_label(name: str) -> bool {
+    if name.is_empty() || name.len() > 80 || name.starts_with("-") || name.ends_with("-") || name.contains("--") { return false }
+    let bytes: [u8] = name
+    for c in bytes { if c != '-' && !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') { return false } }
+    true
+}
+
+// A real folder that only its owner can enter. A link in its place could lead
+// a sign-in anywhere.
+priv fn own_folder(path: str) -> bool needs { std.sys.Fs } {
+    if !((try std.sys.Fs.lstat(path)) is .Ok(_)) && !((try std.sys.Fs.create_dir_mode(path, 448)) is .Ok(_)) { return false }
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    info.kind is .Dir && (info.mode & 18u16) == 0
+}
+
+priv fn profile_folders(root: str, name: str, shared: bool, settings: str) -> bool needs { Local, std.sys.Fs } {
+    let folder = "$root/$name"
+    if !own_folder(root) || !own_folder(folder) { return false }
+    let about = std.json.object()
+    about.push("name", .Str(name.clone()))
+    about.push("share_operator", .Bool(shared))
+    if !file_once("$folder/profile.json", pretty(about.finish())) { return false }
+    if shared { return true }
+    for part in ["codex", "claude", "claude/.claude"] { if !own_folder("$folder/$part") { return false } }
+    // Claude's home moves with it, and commits still need an author.
+    settings.is_empty() || file_once("$folder/claude/.gitconfig", settings)
+}
+
+priv fn file_once(path: str, body: str) -> bool needs { Local, std.sys.Fs } {
+    if Local.write_new(path, body) == 1 { return true }
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    info.kind is .File
+}
+
+priv fn profile_added(data: std.json.Value, name: str, folder: str, shared: bool) -> std.json.Value {
+    let entry = std.json.object()
+    entry.push("dir", .Str(folder.clone()))
+    entry.push("share_operator", .Bool(shared))
+    let known = field(data, "profiles")
+    if !known.is_object() { known = json("{}") }
+    let next = command_row(data, "profiles", command_row(known, name, entry.finish()))
+    // The first one is the computer's own login from then on.
+    if string(data, "default_profile").is_empty() { command_row(next, "default_profile", .Str(name.clone())) } else { next }
+}
+
+priv fn profile_command(r: Registration, args: Vec<str>) -> u8 needs { Local, std.sys.Fs, std.sys.Stdio } {
+    let action = arg(args, 1)
+    let profiles = field(r.data, "profiles")
+    if action == "list" && args.len() == 2 {
+        let out = std.json.object()
+        out.push("default_profile", .Str(string(r.data, "default_profile")))
+        out.push("profiles", if profiles.is_object() { profiles.clone() } else { json("{}") })
+        return if output(pretty(out.finish())) { 0 } else { 1 }
+    }
+    if action == "add" {
+        let shared = args.contains("--share-operator")
+        let name = if arg(args, 2) == "--share-operator" { arg(args, 3) } else { arg(args, 2) }
+        let words: u64 = if shared { 4 } else { 3 }
+        if args.len() != words { return usage_error("expected profile add NAME [--share-operator]") }
+        if !profile_label(name) {
+            return usage_error("A profile name is lowercase letters, digits, and single hyphens (up to 80 characters)")
+        }
+        let root = "${canonical(r.folder)}/profiles"
+        let home = host_env("HOME")
+        let settings = std.sys.Fs.read_text("$home/.gitconfig") ?? ""
+        if !profile_folders(root, name, shared, settings) { return give_up("cannot create the private folder $root/$name") }
+        let next = profile_added(r.data, name, "$root/$name", shared)
+        if !replace_private(r.path, pretty(next)) { return give_up("cannot save ${r.path}") }
+        let out = command_row(field(field(next, "profiles"), name), "profile", .Str(name.clone()))
+        out = command_row(out, "default_profile", field(next, "default_profile"))
+        return if output(pretty(out)) { 0 } else { 1 }
+    }
+    if action != "login" || args.len() != 4 { return usage_error("expected profile add, list or login") }
+    let name = arg(args, 2)
+    let runtime = arg(args, 3)
+    if runtime != "codex" && runtime != "claude" { return usage_error("argument runtime: choose from claude, codex") }
+    let entry = field(profiles, name)
+    if !entry.is_object() { return usage_error("No such profile on this registration; add it with `profile add`") }
+    if string(r.data, "default_profile") != name {
+        return usage_error("Profile $name is not this computer's login: each computer has one login per AI tool, used by all its bots; for a different account, add another runner")
+    }
+    if flag(entry, "share_operator") { return usage_error("Profile $name shares the operator's own logins; sign in normally") }
+    profile_sign_in(r, name, runtime)
+}
+
+// The provider's own command takes this process over. It owns the terminal,
+// and its exit status is the answer.
+priv fn profile_sign_in(r: Registration, name: str, runtime: str) -> u8 needs { Local, std.sys.Fs, std.sys.Stdio } {
+    let harness = if runtime == "claude" { "claude-code" } else { "codex" }
+    let vars = real_inherited()
+    if !own_login(mut vars, r.path, harness) { return give_up("the folder of profile $name is not a full path") }
+    let place = vars.lookup(if runtime == "codex" { "CODEX_HOME" } else { "HOME" }) ?? ""
+    let base = RealTurn { active: true }
+    base.tools = expand_home(empty_or(host_env("TICO_TOOLS_DIR"), string(r.data, "tools_dir")), host_env("HOME"))
+    if base.tools.is_empty() { base.tools = std.path.join(r.folder, "tools") }
+    let command = runner.catalog.executable(harness)
+    let program = account_program(base, harness, mut vars)
+    if program.is_empty() { return usage_error("$command is not on PATH") }
+    if !output("Signing in to $runtime for profile $name in $place") { return 1 }
+    // Claude reads this variable ahead of its home.
+    let settings: Vec<str> = if runtime == "codex" { ["CODEX_HOME=$place"] } else { ["HOME=$place", "CLAUDE_CONFIG_DIR"] }
+    let extra = runner.catalog.manifest_environment(harness)
+    for key in extra.keys_view() { 
+        let value = extra.lookup(key) ?? ""
+        settings.push("$key=$value")
+    }
+    let words = if runtime == "codex" { "login" } else { "auth\nlogin" }
+    let _ = Local.take_over(program, words, std.text.join(settings, "\n"))
+    give_up("$command could not be started")
+}
+
+test "the first profile becomes the computer's login and every other key stays" {
+    let first = profile_added(json(r#"{"url":"https://hub.invalid","kept":1}"#), "team", "/c/profiles/team", false)
+    assert string(first, "default_profile") == "team" && string(first, "url") == "https://hub.invalid"
+    assert string(field(field(first, "profiles"), "team"), "dir") == "/c/profiles/team"
+    let second = profile_added(first, "other", "/c/profiles/other", true)
+    assert string(second, "default_profile") == "team" && flag(field(field(second, "profiles"), "other"), "share_operator")
+    assert field(field(second, "profiles"), "team").is_object()
+}
+
+test "a profile keeps its files and refuses a link in place of a folder" {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = "${dir.path()}/profiles"
+        assert profile_folders(root, "team", false, "[user]\n")
+        std.sys.Fs.write_durable("$root/team/claude/.gitconfig", "edited", .Stable)?
+        assert profile_folders(root, "team", false, "[user]\n")
+        assert std.sys.Fs.read_text("$root/team/claude/.gitconfig")? == "edited"
+        assert profile_folders(root, "plain", true, "") && !(std.sys.Fs.exists("$root/plain/codex") ?? true)
+        assert Local.keep_link(root, "linked", dir.path(), 0) == 1
+        assert !profile_folders(root, "linked", false, "")
+    }
+}
+
+test "profile names are plain" {
+    assert profile_label("team-chatgpt") && profile_label("a1")
+    for name in ["", "-a", "a-", "a--b", "Team", "a/b", "a.b"] { assert !profile_label(name) }
+}

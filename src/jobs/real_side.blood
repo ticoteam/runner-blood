@@ -1,0 +1,209 @@
+// The meeting importers and the Close call import, on a computer without a
+// service manager of its own (TICO_SIDE_JOBS=1, as in Tico's image). Each is a
+// Python program of the installation in a process of its own, so its crash is
+// never the runner's. It runs only while it is wanted: the hub gave an importer
+// to this computer, or the key for Close is here.
+namespace runner
+
+priv const SIDE_EVERY: u64 = 60000
+priv const SIDE_HINTED: u64 = 300000
+priv const SIDE_GRACE: u64 = 30000
+
+priv struct SideChild {
+    job: SideWorker
+    run: RealRun = RealRun {}
+    // When it was asked to stop, or zero.
+    stopping: u64 = 0
+    // Sources whose page still has to say that it stopped.
+    told: Vec<str> = []
+}
+
+priv struct RealSide {
+    enabled: bool = false
+    registration: str = ""
+    every: u64 = SIDE_EVERY
+    children: Vec<SideChild> = []
+    asked: bool = false
+    asked_at: u64 = 0
+    asked_hinted: bool = false
+    complaint: str = ""
+}
+
+priv fn open_side(config: std.json.Value) -> RealSide needs { Local } {
+    let registration = string(field(config, "synthetic"), "registration")
+    if host_env("TICO_SIDE_JOBS") != "1" || !registration.starts_with("/") || !flag(config, "claim_work") { return RealSide {} }
+    let seconds = std.num.parse_u64(host_env("TICO_SIDE_JOBS_POLL")) ?? 0
+    let every = if seconds > 0 && seconds < 3600 { seconds * 1000 } else { SIDE_EVERY }
+    let children: Vec<SideChild> = [
+        SideChild { job: SideWorker { name: "importers" } },
+        SideChild { job: SideWorker { name: "close-calls" } },
+    ]
+    RealSide { enabled: true, registration, every, children }
+}
+
+priv fn importer_sources(answer: std.json.Value) -> Vec<str> {
+    let found: Vec<str> = []
+    for row in rows(field(answer, "importers")) {
+        let source = string(row, "source")
+        if source == "zoom" || source == "granola" || source == "google-meet" { found.push(source) }
+    }
+    found
+}
+
+// Only whether there is a key. The import reads the key itself.
+priv fn has_close_key(text: str) -> bool {
+    for raw in text.lines() {
+        let line = raw.trim()
+        let cut = line.find("=") ?? 0
+        if cut == 0 || line.starts_with("#") || line[0..cut].trim() != "CLOSE_API_KEY" { continue }
+        let held = line[cut+1..line.len()].clone().replace("\"", "").replace("'", "")
+        return !held.trim().is_empty()
+    }
+    false
+}
+
+priv fn close_wanted(config: std.json.Value) -> bool needs { Local, std.sys.Fs } {
+    if !host_env("CLOSE_API_KEY").trim().is_empty() { return true }
+    let file = "${string(config, "projects_dir")}/secrets/close-calls.env"
+    has_close_key(std.sys.Fs.read_text(file) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" })
+}
+
+priv fn side_say(mut side: RealSide, note: str) needs { std.sys.Stdio } {
+    if note == side.complaint { return }
+    side.complaint = note.clone()
+    std.sys.Stdio.eprintln("Tico side jobs: $note")
+}
+
+// What is wanted here changes only with an answer. A hub that cannot say
+// leaves everything as it is.
+priv fn side_ask(mut side: RealSide, mut hint: bool, hinted: bool, port: u64, config: std.json.Value, now: u64)
+    needs { Local, std.sys.Fs, std.sys.Stdio } {
+    let every = if hinted && side.asked_hinted { SIDE_HINTED } else { side.every }
+    if side.asked && !hint && job_elapsed(now, side.asked_at) < every { return }
+    let .Some(answer) = ask(port, "runners/importers", "", "") else { return }
+    hint = false
+    side.asked = true
+    side.asked_at = now
+    side.asked_hinted = hinted
+    side.children[1].job.sources = if close_wanted(config) { ["close"] } else { [] }
+    if success(answer) { side.children[0].job.sources = importer_sources(answer.body) }
+    // This computer's person may not run importers.
+    else if answer.status == 403 { side.children[0].job.sources = [] }
+    else {
+        side.asked_hinted = false
+        side_say(mut side, "cannot tell which importers run here (status ${answer.status})")
+    }
+}
+
+// The whole environment of the runner, because the installation's own programs
+// find their settings there, except the word that would start this again.
+priv fn side_vars() -> str needs { Local } {
+    let room = std.bytes.Bytes.zeroed(1048576)
+    let size = Local.environment(mut room.slice_mut(0, 1048576))
+    if size <= 0 { return "" }
+    let kept: Vec<str> = []
+    for line in (std.text.from_utf8_lossy(room.view_of()[0..size.to_u64()])).split("\n") {
+        if !line.is_empty() && !line.starts_with("TICO_SIDE_JOBS=") { kept.push(line.clone()) }
+    }
+    std.text.join(kept, "\n")
+}
+
+priv fn side_start(mut side: RealSide, i: u64, now: u64) needs { Local, std.sys.Fs, std.sys.Stdio } {
+    let name = side.children[i].job.name.clone()
+    side.children[i].job.started = now
+    let tools = tico_tools(host_env("PATH").split(":"))
+    let words: Vec<str> = ["-c", "exec 2>&1; exec \"$$@\"", "sh", tools.python.clone(), "-m", "runner_support", "--config", side.registration.clone(), name.clone()]
+    let started: Option<std.ffi.MutPtr<u8>> = if tools.root.is_empty() { .None } else { spawn_at("/bin/sh", std.text.join(words, "\n"), tools.root, side_vars(), "") }
+    if started is .Some(c) {
+        Local.signal_child(c, 0)
+        side.children[i].run = RealRun { child: .Some(c), until: std.u64.MAX }
+        let sources = std.text.join(side.children[i].job.sources, ", ")
+        side_say(mut side, "started $name ($sources)")
+        return
+    }
+    side_backoff(mut side.children[i].job, 1, now)
+    side_say(mut side, "$name could not start: no Tico installation with Python here")
+}
+
+// Whole lines go to the runner's own log.
+priv fn side_words(mut run: RealRun, last: bool) needs { std.sys.Stdio } {
+    let text = real_run_text(run)
+    let cut: u64 = if last { text.len() } else { 0 }
+    if cut == 0 { for i in 0..text.len() { if text.byte(i) == '\n' { cut = i + 1 } } }
+    if cut == 0 { return }
+    std.sys.Stdio.eprintln(text[0..cut].trim())
+    run.output = std.bytes.Bytes.new()
+    run.output.push_str(text[cut..text.len()])
+}
+
+priv fn side_watch(mut side: RealSide, mut hint: bool, hinted: bool, port: u64, config: std.json.Value, now: u64, closing: bool)
+    needs { Local, std.sys.Fs, std.sys.Stdio } {
+    if !side.enabled { return }
+    if !closing { side_ask(mut side, mut hint, hinted, port, config, now) }
+    for i in 0..side.children.len() {
+        let name = side.children[i].job.name.clone()
+        let wanted = !closing && !side.children[i].job.sources.is_empty()
+        if side.children[i].run.child is .Some(c) {
+            let step = real_run_step(mut side.children[i].run, now)
+            side_words(mut side.children[i].run, step != "waiting")
+            if step == "waiting" {
+                if wanted && side.children[i].stopping == 0 { continue }
+                if side.children[i].stopping == 0 {
+                    side.children[i].stopping = now
+                    side_say(mut side, "stopping $name")
+                    Local.signal_child(c, 1)
+                } else if now >= side.children[i].stopping + SIDE_GRACE { real_run_stop(mut side.children[i].run) }
+                continue
+            }
+            let code = side.children[i].run.code
+            real_run_stop(mut side.children[i].run)
+            if side.children[i].stopping != 0 {
+                side.children[i].stopping = 0
+                side.children[i].job.failures = 0
+                side.children[i].job.retry_at = 0
+            } else {
+                side_backoff(mut side.children[i].job, if code == 0 { 0 } else { 1 }, now)
+                let wait = (side.children[i].job.retry_at - now) / 1000
+                std.sys.Stdio.eprintln("Tico side jobs: $name exited ($code), restarting in $wait s")
+                side.complaint = ""
+                if code != 0 { side.children[i].told = side.children[i].job.sources.clone() }
+            }
+        }
+        side.children[i].stopping = 0
+        if side.children[i].told.get_cloned(0) is .Some(source) {
+            let body = if source == "close" { r#"{"state":"error","error_code":"sync_error"}"# }
+                else { r#"{"state":"error","error_code":"sync_error","message":"The importers job on this computer stopped; it is restarting."}"# }
+            if ask(port, "imports/sources/$source/status", body, "") is .Some(_) { let _ = side.children[i].told.try_remove(0) }
+        }
+        if wanted && now >= side.children[i].job.retry_at { side_start(mut side, i, now) }
+    }
+}
+
+// The runner is leaving, and an import gets its time to finish a file.
+priv fn side_finish(mut side: RealSide) needs { Local, std.sys.Stdio } {
+    let until = Local.elapsed_us() + SIDE_GRACE * 1000
+    for k in side.children {
+        if k.stopping != 0 { continue }
+        if k.run.child is .Some(c) { Local.signal_child(c, 1) }
+    }
+    for k in mut side.children {
+        while k.run.child.is_some() && real_run_step(mut k.run, Local.elapsed_us() / 1000) == "waiting" {
+            side_words(mut k.run, false)
+            if Local.elapsed_us() >= until { break }
+            let _ = Local.wait(20000, 20000)
+        }
+        side_words(mut k.run, true)
+        real_run_stop(mut k.run)
+    }
+}
+
+test "an importer is known by name and any other is left alone" {
+    let found = importer_sources(json(r#"{"importers":[{"source":"zoom"},{"source":"fireflies"},{"source":"granola"}]}"#))
+    assert found.len() == 2 && found[0] == "zoom" && found[1] == "granola"
+    assert importer_sources(.Null).is_empty()
+}
+
+test "a Close key counts only when it has a value" {
+    assert has_close_key("# x\nOTHER=1\n CLOSE_API_KEY = 'abc'\n")
+    assert !has_close_key("CLOSE_API_KEY=\"\"\n") && !has_close_key("#CLOSE_API_KEY=abc\n") && !has_close_key("")
+}

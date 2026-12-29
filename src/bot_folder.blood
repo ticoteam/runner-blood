@@ -1169,18 +1169,20 @@ priv fn folder_first_push(folder: str, repository: str) -> str
 }
 
 // A finished task's worktree goes only when everything in it is on a remote.
-priv fn tree_remove(main: str, folder: str, task: str, env: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } {
+// Empty once it is gone, or why it stays.
+priv fn tree_remove(main: str, folder: str, task: str, env: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } {
     let state = work_git_for(folder, env, ["status", "--porcelain", "--ignored"], 15)
     // An ignored file can be a person's only copy, so it keeps the folder.
-    if !state.ok || !state.out.trim().is_empty() { return false }
-    if (folder_count(folder, env, ["HEAD", "--not", "--remotes"]) ?? 1) != 0 { return false }
-    if !work_git_for(main, env, ["worktree", "remove", folder.clone()], 60).ok { return false }
+    if !state.ok { return "Git could not look at it" }
+    if !state.out.trim().is_empty() { return "it has files that are in no commit" }
+    if (folder_count(folder, env, ["HEAD", "--not", "--remotes"]) ?? 1) != 0 { return "it has commits that are nowhere else" }
+    if !work_git_for(main, env, ["worktree", "remove", folder.clone()], 60).ok { return "Git could not remove it" }
     let branch = "refs/heads/${task_branch(task)}"
     let tip = work_git_for(main, env, ["rev-parse", "--verify", "--quiet", branch.clone()], 15).out.trim().clone()
     if !tip.is_empty() && (folder_count(main, env, [tip.clone(), "--not", "--remotes"]) ?? 1) == 0 {
         let _ = work_git_for(main, env, ["update-ref", "-d", branch, tip], 15)
     }
-    true
+    ""
 }
 
 priv fn folder_publish(ask: std.json.Value) -> std.json.Value
@@ -1190,7 +1192,7 @@ priv fn folder_publish(ask: std.json.Value) -> std.json.Value
     let task = string(ask, "task")
     let bot = string(ask, "bot")
     let notes: Vec<str> = []
-    let removed = false
+    let finished = false
     let out = std.json.object()
     if flag(ask, "discard") {
         // The nightly pass over a bot's memory keeps nothing it wrote, and it
@@ -1236,11 +1238,23 @@ priv fn folder_publish(ask: std.json.Value) -> std.json.Value
         if !why.is_empty() {
             notes.push("${folder_leaf(folder)} has ${pushed.ahead} unpushed commits and push failed ($why); left for Agent Ops")
         }
-        if why.is_empty() && !task.is_empty() && flag(ask, "closed") {
-            removed = tree_remove(main, folder, task, access.env)
-            if removed { notes.push("$bot: task $task is finished; removed its worktree") }
-        }
+        finished = why.is_empty() && !task.is_empty() && flag(ask, "closed")
     }
+    out.push("notes", json(std.json.encode(notes)))
+    out.push("finished", .Bool(finished))
+    out.finish()
+}
+
+// Asked for after the worktree's reports are in Tico, which are read from it.
+priv fn folder_remove(ask: std.json.Value) -> std.json.Value needs { Local, std.sys.Fs, std.sys.Process } {
+    let task = string(ask, "task")
+    let notes: Vec<str> = []
+    let why = if task.is_empty() { "it has no task" } else { tree_remove(string(ask, "main"), string(ask, "folder"), task, folder_alone()) }
+    let removed = why.is_empty()
+    let bot = string(ask, "bot")
+    if removed { notes.push("$bot: task $task is finished; removed its worktree") }
+    else { notes.push("$bot: task $task is finished; its worktree stays, because $why") }
+    let out = std.json.object()
     out.push("notes", json(std.json.encode(notes)))
     out.push("removed", .Bool(removed))
     out.finish()
@@ -1265,7 +1279,7 @@ priv fn folder_command(text: str) -> u8
     let ask = json(text)
     let what = string(ask, "what")
     if !string(ask, "main").starts_with("/") { return usage_error("expected a request from the runner") }
-    if (what == "place" || what == "publish") && is_present("${string(ask, "main")}/.git") && !folder_alone_here(string(ask, "main")) {
+    if (what == "place" || what == "publish" || what == "remove") && is_present("${string(ask, "main")}/.git") && !folder_alone_here(string(ask, "main")) {
         std.sys.Stdio.eprintln("Tico runner: an earlier run is still at work in this folder")
         return 1
     }
@@ -1273,6 +1287,7 @@ priv fn folder_command(text: str) -> u8
         "place" => folder_place(ask),
         "scrub" => folder_scrub(ask),
         "publish" => folder_publish(ask),
+        "remove" => folder_remove(ask),
         // It writes one ref that nothing else writes, so it takes no turn.
         "behind" => folder_fetch_behind(ask),
         "clone" => {

@@ -35,13 +35,17 @@ priv fn unsupported_actions(config: std.json.Value) -> Vec<str> {
         "model_exit_v1", "model_exit_claude_v1", "model_exit_codex_v1", "browser_exit_v1",
         // Antigravity plans share one file, and a sign-in is never removed.
         "antigravity_plan_v1", "model_remove_v1",
-        // Compute jobs and prepared checkouts run in fixtures only.
-        "compute_jobs_v1", "compute_jobs_v2", "burst_preparation_v1", "burst_lease_v1",
-        "inbox_rewrites_v1", "inbox_rewrites_v2",
+        // Jobs run as this runner's own user, and none may use Docker.
+        "compute_jobs_v2",
+        // Prepared checkouts run in fixtures only.
+        "burst_preparation_v1", "burst_lease_v1",
         "voice_sessions_v1", "voice_session_resume_v1", "voice_inputs_v1",
         "relay_hints_v1",
     ]
     if !flag(config, "claim_work") {
+        missing.push("compute_jobs_v1")
+        missing.push("inbox_rewrites_v1")
+        missing.push("inbox_rewrites_v2")
         // No bot's folder is brought up to date for a push until then.
         missing.push("push_hints_v1")
         // Accounts are left alone until the registration takes work.
@@ -164,7 +168,7 @@ test "a real computer offers only what it can do" {
         "attempt_credentials_v1", "model_subscription_activation_v1", "plan_usage_v1", "push_hints_v1"] {
         assert working.contains(name)
     }
-    assert working.len() == base.len() + 8 && !working.contains("antigravity_acp_v1")
+    assert working.contains("compute_jobs_v1") && working.contains("inbox_rewrites_v2") && !working.contains("compute_jobs_v2") && working.len() == base.len() + 11 && !working.contains("antigravity_acp_v1")
     assert offered(r#"{"claim_work":true,"synthetic":{"installed":{"antigravity":true}}}"#).contains("antigravity_acp_v1")
     // Each task of one bot has a worktree, so they run side by side.
     assert offers(Negotiation { unavailable: unsupported_actions(.Null) }, "busy_lanes", 0)

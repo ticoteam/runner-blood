@@ -101,9 +101,16 @@ priv fn perf_name(raw: str) -> str {
 }
 
 priv struct PerfBaseline {
+    // When it was read. A fixture's readings are a minute apart and leave it out.
+    at_ms: u64 = 0
     cpu: PerfCpu = PerfCpu {}
     usage: Option<u64> = .None
     procs: Vec<PerfProc> = []
+}
+
+priv fn perf_span(previous: PerfBaseline, current: PerfBaseline) -> f64 {
+    if previous.at_ms > 0 && current.at_ms > previous.at_ms { return (current.at_ms - previous.at_ms).to_f64() }
+    60000.0
 }
 
 priv fn perf_base(raw: std.json.Value) -> PerfBaseline {
@@ -117,7 +124,7 @@ priv fn perf_base(raw: std.json.Value) -> PerfBaseline {
     let page = number(raw, "page_size", 4096)
     let list = field(raw, "processes")
     if list.is_array() {
-        for i in 0..std.num.min<u64>(list.len(), 512) {
+        for i in 0..std.num.min<u64>(list.len(), 4096) {
             let value = list.at(i) ?? .Null
             let .Str(line) = value else { continue }
             if line.len() > 4096 { continue }
@@ -142,6 +149,7 @@ priv struct PerfGroup {
 // Aggregate first so a multiprocess application can rank alongside one
 // large process. The sorted names break ties for both rankings.
 priv fn perf_top(previous: PerfBaseline, current: PerfBaseline, cores: f64, mut total_rate: f64) -> std.json.Value {
+    let span = perf_span(previous, current)
     let groups: Vec<PerfGroup> = []
     let lookup: Map<str, u64> = []
     let names: Vec<str> = []
@@ -150,7 +158,7 @@ priv fn perf_top(previous: PerfBaseline, current: PerfBaseline, cores: f64, mut 
         for old in previous.procs {
             if old.pid == process.pid && old.start == process.start { before = old.ms; break }
         }
-        let rate = std.num.min<f64>(perf_sub(process.ms, before).to_f64() / 600.0, cores * 100.0)
+        let rate = std.num.min<f64>(100.0 * perf_sub(process.ms, before).to_f64() / span, cores * 100.0)
         total_rate += rate
         if process.name.is_empty() { continue }
         let index = lookup.lookup(process.name) ?? groups.len()

@@ -1,0 +1,52 @@
+// Contract adapted from Tico runner-rs/src/profiles.rs at 975f354299.
+namespace runner
+
+// A registration can name a folder that holds this computer's logins, so a
+// runner need not use the ones its operator works with. Codex and Claude then
+// find their login there. No name, or a shared one, means the operator's own.
+priv fn login_folder(data: std.json.Value, home: str) -> str {
+    let name = string(data, "default_profile")
+    if name.is_empty() { return "" }
+    let entry = field(field(data, "profiles"), name)
+    if flag(entry, "share_operator") { return "" }
+    expand_home(string(entry, "dir"), home)
+}
+
+// The file is read at each use, because a person can change it while the
+// runner works. False when it does not say which login is meant: a guess
+// would spend another account.
+priv fn own_login(mut vars: Map<str, str>, registration: str, harness: str) -> bool needs { std.sys.Fs } {
+    let runtime = usage_runtime(harness)
+    if registration.is_empty() || (runtime != "codex" && runtime != "claude") { return true }
+    let data = json(std.sys.Fs.read_text(registration) ?? "")
+    if !data.is_object() { return false }
+    let folder = login_folder(data, vars.lookup("HOME") ?? "")
+    if folder.is_empty() { return true }
+    if !folder.starts_with("/") || !variable_value(folder) { return false }
+    let place = "$folder/$runtime"
+    vars.insert(if runtime == "codex" { "CODEX_HOME" } else { "HOME" }, place)
+    true
+}
+
+test "a computer's own logins are found in the folder its registration names" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/runner.json"
+        let vars = env_file("HOME=/home/acme\nCODEX_HOME=/home/acme/other")
+        assert !own_login(mut vars, file, "codex")
+        std.sys.Fs.write_durable(file, r#"{"default_profile":"team","profiles":{"team":{"dir":"~/logins/team"},"old":{"dir":"/old"}}}"#, .Stable)?
+        assert own_login(mut vars, file, "antigravity") && own_login(mut vars, file, "pi")
+        assert vars.lookup("HOME") == .Some("/home/acme") && vars.lookup("CODEX_HOME") == .Some("/home/acme/other")
+        assert own_login(mut vars, file, "codex") && vars.lookup("CODEX_HOME") == .Some("/home/acme/logins/team/codex")
+        assert own_login(mut vars, file, "claude-code") && vars.lookup("HOME") == .Some("/home/acme/logins/team/claude")
+        assert !own_login(mut vars, "${file}.gone", "codex") && own_login(mut vars, "", "codex")
+    }
+}
+
+test "a shared or unknown name leaves the operator's own login" {
+    let shared = json(r#"{"default_profile":"team","profiles":{"team":{"dir":"/logins/team","share_operator":true}}}"#)
+    assert login_folder(shared, "/home/acme").is_empty()
+    assert login_folder(json(r#"{"default_profile":"gone","profiles":{}}"#), "/home/acme").is_empty()
+    assert login_folder(json(r#"{"profiles":{"team":{"dir":"/logins/team"}}}"#), "/home/acme").is_empty()
+}
