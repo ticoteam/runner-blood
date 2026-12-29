@@ -26,7 +26,7 @@ def run_cli(cwd, *args, stdin="", expected=0):
 
 
 def test_flight_redaction_and_records():
-    with tempfile.TemporaryDirectory(prefix="blood-cli-parity-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="blood-runner-cli-parity-", dir="/tmp") as tmp:
         root = Path(tmp)
         (root / ".synthetic").touch()
         state = root / "state-r2"
@@ -89,7 +89,8 @@ def test_flight_redaction_and_records():
 
 
 def test_manifest_version_ranges():
-    with tempfile.TemporaryDirectory(prefix="blood-manifest-parity-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="blood-runner-manifest-parity-", dir="/tmp") as tmp:
+        (Path(tmp) / ".synthetic").touch()
         def catalog(payload):
             return json.loads(run_cli(tmp, "catalog", stdin=json.dumps(payload)))
 

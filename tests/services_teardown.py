@@ -24,7 +24,8 @@ def b64url(payload):
 
 
 def run_services(*events):
-    with tempfile.TemporaryDirectory(prefix="blood-teardown-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="blood-runner-teardown-", dir="/tmp") as tmp:
+        (Path(tmp) / ".synthetic").touch()
         proc = subprocess.run(
             [str(BINARY), "services"],
             cwd=tmp,
@@ -135,8 +136,9 @@ def test_proxy_attempt_teardown():
 
 
 def test_watcher_teardown_and_scrubbing():
-    with tempfile.TemporaryDirectory(prefix="blood-watch-td-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="blood-runner-watch-td-", dir="/tmp") as tmp:
         root = Path(tmp)
+        (root / ".synthetic").touch()
         def wt(action, task="task-1", refused=False):
             proc = subprocess.run(
                 [str(BINARY), "worktree", action, "fixture/project", task],

@@ -58,8 +58,9 @@ def copy_ref(source, bare, src_ref, dst_ref, bundle_path):
 
 
 def test_divergent_wip_recovery():
-    with tempfile.TemporaryDirectory(prefix="blood-wip-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="blood-runner-wip-", dir="/tmp") as tmp:
         root = Path(tmp)
+        (root / ".synthetic").touch()
         wt(root, "sync", "init")
         base = root / "repos" / KEY
         bare = make_handoff_bare(root)
@@ -68,9 +69,11 @@ def test_divergent_wip_recovery():
         branch_ref = f"refs/heads/{branch}"
         wip_ref = f"refs/heads/wip/{branch}"
 
-        # Create a temporary scratch clone to produce distinct branch and WIP commits.
+        # Seed a separate repository without enabling any Git transport.
         scratch = root / "scratch"
-        git(root, "clone", "--quiet", str(base), str(scratch))
+        git(root, "init", "--quiet", "--template=", "--initial-branch=main", str(scratch))
+        copy_ref(base, scratch, "HEAD", "refs/heads/main", root / "base.bundle")
+        git(scratch, "reset", "--hard", "HEAD")
         git(scratch, "checkout", "-q", "-b", "branch-side")
         (scratch / "a.txt").write_text("branch-work\n")
         git(scratch, "add", "a.txt")
@@ -114,8 +117,9 @@ def test_divergent_wip_recovery():
 
 
 def test_concurrent_cleanup_verification():
-    with tempfile.TemporaryDirectory(prefix="blood-cleanup-proof-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="blood-runner-cleanup-proof-", dir="/tmp") as tmp:
         root = Path(tmp)
+        (root / ".synthetic").touch()
         wt(root, "sync", "init")
         task = "clean-1"
         added = wt(root, "add", task)

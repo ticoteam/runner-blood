@@ -55,6 +55,18 @@ jobs:
         id: merge_tree_recovery
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py merge_tree_recovery python3 tests/merge_tree_recovery.py "$RUNNER_TEMP/runner"
+      - name: Check relay, browser, proxy and watcher teardown
+        id: services_teardown
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py services_teardown python3 tests/services_teardown.py "$RUNNER_TEMP/runner"
+      - name: Preserve divergent WIP and detect checkout changes
+        id: wip_cleanup_parity
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py wip_cleanup_parity python3 tests/wip_cleanup_parity.py "$RUNNER_TEMP/runner"
+      - name: Check flight redaction, Git records and manifest ranges
+        id: cli_manifest_parity
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py cli_manifest_parity python3 tests/cli_manifest_parity.py "$RUNNER_TEMP/runner"
       - name: Check branch tracking and history publication before starting work
         id: initial_history
         if: "!cancelled() && steps.build.outcome == 'success'"
@@ -459,6 +471,9 @@ jobs:
             --tool_dispatch '${{ steps.tool_dispatch.outcome }}' \
             --provider_state_parity '${{ steps.provider_state_parity.outcome }}' \
             --merge_tree_recovery '${{ steps.merge_tree_recovery.outcome }}' \
+            --services_teardown '${{ steps.services_teardown.outcome }}' \
+            --wip_cleanup_parity '${{ steps.wip_cleanup_parity.outcome }}' \
+            --cli_manifest_parity '${{ steps.cli_manifest_parity.outcome }}' \
             --browser '${{ steps.browser.outcome }}' --mcp_launch '${{ steps.mcp_launch.outcome }}' \
             --wire '${{ steps.wire.outcome }}' --pinned '${{ steps.pinned.outcome }}' --models '${{ steps.models.outcome }}' --providers '${{ steps.providers.outcome }}' \
             --lifecycle '${{ steps.lifecycle.outcome }}' --worktrees '${{ steps.worktrees.outcome }}' \
