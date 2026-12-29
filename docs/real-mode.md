@@ -87,7 +87,7 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 * A relay that stops cuts the calls under way. If another program takes its port before it is back, that turn's later calls fail.
 * Tool connections go to the hub's own proxy with the token the hub gave, so a turn never uses the relay's `tool` leases.
 * A voice turn's processes carry no mark.
-* On a full disk the store fails and the runner ends. Its supervisor starts it again, and turns continue once there is room. The Rust runner stays up.
+* On a full disk the store fails and the runner ends. Its supervisor starts it again, and turns continue once there is room. The Rust runner stays up, but a turn it took while the disk was full was neither started nor reported within two minutes of there being room again. The test hub does not give a turn out again when its lease ends, so that comparison is not part of the suite.
 * An update is checked before it is installed, not after. A new version that starts and then fails needs `update --rollback`.
 * macOS removes no caches, because it cannot say whether one is in use. It also hides the environment of its own programs, so a sweep can miss those.
 * The heartbeat does not say whether a bot's repository is present, at which commit, or published. The hub then lets a person move a bot whose history exists only on this computer. The Rust runner reports it and the hub refuses the move.
