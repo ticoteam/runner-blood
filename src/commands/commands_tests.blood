@@ -31,3 +31,33 @@ test "screen reason reflects the synthetic platform before missing tools" {
     let (enabled_here, _) = lock(json(r#"{"screen":" yEs "}"#))
     assert enabled_here
 }
+
+test "flight redaction scrubs raw, URL, base64, JSON, user:pass and inline token forms" {
+    assert is_secret_shaped("sk-ant-api03-abcdef123456")
+    assert is_secret_shaped("tpx1.eyJhIjoiYSJ9.sig")
+    assert !is_secret_shaped("claude-code")
+    assert !is_secret_shaped("merge-tree")
+    let secret = "user:p@ss/w\"ord 99"
+    let b64 = std.enc.base64_str(secret, .Standard).replace("=", "")
+    let url = redact_percent(secret, false)
+    let raw = "a=$secret b=$url c=$b64 d=p@ss/w\"ord 99 e=tpx1.abc.def f=localhost"
+    let clean = redact_secret_text(raw, [secret, "localhost"])
+    assert !clean.contains("p@ss") && !clean.contains(b64) && !clean.contains("tpx1.")
+    assert clean.contains("f=localhost")
+}
+
+test "flight_git recognizes plumbing verbs and drops secret-shaped repo names" {
+    let row = json(r#"{"argv":["git","-C","repos/fixture_ops","merge-tree","--write-tree","HEAD","MERGE_HEAD"]}"#)
+    let (verb, repo) = flight_git(row)
+    assert verb == "merge-tree" && repo == "fixture_ops"
+    let secret_row = json(r#"{"argv":["git","-C","repos/sk-ant-secret123","fsck"]}"#)
+    let (verb2, repo2) = flight_git(secret_row)
+    assert verb2 == "fsck" && repo2 == ""
+}
+
+test "flight summary counts worktree merge aborts only when present" {
+    let r = Report {}
+    append_record(mut r, json(r#"{"kind":"runner.worktree_merge_aborted","link":"fixture_ops","conflicted_paths":3}"#))
+    let out = summary(mut r, "state-t/flight.ndjson", 0.0)
+    assert out.contains("Worktree merge aborts: 1 (3 conflicted paths)")
+}
