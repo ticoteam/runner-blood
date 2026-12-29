@@ -394,13 +394,42 @@ def check_full_relay(folder, models, real):
     limited = ["-c", 'ulimit -n 40; exec "$0" live "$1"', str(RUNNER)]
     spent = resource.getrusage(resource.RUSAGE_CHILDREN)
     relay = Live("/bin/sh", "relay", folder, **{**real, "command": limited})
-    held = []
+    silent = socket.create_server(("127.0.0.1", 0))
+    silent.settimeout(.5)
+    held, upstream = [], None
     try:
         lent = "fixture-crowded-token"
-        base = relay.good("gateway", upstream=f"http://127.0.0.1:{models.server_port}/v1", attempt="crowd", token=lent,
-                          key=MODEL_KEY, bot="demo", ttl_ms=60000, local=True)["base"]
+        fields = dict(token=lent, key=MODEL_KEY, bot="demo", ttl_ms=60000, local=True)
+        base = relay.good("gateway", upstream=f"http://127.0.0.1:{models.server_port}/v1", attempt="crowd", **fields)["base"]
+        stuck = relay.good("gateway", upstream=f"http://127.0.0.1:{silent.getsockname()[1]}/v1", attempt="stuck", **fields)["base"]
+        door = ("127.0.0.1", int(stuck.split(":")[2].split("/")[0]))
+        # Idle callers take what is free until the relay hangs up on one.
         for _ in range(60):
-            held.append(socket.create_connection(("127.0.0.1", int(base.split(":")[2].split("/")[0])), timeout=10))
+            link = socket.create_connection(door, timeout=10)
+            link.settimeout(.1)
+            try:
+                link.recv(1)
+            except TimeoutError:
+                held.append(link)
+                continue
+            except ConnectionError:
+                pass
+            link.close()
+            break
+        else:
+            raise AssertionError("the relay never ran out of descriptors")
+        # A call that finds too few for its upstream ends and leaves one more.
+        # The first that gets through therefore takes the last.
+        ask = (f"POST /{stuck.split('/', 3)[3]}/chat/completions HTTP/1.1\r\nHost: relay\r\n"
+               f"Authorization: Bearer {lent}\r\nContent-Length: 2\r\n\r\n{{}}")
+        while upstream is None:
+            assert len(held) > 1, "no call reached the upstream"
+            held[0].sendall(ask.encode())
+            try:
+                upstream = silent.accept()[0]
+            except TimeoutError:
+                held.pop(0).close()
+        held.append(socket.create_connection(door, timeout=10))
         time.sleep(5)
         for link in held:
             link.close()
@@ -408,6 +437,8 @@ def check_full_relay(folder, models, real):
         relay.finish()
     finally:
         relay.kill()
+        for link in [*held, silent, *([upstream] if upstream else [])]:
+            link.close()
     now = resource.getrusage(resource.RUSAGE_CHILDREN)
     used = now.ru_utime + now.ru_stime - spent.ru_utime - spent.ru_stime
     assert used < 2, f"a relay without descriptors used {used:.1f} seconds of processor time in 5"
