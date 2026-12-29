@@ -189,8 +189,9 @@ def what_went_wrong_in_a_run(company):
             return found if found and ready(found) else None
         return eventually(look, 90, lambda: f"the hub keeps of the run only {held()}")
 
-    # Each turn goes on for two seconds: the old runner drops what a kept process says in the last second of a turn.
-    run = one_answer(hub, bot.do("wrong", complain="the disk is nearly full", shown="echo no such plan >&2; exit 4", stream=100), "wrong")
+    # The old runner drops what a kept process says in the last second of a turn, so there each turn goes on for two.
+    pieces = 100 if company.reference else 1
+    run = one_answer(hub, bot.do("wrong", complain="the disk is nearly full", shown="echo no such plan >&2; exit 4", stream=pieces), "wrong")
     found = kept(run, lambda row: row["failed_tools"] and row["stderr_tail"])
     assert "the disk is nearly full" in found["stderr_tail"], found["stderr_tail"]
     call, = found["failed_tools"]
@@ -198,10 +199,11 @@ def what_went_wrong_in_a_run(company):
     assert "exit 4" in call["command"] and "no such plan" in call["output_tail"], call
     assert not any("the disk is nearly full" in row["payload"] for row in events(hub, run))
 
-    # The next turn of a kept process starts with an empty page.
-    run = one_answer(hub, bot.do("clean", complain="one more thing", stream=100), "clean")
+    # The next turn of a kept process starts with an empty page. The old runner repeats the earlier turn's lines.
+    run = one_answer(hub, bot.do("clean", complain="one more thing", stream=pieces), "clean")
     found = kept(run, lambda row: row["stderr_tail"])
-    assert "one more thing" in found["stderr_tail"] and "nearly full" not in found["stderr_tail"], found["stderr_tail"]
+    assert "one more thing" in found["stderr_tail"], found["stderr_tail"]
+    assert company.reference or "nearly full" not in found["stderr_tail"], found["stderr_tail"]
 
     # A process that ends says why on its way out.
     message = bot.do("gone", complain="the engine stopped", die="7")
@@ -371,7 +373,7 @@ def an_inbox_summary_on_the_persons_own_plan(company):
     print("  summed up after %.1f s" % (time.monotonic() - began))
     seen = next(row for row in prompts() if "done first" in row["given"])
     assert seen["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == plan and plan not in json.dumps(seen["args"])
-    foreign = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "HUB_AGENT_TOKEN"} & set(seen["env"])
+    foreign = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "HUB_TOKEN"} & set(seen["env"])
     assert not foreign and seen["env"]["HOME"] != str(computer.home), (foreign, seen["env"]["HOME"])
     assert computer.settings()["token"] not in json.dumps(seen)
     eventually(lambda: not left(), 20, left)
@@ -417,19 +419,24 @@ for line in sys.stdin:
     if frame["type"] != "user":
         continue
     given = json.dumps(frame["message"])
+    # The agent's own token, or the file that holds it.
+    token = os.environ.get("HUB_TOKEN", "")
+    if token.startswith("tico-file:"):
+        token = Path(token.removeprefix("tico-file:")).read_text().strip()
     asked = ([("", "told")] if "have ended" in given else re.findall("acme-claude ([a-z]+) ([a-z]+)", given))[-1]
     with open(root / "prompts", "a") as out:
-        out.write(json.dumps(dict(name=asked[1], given=given, token=os.environ.get("HUB_AGENT_TOKEN", ""))) + chr(10))
+        out.write(json.dumps(dict(name=asked[1], given=given, token=token)) + chr(10))
     send(type="system", subtype="init", session_id=session)
     send(type="user", uuid=frame.get("uuid"), isReplay=True, session_id=session, message=frame["message"])
     if asked[0] == "leave":
         name = asked[1]
         (root / "tasks").mkdir(exist_ok=True)
-        command = "echo checks began; while [ ! -e " + str(root / ("release-" + name)) + " ]; do sleep .1; done; echo two checks failed, token $HUB_AGENT_TOKEN; exit 3"
+        command = "echo checks began; while [ ! -e " + str(root / ("release-" + name)) + " ]; do sleep .1; done; echo two checks failed, token $ACME_SEEN; exit 3"
         send(type="assistant", session_id=session, message=dict(id="call", model="claude-opus-5-6", content=[dict(type="tool_use",
              id="toolu_" + name, name="Bash", input=dict(command=command, description="Acme checks " + name, run_in_background=True))]))
         with open(root / "tasks" / (name + ".output"), "wb") as out:
-            shell = subprocess.Popen(["/bin/sh", "-c", command], stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+            shell = subprocess.Popen(["/bin/sh", "-c", command], stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True,
+                                     env=dict(os.environ, ACME_SEEN=token))
         # Nobody waits for this one, so it ends with the turn.
         subprocess.Popen(["sleep", "3181"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         (root / ("pid-" + name)).write_text(str(shell.pid))
@@ -500,7 +507,8 @@ def commands_that_outlive_their_turn(company):
     said = told(first, "one")
     assert "exit 3" in said and "two checks failed" in said, said[-1500:]
     tokens = {row["token"] for row in prompts()} - {""}
-    assert tokens and not any(token in said for token in tokens), "the agent's token is in what the command said"
+    assert tokens, "the stand-in never saw a token"
+    assert "two checks failed, token" in said and not any(token in said for token in tokens), "the agent's token is in what the command said"
 
     second = left("two")
     computer.kill()
