@@ -25,6 +25,7 @@
 #include <time.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <linux/capability.h>
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #endif
@@ -487,6 +488,17 @@ void dev_lock_free(int32_t lock) { if (lock > 2) close(lock); }
 
 uint64_t dev_identity(int32_t group) { return group ? (uint64_t)getegid() : (uint64_t)geteuid(); }
 
+#ifdef __linux__
+/* A change of user clears what a process may do now, and leaves what it may
+ * pass on. Both go, whatever started the runner. */
+static int drop_capabilities(void) {
+    struct __user_cap_header_struct header = {_LINUX_CAPABILITY_VERSION_3, 0};
+    struct __user_cap_data_struct none[_LINUX_CAPABILITY_U32S_3];
+    memset(none, 0, sizeof none);
+    return !prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) && !syscall(SYS_capset, &header, none);
+}
+#endif
+
 /* Leaves root for good. Fails unless the old identity is unreachable. */
 static int become(uid_t uid, gid_t gid) {
     if (!uid || !gid || setgroups(0, NULL) || setgid(gid) || setuid(uid)) return 0;
@@ -495,7 +507,7 @@ static int become(uid_t uid, gid_t gid) {
     uid_t real, effective, saved;
     gid_t group, effective_group, saved_group;
     if (getresuid(&real, &effective, &saved) || getresgid(&group, &effective_group, &saved_group) ||
-        saved != uid || saved_group != gid || getgroups(0, NULL) != 0) return 0;
+        saved != uid || saved_group != gid || getgroups(0, NULL) != 0 || !drop_capabilities()) return 0;
 #endif
     return setuid(0) != 0 && setgid(0) != 0;
 }
@@ -616,11 +628,14 @@ uint64_t dev_isolated_run(const char *cwd, size_t cn, const char *args, size_t a
         sigemptyset(&none);
         sigprocmask(SIG_SETMASK, &none, NULL);
         umask(002);
+        /* The bot user's folder can lie below ones it may not enter. It is
+         * opened before the change and entered as the bot user after it. */
+        int place = open(folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (uid && !become((uid_t)uid, (gid_t)gid)) _exit(125);
 #ifdef __linux__
         if (uid && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) _exit(125);
 #endif
-        if (chdir(folder)) _exit(126);
+        if (uid ? place < 0 || fchdir(place) : chdir(folder)) _exit(126);
         execve(argv[0], argv, envp);
         _exit(127);
     }

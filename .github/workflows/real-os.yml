@@ -1,0 +1,54 @@
+name: Real operating system
+# Users, cgroups, services, Git over HTTPS and full disks on machines that are
+# thrown away. See tests/real_os.py.
+on:
+  push:
+    branches: [mchusma/prod-real-os, mchusma/runner-blood]
+    paths-ignore: ['docs/**', '*.md']
+permissions:
+  contents: read
+concurrency:
+  group: real-os-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  system:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && !contains(github.event.head_commit.message, '[no real]')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {system: ubuntu-24.04, runner: blood}
+          - {system: ubuntu-24.04, runner: rust}
+          - {system: macos-15, runner: blood}
+    name: ${{ matrix.runner }} (${{ matrix.system }})
+    runs-on: ${{ matrix.system }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      # The Rust runner is run as a service from Blood's definition.
+      - uses: ./.github/actions/blood-runner
+      - if: matrix.runner == 'rust'
+        uses: ./.github/actions/rust-runner
+      - name: Every suite, one after the other
+        run: |
+          case ${{ matrix.runner }} in
+            blood) set -- "$BLOOD_RUNNER" ;;
+            rust) set -- "$RUST_RUNNER" "$TICO_SOURCE" ;;
+          esac
+          failed=0
+          suites='turns service'
+          if [ "$RUNNER_OS" = Linux ]; then suites='turns service git disk'; fi
+          for name in $suites; do
+            echo "::group::$name"
+            python3 -B "tests/real_os_$name.py" "$@" || { failed=1; echo "::error::$name failed"; }
+            echo "::endgroup::"
+          done
+          if [ ${{ matrix.runner }} = blood ]; then
+            echo "::group::identity"
+            sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT python3 -B tests/real_os_identity.py "$@" ||
+              { failed=1; echo "::error::identity failed"; }
+            echo "::endgroup::"
+          fi
+          exit $failed
