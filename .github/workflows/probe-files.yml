@@ -1,0 +1,35 @@
+name: Descriptor probe
+# Working measurements for one branch: how the runner's descriptors wander in the short soak.
+on:
+  push:
+    branches: [mchusma/prod-next-first-text]
+    paths: [.github/workflows/probe-files.yml, ci/files.py]
+permissions:
+  contents: read
+concurrency:
+  group: probe-files-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  files:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood-runner
+      - run: |
+          failed=0
+          for again in 1 2 3 4 5; do
+            python3 -B ci/files.py "$RUNNER_TEMP/files.jsonl" "$BLOOD_RUNNER" --seed "${{ matrix.part }}$again" --minutes 2 || failed=$((failed + 1))
+          done
+          echo "$failed of 5 failed"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: files-${{ matrix.part }}
+          path: ${{ runner.temp }}/files.jsonl
