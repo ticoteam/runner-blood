@@ -467,6 +467,18 @@ jobs:
         id: full_os_isolation
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py full-os-isolation python3 tests/full_os_isolation.py "$RUNNER_TEMP/runner"
+      - name: Build live browser and relay binary
+        id: build_live
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py build-live blood build --${{ matrix.profile }} runner.live.main -o "$RUNNER_TEMP/live"
+      - name: Exercise live browser CDP and site-login fill against fake CDP server
+        id: full_browser_cdp
+        if: "!cancelled() && steps.build_live.outcome == 'success'"
+        run: python3 ci/meter.py full-browser-cdp python3 tests/full_browser_cdp.py "$RUNNER_TEMP/live"
+      - name: Exercise live gateway and tool relays against local upstreams
+        id: full_gateway_relay
+        if: "!cancelled() && steps.build_live.outcome == 'success'"
+        run: python3 ci/meter.py full-gateway-relay python3 tests/full_gateway_relay.py "$RUNNER_TEMP/live"
       - name: Check managed text gathering before pacing
         id: gather
         if: "!cancelled() && steps.build.outcome == 'success'"
