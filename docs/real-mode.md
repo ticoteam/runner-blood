@@ -39,13 +39,21 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 
 | Part | Behavior |
 | --- | --- |
-| Capabilities | `src/capabilities.blood` keeps one list for a real computer. It leaves out several turns of one bot at once, other model and browser exits, Antigravity plans, removing an account, burst machines, compute jobs, inbox rewrites, voice, and the relay and push hints. Without `"claim_work": true` it leaves out all account work too. The drivers compare the whole list. |
+| Capabilities | `src/capabilities.blood` keeps one list for a real computer. It leaves out other model and browser exits, Antigravity plans, removing an account, burst machines, compute jobs, inbox rewrites, voice, and the relay and push hints. Without `"claim_work": true` it leaves out all account work too. The drivers compare the whole list. |
 | Readiness | `src/checkup.blood` looks for each provider command and asks for its version, looks for the computer's own sign-in, and checks that each bot's folder holds its rules. What it has not seen yet is not reported as ready. |
 
 ## A bot's folder
 
-* The folder is `bot-NAME` in the projects folder. The runner does not create it. A bot without one is reported as not ready, and its turn works in an empty folder of its own. Readiness also accepts `emp-NAME`, which a turn uses only when the bot's configuration names it.
-* One bot runs one turn at a time, and every turn works in that folder.
+The run loop never waits for Git. It starts `tico-runner folder` for each step and goes on with other work. [tests/bot_folder.py](../tests/bot_folder.py) checks what each step does to files.
+
+* The folder is `bot-NAME` in the projects folder, or `emp-NAME` when only that one is there. A branch of another bot works in its original's folder.
+* One that is missing is cloned beside its place and takes it with one rename. Health says that the clone is under way or why it failed, and a failed one is tried again after two minutes. Git gets the bot's token through the credential socket. Where the company gives none, the computer's own sign-in is used.
+* Before a turn the folder is fetched and moved forward, only when it has no unsaved work and no other turn is in it. When the two histories went apart, both stay and the bot is told how to join them. A folder that people's branches share puts its own commits on top instead.
+* A task works in its own worktree, `sessions/bot-NAME/TASK`, on the branch `tico-session/TASK`, so several tasks of one bot run at once. Every other turn, and a task that can have no worktree, works in the bot's folder, one at a time and people first.
+* A person's own chat works in a copy of the committed files that is made anew for each turn. The copy has no remote and gets no GitHub token, and what is written in it is not kept.
+* After a turn, secrets it was given are masked in changed text files. A file of more than 50 MB, or one with a secret that cannot be masked, stays out of the runner's own commit, and the reply names it. A task's `memory/` and `knowledge/` are committed for it.
+* Then the branch is pushed, never by force. A commit that holds a secret stays on this computer, with everything after it, until the history no longer contains it. A finished task's worktree is removed when all of it is on the remote.
+* A move that was killed halfway is taken back at the next turn. A file that somebody changed since then stays as it is.
 
 ## Files and settings
 
@@ -71,10 +79,9 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 * A goal command fails if the hub does not answer its check within 15 seconds.
 * One event over two million bytes is refused by the hub, and the turn is then dropped here. The Rust runner loses the same event.
 * One frame to a provider is at most four million bytes. What a provider writes to its error output is not kept.
-* A person's own chat with the Assistant is given back before it starts, because the runner cannot yet prepare its private folder. The hub ends it after a few tries.
-* A bot that is new to this computer does not get a clone of its repository.
 * `runners/desired` is never read, so a result leaves out every optional field: its failure kind, limit reset, session and timings.
-* An existing folder is not pulled, a bot's changes to its own rules are not committed, and folders shared from another bot are not copied.
+* A bot's folder is fetched before every turn. The Rust runner skips that when it did so a few minutes ago.
+* A bot has at most 30 task worktrees. After that a new task works in the bot's folder until a finished task's worktree is removed. The Rust runner removes idle ones to make room.
 * `worktree add`, `attach` and `setup`, which `tico task worktree` calls, do not check for free disk space, refresh a mirror through the credential socket, or take over the worktrees of a retired computer. The Rust runner does.
 * The hub's requests to remove, restore or back up a task's worktree are not carried out, and nothing is reported about them. The worktree stays on the computer.
 * No profile, screen or maintenance command works outside the fixture.

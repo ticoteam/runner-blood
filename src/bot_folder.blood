@@ -823,8 +823,8 @@ priv fn tree_remove(main: str, folder: str, task: str, env: Vec<str>) -> bool ne
     if (folder_count(folder, env, ["HEAD", "--not", "--remotes"]) ?? 1) != 0 { return false }
     if !work_git_for(main, env, ["worktree", "remove", folder.clone()], 60).ok { return false }
     let branch = "refs/heads/${task_branch(task)}"
-    let tip = work_git_for(main, env, ["rev-parse", "--verify", "--quiet", branch], 15).out.trim().clone()
-    if !tip.is_empty() && (folder_count(main, env, [tip, "--not", "--remotes"]) ?? 1) == 0 {
+    let tip = work_git_for(main, env, ["rev-parse", "--verify", "--quiet", branch.clone()], 15).out.trim().clone()
+    if !tip.is_empty() && (folder_count(main, env, [tip.clone(), "--not", "--remotes"]) ?? 1) == 0 {
         let _ = work_git_for(main, env, ["update-ref", "-d", branch, tip], 15)
     }
     true
@@ -909,7 +909,7 @@ priv fn folder_command(text: str) -> u8
             row.push("problem", .Str(folder_clone(string(ask, "main"), string(ask, "url"), 600)))
             row.finish()
         },
-        _ => .Null,
+        _ => std.json.Value.Null,
     }
     if reply.is_null() { return usage_error("expected a request from the runner") }
     if output(reply.encode()) { 0 } else { 1 }
