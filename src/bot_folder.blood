@@ -444,11 +444,13 @@ priv fn folder_place(ask: std.json.Value) -> std.json.Value
         }
     }
     let folder = main.clone()
+    let ready = true
     if !copy.is_empty() {
         let why = folder_copy(main, copy)
-        if !why.is_empty() { out.push("problem", .Str(why)); out.push("kind", .Str("copy")) }
+        if !why.is_empty() { ready = false; out.push("problem", .Str(why)); out.push("kind", .Str("copy")) }
         folder = copy.clone()
         access.env = folder_alone()
+        folder_signed(mut access, ask)
     } else if !task.is_empty() {
         let tree = task_tree(string(ask, "projects"), main, string(ask, "bot"), task, access.env)
         folder = "${string(ask, "projects")}/sessions/bot-${string(ask, "bot")}/$task"
@@ -457,11 +459,19 @@ priv fn folder_place(ask: std.json.Value) -> std.json.Value
             out.push("branch", .Str(task_branch(task)))
             out.push("upstream", .Str(tree.upstream.clone()))
         } else {
+            ready = false
             out.push("problem", .Str(tree.problem.clone()))
             out.push("kind", .Str(tree.kind.clone()))
         }
     }
     out.push("folder", .Str(folder.clone()))
+    let app = string(ask, "app")
+    if ready && !app.is_empty() {
+        let bot = string(ask, "bot")
+        let renewed = try instructions_renewed(folder, access.env, app, flag(ask, "stateless"))
+        if renewed is .Ok(true) { notes.push("$bot: brought its instruction file up to date (AGENTS.md)") }
+        if renewed is .Err(e) { notes.push("$bot: could not bring its instruction file up to date: ${e.why}") }
+    }
     if is_present("$folder/.git") { out.push("head", .Str(folder_head(folder, access.env))) }
     out.push("notes", json(std.json.encode(notes)))
     out.finish()

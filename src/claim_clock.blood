@@ -9,6 +9,9 @@ priv struct ClaimClock {
     hints_until: u64 = 0
     hinted_wait: u64 = 2000000
     empty: u64 = 0
+    // The bots that the last accepted report called ready, once there was one.
+    ready: Vec<str> = []
+    reported: bool = false
 }
 
 priv fn claim_wake(mut clock: ClaimClock, at: u64, hinted: bool) {
@@ -47,6 +50,36 @@ priv fn prepared_burst(bots: std.json.Value) -> bool {
         }
     }
     false
+}
+
+// True when an accepted report calls a bot ready that the one before did not.
+// The hub gives out nothing for a bot until then and sends no hint when it
+// changes its mind, so its waiting work would stay until the next backup claim.
+// The first report has nothing before it, and the runner claims then anyway.
+priv fn newly_ready(mut clock: ClaimClock, bots: std.json.Value) -> bool {
+    let now: Vec<str> = []
+    let fresh = false
+    if bots is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if !flag(values[i], "ready") { continue }
+            if !clock.ready.contains(keys[i]) { fresh = true }
+            now.push(keys[i].clone())
+        }
+    }
+    let first = !clock.reported
+    clock.ready = now
+    clock.reported = true
+    fresh && !first
+}
+
+test "a bot that becomes ready is claimed for once" {
+    let c = ClaimClock {}
+    assert !newly_ready(mut c, json(r#"{"ops":{"ready":true},"new":{"ready":false}}"#))
+    assert !newly_ready(mut c, json(r#"{"ops":{"ready":true},"new":{"ready":false}}"#))
+    assert newly_ready(mut c, json(r#"{"ops":{"ready":true},"new":{"ready":true}}"#))
+    assert !newly_ready(mut c, json(r#"{"ops":{"ready":true},"new":{"ready":true}}"#))
+    assert !newly_ready(mut c, json(r#"{"new":{"ready":true}}"#))
+    assert newly_ready(mut c, json(r#"{"ops":{"ready":true},"new":{"ready":true}}"#))
 }
 
 test "idle claim delays cap at two seconds and receiving a job resets the count" {

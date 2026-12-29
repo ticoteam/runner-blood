@@ -1,0 +1,47 @@
+// What the run loop knows for the upkeep of its bots' folders: the names this
+// installation goes by, which Tico's section of AGENTS.md and the prompt use.
+namespace runner
+
+priv struct BotCare {
+    on: bool = false
+    // The hub's own names, once it has said them.
+    names: std.json.Value = .Null
+    // The first question has its answer, or failed.
+    asked: bool = false
+    // A turn found no names, so a failed question is worth another.
+    wanted: bool = false
+    again: u64 = 0
+    call: Flight = Flight {}
+}
+
+// A turn waits this long for the names and then goes without them.
+priv const CARE_NAMES_MS: u64 = 10000
+priv const CARE_AGAIN: u64 = 15000
+
+// Each name that the hub leaves blank is the product's own.
+priv fn known_names(said: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("company_name", .Str(empty_or(string(said, "company_name").trim(), "the company")))
+    out.push("app_name", .Str(empty_or(string(said, "app_name").trim(), "Tico")))
+    out.push("assistant_name", .Str(empty_or(string(said, "assistant_name").trim(), "Assistant")))
+    out.push("assistant_bot", .Str(empty_or(string(said, "assistant_bot").trim(), "assistant")))
+    out.finish()
+}
+
+test "an installation's names fall back one by one" {
+    let names = known_names(json(r#"{"company_name":" Acme ","app_name":""}"#))
+    assert string(names, "company_name") == "Acme" && string(names, "app_name") == "Tico"
+    assert string(names, "assistant_name") == "Assistant" && string(names, "assistant_bot") == "assistant"
+}
+
+// Once at the start. After a failure only when a turn asks for it, so a quiet
+// runner sends nothing more.
+priv fn names_tick(mut care: BotCare, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
+    if !care.on || !care.names.is_null() { return }
+    if care.call.handle.is_none() && care.asked && (!care.wanted || now < care.again) { return }
+    let .Some(reply) = hub_ask(mut care.call, false, port, "config", "", "", mut scratch) else { return }
+    care.asked = true
+    care.wanted = false
+    care.again = now + CARE_AGAIN
+    if success(reply) && reply.body.is_object() { care.names = known_names(reply.body) }
+}

@@ -259,6 +259,130 @@ def task_trees(place):
     assert "never finished" in said["problem"] and broken.exists(), said
 
 
+START = "<!-- tico:standing"
+OLD_STEPS = """# Builder
+
+## First message: setup
+If `state.md` says setup has not finished, do this before any other work:
+3. Record each answer in `state.md` the moment it arrives, dated, and write `knowledge/standards.md`.
+
+## Starting a run
+1. Read `state.md`, then the task with `tico task show <id>`, including its conversation, its version and what is missing.
+
+## Ending a run
+1. Rewrite `state.md`, record durable decisions in `memory/decisions.md`, add any repeated mistake to
+   `knowledge/patterns.md`, and commit this repository.
+
+Our own rule: the owner keeps a copy of state.md in the wiki.
+"""
+
+
+def instructions(place):
+    """AGENTS.md before a turn. The texts and outcomes are those of the Rust runner's own tests."""
+    number = 0
+
+    def renewed(files, links=(), folder=None, **fields):
+        """A repository with these files, after one turn's preparation and one more."""
+        nonlocal number
+        number += 1
+        folder = place.projects / f"bot-old{number}"
+        remote = place.root / f"old{number}.git"
+        folder.mkdir()
+        for name, text in files.items():
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_text(text)
+        for name in links:
+            (folder / name).symlink_to("AGENT.md")
+        place.git("init", "-q", "-b", "main", cwd=folder)
+        place.git("add", "-A", cwd=folder)
+        place.git("commit", "-q", "-m", "Start", cwd=folder)
+        place.git("init", "-q", "--bare", "-b", "main", remote, cwd=folder)
+        place.git("remote", "add", "origin", remote, cwd=folder)
+        place.git("push", "-q", "-u", "origin", "main", cwd=folder)
+        said = place.ask("place", folder=folder, app="Tico", **fields)
+        assert said["notes"] == ["ops: brought its instruction file up to date (AGENTS.md)"], said
+        assert place.git("rev-list", "--count", "origin/main..HEAD", cwd=folder) == "1"
+        assert place.git("log", "-1", "--format=%s|%an|%ae", cwd=folder) == \
+            "Instructions: AGENTS.md with Tico's standing section|ops|ops@bots.tico.invalid"
+        assert place.git("status", "--porcelain", cwd=folder) == "", "everything is in the commit"
+        made = place.head(folder)
+        assert said["head"] == made
+        said = place.ask("place", folder=folder, app="Tico", **fields)
+        assert said["notes"] == [] and place.head(folder) == made, said
+        text = (folder / "AGENTS.md").read_text()
+        assert not (folder / "AGENTS.md").is_symlink() and text.count(START) == 1 and text.endswith("<!-- /tico:standing -->\n")
+        return folder, text
+
+    # From before AGENTS.md.
+    folder, text = renewed({"AGENT.md": "# Ops\n", "state.md": "Working on the Acme release.\n"})
+    assert text.startswith("# Ops\n") and not (folder / "AGENT.md").exists() and not (folder / "state.md").exists()
+    assert (folder / "memory/archive/state.md").read_text() == "Working on the Acme release.\n"
+    # Links and pointers to the old file go. Any other text is kept after it.
+    folder, text = renewed({"AGENT.md": "# Ops\n"}, links=("AGENTS.md", "CLAUDE.md"))
+    assert text.startswith("# Ops\n") and place.git("ls-tree", "--name-only", "HEAD", cwd=folder) == "AGENTS.md"
+    pointer = "Read AGENT.md: it is the standing instructions for this bot.\n"
+    for own, kept in ((pointer, False), ("Answer reviews within a day.\n", True)):
+        folder, text = renewed({"AGENT.md": "# Ops\n", "AGENTS.md": own, "CLAUDE.md": pointer})
+        assert text.startswith("# Ops\n") and ("within a day" in text) == kept and "Read AGENT.md" not in text, text
+        assert not (folder / "CLAUDE.md").exists() and not (folder / "AGENT.md").exists()
+    # The old template's steps change. A bot's own line about the same file stays.
+    for name in ("AGENT.md", "AGENTS.md"):
+        folder, text = renewed({name: OLD_STEPS, "state.md": "Working on #256.\n"})
+        for line in ("If setup has not finished (Tico marks you Needs setup), do this before any other work:",
+                     "3. Record each answer in `knowledge/` the moment it arrives, dated, and write `knowledge/standards.md`.",
+                     "1. Read the task with `tico task show <id>`, including its conversation, its version and what is missing.",
+                     "1. Note progress on the task, record durable decisions in `memory/decisions.md`, add any repeated mistake to",
+                     "Our own rule: the owner keeps a copy of state.md in the wiki."):
+            assert line in text, (name, line, text)
+        assert text.count("state.md") == 1, text
+    # An older section is replaced where it stands.
+    current = renewed({"AGENTS.md": "# Ops\n"})[1]
+    older = current.replace("- Do not end the turn", "- Never end the turn") + "\nOur own last rule.\n"
+    folder = place.projects / "bot-older"
+    place.git("clone", "-q", place.remote, folder, cwd=place.root)
+    place.commit(folder, "AGENTS.md", older)
+    place.ask("place", folder=folder, app="Tico")
+    assert (folder / "AGENTS.md").read_text() == current + "\nOur own last rule.\n"
+    # A role without memory, and a company with a name of its own for the app.
+    assert "You keep no memory" in renewed({"AGENTS.md": "# Ops\n"}, stateless=True)[1]
+    before = place.head()
+    said = place.place(app="Acme Desk")
+    assert "Acme Desk keeps every conversation" in (place.main / "AGENTS.md").read_text() and place.head() != before, said
+
+    # Without a name for the app nothing is written. A link is a person's own arrangement and stays.
+    folder = place.projects / "bot-linked"
+    place.git("clone", "-q", place.remote, folder, cwd=place.root)
+    before = place.head(folder)
+    assert place.ask("place", folder=folder)["notes"] == [] and place.head(folder) == before
+    (folder / "AGENTS.md").rename(folder / "RULES.md")
+    (folder / "AGENTS.md").symlink_to("RULES.md")
+    said = place.ask("place", folder=folder, app="Tico")
+    assert said["notes"] == [] and (folder / "AGENTS.md").is_symlink() and START not in (folder / "RULES.md").read_text(), said
+    # The turn's own work is not in the commit.
+    folder = place.projects / "bot-busy"
+    place.git("clone", "-q", place.remote, folder, cwd=place.root)
+    (folder / "draft.md").write_text("half\n")
+    place.git("add", "draft.md", cwd=folder)
+    place.ask("place", folder=folder, app="Tico")
+    assert place.git("show", "--name-only", "--format=", "HEAD", cwd=folder) == "AGENTS.md"
+    assert place.git("status", "--porcelain", cwd=folder) == "A  draft.md"
+    # A file that cannot be read as text stays as it is, and the turn goes on.
+    (folder / "AGENTS.md").write_bytes(b"\xff\xfe rules")
+    said = place.ask("place", folder=folder, app="Tico")
+    assert "could not bring its instruction file up to date" in said["notes"][0] and not said.get("problem"), said
+    assert (folder / "AGENTS.md").read_bytes() == b"\xff\xfe rules"
+
+    # A task's worktree and a person's copy have their own file.
+    folder = place.projects / "bot-ops2"
+    place.git("clone", "-q", place.remote, folder, cwd=place.root)
+    said = place.ask("place", folder=folder, app="Tico", task="t-1", projects=str(place.projects))
+    assert START in (Path(said["folder"]) / "AGENTS.md").read_text() and START not in (folder / "AGENTS.md").read_text(), said
+    assert said["head"] == place.head(Path(said["folder"])) != place.head(folder)
+    said = place.ask("place", folder=folder, app="Tico", copy=str(place.home / "copy"))
+    assert START in (place.home / "copy/AGENTS.md").read_text() and START not in (folder / "AGENTS.md").read_text(), said
+    assert place.git("status", "--porcelain", cwd=place.home / "copy") == ""
+
+
 def scrub(place):
     since = place.head()
     ask = lambda **more: request(place, "scrub", masks=[SECRET], since=since, **more)
@@ -465,7 +589,7 @@ def full_disk(place):
 
 def main():
     failed = []
-    for case in (pull, shared, beside, private_copy, task_trees, scrub, publish, publish_task, clone, killed, full_disk):
+    for case in (pull, shared, beside, private_copy, task_trees, instructions, scrub, publish, publish_task, clone, killed, full_disk):
         with tempfile.TemporaryDirectory(prefix="tico-folder-", dir=os.environ.get("RUNNER_TEMP")) as root:
             try:
                 case(Place(Path(root).resolve()))

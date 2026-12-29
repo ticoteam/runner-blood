@@ -170,6 +170,13 @@ priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: Cre
     if active[at].place.stage == "asking" { return place_answer(mut active[at], mut desk, now) }
     if now < active[at].place.again { return false }
     if active[at].place.since == 0 { active[at].place.since = now }
+    if pool.care.on && pool.care.names.is_null() {
+        pool.care.wanted = true
+        if !pool.care.asked && now < active[at].place.since + CARE_NAMES_MS { return false }
+    }
+    if pool.care.names.is_object() && !field(active[at].attempt, "names").is_object() {
+        active[at].attempt = command_row(active[at].attempt, "names", pool.care.names.clone())
+    }
     let attempt = active[at].attempt.clone()
     if page_request(attempt) { return place_ready(mut active[at], "") }
     let root = std.sys.Fs.resolve(".") ?? ""
@@ -220,6 +227,10 @@ priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: Cre
     ask.push("bot", .Str(bot.clone()))
     ask.push("name", .Str(string(cfg, "display_name")))
     ask.push("shared", .Bool(shared_config(cfg)))
+    // Without the installation's names its section cannot be written, and the
+    // turn goes on with the file as it is.
+    if pool.care.names.is_object() { ask.push("app", .Str(string(pool.care.names, "app_name"))) }
+    ask.push("stateless", .Bool(truthy(field(cfg, "stateless"))))
     let used: Vec<str> = []
     for i in 0..active.len() { if i != at && !active[i].place.main.is_empty() { used.push(active[i].place.main.clone()) } }
     ask.push("used", json(std.json.encode(used)))

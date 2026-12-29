@@ -580,6 +580,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let goal_counts: Map<str, u64> = []
     if live {
         pool.tools = open_tools(config)
+        pool.care.on = true
         pool.limits = turn_limits()
         pool.left_out = left_saved()
     }
@@ -590,6 +591,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     sweep_crashed(mut chores, mut pool)
     defer desk_shut(mut desk)
     defer close_pool(mut pool)
+    defer abandon(mut pool.care.call)
     defer save_parked_output(db, mut pool)
     restore_acp_wakes(db, mut pool, port)?
     let active: Vec<Turn> = []
@@ -738,6 +740,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 beat_at = 0
             }
             if !clones.runs.is_empty() { idle_since = at }
+            names_tick(mut pool.care, port, at / 1000, mut scratch)
             if checkup_tick(mut checkup, port, at / 1000, signing, word, mut scratch) { beat_at = 0 }
             // The first report waits for the first answers, and so does leaving.
             if !checkup_settled(checkup, at / 1000) { idle_since = at }
@@ -880,6 +883,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 }
                 if ok {
                     if prepared_burst(field(round.readiness, "bots")) { claim_wake(mut claims_clock, at, feed.live) }
+                    if newly_ready(mut claims_clock, field(round.readiness, "bots")) { claim_wake(mut claims_clock, at, false) }
                     jobs.relay_accepted = offers(negotiation, "relay_hints_v1", at)
                     voice_release = if offers(negotiation, "voice_inputs_v1", at) { .Some(feed.release.clone()) } else { .None }
                     reporting.enabled = flag(reply.body, "performance")

@@ -470,6 +470,10 @@ def tip(folder, name="HEAD"):
 COMMIT = "git add {0} && git -c user.name=Ana -c user.email=ana@acme.example commit -qm {0}"
 
 
+def git_log(folder):
+    return subprocess.run(["git", "log", "-3", "-p"], cwd=folder, capture_output=True, text=True).stdout[-3000:]
+
+
 def in_worktree(origin, *steps):
     """The steps of a turn that makes its task's worktree and goes on in it."""
     add = f'tico task worktree add file://{origin} --task "$HUB_TASK_ID"'
@@ -994,7 +998,13 @@ def bot_new_to_the_computer(company):
     print("  told", problems(hub, computer)[:600])
     assert not attempts(hub, message) and not (computer.projects / "bot-fresh").exists()
     published(remotes, "fresh")
+    # A clone that failed is tried again after two minutes, by both runners. The work must not wait beyond that.
+    eventually((computer.projects / "bot-fresh/AGENTS.md").exists, 200, "the repository was never cloned")
+    began = time.monotonic()
     one_answer(hub, message, "fresh", "done fresh sh=0", seconds=420)
+    took = time.monotonic() - began
+    print(f"  {took:5.1f} s from the clone to the answer")
+    assert company.reference or took < 20, f"the turn came {took:.1f} s after the clone"
     assert computer.journal("start", "fresh")[0]["cwd"] == str(computer.projects / "bot-fresh")
     assert "You help Acme" in computer.journal("sh", "fresh")[0]["out"]
     assert sorted(path.name for path in computer.projects.iterdir()) == ["bot-fresh"]
@@ -1184,7 +1194,8 @@ def handed_over(company):
     computer.release("claude")
     try:
         codex, claude = computer.bot("hand"), computer.bot("hand-claude", harness="claude", model="claude-opus-5-6")
-        sessions = {}
+        sessions, settled = {}, None
+        folder = computer.projects / "bot-hand"
         for number, runner in enumerate((company.runner, company.other, company.runner, company.other)):
             if number:
                 assert computer.stop() == 0
@@ -1199,6 +1210,11 @@ def handed_over(company):
             print("  ", number, "resumed", started["resumed"], here, result(other).get("session"))
             sessions = sessions or here
             assert here == sessions and started["resumed"] == bool(number), (sessions, here)
+            # The first turn finds Tico's section missing and adds it. Neither binary has anything to change in the other's.
+            text = (folder / "AGENTS.md").read_text()
+            assert text.count("<!-- tico:standing") == 1 and "You help Acme" in text, text[:500]
+            settled = settled or tip(folder)
+            assert tip(folder) == settled, git_log(folder)
     finally:
         settings = hub.call("GET", "providers")
         hub.call("PUT", "providers", dict(choice, expected_revision=settings["revision"]))
