@@ -1415,6 +1415,21 @@ int32_t dev_read(struct child *c, uint8_t *out, size_t cap) {
     return n > 0 ? (int32_t)n : -1;
 }
 
+/* Every variable of this process, one per line. A value with a newline is left out. */
+int64_t dev_environment(uint8_t *out, size_t cap) {
+    extern char **environ;
+    size_t used = 0;
+    for (char **v = environ; v && *v; v++) {
+        size_t n = strlen(*v);
+        if (memchr(*v, '\n', n)) continue;
+        if (n + 1 > cap - used) return -1;
+        memcpy(out + used, *v, n);
+        out[used + n] = '\n';
+        used += n + 1;
+    }
+    return (int64_t)used;
+}
+
 /* What this process's own input holds now: its size, 0 for nothing yet, or -1
  * once whoever held the other end is gone. */
 int32_t dev_heard(uint8_t *out, size_t cap) {

@@ -6,6 +6,7 @@
 The company, the computers and the provider are those of `real_hub.py`."""
 import base64
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -204,6 +205,70 @@ def full_memory_holds_a_new_turn(company):
     began = time.monotonic()
     one_answer(hub, message, "waits", seconds=120)
     print("  answered %.1f s after there was room" % (time.monotonic() - began))
+
+
+# Stands in for the Python of the installation. The real programs would talk to a vendor.
+SIDE_PYTHON = """#!{python}
+import json, os, signal, sys, time
+from pathlib import Path
+root, name = Path({root!r}), sys.argv[-1]
+def note(what):
+    with open(root / "side", "a") as out:
+        out.write(json.dumps([name, what, sys.argv[1:-1], os.environ.get("TICO_SIDE_JOBS"), os.getcwd()]) + chr(10))
+def stop(*_):
+    note("stop")
+    sys.exit(0)
+if sys.argv[1:3] != ["-m", "runner_support"] or name not in ("importers", "close-calls"):
+    os.execv({python!r}, [{python!r}, *sys.argv[1:]])
+signal.signal(signal.SIGTERM, stop)
+note("start")
+print("side job says", name, flush=True)
+while not (root / ("crash-" + name)).exists():
+    time.sleep(.05)
+(root / ("crash-" + name)).unlink()
+sys.exit(7)
+"""
+
+
+@case
+def importers_run_where_the_hub_wants_them(company):
+    """In Tico's own image the runner looks after the meeting importers and the Close import."""
+    hub, computer = company.hub, company.computer("side").enrol()
+    python = computer.root / "side-bin" / "python"
+    python.parent.mkdir()
+    python.write_text(SIDE_PYTHON.format(python=str(real_hub.PYTHON), root=str(computer.root)))
+    python.chmod(0o755)
+    computer.env.update(TICO_RUNNER_PYTHON=str(python), TICO_SIDE_JOBS="1", TICO_SIDE_JOBS_POLL="1")
+    secrets = computer.projects / "secrets"
+    secrets.mkdir(mode=0o700)
+    (secrets / "close-calls.env").write_text("# acme\nCLOSE_API_KEY='fixture'\n")
+
+    def notes(name, what):
+        path = computer.root / "side"
+        return [row for row in map(json.loads, path.read_text().splitlines()) if row[:2] == [name, what]] if path.exists() else []
+
+    def zoom():
+        return next(row for row in hub.call("GET", "meeting-importers")["importers"] if row["source"] == "zoom")
+
+    computer.start()
+    began = eventually(lambda: notes("close-calls", "start"), 60, "the Close import did not start")[0]
+    assert began[2] == ["-m", "runner_support", "--config", str(computer.config)], began
+    assert began[3] is None and began[4] == str(real_hub.SOURCE), began
+    assert not notes("importers", "start"), "an importer runs that nobody asked for"
+    hub.call("POST", "meeting-importers/zoom", dict(enabled=True, runner_id=computer.id))
+    eventually(lambda: notes("importers", "start"), 30, "the importers did not start")
+    # A crash shows in Settings, and the program is started again after its wait.
+    (computer.root / "crash-importers").touch()
+    eventually(lambda: zoom()["error_code"] == "sync_error", 30, zoom)
+    print("  Settings says", zoom()["status"], "-", zoom()["error"])
+    eventually(lambda: len(notes("importers", "start")) == 2, 40, "the importers did not start again")
+    hub.call("POST", "meeting-importers/zoom", dict(enabled=False))
+    eventually(lambda: notes("importers", "stop"), 30, "the importers run on after they were turned off")
+    assert "side job says" in computer.log.read_text(errors="replace"), "what a side job says is not in the log"
+    assert len(notes("close-calls", "start")) == 1 and not notes("close-calls", "stop")
+    assert computer.stop() == 0
+    assert notes("close-calls", "stop"), "the Close import was not asked to stop"
+    assert not processes("side-bin/python"), processes("side-bin/python")
 
 
 if __name__ == "__main__":

@@ -453,7 +453,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     }
     let jobs = JobPool {}
     configure_rewrites(mut jobs, config)
-    if live_mode() { jobs.work = open_work(config) }
+    if live_mode() {
+        jobs.work = open_work(config)
+        jobs.side = open_side(config)
+    }
     defer jobs_shutdown(mut jobs)
     let job_poll_at: u64 = 0
     let accounts = account_host(config)
@@ -774,7 +777,11 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             }
         }
         if stop_at == 0 { perf_tick(mut perf, port, config, reporting.enabled, active.len(), at / 1000, mut scratch) }
-        if live { reporting.sample = perf.reading.clone() }
+        if live {
+            reporting.sample = perf.reading.clone()
+            let hinted = relay_pushed(jobs)
+            side_watch(mut jobs.side, mut jobs.importer_hint, hinted, port, config, at / 1000, stop_at != 0)
+        }
         let worked = false
         if !restart.since.is_empty() && active.is_empty() && !jobs_hold_restart(jobs) &&
             !bridge.follow.main_busy && !outstanding(negotiation, at) { return 0 }
@@ -898,6 +905,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             watch_turns(active)
             watch_run(perf.run)
             for k in jobs.work.keepers { watch_run(k.run) }
+            for k in jobs.side.children { watch_run(k.run) }
             if round.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             if negotiation.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             let limit_us: u64 = if active.is_empty() && pool.reaping.is_empty() { 25000 } else { 2000 }
