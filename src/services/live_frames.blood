@@ -1,0 +1,278 @@
+namespace runner.live
+
+// The client half of RFC 6455. Messages may arrive split over frames, split
+// over reads, or several in one read. Control frames may sit between the
+// frames of a message and are answered here.
+priv const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+priv const OP_MORE: u8 = 0
+priv const OP_TEXT: u8 = 1
+priv const OP_BINARY: u8 = 2
+priv const OP_CLOSE: u8 = 8
+priv const OP_PING: u8 = 9
+priv const OP_PONG: u8 = 10
+
+priv struct Frames {
+    limit: u64 = 268435456
+    partial: std.bytes.Bytes = std.bytes.Bytes.new()
+    // The kind of the message being assembled, 0 between messages.
+    kind: u8 = 0
+    // The status that ended the connection, 0 while it is open.
+    ended: u64 = 0
+    // We broke it off: the peer sent something the protocol forbids.
+    faulty: bool = false
+}
+
+priv struct Message {
+    kind: u8
+    data: std.bytes.Bytes
+}
+
+priv struct FrameHead {
+    last: bool
+    op: u8
+    start: u64
+    size: u64
+}
+
+priv struct Upgrade {
+    request: str
+    accept: str
+}
+
+priv fn ws_accept(key: str) -> str {
+    let seed = "$key$WS_GUID"
+    std.enc.base64_str(std.crypto.sha1(seed), .Standard)
+}
+
+priv fn ws_upgrade(host: str, path: str) -> Option<Upgrade> needs { Sys } {
+    let .Some(nonce) = random_bytes(16) else { return .None }
+    let key = std.enc.base64_str(nonce.view_of(), .Standard)
+    .Some(Upgrade {
+        request: "GET $path HTTP/1.1\r\nHost: $host\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        accept: ws_accept(key),
+    })
+}
+
+// We offer no extension and no subprotocol, so an answer naming one is wrong.
+priv fn ws_agreed(head: Head, accept: str, bare: bool) -> bool {
+    if head.status != 101 || header_count(head, "sec-websocket-accept") != 1 { return false }
+    if header(head, "sec-websocket-accept") != accept { return false }
+    if bare && (header_count(head, "sec-websocket-extensions") > 0 || header_count(head, "sec-websocket-protocol") > 0) { return false }
+    header_lists(head, "connection", "upgrade") && header_lists(head, "upgrade", "websocket")
+}
+
+priv fn frame_put(mut out: std.bytes.Bytes, op: u8, payload: [u8]) -> bool needs { Sys } {
+    let .Some(mask) = random_bytes(4) else { return false }
+    let key = mask.view_of()
+    let size: u64 = payload.len()
+    out.push_byte(op | 128)
+    if size < 126 { out.push_byte(size.to_u8() | 128) }
+    else if size < 65536 {
+        out.push_byte(254)
+        out.push_byte((size / 256).to_u8())
+        out.push_byte((size % 256).to_u8())
+    } else {
+        out.push_byte(255)
+        for i in 0..8 {
+            let down: u64 = 56 - 8 * i
+            out.push_byte(((size >> down) & 255).to_u8())
+        }
+    }
+    out.push_bytes(key)
+    for i in 0..size { out.push_byte(payload[i] ^ key[i % 4]) }
+    true
+}
+
+// Stop at the first broken rule and tell the peer which one.
+priv fn frames_fault(mut f: Frames, mut out: std.bytes.Bytes, code: u64) needs { Sys } {
+    if f.ended != 0 { return }
+    f.ended = code
+    f.faulty = true
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte((code / 256).to_u8())
+    payload.push_byte((code % 256).to_u8())
+    let _ = frame_put(mut out, OP_CLOSE, payload.view_of())
+}
+
+// The next frame's head, or `.None` until all its bytes are here. A size of
+// `u64.MAX` stands for a head no server may send.
+priv fn frame_head(data: [u8]) -> Option<FrameHead> {
+    if data.len() < 2 { return .None }
+    let first = data[0]
+    let second = data[1]
+    let broken = FrameHead { last: true, op: 0, start: 0, size: std.u64.MAX }
+    if (first & 112) != 0 || (second & 128) != 0 { return .Some(broken) }
+    let op = first & 15
+    let last = (first & 128) != 0
+    if op != OP_MORE && op != OP_TEXT && op != OP_BINARY && op != OP_CLOSE && op != OP_PING && op != OP_PONG { return .Some(broken) }
+    let short: u64 = (second & 127).to_u64()
+    if op >= 8 && (!last || short > 125) { return .Some(broken) }
+    if short < 126 { return .Some(FrameHead { last, op, start: 2, size: short }) }
+    let width: u64 = if short == 126 { 2 } else { 8 }
+    if data.len() < 2 + width { return .None }
+    let size: u64 = 0
+    for i in 0..width {
+        if size > 36028797018963967 { return .Some(broken) }
+        size = size * 256 + data[2 + i].to_u64()
+    }
+    // A length has one spelling, the shortest.
+    if (width == 2 && size < 126) || (width == 8 && size < 65536) { return .Some(broken) }
+    .Some(FrameHead { last, op, start: 2 + width, size })
+}
+
+priv fn close_allowed(code: u64) -> bool {
+    (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)
+}
+
+priv fn frame_control(mut f: Frames, op: u8, payload: std.bytes.Bytes, mut out: std.bytes.Bytes) needs { Sys } {
+    if op == OP_PING { let _ = frame_put(mut out, OP_PONG, payload.view_of()); return }
+    if op != OP_CLOSE { return }
+    let data = payload.view_of()
+    if data.len() == 0 {
+        f.ended = 1005
+        let _ = frame_put(mut out, OP_CLOSE, data)
+        return
+    }
+    if data.len() == 1 { frames_fault(mut f, mut out, 1002); return }
+    let code = data[0].to_u64() * 256 + data[1].to_u64()
+    if !close_allowed(code) || !data[2..data.len()].is_valid_utf8() { frames_fault(mut f, mut out, 1002); return }
+    f.ended = code
+    let _ = frame_put(mut out, OP_CLOSE, data[0..2])
+}
+
+// The next whole message in `input`. Replies to control frames go to `out`.
+// `.None` means more bytes are needed, or that `f.ended` is set.
+priv fn frames_take(mut f: Frames, mut input: std.bytes.Bytes, mut out: std.bytes.Bytes) -> Option<Message> needs { Sys } {
+    while f.ended == 0 {
+        let .Some(h) = frame_head(input.view_of()) else { return .None }
+        if h.size == std.u64.MAX { frames_fault(mut f, mut out, 1002); return .None }
+        // Refuse the announced size. Do not wait for it to arrive.
+        if h.size > f.limit || f.partial.len() > f.limit - h.size { frames_fault(mut f, mut out, 1009); return .None }
+        let end = h.start + h.size
+        if input.len() < end { return .None }
+        let payload = std.bytes.Bytes.with_capacity(h.size)
+        payload.push_bytes(input.view_of()[h.start..end])
+        input.consume(end)
+        if h.op >= 8 {
+            frame_control(mut f, h.op, payload, mut out)
+            continue
+        }
+        // A continuation needs a message, and a new message needs none open.
+        if (h.op == OP_MORE) == (f.kind == 0) { frames_fault(mut f, mut out, 1002); return .None }
+        if h.op != OP_MORE { f.kind = h.op }
+        f.partial.push_bytes(payload.view_of())
+        if !h.last { continue }
+        let kind = f.kind
+        let data = std.bytes.Bytes.with_capacity(f.partial.len())
+        data.push_bytes(f.partial.view_of())
+        f.partial = std.bytes.Bytes.new()
+        f.kind = 0
+        if kind == OP_TEXT && !data.view_of().is_valid_utf8() { frames_fault(mut f, mut out, 1007); return .None }
+        return .Some(Message { kind, data })
+    }
+    .None
+}
+
+priv fn served(first: u8, payload: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let size: u64 = payload.len()
+    out.push_byte(first)
+    if size < 126 { out.push_byte(size.to_u8()) }
+    else {
+        out.push_byte(126)
+        out.push_byte((size / 256).to_u8())
+        out.push_byte((size % 256).to_u8())
+    }
+    out.push_str(payload)
+    out
+}
+
+test "a client frame is masked and names its length in the shortest form" {
+    provide { Sys } {
+        for size in [0u64, 125u64, 126u64, 65535u64, 65536u64] {
+            let out = std.bytes.Bytes.new()
+            let body = std.text.repeat("x", size)
+            assert frame_put(mut out, OP_TEXT, body)
+            let raw = out.view_of()
+            let extra: u64 = if size < 126 { 0 } else if size < 65536 { 2 } else { 8 }
+            assert raw[0] == 129 && (raw[1] & 128) == 128 && raw.len() == 6 + extra + size
+            if size > 0 { assert (raw[6 + extra] ^ raw[2 + extra]) == 'x' }
+        }
+        assert ws_accept("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    }
+}
+
+test "messages survive any split and a ping between fragments is answered" {
+    provide { Sys } {
+        let wire = std.bytes.Bytes.new()
+        wire.push_bytes(served(129, "{\"id\":1}").view_of())
+        wire.push_bytes(served(1, "first ").view_of())
+        wire.push_bytes(served(137, "beat").view_of())
+        wire.push_bytes(served(0, std.text.repeat("m", 300)).view_of())
+        wire.push_bytes(served(128, " last").view_of())
+        for step in [1u64, 2u64, 7u64, 4096u64] {
+            let f = Frames {}
+            let input = std.bytes.Bytes.new()
+            let out = std.bytes.Bytes.new()
+            let got: Vec<str> = []
+            let at: u64 = 0
+            while at < wire.len() {
+                let end = std.num.min<u64>(wire.len(), at + step)
+                input.push_bytes(wire.view_of()[at..end])
+                at = end
+                while frames_take(mut f, mut input, mut out) is .Some(m) { got.push(m.data.to_str() ?? "") }
+            }
+            assert got.len() == 2 && got[0] == "{\"id\":1}" && got[1].len() == 311
+            assert got[1].starts_with("first m") && got[1].ends_with("m last")
+            // One masked pong with the ping's four bytes.
+            assert out.len() == 10 && out.view_of()[0] == 138 && out.view_of()[1] == 132
+            assert f.ended == 0
+        }
+    }
+}
+
+test "forbidden frames end the connection with the right status" {
+    provide { Sys } {
+        let cases: Vec<(std.bytes.Bytes, u64)> = [
+            (served(128, "no message is open"), 1002),
+            (served(193, "reserved bit"), 1002),
+            (served(131, "unknown kind"), 1002),
+            (served(9, "split ping"), 1002),
+            (served(136, "x"), 1002),
+        ]
+        for i in 0..cases.len() {
+            let f = Frames {}
+            let input = std.bytes.Bytes.new()
+            input.push_bytes(cases[i].0.view_of())
+            let out = std.bytes.Bytes.new()
+            assert frames_take(mut f, mut input, mut out) is .None
+            assert f.ended == cases[i].1 && f.faulty && out.view_of()[0] == 136
+        }
+        let small = Frames { limit: 4 }
+        let input = served(129, "12345")
+        let out = std.bytes.Bytes.new()
+        assert frames_take(mut small, mut input, mut out) is .None
+        assert small.ended == 1009
+        let halves = Frames { limit: 4 }
+        let two = served(1, "123")
+        two.push_bytes(served(128, "45").view_of())
+        assert frames_take(mut halves, mut two, mut out) is .None
+        assert halves.ended == 1009
+        let polite = Frames {}
+        let bye = std.bytes.Bytes.new()
+        for b in [136u8, 2u8, 3u8, 232u8] { bye.push_byte(b) }
+        assert frames_take(mut polite, mut bye, mut out) is .None
+        assert polite.ended == 1000 && !polite.faulty
+    }
+}
+
+test "an upgrade is agreed only by its own accept value" {
+    let plain = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: right"
+    let .Some(good) = parse_answer("$plain\r\n\r\n") else { fail std.NotFound {} }
+    assert ws_agreed(good, "right", true) && !ws_agreed(good, "wrong", true)
+    let .Some(twice) = parse_answer("$plain\r\nSec-WebSocket-Accept: right\r\n\r\n") else { fail std.NotFound {} }
+    assert !ws_agreed(twice, "right", true)
+    let .Some(more) = parse_answer("$plain\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n") else { fail std.NotFound {} }
+    assert !ws_agreed(more, "right", true) && ws_agreed(more, "right", false)
+}

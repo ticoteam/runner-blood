@@ -1,0 +1,809 @@
+namespace runner.live
+
+// The relays. Every lease has a loopback port of its own, one secret that
+// opens it and one upstream it leads to. The credential that upstream wants is
+// added here, so the process using the relay never holds it. Ending a lease
+// closes its port and cuts every connection made through it.
+priv const QUIET_MS: u64 = 30000
+priv const BODY_MS: u64 = 120000
+priv const ROOM_MS: u64 = 5000
+priv const STALL_MS: u64 = 600000
+priv const LINGER_MS: u64 = 2000
+priv const GATEWAY_BODY: u64 = 33554432
+priv const TOOL_BODY: u64 = 26214400
+// Request bodies held at once, over all leases.
+priv const BODY_ROOM: u64 = 268435456
+priv const QUEUE: u64 = 262144
+priv const RETRY_MOST: u64 = 604800
+priv const TOOL_PREFIX: str = "/api/v2/tool-proxy/"
+priv const STAND_IN: str = "tpx1."
+
+@derive(Copy)
+priv enum Stage { Head, Body, Connect, Reply, Pass, Tunnel, Drain, Done }
+
+priv struct Call {
+    client: Stream = Stream {}
+    server: Stream = Stream {}
+    stage: Stage = .Head
+    // When the stage began, and when a byte last moved.
+    began: u64 = 0
+    moved: u64 = 0
+    method: str = ""
+    // The whole head for the upstream, except the body's length.
+    head: str = ""
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    content: Content = Content {}
+    // Room this call took for its body, and room it still waits for.
+    held: u64 = 0
+    wanted: u64 = 0
+    // The accept value a WebSocket answer must carry, empty for plain HTTP.
+    upgrade: str = ""
+    rechunk: bool = false
+    passed: u64 = 0
+    shut: bool = false
+}
+
+priv struct Lease {
+    attempt: str = ""
+    // Empty for the model gateway, else the one tool this lease opens.
+    tool: str = ""
+    door: Option<std.ffi.MutPtr<u8>> = .None
+    port: u64 = 0
+    // What the client shows, and what the upstream gets in its place.
+    secret: str = ""
+    key: str = ""
+    bot: str = ""
+    to: Upstream = Upstream {}
+    roots: str = ""
+    deny: str = ""
+    uid: u64 = 0
+    until: u64 = 0
+    most: u64 = 0
+    paused: bool = false
+    served: u64 = 0
+    retry_at: u64 = 0
+    calls: Vec<Call> = []
+}
+
+priv fn lease_kind(l: Lease) -> str { if l.tool.is_empty() { "tico_relay" } else { "tico_tool_relay" } }
+
+priv fn body_limit(l: Lease) -> u64 { if l.tool.is_empty() { GATEWAY_BODY } else { TOOL_BODY } }
+
+priv struct Refusal {
+    status: u64 = 0
+    message: str = ""
+}
+
+priv fn refusal(status: u64, message: str) -> Refusal { Refusal { status, message: message.clone() } }
+
+priv fn stand_in(tool: str) -> Option<str> needs { Sys } {
+    let .Some(secret) = random_hex(32) else { return .None }
+    let name = std.enc.base64_str("{\"t\":${quote(tool)}}", .Standard)
+    let safe = name.replace("+", "-").replace("/", "_").replace("=", "")
+    .Some("$STAND_IN$safe.$secret")
+}
+
+priv struct Swap {
+    text: str = ""
+    found: bool = false
+    // Some other lease's stand-in, or a broken one, is in there.
+    foreign: bool = false
+}
+
+// Put the real token where the stand-in is.
+priv fn swapped(s: str, fake: str, real: str) -> Swap {
+    let out = Swap {}
+    let rest = s.clone()
+    while rest.contains(STAND_IN) {
+        let at = rest.find(STAND_IN) ?? 0
+        let end = at + fake.len()
+        if end > rest.len() || !rest.is_char_boundary(end) || !same_secret(rest[at..end].clone(), fake) {
+            out.foreign = true
+            return out
+        }
+        out.text.push(rest[0..at].clone())
+        out.text.push(real)
+        out.found = true
+        rest = rest[end..rest.len()].clone()
+    }
+    out.text.push(rest)
+    out
+}
+
+// As `swapped`, looking inside `Basic` credentials too.
+priv fn swapped_value(name: str, value: str, fake: str, real: str) -> Swap {
+    let plain = swapped(value, fake, real)
+    if plain.found || plain.foreign || name != "authorization" || !lower(value).starts_with("basic ") { return plain }
+    let coded = trimmed(value[6..value.len()].clone())
+    let raw = std.enc.base64_decode_vec(coded, .Standard) ?? []
+    let pair = std.text.from_utf8_slice(raw) ?? ""
+    let inner = swapped(pair, fake, real)
+    if !inner.found && !inner.foreign { return plain }
+    if inner.found { inner.text = "Basic ${std.enc.base64_str(inner.text, .Standard)}" }
+    inner
+}
+
+// Judge a request to the model gateway. A status of 0 lets it pass.
+priv fn gateway_judge(l: Lease, head: Head) -> Refusal {
+    let shown = header(head, "authorization")
+    let token = if lower(shown).starts_with("bearer ") { trimmed(shown[7..shown.len()].clone()) } else { "" }
+    if header_count(head, "authorization") != 1 || !same_secret(token, l.secret) {
+        return refusal(401, "This relay serves its own turn only")
+    }
+    if l.paused { return refusal(503, "This relay is paused") }
+    if head.target != "/gateway/chat/completions" { return refusal(404, "This relay only serves /chat/completions") }
+    if head.method != "POST" { return refusal(405, "This relay only takes POST") }
+    if header_count(head, "transfer-encoding") > 0 { return refusal(411, "Send the request with a Content-Length") }
+    Refusal {}
+}
+
+priv fn gateway_head(l: Lease, head: Head) -> str {
+    let kept = passed_headers(head, ["host", "authorization", "x-tico-bot", "user-agent", "expect"])
+    let bot = if l.bot.is_empty() { "" } else { "x-tico-bot: ${l.bot}\r\n" }
+    "POST ${l.to.base}/chat/completions HTTP/1.1\r\nHost: ${authority(l.to)}\r\nAuthorization: Bearer ${l.key}\r\n${bot}User-Agent: runner-blood\r\n$kept"
+}
+
+// The part of a request a tool lease opens: its own tool's folder and no other.
+priv fn tool_path(tool: str, target: str) -> bool {
+    if !settled_path(target) { return false }
+    let path = target.split("?")
+    let rest = std.text.strip_prefix(path[0], TOOL_PREFIX) ?? ""
+    rest == tool || rest.starts_with("$tool/")
+}
+
+priv struct Rewritten {
+    fault: Refusal = Refusal {}
+    head: str = ""
+    upgrade: str = ""
+}
+
+// The stand-in may sit in the address, in any header or in Basic credentials.
+// The request passes only when it is there, and only this lease's.
+priv fn tool_rewrite(l: Lease, head: Head) -> Rewritten {
+    let closed = Rewritten { fault: refusal(401, "No running turn holds this tool token: it opens nothing between turns") }
+    let target = swapped(head.target, l.secret, l.key)
+    let found = target.found
+    if target.foreign { return closed }
+    let changed = Head { method: head.method.clone(), target: target.text.clone() }
+    for h in head.headers {
+        let one = swapped_value(h.name, h.value, l.secret, l.key)
+        if one.foreign { return closed }
+        if one.found { found = true }
+        changed.headers.push(Header { name: h.name.clone(), shown: h.shown.clone(), value: one.text.clone() })
+    }
+    if !found { return closed }
+    if l.paused { return Rewritten { fault: refusal(503, "This relay is paused") } }
+    if !tool_path(l.tool, head.target) { return Rewritten { fault: refusal(404, "This tool token does not open that address") } }
+    let upgrade = ""
+    let joined = ""
+    if header_count(head, "upgrade") > 0 {
+        let key = header(head, "sec-websocket-key")
+        let right = head.method == "GET" && header_lists(head, "upgrade", "websocket") && header_lists(head, "connection", "upgrade")
+        if !right || key.len() != 24 { return Rewritten { fault: refusal(400, "Only a WebSocket upgrade can pass") } }
+        upgrade = ws_accept(key)
+        joined = "Connection: Upgrade\r\nUpgrade: websocket\r\n"
+    }
+    let kept = passed_headers(changed, ["host", "expect"])
+    Rewritten {
+        head: "${head.method} ${l.to.base}${changed.target} HTTP/1.1\r\nHost: ${authority(l.to)}\r\n$joined$kept",
+        upgrade,
+    }
+}
+
+priv fn stage_to(mut call: Call, stage: Stage) needs { Sys } {
+    call.stage = stage
+    call.began = Sys.now()
+    call.moved = call.began
+}
+
+// Cut both sides. Whoever is still reading sees a broken connection.
+priv fn call_cut(mut call: Call) needs { Sys } {
+    stream_cut(mut call.server)
+    stream_cut(mut call.client)
+    call.stage = .Done
+}
+
+// Refuse before any byte of an answer has gone out.
+priv fn call_refuse(mut call: Call, l: Lease, status: u64, message: str) needs { Sys } {
+    stream_cut(mut call.server)
+    call.client.output.push_str(error_answer(status, lease_kind(l), message))
+    call.body.clear()
+    stage_to(mut call, .Drain)
+}
+
+priv fn step_head(mut call: Call, l: Lease) needs { Sys } {
+    let _ = stream_pull(mut call.client, HEAD_LIMIT + 1)
+    let end = head_end(call.client.input.view_of()) ?? 0
+    if end > HEAD_LIMIT || (end == 0 && call.client.input.len() > HEAD_LIMIT) {
+        call_refuse(mut call, l, 431, "The request head is too large")
+        return
+    }
+    if end == 0 {
+        if call.client.ended || call.client.failed { call_cut(mut call) }
+        else if Sys.now() - call.began > QUIET_MS { call_refuse(mut call, l, 408, "The request took too long") }
+        return
+    }
+    let .Some(head) = parse_request(call.client.input.view_of()[0..end]) else {
+        call_refuse(mut call, l, 400, "This request cannot be read")
+        return
+    }
+    call.client.input.consume(end)
+    call.method = head.method.clone()
+    let fault = Refusal {}
+    if l.tool.is_empty() {
+        fault = gateway_judge(l, head)
+        call.head = gateway_head(l, head)
+    } else {
+        let changed = tool_rewrite(l, head)
+        fault = changed.fault.clone()
+        call.head = changed.head.clone()
+        call.upgrade = changed.upgrade.clone()
+    }
+    if fault.status != 0 {
+        call_refuse(mut call, l, fault.status, fault.message)
+        return
+    }
+    let .Some(content) = request_content(head) else {
+        call_refuse(mut call, l, 400, "The body's length cannot be read")
+        return
+    }
+    if content.left > body_limit(l) {
+        call_refuse(mut call, l, 413, "The request is too large")
+        return
+    }
+    if !call.upgrade.is_empty() && !content.done {
+        call_refuse(mut call, l, 400, "Only a WebSocket upgrade can pass")
+        return
+    }
+    let open = !content.done
+    call.wanted = if content.framing is .Chunked { body_limit(l) } else { content.left }
+    call.content = content
+    if open && lower(header(head, "expect")) == "100-continue" {
+        call.client.output.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+    }
+    stage_to(mut call, .Body)
+}
+
+// `room` is what all calls together may still hold.
+priv fn step_body(mut call: Call, l: Lease, mut room: u64) needs { Sys } {
+    if call.wanted > 0 {
+        if call.wanted > room {
+            if Sys.now() - call.began > ROOM_MS { call_refuse(mut call, l, 503, "The relay is busy") }
+            return
+        }
+        room -= call.wanted
+        call.held = call.wanted
+        call.wanted = 0
+    }
+    let _ = stream_push(mut call.client)
+    while !call.content.done && !call.content.bad {
+        let fed = content_feed(mut call.content, mut call.client.input, mut call.body)
+        if call.content.done || call.content.bad { break }
+        if call.content.total > body_limit(l) { break }
+        let got = stream_pull(mut call.client, READ_SIZE)
+        if got { call.moved = Sys.now() }
+        if !fed && !got { break }
+    }
+    if call.content.bad { call_refuse(mut call, l, 400, "The body cannot be read") }
+    else if call.content.total > body_limit(l) { call_refuse(mut call, l, 413, "The request is too large") }
+    else if call.content.done { call_connect(mut call, l) }
+    else if call.client.ended || call.client.failed { call_cut(mut call) }
+    else if Sys.now() - call.began > BODY_MS || Sys.now() - call.moved > QUIET_MS { call_refuse(mut call, l, 408, "The request took too long") }
+}
+
+priv fn call_connect(mut call: Call, l: Lease) needs { Sys } {
+    let own: i32 = if l.to.own { 1 } else { 0 }
+    let .Some(handle) = Sys.upstream(origin(l.to), l.roots, l.deny, own) else {
+        call_refuse(mut call, l, 502, "The upstream could not be reached")
+        return
+    }
+    call.server = Stream { handle: .Some(handle) }
+    stage_to(mut call, .Connect)
+}
+
+priv fn step_connect(mut call: Call, l: Lease) needs { Sys } {
+    let .Some(handle) = call.server.handle else { call_cut(mut call); return }
+    if client_left(mut call) { return }
+    let state = Sys.ready(handle)
+    if state == 0 { return }
+    if state < 0 {
+        let why = if Sys.why(handle) == 1 { "The upstream's address is not allowed" } else { "The upstream could not be reached" }
+        call_refuse(mut call, l, 502, why)
+        return
+    }
+    call.server.output.push_str(call.head)
+    if call.upgrade.is_empty() {
+        if call.body.len() > 0 || (call.method != "GET" && call.method != "HEAD") {
+            call.server.output.push_str("Content-Length: ${call.body.len()}\r\n")
+        }
+        call.server.output.push_str("Connection: close\r\n")
+    }
+    call.server.output.push_str("\r\n")
+    call.server.output.push_bytes(call.body.view_of())
+    call.body = std.bytes.Bytes.new()
+    call.head = ""
+    stage_to(mut call, .Reply)
+}
+
+// Nobody is left to answer: stop asking the upstream too.
+priv fn client_left(mut call: Call) -> bool needs { Sys } {
+    let _ = stream_pull(mut call.client, 1)
+    if !call.client.ended && !call.client.failed { return false }
+    call_cut(mut call)
+    true
+}
+
+// Seconds from `Retry-After`, 0 when it is a date or beyond reason.
+priv fn retry_seconds(head: Head) -> u64 {
+    let n = length(header(head, "retry-after")) ?? 0
+    if n > RETRY_MOST { return 0 }
+    n
+}
+
+priv fn step_reply(mut call: Call, mut l: Lease) needs { Sys } {
+    if stream_push(mut call.server) { call.moved = Sys.now() }
+    if client_left(mut call) { return }
+    if stream_pull(mut call.server, HEAD_LIMIT + 1) { call.moved = Sys.now() }
+    let end = head_end(call.server.input.view_of()) ?? 0
+    if end == 0 || end > HEAD_LIMIT {
+        if call.server.ended || call.server.failed || call.server.input.len() > HEAD_LIMIT {
+            call_refuse(mut call, l, 502, "The upstream gave no answer")
+        } else if Sys.now() - call.moved > STALL_MS { call_refuse(mut call, l, 504, "The upstream took too long") }
+        return
+    }
+    let parsed = parse_answer(call.server.input.view_of()[0..end])
+    call.server.input.consume(end)
+    let .Some(head) = parsed else {
+        call_refuse(mut call, l, 502, "The upstream's answer cannot be read")
+        return
+    }
+    if head.status == 101 {
+        if call.upgrade.is_empty() || !ws_agreed(head, call.upgrade, false) {
+            call_refuse(mut call, l, 502, "The upstream's answer cannot be read")
+            return
+        }
+        call.client.output.push_str("HTTP/1.1 101 Switching Protocols\r\n${passed_headers(head, [])}Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        stage_to(mut call, .Tunnel)
+        return
+    }
+    if head.status < 200 { return }
+    // The key goes to the one upstream it was given for, wherever that points.
+    if l.tool.is_empty() && head.status >= 300 && head.status < 400 {
+        call_refuse(mut call, l, 502, "The upstream tried to redirect")
+        return
+    }
+    if head.status == 429 && retry_seconds(head) > 0 { l.retry_at = Sys.now() + retry_seconds(head) * 1000 }
+    let .Some(content) = answer_content(head, call.method) else {
+        call_refuse(mut call, l, 502, "The upstream's answer cannot be read")
+        return
+    }
+    if content.left > l.most {
+        call_refuse(mut call, l, 502, "The upstream's answer is too large")
+        return
+    }
+    call.client.output.push_str("HTTP/1.1 ${head.status} ${reason_shown(head)}\r\n${passed_headers(head, [])}")
+    if content.framing is .Sized { call.client.output.push_str("Content-Length: ${content.left}\r\n") }
+    else if !(content.framing is .Empty) {
+        call.rechunk = true
+        call.client.output.push_str("Transfer-Encoding: chunked\r\n")
+    }
+    call.client.output.push_str("Connection: close\r\n\r\n")
+    call.content = content
+    l.served += 1
+    stage_to(mut call, .Pass)
+}
+
+priv fn reason_shown(head: Head) -> str {
+    let bytes: [u8] = head.reason
+    for c in bytes { if c < 32 || c == 127 { return status_reason(head.status) } }
+    head.reason.clone()
+}
+
+priv fn hex_text(n: u64) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out = ""
+    let left = n
+    while left > 0 {
+        out = "${std.text.from_scalar(digits[left % 16].to_u32())}$out"
+        left /= 16
+    }
+    if out.is_empty() { return "0" }
+    out
+}
+
+// Hand the answer on as it arrives. Reading waits while the client is slow.
+priv fn step_pass(mut call: Call, l: Lease) needs { Sys } {
+    if stream_push(mut call.server) { call.moved = Sys.now() }
+    if stream_push(mut call.client) { call.moved = Sys.now() }
+    if client_left(mut call) { return }
+    if call.client.output.len() < QUEUE && !call.content.done {
+        if stream_pull(mut call.server, READ_SIZE) { call.moved = Sys.now() }
+        let part = std.bytes.Bytes.new()
+        let _ = content_feed(mut call.content, mut call.server.input, mut part)
+        call.passed += part.len()
+        if call.passed > l.most || call.content.bad { call_cut(mut call); return }
+        if part.len() > 0 {
+            if call.rechunk { call.client.output.push_str("${hex_text(part.len())}\r\n") }
+            call.client.output.push_bytes(part.view_of())
+            if call.rechunk { call.client.output.push_str("\r\n") }
+        }
+        if !call.content.done && (call.server.failed || call.server.ended) {
+            // Only an answer without a length may end with the connection.
+            if call.server.failed || !(call.content.framing is .UntilClose) { call_cut(mut call); return }
+            call.content.done = true
+        }
+    }
+    if call.content.done {
+        if call.rechunk { call.client.output.push_str("0\r\n\r\n") }
+        stream_close(mut call.server)
+        stage_to(mut call, .Drain)
+    } else if Sys.now() - call.moved > STALL_MS { call_cut(mut call) }
+}
+
+// After the upgrade both sides speak for themselves, within the same limits.
+priv fn step_tunnel(mut call: Call, l: Lease) needs { Sys } {
+    let moved = stream_push(mut call.server)
+    if stream_push(mut call.client) { moved = true }
+    if call.server.output.len() < QUEUE {
+        if stream_pull(mut call.client, READ_SIZE) { moved = true }
+        call.server.output.push_bytes(call.client.input.view_of())
+        call.client.input.clear()
+    }
+    if call.client.output.len() < QUEUE {
+        if stream_pull(mut call.server, READ_SIZE) { moved = true }
+        call.passed += call.server.input.len()
+        call.client.output.push_bytes(call.server.input.view_of())
+        call.server.input.clear()
+    }
+    if moved { call.moved = Sys.now() }
+    if call.passed > l.most || call.client.failed || call.server.failed || Sys.now() - call.moved > STALL_MS { call_cut(mut call); return }
+    if call.client.ended && call.server.output.len() == 0 { call_cut(mut call); return }
+    if call.server.ended {
+        stream_close(mut call.server)
+        stage_to(mut call, .Drain)
+    }
+}
+
+// Send the rest, say that is all, and give the client a moment to read it:
+// closing over unread input would throw the answer away.
+priv fn step_drain(mut call: Call) needs { Sys } {
+    if stream_push(mut call.client) { call.moved = Sys.now() }
+    if call.client.failed || Sys.now() - call.moved > STALL_MS { call_cut(mut call); return }
+    if call.client.output.len() == 0 && !call.shut {
+        if call.client.handle is .Some(handle) { Sys.shut(handle) }
+        call.shut = true
+        call.moved = Sys.now()
+        call.began = call.moved
+    }
+    let _ = stream_pull(mut call.client, READ_SIZE)
+    call.client.input.clear()
+    if call.shut && (call.client.ended || call.client.failed || Sys.now() - call.began > LINGER_MS) {
+        stream_close(mut call.client)
+        call.stage = .Done
+    }
+}
+
+priv fn stage_rank(stage: Stage) -> u64 {
+    match stage { .Head => 0, .Body => 1, .Connect => 2, .Reply => 3, .Pass => 4, .Tunnel => 5, .Drain => 6, .Done => 7 }
+}
+
+// How far a call has come, to notice whether a step changed anything.
+priv fn call_mark(call: Call) -> u64 {
+    call.client.input.len() + call.client.output.len() * 3 + call.server.input.len() * 5 + call.server.output.len() * 7 + call.passed * 11 + call.content.total * 13
+}
+
+priv fn call_step(mut call: Call, mut l: Lease, mut room: u64) -> bool needs { Sys } {
+    let before = call.stage
+    let mark = call_mark(call)
+    let moved = call.moved
+    match before {
+        .Head => step_head(mut call, l),
+        .Body => step_body(mut call, l, mut room),
+        .Connect => step_connect(mut call, l),
+        .Reply => step_reply(mut call, mut l),
+        .Pass => step_pass(mut call, l),
+        .Tunnel => step_tunnel(mut call, l),
+        .Drain => step_drain(mut call),
+        .Done => {},
+    }
+    // The body has left this process once the answer begins.
+    if call.held > 0 && !(call.stage is .Body) && !(call.stage is .Connect) && call.server.output.len() == 0 {
+        room += call.held
+        call.held = 0
+    }
+    stage_rank(call.stage) != stage_rank(before) || call_mark(call) != mark || call.moved != moved
+}
+
+// Take new connections. Only the user this lease is for gets an answer.
+priv fn lease_accept(mut l: Lease) -> bool needs { Sys } {
+    let .Some(door) = l.door else { return false }
+    let most: u64 = if l.tool.is_empty() { 64 } else { 128 }
+    let any = false
+    for _ in 0..16 {
+        let .Some(handle) = Sys.accept(door) else { break }
+        any = true
+        if Sys.darwin() == 0 && Sys.peer(handle) != l.uid.to_i64() {
+            Sys.abort(handle)
+            continue
+        }
+        let call = Call { client: Stream { handle: .Some(handle) } }
+        stage_to(mut call, .Head)
+        if l.calls.len() >= most { call_refuse(mut call, l, 503, "Too many calls at once") }
+        // Even refusals take memory, so their number has an end as well.
+        if l.calls.len() >= most * 2 { call_cut(mut call) } else { l.calls.push(move call) }
+    }
+    any
+}
+
+priv fn lease_cut(mut l: Lease, mut room: u64) needs { Sys } {
+    while l.calls.len() > 0 {
+        let .Some(call) = l.calls.try_remove(l.calls.len() - 1) else { break }
+        room += call.held
+        call_cut(mut call)
+    }
+}
+
+priv fn lease_end(mut l: Lease, mut room: u64) needs { Sys } {
+    if l.door is .Some(door) { Sys.close(door) }
+    l.door = .None
+    lease_cut(mut l, mut room)
+    l.secret = ""
+    l.key = ""
+}
+
+priv fn lease_step(mut l: Lease, mut room: u64) -> bool needs { Sys } {
+    let any = lease_accept(mut l)
+    let count = l.calls.len()
+    for _ in 0..count {
+        let .Some(call) = l.calls.try_remove(0) else { break }
+        if call_step(mut call, mut l, mut room) { any = true }
+        if call.stage is .Done {
+            room += call.held
+            any = true
+        } else { l.calls.push(move call) }
+    }
+    any
+}
+
+priv struct Relay {
+    leases: Vec<Lease> = []
+    room: u64 = BODY_ROOM
+    synthetic: bool = false
+}
+
+priv fn relay_step(mut r: Relay) -> bool needs { Sys } {
+    let any = false
+    let count = r.leases.len()
+    let room = r.room
+    for _ in 0..count {
+        let .Some(l) = r.leases.try_remove(0) else { break }
+        // The end of a grant ends what it allowed, in the middle of a byte.
+        if Sys.now() >= l.until {
+            lease_end(mut l, mut room)
+            any = true
+            continue
+        }
+        if lease_step(mut l, mut room) { any = true }
+        r.leases.push(move l)
+    }
+    r.room = room
+    any
+}
+
+priv fn relay_end(mut r: Relay) needs { Sys } {
+    let room = r.room
+    while r.leases.len() > 0 {
+        let .Some(l) = r.leases.try_remove(0) else { break }
+        lease_end(mut l, mut room)
+    }
+    r.room = room
+}
+
+// A credential goes into one header line, so it must be one.
+priv fn header_safe(s: str) -> bool { !s.is_empty() && s.len() <= 8192 && visible(s) }
+
+priv fn relay_target(command: std.json.Value) -> Option<Upstream> {
+    let .Some(to) = upstream(text(command, "upstream")) else { return .None }
+    if to.own && !flag(command, "local") { return .None }
+    .Some(to)
+}
+
+priv fn lease_index(r: Relay, attempt: str, tool: str) -> Option<u64> {
+    for i in 0..r.leases.len() {
+        if r.leases[i].attempt == attempt && r.leases[i].tool == tool { return .Some(i) }
+    }
+    .None
+}
+
+priv fn relay_open(mut r: Relay, command: std.json.Value, gateway: bool) -> Verdict needs { Sys } {
+    let attempt = text(command, "attempt")
+    let tool = if gateway { "" } else { text(command, "tool") }
+    let ttl = number(command, "ttl_ms", 0)
+    let most = number(command, "max_response", BODY_ROOM)
+    if !plain_name(attempt) || (!gateway && !plain_name(tool)) || ttl == 0 || ttl > 86400000 || most == 0 {
+        return faulted("bad_request", "The lease needs an attempt, a tool and a lifetime of at most a day")
+    }
+    let key = text(command, if gateway { "key" } else { "token" })
+    let bot = text(command, "bot")
+    if !header_safe(key) || (!bot.is_empty() && !header_safe(bot)) { return faulted("bad_request", "The credential cannot be sent") }
+    let .Some(to) = relay_target(command) else { return faulted("bad_upstream", "The upstream must be an https address") }
+    let roots = text(command, "ca")
+    if !roots.is_empty() && !r.synthetic { return faulted("bad_request", "Other certificate roots are for fixtures only") }
+    let uid = number(command, "uid", Sys.uid())
+    // Without a way to tell users apart, a promise to do so would be false.
+    if Sys.darwin() == 1 && uid != Sys.uid() { return faulted("not_isolated", "This system cannot tell which user connects") }
+    if lease_index(r, attempt, tool) is .Some(_) { return faulted("in_use", "This attempt already has this relay") }
+    if r.leases.len() >= 256 { return faulted("too_many", "Too many relays are open") }
+    let secret = text(command, "token")
+    if gateway {
+        if !header_safe(secret) || secret.len() < 16 { return faulted("bad_request", "The turn token is too weak") }
+    } else {
+        let .Some(made) = stand_in(tool) else { return faulted("relay_failed", "No random data") }
+        secret = made
+    }
+    let .Some(door) = Sys.listen() else { return faulted("relay_failed", "No loopback port") }
+    let port = Sys.port(door)
+    let deny = std.text.join(texts(command, "deny"), "\n")
+    let shown = if gateway { "\"base\":\"http://127.0.0.1:$port/gateway\"" } else { "\"base\":\"http://127.0.0.1:$port\",\"token\":${quote(secret)}" }
+    let until = Sys.now() + ttl
+    r.leases.push(Lease { attempt, tool, door: .Some(door), port, secret, key, bot, to, roots, deny, uid, until, most })
+    Verdict { fields: "\"port\":$port,$shown" }
+}
+
+priv fn same_target(a: Upstream, b: Upstream) -> bool {
+    a.tls == b.tls && a.host == b.host && a.port == b.port && a.base == b.base
+}
+
+// `pause` cuts open calls and refuses new ones. `resume` may bring a new key
+// and bot, and never another upstream.
+priv fn relay_change(mut r: Relay, command: std.json.Value, op: str) -> Verdict needs { Sys } {
+    let .Some(i) = lease_index(r, text(command, "attempt"), text(command, "tool")) else { return faulted("no_lease", "There is no such relay") }
+    let .Some(l) = r.leases.try_remove(i) else { return faulted("no_lease", "There is no such relay") }
+    let room = r.room
+    let result = Verdict {}
+    if op == "pause" {
+        l.paused = true
+        lease_cut(mut l, mut room)
+    } else {
+        let key = text(command, if l.tool.is_empty() { "key" } else { "token" })
+        let bot = text(command, "bot")
+        let same = false
+        if relay_target(command) is .Some(to) { same = same_target(to, l.to) }
+        if !same { result = faulted("bad_upstream", "A relay resumes with its own upstream only") }
+        else if !header_safe(key) || (!bot.is_empty() && !header_safe(bot)) { result = faulted("bad_request", "The credential cannot be sent") }
+        else {
+            // A call that still runs was allowed by the old key.
+            lease_cut(mut l, mut room)
+            l.key = key
+            l.bot = bot
+            l.paused = false
+        }
+    }
+    r.room = room
+    r.leases.push(move l)
+    result
+}
+
+// End one attempt's relays, all of them unless a tool is named.
+priv fn relay_revoke(mut r: Relay, command: std.json.Value) -> Verdict needs { Sys } {
+    let attempt = text(command, "attempt")
+    let named = field(command, "tool") is .Str(_)
+    let ended: u64 = 0
+    let room = r.room
+    let count = r.leases.len()
+    for _ in 0..count {
+        let .Some(l) = r.leases.try_remove(0) else { break }
+        if l.attempt == attempt && (!named || l.tool == text(command, "tool")) {
+            lease_end(mut l, mut room)
+            ended += 1
+        } else { r.leases.push(move l) }
+    }
+    r.room = room
+    Verdict { fields: "\"ended\":$ended" }
+}
+
+priv fn relay_stats(r: Relay) -> Verdict needs { Sys } {
+    let rows: Vec<str> = []
+    let now = Sys.now()
+    for l in r.leases {
+        let wait: u64 = if l.retry_at > now { l.retry_at - now } else { 0 }
+        let left: u64 = if l.until > now { l.until - now } else { 0 }
+        rows.push("{\"attempt\":${quote(l.attempt)},\"tool\":${quote(l.tool)},\"open\":${l.calls.len()},\"served\":${l.served},\"paused\":${l.paused},\"retry_ms\":$wait,\"left_ms\":$left}")
+    }
+    let list = std.text.join(rows, ",")
+    let held = BODY_ROOM - r.room
+    Verdict { fields: "\"leases\":[$list],\"held\":$held" }
+}
+
+priv fn relay_command(mut r: Relay, command: std.json.Value) -> Verdict needs { Sys } {
+    let op = text(command, "op")
+    match op {
+        "gateway" => relay_open(mut r, command, true),
+        "tool" => relay_open(mut r, command, false),
+        "pause" | "resume" => relay_change(mut r, command, op),
+        "revoke" => relay_revoke(mut r, command),
+        "stats" => relay_stats(r),
+        _ => faulted("bad_request", "Unknown command"),
+    }
+}
+
+test "a gateway lease opens one address for its own token" {
+    let l = Lease { secret: "turn-token-fixture", key: "real-key", bot: "bot-1", to: Upstream { tls: true, host: "models.example.test", port: 443, base: "/v1" } }
+    let good = "POST /gateway/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:9\r\nAuthorization: Bearer turn-token-fixture\r\nX-Tico-Bot: forged\r\nUser-Agent: x\r\nAccept: a/b\r\nContent-Length: 2\r\n\r\n"
+    let .Some(head) = parse_request(good) else { fail std.NotFound {} }
+    assert gateway_judge(l, head).status == 0
+    let sent = gateway_head(l, head)
+    assert sent.starts_with("POST /v1/chat/completions HTTP/1.1\r\nHost: models.example.test\r\n")
+    assert sent.contains("Bearer real-key") && sent.contains("x-tico-bot: bot-1") && sent.contains("Accept: a/b")
+    assert !sent.contains("turn-token") && !sent.contains("forged") && !sent.contains("127.0.0.1")
+    let cases: Vec<(str, str, u64)> = [
+        ("turn-token-fixture", "turn-token-fixturf", 401),
+        ("Authorization: Bearer turn-token-fixture\r\n", "", 401),
+        ("/gateway/chat/completions", "/gateway/models", 404),
+        ("/gateway/chat/completions", "/gateway/../x", 404),
+        ("POST ", "GET ", 405),
+        ("Content-Length: 2", "Transfer-Encoding: chunked", 411),
+    ]
+    for i in 0..cases.len() {
+        let .Some(bad) = parse_request(good.replace(cases[i].0, cases[i].1)) else { fail std.NotFound {} }
+        assert gateway_judge(l, bad).status == cases[i].2
+    }
+}
+
+test "a stand-in is swapped wherever it is and opens its own tool only" {
+    let fake = "tpx1.eyJ0IjoibWFpbCJ9.00112233"
+    let l = Lease { tool: "mail", secret: fake, key: "real-token", to: Upstream { tls: true, host: "hub.example.test", port: 443 } }
+    let basic = std.enc.base64_str("user:$fake", .Standard)
+    for shown in ["Authorization: Bearer $fake", "Authorization: Basic $basic", "X-Key: $fake"] {
+        let .Some(head) = parse_request("GET /api/v2/tool-proxy/mail/list HTTP/1.1\r\n$shown\r\n\r\n") else { fail std.NotFound {} }
+        let out = tool_rewrite(l, head)
+        assert out.fault.status == 0 && !out.head.contains("tpx1.") && !out.head.contains(basic)
+        assert out.head.contains("real-token") || out.head.contains(std.enc.base64_str("user:real-token", .Standard))
+    }
+    let .Some(query) = parse_request("GET /api/v2/tool-proxy/mail?key=$fake HTTP/1.1\r\n\r\n") else { fail std.NotFound {} }
+    assert tool_rewrite(l, query).head.starts_with("GET /api/v2/tool-proxy/mail?key=real-token HTTP/1.1\r\n")
+    let cases: Vec<(str, str, u64)> = [
+        ("/api/v2/tool-proxy/mail", "X-Key: none", 401),
+        ("/api/v2/tool-proxy/mail", "X-Key: tpx1.eyJ0IjoibWFpbCJ9.00112234", 401),
+        ("/api/v2/tool-proxy/mail", "X-Key: $fake\r\nX-Other: tpx1.other", 401),
+        ("/api/v2/tool-proxy/mailbox", "X-Key: $fake", 404),
+        ("/api/v2/tool-proxy/files/x", "X-Key: $fake", 404),
+        ("/api/v2/tool-proxy/mail/../files", "X-Key: $fake", 404),
+        ("/api/v2/tool-proxy/mail/%2e%2e/files", "X-Key: $fake", 404),
+        ("/api/v2/bots", "X-Key: $fake", 404),
+        ("/api/v2/tool-proxy/mail", "X-Key: $fake\r\nUpgrade: h2c\r\nConnection: Upgrade", 400),
+    ]
+    for i in 0..cases.len() {
+        let .Some(head) = parse_request("GET ${cases[i].0} HTTP/1.1\r\n${cases[i].1}\r\n\r\n") else { fail std.NotFound {} }
+        assert tool_rewrite(l, head).fault.status == cases[i].2
+    }
+}
+
+test "sizes and waits are written and read in their one form" {
+    assert hex_text(0) == "0" && hex_text(255) == "ff" && hex_text(32768) == "8000"
+    let .Some(soon) = parse_answer("HTTP/1.1 429 Slow\r\nRetry-After: 30\r\n\r\n") else { fail std.NotFound {} }
+    assert retry_seconds(soon) == 30
+    for other in ["604801", "soon", "-1"] {
+        let .Some(head) = parse_answer("HTTP/1.1 429 Slow\r\nRetry-After: $other\r\n\r\n") else { fail std.NotFound {} }
+        assert retry_seconds(head) == 0
+    }
+}
+
+test "a relay never opens for a weak or foreign grant" {
+    provide { Sys } {
+        let r = Relay {}
+        let cases: Vec<(str, str)> = [
+            (r#"{"op":"gateway","attempt":"a","token":"turn-token-fixture","key":"k","upstream":"http://10.0.0.1","ttl_ms":1000}"#, "bad_upstream"),
+            (r#"{"op":"gateway","attempt":"a","token":"turn-token-fixture","key":"k","upstream":"http://127.0.0.1:9","ttl_ms":1000}"#, "bad_upstream"),
+            (r#"{"op":"gateway","attempt":"a","token":"short","key":"k","upstream":"https://a.test","ttl_ms":1000}"#, "bad_request"),
+            (r#"{"op":"gateway","attempt":"a","token":"turn-token-fixture","key":"k\r\nX: 1","upstream":"https://a.test","ttl_ms":1000}"#, "bad_request"),
+            (r#"{"op":"gateway","attempt":"a","token":"turn-token-fixture","key":"k","upstream":"https://a.test"}"#, "bad_request"),
+            (r#"{"op":"tool","attempt":"a","tool":"../x","token":"t","upstream":"https://a.test","ttl_ms":1000}"#, "bad_request"),
+            (r#"{"op":"tool","attempt":"a","tool":"x","token":"t","ca":"/x","upstream":"https://a.test","ttl_ms":1000}"#, "bad_request"),
+            (r#"{"op":"pause","attempt":"a"}"#, "no_lease"),
+            (r#"{"op":"other"}"#, "bad_request"),
+        ]
+        for i in 0..cases.len() { assert relay_command(mut r, json(cases[i].0)).code == cases[i].1 }
+        assert r.leases.len() == 0
+    }
+}

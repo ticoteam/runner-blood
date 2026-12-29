@@ -1,0 +1,420 @@
+namespace runner.live
+
+// Find a browser, give each bot a profile folder of its own and start or stop
+// the browser on it. A process is only ever signalled through the handle that
+// started it. A process number read from a file is looked at, never signalled.
+priv const PREFS_FRESH: str = r#"{"profile":{"exit_type":"Normal","exited_cleanly":true}}"#
+
+priv struct Settings {
+    root: str = ""
+    profile: str = ""
+    // An inherited pipe unless a DevTools port is asked for.
+    port: bool = false
+    headless: bool = false
+    proxy: str = ""
+}
+
+priv struct Host {
+    // Development fixture: a real browser can never be found or started.
+    synthetic: bool = false
+    darwin: bool = false
+    chosen: Option<str> = .None
+    path: str = ""
+    home: str = ""
+    display: bool = false
+}
+
+priv struct Launched {
+    child: Option<std.ffi.MutPtr<u8>> = .None
+    hold: Option<std.ffi.MutPtr<u8>> = .None
+    cdp: Cdp = Cdp {}
+    version: str = ""
+    pid: u64 = 0
+    code: str = ""
+    message: str = ""
+}
+
+priv fn host_now() -> Host needs { Sys, std.sys.Env, std.sys.Fs } {
+    let synthetic = std.sys.Env.var("TICO_SYNTHETIC") == .Some("1") || (std.sys.Fs.exists(".synthetic") ?? true)
+    let shown = !(std.sys.Env.var("DISPLAY") ?? "").is_empty() || !(std.sys.Env.var("WAYLAND_DISPLAY") ?? "").is_empty()
+    Host {
+        synthetic,
+        darwin: Sys.darwin() == 1,
+        chosen: std.sys.Env.var("TICO_BROWSER_PATH"),
+        path: std.sys.Env.var("PATH") ?? "",
+        home: std.sys.Env.var("HOME") ?? "",
+        display: shown,
+    }
+}
+
+// Places to look, best first. A named browser is the only candidate: when it
+// is missing, falling back to another would hide the mistake.
+priv fn candidates(h: Host) -> Vec<str> {
+    if h.chosen is .Some(path) {
+        if !path.is_empty() { return [path.clone()] }
+    }
+    let out: Vec<str> = []
+    if h.synthetic { return out }
+    if h.darwin {
+        for app in ["Google Chrome.app/Contents/MacOS/Google Chrome", "Chromium.app/Contents/MacOS/Chromium"] {
+            out.push("/Applications/$app")
+            if h.home.starts_with("/") { out.push("${h.home}/Applications/$app") }
+        }
+        return out
+    }
+    let folders = h.path.split(":")
+    for name in ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"] {
+        for folder in folders {
+            if folder.starts_with("/") { out.push(std.path.join(folder, name)) }
+        }
+    }
+    for path in ["/opt/google/chrome/chrome", "/usr/lib/chromium/chromium", "/usr/lib/chromium-browser/chromium-browser", "/snap/bin/chromium"] {
+        out.push(path.clone())
+    }
+    out
+}
+
+// Under the fixture only a program named for one may run.
+priv fn fixture_program(path: str) -> bool {
+    let parts = path.split("/")
+    parts[parts.len() - 1].starts_with("fake-browser")
+}
+
+priv fn discover(h: Host) -> Option<str> needs { Sys } {
+    for path in candidates(h) {
+        if h.synthetic && !fixture_program(path) { continue }
+        if Sys.program(path) == 1 { return .Some(path.clone()) }
+    }
+    .None
+}
+
+// A folder that some person's own browser uses is never a bot's.
+priv fn personal_profile(path: str) -> bool {
+    let low = "${lower(path)}/"
+    for part in ["/google/chrome/", "/google-chrome/", "/chromium/", "/google/chrome beta/", "/snap/chromium/"] {
+        if low.contains(part) { return true }
+    }
+    false
+}
+
+priv fn profile_path(root: str, profile: str) -> Option<str> {
+    if !root.starts_with("/") || root.contains("/../") || root.ends_with("/..") || personal_profile(root) { return .None }
+    if !plain_name(profile) { return .None }
+    .Some(std.path.join(root, profile))
+}
+
+priv struct Owner {
+    host: str
+    pid: u64
+}
+
+// `SingletonLock` links to `<host>-<pid>`.
+priv fn lock_owner(target: str) -> Option<Owner> {
+    let parts = target.split("-")
+    if parts.len() < 2 { return .None }
+    let digits = parts[parts.len() - 1].clone()
+    let pid = std.num.parse_u64(digits) ?? 0
+    if pid == 0 || digits != "$pid" { return .None }
+    .Some(Owner { host: target[0..target.len() - digits.len() - 1].clone(), pid })
+}
+
+priv fn host_name() -> str needs { Sys } {
+    let buf = std.bytes.Bytes.zeroed(256)
+    let n = Sys.hostname(mut buf.slice_mut(0, 256))
+    if n <= 0 { return "" }
+    std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? ""
+}
+
+priv fn link_text(path: str) -> Option<str> needs { Sys } {
+    let buf = std.bytes.Bytes.zeroed(1024)
+    let n = Sys.read_link(path, mut buf.slice_mut(0, 1024))
+    if n < 0 { return .None }
+    .Some(std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? "?")
+}
+
+// Clear what a dead browser left in this profile. False while the lock may
+// belong to a live one: another host, an unreadable link or a number in use.
+priv fn clear_lock(folder: str) -> bool needs { Sys } {
+    let lock = std.path.join(folder, "SingletonLock")
+    let .Some(target) = link_text(lock) else { return false }
+    if !target.is_empty() {
+        let .Some(owner) = lock_owner(target) else { return false }
+        if owner.host != host_name() { return false }
+        // Our own number can only be a reused one: this program is no browser.
+        if owner.pid != Sys.own_pid() && Sys.alive(owner.pid) == 1 { return false }
+        if Sys.unlink(lock, target) != 1 { return false }
+    }
+    for name in ["SingletonSocket", "SingletonCookie"] {
+        let path = std.path.join(folder, name)
+        if link_text(path) is .Some(old) {
+            if !old.is_empty() && Sys.unlink(path, old) != 1 { return false }
+        }
+    }
+    true
+}
+
+// Say the last run ended well, so that no restore prompt covers the page. All
+// other settings stay, and a file that is no JSON object is left alone.
+priv fn clean_prefs(old: str) -> Option<str> {
+    if old.is_empty() { return .Some(PREFS_FRESH) }
+    let v = json(old)
+    if !v.is_object() { return .None }
+    let profile = field(v, "profile")
+    if profile != .Null && !profile.is_object() { return .None }
+    if text(profile, "exit_type") == "Normal" && flag(profile, "exited_cleanly") { return .None }
+    let inner = with_fields(profile, "exit_type", .Str("Normal"))
+    let settled = with_fields(inner, "exited_cleanly", .Bool(true))
+    .Some(with_fields(v, "profile", settled).encode())
+}
+
+priv fn with_fields(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key { out.push(keys[i], values[i]) }
+        }
+    }
+    out.push(key.clone(), value.clone())
+    out.finish()
+}
+
+priv fn settle_prefs(folder: str) -> bool needs { Sys, std.sys.Fs } {
+    let inner = std.path.join(folder, "Default")
+    if Sys.private_dir(inner) != 1 { return false }
+    let file = std.path.join(inner, "Preferences")
+    let old = ""
+    if (try std.sys.Fs.lstat(file)) is .Ok(info) {
+        // Someone else's kind of file: not ours to rewrite.
+        if !(info.kind is .File) || info.nlink != 1 || info.len > 16000000 { return true }
+        old = std.sys.Fs.read_text(file) ?? "?"
+    }
+    if clean_prefs(old) is .Some(body) {
+        if (try std.sys.Fs.write_durable(file, body, .Stable)) is .Err(_) { return false }
+    }
+    true
+}
+
+priv fn proxy_allowed(proxy: str) -> bool { proxy.is_empty() || (proxy.len() < 500 && visible(proxy)) }
+
+// Never here: a sandbox switched off, a fixed debugging port, or a flag that
+// hides from a site that the browser is automated.
+priv fn browser_args(program: str, folder: str, s: Settings, h: Host) -> Vec<str> {
+    let args: Vec<str> = [
+        program.clone(), "--user-data-dir=$folder", "--no-first-run", "--no-default-browser-check",
+        "--disable-search-engine-choice-screen", "--window-size=1440,900",
+        "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding",
+    ]
+    if s.port {
+        args.push("--remote-debugging-port=0")
+        args.push("--remote-debugging-address=127.0.0.1")
+    } else { args.push("--remote-debugging-pipe") }
+    if s.headless || (!h.darwin && !h.display) { args.push("--headless=new") }
+    if !h.darwin {
+        args.push("--password-store=basic")
+        args.push("--disable-dev-shm-usage")
+    }
+    if !s.proxy.is_empty() {
+        args.push("--proxy-server=${s.proxy}")
+        // A page must not learn or use a route around the proxy.
+        args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
+    }
+    args.push("about:blank")
+    args
+}
+
+// The runner's own environment holds its credentials. A browser gets the
+// variables it needs by name and nothing else.
+priv fn browser_vars(root: str, darwin: bool) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for name in ["HOME", "USER", "LOGNAME", "PATH", "TMPDIR", "SHELL", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE",
+        "LC_MESSAGES", "TZ", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+        if std.sys.Env.var(name) is .Some(value) { out.push("$name=$value") }
+    }
+    if !darwin {
+        out.push("XDG_CONFIG_HOME=$root/.xdg/config")
+        out.push("XDG_CACHE_HOME=$root/.xdg/cache")
+    }
+    out
+}
+
+priv fn nul_joined(parts: Vec<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for part in parts {
+        out.push_str(part)
+        out.push_byte(0)
+    }
+    out
+}
+
+priv fn launch_failed(code: str, message: str) -> Launched { Launched { code: code.clone(), message: message.clone() } }
+
+priv fn prepared_folder(s: Settings, h: Host) -> bool needs { Sys } {
+    let folder = std.path.join(s.root, s.profile)
+    if Sys.private_dir(s.root) != 1 || Sys.private_dir(folder) != 1 { return false }
+    if h.darwin { return true }
+    let xdg = std.path.join(s.root, ".xdg")
+    Sys.private_dir(xdg) == 1 && Sys.private_dir("$xdg/config") == 1 && Sys.private_dir("$xdg/cache") == 1
+}
+
+priv fn await_port(folder: str, child: std.ffi.MutPtr<u8>, until: u64) -> Option<DevTools> needs { Sys, std.sys.Fs } {
+    let file = std.path.join(folder, "DevToolsActivePort")
+    while Sys.now() < until && Sys.stopping() == 0 && Sys.exited(child) == 0 {
+        // Chrome may still be writing it: read again until both lines are there.
+        if active_port(std.sys.Fs.read_text(file) ?? "") is .Some(found) { return .Some(found.clone()) }
+        Sys.wait(50)
+    }
+    .None
+}
+
+priv fn launch(s: Settings, h: Host) -> Launched needs { Sys, std.sys.Env, std.sys.Fs } {
+    let .Some(folder) = profile_path(s.root, s.profile) else { return launch_failed("bad_profile", "This profile folder cannot be used") }
+    if !proxy_allowed(s.proxy) { return launch_failed("bad_request", "This proxy cannot be used") }
+    let .Some(program) = discover(h) else { return launch_failed("no_browser", "No Chrome or Chromium was found on this computer") }
+    if !prepared_folder(s, h) { return launch_failed("bad_profile", "The profile folder is not private to this user") }
+    // Two runners could otherwise both judge the same lock stale.
+    let .Some(hold) = Sys.hold(std.path.join(folder, ".runner-hold")) else { return launch_failed("profile_locked", "Another runner uses this profile") }
+    if !clear_lock(folder) {
+        Sys.close(hold)
+        return launch_failed("profile_locked", "A browser that is still running uses this profile")
+    }
+    // An old port could by now belong to another program.
+    let _ = try std.sys.Fs.remove(std.path.join(folder, "DevToolsActivePort"))
+    if !settle_prefs(folder) {
+        Sys.close(hold)
+        return launch_failed("bad_profile", "The profile's settings cannot be written")
+    }
+    let args = nul_joined(browser_args(program, folder, s, h))
+    let vars = nul_joined(browser_vars(s.root, h.darwin))
+    let .Some(child) = Sys.spawn(args.view_of(), vars.view_of()) else {
+        Sys.close(hold)
+        return launch_failed("launch_failed", "The browser could not be started")
+    }
+    let out = Launched { child: .Some(child), hold: .Some(hold), pid: Sys.pid(child) }
+    let until = Sys.now() + 30000
+    if s.port {
+        if await_port(folder, child, until) is .Some(at) {
+            if cdp_connect(at, until) is .Some(c) { out.cdp = c.clone() }
+        }
+    } else { out.cdp = Cdp { link: Stream { handle: .Some(child) } } }
+    if out.cdp.link.handle.is_some() {
+        let id = cdp_send(mut out.cdp, "Browser.getVersion", "", "")
+        let answer = cdp_wait(mut out.cdp, id, 30000)
+        if answer.ok { out.version = browser_version(text(answer.value, "product")) }
+    }
+    if !out.version.is_empty() { return out }
+    let said = last_words(child)
+    end_browser(mut out, s.port, false)
+    launch_failed("launch_failed", if said.is_empty() { "The browser started but did not answer" } else { said.clone() })
+}
+
+priv fn browser_version(product: str) -> str {
+    let parts = product.split("/")
+    if parts.len() != 2 || parts[1].is_empty() || !visible(parts[1]) { return "" }
+    parts[1].clone()
+}
+
+// The end of what the browser wrote to stderr, for a failed start.
+priv fn last_words(child: std.ffi.MutPtr<u8>) -> str needs { Sys } {
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let n = Sys.tail(child, mut buf.slice_mut(0, 4096))
+    if n <= 0 { return "" }
+    let whole = std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()])
+    let lines = whole.split("\n")
+    let i: u64 = lines.len()
+    while i > 0 {
+        i -= 1
+        let line = trimmed(lines[i])
+        if !line.is_empty() { return "The browser did not start: ${shortened(line, 300)}" }
+    }
+    ""
+}
+
+// Ask it to close, wait a little, then end its whole process group. The group
+// also holds every helper process, and closing the handle always reaps it.
+priv fn end_browser(mut b: Launched, port: bool, polite: bool) needs { Sys } {
+    if b.child is .Some(child) {
+        if polite && !b.cdp.stopped && Sys.exited(child) == 0 {
+            let _ = cdp_send(mut b.cdp, "Browser.close", "", "")
+            let until = Sys.now() + 5000
+            while Sys.now() < until && Sys.exited(child) == 0 {
+                if !cdp_step(mut b.cdp) { Sys.wait(25) }
+            }
+        }
+        if port { stream_close(mut b.cdp.link) }
+        b.cdp.link.handle = .None
+        cdp_stop(mut b.cdp)
+        Sys.close(child)
+        b.child = .None
+    }
+    if b.hold is .Some(hold) {
+        Sys.close(hold)
+        b.hold = .None
+    }
+}
+
+test "a browser is looked for where each system keeps it" {
+    let linux = Host { path: "/usr/local/bin:relative:/usr/bin" }
+    let found = candidates(linux)
+    assert found[0] == "/usr/local/bin/google-chrome" && found[1] == "/usr/bin/google-chrome"
+    assert found.contains("/usr/bin/chromium") && found.contains("/opt/google/chrome/chrome")
+    let mac = candidates(Host { darwin: true, home: "/Users/fixture" })
+    assert mac[0] == "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    assert mac[1].starts_with("/Users/fixture/Applications/")
+    let named = candidates(Host { chosen: .Some("/fixture/browser"), path: "/usr/bin" })
+    assert named.len() == 1 && named[0] == "/fixture/browser"
+    assert candidates(Host { synthetic: true, path: "/usr/bin" }).is_empty()
+}
+
+test "the fixture never starts a real browser" {
+    provide { Sys } {
+        let shell = Host { synthetic: true, chosen: .Some("/bin/sh") }
+        assert discover(shell) is .None
+        let open = Host { chosen: .Some("/bin/sh") }
+        assert discover(open) == .Some("/bin/sh")
+        assert discover(Host { chosen: .Some("/bin/none-here") }) is .None
+    }
+}
+
+test "profiles stay inside their root and out of a person's browser" {
+    assert profile_path("/srv/bots", "bot-a") == .Some("/srv/bots/bot-a")
+    for bad in ["../a", "", ".hidden", "a/b", "-flag"] { assert profile_path("/srv/bots", bad) is .None }
+    for root in ["relative", "/srv/../etc", "/home/fixture/.config/google-chrome", "/Users/fixture/Library/Application Support/Google/Chrome",
+        "/home/fixture/.config/chromium"] {
+        assert profile_path(root, "bot-a") is .None
+    }
+}
+
+test "a lock is cleared only for a process that is certainly gone" {
+    let .Some(owner) = lock_owner("my-host.local-4321") else { fail std.NotFound {} }
+    assert owner.host == "my-host.local" && owner.pid == 4321
+    for bad in ["", "host", "host-", "host-0", "host-12x", "host-012"] { assert lock_owner(bad) is .None }
+    provide { Sys, std.sys.SystemFs, std.sys.SystemEnv } {
+        assert Sys.alive(Sys.own_pid()) == 1 && Sys.alive(0) == 1
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // No lock at all is free. A plain file in its place is not.
+        assert clear_lock(dir.path())
+        std.sys.write_text(std.path.join(dir.path(), "SingletonLock"), "x")?
+        assert !clear_lock(dir.path())
+    }
+}
+
+test "settings are mended without losing any" {
+    assert clean_prefs("") == .Some(PREFS_FRESH)
+    let .Some(body) = clean_prefs(r#"{"a":[1],"profile":{"name":"x","exit_type":"Crashed","exited_cleanly":false}}"#) else { fail std.NotFound {} }
+    let v = json(body)
+    assert text(dig(v, "profile"), "name") == "x" && text(dig(v, "profile"), "exit_type") == "Normal" && flag(dig(v, "profile"), "exited_cleanly")
+    assert field(v, "a") != .Null
+    assert clean_prefs(PREFS_FRESH) is .None && clean_prefs("not json") is .None && clean_prefs("[]") is .None
+}
+
+test "launch flags keep the sandbox and never fix a port" {
+    let s = Settings { root: "/r", profile: "p", proxy: "http://127.0.0.1:9" }
+    let args = browser_args("/b", "/r/p", s, Host {})
+    assert args[0] == "/b" && args.contains("--user-data-dir=/r/p") && args.contains("--remote-debugging-pipe")
+    assert args.contains("--headless=new") && args.contains("--proxy-server=http://127.0.0.1:9")
+    for a in args { assert a != "--no-sandbox" && !a.starts_with("--remote-debugging-port") && a != "--enable-automation" }
+    let port = browser_args("/b", "/r/p", Settings { port: true }, Host { darwin: true })
+    assert port.contains("--remote-debugging-port=0") && !port.contains("--headless=new") && !port.contains("--remote-debugging-pipe")
+    assert proxy_allowed("") && !proxy_allowed("http://a b") && !proxy_allowed(std.text.repeat("x", 500))
+}
