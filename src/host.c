@@ -157,10 +157,22 @@ static int live_url(char *out, size_t cap, const char *path, size_t pn);
 static int live_headers(struct transfer *t, const char *path, size_t pn, const char *bearer);
 static int live_options(CURL *easy);
 
-struct sink { uint8_t *p; size_t n, cap; };
+/* A reply may be as long as cap, but most are short and many wait at once, so
+ * the room for one grows with what arrives. */
+struct sink { uint8_t *p; size_t n, room, cap; };
 static size_t receive(void *data, size_t sz, size_t count, void *ctx) {
     struct sink *s = ctx;
     if (sz && count > (s->cap - s->n) / sz) return 0;
+    if (!(sz * count)) return 0;
+    if (s->n + sz * count > s->room) {
+        size_t room = s->room ? s->room : 4096;
+        while (room < s->n + sz * count) room *= 2;
+        if (room > s->cap) room = s->cap;
+        uint8_t *more = realloc(s->p, room);
+        if (!more) return 0;
+        s->p = more;
+        s->room = room;
+    }
     memcpy(s->p + s->n, data, sz * count);
     s->n += sz * count;
     return sz * count;
@@ -184,6 +196,8 @@ struct transfer {
     struct curl_slist *headers;
     struct sink reply;
     int scheduled, finished, exclusive;
+    /* This request may open one more connection, and it counts as using one. */
+    int widens, counted;
     uint64_t due, result;
     struct transfer *next;
 };
@@ -196,18 +210,22 @@ static void timer_cancel(struct transfer *);
  * it starts and unused ones are closed. The timer thread also prepares and
  * starts transfers, hence the lock. Take it after timer_lock, never before.
  * Thirty turns can all have a first text at once, and a new connection costs
- * each of them a round trip or more, so there is a lane for each. An idle
- * lane costs three descriptors, so their number follows the last busy moment. */
-enum { IDLE_LANES = 32, LANE_KEEP_US = 90000000, LANE_SPARE_US = 15000000 };
+ * each of them a round trip or more, so there is a lane for each turn and one
+ * for what else is asked meanwhile. A turn's first look for new input comes
+ * before its first text, and nobody waits for it, so it opens the lane. An idle
+ * lane costs three descriptors, so those beyond the wanted number are closed,
+ * and at most LANES_WANTED are asked for: an upload gives its lane back after a
+ * round trip, so more turns than that seldom have one under way together. */
+enum { IDLE_LANES = 32, LANES_WANTED = 24, LANE_KEEP_US = 90000000, LANE_SPARE_US = 15000000 };
 static pthread_mutex_t lane_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct { CURLM *multi; uint64_t at; } idle[IDLE_LANES];
 static CURL *spare[IDLE_LANES];
-static size_t idle_count, spare_count;
+static size_t idle_count, spare_count, lanes_out, lanes_wanted = 1;
 static uint64_t handle_reuse;
 
 /* One lane is enough between heartbeats. The rest served a busier moment. */
 static void close_idle(uint64_t now) {
-    while (idle_count && now - idle[0].at > (idle_count > 1 ? LANE_SPARE_US : LANE_KEEP_US)) {
+    while (idle_count && now - idle[0].at > (idle_count + lanes_out > lanes_wanted ? LANE_SPARE_US : LANE_KEEP_US)) {
         curl_multi_cleanup(idle[0].multi);
         memmove(idle, idle + 1, --idle_count * sizeof *idle);
     }
@@ -226,12 +244,28 @@ static int take_easy(struct transfer *t) {
 
 static int take_lane(struct transfer *t) {
     pthread_mutex_lock(&lane_lock);
-    if (idle_count) t->lane = idle[--idle_count].multi;
+    if (idle_count && (!t->widens || idle_count + lanes_out >= lanes_wanted)) t->lane = idle[--idle_count].multi;
+    t->counted = 1;
+    ++lanes_out;
     close_idle(dev_elapsed_us());
     pthread_mutex_unlock(&lane_lock);
     if (t->lane) return 1;
     t->lane = curl_multi_init();
     return t->lane && curl_multi_setopt(t->lane, CURLMOPT_MAXCONNECTS, 1L) == CURLM_OK;
+}
+
+/* A stream or a held poll keeps its lane for itself, so no text can use it. */
+static void set_apart(struct transfer *t) {
+    pthread_mutex_lock(&lane_lock);
+    if (t->counted) --lanes_out;
+    t->counted = 0;
+    pthread_mutex_unlock(&lane_lock);
+}
+
+void dev_lanes_wanted(uint64_t turns) {
+    pthread_mutex_lock(&lane_lock);
+    lanes_wanted = turns < LANES_WANTED ? turns + 1 : LANES_WANTED;
+    pthread_mutex_unlock(&lane_lock);
 }
 
 /* Requests prepared on an existing handle, counted for the native tests. */
@@ -245,6 +279,7 @@ uint64_t dev_lane_reuse(void) {
 /* Only a transfer that never started or read its whole reply leaves a clean
  * connection. Cancelling any other one must close it. */
 static void return_lane(struct transfer *t) {
+    set_apart(t);
     if (t->multi) curl_multi_remove_handle(t->multi, t->easy);
     if (!t->exclusive && (!t->multi || t->finished)) {
         if (t->easy) curl_easy_reset(t->easy);
@@ -341,9 +376,8 @@ static struct transfer *prepare_as(const char *bearer, uint64_t port, const char
     for (size_t i = 0; i < kn; ++i) if (key[i] <= 32 || key[i] >= 127) return NULL;
     struct transfer *t = calloc(1, sizeof *t);
     if (!t) return NULL;
-    t->reply.p = malloc(cap);
     t->reply.cap = cap;
-    if (!take_easy(t) || !t->reply.p) goto fail;
+    if (!take_easy(t)) goto fail;
     int binary = (pn >= 14 && !memcmp(path, "files/uploads?", 14)) || browser_file(path, pn);
     if (!add_header(t, binary ? "Content-Type: application/octet-stream" : "Content-Type: application/json") ||
         !(live.active ? live_headers(t, path, pn, bearer) : add_header(t, "Authorization: Bearer synthetic"))) goto fail;
@@ -388,10 +422,12 @@ static struct transfer *prepare_as(const char *bearer, uint64_t port, const char
     SET(NOSIGNAL, 1L);
     SET(SOCKOPTFUNCTION, private_socket);
     /* A hub can close an idle connection just as a request leaves. libcurl then
-     * sends that request once more. Allow this for reads and for keys chosen by
-     * the caller, which stay stable across retries. Other POSTs connect afresh
-     * and are sent at most once. */
-    if (!kn && (bn || binary)) SET(FRESH_CONNECT, 1L);
+     * sends that request once more, with the same key. A real hub answers a key
+     * it has seen before as it did the first time, so any request with a key may
+     * use an open connection. Without one, each input poll and lease renewal
+     * would pay for a handshake, and close a connection a first text could use.
+     * The development hub's own keys promise nothing, so there it connects afresh. */
+    if (!live.active && !kn && (bn || binary)) SET(FRESH_CONNECT, 1L);
     SET(HTTPHEADER, t->headers);
     SET(WRITEFUNCTION, receive);
     SET(WRITEDATA, &t->reply);
@@ -416,7 +452,7 @@ static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
 static uint64_t collect(struct transfer *t, uint8_t *out, size_t cap) {
     long status = 0;
     if (t->reply.n > cap || curl_easy_getinfo(t->easy, CURLINFO_RESPONSE_CODE, &status)) return 0;
-    memcpy(out, t->reply.p, t->reply.n);
+    if (t->reply.n) memcpy(out, t->reply.p, t->reply.n);
     return ((uint64_t)status << 32) | t->reply.n;
 }
 
@@ -450,10 +486,12 @@ void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, s
         dev_drop(t);
         return NULL;
     }
+    t->widens = live.active && pn >= 7 && !memcmp(path + pn - 7, "/inputs", 7);
     if (!start(t)) {
         dev_drop(t);
         return NULL;
     }
+    if (browser_poll) set_apart(t);
     return t;
 }
 
@@ -640,6 +678,7 @@ void *dev_channel(uint64_t port) {
     struct transfer *t = dev_submit(port, route, sizeof route - 1, "", 0, "", 0);
     if (!t) return NULL;
     t->exclusive = 1;
+    set_apart(t);
     if (curl_easy_setopt(t->easy, CURLOPT_CONNECT_ONLY, 1L) ||
         curl_easy_setopt(t->easy, CURLOPT_FRESH_CONNECT, 1L) ||
         curl_easy_setopt(t->easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1)) {
@@ -735,7 +774,7 @@ static void repeat_transfer(struct cadence *c, uint64_t now) {
     struct transfer *t = prepare(c->port, c->path, c->pn, c->body, c->bn, key, (size_t)n, 65536);
     if (!t) return;
     t->clock = malloc(sizeof *t->clock);
-    if (!t->clock || curl_easy_setopt(t->easy, CURLOPT_FRESH_CONNECT, 1L)) { release_transfer(t); return; }
+    if (!t->clock || (!live.active && curl_easy_setopt(t->easy, CURLOPT_FRESH_CONNECT, 1L))) { release_transfer(t); return; }
     *t->clock = *c;
     t->clock->next = now + c->period;
     t->due = now;
@@ -1688,6 +1727,7 @@ void *dev_stream(uint64_t port, const char *path, size_t pn, const char *cursor,
     }
     struct transfer *t = dev_submit(port, path, pn, "", 0, "", 0);
     if (!t) return NULL;
+    set_apart(t);
     char last[288];
     if (cn) snprintf(last, sizeof last, "Last-Event-ID: %.*s", (int)cn, cursor);
     if ((cn && !add_header(t, last)) || !add_header(t, "Accept: text/event-stream") ||

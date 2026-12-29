@@ -73,9 +73,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         break;
     }
     case 5: {
-        /* A reply that arrives in pieces must fill its room and no more. */
-        size_t room = bn < 4096 ? bn : 4096;
-        struct sink s = {malloc(room), 0, room};
+        /* A reply that arrives in pieces must be kept whole up to its limit, in little more room than it needs. */
+        size_t room = bn * 4;
+        struct sink s = {.cap = room};
         for (size_t at = 0; at < an;) {
             size_t some = 1 + (uint8_t)a[at] % 97;
             if (some > an - at) some = an - at;
@@ -84,7 +84,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             if (!took) break;
             at += some;
         }
-        CHECK(s.n <= room && !memcmp(s.p, a, s.n));
+        CHECK(s.n <= room && s.room <= room && (s.room <= 4096 || s.room < 2 * s.n) && (!s.n || !memcmp(s.p, a, s.n)));
         free(s.p);
         break;
     }

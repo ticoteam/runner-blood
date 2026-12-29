@@ -1,12 +1,13 @@
 #!/usr/bin/python3 -B
 """Run many short turns at once for a long time and fail if the runner keeps growing.
 
-    real_soak.py RUNNER [--seed N] [--minutes N] [--places N] [--known NAME,NAME]
+    real_soak.py RUNNER [--seed N] [--minutes N] [--places N] [--known NAME,NAME] [--connection-files N]
 
-Every ten seconds it reads the runner's own memory, descriptors, threads and
-children, and the size of its state. The first part of the run is warm-up. After
-it, a measure fails when it rises through all three thirds of the run and by more
-than its allowance. Linux only, because it reads /proc."""
+Every ten seconds, or every two in a short run, it reads the runner's own memory,
+connections, other descriptors, threads and children, and the size of its state.
+The first part of the run is warm-up. After it, a measure fails when it rises
+through all three thirds of the run and by more than its allowance. Linux only,
+because it reads /proc."""
 import argparse
 from collections import Counter
 import json
@@ -20,8 +21,9 @@ import time
 from faultlab import Hub, Lab, MODEL_KEY, RUNNER_TOKEN, until
 
 # What a measure may rise by from the first third to the last: a share of it and a fixed part.
-ALLOWED = dict(rss_kb=(.08, 2048), anon_kb=(.08, 2048), descriptors=(0, 4), threads=(0, 2), children=(0, 4),
-               database_kb=(.1, 512), state_kb=(.1, 1024), state_files=(.05, 5), temporary_files=(0, 3))
+ALLOWED = dict(rss_kb=(.08, 2048), anon_kb=(.08, 2048), connections=(0, 4), descriptors=(0, 4), threads=(0, 2),
+               children=(0, 4), database_kb=(.1, 512), state_kb=(.1, 1024), state_files=(.05, 5),
+               temporary_files=(0, 3))
 
 
 def descendants(pid):
@@ -54,15 +56,29 @@ def sizes(folder):
     return total, count
 
 
-def sample(lab):
+def descriptors(pid, each):
+    """The connections, and the descriptors beside them. The number of connections follows the load from second to
+    second and each has EACH descriptors, so in one sum they would hide a small leak or look like one."""
+    names = []
+    for entry in Path(f"/proc/{pid}/fd").iterdir():
+        try:
+            names.append(os.readlink(entry))
+        except OSError:
+            pass
+    connections = sum(name.startswith("socket:") for name in names)
+    return connections, len(names) - each * connections
+
+
+def sample(lab, each=3):
     here = Path(f"/proc/{lab.process.pid}")
     status = dict(line.split(":", 1) for line in (here / "status").read_text().splitlines())
     database = 0
     for path in lab.databases():
         database += sum(os.stat(f"{path}{ending}").st_size for ending in ("", "-wal") if os.path.exists(f"{path}{ending}"))
     state, files = sizes(lab.state)
+    connections, others = descriptors(lab.process.pid, each)
     return dict(rss_kb=int(status["VmRSS"].split()[0]), anon_kb=int(status["RssAnon"].split()[0]),
-                descriptors=len(os.listdir(here / "fd")), threads=int(status["Threads"]),
+                connections=connections, descriptors=others, threads=int(status["Threads"]),
                 children=descendants(lab.process.pid), database_kb=database // 1024, state_kb=state // 1024,
                 state_files=files, temporary_files=sizes(lab.root / "tmp")[1])
 
@@ -87,7 +103,9 @@ def main():
     asked.add_argument("--minutes", type=float, default=30)
     asked.add_argument("--places", type=int, default=16)
     asked.add_argument("--known", default="")
+    asked.add_argument("--connection-files", type=int, default=3, help="a libcurl connection has two pipe ends beside its socket")
     args = asked.parse_args()
+    step = 2 if args.minutes < 10 else 10
     print(f"seed {args.seed}", flush=True)
     dice, found = random.Random(args.seed), {}
     with tempfile.TemporaryDirectory(prefix="runner-soak-", dir="/tmp") as scratch:
@@ -96,15 +114,15 @@ def main():
         try:
             lab.start()
             began = time.monotonic()
-            end, due, samples = began + args.minutes * 60, began + 10, []
+            end, due, samples = began + args.minutes * 60, began + step, []
             while (now := time.monotonic()) < end:
                 assert lab.process.poll() is None, f"the runner ended by itself with {lab.process.returncode}: {lab.said()}"
                 while hub.waiting() < 2 * args.places:
                     hub.add(dice.randint(3, 40), dice.uniform(.005, .05))
                 if now >= due:
-                    due += 10
-                    samples.append(sample(lab))
-                    if len(samples) % 6 == 0:
+                    due += step
+                    samples.append(sample(lab, args.connection_files))
+                    if len(samples) % (60 // step) == 0:
                         print(f"{(now - began) / 60:5.0f} min, {hub.settled} turns, {json.dumps(samples[-1])}", flush=True)
                 time.sleep(.05)
             try:
