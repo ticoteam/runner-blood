@@ -61,8 +61,8 @@ priv fn claims(active: Vec<Turn>, lanes: bool, managed: bool) -> str {
     }
     checked.sort()
     let busy = std.json.encode(checked)
-    if !lanes { return "{\"next_run\":true,\"busy_bots\":$busy}" }
     let places = if managed { ",\"start_places\":true" } else { "" }
+    if !lanes { return "{\"next_run\":true,\"busy_bots\":$busy$places}" }
     "{\"next_run\":true,\"busy_bots\":[],\"busy_lanes\":$busy$places}"
 }
 
@@ -75,14 +75,17 @@ priv fn claim_next(mut n: Negotiation, port: u64, active: Vec<Turn>, at: u64, bl
     if n.call.handle.is_none() {
         n.replay = outstanding(n, at)
         if !n.replay {
-            n.body = claims(active, offers(n, "busy_lanes", at), n.managed)
+            // A hub that refused lanes is too old for start places. One that
+            // was never offered lanes still hands them out.
+            let lanes = offers(n, "busy_lanes", at)
+            n.body = claims(active, lanes, n.managed && (lanes || n.unavailable.contains("busy_lanes")))
             n.sent_at = at
             n.unanswered = "claim:$at"
         }
     }
     loop {
         let .Some(answer) = hub_ask(mut n.call, blocks, port, "jobs/claim", n.body, n.unanswered, mut scratch) else { return .None }
-        if answer.status == 422 && n.body.contains("\"busy_lanes\"") {
+        if answer.status == 422 && (n.body.contains("\"busy_lanes\"") || n.body.contains("\"start_places\"")) {
             if failure_field(answer, "detail").contains("start_places") { n.managed = false }
             else { n.held.insert("busy_lanes", at + 600000000) }
             // The older form names no lanes, so this happens at most once.
