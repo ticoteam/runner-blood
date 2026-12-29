@@ -3,6 +3,7 @@ namespace runner
 priv struct Turn {
     reap: runner.providers.ReapWatch = runner.providers.ReapWatch {}
     gather: Gather = Gather {}
+    veil: Veil = Veil {}
     real: RealTurn = RealTurn {}
     loan: RelayLoan = RelayLoan {}
     // More model sockets of the same child, for calls that overlap.
@@ -248,7 +249,8 @@ priv fn store_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: u
 
 priv fn apply_batch(db: runner.storage.Db, mut t: Turn, incoming: runner.providers.Batch)
     needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
-    let batch = voice_batch(db, mut t, incoming)?
+    let shown = veil_batch(mut t, incoming)
+    let batch = voice_batch(db, mut t, shown)?
     if t.gather.due != 0 && (batch.close || batch.terminate || !batch.frames.is_empty() ||
         !batch.steered_inputs.is_empty() || !batch.accepted_inputs.is_empty() || !batch.refused_inputs.is_empty()) {
         flush_gather(db, mut t, now_us())?
@@ -259,7 +261,8 @@ priv fn apply_batch(db: runner.storage.Db, mut t: Turn, incoming: runner.provide
             if t.capture.enabled {
                 let at = now_us() / 1000
                 capture_start(mut t.capture, t.attempt, t.provider.harness, at)
-                capture_frame(mut t.capture, "out", frame, at)
+                let shown = capture_shown(t, frame)
+                capture_frame(mut t.capture, "out", shown, at)
             }
             acp_before_frame(mut t, frame)
             if Local.frame(c, frame) < 0 {
@@ -312,7 +315,7 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
         t.stopping = false
         if t.partial.len() > 0 {
             let line = t.partial.to_str() ?? ""
-            if t.capture.enabled { capture_frame(mut t.capture, "in", line, now_us() / 1000) }
+            capture_received(mut t, line, now_us() / 1000)
             let final_line = receive_frame(mut t, line)
             apply_batch(db, mut t, final_line)?
             if !t.lease.lost && t.provider.reopen_prompt.is_some() { reopen_compacted(db, mut t)?; return true }
@@ -330,7 +333,7 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
     let from: u64 = 0
     while true {
         let .Some(line) = take_line(mut t.partial, bytes, mut from, to) else { break }
-        if t.capture.enabled { capture_frame(mut t.capture, "in", line, now_us() / 1000) }
+        capture_received(mut t, line, now_us() / 1000)
         let batch = receive_frame(mut t, line)
         apply_batch(db, mut t, batch)?
         if !t.lease.lost && t.provider.reopen_prompt.is_some() {

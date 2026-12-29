@@ -253,6 +253,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     resume_busy(db, mut t, now)?
     confirm_inputs(db, port, mut t, now, mut scratch)?
     if !t.outcome.is_empty() && t.completion.is_empty() {
+        veil_finish(db, mut t)?
         flush_gather(db, mut t, now_us())?
         abandon(mut t.polling)
         let plan_failure = plan_link_lost(t, bridge.services) && t.outcome != "completed" &&
@@ -318,6 +319,8 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             record_events(db, mut t, [notice], now_us())?
             t.outcome = "interrupted"
         }
+        // The last read of a closing child can have left a piece waiting.
+        veil_finish(db, mut t)?
         settle_goal(db, mut t)?
         let text = std.json.encode(completion_reply(t))
         let input_count = t.spent_in + t.provider.state.usage.input

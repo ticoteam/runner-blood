@@ -221,14 +221,13 @@ priv fn codex_login_params(token: str, account: str) -> str {
 // Any text a child prints may repeat a value it was given. Escaped forms are
 // covered because a value travels inside a JSON string.
 priv fn real_mask(line: str, masks: Vec<str>) -> str {
+    let found: Vec<str> = []
+    for form in veil_forms(masks) { if line.contains(form) { found.push(form) } }
+    // One secret can begin with another. The longer goes first, or its end
+    // would stay behind.
+    found.sort_by { a, b => b.len().cmp(a.len()) }
     let shown = line.clone()
-    for secret in masks {
-        if secret.len() < 8 { continue }
-        if shown.contains(secret) { shown = shown.replace(secret, "[redacted]") }
-        let quoted = std.json.encode(secret)
-        let inner = quoted[1..quoted.len()-1].clone()
-        if inner != secret && shown.contains(inner) { shown = shown.replace(inner, "[redacted]") }
-    }
+    for form in found { shown = shown.replace(form, "[redacted]") }
     shown
 }
 

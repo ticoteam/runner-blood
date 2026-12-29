@@ -33,9 +33,10 @@ priv fn closing_output(kind: str) -> bool {
 priv fn salvage_line(db: runner.storage.Db, mut t: Turn, line: str)
     needs { runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     let at = now_us()
-    if t.capture.enabled { capture_frame(mut t.capture, "in", line, at / 1000) }
+    capture_received(mut t, line, at / 1000)
     // Replies the decoder wants to send are dropped. The peer is leaving.
-    let batch = receive_frame(mut t, line)
+    let received = receive_frame(mut t, line)
+    let batch = veil_batch(mut t, received)
     let events: Vec<str> = []
     for raw in batch.events {
         if closing_output(string(json(raw), "kind")) { events.push(raw.clone()) }
@@ -87,6 +88,7 @@ priv fn save_unread(db: runner.storage.Db, mut active: Vec<Turn>)
         if failed { break }
         if !t.completion.is_empty() { continue }
         if t.outcome.is_empty() && (try salvage_output(db, mut t, mut scratch)) is .Err(_) { failed = true }
+        if !failed && (try veil_finish(db, mut t)) is .Err(_) { failed = true }
         if !failed && (try flush_gather(db, mut t, now_us())) is .Err(_) { failed = true }
     }
     if failed { std.sys.Stdio.eprintln("Could not save all provider output at shutdown") }
