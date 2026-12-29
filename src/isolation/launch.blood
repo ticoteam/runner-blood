@@ -194,7 +194,8 @@ priv fn launch(e: Input) -> str needs { std.sys.Fs, Probe } {
 }
 
 // One line per process: pid parent group session uid start zombie tracked
-// mark name. An unread mark is empty, and only then can a group decide.
+// mark name. A process without a readable mark has an empty one, and only then
+// can a group decide: it may have cleared its environment to be missed.
 priv fn table_rows(text: str) -> Option<Vec<Member>> {
     let rows: Vec<Member> = []
     for line in text.lines() {
@@ -205,7 +206,7 @@ priv fn table_rows(text: str) -> Option<Vec<Member>> {
             let n = std.num.parse_u64(parts[i]) catch { std.Malformed { .. } | std.Overflow {} => return .None }
             numbers.push(n)
         }
-        let seen = if parts[8] == "unread" { "" } else { parts[8].clone() }
+        let seen = if parts[8] == "unread" || parts[8] == "none" { "" } else { parts[8].clone() }
         rows.push(Member { argv: [parts[9].clone()], pid: numbers[0], parent: numbers[1], group: numbers[2],
             session: numbers[3], uid: numbers[4], born: numbers[5], current: numbers[5],
             zombie: numbers[6] != 0, tracked: numbers[7] != 0, mark: seen })
@@ -273,11 +274,11 @@ test "a sweep report counts names, most frequent first" {
     assert leftover_report(["sh"]).contains("stopped 1 process it left running: sh (1).")
 }
 
-test "an unreadable mark is never taken for this turn's own" {
-    let table = "50 1 50 50 501 900 0 0 own sh\n51 1 51 51 501 901 0 0 unread node\n52 1 52 52 501 902 0 0 other sh\n53 1 53 53 501 903 0 1 none sh"
+test "without a readable mark only the turn's own group decides" {
+    let table = "50 1 50 50 501 900 0 0 own sh\n51 1 51 51 501 901 0 0 unread node\n52 1 52 52 501 902 0 1 other sh\n53 1 53 53 501 903 0 1 none sh\n54 1 54 54 501 904 0 0 none sh"
     let .Some(rows) = table_rows(table) else { assert false; return }
     let (problem, chosen) = leftover(rows, Input { op: "sweep_turn" }, 0)
-    assert problem.is_empty() && chosen.len() == 1 && chosen[0] == 50
+    assert problem.is_empty() && chosen.len() == 2 && chosen[0] == 50 && chosen[1] == 53
     assert table_rows("50 1 50") is .None && table_rows("x 1 50 50 501 900 0 0 own sh") is .None
 }
 
@@ -312,12 +313,16 @@ priv fn sweep_turn(e: Input) -> str needs { Probe } {
 }
 
 // Hand a folder to the bot user. Without root only its permissions change.
+// "kept" counts what stays as it was: files with a second name, other volumes
+// and anything that is neither a file nor a folder.
 priv fn adopt_tree(e: Input) -> str needs { std.sys.Fs, Probe } {
     if e.path == "." || !fixture_folder(e.path) { return error("invalid_folder") }
     let bot = bot_target(e)
     if !bot.problem.is_empty() { return error(bot.problem) }
-    let changed = Probe.adopt(e.path, bot.uid, bot.gid, if e.shared { 1 } else { 0 })
-    if changed == std.u64.MAX { return error("adoption_refused") }
+    let packed = Probe.adopt(e.path, bot.uid, bot.gid, if e.shared { 1 } else { 0 })
+    if packed == std.u64.MAX { return error("adoption_refused") }
+    let changed = packed % 4294967296
+    let kept = packed / 4294967296
     let isolated = bot.uid > 0
-    "{\"changed\":$changed,\"isolated\":$isolated,\"fallback\":\"${bot.fallback}\"}"
+    "{\"changed\":$changed,\"kept\":$kept,\"isolated\":$isolated,\"fallback\":\"${bot.fallback}\"}"
 }

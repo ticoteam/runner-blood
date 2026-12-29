@@ -15,6 +15,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1776,14 +1777,56 @@ int32_t dev_write_new(const char *path, size_t n, const uint8_t *data, size_t si
     return ok;
 }
 
+/* The smallest limit this process's cgroup or one around it sets, or 0 for
+ * none: whole CPUs from cpu.max, else bytes from memory.max. A service or a
+ * container may use much less than the computer has. */
+static uint64_t cgroup_limit(int cpus) {
+    uint64_t least = 0;
+#ifdef __linux__
+    char at[PATH_MAX] = "", line[PATH_MAX], path[PATH_MAX + 64];
+    FILE *own = fopen("/proc/self/cgroup", "re");
+    int found = 0;
+    while (own && !found && fgets(line, sizeof line, own)) {
+        if (strncmp(line, "0::/", 4)) continue;
+        line[strcspn(line, "\n")] = 0;
+        snprintf(at, sizeof at, "%s", line + 3);
+        found = 1;
+    }
+    if (own) fclose(own);
+    while (found) {
+        unsigned long long limit = 0, period = 0;
+        snprintf(path, sizeof path, "/sys/fs/cgroup%s/%s", at, cpus ? "cpu.max" : "memory.max");
+        FILE *file = fopen(path, "re");
+        int read = file ? fscanf(file, "%llu %llu", &limit, &period) : 0;
+        if (file) fclose(file);
+        if (cpus && read == 2 && period) limit = limit > period ? limit / period : 1;
+        else if (cpus || read < 1) limit = 0;
+        if (limit && (!least || limit < least)) least = limit;
+        char *parent = strrchr(at, '/');
+        if (!parent) break;
+        *parent = 0;
+    }
+#else
+    (void)cpus;
+#endif
+    return least;
+}
+
 uint64_t dev_cpus(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
-    return n > 0 ? (uint64_t)n : 1;
+    uint64_t cpus = n > 0 ? (uint64_t)n : 1, limit = cgroup_limit(1);
+#ifdef __linux__
+    cpu_set_t usable;
+    if (!sched_getaffinity(0, sizeof usable, &usable) && CPU_COUNT(&usable) > 0 && (uint64_t)CPU_COUNT(&usable) < cpus)
+        cpus = (uint64_t)CPU_COUNT(&usable);
+#endif
+    return limit && limit < cpus ? limit : cpus;
 }
 
 uint64_t dev_memory_mb(void) {
     long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
-    return pages > 0 && size > 0 ? (uint64_t)pages * (uint64_t)size / 1048576 : 0;
+    uint64_t bytes = pages > 0 && size > 0 ? (uint64_t)pages * (uint64_t)size : 0, limit = cgroup_limit(0);
+    return (limit && (!bytes || limit < bytes) ? limit : bytes) / 1048576;
 }
 
 struct download { int fd; uint64_t size, limit; };

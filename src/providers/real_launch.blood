@@ -22,6 +22,8 @@ priv struct RealTurn {
     offers: Vec<std.json.Value> = []
     references: Vec<str> = []
     program: str = ""
+    // What puts the program under this computer's turn limits, if anything.
+    limits: str = ""
     banner_key: str = ""
     run: RealRun = RealRun {}
     vars: Map<str, str> = []
@@ -664,7 +666,14 @@ priv fn provider_spawn(mut t: Turn, argv: str, folder: str, settings: str) needs
     if t.real.program.is_empty() || t.real.token.is_empty() { return }
     let cwd = if t.page.path.is_empty() { t.real.folder.clone() } else { "${t.real.root}/${t.page.path}" }
     t.provider.cwd = cwd.clone()
-    t.child = spawn_at(t.real.program, real_argv(argv, t.provider), cwd, settings, lease_marker(t))
+    let words = real_argv(argv, t.provider)
+    if t.real.limits.is_empty() || t.mark.is_empty() {
+        t.child = spawn_at(t.real.program, words, cwd, settings, lease_marker(t))
+    } else {
+        // It enters the turn's own scope and then becomes the provider.
+        let (program, wrapped) = limited_command(t.real.limits, t.real.program, words)
+        t.child = spawn_at(program, wrapped, cwd, "$settings\nTICO_TURN_SCOPE=${turn_scope_stem(t.mark)}", lease_marker(t))
+    }
     if t.provider.mcp.is_empty() || (t.provider.harness != "codex" && t.provider.harness != "antigravity") { return }
     // These two read a server's settings as they are. The number of the lease
     // is known only now, and it never changes for this child.

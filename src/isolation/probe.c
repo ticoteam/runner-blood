@@ -491,22 +491,39 @@ uint64_t dev_identity(int32_t group) { return group ? (uint64_t)getegid() : (uin
 static int become(uid_t uid, gid_t gid) {
     if (!uid || !gid || setgroups(0, NULL) || setgid(gid) || setuid(uid)) return 0;
     if (getuid() != uid || geteuid() != uid || getgid() != gid || getegid() != gid) return 0;
+#ifdef __linux__
+    uid_t real, effective, saved;
+    gid_t group, effective_group, saved_group;
+    if (getresuid(&real, &effective, &saved) || getresgid(&group, &effective_group, &saved_group) ||
+        saved != uid || saved_group != gid || getgroups(0, NULL) != 0) return 0;
+#endif
     return setuid(0) != 0 && setgid(0) != 0;
 }
 
+struct handover { uint64_t changed, kept; };
+#define MOST_ADOPTED 1000000u
+
+/* What must not change hands keeps its owner, is counted, and does not stop
+ * the rest. A file with a second name could be somebody else's: Git and
+ * package stores share their files that way. An entry that is swapped while
+ * this runs no longer matches what was looked at, so it stays as well. */
 static int adopt_entry(int parent, const char *name, dev_t device, uid_t uid, gid_t gid, int shared,
-                       unsigned depth, uint64_t *count) {
+                       unsigned depth, struct handover *count) {
     struct stat info, opened;
-    if (depth > 64 || *count >= 20000 || fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW)) return 0;
-    if (info.st_dev != device) return 0;
+    if (count->changed + count->kept >= MOST_ADOPTED) return 0;
+    if (fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW)) return errno == ENOENT;
     if (S_ISLNK(info.st_mode)) return 1;
     int folder = S_ISDIR(info.st_mode);
-    if (!folder && (!S_ISREG(info.st_mode) || info.st_nlink != 1)) return 0;
-    int fd = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | (folder ? O_DIRECTORY : 0));
-    if (fd < 0) return 0;
-    int ok = !fstat(fd, &opened) && opened.st_ino == info.st_ino && opened.st_dev == device &&
-        (folder || opened.st_nlink == 1);
-    if (ok && uid && geteuid() == 0) ok = !fchown(fd, uid, gid);
+    int fd = -1;
+    if (depth <= 64 && info.st_dev == device && (folder || (S_ISREG(info.st_mode) && info.st_nlink == 1)))
+        fd = openat(parent, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | (folder ? O_DIRECTORY : 0));
+    if (fd < 0 || fstat(fd, &opened) || opened.st_ino != info.st_ino || opened.st_dev != device ||
+        (!folder && opened.st_nlink != 1)) {
+        if (fd >= 0) close(fd);
+        ++count->kept;
+        return 1;
+    }
+    int ok = !uid || geteuid() || !fchown(fd, uid, gid);
     if (ok) {
         mode_t mode = info.st_mode & 0777;
         mode = shared ? mode | 0060 | (mode & 0100 ? 0010 : 0) : mode & 0700;
@@ -517,7 +534,7 @@ static int adopt_entry(int parent, const char *name, dev_t device, uid_t uid, gi
         }
         ok = !fchmod(fd, mode);
     }
-    ++*count;
+    ++count->changed;
     if (!folder || !ok) { close(fd); return ok; }
     DIR *dir = fdopendir(fd);
     if (!dir) { close(fd); return 0; }
@@ -530,18 +547,19 @@ static int adopt_entry(int parent, const char *name, dev_t device, uid_t uid, gi
 }
 
 /* Hands a tree to a bot user, or only fixes its permissions when this process
- * is not root. Shared trees stay writable by the group. */
+ * is not root. Shared trees stay writable by the group. Returns the entries
+ * left as they were << 32 | the entries handed over. */
 uint64_t dev_tree_adopt(const char *path, size_t n, uint64_t uid, uint64_t gid, int32_t shared) {
     char name[PATH_MAX], leaf[NAME_MAX + 1];
     if (uid >= UINT32_MAX || gid >= UINT32_MAX || (uid && !gid) || !text_of(name, sizeof name, path, n)) return REFUSED;
     int parent = pinned_parent(name, leaf, sizeof leaf);
     if (parent < 0) return REFUSED;
     struct stat root;
-    uint64_t count = 0;
+    struct handover count = {0, 0};
     int ok = !fstatat(parent, leaf, &root, AT_SYMLINK_NOFOLLOW) && S_ISDIR(root.st_mode) &&
-        adopt_entry(parent, leaf, root.st_dev, (uid_t)uid, (gid_t)gid, shared, 0, &count);
+        adopt_entry(parent, leaf, root.st_dev, (uid_t)uid, (gid_t)gid, shared, 0, &count) && count.changed;
     close(parent);
-    return ok ? count : REFUSED;
+    return ok ? count.kept << 32 | count.changed : REFUSED;
 }
 
 /* ---- Launch ---- */
@@ -731,8 +749,8 @@ static char *task_environment(pid_t pid, size_t *size) {
 }
 #endif
 
-/* "own" this turn's mark, "other" another turn's, "none" readable without
- * one, "unread" when the system did not say. */
+/* "own" this turn's mark, "other" another turn's or another user's process,
+ * "none" readable without one, "unread" when the system did not say. */
 static const char *task_mark(pid_t pid, const char *mark) {
     static const char key[] = "TICO_TURN_MARK=";
     size_t size = 0;
@@ -748,6 +766,20 @@ static const char *task_mark(pid_t pid, const char *mark) {
     return answer;
 }
 
+#ifdef __linux__
+static int named_scope(const char *path, const char *name, size_t size) {
+    for (const char *at = strstr(path, name); at; at = strstr(at + 1, name)) {
+        const char *rest = at + size;
+        if (at == path || at[-1] != '/' || *rest != '-') continue;
+        size_t digits = strspn(rest + 1, "0123456789");
+        if (digits && !strncmp(rest + 1 + digits, ".scope", 6) && strchr("/\n", rest[7 + digits])) return 1;
+    }
+    return 0;
+}
+#endif
+
+/* A full path is that cgroup or one below it. A bare name is the start of a
+ * scope's name, which goes on with the number of its first process. */
 static int in_cgroup(pid_t pid, const char *group) {
 #ifdef __linux__
     size_t size = strlen(group);
@@ -759,7 +791,8 @@ static int in_cgroup(pid_t pid, const char *group) {
     while (file && !found && fgets(line, sizeof line, file)) {
         char *at = strchr(line, ':');
         at = at ? strchr(at + 1, ':') : NULL;
-        found = at && !strncmp(at + 1, group, size) && strchr("/\n", at[1 + size]);
+        if (at && *group == '/') found = !strncmp(at + 1, group, size) && strchr("/\n", at[1 + size]);
+        else if (at) found = named_scope(at + 1, group, size);
     }
     if (file) fclose(file);
     return found;
@@ -773,7 +806,7 @@ static int table_row(FILE *out, const struct task *t, const char *mark, const ch
     int asked = !t->zombie && (uint64_t)t->uid == uid;
     return fprintf(out, "%d %d %d %d %u %llu %d %d %s %s\n", (int)t->pid, (int)t->parent, (int)t->group,
         (int)t->session, (unsigned)t->uid, (unsigned long long)t->start, t->zombie,
-        asked && in_cgroup(t->pid, group), asked ? task_mark(t->pid, mark) : "none", t->name) > 0;
+        asked && in_cgroup(t->pid, group), asked ? task_mark(t->pid, mark) : "other", t->name) > 0;
 }
 
 static int write_table(FILE *out, const char *mark, const char *group, uint64_t uid) {
@@ -861,6 +894,107 @@ int32_t dev_process_signal(uint64_t pid, uint64_t start, uint64_t uid, int32_t s
     if (handle >= 0) close(handle);
 #endif
     return answer;
+}
+
+/* ---- Turn limits ---- */
+
+#ifdef __linux__
+static int in_unit(const char *unit) {
+    char line[PATH_MAX];
+    size_t size = strlen(unit);
+    FILE *file = fopen("/proc/self/cgroup", "re");
+    int found = 0;
+    while (file && !found && fgets(line, sizeof line, file)) {
+        size_t n = strcspn(line, "\n");
+        found = !strncmp(line, "0::", 3) && n > size + 3 && line[n - size - 1] == '/' && !strncmp(line + n - size, unit, size);
+    }
+    if (file) fclose(file);
+    return found;
+}
+
+static int run_quietly(const char *const *argv) {
+    int status;
+    pid_t pid = fork();
+    if (pid == 0) {
+        int null = open("/dev/null", O_RDWR);
+        if (null < 0 || dup2(null, 0) < 0 || dup2(null, 1) < 0) _exit(126);
+        alarm(10);
+        execve(argv[0], (char *const *)argv, environ);
+        _exit(127);
+    }
+    return pid > 0 && wait_for(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+/* Asks the user's systemd for a scope that holds this process, with a memory
+ * ceiling and, unless it is "0", a CPU quota. The scope ends with the runner's
+ * unit. systemd moves the process shortly after it answers, so this waits:
+ * anything started before the move would stay outside. */
+static int enter_scope(const char *busctl, const char *memory, const char *cpu, const char *runner,
+                       const char *bus, const char *slice, const char *unit) {
+    char address[512], pid[24];
+    int size = snprintf(address, sizeof address, "--address=%s", bus);
+    if (size <= 0 || (size_t)size >= sizeof address) return 0;
+    snprintf(pid, sizeof pid, "%d", (int)getpid());
+    int quota = strcmp(cpu, "0") != 0;
+    const char *argv[48] = {busctl, address, "--timeout=5", "call", "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit",
+        "ssa(sv)a(sa(sv))", unit, "fail", quota && slice ? "8" : quota || slice ? "7" : "6",
+        "PIDs", "au", "1", pid, "MemoryMax", "t", memory, "MemorySwapMax", "t", "0", "OOMPolicy", "s", "stop",
+        "BindsTo", "as", "1", runner, "Description", "s", "Tico turn"};
+    int n = 0;
+    while (argv[n]) ++n;
+    if (quota) { argv[n++] = "CPUQuotaPerSecUSec"; argv[n++] = "t"; argv[n++] = cpu; }
+    if (slice) { argv[n++] = "Slice"; argv[n++] = "s"; argv[n++] = slice; }
+    argv[n] = "0";
+    if (!run_quietly(argv)) return 0;
+    for (int i = 0; i < 200; ++i) {
+        if (in_unit(unit)) return 1;
+        pause_ms(10);
+    }
+    return 0;
+}
+
+static int scope_stem(const char *stem) {
+    if (strncmp(stem, "tico-turn", 9) || strlen(stem) > 120) return 0;
+    for (; *stem; ++stem) if (!isalnum((unsigned char)*stem) && *stem != '-') return 0;
+    return 1;
+}
+#endif
+
+/* The first process of a turn: enters the turn's scope, then becomes the
+ * provider, which keeps its number, group and pipes. The words are busctl,
+ * memory, CPU microseconds per second, the runner's unit, the bus address, an
+ * optional slice, "--" and the command. Without its scope the turn still runs.
+ * Returns only when the command cannot start. */
+int32_t dev_turn_scope(const char *args, size_t n) {
+#ifdef __linux__
+    char *text = n ? copy_bytes(args, n) : NULL;
+    char **words = text ? split_nul(text, n, 1024) : NULL;
+    int count = 0, dashes = -1;
+    while (words && words[count]) {
+        if (dashes < 0 && !strcmp(words[count], "--")) dashes = count;
+        ++count;
+    }
+    if ((dashes != 5 && dashes != 6) || dashes + 1 >= count) return 2;
+    const char *given = getenv("TICO_TURN_SCOPE");
+    char unit[160];
+    snprintf(unit, sizeof unit, "%s-%d.scope", given && scope_stem(given) ? given : "tico-turn", (int)getpid());
+    unsetenv("TICO_TURN_SCOPE");
+    if (words[0][0] != '/' || !enter_scope(words[0], words[1], words[2], words[3], words[4], dashes == 6 ? words[5] : NULL, unit))
+        dprintf(2, "tico-runner: this turn runs without its limits (%s)\n", unit);
+    /* The kernel ends a turn before the runner when memory runs out. */
+    int score = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+    if (score >= 0) {
+        if (write(score, "500", 3) != 3) dprintf(2, "tico-runner: the turn's memory priority was not set\n");
+        close(score);
+    }
+    execve(words[dashes + 1], words + dashes + 1, environ);
+    dprintf(2, "tico-runner: cannot start %s\n", words[dashes + 1]);
+    return 127;
+#else
+    (void)args; (void)n;
+    return 2;
+#endif
 }
 
 void dev_isolation_pause(uint64_t ms) { pause_ms(ms > 5000 ? 5000 : ms); }
