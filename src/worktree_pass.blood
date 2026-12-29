@@ -455,7 +455,9 @@ priv fn act_on(p: WorkPass, row: std.json.Value, op: str, mut o: WorkOrder) -> s
         after = command_row(after, "branch", .Str(w.branch.clone()))
         return command_row(after, "detail_json", detail)
     }
-    note_action(w, op)?
+    // The hub hands a checkout on to its bot's new computer when a heartbeat is
+    // the first to say it is gone. Told here before that, it would never do so.
+    if op != "cleanup" || !moved_checkout(o.detail) { note_action(w, op)? }
     if op == "cleanup" { return command_row(row, "state", .Str("removed")) }
     command_row(command_row(row, "state", .Str("pending")), "detail_json", restore_fields(w, read_detail(row)))
 }

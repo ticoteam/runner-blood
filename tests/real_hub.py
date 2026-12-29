@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """One runner binary against the real Tico hub.
 
-    TICO_SOURCE=... TICO_PYTHON=... tests/real_hub.py RUNNER [--other RUNNER] [CASE...]
+    TICO_SOURCE=... TICO_PYTHON=... tests/real_hub.py RUNNER [--rust] [--other RUNNER] [CASE...]
 
 The hub is Tico's own server on a new database, for a made-up company, Acme. Nothing of
 the hub is imitated here, so a wrong idea about the wire shows up as the hub's refusal
 and not as a test that agrees with the runner. The provider is `fake-codex-hub`, whose
 turns do what their prompt says. Every outcome is read from the hub: its API or its
 database, never the runner's own word. `--other` adds the case where RUNNER dies in a
-turn and the other binary takes over its state folder."""
+turn and the other binary takes over its state folder. `--rust` says that RUNNER is Tico's
+own, whose known defects are listed below."""
 from datetime import datetime
 import json
 import os
@@ -32,6 +33,11 @@ COUNTED = (600, 50, 400)  # one turn of the stand-in as the hub counts it: its 1
 OPEN = ("queued", "leased", "running", "pending", "held")  # the hub's words for work that is not over
 GOOD = ("completed", "done", "succeeded")
 CASES = []
+OLD_DEFAULT = "the worktree starts from the branch that was the default before"
+NOT_HANDED_ON = "the hub did not hand the checkout on to the new computer"
+# What the Rust runner of the pinned Tico source gets wrong. With `--rust` such a case has to fail for exactly this
+# reason: any other failure is one, and so is a pass, which says the entry here is out of date.
+RUST_DEFECTS = {"default_branch_with_a_new_name": OLD_DEFAULT, "worktree_follows_its_bot": NOT_HANDED_ON}
 
 
 def case(function):
@@ -119,7 +125,7 @@ class Computer:
     def release(self, word):
         (self.root / f"release-{word}").touch()
 
-    def bot(self, slug, origin=None, harness="codex"):
+    def bot(self, slug, origin=None, **choice):
         """A new agent of Acme on this computer, with the checkout its operator would have made.
         With `origin`, its history is also in that bare repository, so another computer could fetch it."""
         folder = self.projects / f"bot-{slug}"
@@ -132,8 +138,8 @@ class Computer:
             git("init", "-q", "--bare", "-b", "main", str(origin), cwd=folder)
             git("remote", "add", "origin", str(origin), cwd=folder)
             git("push", "-q", "-u", "origin", "main", cwd=folder)
-        self.hub.call("POST", "bots", dict(slug=slug, display_name=slug.title(), status="active", harness=harness,
-                                           runner_id=self.id))
+        self.hub.call("POST", "bots", dict(slug=slug, display_name=slug.title(), status="active", runner_id=self.id,
+                                           **{"harness": "codex", **choice}))
         return Bot(self.hub, slug, self)
 
 
@@ -475,6 +481,11 @@ def until_link(hub, task, test, why, seconds=240):
     return link
 
 
+def copied(hub, task, head):
+    """Both runners look for commits to copy when a turn ends or at their next regular pass, five minutes apart."""
+    until_link(hub, task, lambda row: row["detail"].get("backed_up") == head, "the commit has no copy", 420)
+
+
 def saved_branch(task, link):
     return f"wip/{task[:8]}-{link['id'][:6]}"
 
@@ -489,7 +500,7 @@ def finished_worktree_saved_and_brought_back(company):
     task, link, folder = worktree_task(hub, computer, "tidy", "Polish the anvil", in_worktree(
         origin, "echo one > work.txt", COMMIT.format("work.txt"), "echo draft > draft.txt"))
     head, copy = tip(folder), saved_branch(task, link)
-    until_link(hub, task, lambda row: row["detail"].get("backed_up") == head, "the commit has no copy")
+    copied(hub, task, head)
     assert tip(origin, copy) == head and "draft.txt" not in branch_files(origin, copy)
     assert folder.is_dir() and not tip(origin, link["branch"]), "the copy published the task's branch"
     hub.call("POST", f"tasks/{task}/move", dict(to="closed", why="The anvil is sold"))
@@ -537,53 +548,91 @@ def default_branch_with_a_new_name(company):
     git("branch", "-m", "main", "trunk", cwd=origin)
     git("commit", "-q", "--allow-empty", "-m", "On trunk", cwd=origin)
     task, link, folder = worktree_task(hub, computer, "renamed", "After the change", in_worktree(origin, "ls"))
-    assert tip(folder) == tip(origin, "trunk"), (tip(folder), tip(origin, "trunk"))
+    assert tip(folder) == tip(origin, "trunk"), OLD_DEFAULT
+
+
+@case
+def no_worktree_on_a_full_disk(company):
+    """Under 5 GB free no worktree is begun, and the same command works once there is room."""
+    hub, computer = company.hub, company.computer("small").enrol()
+
+    def mount(size, *kind):
+        subprocess.run(["sudo", "-n", "mount", *(kind or ["-o", "remount"]), "-o", f"size={size},uid={os.getuid()},mode=755",
+                        *(["tmpfs"] if kind else []), str(computer.projects)], check=True)
+
+    mount("1G", "-t", "tmpfs")
+    try:
+        computer.start()
+        computer.bot("small")
+        origin = shared_origin(computer.root)
+        ask = lambda name: f"acme-do {name} sh=" + quote(f'tico task worktree add file://{origin} --task "$HUB_TASK_ID"', safe="")
+        task = hub.call("POST", "tasks", dict(title="Find a place", owner="bot:small", message=ask("full")))["task"]["id"]
+        did = eventually(lambda: computer.journal("sh", "full"), 120, "the task never ran")
+        assert did[0]["code"] != 0 and "Not enough disk to create worktree" in did[0]["out"], did
+        assert not list(computer.projects.glob("repos/*/.git")), "a clone was begun"
+        mount("8G")
+        eventually(lambda: hub.rows("SELECT 1 FROM attempts WHERE task_id=? AND finished_at IS NOT NULL", task), 60, "the turn did not end")
+        hub.call("POST", f"tasks/{task}/comments", dict(text=ask("room"), to="bot:small"))
+        did = eventually(lambda: computer.journal("sh", "room"), 120, "the comment woke nobody")
+        assert did[0]["code"] == 0 and (computer.projects / worktree_of(hub, task)["path"] / "README.md").exists(), did
+    finally:
+        if computer.process is not None:
+            computer.stop()
+        subprocess.run(["sudo", "-n", "umount", "--lazy", str(computer.projects)], check=True)
+
+
+def give_bot(hub, slug, known, source, target):
+    """The bot's own folder on its next computer, and the bot moved there once the hub knows it is the same."""
+    shutil.copytree(source.projects / f"bot-{slug}", target.projects / f"bot-{slug}")
+    eventually(lambda: reported(hub, source, known).get("repository_revision") == tip(source.projects / f"bot-{slug}"), 90,
+               lambda: "no word on the current commit " + json.dumps(reported(hub, source, known)))
+    return lambda: move(hub, slug, target)
 
 
 @case
 def worktree_follows_its_bot(company):
     """A bot moves to another computer in the middle of a task. The old computer saves the checkout and gives it up,
-    and the new one has it ready. Later that computer is retired, and a third one goes on from its last copy."""
+    and the new one has it ready before the bot asks."""
     hub = company.hub
-    first, second, third = (company.computer(name).enrol() for name in ("first", "second", "third"))
-    first.start(), second.start(), third.start()
+    first, second = (company.computer(name).enrol().start() for name in ("first", "second"))
     first.bot("rover", origin=company.root / "rover.git")
-    origin = shared_origin(company.root)
+    origin = shared_origin(first.root)
     task, link, folder = worktree_task(hub, first, "rover", "Carry the anvil", in_worktree(
         origin, "echo one > work.txt", COMMIT.format("work.txt"), "echo draft > draft.txt", "echo mine > own.local"))
     known = hub.rows("SELECT bot_id FROM attempts WHERE task_id=?", task)[0]["bot_id"]
-
-    def give(source, target):
-        shutil.copytree(first.projects / "bot-rover", target.projects / "bot-rover")
-        eventually(lambda: reported(hub, source, known).get("repository_revision") == tip(source.projects / "bot-rover"), 90,
-                   lambda: "no word on the current commit " + json.dumps(reported(hub, source, known)))
-
-    give(first, second)
-    move(hub, "rover", second)
-    row = until_link(hub, task, lambda row: row["computer_id"] == second.id and row["state"] == "present",
-                     "the new computer has no checkout")
+    give_bot(hub, "rover", known, first, second)()
+    until_link(hub, task, lambda row: not folder.exists(), "the old computer keeps the checkout")
+    row = until_link(hub, task, lambda row: row["computer_id"] == second.id and row["state"] == "present", NOT_HANDED_ON, 90)
     there = second.projects / row["path"]
     assert (there / "work.txt").read_text() == "one\n" and (there / "draft.txt").read_text() == "draft\n"
-    assert not folder.exists()
     aside = list(folder.parent.glob(".left-behind/*/own.local"))
     assert len(aside) == 1 and aside[0].read_text() == "mine\n", aside
-    # The next turn is on the second computer, and its commit is published nowhere but in the copy.
-    more = in_worktree(origin, "echo two > more.txt", COMMIT.format("more.txt"))
-    hub.call("POST", f"tasks/{task}/comments", dict(text=f"acme-do onward sh={quote(more, safe='')}", to="bot:rover"))
-    did = eventually(lambda: second.journal("sh", "onward"), 120, "the comment woke nobody")
-    assert did[0]["code"] == 0, did
-    head = tip(there)
-    until_link(hub, task, lambda row: row["detail"].get("backed_up") == head, "the second computer made no copy")
-    give(second, third)
-    hub.call("POST", f"computers/{second.id}/revoke", dict(confirm_assigned=True))
-    move(hub, "rover", third)
+
+
+@case
+def worktree_of_a_retired_computer(company):
+    """A computer is retired while it holds the only checkout of an open task. The bot's next computer goes on from
+    the copy the old one made, with the commit that is on no task branch."""
+    hub = company.hub
+    old, new = (company.computer(name).enrol().start() for name in ("old", "new"))
+    old.bot("scout", origin=company.root / "scout.git")
+    origin = shared_origin(old.root)
+    task, link, folder = worktree_task(hub, old, "scout", "Weigh the anvil", in_worktree(
+        origin, "echo one > work.txt", COMMIT.format("work.txt")))
+    head = tip(folder)
+    copied(hub, task, head)
+    assert not tip(origin, link["branch"]), "the copy published the task's branch"
+    known = hub.rows("SELECT bot_id FROM attempts WHERE task_id=?", task)[0]["bot_id"]
+    go = give_bot(hub, "scout", known, old, new)
+    hub.call("POST", f"computers/{old.id}/revoke", dict(confirm_assigned=True))
+    go()
     hub.call("POST", f"tasks/{task}/comments", dict(text=f"acme-do again sh={quote(in_worktree(origin, 'ls'), safe='')}",
-                                                    to="bot:rover"))
-    did = eventually(lambda: third.journal("sh", "again"), 120, "the comment woke nobody")
-    assert did[0]["code"] == 0 and {"work.txt", "draft.txt", "more.txt"} <= set(did[0]["out"].split()), did
-    row = until_link(hub, task, lambda row: row["computer_id"] == third.id and row["state"] == "present",
-                     "the third computer has no checkout")
-    assert tip(third.projects / row["path"]) == head
+                                                    to="bot:scout"))
+    did = eventually(lambda: new.journal("sh", "again"), 120, "the comment woke nobody")
+    assert did[0]["code"] == 0 and "work.txt" in did[0]["out"].split(), did
+    row = until_link(hub, task, lambda row: row["computer_id"] == new.id and row["state"] == "present",
+                     "the new computer has no checkout")
+    assert row["branch"] == link["branch"] and tip(new.projects / row["path"]) == head, row
 
 
 @case
@@ -597,8 +646,8 @@ def worktree_prepared_for_a_waiting_task(company):
     # A hundred earlier checkouts, on no computer in particular.
     hub.change("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100) "
                "INSERT INTO task_links(id,task_id,kind,url,title,state,added_by,created_at,repo,branch,path,detail) "
-               "SELECT 'old'||i,t.id,'worktree','worktree:old'||i,'Old','present','bot:queue',t.created_at,'acme/old',"
-               "'old'||i,'old/'||i,'{\"owner\":\"bot:queue\"}' FROM n, tasks t WHERE t.id=?", other)
+               "SELECT 'old'||i,t.id,'worktree','worktree:old'||i,'Old','present',t.owner_id,t.created_at,'acme/old',"
+               "'old'||i,'old/'||i,json_object('owner',t.owner_id) FROM n, tasks t WHERE t.id=?", other)
     ask = "acme-do waits sh=" + quote(f'tico task worktree add file://{origin} --task "$HUB_TASK_ID"', safe="")
     task = hub.call("POST", "tasks", dict(title="Wait for a place", owner="bot:queue", message=ask))["task"]["id"]
     did = eventually(lambda: computer.journal("sh", "waits"), 120, "the task never ran")
@@ -840,7 +889,7 @@ def handed_over(company):
     hub.call("PUT", "providers", dict(choice, enabled=["openai", "anthropic"], expected_revision=settings["revision"]))
     computer.release("claude")
     try:
-        codex, claude = computer.bot("hand"), computer.bot("hand-claude", harness="claude")
+        codex, claude = computer.bot("hand"), computer.bot("hand-claude", harness="claude", model="claude-opus-5-6")
         sessions = {}
         for number, runner in enumerate((company.runner, company.other, company.runner, company.other)):
             if number:
@@ -924,6 +973,8 @@ class Company:
 
 def main():
     words, other = sys.argv[1:], None
+    defects = RUST_DEFECTS if "--rust" in words else {}
+    words = [word for word in words if word != "--rust"]
     if "--other" in words:
         at = words.index("--other")
         other = Path(words[at + 1]).resolve()
@@ -938,11 +989,18 @@ def main():
                 if wanted and function.__name__ not in wanted:
                     continue
                 began, mark = time.monotonic(), company.hub.log.stat().st_size
+                word = "ok    "
                 print("::group::" + function.__name__, flush=True)
                 try:
                     function(company)
+                    assert function.__name__ not in defects, "a known defect of this runner did not show"
                     print("ok %.1f s" % (time.monotonic() - began))
-                except Exception:
+                except Exception as error:
+                    reason = defects.get(function.__name__)
+                    if reason and str(error).startswith(reason):
+                        word = "KNOWN DEFECT"
+                        continue
+                    word = "FAILED"
                     failed.append(function.__name__)
                     traceback.print_exc(file=sys.stdout)
                     if company.hub.process is None:
@@ -951,7 +1009,7 @@ def main():
                 finally:
                     company.close_computers()
                     print("::endgroup::", flush=True)
-                    print(("FAILED " if failed and failed[-1] == function.__name__ else "ok     ") + function.__name__, flush=True)
+                    print(word, function.__name__, flush=True)
         finally:
             company.hub.stop()
     if failed:

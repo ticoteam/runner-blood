@@ -41,11 +41,24 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 | --- | --- |
 | Capabilities | `src/capabilities.blood` keeps one list for a real computer. It leaves out several turns of one bot at once, other model and browser exits, Antigravity plans, removing an account, burst machines, compute jobs, inbox rewrites, voice, and the relay and push hints. Without `"claim_work": true` it leaves out all account work too. The drivers compare the whole list. |
 | Readiness | `src/checkup.blood` looks for each provider command and asks for its version, looks for the computer's own sign-in, and checks that each bot's folder holds its rules. What it has not seen yet is not reported as ready. |
+| A bot's repository | `src/repository_facts.blood` says whether the bot's folder is a repository, at which commit, and whether all of it is published. Git runs beside the loop. The hub refuses to move a bot whose history is only here. |
+| Results | A result carries the optional fields that the hub lists in `runners/desired`: session, timings, kind of failure and the reset of a limit. A hub that lists none gets none. |
+| Task worktrees | Each heartbeat holds what the last look found in every checkout the hub knows here. See below. |
 
 ## A bot's folder
 
 * The folder is `bot-NAME` in the projects folder. The runner does not create it. A bot without one is reported as not ready, and its turn works in an empty folder of its own. Readiness also accepts `emp-NAME`, which a turn uses only when the bot's configuration names it.
 * One bot runs one turn at a time, and every turn works in that folder.
+
+## Task worktrees
+
+* The hub asks a computer to remove, restore or prepare a checkout. `src/worktree_desk.blood` runs each round of that work as one child process, `worktree-pass`, and `worktree-copy` for each copy. A turn that would use a checkout waits while it is being changed, and a change waits for such turns.
+* A checkout goes only when its commits and files are on the origin: on its task's branch, or in `wip/TASK-LINK`. One with a possible secret, a file such as `.env`, ignored files, a merge under way or edits that Git hides stays, and the hub hears why.
+* Commits that only this computer has are copied to `wip/TASK-LINK` while their task is open, soon after a turn and at most every five minutes.
+* A checkout of a bot that moved away is saved and removed, and its ignored files move to `.left-behind` beside it. The bot's new computer prepares it again from the task's branch or its copy. So does a computer that follows a retired one.
+* Nothing is checked out with less than 5 GB free.
+* A look costs one request and runs after a turn, every minute while turns run and every five minutes otherwise. A computer that never had a task worktree makes none.
+* There are no mirrors. The base clone in `repos` fetches straight from the origin with the bot's own access, so there is no mirror to refresh through the credential socket. If the origin does not answer, the clone is used as it is and the command says so.
 
 ## Files and settings
 
@@ -73,10 +86,8 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 * One frame to a provider is at most four million bytes. What a provider writes to its error output is not kept.
 * A person's own chat with the Assistant is given back before it starts, because the runner cannot yet prepare its private folder. The hub ends it after a few tries.
 * A bot that is new to this computer does not get a clone of its repository.
-* `runners/desired` is never read, so a result leaves out every optional field: its failure kind, limit reset, session and timings.
 * An existing folder is not pulled, a bot's changes to its own rules are not committed, and folders shared from another bot are not copied.
-* `worktree add`, `attach` and `setup`, which `tico task worktree` calls, do not check for free disk space, refresh a mirror through the credential socket, or take over the worktrees of a retired computer. The Rust runner does.
-* The hub's requests to remove, restore or back up a task's worktree are not carried out, and nothing is reported about them. The worktree stays on the computer.
+* With a GitHub App, the Rust runner clones each repository of its bots into `repos` ahead of time, reports each clone to the hub, and removes one that nobody used for 30 days. This runner clones a repository for its first worktree, reports nothing about it, and keeps it.
 * No profile, screen or maintenance command works outside the fixture.
 * Memory and processor load do not hold back a new turn.
 * The runner reports version 0.5.4, whatever it was built from.
@@ -91,6 +102,4 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 * On a full disk the store fails and the runner ends. Its supervisor starts it again, and turns continue once there is room. The Rust runner stays up, but a turn it took while the disk was full was neither started nor reported within two minutes of there being room again. The test hub does not give a turn out again when its lease ends, so that comparison is not part of the suite.
 * An update is checked before it is installed, not after. A new version that starts and then fails needs `update --rollback`.
 * macOS removes no caches, because it cannot say whether one is in use. It also hides the environment of its own programs, so a sweep can miss those.
-* The heartbeat does not say whether a bot's repository is present, at which commit, or published. The hub then lets a person move a bot whose history exists only on this computer. The Rust runner reports it and the hub refuses the move.
-* A state folder last used by the Rust runner opens, and so does the reverse, but a conversation starts a new provider session after the switch.
 * `doctor` reports a bot as not ready until login facts exist for its account. It does not use the checkup of the running runner.
