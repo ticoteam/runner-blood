@@ -2,7 +2,7 @@
 
 The runner has two sets of rules. A `.synthetic` file in the working folder keeps every command inside that folder's fixture, exactly as before, whatever `--config` or the environment say. Without the mark, `enroll`, `run`, `status`, `doctor`, `adopt`, `update`, `service`, `live`, `gh`, `git-credential` and `fixture-tools` are real. All other commands still need a fixture. One binary holds everything.
 
-This is experimental. It has only run against local stand-ins. No live enrollment, hub, account, release or service manager has been used, and this repository publishes no binary. The evidence is `tests/full_transport_auth.py` for the registration, `tests/full_e2e_real_mode.py` for a whole turn with hub tools, Git, `gh`, the model gateway and the browser, and `tests/full_real_scheduler.py` for what must not wait or get lost. The first two passed at 366ab92 on Linux and macOS ([verification](https://github.com/ticoteam/runner-blood/actions/runs/52491989204), [platforms](https://github.com/ticoteam/runner-blood/actions/runs/52491989197)). The third passed at f324bf6 on both systems ([run](https://github.com/ticoteam/runner-blood/actions/runs/52531145756)). Their hosted steps decide the outcome on each revision.
+This is experimental. It has only run against local stand-ins. No live enrollment, hub, account, release or service manager has been used, and this repository publishes no binary. The evidence is `tests/full_transport_auth.py` for the registration, `tests/full_providers_login.py` for provider commands and sign-ins, `tests/full_e2e_real_mode.py` for a whole turn with hub tools, Git, `gh`, the model gateway and the browser, and `tests/full_real_scheduler.py` for what must not wait or get lost. Their hosted steps decide the outcome on each revision. The hubs in the last three fail a run that asks for a route they do not know, except the event stream, which they leave out.
 
 | Command | Behavior |
 | --- | --- |
@@ -34,6 +34,18 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 | Killed runner | Every turn it had recorded is settled once at the next start as interrupted, and the hub gives it out again. Its token is only ever in memory, so it never goes on by itself. A claim that was not recorded yet returns to the hub when its lease ends. The Rust runner does the same. |
 | Model gateway restart | A relay that stops is started again at the same address with the same tokens, at first at once and then more and more slowly, up to ten seconds apart. |
 
+## What the hub is told
+
+| Part | Behavior |
+| --- | --- |
+| Capabilities | `src/capabilities.blood` keeps one list for a real computer. It leaves out several turns of one bot at once, other model and browser exits, Antigravity plans, removing an account, burst machines, compute jobs, inbox rewrites, voice, and the relay and push hints. Without `"claim_work": true` it leaves out all account work too. The drivers compare the whole list. |
+| Readiness | `src/checkup.blood` looks for each provider command and asks for its version, looks for the computer's own sign-in, and checks that each bot's folder holds its rules. What it has not seen yet is not reported as ready. |
+
+## A bot's folder
+
+* The folder is `bot-NAME` in the projects folder. The runner does not create it. A bot without one is reported as not ready, and its turn works in an empty folder of its own. Readiness also accepts `emp-NAME`, which a turn uses only when the bot's configuration names it.
+* One bot runs one turn at a time, and every turn works in that folder.
+
 ## Files and settings
 
 * The registration is `--config PATH`, then `TICO_RUNNER_CONFIG`, then `~/.config/tico/runner.json`. It is saved as 0600 in a 0700 folder. Its token can be `tico-file:/absolute/path`.
@@ -52,20 +64,26 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 
 ## Known gaps
 
-* Real compute jobs, side jobs, inbox rewrites, publishing for a bot and checkouts or worktrees of a bot's own repository do not exist in real mode. A turn works in its bot's folder.
-* A turn on a Tico model needs the Gateway's key from `runner-gateway-credentials`. This runner never asks for it, because it does not run a bot as a user of its own, and the Rust runner refuses such a turn for the same reason.
+* Compute jobs, side jobs, importers, inbox rewrites and publishing for a bot run only fixture workloads, so a real runner never offers them. An agent's command goes to another computer in the Pool.
+* A turn on a Tico model needs the Gateway's key from `runner-gateway-credentials`. This runner never asks for it, because it does not run a bot as a user of its own, and the Rust runner refuses such a turn for the same reason. The gateway grant in `tests/full_e2e_real_mode.py` exercises the relay and is not something a hub sends.
 * A limit above 24 hours is kept. The Rust runner shortens it for a turn on a Tico model.
 * A credential read that the hub refuses for good fails its turn in plain words. The Rust runner gives the turn back. Both give it back when the hub cannot answer.
 * A goal command fails if the hub does not answer its check within 15 seconds.
 * One event over two million bytes is refused by the hub, and the turn is then dropped here. The Rust runner loses the same event.
 * One frame to a provider is at most four million bytes. What a provider writes to its error output is not kept.
+* A person's own chat with the Assistant is given back before it starts, because the runner cannot yet prepare its private folder. The hub ends it after a few tries.
+* A bot that is new to this computer does not get a clone of its repository.
+* `runners/desired` is never read, so a result leaves out every optional field: its failure kind, limit reset, session and timings.
+* There are no task worktrees. An existing folder is not pulled, a bot's changes to its own rules are not committed, and folders shared from another bot are not copied. `worktree add`, `attach` and `setup`, which `tico task worktree` calls, exist only in the fixture.
+* No profile, screen or maintenance command works outside the fixture.
+* Memory and processor load do not hold back a new turn.
+* The runner reports version 0.5.4, whatever it was built from.
 * The binary has no embedded root list. On macOS it reads `/etc/ssl/cert.pem`, so a CA that exists only in the keychain needs `TICO_CA_BUNDLE`.
 * Updates start only from the command. There is no polling, deferral or default release source, and releases carry a checksum but no signature.
-* Compute commands, importers and inbox rewrites run only fixture workloads, so a real runner never offers them. An agent's command goes to another computer in the Pool.
 * Capacity is measured from the whole computer. cgroup CPU limits are ignored.
 * Installed provider CLIs, GitHub, a real Chrome and a real gateway have never been used. The tests use fakes for all four.
 * A relay that stops cuts the calls under way. If another program takes its port before it is back, that turn's later calls fail.
 * Tool connections go to the hub's own proxy with the token the hub gave, so a turn never uses the relay's `tool` leases.
 * A voice turn's processes carry no mark. Marks left by a runner that crashed are not swept.
 * macOS removes no caches, because it cannot say whether one is in use. It also hides the environment of its own programs, so a sweep can miss those.
-* `doctor` reports a bot as not ready until login facts exist for its account.
+* `doctor` reports a bot as not ready until login facts exist for its account. It does not use the checkup of the running runner.

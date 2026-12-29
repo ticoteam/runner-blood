@@ -132,7 +132,7 @@ def disabled():
         run(hub)
         assert len(hub.completions) == 1
         assert not any(path.startswith(ACTIONS) for path in case.paths), case.paths
-        assert all("harnesses" not in beat for beat in case.beats)
+        assert case.beats and all("harnesses" not in beat for beat in case.beats)
         assert not (hub.root / STATE).exists() and not (hub.root / COPIES).exists()
 
 
@@ -616,7 +616,7 @@ def shared_readiness():
                 case.config = dict(login_holds=[])
             run(case.hub)
             rows = [b["runtimes"]["codex"]["profiles"] for b in case.beats]
-            assert all("shared_login" not in r["work"] for r in rows)
+            assert rows and all("shared_login" not in r["work"] for r in rows)
             if negotiated:
                 assert rows[-1]["shared"].get("shared_login") is True
             else:

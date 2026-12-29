@@ -161,7 +161,7 @@ def run(hub, *, kept=()):
     done = subprocess.run([integration.RUNNER, "run"], **hub.options, check=True, timeout=35,
                           stderr=subprocess.PIPE, text=True)
     assert not hub.errors and hub.heartbeat
-    assert all(result["outcome"] == "completed" for result in hub.completions.values())
+    assert hub.completions and all(result["outcome"] == "completed" for result in hub.completions.values())
     assert "synthetic-private-output" not in done.stderr and "antigravity-oauth" not in done.stderr
     # The folder, its record and the turn homes are all gone.
     assert not list(hub.root.glob(".page-*"))

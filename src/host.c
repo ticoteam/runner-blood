@@ -1827,23 +1827,6 @@ int32_t dev_hold(const char *path, size_t n) {
     return n && copy_text(name, sizeof name, path, n) ? hold(name) : -1;
 }
 
-/* A killed runner leaves the lease files of its attempts, each with a bearer
- * token. Only the holder of the lock may call this: no file is in use then. */
-static void drop_old_leases(void) {
-    DIR *dir = opendir(".");
-    struct dirent *entry;
-    if (!dir) return;
-    while ((entry = readdir(dir))) {
-        const char *name = entry->d_name;
-        size_t n = strlen(name);
-        struct stat st;
-        if (n == 12 && !strncmp(name, ".turn-", 6) &&
-            strspn(name + 6, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") == 6 &&
-            !lstat(name, &st) && S_ISREG(st.st_mode)) unlink(name);
-    }
-    closedir(dir);
-}
-
 /* Enter the private state folder of one registration. 1 means this process
  * holds it, 0 means another process does, -1 means it cannot be used. The
  * lock file is the one the reference runner takes, so both exclude each other. */
@@ -1862,7 +1845,6 @@ int32_t dev_live_state(const char *dir, size_t n) {
     uint8_t own[PATH_MAX + 1];
     (void)dev_self_path(own, sizeof own);
     int held = hold("runner.lock");
-    if (held == 1) drop_old_leases();
     return held == 1 && !catch_signals() ? -1 : held;
 }
 

@@ -1,6 +1,6 @@
 # Real provider commands, sign-ins and plan readings
 
-Status: `login` and the native tests below passed in hosted verification at 366ab92, on [Linux](https://github.com/ticoteam/runner-blood/actions/runs/52491989204) and on [three platforms](https://github.com/ticoteam/runner-blood/actions/runs/52491989197). Every provider and vendor in them is a stand-in. `scheduler` rows are newer and name their own run in [real mode](real-mode.md).
+Status: `tests/full_providers_login.py` runs these paths on Linux and macOS on each revision. It proves them against copies of itself that stand in for the provider commands. No vendor command, account or service has been used.
 
 A runner started from a registration uses the paths below. A runner started from a synthetic fixture never does. `is_synthetic()` alone decides, because the in-memory configuration of a real runner also carries a `synthetic` key. Work is taken only when the registration sets `claim_work` to true.
 
@@ -20,7 +20,7 @@ Parts of the contract are adapted from Tico's Apache-2.0 runner at c4cf6bd113. E
 | A plan's sign-in file is removed when the last command on its home ends, and at the next start after a crash. Its sessions stay | `src/accounts/plan_homes.blood` | Native tests. `antigravity`, `leftovers` |
 | Conversations of a plan lent to one attempt. Its home and sign-in go away with the turn. The folders that hold its transcripts are links to a lasting place: the computer's own `.claude` and `.gemini` folders, and the plan's folder for Codex | `src/turn_homes.blood`, `src/turn_homes.c`, `src/providers/real_launch.blood` | Native test. `lent_plans` |
 | MCP servers a harness can receive | `src/providers/real_mcp.blood` | Native tests |
-| Tico's own tool server named in the settings of all four commands, with the lease descriptor and never the token | `src/providers/real_mcp.blood`, `src/providers/real_launch.blood` | Native tests. `launches` and `antigravity` check the entry. `tests/full_e2e_real_mode.py` makes a call through it |
+| Tico's own tool server named in the settings of all four commands, with the lease descriptor and never the token. The server is `fixture-tools`, see [real mode](real-mode.md) | `src/providers/real_mcp.blood`, `src/providers/real_launch.blood` | Native tests. `launches` and `antigravity` check the entry. `tests/full_e2e_real_mode.py` makes a tool call through it |
 | Antigravity usage after a turn, once in ten minutes for each plan, with a private copy of the sign-in | `src/accounts/agy_usage.blood` | Native tests. `antigravity` |
 | Leased Claude and Codex refreshes with a saved receipt, Codex usage and models, Claude usage | `src/accounts/real_plans.blood`, `src/accounts/codex_talk.blood` | Native tests. `plan_jobs` and `garbled_logins`, except the Claude usage request, which has one fixed vendor address and is never made in a test |
 | A Codex plan token that expires during a turn. The turn waits up to eight seconds for a newer one from the hub and then goes on | `src/accounts/codex_renewals.blood`, `src/providers/codex.blood` | Native tests. `renewal` |

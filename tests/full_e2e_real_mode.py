@@ -150,6 +150,7 @@ import hashlib  # noqa: E402
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
 import http.client  # noqa: E402
 import platform  # noqa: E402
+import re  # noqa: E402
 import resource  # noqa: E402
 import shutil  # noqa: E402
 import signal  # noqa: E402
@@ -165,6 +166,15 @@ BROWSER = Path(__file__).resolve().parent / "fake-browser-cdp"
 RUNNER_TOKEN = "synthetic-runner-token"
 PASSWORD = "fixture-site-password"
 SITES = ["example.test"]
+# What the runner offers here, in the order it is sent. The hub acts on every
+# name. There is no Antigravity on the fixture's PATH, and there is a browser.
+OFFERED = """task_lanes_v2 session_roots_v1 task_goals_v1 capacity_continue_v1 source_continue_v1
+    model_sign_out_v1 model_connect_v1 claude_login_v1 turns_at_once_v1 private_lanes_v1 model_subscriptions_v1
+    attempt_credentials_v1 model_subscription_activation_v1 threads_v1 harness_allocation_v1 make_page
+    fork_session_v1 fresh_session_v1 plan_switch_resume_v1 browser_v1 plan_usage_v1""".split()
+# A hub without push answers this with 404 and the runner asks on a timer. The
+# transport driver serves it. Any other route this hub does not know is a fault.
+UNSERVED = re.compile(r"runners/me/events\?kind=(mac|linux)")
 
 
 class API(BaseHTTPRequestHandler):
@@ -217,6 +227,19 @@ class Hub(Quiet):
         self.commands, self.pages = [], {}
         self.beats, self.git_asks, self.tool_calls = [], [], []
         self.events, self.completions = defaultdict(list), {}
+        self.offered = None  # the capabilities of the last heartbeat
+        self.strange = set()  # routes this hub does not know
+
+    def claimed(self, body):
+        """The next turn, once the runner has said what it can do and for a bot that is free."""
+        if self.offered is None or not self.turns or self.turns[0]["bot"] in body["busy_bots"]:
+            return None
+        return self.turns.pop(0)
+
+    def unknown(self, path):
+        if not UNSERVED.fullmatch(path):
+            self.strange.add(path)
+        return 404, {}
 
     def answer(self, path, body, token, key):
         if path == "runners/enroll":
@@ -250,7 +273,7 @@ class Hub(Quiet):
         self.tool_calls.append(path)
         if path == "me":
             return 200, dict(kind="bot", tool_packs=["core"])
-        return (200, dict(name="Fixture Team", members=[])) if path == "org?team=R%26D" else (404, {})
+        return (200, dict(name="Fixture Team", members=[])) if path == "org?team=R%26D" else self.unknown(path)
 
     def runner_answer(self, path, body, key):
         if path == "runners/assignments":
@@ -261,9 +284,18 @@ class Hub(Quiet):
             return 200, dict(readiness_browser=True)
         if path == "runners/heartbeat":
             self.beats.append(json.dumps(body))
+            self.offered = body["capabilities"]
             return 200, dict(turns_at_once=2)
         if path == "jobs/claim":
-            return 200, dict(attempt=self.turns.pop(0) if self.turns else None)
+            return 200, dict(attempt=self.claimed(body))
+        if path == "runner-claude-logins":
+            return 200, {}
+        if path == "runner-logins":
+            return 200, dict(logins=[])
+        if path == "runner-credential-imports":
+            return 200, dict(imports=[])
+        if path == "runner-credential-grants":
+            return 200, dict(bots=dict(demo=["OPENROUTER_API_KEY"]))
         if path == "github/token":
             self.git_asks.append(body)
             ends = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
@@ -277,7 +309,7 @@ class Hub(Quiet):
             self.pages[name] = body
             return 200, {}
         if not path.startswith("attempts/"):
-            return 404, {}
+            return self.unknown(path)
         _, attempt, action = path.split("/", 2)
         if action == "events":
             self.events[attempt] += body["events"]
@@ -285,7 +317,9 @@ class Hub(Quiet):
         if action == "complete":
             self.completions[attempt] = body
             return 200, {}
-        return (200, {}) if action in ("started", "inputs", "renew") else (404, {})
+        if action == "skills":
+            return 200, dict(skills=[])
+        return (200, {}) if action in ("started", "inputs", "renew") else self.unknown(path)
 
     def browse(self, name, verb, **more):
         with self.guard:
@@ -504,6 +538,7 @@ def check_turn(root, hub, models, state, wait):
     start = one(root, "start")
     env = start["env"]
     assert start["marker"] == ATTEMPT and env["HUB_API_URL"] == hub.url
+    assert Path(start["cwd"]) == root / "work/bot-demo", "a turn works in its bot's own folder"
     # A turn starts with none of the secrets it can ask for.
     shown = json.dumps(start | {"marker": ""})
     for secret in (ATTEMPT, RUNNER_TOKEN, MODEL_KEY, GIT_TOKEN, GH_TOKEN, "operator-gh-token", PASSWORD):
@@ -628,6 +663,8 @@ def check_run(root, hub, models, config, trusted):
             # macOS hides the environment of its own programs, and with it the mark.
             wait(lambda: gone(stray[0]), 40, "the sweep after the turn")
             wait(lambda: "that a finished turn left running" in output.read_text(), 10, "the note about the sweep")
+        else:
+            print("NOT CHECKED here: the sweep of a program a turn left behind", flush=True)
 
         # The browser is still open, so stopping has to end it too.
         browser = pages(state, "start")[-1]["pid"]
@@ -645,6 +682,11 @@ def check_run(root, hub, models, config, trusted):
             if not gone(pid):
                 os.kill(pid, signal.SIGKILL)
 
+    assert hub.offered == OFFERED, hub.offered
+    ready = json.loads(hub.beats[-1])["readiness"]
+    assert {name: row["installed"] for name, row in ready["runtimes"].items() if row["installed"]} == {"pi": True}, ready
+    assert ready["bots"]["demo"]["ready"] and ready["bots"]["demo"]["repository_present"], ready
+    assert not hub.strange, sorted(hub.strange)
     kept = said.encode() + b"\n".join(path.read_bytes() for path in state.rglob("*") if path.is_file())
     for secret in (ATTEMPT, RUNNER_TOKEN, MODEL_KEY, GIT_TOKEN, GH_TOKEN, lent):
         assert secret.encode() not in kept, secret
@@ -655,8 +697,9 @@ def check_run(root, hub, models, config, trusted):
 def main():
     with tempfile.TemporaryDirectory(prefix="runner-e2e-") as scratch:
         root = Path(scratch).resolve()
-        for name in ("bin", "work/secrets"):
+        for name in ("bin", "work/secrets", "work/bot-demo"):
             (root / name).mkdir(parents=True)
+        (root / "work/bot-demo/AGENTS.md").write_text("# Demo\n")
         for name in ("pi", "gh"):
             shutil.copy(__file__, root / "bin" / name)
             (root / "bin" / name).chmod(0o700)

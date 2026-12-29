@@ -380,6 +380,8 @@ def main():
     ignored = sum(row[4] == "ignored" for row in rows)
     notes.extend(["", f"Includes {ignored} ignored test declarations.",
                   "Only individual behavioral assertions can be verified. A related suite's result alone cannot establish coverage.",
+                  "Verified rows ran in the synthetic fixture. No row shows that a real computer does the same.",
+                  "Missing counts only paths no mapping names, so zero does not mean that nothing is missing.",
                   "See docs/reference.md for interpretation and extraction limits."])
     text = "\n".join(notes) + "\n"
     (args.out / "reference-summary.md").write_text(text, encoding="utf-8")

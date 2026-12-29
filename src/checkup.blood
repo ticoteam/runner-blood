@@ -1,0 +1,272 @@
+namespace runner
+
+// What a real computer reports about its AI commands and its bots' folders.
+// Each command is asked for its version and whether it is signed in, on its
+// own process and between other work. Nothing here is assumed: a command that
+// has not answered yet is reported as unknown.
+priv struct CheckRun {
+    harness: str
+    program: str
+    vars: Map<str, str> = []
+    banner: str = ""
+    // True once the version is known and the sign-in question is running.
+    asking: bool = false
+    run: RealRun = RealRun {}
+}
+
+priv struct Checkup {
+    on: bool = false
+    base: RealTurn = RealTurn {}
+    began: u64 = 0
+    due: u64 = 0
+    signing: bool = false
+    runs: Vec<CheckRun> = []
+    // One probe per harness in the catalog's own words.
+    found: Map<str, str> = []
+    // The variable names each bot was granted, once the hub has said.
+    grants: std.json.Value = .Null
+    grants_due: u64 = 0
+    grants_asked: bool = false
+    call: Flight = Flight {}
+}
+
+priv const CHECK_EVERY: u64 = 300000
+priv const CHECK_AGAIN: u64 = 30000
+// The first heartbeat waits this long for the answers and then goes without.
+priv const CHECK_FIRST: u64 = 20000
+priv const CHECK_UNKNOWN: str = "{\"installed\":true,\"authenticated\":\"unknown\"}"
+
+priv fn open_checkup(config: std.json.Value, live: bool) -> Checkup needs { Local, std.sys.Fs } {
+    if !live { return Checkup {} }
+    let base = RealTurn { active: true }
+    real_bind(mut base, config)
+    base.root = std.sys.Fs.resolve(".") ?? "/"
+    Checkup { on: true, base }
+}
+
+priv fn checkup_settled(c: Checkup, now: u64) -> bool {
+    if !c.on { return true }
+    if c.began == 0 { return false }
+    now >= c.began + CHECK_FIRST || (c.runs.is_empty() && !c.found.is_empty() && c.grants_asked)
+}
+
+priv fn checkup_stop(mut c: Checkup) needs { Local } {
+    for i in 0..c.runs.len() { real_run_stop(mut c.runs[i].run) }
+    c.runs = []
+    abandon(mut c.call)
+}
+
+// Start with the version. The sign-in question follows on the same program.
+priv fn check_begin(mut c: Checkup, id: str, now: u64) needs { Local, std.sys.Fs } {
+    let vars = real_inherited()
+    let program = account_program(c.base, id, mut vars)
+    if program.is_empty() {
+        c.found.insert(id.clone(), r#"{"installed":false}"#)
+        return
+    }
+    let home = vars.lookup("HOME") ?? ""
+    // A sign-in kept in the keychain is found only without this setting.
+    if id == "antigravity" && !agy_files("$home/.gemini") { agy_keychain(mut vars) }
+    let r = CheckRun { harness: id.clone(), program, vars }
+    let args = runner.catalog.version_arguments(id)
+    // One that cannot start is read as one that failed.
+    let _ = real_run_open(mut r.run, r.program, args, c.base.root, r.vars, "", now + 15000)
+    c.runs.push(move r)
+}
+
+// The finished probe, or nothing while the command is still running.
+priv fn check_step(mut r: CheckRun, root: str, now: u64) -> Option<str> needs { Local } {
+    let state = real_run_step(mut r.run, now)
+    if state == "waiting" { return .None }
+    let text = if state == "done" { real_run_text(r.run) } else { "" }
+    let worked = state == "done" && r.run.code == 0
+    r.run = RealRun {}
+    if r.asking { return .Some(check_probe(r.harness, r.banner, state, worked, text)) }
+    if worked { r.banner = text.trim() }
+    let args = runner.catalog.sign_in_arguments(r.harness)
+    // A command whose key belongs to each bot has nothing to be asked.
+    if args.is_empty() { return .Some(check_probe(r.harness, r.banner, "none", true, "")) }
+    r.asking = true
+    let program = r.program.clone()
+    // Codex answers on its error stream, which is not read otherwise.
+    if r.harness == "codex" {
+        args = merged_arguments(program, args)
+        program = "/bin/sh"
+    }
+    let cwd = r.vars.lookup("HOME") ?? root.clone()
+    let until = now + runner.catalog.sign_in_seconds(r.harness) * 1000
+    if real_run_open(mut r.run, program, args, cwd, r.vars, "", until) { return .None }
+    .Some(check_probe(r.harness, r.banner, "failed", false, ""))
+}
+
+priv fn check_probe(harness: str, banner: str, state: str, worked: bool, text: str) -> str {
+    let status = std.json.object()
+    status.push("ok", .Bool(worked))
+    status.push("timed_out", .Bool(state == "timeout"))
+    status.push("unavailable", .Bool(state == "failed"))
+    if harness == "claude-code" { status.push("reply", check_reply(text)) }
+    else { status.push("stdout", .Str(if text.len() > 65536 { "" } else { text.clone() })) }
+    let row = std.json.object()
+    row.push("installed", .Bool(true))
+    row.push("version", .Str(if banner.len() > 200 { "" } else { banner.clone() }))
+    row.push("fixture_status", status.finish())
+    row.finish().encode()
+}
+
+// Only whether and how it is signed in. The answer also names the account.
+priv fn check_reply(text: str) -> std.json.Value {
+    let whole = json(text)
+    if !whole.is_object() {
+        for line in text.split("\n") {
+            let part = json(line)
+            if field(part, "loggedIn").is_bool() { whole = part; break }
+        }
+    }
+    if !field(whole, "loggedIn").is_bool() { return .Null }
+    let row = std.json.object()
+    row.push("loggedIn", field(whole, "loggedIn"))
+    row.push("authMethod", .Str(string(whole, "authMethod")))
+    row.finish()
+}
+
+// True when an answer changed and the hub should hear of it. A sign-in that
+// just ended, or a change at the hub, is looked at again without waiting.
+priv fn checkup_tick(mut c: Checkup, port: u64, now: u64, signing: bool, woken: bool, mut scratch: std.bytes.Bytes) -> bool
+    needs { Local, std.sys.Fs } {
+    if !c.on { return false }
+    if c.began == 0 { c.began = now }
+    if c.signing && !signing { c.due = now }
+    c.signing = signing
+    if woken && c.grants_due > now + CHECK_AGAIN { c.grants_due = now }
+    let changed = grants_tick(mut c, port, now, mut scratch)
+    if c.runs.is_empty() && now >= c.due {
+        c.due = now + CHECK_EVERY
+        for id in runner.catalog.harnesses() { check_begin(mut c, id, now) }
+    }
+    let root = c.base.root.clone()
+    let i: u64 = 0
+    while i < c.runs.len() {
+        let ended = check_step(mut c.runs[i], root, now)
+        let .Some(probe) = ended else { i += 1; continue }
+        let id = c.runs[i].harness.clone()
+        let _ = c.runs.try_remove(i)
+        let status = field(json(probe), "fixture_status")
+        if flag(status, "timed_out") || flag(status, "unavailable") { c.due = std.num.min<u64>(c.due, now + CHECK_AGAIN) }
+        if (c.found.lookup(id) ?? "") != probe { changed = true }
+        c.found.insert(id, probe)
+    }
+    changed && checkup_settled(c, now)
+}
+
+priv fn grants_tick(mut c: Checkup, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
+    if c.call.handle.is_none() && now < c.grants_due { return false }
+    let .Some(answer) = hub_ask(mut c.call, false, port, "runner-credential-grants", "", "", mut scratch) else { return false }
+    c.grants_asked = true
+    c.grants_due = now + (if success(answer) { CHECK_EVERY } else { CHECK_AGAIN })
+    let bots = field(answer.body, "bots")
+    if !success(answer) || !bots.is_object() || bots == c.grants { return false }
+    c.grants = bots
+    true
+}
+
+// The folder below the projects folder that is a bot's own. An older checkout
+// may still have the emp- name.
+priv fn bot_folder(projects: str, bot: str, config: std.json.Value) -> str needs { std.sys.Fs } {
+    let named = string(config, "folder")
+    if identifier(named) && !named.starts_with(".") { return std.path.join(projects, named) }
+    let path = std.path.join(projects, "bot-$bot")
+    if (try std.sys.Fs.lstat(path)) is .Ok(_) { return path }
+    let old = std.path.join(projects, "emp-$bot")
+    if (try std.sys.Fs.lstat(old)) is .Ok(_) { old } else { path }
+}
+
+// An instruction file marks a folder as a bot's repository.
+priv fn bot_present(folder: str) -> bool needs { std.sys.Fs } {
+    for name in ["AGENTS.md", "AGENT.md"] {
+        // It may be a link to another file in the same repository.
+        if (try std.sys.Fs.resolve("$folder/$name")) is .Ok(found) {
+            if (try std.sys.Fs.lstat(found)) is .Ok(stat) { if stat.kind is .File { return true } }
+        }
+    }
+    false
+}
+
+// The assignments with what was measured beside each. The catalog turns this
+// into the report, as it does for a fixture that declares the same fields.
+priv fn checkup_assignments(c: Checkup, config: std.json.Value, assignments: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    if !c.on { return assignments.clone() }
+    let entries: Vec<std.json.Value> = []
+    for entry in harness_entries(assignments) {
+        let bot = string(entry, "bot")
+        let cfg = field(entry, "config")
+        let id = runner.catalog.resolve(cfg)
+        let item = command_row(entry, "probe", json(c.found.lookup(id) ?? CHECK_UNKNOWN))
+        let present = c.base.projects.starts_with("/") && identifier(bot) && bot_present(bot_folder(c.base.projects, bot, cfg))
+        item = command_row(item, "repository_present", .Bool(present))
+        if id == "pi" {
+            if c.grants.is_object() {
+                let held = false
+                for name in rows(field(c.grants, bot)) { if name == .Str("OPENROUTER_API_KEY") { held = true } }
+                item = command_row(item, "bot_key", .Bool(held))
+            } else { item = command_row(item, "probe", without_field(command_row(field(item, "probe"), "authenticated", .Str("unknown")), "fixture_status")) }
+        }
+        entries.push(item)
+    }
+    let probes = std.json.object()
+    for id in runner.catalog.harnesses() { probes.push(id, json(c.found.lookup(id) ?? CHECK_UNKNOWN)) }
+    let out = std.json.object()
+    out.push("assignments", json(std.json.encode(entries)))
+    out.push("probes", probes.finish())
+    out.push("default_profile", field(config, "default_profile"))
+    out.push("measured", .Bool(true))
+    out.finish()
+}
+
+test "a command's own answer decides what is reported" {
+    let signed = shown_probe("claude-code", "done", true, "{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"person@example.invalid\"}\n")
+    assert signed == "ready:Signed in with claude.ai"
+    assert shown_probe("claude-code", "done", false, "notice\n{\"loggedIn\":false}\n") == "missing:Claude login required"
+    assert shown_probe("claude-code", "done", false, "crash") == "failed:Claude Code sign-in could not be checked"
+    assert shown_probe("codex", "done", true, "Logged in using ChatGPT\n") == "ready:Signed in with ChatGPT"
+    assert shown_probe("codex", "done", false, "Not logged in\n") == "missing:Codex login required"
+    assert shown_probe("codex", "timeout", false, "") == "failed:Codex sign-in check timed out"
+    assert shown_probe("antigravity", "done", false, "Please sign in first\n") == "missing:Antigravity sign-in required"
+    assert !check_probe("claude-code", "", "done", true, "{\"loggedIn\":true,\"email\":\"person@example.invalid\"}").contains("person@")
+}
+
+priv fn shown_probe(id: str, state: str, worked: bool, text: str) -> str {
+    let probe = check_probe(id, "", state, worked, text)
+    let list = "[{\"bot\":\"demo\",\"config\":{\"runtime\":\"$id\",\"harness\":\"$id\"},\"probe\":$probe}]"
+    let report = runner.catalog.readiness(json(list))
+    let name = if id == "claude-code" { "claude" } else { id.clone() }
+    let row = field(field(report, "runtimes"), name)
+    "${string(row, "authenticated")}:${string(row, "detail")}"
+}
+
+test "readiness says what was found and nothing more" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let c = Checkup { on: true, base: RealTurn { active: true, projects: dir.path().clone() } }
+        std.sys.Fs.create_dir_mode("${dir.path()}/bot-one", 448)?
+        std.sys.Fs.create_dir_mode("${dir.path()}/emp-two", 448)?
+        std.sys.Fs.write_durable("${dir.path()}/emp-two/AGENTS.md", "rules", .Stable)?
+        c.found.insert("codex", r#"{"installed":false}"#)
+        c.found.insert("pi", check_probe("pi", "0.80.1", "none", true, ""))
+        c.grants = json(r#"{"two":["OPENROUTER_API_KEY"]}"#)
+        let list = json(r#"[{"bot":"one","config":{"runtime":"codex","harness":"codex"}},{"bot":"two","config":{"runtime":"pi","harness":"pi"}},{"bot":"three","config":{"runtime":"pi","harness":"pi"}}]"#)
+        let report = runner.catalog.readiness(checkup_assignments(c, .Null, list))
+        let bots = field(report, "bots")
+        let one = field(bots, "one")
+        assert !flag(one, "ready") && !flag(one, "repository_present")
+        assert field(one, "problems").encode() == r#"["Missing bot repository or AGENTS.md","Runtime executable is not on PATH"]"#
+        assert flag(field(bots, "two"), "ready") && flag(field(bots, "two"), "repository_present")
+        assert field(field(bots, "three"), "problems").encode().contains("OpenRouter API key required")
+        // Nobody has asked this one yet. That is neither ready nor refused.
+        let quiet = field(field(report, "runtimes"), "antigravity")
+        assert string(quiet, "authenticated") == "unknown" && flag(quiet, "installed")
+        assert !flag(field(field(report, "runtimes"), "codex"), "installed")
+        assert !flag(report, "worktrees") && !flag(report, "worktree_waits")
+        assert !report.encode().contains("ynthetic")
+    }
+}

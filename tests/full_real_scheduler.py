@@ -240,7 +240,9 @@ if NAME in VERSIONS:
         print(VERSIONS[NAME])
     elif "HUB_TOKEN" not in os.environ:
         # The check of a login that was just put in place of the person's own.
-        if sys.argv[1:] == ["login", "status"] and "CODEX_HOME" not in os.environ and (HOME / "check-waits").exists():
+        # The runner also asks this about the login that was there before.
+        if (sys.argv[1:] == ["login", "status"] and "CODEX_HOME" not in os.environ and (HOME / "check-waits").exists()
+                and "connected-refresh" in (HOME / ".codex/auth.json").read_text()):
             journal("placed")
             time.sleep(60)
         # Usage reads and sign-in checks are the other driver's stand-ins.
@@ -335,6 +337,8 @@ class Hub(base.Hub):
                     return 409, dict(code="not_started", detail="Acknowledge start before completing work")
                 super().answer(path, body, token, key)
                 return 200, dict(message=dict(text="x" * self.padding.get(name, 0)))
+        if path.startswith("skills/bundles/"):
+            return 404, {}
         if path == "runner-claude-logins":
             _, reply = super().answer(path, body, token, key)
             newer = [row for held in body["live"] for row in self.tokens.get(held["revision"], [])]
@@ -345,7 +349,7 @@ class Hub(base.Hub):
         if path == "credential-runtime" and token.removesuffix("-attempt-token") in self.unready:
             return 503, {}
         if path == "runners/heartbeat":
-            self.beats.append(json.dumps(body))
+            super().answer(path, body, token, key)
             return 200, dict(turns_at_once=8, subscription_accounts=True)
         return super().answer(path, body, token, key)
 
@@ -379,8 +383,8 @@ def attempt(hub, name, harness, case, config=None, **refs):
 
 
 def apart(rows):
-    """Turns of one bot that run side by side, which the hub allows only in lanes of their own."""
-    return [dict(row, lane=f"entity:{row['id']}") for row in rows]
+    """Turns that run side by side. One bot takes one turn at a time, so each has a bot of its own."""
+    return [dict(row, bot=f"demo-{row['id']}") for row in rows]
 
 
 @contextmanager
@@ -563,7 +567,7 @@ def container_stop():
             process.send_signal(signal.SIGTERM)
             time.sleep(1)
             beats = len(hub.beats)
-            hub.turns.append(attempt(hub, "late", "pi", "hello"))
+            hub.turns += apart([attempt(hub, "late", "pi", "hello")])
             until(hub, lambda: len(hub.beats) > beats, 60, process)
             (hub.root / "finish").touch()
             assert process.wait(30) == 0, hub.completions

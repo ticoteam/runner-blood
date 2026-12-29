@@ -16,7 +16,7 @@ priv fn observation(entry: std.json.Value, id: str) -> std.json.Value {
     let compat = compatibility(id, banner, child(probe, "broken"))
     let auth = filled(text(probe, "authenticated"), "ready")
     let evidence = child(probe, "fixture_status")
-    let description = "Synthetic provider ready"
+    let description = "Provider ready"
     if !installed {
         auth = "missing"
         description = "Runtime executable is not on PATH"
@@ -36,6 +36,8 @@ priv fn observation(entry: std.json.Value, id: str) -> std.json.Value {
         description = "OpenRouter API key required"
     } else if auth == "missing" || auth == "failed" {
         description = "Runtime sign-in is not ready"
+    } else if auth == "unknown" {
+        description = "Sign-in has not been checked yet"
     } else if auth != "ready" {
         auth = "failed"
         description = "Unknown provider state"
@@ -224,15 +226,18 @@ pub fn readiness(assignments: std.json.Value) -> std.json.Value {
         }
     }
     for id in ids() {
-        statuses.push(runtime(id), runtime_snapshot(id, entries, text(assignments, "default_profile")))
+        statuses.push(runtime(id), runtime_snapshot(id, entries, text(assignments, "default_profile"), child(child(assignments, "probes"), id)))
     }
     let result = std.json.object()
     result.push("schema_version", std.json.Value.from_u64(1))
     result.push("runtimes", statuses.finish())
     result.push("bots", bots.finish())
-    result.push("worktrees", .Bool(true))
-    result.push("worktree_waits", .Bool(true))
-    result.push("worktree_recovery", .Bool(true))
+    // The hub sends worktrees to a computer that says it makes them. The
+    // commands behind that run in a fixture only.
+    let makes = !yes(assignments, "measured")
+    result.push("worktrees", .Bool(makes))
+    result.push("worktree_waits", .Bool(makes))
+    result.push("worktree_recovery", .Bool(makes))
     let isolated = yes(assignments, "isolated")
     result.push("isolated", .Bool(isolated))
     if !isolated && yes(assignments, "cloud_machine") && yes(assignments, "readiness_trust") {

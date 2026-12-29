@@ -12,4 +12,6 @@ Reference [runner-rs at c4cf6bd113](https://github.com/ticoteam/tico/tree/c4cf6b
 
 Includes 33 ignored test declarations.
 Only individual behavioral assertions can be verified. A related suite's result alone cannot establish coverage.
+Verified rows ran in the synthetic fixture. No row shows that a real computer does the same.
+Missing counts only paths no mapping names, so zero does not mean that nothing is missing.
 See docs/reference.md for interpretation and extraction limits.
