@@ -57,7 +57,7 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 * If the relay stops during a turn, that turn's gateway calls fail. The next turn starts a new one.
 * Tool connections go to the hub's own proxy with the token the hub gave, so a turn never uses the relay's `tool` leases.
 * A voice turn's processes carry no mark.
-* On a full disk the store fails and the runner ends. Its supervisor starts it again, and turns continue once there is room. The Rust runner stays up.
+* On a full disk the store fails and the runner ends. Its supervisor starts it again, and turns continue once there is room. The Rust runner stays up, but a turn it took while the disk was full was neither started nor reported within two minutes of there being room again. The test hub does not give a turn out again when its lease ends, so that comparison is not part of the suite.
 * An update is checked before it is installed, not after. A new version that starts and then fails needs `update --rollback`.
 * macOS removes no caches, because it cannot say whether one is in use. It also hides the environment of its own programs, so a sweep can miss those.
 * `doctor` reports a bot as not ready until login facts exist for its account.
