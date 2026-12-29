@@ -737,7 +737,13 @@ def garbled_logins():
         hub.logins = [dict(id="login-1", kind="connect", runtime="codex")]
         hub.garbled = {renewed, saved}
         (hub.root / "approved").touch()
-        log = runs(hub, lambda: hub.reports.get(renewed) and hub.reports.get(saved))
+
+        def settled():
+            # A runner stopped before it read the answer keeps its receipt, to send it again.
+            return hub.reports.get(renewed) and hub.reports.get(saved) and not list(
+                hub.state.glob("claude-logins/one/pending-*"))
+
+        log = runs(hub, settled)
         assert not hub.garbled
         (_, answer), = hub.reports[renewed]
         assert answer["state"] == "succeeded"
