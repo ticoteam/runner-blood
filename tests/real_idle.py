@@ -305,12 +305,13 @@ def first_texts_at_once(test):
     with test.computer(12, (100, 10_000_000, 0)) as c:
         c.launch()
         c.settled()
-        c.hub.slow = .3
         ids = [f"w0t{number:02d}" for number in range(12)]
         c.hub.offer([bench.attempt(aid, bot, c.turns) for aid, bot in zip(ids, c.hub.bots, strict=True)])
         trial.until(lambda: all((c.turns / f"ready-{aid}").exists() for aid in ids), 60, "the providers", c.process)
-        # A model thinks before it writes.
+        # A model thinks before it writes. The replies are slow only from here
+        # on, so what the runner asked before could share one connection.
         time.sleep(1.5)
+        c.hub.slow = .3
         c.go("w0")
         c.finished(ids, 60)
         show("requests before the first text on its connection", c.hub.carried)

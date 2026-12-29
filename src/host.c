@@ -199,8 +199,10 @@ static void timer_cancel(struct transfer *);
  * each of them a round trip or more, so there is a lane for each turn and one
  * for what else is asked meanwhile. A turn's first look for new input comes
  * before its first text, and nobody waits for it, so it opens the lane. An idle
- * lane costs three descriptors, so those beyond the wanted number are closed. */
-enum { IDLE_LANES = 32, LANE_KEEP_US = 90000000, LANE_SPARE_US = 15000000 };
+ * lane costs three descriptors, so those beyond the wanted number are closed,
+ * and at most LANES_WANTED are asked for: an upload gives its lane back after a
+ * round trip, so more turns than that seldom have one under way together. */
+enum { IDLE_LANES = 32, LANES_WANTED = 24, LANE_KEEP_US = 90000000, LANE_SPARE_US = 15000000 };
 static pthread_mutex_t lane_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct { CURLM *multi; uint64_t at; } idle[IDLE_LANES];
 static CURL *spare[IDLE_LANES];
@@ -248,7 +250,7 @@ static void set_apart(struct transfer *t) {
 
 void dev_lanes_wanted(uint64_t turns) {
     pthread_mutex_lock(&lane_lock);
-    lanes_wanted = turns < IDLE_LANES ? turns + 1 : IDLE_LANES;
+    lanes_wanted = turns < LANES_WANTED ? turns + 1 : LANES_WANTED;
     pthread_mutex_unlock(&lane_lock);
 }
 
