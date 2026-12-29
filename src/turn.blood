@@ -46,6 +46,9 @@ priv struct Turn {
     channel: Channel = Channel {}
     host: Option<runner.lifecycle.Host> = .None
     child: Option<std.ffi.MutPtr<u8>> = .None
+    // The child has SIGKILL and only its exit remains. See stop_child.
+    stopping: bool = false
+    input_closed: bool = false
     partial: std.bytes.Bytes = std.bytes.Bytes.new()
     queue: runner.pace.Queue = runner.pace.Queue {}
     flight: Flight = Flight {}
@@ -121,6 +124,7 @@ priv fn close_child(mut t: Turn) needs { Local } {
         let _ = Local.reap(c)
         t.child = .None
     }
+    t.stopping = false
 }
 
 priv fn store_events(db: runner.storage.Db, mut t: Turn, events: Vec<str>, at: u64)
@@ -237,7 +241,7 @@ priv fn apply_batch(db: runner.storage.Db, mut t: Turn, incoming: runner.provide
     }
     if t.child is .Some(c) {
         for frame in batch.frames {
-            if t.lease.lost { break }
+            if t.lease.lost || t.stopping { break }
             if t.capture.enabled {
                 let at = now_us() / 1000
                 capture_start(mut t.capture, t.attempt, t.provider.harness, at)
@@ -247,6 +251,7 @@ priv fn apply_batch(db: runner.storage.Db, mut t: Turn, incoming: runner.provide
             if Local.frame(c, frame) < 0 {
                 t.text = "Provider input closed"
                 t.outcome = "failed"
+                t.input_closed = true
                 break
             }
             observe_notes(mut t, frame)
@@ -279,8 +284,18 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
     let n = Local.read(c, mut scratch.slice_mut(0, 65536))
     if n == 0 { return false }
     if n < 0 {
+        // Closed output does not mean the group has exited. Kill it now and
+        // collect the exit code on a later pass instead of waiting here.
+        if Local.exited(c) != 1 {
+            if !t.stopping {
+                Local.signal_child(c, 2)
+                t.stopping = true
+            }
+            return false
+        }
         let exit_code = Local.reap(c)
         t.child = .None
+        t.stopping = false
         if t.partial.len() > 0 {
             let line = t.partial.to_str() ?? ""
             if t.capture.enabled { capture_frame(mut t.capture, "in", line, now_us() / 1000) }
@@ -297,13 +312,10 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
     // these without ever waiting for the next read before the first commit.
     t.gather.first_read = !t.gather.seen
     let bytes = scratch.view_of()
-    let start: u64 = 0
-    for i in 0..n.to_u64() {
-        if bytes[i] != 10 { continue }
-        t.partial.push_bytes(bytes[start..i])
-        start = i + 1
-        let line = t.partial.to_str() ?? ""
-        t.partial.clear()
+    let to = n.to_u64()
+    let from: u64 = 0
+    while true {
+        let .Some(line) = take_line(mut t.partial, bytes, mut from, to) else { break }
         if t.capture.enabled { capture_frame(mut t.capture, "in", line, now_us() / 1000) }
         let batch = receive_frame(mut t, line)
         apply_batch(db, mut t, batch)?
@@ -318,7 +330,6 @@ priv fn pump(db: runner.storage.Db, mut t: Turn, mut scratch: std.bytes.Bytes) -
         t.gather.first_read = false
         flush_gather(db, mut t, now_us())?
     }
-    t.partial.push_bytes(bytes[start..n.to_u64()])
     if t.partial.len() > 4000000 { t.outcome = "failed"; t.text = "Oversized provider frame" }
     true
 }
@@ -483,7 +494,8 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     if !success(started) && failure_field(started, "code") == "payer_wait" {
         db.phase(id, "historical")?
         abandon(mut t.flight)
-        close_child(mut t)
+        // Only a page's folder must be removed before this turn is dropped.
+        if t.page.path.is_empty() { detach_child(mut pool, mut t) } else { close_child(mut t) }
         close_page(mut t)
         t.placing = false
         t.reserved_until = 0
@@ -521,7 +533,7 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     // A reserved kept host stays blank through every unaccepted /started.
     if runtime == "codex" && t.provider.warm && t.child is .Some(kept) {
         if Local.lease(kept, id) != 0 {
-            close_child(mut t)
+            let _ = stop_child(mut t)
             t.text = "Kept provider could not accept its turn"
             t.outcome = "failed"
             return

@@ -45,6 +45,7 @@ priv fn unused_homes(mut pool: Pool, turns: Vec<Turn>) needs { std.sys.Fs } {
         let path = pool.homes[i].path.clone()
         let busy = false
         for child in pool.children { if child.plan_home == path { busy = true } }
+        for job in pool.reaping { if job.homes.contains(path) { busy = true } }
         for t in turns { if t.plan_home == path || t.shell_home == path { busy = true } }
         if !busy {
             if pool.homes.try_remove(i) is .Some(slot) { retire_home(slot) }

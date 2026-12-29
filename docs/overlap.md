@@ -188,6 +188,8 @@ Pi issues its initial status before the barrier and generates its own message, t
 
 One trial per load. The lock and scheduler timings begin at the hub's release of the barrier, before sending the heartbeat reply. Lock sampling gaps reached 2.32 ms. First text uses peer pre-write to hub ingress. The test leaves the real synchronous group stop in place and cannot bound a blocked kernel wait.
 
+These figures predate [asynchronous stops](providers.md#stopping-a-provider-without-holding-the-scheduler). Two latency changes are also unmeasured. An idle pass now waits on provider pipes and hub transfers instead of a fixed 2 ms, with a floor of 125 µs per active turn up to that same 2 ms. An upload receipt no longer forces its own disk flush. Event and completion commits still do.
+
 ## When the first tool reply is lost
 
 [The independent reproduction at 6b41762](https://github.com/ticoteam/runner-blood/actions/runs/52379966127) follows the common pilot's [Pi cadence](https://github.com/ticoteam/runner-rust/blob/5f61bc1906bbb46967780ec11ff6326085565d52/common-pi/pi.py). All turns start together and emit 2,000 deltas each, 10 ms apart. Each peer writes four tool pairs, immediately before deltas 400, 800, 1200 and 1600. The synthetic hub stores the first batch containing a tool on each attempt and shuts down its reply direction without an HTTP response. It adds no service delay. [The test](../tests/tool_retry.py) checks byte-identical requests and keys, all intervening text, exact tool positions, local and hub rows, completion and acknowledgement.

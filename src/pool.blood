@@ -10,6 +10,9 @@ priv struct ParkedChild {
     partial: std.bytes.Bytes = std.bytes.Bytes.new()
     read_ready: bool = false
     late: AcpWake = AcpWake {}
+    attempt: str = ""
+    thread: str = ""
+    checkout: str = ""
 }
 
 priv struct Pool {
@@ -43,7 +46,11 @@ priv fn detach_wake(mut pool: Pool, mut late: AcpWake) needs { Local } {
     } else { abandon(mut late.watch.flight) }
 }
 
-priv fn retire(mut pool: Pool) needs { Local } {
+priv fn retire(mut pool: Pool) needs { Local } { retire_for(mut pool, "") }
+
+// Stop each host the keeper gave up. The reaper collects it once it exits, so
+// a slow group cannot hold up a stream, heartbeat or unrelated claim.
+priv fn retire_for(mut pool: Pool, owner: str) needs { Local } {
     for id in runner.lifecycle.take_stops(mut pool.keeper) {
         for i in 0..pool.children.len() {
             if pool.children[i].handle == id {
@@ -54,7 +61,12 @@ priv fn retire(mut pool: Pool) needs { Local } {
                         if acp_tail(old) is .Some(tail) { pool.tails.push(move tail) }
                     }
                     detach_wake(mut pool, mut old.late)
-                    let _ = Local.reap(old.child)
+                    end_group(old.child)
+                    let working = if pool.last_working.contains(old.attempt) { old.attempt.clone() } else { "" }
+                    pool.reaping.push(Reaping {
+                        child: old.child, signalled: true, thread: old.thread.clone(), checkout: old.checkout.clone(),
+                        homes: [old.plan_home.clone()], working, owner: owner.clone(),
+                    })
                 }
                 break
             }
@@ -88,7 +100,10 @@ priv fn close_pool(mut pool: Pool) needs { Local, std.sys.Fs, std.sys.Clock } {
             if !progress && !closing.is_empty() { std.sys.Clock.sleep(std.time.millis(2)) }
         }
     }
-    for saved in mut pool.children { let _ = Local.reap(saved.child) }
+    // Signal every group before waiting for the first one.
+    for saved in pool.children { Local.signal_child(saved.child, 2) }
+    for job in pool.reaping { Local.signal_child(job.child, 2) }
+    for saved in pool.children { let _ = Local.reap(saved.child) }
     for job in pool.reaping { let _ = Local.reap(job.child) }
     pool.reaping.clear()
     for slot in pool.homes { retire_home(slot) }
@@ -212,7 +227,7 @@ priv fn parked_tick(db: runner.storage.Db, mut pool: Pool, mut scratch: std.byte
         }
         retire(mut pool)
     }
-    let current = runner.lifecycle.working(pool.keeper)
+    let current = kept_working(pool)
     if current == pool.last_working { return false }
     pool.last_working = move current
     true
@@ -248,6 +263,9 @@ priv fn borrow_child(db: runner.storage.Db, mut pool: Pool, mut t: Turn, argv: s
     let fingerprint = std.json.encode(parts)
     let host = runner.lifecycle.acquire(mut pool.keeper, t.provider.thread_id, t.id, fingerprint, at_ms, true)
     retire(mut pool)
+    // Changed inputs replace this thread's own host. Two processes must never
+    // hold the same session, checkout or home, so finish that one group here.
+    finish_fence(mut pool, t)
     if host.reused {
         for i in 0..pool.children.len() {
             if pool.children[i].handle != host.id { continue }
@@ -298,7 +316,10 @@ priv fn borrow_child(db: runner.storage.Db, mut pool: Pool, mut t: Turn, argv: s
     }
 }
 
-priv fn park_child(mut pool: Pool, mut t: Turn, at_ms: u64) needs { Local } {
+// Whether this child can serve a later turn. The scheduler decides this
+// before settlement, so a child that cannot be kept is stopped without a wait.
+priv fn kept_host(pool: Pool, t: Turn) -> bool needs { Local } {
+    if t.stopping || t.host.is_none() || !t.voice.call.is_empty() { return false }
     let settled = t.outcome == "interrupted" && t.lease.stopped && t.lease.reason == "Stopped" &&
         !t.drain_capped && ((t.provider.harness == "pi" && t.provider.state.pi_delivery.stopped_cleanly) ||
             runner.providers.acp_cancel_confirmed(t.provider) || runner.providers.codex_cancel_confirmed(t.provider))
@@ -306,12 +327,18 @@ priv fn park_child(mut pool: Pool, mut t: Turn, at_ms: u64) needs { Local } {
         string(turn_plan(t.attempt, usage_runtime(t.provider.harness)), "source") == "attempt")) ||
         burst_turn(t.attempt) || ephemeral(t.attempt) || !t.provider.confirmed || t.lease.lost ||
         (!settled && (t.outcome != "completed" || t.lease.stopped)) || t.provider.active || !runner.providers.can_park(t.provider) || t.partial.len() > 0 {
-        close_child(mut t)
-        return
+        return false
     }
+    let .Some(child) = t.child else { return false }
+    !t.provider.resident || Local.alone(child) == 1
+}
+
+// The refusals below are rare races after kept_host. They still wait for the
+// child, because this turn's checkout is published next.
+priv fn park_child(mut pool: Pool, mut t: Turn, at_ms: u64) needs { Local } {
+    if !kept_host(pool, t) { close_child(mut t); return }
     let .Some(c) = t.child else { return }
     if Local.lease(c, "") != 0 { close_child(mut t); return }
-    if t.provider.resident && Local.alone(c) != 1 { close_child(mut t); return }
     let .Some(original) = t.host else { close_child(mut t); return }
     let host = original.clone()
     host.thread = empty_or(t.provider.session_id, t.provider.thread_id)
@@ -323,9 +350,12 @@ priv fn park_child(mut pool: Pool, mut t: Turn, at_ms: u64) needs { Local } {
         retained.acp_restore = ""
         let late = acp_wake(t)
         late.defer_asks = pool.defer_acp && late.enabled
-        pool.children.push(ParkedChild { plan_home: t.plan_home.clone(), handle: host.id, child: c, session: move retained, late })
+        pool.children.push(ParkedChild {
+            plan_home: t.plan_home.clone(), handle: host.id, child: c, session: move retained, late,
+            attempt: t.id.clone(), thread: host.thread.clone(), checkout: turn_checkout(t.attempt),
+        })
         t.child = .None
     } else { close_child(mut t) }
     runner.lifecycle.finish_release(mut pool.keeper, mut host, t.lease.lost)
-    retire(mut pool)
+    retire_for(mut pool, t.id)
 }

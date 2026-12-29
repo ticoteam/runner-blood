@@ -188,7 +188,19 @@ The private development database uses reserved keys in `session_repo_rules` for 
 
 [The optimized managed fixture](https://github.com/ticoteam/runner-blood/actions/runs/52373421146/job/161995214040) observed a stop, its confirmation and the next turn on a single process. The anonymous marker was blank at settlement and before start acceptance, and changed to the new attempt before its prompt. A missing turn end retired the old process. A repeated weekly reading after parked output was drained supplied the second failure's exact reset. A model-specific reading and API-key billing supplied none. The runner drains parked output without treating it as a leased turn. It does not account for a reading which only arrives while parked.
 
-[The cleanup fixture](https://github.com/ticoteam/runner-blood/actions/runs/52371357453/job/161988125050) holds two real synthetic process locks. A pending watch returns one incomplete cleanup diagnostic at six seconds. A disconnected watch reports a failed wait immediately. Neither fabricates a leftover count. The group stays owned after settlement and a subsequent release or bounded stop removes it. This asynchronous path is limited to stateless Codex turns without a checkout, plan home or service channel. The simulation controls the wait result. It does not produce a failed kernel wait. Other cleanup paths can still block the scheduler.
+[The cleanup fixture](https://github.com/ticoteam/runner-blood/actions/runs/52371357453/job/161988125050) holds two real synthetic process locks. A pending watch returns one incomplete cleanup diagnostic at six seconds. A disconnected watch reports a failed wait immediately. Neither fabricates a leftover count. The group stays owned after settlement and a subsequent release or bounded stop removes it. This asynchronous path is limited to stateless Codex turns without a checkout, plan home or service channel. The simulation controls the wait result. It does not produce a failed kernel wait. Other providers follow the path below.
+
+### Stopping a provider without holding the scheduler
+
+This section describes the design. It has not been compiled, tested or measured yet.
+
+`stop_child` revokes the anonymous marker, closes stdin, sends SIGKILL to the group and returns. The leader stays waitable, so its process ID cannot be reused. The turn renews its lease and uploads while it waits for that exit. Retry, publication and completion start only once the child is gone. A parked host given up by the keeper moves to the [reaper](../src/reaping.blood) in the same way.
+
+* **Exclusive access:** a dying group keeps its thread, checkout and plan homes. A new turn that needs one of them waits. Unrelated claims start normally.
+* **Reporting:** a kept session stays in `kept_sessions` until its group is gone. A turn whose parking evicted another host completes after that host exits.
+* **Saved output:** a forced interrupt, a closed provider input and an orderly shutdown first read at most 16 blocks of 64 KiB per turn without waiting. Complete frames enter the outbox. Terminal events in them cannot change a result already decided.
+
+These paths still wait for one group that already has SIGKILL: replacing a thread's own host with changed inputs, rejecting a kept host at takeover, reopening Claude after compaction, restarting a voice call, a failed dispatch, falling back from a stateless Codex turn, dropping an unstarted Make Page turn, an update while idle, and process shutdown. Output after a provider's own terminal frame and parked Codex output have no turn to belong to and are not saved.
 
 ## Antigravity prompt inactivity
 
