@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Inherited model requests, alone and in sequence. Every frame and authorization value is synthetic."""
+"""Inherited model requests, alone, in sequence and overlapping. Every frame and authorization value is synthetic."""
 import base64
 import hashlib
 import json
@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import socket
 import sys
-from threading import Semaphore
+from threading import Barrier, Semaphore
 import time
 
 sys.dont_write_bytecode = True
@@ -74,6 +74,7 @@ SEQUENCES = {
     "compact_recovered": (False, ["responses offline", "compact ok"]),
     "responses_recovered": (False, ["compact stale", "responses ok"]),
 }
+OVERLAP = (1, 2, 3)
 WIRE = {"ok": PART + END, "empty": EMPTY, "denied": DENIED + END, "cut": PART, "cancel": PART}
 
 
@@ -181,6 +182,20 @@ def exchanges(name):
     Path("exchange-ok").touch()
 
 
+def overlapping():
+    """Send every request before reading any reply. Each has its own socket."""
+    lanes = [socket.socket(fileno=int(fd)) for fd in os.environ["TICO_SYNTHETIC_MODEL_FD"].split(",")]
+    assert len(lanes) == len(OVERLAP)
+    for peer, number in zip(lanes, OVERLAP):
+        peer.settimeout(15)
+        peer.sendall(message("beta", number))
+    # The last one is read first, so no lane waits for another.
+    for peer in reversed(lanes):
+        with peer, peer.makefile("rb") as stream:
+            assert stream.read(len(WIRE["ok"])) == WIRE["ok"]
+    Path("exchange-ok").touch()
+
+
 def child():
     assert os.environ["TICO_SYNTHETIC"] == "1" and Path(".synthetic").is_file()
     case = Path("model-case").read_text()
@@ -224,11 +239,13 @@ def child():
                 dict(type="tool_use", id="action", name="Bash", input={"command": "true"})]})
             send(type="user", message={"content": [
                 dict(type="tool_result", tool_use_id="action", content="fixture action complete")]})
-        if case in SEQUENCES:
+        if case == "overlap":
+            overlapping()
+        elif case in SEQUENCES:
             exchanges(case)
         else:
             exchange(case)
-        if case in GOOD or case == "survived" or SEQUENCES.get(case, (False,))[0] is None:
+        if case == "overlap" or case in GOOD or case == "survived" or SEQUENCES.get(case, (False,))[0] is None:
             send(type="assistant", message={"id": "reply", "content": [{"type": "text", "text": "done"}]})
             send(type="result", result="done", subtype="success", stop_reason="end_turn")
         else:
@@ -440,8 +457,65 @@ def sequence(name):
         print("PASS sequential model exchanges", name, flush=True)
 
 
+def overlap():
+    """Three calls of one turn are open at the hub before any gets its reply."""
+    integration.FAKE = Path(__file__)
+    with integration.fixture(["overlap"]) as hub:
+        (hub.root / "model-case").write_text("overlap")
+        path = hub.root / "runner.json"
+        config = json.loads(path.read_text())
+        config["synthetic"] = {"model_channel": True, "model_lanes": len(OVERLAP)}
+        path.write_text(json.dumps(config))
+        original = hub.handle
+        grants, uploaded = [], []
+        together = Barrier(len(OVERLAP), timeout=10)
+        ended = Semaphore(0)
+
+        class Peer(integration.API):
+            def do_GET(self):
+                prefix = "/api/v2/runners/me/browser-exit/tunnels/"
+                if not self.path.startswith(prefix):
+                    return super().do_GET()
+                number = int(self.path[len(prefix):].split("/")[0].removeprefix("fixture-"))
+                assert self.path == f"{prefix}fixture-{number}/ws?ticket={number + 1:064x}"
+                accept(self, b'{"ok":true}')
+                data = collect(self)
+                uploaded.extend(n for n in OVERLAP if data == message("beta", n, True))
+                together.wait()
+                self.wfile.write(binary(PART))
+                self.wfile.write(binary(END))
+                try:
+                    assert self.rfile.read(1) == b""
+                except ConnectionResetError:
+                    pass
+                ended.release()
+
+        def handle(route, data, key):
+            if route == "runners/me/browser-exit/tunnels":
+                assert key and data == dict(kind="model", attempt_id="a1", generation=5)
+                grants.append(key)
+                number = len(grants) - 1
+                return 200, dict(tunnel_id=f"fixture-{number}", ticket=f"{number + 1:064x}")
+            status, reply = original(route, data, key)
+            if route == "jobs/claim" and reply["attempt"]:
+                reply["attempt"].update(config=dict(harness="claude-code", runtime="claude"), subscriptions=[
+                    dict(id="plan", runtime="claude", delivery="model_exit", exit_generation=5)])
+            return status, reply
+
+        hub.RequestHandlerClass = Peer
+        hub.handle = handle
+        integration.run(hub)
+        assert (hub.root / "exchange-ok").exists()
+        for _ in OVERLAP:
+            assert ended.acquire(timeout=5), "a tunnel stayed open"
+        assert len(set(grants)) == len(grants) == len(OVERLAP) and sorted(uploaded) == list(OVERLAP), (grants, uploaded)
+        assert hub.completions["a1"]["outcome"] == "completed", hub.completions
+        print("PASS overlapping model exchanges", flush=True)
+
+
 for scenario in ("stream", "empty", "codex", "cut", "count", "survived", "offline", "stale", "redirect",
                  *ACCEPTED, *sorted(BAD), "disabled", "unsafe"):
     exercise(scenario)
 for scenario in SEQUENCES:
     sequence(scenario)
+overlap()

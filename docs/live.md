@@ -1,18 +1,12 @@
 # Live browser and relays
 
-`runner.live.main` is a second program in this package. It starts a real Chrome or Chromium for a bot, drives it over the DevTools protocol, fills site logins, and relays model and tool calls to a real upstream. The synthetic runner cannot reach any of it: the code has its own namespace, its own C file and its own entry point. The runner does not start this program yet.
+`tico-runner live browser` and `tico-runner live relay` are part of the one runner binary. They start a real Chrome or Chromium for a bot, drive it over the DevTools protocol, fill site logins, and relay model and tool calls to a real upstream. A runner in [real mode](real-mode.md) starts them as children of its run loop and speaks to them over pipes. The synthetic run loop never does. The code keeps its own namespace and C file, and `runner.live.main` still builds it alone.
 
-**State:** written in December 2026 and not yet compiled or run. Only the C syntax, the syntax of the page scripts and Python drivers, and balanced brackets were checked. No row below counts as passing until a hosted build says so. No real browser or remote upstream has been tried.
+**State:** written in December 2026. The hosted steps of each revision decide whether a row below passes. The link to the run loop has not been compiled or run yet. No real browser or remote upstream has been tried.
 
 ## To build and test it
 
-`package.blood` needs one more C source:
-
-```
-c_sources: ["src/storage/sqlite.c", "src/host.c", "src/jobs/process.c", "src/isolation/probe.c", "src/services/live.c"]
-```
-
-The existing `dev_*` symbol rule and the `curl` library already cover it. The hosted job needs these commands after the runner build. `blood test` picks up the native tests by itself.
+The hosted job builds the program alone and runs two drivers on it. `tests/full_e2e_real_mode.py` uses both services through the runner binary, as commands and from the run loop. `blood test` covers the native tests.
 
 ```
 blood build --dev runner.live.main -o "$RUNNER_TEMP/live"
@@ -26,8 +20,10 @@ python3 tests/full_gateway_relay.py "$RUNNER_TEMP/live"
 
 | Mode | Commands |
 | --- | --- |
-| `browser` | `launch`, `open`, `read`, `click`, `type`, `key`, `scroll`, `back`, `screenshot`, `fill`, `state`, `tabs`, `tab_open`, `tab_close`, `tab_focus`, `close` |
+| `browser` | `probe`, `launch`, `open`, `read`, `click`, `type`, `key`, `scroll`, `back`, `screenshot`, `fill`, `state`, `tabs`, `tab_open`, `tab_close`, `tab_focus`, `close` |
 | `relay` | `gateway`, `tool`, `pause`, `resume`, `revoke`, `stats` |
+
+`probe` says whether a browser is here, without starting it. `open` with `keep` stays on the page when it already belongs to one of `keep_sites`.
 
 `TICO_BROWSER_PATH` names the browser. Under `TICO_SYNTHETIC=1`, or beside a `.synthetic` file, only a program whose name starts with `fake-browser` can be found or started.
 
@@ -61,7 +57,7 @@ python3 tests/full_gateway_relay.py "$RUNNER_TEMP/live"
 
 ## Gaps
 
-* The runner's turns, team tools and hub commands do not use this program. `team_routes`, `team_tool`, `screen`, `voice` and `files_publish` are unchanged and synthetic.
+* The run loop uses `browser` for the hub's browser commands and `relay` for the model gateway. Nothing in it uses `tool`, and `screen`, `voice` and `files_publish` stay synthetic.
 * No downloads, uploads, clipboard, page dialogs or live screen stream. A page dialog can hold a command until its two-minute limit.
 * `key` knows named keys and Shift. Letters go through `type`. Screenshots show the visible part of the page at its own scale.
 * A login is typed only into the main page and up to three frames inside it.

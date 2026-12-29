@@ -1,6 +1,6 @@
 # Real credentials, remotes, disk and bot users
 
-This page covers the code that can act on a real computer, and what still separates it from the [pinned runner](https://github.com/ticoteam/tico/tree/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src). Every entry point still needs the guarded fixture directory. The run loop does not call any of it yet.
+This page covers the code that can act on a real computer, and what still separates it from the [pinned runner](https://github.com/ticoteam/tico/tree/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src). The commands on this page still need the guarded fixture directory. A runner in [real mode](real-mode.md) uses the same code in its run loop for Git credentials, `gh`, disk space and leftover processes.
 
 **Evidence:** none so far. This code was written without a compiler, as builds run only on hosted workers. Until a hosted run passes, read each row as intent. The Linux-only C branches have not been syntax checked either.
 
@@ -15,7 +15,7 @@ This page covers the code that can act on a real computer, and what still separa
 | Token order | Other-company token, held token with ten minutes left, socket, then the token the turn started with. | `credentials` |
 | `gh` shim | Finds the repository from flags, addresses, `api` paths, `GH_REPO` or the origin. Replaces itself with the configured `gh`, which sees only the chosen token. | `shim`, with a fake `gh` |
 
-Gaps: `gh` as the program's own name, `gh ... --help` (main prints its own help first), minting tokens at a hub, and mail access.
+In real mode the socket is the run loop's own and the tokens come from the hub. `tests/full_e2e_real_mode.py` covers that, including `gh` as the program's own name. Gap: mail access.
 
 ## Remotes and adoption
 

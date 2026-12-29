@@ -1,8 +1,8 @@
 # Real mode
 
-The runner has two sets of rules. A `.synthetic` file in the working folder keeps every command inside that folder's fixture, exactly as before, whatever `--config` or the environment say. Without the mark, `enroll`, `run`, `status`, `doctor`, `adopt`, `update` and `service` use a real registration. All other commands still need a fixture.
+The runner has two sets of rules. A `.synthetic` file in the working folder keeps every command inside that folder's fixture, exactly as before, whatever `--config` or the environment say. Without the mark, `enroll`, `run`, `status`, `doctor`, `adopt`, `update`, `service`, `live`, `gh`, `git-credential` and `fixture-tools` are real. All other commands still need a fixture. One binary holds everything.
 
-This is experimental. It has only been written against local fixtures. No live enrollment, hub, account, release or service manager has been used, and this repository publishes no binary. `tests/full_transport_auth.py` is the evidence for this page, and its hosted step decides the outcome on each revision.
+This is experimental. It has only been written against local fixtures. No live enrollment, hub, account, release or service manager has been used, and this repository publishes no binary. The evidence is `tests/full_transport_auth.py` for the registration and `tests/full_e2e_real_mode.py` for a whole turn. Their hosted steps decide the outcome on each revision. The second one, and everything under "During a turn", was written without a compiler and has not run yet.
 
 | Command | Behavior |
 | --- | --- |
@@ -12,6 +12,22 @@ This is experimental. It has only been written against local fixtures. No live e
 | `run` | Holds one lock per registration, migrates older state, sends heartbeats and follows events. **It takes no work unless the registration has `"claim_work": true`.** |
 | `update --target VERSION --releases URL [--install PATH] [--apply]` | Downloads one named version, checks its SHA-256 and that it starts as that version. Only `--apply` replaces the binary, atomically, keeping the old one for `update --rollback`. |
 | `service print\|install [--kind systemd\|launchd]` | Writes a user unit or launch agent. It never loads, starts or stops one. |
+| `live browser\|relay` | The [live browser and relays](live.md), one JSON command a line. `run` starts these itself. |
+| `git-credential`, `gh` | Ask the running runner for a token for one repository. A turn's Git and `gh` call them. |
+| `fixture-tools '${HUB_TOKEN}'` | Tico's hub tools over MCP. It needs `HUB_API_URL`, `HUB_BOT` and `HUB_TOKEN`, and rereads the token before each call, so an ended lease gives `no_active_turn`. |
+
+## During a turn
+
+This applies only with `"claim_work": true`. Only the check of free space runs without it.
+
+| Part | Behavior |
+| --- | --- |
+| Git | Git and `gh` in a turn ask over a private socket. The attempt's token names the turn and the hub decides which repositories its bot may use. A finished turn is refused. `gh` is offered only where the computer has one. |
+| Model gateway | The gateway key stays in the runner. The turn gets a loopback address and a token of its own from one `live relay` child, and both end with the turn. |
+| Browser | The hub's browser commands go to a `live browser` child for each profile, eight at most. Profiles are in `state-RUNNER_ID/browsers`. Stopping the runner closes every browser. |
+| Leftovers | A process that a turn moved out of its group is found by the turn's mark and stopped after the turn. |
+| Disk | Free space is checked every ten minutes and written to `disk-space.json`. When it is low, old package caches in the home folder are removed at most once an hour, with the result in `disk-cleanup.json`. |
+| Hub outage | Lease, claim, event and heartbeat transfers run without blocking. Once the hub is known to be unreachable, blocking calls fail at once until one of these transfers reaches it again. |
 
 ## Files and settings
 
@@ -21,6 +37,8 @@ This is experimental. It has only been written against local fixtures. No live e
 * TLS is 1.2 or later with certificate and host checks always on. Roots come from `TICO_CA_BUNDLE`, then the system store, then `tico-ca-bundle.pem` beside the binary. A named bundle that cannot be read is an error, not a reason to fall back.
 * `TICO_RUNNER_PINNED` and `TICO_RUNNER_SELF_UPDATE=0` refuse `--apply`. A running supervised runner sees an applied update, finishes its work and exits so its manager starts the new binary.
 
+* `"clean_caches": false` keeps every cache. `"browser": false` turns the browser off, and `"browser_window": true` shows its window.
+
 ## Upgrades on the first run
 
 * An older `runner.sqlite` gains missing columns in place. Unknown tables and all rows stay.
@@ -29,9 +47,13 @@ This is experimental. It has only been written against local fixtures. No live e
 
 ## Known gaps
 
-* While the hub is away each request blocks the scheduler until its timeout.
+* A blocking call on a connection that was open and went silent can still hold the scheduler once, for up to 15 seconds, or 3 seconds while connecting. Jobs, skills, attempt starts and a few smaller requests still block.
 * The binary has no embedded root list. On macOS it reads `/etc/ssl/cert.pem`, so a CA that exists only in the keychain needs `TICO_CA_BUNDLE`.
 * Updates start only from the command. There is no polling, deferral or default release source, and releases carry a checksum but no signature.
 * Capacity is measured from the whole computer. cgroup CPU limits are ignored.
-* Turns with installed provider CLIs, real Git remotes and browsers depend on work outside this page.
+* Installed provider CLIs, GitHub, a real Chrome and a real gateway have never been used. The tests use fakes for all four.
+* If the relay stops during a turn, that turn's gateway calls fail. The next turn starts a new one.
+* Tool connections go to the hub's own proxy with the token the hub gave, so a turn never uses the relay's `tool` leases.
+* A voice turn's processes carry no mark. Marks left by a runner that crashed are not swept.
+* macOS removes no caches, because it cannot say whether one is in use. It also hides the environment of its own programs, so a sweep can miss those.
 * `doctor` reports a bot as not ready until login facts exist for its account.

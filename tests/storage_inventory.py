@@ -87,6 +87,7 @@ STEPS = {
     "wire": "tests/wire_contract.py",
     "trust": "tests/trust.py",
     "full_transport_auth": "tests/full_transport_auth.py",
+    "full_e2e_real_mode": "tests/full_e2e_real_mode.py",
     "pinned": "tests/providers/pinned.py",
     "botcontext": "tests/providers/context.py",
     "skills": "tests/providers/skills.py",

@@ -1,4 +1,4 @@
-"""Drive runner.live.main over its line protocol, always as a synthetic fixture."""
+"""Drive the live browser and relay services over their line protocol."""
 import json
 import os
 import select
@@ -7,11 +7,12 @@ import time
 
 
 class Live:
-    def __init__(self, binary, mode, home, **extra):
+    def __init__(self, binary, mode, home, command=(), **extra):
+        """Always a synthetic fixture, unless a caller replaces that variable."""
         env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "TICO_SYNTHETIC": "1"}
         env.update(extra)
         self.errors = open(home / (mode + ".stderr"), "wb+")
-        self.process = subprocess.Popen([os.path.abspath(binary), mode], cwd=home, env=env, stdin=subprocess.PIPE,
+        self.process = subprocess.Popen([os.path.abspath(binary), *command, mode], cwd=home, env=env, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=self.errors, bufsize=0)
         self.buffer, self.count, self.seen = b"", 0, b""
 
