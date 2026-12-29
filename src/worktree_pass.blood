@@ -9,6 +9,7 @@ priv const SIZE_KEPT: u64 = 600
 priv const COPY_EVERY: u64 = 300
 priv const COPY_AGAIN: u64 = 3600
 priv const COPY_LIMIT: u64 = 60000000000
+priv const NOT_COPIED: str = "Unpushed commits not backed up: "
 
 // What one pass leaves for the next about a checkout.
 @derive(std.Json)
@@ -298,7 +299,7 @@ priv fn save_copy_note(metadata: str, trouble: str, late: bool, head: str) needs
 
 // The report with what the last copy came to, and the copy to make now, if any.
 priv fn copy_wanted(workspace: str, row: std.json.Value, mut report: std.json.Value) -> std.json.Value
-    needs { std.sys.Clock, std.sys.Fs } {
+    needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     if string(report, "state") != "present" { return .Null }
     let path = string(row, "path")
     let metadata = checkout_metadata(workspace, "$workspace/$path")
@@ -309,11 +310,25 @@ priv fn copy_wanted(workspace: str, row: std.json.Value, mut report: std.json.Va
         save_copy_note(metadata, "", false, note.head)
         note.trouble = ""
     }
+    let head = string(report, "last_commit")
+    let held = held_trouble(note.trouble)
+    if held && commit_id(head) {
+        // A look at the commits decides when this copy may go, and it asks
+        // neither the hub nor the remote. The hub hears the reason of now.
+        let why = folder_held("$workspace/$path", work_basis(true), head, Running {})
+        let trouble = "$NOT_COPIED$why"
+        if why.is_empty() {
+            held = false
+            note.at = 0
+        } else if trouble != note.trouble {
+            save_copy_note(metadata, trouble, false, note.head)
+            note.trouble = trouble
+        }
+    }
     if !note.head.is_empty() { put(mut report, "backed_up", .Str(note.head.clone())) }
     if !note.trouble.is_empty() { put(mut report, "backup_error", .Str(note.trouble.clone())) }
     let known = empty_or(note.head, string(read_detail(row), "backed_up"))
-    let head = string(report, "last_commit")
-    if metadata.is_empty() || !copy_due(note, known, head, ahead, wall_s()) { return .Null }
+    if held || metadata.is_empty() || !copy_due(note, known, head, ahead, wall_s()) { return .Null }
     let due = std.json.object()
     due.push("id", field(row, "id"))
     due.push("task_id", field(row, "task_id"))
@@ -345,14 +360,19 @@ priv struct CopyClock {
 
 // Git gets what is left of the copy's time.
 priv fn copy_git(folder: str, env: Vec<str>, args: Vec<str>, mut c: CopyClock) -> GitSaid needs { std.sys.Clock, std.sys.Process } {
-    let now = std.sys.Clock.now()
-    if now >= c.end {
-        c.late = true
-        return GitSaid { why: "out of time" }
-    }
-    let said = work_git_for(folder, env, args, (c.end - now + 999999999) / 1000000000)
+    let left = copy_left(mut c)
+    if left == 0 { return GitSaid { why: "out of time" } }
+    let said = work_git_for(folder, env, args, left)
     if !said.ok && std.sys.Clock.now() >= c.end { c.late = true }
     said
+}
+
+// In whole seconds, or 0 when the time is up.
+priv fn copy_left(mut c: CopyClock) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now < c.end { return (c.end - now + 999999999) / 1000000000 }
+    c.late = true
+    0
 }
 
 // Whether every place where Git sends this checkout's fetches and pushes is
@@ -366,12 +386,15 @@ priv fn copy_destination(w: TaskCheckout, full: str) -> bool needs { std.sys.Pro
 
 // Only the checkout's own wip/ branch is written, and only forward from what
 // is there: nothing, the last copy, or an older commit of this history.
-priv fn copy_out(mut w: TaskCheckout, head: str, known: str, mut c: CopyClock)
+priv fn copy_out(mut w: TaskCheckout, head: str, known: str, now: Running, mut c: CopyClock)
     needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Kept } {
     let full = work_path(w.workspace, w.path)?
     if !commit_id(head) { fail kept("Not a commit") }
     let place = "refs/heads/${wip_branch(w)}"
     if !branch_name(wip_branch(w)) { fail kept("Invalid worktree branch") }
+    // Before the hub or the origin is asked for anything.
+    let stays = folder_held(full, work_basis(true), head, now)
+    if !stays.is_empty() { fail kept(stays) }
     order_repository(mut w, false)?
     if !copy_destination(w, full)? { fail kept("Origin is not this task's repository; nothing pushed") }
     let listed = copy_git(full, net_env(w), ["ls-remote", "origin", place.clone()], mut c)
@@ -386,9 +409,13 @@ priv fn copy_out(mut w: TaskCheckout, head: str, known: str, mut c: CopyClock)
     if !there.is_empty() && there != known && !contains_commit(full, w.env, there, head) {
         fail kept("its wip/ branch holds other work, kept as it is")
     }
-    let pushed = copy_git(full, net_env(w), ["push", "--quiet", "--force-with-lease=$place:$there", "origin", "$head:$place"], mut c)
+    let left = copy_left(mut c)
+    if left == 0 { fail kept("Git push failed: out of time") }
+    let pushed = push_commit(full, net_env(w), ["--quiet", "--force-with-lease=$place:$there"], "origin", head, place, now, left)
+    if !pushed.ok && std.sys.Clock.now() >= c.end { c.late = true }
     // A tracking ref of the copy would make its commits count as published.
     let _ = work_git(full, w.env, ["update-ref", "-d", "refs/remotes/origin/${wip_branch(w)}"])
+    if !pushed.held.is_empty() { fail kept(pushed.held) }
     if !pushed.ok { fail kept("Git push failed: ${pushed.why}") }
 }
 
@@ -400,9 +427,10 @@ priv fn worktree_copy(ask: std.json.Value) -> u8 needs { Local, std.sys.Clock, s
     let head = string(row, "head")
     let c = CopyClock { end: std.sys.Clock.now() + COPY_LIMIT }
     let trouble = ""
-    copy_out(mut w, head, string(row, "known"), mut c) catch { Kept { reply } => { trouble = empty_or(kept_text(reply), "no reason given") } }
+    let now = Running { runs: listed_words(field(ask, "running")), forms: veil_forms(listed_words(field(ask, "masks"))) }
+    copy_out(mut w, head, string(row, "known"), now, mut c) catch { Kept { reply } => { trouble = empty_or(kept_text(reply), "no reason given") } }
     if c.late { trouble = "the remote did not answer within 60 s" }
-    if !trouble.is_empty() { trouble = short_line("Unpushed commits not backed up: ${trouble.replace("\n", " ")}", 300) }
+    if !trouble.is_empty() { trouble = short_line("$NOT_COPIED${trouble.replace("\n", " ")}", 300) }
     let metadata = checkout_metadata(w.workspace, "${w.workspace}/${w.path}")
     let saved = if trouble.is_empty() { head } else { string(row, "known") }
     save_copy_note(metadata, trouble, c.late, saved)

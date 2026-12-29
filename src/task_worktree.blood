@@ -252,6 +252,8 @@ priv struct GitSaid {
     none: bool = false
     // It could not run or used up its time, so nothing is known.
     late: bool = false
+    // Nothing was sent, because a look for secrets keeps the commit here.
+    held: str = ""
 }
 
 // No repository hook or monitor program runs for these, and only the listed
@@ -703,6 +705,8 @@ priv fn work_lock(w: TaskCheckout) -> i32 needs { std.sys.Fs, runner.isolation.P
 
 priv fn work_continue(mut w: TaskCheckout, full: str, only_setup: bool)
     needs { Local, std.sys.Clock, std.sys.Process, std.sys.Fs, runner.isolation.Probe } fails { Kept } {
+    // What is in it already may be the work of this turn.
+    if is_present("$full/.git") { mark_checkout(full, "")? }
     if w.state == "ready" {
         if !is_present(full) { fail kept("Missing worktree is not in a resumable initialization state") }
         work_verify(w, full)?
@@ -723,6 +727,7 @@ priv fn work_continue(mut w: TaskCheckout, full: str, only_setup: bool)
         let base = work_base(mut w)?
         work_recover(base, mut w)?
         work_create(mut w, full, base)?
+        mark_checkout(full, written_head(full))?
     }
     if !is_present(full) { fail kept("Worktree is missing; restore it before setup") }
     work_setup(mut w, full)?
@@ -811,6 +816,7 @@ priv fn work_attach(workspace: str, task: str, value: str) -> str
     let held = work_lock(w)?
     let problem = ""
     work_certify(mut w, full) catch { Kept { reply } => { problem = reply.clone() } }
+    if problem.is_empty() { mark_checkout(full, "") catch { Kept { reply } => { problem = reply.clone() } } }
     runner.isolation.Probe.unlock(held)
     if !problem.is_empty() { fail Kept { reply: problem } }
     work_report(w, "ready")?

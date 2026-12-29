@@ -1,0 +1,190 @@
+// No commit goes from this computer to a remote before it was looked at for
+// secrets. A turn leaves a mark on every checkout it may write in, a look at
+// its end takes the mark away, and every push asks here about the commit that
+// it sends. This file has what the bot's folder and a task's checkouts share.
+namespace runner
+
+// A copy on a wip/ branch is a backup and publishes nothing.
+priv const NO_COPIES: str = "--exclude=*/wip/*"
+priv const NOT_LOOKED_AT: str = "what a turn committed is not checked for secrets yet"
+priv const NOT_READ: str = "its unpushed commits could not be checked for secrets"
+priv const HOLDS_SECRET: str = "a commit in it contains a secret"
+// In the state folder: who runs now, for the commands that its turn runs.
+priv const TURN_NOTES: str = "turn-notes"
+
+// The turns that run now. Their commits are judged by the secrets they were
+// given, and those of any other turn by the mark it left.
+priv struct Running {
+    runs: Vec<str> = []
+    forms: Vec<str> = []
+}
+
+// The one way out for a commit. It is looked up once and sent by its name, so
+// a turn that commits after the look adds nothing to the push.
+priv fn push_commit(folder: str, env: Vec<str>, words: Vec<str>, remote: str, rev: str, place: str, now: Running, seconds: u64) -> GitSaid
+    needs { std.sys.Fs, std.sys.Process } {
+    let commit = work_git_for(folder, env, ["rev-parse", "--verify", "--quiet", "${rev}^{commit}"], 15).out.trim().clone()
+    if !commit_id(commit) { return GitSaid { why: "there is no commit to push" } }
+    let held = folder_held(folder, env, commit, now)
+    if !held.is_empty() { return GitSaid { why: held.clone(), held } }
+    let args: Vec<str> = ["push"]
+    for word in words { args.push(word.clone()) }
+    args.push(remote.clone())
+    args.push("$commit:$place")
+    work_git_for(folder, env, args, seconds)
+}
+
+// Whether a saved trouble says that a look held the commit back. No remote
+// was asked then, and asking one later cannot help.
+priv fn held_trouble(trouble: str) -> bool {
+    for why in [NOT_LOOKED_AT.clone(), NOT_READ.clone(), HOLDS_SECRET.clone()] { if trouble.ends_with(why) { return true } }
+    false
+}
+
+test "a copy that was held back is told from one that a remote refused" {
+    assert held_trouble("Unpushed commits not backed up: $HOLDS_SECRET") && held_trouble(NOT_LOOKED_AT)
+    assert !held_trouble("Unpushed commits not backed up: Git push failed: no") && !held_trouble("")
+}
+
+// ---- Marks ----
+
+// False only when the mark had to be written and could not be.
+priv fn write_mark(folder: str, run: str, since: str, granted: Vec<str>) -> bool needs { std.sys.Fs } {
+    let place = shared_git(folder)
+    if place.is_empty() { return true }
+    let file = "$place/${mark_name(folder)}$run"
+    // The first start of a turn is the one its commits count from.
+    if is_present(file) { return true }
+    let mark = std.json.object()
+    mark.push("run", .Str(run.clone()))
+    mark.push("since", .Str(since.clone()))
+    mark.push("granted", json(std.json.encode(granted)))
+    (try std.sys.Fs.write_durable(file, mark.finish().encode(), .Stable)) is .Ok(_)
+}
+
+// The commit a checkout is on, read without Git because the run loop asks.
+// Empty when that is not plain to see, and then every unpushed commit counts.
+priv fn written_head(folder: str) -> str needs { std.sys.Fs } {
+    let own = "$folder/.git"
+    if !is_folder(own) {
+        let (_, named) = cut_at(std.sys.Fs.read_text(own) ?? "", "gitdir: ")
+        if named.is_empty() { return "" }
+        own = below(folder, named.trim())
+    }
+    let said = (std.sys.Fs.read_text("$own/HEAD") ?? "").trim().clone()
+    if commit_id(said) { return said }
+    let branch = std.text.strip_prefix(said, "ref: ") ?? ""
+    let shared = shared_git(folder)
+    if branch.is_empty() || branch.contains("..") || shared.is_empty() { return "" }
+    let loose = (std.sys.Fs.read_text("$shared/$branch") ?? "").trim().clone()
+    if commit_id(loose) { return loose }
+    for line in (std.sys.Fs.read_text("$shared/packed-refs") ?? "").split("\n") {
+        let (commit, name) = cut_at(line, " ")
+        if name.trim() == branch && commit_id(commit) { return commit }
+    }
+    ""
+}
+
+test "a checkout's commit is read from its branch, loose or packed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let base = "$root/repos/web/.git"
+        for folder in ["$base/worktrees/one", "$base/refs/heads/tico", "$root/tasks/t1/web"] { std.sys.Fs.make_dir_all(folder)? }
+        let first = "1111111111111111111111111111111111111111"
+        let next = "2222222222222222222222222222222222222222"
+        std.sys.Fs.write_durable("$root/tasks/t1/web/.git", "gitdir: $base/worktrees/one\n", .Stable)?
+        std.sys.Fs.write_durable("$base/worktrees/one/commondir", "../..\n", .Stable)?
+        std.sys.Fs.write_durable("$base/worktrees/one/HEAD", "ref: refs/heads/tico/t1\n", .Stable)?
+        assert written_head("$root/tasks/t1/web").is_empty() && written_head("$root/tasks").is_empty()
+        std.sys.Fs.write_durable("$base/packed-refs", "# pack-refs with: peeled\n$next refs/heads/tico/t10\n$first refs/heads/tico/t1\n", .Stable)?
+        assert written_head("$root/tasks/t1/web") == first
+        std.sys.Fs.write_durable("$base/refs/heads/tico/t1", "$next\n", .Stable)?
+        assert written_head("$root/tasks/t1/web") == next
+        // The mark is the repository's, under the name of this checkout.
+        assert write_mark("$root/tasks/t1/web", "run-1", first, ["key-1"]) && write_mark("$root/tasks/t1/web", "run-1", next, [])
+        let marks = folder_marks("$root/tasks/t1/web")
+        assert marks.len() == 1 && marks[0].run == "run-1" && marks[0].since == first && marks[0].granted == ["key-1"]
+        assert folder_marks("$root/tasks/t1").is_empty() && write_mark("$root/tasks", "run-1", "", [])
+    }
+}
+
+// ---- Checkouts that a turn makes itself ----
+
+// A turn's `tico task worktree` command is a process of its own, and a kept
+// provider's variables may be those of an earlier turn. So the runner writes
+// down which turns run, and the command leaves the marks of its bot's turns.
+priv fn turn_note(t: Turn, granted: Vec<str>) -> bool needs { std.sys.Fs } {
+    if !identifier(t.id) || !skill_dir(TURN_NOTES) { return false }
+    let note = std.json.object()
+    note.push("bot", .Str(t.bot.clone()))
+    note.push("granted", json(std.json.encode(granted)))
+    (try std.sys.write_text("$TURN_NOTES/turn-${t.id}", note.finish().encode())) is .Ok(_)
+}
+
+priv fn drop_turn_note(t: Turn) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(TURN_NOTES) catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        if entry.name == "turn-${t.id}" || entry.name.starts_with("made-${t.id}-") { let _ = try std.sys.Fs.remove("$TURN_NOTES/${entry.name}") }
+    }
+}
+
+priv fn running_turns(notes: str) -> Vec<str> needs { std.sys.Fs } {
+    let runs: Vec<str> = []
+    if notes.is_empty() { return runs }
+    let entries = std.sys.Fs.list(notes) catch { std.sys.IoError { .. } => return runs }
+    for entry in entries { if entry.name.starts_with("turn-") { runs.push(entry.name[5..entry.name.len()].clone()) } }
+    runs
+}
+
+// Before a checkout that a turn makes or takes up is given to it. Outside of a
+// turn there is nothing to mark.
+priv fn mark_checkout(full: str, since: str) needs { Local, std.sys.Fs } fails { Kept } {
+    let notes = host_env("TICO_TURN_NOTES")
+    let bot = host_env("HUB_BOT")
+    let place = digest_bytes(full)
+    for run in running_turns(notes) {
+        let note = json(std.sys.Fs.read_text("$notes/turn-$run") ?? "")
+        if string(note, "bot") != bot { continue }
+        let told = (try std.sys.write_text("$notes/made-$run-${place[0..16]}", full)) is .Ok(_)
+        if !told || !write_mark(full, run, since, texts(field(note, "granted"))) {
+            fail kept("This turn's work in the checkout could not be marked for its check for secrets; free some disk space and try again")
+        }
+    }
+}
+
+// Every checkout a turn may have written in, besides its own folder: those the
+// hub gave it, and those it made.
+priv fn turn_checkouts(t: Turn) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    let projects = empty_or(t.real.projects, t.real.root)
+    for row in rows(field(t.attempt, "worktrees")) {
+        let path = string(row, "path")
+        if path.is_empty() || path.starts_with("/") || path.split("/").contains("..") { continue }
+        let full = "$projects/$path"
+        if !found.contains(full) && is_present("$full/.git") { found.push(full) }
+    }
+    let entries = std.sys.Fs.list(TURN_NOTES) catch { std.sys.IoError { .. } => return found }
+    for entry in entries {
+        if !entry.name.starts_with("made-${t.id}-") { continue }
+        let full = (std.sys.Fs.read_text("$TURN_NOTES/${entry.name}") ?? "").trim().clone()
+        if full.starts_with("/") && !found.contains(full) && is_present("$full/.git") { found.push(full) }
+    }
+    found
+}
+
+// A look at each of them for the turn that ended. The answer names those with
+// a commit that has to stay.
+priv fn checkouts_scrubbed(ask: std.json.Value, forms: Vec<str>, running: Vec<str>) -> Vec<str>
+    needs { Local, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let run = string(ask, "run")
+    let staying: Vec<str> = []
+    for folder in texts(field(ask, "checkouts")) {
+        let since = ""
+        for mark in folder_marks(folder) { if mark.run == run { since = mark.since.clone() } }
+        let look = folder_look(folder, folder_alone(), forms, since, run, texts(field(ask, "granted")), running, true)
+        if !look.committed.is_empty() || !look.earlier.is_empty() || !look.looked { staying.push(folder.clone()) }
+    }
+    staying
+}

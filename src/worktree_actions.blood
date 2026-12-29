@@ -306,7 +306,13 @@ priv fn worktree_cli(action: str, repo: str, task: str) -> str
         // Only a runner that hands out real credentials may leave the fixture.
         let settings = json(std.sys.Fs.read_text("runner.json") ?? "")
         let real = string(settings, "git_credentials") == "socket"
-        return runner.worktrees.remote_action(action, repo, task, real, if real { runner.commands.git_bearer() } else { [] })
+        let look = runner.worktrees.CommitLook {}
+        let path = runner.worktrees.turn_path(repo, task)
+        if action == "push-remote" && !path.is_empty() && is_present("$path/.git") {
+            look.commit = folder_head(path, folder_alone())
+            look.held = folder_held(path, folder_alone(), look.commit, Running {})
+        }
+        return runner.worktrees.remote_action(action, repo, task, real, if real { runner.commands.git_bearer() } else { [] }, look)
     }
     if action == "recover-merge" {
         return runner.worktrees.recover_merge_cli(repo, task, false)

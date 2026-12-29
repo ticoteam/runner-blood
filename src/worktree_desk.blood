@@ -54,6 +54,8 @@ priv fn open_worktree_desk(config: std.json.Value, base: RealTurn, live: bool) -
     if !live || !base.projects.starts_with("/") { return WorktreeDesk {} }
     // A new process tries what the last one was still waiting to try again.
     let _ = try std.sys.Fs.remove(PASS_MEMORY)
+    // No turn of the last process runs any more.
+    let _ = try std.sys.Fs.remove_tree(TURN_NOTES)
     WorktreeDesk { on: true, url: string(config, "url"), token: string(config, "token"), root: base.root.clone(), workspace: base.projects.clone() }
 }
 
@@ -249,7 +251,39 @@ priv fn pass_over(mut d: WorktreeDesk, step: str, now: u64) -> bool needs { std.
     changed
 }
 
-priv fn copies_tick(mut d: WorktreeDesk, open: bool, now: u64) needs { Local } {
+// The turns of now and their secrets. If those do not fit, the copy takes each
+// of these turns for one that nobody has looked at, and is made after it.
+priv fn running_words(active: Vec<Turn>) -> (str, str) {
+    let runs: Vec<str> = []
+    let masks: Vec<str> = []
+    let size: u64 = 0
+    for t in active {
+        if !t.real.active || !t.admitted { continue }
+        runs.push(t.id.clone())
+        for secret in t.real.masks {
+            if masks.contains(secret) { continue }
+            size += secret.len() + 4
+            masks.push(secret.clone())
+        }
+    }
+    if size > MASK_BYTES { return ("[]", "[]") }
+    (std.json.encode(runs), std.json.encode(masks))
+}
+
+test "a copy is told which turns run and what they were given" {
+    let one = Turn { id: "one", admitted: true, real: RealTurn { active: true, masks: ["a-key", "b-key"] } }
+    let two = Turn { id: "two", admitted: true, real: RealTurn { active: true, masks: ["b-key"] } }
+    let waits = Turn { id: "waits", real: RealTurn { active: true, masks: ["c-key"] } }
+    let (runs, masks) = running_words([one, two, waits])
+    assert runs == "[\"one\",\"two\"]" && masks == "[\"a-key\",\"b-key\"]"
+    let words: Vec<str> = []
+    for _ in 0..8000 { words.push("wide") }
+    let large = Turn { id: "one", admitted: true, real: RealTurn { active: true, masks: [std.text.join(words, "")] } }
+    let (none, secrets) = running_words([large])
+    assert none == "[]" && secrets == "[]"
+}
+
+priv fn copies_tick(mut d: WorktreeDesk, active: Vec<Turn>, open: bool, now: u64) needs { Local } {
     let i: u64 = 0
     while i < d.copies.len() {
         if real_run_step(mut d.copies[i].run, now) == "waiting" { i += 1; continue }
@@ -265,6 +299,9 @@ priv fn copies_tick(mut d: WorktreeDesk, open: bool, now: u64) needs { Local } {
         ask.push("url", .Str(d.url.clone()))
         ask.push("token", .Str(d.token.clone()))
         ask.push("workspace", .Str(d.workspace.clone()))
+        let (runs, masks) = running_words(active)
+        ask.push("running", json(runs))
+        ask.push("masks", json(masks))
         ask.push("row", row)
         let copy = CopyRun { link: string(row, "id"), run: RealRun {} }
         if real_run_open(mut copy.run, own_program(), ["worktree-copy"], d.root, real_inherited(), ask.finish().encode(), now + COPY_RUN) {
@@ -277,7 +314,7 @@ priv fn copies_tick(mut d: WorktreeDesk, open: bool, now: u64) needs { Local } {
 priv fn worktree_desk_tick(mut d: WorktreeDesk, active: Vec<Turn>, open: bool, low: bool, now: u64) -> bool
     needs { Local, std.sys.Fs, std.sys.Stdio } {
     if !d.on { return false }
-    copies_tick(mut d, open, now)
+    copies_tick(mut d, active, open, now)
     if d.busy {
         let step = real_run_step(mut d.run, now)
         if d.acting && real_run_text(d.run).starts_with("{\"acted\":true}") { d.acting = false }

@@ -329,8 +329,23 @@ priv fn save_commit(path: str, env: Vec<str>, message: str) needs { std.sys.Proc
     if !said.ok { fail kept("Git commit failed: ${said.why}") }
 }
 
-priv fn push_head(w: TaskCheckout, path: str, branch: str) needs { std.sys.Process } fails { Kept } {
-    let _ = asked_git(path, net_env(w), ["push", "--quiet", "origin", "HEAD:refs/heads/$branch"])?
+priv fn push_head(w: TaskCheckout, path: str, branch: str, now: Running) needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+    let said = push_commit(path, net_env(w), ["--quiet"], "origin", "HEAD", "refs/heads/$branch", now, 300)
+    if !said.held.is_empty() { fail kept("kept: ${said.held}") }
+    if !said.ok { fail kept("Git push failed: ${said.why}") }
+}
+
+// The task branch itself, for whoever goes on with the task.
+priv fn push_onward(w: TaskCheckout, path: str, now: Running) -> GitSaid needs { std.sys.Fs, std.sys.Process } {
+    let branch = "refs/heads/${w.branch}"
+    push_commit(path, net_env(w), ["--quiet"], "origin", branch, branch, now, 300)
+}
+
+// The runner knows a turn's secrets only while it runs itself. What a turn
+// that was given some left in files when it was cut off cannot be judged.
+priv fn left_by_cut_off_turn(path: str) -> bool needs { std.sys.Fs } {
+    for mark in folder_marks(path) { if mark.run.is_empty() || !mark.granted.is_empty() { return true } }
+    false
 }
 
 // The task branch takes over what its saved copy holds, so that the copy is
@@ -344,7 +359,7 @@ priv fn back_to_branch(w: TaskCheckout, path: str) needs { std.sys.Process } fai
 
 // Files that were never committed go to the saved copy of this checkout, each
 // one looked at first. One that must not leave the computer keeps all of it.
-priv fn save_files(w: TaskCheckout, path: str, current: str, own: bool, mut o: WorkOrder)
+priv fn save_files(w: TaskCheckout, path: str, current: str, own: bool, now: Running, mut o: WorkOrder)
     needs { std.sys.Fs, std.sys.Process } fails { Kept } {
     let wip = wip_branch(w)
     let names = git_names(path, w.env, ["diff", "HEAD", "--name-only", "-z"])?
@@ -381,7 +396,7 @@ priv fn save_files(w: TaskCheckout, path: str, current: str, own: bool, mut o: W
     if !work_git(path, w.env, ["diff", "--cached", "--quiet"]).ok { save_commit(path, w.env, "Save staged task work before cleanup")? }
     let _ = asked_git(path, w.env, ["add", "--all"])?
     if !work_git(path, w.env, ["diff", "--cached", "--quiet"]).ok { save_commit(path, w.env, "Save task work before cleanup")? }
-    push_head(w, path, wip)?
+    push_head(w, path, wip, now)?
     if own { back_to_branch(w, path)? }
 }
 
@@ -431,18 +446,25 @@ priv fn act_remove(mut w: TaskCheckout, full: str, mut o: WorkOrder)
     // Left behind with its task still open: the commits belong on the task
     // branch, where the bot's new computer picks them up.
     let left_open = moved && !over && current == w.branch && own
-    let onward: Vec<str> = ["push", "--quiet", "origin", "refs/heads/${w.branch}:refs/heads/${w.branch}"]
-    if left_open && dirty && unpushed(full, w.env, places)? > 0 { let _ = work_git(full, net_env(w), onward) }
+    let now = Running { forms: o.forms.clone() }
+    let ahead = unpushed(full, w.env, places)? > 0
+    // Asked before anything in the checkout is changed, and again by each push.
+    if dirty || current == wip || ahead {
+        let stays = folder_held(full, w.env, "HEAD", now)
+        if stays.is_empty() && dirty && left_by_cut_off_turn(full) { stays = "what a turn left in it is not checked for secrets yet" }
+        if !stays.is_empty() { fail kept("kept: $stays") }
+    }
+    if left_open && dirty && ahead { let _ = push_onward(w, full, now) }
     if release {
         // Its task is open and the bot may still use it, so nothing is saved
         // on the bot's behalf.
         if dirty { fail kept("kept: unsaved changes; commit and push them, or discard them, to free this worktree") }
         if unpushed(full, w.env, places)? > 0 { fail kept("kept: unpushed commits; push them to free this worktree") }
     } else if dirty {
-        save_files(w, full, current, own, mut o)?
+        save_files(w, full, current, own, now, mut o)?
     } else if current == wip {
         // A push that failed last time still has to save this history.
-        push_head(w, full, wip)?
+        push_head(w, full, wip, now)?
         if own {
             if !contains_commit(full, w.env, "refs/heads/${w.branch}", "HEAD") { fail kept(SEPARATE) }
             back_to_branch(w, full)?
@@ -451,14 +473,15 @@ priv fn act_remove(mut w: TaskCheckout, full: str, mut o: WorkOrder)
         if over || current.is_empty() {
             // The task branch is not pushed to again after its task or its
             // pull requests are over.
-            push_head(w, full, wip)?
+            push_head(w, full, wip, now)?
         } else if current != w.branch || !own {
             fail kept("Unpushed history on another or default branch; kept worktree")
         } else {
-            let pushed = work_git(full, net_env(w), onward)
+            let pushed = push_onward(w, full, now)
+            if !pushed.held.is_empty() { fail kept("kept: ${pushed.held}") }
             if !pushed.ok && !left_open { fail kept("Git push failed: ${pushed.why}") }
             // The branch refused them, after a rebase here for example.
-            if !pushed.ok { push_head(w, full, wip)? }
+            if !pushed.ok { push_head(w, full, wip, now)? }
         }
     }
     if !still_wanted(w, o) {
