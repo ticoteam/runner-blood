@@ -169,7 +169,7 @@ priv fn unsaved_secret(path: str, env: Vec<str>, names: Vec<str>, forms: Vec<str
 
 // The checkout's own name when it is short and plain, else its start and a
 // number made from all of it. The other runner uses the same form.
-priv fn kept_name(name: str) -> str {
+priv fn folder_label(name: str) -> str {
     let plain = true
     let start = ""
     let count: u64 = 0
@@ -215,7 +215,7 @@ priv fn kept_slot(w: TaskCheckout, full: str) -> str needs { std.sys.Fs } fails 
     let ns = std.time.wall_ns()
     let whole = std.time.format_rfc3339(std.time.Timestamp { ns: ns - ns % 1000000000 })
     let stamp = whole.replace("-", "").replace(":", "")
-    let stem = "$holder/${kept_name(last_part(full))}-$stamp"
+    let stem = "$holder/${folder_label(last_part(full))}-$stamp"
     let target = stem.clone()
     let n: u64 = 1
     while is_present(target) {
@@ -240,10 +240,10 @@ priv fn kept_order(rest: str) -> str {
 }
 
 test "kept folders are named and ordered as the other runner does" {
-    assert kept_name("web") == "web" && kept_name("a b").starts_with("a_b~") && kept_name("a b").len() == 12
-    assert kept_name("a") == "a" && kept_name("é") == "_~1e9de8c1"
+    assert folder_label("web") == "web" && folder_label("a b").starts_with("a_b~") && folder_label("a b").len() == 12
+    assert folder_label("a") == "a" && folder_label("é") == "_~1e9de8c1"
     let long = "0123456789012345678901234567890123456789x"
-    assert kept_name(long).len() == 40 && kept_name(long).starts_with("0123456789012345678901234567890~")
+    assert folder_label(long).len() == 40 && folder_label(long).starts_with("0123456789012345678901234567890~")
     assert comes_after(kept_order("-20260102T030405Z-2"), kept_order("-20260102T030405Z"))
     assert comes_after(kept_order("-20260102T030405Z-10"), kept_order("-20260102T030405Z-2"))
     assert comes_after(kept_order("-20260102T030406Z"), kept_order("-20260102T030405Z-10"))
@@ -255,7 +255,7 @@ test "kept folders are named and ordered as the other runner does" {
 priv fn note_kept_folder(mut w: TaskCheckout, full: str) needs { std.sys.Fs } {
     let holder = "${std.path.parent(full) ?? w.workspace}/$LEFT_BEHIND"
     if !is_folder(holder) { return }
-    let short = kept_name(last_part(full))
+    let short = folder_label(last_part(full))
     let best = ""
     let found = ""
     for item in std.sys.Fs.list(holder) ?? [] {
