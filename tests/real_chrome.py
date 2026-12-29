@@ -360,7 +360,19 @@ def unclean_exits(b):
         left = chromes(b.browsers)
         b.start()
         answer = b.live("launch", root=str(b.browsers), profile="one", headless=True, transport=transport, limit=45)
-        assert answer["ok"], (transport, answer, "still running: %d" % len(left))
+        if transport == "port" and sys.platform == "darwin":
+            # A known gap: macOS ends no child with its parent, and a port, unlike a pipe, does not
+            # tell Chrome that nobody is left. The profile must then stay closed to a second Chrome.
+            assert left and answer.get("code") == "profile_locked", (answer, len(left))
+            for pid, _, _ in left:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            assert eventually(lambda: not chromes(b.browsers))
+            b.launch(transport=transport)
+        else:
+            assert answer["ok"], (transport, answer, "still running: %d" % len(left))
         assert b.open("/")["title"] == "Home of the fixture"
         b.do("close")
 

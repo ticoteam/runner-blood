@@ -34,6 +34,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #ifdef __linux__
 #include <sys/prctl.h>
 #include <sys/random.h>
@@ -375,17 +378,40 @@ static curl_socket_t open_checked(void *ctx, curlsocktype purpose, struct curl_s
     return fd;
 }
 
+/* A function of the TLS library that libcurl brought along. macOS programs hold
+ * a second TLS library whose functions have the same names, and handing it the
+ * first one's objects corrupts memory. So there the library is named. */
+static void *tls_function(const char *name) {
+#ifdef __APPLE__
+    for (uint32_t i = 0; i < _dyld_image_count(); ++i) {
+        const char *path = _dyld_get_image_name(i);
+        if (!path || !strstr(path, "/libssl.")) continue;
+        void *library = dlopen(path, RTLD_LAZY | RTLD_NOLOAD);
+        if (!library) continue;
+        void *found = dlsym(library, name);
+        dlclose(library);
+        return found;
+    }
+    return NULL;
+#else
+    return dlsym(RTLD_DEFAULT, name);
+#endif
+}
+
 /* libcurl tells OpenSSL to take a connection that merely broke off for one that
  * was closed properly. Whoever cuts the line could then shorten an answer that
- * ends with its connection, and nobody would notice. Take that back. libcurl
- * brought its TLS library along, so its functions are found by name. Where one
- * is missing, `goodbye` below decides alone. */
+ * ends with its connection, and nobody would notice. Take that back. Apple's
+ * library has no such option, and `goodbye` below decides alone. */
 static CURLcode strict_end(CURL *easy, void *context, void *unused) {
     (void)easy;
     (void)unused;
+#ifndef __APPLE__
     uint64_t (*clear)(void *, uint64_t);
-    *(void **)&clear = dlsym(RTLD_DEFAULT, "SSL_CTX_clear_options");
+    *(void **)&clear = tls_function("SSL_CTX_clear_options");
     if (clear) clear(context, UINT64_C(1) << 7); /* SSL_OP_IGNORE_UNEXPECTED_EOF */
+#else
+    (void)context;
+#endif
     return CURLE_OK;
 }
 
@@ -395,7 +421,7 @@ static int goodbye(struct live *h) {
     if (!h->tls) return 1;
     struct curl_tlssessioninfo *info = NULL;
     int (*seen)(const void *);
-    *(void **)&seen = dlsym(RTLD_DEFAULT, "SSL_get_shutdown");
+    *(void **)&seen = tls_function("SSL_get_shutdown");
     return seen && curl_easy_getinfo(h->easy, CURLINFO_TLS_SSL_PTR, &info) == CURLE_OK && info &&
            info->backend == CURLSSLBACKEND_OPENSSL && info->internals && (seen(info->internals) & 2);
 }
