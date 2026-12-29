@@ -78,6 +78,11 @@ priv struct Turn {
     interrupt_ms: u64 = 0
     salvage_until: u64 = 0
     confirmation: Flight = Flight {}
+    // The session the hub knows this turn by, and the note that corrects it.
+    told_thread: str = ""
+    naming: Flight = Flight {}
+    name_at: u64 = 0
+    named: bool = false
     confirming: str = ""
     settlement: Flight = Flight {}
     push_listing: Flight = Flight {}
@@ -512,6 +517,7 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     if !t.uncertain_start {
         let sample = snapshot(t.reporting)
         t.start_body = "{\"thread_id\":${std.json.encode(thread)}$allocation$sample}"
+        t.told_thread = thread.clone()
     }
     let started = request(port, "attempts/$id/started", t.start_body, key)
     t.uncertain_start = retryable(started)

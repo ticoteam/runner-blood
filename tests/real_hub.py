@@ -27,7 +27,7 @@ from real_hub_server import Hub, eventually  # noqa: E402
 HERE = Path(__file__).resolve().parent
 SOURCE = Path(os.environ["TICO_SOURCE"]).resolve()
 PYTHON = Path(os.environ["TICO_PYTHON"]).absolute()  # a venv's python is a link that must not be resolved
-COUNTED = (1000, 50, 400)  # what the stand-in says one turn used: input, output, cached
+COUNTED = (600, 50, 400)  # one turn of the stand-in as the hub counts it: its 1000 input tokens less the cached ones
 OPEN = ("queued", "leased", "running", "pending", "held")  # the hub's words for work that is not over
 GOOD = ("completed", "done", "succeeded")
 CASES = []
@@ -240,7 +240,7 @@ def chat_turn(company):
     kinds = [row["kind"] for row in events(hub, run)]
     print("  events", {kind: kinds.count(kind) for kind in sorted(set(kinds))}, "outcome", runs[0]["outcome"], who)
     started = computer.journal("start", "hello")
-    assert len(started) == 1 and "tico" in started[0]["servers"], started
+    assert len(started) == 1 and started[0]["servers"] == [], started
     assert started[0]["cwd"] == str(computer.projects / "bot-chat"), started[0]["cwd"]
     assert run["thread_id"] == started[0]["thread"], (run["thread_id"], started[0]["thread"])
     # What the person watched arrive is the text that was written, once and in order.
@@ -261,7 +261,8 @@ def failed_turn(company):
         in_order(hub, run)
     print("  runs", [(run["state"], run["outcome"], (run["final_text"] or "")[:120]) for run in runs])
     assert runs[-1]["state"] == "failed" and not replies(hub, message, "fails"), runs
-    assert any("synthetic provider refused" in json.dumps(run, default=str) for run in runs), runs
+    told = json.dumps([[run, events(hub, run)] for run in runs], default=str)
+    assert "synthetic provider refused" in told, told
     one_answer(hub, bot.do("better"), "better")
 
 
@@ -285,21 +286,18 @@ def follow_up_and_resume(company):
 
 @case
 def tools_from_inside_a_turn(company):
-    """Tico's own tools, called over MCP by the provider, change the real hub as this bot and no one else."""
+    """Tico's own tools, called by the provider's shell, change the real hub as this bot and no one else.
+
+    This hub lists no MCP tools for an agent it runs (its claim says `hub_mcp: false`) and gives it
+    the same tools as the `tico` command, so the right number of MCP servers here is none."""
     hub, computer = company.hub, company.computer("tools").enrol().start()
     bot = computer.bot("tools")
     task = hub.call("POST", "tasks", dict(title="Count the anvils", owner="human:ana"))["task"]["id"]
-    message = bot.do("tools", tool="tico_task_comment:" + json.dumps(dict(id=task, text="Forty two anvils")))
-    answered(hub, message)
-    used = computer.journal("tool", "tools")
-    print("  offered", used[0].get("names"))
-    one_answer(hub, message, "tools", "done tools tool=ok")
+    message = bot.do("tools", sh=f'tico task comment {task} "Forty two anvils"')
+    one_answer(hub, message, "tools", "done tools sh=0")
+    assert computer.journal("start", "tools")[0]["servers"] == []
     comments = hub.rows("SELECT sender_id, body FROM messages WHERE body='Forty two anvils'")
     assert len(comments) == 1 and comments[0]["sender_id"].startswith("bot:"), comments
-    message = bot.do("shows", tool="tico_task_show:" + json.dumps(dict(id=task)))
-    one_answer(hub, message, "shows", "done shows tool=ok")
-    assert "Count the anvils" in json.dumps(computer.journal("tool", "shows")[0]["result"])
-    # The same tools by name in a shell, which is how instructions tell a bot to use them.
     message = bot.do("shell", sh=f"tico task show {task}")
     one_answer(hub, message, "shell", "done shell sh=0")
     assert "Count the anvils" in computer.journal("sh", "shell")[0]["out"]
@@ -308,7 +306,9 @@ def tools_from_inside_a_turn(company):
 @case
 def task_turn_with_a_worktree(company):
     hub, computer = company.hub, company.computer("task").enrol().start()
-    bot = computer.bot("task")
+    computer.bot("task")
+    # `tico task worktree` prefers a runner built inside the checkout. With none there it runs this turn's own.
+    assert not (SOURCE / "runner-rs/target").exists()
     origin = computer.root / "origin"
     origin.mkdir()
     (origin / "README.md").write_text("Anvils\n")

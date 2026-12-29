@@ -6,11 +6,12 @@ on:
     paths-ignore: ['docs/**', '*.md']
 permissions:
   contents: read
-concurrency:
-  group: real-hub-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
   hub:
+    # On the job, so that a push which skips this suite leaves a running one alone.
+    concurrency:
+      group: real-hub-${{ github.ref }}
+      cancel-in-progress: true
     if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && !contains(github.event.head_commit.message, '[no real]')
     runs-on: ubuntu-24.04
     timeout-minutes: 60

@@ -45,7 +45,9 @@ Parts of the contract are adapted from Tico's Apache-2.0 runner at c4cf6bd113. E
 
 ### Launch
 
-* A real turn still has no working hub tools. Each command is told to start `fixture-tools` with its lease, but that program accepts only a synthetic fixture and the host takes only fixture lease names. In a real turn it exits at once and the command reports a failed server. The other half belongs in `src/main.blood` and `src/host.c`.
+* Tico's tools in a real turn are those of the Tico installation on the computer: its `clients/hubmcp.py` and its `tico` command, found through `TICO_ROOT` or in a folder above the runner. Without an installation a turn is given the runner's own `fixture-tools`, whose names and arguments are not the hub's.
+* `worktree` does not check for free disk space, refresh a mirror through the credential socket, or take over the worktrees of a retired computer. The Rust runner does.
+* The runner does not ask a real hub which optional result fields it accepts (`runners/desired`), so a real turn reports no timings, session kind, typed failure or limit reset.
 * Codex and the Node commands may close inherited descriptors before they start an MCP server. If one does, the lease name leads nowhere. This has not been checked against the real commands.
 * Third-party MCP connections that need the hub's relay are not offered.
 * A bot's existing Claude or Gemini settings are not linked into a plan's home.

@@ -1,8 +1,8 @@
 # Real mode
 
-The runner has two sets of rules. A `.synthetic` file in the working folder keeps every command inside that folder's fixture, exactly as before, whatever `--config` or the environment say. Without the mark, `enroll`, `run`, `status`, `doctor`, `adopt`, `update`, `service`, `live`, `gh`, `git-credential` and `fixture-tools` are real. All other commands still need a fixture. One binary holds everything.
+The runner has two sets of rules. A `.synthetic` file in the working folder keeps every command inside that folder's fixture, exactly as before, whatever `--config` or the environment say. Without the mark, `enroll`, `run`, `status`, `doctor`, `adopt`, `update`, `service`, `live`, `gh`, `git-credential`, `worktree` and `fixture-tools` are real. All other commands still need a fixture. One binary holds everything.
 
-This is experimental. It has only been written against local fixtures. No live enrollment, hub, account, release or service manager has been used, and this repository publishes no binary. The evidence is `tests/full_transport_auth.py` for the registration and `tests/full_e2e_real_mode.py` for a whole turn. Their hosted steps decide the outcome on each revision. The second one, and everything under "During a turn", was written without a compiler and has not run yet.
+This is experimental. [tests/real_hub.py](../tests/real_hub.py) runs it, and the Rust runner beside it, against Tico's own server on a new database with a stand-in provider. The [workflow](../.github/workflows/real-hub.yml) decides the outcome on each revision. Everything else was written against local fixtures. No live enrollment, hub, account, release or service manager has been used, and this repository publishes no binary. The evidence is `tests/full_transport_auth.py` for the registration and `tests/full_e2e_real_mode.py` for a whole turn. Their hosted steps decide the outcome on each revision. The second one, and everything under "During a turn", was written without a compiler and has not run yet.
 
 | Command | Behavior |
 | --- | --- |

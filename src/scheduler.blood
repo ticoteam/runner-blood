@@ -245,6 +245,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     }
     resume_busy(db, mut t, now)?
     confirm_inputs(db, port, mut t, now, mut scratch)?
+    let thread_known = name_thread(port, mut t, now, mut scratch)
     if !t.outcome.is_empty() && t.completion.is_empty() {
         flush_gather(db, mut t, now_us())?
         abandon(mut t.polling)
@@ -334,7 +335,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     if !t.completion.is_empty() && displacing(pool, t.id) { return worked }
     if !t.completion.is_empty() && !send_rotation(mut pool, mut t, now, mut scratch) { return worked }
     let renewing = t.renewal.handle.is_some() && now >= t.lease.renew_ms
-    if (t.settlement.handle.is_none() || t.capturing) && !renewing && t.accepted == 0 && !t.need_ack && !t.completion.is_empty() && t.queue.pending.is_empty() && at >= t.retry {
+    if (t.settlement.handle.is_none() || t.capturing) && !renewing && thread_known && t.accepted == 0 && !t.need_ack && !t.completion.is_empty() && t.queue.pending.is_empty() && at >= t.retry {
         if settle_turn(db, port, mut t, at, mut scratch)? { worked = true }
     }
     worked
@@ -351,6 +352,7 @@ priv fn clean(mut active: Vec<Turn>) needs { Local, std.sys.Fs } {
         abandon(mut t.settlement)
         abandon(mut t.push_listing)
         abandon(mut t.confirmation)
+        abandon(mut t.naming)
         abandon_channels(mut t)
         abandon(mut t.rotation.poll)
         close_child(mut t)
@@ -800,6 +802,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 abandon(mut active[i].settlement)
                 abandon(mut active[i].push_listing)
                 abandon(mut active[i].confirmation)
+                abandon(mut active[i].naming)
                 abandon_channels(mut active[i])
                 abandon(mut active[i].rotation.poll)
                 detach_child(mut pool, mut active[i])

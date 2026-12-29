@@ -86,7 +86,9 @@ class Server:
     def work(self, thread, turn, text, cwd):
         stop = self.stops[turn]
         asks = ASK.findall(text)
-        name, steps = asks[-1] if asks else ("plain", "")
+        name = asks[-1][0] if asks else "plain"
+        # A prompt can also quote the start of a task's text. The whole of it is the longest.
+        steps = max((rest for word, rest in asks if word == name), key=len, default="")
         said, failed = [f"done {name}"], ""
         config = self.configs.get(thread) or {}
         env = {**os.environ, **((config.get("shell_environment_policy") or {}).get("set") or {})}
