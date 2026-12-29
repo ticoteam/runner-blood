@@ -2,7 +2,7 @@
 
 The runner has two sets of rules. A `.synthetic` file in the working folder keeps every command inside that folder's fixture, exactly as before, whatever `--config` or the environment say. Without the mark, `enroll`, `run`, `status`, `doctor`, `adopt`, `update`, `service`, `live`, `gh`, `git-credential` and `fixture-tools` are real. All other commands still need a fixture. One binary holds everything.
 
-This is experimental. It has only been written against local fixtures. No live enrollment, hub, account, release or service manager has been used, and this repository publishes no binary. The evidence is `tests/full_transport_auth.py` for the registration and `tests/full_e2e_real_mode.py` for a whole turn. Their hosted steps decide the outcome on each revision. The second one, and everything under "During a turn", was written without a compiler and has not run yet.
+This is experimental. It has only run against local stand-ins. No live enrollment, hub, account, release or service manager has been used, and this repository publishes no binary. The evidence is `tests/full_transport_auth.py` for the registration, `tests/full_e2e_real_mode.py` for a whole turn with hub tools, Git, `gh`, the model gateway and the browser, and `tests/full_real_scheduler.py` for what must not wait or get lost. The first two passed at 366ab92 on Linux and macOS ([verification](https://github.com/ticoteam/runner-blood/actions/runs/52491989204), [platforms](https://github.com/ticoteam/runner-blood/actions/runs/52491989197)). Their hosted steps decide the outcome on each revision.
 
 | Command | Behavior |
 | --- | --- |
@@ -27,7 +27,12 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 | Browser | The hub's browser commands go to a `live browser` child for each profile, eight at most. Profiles are in `state-RUNNER_ID/browsers`. Stopping the runner closes every browser. |
 | Leftovers | A process that a turn moved out of its group is found by the turn's mark and stopped after the turn. |
 | Disk | Free space is checked every ten minutes and written to `disk-space.json`. When it is low, old package caches in the home folder are removed at most once an hour, with the result in `disk-cleanup.json`. |
-| Hub outage | Lease, claim, event and heartbeat transfers run without blocking. Once the hub is known to be unreachable, blocking calls fail at once until one of these transfers reaches it again. |
+| Hub outage | No call to the hub and no check of a command holds the run loop. Each runs beside it, and only the turn that needs the answer waits. |
+| Secrets | A turn's own secrets are hidden in everything that leaves it, also when a provider cuts one over several streamed pieces. The end of a piece that could begin a secret waits for the next piece. A saved stream keeps whole masked lines and says how many bytes of pieces it left out. |
+| Run limit | `max_run_minutes` of the bot, or 24 hours, shared by a turn and its fallbacks. |
+| Stopping | A stop ends the turns at once and gives them back. With `TICO_STOP_DRAIN=1` or `TICO_RUNNER_KIND=docker` the first SIGTERM lets them run for up to 14 minutes, takes nothing new, and keeps heartbeats, plans and tools going. A second one stops at once. |
+| Killed runner | Every turn it had recorded is settled once at the next start as interrupted, and the hub gives it out again. Its token is only ever in memory, so it never goes on by itself. A claim that was not recorded yet returns to the hub when its lease ends. The Rust runner does the same. |
+| Model gateway restart | A relay that stops is started again at the same address with the same tokens, at first at once and then more and more slowly, up to ten seconds apart. |
 
 ## Files and settings
 
@@ -47,12 +52,17 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 
 ## Known gaps
 
-* A blocking call on a connection that was open and went silent can still hold the scheduler once, for up to 15 seconds, or 3 seconds while connecting. Jobs, skills, attempt starts and a few smaller requests still block.
+* Real compute jobs, side jobs, inbox rewrites, publishing for a bot and checkouts or worktrees of a bot's own repository do not exist in real mode. A turn works in its bot's folder.
+* A turn on a Tico model needs the Gateway's key from `runner-gateway-credentials`. This runner never asks for it, because it does not run a bot as a user of its own, and the Rust runner refuses such a turn for the same reason.
+* A limit above 24 hours is kept. The Rust runner shortens it for a turn on a Tico model.
+* A credential read that the hub refuses for good fails its turn in plain words. The Rust runner gives the turn back. Both give it back when the hub cannot answer.
+* One event over two million bytes is refused by the hub, and the turn is then dropped here. The Rust runner loses the same event.
+* One frame to a provider is at most four million bytes. What a provider writes to its error output is not kept.
 * The binary has no embedded root list. On macOS it reads `/etc/ssl/cert.pem`, so a CA that exists only in the keychain needs `TICO_CA_BUNDLE`.
 * Updates start only from the command. There is no polling, deferral or default release source, and releases carry a checksum but no signature.
 * Capacity is measured from the whole computer. cgroup CPU limits are ignored.
 * Installed provider CLIs, GitHub, a real Chrome and a real gateway have never been used. The tests use fakes for all four.
-* If the relay stops during a turn, that turn's gateway calls fail. The next turn starts a new one.
+* A relay that stops cuts the calls under way. If another program takes its port before it is back, that turn's later calls fail.
 * Tool connections go to the hub's own proxy with the token the hub gave, so a turn never uses the relay's `tool` leases.
 * A voice turn's processes carry no mark. Marks left by a runner that crashed are not swept.
 * macOS removes no caches, because it cannot say whether one is in use. It also hides the environment of its own programs, so a sweep can miss those.
