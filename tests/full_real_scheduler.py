@@ -57,6 +57,20 @@ def pi_ticks(stopped):
         pi_end("the watch is over")
 
 
+def model_call():
+    """One call to the model gateway through the address and token this turn was given at its start."""
+    import urllib.request
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(os.environ["TICOAI_GATEWAY_URL"] + "/chat/completions", b'{"model":"synthetic"}',
+                                     {"Authorization": "Bearer " + os.environ["TICOAI_GATEWAY_KEY"],
+                                      "Content-Type": "application/json"})
+    try:
+        with opener.open(request, timeout=20) as answer:
+            return answer.status
+    except OSError as error:
+        return repr(error)
+
+
 def pi():
     stopped = threading.Event()
     for line in sys.stdin:
@@ -75,6 +89,12 @@ def pi():
             threading.Thread(target=pi_ticks, args=(stopped,), daemon=True).start()
         elif case == "stuck":
             pi_say("so far")
+        elif case == "gateway":
+            journal("model", said=model_call())
+            while not (HOME / "finish").exists():
+                time.sleep(.05)
+            journal("model", said=model_call())
+            pi_end("two calls")
         elif case == "waits":
             pi_say("so far")
             while not (HOME / "finish").exists():
@@ -240,7 +260,16 @@ class Patient(base.API):
                 gate.wait(60)
         super().do_GET()
 
-    do_POST = do_GET
+    def do_POST(self):
+        if self.path != "/v1/chat/completions":
+            return self.do_GET()
+        # The model gateway of the case that lends one.
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.server.models.append(self.headers["Authorization"])
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
 
 
 class Hub(base.Hub):
@@ -254,6 +283,7 @@ class Hub(base.Hub):
         self.settled = defaultdict(list)   # when each completion arrived
         self.started, self.refused = [], []
         self.unready = set()               # attempts whose credentials cannot be read yet
+        self.models = []                   # who each call to the model gateway said it was
         self.tokens = {}                   # the newer sign-ins for a turn that holds a revision
         self.padding = {}                  # how much longer the hub's answer to one is
 
@@ -561,9 +591,37 @@ def stopping_renewal():
         assert "renewed" in json.dumps(hub.completions["last"]), hub.completions
 
 
+def relay_restart():
+    """A relay that stops in the middle of a turn comes back at the same address, with the same token."""
+    def relays(parent):
+        listed = subprocess.run(["ps", "-axo", "pid=,ppid=,args="], capture_output=True, text=True, check=True).stdout
+        rows = [line.split(None, 2) for line in listed.splitlines()]
+        return [int(pid) for pid, owner, args in rows if int(owner) == parent and args.endswith("live relay")]
+
+    with fixture() as hub:
+        row = attempt(hub, "calls", "pi", "gateway")
+        hub.grants[row["token"]]["credentials"] = [
+            dict(id=1, name="Models", env="TICOAI_GATEWAY_KEY", value="fixture-model-key"),
+            dict(id=2, name="Address", env="TICOAI_GATEWAY_URL", value=f"http://127.0.0.1:{hub.server_port}/v1")]
+        hub.turns = [row]
+        with runner(hub) as process:
+            until(hub, lambda: said(hub, "model"), process=process)
+            for _ in range(2):
+                first, = relays(process.pid)
+                os.kill(first, signal.SIGKILL)
+                until(hub, lambda: relays(process.pid) not in ([], [first]), process=process)
+            time.sleep(1)
+            (hub.root / "finish").touch()
+            until(hub, lambda: hub.completions, process=process)
+            process.send_signal(signal.SIGTERM)
+            assert process.wait(30) == 0
+        assert [row["said"] for row in said(hub, "model")] == [200, 200], said(hub, "model")
+        assert hub.models == ["Bearer fixture-model-key"] * 2, hub.models
+
+
 CASES = dict(pieces=pieces, silence=silence, long_answer=long_answer, long_line=long_line, run_limit=run_limit,
              handed_back=handed_back, container_stop=container_stop, claude_login=claude_login,
-             stopping_renewal=stopping_renewal)
+             stopping_renewal=stopping_renewal, relay_restart=relay_restart)
 
 if __name__ == "__main__":
     failed = []
