@@ -35,12 +35,12 @@ def places(pid):
     return found | dict(large=sorted(large, reverse=True)[:12])
 
 
-def sample(lab):
-    row = first(lab)
+def sample(lab, *rest):
+    row = first(lab, *rest)
     turns = hubs[0].settled
     if turns // STEP > seen[0]:
         seen[0] = turns // STEP
-        print("at", turns, "turns:", json.dumps({name: row[name] for name in ("rss_kb", "anon_kb", "descriptors", "children", "database_kb")}
+        print("at", turns, "turns:", json.dumps({name: row[name] for name in ("rss_kb", "anon_kb", "connections", "descriptors", "children", "database_kb")}
                                                  | places(lab.process.pid)), flush=True)
     return row
 
