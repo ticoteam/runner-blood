@@ -11,6 +11,10 @@ priv struct TurnPlace {
     run: RealRun = RealRun {}
     // The word by which the desk knows the child of now.
     guest: str = ""
+    // When that child was started.
+    asked: u64 = 0
+    // It started on an earlier fetch, so one has to follow beside the model.
+    behind: bool = false
     // main, task, copy or scratch.
     kind: str = ""
     main: str = ""
@@ -164,10 +168,10 @@ test "each room has its own copy and keeps it" {
 
 // True once the turn has its folder. It stays false while a child works and
 // after a refusal, which is then the turn's outcome.
-priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: CredentialDesk, config: std.json.Value, now: u64) -> bool
+priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: CredentialDesk, mut fetches: FetchDesk, config: std.json.Value, now: u64) -> bool
     needs { Local, std.sys.Fs, std.sys.Stdio } {
     if !active[at].real.active || active[at].place.stage == "ready" { return true }
-    if active[at].place.stage == "asking" { return place_answer(mut active[at], mut desk, now) }
+    if active[at].place.stage == "asking" { return place_answer(mut active[at], mut desk, mut fetches, now) }
     if now < active[at].place.again { return false }
     if active[at].place.since == 0 { active[at].place.since = now }
     let attempt = active[at].attempt.clone()
@@ -223,9 +227,11 @@ priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: Cre
     let used: Vec<str> = []
     for i in 0..active.len() { if i != at && !active[i].place.main.is_empty() { used.push(active[i].place.main.clone()) } }
     ask.push("used", json(std.json.encode(used)))
+    fetch_words(mut fetches, active[at].place.main, attempt, mut ask, now)
     let guest = folder_begin(mut active[at].place.run, mut desk, pool.tools.socket, bot, ask.finish(), now + PLACE_MS)
     if guest.is_empty() { return place_fail(mut active[at], "The turn's folder could not be prepared") }
     active[at].place.guest = guest
+    active[at].place.asked = now
     active[at].place.stage = "asking"
     false
 }
@@ -250,10 +256,12 @@ priv fn place_fallback(mut t: Turn, why: str) -> bool needs { std.sys.Stdio } {
     false
 }
 
-priv fn place_answer(mut t: Turn, mut desk: CredentialDesk, now: u64) -> bool needs { Local, std.sys.Stdio } {
+priv fn place_answer(mut t: Turn, mut desk: CredentialDesk, mut fetches: FetchDesk, now: u64) -> bool needs { Local, std.sys.Stdio } {
     let .Some(said) = folder_said(mut t.place.run, mut desk, mut t.place.guest, now) else { return false }
     t.place.making = false
     folder_notes(said)
+    fetch_noted(mut fetches, t.place.main, t.bot, said, t.place.asked, number(t.attempt, "generation", 0))
+    t.place.behind = flag(said, "skipped")
     let problem = string(said, "problem")
     let kind = string(said, "kind")
     if !said.is_object() {
@@ -384,7 +392,7 @@ priv fn left_saved() -> Map<str, str> needs { std.sys.Fs } {
 
 // What a finished turn committed goes to the remote. True once nothing is
 // left to do. The turn keeps its folder until then.
-priv fn place_publish(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: CredentialDesk, leaving: bool, now: u64) -> bool
+priv fn place_publish(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: CredentialDesk, mut fetches: FetchDesk, leaving: bool, now: u64) -> bool
     needs { Local, std.sys.Fs, std.sys.Stdio } {
     let stage = active[at].place.publish.clone()
     if stage == "done" { return true }
@@ -451,11 +459,13 @@ priv fn place_publish(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: 
             return true
         }
         active[at].place.guest = guest
+        active[at].place.asked = now
         active[at].place.publish = "pushing"
         return false
     }
     let .Some(said) = folder_said(mut active[at].place.run, mut desk, mut active[at].place.guest, now) else { return false }
     push_notes(mut pool, active[at], said, now)
+    fetch_noted(mut fetches, active[at].place.main, active[at].bot, said, active[at].place.asked, number(active[at].attempt, "generation", 0))
     if flag(said, "removed") {
         // A kept command cannot go on in a folder that is gone.
         runner.lifecycle.end_attempt(mut pool.keeper, active[at].id)

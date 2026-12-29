@@ -370,11 +370,11 @@ OPERATOR = dict(OPENROUTER_API_KEY="operator-router", ANTHROPIC_API_KEY="operato
 OFFERED = """task_lanes_v2 session_roots_v1 task_goals_v1 capacity_continue_v1 source_continue_v1
     model_sign_out_v1 model_connect_v1 claude_login_v1 turns_at_once_v1 private_lanes_v1 model_subscriptions_v1
     attempt_credentials_v1 model_subscription_activation_v1 threads_v1 harness_allocation_v1 make_page
-    fork_session_v1 fresh_session_v1 plan_switch_resume_v1 renew_hints_v1 antigravity_acp_v1
+    fork_session_v1 fresh_session_v1 plan_switch_resume_v1 push_hints_v1 renew_hints_v1 antigravity_acp_v1
     plan_usage_v1""".split()
 # Accounts are left alone until the registration takes work.
 WITH_WORK = {"model_sign_out_v1", "model_connect_v1", "claude_login_v1", "model_subscriptions_v1", "plan_usage_v1",
-             "attempt_credentials_v1", "model_subscription_activation_v1", "antigravity_acp_v1"}
+             "attempt_credentials_v1", "model_subscription_activation_v1", "antigravity_acp_v1", "push_hints_v1"}
 # A hub without push answers this with 404 and the runner asks on a timer. The
 # transport driver serves it. Any other route this hub does not know is a fault.
 UNSERVED = re.compile(r"runners/me/events\?kind=(mac|linux)")
