@@ -1,8 +1,8 @@
 # Real mode
 
-The runner has two sets of rules. A `.synthetic` file in the working folder keeps every command inside that folder's fixture, exactly as before, whatever `--config` or the environment say. Without the mark, `enroll`, `run`, `status`, `doctor`, `adopt`, `update`, `service`, `live`, `gh`, `git-credential`, `worktree` and `fixture-tools` are real. All other commands still need a fixture. One binary holds everything.
+The runner has two sets of rules. A `.synthetic` file in the working folder keeps every command inside that folder's fixture, exactly as before, whatever `--config` or the environment say. Without the mark, `enroll`, `run`, `status`, `doctor`, `adopt`, `update`, `service`, `live`, `gh`, `git-credential`, `worktree`, `profile` and `fixture-tools` are real. All other commands still need a fixture. One binary holds everything.
 
-This is experimental. [tests/real_hub.py](../tests/real_hub.py) runs it, and the Rust runner beside it, against Tico's own server on a new database with a stand-in provider, in [its own workflow](../.github/workflows/real-hub.yml). Everything else meets local stand-ins. No live enrollment, hub, account or release has been used, and this repository publishes no binary. The other evidence is `tests/full_transport_auth.py` for the registration, `tests/full_providers_login.py` for provider commands and sign-ins, `tests/full_e2e_real_mode.py` for a whole turn with hub tools, Git, `gh`, the model gateway and the browser, `tests/full_real_scheduler.py` for what must not wait or get lost, and the `tests/real_os_*.py` drivers for services, updates, cgroups, users and full disks on real machines, see [real hosts](real-host.md). Their hosted steps decide the outcome on each revision. The hubs in the three `full_` drivers after the first fail a run that asks for a route they do not know, except the event stream, which they leave out.
+This is experimental. [tests/real_hub.py](../tests/real_hub.py) runs it, and the Rust runner beside it, against Tico's own server on a new database with a stand-in provider, in [its own workflow](../.github/workflows/real-hub.yml). [tests/real_jobs.py](../tests/real_jobs.py) does the same for the work around a turn, in [another](../.github/workflows/real-jobs.yml). Everything else meets local stand-ins. No live enrollment, hub, account or release has been used, and this repository publishes no binary. The other evidence is `tests/full_transport_auth.py` for the registration, `tests/full_providers_login.py` for provider commands and sign-ins, `tests/full_e2e_real_mode.py` for a whole turn with hub tools, Git, `gh`, the model gateway and the browser, `tests/full_real_scheduler.py` for what must not wait or get lost, and the `tests/real_os_*.py` drivers for services, updates, cgroups, users and full disks on real machines, see [real hosts](real-host.md). Their hosted steps decide the outcome on each revision. The hubs in the three `full_` drivers after the first fail a run that asks for a route they do not know, except the event stream, which they leave out.
 
 | Command | Behavior |
 | --- | --- |
@@ -13,6 +13,7 @@ This is experimental. [tests/real_hub.py](../tests/real_hub.py) runs it, and the
 | `update --target VERSION --releases URL [--install PATH] [--apply]` | Downloads one named version, checks its SHA-256 and that it starts as that version. Only `--apply` replaces the binary, atomically, keeping the old one for `update --rollback`. |
 | `service print\|install [--kind systemd\|launchd]` | Writes a user unit or launch agent. It never loads, starts or stops one. |
 | `live browser\|relay` | The [live browser and relays](live.md), one JSON command a line. `run` starts these itself. |
+| `profile add NAME [--share-operator]`, `profile list`, `profile login NAME RUNTIME` | A folder of logins that belong to the runner and not to the person. Turns, the sign-in report and a sign-out use it once it is the registration's `default_profile`. It touches this computer only. |
 | `git-credential`, `gh` | Ask the running runner for a token for one repository. A turn's Git and `gh` call them. |
 | `fixture-tools '${HUB_TOKEN}'` | Tico's hub tools over MCP. It needs `HUB_API_URL`, `HUB_BOT` and `HUB_TOKEN`, and rereads the token before each call, so an ended lease gives `no_active_turn`. |
 
@@ -30,16 +31,33 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 | Disk | Free space is checked every ten minutes and written to `disk-space.json`. When it is low, old package caches in the home folder are removed at most once an hour, with the result in `disk-cleanup.json`. A runner that starts with less than 64 MB free removes them first, because its store cannot open on a full disk. |
 | Hub outage | No call to the hub and no check of a command holds the run loop. Each runs beside it, and only the turn that needs the answer waits. |
 | Secrets | A turn's own secrets are hidden in everything that leaves it, also when a provider cuts one over several streamed pieces. The end of a piece that could begin a secret waits for the next piece. A saved stream keeps whole masked lines and says how many bytes of pieces it left out. |
+| Long replies and events | A reply over the hub's 200,000 characters is cut at its end and says so. An event over two million bytes is replaced by a short one, and the turn goes on. The Rust runner loses that turn. |
+| Error output and failed calls | The end of what a provider wrote to its error output, and each failed tool call, go to the hub after the turn with the turn's secrets hidden. A lost upload never costs the turn its result. |
+| Background commands | A Claude turn that has answered and waits only for commands it started ends after `background_wait_s` of its bot, five minutes when unset and never when 0. The commands run on until they end or the run limit is over, also when the runner restarts. The hub then gets one report with their exit codes and the end of their output, and wakes the bot. The exit code is unknown on a Mac and after a restart, and after a restart the output is withheld if the turn had secrets. |
+| Tico models | On a Tico cloud machine, which an administrator marks in `/etc/tico/cloud-machine.json`, the runner asks for the Gateway's key and keeps it. Anywhere else such a turn is refused, see the known gaps. |
+| Sandboxed kernel | With `TICO_SANDBOX_RUNTIME=gvisor` a browser starts without a sandbox of its own, which gVisor cannot give it. |
 | Run limit | `max_run_minutes` of the bot, or 24 hours, shared by a turn and its fallbacks. |
 | Stopping | A stop ends the turns at once and gives them back. With `TICO_STOP_DRAIN=1` or `TICO_RUNNER_KIND=docker` the first SIGTERM lets them run for up to 14 minutes, takes nothing new, and keeps heartbeats, plans and tools going. A second one stops at once. |
 | Killed runner | Every turn it had recorded is settled once at the next start as interrupted, and the hub gives it out again. Its token is only ever in memory, so it never goes on by itself. A claim that was not recorded yet returns to the hub when its lease ends. The Rust runner does the same. |
 | Model gateway restart | A relay that stops is started again at the same address with the same tokens, at first at once and then more and more slowly, up to ten seconds apart. |
 
+## Between turns
+
+| Part | Behavior |
+| --- | --- |
+| Holding back | A turn waits while memory is 85 percent full or the kernel says that work stalls on it (Linux). The hub is told why, and the turn starts when there is room. |
+| Readings | Processor, memory, disk and the busiest programs go to the hub, which chooses a computer of the Pool by them. |
+| Plain compute jobs | A command from the Pool runs as this runner's own user with its files, log, limits and result. It gets none of the runner's keys. A runner that restarts ends what was left, and runs a job again only when the job allows it. |
+| Importers | With `TICO_SIDE_JOBS=1`, as in Tico's image, the runner keeps the meeting importers and the Close import running while they are wanted, and starts one again after a crash. |
+| Inbox summaries | Short prompts of the hub are answered with Claude or Codex on the asking person's own plan, in a home that is deleted after each one. |
+| Files | After a turn, the reports and artifacts in its bot's folder are published to Tico once. What could not be sent is tried again. |
+| Idle exit | With `TICO_IDLE_EXIT_SECS` the runner ends with code 0 after that long without work. Every other clean end then carries `TICO_RESTART_EXIT_CODE`. |
+
 ## What the hub is told
 
 | Part | Behavior |
 | --- | --- |
-| Capabilities | `src/capabilities.blood` keeps one list for a real computer. It leaves out several turns of one bot at once, other model and browser exits, Antigravity plans, removing an account, burst machines, compute jobs, inbox rewrites, voice, and the relay and push hints. Without `"claim_work": true` it leaves out all account work too. The drivers compare the whole list. |
+| Capabilities | `src/capabilities.blood` keeps one list for a real computer. It leaves out several turns of one bot at once, other model and browser exits, Antigravity plans, removing an account, burst machines, the proof that a compute job is confined, voice, and the relay and push hints. Without `"claim_work": true` it leaves out compute jobs, inbox rewrites and all account work too. The drivers compare the whole list. |
 | Readiness | `src/checkup.blood` looks for each provider command and asks for its version, looks for the computer's own sign-in, and checks that each bot's folder holds its rules. What it has not seen yet is not reported as ready. |
 
 ## A bot's folder
@@ -64,26 +82,28 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 
 ## Known gaps
 
-* Compute jobs, side jobs, importers, inbox rewrites and publishing for a bot run only fixture workloads, so a real runner never offers them. An agent's command goes to another computer in the Pool.
-* A turn on a Tico model needs the Gateway's key from `runner-gateway-credentials`. This runner never asks for it, because it does not run a bot as a user of its own, and the Rust runner refuses such a turn for the same reason. The gateway grant in `tests/full_e2e_real_mode.py` exercises the relay and is not something a hub sends.
+* A compute job that asks for Docker goes to another computer. This runner does not claim that a plain job is kept out of Docker and in the computer's memory slice (`compute_jobs_v2`), so the hub prefers a computer that does. Jobs run as the runner's own user, while the Rust runner can give them one of their own.
+* Turns do not run as a user of their own, so a turn on a Tico model works only on a marked Tico cloud machine. The Rust runner also runs one in Tico's Docker image, where each bot has a user.
+* Not built for real use, so not offered: voice, another computer as the exit for models or the browser, a second Antigravity plan, the computer's screen, burst machines, removing an account, and a virtual display for a turn.
+* A bot's `watchers` do not run. Older computers' secrets are not moved into the vault. Old session folders are not measured or removed, and a crash of the runner itself is not reported to the hub.
+* Inbox summaries are not answered with Antigravity. The Codex path is covered by unit tests only.
+* A file of a turn whose runner was killed before the scan is published with the bot's next turn.
 * A limit above 24 hours is kept. The Rust runner shortens it for a turn on a Tico model.
 * A credential read that the hub refuses for good fails its turn in plain words. The Rust runner gives the turn back. Both give it back when the hub cannot answer.
 * A goal command fails if the hub does not answer its check within 15 seconds.
-* One event over two million bytes is refused by the hub, and the turn is then dropped here. The Rust runner loses the same event.
-* One frame to a provider is at most four million bytes. What a provider writes to its error output is not kept.
+* One frame to a provider is at most four million bytes.
 * A person's own chat with the Assistant is given back before it starts, because the runner cannot yet prepare its private folder. The hub ends it after a few tries.
 * A bot that is new to this computer does not get a clone of its repository.
 * `runners/desired` is never read, so a result leaves out every optional field: its failure kind, limit reset, session and timings.
 * An existing folder is not pulled, a bot's changes to its own rules are not committed, and folders shared from another bot are not copied.
 * `worktree add`, `attach` and `setup`, which `tico task worktree` calls, do not check for free disk space, refresh a mirror through the credential socket, or take over the worktrees of a retired computer. The Rust runner does.
 * The hub's requests to remove, restore or back up a task's worktree are not carried out, and nothing is reported about them. The worktree stays on the computer.
-* No profile, screen or maintenance command works outside the fixture.
-* Memory and processor load do not hold back a new turn.
-* The runner reports version 0.5.4, whatever it was built from.
+* No screen, flight or maintenance command works outside the fixture.
+* `version` is 0.5.4, the number of the protocol. The Rust runner sends the same one. The hub reads `release`, which is `dev` here.
 * The binary has no embedded root list. On macOS it reads `/etc/ssl/cert.pem`, so a CA that exists only in the keychain needs `TICO_CA_BUNDLE`.
 * Updates start only from the command. There is no polling, deferral or default release source, and releases carry a checksum but no signature.
 * Capacity respects CPU affinity and the CPU and memory limits of cgroup v2, for the runner's own group and those above it. cgroup v1 is not read.
-* A turn that runs out of its memory limit ends with the exit code of its program. Nothing says that memory was the reason.
+* A turn that runs out of its own memory limit ends with the exit code of its program. Nothing says that memory was the reason.
 * GitHub and a real gateway have never been used. The tests use fakes for both. The published Claude Code, Codex and Pi commands run whole turns against [made-up vendors](../tests/real_clis.py) on Linux only. Google Chrome is driven directly by [its own checks](../tests/real_chrome.py), while the run loop has only met a made-up browser. Antigravity and every live vendor are untested.
 * A relay that stops cuts the calls under way. If another program takes its port before it is back, that turn's later calls fail.
 * Tool connections go to the hub's own proxy with the token the hub gave, so a turn never uses the relay's `tool` leases.
