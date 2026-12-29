@@ -26,6 +26,36 @@ priv fn unavailable_actions(config: std.json.Value) -> Vec<str> {
     missing
 }
 
+// What a real computer cannot do yet, or not with this registration. The hub
+// sends work for every name it hears, so a name stays out until the work
+// behind it exists. A fixture switches the same parts on by itself.
+priv fn unsupported_actions(config: std.json.Value) -> Vec<str> {
+    let missing: Vec<str> = [
+        // No provider starts through another exit here.
+        "model_exit_v1", "model_exit_claude_v1", "model_exit_codex_v1", "browser_exit_v1",
+        // Antigravity plans share one file, and a sign-in is never removed.
+        "antigravity_plan_v1", "model_remove_v1",
+        // Compute jobs and prepared checkouts run in fixtures only.
+        "compute_jobs_v1", "compute_jobs_v2", "burst_preparation_v1", "burst_lease_v1",
+        "inbox_rewrites_v1", "inbox_rewrites_v2",
+        "voice_sessions_v1", "voice_session_resume_v1", "voice_inputs_v1",
+        "relay_hints_v1", "push_hints_v1",
+        // Lanes of one bot share its folder, so the bot takes one turn at a time.
+        "busy_lanes",
+    ]
+    if !flag(config, "claim_work") {
+        // Accounts are left alone until the registration takes work.
+        for name in ["model_sign_out_v1", "model_connect_v1", "claude_login_v1", "model_subscriptions_v1",
+            "attempt_credentials_v1", "model_subscription_activation_v1", "plan_usage_v1"] {
+            missing.push(name.clone())
+        }
+    }
+    if !flag(config, "claim_work") || !flag(field(field(config, "synthetic"), "installed"), "antigravity") {
+        missing.push("antigravity_acp_v1")
+    }
+    missing
+}
+
 // The Connect protocol and managed turns must both be enabled locally.
 // A hub offer cannot opt itself in by supplying a check flag.
 priv fn acp_offered(fixture: std.json.Value) -> bool {
@@ -118,6 +148,25 @@ test "bare refusals remove the newest offer and every hold expires" {
     assert computer_logins(config, entries)
     assert !computer_logins(.Null, entries)
     assert !computer_logins(config, json(r#"{"assignments":[{"computer_logins_v1":true},{}]}"#))
+}
+
+priv fn offered(text: str) -> Vec<str> {
+    capabilities(Negotiation { unavailable: unsupported_actions(json(text)), compute: true, plain: true }, 0)
+}
+
+test "a real computer offers only what it can do" {
+    let base: Vec<str> = ["task_lanes_v2", "session_roots_v1", "task_goals_v1", "capacity_continue_v1", "source_continue_v1",
+        "turns_at_once_v1", "private_lanes_v1", "threads_v1", "harness_allocation_v1", "make_page",
+        "fork_session_v1", "fresh_session_v1", "plan_switch_resume_v1"]
+    assert offered("{}") == base
+    let working = offered(r#"{"claim_work":true}"#)
+    for name in ["model_sign_out_v1", "model_connect_v1", "claude_login_v1", "model_subscriptions_v1",
+        "attempt_credentials_v1", "model_subscription_activation_v1", "plan_usage_v1"] {
+        assert working.contains(name)
+    }
+    assert working.len() == base.len() + 7 && !working.contains("antigravity_acp_v1")
+    assert offered(r#"{"claim_work":true,"synthetic":{"installed":{"antigravity":true}}}"#).contains("antigravity_acp_v1")
+    assert !offers(Negotiation { unavailable: unsupported_actions(.Null) }, "busy_lanes", 0)
 }
 
 priv fn check_drop(names: Vec<str>, index: u64, expected: str) {

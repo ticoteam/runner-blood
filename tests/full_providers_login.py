@@ -341,6 +341,18 @@ RUNNER = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None
 RUNNER_TOKEN = "synthetic-runner-token"
 OPERATOR = dict(OPENROUTER_API_KEY="operator-router", ANTHROPIC_API_KEY="operator-anthropic",
                 OPENAI_API_KEY="operator-openai", HUB_INGEST_TOKEN="operator-ingest", UNRELATED="operator-unrelated")
+# What the runner may offer in this fixture, in the order it is sent. The hub
+# acts on every name, so one more name here is a promise somebody has to keep.
+OFFERED = """task_lanes_v2 session_roots_v1 task_goals_v1 capacity_continue_v1 source_continue_v1
+    model_sign_out_v1 model_connect_v1 claude_login_v1 turns_at_once_v1 private_lanes_v1 model_subscriptions_v1
+    attempt_credentials_v1 model_subscription_activation_v1 threads_v1 harness_allocation_v1 make_page
+    fork_session_v1 fresh_session_v1 plan_switch_resume_v1 antigravity_acp_v1 plan_usage_v1""".split()
+# Accounts are left alone until the registration takes work.
+WITH_WORK = {"model_sign_out_v1", "model_connect_v1", "claude_login_v1", "model_subscriptions_v1", "plan_usage_v1",
+             "attempt_credentials_v1", "model_subscription_activation_v1", "antigravity_acp_v1"}
+# Routes the runner may ask for on its own. This hub does not serve them, as an
+# older one would not. Any other route is a fault.
+UNSERVED = re.compile(r"NOTHING")
 # The person's own sign-ins. No case may read or change them.
 OWN = (".codex/auth.json", ".claude/.credentials.json", ".gemini/antigravity-cli/antigravity-oauth-token")
 
@@ -388,16 +400,34 @@ class Hub(ThreadingHTTPServer):
         self.reports = defaultdict(list)
         self.readers = set()   # tokens that asked for a turn's credentials
         self.replaced = set()  # the person's sign-ins a case may replace
+        self.offered = None    # the capabilities of the last heartbeat
+        self.strange = set()   # routes this hub does not know
 
     def handle_error(self, request, client_address):
         error = sys.exc_info()[1]
         if not isinstance(error, (ConnectionResetError, BrokenPipeError)):
             self.errors.append(repr(error))
 
+    def offers(self, *names):
+        """A hub sends work only to a runner that said it can do it."""
+        return self.offered is not None and set(names) <= set(self.offered)
+
+    def claimed(self, body):
+        """The next turn for a bot that is free, in the words of the claim."""
+        busy, lanes = body["busy_bots"], body.get("busy_lanes")
+        if self.offered is None or not self.turns or (lanes is None and self.turns[0]["bot"] in busy):
+            return None
+        return self.turns.pop(0)
+
     def answer(self, path, body, token, key):
         if path.startswith("credential-runtime"):
             self.readers.add(token)
-            return (200, self.grants[token]) if token in self.grants else (403, {})
+            if token not in self.grants:
+                return 403, {}
+            grant = self.grants[token]
+            if "subscriptions" in grant and not self.offers("model_subscriptions_v1", "attempt_credentials_v1"):
+                grant = {name: value for name, value in grant.items() if name != "subscriptions"}
+            return 200, grant
         assert token == RUNNER_TOKEN, path
         if path == "runners/assignments":
             return 200, [dict(bot="demo", runner_id="live-1", config=dict(runtime="pi", harness="pi"))]
@@ -405,25 +435,28 @@ class Hub(ThreadingHTTPServer):
             return 200, []
         if path == "runners/heartbeat":
             self.beats.append(json.dumps(body))
+            self.offered = body["capabilities"]
             return 200, dict(turns_at_once=2, subscription_accounts=True, subscription_usage_sources=True,
                              subscription_usage_attempts=True)
         if path == "jobs/claim":
-            return 200, dict(attempt=self.turns.pop(0) if self.turns else None)
+            return 200, dict(attempt=self.claimed(body))
         if path == "runner-claude-logins":
             assert set(body) == {"live"} and all(set(row) == {"subscription", "revision"} for row in body["live"])
             self.live += [body["live"]] if body["live"] else []
+            if not self.offers("claude_login_v1", "plan_usage_v1"):
+                return 200, {}
             reply, self.plans = self.plans, {}
             if len(self.live) > 1 and self.newer:
                 reply = dict(reply, tokens=self.newer)
             return 200, reply
         if path == "runner-logins":
-            return 200, dict(logins=self.logins)
+            return 200, dict(logins=self.logins if self.offers("model_connect_v1", "model_sign_out_v1") else [])
         if path == "runner-credential-imports":
             return 200, dict(imports=self.imports)
         if path.startswith(("runner-claude-logins/", "runner-logins/", "runner-credential-imports/")):
             return self.report(path, body, key)
         if not path.startswith("attempts/"):
-            return 404, {}
+            return self.unknown(path)
         _, attempt_id, action = path.split("/", 2)
         if action == "events":
             self.events[attempt_id] += body["events"]
@@ -431,7 +464,12 @@ class Hub(ThreadingHTTPServer):
         if action == "complete":
             self.completions[attempt_id] = body
             return 200, {}
-        return (200, {}) if action in ("started", "inputs", "renew") else (404, {})
+        return (200, {}) if action in ("started", "inputs", "renew") else self.unknown(path)
+
+    def unknown(self, path):
+        if not UNSERVED.fullmatch(path):
+            self.strange.add(path)
+        return 404, {}
 
     def report(self, path, body, key):
         if path in self.lost:
@@ -472,7 +510,9 @@ def fixture(**registration):
         hub.config = folder / "runner.json"
         hub.config.write_text(json.dumps({
             "runner_id": "live-1", "token": RUNNER_TOKEN, "url": f"http://127.0.0.1:{hub.server_port}",
-            "projects_dir": str(root / "work"), "claim_work": True, **registration}))
+            "projects_dir": str(root / "work"), "claim_work": True,
+            # The computer running this may have a browser of its own.
+            "browser": False, **registration}))
         hub.config.chmod(0o600)
         hub.root, hub.state = root, folder / "state-live-1"
         thread = threading.Thread(target=hub.serve_forever, kwargs={"poll_interval": .05})
@@ -480,6 +520,9 @@ def fixture(**registration):
         try:
             yield hub
             assert not hub.errors, hub.errors
+            assert not hub.strange, sorted(hub.strange)
+            working = json.loads(hub.config.read_text())["claim_work"]
+            assert hub.offered == [name for name in OFFERED if working or name not in WITH_WORK], hub.offered
             for path in OWN:
                 assert path in hub.replaced or (root / path).read_text() == "operator-login", path
         finally:
