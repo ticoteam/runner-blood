@@ -461,13 +461,21 @@ priv fn launch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Tur
         t.provider.skills = skill_folder(t.skills.folder, turn_checkout(t.attempt))
     }
     real_session(mut t)
+    // The host reads one argument a line. What cannot be passed that way ends
+    // this turn and never the runner, which may hold others.
     let arguments = runtime.clone()
+    let whole = identifier(runtime)
     for a in runner.providers.arguments(t.provider) {
-        if a.contains("\n") { fail runner.storage.Error.Invalid }
+        if a.contains("\n") { whole = false }
         arguments.push("\n")
         arguments.push(a)
     }
-    if !identifier(runtime) { fail runner.storage.Error.Invalid }
+    if !whole {
+        t.outcome = "failed"
+        t.text = "The provider was not started: one of its arguments holds a line break"
+        t.fallback_reason = "unavailable"
+        return
+    }
     t.timing.mark("skills_ready", now_us() / 1000)
     load_cost(db, mut t)?
     if string(field(t.attempt, "config"), "fixture_spawn_failure") != runtime {

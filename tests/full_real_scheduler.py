@@ -645,9 +645,44 @@ def killed_switch():
         base.absent(hub, (hub.root / "run.log").read_text(), "connected-refresh")
 
 
+def killed_turns():
+    """Each turn of a killed runner is given back once at the next start, whether or not its start was acknowledged."""
+    with fixture() as hub:
+        gate = hub.held["attempts/claimed/started"] = threading.Event()
+        hub.turns = [attempt(hub, "running", "pi", "stuck"), attempt(hub, "claimed", "pi", "hello")]
+        with runner(hub) as process:
+            until(hub, lambda: said(hub, "prompt") and "attempts/claimed/started" in hub.waiting, process=process)
+            process.kill()
+            process.wait()
+        assert not hub.completions, hub.completions
+        del hub.held["attempts/claimed/started"]
+        gate.set()
+        with runner(hub) as process:
+            until(hub, lambda: len(hub.completions) == 2, process=process)
+            hub.turns.append(attempt(hub, "next", "pi", "hello"))
+            until(hub, lambda: len(hub.completions) == 3, process=process)
+            process.send_signal(signal.SIGTERM)
+            assert process.wait(30) == 0
+        assert {name: (row["outcome"], len(hub.settled[name])) for name, row in hub.completions.items()} == dict(
+            running=("interrupted", 1), claimed=("interrupted", 1), next=("completed", 1)), hub.completions
+        assert len(said(hub, "prompt")) == 2, "a provider was started a second time for a killed turn"
+
+
+def line_break():
+    """An argument no command can be given ends its own turn, not the runner with every other turn."""
+    with fixture() as hub:
+        hub.turns = [attempt(hub, "broken", "pi", "hello", dict(model="fixture/one\ntwo")),
+                     attempt(hub, "other", "pi", "hello")]
+        base.runs(hub, lambda: len(hub.completions) == 2, 60)
+        assert {name: row["outcome"] for name, row in hub.completions.items()} == dict(
+            broken="failed", other="completed"), hub.completions
+        assert "holds a line break" in json.dumps(hub.completions["broken"]), hub.completions
+
+
 CASES = dict(pieces=pieces, silence=silence, long_answer=long_answer, long_line=long_line, run_limit=run_limit,
              handed_back=handed_back, container_stop=container_stop, claude_login=claude_login,
-             stopping_renewal=stopping_renewal, relay_restart=relay_restart, killed_switch=killed_switch)
+             stopping_renewal=stopping_renewal, relay_restart=relay_restart, killed_switch=killed_switch,
+             killed_turns=killed_turns, line_break=line_break)
 
 if __name__ == "__main__":
     failed = []
