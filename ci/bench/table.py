@@ -8,11 +8,15 @@ has the same sign. `=` marks one that has the same sign in every worker.
 
 With `old` and `again` in bench.json, two copies of the old runner, the last
 column names every build that is worse than the old runner beyond the noise.
-`worse` has the rule."""
+`worse` in compare.py has the rule. The benchmark through Tico comes first, from
+tico_table.py: it decides, and the table of the runner alone says why."""
 import json
 from pathlib import Path
 from statistics import median
 import sys
+
+from compare import compared, number, spread, worse
+import tico_table
 
 # Name, what it says, digits, and whether the short table has it.
 BURST = [
@@ -23,7 +27,8 @@ BURST = [
     ("claim_to_provider_p50_ms", "Claim to provider start p50, ms", 1, True),
     ("claim_to_provider_p95_ms", "Claim to provider start p95, ms", 1, True),
     ("claim_to_provider_alone_p50_ms", "Claim to provider start p50, without the wait for token and start place, ms", 1, True),
-    ("claim_to_provider_alone_p95_ms", "Claim to provider start p95, without the wait for token and start place, ms", 1, True),
+    ("claim_to_provider_alone_p95_ms", "Claim to provider start p95, without the wait for token and start place, ms",
+     1, True),
     ("admission_requests", "Token and start-place requests before a provider starts, a turn", 1, True),
     ("claim_to_prompt_p95_ms", "Claim to prompt read p95, ms", 1, False),
     ("uploads_per_turn", "Uploads a turn", 1, True), ("events_per_turn", "Events a turn", 0, False),
@@ -66,62 +71,21 @@ LOWER_IS_WORSE = {"kept_providers"}
 NEITHER = {"events_per_turn", "database_mib", "database_after_mib"}
 
 
-def number(value, digits, sign=False):
-    return f"{value:{'+' if sign else ''}.{digits}f}"
-
-
-def spread(values, digits, sign=False):
-    if not values:
-        return "no result"
-    shown = [number(value, digits, sign) for value in (median(values), min(values), max(values))]
-    return shown[0] if shown[1] == shown[2] else f"{shown[0]} ({shown[1]} to {shown[2]})"
-
-
-def compared(left, right, digits):
-    """Differences left minus right, worker by worker."""
-    if not left or not right:
-        return "no result"
-    base = median(right.values())
-    share = f" {100 * (median(left.values()) / base - 1):+.0f}%" if base else ""
-    gaps = [left[worker] - right[worker] for worker in sorted(left.keys() & right.keys())]
-    if not gaps:
-        return "no result"
-    same = max(sum(gap > 0 for gap in gaps), sum(gap < 0 for gap in gaps))
-    return f"{spread(gaps, digits, True)}{share}, {same}/{len(gaps)}{' =' if same == len(gaps) else ''}"
-
-
-def worse(build, old, again, digits, sign):
-    """Whether a build is worse than the old runner beyond the noise, by how much, and the noise.
-
-    `old` and `again` are the same program, so their differences are noise. The
-    build is compared with the mean of the two, worker by worker. It is worse if
-      1. it is worse in every worker, or in all but one when there are six or more,
-      2. its median difference is larger than the noise: the largest difference
-         between the two copies in any worker, the one worst worker left out
-         when there are six or more, and
-      3. the difference shows in the digits of the table.
-    One worker is left out because a hosted machine can stall for a moment, and
-    such a stall must neither hide a slow row nor make one."""
-    workers = sorted(build.keys() & old.keys() & again.keys())
-    if len(workers) < 2:
-        return None
-    spare = 1 if len(workers) >= 6 else 0
-    gaps = [sign * (build[worker] - (old[worker] + again[worker]) / 2) for worker in workers]
-    noise = sorted(abs(again[worker] - old[worker]) for worker in workers)[-1 - spare]
-    agree = sum(gap > 0 for gap in gaps) >= len(gaps) - spare
-    return agree and median(gaps) > noise and median(gaps) >= 10 ** -digits / 2, sign * median(gaps), noise, agree
-
-
 def main():
     folder, short = Path(sys.argv[1]), "--short" in sys.argv
     config = json.loads((Path(__file__).resolve().parent.parent / "bench.json").read_text())
     labels = [build["label"] for build in config["builds"]]
     rows = [row for path in sorted(folder.rglob("worker-*.json")) for row in json.loads(path.read_text())]
+    tico_table.show(config, rows, short)
+    rows = [row for row in rows if row["kind"] not in ("tico", "bodies", "road")]
     built = [json.loads(path.read_text()) for path in sorted(folder.rglob("build.json"))]
     pairs = config["compare"]
     old, again = config.get("old"), config.get("again")
     judged = [build["label"] for build in config["builds"] if build["label"] not in (old, again)] if old else []
     verdicts, close = {label: [] for label in judged}, {label: [] for label in judged}
+    if not rows and not built:
+        return
+    print("## The runner alone, against a stand-in hub\n")
     head = ["Measure", "Turns", *labels, *(f"{a} minus {b}" for a, b in pairs), *(["Worse than the old runner"] if old else [])]
     print("| " + " | ".join(head) + " |\n|" + "---|" * len(head))
 
@@ -150,7 +114,8 @@ def main():
         if any(values.values()):
             cells = [spread(list(values[label].values()), digits) for label in labels]
             cells += [compared(values[a], values[b], digits) for a, b in pairs]
-            cells += [judge(name, f"{title} {cell}".strip(), digits, values)] if old and not title.startswith("Harness") else [""] if old else []
+            if old:
+                cells.append("" if title.startswith("Harness") else judge(name, f"{title} {cell}".strip(), digits, values))
             print("| " + " | ".join([title, cell, *cells]) + " |")
 
     def gather(wanted, read):
@@ -182,8 +147,8 @@ def main():
                         lambda row: row[part].get(name)))
 
     if old:
-        print("\nWorse than the old runner means: worse than the mean of its two copies in every worker (in all but one from six "
-              "workers on), and by more than the two copies differ from each other (again without the one worst worker).")
+        print("\nWorse than the old runner means: worse than the mean of its two copies in every worker (in all but one from "
+              "six workers on), and by more than the two copies differ from each other (again without the one worst worker).")
         for label in judged:
             print(f"- {label}: {len(verdicts[label])} rows worse{': ' + '; '.join(verdicts[label]) if verdicts[label] else ''}. "
                   f"Worse in as many workers but inside the noise: {'; '.join(close[label]) or 'none'}.")
@@ -200,4 +165,5 @@ def main():
         print(f"- worker {row['worker']}, {row['build']}, {row['kind']} {row.get('size', '')} {row.get('scenario', '')}: {row['failed']}")
 
 
-main()
+if __name__ == "__main__":
+    main()

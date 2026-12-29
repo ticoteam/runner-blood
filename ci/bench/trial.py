@@ -4,7 +4,6 @@ Usage: trial.py WORKER BUILDS OUT. BUILDS/LABEL holds `runner`, `build.json` and
 for a Rust build, `source`. A trial that loses, repeats or reorders anything is
 recorded as failed and gives no numbers, and the worker exits with an error."""
 from contextlib import contextmanager
-import itertools
 import json
 import os
 from pathlib import Path
@@ -23,6 +22,7 @@ import traceback
 sys.dont_write_bytecode = True
 import hub as stand_in  # noqa: E402
 from hub import Hub, attempt, check, now, pieces, rank  # noqa: E402
+from orders import orders  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 INTERVAL = 10_000_000
@@ -32,17 +32,6 @@ SIZES = {1: (5, 400), 10: (2, 800), 30: (1, 1500)}
 TOOL_EVERY = {"text": 0, "tools": 50}
 CELLS = [(size, kind) for kind in ("text", "tools") for size in SIZES]
 IDLE_SECONDS, OLD_TURNS, OLD_EVENTS = 180, 4000, 60
-
-
-def orders(count):
-    """Sequences in which every build takes every place equally often and follows every other equally often."""
-    if count <= 3:
-        return list(itertools.permutations(range(count)))
-    first = [0]
-    for step in range(1, count):
-        first.append((first[-1] + (step if step % 2 else -step)) % count)
-    rows = [[(place + shift) % count for place in first] for shift in range(count)]
-    return rows + [row[::-1] for row in rows] if count % 2 else rows
 
 
 def until(ready, seconds, what, runner=None):
@@ -248,7 +237,8 @@ def burst(build, scratch, size, kind):
             idle_pss_mib=idle["pss_kib"] / 1024, peak_pss_mib=max(row["pss_kib"] for row in peak) / 1024,
             after_pss_mib=after["pss_kib"] / 1024, kept_providers=after["providers"],
             peak_total_pss_mib=max(row["pss_kib"] + row["provider_pss_kib"] for row in peak) / 1024,
-            after_total_pss_mib=(after["pss_kib"] + after["provider_pss_kib"]) / 1024, idle_descriptors=idle["descriptors"], idle_threads=idle["threads"],
+            after_total_pss_mib=(after["pss_kib"] + after["provider_pss_kib"]) / 1024,
+            idle_descriptors=idle["descriptors"], idle_threads=idle["threads"],
             peak_descriptors=max(row["descriptors"] for row in peak), peak_threads=max(row["threads"] for row in peak),
             stop_ms=stop_ms),
         harness=dict(

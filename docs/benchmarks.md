@@ -5,8 +5,15 @@ studies in this folder, including [measurements](measurements.md), used a
 separate Rust rewrite and Blood's synthetic mode. Their numbers do not answer
 this question.
 
-**There is no result yet.** The one full run waits for the final revisions of
-both runners. So far one small run has proved the harness; see below.
+It has two parts. **Through Tico** measures what a person waits for, from the
+message they post to the reply on their screen, with Tico's own server in
+between. It decides. **The runner alone** measures one computer closely against
+a stand-in hub, and says why a time is what it is.
+
+The part through Tico has not run on a hosted machine yet. The parts that need no
+Linux (client, scripted model, relay, checks, tables) ran on a development
+machine against a pretend hub. The [first run](#first-run-29-december-2026) below
+is of the runner alone, with an older harness.
 
 ## Run it
 
@@ -14,36 +21,151 @@ both runners. So far one small run has proved the harness; see below.
 `real-bench.yml` on `mchusma/prod-bench` or `mchusma/runner-blood`, and nothing
 else does. Put `[no bench]` in the head commit message to merge without a run.
 
-For the final comparison, replace the file with this and fill in two commits.
-Both must be pushed to their public repositories.
+For the final comparison, replace the file with this and fill in the commits of
+`rust-final` and `blood-final`. Both must be pushed to their public repositories.
 
 ```json
 {
   "builds": [
     {"label": "rust-base", "kind": "rust", "sha": "975f3542995bfadd5a729e461fe0a5568e2b037e"},
     {"label": "rust-final", "kind": "rust", "sha": "FULL COMMIT OF TICO"},
-    {"label": "blood-final", "kind": "blood", "sha": "FULL COMMIT OF RUNNER-BLOOD"}
+    {"label": "blood-final", "kind": "blood", "sha": "FULL COMMIT OF RUNNER-BLOOD"},
+    {"label": "rust-again", "kind": "rust", "sha": "975f3542995bfadd5a729e461fe0a5568e2b037e"}
   ],
-  "compare": [["rust-final", "rust-base"], ["blood-final", "rust-base"], ["blood-final", "rust-final"]],
-  "workers": 6,
+  "old": "rust-base",
+  "again": "rust-again",
+  "compare": [["rust-final", "rust-base"], ["blood-final", "rust-base"], ["blood-final", "rust-final"], ["rust-again", "rust-base"]],
+  "workers": 8,
   "passes": 2,
-  "build_repeats": 3
+  "build_repeats": 3,
+  "tico": {
+    "hub": "975f3542995bfadd5a729e461fe0a5568e2b037e",
+    "workers": 8,
+    "rounds": 2,
+    "turns": {"short": 10, "long": 2, "tools": 3, "file": 2, "cut": 2}
+  }
 }
 ```
 
-It should take about 23 minutes: 3 to build and 19 to 20 to measure, worked out
-from the timings of the small run. At most nine jobs run at once. The table is in
-the log and summary of the `table` job. The `benchmark` artifact holds it with
-the raw JSON. To print it again:
+Expect about 45 minutes: 12 to build, then about 28 through Tico and 25 for the
+runner alone, side by side on 16 machines. The first and last figures are worked
+out from the first run, the middle one from the length of the scripted turns.
+
+**First prove the harness with a small run.** Use the same file with
+`"workers": 1, "passes": 1, "build_repeats": 1`, and in `tico`
+`"workers": 1, "rounds": 1, "turns": {"short": 2, "long": 1, "tools": 1, "file": 1, "cut": 1}`.
+Expect about 25 minutes on two machines after the build. It is good when every
+job is green, each road measures what it claims, every cell of all four builds
+has a number (but a picture from a runner that sends none), and no line says that
+text was lost, repeated or refused. Its times mean nothing: one worker is never judged.
+
+The table is in the log and summary of the `table` job. The `benchmark` artifact
+holds it with the raw JSON. To print it again, from the revision that ran, as
+`table.py` reads the labels from `ci/bench.json`:
 
 ```sh
 gh run download RUN -n benchmark -D results
 python3 ci/bench/table.py results --short
 ```
 
-`table.py` reads the labels from `ci/bench.json`, so use the revision that ran.
+## When a row counts as worse
 
-## What is measured
+`rust-again` is a second copy of the old runner. How far the two copies differ is
+the noise. A build is compared with the mean of the two, worker by worker, and a
+row is **worse** than the old runner only if all three hold:
+
+1. It is worse in every worker, or in all but one from six workers on.
+2. The median difference is larger than the largest difference between the two
+   old copies in any worker, the one worst worker left out from six on.
+3. The difference shows in the digits of the table.
+
+`better` is the same rule the other way. One worker is left out because a hosted
+machine can stall, and a stall must neither hide a slow row nor make one. In a
+simulation of the part through Tico, two equal builds were called worse in at most
+1 row of 100. The table has more than 100 rows, so one lone, small `worse` proves
+little, and the same row on both roads or at every size proves much.
+
+A row whose old value is itself wrong is no target. The old runner's 30 ms from a
+cold start to its first claim was such a row: the stand-in hub gave work to a
+computer that had never reported its bots ready, which the real hub refuses
+(`readiness_unknown`). The stand-in now refuses it too.
+
+## Through Tico
+
+```
+person -- loopback -- hub -- loopback -- relay == the road == runner -- pipes -- scripted model
+```
+
+The hub is Tico's server from its own source, one commit for every build, started
+by the real hub suite (`tests/real_hub_server.py`). The runner is enrolled and
+gets its work as on any computer. The model is `ci/bench/codex.py` in the place
+of `codex`: it says fixed words at fixed moments (`ci/bench/script.py`), 500 ms
+after it is asked at the earliest. The person's side posts a message and reads
+the same live stream the web app reads. All of them are on one machine and one
+clock, so nothing is estimated or subtracted. The table has the model's own time
+in a row of its own.
+
+**The road** is a virtual cable out of a network namespace that holds the runner.
+`near` has no delay. `far` is 40 ms there and back, 20 Mbit/s up and 100 down,
+made by the kernel (`tc netem`) on that cable alone. Before every session the
+round trip, the time to connect and the upload speed are measured over real
+connections, and a road that is not what it claims stops the session.
+
+| Work | What the model does |
+| --- | --- |
+| short | 12 pieces of text, 25 ms apart |
+| long | 500 pieces, 20 ms apart |
+| tools | 30 commands of 60 ms with 2 KB of output each, some text between them, then a reply |
+| file | writes a 600 kB picture into the bot's `artifacts` folder, then a short reply |
+| cut | the long reply on the far road, which loses every packet from 3.5 to 8.5 seconds |
+
+| Row | From | To |
+| --- | --- | --- |
+| turn shown as started | message posted | the first event of the run on the person's stream |
+| first text | message posted | the first piece on the person's stream |
+| a piece written to shown | the model writes it | it is on the person's stream |
+| finished reply | message posted | the stored reply is on the person's stream |
+| picture stored | message posted | the hub has answered its upload |
+| road back to everything shown | the road is back | the last piece written before that is on the person's stream |
+
+Beside the times are the costs of a turn: CPU of the runner and of the hub,
+highest memory, requests, connections, and bytes each way on the road. A line
+under **Tradeoffs** names each work and road where a build is better in time and
+worse in cost beyond the noise, or the reverse.
+
+**Every turn is checked.** Each piece must be in the hub's database once and in
+order, the run's steps there must have no gaps, no piece may reach the person
+twice as live text, and the reply must be word for word what the model said. In a
+`cut` turn no request may arrive while the road is lost. A turn that breaks a rule
+is named under the table and the job fails.
+
+**Turns needed.** The configuration above gives 160 short turns for each build and
+road, 32 long, 48 with tools, 32 with a picture and 32 cut. In a simulation of
+the chain (upload pacing, the road, the hub's 250 ms steps) that finds a build
+which is 5% slower in 88 to 100 of 100 runs for the medians, and for the p95 of
+the first text in 94 or more with short turns but only 62 to 74 with the others.
+The simulation guesses the noise of a hosted machine. The last column of the full
+table has the noise the run really had, which is the smallest difference it can show.
+
+### What to know before reading it
+
+- **The hub shows text in steps.** It reads for a person's stream at most once in
+  250 ms (`GATHER_CHAT_SECONDS` in `backend/events.py`), whatever the runner
+  does. A runner that sends text a few milliseconds sooner can look the same here.
+  The row "written to received by the hub" shows the runner's own part.
+- **The hub takes no compressed request.** Nothing in it reads a request's
+  `Content-Encoding`, so a compressed body is parsed as broken JSON. Each worker
+  sends one to prove it. No runner compresses anything. The table says what gzip
+  and brotli would save on the bodies that were sent, and what gzip would cost.
+- Blood at `195823f` publishes no files on a real hub, so it has no result for
+  `file` until that is built. The scripted transcript is uploaded only by a bot
+  with `capture_stream` on, and only its size is reported.
+- The road carries plain HTTP. With TLS each new connection costs at least one
+  more round trip, which is why connections have a row. The hub's own proxy could
+  also offer HTTP/2, which is not measured.
+- One turn at a time. Many at once are measured on the runner alone.
+
+## The runner alone
 
 Every build is an optimized build of its own commit on `ubuntu-24.04` x64. Both
 runners talk plain HTTP on loopback to one hub stand-in (`ci/bench/hub.py`) and
@@ -54,40 +176,27 @@ hub is involved.
   Each turn writes a fragment every 10 ms, as Pi does, repeating the message so far.
 - Delay from the write in the provider to the arrival at the hub, on one clock.
 - Runner CPU, memory (PSS), descriptors and threads from `/proc`, without the
-  provider. fsync calls are counted by the kernel's tracepoints.
+  provider. Memory also has a row with the providers. fsync calls are counted by
+  the kernel's tracepoints.
 - Cold start, a restart after a kill with ten turns streaming and a state
   database of about 120 MiB, and three idle minutes with 30 bots.
-- Clean build time without a cache, and binary size.
+- Clean build time without a cache, every build on the same machine one after
+  another and in another order on each machine, and binary size.
 
 A trial counts only when every fragment and tool event arrived once and in
 order, the answer is the last message, and the runner stopped cleanly. Otherwise
 it is listed as failed and gives no numbers, and the job fails.
 
-Six workers cover all six orders of three builds. The second pass reverses the
-order. Differences are taken inside a worker first, because hosted machines have
+Four builds run in four orders, in which each build has every place equally often
+and follows each other build equally often. The second pass reverses the order.
+Differences are taken inside a worker first, because hosted machines have
 different processors. `=` marks a difference with the same sign in every worker.
-With six workers chance alone does that about once in 32 rows, so a small
-difference marked `=` on one row proves little.
 
-## Is the harness the limit?
+The table ends with rows that say whether the harness is the limit: how long an
+unrelated request to the hub waits, hub CPU, how late the provider writes, and how
+busy the machine is.
 
-The table ends with rows that answer this for each cell: how long an unrelated
-request to the hub waits, hub CPU, how late the provider writes, and how busy the
-machine is.
-
-[Run 52527505014](https://github.com/ticoteam/runner-blood/actions/runs/52527505014)
-was the small run: two workers, one pass, Rust `975f354` and `bd2b4f8`, Blood
-`366ab92`. All 60 trials passed, with 760,800 fragments and 14,544 tool events.
-At 30 turns the hub used under 5% of a core, an unrelated request took 0.5 ms at
-p95, the provider was 0.08 ms late at p95 and the machine was at most 12% busy.
-Two workers are too few to compare the runners.
-
-That run also showed two faults of the harness, corrected since and not run
-again: the first trial on a new machine read high, so each build now runs once
-unrecorded first, and four routes that a real hub answers with an empty list
-answered 404.
-
-## Read it with care
+### Read it with care
 
 - "All text" is mostly policy. Both runners send the first text and tool events
   at once and hold later text back, longer with more turns, to spare the hub.
@@ -95,16 +204,25 @@ answered 404.
 - Hosted disks sometimes stall for hundreds of milliseconds. Both runners sync
   before they upload, so a stall lands in a p95. The range shows it.
 - With one turn at once, p95 is the worst of five turns.
-- Rust reserves a start place and asks for a GitHub token before each provider
-  start; Blood does neither here. That is part of "claim to provider start".
-- Blood uses the system's SQLite and libcurl. Rust carries its own, so the binary
-  sizes do not cover the same code.
-- Rust keeps a provider for each finished conversation, Blood keeps fewer. The
-  runner's memory leaves providers out; the table counts them in its own row.
+- Before each provider start Rust reserves a start place and asks for a GitHub
+  token; Blood does neither here. No answer of a hub can make both do the same
+  work, so claim to provider start has three rows: the whole time, the time
+  without waiting for those requests alone, and how many there were. The token
+  request is dearer here than in life: "no GitHub" cannot be cached, a token can.
+- Rust keeps more idle providers than Blood, so memory of the runner by itself
+  favours Blood after many conversations. Kept providers have a row, and fewer
+  counts as worse, because those conversations start cold. The stand-in Pi is
+  tiny. A real one takes far more memory than the row with providers shows.
+- Blood uses the system's SQLite and libcurl. Rust carries its own. The row
+  "binary and the shared libraries it needs" covers the same code for both.
 - Bots are plain folders. Refreshing a Git checkout, isolation between bots, TLS
   and other providers than Pi are not measured.
 
-## Final run, 29 December 2026
+## First run, 29 December 2026
+
+This run is of the runner alone, before the second old copy, the paired build
+times and the readiness rule. Cold start to first claim is no fair comparison in
+it, and build times came from different machines.
 
 [Run 52539619468](https://github.com/ticoteam/runner-blood/actions/runs/52539619468): six workers, two passes, 288 trials, none failed.
 Rust `975f354` (base) and `fb3fb13` (final), Blood `195823f`. A cell is the median

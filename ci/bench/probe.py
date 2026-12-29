@@ -2,8 +2,9 @@
 
 It runs as root, because a runner may hide its files in /proc from its own user.
 The stand-in provider is recognised by its program file and kept apart, with
-everything it starts: only its memory is reported, in a number of its own. One command a line on stdin: `mark` answers with a full
-reading, `stop` answers with every sample taken since the start."""
+everything it starts: only its memory is reported, in a number of its own. One
+command a line on stdin: `mark` answers with a full reading, `stop` answers with
+every sample taken since the start."""
 import json
 import os
 from pathlib import Path
@@ -76,7 +77,8 @@ class Tree:
                    for line in read(f"/proc/{pid}/smaps_rollup").splitlines() if line.startswith("Pss:"))
 
     def size(self):
-        return dict(pss_kib=self.memory(self.own), provider_pss_kib=self.memory(self.providers), descriptors=sum(len(listed(f"/proc/{pid}/fd")) for pid in self.own),
+        return dict(pss_kib=self.memory(self.own), provider_pss_kib=self.memory(self.providers),
+                    descriptors=sum(len(listed(f"/proc/{pid}/fd")) for pid in self.own),
                     threads=sum(len(listed(f"/proc/{pid}/task")) for pid in self.own))
 
     def full(self):
