@@ -5,19 +5,25 @@
 
 The company, the computers and the provider are those of `real_hub.py`."""
 import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import inspect
 import io
 import json
 import os
 from pathlib import Path
+import pwd
 import subprocess
 import sys
 import tarfile
+import threading
 import time
+import urllib.error
+import urllib.request
 
 sys.dont_write_bytecode = True
 import real_hub  # noqa: E402
 from real_hub import answered, attempts, case, events, in_order, one_answer, replies  # noqa: E402
-from real_hub_server import eventually  # noqa: E402
+from real_hub_server import Refused, eventually  # noqa: E402
 
 real_hub.CASES.clear()
 LONGEST = 200_000  # characters the hub takes in one reply
@@ -441,6 +447,209 @@ def a_bots_files_after_its_turn(company):
     assert set(listed("folders")) == {("out/a.md", 1)}, sorted(listed("folders"))
     log = computer.log.read_text(errors="replace")
     assert log.count("not publishing reports/api_keys.csv") == 1, "a refusal is said once"
+
+
+@case
+def a_computer_that_sleeps_without_work(company):
+    """The runner ends by itself once nothing is left to do, and only then. Its supervisor tells that end from the
+    others by the exit code."""
+    hub, computer = company.hub, company.computer("sleeper").enrol()
+    computer.env.update(TICO_IDLE_EXIT_SECS="8", TICO_RESTART_EXIT_CODE="75")
+    computer.start()
+    bot = computer.bot("sleeper")
+
+    def asleep(seconds):
+        code = computer.process.wait(seconds)
+        computer.process = None
+        return code
+
+    held = bot.do("held", hold="held")
+    eventually(lambda: computer.journal("hold", "held"), 60, "the turn did not start")
+    time.sleep(14)
+    assert computer.process.poll() is None, "the runner left in the middle of a turn"
+    computer.release("held")
+    one_answer(hub, held, "held")
+    began = time.monotonic()
+    assert asleep(120) == 0
+    print("  asleep %.1f s after the last turn" % (time.monotonic() - began))
+    assert "no work for TICO_IDLE_EXIT_SECS" in computer.log.read_text(errors="replace")
+
+    # Woken for the next turn. While the hub is away there may be work, so it stays.
+    computer.start()
+    one_answer(hub, bot.do("woken"), "woken")
+    hub.kill()
+    time.sleep(20)
+    assert computer.process.poll() is None, "the runner left while its hub was away"
+    hub.start()
+    assert asleep(180) == 0
+
+    # An ordinary stop is no sleep.
+    computer.start()
+    one_answer(hub, bot.do("again"), "again")
+    assert computer.stop() == 75
+
+
+MARK = Path("/etc/tico/cloud-machine.json")
+
+
+def marked(user):
+    """Only an administrator can say that this is a cloud machine."""
+    subprocess.run(["sudo", "-n", "install", "-d", "-o", "root", "-m", "755", str(MARK.parent)], check=True)
+    subprocess.run(["sudo", "-n", "tee", str(MARK)], input=json.dumps(dict(user=user)), text=True, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["sudo", "-n", "chmod", "644", str(MARK)], check=True)
+
+
+class Gateway:
+    """The service that runs Tico's own models. It notes who calls."""
+
+    def __init__(self, key):
+        self.calls, owner = [], self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def reply(self, body):
+                known = self.headers.get("Authorization") == "Bearer " + key
+                data = json.dumps(body if known else dict(error=dict(code="unknown_key", message="Unknown gateway key."))).encode()
+                self.send_response(200 if known else 401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                self.reply(dict(status="active", month="2026-12", cap_usd=100, spent_usd=1, used=.01, warning=False, cap_reached=False))
+
+            def do_POST(self):
+                given = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+                owner.calls.append(dict(path=self.path, key=self.headers.get("Authorization"), given=given))
+                self.reply(dict(choices=[dict(message=dict(role="assistant", content="Forty-two"))]))
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}/v1/gateway"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+def model_call(url, token):
+    """What a turn does for an answer of its model. The status, or why there was none."""
+    request = urllib.request.Request(url + "/chat/completions", b'{"model":"tico-medium-1.0","messages":[]}',
+                                     {"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=20) as answer:
+            return answer.status
+    except urllib.error.HTTPError as error:
+        return error.code
+    except OSError as error:
+        return type(error).__name__
+
+
+# Stands in for Pi: one model call for each prompt, through the address and the key it was given.
+PI = """#!{python}
+import json, os, re, sys, time
+import urllib.error, urllib.request
+from pathlib import Path
+{call}
+root = Path({root!r})
+if "--mode" not in sys.argv:
+    print("0.80.1")
+    sys.exit(0)
+def send(**row):
+    print(json.dumps(row), flush=True)
+for line in sys.stdin:
+    frame = json.loads(line)
+    send(type="response", id=frame.get("id"), command=frame["type"], success=True, data=dict())
+    if frame["type"] != "prompt":
+        continue
+    name = re.findall("acme-pi ([a-z]+)", frame["message"])[-1]
+    said = model_call(os.environ["TICOAI_GATEWAY_URL"], os.environ["TICOAI_GATEWAY_KEY"])
+    with open(root / "prompts", "a") as out:
+        out.write(json.dumps(dict(name=name, said=said, args=sys.argv[1:], env=dict(os.environ), given=frame["message"])) + chr(10))
+    while name.startswith("held") and not (root / "release-pi").exists():
+        time.sleep(.05)
+    send(type="message_end", message=dict(role="assistant", content=[dict(type="text", text="done %s with %s" % (name, said))],
+                                          usage=dict(input=10, output=4, totalTokens=14)))
+    send(type="agent_end")
+    send(type="agent_settled")
+"""
+
+
+@case
+def tico_models_on_a_cloud_machine(company):
+    """A cloud machine of one company runs Tico's own models. The company's key stays with its runner: a turn gets an
+    address and a token that end with it. A computer without the mark is not given such a turn."""
+    hub, computer, key = company.hub, company.computer("cloud").enrol(), "tgw-synthetic-fixture-key-0042"
+    gateway = Gateway(key)
+    pi = computer.bin / "pi"
+    pi.write_text(PI.format(python=sys.executable, call=inspect.getsource(model_call), root=str(computer.root)))
+    pi.chmod(0o755)
+    # The old runner would put real programs in the place of the ones here.
+    computer.env["npm_config_registry"] = "http://127.0.0.1:9"
+
+    def prompts(name):
+        path = computer.root / "prompts"
+        return [row for row in map(json.loads, path.read_text().splitlines()) if row["name"] == name] if path.exists() else []
+
+    def done(message, name, **more):
+        runs = answered(hub, message, 180, **more)
+        assert runs[-1]["state"] in real_hub.GOOD and f"done {name} with 200" in (runs[-1]["final_text"] or ""), runs
+        return runs
+
+    def holds_key():
+        return [str(path) for path in computer.root.rglob("*")
+                if path.is_file() and not path.is_symlink() and key.encode() in path.read_bytes()]
+
+    before = hub.call("GET", "providers/gateway")
+    hub.call("PUT", "providers/gateway", dict(key=key, url=gateway.url, expected_revision=before.get("revision", 0)))
+    try:
+        marked(pwd.getpwuid(os.geteuid()).pw_name)
+        computer.start()
+        bot = computer.bot("cloud")
+
+        def chosen():
+            revision = hub.rows("SELECT revision FROM bot_config WHERE bot=(SELECT id FROM bots WHERE slug='cloud')")[0]["revision"]
+            try:
+                return hub.call("POST", "bots/cloud/model", dict(model="tico-medium-1.0", expected_revision=revision))
+            except Refused as error:
+                chosen.why = str(error)
+        print("  chosen:", eventually(chosen, 90, lambda: chosen.why)["readiness"])
+
+        assert len(done(bot.say("acme-pi first"), "first")) == 1
+        seen = prompts("first")[0]
+        url, token = seen["env"]["TICOAI_GATEWAY_URL"], seen["env"]["TICOAI_GATEWAY_KEY"]
+        assert url.startswith("http://127.0.0.1:") and key not in json.dumps(seen), url
+        assert [call["key"] for call in gateway.calls] == ["Bearer " + key], gateway.calls
+        assert "cloud machine" in seen["given"], "the turn is not told what computer it is on"
+
+        # The token is good for as long as its turn, and dies with the runner.
+        held = bot.say("acme-pi held")
+        seen = eventually(lambda: prompts("held"), 60, "the second turn did not start")[0]
+        url, token = seen["env"]["TICOAI_GATEWAY_URL"], seen["env"]["TICOAI_GATEWAY_KEY"]
+        assert model_call(url, token) == 200 and model_call(url, "another-token") != 200
+        computer.kill()
+        eventually(lambda: model_call(url, token) != 200, 20, "the token outlived its runner")
+        (computer.root / "release-pi").touch()
+        computer.start()
+        done(held, "held", cut_off=True)
+        done(bot.say("acme-pi last"), "last")
+        seen = prompts("last")[-1]
+        assert computer.stop() == 0
+        assert model_call(seen["env"]["TICOAI_GATEWAY_URL"], seen["env"]["TICOAI_GATEWAY_KEY"]) != 200, "the token outlived its turn"
+        assert not holds_key(), holds_key()
+
+        # The same computer without its mark is an ordinary one.
+        subprocess.run(["sudo", "-n", "rm", str(MARK)], check=True)
+        computer.start()
+        count = len(gateway.calls)
+        eventually(lambda: '"trust"' not in hub.rows("SELECT readiness FROM runners WHERE id=?", computer.id)[0]["readiness"], 60,
+                   "the hub still takes it for a cloud machine")
+        bot.say("acme-pi never")
+        time.sleep(15)
+        assert not prompts("never") and len(gateway.calls) == count, "a Tico model ran on an ordinary computer"
+        assert not holds_key(), holds_key()
+    finally:
+        subprocess.run(["sudo", "-n", "rm", "-rf", str(MARK.parent)], check=True)
+        gateway.server.shutdown()
 
 
 if __name__ == "__main__":

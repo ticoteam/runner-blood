@@ -521,7 +521,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     defer abandon(mut round.call)
     if flag(field(config, "synthetic"), "short_readiness_interval") { negotiation.clock.interval = 200000 }
     let idle_since = now_us()
-    let idle_ms = std.num.min<u64>(number(config, "idle_exit_ms", 0), 86400000)
+    let idle_us = idle_limit_us(config, live)
     let retry_delay = upload_retry_us(config)
     let latest_profiles = config.clone()
     let restart = Restart {}
@@ -634,7 +634,12 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         if !recovering.is_empty() {
             replay_output(db, port, mut pool, mut recovering, mut scratch)?
         }
-        if recovering.is_empty() && !bridge.closing && !account_reading(accounts) && !harness_reading(harnesses) && idle_ms > 0 && at >= idle_since + idle_ms * 1000 && active.is_empty() && !outstanding(negotiation, at) { return 0 }
+        // Work may wait at a hub that does not answer, and an update must end first.
+        if live && (stop_at != 0 || !restart.since.is_empty() || bridge.follow.main_busy || !claims_open || hub_away(outage)) { idle_since = at }
+        if recovering.is_empty() && !bridge.closing && !account_reading(accounts) && !harness_reading(harnesses) && idle_us > 0 && at >= idle_since + idle_us && active.is_empty() && !outstanding(negotiation, at) {
+            if live { std.sys.Stdio.eprintln("Tico runner: no work for TICO_IDLE_EXIT_SECS; exiting so this computer can sleep") }
+            return 0
+        }
         // A real stop does not wait for a job, which can run for a day. The next
         // start tells the hub what was cut off.
         if stop_at != 0 && active.is_empty() && !jobs.rewrites.busy && (at >= stop_at || !publish_busy(jobs.publish)) && (live || !jobs_hold_restart(jobs)) && !outstanding(negotiation, at) {
@@ -644,7 +649,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let progress = "{\"running\":$running,\"handed_back\":$returned}"
                 let _ = try std.sys.Fs.write_durable("drain-progress.json", progress, .Stable)
             }
-            return 0
+            return clean_exit(live)
         }
         if stop_at != 0 && at >= stop_at {
             for t in mut active {
@@ -789,7 +794,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         }
         let worked = false
         if !restart.since.is_empty() && active.is_empty() && !jobs_hold_restart(jobs) &&
-            !bridge.follow.main_busy && !outstanding(negotiation, at) { return 0 }
+            !bridge.follow.main_busy && !outstanding(negotiation, at) { return clean_exit(live) }
         if restart.drain && !jobs_hold_restart(jobs) {
             let _ = runner.lifecycle.drain(mut bridge.drain, "begin", "", restart.asked / 1000)
         }

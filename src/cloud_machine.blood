@@ -1,0 +1,143 @@
+namespace runner
+
+// Tico's own models. The hub pays for them with one key of the company, which
+// a turn's commands could read from the runner that holds it, since both run as
+// one user here. So this runner asks for that key on one kind of computer only:
+// a Tico cloud machine, where an administrator marked every bot as belonging to
+// one company. Anywhere else such a turn is refused, and it is no fallback.
+priv const NOT_ISOLATED: str = "Tico models need a runner that runs bots as their own user (Tico's Docker runner). This computer can't, so pick another model or move the bot (not_isolated)"
+priv const NO_GATEWAY_KEY: str = "This computer has no Tico AI Gateway key for this turn (not_isolated)"
+
+priv fn cloud_machine() -> bool needs { Local } {
+    let room = std.bytes.Bytes.zeroed(8192)
+    let size = Local.cloud_marker(mut room.slice_mut(0, 8192))
+    if size <= 0 { return false }
+    let mark = std.text.from_utf8_slice(room.view_of()[0..size.to_u64()]) ?? ""
+    let named = Local.login_name(mut room.slice_mut(0, 256))
+    if named <= 0 { return false }
+    marked_for(mark, std.text.from_utf8_slice(room.view_of()[0..named.to_u64()]) ?? "")
+}
+
+priv fn marked_for(mark: str, user: str) -> bool {
+    let doc = json(mark)
+    doc.is_object() && !user.is_empty() && empty_or(string(doc, "user"), "user") == user
+}
+
+priv fn gateway_model(model: str) -> bool { model.starts_with("tico-") }
+
+// What a turn is told of this computer. One the hub lets call the Gateway may
+// end on it, and the catalog picks that hop only when this computer can take it.
+priv fn gateway_offer(mut t: Turn, config: std.json.Value) {
+    if !t.real.active { return }
+    let facts = field(config, "synthetic")
+    let able = flag(facts, "cloud_machine")
+    if able {
+        t.attempt = command_row(t.attempt, "cloud_machine", .Bool(true))
+        t.attempt = command_row(t.attempt, "systemd", .Bool(flag(facts, "systemd")))
+    }
+    if !flag(t.attempt, "gateway") { return }
+    let cfg = command_row(field(t.attempt, "config"), "gateway_ready", .Bool(able))
+    t.attempt = command_row(t.attempt, "config", cfg)
+}
+
+// The model that is about to start: the turn's own, or the one it moves to.
+priv fn gateway_turn(t: Turn) -> bool {
+    if !flag(t.attempt, "gateway") { return false }
+    if t.hop is .Some(hop) { return gateway_model(hop.provider.model) }
+    gateway_model(t.provider.model)
+}
+
+priv fn gateway_ask(mut t: Turn, now: u64) -> bool needs { Local, std.sys.Fs } {
+    if !flag(field(t.attempt, "config"), "gateway_ready") {
+        real_fail(mut t.real, NOT_ISOLATED, false)
+        return true
+    }
+    let path = "runner-gateway-credentials?attempt=${t.id}"
+    real_ask(mut t.real, path, "gateway", now)
+    true
+}
+
+priv fn gateway_answer(mut t: Turn, now: u64) -> bool needs { Local, std.sys.Fs } {
+    let state = real_run_step(mut t.real.run, now)
+    if state == "waiting" { return false }
+    let reply = if state == "done" { fetch_reply(real_run_text(t.real.run)) } else { Fetched {} }
+    t.real.run = RealRun {}
+    let body: std.json.Value = if fetch_ok(reply) { json(reply.body) } else { .Null }
+    if !body.is_object() {
+        if real_again(mut t.real, reply, "plan", now) { return false }
+        let why = if reply.status == 0 { "the hub did not answer" } else { "HTTP ${reply.status}" }
+        real_fail(mut t.real, "runner-gateway-credentials: $why", false)
+        t.real.unread = fetch_ok(reply) || retryable(Reply { status: reply.status })
+        return true
+    }
+    t.real.asked = 0
+    if !gateway_keep(mut t.real, body) {
+        real_fail(mut t.real, NO_GATEWAY_KEY, false)
+        return true
+    }
+    t.real.stage = "plan"
+    true
+}
+
+priv fn gateway_keep(mut real: RealTurn, body: std.json.Value) -> bool {
+    let key = ""
+    let url = ""
+    let bot = ""
+    for item in rows(field(body, "credentials")) {
+        let value = string(item, "value").trim().clone()
+        let name = string(item, "env")
+        if name == "TICOAI_GATEWAY_KEY" { key = value }
+        else if name == "TICOAI_GATEWAY_URL" { url = value }
+        else if name == "TICOAI_GATEWAY_BOT" { bot = value }
+    }
+    if key.is_empty() || url.is_empty() || !variable_value(key) || !variable_value(url) { return false }
+    let known = bot.starts_with("gb_") && bot.len() <= 64 && identifier(bot)
+    real.gateway_key = key
+    real.gateway_url = url
+    real.gateway_bot = if known { bot } else { "" }
+    true
+}
+
+// Only for as long as the relay needs to take it. Before the child starts, the
+// relay's token and address stand in both places.
+priv fn gateway_lend(mut real: RealTurn, mut vars: Map<str, str>) {
+    vars.insert("TICOAI_GATEWAY_KEY", real.gateway_key.clone())
+    vars.insert("TICOAI_GATEWAY_URL", real.gateway_url.clone())
+    real.masks.push(real.gateway_key.clone())
+}
+
+test "a cloud machine is marked for the user its runner is" {
+    assert marked_for("{\"user\":\"acme\"}", "acme") && marked_for("{}", "user") && marked_for("{\"user\":\"\"}", "user")
+    assert !marked_for("{\"user\":\"acme\"}", "user") && !marked_for("{}", "acme") && !marked_for("{}", "")
+    assert !marked_for("[]", "user") && !marked_for("", "user")
+}
+
+test "the Gateway is offered to a turn only where the hub and the computer both allow it" {
+    let here = json(r#"{"synthetic":{"cloud_machine":true}}"#)
+    let t = real_sample("pi")
+    t.attempt = json(r#"{"gateway":true,"config":{"model":"tico-medium-1.0"}}"#)
+    t.provider.model = "tico-medium-1.0"
+    gateway_offer(mut t, here)
+    assert flag(field(t.attempt, "config"), "gateway_ready") && gateway_turn(t)
+    assert flag(t.attempt, "cloud_machine") && !flag(t.attempt, "systemd")
+    gateway_offer(mut t, json("{}"))
+    assert !flag(field(t.attempt, "config"), "gateway_ready")
+    t.provider.model = "kimi-k3"
+    assert !gateway_turn(t)
+    t.attempt = json(r#"{"config":{"model":"tico-medium-1.0"}}"#)
+    t.provider.model = "tico-medium-1.0"
+    gateway_offer(mut t, here)
+    assert !gateway_turn(t) && field(field(t.attempt, "config"), "gateway_ready").is_null()
+}
+
+test "a lent key needs its address, and names the bot only by the hub's own id" {
+    let real = RealTurn {}
+    assert !gateway_keep(mut real, json(r#"{"credentials":[]}"#))
+    assert !gateway_keep(mut real, json(r#"{"credentials":[{"env":"TICOAI_GATEWAY_KEY","value":"lent-key-fixture"}]}"#))
+    let whole = r#"{"credentials":[{"env":"TICOAI_GATEWAY_KEY","value":"lent-key-fixture"},{"env":"TICOAI_GATEWAY_URL","value":"https://g.example/v1"},{"env":"TICOAI_GATEWAY_BOT","value":"ID"}]}"#
+    assert gateway_keep(mut real, json(whole.replace("ID", "gb_1a"))) && real.gateway_bot == "gb_1a"
+    assert gateway_keep(mut real, json(whole.replace("ID", "ops"))) && real.gateway_bot.is_empty()
+    let vars: Map<str, str> = []
+    gateway_lend(mut real, mut vars)
+    assert real.masks.contains("lent-key-fixture") && vars.lookup("TICOAI_GATEWAY_URL") == .Some("https://g.example/v1")
+}

@@ -15,6 +15,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <pwd.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
@@ -2012,6 +2013,47 @@ int64_t dev_host_text(const char *path, size_t pn, uint8_t *out, size_t cap) {
     }
     close(fd);
     return -1;
+}
+
+/* The mark an administrator left on a computer that runs one company's bots as
+ * one user. A file or folder anyone else could have written says nothing. */
+#ifdef __linux__
+static int root_only(const struct stat *s) { return s->st_uid == 0 && !(s->st_mode & 022); }
+#endif
+
+int64_t dev_cloud_marker(uint8_t *out, size_t cap) {
+#ifdef __linux__
+    struct stat folder, file;
+    if (lstat("/etc/tico", &folder) || !S_ISDIR(folder.st_mode) || !root_only(&folder)) return -1;
+    int fd = open("/etc/tico/cloud-machine.json", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return -1;
+    if (fstat(fd, &file) || !S_ISREG(file.st_mode) || !root_only(&file) || (uint64_t)file.st_size > cap) { close(fd); return -1; }
+    size_t used = 0;
+    while (used < cap) {
+        ssize_t got = read(fd, out + used, cap - used);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) { close(fd); return -1; }
+        if (!got) break;
+        used += (size_t)got;
+    }
+    close(fd);
+    return (int64_t)used;
+#else
+    (void)out;
+    (void)cap;
+    return -1;
+#endif
+}
+
+/* The login name of the user this process runs as, or -1 without one. */
+int64_t dev_login_name(uint8_t *out, size_t cap) {
+    char room[4096];
+    struct passwd entry, *found = NULL;
+    if (getpwuid_r(geteuid(), &entry, room, sizeof room, &found) || !found || !entry.pw_name) return -1;
+    size_t n = strlen(entry.pw_name);
+    if (!n || n > cap) return -1;
+    memcpy(out, entry.pw_name, n);
+    return (int64_t)n;
 }
 
 struct download { int fd; uint64_t size, limit; };

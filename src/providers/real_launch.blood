@@ -46,6 +46,12 @@ priv struct RealTurn {
     // This runner's own program when the turn may use Tico's tools.
     hub_tools: str = ""
     hub_script: str = ""
+    // What the hub lends this turn for Tico's own models. The key is never in
+    // a child: relay_bridge.blood lends each turn a token in its place.
+    gateway: bool = false
+    gateway_key: str = ""
+    gateway_url: str = ""
+    gateway_bot: str = ""
 }
 
 priv fn without_field(row: std.json.Value, key: str) -> std.json.Value {
@@ -125,9 +131,11 @@ priv fn real_fail(mut real: RealTurn, why: str, unavailable: bool) {
 // True once this harness can start or has a reason it cannot. False means a
 // request or a probe is still running and the turn should be looked at again.
 priv fn real_prepared(mut pool: Pool, mut t: Turn, harness: str, now: u64) -> bool needs { Local, std.sys.Fs } {
-    if t.real.harness != harness {
+    let gateway = gateway_turn(t)
+    if t.real.harness != harness || t.real.gateway != gateway {
         real_run_stop(mut t.real.run)
         t.real.harness = harness.clone()
+        t.real.gateway = gateway
         t.real.problem = ""
         t.real.unavailable = false
         t.real.unread = false
@@ -187,7 +195,9 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         return true
     }
     if t.real.stage == "vault" { return real_vault(mut t.real, now) }
+    if t.real.stage == "gateway" { return gateway_answer(mut t, now) }
     if t.real.stage == "plan" {
+        if t.real.gateway && t.real.gateway_key.is_empty() { return gateway_ask(mut t, now) }
         t.real.stage = "command"
         let pending = false
         for plan in t.real.offers {
@@ -412,6 +422,7 @@ priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
         }
     }
     drop_operator_secrets(mut vars, t.real.names)
+    if t.real.gateway && !t.real.gateway_key.is_empty() { gateway_lend(mut t.real, mut vars) }
     let (plan, payable) = real_plan(t, runtime)
     if !payable {
         real_fail(mut t.real, "The attempt's provider credential is unavailable", false)
