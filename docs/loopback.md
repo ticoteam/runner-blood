@@ -47,13 +47,16 @@ shared lock. Python uses HTTP/1.0 by default and a thread per connection.
 Timing and HTTP overheads differ from the upstream runtime.
 
 The runner keeps up to 32 idle libcurl handles and as many idle connections.
-All but one of the connections are closed after 15 unused seconds. An HTTP/1.0
+While turns run, one connection for each and one more stay open for up to 90
+unused seconds. Any beyond that number are closed after 15. An HTTP/1.0
 hub closes after every reply, so the default study shows handle reuse only. Add `--keep-alive` to serve HTTP/1.1. Each row then
 reports `connections` beside `uploads` and `polls`. No keep-alive run has been
 recorded yet. If a hub closes an idle connection just as a request leaves,
 libcurl sends that request once more. The runner allows this for reads and for
-requests with a key chosen by the caller, such as event uploads. Other POSTs
-open a new connection and are sent at most once.
+requests with a key chosen by the caller, such as event uploads. Against a real
+hub every other POST has a random key, which stays the same when it is sent
+again, so those use open connections too. In development they open a new
+connection and are sent at most once.
 
 Turns start 7 ms apart, with 2,000 deltas at 10 ms intervals, tool pairs before
 400, 800, 1200 and 1600 and 2,012 events total. Sequence 1, deltas and tokens

@@ -35,8 +35,18 @@ def case(function):
     return function
 
 
+LINE = threading.local()
+
+
 class Handler(bench.Handler):
+    def setup(self):
+        super().setup()
+        # Each connection has its own thread.
+        LINE.asked = 0
+
     def say(self, status, reply):
+        LINE.asked += 1
+        time.sleep(self.server.slow if "/attempts/" in self.path else 0)
         held = self.server.held
         if held and self.path.endswith("/runner-logins"):
             held.wait(20)
@@ -81,6 +91,7 @@ class Hub(bench.Hub):
         self.RequestHandlerClass = Handler
         self.logins, self.imports, self.answers = [], [], {}
         self.held, self.broken, self.mute, self.places = None, False, False, 64
+        self.slow, self.carried = 0, {}
 
     def answer(self, path, query, body, token, key, seen):
         if path == "runners/heartbeat":
@@ -98,6 +109,8 @@ class Hub(bench.Hub):
             self.logins = [row for row in self.logins if row["id"] != name]
             self.imports = [row for row in self.imports if row["id"] != name]
             return 200, dict(state=body.get("state", ""))
+        if path.endswith("/events") and any(row["kind"] == "delta" for row in body["events"]):
+            self.carried.setdefault(path.split("/")[1], LINE.asked)
         return super().answer(path, query, body, token, key, seen)
 
     def tell(self, kind):
@@ -284,6 +297,26 @@ def a_person_asks(test):
             times("stream silent", False, 6500, 2)
         c.stop()
         assert not hub.errors, hub.errors[:3]
+
+
+@case
+def first_texts_at_once(test):
+    """A turn's first text finds an open connection, also when every other turn has one on its way."""
+    with test.computer(12, (100, 10_000_000, 0)) as c:
+        c.launch()
+        c.settled()
+        c.hub.slow = .3
+        ids = [f"w0t{number:02d}" for number in range(12)]
+        c.hub.offer([bench.attempt(aid, bot, c.turns) for aid, bot in zip(ids, c.hub.bots, strict=True)])
+        trial.until(lambda: all((c.turns / f"ready-{aid}").exists() for aid in ids), 60, "the providers", c.process)
+        # A model thinks before it writes.
+        time.sleep(1.5)
+        c.go("w0")
+        c.finished(ids, 60)
+        show("requests before the first text on its connection", c.hub.carried)
+        late = [aid for aid in ids if not c.hub.carried[aid]]
+        assert test.reference or not late, f"the first text of {late} waited for a new connection"
+        c.stop()
 
 
 @case
