@@ -96,6 +96,9 @@ int64_t dev_allocated(const char *p, size_t n) {
 /* A drain needs the same handlers in a fixture and in a real state folder. */
 static int catch_signals(void) {
     signal(SIGPIPE, SIG_IGN);
+    /* A parent may leave this ignored. The kernel would then reap our children
+     * itself, and their exit codes would be lost. */
+    signal(SIGCHLD, SIG_DFL);
     struct sigaction action = {0};
     action.sa_handler = stop;
     action.sa_flags = SA_RESTART;
@@ -1377,8 +1380,9 @@ void dev_signal(struct child *c, int32_t how) {
 int32_t dev_exited(struct child *c) {
     siginfo_t info = {0};
     if (!c || c->pid <= 1) return 1;
+    /* A child that is no longer ours has ended. Zero would keep us waiting for good. */
     if (waitid(P_PID, (id_t)c->pid, &info, WEXITED | WNOHANG | WNOWAIT) < 0)
-        return 0;
+        return errno != EINTR;
     return info.si_pid == c->pid;
 }
 

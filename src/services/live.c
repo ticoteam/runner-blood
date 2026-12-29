@@ -65,6 +65,8 @@ static void on_stop(int sig) { (void)sig; live_stop = 1; }
 int32_t dev_live_prepare(void) {
     umask(077);
     signal(SIGPIPE, SIG_IGN);
+    /* Ignored by some parents. The exit codes of our children need it. */
+    signal(SIGCHLD, SIG_DFL);
     struct sigaction action;
     memset(&action, 0, sizeof action);
     action.sa_handler = on_stop;
