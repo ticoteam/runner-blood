@@ -151,7 +151,7 @@ static struct {
 struct transfer;
 static int live_key(char *out, size_t cap);
 static int live_url(char *out, size_t cap, const char *path, size_t pn);
-static int live_headers(struct transfer *t, const char *path, size_t pn);
+static int live_headers(struct transfer *t, const char *path, size_t pn, const char *bearer);
 static int live_options(CURL *easy);
 
 struct sink { uint8_t *p; size_t n, cap; };
@@ -304,9 +304,10 @@ static int browser_file(const char *path, size_t n) {
     return end && end > path + start && (size_t)(path + n - end) >= size && !memcmp(end, suffix, size);
 }
 
-static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
-                                const char *body, size_t bn, const char *key, size_t kn,
-                                size_t cap) {
+/* A request carries the runner's own token unless the caller names another. */
+static struct transfer *prepare_as(const char *bearer, uint64_t port, const char *path, size_t pn,
+                                   const char *body, size_t bn, const char *key, size_t kn,
+                                   size_t cap) {
     if ((!live.active && (port < 1024 || port > 65535)) || !pn || pn > 1024 || kn > 512) return NULL;
     for (size_t i = 0; i < pn; ++i) if (path[i] <= 32 || path[i] >= 127) return NULL;
     for (size_t i = 0; i < kn; ++i) if (key[i] <= 32 || key[i] >= 127) return NULL;
@@ -317,7 +318,7 @@ static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
     if (!take_lane(t) || !t->reply.p) goto fail;
     int binary = (pn >= 14 && !memcmp(path, "files/uploads?", 14)) || browser_file(path, pn);
     if (!add_header(t, binary ? "Content-Type: application/octet-stream" : "Content-Type: application/json") ||
-        !(live.active ? live_headers(t, path, pn) : add_header(t, "Authorization: Bearer synthetic"))) goto fail;
+        !(live.active ? live_headers(t, path, pn, bearer) : add_header(t, "Authorization: Bearer synthetic"))) goto fail;
     char url[3700], header[544];
     if (live.active) {
         if (!live_url(url, sizeof url, path, pn)) goto fail;
@@ -376,6 +377,11 @@ static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
 fail:
     dev_drop(t);
     return NULL;
+}
+
+static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
+                                const char *body, size_t bn, const char *key, size_t kn, size_t cap) {
+    return prepare_as(NULL, port, path, pn, body, bn, key, kn, cap);
 }
 
 /* The upper word is the HTTP status, lower word the response length. */
@@ -824,6 +830,25 @@ uint64_t dev_poll_size(struct transfer *t) {
 
 uint64_t dev_copy_reply(struct transfer *t, uint8_t *out, size_t cap) {
     return collect(t, out, cap);
+}
+
+/* A read with one attempt's own token. It shares the connections of the other
+ * requests, because a hub on another continent makes a new one expensive. */
+void *dev_read_as(const char *path, size_t pn, const char *token, size_t tn) {
+    char bearer[4200];
+    if (!live.active || !tn || tn >= sizeof bearer) return NULL;
+    for (size_t i = 0; i < tn; ++i) if (token[i] <= 32 || token[i] >= 127) return NULL;
+    memcpy(bearer, token, tn);
+    bearer[tn] = 0;
+    struct transfer *t = prepare_as(bearer, 0, path, pn, "", 0, "", 0, 1000000);
+    if (t && !start(t)) { dev_drop(t); return NULL; }
+    return t;
+}
+
+/* The seconds a finished reply asks to be left alone, or zero. */
+uint64_t dev_retry_after(struct transfer *t) {
+    curl_off_t wait = 0;
+    return !curl_easy_getinfo(t->easy, CURLINFO_RETRY_AFTER, &wait) && wait > 0 ? (uint64_t)wait : 0;
 }
 
 uint64_t dev_progress(struct transfer *t, uint8_t *out, size_t cap) {
@@ -1818,14 +1843,14 @@ static int live_token(char *out, size_t cap) {
     return to > from;
 }
 
-static int live_headers(struct transfer *t, const char *path, size_t pn) {
+static int live_headers(struct transfer *t, const char *path, size_t pn, const char *bearer) {
     static const char stream[] = "runners/me/events?";
     int events = pn >= sizeof stream - 1 && !memcmp(path, stream, sizeof stream - 1);
     if (!events && !add_header(t, "Accept: application/json")) return 0;
-    if (!live.token[0]) return 1;
+    if (!bearer && !live.token[0]) return 1;
     char token[4200], header[4232];
-    if (!live_token(token, sizeof token)) return 0;
-    snprintf(header, sizeof header, "Authorization: Bearer %s", token);
+    if (!bearer && !live_token(token, sizeof token)) return 0;
+    snprintf(header, sizeof header, "Authorization: Bearer %s", bearer ? bearer : token);
     return add_header(t, header);
 }
 

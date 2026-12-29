@@ -162,10 +162,7 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         return true
     }
     if t.real.stage == "credentials" {
-        let state = real_run_step(mut t.real.run, now)
-        if state == "waiting" { return false }
-        let reply = if state == "done" { fetch_reply(real_run_text(t.real.run)) } else { Fetched {} }
-        t.real.run = RealRun {}
+        let .Some(reply) = fetch_step(mut t.real.run, now) else { return false }
         let granted: std.json.Value = .Null
         if fetch_ok(reply) { granted = json(reply.body) }
         if !granted.is_object() && real_again(mut t.real, reply, "open", now) { return false }
@@ -197,10 +194,7 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         return true
     }
     if t.real.stage == "activate" {
-        let state = real_run_step(mut t.real.run, now)
-        if state == "waiting" { return false }
-        let reply = if state == "done" { fetch_reply(real_run_text(t.real.run)) } else { Fetched {} }
-        t.real.run = RealRun {}
+        let .Some(reply) = fetch_step(mut t.real.run, now) else { return false }
         let body: std.json.Value = if fetch_ok(reply) { json(reply.body) } else { .Null }
         if !body.is_object() && real_again(mut t.real, reply, "plan", now) { return false }
         if !fetch_ok(reply) || !real_activated(mut t.real, runtime, body) {
@@ -250,6 +244,10 @@ priv fn truthy(value: std.json.Value) -> bool {
 }
 
 priv fn real_ask(mut real: RealTurn, path: str, stage: str, now: u64) needs { Local, std.sys.Fs } {
+    if live_mode() && grant_open(mut real.run, path, real.token) {
+        real.stage = stage.clone()
+        return
+    }
     let request = RealFetch { url: "${real.url}/api/v2/$path", token: real.token.clone(),
         ca: host_env("TICO_CA_BUNDLE"), total_s: 15 }
     if real.token.is_empty() || !fetch_open(mut real.run, request, real.root, now) {

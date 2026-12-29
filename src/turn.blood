@@ -508,7 +508,13 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
     let runtime = t.provider.harness.clone()
     if now_us() / 1000 >= t.lease.deadline_ms { return }
     // Grants, plan, command and version come first. Other turns keep moving
-    // while a request or a probe of this one is still running.
+    // while a request or a probe of this one is still running. What else the hub has to say is asked for beside them.
+    let skilled = true
+    let known = true
+    if t.real.active && !t.continuation_lost && !t.uncertain_start {
+        skilled = page_request(t.attempt) || skills_ready(mut t.skills, port, t.id, t.bot)
+        known = goal_known(port, mut t)
+    }
     if t.real.active && !t.continuation_lost &&
         (!real_prepared(mut pool, mut t, runtime, stamp) || !relay_lent(mut pool.relay, mut t, stamp)) { return }
     if t.real.unread && !t.uncertain_start {
@@ -517,11 +523,7 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
         t.text = t.real.problem.clone()
         return
     }
-    if t.real.active && !t.continuation_lost && !t.uncertain_start {
-        let skilled = page_request(t.attempt) || skills_ready(mut t.skills, port, t.id, t.bot)
-        // Both calls run side by side.
-        if !goal_known(port, mut t) || !skilled { return }
-    }
+    if !skilled || !known { return }
     let key = if t.wait_count == 0 { "started:$id" } else { "started:$id:${t.wait_count}" }
     if runtime == "codex" && !t.continuation_lost && !burst_turn(t.attempt) && !held_primary(t.attempt) &&
         t.child.is_none() {
