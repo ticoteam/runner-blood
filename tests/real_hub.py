@@ -800,7 +800,7 @@ def commit_nobody_looked_at_stays_here(company):
     """The runner is killed after the turn's commit and before anybody looked at it. That commit stays as well, until a
     later turn that was given the same looks through it."""
     hub = company.hub
-    first, second = (company.computer(name).enrol().start() for name in ("killed", "spare"))
+    first, second = (company.computer(name).enrol().start() for name in ("killed", "later"))
     closes, moves = held_places(company, first, "never")
     # Without a key, and with nothing to hide.
     first.bot("harmless", origin=company.root / "harmless.git")
