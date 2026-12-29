@@ -254,6 +254,7 @@ if NAME in VERSIONS:
 
 from collections import defaultdict  # noqa: E402
 from contextlib import contextmanager  # noqa: E402
+import queue  # noqa: E402
 import shutil  # noqa: E402
 import traceback  # noqa: E402
 
@@ -268,11 +269,25 @@ class Patient(base.API):
 
     def do_GET(self):
         path = self.path[8:]
+        if self.server.pushes is not None and path.startswith("runners/me/events"):
+            return self.stream()
         for part, gate in list(self.server.held.items()):
             if part in path:
                 self.server.waiting.add(part)
                 gate.wait(60)
         super().do_GET()
+
+    def stream(self):
+        """Pass on what the case pushes until it pushes None."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(b'event: ready\ndata: {"seq":0,"after":0,"release":""}\n\n')
+        self.server.streaming.set()
+        seq = 0
+        while row := self.server.pushes.get():
+            seq += 1
+            self.wfile.write(f"id: {seq}\nevent: runner\ndata: {json.dumps(dict(row, seq=seq))}\n\n".encode())
 
     def do_POST(self):
         if self.path != "/v1/chat/completions":
@@ -291,6 +306,7 @@ class Hub(base.Hub):
         super().__init__()
         self.held, self.waiting = {}, set()
         self.stops, self.told = set(), {}
+        self.pushes, self.streaming = None, threading.Event()   # a queue for a hub that pushes hints
         self.arrived = defaultdict(list)
         self.renewals = defaultdict(list)
         self.captures = {}
@@ -507,6 +523,38 @@ def silence():
         assert hub.completions["goal"]["text"] == "Could not verify the current goal", hub.completions["goal"]
 
 
+def stop_hint():
+    """A Stop the hub hints at is acted on long before the next renewal is due, and only by the bot it names."""
+    pressed = {}
+    with fixture() as hub:
+        hub.pushes = queue.Queue()
+        hub.turns = apart([attempt(hub, "watch", "pi", "ticks"), attempt(hub, "stopped", "pi", "ticks")])
+
+        def step():
+            beats = hub.renewals["stopped"]
+            # Just after a renewal the next one is ten seconds away.
+            if not pressed and hub.streaming.is_set() and beats and hub.renewals["watch"]:
+                hub.stops.add("stopped")
+                pressed.update(at=clock(), last=beats[-1], watch=len(hub.renewals["watch"]))
+                hub.pushes.put(dict(kind="renew", bots=["demo-stopped"]))
+            if "stopped" in hub.completions and "finish" not in pressed:
+                pressed.update(finish=clock(), renewed=len(hub.renewals["watch"]) - pressed["watch"])
+                (hub.root / "finish").touch()
+            return len(hub.completions) == 2
+
+        try:
+            base.runs(hub, step, 60)
+        finally:
+            hub.pushes.put(None)
+        abort, = said(hub, "abort")
+        waited, due = abort["at"] - pressed["at"], pressed["last"] + 10 - pressed["at"]
+        print(f"  stopped {waited * 1000:.0f} ms after the press, {due:.1f} s before the next renewal was due", flush=True)
+        assert due > 8 and waited < 2, (waited, due)
+        assert pressed["renewed"] == 0, "the hint was for the other bot"
+        assert {name: row["outcome"] for name, row in hub.completions.items()} == dict(
+            watch="completed", stopped="interrupted"), hub.completions
+
+
 def long_answer():
     """The hub answers a completion with the whole message. A long one settles once."""
     with fixture() as hub:
@@ -713,8 +761,8 @@ def line_break():
         assert "holds a line break" in json.dumps(hub.completions["broken"]), hub.completions
 
 
-CASES = dict(pieces=pieces, silence=silence, long_answer=long_answer, long_line=long_line, run_limit=run_limit,
-             handed_back=handed_back, container_stop=container_stop, claude_login=claude_login,
+CASES = dict(pieces=pieces, silence=silence, stop_hint=stop_hint, long_answer=long_answer, long_line=long_line,
+             run_limit=run_limit, handed_back=handed_back, container_stop=container_stop, claude_login=claude_login,
              stopping_renewal=stopping_renewal, relay_restart=relay_restart, killed_switch=killed_switch,
              killed_turns=killed_turns, named_thread=named_thread, line_break=line_break)
 
