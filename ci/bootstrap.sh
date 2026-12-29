@@ -3,9 +3,9 @@ set -euo pipefail
 test "${GITHUB_ACTIONS:-}" = true
 test "$RUNNER_ENVIRONMENT" = github-hosted
 case "$RUNNER_OS-$RUNNER_ARCH" in
-  Linux-X64) arch=linux-x86_64; digest=0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84 ;;
-  Linux-ARM64) arch=linux-arm64; digest=68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249 ;;
-  macOS-ARM64) arch=macos-arm64; digest=d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566 ;;
+  Linux-X64) arch=linux-x86_64; digest=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;;
+  Linux-ARM64) arch=linux-arm64; digest=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;;
+  macOS-ARM64) arch=macos-arm64; digest=d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 ;;
   *) exit 1 ;;
 esac
 # Follow the pinned runner's length-delimited source digest over this
@@ -37,9 +37,9 @@ stamp() { python3 -c 'import time; print(time.monotonic_ns())'; }
 mkdir -p "$RUNNER_TEMP/compiler"
 cd "$RUNNER_TEMP/compiler"
 begin=$(stamp)
-archive=blood-0.0.25-$arch.tar.gz
+archive=blood-0.0.26-$arch.tar.gz
 curl --fail --silent --show-error --location --retry 3 --proto '=https' \
-  "https://github.com/anomalyco/blood/releases/download/v0.0.25/$archive" -o "$archive"
+  "https://github.com/anomalyco/blood/releases/download/v0.0.26/$archive" -o "$archive"
 echo "$digest  $archive" | shasum -a 256 --check
 tar -xzf "$archive"
 binary=$(find . -type f -name blood -perm -100 -print -quit)
