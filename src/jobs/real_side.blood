@@ -56,7 +56,8 @@ priv fn has_close_key(text: str) -> bool {
         let line = raw.trim()
         let cut = line.find("=") ?? 0
         if cut == 0 || line.starts_with("#") || line[0..cut].trim() != "CLOSE_API_KEY" { continue }
-        return !line[cut+1..line.len()].replace("\"", "").replace("'", "").trim().is_empty()
+        let held = line[cut+1..line.len()].clone().replace("\"", "").replace("'", "")
+        return !held.trim().is_empty()
     }
     false
 }
@@ -112,7 +113,7 @@ priv fn side_start(mut side: RealSide, i: u64, now: u64) needs { Local, std.sys.
     side.children[i].job.started = now
     let tools = tico_tools(host_env("PATH").split(":"))
     let words: Vec<str> = ["-c", "exec 2>&1; exec \"$$@\"", "sh", tools.python.clone(), "-m", "runner_support", "--config", side.registration.clone(), name.clone()]
-    let started = if tools.root.is_empty() { .None } else { spawn_at("/bin/sh", std.text.join(words, "\n"), tools.root, side_vars(), "") }
+    let started: Option<std.ffi.MutPtr<u8>> = if tools.root.is_empty() { .None } else { spawn_at("/bin/sh", std.text.join(words, "\n"), tools.root, side_vars(), "") }
     if started is .Some(c) {
         Local.signal_child(c, 0)
         side.children[i].run = RealRun { child: .Some(c), until: std.u64.MAX }
