@@ -2,7 +2,7 @@ name: Real jobs
 # What a runner does around its turns, for both runners against Tico's own server.
 on:
   push:
-    branches: [mchusma/prod-merge, mchusma/runner-blood]
+    branches: [mchusma/prod-next-rust-turns, mchusma/prod-merge, mchusma/runner-blood]
     paths-ignore: ['docs/**', '*.md']
 permissions:
   contents: read
@@ -45,6 +45,10 @@ jobs:
       # The old runner loses a turn whose event is over the hub's size, so that case is not asked of it.
       - name: Rust runner
         run: python3 tests/real_jobs.py "$RUST_RUNNER" --reference readings_and_jobs_of_the_pool importers_run_where_the_hub_wants_them an_inbox_summary_on_the_persons_own_plan a_bots_files_after_its_turn a_finished_tasks_files a_computer_that_sleeps_without_work a_computer_with_a_login_folder_of_its_own what_went_wrong_in_a_run tico_models_on_a_cloud_machine commands_that_outlive_their_turn a_reply_longer_than_the_hub_takes full_memory_holds_a_new_turn
+      - name: Does this Rust runner still lose a turn with a very large event
+        if: "!cancelled()"
+        continue-on-error: true
+        run: python3 tests/real_jobs.py "$RUST_RUNNER" --reference an_event_larger_than_the_hub_takes
       - name: Blood runner
         if: "!cancelled()"
         run: python3 tests/real_jobs.py "$BLOOD_RUNNER"
