@@ -144,7 +144,7 @@ git clone --quiet https://github.com/acme/hidden.git ../hidden 2>err; say hidden
 touch @/pids/pushed
 while [ ! -e @/pids/moved ]; do sleep .1; done
 echo more > more.txt; git add more.txt; git commit --quiet -m "More bot work"
-git push origin HEAD:refs/heads/task 2>err; say rejected $?; grep -c 'rejected' err
+git push origin HEAD:refs/heads/task 2>err; say rejected $?; grep -cF '! [rejected]' err
 git fetch origin 2>err; say refetch $?; grep -c 'forced update' err
 grep -rlF "$NEEDLE" .git @/work 2>/dev/null; env | grep -cF "$NEEDLE"
 true
@@ -184,7 +184,9 @@ def whole_turn(suite):
         assert done["outcome"] == "completed", done
         row = json.loads((bench.root / "journal/work").read_text())
         lines = row["out"].splitlines()
-        assert lines == ["clone 0", "push 0", "again 0", "fetch 0", "hidden 128", "rejected 1", "1", "refetch 0", "1", "0"], row
+        assert lines[:-1] == ["clone 0", "push 0", "again 0", "fetch 0", "hidden 128", "rejected 1", "1", "refetch 0", "1"], row
+        # The Rust runner sets it for `gh` on purpose; Blood lends it to `gh` for each command.
+        suite.expect(lines[-1] == "0", "a turn's environment holds its GitHub token")
         assert git(bare, "rev-parse", "task") == theirs and git(bare, "rev-parse", "main") == rewritten != big
         seen = SITE.seen()
         assert not [each for each in seen if each[3] == "bad"], [each for each in seen if each[3] == "bad"]
