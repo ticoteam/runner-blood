@@ -402,7 +402,11 @@ def slow_readers_slow_the_server(d):
     d.model.sent = 0
     reply = d.post(ask("sized", size))
     first = reply.read(1000)
-    time.sleep(3)
+    # The systems' own buffers fill up first, and macOS lets them grow for a while.
+    early, end = -1, time.monotonic() + 20
+    while early != d.model.sent and time.monotonic() < end:
+        early = d.model.sent
+        time.sleep(3)
     early, busy = d.model.sent, used(d.pid)
     time.sleep(3)
     spent, late, memory = used(d.pid) - busy, d.model.sent, resident(d.pid)

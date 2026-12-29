@@ -69,5 +69,6 @@ python3 tests/full_gateway_relay.py "$RUNNER_TEMP/live"
 * `key` knows named keys and Shift. Letters go through `type`. Screenshots show the visible part of the page at its own scale.
 * A login is typed only into the main page and up to three frames inside it.
 * macOS cannot tell which user connects to a loopback port. A lease for another user is refused there, and the token alone protects the others.
+* On macOS a browser started with `transport` `port` goes on when the runner is killed with SIGKILL. Its profile then refuses a launch until that browser is ended by hand. The run loop uses a pipe, and that browser ends by itself.
 * A browser helper that starts a session of its own could outlive the browser.
 * Timeouts, the 64 and 128 call limits and slow clients have no test.
