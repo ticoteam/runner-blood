@@ -30,8 +30,7 @@ def scenario(case, unresolved):
     with fixture([], "stream-events") as hub:
         root = hub.root
         cfg = root / "runner.json"
-        cfg.write_text(json.dumps(dict(json.loads(cfg.read_text()), synthetic=dict(
-            departed=dict(handoff=True), observe_bridge=True))))
+        cfg.write_text(json.dumps(dict(json.loads(cfg.read_text()), synthetic=dict(departed=dict(handoff=True)))))
         invoke(root, "sync", name="fixture/ops")
         base = root / "repos" / KEY
         bare = destination(root)
@@ -159,17 +158,45 @@ def scenario(case, unresolved):
         assert git(tree, "symbolic-ref", "HEAD") == REF and git(tree, "rev-parse", "HEAD") == tip
         assert git(bare, "rev-parse", REF) == tip and git(bare, "rev-parse", "main") == main
         assert not git(bare, "for-each-ref", WIP) and json.loads(marker.read_bytes()) == proof
+        clean_merge = snapshot(tree)
+        if case == "unrelated-bytes":
+            # A real lock owned by this fixture must stop publication. Only
+            # its creator may clear it, and only after checking the refusal.
+            lock = bare / "refs/heads/main.lock"
+            with lock.open("xb") as f:
+                f.write(b"fixture owner")
+            assert drive(hub, listing, "remove")["state"] == "busy"
+            assert lock.read_bytes() == b"fixture owner" and not git(bare, "for-each-ref", WIP)
+            assert snapshot(tree) == clean_merge and json.loads(marker.read_bytes()) == proof
+            lock.unlink()
+
+        # Publication and parking are separate. A lock detected when
+        # revalidating the peer can leave a fully published WIP. Retry the
+        # same removal once through another runner, without touching Git.
         report = drive(hub, listing, "remove")
+        published = None
+        if report.get("state") == "busy":
+            assert snapshot(tree) == clean_merge and not parked.exists()
+            assert json.loads(marker.read_bytes()) == proof and len(registration(base, tree, REF)) == 1
+            assert git(tree, "ls-files", "--stage") == index and git(tree, "rev-parse", "HEAD") == tip
+            assert git(bare, "rev-parse", REF) == tip and git(bare, "rev-parse", "main") == main
+            published = git(bare, "rev-parse", "--verify", WIP)
+            assert git(bare, "rev-list", "--parents", "-1", published) == f"{published} {tip}"
+            assert git(bare, "diff", "--name-only", tip, published) == "other"
+            assert blob(bare, published + ":other") == edited
+            print("OBSERVED handoff busy after verified WIP", case, flush=True)
+            report = drive(hub, listing, "remove")
         assert report.get("state") == "removed" and not tree.exists(), dict(
-            case=case, state=report.get("state"), error=report.get("error"),
-            refusals=json.loads((root / "bridge.json").read_text()).get("worktree_refusals", []),
+            case=case, state=report.get("state"), error=report.get("error"), retried=published is not None,
             active=tree.exists(), parked=parked.exists(), proof=json.loads(marker.read_bytes())["state"],
-            saved=bool(git(bare, "for-each-ref", WIP)), index_pending=(root / "handoffs" / f"{KEY}.index").exists())
+            saved=bool(git(bare, "for-each-ref", WIP)), locks=len(list(bare.rglob("*.lock"))))
         assert not registration(base, tree, REF) and len(registration(base, parked, REF)) == 1
         assert git(parked, "ls-files", "--stage") == index and (parked / "other").read_bytes() == edited
         assert git(parked, "symbolic-ref", "HEAD") == REF and git(parked, "rev-parse", "HEAD") == tip
         assert git(bare, "rev-parse", REF) == tip and git(bare, "rev-parse", "main") == main
         saved = git(bare, "rev-parse", WIP)
+        if published is not None:
+            assert saved == published
         assert git(bare, "rev-list", "--parents", "-1", saved) == f"{saved} {tip}"
         assert git(bare, "diff", "--name-only", tip, saved) == "other"
         assert blob(bare, WIP + ":other") == edited

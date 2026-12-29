@@ -22,7 +22,8 @@ import managed_pressure as pressure
 # Leave the measured writes, tool frames and the shared workload unchanged.
 stream, settle, tail = pressure.PEER.partition('emit(type="agent_settled")')
 assert settle and settle not in tail
-stream += '''deadline = time.monotonic() + 10
+stream += '''Path("settling-" + aid).touch()
+deadline = time.monotonic() + 10
 while not Path("survivor-complete").exists():
     assert time.monotonic() < deadline, "survivor did not complete"
     time.sleep(.002)
@@ -33,7 +34,7 @@ if sys.argv[1] == "pi":
 """ + indent(stream + settle + tail, "    ") + "\n    sys.exit()\n" + keeper.PEER
 
 
-def trial(stop):
+def trial(stop, *, late_claim=False):
     streaming = ["a8", "a9", "a10", "a11"]
     targets = ["a2", "a3", "a4", "a5", "a6", "a7", "a12"]
     expected = keeper.groups(*range(stop + 2, 9)) | keeper.groups(1)
@@ -56,6 +57,11 @@ def trial(stop):
                 if ((n < 7 and len(hub.completions) < n) or
                     (n == 11 and not all((root / ("ready-" + aid)).exists() for aid in streaming)) or
                     (n == 12 and "go" not in times)):
+                    return 200, {"attempt": None}
+                # Separate control for the capacity race. The oldest host
+                # must still be available after all four final messages.
+                if n == 12 and late_claim and (now - times["go"] < 2_000_000_000 or
+                                               not all((root / ("settling-" + aid)).exists() for aid in streaming)):
                     return 200, {"attempt": None}
             if path.endswith("/start-place"):
                 return 200, {"reserved": True}
@@ -149,6 +155,10 @@ def trial(stop):
                 first.append((arrival[aid]-marks["first"])/1e6)
                 lag.append((marks["first"]-go)/1e6)
                 blocked.append(marks["longest"]/1e6)
+        if late_claim:
+            assert times["survivor"] - go >= 2_000_000_000
+            print("PASS delayed survivor after all four final messages", flush=True)
+            return
         print(json.dumps(dict(groups_stopped=stop, all_released_ms=(now-go)/1e6, probe_gap_ms=gap/1e6,
                               next_heartbeat_ms=(times["updated"]-go)/1e6 if stop else None,
                               survivor_claim_ms=(times["survivor"]-go)/1e6,
@@ -159,3 +169,4 @@ def trial(stop):
 if __name__ == "__main__":
     for count in (0, 1, 7):
         trial(count)
+    trial(0, late_claim=True)

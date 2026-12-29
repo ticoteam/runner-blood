@@ -48,7 +48,11 @@ priv fn send_commit(path: str, key: str, revision: str, branch: str) -> bool
     let bare = handoff_target(key)?
     let root = std.sys.Fs.resolve(".")?
     if !object_id(revision) { fail Refusal { detail: "unverified handoff commit" } }
-    let _ = git_call(path, ["push", "--quiet", "$root/$bare", "$revision:refs/heads/$branch"], true) catch {
+    // The local receiver runs in a separate Git environment. Suppress
+    // post-push maintenance there too, before revalidating every lock in
+    // the peer. Never interpolate a path or ref into the receiver command.
+    let receiver = "--receive-pack=/usr/bin/git -c receive.autogc=false receive-pack"
+    let _ = git_call(path, ["push", "--quiet", receiver, "$root/$bare", "$revision:refs/heads/$branch"], true) catch {
         _ => return false
     }
     local_branch(handoff_target(key)?, branch)? == revision
