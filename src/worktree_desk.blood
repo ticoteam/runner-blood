@@ -270,15 +270,22 @@ priv fn running_words(active: Vec<Turn>) -> (str, str) {
     (std.json.encode(runs), std.json.encode(masks))
 }
 
+priv fn masked_turn(id: str, admitted: bool, masks: Vec<str>) -> Turn {
+    let t = Turn { id: id.clone(), bot: "demo", conversation: "bot", lease: runner.lifecycle.lease(0, 60000),
+        provider: runner.providers.Session { harness: "pi" }, admitted }
+    t.real = RealTurn { active: true, masks: masks.clone() }
+    t
+}
+
 test "a copy is told which turns run and what they were given" {
-    let one = Turn { id: "one", admitted: true, real: RealTurn { active: true, masks: ["a-key", "b-key"] } }
-    let two = Turn { id: "two", admitted: true, real: RealTurn { active: true, masks: ["b-key"] } }
-    let waits = Turn { id: "waits", real: RealTurn { active: true, masks: ["c-key"] } }
+    let one = masked_turn("one", true, ["a-key", "b-key"])
+    let two = masked_turn("two", true, ["b-key"])
+    let waits = masked_turn("waits", false, ["c-key"])
     let (runs, masks) = running_words([one, two, waits])
     assert runs == "[\"one\",\"two\"]" && masks == "[\"a-key\",\"b-key\"]"
     let words: Vec<str> = []
     for _ in 0..8000 { words.push("wide") }
-    let large = Turn { id: "one", admitted: true, real: RealTurn { active: true, masks: [std.text.join(words, "")] } }
+    let large = masked_turn("one", true, [std.text.join(words, "")])
     let (none, secrets) = running_words([large])
     assert none == "[]" && secrets == "[]"
 }
