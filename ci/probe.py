@@ -56,7 +56,7 @@ class Computer(trial.Computer):
         self.daemon = subprocess.Popen(["git", "daemon", "--export-all", "--reuseaddr", "--listen=127.0.0.1", f"--port={port}",
                                         f"--base-path={remotes}"], start_new_session=True, stderr=subprocess.DEVNULL)
         trial.until(lambda: not socket.socket().connect_ex(("127.0.0.1", port)), 20, "the git daemon", self.daemon)
-        front = self.link(port) if DELAY_MS else port
+        front = self.link(port, self.root / "git.jsonl") if DELAY_MS else port
         for folder in (self.root / "projects").iterdir():
             def git(*words, folder=folder):
                 subprocess.run(["git", "-c", "user.name=Bench", "-c", "user.email=bench@acme.example", *map(str, words)],
@@ -125,7 +125,12 @@ def connections(c):
         turns.append(dict(aid=aid, new=first[link][0] == at, age_ms=round((at - opened[link]) / 1e6, 1),
                           idle=sum(not path and when <= at for when, path in doing.values()), busy=dict(busy), at_ms=(at - begin) / 1e6))
     ends = Counter(what for at, _, what, _, _ in rows if at > begin and what.endswith("ends"))
-    return dict(opened=sum(at > begin for at in opened.values()), opened_for=dict(routes.most_common()), ended=dict(ends), turns=turns)
+    git = c.root / "git.jsonl"
+    fetches = git.read_text().count('"open"') - len(c.hub.bots) if git.exists() else 0
+    said = [line[:200] for line in c.log.read_text(errors="replace").splitlines() if "pull" in line or "fold" in line or "git" in line]
+    head = c.root / "projects/bot-bench00"
+    state = subprocess.run(["git", "status", "--porcelain", "-b"], cwd=head, capture_output=True, text=True).stdout[:300] if fetches or git.exists() else ""
+    return dict(git=dict(fetches=fetches, said=said[:3], state=state), opened=sum(at > begin for at in opened.values()), opened_for=dict(routes.most_common()), ended=dict(ends), turns=turns)
 
 
 trial.Computer = Computer
@@ -228,6 +233,7 @@ def main():
                     continue
                 turns = seen.pop("turns")
                 print(row["build"], json.dumps(seen))
+                print("  git", seen.pop("git"))
                 print("  first text:", sum(t["new"] for t in turns), "of", len(turns), "on a new connection")
                 for t, ms in zip(turns, row["first_each_ms"]):
                     if t["new"] or ms > 35:
