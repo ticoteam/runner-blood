@@ -9,6 +9,7 @@ and not as a test that agrees with the runner. The provider is `fake-codex-hub`,
 turns do what their prompt says. Every outcome is read from the hub: its API or its
 database, never the runner's own word. `--other` adds the case where RUNNER dies in a
 turn and the other binary takes over its state folder."""
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -185,6 +186,17 @@ def replies(hub, message, name):
     return [row["body"] for row in page if f"done {name}" in (row.get("body") or "") and "acme-do" not in row["body"]]
 
 
+def result(run):
+    """What the runner sent with the end of this run, as the hub kept it."""
+    return json.loads(run["result"] or "{}")
+
+
+def ended(hub, message, seconds=60):
+    """The first run of a message once it is over, though its job may wait for another."""
+    return eventually(lambda: [run for run in attempts(hub, message)[:1] if run["state"] not in OPEN], seconds,
+                      lambda: "still running " + json.dumps(attempts(hub, message), default=str))[0]
+
+
 def one_answer(hub, message, name, text=None, seconds=60):
     """The usual good outcome: one run, one answer, whole events and the right count."""
     runs = answered(hub, message, seconds)
@@ -255,6 +267,10 @@ def chat_turn(company):
     if streamed:
         whole = "".join(f"piece {number}. " for number in range(30)) + who
         assert whole.startswith(streamed) or streamed == whole, streamed[-400:]
+    # How the time was spent, and that the session is a new one.
+    told = result(run)
+    print("  result", json.dumps({key: told.get(key) for key in ("session", "timings")}))
+    assert told["session"]["kind"] == "new" and told["timings"]["phases"], told
 
 
 @case
@@ -270,6 +286,8 @@ def failed_turn(company):
     assert runs[-1]["state"] == "failed" and not replies(hub, message, "fails"), runs
     told = json.dumps([[run, events(hub, run)] for run in runs], default=str)
     assert "synthetic provider refused" in told, told
+    print("  failure", json.dumps(result(runs[-1]).get("failure")))
+    assert result(runs[-1])["failure"], result(runs[-1])
     one_answer(hub, bot.do("better"), "better")
 
 
@@ -280,6 +298,7 @@ def follow_up_and_resume(company):
     first = one_answer(hub, bot.do("one"), "one")
     second = one_answer(hub, bot.do("two"), "two")
     assert first["thread_id"] == second["thread_id"], (first["thread_id"], second["thread_id"])
+    assert result(second)["session"]["kind"] == "resumed", result(second)
     assert computer.stop() == 0
     # The bot is asked something while its computer is off, and answers when it is back.
     message = bot.do("three")
@@ -289,6 +308,55 @@ def follow_up_and_resume(company):
     third = one_answer(hub, message, "three")
     assert third["thread_id"] == first["thread_id"], (first["thread_id"], third["thread_id"])
     assert computer.journal("start", "three")[0]["resumed"] is True
+
+
+@case
+def spent_plan(company):
+    """The hub learns when a spent plan is back, so it can wait for that and not guess."""
+    hub, computer = company.hub, company.computer("spent").enrol().start()
+    bot = computer.bot("spent")
+    back = time.time() + 5400
+    run = ended(hub, bot.do("spent", limit=5400))
+    told = result(run)
+    print("  result", run["state"], json.dumps({key: told.get(key) for key in ("limited", "limit_resets_at", "failure")}))
+    assert run["state"] == "failed" and told["limited"] is True, run
+    when = datetime.fromisoformat(told["limit_resets_at"]).timestamp()
+    assert abs(when - back) < 120, (when, back)
+
+
+@case
+def fallback_the_hub_can_follow(company):
+    """While a fallback works, the hub knows its session. Without that, a lease that ends then is continued from
+    the first provider's session, which holds none of the work."""
+    hub, computer = company.hub, company.computer("spare").enrol()
+    shutil.copy(HERE / "fake-claude-hub", computer.bin / "claude")
+    computer.start()
+    bot = computer.bot("spare")
+    settings = hub.call("GET", "providers")
+    choice = dict(enabled=settings["enabled"], runtime="", model="")
+    hub.call("PUT", "providers", dict(choice, enabled=["openai", "anthropic"], expected_revision=settings["revision"]))
+    try:
+        revision = hub.rows("SELECT c.revision FROM bot_config c JOIN bots b ON b.id=c.bot WHERE b.slug='spare'")[0]["revision"]
+        hub.call("POST", "bots/spare/fallback", dict(expected_revision=revision, fallback=dict(
+            harness="claude-code", model="claude-opus-5-6")))
+        eventually(lambda: "claude" in json.dumps(hub.rows("SELECT readiness FROM runner_states WHERE runner_id=?", computer.id)),
+                   60, "the computer never said that it has Claude")
+        message = bot.do("spare", limit=5400)
+        session = eventually(lambda: computer.journal("claude", "spare"), 60,
+                             lambda: "the fallback never started " + json.dumps(attempts(hub, message), default=str))[0]["session"]
+        now = eventually(lambda: [told for told in map(result, attempts(hub, message)) if told.get("source_running")], 30,
+                         lambda: "the hub does not know the fallback " + json.dumps(attempts(hub, message), default=str))[0]
+        print("  while it runs", json.dumps(now))
+        source = now["source_continuation"]
+        assert (source["thread_id"], source["harness"], source["runtime"]) == (session, "claude-code", "claude"), source
+        computer.release("claude")
+        run = answered(hub, message)[0]
+        told = result(run)
+        assert run["state"] in GOOD and told["fallback"] == "claude" and "claude did spare" in run["final_text"], run
+        in_order(hub, run)
+    finally:
+        settings = hub.call("GET", "providers")
+        hub.call("PUT", "providers", dict(choice, expected_revision=settings["revision"]))
 
 
 @case
@@ -468,10 +536,12 @@ def history_that_exists_only_here(company):
     known = one_answer(hub, bot.do("local"), "local")["bot_id"]
     folder = here.projects / "bot-alone"
     head = lambda: subprocess.run(["git", "rev-parse", "HEAD"], cwd=folder, capture_output=True, text=True).stdout.strip()
-    row = eventually(lambda: (lambda row: row if "published" in row else None)(reported(hub, here, known)), 90,
-                     lambda: "no word on the repository " + json.dumps(reported(hub, here, known)))
+    # A turn may begin with the runner's own commit of the instruction file, so an earlier heartbeat names an older commit.
+    current = lambda row: row.get("repository_revision") == head()
+    row = eventually(lambda: (lambda row: row if "published" in row and current(row) else None)(reported(hub, here, known)), 90,
+                     lambda: "no word on the current commit " + head() + json.dumps(reported(hub, here, known)))
     print("  before", {key: row.get(key) for key in ("repository_present", "repository_revision", "published")})
-    assert row["repository_present"] is True and row["published"] is False and row["repository_revision"] == head(), row
+    assert row["repository_present"] is True and row["published"] is False, row
     try:
         move(hub, "alone", there)
         raise AssertionError("the hub moved a bot away from its only history")
@@ -484,10 +554,9 @@ def history_that_exists_only_here(company):
              f"git remote add origin {origin} && git push -q -u origin main")
     one_answer(hub, bot.do("publish", sh=steps), "publish", "done publish sh=0")
     began = time.monotonic()
-    row = eventually(lambda: (lambda row: row if row.get("published") else None)(reported(hub, here, known)), 120,
+    row = eventually(lambda: (lambda row: row if row.get("published") and current(row) else None)(reported(hub, here, known)), 120,
                      lambda: "still not published " + json.dumps(reported(hub, here, known)))
     print("  published after %.1f s" % (time.monotonic() - began))
-    assert row["repository_revision"] == head(), row
     move(hub, "alone", there)
 
 

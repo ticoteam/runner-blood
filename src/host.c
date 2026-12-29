@@ -33,6 +33,7 @@
 #elif defined(__APPLE__)
 #include <crt_externs.h>
 #include <libproc.h>
+#include <mach/mach.h>
 #endif
 
 /* Same clock domain as time.monotonic_ns() on the Linux loopback worker. */
@@ -1955,6 +1956,51 @@ uint64_t dev_memory_mb(void) {
     long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
     uint64_t bytes = pages > 0 && size > 0 ? (uint64_t)pages * (uint64_t)size : 0, limit = cgroup_limit(0);
     return (limit && (!bytes || limit < bytes) ? limit : bytes) / 1048576;
+}
+
+#ifdef __linux__
+/* The number after NAME in a small file of the kernel's, or all ones. An empty
+ * NAME reads a file that holds nothing else. */
+static uint64_t counted(const char *path, const char *name) {
+    char line[256];
+    unsigned long long value = 0;
+    size_t n = strlen(name);
+    FILE *file = fopen(path, "re");
+    int found = 0;
+    while (file && !found && fgets(line, sizeof line, file))
+        found = !strncmp(line, name, n) && sscanf(line + n, "%llu", &value) == 1;
+    if (file) fclose(file);
+    return found ? (uint64_t)value : UINT64_MAX;
+}
+#endif
+
+/* The one-minute load for each core in the high half and the memory in use in
+ * the low half, in tenths of a percent. All ones in a half means unknown. */
+uint64_t dev_load(void) {
+    double average = 0;
+    uint64_t cores = dev_cpus(), total = 0, used = 0, load = UINT32_MAX, memory = UINT32_MAX;
+    if (getloadavg(&average, 1) == 1 && average >= 0 && average < 1e5) load = (uint64_t)(average * 1000 / (double)cores + .5);
+#ifdef __linux__
+    uint64_t all = counted("/proc/meminfo", "MemTotal:"), left = counted("/proc/meminfo", "MemAvailable:");
+    if (all != UINT64_MAX && left <= all) total = all * 1024, used = (all - left) * 1024;
+    if (!access("/.dockerenv", F_OK)) {
+        uint64_t limit = counted("/sys/fs/cgroup/memory.max", ""), now = counted("/sys/fs/cgroup/memory.current", "");
+        uint64_t cache = counted("/sys/fs/cgroup/memory.stat", "inactive_file ");
+        if (limit != UINT64_MAX && now != UINT64_MAX && (!total || limit < total))
+            total = limit, used = cache < now ? now - cache : cache == UINT64_MAX ? now : 0;
+    }
+#elif defined(__APPLE__)
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &count) == KERN_SUCCESS) {
+        uint64_t mine = vm.internal_page_count > vm.purgeable_count ? vm.internal_page_count - vm.purgeable_count : 0;
+        total = (uint64_t)sysconf(_SC_PHYS_PAGES) * page;
+        used = (mine + vm.wire_count + vm.compressor_page_count) * page;
+    }
+#endif
+    if (total) memory = used >= total ? 1000 : (used * 1000 + total / 2) / total;
+    return load << 32 | memory;
 }
 
 struct download { int fd; uint64_t size, limit; };

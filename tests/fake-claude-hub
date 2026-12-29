@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""A stand-in for `claude` beside `fake-codex-hub`: the provider a limited turn falls back to.
+
+A prompt that names `acme-do NAME` is answered with `claude did NAME`, once the file
+`release-claude` exists beside the journal both stand-ins write."""
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+
+ROOT = Path(sys.argv[0]).absolute().parent.parent
+
+
+def send(**frame):
+    print(json.dumps(frame), flush=True)
+
+
+def journal(what, **fields):
+    with (ROOT / "journal").open("a") as log:
+        log.write(json.dumps(dict(what=what, pid=os.getpid(), at=time.time(), **fields)) + "\n")
+
+
+def flag(name, missing=""):
+    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else missing
+
+
+if "--version" in sys.argv:
+    print("99.0.0 (Claude Code)")
+elif sys.argv[1:3] == ["auth", "status"]:
+    send(loggedIn=True, authMethod="claude.ai", apiProvider="firstParty")
+elif flag("--input-format") != "stream-json":
+    journal("unknown", argv=sys.argv[1:])
+    sys.exit(2)
+else:
+    session = flag("--session-id") or flag("--resume")
+    for line in sys.stdin:
+        frame = json.loads(line)
+        if frame["type"] == "control_request":
+            send(type="control_response", response=dict(subtype="success", request_id=frame["request_id"], response={}))
+        if frame["type"] != "user":
+            continue
+        name = re.findall(r"acme-do ([A-Za-z0-9]+)", json.dumps(frame["message"]))[-1]
+        send(type="system", subtype="init", session_id=session)
+        send(type="user", uuid=frame.get("uuid"), message=frame["message"], isReplay=True, session_id=session)
+        journal("claude", name=name, session=session)
+        while not (ROOT / "release-claude").exists():
+            time.sleep(.05)
+        answer = dict(type="text", text="claude did " + name)
+        send(type="assistant", session_id=session, message=dict(id="m1", model="claude-opus-5-6", content=[answer]))
+        send(type="result", subtype="success", stop_reason="end_turn", result=answer["text"], session_id=session,
+             usage=dict(input_tokens=2, output_tokens=1))

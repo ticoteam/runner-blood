@@ -9,6 +9,7 @@ one in the text is obeyed in order:
   stream=N        sends N pieces of text
   hold=WORD       waits until the file `release-WORD` exists beside the journal
   fail=TEXT       ends the turn as failed
+  limit=SECONDS   ends the turn on a spent usage limit that comes back after this time
 
 Threads are files under CODEX_HOME, so a thread that was never started here cannot be
 resumed. A server gets only the variables the real Codex passes on. Everything that
@@ -90,7 +91,7 @@ class Server:
         name = asks[-1][0] if asks else "plain"
         # A prompt can also quote the start of a task's text. The whole of it is the longest.
         steps = max((rest for word, rest in asks if word == name), key=len, default="")
-        said, failed = [f"done {name}"], ""
+        said, failed, spent = [f"done {name}"], "", None
         config = self.configs.get(thread) or {}
         env = {**os.environ, **((config.get("shell_environment_policy") or {}).get("set") or {})}
         journal("start", name=name, thread=thread, turn=turn, resumed=thread in self.resumed, cwd=cwd,
@@ -122,6 +123,11 @@ class Server:
                 said.append("tool=" + self.tool(name, (config.get("mcp_servers") or {}), value, cwd))
             elif key == "fail":
                 failed = value
+            elif key == "limit":
+                failed, spent = "You've hit your usage limit.", "usageLimitExceeded"
+                window = dict(usedPercent=100, windowDurationMins=300, resetsAt=int(time.time()) + int(value))
+                send({"method": "account/rateLimits/updated", "params": {"rateLimits": {
+                    "limitId": "codex", "planType": "pro", "primary": window}}})
         if stop.is_set():
             journal("stopped", name=name)
             send({"method": "turn/completed", "params": {"threadId": thread,
@@ -137,7 +143,7 @@ class Server:
         if failed:
             journal("failed", name=name)
             send({"method": "turn/completed", "params": {"threadId": thread, "turn": {
-                "id": turn, "status": "failed", "error": {"message": failed}}}})
+                "id": turn, "status": "failed", "error": {"message": failed, "codexErrorInfo": spent}}}})
             return
         reply = " ".join(said)
         piece(reply)

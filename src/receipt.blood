@@ -1,6 +1,7 @@
 namespace runner
 
-// Development followers discover accepted fields only from the local hub.
+// Which optional fields of a result this hub accepts. An older hub refuses a
+// field that it does not know, so nothing is sent before the hub named it.
 // Only a successful reply replaces the accepted fields. A missing route
 // withdraws the desired release, which this follower does not track, and
 // says nothing about the fields an earlier reply offered.
@@ -10,6 +11,37 @@ priv struct Reporting {
     sample: std.json.Value = .Null
     active: u64 = 0
     next: u64 = 0
+    // True on a real computer, whose own load is read when a run needs it.
+    real: bool = false
+    asked: u64 = 0
+    streaming: bool = false
+}
+
+// A hub that streams is asked every five minutes, as the Rust runner does, and
+// when its stream comes back, because an updated hub ends every stream.
+priv const DESIRED_STREAMING: u64 = 300000000
+priv const DESIRED_ALONE: u64 = 60000000
+priv const DESIRED_SETTLES: u64 = 10000000
+
+priv fn runner_kind() -> str needs { Local, std.sys.Fs } {
+    let named = host_env("TICO_RUNNER_KIND")
+    if named == "mac" || named == "linux" || named == "docker" { return named }
+    if std.sys.Fs.exists("/.dockerenv") ?? false { return "docker" }
+    if Local.darwin() == 1 { "mac" } else { "linux" }
+}
+
+// A turn never waits for this. Its result is made minutes after its start, and
+// a hub that has not answered by then gets the fields every hub accepts.
+priv fn discover_real(mut r: Reporting, mut pending: Flight, port: u64, at: u64, streaming: bool, mut scratch: std.bytes.Bytes)
+    needs { Local, std.sys.Fs } {
+    r.real = true
+    if streaming && !r.streaming && at >= r.asked + DESIRED_SETTLES { r.next = std.num.min<u64>(r.next, at) }
+    r.streaming = streaming
+    if pending.handle.is_none() && at < r.next { return }
+    let .Some(reply) = browser_http(mut pending, port, "runners/desired?kind=${runner_kind()}", "", "", at / 1000, mut scratch) else { return }
+    accept_features(mut r, reply)
+    r.asked = at
+    r.next = at + (if streaming && success(reply) { DESIRED_STREAMING } else { DESIRED_ALONE })
 }
 
 // A fixture can shorten the poll. The default stays one minute.
@@ -69,9 +101,29 @@ priv fn reading_percent(sample: std.json.Value, key: str, maximum: f64) -> std.j
     .Null
 }
 
-priv fn snapshot(r: Reporting) -> str needs { std.sys.Clock } {
-    if !r.enabled || !flag(r.features, "load_snapshot") || !r.sample.is_object() { return "" }
-    let sample = perf_load_at(r, std.time.wall_ns().to_f64() / 1000000000.0)
+// The low and high halves of what the host reads, as the two readings.
+priv fn load_reading(packed: u64) -> std.json.Value {
+    let row = std.json.object()
+    let load = packed / 4294967296
+    let memory = packed % 4294967296
+    if load != 4294967295 { row.push("cpu_pct", std.json.Value.from_f64(load.to_f64() / 10.0)) }
+    if memory != 4294967295 { row.push("mem_pct", std.json.Value.from_f64(memory.to_f64() / 10.0)) }
+    row.finish()
+}
+
+test "a reading that the computer could not take is left out" {
+    let both = load_reading(125 * 4294967296 + 430)
+    assert field(both, "cpu_pct").as_f64() == .Some(12.5) && field(both, "mem_pct").as_f64() == .Some(43.0)
+    assert load_reading(std.u64.MAX).encode() == "{}"
+    let sample = perf_load_at(Reporting { sample: load_reading(430), active: 2 }, 5.0)
+    assert field(sample, "cpu_pct").as_f64() == .Some(0.0) && number(sample, "running_turns", 0) == 2
+}
+
+priv fn snapshot(r: Reporting) -> str needs { Local, std.sys.Clock } {
+    if !r.enabled || !flag(r.features, "load_snapshot") { return "" }
+    let own = if r.real { Reporting { sample: load_reading(Local.load()), active: r.active } } else { r.clone() }
+    if !own.sample.is_object() { return "" }
+    let sample = perf_load_at(own, std.time.wall_ns().to_f64() / 1000000000.0)
     ",\"load_snapshot\":${sample.encode()}"
 }
 

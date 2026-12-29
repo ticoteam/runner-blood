@@ -149,7 +149,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     }
     enforce_limit(db, mut t, now)?
     if t.hop.is_some() {
-        if !hop_step(db, mut pool, mut t, now)? {
+        if !hop_step(db, port, mut pool, mut t, now, mut scratch)? {
             if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
             return worked
         }
@@ -253,7 +253,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     }
     resume_busy(db, mut t, now)?
     confirm_inputs(db, port, mut t, now, mut scratch)?
-    let thread_known = name_thread(port, mut t, now, mut scratch)
+    let thread_known = name_thread(db, port, mut t, now, mut scratch)?
     if !t.outcome.is_empty() && t.completion.is_empty() {
         veil_finish(db, mut t)?
         flush_gather(db, mut t, now_us())?
@@ -371,6 +371,7 @@ priv fn clean(mut active: Vec<Turn>) needs { Local, std.sys.Fs } {
         abandon(mut t.push_listing)
         abandon(mut t.confirmation)
         abandon(mut t.naming)
+        abandon(mut t.announcing)
         abandon_channels(mut t)
         abandon(mut t.rotation.poll)
         close_child(mut t)
@@ -546,7 +547,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         if heard {
             // Send fault locations even if capability discovery stalls.
             health_tick(mut health, port, config, at / 1000)
-            discover(mut reporting, mut discovery, port, config, at, mut scratch)
+            if live { discover_real(mut reporting, mut discovery, port, at, feed.live, mut scratch) }
+            else { discover(mut reporting, mut discovery, port, config, at, mut scratch) }
             stream_tick(mut feed, port, at / 1000, mut scratch)
             bridge_hint(mut bridge, mut feed)
             jobs_feed(mut jobs, feed, at / 1000)
@@ -860,6 +862,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 abandon(mut active[i].push_listing)
                 abandon(mut active[i].confirmation)
                 abandon(mut active[i].naming)
+                abandon(mut active[i].announcing)
                 abandon_channels(mut active[i])
                 abandon(mut active[i].rotation.poll)
                 detach_child(mut pool, mut active[i])
