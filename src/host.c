@@ -34,6 +34,7 @@
 #elif defined(__APPLE__)
 #include <crt_externs.h>
 #include <libproc.h>
+#include <sys/proc.h>
 #endif
 
 /* Same clock domain as time.monotonic_ns() on the Linux loopback worker. */
@@ -2329,4 +2330,171 @@ fail:
     if (c->lease_file) { unlink(c->lease_file); free(c->lease_file); }
     free(words); free(vars); free(c);
     return NULL;
+}
+
+/* Commands that a turn left running. The runner looks for them once, when it
+ * ends the turn that waits for them, and from then on knows each by its number
+ * and its start, since a number alone may come to mean another process. */
+struct process { int64_t pid, parent, group, start; int under; };
+
+#ifdef __linux__
+static int process_read(int64_t pid, struct process *p) {
+    char path[64], text[1024];
+    snprintf(path, sizeof path, "/proc/%lld/stat", (long long)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n;
+    do { n = read(fd, text, sizeof text - 1); } while (n < 0 && errno == EINTR);
+    close(fd);
+    if (n <= 0) return 0;
+    text[n] = 0;
+    /* A name may hold spaces and parentheses, so the numbers start at the last. */
+    char *at = strrchr(text, ')'), state;
+    long long parent, group;
+    unsigned long long start;
+    if (!at || sscanf(at + 1, " %c %lld %lld %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu",
+                      &state, &parent, &group, &start) != 4 || state == 'Z' || state == 'X') return 0;
+    *p = (struct process){.pid = pid, .parent = parent, .group = group, .start = (int64_t)start};
+    return 1;
+}
+
+static void process_output(int64_t pid, char *out, size_t cap) {
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%lld/fd/1", (long long)pid);
+    ssize_t n = readlink(path, out, cap - 1);
+    out[n > 0 ? n : 0] = 0;
+}
+#elif defined(__APPLE__)
+static int process_read(int64_t pid, struct process *p) {
+    struct proc_bsdinfo info;
+    if (proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, &info, sizeof info) != (int)sizeof info || info.pbi_status == SZOMB) return 0;
+    *p = (struct process){.pid = pid, .parent = info.pbi_ppid, .group = info.pbi_pgid,
+                          .start = (int64_t)(info.pbi_start_tvsec * 1000000 + info.pbi_start_tvusec)};
+    return 1;
+}
+
+static void process_output(int64_t pid, char *out, size_t cap) {
+    struct vnode_fdinfowithpath info;
+    out[0] = 0;
+    if (proc_pidfdinfo((int)pid, 1, PROC_PIDFDVNODEPATHINFO, &info, sizeof info) == (int)sizeof info)
+        snprintf(out, cap, "%s", info.pvip.vip_path);
+}
+#endif
+
+/* "pid parent group start file", the file being where its output goes. */
+static size_t process_line(const struct process *p, char *out, size_t cap) {
+    char file[PATH_MAX];
+    process_output(p->pid, file, sizeof file);
+    if (strpbrk(file, "\r\n")) file[0] = 0;
+    int n = snprintf(out, cap, "%lld %lld %lld %lld %s\n", (long long)p->pid, (long long)p->parent, (long long)p->group,
+                     (long long)p->start, file);
+    return n > 0 && (size_t)n < cap ? (size_t)n : 0;
+}
+
+int64_t dev_child_pid(struct child *c) { return c ? c->pid : 0; }
+
+/* One process, or nothing when it has ended. */
+int64_t dev_process(int64_t pid, uint8_t *out, size_t cap) {
+    struct process p;
+    if (pid <= 1 || !process_read(pid, &p)) return 0;
+    return (int64_t)process_line(&p, (char *)out, cap);
+}
+
+/* Every process under this one, without itself. -1 when that cannot be told. */
+int64_t dev_family(int64_t root, uint8_t *out, size_t cap) {
+    size_t room = 1024, count = 0, used = 0;
+    struct process *all = malloc(room * sizeof *all);
+    if (!all || root <= 1) { free(all); return -1; }
+#ifdef __linux__
+    DIR *dir = opendir("/proc");
+    if (!dir) { free(all); return -1; }
+    for (struct dirent *entry; (entry = readdir(dir));) {
+        char *end;
+        int64_t pid = strtoll(entry->d_name, &end, 10);
+        if (*end || pid <= 1) continue;
+#else
+    int size = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
+    int *pids = size > 0 ? malloc((size_t)size * 2) : NULL;
+    if (!pids) { free(all); return -1; }
+    size = proc_listpids(PROC_ALL_PIDS, 0, pids, size * 2);
+    for (int i = 0; i < size / (int)sizeof *pids; ++i) {
+        int64_t pid = pids[i];
+#endif
+        if (count == room) {
+            struct process *more = realloc(all, room * 2 * sizeof *all);
+            if (!more) { count = 0; break; }
+            all = more;
+            room *= 2;
+        }
+        if (process_read(pid, &all[count])) ++count;
+    }
+#ifdef __linux__
+    closedir(dir);
+#else
+    free(pids);
+#endif
+    for (int grew = 1; grew;) {
+        grew = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (all[i].under || all[i].pid == root) continue;
+            int mine = all[i].parent == root;
+            for (size_t k = 0; k < count && !mine; ++k) mine = all[k].under && all[k].pid == all[i].parent;
+            if (mine) all[i].under = grew = 1;
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!all[i].under) continue;
+        size_t n = process_line(&all[i], (char *)out + used, cap - used);
+        if (!n) { free(all); return -1; }
+        used += n;
+    }
+    free(all);
+    return (int64_t)used;
+}
+
+/* End one process, and its group when it leads one. */
+int32_t dev_process_end(int64_t pid, int64_t start) {
+    struct process p;
+    if (pid <= 1 || pid == getpid() || !process_read(pid, &p) || p.start != start) return 0;
+    if (p.group == pid) (void)kill(-(pid_t)pid, SIGKILL);
+    return kill((pid_t)pid, SIGKILL) == 0;
+}
+
+/* While this is on, a process that loses its parent becomes this runner's, and
+ * then its exit code can be read. Only Linux can do it. */
+void dev_adopt(int32_t on) {
+#ifdef __linux__
+    (void)prctl(PR_SET_CHILD_SUBREAPER, on ? 1L : 0L, 0L, 0L, 0L);
+#else
+    (void)on;
+#endif
+}
+
+/* The exit code of an adopted process, minus the signal for a killed one. 1000
+ * while it runs, 1001 when it is not this runner's to ask about. */
+int32_t dev_adopted(int64_t pid) {
+    int status = 0;
+    pid_t got;
+    do { got = pid > 1 ? waitpid((pid_t)pid, &status, WNOHANG) : -1; } while (got < 0 && errno == EINTR);
+    if (got < 0) return 1001;
+    if (!got) return 1000;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+}
+
+/* The end of a file that somebody else writes. */
+int64_t dev_tail(const char *path, size_t pn, uint8_t *out, size_t cap) {
+    char name[PATH_MAX];
+    if (!pn || pn >= sizeof name || memchr(path, 0, pn)) return -1;
+    memcpy(name, path, pn);
+    name[pn] = 0;
+    int fd = open(name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct stat info;
+    ssize_t n = -1;
+    if (!fstat(fd, &info) && S_ISREG(info.st_mode)) {
+        off_t from = info.st_size > (off_t)cap ? info.st_size - (off_t)cap : 0;
+        do { n = pread(fd, out, cap, from); } while (n < 0 && errno == EINTR);
+    }
+    close(fd);
+    return n;
 }

@@ -118,7 +118,7 @@ class Computer:
     def release(self, word):
         (self.root / f"release-{word}").touch()
 
-    def bot(self, slug, origin=None):
+    def bot(self, slug, origin=None, harness="codex"):
         """A new agent of Acme on this computer, with the checkout its operator would have made.
         With `origin`, its history is also in that bare repository, so another computer could fetch it."""
         folder = self.projects / f"bot-{slug}"
@@ -131,7 +131,7 @@ class Computer:
             git("init", "-q", "--bare", "-b", "main", str(origin), cwd=folder)
             git("remote", "add", "origin", str(origin), cwd=folder)
             git("push", "-q", "-u", "origin", "main", cwd=folder)
-        self.hub.call("POST", "bots", dict(slug=slug, display_name=slug.title(), status="active", harness="codex",
+        self.hub.call("POST", "bots", dict(slug=slug, display_name=slug.title(), status="active", harness=harness,
                                            runner_id=self.id))
         return Bot(self.hub, slug, self)
 

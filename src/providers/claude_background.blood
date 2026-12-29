@@ -17,16 +17,35 @@ pub struct ClaudeWait {
     pub input: str = "",
     pub body: str = "",
     pub stop: str = "null",
+    // What the roster holds the turn for, and since when it is all shells.
+    pub tasks: Vec<HeldTask> = [],
+    pub idle_since: Option<u64> = .None,
+    // Which background calls only watch CI, by the call.
+    pub watches: Map<str, str> = [],
+}
+
+pub struct HeldTask {
+    pub id: str,
+    pub title: str,
+    pub shell: bool,
+    pub ci: str = "",
 }
 
 priv fn claude_roster(mut s: Session, mut b: Batch, tasks: std.json.Value) {
     if !tasks.is_array() { return }
     s.state.claude_wait.exempt.clear()
     s.state.claude_wait.held = false
+    s.state.claude_wait.tasks.clear()
     for i in 0..tasks.len() {
         let task = item(tasks, i)
         if !flag(task, "ambient") && !flag(task, "awaited") {
             s.state.claude_wait.held = true
+            let kind = field(task, "task_type")
+            let ci = watched_ci(s, task)
+            s.state.claude_wait.tasks.push(HeldTask {
+                id: field(task, "task_id"), title: field(task, "description"),
+                shell: kind == "local_bash" || kind == "monitor", ci,
+            })
         } else {
             for key in ["task_id", "tool_use_id"] {
                 let id = field(task, key)
@@ -92,6 +111,79 @@ priv fn claude_drained(mut s: Session, mut b: Batch, code: i64) {
     if !s.active || !answer.closed || code != 0 || s.interrupted || !s.state.problem.is_empty() ||
         s.last_input != answer.input { return }
     claude_answer(mut s, mut b, answer.body, answer.stop)
+}
+
+// What a command that only watches CI waits for, as the hub reads it: one pull
+// request's checks or one workflow run. Empty for any other command, and for a
+// watch that more work follows.
+priv fn ci_watch(command: str) -> str {
+    for op in ["&&", ";", "|", "\n"] { if command.trim().contains(op) { return "" } }
+    let words: Vec<str> = []
+    for word in command.replace("\t", " ").split(" ") { if !word.is_empty() { words.push(word.clone()) } }
+    for i in 0..words.len() {
+        if words[i] != "gh" || i + 2 >= words.len() { continue }
+        let checks = words[i+1] == "pr" && words[i+2] == "checks" && words.contains("--watch")
+        if !checks && (words[i+1] != "run" || words[i+2] != "watch") { return "" }
+        for k in (i + 3)..words.len() {
+            let number = std.num.parse_u64(words[k]) catch { _ => 0 }
+            if number > 0 { return if checks { "{\"pr\":$number}" } else { "{\"run\":$number}" } }
+        }
+        return ""
+    }
+    ""
+}
+
+priv fn watched_ci(s: Session, task: std.json.Value) -> str {
+    let id = field(task, "tool_use_id")
+    let known = field(task, "task_id")
+    for call in s.state.calls {
+        if call.id == id || (!known.is_empty() && call.task == known) {
+            return s.state.claude_wait.watches.lookup(call.id) ?? ""
+        }
+    }
+    ""
+}
+
+// The answer is in, every message was read, and only commands that Claude
+// started in the background are left. A subagent is work and never counts.
+priv fn only_shells(s: Session) -> bool {
+    if !s.active || !s.state.claude_wait.answered { return false }
+    let w = s.state.claude_wait.clone()
+    if s.interrupted || !s.state.problem.is_empty() || !w.held || w.closed || w.terminating ||
+        w.unread_until != 0 || w.input != s.last_input || s.state.after_compact.is_some() ||
+        s.state.pausing_goal || s.state.clearing_goal { return false }
+    for id in s.state.awaiting_echo { if id != s.state.first_input { return false } }
+    for task in w.tasks { if !task.shell { return false } }
+    true
+}
+
+// Any sign of work starts the wait anew.
+priv fn claude_clock(mut s: Session, m: std.json.Value) {
+    let kind = field(m, "type")
+    let worked = kind == "assistant" || kind == "stream_event" || (kind == "user" && !flag(m, "isReplay")) ||
+        field(m, "subtype") == "task_notification"
+    if worked || !only_shells(s) { s.state.claude_wait.idle_since = .None }
+    else if s.state.claude_wait.idle_since.is_none() { s.state.claude_wait.idle_since = .Some(s.now_ms) }
+}
+
+// Since when this turn waits for nothing but its background commands.
+pub fn shells_since(s: Session) -> Option<u64> {
+    if !claude(s) || !only_shells(s) { return .None }
+    s.state.claude_wait.idle_since
+}
+
+// The wait starts anew, because it could not be ended now.
+pub fn shells_again(mut s: Session) { s.state.claude_wait.idle_since = .Some(s.now_ms) }
+
+// The turn ends with the answer it has. The caller has ended Claude by then.
+pub fn shells_left(mut s: Session) -> Batch {
+    let b = Batch {}
+    let answer = s.state.claude_wait.clone()
+    s.state.claude_wait.closed = true
+    s.state.claude_wait.idle_since = .None
+    claude_tokens(mut s, mut b)
+    claude_answer(mut s, mut b, answer.body, answer.stop)
+    b
 }
 
 priv fn claude_answer(mut s: Session, mut b: Batch, body: str, stop: str) {
@@ -242,4 +334,35 @@ test "a resident Claude process keeps its input open when its last task leaves" 
     s.resident = true
     let kept = receive(mut s, r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#)
     assert !kept.close && s.active && !s.state.claude_wait.closed
+}
+
+test "only an answered turn that waits for shells alone has a clock, and work starts it anew" {
+    let listed = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"t","tool_use_id":"cmd","task_type":"local_bash","description":"Checks"}]}"#
+    let s = Session { harness: "claude-code", active: true, confirmed: true, session_id: "S", now_ms: 50 }
+    let _ = receive(mut s, r#"{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","name":"Bash","id":"cmd","input":{"command":"gh pr checks 12 --watch","run_in_background":true}}]}}"#)
+    let _ = receive(mut s, listed)
+    assert shells_since(s) is .None
+    let _ = receive(mut s, r#"{"type":"result","result":"Started.","stop_reason":"end_turn"}"#)
+    assert s.active && shells_since(s) == .Some(50)
+    assert s.state.claude_wait.tasks[0].ci == "{\"pr\":12}" && s.state.claude_wait.tasks[0].title == "Checks"
+    s.now_ms = 90
+    let _ = receive(mut s, listed)
+    assert shells_since(s) == .Some(50)
+    let _ = receive(mut s, r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"n"}}}"#)
+    assert shells_since(s) is .None
+    let _ = receive(mut s, listed)
+    assert shells_since(s) == .Some(90)
+    let _ = receive(mut s, r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"t","task_type":"local_bash"},{"task_id":"u","task_type":"local_agent"}]}"#)
+    assert shells_since(s) is .None
+    let _ = receive(mut s, listed)
+    let left = shells_left(mut s)
+    assert !s.active && s.state.reply == "Started." && left.events[left.events.len()-1].contains("turn_completed")
+    assert shells_since(s) is .None
+}
+
+test "only a single command that watches CI is named to the hub" {
+    assert ci_watch("gh pr checks 12 --watch") == "{\"pr\":12}" && ci_watch("GH_REPO=a/b gh run watch 77 --exit-status") == "{\"run\":77}"
+    for other in ["gh pr checks 12", "gh pr checks 12 --watch && gh pr merge 12", "gh run watch", "gh run list", "npm test", ""] {
+        assert ci_watch(other).is_empty()
+    }
 }

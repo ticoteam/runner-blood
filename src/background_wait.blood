@@ -1,0 +1,411 @@
+namespace runner
+
+// A Claude turn whose answer is in can still wait for commands it started in
+// the background, a server or a watch on CI, which may never end. After
+// `background_wait_s` such a turn ends with its answer and gives its place
+// back. The commands run on. When the last has ended, the hub gets one report
+// with their exit codes and the end of their output, and wakes the agent.
+
+priv const LEFT_FILE: str = "left-commands.json"
+priv const LEFT_EVERY: u64 = 2000
+
+@derive(std.Json)
+priv struct LeftCommand {
+    title: str
+    ci: str = ""
+    file: str = ""
+    // A process is known by its number and its start. A number alone may be
+    // given to another one, also across a restart of this runner.
+    pid: i64 = 0
+    start: i64 = 0
+    kept_at: f64 = 0.0
+    ended: bool = false
+    exit: Option<i64> = .None
+    killed: bool = false
+}
+
+@derive(std.Json)
+priv struct LeftRecord {
+    aid: str
+    bot: str
+    session: str
+    mark: str
+    // The turn held values to hide. A runner that restarted no longer has them.
+    secrets: bool = true
+    // When the run would have used its time, in seconds since 1970.
+    until: f64 = 0.0
+    // The turn's own result is with the hub.
+    settled: bool = false
+    commands: Vec<LeftCommand> = []
+}
+
+priv struct LeftRun {
+    record: LeftRecord
+    forms: Vec<str> = []
+    restored: bool = false
+    retry: u64 = 0
+}
+
+priv struct LeftWork {
+    runs: Vec<LeftRun> = []
+    // What else the ended turn ran. It was killed and only has to be collected.
+    strays: Vec<i64> = []
+    adopting: bool = false
+    dirty: bool = false
+    at: u64 = 0
+    posting: str = ""
+    call: Flight = Flight {}
+}
+
+priv struct ProcessRow {
+    pid: i64
+    parent: i64
+    group: i64
+    start: i64
+    file: str
+}
+
+priv fn process_rows(text: str) -> Vec<ProcessRow> {
+    let found: Vec<ProcessRow> = []
+    for line in text.lines() {
+        let words = line.split(" ")
+        if words.len() < 5 { continue }
+        let numbers: Vec<i64> = []
+        for i in 0..4 {
+            let number = std.num.parse_i64(words[i]) catch { _ => 0 }
+            numbers.push(number)
+        }
+        if numbers[0] <= 1 { continue }
+        found.push(ProcessRow {
+            pid: numbers[0], parent: numbers[1], group: numbers[2], start: numbers[3],
+            file: std.text.join(words.slice(4, words.len()), " "),
+        })
+    }
+    found
+}
+
+// None when the process table cannot be read as a whole.
+priv fn process_family(root: i64) -> Option<Vec<ProcessRow>> needs { Local } {
+    let room = std.bytes.Bytes.zeroed(1048576)
+    let n = Local.family(root, mut room.slice_mut(0, 1048576))
+    if n < 0 { return .None }
+    .Some(process_rows(errors_text(room.view_of()[0..n.to_u64()])))
+}
+
+priv fn process_row(pid: i64) -> Option<ProcessRow> needs { Local } {
+    let room = std.bytes.Bytes.zeroed(8192)
+    let n = Local.process(pid, mut room.slice_mut(0, 8192))
+    if n <= 0 { return .None }
+    let found = process_rows(errors_text(room.view_of()[0..n.to_u64()]))
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
+}
+
+// The shell of each task: the first process that writes to the task's file. One
+// in Claude's own group would die with Claude, so it cannot be left.
+priv fn left_shells(rows: Vec<ProcessRow>, claude: i64, tasks: Vec<runner.providers.HeldTask>) -> Vec<LeftCommand> {
+    let files: Map<i64, str> = []
+    for row in rows { files.insert(row.pid, row.file.clone()) }
+    let found: Vec<LeftCommand> = []
+    for row in rows {
+        if row.group == claude || found.len() >= 20 { continue }
+        for task in tasks {
+            if task.id.is_empty() || !row.file.ends_with("/tasks/${task.id}.output") { continue }
+            if (files.lookup(row.parent) ?? "") == row.file { continue }
+            found.push(LeftCommand { title: task.title.clone(), ci: task.ci.clone(), file: row.file.clone(), pid: row.pid, start: row.start })
+        }
+    }
+    found
+}
+
+// Everything else that Claude ran, without what a kept command runs or runs under.
+priv fn left_strays(rows: Vec<ProcessRow>, kept: Vec<LeftCommand>) -> Vec<ProcessRow> {
+    let parents: Map<i64, i64> = []
+    for row in rows { parents.insert(row.pid, row.parent) }
+    let spared: Set<i64> = []
+    for item in kept {
+        let at = item.pid
+        while parents.contains(at) && spared.insert(at) { at = parents.lookup(at) ?? 0 }
+    }
+    let roots: Set<i64> = []
+    for item in kept { let _ = roots.insert(item.pid) }
+    let strays: Vec<ProcessRow> = []
+    for row in rows {
+        if spared.contains(row.pid) { continue }
+        let at = row.pid
+        let below = false
+        for i in 0..rows.len() {
+            let _ = i
+            if roots.contains(at) { below = true; break }
+            if !parents.contains(at) { break }
+            at = parents.lookup(at) ?? 0
+        }
+        if !below { strays.push(row.clone()) }
+    }
+    strays
+}
+
+// Milliseconds a turn may wait for its commands alone, or none for as long as
+// they take.
+priv fn background_wait(cfg: std.json.Value) -> Option<u64> {
+    let value = field(cfg, "background_wait_s")
+    let seconds = value.as_f64() ?? 300.0
+    if value is .Str(text) { seconds = std.num.parse_f64(text.trim()) catch { _ => 300.0 } }
+    if seconds > 0.0 && seconds < 100000000.0 { .Some((seconds * 1000.0).to_u64()) } else { .None }
+}
+
+priv fn waited_out(t: Turn, now: u64) -> bool {
+    if !t.real.active || !t.admitted || t.stopping || t.over || t.lease.stopped || t.lease.lost || t.child.is_none() ||
+        !t.outcome.is_empty() { return false }
+    let .Some(since) = runner.providers.shells_since(t.provider) else { return false }
+    let .Some(wait) = background_wait(field(t.attempt, "config")) else { return false }
+    now >= since + wait
+}
+
+priv fn left_save(work: LeftWork) -> bool needs { std.sys.Fs } {
+    let records: Vec<LeftRecord> = []
+    for run in work.runs { records.push(run.record.clone()) }
+    (try std.sys.Fs.write_durable(LEFT_FILE, std.json.encode(records), .Stable)) is .Ok(_)
+}
+
+// End the turn and leave its commands. Claude is killed at once, because it
+// stops them when it is asked to leave.
+priv fn leave_commands(db: runner.storage.Db, mut work: LeftWork, mut t: Turn, now: u64)
+    needs { Local, std.sys.Fs, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let .Some(child) = t.child else { return }
+    let claude = Local.child_pid(child)
+    let tasks = t.provider.state.claude_wait.tasks.clone()
+    let .Some(rows) = process_family(claude) else {
+        // Without the table nobody can tell what would be killed.
+        runner.providers.shells_again(mut t.provider)
+        return
+    }
+    let since = runner.providers.shells_since(t.provider) ?? now
+    let wall = std.time.wall_ns().to_f64() / 1000000000.0
+    let rest = if t.run_until > now { t.run_until - now } else { 0u64 }
+    let until = wall + rest.to_f64() / 1000.0
+    veil_learn(mut t.veil, t.real.masks)
+    let kept = left_shells(rows, claude, tasks)
+    for item in mut kept {
+        item.kept_at = wall
+        item.title = watch_clip(capture_text(item.title, t.veil.forms).trim(), 300, false)
+    }
+    let strays = left_strays(rows, kept)
+    let count = kept.len()
+    if count > 0 {
+        work.runs.push(LeftRun {
+            record: LeftRecord {
+                aid: t.id.clone(), bot: t.bot.clone(), session: t.conversation.clone(), mark: t.mark.clone(),
+                secrets: !t.veil.forms.is_empty(), until, commands: kept,
+            },
+            forms: t.veil.forms.clone(),
+        })
+        // On disk before the turn is over. A full disk costs only what a restart would find.
+        work.dirty = !left_save(work)
+        work.adopting = true
+        Local.adopt(1)
+    }
+    for row in strays {
+        let _ = Local.process_end(row.pid, row.start)
+        if count > 0 { work.strays.push(row.pid) }
+    }
+    end_group(child)
+    t.stopping = true
+    let names: Vec<str> = []
+    for task in tasks { names.push(watch_clip(capture_text(task.title, t.veil.forms).trim(), 300, false)) }
+    let all = std.text.join(names, "; ")
+    let note = std.json.encode("Turn ended: background wait. The answer was in and only background commands were left: $all.")
+    let waited = (now - since) / 1000
+    let saved = rest / 60000
+    let limit = std.json.encode(until)
+    let details = "{\"waited_s\":$waited,\"commands\":${tasks.len()},\"kept\":$count,\"minutes_saved\":$saved,\"until\":$limit}"
+    record_events(db, mut t, ["{\"kind\":\"diagnostic\",\"text\":$note,\"background_wait\":$details}"], now_us())?
+    let batch = runner.providers.shells_left(mut t.provider)
+    apply_batch(db, mut t, batch)?
+}
+
+// Read what an earlier runner of this computer left. A turn that was still on
+// its way out then is given out again or was cut off, so its commands go too.
+priv fn left_load(mut work: LeftWork) needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(LEFT_FILE) catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
+    let records = std.json.decode<Vec<LeftRecord>>(text) catch { std.json.Bad { .. } => return }
+    for record in records {
+        if !identifier(record.aid) { continue }
+        let run = LeftRun { record: record.clone(), restored: true }
+        if !run.record.settled {
+            run.record.settled = true
+            for item in mut run.record.commands {
+                if !item.ended { item.ended = true; item.killed = true }
+            }
+            work.dirty = true
+        }
+        work.runs.push(run)
+    }
+}
+
+// Whether processes of the turn with this mark still have work to do.
+priv fn left_holds(work: LeftWork, mark: str) -> bool {
+    for run in work.runs {
+        if run.record.mark != mark { continue }
+        for item in run.record.commands { if !item.ended { return true } }
+    }
+    false
+}
+
+priv fn left_reminder(work: LeftWork, bot: str, session: str) -> str {
+    let names: Vec<str> = []
+    for run in work.runs {
+        if session.is_empty() || run.record.bot != bot || run.record.session != session { continue }
+        for item in run.record.commands {
+            if item.ended { continue }
+            let at = std.time.format_rfc3339(std.time.Timestamp { ns: (item.kept_at * 1000000000.0).to_i64() })
+            names.push("\"${item.title}\" (kept since $at)")
+        }
+    }
+    if names.is_empty() { return "" }
+    let all = std.text.join(names, "; ")
+    "Background commands from an earlier turn are still running: $all. If Claude reports they did not finish, that is wrong: the runner kept them, and you get one message with each exit code and the end of its output when they end. Do not start them again."
+}
+
+priv fn left_tail(run: LeftRun, item: LeftCommand) -> str needs { Local } {
+    if run.restored && run.record.secrets {
+        return "[output withheld: the runner restarted while this command ran, and no longer holds the run's secrets to redact it]"
+    }
+    if !item.file.contains("/tasks/") || !item.file.ends_with(".output") { return "" }
+    let room = std.bytes.Bytes.zeroed(65536)
+    let n = Local.tail(item.file, mut room.slice_mut(0, 65536))
+    if n <= 0 { return "" }
+    watch_clip(errors_shown(errors_text(room.view_of()[0..n.to_u64()]), n == 65536, run.forms), 2000, true)
+}
+
+priv fn left_report(run: LeftRun) -> str needs { Local } {
+    let shown: Vec<str> = []
+    for item in run.record.commands {
+        let title = std.json.encode(item.title)
+        let code = std.json.encode(item.exit)
+        let ci = if item.ci.is_empty() { "null" } else { item.ci.clone() }
+        let tail = std.json.encode(left_tail(run, item))
+        shown.push("{\"description\":$title,\"exit\":$code,\"killed\":${item.killed},\"ci_watch\":$ci,\"tail\":$tail}")
+    }
+    let commands = std.text.join(shown, ",")
+    "{\"commands\":[$commands]}"
+}
+
+priv fn left_poll(mut item: LeftCommand, late: bool) -> bool needs { Local } {
+    if item.ended { return false }
+    if process_row(item.pid) is .Some(row) {
+        if row.start == item.start {
+            if !late || item.killed { return false }
+            // What it runs goes with it, found before anything is signalled.
+            let below = process_family(item.pid)
+            let _ = Local.process_end(item.pid, item.start)
+            if below is .Some(rows) { for each in rows { let _ = Local.process_end(each.pid, each.start) } }
+            item.killed = true
+            return true
+        }
+        item.ended = true
+        return true
+    }
+    let code = Local.adopted(item.pid)
+    if code == 1000 { return false }
+    if code >= -255 && code <= 255 { item.exit = .Some(code.to_i64()) }
+    item.ended = true
+    true
+}
+
+priv fn left_post(mut work: LeftWork, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Stdio } {
+    if work.call.handle is .Some(handle) {
+        let packed = Local.progress(handle, mut scratch.slice_mut(0, 65536))
+        if packed == std.u64.MAX { return }
+        abandon(mut work.call)
+        let reply = decode_reply(packed, scratch)
+        for i in 0..work.runs.len() {
+            if work.runs[i].record.aid != work.posting { continue }
+            if retryable(reply) { work.runs[i].retry = now + 10000 }
+            else {
+                if !success(reply) { std.sys.Stdio.eprintln("Tico runner: the report on the background commands of ${work.posting} was refused (${reply.status})") }
+                let _ = work.runs.try_remove(i)
+                work.dirty = true
+            }
+            break
+        }
+        work.posting = ""
+        return
+    }
+    for i in 0..work.runs.len() {
+        if !work.runs[i].record.settled || now < work.runs[i].retry { continue }
+        let over = true
+        for item in work.runs[i].record.commands { if !item.ended { over = false } }
+        if !over { continue }
+        let aid = work.runs[i].record.aid.clone()
+        let body = left_report(work.runs[i])
+        work.call.handle = Local.submit(port, "attempts/$aid/background-done", body, "background-done:$aid")
+        if work.call.handle.is_some() { work.posting = aid }
+        return
+    }
+}
+
+priv fn left_tick(mut work: LeftWork, active: Vec<Turn>, port: u64, now: u64, mut scratch: std.bytes.Bytes)
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if work.runs.is_empty() && work.strays.is_empty() && !work.dirty { return }
+    let leaving = false
+    for run in mut work.runs {
+        let here = false
+        for t in active {
+            if t.id != run.record.aid { continue }
+            here = true
+            if t.child.is_some() { leaving = true }
+        }
+        if !here && !run.record.settled { run.record.settled = true; work.dirty = true }
+    }
+    if !leaving && work.adopting {
+        // Claude is gone, and what it left belongs to this runner now.
+        work.adopting = false
+        Local.adopt(0)
+    }
+    if !work.adopting && now >= work.at {
+        work.at = now + LEFT_EVERY
+        let wall = std.time.wall_ns().to_f64() / 1000000000.0
+        for run in mut work.runs {
+            let late = wall >= run.record.until
+            for item in mut run.record.commands { if left_poll(mut item, late) { work.dirty = true } }
+        }
+        let i = work.strays.len()
+        while i > 0 {
+            i -= 1
+            if Local.adopted(work.strays[i]) != 1000 { let _ = work.strays.try_remove(i) }
+        }
+        // An outcome is on disk before the hub hears of it.
+        if work.dirty { work.dirty = !left_save(work) }
+    }
+    left_post(mut work, port, now, mut scratch)
+}
+
+test "a task's shell is kept, and all else that Claude ran is stopped" {
+    let rows = process_rows("100 90 90 1 /tmp/x\n200 100 200 2 /tmp/a b/tasks/t1.output\n201 200 200 3 /tmp/a b/tasks/t1.output\n202 201 200 4 \n300 100 300 5 /tmp/a b/tasks/t9.output\n301 300 300 6 \n400 100 90 7 /tmp/a b/tasks/t2.output\nbad\n")
+    assert rows.len() == 7 && rows[1].file == "/tmp/a b/tasks/t1.output" && rows[3].file.is_empty()
+    let tasks: Vec<runner.providers.HeldTask> = []
+    for id in ["t1", "t2", ""] { tasks.push(runner.providers.HeldTask { id: id.clone(), title: "Serve", shell: true }) }
+    let kept = left_shells(rows, 90, tasks)
+    assert kept.len() == 1 && kept[0].pid == 200 && kept[0].start == 2
+    let strays: Vec<i64> = []
+    for row in left_strays(rows, kept) { strays.push(row.pid) }
+    assert strays == [300, 301, 400]
+}
+
+test "a turn waits five minutes unless its agent says otherwise" {
+    assert background_wait(json("{}")) == .Some(300000) && background_wait(json(r#"{"background_wait_s":2.5}"#)) == .Some(2500)
+    assert background_wait(json(r#"{"background_wait_s":"20"}"#)) == .Some(20000) && background_wait(json(r#"{"background_wait_s":"soon"}"#)) == .Some(300000)
+    assert background_wait(json(r#"{"background_wait_s":0}"#)) is .None && background_wait(json(r#"{"background_wait_s":-1}"#)) is .None
+}
+
+test "commands left by a turn are written down whole and hold its mark until they end" {
+    let work = LeftWork {}
+    let record = LeftRecord { aid: "one", bot: "b", session: "s", mark: "m", commands: [LeftCommand { title: "Serve", pid: 7, start: 9 }] }
+    work.runs.push(LeftRun { record })
+    let read = std.json.decode<LeftRecord>(std.json.encode(work.runs[0].record))?
+    assert read.commands[0].start == 9 && read.commands[0].exit is .None && read.secrets && !read.settled
+    assert left_holds(work, "m") && !left_holds(work, "other")
+    assert left_reminder(work, "b", "s").contains("\"Serve\"") && left_reminder(work, "b", "x").is_empty()
+    work.runs[0].record.commands[0].ended = true
+    assert !left_holds(work, "m") && left_reminder(work, "b", "s").is_empty()
+}

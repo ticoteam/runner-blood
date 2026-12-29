@@ -234,6 +234,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
         }
         if t.queue.pending.len() < 1000 && !(t.stopping && !t.outcome.is_empty()) {
             if pump(db, mut t, mut scratch)? { worked = true }
+            else if waited_out(t, now) { leave_commands(db, mut pool.left, mut t, now)?; worked = true }
         }
     }
     if t.outcome == "completed" && t.completion.is_empty() && !t.followups.is_empty() &&
@@ -618,6 +619,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         if live {
             negotiation.browser = browsers.chrome
             desk_tick(mut desk, port, mut active, at / 1000, mut scratch)
+            left_tick(mut pool.left, active, port, at / 1000, mut scratch)
             chores_tick(mut chores, mut pool, active, at / 1000)
             relay_tick(mut pool.relay, active, at / 1000, mut scratch)
         }
@@ -632,7 +634,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             job_poll_at = at + 250000
         }
         finish_reaps(mut pool, at / 1000)
-        if !active.is_empty() || !pool.reaping.is_empty() || !pool.wakes.is_empty() || browser_waiting(browsers) || account_busy(accounts) || harness_busy(harnesses) || !jobs.active.is_empty() || !jobs.work.keepers.is_empty() || jobs.rewrites.busy || jobs.prompts.running || publish_busy(jobs.publish) || !jobs.after.is_empty() { idle_since = at }
+        if !active.is_empty() || !pool.reaping.is_empty() || !pool.wakes.is_empty() || browser_waiting(browsers) || account_busy(accounts) || harness_busy(harnesses) || !jobs.active.is_empty() || !jobs.work.keepers.is_empty() || jobs.rewrites.busy || jobs.prompts.running || publish_busy(jobs.publish) || !jobs.after.is_empty() || !pool.left.runs.is_empty() { idle_since = at }
         if !recovering.is_empty() {
             replay_output(db, port, mut pool, mut recovering, mut scratch)?
         }
@@ -707,7 +709,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                         if flag(cleanup_spec, "managed") {
                             let quiet = bridge.recovered && !bridge.closing && restart.since.is_empty() &&
                                 bridge.publishing.is_empty() && bridge.burst_holders.is_empty() && pool.children.is_empty() &&
-                                pool.reaping.is_empty() && active.is_empty() && recovering.is_empty() && jobs.active.is_empty() && jobs.after.is_empty() &&
+                                pool.reaping.is_empty() && active.is_empty() && recovering.is_empty() && jobs.active.is_empty() && jobs.after.is_empty() && pool.left.runs.is_empty() &&
                                 !jobs.rewrites.busy && !jobs_hold_restart(jobs)
                             observe_departures(mut departures, cleanup_spec, assignments.body, quiet)
                         }
@@ -863,7 +865,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             let allowed = held || starts_allowed(active[i].attempt, limit, running)
             if waiting && allowed && !active[i].awaiting_lane {
                 let reminder = still_running(jobs, active[i].bot, active[i].conversation)
-                active[i].background_reminder = reminder
+                active[i].background_reminder = empty_or(reminder, left_reminder(pool.left, active[i].bot, active[i].conversation))
             }
             if advance(db, port, mut bridge, mut pressure, mut pool, mut active[i], windows, mut harnesses, allowed, stop_at != 0 || bridge.closing, mut load, mut scratch)? { worked = true }
             if merge_windows(mut windows, mut active[i].windows) { beat_at = 0 }
@@ -926,6 +928,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             watch_run(jobs.prompts.run)
             watch_run(jobs.publish.run)
             if errors.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+            if pool.left.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             if round.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             if negotiation.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             let limit_us: u64 = if active.is_empty() && pool.reaping.is_empty() { 25000 } else { 2000 }

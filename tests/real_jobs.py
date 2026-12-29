@@ -5,6 +5,7 @@
 
 The company, the computers and the provider are those of `real_hub.py`."""
 import base64
+import contextlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import inspect
 import io
@@ -12,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -389,6 +391,125 @@ def an_inbox_summary_on_the_persons_own_plan(company):
     eventually(lambda: not left(), 20, left)
     assert plan not in computer.log.read_text(errors="replace")
     hub.call("PUT", "inbox/rules", dict(rewrite=dict(enabled=False)))
+
+
+# Claude Code whose Bash tool starts a command in the background and leaves it. The command ends when it is told to.
+WAITING_CLAUDE = """#!{python}
+import json, os, re, subprocess, sys
+from pathlib import Path
+root, words = Path({root!r}), sys.argv[1:]
+if "--input-format" not in words:
+    print(json.dumps(dict(loggedIn=True, authMethod="claude.ai")) if "auth" in words else "2.1.296 (Claude Code)")
+    sys.exit(0)
+session = words[words.index("--session-id" if "--session-id" in words else "--resume") + 1]
+def send(**row):
+    print(json.dumps(row), flush=True)
+def answer(text):
+    send(type="assistant", session_id=session, message=dict(id="m" + str(os.getpid()), model="claude-opus-5-6",
+         content=[dict(type="text", text=text)]))
+    send(type="result", subtype="success", session_id=session, is_error=False, num_turns=1, stop_reason="end_turn", result=text,
+         usage=dict(input_tokens=2, output_tokens=1))
+for line in sys.stdin:
+    frame = json.loads(line)
+    if frame["type"] == "control_request":
+        send(type="control_response", response=dict(subtype="success", request_id=frame["request_id"], response=dict()))
+    if frame["type"] != "user":
+        continue
+    given = json.dumps(frame["message"])
+    asked = ([("", "told")] if "have ended" in given else re.findall("acme-claude ([a-z]+) ([a-z]+)", given))[-1]
+    with open(root / "prompts", "a") as out:
+        out.write(json.dumps(dict(name=asked[1], given=given, token=os.environ.get("HUB_AGENT_TOKEN", ""))) + chr(10))
+    send(type="system", subtype="init", session_id=session)
+    send(type="user", uuid=frame.get("uuid"), isReplay=True, session_id=session, message=frame["message"])
+    if asked[0] == "leave":
+        name = asked[1]
+        (root / "tasks").mkdir(exist_ok=True)
+        command = "echo checks began; while [ ! -e " + str(root / ("release-" + name)) + " ]; do sleep .1; done; echo two checks failed, token $HUB_AGENT_TOKEN; exit 3"
+        send(type="assistant", session_id=session, message=dict(id="call", model="claude-opus-5-6", content=[dict(type="tool_use",
+             id="toolu_" + name, name="Bash", input=dict(command=command, description="Acme checks " + name, run_in_background=True))]))
+        with open(root / "tasks" / (name + ".output"), "wb") as out:
+            shell = subprocess.Popen(["/bin/sh", "-c", command], stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+        # Nobody waits for this one, so it ends with the turn.
+        subprocess.Popen(["sleep", "3181"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        (root / ("pid-" + name)).write_text(str(shell.pid))
+        send(type="user", session_id=session, message=dict(role="user", content=[dict(type="tool_result", tool_use_id="toolu_" + name, content="Running in the background")]))
+        send(type="system", subtype="background_tasks_changed", session_id=session, tasks=[dict(task_id=name, tool_use_id="toolu_" + name,
+             task_type="local_bash", description="Acme checks " + name)])
+    answer("done " + asked[1])
+"""
+
+
+@case
+def commands_that_outlive_their_turn(company):
+    """A turn that only waits for a command it started ends with its answer. The command runs on, also when the runner
+    is killed, and its end wakes the agent once."""
+    hub, computer = company.hub, company.computer("outlive").enrol()
+    claude = computer.bin / "claude"
+    claude.write_text(WAITING_CLAUDE.format(python=sys.executable, root=str(computer.root)))
+    claude.chmod(0o755)
+    computer.env["ANTHROPIC_API_KEY"] = "fixture-anthropic-key"
+    providers = hub.call("GET", "providers")
+    hub.call("PUT", "providers", dict(enabled=["openai", "anthropic"], runtime="", model="",
+                                      expected_revision=providers.get("revision", 0)))
+    computer.start()
+    bot = computer.bot("outlive", harness="claude-code")
+    # The hub takes this setting from an agent's own file and has no request for it. Five minutes is the usual wait.
+    hub.stop()
+    with contextlib.closing(sqlite3.connect(hub.data / "hub.sqlite")) as store, store:
+        done = store.execute("UPDATE bot_settings SET extra=json_set(extra,'$.background_wait_s',3) WHERE bot_id='outlive'")
+        assert done.rowcount == 1
+    hub.start()
+
+    def prompts():
+        path = computer.root / "prompts"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def alive(name):
+        return Path("/proc", (computer.root / f"pid-{name}").read_text()).exists()
+
+    def left(name):
+        began = time.monotonic()
+        run, = answered(hub, bot.say(f"acme-claude leave {name}"), 90)
+        print("  the turn ended after %.1f s" % (time.monotonic() - began), run["state"], run["final_text"])
+        assert run["state"] in real_hub.GOOD and run["final_text"] == f"done {name}", run
+        in_order(hub, run)
+        note, = [json.loads(row["payload"]) for row in events(hub, run) if "background_wait" in row["payload"]]
+        assert note["background_wait"]["kept"] == 1 and note["background_wait"]["commands"] == 1, note
+        eventually(lambda: not processes("sleep 3181"), 20, lambda: processes("sleep 3181"))
+        assert alive(name), "the command ended with its turn"
+        return run
+
+    def told(run, name, seconds=60):
+        """What the agent is told when the command has ended."""
+        (computer.root / f"release-{name}").touch()
+        eventually(lambda: hub.rows("SELECT * FROM events WHERE action='attempt.background-done' AND target=?", run["id"]),
+                   seconds, "the hub was not told that the command ended")
+        def woken():
+            return [row["given"] for row in prompts() if "have ended" in row["given"] and f"Acme checks {name}" in row["given"]]
+        eventually(woken, 90, lambda: [row["given"][-600:] for row in prompts()])
+        assert run["id"] and len(woken()) == 1, woken()
+        return woken()[0]
+
+    first = left("one")
+    # The next turn hears that the command still runs, so it does not start it again.
+    answered(hub, bot.say("acme-claude say between"), 90)
+    seen = next(row for row in prompts() if row["name"] == "between")["given"]
+    assert "Acme checks one" in seen and "Do not start them again" in seen, seen[-1500:]
+    said = told(first, "one")
+    assert "exit 3" in said and "two checks failed" in said, said[-1500:]
+    tokens = {row["token"] for row in prompts()} - {""}
+    assert tokens and not any(token in said for token in tokens), "the agent's token is in what the command said"
+
+    second = left("two")
+    computer.kill()
+    computer.start()
+    time.sleep(5)
+    assert alive("two"), "the next runner ended a command it was to watch"
+    said = told(second, "two", 90)
+    print("  after a restart:", said[said.index("have ended"):][:700])
+    assert not any(row["token"] and row["token"] in said for row in prompts()), "the agent's token is in what the command said"
+    for name in ("one", "two"):
+        assert not alive(name)
 
 
 # Codex with a login that can be made and dropped. It notes which folder each question was about.
