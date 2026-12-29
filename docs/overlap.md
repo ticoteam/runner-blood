@@ -188,7 +188,7 @@ Pi issues its initial status before the barrier and generates its own message, t
 
 One trial per load. The lock and scheduler timings begin at the hub's release of the barrier, before sending the heartbeat reply. Lock sampling gaps reached 2.32 ms. First text uses peer pre-write to hub ingress. The test leaves the real synchronous group stop in place and cannot bound a blocked kernel wait.
 
-These figures predate [asynchronous stops](providers.md#stopping-a-provider-without-holding-the-scheduler). Two latency changes are also unmeasured. An idle pass now waits on provider pipes and hub transfers instead of a fixed 2 ms, with a floor of 125 µs per active turn up to that same 2 ms. An upload receipt no longer forces its own disk flush. Event and completion commits still do.
+These figures predate [asynchronous stops](providers.md#stopping-a-provider-without-holding-the-scheduler). Two latency changes are also unmeasured. A wait now ends on provider pipes, hub transfers and the hub's event stream instead of a fixed 2 ms. Output of one turn is read, stored and sent without a pass over the others, and timers keep the 2 ms pace. An upload receipt no longer forces its own disk flush. Event and completion commits still do.
 
 ## When the first tool reply is lost
 
