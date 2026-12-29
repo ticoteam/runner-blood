@@ -26,7 +26,7 @@ BURST = [
     ("peak_pss_mib", "Memory (PSS) at the peak, MiB", 1, True), ("idle_pss_mib", "Memory before the first turn, MiB", 1, False),
     ("after_pss_mib", "Memory after the last turn, MiB", 1, False),
     ("peak_descriptors", "Descriptors at the peak", 0, True), ("peak_threads", "Threads at the peak", 0, True),
-    ("stop_ms", "Clean stop, ms", 0, False)]
+    ("kept_providers", "Provider processes kept after the last turn", 0, True), ("stop_ms", "Clean stop, ms", 0, False)]
 HARNESS = [
     ("ping_p95_ms", "Harness: bystander request p95, ms", 2, True), ("ping_max_ms", "Harness: bystander request worst, ms", 1, False),
     ("held_p95_ms", "Harness: hub time in a request p95, ms", 2, True),
@@ -121,7 +121,7 @@ def main():
                 if brief or not short:
                     line(title, f"{size} {kind}", digits, gather(
                         lambda row: row["kind"] == "burst" and (row["scenario"], row["size"]) == (kind, size),
-                        lambda row: row[part][name]))
+                        lambda row: row[part].get(name)))
 
     failed = [row for row in rows if "failed" in row]
     tried = [row for row in rows if row["kind"] in ("burst", "cold", "crash")]

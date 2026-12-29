@@ -106,7 +106,9 @@ class Hub(ThreadingHTTPServer):
             return 200, dict(bots={bot: ["OPENROUTER_API_KEY"] for bot in self.bots})
         fixed = {"config": {}, "runners/eligible": [], "runners/me/repositories": [], "runners/me/worktrees": [],
                  "runners/desired": dict(version="0.5.4", features={}), "runners/performance": {},
-                 "runners/idle-load": {}, "runners/importers": [], "github/token": dict(configured=False)}
+                 "runners/idle-load": {}, "runners/importers": [], "github/token": dict(configured=False),
+                 "runner-logins": dict(logins=[]), "runner-credential-imports": dict(imports=[]),
+                 "runner-subscription-refreshes": dict(refreshes=[]), "runner-credential-migration": dict(bots=[])}
         if path in fixed:
             return 200, fixed[path]
         parts = path.split("/")

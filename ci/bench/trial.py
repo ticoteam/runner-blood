@@ -28,7 +28,7 @@ HERE = Path(__file__).resolve().parent
 INTERVAL = 10_000_000
 # Turns at once, waves of them, fragments a turn. One turn alone gives a single
 # first text, so it runs several times.
-SIZES = {1: (6, 400), 10: (2, 800), 30: (1, 1500)}
+SIZES = {1: (5, 400), 10: (2, 800), 30: (1, 1500)}
 TOOL_EVERY = {"text": 0, "tools": 50}
 CELLS = [(size, kind) for kind in ("text", "tools") for size in SIZES]
 IDLE_SECONDS, OLD_TURNS, OLD_EVENTS = 180, 4000, 60
@@ -243,7 +243,7 @@ def burst(build, scratch, size, kind):
             streaming_cpu_percent=100 * sum(row[0] for row in streams) / sum(row[1] for row in streams),
             cpu_ms_per_turn=(whole_cpu - ended) / turns,
             idle_pss_mib=idle["pss_kib"] / 1024, peak_pss_mib=max(row["pss_kib"] for row in peak) / 1024,
-            after_pss_mib=after["pss_kib"] / 1024, idle_descriptors=idle["descriptors"], idle_threads=idle["threads"],
+            after_pss_mib=after["pss_kib"] / 1024, kept_providers=after["providers"], idle_descriptors=idle["descriptors"], idle_threads=idle["threads"],
             peak_descriptors=max(row["descriptors"] for row in peak), peak_threads=max(row["threads"] for row in peak),
             stop_ms=stop_ms),
         harness=dict(
@@ -254,7 +254,17 @@ def burst(build, scratch, size, kind):
             provider_cpu_ms_per_turn=sum(row["provider_cpu"] for row in rows) / turns),
         sent_again=sum(row["again"] for row in rows), first_each_ms=[round(row["first"], 3) for row in rows],
         spawn_each_ms=[round(row["spawn"], 3) for row in rows], syncs=done["syncs"], programs=done["programs"],
-        kept_providers=after["providers"], routes=routes, duration_ms=(end - begin) / 1e6)
+        routes=routes, duration_ms=(end - begin) / 1e6)
+
+
+def warm(build, scratch):
+    """Run once and record nothing: the first start on a new machine reads everything from a cold disk."""
+    with computer(build, 1, (20, INTERVAL, 0), scratch) as c:
+        c.launch()
+        c.settled()
+        c.finished(c.wave("w0", 1), 30)
+        time.sleep(2)
+        c.stop()
 
 
 def cold(build, scratch):
@@ -408,6 +418,8 @@ def main():
         shown = {name: round(value, 2) for name, value in row.get("metrics", {}).items() if value is not None}
         print(f"{name} {build} {fields} {time.monotonic() - begin:.0f}s", row.get("failed") or shown or "", flush=True)
 
+    for build in builds:
+        run("warm", build["label"], lambda: warm(build, scratch) or {})
     for turn in range(config["passes"]):
         for number, (size, kind) in enumerate(CELLS):
             order = list(plans[(worker + number) % len(plans)])
