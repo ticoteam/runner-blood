@@ -16,12 +16,19 @@ priv struct RealTurn {
     root: str = ""
     harness: str = ""
     stage: str = ""
+    // When the hub first failed to answer this request, and when to ask again.
+    asked: u64 = 0
+    again: u64 = 0
     problem: str = ""
     unavailable: bool = false
+    // The hub could not be read. Another try can still succeed.
+    unread: bool = false
     granted: std.json.Value = .Null
     offers: Vec<std.json.Value> = []
     references: Vec<str> = []
     program: str = ""
+    // What puts the program under this computer's turn limits, if anything.
+    limits: str = ""
     banner_key: str = ""
     run: RealRun = RealRun {}
     vars: Map<str, str> = []
@@ -38,6 +45,7 @@ priv struct RealTurn {
     plan_written: str = ""
     // This runner's own program when the turn may use Tico's tools.
     hub_tools: str = ""
+    hub_script: str = ""
 }
 
 priv fn without_field(row: std.json.Value, key: str) -> std.json.Value {
@@ -122,6 +130,7 @@ priv fn real_prepared(mut pool: Pool, mut t: Turn, harness: str, now: u64) -> bo
         t.real.harness = harness.clone()
         t.real.problem = ""
         t.real.unavailable = false
+        t.real.unread = false
         t.real.stage = "open"
     }
     for _ in 0..32 {
@@ -133,6 +142,7 @@ priv fn real_prepared(mut pool: Pool, mut t: Turn, harness: str, now: u64) -> bo
 
 priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local, std.sys.Fs } {
     let runtime = usage_runtime(t.real.harness)
+    if now < t.real.again { return false }
     if t.real.stage == "open" {
         if t.real.root.is_empty() { t.real.root = std.sys.Fs.resolve(".") ?? "" }
         if !t.real.root.starts_with("/") || t.real.root.contains("\n") {
@@ -158,11 +168,14 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         t.real.run = RealRun {}
         let granted: std.json.Value = .Null
         if fetch_ok(reply) { granted = json(reply.body) }
+        if !granted.is_object() && real_again(mut t.real, reply, "open", now) { return false }
         if !granted.is_object() {
             let why = if reply.status == 0 { "the hub did not answer" } else { "HTTP ${reply.status}" }
             real_fail(mut t.real, "credential-runtime: $why", false)
+            t.real.unread = fetch_ok(reply) || retryable(Reply { status: reply.status })
             return true
         }
+        t.real.asked = 0
         t.real.offers = rows(field(granted, "subscriptions"))
         t.real.granted = move granted
         let items = rows(field(t.real.granted, "credentials"))
@@ -188,7 +201,9 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         if state == "waiting" { return false }
         let reply = if state == "done" { fetch_reply(real_run_text(t.real.run)) } else { Fetched {} }
         t.real.run = RealRun {}
-        if !fetch_ok(reply) || !real_activated(mut t.real, runtime, json(reply.body)) {
+        let body: std.json.Value = if fetch_ok(reply) { json(reply.body) } else { .Null }
+        if !body.is_object() && real_again(mut t.real, reply, "plan", now) { return false }
+        if !fetch_ok(reply) || !real_activated(mut t.real, runtime, body) {
             real_fail(mut t.real, "Automatic fallback subscription could not be activated", false)
             return true
         }
@@ -214,6 +229,18 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         return true
     }
     real_fail(mut t.real, "The provider could not be prepared", false)
+    true
+}
+
+// A busy hub, a lost reply and a page from something in between say nothing
+// about the grants, so the turn asks again. Its lease is renewed meanwhile.
+priv fn real_again(mut real: RealTurn, reply: Fetched, stage: str, now: u64) -> bool {
+    let refused = reply.status >= 300 && reply.status < 500 && reply.status != 408 && reply.status != 429
+    if real.asked == 0 { real.asked = now }
+    let wait = std.num.max<u64>(reply.retry_s, 1) * 1000
+    if refused || now + wait > real.asked + 60000 { return false }
+    real.again = now + wait
+    real.stage = stage.clone()
     true
 }
 
@@ -437,10 +464,17 @@ priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
             return
         }
     }
-    vars.insert("PATH", std.text.join(search, ":"))
+    let tools = tico_tools(search)
+    vars.insert("PATH", std.text.join(tico_search(tools, search), ":"))
     real_hub_names(mut vars, t)
+    if !tools.root.is_empty() { vars.insert("HUB_DIR", tools.root.clone()) }
     t.real.vars = move vars
-    t.real.hub_tools = if page_request(t.attempt) || hub_tools_off(t.attempt) { "" } else { team_program() }
+    t.real.hub_tools = ""
+    t.real.hub_script = ""
+    if page_request(t.attempt) || hub_tools_off(t.attempt) { return }
+    // Without an installation this program serves its own smaller set.
+    t.real.hub_tools = if tools.root.is_empty() { team_program() } else { tools.python.clone() }
+    if !tools.root.is_empty() { t.real.hub_script = "${tools.root}/$TOOL_SERVER" }
 }
 
 priv fn real_hub_names(mut vars: Map<str, str>, t: Turn) {
@@ -495,11 +529,12 @@ priv fn real_open_folder(mut pool: Pool) -> bool needs { std.sys.Fs } {
 }
 
 // A plan the bot keeps has one private home per bot, so its command finds its
-// sessions again. A login written there is replaced only by a newer revision:
-// the command may have rotated it since. A plan lent to one attempt is not
-// kept past that attempt.
+// sessions again. Its sign-in file is there only while a command can use it.
+// A login the command rotated and the hub does not have yet is replaced only
+// by a newer revision. A plan lent to one attempt is not kept past that
+// attempt, but its conversations are.
 priv fn real_sign_in(mut pool: Pool, mut t: Turn, mut vars: Map<str, str>, plan: std.json.Value, runtime: str, pays: bool) -> str
-    needs { std.sys.Fs } {
+    needs { Local, std.sys.Fs } {
     let refused = "The selected subscription could not be prepared"
     let id = string(plan, "id")
     let bot = t.bot.clone()
@@ -521,13 +556,27 @@ priv fn real_sign_in(mut pool: Pool, mut t: Turn, mut vars: Map<str, str>, plan:
     let revision = number(plan, "revision", 0)
     let marker = "$folder/.tico-revision"
     let current = std.sys.Fs.read_text(marker) ?? ""
+    let held = value.clone()
+    if !lent && !external {
+        plan_home_open(mut pool, folder, bot, runtime, id)
+        // This claim may be older than the login another turn returned.
+        if pool.returned.lookup(folder) is .Some(back) {
+            if back.revision == revision { held = back.value.clone() }
+        }
+        if !login_note(".", folder, runtime, held) { return refused }
+    }
     for file in result.files {
         let path = "$folder/${file.path}"
         let missing = !((try std.sys.Fs.lstat(path)) is .Ok(_))
         if !missing && revision > 0 && current == "$revision" { continue }
         let parent = std.path.parent(path) ?? folder
         if parent != folder && !skill_dir(parent) { return refused }
-        std.sys.Fs.write_durable(path, file.content, .Stable) catch { std.sys.IoError { .. } => return refused }
+        let content = if file.path == "auth.json" { held.clone() } else { file.content.clone() }
+        std.sys.Fs.write_durable(path, content, .Stable) catch { std.sys.IoError { .. } => return refused }
+    }
+    if lent && !external {
+        let lasting = "${t.real.root}/subscriptions/$id/$bot/$runtime"
+        if !keep_conversations(folder, runtime, vars.lookup("HOME") ?? "", lasting) { return refused }
     }
     if external { let _ = try std.sys.Fs.remove("$folder/auth.json") }
     std.sys.Fs.write_durable(marker, "$revision", .Stable) catch { std.sys.IoError { .. } => return refused }
@@ -542,8 +591,10 @@ priv fn real_sign_in(mut pool: Pool, mut t: Turn, mut vars: Map<str, str>, plan:
     t.real.login = result.login.clone()
     if runtime == "codex" && !external {
         t.real.plan_file = "$folder/auth.json"
-        t.real.plan_written = std.sys.Fs.read_text(t.real.plan_file) ?? ""
-        for secret in secret_parts(t.real.plan_written) { t.real.masks.push(secret.clone()) }
+        let saved = std.sys.Fs.read_text(t.real.plan_file) ?? ""
+        for secret in secret_parts(saved) { t.real.masks.push(secret.clone()) }
+        // A login an earlier turn could not return is returned by this one.
+        t.real.plan_written = if login_refresh(runtime, saved) == login_refresh(runtime, held) { saved } else { held }
     }
     ""
 }
@@ -587,23 +638,10 @@ priv fn real_authorized(mut t: Turn, harness: str) -> bool {
     false
 }
 
-// A fallback replaces a provider in the middle of a turn. Its grants are
-// already here, so only a plan activation or a first version probe can wait.
-priv fn real_hop(mut pool: Pool, mut t: Turn, harness: str) needs { Local, std.sys.Fs, std.sys.Clock } {
-    let until = now_us() / 1000 + 5000
-    while !real_prepared(mut pool, mut t, harness, now_us() / 1000) {
-        if now_us() / 1000 >= until {
-            real_run_stop(mut t.real.run)
-            real_fail(mut t.real, "The fallback provider was not ready in time", false)
-            return
-        }
-        std.sys.Clock.sleep(std.time.millis(5))
-    }
-}
-
 // The parts of a provider session that name real places on this computer.
-priv fn real_session(mut t: Turn) {
+priv fn real_session(mut t: Turn) needs { Local } {
     if !t.real.active { return }
+    t.provider.input_names = session_uuid(random_name())[0..24].clone()
     t.provider.home = empty_or(t.real.home, ".")
     t.provider.cwd = t.real.folder.clone()
     t.provider.codex_login = if t.provider.harness == "codex" { t.real.login.clone() } else { "" }
@@ -664,7 +702,14 @@ priv fn provider_spawn(mut t: Turn, argv: str, folder: str, settings: str) needs
     if t.real.program.is_empty() || t.real.token.is_empty() { return }
     let cwd = if t.page.path.is_empty() { t.real.folder.clone() } else { "${t.real.root}/${t.page.path}" }
     t.provider.cwd = cwd.clone()
-    t.child = spawn_at(t.real.program, real_argv(argv, t.provider), cwd, settings, lease_marker(t))
+    let words = real_argv(argv, t.provider)
+    if t.real.limits.is_empty() || t.mark.is_empty() {
+        t.child = spawn_at(t.real.program, words, cwd, settings, lease_marker(t))
+    } else {
+        // It enters the turn's own scope and then becomes the provider.
+        let (program, wrapped) = limited_command(t.real.limits, t.real.program, words)
+        t.child = spawn_at(program, wrapped, cwd, "$settings\nTICO_TURN_SCOPE=${turn_scope_stem(t.mark)}", lease_marker(t))
+    }
     if t.provider.mcp.is_empty() || (t.provider.harness != "codex" && t.provider.harness != "antigravity") { return }
     // These two read a server's settings as they are. The number of the lease
     // is known only now, and it never changes for this child.
@@ -681,9 +726,10 @@ priv fn provider_spawn(mut t: Turn, argv: str, folder: str, settings: str) needs
 }
 
 // A child that prints a value it was given must not publish it.
-priv fn child_line(t: Turn, line: str) -> str {
+priv fn child_line(mut t: Turn, line: str) -> str {
     if !t.real.active { return line.clone() }
-    let shown = real_mask(line, t.real.masks)
+    veil_learn(mut t.veil, t.real.masks)
+    let shown = veil_hide(line, t.veil.forms)
     if t.provider.codex_login.is_empty() { shown } else { signed_token_mask(shown) }
 }
 
@@ -723,6 +769,20 @@ test "real sessions use a stable UUID and synthetic ones keep their local name" 
     assert fresh_thread(RealTurn {}, "claude-code", "local-a") == "local-a"
 }
 
+test "no two real Claude processes share a message ID" {
+    provide { Local } {
+        let seen: Vec<str> = []
+        for i in 0..2 {
+            let t = real_sample("claude-code")
+            real_session(mut t)
+            let _ = runner.providers.start(mut t.provider, "Hello")
+            let id = t.provider.last_input.clone()
+            assert id.len() == 36 && id.byte(23) == '-' && !seen.contains(id)
+            seen.push(id)
+        }
+    }
+}
+
 test "a real environment names the hub and the bot but never holds the attempt token" {
     let t = real_sample("claude-code")
     let vars: Map<str, str> = []
@@ -754,6 +814,19 @@ test "an unprepared or refused provider never starts and only a missing one fall
     real_fail(mut t.real, "Codex is not installed on this computer", true)
     assert !real_authorized(mut t, "codex") && t.fallback_reason == "unavailable"
     assert t.text == "Codex is not installed on this computer"
+}
+
+test "a lost credential read is asked again for a minute and a refused one is not" {
+    let real = RealTurn { active: true, stage: "credentials" }
+    assert !real_again(mut real, Fetched { status: 403 }, "open", 1000)
+    real = RealTurn { active: true, stage: "credentials" }
+    let lost: Vec<u64> = [0, 200, 429, 502]
+    for status in lost {
+        assert real_again(mut real, Fetched { status }, "open", 1000) && real.again == 2000 && real.stage == "open"
+    }
+    assert real_again(mut real, Fetched { status: 429, retry_s: 20 }, "open", 5000) && real.again == 25000
+    assert !real_again(mut real, Fetched { status: 429, retry_s: 90 }, "open", 5000)
+    assert !real_again(mut real, Fetched {}, "open", 61000)
 }
 
 test "an activation must return the plan that was offered" {

@@ -12,6 +12,8 @@ Each revision's `reference.csv` lists every tracked runner-rs file and each expl
 
 The step outcome belongs to the related suite. A skipped, failed, cancelled or unknown step contributes zero verified rows. Ignored cases stay visible. The report counts source declarations across platforms, including conditional code. It masks strings and comments and preserves unresolved test attributes as gaps. It does not expand procedural macros, generate parameterized cases, evaluate target conditions or count assertions inside a single test. Nested comments or nonstandard attributes can require manual review. Fixture files and tests are separate inventory units, so their totals cannot be combined into a parity percentage.
 
+The checked-in ledger describes `f4ff3fc`, an older revision than this tree, and a reference pin that newer runner releases have passed. Its mapped tests ran in the synthetic fixture. The mapping is by hand and by path pattern, so any file that a pattern names counts at least as partial. That is why Missing reads zero. What a real computer does is covered only by the [real mode](real-mode.md) drivers, and its gaps are listed there.
+
 ## Reproduction
 
 On a trusted GitHub-hosted ubuntu-24.04 x64 worker, check out the public pinned reference to an independent directory without persisting credentials. From this project, run the generator with the checkout root as its first argument and supply only observed step outcomes. For example, omitting all options for step outcomes yields a source-only baseline with no verified assertions.

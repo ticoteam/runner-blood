@@ -15,6 +15,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -96,6 +97,9 @@ int64_t dev_allocated(const char *p, size_t n) {
 /* A drain needs the same handlers in a fixture and in a real state folder. */
 static int catch_signals(void) {
     signal(SIGPIPE, SIG_IGN);
+    /* A parent may leave this ignored. The kernel would then reap our children
+     * itself, and their exit codes would be lost. */
+    signal(SIGCHLD, SIG_DFL);
     struct sigaction action = {0};
     action.sa_handler = stop;
     action.sa_flags = SA_RESTART;
@@ -397,7 +401,8 @@ void *dev_submit(uint64_t port, const char *path, size_t pn, const char *body, s
     /* A real run asks these three without waiting. Their replies carry whole
      * assignments and turns. */
     static const char *const large[] = {worktrees, "runners/assignments", "runners/heartbeat", "jobs/claim"};
-    int listing = 0;
+    /* A settled turn is answered with the whole message it posted. */
+    int listing = pn >= 9 && !memcmp(path + pn - 9, "/complete", 9);
     for (size_t i = 0; i < sizeof large / sizeof *large; ++i)
         listing |= pn == strlen(large[i]) && !memcmp(path, large[i], pn);
     /* One 25 MB binary upload requires over 33 MB of base64 plus JSON.
@@ -487,6 +492,103 @@ void *dev_exchange(uint64_t port, const char *method, size_t mn, const char *pat
     if (state == 1) return t;
     dev_drop(t);
     return NULL;
+}
+
+/* A call from code that keeps no transfer of its own. Asking again with the
+ * same path, key and body finds the one already on its way, so the caller can
+ * leave and come back. dev_wait moves these along. Main thread only. */
+struct ask {
+    struct transfer *t;
+    char *words;
+    size_t size, pn, kn;
+    int told;
+    uint64_t result, asked;
+    struct ask *next;
+};
+static struct ask *asks;
+
+/* An answer no one came back for is dropped, and a read is only good while it
+ * is fresh. A write keeps its answer longer, because its caller may look again
+ * minutes later and must not send it twice. */
+enum { ASK_KEEP_US = 600000000, ASK_FRESH_US = 60000000 };
+
+void dev_ask_close(struct ask *a) {
+    struct ask **at = &asks;
+    while (*at && *at != a) at = &(*at)->next;
+    if (!*at) return;
+    *at = a->next;
+    dev_drop(a->t);
+    free(a->words);
+    free(a);
+}
+
+static void ask_move(struct ask *a) {
+    if (a->result == UINT64_MAX) a->result = perform(a->t);
+}
+
+static struct ask *ask_send(uint64_t port, const char *path, size_t pn, const char *body, size_t bn,
+                            const char *key, size_t kn, size_t cap) {
+    struct ask *a = calloc(1, sizeof *a);
+    if (!a) return NULL;
+    a->size = pn + kn + bn;
+    a->words = malloc(a->size + 1);
+    a->t = a->words ? prepare(port, path, pn, body, bn, key, kn, cap) : NULL;
+    if (!a->t || !start(a->t)) {
+        if (a->t) dev_drop(a->t);
+        free(a->words);
+        free(a);
+        return NULL;
+    }
+    memcpy(a->words, path, pn);
+    if (kn) memcpy(a->words + pn, key, kn);
+    if (bn) memcpy(a->words + pn + kn, body, bn);
+    a->pn = pn;
+    a->kn = kn;
+    a->result = UINT64_MAX;
+    a->asked = dev_elapsed_us();
+    a->next = asks;
+    asks = a;
+    return a;
+}
+
+void *dev_ask(uint64_t port, const char *path, size_t pn, const char *body, size_t bn,
+              const char *key, size_t kn, uint64_t cap) {
+    uint64_t now = dev_elapsed_us();
+    struct ask *found = NULL;
+    for (struct ask *a = asks, *next; a; a = next) {
+        next = a->next;
+        int same = !a->told && a->size == pn + kn + bn && a->pn == pn && a->kn == kn && !memcmp(a->words, path, pn) &&
+                   (!kn || !memcmp(a->words + pn, key, kn)) && (!bn || !memcmp(a->words + pn + kn, body, bn));
+        uint64_t keep = same && !kn && !bn ? ASK_FRESH_US : ASK_KEEP_US;
+        if (a->result != UINT64_MAX && now - a->asked > keep) dev_ask_close(a);
+        else if (same) found = a;
+    }
+    if (!found) return ask_send(port, path, pn, body, bn, key, kn, (size_t)cap);
+    found->asked = now;
+    return found;
+}
+
+/* The same without anyone who wants the answer. */
+void dev_tell(uint64_t port, const char *path, size_t pn, const char *body, size_t bn, const char *key, size_t kn) {
+    struct ask *a = ask_send(port, path, pn, body, bn, key, kn, 65536);
+    if (a) a->told = 1;
+}
+
+/* UINT64_MAX means pending, zero failed, n + 1 an answer of n bytes. */
+uint64_t dev_ask_size(struct ask *a) {
+    ask_move(a);
+    return a->result == 1 ? a->t->reply.n + 1 : a->result;
+}
+
+uint64_t dev_ask_reply(struct ask *a, uint8_t *out, size_t cap) {
+    return collect(a->t, out, cap);
+}
+
+/* How many are still on their way. */
+uint64_t dev_asks_open(void) {
+    uint64_t count = 0;
+    for (struct ask *a = asks; a; a = a->next) count += a->result == UINT64_MAX;
+    return count;
 }
 
 /* CONNECT_ONLY uses the same numeric loopback address, TLS verification,
@@ -763,17 +865,29 @@ int32_t dev_tool_lease(struct child *c, uint8_t *out, size_t cap) {
     return n > 0 && (size_t)n < cap ? (int32_t)n : 0;
 }
 
+/* The path is read once. After an update the kernel names the file this
+ * process started from, which is gone, and not the one that took its place. */
 int32_t dev_self_path(uint8_t *dst, size_t cap) {
 #ifdef __APPLE__
-    if (cap < PROC_PIDPATHINFO_MAXSIZE) return 0;
-    /* Darwin also rejects buffers larger than PROC_PIDPATHINFO_MAXSIZE. */
-    if (proc_pidpath(getpid(), dst, PROC_PIDPATHINFO_MAXSIZE) <= 0) return 0;
-    size_t n = strnlen((const char *)dst, PROC_PIDPATHINFO_MAXSIZE);
-    if (n == PROC_PIDPATHINFO_MAXSIZE) return 0;
+    static char kept[PROC_PIDPATHINFO_MAXSIZE];
 #else
-    ssize_t n = readlink("/proc/self/exe", (char *)dst, cap);
+    static char kept[PATH_MAX];
 #endif
-    return n > 0 && (size_t)n < cap && dst[0] == '/' ? (int32_t)n : 0;
+    static size_t size;
+    if (!size) {
+#ifdef __APPLE__
+        /* Darwin rejects buffers larger than PROC_PIDPATHINFO_MAXSIZE. */
+        if (proc_pidpath(getpid(), kept, sizeof kept) <= 0) return 0;
+        size_t n = strnlen(kept, sizeof kept);
+#else
+        ssize_t n = readlink("/proc/self/exe", kept, sizeof kept);
+#endif
+        if (n <= 0 || (size_t)n >= sizeof kept || kept[0] != '/') return 0;
+        size = (size_t)n;
+    }
+    if (size >= cap) return 0;
+    memcpy(dst, kept, size);
+    return (int32_t)size;
 }
 
 /* The name this process was started by, or 0. A turn's folder holds a link
@@ -906,7 +1020,8 @@ static int pipe_pair(int pair[2]) {
 }
 
 /* A fresh anonymous inode for each provider. It holds a synthetic attempt
- * marker, or in real mode the attempt's bearer token. No file survives a crash or a failed exec. */
+ * marker, or in real mode the attempt's bearer token. A named one that a
+ * killed runner leaves goes at the next start. */
 int32_t dev_lease(struct child *c, const char *id, size_t n) {
     if (c->lease < 0) return n ? -1 : 0;
     if (!n) return ftruncate(c->lease, 0) ? -1 : 0;
@@ -1339,6 +1454,16 @@ void dev_watch_transfer(struct transfer *t) {
 int32_t dev_wait(uint64_t floor_us, uint64_t limit_us) {
     if (limit_us > 1000000) limit_us = 1000000;
     if (floor_us > limit_us) floor_us = limit_us;
+    /* A new answer ends the wait once. After that it stays unwatched until
+     * its caller comes back for it. */
+    for (struct ask *a = asks, *next; a; a = next) {
+        next = a->next;
+        if (a->result != UINT64_MAX) continue;
+        ask_move(a);
+        if (a->result == UINT64_MAX) dev_watch_transfer(a->t);
+        else if (a->told) dev_ask_close(a);
+        else watch_ready = 1;
+    }
     if (floor_us) {
         struct timespec pause = {0, (long)floor_us * 1000};
         if (floor_us == 1000000) pause = (struct timespec){1, 0};
@@ -1364,8 +1489,9 @@ void dev_signal(struct child *c, int32_t how) {
 int32_t dev_exited(struct child *c) {
     siginfo_t info = {0};
     if (!c || c->pid <= 1) return 1;
+    /* A child that is no longer ours has ended. Zero would keep us waiting for good. */
     if (waitid(P_PID, (id_t)c->pid, &info, WEXITED | WNOHANG | WNOWAIT) < 0)
-        return 0;
+        return errno != EINTR;
     return info.si_pid == c->pid;
 }
 
@@ -1716,6 +1842,9 @@ int32_t dev_live_state(const char *dir, size_t n) {
     close(home);
     if (!ok) return -1;
     umask(077);
+    /* An update can come at any time from here on. */
+    uint8_t own[PATH_MAX + 1];
+    (void)dev_self_path(own, sizeof own);
     int held = hold("runner.lock");
     return held == 1 && !catch_signals() ? -1 : held;
 }
@@ -1776,14 +1905,56 @@ int32_t dev_write_new(const char *path, size_t n, const uint8_t *data, size_t si
     return ok;
 }
 
+/* The smallest limit this process's cgroup or one around it sets, or 0 for
+ * none: whole CPUs from cpu.max, else bytes from memory.max. A service or a
+ * container may use much less than the computer has. */
+static uint64_t cgroup_limit(int cpus) {
+    uint64_t least = 0;
+#ifdef __linux__
+    char at[PATH_MAX] = "", line[PATH_MAX], path[PATH_MAX + 64];
+    FILE *own = fopen("/proc/self/cgroup", "re");
+    int found = 0;
+    while (own && !found && fgets(line, sizeof line, own)) {
+        if (strncmp(line, "0::/", 4)) continue;
+        line[strcspn(line, "\n")] = 0;
+        snprintf(at, sizeof at, "%s", line + 3);
+        found = 1;
+    }
+    if (own) fclose(own);
+    while (found) {
+        unsigned long long limit = 0, period = 0;
+        snprintf(path, sizeof path, "/sys/fs/cgroup%s/%s", at, cpus ? "cpu.max" : "memory.max");
+        FILE *file = fopen(path, "re");
+        int read = file ? fscanf(file, "%llu %llu", &limit, &period) : 0;
+        if (file) fclose(file);
+        if (cpus && read == 2 && period) limit = limit > period ? limit / period : 1;
+        else if (cpus || read < 1) limit = 0;
+        if (limit && (!least || limit < least)) least = limit;
+        char *parent = strrchr(at, '/');
+        if (!parent) break;
+        *parent = 0;
+    }
+#else
+    (void)cpus;
+#endif
+    return least;
+}
+
 uint64_t dev_cpus(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
-    return n > 0 ? (uint64_t)n : 1;
+    uint64_t cpus = n > 0 ? (uint64_t)n : 1, limit = cgroup_limit(1);
+#ifdef __linux__
+    cpu_set_t usable;
+    if (!sched_getaffinity(0, sizeof usable, &usable) && CPU_COUNT(&usable) > 0 && (uint64_t)CPU_COUNT(&usable) < cpus)
+        cpus = (uint64_t)CPU_COUNT(&usable);
+#endif
+    return limit && limit < cpus ? limit : cpus;
 }
 
 uint64_t dev_memory_mb(void) {
     long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
-    return pages > 0 && size > 0 ? (uint64_t)pages * (uint64_t)size / 1048576 : 0;
+    uint64_t bytes = pages > 0 && size > 0 ? (uint64_t)pages * (uint64_t)size : 0, limit = cgroup_limit(0);
+    return (limit && (!bytes || limit < bytes) ? limit : bytes) / 1048576;
 }
 
 struct download { int fd; uint64_t size, limit; };

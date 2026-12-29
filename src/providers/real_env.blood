@@ -122,7 +122,7 @@ priv fn grant_variables(mut vars: Map<str, str>, items: Vec<std.json.Value>, fol
         let key = string(item, "env")
         let value = string(item, "value")
         let setting = string(item, "kind") == "setting"
-        if !setting && !value.is_empty() { out.masks.push(value.clone()) }
+        if !setting { for part in grant_parts(value) { out.masks.push(part.clone()) } }
         if key.is_empty() { continue }
         let label = empty_or(string(item, "name"), key)
         if reserved_grant(key) {
@@ -150,6 +150,19 @@ priv fn grant_variables(mut vars: Map<str, str>, items: Vec<std.json.Value>, fol
         out.names.push(key)
     }
     out
+}
+
+// Tools print a key file one line at a time, often with a number before each
+// line, so its lines are secrets too. A short line or a frame is not one.
+priv fn grant_parts(value: str) -> Vec<str> {
+    if value.is_empty() { return [] }
+    let parts: Vec<str> = [value.clone()]
+    if !value.contains("\n") { return parts }
+    for line in value.lines() {
+        let part = line.trim()
+        if part.len() >= 16 && !part.starts_with("-----") { parts.push(part.clone()) }
+    }
+    parts
 }
 
 // These reach a turn only through a grant, even if this process has one.
@@ -218,20 +231,6 @@ priv fn codex_login_params(token: str, account: str) -> str {
     row.finish().encode()
 }
 
-// Any text a child prints may repeat a value it was given. Escaped forms are
-// covered because a value travels inside a JSON string.
-priv fn real_mask(line: str, masks: Vec<str>) -> str {
-    let shown = line.clone()
-    for secret in masks {
-        if secret.len() < 8 { continue }
-        if shown.contains(secret) { shown = shown.replace(secret, "[redacted]") }
-        let quoted = std.json.encode(secret)
-        let inner = quoted[1..quoted.len()-1].clone()
-        if inner != secret && shown.contains(inner) { shown = shown.replace(inner, "[redacted]") }
-    }
-    shown
-}
-
 // A plan's file holds several secrets. Each long string in it is one.
 priv fn secret_parts(value: str) -> Vec<str> {
     let parts: Vec<str> = [value.clone()]
@@ -298,8 +297,8 @@ test "Antigravity's two sign-in shapes use their own files" {
 
 test "child output hides plain and escaped secrets" {
     let masks: Vec<str> = ["example\"secret", "short"]
-    assert real_mask("a example\"secret short", masks) == "a [redacted] short"
-    assert real_mask(r#"{"text":"example\"secret"}"#, masks) == r#"{"text":"[redacted]"}"#
+    assert veil_hide("a example\"secret short", veil_forms(masks)) == "a [redacted] short"
+    assert veil_hide(r#"{"text":"example\"secret"}"#, veil_forms(masks)) == r#"{"text":"[redacted]"}"#
     let parts = secret_parts(r#"{"tokens":{"access":"0123456789abcdef"},"n":[1,"tiny"]}"#)
     assert parts.len() == 2 && parts.contains("0123456789abcdef")
 }
@@ -314,4 +313,14 @@ test "a secrets file keeps each value as written" {
     let vars = env_file("# note=1\nA = \"one=two\"\n\nB=x\r\nbroken\n=none\nC=")
     assert vars.len() == 3 && vars.lookup("A") == .Some("\"one=two\"") && vars.lookup("B") == .Some("x")
     assert vars.lookup("C") == .Some("")
+}
+
+test "a secret inside a longer one and the lines of a key file stay hidden" {
+    let masks: Vec<str> = ["short-secret", "short-secret-and-more"]
+    assert veil_hide("a short-secret-and-more b short-secret c", veil_forms(masks)) == "a [redacted] b [redacted] c"
+    let key = "-----BEGIN KEY-----\nc3ludGhldGljLWtleS1saW5l\nZW5k\n-----END KEY-----\n"
+    let parts = grant_parts(key)
+    assert parts == [key.clone(), "c3ludGhldGljLWtleS1saW5l"]
+    assert veil_hide("2\tc3ludGhldGljLWtleS1saW5l", veil_forms(parts)) == "2\t[redacted]"
+    assert grant_parts("").is_empty() && grant_parts("one-line") == ["one-line"]
 }

@@ -21,6 +21,9 @@ priv struct Pool {
     relay: RelayDesk = RelayDesk {}
     // Marks whose processes have not been swept yet.
     marks: Vec<str> = []
+    // The one a child is sweeping now.
+    sweeping: str = ""
+    limits: str = ""
     reap_probe: str = ""
     reaping: Vec<Reaping> = []
     defer_acp: bool = false
@@ -32,6 +35,7 @@ priv struct Pool {
     banners: Map<str, str> = []
     real_swept: bool = false
     kept: Map<str, Revision> = []
+    returned: Map<str, ReturnedLogin> = []
     keeper: runner.lifecycle.Keeper = runner.lifecycle.Keeper {}
     children: Vec<ParkedChild> = []
     wakes: Vec<AcpWake> = []
@@ -92,7 +96,7 @@ priv fn retire_for(mut pool: Pool, owner: str) needs { Local } {
                     let working = if pool.last_working.contains(old.attempt) { old.attempt.clone() } else { "" }
                     pool.reaping.push(Reaping {
                         child: old.child, signalled: true, thread: old.thread.clone(), checkout: old.checkout.clone(),
-                        homes: [old.plan_home.clone()], working, owner: owner.clone(),
+                        homes: [old.plan_home.clone(), old.session.home.clone()], working, owner: owner.clone(),
                     })
                 }
                 break

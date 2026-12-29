@@ -12,6 +12,8 @@ priv struct Capture {
     dropped: u64 = 0
     limit: u64 = 5000000
     forms: Vec<str> = []
+    // How many of the turn's own forms are already in the list.
+    learned: u64 = 0
 }
 
 // The fixture markers in each form a harness may write them. JSON frames are
@@ -224,6 +226,21 @@ priv fn capture_frame(mut c: Capture, direction: str, line: str, at: u64) {
     capture_append(mut c, "{\"dir\":\"$direction\",\"ms\":$now,\"frame\":$frame}\n", now, raw.len())
 }
 
+// One line between a turn and its command, with the turn's secrets hidden. The
+// frame is looked at again once it is decoded, where one may be escaped deeper.
+priv fn capture_line(mut t: Turn, direction: str, line: str, at: u64) {
+    if !t.capture.enabled { return }
+    let shown = capture_shown(mut t, line)
+    if t.capture.learned != t.veil.forms.len() {
+        t.capture.forms = capture_forms()
+        let own = t.veil.forms.clone()
+        for form in own { t.capture.forms.push(form.clone()) }
+        t.capture.forms.sort_by { a, b => b.len().cmp(a.len()) }
+        t.capture.learned = t.veil.forms.len()
+    }
+    capture_frame(mut t.capture, direction, shown, at)
+}
+
 priv fn capture_finish(c: Capture) -> str {
     if !c.enabled || c.frames.is_empty() { return "" }
     let frames = std.json.encode(c.frames)
@@ -317,4 +334,30 @@ test "a fallback adds its own start and keeps the first provider" {
     assert lines.len() == 2 && string(json(lines[0]), "provider") == "codex"
     assert string(json(lines[1]), "provider") == "pi" && number(json(lines[1]), "ms", 0) == 2
     assert string(json(capture_finish(c)), "provider") == "codex"
+}
+
+test "a real turn's own secrets never reach its capture in any written form" {
+    let t = real_sample("claude-code")
+    let short = "db/pass \"9"
+    t.real.masks = [short.clone(), "db/pass \"9-and-more"]
+    capture_start(mut t.capture, json(r#"{"config":{"capture_stream":"on"}}"#), "claude-code", 1)
+    let quoted = capture_quoted(short)
+    let forms = [short.clone(), "db/pass \"9-and-more", quoted.clone(), capture_quoted(quoted), "db%2Fpass%20%229",
+        "db%2Fpass+%229", std.enc.base64_str(short, .Standard)]
+    for direction in ["in", "out"] {
+        for form in forms {
+            t.capture.frames = ""
+            let body = std.json.encode("before $form after")
+            capture_line(mut t, direction, "{\"text\":$body}", 2)
+            assert string(field(json(t.capture.frames), "frame"), "text") == "before [redacted] after"
+            t.capture.frames = ""
+            capture_line(mut t, direction, "before $form after", 3)
+            assert string(json(t.capture.frames), "frame") == "before [redacted] after"
+        }
+    }
+    // A fallback replaces the list, and a late line may still hold an old one.
+    t.real.masks = ["another-secret"]
+    t.capture.frames = ""
+    capture_line(mut t, "in", "another-secret and $short", 4)
+    assert string(json(t.capture.frames), "frame") == "[redacted] and [redacted]"
 }

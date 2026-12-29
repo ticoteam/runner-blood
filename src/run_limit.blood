@@ -1,0 +1,59 @@
+namespace runner
+
+// A run may last a day unless its bot says otherwise, as in the Rust runner.
+priv const RUN_MINUTES: f64 = 1440.0
+
+priv struct RunLimit {
+    ms: u64
+    // The hub recognises these words and continues the run once.
+    name: str
+}
+
+priv fn run_limit(cfg: std.json.Value) -> RunLimit {
+    let value = field(cfg, "max_run_minutes")
+    let minutes = value.as_f64() ?? 0.0
+    let shown = if value.as_u64() is .Some(whole) { "$whole" } else { value.encode() }
+    if value is .Str(text) {
+        shown = text.trim().clone()
+        minutes = std.num.parse_f64(shown) catch { _ => 0.0 }
+    }
+    if !(minutes > 0.0) || minutes > 10000000.0 {
+        minutes = RUN_MINUTES
+        shown = "1440"
+    }
+    RunLimit { ms: (minutes * 60000.0).to_u64(), name: "Timeout: max_run_minutes ($shown minutes)" }
+}
+
+test "a run limit keeps the words the hub looks for and falls back to a day" {
+    let short = run_limit(json(r#"{"max_run_minutes":0.05}"#))
+    assert short.ms == 3000 && short.name == "Timeout: max_run_minutes (0.05 minutes)"
+    let hour = run_limit(json(r#"{"max_run_minutes":60}"#))
+    assert hour.ms == 3600000 && hour.name == "Timeout: max_run_minutes (60 minutes)"
+    let typed = run_limit(json(r#"{"max_run_minutes":"90.5"}"#))
+    assert typed.ms == 5430000 && typed.name == "Timeout: max_run_minutes (90.5 minutes)"
+    for raw in ["{}", r#"{"max_run_minutes":0}"#, r#"{"max_run_minutes":-4}"#, r#"{"max_run_minutes":"soon"}"#] {
+        let day = run_limit(json(raw))
+        assert day.ms == 86400000 && day.name == "Timeout: max_run_minutes (1440 minutes)"
+    }
+}
+
+// The provider is asked to stop as for a person's Stop, so its session is
+// kept and the run can be continued. One that waits for a place or for a
+// replacement has nothing to ask.
+priv fn enforce_limit(db: runner.storage.Db, mut t: Turn, now: u64)
+    needs { Local, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    if t.over || !t.admitted || t.run_until == 0 || now < t.run_until || !t.outcome.is_empty() ||
+        t.lease.stopped || t.lease.lost { return }
+    t.over = true
+    t.resume_at = 0
+    abandon(mut t.polling)
+    let limit = run_limit(field(t.attempt, "config"))
+    let reason = std.json.encode(limit.name)
+    record_events(db, mut t, ["{\"kind\":\"diagnostic\",\"end_reason\":$reason}"], now_us())?
+    if t.hop.is_some() || t.awaiting_host || t.child.is_none() {
+        real_run_stop(mut t.real.run)
+        t.hop = .None
+        t.awaiting_host = false
+        t.outcome = "interrupted"
+    }
+}

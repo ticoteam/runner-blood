@@ -86,8 +86,8 @@ def launching(root):
 def identity(root):
     mark = uuid.uuid4().hex
     launch = dict(op="launch", turn_mark=mark, args=["/usr/bin/id", "-u"], uid=10100)
-    if os.geteuid() == 0:
-        return "skipped as root"
+    # As root this program would really change user, which is another check.
+    assert os.geteuid(), "run this driver as an ordinary user: it checks the refusals root never sees"
     open_, strict = operations(root, launch, dict(launch, strict=True))
     assert open_["isolated"] is False and open_["fallback"] == "unprivileged"
     assert int(open_["stdout"]) == os.geteuid()
@@ -143,10 +143,14 @@ def adopting(root):
     assert stat.S_IMODE(outside.stat().st_mode) == 0o600
     operations(root, dict(op="adopt", path="tree"))
     assert stat.S_IMODE((tree / "sub/file").stat().st_mode) == 0o600
-    # A hard link could be somebody else's file, so the whole tree is refused.
+    # A hard link could be somebody else's file. It stays as it is, and the
+    # rest is still handed over whatever the order of the folder's entries.
     os.link(outside, tree / "hard")
-    assert operations(root, dict(op="adopt", path="tree", shared=True)) == [{"error": "adoption_refused"}]
-    assert stat.S_IMODE(outside.stat().st_mode) == 0o600
+    os.mkfifo(tree / "pipe", 0o600)
+    linked, = operations(root, dict(op="adopt", path="tree", shared=True))
+    assert linked["changed"] == 4 and linked["kept"] == 2, linked
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o600 and stat.S_IMODE((tree / "pipe").stat().st_mode) == 0o600
+    assert stat.S_IMODE((tree / "sub/file").stat().st_mode) == 0o660
     for path in ("", ".", "../tree", "/tmp", "tree/link"):
         assert operations(root, dict(op="adopt", path=path)) == [{"error": "invalid_folder"}]
 

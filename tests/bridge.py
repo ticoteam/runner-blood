@@ -157,6 +157,9 @@ def checkout():
         ]
 
         def handle(path, data, key):
+            refused = unstarted(hub, path, data)
+            if refused:
+                return refused
             status, response = normal(path, data, key)
             if path == "runners/assignments":
                 response.append({"bot": "bot1", "runner_id": "test", "fixture_repository": name, "generation": 7,
@@ -189,7 +192,7 @@ def checkout():
         run(hub)
         assert list(hub.starts) == ["a1"]
         assert hub.completions["a1"]["outcome"] == "completed"
-        assert all(hub.completions[aid]["outcome"] == "failed" for aid in ["a2", "a3"])
+        assert all(hub.completions[aid]["outcome"] == "interrupted" for aid in ["a2", "a3"])
         assert not json.loads(marker.read_text())["granted"]
         assert (hub.root / "tasks/a1/fixture__project/fixture.txt").is_file()
         assert (hub.root / "tasks/a1/fixture__project/launches").read_text() == "started\n"
@@ -264,6 +267,13 @@ def memory_lanes():
         assert (separate / "memory/draft.md").read_text() == "stateless"
 
 
+def unstarted(hub, path, data):
+    """The real hub refuses "failed" for an attempt whose start it never saw."""
+    if not path.endswith("/complete") or data["outcome"] != "failed" or path.split("/")[1] in hub.starts:
+        return None
+    return 409, {"error": {"code": "not_started"}}
+
+
 def browser_routes():
     with fixture(["route" + str(i) for i in range(1, 10)], "resume") as hub:
         original = hub.handle
@@ -283,6 +293,9 @@ def browser_routes():
                     return 200, {"tunnel_id": "bad/id", "ticket": "a" * 64}
                 ticket = "a" if hub.claims in (1, 8) else "b"
                 return 200, {"tunnel_id": "sample", "ticket": ticket * 64}
+            refused = unstarted(hub, path, data)
+            if refused:
+                return refused
             status, answer = original(path, data, key)
             if path == "runners/heartbeat":
                 # No forwarding relay is available, even when testing ticket admission.
@@ -306,7 +319,7 @@ def browser_routes():
         assert len(hub.completions) == 9
         for i in range(1, 10):
             row = hub.completions[f"a{i}"]
-            assert row["outcome"] == ("completed" if i <= 2 else "failed")
+            assert row["outcome"] == ("completed" if i <= 2 else "interrupted")
             if i > 2:
                 assert row["text"] == "Browser exit unavailable for this turn"
 

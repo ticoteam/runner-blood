@@ -27,7 +27,7 @@ priv fn profile_account(entry: std.json.Value) -> std.json.Value {
     out.finish()
 }
 
-priv fn runtime_snapshot(id: str, entries: std.json.Value, default_profile: str) -> std.json.Value {
+priv fn runtime_snapshot(id: str, entries: std.json.Value, default_profile: str, measured: std.json.Value) -> std.json.Value {
     let worst: std.json.Value = .Null
     let own: std.json.Value = .Null
     let login_ready = false
@@ -59,7 +59,13 @@ priv fn runtime_snapshot(id: str, entries: std.json.Value, default_profile: str)
             if text(short, "origin") == "subscription" { five = profile_window(short) }
         }
     }
-    if worst.is_null() { return observation(decode(r#"{"probe":{"installed":false}}"#), id) }
+    if worst.is_null() {
+        // No bot uses it here. A real computer still says what it found.
+        let probe = if measured.is_object() { measured.clone() } else { decode(r#"{"installed":false}"#) }
+        let unused = std.json.object()
+        unused.push("probe", probe)
+        return observation(unused.finish(), id)
+    }
     let output = std.json.object()
     if worst is .Object { keys, values } {
         for i in 0..keys.len() { output.push(keys[i], values[i]) }

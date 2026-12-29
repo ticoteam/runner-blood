@@ -262,7 +262,7 @@ priv fn usage_observation(reply: Fetched, seconds: u64) -> std.json.Value {
     command_row(row, "retry_after", .Str(if reply.retry_s > 0 { "${reply.retry_s}" } else { "" }))
 }
 
-priv fn plans_running(mut p: RealPlans, now: u64) needs { Local, std.sys.Fs, std.sys.Clock } {
+priv fn plans_running(mut p: RealPlans, mut renewals: CodexRenewals, now: u64) needs { Local, std.sys.Fs, std.sys.Clock } {
     let seconds = (std.time.wall_ns() / 1_000_000_000).to_u64()
     if p.kind == "codex_refresh" || p.kind == "codex_usage" {
         let state = talk_step(mut p.talk, now)
@@ -288,7 +288,10 @@ priv fn plans_running(mut p: RealPlans, now: u64) needs { Local, std.sys.Fs, std
     if p.kind == "claude_refresh" {
         // Even a command stopped for taking too long may have renewed it.
         let (verdict, value) = plans_outcome("claude", p.job, p.folder, json(text), false)
+        let plan = string(p.job, "subscription")
         plans_settle(mut p, verdict, value)
+        // The old login stopped working just now, for the turns here too.
+        if verdict == "succeeded" { claude_newer(mut renewals, plan, 0, value) }
         return
     }
     let seen = usage_observation(fetch_reply(text), seconds)
@@ -296,7 +299,7 @@ priv fn plans_running(mut p: RealPlans, now: u64) needs { Local, std.sys.Fs, std
     plans_reported(mut p, body)
 }
 
-priv fn plans_answer(mut p: RealPlans, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Fs } {
+priv fn plans_answer(mut p: RealPlans, mut renewals: CodexRenewals, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Fs } {
     let path = p.report_path.clone()
     let body = p.report.clone()
     let file = ""
@@ -313,9 +316,16 @@ priv fn plans_answer(mut p: RealPlans, port: u64, now: u64, mut scratch: std.byt
         }
     }
     let .Some(r) = browser_http(mut p.post, port, path, body, "", now, mut scratch) else { return }
-    if !success(r) && retryable(r) { p.retry = now + 5000; return }
+    // The receipt is the only copy of a renewed login until the hub has it.
+    if retryable(r) { p.retry = now + 5000; return }
     p.report = ""
     if file.is_empty() { return }
+    let sent = json(body)
+    if !claude_turn_login(string(sent, "value")).is_empty() {
+        let parts = p.owed[0].split("/")
+        let plan = parts[0].clone()
+        claude_acknowledged(mut renewals, plan, sent, success(r) && flag(r.body, "stored"), number(r.body, "revision", 0))
+    }
     let _ = try std.sys.Fs.remove(file)
     let _ = p.owed.try_remove(0)
     p.next = now
@@ -343,12 +353,12 @@ priv fn plans_poll(mut p: RealPlans, mut renewals: CodexRenewals, port: u64, now
 
 priv fn plans_tick(mut p: RealPlans, mut renewals: CodexRenewals, base: RealTurn, port: u64, now: u64, mut scratch: std.bytes.Bytes)
     needs { Local, std.sys.Fs, std.sys.Clock } {
-    if !p.kind.is_empty() { plans_running(mut p, now) }
+    if !p.kind.is_empty() { plans_running(mut p, mut renewals, now) }
     // A turn that waits for a newer sign-in cannot wait for the work below.
     if p.poll.handle.is_some() || renewals_waiting(renewals) || !plans_busy(p) { plans_poll(mut p, mut renewals, port, now, mut scratch) }
     // A job starts only when nothing is owed, so one kind of answer waits here.
     if !p.owed.is_empty() || !p.report.is_empty() {
-        if now >= p.retry { plans_answer(mut p, port, now, mut scratch) }
+        if now >= p.retry { plans_answer(mut p, mut renewals, port, now, mut scratch) }
         return
     }
     if !p.kind.is_empty() { return }

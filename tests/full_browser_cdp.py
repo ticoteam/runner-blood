@@ -47,6 +47,8 @@ def check_verbs(live, home, transport):
     assert "TICO_BROWSER_PATH" not in begin["names"] and "TICO_SYNTHETIC" not in begin["names"], begin["names"]
     assert not any("no-sandbox" in a or a == "--remote-debugging-port=9222" for a in begin["args"])
     assert (root / "bot-a").stat().st_mode & 0o777 == 0o700
+    assert notes(root, "bot-a", "downloads") and (root / "bot-a" / "downloads").stat().st_mode & 0o777 == 0o700
+    live.bad("no_download", "download", **p)
     live.bad("profile_locked", "launch", root=str(root), **p)
 
     page = live.good("open", url="https://login.example.test/in", sites=SITES, **p)

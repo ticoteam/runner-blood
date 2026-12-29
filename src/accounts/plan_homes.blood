@@ -1,0 +1,174 @@
+namespace runner
+
+// A plan's private home keeps its sessions, but its sign-in file is there only
+// while a command can use it. Every later turn on this computer runs as the
+// same user, so a login left behind would outlive the plan it belongs to.
+
+// A login the hub took back from a turn. Another turn may have been claimed
+// just before that, with the login this one replaced.
+priv struct ReturnedLogin {
+    revision: u64
+    value: str
+}
+
+priv fn plan_login_files(runtime: str) -> Vec<str> {
+    let agy = "antigravity-cli/antigravity-oauth-token"
+    match runtime {
+        "codex" => ["auth.json"],
+        "claude" => [".credentials.json"],
+        "antigravity" => [agy.clone(), "$agy-unified", "$agy-unified-session"],
+        _ => [],
+    }
+}
+
+// The part of a login that stops working once its command replaces it.
+// Antigravity's never changes.
+priv fn login_refresh(runtime: str, text: str) -> str {
+    let data = json(text)
+    match runtime {
+        "codex" => string(field(data, "tokens"), "refresh_token"),
+        "claude" => string(field(data, "claudeAiOauth"), "refreshToken"),
+        _ => "",
+    }
+}
+
+// What the hub holds, as a digest. A file that differs is the only working
+// copy of its login.
+priv fn login_note(root: str, folder: str, runtime: str, value: str) -> bool needs { std.sys.Fs } {
+    let refresh = login_refresh(runtime, value)
+    let note = if refresh.is_empty() { "" } else { digest_bytes(refresh) }
+    plan_file("$root/$folder", ".tico-login", note)
+}
+
+priv fn plan_home_open(mut pool: Pool, folder: str, bot: str, runtime: str, plan: str) {
+    for slot in pool.homes { if slot.owner == "plan" && slot.path == folder { return } }
+    pool.homes.push(TurnHome { path: folder.clone(), owner: "plan", bot: bot.clone(), runtime: runtime.clone(), plan: plan.clone() })
+}
+
+// A turn, a kept command or one that is still ending may read the home.
+priv fn plan_home_used(pool: Pool, turns: Vec<Turn>, folder: str) -> bool {
+    let tail = "/$folder"
+    for t in turns { if t.real.home.ends_with(tail) { return true } }
+    for child in pool.children { if child.session.home.ends_with(tail) { return true } }
+    for job in pool.reaping {
+        for home in job.homes { if home.ends_with(tail) { return true } }
+    }
+    false
+}
+
+// Each part below `root` in turn, so a link put in the place of one is never
+// followed.
+priv fn plain_folder(root: str, folder: str) -> bool needs { std.sys.Fs } {
+    let at = root.clone()
+    for part in folder.split("/") {
+        at = "$at/$part"
+        let stat = std.sys.Fs.lstat(at) catch { std.sys.IoError { .. } => return false }
+        if stat.kind != .Dir { return false }
+    }
+    true
+}
+
+// Remove the sign-in and keep the sessions. A login its command replaced and
+// the hub does not have stays, because removing it would end the plan's
+// sign-in everywhere. The next turn on this home uses it, and returns a Codex
+// one to the hub.
+priv fn plan_home_close(root: str, folder: str, runtime: str) needs { std.sys.Fs } {
+    if !plain_folder(root, folder) { return }
+    let held = std.sys.Fs.read_text("$root/$folder/.tico-login") ?? ""
+    for name in plan_login_files(runtime) {
+        if name.contains("/") && !plain_folder(root, "$folder/antigravity-cli") { continue }
+        let path = "$root/$folder/$name"
+        let refresh = login_refresh(runtime, std.sys.Fs.read_text(path) ?? "")
+        if !refresh.is_empty() && !held.is_empty() && digest_bytes(refresh) != held { continue }
+        let _ = try std.sys.Fs.remove(path)
+    }
+}
+
+// The hub answered for this turn's refreshed login. If it kept another one,
+// that is the plan's login now.
+priv fn plan_login_returned(mut pool: Pool, t: Turn, stored: bool) needs { std.sys.Fs } {
+    if t.rotation.login.is_empty() { return }
+    let folder = "subscriptions/${t.rotation.subscription}/${t.bot}/codex"
+    if plain_folder(".", folder) { let _ = login_note(".", folder, "codex", t.rotation.login) }
+    if !stored { return }
+    pool.returned.insert(folder, ReturnedLogin { revision: t.rotation.version, value: t.rotation.login.clone() })
+}
+
+// Before the first turn of a real run. The state folder has one runner, so
+// whatever is here belongs to one that stopped without cleaning up.
+priv fn sweep_real_homes(root: str) needs { std.sys.Fs } {
+    if plain_folder(root, "real-turns") { let _ = try std.sys.Fs.remove_tree("$root/real-turns") }
+    // The files a stopped runner's commands read their attempt token from.
+    for entry in folder_entries(root, "") {
+        if entry.kind == .File && entry.name.len() == 12 && entry.name.starts_with(".turn-") {
+            let _ = try std.sys.Fs.remove("$root/${entry.name}")
+        }
+    }
+    for plan in folder_entries(root, "subscriptions") {
+        for bot in folder_entries(root, "subscriptions/${plan.name}") {
+            for home in folder_entries(root, "subscriptions/${plan.name}/${bot.name}") {
+                plan_home_close(root, "subscriptions/${plan.name}/${bot.name}/${home.name}", home.name)
+            }
+        }
+    }
+}
+
+priv fn folder_entries(root: str, folder: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    if !folder.is_empty() && !plain_folder(root, folder) { return [] }
+    std.sys.Fs.list("$root/$folder") catch { std.sys.IoError { .. } => return [] }
+}
+
+test "a plan's sign-in leaves its home and its sessions stay" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let codex = r#"{"tokens":{"access_token":"a","refresh_token":"first"}}"#
+        let claude = r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"first"}}"#
+        for part in ["subscriptions", "subscriptions/p", "subscriptions/p/demo", "subscriptions/p/demo/codex",
+                     "subscriptions/p/demo/claude", "subscriptions/p/demo/antigravity",
+                     "subscriptions/p/demo/antigravity/antigravity-cli", "real-turns", "real-turns/t1"] {
+            std.sys.Fs.create_dir_mode("$root/$part", 448)?
+        }
+        let base = "subscriptions/p/demo"
+        let files = ["$base/codex/auth.json", "$base/claude/.credentials.json",
+            "$base/antigravity/antigravity-cli/antigravity-oauth-token", ".turn-aB3xYz", "real-turns/t1/KEY"]
+        for file in files { assert plan_file(root, file, if file.ends_with(".json") { codex.clone() } else { "synthetic" }) }
+        assert plan_file(root, files[1], claude) && plan_file(root, "$base/codex/history", "kept")
+        assert login_note(root, "$base/codex", "codex", codex) && login_note(root, "$base/claude", "claude", claude)
+        sweep_real_homes(root)
+        for file in files { assert !(std.sys.Fs.exists("$root/$file")?) }
+        assert std.sys.Fs.read_text("$root/$base/codex/history")? == "kept"
+        assert !std.sys.Fs.read_text("$root/$base/codex/.tico-login")?.contains("first")
+
+        // Only this copy still works, until the hub has it.
+        let newer = r#"{"tokens":{"access_token":"b","refresh_token":"second"}}"#
+        assert plan_file(root, files[0], newer)
+        plan_home_close(root, "$base/codex", "codex")
+        assert std.sys.Fs.read_text("$root/${files[0]}")? == newer
+        assert login_note(root, "$base/codex", "codex", newer)
+        plan_home_close(root, "$base/codex", "codex")
+        assert !(std.sys.Fs.exists("$root/${files[0]}")?)
+
+        // Only folders below the state folder are looked into.
+        assert plain_folder(root, "$base/codex") && !plain_folder(root, "$base/codex/history") && !plain_folder(root, "gone")
+    }
+}
+
+test "a plan home is in use while a turn, a kept command or an ending one has it" {
+    let pool = Pool {}
+    let folder = "subscriptions/p/demo/codex"
+    plan_home_open(mut pool, folder, "demo", "codex", "p")
+    plan_home_open(mut pool, folder, "demo", "codex", "p")
+    assert pool.homes.len() == 1 && !plan_home_used(pool, [], folder)
+    let t = real_sample("codex")
+    t.real.home = "/state/$folder"
+    let turns: Vec<Turn> = [t]
+    assert plan_home_used(pool, turns, folder) && !plan_home_used(pool, turns, "subscriptions/p/demo/claude")
+    pool.reaping.push(Reaping { child: std.ffi.MutPtr.null(), signalled: true, homes: ["", "/state/$folder"] })
+    assert plan_home_used(pool, [], folder)
+    pool.reaping.clear()
+    pool.children.push(ParkedChild { handle: 1, child: std.ffi.MutPtr.null(),
+        session: runner.providers.Session { harness: "codex", home: "/state/$folder" } })
+    assert plan_home_used(pool, [], folder)
+}

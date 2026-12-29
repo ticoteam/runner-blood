@@ -18,6 +18,10 @@ class Live:
 
     def raw(self, line, limit=30):
         self.process.stdin.write(line + b"\n")
+        return self.next(limit)
+
+    def next(self, limit=30):
+        """The next answer, whichever command it belongs to."""
         end = time.monotonic() + limit
         while b"\n" not in self.buffer:
             ready = select.select([self.process.stdout], [], [], max(0, end - time.monotonic()))[0]

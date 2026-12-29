@@ -22,15 +22,54 @@ priv struct RelayDesk {
     // The relay program, once a turn needed it. Never more than one.
     seats: Vec<BridgeSeat> = []
     // Attempts whose lease may still be open.
-    holders: Vec<str> = []
+    holders: Vec<RelayHolder> = []
     // The address each new lease was given, or nothing for a refusal.
     answers: Map<str, str> = []
+    // A program that keeps stopping is started again more and more slowly.
+    begun: u64 = 0
+    again: u64 = 0
+    delay: u64 = 0
 }
+
+// The request that opened a lease. It has the key and never leaves memory.
+priv struct RelayHolder {
+    id: str
+    ask: std.json.Value
+    port: u64 = 0
+}
+
+priv const RELAY_SLOWEST: u64 = 10000
 
 priv fn relay_drop(mut desk: RelayDesk) needs { Local } {
     for seat in desk.seats { let _ = Local.reap(seat.child) }
     desk.seats.clear()
     desk.holders.clear()
+}
+
+// The program is gone, but the turns still hold its addresses and tokens.
+priv fn relay_lost(mut desk: RelayDesk, now: u64) needs { Local } {
+    for seat in desk.seats { let _ = Local.reap(seat.child) }
+    desk.seats.clear()
+    if now >= desk.begun + RELAY_SLOWEST { desk.delay = 0 }
+    desk.again = now + desk.delay
+    desk.delay = std.num.min<u64>(std.num.max<u64>(desk.delay * 2, 250), RELAY_SLOWEST)
+}
+
+// Start the program and open every lease again where it was. A port that was
+// taken meanwhile stays closed, and that turn's calls fail as they would have.
+priv fn relay_start(mut desk: RelayDesk, now: u64) -> bool needs { Local } {
+    let program = own_program()
+    if program.is_empty() { return false }
+    let opened = spawn_at(program, "live\nrelay", "/", environment_text(real_inherited()), "")
+    let .Some(child) = opened else { return false }
+    desk.seats.push(BridgeSeat { profile: "relay", child, used: now })
+    desk.begun = now
+    for holder in desk.holders {
+        let ask = if holder.port == 0 { holder.ask.clone() }
+            else { command_row(holder.ask, "port", std.json.Value.from_u64(holder.port)) }
+        if Local.frame(desk.seats[0].child, ask.encode()) < 0 { return false }
+    }
+    true
 }
 
 priv fn relay_request(t: Turn, key: str) -> str {
@@ -49,19 +88,16 @@ priv fn relay_request(t: Turn, key: str) -> str {
 }
 
 priv fn relay_ask(mut desk: RelayDesk, t: Turn, key: str, now: u64) -> bool needs { Local } {
+    let ask = json(relay_request(t, key))
+    let text = ask.encode()
     if desk.seats.is_empty() {
-        let program = own_program()
-        if program.is_empty() { return false }
-        let opened = spawn_at(program, "live\nrelay", "/", environment_text(real_inherited()), "")
-        let .Some(child) = opened else { return false }
-        desk.seats.push(BridgeSeat { profile: "relay", child, used: now })
+        // One that has just stopped is started by the tick, with every lease.
+        if now < desk.again { desk.holders.push(RelayHolder { id: t.id.clone(), ask }); return true }
+        if !relay_start(mut desk, now) { relay_lost(mut desk, now); return false }
     }
     desk.seats[0].used = now
-    if Local.frame(desk.seats[0].child, relay_request(t, key)) < 0 {
-        relay_drop(mut desk)
-        return false
-    }
-    desk.holders.push(t.id.clone())
+    if Local.frame(desk.seats[0].child, text) < 0 { relay_lost(mut desk, now) }
+    desk.holders.push(RelayHolder { id: t.id.clone(), ask })
     true
 }
 
@@ -78,7 +114,7 @@ priv fn relay_lent(mut desk: RelayDesk, mut t: Turn, now: u64) -> bool needs { L
             t.loan.base = desk.answers.lookup(t.id) ?? ""
             let _ = desk.answers.remove(t.id)
             t.loan.stage = if t.loan.base.is_empty() { "refused" } else { "open" }
-        } else if now >= t.loan.until || desk.seats.is_empty() { t.loan.stage = "refused" }
+        } else if now >= t.loan.until { t.loan.stage = "refused" }
         else { return false }
     }
     relay_apply(mut t)
@@ -107,31 +143,40 @@ priv fn relay_apply(mut t: Turn) {
 }
 
 priv fn relay_tick(mut desk: RelayDesk, active: Vec<Turn>, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
-    if desk.seats.is_empty() { return }
     for _ in 0..16 {
+        if desk.seats.is_empty() { break }
         let said = bridge_hear(mut desk.seats[0], mut scratch)
-        // Its leases went with it. The next turn that needs one starts another.
-        if said.ended { relay_drop(mut desk); return }
+        if said.ended { relay_lost(mut desk, now); break }
         if said.line.is_empty() { break }
         let reply = json(said.line)
         let id = string(reply, "id")
         // An answer to a turn that is already over opens nothing.
-        if !desk.holders.contains(id) { continue }
-        desk.answers.insert(id, if flag(reply, "ok") { string(reply, "base") } else { "" })
+        let known = false
+        for i in 0..desk.holders.len() {
+            if desk.holders[i].id != id { continue }
+            known = true
+            if flag(reply, "ok") { desk.holders[i].port = number(reply, "port", 0) }
+        }
+        if known { desk.answers.insert(id, if flag(reply, "ok") { string(reply, "base") } else { "" }) }
     }
     let i: u64 = 0
     while i < desk.holders.len() {
         let held = false
-        for t in active { if t.id == desk.holders[i] && !t.lease.lost && !t.done { held = true } }
+        for t in active { if t.id == desk.holders[i].id && !t.lease.lost && !t.done { held = true } }
         if held { i += 1; continue }
-        let ended = desk.holders[i].clone()
+        let ended = desk.holders[i].id.clone()
         let _ = desk.holders.try_remove(i)
         let _ = desk.answers.remove(ended)
+        if desk.seats.is_empty() { continue }
         let ask = std.json.object()
         ask.push("op", .Str("revoke"))
         ask.push("attempt", .Str(ended))
-        if Local.frame(desk.seats[0].child, ask.finish().encode()) < 0 { relay_drop(mut desk); return }
+        if Local.frame(desk.seats[0].child, ask.finish().encode()) < 0 { relay_lost(mut desk, now); continue }
         desk.seats[0].used = now
+    }
+    if desk.seats.is_empty() {
+        if !desk.holders.is_empty() && now >= desk.again && !relay_start(mut desk, now) { relay_lost(mut desk, now) }
+        return
     }
     if desk.holders.is_empty() && now >= desk.seats[0].used + BRIDGE_IDLE { relay_drop(mut desk) }
 }

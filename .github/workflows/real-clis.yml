@@ -1,0 +1,44 @@
+name: Real provider commands
+# The published Claude Code, Codex and Pi, driven by this runner on
+# a machine that has no network while they run. See tests/real_clis.py.
+on:
+  push:
+    branches: [mchusma/prod-real-clis, mchusma/prod-merge, mchusma/runner-blood]
+    paths-ignore: ['docs/**', '*.md']
+permissions:
+  contents: read
+concurrency:
+  group: real-clis-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  turns:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && !contains(github.event.head_commit.message, '[no real]')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # What was newest when this was last checked. Tico itself names only the
+      # oldest versions it takes, so a published version has to be named here.
+      CLAUDE_VERSION: 2.1.358
+      CODEX_VERSION: 0.180.0
+      PI_VERSION: 1.12.0
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood-runner
+      - name: Install the published commands
+        run: |
+          mkdir -p "$RUNNER_TEMP/clis/bin"
+          cd "$RUNNER_TEMP/clis"
+          node --version
+          npm install --no-audit --no-fund --no-save \
+            "@anthropic-ai/claude-code@$CLAUDE_VERSION" "@openai/codex@$CODEX_VERSION" \
+            "@earendil-works/pi-coding-agent@$PI_VERSION"
+          for name in claude codex pi; do
+            ln -s "$PWD/node_modules/.bin/$name" "bin/$name"
+            "bin/$name" --version
+          done
+      - name: Whole turns with no network
+        run: >
+          ci/offline.sh python3 -B tests/real_clis.py "$BLOOD_RUNNER"
+          --clis "$RUNNER_TEMP/clis/bin" claude-code codex pi

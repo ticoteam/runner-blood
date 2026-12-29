@@ -386,7 +386,7 @@ priv fn step_reply(mut call: Call, mut l: Lease) needs { Sys } {
     else if !(content.framing is .Empty) {
         call.rechunk = true
         call.client.output.push_str("Transfer-Encoding: chunked\r\n")
-    }
+    } else if absent_length(head, call.method) is .Some(n) { call.client.output.push_str("Content-Length: $n\r\n") }
     call.client.output.push_str("Connection: close\r\n\r\n")
     call.content = content
     l.served += 1
@@ -641,7 +641,7 @@ priv fn relay_open(mut r: Relay, command: std.json.Value, gateway: bool) -> Verd
         let .Some(made) = stand_in(tool) else { return faulted("relay_failed", "No random data") }
         secret = made
     }
-    let .Some(door) = Sys.listen() else { return faulted("relay_failed", "No loopback port") }
+    let .Some(door) = Sys.listen(number(command, "port", 0)) else { return faulted("relay_failed", "No loopback port") }
     let port = Sys.port(door)
     let deny = std.text.join(texts(command, "deny"), "\n")
     let shown = if gateway { "\"base\":\"http://127.0.0.1:$port/gateway\"" } else { "\"base\":\"http://127.0.0.1:$port\",\"token\":${quote(secret)}" }

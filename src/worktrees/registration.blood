@@ -137,11 +137,10 @@ priv fn transition(action: str, name: str, lane: str, registration: str, branch:
     link.pending_from = phase.clone()
     if phase == "initializing" && action == "add" {
         if !entry_exists(path)? {
-            let root = std.sys.Fs.resolve(".")?
             if git(base, ["rev-parse", "--verify", "refs/heads/main"])? != link.checkout_target {
                 fail Refusal { detail: "checkout target changed" }
             }
-            let _ = git(base, ["worktree", "add", "--quiet", "-b", branch.clone(), "$root/$path", link.checkout_target.clone()])?
+            branch_add(base, path, branch, link.checkout_target)?
         }
         verify(base, path, mut link)?
         link.checkout_state = "checkout_ready"

@@ -22,8 +22,9 @@ priv fn real_accounts_open(mut host: RealAccounts) -> bool needs { Local, std.sy
     real_bind(mut base, host.config)
     base.root = std.sys.Fs.resolve(".") ?? ""
     if !base.root.starts_with("/") || base.root.contains("\n") { return false }
-    // A sign-in that a stopped runner left half done cannot be finished. The
-    // old login of a switch is in login-kept, which is never removed here.
+    // A sign-in that a stopped runner left half done cannot be finished. A
+    // switch that had replaced a login is undone first.
+    logins_recover("login-kept")
     let _ = try std.sys.Fs.remove_tree("login-homes")
     host.base = base
     host.on = true
@@ -39,6 +40,16 @@ priv fn real_accounts_tick(mut host: RealAccounts, mut renewals: CodexRenewals, 
     plans_tick(mut host.plans, mut renewals, host.base, port, now, mut scratch)
     imports_tick(mut host.imports, host.base, port, now, mut scratch)
     signins_tick(mut host.signins, host.base, port, now, mut scratch)
+}
+
+// While the last turns run on, only their plans are looked after. A refresh
+// the hub leases to this computer meanwhile is done, or it would wait there.
+priv fn real_accounts_renew(mut host: RealAccounts, mut renewals: CodexRenewals, port: u64, now: u64, mut scratch: std.bytes.Bytes)
+    needs { Local, std.sys.Fs, std.sys.Clock } {
+    if !host.on { return }
+    signins_stop(mut host.signins)
+    imports_stop(mut host.imports)
+    plans_tick(mut host.plans, mut renewals, host.base, port, now, mut scratch)
 }
 
 priv fn real_accounts_stop(mut host: RealAccounts) needs { Local, std.sys.Fs } {

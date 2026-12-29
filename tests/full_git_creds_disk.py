@@ -149,6 +149,44 @@ def credentials(root):
     assert run(root, *arguments, stdin=request, env={"GH_TOKEN": "a\nhost=evil"}).stdout == "quit=true\n"
 
 
+def crowd(root):
+    """A helper that finds the service's queue full waits for its turn."""
+    if sys.platform != "linux":
+        return  # Elsewhere a full queue refuses the connection, like no service at all.
+    configure(root, git_credentials="socket")
+    waiting = []
+    with socket.socket(socket.AF_UNIX) as service:
+        service.bind(str(root / "cred.sock"))
+        service.listen(0)
+        service.settimeout(10)
+        while True:
+            client = socket.socket(socket.AF_UNIX)
+            client.setblocking(False)
+            waiting.append(client)
+            try:
+                client.connect(str(root / "cred.sock"))
+            except BlockingIOError:
+                break
+        helper = subprocess.Popen([RUNNER, "git-credential", "--socket", "cred.sock", "--bot", "b1", "get"], cwd=root,
+                                  env=dict(ENV, HUB_TOKEN="bearer"), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            helper.stdin.write("protocol=https\nhost=github.com\npath=fixture/project.git\n\n")
+            helper.stdin.close()
+            time.sleep(1)
+            for _ in waiting[:-1]:
+                service.accept()[0].close()
+            with service.accept()[0] as link:
+                link.settimeout(10)
+                assert json.loads(link.makefile().readline())["token"] == "bearer"
+                link.sendall(b'{"token":"t-late"}\n')
+            assert helper.stdout.read() == "username=x-access-token\npassword=t-late\n" and helper.wait(10) == 0
+        finally:
+            helper.kill()
+            helper.wait()
+            for client in waiting:
+                client.close()
+
+
 def shim(root):
     program = root / "fake-gh"
     program.write_text('#!/bin/sh\nprintf "%s|%s|%s|%s" "$GH_TOKEN" "$GITHUB_TOKEN" "${TICO_GITHUB_TOKENS-none}" "${HUB_TOKEN-none}"\n'
@@ -391,7 +429,7 @@ def run_refused(root, folder):
 
 def main():
     os.umask(0o077)
-    for check in (credentials, shim, remotes, adoption, disk):
+    for check in (credentials, crowd, shim, remotes, adoption, disk):
         with tempfile.TemporaryDirectory(prefix="blood-runner-", dir="/tmp") as folder:
             root = Path(folder).resolve()
             (root / ".synthetic").touch(mode=0o600)

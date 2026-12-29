@@ -292,21 +292,30 @@ def check_run_migrations():
         (secrets / "unrelated.json").write_text("unrelated")
         for gone in (state / ".mail-key-carried", previous / "google-sa.json.new", mail / "mail.db", mail / "venv/tool"):
             gone.write_text("retired")
+        # A runner that was killed in a turn leaves the file with its token.
+        lease, note = state / ".turn-aB3dE6", state / ".turn-notes.txt"
+        lease.write_text("left-over-token")
+        note.write_text("mine")
         named = {"GOOGLE_SA_KEY": str(secrets / "google-sa.json")}
 
         with open(state / "runner.lock", "w") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
             done = call(root, "--config", path, "run", expected=1, **named)
             assert "already holds this registration" in done.stderr and mail.exists() and not hub.seen
+            assert lease.exists(), "the lease of a running runner was removed"
 
         done = call(root, "--config", path, "run", **named)
         assert done.stderr.count("removed") >= 5 and "without taking work" in done.stderr
+        assert not lease.exists() and note.read_text() == "mine"
         assert not mail.exists() and not (secrets / "google-oauth.json").is_symlink()
         assert not (state / ".mail-key-carried").exists() and not (previous / "google-sa.json.new").exists()
         assert target.read_text() == "target" and (secrets / "google-sa.json").read_text() == "operator key"
         assert (secrets / "unrelated.json").read_text() == "unrelated"
         beat = hub.requests("runners/heartbeat")[0]
         assert beat[2]["platform"] == PLATFORM and beat[3]["Authorization"] == "Bearer " + TOKEN
+        # These run only fixture workloads, so a real hub must never send them work.
+        offers = set(beat[2]["capabilities"])
+        assert offers and not offers & {"compute_jobs_v1", "compute_jobs_v2", "inbox_rewrites_v1", "inbox_rewrites_v2"}
         assert not hub.requests("jobs/claim")
         db = sqlite3.connect(state / "runner.sqlite")
         assert db.execute("SELECT ack FROM attempts WHERE id='old'").fetchone() == (0,)

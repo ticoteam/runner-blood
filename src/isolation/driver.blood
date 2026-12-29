@@ -11,6 +11,7 @@ pub extern service Probe {
     fn table(mark: [u8], cgroup: [u8], uid: u64, gid: u64, mut out: [u8]) -> u64 = "dev_process_table"
     fn signal(pid: u64, start: u64, uid: u64, number: i32) -> i32 = "dev_process_signal"
     fn pause(ms: u64) = "dev_isolation_pause"
+    fn turn_scope(words: [u8]) -> i32 = "dev_turn_scope"
     fn space(path: [u8], which: i32) -> u64 = "dev_disk_space"
     fn survey(path: [u8], mut out: [u8]) -> u64 = "dev_disk_survey"
     fn held(path: [u8]) -> i32 = "dev_disk_held"
@@ -217,6 +218,13 @@ priv fn step(mut w: World, e: Input) -> str needs { std.sys.Fs, Probe } {
         return "{\"limits\":$limited,\"cleanup\":$cleaned}"
     }
     error("unknown_operation")
+}
+
+// The words after --turn-scope. Never returns once the provider starts.
+pub fn enter_turn(words: Vec<str>) -> u8 needs { Probe } {
+    let packed = packed_rows(words)
+    let code = Probe.turn_scope(packed.view_of())
+    if code == 127 { 127 } else { 2 }
 }
 
 pub fn run(input: str) -> str needs { std.sys.Fs, Probe } {

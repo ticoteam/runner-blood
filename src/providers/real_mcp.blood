@@ -128,9 +128,10 @@ priv fn real_servers(real: RealTurn, harness: str) -> RealServers {
     out
 }
 
-// Tico's own tools, served by this program over the turn's lease. The token
-// is named and never written: Claude and Pi replace the names themselves, and
-// for the others the runner puts the lease's file in once the child runs.
+// Tico's own tools over the turn's lease: the installation's tool server, or
+// this program where there is no installation. The token is named and never
+// written: Claude and Pi replace the names themselves, and for the others the
+// runner puts the lease's file in once the child runs.
 priv fn hub_entry(real: RealTurn, harness: str) -> std.json.Value {
     let lease = variable_mark("HUB_TOKEN")
     let vars: Map<str, str> = []
@@ -152,7 +153,7 @@ priv fn hub_entry(real: RealTurn, harness: str) -> std.json.Value {
             vars.insert(name.clone(), "")
         }
     }
-    let words: Vec<str> = ["fixture-tools", lease]
+    let words: Vec<str> = if real.hub_script.is_empty() { ["fixture-tools", lease] } else { [real.hub_script.clone()] }
     let row = std.json.object()
     if harness == "antigravity" { row.push("name", .Str("tico")) }
     if harness == "claude-code" {
@@ -301,6 +302,17 @@ test "Tico's own server is named for each command and never holds a token" {
     assert field(field(pi, "env"), "OPENROUTER_API_KEY").as_str() == .Some("") && string(pi, "exposure") == "deferred"
     t.attempt = json(r#"{"make_page":{"task":{"id":"example"}}}"#)
     assert turn_servers(t).servers.is_empty()
+}
+
+test "an installation's own tool server is preferred and still learns the lease by name" {
+    let t = real_sample("codex")
+    t.real.hub_tools = "/opt/py/bin/python3"
+    t.real.hub_script = "/opt/tico/clients/hubmcp.py"
+    let row = field(json(turn_servers(t).servers), "tico")
+    let words = rows(field(row, "args"))
+    assert string(row, "command") == "/opt/py/bin/python3" && words.len() == 1
+    assert (words[0].as_str() ?? "") == "/opt/tico/clients/hubmcp.py"
+    assert string(field(row, "env"), "HUB_TOKEN") == r#"${HUB_TOKEN}"#
 }
 
 test "Tico's server needs no grant" {

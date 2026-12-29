@@ -127,8 +127,12 @@ priv fn jobs_tick(mut pool: JobPool, port: u64, heartbeat: std.json.Value, now_m
     needs { Local, JobProcess, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     pool.closed = closing
     pool.termination_signal = 0
-    if port < 1024 || port > 65535 { return }
+    let live = live_mode()
+    if !live && (port < 1024 || port > 65535) { return }
     after_tick(mut pool, port, heartbeat, now_ms, closing)
+    // The rest runs stand-ins for the real workers, and this computer reports
+    // that it takes no compute jobs. A real hub must never get their output.
+    if live { return }
     rewrite_tick(mut pool.rewrites, port, heartbeat, now_ms, closing)
     if field(heartbeat, "fixture_container") is .Bool(enabled) { pool.container_fixture = enabled }
     pool.residue = number(heartbeat, "fixture_residue", pool.residue)

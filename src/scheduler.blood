@@ -147,6 +147,14 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             }
         }
     }
+    enforce_limit(db, mut t, now)?
+    if t.hop.is_some() {
+        if !hop_step(db, mut pool, mut t, now)? {
+            if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
+            return worked
+        }
+        if t.outcome.is_empty() { return true }
+    }
     if t.awaiting_host && t.outcome.is_empty() {
         if !advance_host(db, port, mut pool, mut pressure, mut t, now)? { return false }
         if t.outcome.is_empty() { return true }
@@ -177,9 +185,9 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
                 return true
             } else { return false }
         }
-        if t.admitted && t.lease.stopped && t.interrupt_ms == 0 {
+        if t.admitted && (t.lease.stopped || t.over) && t.interrupt_ms == 0 {
             abandon(mut t.polling)
-            if !t.lease.reason.is_empty() && t.lease.reason != "Stopped" {
+            if !t.over && !t.lease.reason.is_empty() && t.lease.reason != "Stopped" {
                 let reason = std.json.encode(diagnostic_line(t.lease.reason, []))
                 record_events(db, mut t, ["{\"kind\":\"diagnostic\",\"end_reason\":$reason}"], at)?
             }
@@ -200,7 +208,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             let _ = stop_child(mut t)
             t.outcome = "interrupted"
         }
-        if t.admitted && !t.stopping && !t.lease.stopped && !t.lease.lost && (now >= t.poll_ms || t.polling.handle.is_some()) {
+        if t.admitted && !t.stopping && !t.lease.stopped && !t.over && !t.lease.lost && (now >= t.poll_ms || t.polling.handle.is_some()) {
             if t.polling.handle.is_none() { t.poll_ms = now + 1000 }
             if !t.voice.call.is_empty() { poll_call(db, port, mut t, now, mut scratch)? }
             else if t.polling.handle.is_some() || ask_turn(mut t.inputs_clock, now, t.id) {
@@ -229,7 +237,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
         }
     }
     if t.outcome == "completed" && t.completion.is_empty() && !t.followups.is_empty() &&
-        !closing && !t.lease.stopped && !t.lease.lost && t.child.is_some() && !t.stopping {
+        !closing && !t.lease.stopped && !t.over && !t.lease.lost && t.child.is_some() && !t.stopping {
         let ids: Vec<str> = []
         for mid in t.followups.keys_view() {
             if db.input_phase(t.id, mid, .None)? == .Some("carried") { ids.push(mid.clone()) }
@@ -245,7 +253,9 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     }
     resume_busy(db, mut t, now)?
     confirm_inputs(db, port, mut t, now, mut scratch)?
+    let thread_known = name_thread(port, mut t, now, mut scratch)
     if !t.outcome.is_empty() && t.completion.is_empty() {
+        veil_finish(db, mut t)?
         flush_gather(db, mut t, now_us())?
         abandon(mut t.polling)
         let plan_failure = plan_link_lost(t, bridge.services) && t.outcome != "completed" &&
@@ -274,7 +284,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             if t.voice.call.is_empty() {
                 if !t.reap.started {
                     settle_login(mut harnesses.holds, harnesses.profiles, t, windows, std.time.wall_ns().to_u64())
-                    if t.admitted && !routed_account(t.attempt) && (!burst_turn(t.attempt) || runner.worktrees.burst_ready(string(t.attempt, "burst_repository"))) && retry_provider(db, mut pool, mut t, now)? { return true }
+                    if t.admitted && !t.hop_failed && !routed_account(t.attempt) && (!burst_turn(t.attempt) || runner.worktrees.burst_ready(string(t.attempt, "burst_repository"))) && retry_provider(db, mut pool, mut t, now)? { return true }
                 }
                 if !await_reap(db, mut pool, mut t, now)? {
                     if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
@@ -290,7 +300,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
             return worked
         }
-        if t.lease.stopped { t.outcome = "interrupted" }
+        if t.lease.stopped || (t.over && t.outcome != "completed") { t.outcome = "interrupted" }
         let burst = bridge_settle(mut bridge, mut t)
         if !t.lease.lost && !t.continuation_lost && t.voice.call.is_empty() && !ephemeral(t.attempt) && t.provider.confirmed && !t.provider.session_id.is_empty() {
             finish_session(db, mut t)?
@@ -311,6 +321,15 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             record_events(db, mut t, [notice], now_us())?
             t.outcome = "interrupted"
         }
+        if t.real.active && !t.admitted && t.outcome == "failed" && !held_result(t).contains("\"limited\":true") {
+            // The hub refuses a failure before the start, and the turn would
+            // wait for its lease to lapse. An interrupted one goes back at once.
+            let why = std.json.encode("Turn returned before start: ${t.text}")
+            record_events(db, mut t, ["{\"kind\":\"diagnostic\",\"text\":$why}"], now_us())?
+            t.outcome = "interrupted"
+        }
+        // The last read of a closing child can have left a piece waiting.
+        veil_finish(db, mut t)?
         settle_goal(db, mut t)?
         let text = std.json.encode(completion_reply(t))
         let input_count = t.spent_in + t.provider.state.usage.input
@@ -334,7 +353,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
     if !t.completion.is_empty() && displacing(pool, t.id) { return worked }
     if !t.completion.is_empty() && !send_rotation(mut pool, mut t, now, mut scratch) { return worked }
     let renewing = t.renewal.handle.is_some() && now >= t.lease.renew_ms
-    if (t.settlement.handle.is_none() || t.capturing) && !renewing && t.accepted == 0 && !t.need_ack && !t.completion.is_empty() && t.queue.pending.is_empty() && at >= t.retry {
+    if (t.settlement.handle.is_none() || t.capturing) && !renewing && thread_known && t.accepted == 0 && !t.need_ack && !t.completion.is_empty() && t.queue.pending.is_empty() && at >= t.retry {
         if settle_turn(db, port, mut t, at, mut scratch)? { worked = true }
     }
     worked
@@ -351,6 +370,7 @@ priv fn clean(mut active: Vec<Turn>) needs { Local, std.sys.Fs } {
         abandon(mut t.settlement)
         abandon(mut t.push_listing)
         abandon(mut t.confirmation)
+        abandon(mut t.naming)
         abandon_channels(mut t)
         abandon(mut t.rotation.poll)
         close_child(mut t)
@@ -399,6 +419,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let long_wait = flag(field(config, "synthetic"), "extended_writer_wait")
     let db = runner.storage.open_with_wait("runner.sqlite", long_wait)?
     defer runner.storage.Db.close(move db)
+    // Runs after everything below has stopped and said its last word.
+    defer tells_finish()
     let _ = runner.commands.record(config, "runner.start", .Null)
     let pressure = Pressure {}
     let health = Health {}
@@ -411,6 +433,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     defer abandon(mut perf.upload)
     let _ = runner.accounts.clean_homes()
     recover_turn_homes()
+    if !is_synthetic() { sweep_real_homes(".") }
     let _ = agy_scratch_sweep(".")
     let _ = retire_mail(config)
     let _ = try maintenance_tick(db, port, config, "drain")
@@ -452,11 +475,15 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let pool = Pool { team_origin, reap_probe: string(field(config, "synthetic"), "codex_reap"), turn_homes: flag(options, "turn_homes"),
         defer_acp: flag(field(config, "synthetic"), "defer_acp_permissions") }
     let goal_counts: Map<str, u64> = []
-    if live { pool.tools = open_tools(config) }
+    if live {
+        pool.tools = open_tools(config)
+        pool.limits = turn_limits()
+    }
     let desk = CredentialDesk {}
     let chores = chores_for(config, live)
     // Marked processes are swept once every child has been stopped.
     defer chores_finish(mut chores, mut pool)
+    sweep_crashed(mut chores, mut pool)
     defer desk_shut(mut desk)
     defer close_pool(mut pool)
     defer save_parked_output(db, mut pool)
@@ -475,8 +502,13 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let prune_at: u64 = 0
     let stop_at: u64 = 0
     let immediate = false
-    let negotiation = Negotiation { browser: browsers.chrome, unavailable: unavailable_actions(config), device: runner.commands.device_id(config) ?? "" }
+    // A real stop that waits for its turns. The hub hears from the runner and
+    // may reach those turns until the last of them ends.
+    let gentle = false
+    let negotiation = Negotiation { browser: browsers.chrome, unavailable: if live { unsupported_actions(config) } else { unavailable_actions(config) }, device: runner.commands.device_id(config) ?? "" }
     defer abandon(mut negotiation.call)
+    let checkup = open_checkup(config, live)
+    defer checkup_stop(mut checkup)
     let round = BeatRound {}
     let pressing = false
     defer abandon(mut round.call)
@@ -490,7 +522,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     // A real registration takes work only once its operator allows it.
     let claims_open = !live || flag(config, "claim_work")
     let outage = Outage {}
-    let drains = flag(field(config, "synthetic"), "drain_on_stop")
+    // A container is stopped to be replaced, and its supervisor waits for it.
+    // A person who stops a runner on their own computer wants it to end now.
+    let drains = flag(field(config, "synthetic"), "drain_on_stop") ||
+        (live && (host_env("TICO_STOP_DRAIN") == "1" || host_env("TICO_RUNNER_KIND") == "docker"))
     let mutating = true
     // From here on no call may hold up a turn because the hub is unreachable.
     if live { let _ = Local.hub_watch(1) }
@@ -504,9 +539,11 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         }
         if signal == 1 && stop_at == 0 {
             stop_at = at + 840000000
+            gentle = live
             let _ = runner.lifecycle.drain(mut bridge.drain, "shutdown", "", at / 1000)
         }
-        if stop_at == 0 {
+        let heard = stop_at == 0 || (gentle && !immediate && at < stop_at)
+        if heard {
             // Send fault locations even if capability discovery stalls.
             health_tick(mut health, port, config, at / 1000)
             discover(mut reporting, mut discovery, port, config, at, mut scratch)
@@ -542,7 +579,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             feed.wake_all = false
         }
         if !bridge.closing && stop_at == 0 && restart.since.is_empty() {
-            claude_sync(mut accounts.claude, active)
+            claude_sync(mut accounts.claude, mut active)
             if account_tick(mut accounts, port, at / 1000, mut scratch) { beat_at = 0 }
             while !accounts.invalidated.is_empty() {
                 if accounts.invalidated.try_remove(0) is .Some(slot) {
@@ -557,6 +594,13 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if browser_tick(mut browsers, port, at / 1000, mut scratch) { beat_at = 0 }
             if harness_tick(mut harnesses, port, at / 1000, negotiation.clock.snapshot, negotiation.clock.fetched,
                             feed.live, relay_pushed(jobs), active, mut scratch) { beat_at = 0 }
+        } else if live && !active.is_empty() && !immediate && (stop_at == 0 || at < stop_at) {
+            // The last turns may run on for minutes. Their plans still expire
+            // and they still use the browser. Nothing new begins for others.
+            claude_sync(mut accounts.claude, mut active)
+            real_accounts_renew(mut accounts.real, mut accounts.claude.renewals, port, at / 1000, mut scratch)
+            let _ = browser_tick(mut browsers, port, at / 1000, mut scratch)
+            harness_shutdown(mut harnesses)
         } else {
             account_shutdown(mut accounts)
             browser_shutdown(mut browsers)
@@ -567,6 +611,12 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             desk_tick(mut desk, port, mut active, at / 1000, mut scratch)
             chores_tick(mut chores, mut pool, active, at / 1000)
             relay_tick(mut pool.relay, active, at / 1000, mut scratch)
+        }
+        if stop_at == 0 {
+            let signing = !accounts.real.signins.sessions.is_empty()
+            if checkup_tick(mut checkup, port, at / 1000, signing, feed.wake.contains("sync"), mut scratch) { beat_at = 0 }
+            // The first report waits for the first answers, and so does leaving.
+            if !checkup_settled(checkup, at / 1000) { idle_since = at }
         }
         if at >= job_poll_at {
             jobs_tick(mut jobs, port, .Null, at / 1000, bridge.closing || stop_at != 0 || !restart.since.is_empty())
@@ -607,7 +657,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         // A real hub that stopped answering is asked again at once, so the
         // outage is known before anything else depends on it.
         if live && !round.busy && !hub_away(outage) && Local.hub_watch(0) == 1 { beat_at = std.num.min<u64>(beat_at, at) }
-        if (at >= beat_at || round.busy) && stop_at == 0 {
+        if (at >= beat_at || round.busy) && heard && checkup_settled(checkup, at / 1000) {
             if !round.busy {
                 if live && supervised && restart.since.is_empty() && update_handed_off() {
                     request_restart(mut restart, now_us(), flag(reporting.features, "runner_drain"))
@@ -648,7 +698,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     }
                     let report = negotiation.clock.report.clone()
                     prepare_instructions(mut book, config, assignments.body)
-                    negotiation.compute = Local.darwin() == 0
+                    negotiation.compute = !live && Local.darwin() == 0
                     negotiation.plain = flag(field(config, "synthetic"), "plain_probe")
                     negotiation.burst = bridge.drain.burst
                     negotiation.screen = flag(json(runner.services.screen_report(bridge.services)), "available")
@@ -656,7 +706,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     let running = jobs_running(jobs)
                     latest_profiles = runner.commands.reload_profiles(latest_profiles)
                     harnesses.profiles = field(latest_profiles, "profiles")
-                    let summary = maintenance_readiness(runner.commands.readiness(account_config(accounts, latest_profiles, negotiation.computer_logins), harness_assignments(harnesses, assignments.body)), report, mut disk, browsers.details)
+                    let summary = maintenance_readiness(runner.commands.readiness(account_config(accounts, latest_profiles, negotiation.computer_logins), checkup_assignments(checkup, config, harness_assignments(harnesses, assignments.body))), report, mut disk, browsers.details)
                     let prepared = bridge_readiness(bridge, bot_command_readiness(summary, assignments.body))
                     let usage = usage_readiness(mut windows, prepared, config, assignments.body)
                     let ready = harness_readiness(harnesses, screen_readiness(bridge, browser_readiness(browsers, usage)))
@@ -700,8 +750,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                         request_restart(mut restart, now_us(), flag(reporting.features, "runner_drain"))
                         soon = true
                     }
-                    if !bridge.closing && restart.since.is_empty() { jobs_persist(db, mut jobs, port, reply.body) }
-                    jobs_tick(mut jobs, port, reply.body, at / 1000, bridge.closing || !restart.since.is_empty())
+                    if stop_at == 0 && !bridge.closing && restart.since.is_empty() { jobs_persist(db, mut jobs, port, reply.body) }
+                    jobs_tick(mut jobs, port, reply.body, at / 1000, bridge.closing || stop_at != 0 || !restart.since.is_empty())
                     for id in rows(field(reply.body, "end_kept")) {
                         if id is .Str(name) { runner.lifecycle.end_attempt(mut pool.keeper, name) }
                     }
@@ -800,6 +850,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 abandon(mut active[i].settlement)
                 abandon(mut active[i].push_listing)
                 abandon(mut active[i].confirmation)
+                abandon(mut active[i].naming)
                 abandon_channels(mut active[i])
                 abandon(mut active[i].rotation.poll)
                 detach_child(mut pool, mut active[i])

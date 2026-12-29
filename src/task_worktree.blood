@@ -1,0 +1,824 @@
+// `tico task worktree add|attach|setup` inside a real turn. The tico command
+// starts this program for it, so it runs as the turn: with the turn's lease,
+// workspace, task and Git settings, and it never reads a registration.
+//
+// The hub decides the folder and branch and records every step. A proof kept
+// beside the checkouts says how far this computer got. Its form is the one
+// the other Tico runner reads, so either of them can continue the work.
+namespace runner
+
+// A refusal, already in the form the tico command reads.
+priv struct Kept {
+    reply: str
+}
+
+priv fn kept_reply(detail: str) -> str {
+    let row = std.json.object()
+    row.push("detail", .Str(detail.clone()))
+    "{\"error\":${row.finish().encode()}}"
+}
+
+priv fn kept(detail: str) -> Kept { Kept { reply: kept_reply(detail) } }
+
+priv struct TaskCheckout {
+    workspace: str = ""
+    task: str = ""
+    name: str = ""
+    machine: bool = false
+    default_branch: str = ""
+    setup: str = ""
+    env: Vec<str> = []
+    link: str = ""
+    path: str = ""
+    branch: str = ""
+    state: str = ""
+    head: str = ""
+    target: str = ""
+    base: str = ""
+    warning: str = ""
+}
+
+priv fn work_ask(path: str, body: str) -> std.json.Value needs { Local, std.sys.Clock } fails { Kept } {
+    let stamp = std.time.wall_ns()
+    let key = if body.is_empty() { "" } else { std.enc.hex_32(std.crypto.sha256("$path:$stamp:$body")) }
+    let reply = registration_request(0, path, body, key, false)
+    if success(reply) { return reply.body.clone() }
+    fail Kept { reply: hub_refusal(reply, key) }
+}
+
+// The hub's refusal as it gave it. The tico command reads the code, the wait
+// and whether a retry can help.
+priv fn hub_refusal(reply: Reply, key: str) -> str {
+    let given = field(reply.body, "error")
+    let code = string(given, "code")
+    let detail = string(given, "detail")
+    if code.is_empty() && (reply.status == 404 || reply.status == 405) {
+        return kept_reply("The server is too old for task worktrees; update Tico")
+    }
+    if reply.status == 0 {
+        code = "unavailable"
+        detail = "Tico could not confirm this request; retry with the same operation ID"
+    }
+    let out = std.json.object()
+    out.push("code", .Str(empty_or(code, "http_error")))
+    out.push("detail", .Str(empty_or(detail, "Tico answered ${reply.status}")))
+    out.push("status", std.json.Value.from_u64(reply.status))
+    out.push("retryable", .Bool(retryable(reply)))
+    if !key.is_empty() { out.push("operation_id", .Str(key.clone())) }
+    if given is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let known: Vec<str> = ["code", "detail", "status", "retryable", "operation_id"]
+            if !known.contains(keys[i]) { out.push(keys[i], values[i]) }
+        }
+    }
+    "{\"error\":${out.finish().encode()}}"
+}
+
+test "a refusal keeps the hub's code and extra fields" {
+    let body = json(r#"{"error":{"code":"worktree_limit","detail":"Two at a time","wait":{"id":"w1"}}}"#)
+    let told = field(json(hub_refusal(Reply { status: 409, body }, "k")), "error")
+    assert string(told, "code") == "worktree_limit" && string(field(told, "wait"), "id") == "w1"
+    assert !flag(told, "retryable") && string(told, "operation_id") == "k"
+    assert flag(field(json(hub_refusal(Reply {}, "k")), "error"), "retryable")
+    let old = hub_refusal(Reply { status: 404, body: json(r#"{"detail":"Not Found"}"#) }, "")
+    assert old.contains("too old")
+}
+
+// ---- Repository names and addresses ----
+
+priv fn github_name(name: str) -> bool {
+    let parts = name.split("/")
+    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() || parts[1] == "." || parts[1] == ".." { return false }
+    for i in 0..2 {
+        let bytes: [u8] = parts[i]
+        for c in bytes {
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' { continue }
+            if i == 1 && (c == '_' || c == '.') { continue }
+            return false
+        }
+    }
+    true
+}
+
+priv fn cut_at(text: str, mark: str) -> (str, str) {
+    let at = text.find(mark) ?? text.len()
+    if at == text.len() { return (text.clone(), "") }
+    (text[0..at].clone(), text[at+mark.len()..text.len()].clone())
+}
+
+// Where Git finds a repository, or an empty string for a name it must not use.
+priv fn repository_address(name: str) -> str {
+    if name.is_empty() || name.len() > 200 || name.starts_with("-") { return "" }
+    let bytes: [u8] = name
+    for c in bytes { if c <= 32 || c >= 127 { return "" } }
+    if github_name(name) { return "https://github.com/$name.git" }
+    if name.contains("://") {
+        let (scheme, rest) = cut_at(name, "://")
+        let (host, path) = cut_at(rest, "/")
+        if path.is_empty() || rest.contains("?") || rest.contains("#") { return "" }
+        if scheme == "file" { return if host.is_empty() || host == "localhost" { name.clone() } else { "" } }
+        if host.is_empty() || host.starts_with("-") { return "" }
+        if scheme == "https" { return if host.contains("@") { "" } else { name.clone() } }
+        if scheme != "ssh" { return "" }
+        let (user, server) = cut_at(host, "@")
+        return if !server.is_empty() && user.contains(":") { "" } else { name.clone() }
+    }
+    let (host, path) = cut_at(name, ":")
+    if host.is_empty() || path.is_empty() || path.contains(":") || host.contains("/") { return "" }
+    for c in bytes {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { continue }
+        if c == '-' || c == '_' || c == '.' || c == '/' || c == ':' || c == '@' { continue }
+        return ""
+    }
+    name.clone()
+}
+
+priv fn plain_part(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = text
+    for c in bytes {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+        out.push_byte(if plain { c } else { '-' })
+    }
+    out.to_str() ?? ""
+}
+
+// One folder per repository. Two addresses that end alike must not share one,
+// so anything but a GitHub name also carries a digest of its address.
+priv fn repository_folder(name: str) -> str {
+    let url = repository_address(name)
+    if github_name(name) { return std.text.ascii_lower_str(name).replace("/", "__") }
+    let path = if url.contains("://") { cut_at(cut_at(url, "://").1, "/").1 } else { cut_at(url, ":").1 }
+    while path.starts_with("/") { path = path[1..path.len()].clone() }
+    while path.ends_with("/") { path = path[0..path.len()-1].clone() }
+    if path.ends_with(".git") { path = path[0..path.len()-4].clone() }
+    let parts = path.split("/")
+    let shown = plain_part(parts[parts.len()-1])
+    if parts.len() > 1 { shown = "${plain_part(parts[parts.len()-2])}__$shown" }
+    if shown.len() > 100 { shown = shown[0..100].clone() }
+    let digest = std.enc.hex_32(std.crypto.sha256(url))
+    "${empty_or(shown, "repo")}-${digest[0..12]}"
+}
+
+test "only addresses Git may use are accepted" {
+    assert repository_address("acme/web") == "https://github.com/acme/web.git"
+    for good in ["https://git.example/acme/web.git", "ssh://git@git.example/web", "file:///srv/web", "git@git.example:acme/web.git"] {
+        assert repository_address(good) == good
+    }
+    for bad in ["", "-x", "web", "https://user@git.example/web", "file://server/web", "ftp://git.example/web", "a b/c",
+        "https://git.example/web?x=1", "ssh://a:b@git.example/web", "ext::sh -c id"] {
+        assert repository_address(bad).is_empty()
+    }
+}
+
+test "repository folders are stable and never shared by two addresses" {
+    assert repository_folder("Acme/Web") == "acme__web"
+    let one = repository_folder("file:///srv/one/web.git")
+    assert one.starts_with("one__web-") && one.len() == 21
+    assert one != repository_folder("https://git.example/one/web.git")
+}
+
+priv fn origin_matches(origin: str, w: TaskCheckout) -> bool {
+    if !w.machine {
+        return std.text.ascii_lower_str(runner.commands.repository_name(origin)) == std.text.ascii_lower_str(w.name)
+    }
+    let a = origin.clone()
+    let b = repository_address(w.name)
+    while a.ends_with("/") { a = a[0..a.len()-1].clone() }
+    while b.ends_with("/") { b = b[0..b.len()-1].clone() }
+    a == b && !a.is_empty()
+}
+
+// ---- Git ----
+
+// A repository the hub lent is reached only through the turn's credential
+// socket. Any other uses the Git sign-in this computer already has.
+priv fn work_environment(machine: bool) -> Vec<str> needs { Local, std.sys.Fs, runner.isolation.Probe } {
+    let env: Vec<str> = ["GIT_OPTIONAL_LOCKS=0"]
+    let names: Vec<str> = ["HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "LOGNAME", "SSH_AUTH_SOCK", "SSL_CERT_FILE", "SSL_CERT_DIR",
+        "GIT_SSL_CAINFO", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "all_proxy", "no_proxy"]
+    if machine {
+        names.push("GIT_CONFIG_GLOBAL")
+        names.push("GIT_CONFIG_SYSTEM")
+    }
+    for name in names {
+        let value = host_env(name)
+        if !value.is_empty() { env.push("$name=$value") }
+    }
+    let own = std.sys.Fs.resolve(team_program()) ?? ""
+    let places: Vec<str> = []
+    for place in runner.catalog.search_order(host_env("PATH"), "") {
+        // The turn's gh asks this runner for a token, and the computer's own
+        // sign-in must be the one that answers here.
+        if machine && !own.is_empty() && (std.sys.Fs.resolve("$place/gh") ?? "") == own { continue }
+        places.push(place.clone())
+    }
+    env.push("PATH=${empty_or(std.text.join(places, ":"), "/usr/bin:/bin")}")
+    if machine {
+        env.push("GIT_TERMINAL_PROMPT=0")
+        return env
+    }
+    env.push("GIT_CONFIG_GLOBAL=/dev/null")
+    env.push("GIT_CONFIG_NOSYSTEM=1")
+    let socket = host_env("TICO_CRED_SOCKET")
+    for row in runner.commands.git_environment(team_program(), socket, host_env("HUB_BOT")) { env.push(row.clone()) }
+    for row in runner.commands.git_bearer() { env.push(row.clone()) }
+    env
+}
+
+priv struct GitSaid {
+    ok: bool = false
+    out: str = ""
+    why: str = ""
+}
+
+// No repository hook or monitor program runs for these, and only the listed
+// transports are used, whatever the repository's own settings say.
+priv fn work_git(folder: str, env: Vec<str>, args: Vec<str>) -> GitSaid needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.cwd = folder.clone()
+    cmd.args = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "status.showUntrackedFiles=normal",
+        "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.ssh.allow=always",
+        "-c", "protocol.file.allow=always", "-c", "http.followRedirects=false"]
+    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.env = .Some(env.clone())
+    cmd.timeout_ns = 300000000000
+    let done = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let lines = output.stderr.trim().split("\n")
+            let last = lines[lines.len()-1].trim().clone()
+            if last.len() > 240 { last = "Git gave a long error" }
+            return GitSaid { out: output.stdout.clone(), why: empty_or(last, "no reason given") }
+        },
+        std.sys.IoError { .. } => return GitSaid { why: "Git could not be run or took too long" },
+    }
+    GitSaid { ok: true, out: done.stdout.clone() }
+}
+
+priv fn asked_git(folder: str, env: Vec<str>, args: Vec<str>) -> str needs { std.sys.Process } fails { Kept } {
+    let said = work_git(folder, env, args)
+    if !said.ok {
+        let verb = args[0].clone()
+        fail kept("Git $verb failed: ${said.why}")
+    }
+    said.out.trim()
+}
+
+// ---- Folders and the local proof ----
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    stat.kind is .Dir
+}
+
+priv fn is_present(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)) is .Ok(_) }
+
+// Each part below the workspace is a real folder, made when it is missing.
+priv fn work_folder(workspace: str, relative: str, private: bool) needs { std.sys.Fs } fails { Kept } {
+    let at = workspace.clone()
+    for part in relative.split("/") {
+        at = "$at/$part"
+        if !is_present(at) {
+            let made = (try std.sys.Fs.create_dir_mode(at, if private { 448 } else { 493 })) is .Ok(_)
+            if !made && !is_folder(at) { fail kept("A folder for this worktree could not be made") }
+        }
+        if !is_folder(at) { fail kept("Worktree path must not contain symlinks") }
+    }
+}
+
+// The hub names the folder. It stays in the workspace, outside the base
+// clones, and no part of it is a link.
+priv fn work_path(workspace: str, relative: str) -> str needs { std.sys.Fs } fails { Kept } {
+    if relative.is_empty() || relative.len() > 1000 || relative.starts_with("/") {
+        fail kept("Use a worktree inside the team workspace")
+    }
+    let parts = relative.split("/")
+    if std.text.ascii_lower_str(parts[0]) == "repos" { fail kept("Worktree must stay outside repos") }
+    let at = workspace.clone()
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." || part.contains("\n") { fail kept("Use a worktree inside the team workspace") }
+        at = "$at/$part"
+        if is_present(at) && !is_folder(at) { fail kept("Worktree path must not contain symlinks") }
+    }
+    at
+}
+
+priv fn proof_file(w: TaskCheckout) -> str {
+    let digest = std.enc.hex_32(std.crypto.sha256(w.link))
+    "${w.workspace}/tasks/.checkout-state/$digest.json"
+}
+
+priv fn read_proof(w: TaskCheckout) -> std.json.Value needs { std.sys.Fs } fails { Kept } {
+    let file = proof_file(w)
+    if !is_present(file) { return .Null }
+    let stat = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => fail kept("Worktree proof cannot be read; left as it is") }
+    if !(stat.kind is .File) || stat.len > 1048576 { fail kept("Worktree proof is not a regular file; left as it is") }
+    let proof = json(std.sys.Fs.read_text(file) ?? "")
+    if number(proof, "schema", 0) != 1 { fail kept("Worktree proof is invalid; left as it is") }
+    proof
+}
+
+// The old proof or the new one is there after a crash, never half of one.
+priv fn write_proof(w: TaskCheckout, phase: str) needs { std.sys.Fs } fails { Kept } {
+    work_folder(w.workspace, "tasks/.checkout-state", true)?
+    let row = std.json.object()
+    row.push("schema", std.json.Value.from_u64(1))
+    for pair in proof_pairs(w) { row.push(pair.0, .Str(pair.1.clone())) }
+    row.push("phase", .Str(phase.clone()))
+    let file = proof_file(w)
+    let staged = "$file.next.tmp"
+    std.sys.Fs.write_durable(staged, row.finish().encode(), .Stable) catch {
+        std.sys.IoError { .. } => fail kept("Worktree proof could not be saved")
+    }
+    std.sys.Fs.rename(staged, file) catch { std.sys.IoError { .. } => fail kept("Worktree proof could not be saved") }
+}
+
+priv fn proof_pairs(w: TaskCheckout) -> Vec<(str, str)> {
+    [("link_id", w.link.clone()), ("task_id", w.task.clone()), ("path", w.path.clone()), ("repo", w.name.clone()),
+     ("branch", w.branch.clone()), ("expected_head", w.head.clone()), ("checkout_target", w.target.clone()),
+     ("expected_base", w.base.clone())]
+}
+
+priv fn same_proof(proof: std.json.Value, w: TaskCheckout, but: Vec<str>) -> bool {
+    if !proof.is_object() { return false }
+    for pair in proof_pairs(w) {
+        if !but.contains(pair.0) && string(proof, pair.0) != pair.1 { return false }
+    }
+    true
+}
+
+test "a proof speaks for one registration and one starting commit" {
+    let w = TaskCheckout { link: "l1", task: "t1", path: "tasks/t1/web", name: "acme/web", branch: "tico/t1", head: "a", target: "b", base: "c" }
+    let row = json(r#"{"schema":1,"link_id":"l1","task_id":"t1","path":"tasks/t1/web","repo":"acme/web","branch":"tico/t1","expected_head":"a","checkout_target":"b","expected_base":"c"}"#)
+    assert same_proof(row, w, []) && !same_proof(.Null, w, [])
+    w.head = "d"
+    assert !same_proof(row, w, []) && same_proof(row, w, ["expected_head"])
+}
+
+// ---- The base clone ----
+
+priv fn task_repository(value: str) -> TaskCheckout needs { Local, std.sys.Clock, std.sys.Fs, runner.isolation.Probe } fails { Kept } {
+    let w = TaskCheckout { name: value.clone() }
+    let answer = registration_request(0, "runners/me/repositories", "", "", false)
+    if !success(answer) && answer.status != 404 { fail Kept { reply: hub_refusal(answer, "") } }
+    let listed = rows(field(answer.body, "repositories"))
+    let configured = field(answer.body, "configured")
+    if configured == .Bool(false) || (listed.is_empty() && configured != .Bool(true)) {
+        if repository_address(value).is_empty() { fail kept("Use owner/repo or a Git HTTPS or SSH URL") }
+        w.machine = true
+    } else {
+        let found = false
+        for row in listed {
+            let full = string(row, "full_name")
+            if std.text.ascii_lower_str(full) != std.text.ascii_lower_str(value) || string(row, "access") != "write" { continue }
+            w.name = full
+            w.default_branch = string(row, "default_branch")
+            w.setup = string(row, "setup_command")
+            found = true
+            break
+        }
+        if !found || !github_name(w.name) { fail kept(runner.worktrees.writable_denial(value, listed)) }
+    }
+    w.env = work_environment(w.machine)
+    w
+}
+
+priv fn branch_name(branch: str) -> bool needs { std.sys.Process } {
+    if branch.is_empty() || branch.len() > 200 || branch.starts_with("-") { return false }
+    work_git("/", ["PATH=/usr/bin:/bin", "HOME=/dev/null", "GIT_CONFIG_NOSYSTEM=1"], ["check-ref-format", "--branch", branch.clone()]).ok
+}
+
+priv fn common_folder(folder: str, env: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } fails { Kept } {
+    let said = asked_git(folder, env, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+    std.sys.Fs.resolve(said) catch { std.sys.IoError { .. } => fail kept("The worktree's base clone cannot be read") }
+}
+
+// The workspace's one clone of this repository, brought up to date where the
+// remote answers. An unreachable remote is a warning once a copy exists.
+priv fn work_base(mut w: TaskCheckout) -> str needs { std.sys.Process, std.sys.Fs } fails { Kept } {
+    work_folder(w.workspace, "repos", false)?
+    let path = "${w.workspace}/repos/${repository_folder(w.name)}"
+    let url = repository_address(w.name)
+    if is_present(path) {
+        if !is_folder(path) || !is_folder("$path/.git") { fail kept("Base clone folder is not a Git repository") }
+        if !origin_matches(work_git(path, w.env, ["config", "--get", "remote.origin.url"]).out.trim(), w) {
+            fail kept("Base clone remote does not match this repository")
+        }
+    } else {
+        let args: Vec<str> = ["clone", "--quiet", "--single-branch"]
+        if !w.default_branch.is_empty() {
+            args.push("--branch")
+            args.push(w.default_branch.clone())
+        }
+        args.push("--")
+        args.push(url.clone())
+        args.push(path.clone())
+        let said = work_git(w.workspace, w.env, args)
+        if !said.ok { fail kept("Git clone of ${w.name} failed: ${said.why}") }
+        let mark = std.json.object()
+        mark.push("full_name", .Str(w.name.clone()))
+        std.sys.write_text("$path/.git/tico-managed", mark.finish().encode()) catch {
+            std.sys.IoError { .. } => fail kept("Could not mark managed base clone; check permissions")
+        }
+    }
+    if w.default_branch.is_empty() {
+        let head = work_git(path, w.env, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).out.trim()
+        w.default_branch = std.text.strip_prefix(head, "origin/") ?? ""
+    }
+    if !branch_name(w.default_branch) { fail kept("Repository default branch is missing; refresh Repositories") }
+    let branch = w.default_branch.clone()
+    let tracking = "refs/remotes/origin/$branch"
+    let fetched = work_git(path, w.env, ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", "origin", "+refs/heads/$branch:$tracking"])
+    if !fetched.ok {
+        if !work_git(path, w.env, ["show-ref", "--verify", tracking.clone()]).ok {
+            fail kept("Git fetch of ${w.name} failed: ${fetched.why}")
+        }
+        w.warning = "Could not refresh origin; using the base clone (age unknown)"
+    }
+    // A push of the task branch then moves its own tracking ref.
+    let _ = asked_git(path, w.env, ["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"])?
+    let _ = asked_git(path, w.env, ["symbolic-ref", "refs/remotes/origin/HEAD", tracking])?
+    path
+}
+
+// ---- The checkout ----
+
+priv fn work_verify(w: TaskCheckout, full: str) needs { std.sys.Process, std.sys.Fs } fails { Kept } {
+    let link = std.sys.Fs.lstat("$full/.git") catch { std.sys.IoError { .. } => fail kept("Tracked path is not a Git worktree; left as it is") }
+    if !(link.kind is .File) { fail kept("Tracked path is not a Git worktree; left as it is") }
+    if !origin_matches(asked_git(full, w.env, ["config", "--get", "remote.origin.url"])?, w) {
+        fail kept("Worktree repository does not match its task link; left as it is")
+    }
+    if asked_git(full, w.env, ["symbolic-ref", "--short", "HEAD"])? != w.branch {
+        fail kept("Worktree branch does not match its task link; left as it is")
+    }
+    let common = common_folder(full, w.env)?
+    if !common.starts_with("${w.workspace}/") { fail kept("Worktree base must be inside the team workspace") }
+    if !w.base.is_empty() && std.enc.hex_32(std.crypto.sha256(common)) != w.base {
+        fail kept("Worktree is attached to a different managed base clone; left as it is")
+    }
+}
+
+priv fn work_registered(base: str, full: str, env: Vec<str>) -> bool needs { std.sys.Process } fails { Kept } {
+    for line in asked_git(base, env, ["worktree", "list", "--porcelain"])?.lines() { if line == "worktree $full" { return true } }
+    false
+}
+
+priv fn work_report(w: TaskCheckout, state: str) needs { Local, std.sys.Clock } fails { Kept } {
+    let row = std.json.object()
+    row.push("state", .Str(if state == "ready" { "present" } else { "pending" }))
+    row.push("setup_pending", .Bool(state != "ready"))
+    row.push("checkout_state", .Str(state.clone()))
+    row.push("expected_head", .Str(w.head.clone()))
+    row.push("checkout_target", .Str(w.target.clone()))
+    row.push("expected_base", .Str(w.base.clone()))
+    let _ = work_ask("tasks/${w.task}/links/${w.link}", row.finish().encode())?
+}
+
+// Confirm that a checkout is exactly what was planned before anything builds
+// on it. A stopped attempt may have left some of its files out.
+priv fn work_complete(w: TaskCheckout, full: str) needs { std.sys.Process, std.sys.Fs } fails { Kept } {
+    work_verify(w, full)?
+    if asked_git(full, w.env, ["rev-parse", "HEAD"])? != w.head {
+        fail kept("Interrupted checkout moved from its recorded commit; left as it is")
+    }
+    let proof = read_proof(w)?
+    let phase = string(proof, "phase")
+    if !same_proof(proof, w, []) { fail kept("Worktree proof does not match this task registration; kept unchanged") }
+    if phase != "materializing" && phase != "checkout_complete" {
+        fail kept("Worktree is not in a resumable checkout phase; kept unchanged")
+    }
+    if !asked_git(full, w.env, ["status", "--porcelain", "--untracked-files=normal"])?.is_empty() {
+        fail kept("Checkout contents changed or are incomplete; kept worktree without restoring files")
+    }
+    if phase == "materializing" { write_proof(w, "checkout_complete")? }
+}
+
+// The commit is told to the hub and written here before Git makes the folder.
+// Whoever continues after a crash can tell an unfinished checkout from one a
+// person emptied.
+priv fn work_create(mut w: TaskCheckout, full: str, base: str)
+    needs { Local, std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Kept } {
+    let mine = "refs/heads/${w.branch}"
+    let start = "refs/remotes/origin/${w.default_branch}"
+    let identity = std.enc.hex_32(std.crypto.sha256(common_folder(base, w.env)?))
+    let fresh = w.state == "queued"
+    if fresh {
+        w.target = if work_git(base, w.env, ["show-ref", "--verify", mine.clone()]).ok { mine.clone() } else { start.clone() }
+        w.head = asked_git(base, w.env, ["rev-parse", "--verify", w.target.clone()])?
+        w.base = identity
+        work_report(w, "initializing")?
+        w.state = "initializing"
+    } else {
+        if w.head.is_empty() || w.target.is_empty() || w.base != identity {
+            fail kept("Managed base clone changed since initialization; kept worktree unchanged")
+        }
+        if (w.target != mine && w.target != start) || work_git(base, w.env, ["rev-parse", "--verify", w.target.clone()]).out.trim() != w.head {
+            fail kept("Task branch changed since checkout initialization; left as it is")
+        }
+    }
+    if !is_present(full) {
+        let proof = read_proof(w)?
+        if work_registered(base, full, w.env)? { fail kept("Git still registers the missing worktree; preserved for recovery") }
+        // A new registration may reuse a removed one of the same task. Its
+        // starting commit has usually moved since.
+        let moved: Vec<str> = if fresh { ["expected_head", "checkout_target"] } else { [] }
+        if !proof.is_null() && !same_proof(proof, w, moved) { fail kept("Worktree proof does not match this task registration; kept unchanged") }
+        let phase = string(proof, "phase")
+        if !proof.is_null() && !fresh && phase != "planned" && phase != "materializing" {
+            fail kept("A previously materialized worktree is missing; preserved for recovery")
+        }
+        let parent = std.path.parent(w.path) ?? ""
+        if !parent.is_empty() && parent != "." { work_folder(w.workspace, parent, false)? }
+        write_proof(w, "materializing")?
+        let args: Vec<str> = if w.target == mine { ["worktree", "add", full.clone(), w.branch.clone()] }
+            else { ["worktree", "add", "--no-track", "-b", w.branch.clone(), full.clone(), w.target.clone()] }
+        let _ = asked_git(base, w.env, args)?
+    }
+    work_complete(w, full)?
+    work_report(w, "checkout_ready")?
+    w.state = "checkout_ready"
+}
+
+// The repository's own setup command gets the tools of this computer and no
+// credential. Its output is not kept.
+priv fn work_setup(mut w: TaskCheckout, full: str) needs { Local, std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Kept } {
+    if w.state != "checkout_ready" && w.state != "setup_failed" && w.state != "setup_running" {
+        fail kept("Worktree is not ready; no initialization or setup completion was recorded")
+    }
+    let proof = read_proof(w)?
+    if w.head.is_empty() || w.base.is_empty() || !same_proof(proof, w, []) {
+        fail kept("Worktree proof does not match this task registration; kept unchanged")
+    }
+    let phase = string(proof, "phase")
+    if phase == "planned" || phase == "materializing" { fail kept("Worktree setup has no completed checkout proof; kept unchanged") }
+    work_verify(w, full)?
+    if asked_git(full, w.env, ["rev-parse", "HEAD"])? != w.head { fail kept("Worktree moved from its recorded setup commit; kept unchanged") }
+    if phase != "ready" || w.state != "setup_running" {
+        write_proof(w, "setup_running")?
+        work_report(w, "setup_running")?
+        let why = if w.setup.is_empty() { "" } else { setup_problem(w.setup, full) }
+        if !why.is_empty() {
+            write_proof(w, "setup_failed")?
+            work_report(w, "setup_failed")?
+            fail kept(why)
+        }
+        write_proof(w, "ready")?
+    }
+    work_report(w, "ready")?
+    w.state = "ready"
+}
+
+priv fn setup_problem(command: str, full: str) -> str needs { Local, std.sys.Process } {
+    let child = std.sys.command("/bin/sh")
+    child.args = ["-c", "exec >/dev/null 2>&1; eval \"$$1\"", "sh", command.clone()]
+    child.cwd = full.clone()
+    let env: Vec<str> = []
+    for name in ["PATH", "HOME", "SHELL", "LANG", "LC_ALL", "TZ", "TMPDIR", "VIRTUAL_ENV", "CONDA_PREFIX", "PYENV_ROOT", "CARGO_HOME",
+        "RUSTUP_HOME", "GOPATH", "JAVA_HOME"] {
+        let value = host_env(name)
+        if !value.is_empty() { env.push("$name=$value") }
+    }
+    child.env = .Some(env)
+    child.timeout_ns = 600000000000
+    let _ = std.sys.Process.run(child) catch {
+        std.sys.Nonzero { output } => {
+            let how = "stopped"
+            if output.status is .Code { code } { how = "exit $code" }
+            return "Worktree created but setup failed ($how); run setup again; setup has no credentials, so network authentication must be configured outside setup"
+        },
+        std.sys.IoError { .. } => return "Worktree setup timed out; run setup again",
+    }
+    ""
+}
+
+// ---- The three operations ----
+
+priv fn told(row: std.json.Value, detail: std.json.Value, key: str) -> str { empty_or(string(detail, key), string(row, key)) }
+
+// The hub's row, with its detail folded in. The registration answer has the
+// detail beside the other fields already.
+priv fn work_row(mut w: TaskCheckout, row: std.json.Value, link: str) {
+    let detail = field(row, "detail")
+    w.link = link.clone()
+    w.path = string(row, "path")
+    w.branch = string(row, "branch")
+    w.state = empty_or(told(row, detail, "checkout_state"), "queued")
+    w.head = told(row, detail, "expected_head")
+    w.target = told(row, detail, "checkout_target")
+    w.base = told(row, detail, "expected_base")
+}
+
+priv fn work_answer(w: TaskCheckout, row: std.json.Value, full: str) -> str {
+    let out = command_row(row, "state", .Str("present"))
+    out = command_row(out, "checkout_state", .Str("ready"))
+    out = command_row(out, "setup_pending", .Bool(false))
+    out = command_row(out, "workspace_path", .Str(full.clone()))
+    if !w.warning.is_empty() { out = command_row(out, "warning", .Str(w.warning.clone())) }
+    out.encode()
+}
+
+priv fn work_lock(w: TaskCheckout) -> i32 needs { std.sys.Fs, runner.isolation.Probe } fails { Kept } {
+    work_folder(w.workspace, "tasks/.locks", false)?
+    let digest = std.enc.hex_32(std.crypto.sha256(w.path))
+    let held = runner.isolation.Probe.lock("${w.workspace}/tasks/.locks/${digest[0..2]}", 60000)
+    if held < 0 { fail kept("Another worktree step is still running for this task; try again") }
+    held
+}
+
+priv fn work_continue(mut w: TaskCheckout, full: str, only_setup: bool)
+    needs { Local, std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Kept } {
+    if w.state == "ready" {
+        if !is_present(full) { fail kept("Missing worktree is not in a resumable initialization state") }
+        work_verify(w, full)?
+        let proof = read_proof(w)?
+        if !same_proof(proof, w, []) || string(proof, "phase") != "ready" {
+            fail kept("Ready worktree has no completed local setup record; kept unverified")
+        }
+        return
+    }
+    if (w.state == "setup_running" || w.state == "setup_failed") && !only_setup {
+        fail kept("Setup did not finish; use tico task worktree setup to retry explicitly")
+    }
+    if w.state == "queued" && is_present(full) {
+        fail kept("Worktree path already exists without an initialization record; kept unchanged")
+    }
+    if w.state == "queued" || w.state == "initializing" {
+        let base = work_base(mut w)?
+        work_create(mut w, full, base)?
+    }
+    if !is_present(full) { fail kept("Worktree is missing; restore it before setup") }
+    work_setup(mut w, full)?
+}
+
+priv fn work_add(workspace: str, task: str, value: str) -> str
+    needs { Local, std.sys.Clock, std.sys.Process, std.sys.Fs, runner.isolation.Probe } fails { Kept } {
+    let w = task_repository(value)?
+    w.workspace = workspace.clone()
+    w.task = task.clone()
+    let ask = std.json.object()
+    ask.push("repo", .Str(w.name.clone()))
+    let row = work_ask("tasks/$task/worktrees", ask.finish().encode())?
+    work_row(mut w, row, string(row, "link_id"))
+    let full = work_steps(mut w, false) catch {
+        Kept { reply } => {
+            // Nothing usable was made, so the hub shows it waiting and not as
+            // whatever it last was.
+            if !is_present("$workspace/${w.path}/.git") {
+                let _ = registration_request(0, "tasks/$task/links/${w.link}", "{\"state\":\"pending\"}", "", false)
+            }
+            fail Kept { reply: reply.clone() }
+        }
+    }
+    work_answer(w, row, full)
+}
+
+priv fn work_steps(mut w: TaskCheckout, only_setup: bool) -> str
+    needs { Local, std.sys.Clock, std.sys.Process, std.sys.Fs, runner.isolation.Probe } fails { Kept } {
+    let full = work_path(w.workspace, w.path)?
+    if !identifier(w.link) || !branch_name(w.branch) { fail kept("Invalid worktree branch") }
+    let held = work_lock(w)?
+    let problem = ""
+    work_continue(mut w, full, only_setup) catch { Kept { reply } => { problem = reply.clone() } }
+    runner.isolation.Probe.unlock(held)
+    if !problem.is_empty() { fail Kept { reply: problem } }
+    full
+}
+
+priv fn work_again(workspace: str, task: str, value: str) -> str
+    needs { Local, std.sys.Clock, std.sys.Process, std.sys.Fs, runner.isolation.Probe } fails { Kept } {
+    let w = task_repository(value)?
+    w.workspace = workspace.clone()
+    w.task = task.clone()
+    let found: std.json.Value = .Null
+    for row in rows(field(work_ask("tasks/$task/links", "")?, "links")) {
+        let state = string(row, "state")
+        if string(row, "kind") != "worktree" || (state != "present" && state != "pending") ||
+            std.text.ascii_lower_str(string(row, "repo")) != std.text.ascii_lower_str(w.name) { continue }
+        // One whose setup is unfinished is the one meant.
+        let unfinished = string(field(row, "detail"), "checkout_state") != "ready"
+        if found.is_null() || unfinished { found = row.clone() }
+        if unfinished { break }
+    }
+    if found.is_null() { fail kept("No worktree needing setup for this repository on the task") }
+    work_row(mut w, found, string(found, "id"))
+    if w.state == "queued" { fail kept("Worktree is missing; restore it before setup") }
+    let full = work_steps(mut w, true)?
+    work_answer(w, found, full)
+}
+
+priv fn work_attach(workspace: str, task: str, value: str) -> str
+    needs { Local, std.sys.Clock, std.sys.Process, std.sys.Fs, runner.isolation.Probe } fails { Kept } {
+    let given = std.text.strip_prefix(value, "$workspace/") ?? value
+    let full = work_path(workspace, given)?
+    let link = std.sys.Fs.lstat("$full/.git") catch { std.sys.IoError { .. } => fail kept("Attach needs a Git worktree, not a base clone") }
+    if !(link.kind is .File) { fail kept("Attach needs a Git worktree, not a base clone") }
+    // Which repository it is comes from the checkout, before the hub says
+    // whether this bot may use it.
+    let probe = work_environment(true)
+    if !common_folder(full, probe)?.starts_with("$workspace/") { fail kept("Worktree base must be inside the team workspace") }
+    let origin = asked_git(full, probe, ["config", "--get", "remote.origin.url"])?
+    let w = task_repository(empty_or(runner.commands.repository_name(origin), origin))?
+    w.workspace = workspace.clone()
+    w.task = task.clone()
+    let branch = asked_git(full, w.env, ["symbolic-ref", "--short", "HEAD"])?
+    if !branch_name(branch) { fail kept("Invalid worktree branch") }
+    let ask = std.json.object()
+    ask.push("path", .Str(given.clone()))
+    ask.push("repo", .Str(w.name.clone()))
+    ask.push("branch", .Str(branch))
+    let row = work_ask("tasks/$task/worktrees/attach", ask.finish().encode())?
+    work_row(mut w, row, string(row, "link_id"))
+    let held = work_lock(w)?
+    let problem = ""
+    work_certify(mut w, full) catch { Kept { reply } => { problem = reply.clone() } }
+    runner.isolation.Probe.unlock(held)
+    if !problem.is_empty() { fail Kept { reply: problem } }
+    work_answer(w, row, full)
+}
+
+// A checkout made by hand is recorded as it stands: complete, on its own
+// branch and known to its base clone. An earlier proof is kept, because later
+// commits must not move the starting point.
+priv fn work_certify(mut w: TaskCheckout, full: str) needs { Local, std.sys.Clock, std.sys.Process, std.sys.Fs } fails { Kept } {
+    let common = common_folder(full, w.env)?
+    w.base = std.enc.hex_32(std.crypto.sha256(common))
+    work_verify(w, full)?
+    if !work_registered(std.path.parent(common) ?? common, full, w.env)? {
+        fail kept("Attached path is not registered in its managed base; kept unchanged")
+    }
+    let proof = read_proof(w)?
+    if !proof.is_null() {
+        if !same_proof(proof, w, ["expected_head", "checkout_target"]) || string(proof, "phase") != "ready" {
+            fail kept("Attached worktree has no matching completed local proof; kept unchanged")
+        }
+        w.head = string(proof, "expected_head")
+        w.target = string(proof, "checkout_target")
+    } else {
+        if !asked_git(full, w.env, ["ls-files", "--deleted"])?.is_empty() {
+            fail kept("Attached worktree has missing tracked files; kept unchanged and unverified")
+        }
+        w.head = asked_git(full, w.env, ["rev-parse", "HEAD"])?
+        w.target = "refs/heads/${w.branch}"
+        write_proof(w, "ready")?
+    }
+    work_report(w, "ready")?
+}
+
+priv fn work_task(given: str) -> str needs { Local, std.sys.Clock } fails { Kept } {
+    let named = empty_or(given, host_env("HUB_TASK_ID"))
+    if named.is_empty() || host_env("HUB_BOT").is_empty() || host_env("HUB_WORKSPACE").is_empty() {
+        fail kept("Task worktrees need a bot run and a task; use --task when this run has no current task")
+    }
+    if given.is_empty() { return named }
+    let id = string(field(work_ask("tasks/${query_quote(named)}", "")?, "task"), "id")
+    if !identifier(id) { fail kept("The task id could not be resolved to its canonical id") }
+    id
+}
+
+priv fn work_run(operation: str, value: str, task: str) -> str
+    needs { Local, std.sys.Clock, std.sys.Process, std.sys.Fs, runner.isolation.Probe } fails { Kept } {
+    let id = work_task(task)?
+    let workspace = std.sys.Fs.resolve(host_env("HUB_WORKSPACE")) catch {
+        std.sys.IoError { .. } => fail kept("The team workspace cannot be read")
+    }
+    if operation == "add" { return work_add(workspace, id, value)? }
+    if operation == "attach" { return work_attach(workspace, id, value)? }
+    work_again(workspace, id, value)?
+}
+
+// worktree OPERATION [--task TASK] [--] VALUE
+priv fn task_worktree(args: Vec<str>) -> u8
+    needs { Local, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio, runner.isolation.Probe } {
+    let operation = arg(args, 1)
+    let task = ""
+    let words: Vec<str> = []
+    let i: u64 = 2
+    let plain = false
+    while i < args.len() {
+        if !plain && args[i] == "--" { plain = true }
+        else if !plain && args[i] == "--task" {
+            i += 1
+            task = arg(args, i)
+            if task.is_empty() { return usage_error("argument --task: expected one argument") }
+        } else if !plain && args[i].starts_with("--") { return usage_error("unknown option ${args[i]}") }
+        else { words.push(args[i].clone()) }
+        i += 1
+    }
+    let known: Vec<str> = ["add", "attach", "setup"]
+    if !known.contains(operation) || words.len() != 1 { return usage_error("expected worktree add, attach or setup and one repository or path") }
+    let target = lease_target("", host_env("HUB_TOKEN"))
+    let origin = host_env("HUB_API_URL")
+    let trust = if origin.starts_with("https://") { turn_trust() } else { Trust {} }
+    if target.is_empty() || !trust.problem.is_empty() || Local.live(origin, target, trust.path) != 1 {
+        let _ = output(kept_reply("Task worktrees need a bot run and a task; use --task when this run has no current task"))
+        return 1
+    }
+    let answer = work_run(operation, words[0], task) catch {
+        Kept { reply } => {
+            let _ = output(reply)
+            return 1
+        }
+    }
+    if output(answer) { 0 } else { 1 }
+}

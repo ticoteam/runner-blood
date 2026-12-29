@@ -14,6 +14,7 @@
 #endif
 #include <arpa/inet.h>
 #include <curl/curl.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -33,13 +34,16 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #ifdef __linux__
 #include <sys/prctl.h>
 #include <sys/random.h>
 #endif
 
 enum { STDIO, LISTENER, SOCKET, UPSTREAM, CHILD, HOLD };
-enum { TAIL = 4096 };
+enum { TAIL = 4096, RECORD = 16384 };
 
 struct live {
     int kind;
@@ -53,6 +57,9 @@ struct live {
     CURL *easy;
     CURLM *multi;
     char *deny;             /* further refused addresses, one per line */
+    int tls;                /* upstream: https */
+    uint8_t *record;        /* upstream: bytes the last send could not place */
+    size_t record_len;
     uint8_t *tail;
     size_t tail_len;
     struct live *next;
@@ -65,6 +72,8 @@ static void on_stop(int sig) { (void)sig; live_stop = 1; }
 int32_t dev_live_prepare(void) {
     umask(077);
     signal(SIGPIPE, SIG_IGN);
+    /* Ignored by some parents. The exit codes of our children need it. */
+    signal(SIGCHLD, SIG_DFL);
     struct sigaction action;
     memset(&action, 0, sizeof action);
     action.sa_handler = on_stop;
@@ -124,6 +133,7 @@ static void untrack(struct live *h) {
         if (*p == h) { *p = h->next; break; }
     free(h->deny);
     free(h->tail);
+    free(h->record);
     free(h);
 }
 
@@ -289,10 +299,15 @@ static struct sockaddr_in local(uint64_t port) {
 }
 
 /* Only ever this computer's own loopback, on a port the system picks. */
-void *dev_live_listen(void) {
+/* A port of the system's choice, or the one a relay that stopped had. */
+void *dev_live_listen(uint64_t port) {
+    if (port > 65535) return NULL;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return NULL;
-    struct sockaddr_in at = local(0);
+    struct sockaddr_in at = local(port);
+    /* Connections that ended with the old relay still hold the port. */
+    int again = 1;
+    if (port && setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &again, sizeof again)) { close(fd); return NULL; }
     if (bind(fd, (struct sockaddr *)(void *)&at, sizeof at) || listen(fd, 128)) { close(fd); return NULL; }
     return own_socket(fd, LISTENER);
 }
@@ -307,7 +322,12 @@ uint64_t dev_live_port(struct live *h) {
 void *dev_live_accept(struct live *h) {
     if (h->kind != LISTENER) return NULL;
     int fd = accept(h->in, NULL, NULL);
-    if (fd < 0) { h->want_read = 1; return NULL; }
+    if (fd < 0) {
+        /* Without a free descriptor the caller stays in the queue and poll()
+         * reports it at once, so only the time limit of the wait may wake us. */
+        h->want_read = errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNABORTED;
+        return NULL;
+    }
     return own_socket(fd, SOCKET);
 }
 
@@ -370,6 +390,54 @@ static curl_socket_t open_checked(void *ctx, curlsocktype purpose, struct curl_s
     return fd;
 }
 
+/* A function of the TLS library that libcurl brought along. macOS programs hold
+ * a second TLS library whose functions have the same names, and handing it the
+ * first one's objects corrupts memory. So there the library is named. */
+static void *tls_function(const char *name) {
+#ifdef __APPLE__
+    for (uint32_t i = 0; i < _dyld_image_count(); ++i) {
+        const char *path = _dyld_get_image_name(i);
+        if (!path || !strstr(path, "/libssl.")) continue;
+        void *library = dlopen(path, RTLD_LAZY | RTLD_NOLOAD);
+        if (!library) continue;
+        void *found = dlsym(library, name);
+        dlclose(library);
+        return found;
+    }
+    return NULL;
+#else
+    return dlsym(RTLD_DEFAULT, name);
+#endif
+}
+
+/* libcurl tells OpenSSL to take a connection that merely broke off for one that
+ * was closed properly. Whoever cuts the line could then shorten an answer that
+ * ends with its connection, and nobody would notice. Take that back. Apple's
+ * library has no such option, and `goodbye` below decides alone. */
+static CURLcode strict_end(CURL *easy, void *context, void *unused) {
+    (void)easy;
+    (void)unused;
+#ifndef __APPLE__
+    uint64_t (*clear)(void *, uint64_t);
+    *(void **)&clear = tls_function("SSL_CTX_clear_options");
+    if (clear) clear(context, UINT64_C(1) << 7); /* SSL_OP_IGNORE_UNEXPECTED_EOF */
+#else
+    (void)context;
+#endif
+    return CURLE_OK;
+}
+
+/* Whether the other side said that it was done, rather than just went away.
+ * What cannot be known counts as cut. */
+static int goodbye(struct live *h) {
+    if (!h->tls) return 1;
+    struct curl_tlssessioninfo *info = NULL;
+    int (*seen)(const void *);
+    *(void **)&seen = tls_function("SSL_get_shutdown");
+    return seen && curl_easy_getinfo(h->easy, CURLINFO_TLS_SSL_PTR, &info) == CURLE_OK && info &&
+           info->backend == CURLSSLBACKEND_OPENSSL && info->internals && (seen(info->internals) & 2);
+}
+
 /* Connect to `scheme://host:port` and stop there. TLS verifies the certificate
  * and the name. `ca` replaces the system roots for a fixture and can never
  * turn verification off. The Blood caller validated `origin`. */
@@ -382,6 +450,7 @@ void *dev_live_upstream(const char *origin, size_t on, const char *ca, size_t cn
     if (!h) return NULL;
     h->state = 0;
     h->self = self != 0;
+    h->tls = !strncmp(url, "https:", 6);
     if (dn) {
         h->deny = malloc(dn + 1);
         if (!h->deny) goto fail;
@@ -409,6 +478,8 @@ void *dev_live_upstream(const char *origin, size_t on, const char *ca, size_t cn
     SET(TCP_NODELAY, 1L);
     if (cn) SET(CAINFO, bundle);
 #undef SET
+    /* Refused by TLS libraries that have no such context. */
+    (void)curl_easy_setopt(h->easy, CURLOPT_SSL_CTX_FUNCTION, strict_end);
     if (curl_multi_add_handle(h->multi, h->easy) != CURLM_OK) goto fail;
     return h;
 fail:
@@ -697,7 +768,7 @@ int64_t dev_live_read(struct live *h, uint8_t *out, size_t cap) {
         size_t n = 0;
         CURLcode rc = curl_easy_recv(h->easy, out, cap, &n);
         if (rc == CURLE_AGAIN) { h->want_read = 1; return 0; }
-        return rc != CURLE_OK ? -2 : n ? (int64_t)n : -1;
+        return rc != CURLE_OK ? -2 : n ? (int64_t)n : goodbye(h) ? -1 : -2;
     }
     if (h->in < 0) return -1;
     if (h->kind == STDIO && !at_once(h->in, POLLIN)) { h->want_read = 1; return 0; }
@@ -711,9 +782,20 @@ int64_t dev_live_write(struct live *h, const uint8_t *data, size_t size) {
     if (h->kind == LISTENER || h->kind == HOLD || h->state != 1 || !size) return -2;
     h->want_write = 0;
     if (h->kind == UPSTREAM) {
+        /* TLS has already sealed the record it could not send. It wants the same
+         * bytes from the same place again, while the caller's queue may have
+         * grown and moved. So a record waits in a buffer of its own. The queue
+         * still begins with these bytes: they leave it once they are sent. */
+        if (!h->record && !(h->record = malloc(RECORD))) return -2;
+        if (!h->record_len) {
+            h->record_len = size < RECORD ? size : RECORD;
+            memcpy(h->record, data, h->record_len);
+        }
+        if (size < h->record_len) return -2;
         size_t n = 0;
-        CURLcode rc = curl_easy_send(h->easy, data, size, &n);
+        CURLcode rc = curl_easy_send(h->easy, h->record, h->record_len, &n);
         if (rc == CURLE_AGAIN || (rc == CURLE_OK && !n)) { h->want_write = 1; return 0; }
+        h->record_len = 0;
         return rc == CURLE_OK ? (int64_t)n : -2;
     }
     if (h->out < 0) return -2;
