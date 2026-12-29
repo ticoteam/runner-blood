@@ -35,6 +35,7 @@ priv fn retire_home(slot: TurnHome) needs { std.sys.Fs } {
         let _ = try std.sys.Fs.remove_tree(slot.path)
         return
     }
+    if slot.owner == "plan" { plan_home_close(".", slot.path, slot.runtime); return }
     if home_revision(slot) == 0 { return }
     let _ = try std.sys.Fs.remove("${slot.path}/revision.json")
     if home_owner(slot.path) != slot.owner { return }
@@ -52,6 +53,7 @@ priv fn unused_homes(mut pool: Pool, turns: Vec<Turn>) needs { std.sys.Fs } {
         for child in pool.children { if child.plan_home == path { busy = true } }
         for job in pool.reaping { if job.homes.contains(path) { busy = true } }
         for t in turns { if t.plan_home == path || t.shell_home == path || (pool.homes[i].owner == "real" && pool.homes[i].plan == t.id) { busy = true } }
+        if pool.homes[i].owner == "plan" && plan_home_used(pool, turns, path) { busy = true }
         if !busy {
             if pool.homes.try_remove(i) is .Some(slot) { retire_home(slot) }
         }
@@ -251,7 +253,7 @@ priv fn notice_rotation(mut pool: Pool, mut t: Turn) needs { std.sys.Fs } {
     }
 }
 
-priv fn send_rotation(mut pool: Pool, mut t: Turn, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
+priv fn send_rotation(mut pool: Pool, mut t: Turn, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local, std.sys.Fs } {
     let id = t.rotation.subscription.clone()
     if id.is_empty() { return true }
     let aid = t.id.clone()
@@ -262,6 +264,7 @@ priv fn send_rotation(mut pool: Pool, mut t: Turn, now: u64, mut scratch: std.by
     let reply = browser_http(mut t.rotation.poll, t.port, "runner-model-subscription-refresh",
         body, "subscription:$aid:$id", now, mut scratch)
     let .Some(r) = reply else { return false }
+    if success(r) { plan_login_returned(mut pool, t, flag(r.body, "stored")) }
     if success(r) && !t.rotation.attempt_only {
         if pool.kept.lookup(id) is .Some(saved) {
             // An older response cannot roll back another turn's update.
