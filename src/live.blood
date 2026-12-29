@@ -1,0 +1,103 @@
+// Commands against a real registration. A folder that holds the .synthetic
+// mark never gets here, whatever its registration says.
+namespace runner
+
+priv fn real_command(command: str) -> bool {
+    let known: Vec<str> = ["enroll", "status", "doctor", "adopt", "run", "update", "service"]
+    known.contains(command)
+}
+
+// Spell --option=value as two words. Only the listed options are split.
+priv fn split_options(args: Vec<str>, options: Vec<str>) -> Vec<str> {
+    let words: Vec<str> = []
+    for a in args {
+        let split = false
+        if a.starts_with("--") && a.contains("=") {
+            for option in options {
+                if a.starts_with("$option=") {
+                    words.push(option.clone())
+                    words.push(a[option.len()+1..a.len()].clone())
+                    split = true
+                    break
+                }
+            }
+        }
+        if !split { words.push(a.clone()) }
+    }
+    words
+}
+
+priv fn live_doctor(r: Registration) -> u8 needs { Local, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let assigned = command_request(r.port, "runners/assignments", "", "")
+    if !success(assigned) { return command_error("reading assignments", assigned) }
+    let company = command_request(r.port, "config", "", "")
+    let logins = success(company) && flag(company.body, "computer_logins_v1")
+    let repos = command_request(r.port, "runners/me/repositories", "", "")
+    let repositories: std.json.Value = if success(repos) { repos.body.clone() } else { .Null }
+    let (code, body) = runner.commands.doctor(measured_config(r), assigned.body, repositories, logins, BUILD_ID)
+    let report = json(body)
+    if !report.is_object() { return give_up("the readiness report could not be built") }
+    let secrets = std.path.join(string(r.data, "projects_dir"), "secrets")
+    report = command_row(report, "credentials_directory", .Str(secrets))
+    report = command_row(report, "note", .Str("Checked this computer and its hub. No model calls were made."))
+    if output(pretty(report)) { code } else { 1 }
+}
+
+// Take the registration's lock, migrate what older releases left, then serve.
+// Everything from here on runs inside the private state folder.
+priv fn live_run(r: Registration) -> u8
+    needs { Local, JobProcess, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.storage.SQLite, std.sys.Stdio, runner.worktrees.MergeGit } {
+    let state = state_folder(r)
+    let held = Local.live_state(state)
+    if held == 0 { return give_up("A runner process already holds this registration") }
+    if held < 0 { return give_up("cannot open the private state folder $state") }
+    let current = read_registration(r.path)
+    if !current.problem.is_empty() { return give_up(current.problem) }
+    let _ = mail_retire_once(string(current.data, "projects_dir"), r.folder, state, operator_files())
+    let (data, retired) = retire_capacity(current.data)
+    if retired && !replace_private(r.path, pretty(data)) {
+        std.sys.Stdio.eprintln("Tico runner: could not save ${r.path}; the old capacity setting is retired for this run only")
+    }
+    current.data = data
+    // A handoff left for an earlier process is this one's own start.
+    let _ = update_handed_off()
+    if !flag(current.data, "claim_work") {
+        std.sys.Stdio.eprintln("Tico runner: connected without taking work; set \"claim_work\": true in ${r.path} to take turns")
+    }
+    run_loop(r.port, measured_config(current)) catch {
+        e => {
+            std.sys.Stdio.eprintln("tico-runner: the local store failed: $e")
+            1
+        }
+    }
+}
+
+priv fn live_dispatch(args: Vec<str>, named: str) -> u8
+    needs { Local, JobProcess, std.sys.Fs, std.sys.Process, std.sys.Clock, runner.storage.SQLite, std.sys.Stdio, runner.worktrees.MergeGit } {
+    let command = arg(args, 0)
+    let path = absolute(if named.is_empty() { default_registration() } else { named.clone() })
+    if path.is_empty() { return usage_error("there is no default registration without HOME; use --config PATH") }
+    if command == "enroll" { return enroll(path, args) }
+    if args.len() != 1 && (command == "run" || command == "status" || command == "doctor") {
+        return usage_error("$command takes no arguments")
+    }
+    let r = read_registration(path)
+    if !r.problem.is_empty() { return give_up(r.problem) }
+    if command == "service" { return service_command(r, args) }
+    if command == "update" { return update_command(r, args) }
+    let announce = command == "run" || command == "doctor"
+    let problem = connect_hub(r.origin, string(r.data, "token"), announce)
+    if !problem.is_empty() { return give_up(problem) }
+    match command {
+        "status" => status(r.port, string(r.data, "runner_id")),
+        "adopt" => adopt(r.port, r.data, args),
+        "doctor" => live_doctor(r),
+        _ => live_run(r),
+    }
+}
+
+test "only listed options are split and only real commands leave the fixture rules" {
+    let words = split_options(["adopt", "--team=a=b", "--other=c", "--bot"], ["--team", "--bot"])
+    assert words.len() == 5 && words[1] == "--team" && words[2] == "a=b" && words[3] == "--other=c"
+    assert real_command("enroll") && real_command("run") && !real_command("bench") && !real_command("") && !real_command("git-credential")
+}

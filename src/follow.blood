@@ -1,0 +1,210 @@
+// Contract adapted from Tico runner-rs/src/follow.rs and its release updater
+// at c4cf6bd113, Apache-2.0. A release is checked before it can run, and an
+// operator names both the version and where it comes from. This development
+// runner publishes none, so there is no default source and no polling.
+namespace runner
+
+priv const MAX_ASSET: u64 = 67108864
+priv const MAX_SUMS: u64 = 65536
+
+// Decimal parts with an optional suffix. It becomes part of a URL.
+priv fn release_version(text: str) -> bool {
+    if text.is_empty() || text.len() > 64 || text.contains("..") || text.ends_with(".") { return false }
+    if text.byte(0) < '0' || text.byte(0) > '9' || !text.contains(".") { return false }
+    let bytes: [u8] = text
+    for c in bytes {
+        if (c < '0' || c > '9') && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && c != '.' && c != '-' { return false }
+    }
+    true
+}
+
+priv fn release_asset(mac: bool, arm: bool) -> str {
+    let system = if mac { "macos" } else { "linux" }
+    let machine = if arm { "arm64" } else { "x86_64" }
+    "tico-runner-$system-$machine.gz"
+}
+
+// The checksum one release lists for a file, in lower case, or nothing.
+priv fn listed_checksum(sums: str, name: str) -> str {
+    for line in sums.lines() {
+        let row = line.trim()
+        if row.len() < 66 || row.byte(64) != ' ' { continue }
+        let file = row[65..row.len()].trim()
+        if file != name && file != "*$name" { continue }
+        let sum = header_lower(row[0..64])
+        let bytes: [u8] = sum
+        for c in bytes { if (c < '0' || c > '9') && (c < 'a' || c > 'f') { return "" } }
+        return sum
+    }
+    ""
+}
+
+test "a release names one safe version and one exact file" {
+    for text in ["0.5.5", "1.20.300", "2.0.0-rc.1"] { assert release_version(text) }
+    for text in ["", "main", "5", "v1.0.0", "1..2", "1.0.", "1.0/../..", "1.0.0 x", "1.0%2e"] { assert !release_version(text) }
+    assert release_asset(true, true) == "tico-runner-macos-arm64.gz"
+    assert release_asset(false, false) == "tico-runner-linux-x86_64.gz"
+    let sum = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"
+    let sums = "$sum  other.gz\n$sum *one.gz\nshort  two.gz\n"
+    assert listed_checksum(sums, "one.gz") == header_lower(sum)
+    assert listed_checksum(sums, "other.gz") == header_lower(sum)
+    assert listed_checksum(sums, "two.gz").is_empty() && listed_checksum(sums, "ther.gz").is_empty()
+    let broken = sum.replace("A", "z")
+    assert listed_checksum("$broken  one.gz", "one.gz").is_empty()
+}
+
+priv struct Staged {
+    path: str = ""
+    problem: str = ""
+}
+
+priv fn discard(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv fn unpack(archive: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let tool = if std.sys.Fs.exists("/usr/bin/gzip") ?? false { "/usr/bin/gzip" } else { "/bin/gzip" }
+    let unzip = std.sys.command(tool)
+    unzip.args = ["-d", "-f", archive.clone()]
+    unzip.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    unzip.timeout_ns = 60000000000
+    (try std.sys.Process.run(unzip)) is .Ok(_)
+}
+
+// The new binary has to start here and call itself the requested version.
+priv fn starts_as(program: str, target: str) -> bool needs { std.sys.Process } {
+    let probe = std.sys.command(program)
+    probe.args = ["--version"]
+    probe.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    probe.timeout_ns = 20000000000
+    let answer = std.sys.Process.run(probe) catch { _ => return false }
+    let line = answer.stdout.trim()
+    line == "tico-runner $target" || line.starts_with("tico-runner $target ")
+}
+
+// Download beside the installed file, so the later swap is one rename on one
+// filesystem. Nothing is unpacked or run before its checksum matches.
+priv fn stage_release(releases: str, target: str, install: str, ca: str) -> Staged
+    needs { Local, std.sys.Fs, std.sys.Process } {
+    let name = release_asset(Local.darwin() == 1, Local.arm64() == 1)
+    let base = "$releases/download/v$target"
+    let staged = "$install.staged-${random_name()}"
+    let sums = "$staged.sums"
+    let status = Local.fetch("$base/tico-runner-SHA256SUMS", sums, ca, MAX_SUMS)
+    if status != 200 { return Staged { problem: "cannot download the checksums of release $target (HTTP $status)" } }
+    let listed = listed_checksum(std.sys.Fs.read_text(sums) ?? "", name)
+    discard(sums)
+    if listed.is_empty() { return Staged { problem: "$name is not in this release" } }
+    let archive = "$staged.gz"
+    let fetched = Local.fetch("$base/$name", archive, ca, MAX_ASSET)
+    if fetched != 200 { return Staged { problem: "cannot download $name (HTTP $fetched)" } }
+    let bytes = std.sys.Fs.read(archive) catch {
+        _ => {
+            discard(archive)
+            return Staged { problem: "cannot read the downloaded $name" }
+        }
+    }
+    if std.enc.hex_32(std.crypto.sha256(bytes)) != listed {
+        discard(archive)
+        return Staged { problem: "$name does not match its checksum" }
+    }
+    if !unpack(archive) || Local.seal(staged) != 1 {
+        discard(archive)
+        discard(staged)
+        return Staged { problem: "cannot unpack $name" }
+    }
+    if !starts_as(staged, target) {
+        discard(staged)
+        return Staged { problem: "$name does not start as version $target" }
+    }
+    Staged { path: staged }
+}
+
+priv fn record_update(folder: str, state: str, target: str, error: str) needs { Local, std.sys.Fs, std.sys.Clock } {
+    if !(std.sys.Fs.exists(folder) ?? false) { return }
+    let at = std.time.wall_ns() / 1000000000
+    let body = "{\"state\":${std.json.encode(state)},\"target\":${std.json.encode(target)},\"error\":${std.json.encode(error)},\"at\":$at}"
+    let _ = replace_private(std.path.join(folder, "update-status.json"), body)
+}
+
+priv fn update_refusal(data: std.json.Value, self_update: str, pinned: str) -> str {
+    if pinned == "1" || flag(data, "pinned") { return "This runner is pinned to its version" }
+    let off = self_update == "0"
+    if field(data, "self_update") is .Bool(on) { off = off || !on }
+    if off { "Self-update is turned off for this runner" } else { "" }
+}
+
+test "a pin or an opt-out stops an update in either place" {
+    assert update_refusal(json("{}"), "", "").is_empty() && update_refusal(json(r#"{"self_update":true}"#), "1", "0").is_empty()
+    assert update_refusal(json(r#"{"pinned":true}"#), "", "").contains("pinned") && update_refusal(json("{}"), "", "1").contains("pinned")
+    assert update_refusal(json(r#"{"self_update":false}"#), "", "").contains("turned off")
+    assert update_refusal(json("{}"), "0", "").contains("turned off")
+}
+
+// Without --apply this only proves that the release is good. A supervised
+// runner sees the handoff file, finishes its work and exits for its service
+// manager to start the new binary.
+priv fn update_command(r: Registration, args: Vec<str>) -> u8
+    needs { Local, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let options = read_options(args, 1, ["--target", "--releases", "--install"], ["--apply", "--rollback"])
+    if !options.problem.is_empty() { return usage_error(options.problem) }
+    let rollback = options.names.contains("--rollback")
+    let apply = options.names.contains("--apply")
+    let target = option_text(options, "--target")
+    let named = option_text(options, "--install")
+    let install = canonical(if named.is_empty() { own_program() } else { named })
+    if install.is_empty() { return give_up("cannot tell which binary to update; use --install PATH") }
+    if rollback && (apply || !target.is_empty()) { return usage_error("--rollback takes neither --target nor --apply") }
+    if !rollback && !release_version(target) { return usage_error("--target needs a release version such as 0.5.5") }
+    let releases = empty_or(option_text(options, "--releases"), host_env("TICO_RUNNER_RELEASES"))
+    while releases.ends_with("/") { releases = releases[0..releases.len()-1].clone() }
+    if !rollback && releases.is_empty() {
+        return usage_error("name the release source with --releases URL or TICO_RUNNER_RELEASES")
+    }
+    let refusal = update_refusal(r.data, host_env("TICO_RUNNER_SELF_UPDATE"), host_env("TICO_RUNNER_PINNED"))
+    if (apply || rollback) && !refusal.is_empty() { return give_up(refusal) }
+    let state = state_folder(r)
+    let running = std.sys.Fs.exists(state) ?? false
+    if running {
+        let held = Local.hold(std.path.join(state, "update-process.lock"))
+        if held == 0 { return give_up("Another update of this runner is in progress") }
+        if held < 0 { return give_up("cannot open the update lock in $state") }
+    }
+    let label = if rollback { "previous" } else { target.clone() }
+    if rollback {
+        if Local.swap("$install.previous", install) != 1 { return give_up("there is no previous binary to restore beside $install") }
+    } else {
+        let trust = Trust {}
+        if releases.starts_with("https://") {
+            trust = choose_trust()
+            if !trust.problem.is_empty() { return give_up(trust.problem) }
+        } else if !releases.starts_with("http://127.0.0.1:") { return usage_error("releases must come from an https:// address") }
+        let staged = stage_release(releases, target, install, trust.path)
+        let problem = staged.problem.clone()
+        if problem.is_empty() && apply && Local.swap(staged.path, install) != 1 { problem = "cannot replace $install" }
+        if !staged.path.is_empty() && (!apply || !problem.is_empty()) { discard(staged.path) }
+        if !problem.is_empty() {
+            if apply { record_update(state, "failed", target, problem) }
+            return give_up(problem)
+        }
+    }
+    let changed = apply || rollback
+    if changed && running {
+        record_update(state, "healthy", label, "")
+        let note = "{\"target\":${std.json.encode(label)}}"
+        if !replace_private(std.path.join(state, "update-handoff.json"), note) {
+            std.sys.Stdio.eprintln("Tico runner: restart the runner by hand to use the new binary")
+        }
+    }
+    let place = std.json.encode(install)
+    let version = std.json.encode(label)
+    let verified = !rollback
+    if output("{\"target\": $version, \"install\": $place, \"verified\": $verified, \"applied\": $changed}") { 0 } else { 1 }
+}
+
+// True once per handoff. Only a supervised process may take it, because
+// nothing would start the new binary after any other one exits.
+priv fn update_handed_off() -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists("update-handoff.json") ?? false) { return false }
+    (try std.sys.Fs.remove("update-handoff.json")) is .Ok(_)
+}

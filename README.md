@@ -5,11 +5,15 @@ Review is open in [PR 1](https://github.com/ticoteam/runner-blood/pull/1).
 The [coverage ledger](docs/evidence/reference-summary.md) tracks the current
 evidence checkpoint. **Full functional parity remains open.**
 
-The executable is deliberately limited to private temporary fixtures, synthetic
-accounts and an IPv4 loopback test hub. There is no deployment, enrollment
-or release path. Do not point it at a real runner database. Provider commands
-use fixed test executables and an isolated environment. Development operations
-that touch files are confined to guarded test workspaces.
+A folder marked `.synthetic` limits the executable to private temporary
+fixtures, synthetic accounts and an IPv4 loopback test hub. Provider commands
+there use fixed test executables and an isolated environment. All tests run
+this way or against local hubs in temporary homes.
+
+Without the mark, an experimental [real mode](docs/real-mode.md) can enroll,
+connect over HTTPS, update itself and write service files. It has never been
+used with a live hub and takes no work unless its registration allows it.
+Nothing here is released. Do not point it at a runner you depend on.
 
 ## How a turn runs
 
@@ -39,6 +43,7 @@ Start with the [managed recovery results](docs/review-results.md), [five CI pair
 | Commands, readiness and identity | [Core wire checks](docs/wire.md), [browser peer](docs/browser.md), [CLI](docs/commands.md), [synthetic accounts](docs/accounts.md), [manifest and prompts](docs/catalog.md) |
 | Provider protocols | [Replay and process scenarios](docs/providers.md), [interactive replay](docs/peer.md), [strict trace fixtures](tests/providers/traces) |
 | Concurrency and recovery | [Admission scenarios](tests/admission.py), [main loop](tests/integration.py), [lifecycle and EveryState](docs/lifecycle.md) |
+| Real transport and enrollment | [Behavior, settings and gaps](docs/real-mode.md), [local driver](tests/full_transport_auth.py) |
 | Persistence and resources | [SQLite and pacing](docs/storage.md), [worktrees](docs/worktrees.md), [maintenance](docs/maintenance.md), [isolation](docs/isolation.md), [scope and identity audit](docs/isolation-audit.md) |
 | Integrations | [Compute and side jobs](docs/jobs.md), [optional services](docs/services.md), [joint scenarios](tests/bridge.py) |
 | Engineering study | [Progress and failures](docs/progress.md), [elapsed HTTP](docs/loopback.md), [paired CI](docs/paired.md), [worker variability](docs/variance.md), [concurrent process memory](docs/overlap.md), [retry study](docs/retry.md), [modeled workload and resources](docs/measurements.md) |

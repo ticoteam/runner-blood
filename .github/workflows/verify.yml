@@ -455,6 +455,10 @@ jobs:
         id: trust
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: python3 ci/meter.py trust python3 tests/trust.py "$RUNNER_TEMP/runner"
+      - name: Exercise real-mode transport, enrollment and update against local fixtures
+        id: full_transport_auth
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: python3 ci/meter.py full_transport_auth python3 tests/full_transport_auth.py "$RUNNER_TEMP/runner"
       - name: Check managed text gathering before pacing
         id: gather
         if: "!cancelled() && steps.build.outcome == 'success'"
@@ -469,6 +473,7 @@ jobs:
           python3 ci/meter.py inventory python3 tests/storage_inventory.py "$RUNNER_TEMP/reference" --out "$RUNNER_TEMP/evidence" \
             --unit '${{ steps.unit.outcome }}' --storage '${{ steps.storage.outcome }}' \
             --tool_dispatch '${{ steps.tool_dispatch.outcome }}' \
+            --full_transport_auth '${{ steps.full_transport_auth.outcome }}' \
             --provider_state_parity '${{ steps.provider_state_parity.outcome }}' \
             --merge_tree_recovery '${{ steps.merge_tree_recovery.outcome }}' \
             --services_teardown '${{ steps.services_teardown.outcome }}' \

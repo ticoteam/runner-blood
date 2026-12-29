@@ -1,0 +1,317 @@
+namespace runner
+
+// A real registration: where it lives, which hub it names and what this
+// computer can do. A fixture keeps its own rules in wire.blood and trust.blood.
+priv struct Registration {
+    path: str = ""
+    folder: str = ""
+    data: std.json.Value = .Null
+    origin: str = ""
+    port: u64 = 0
+    problem: str = ""
+}
+
+// The parts of an origin this runner may contact.
+priv struct Origin {
+    text: str = ""
+    port: u64 = 0
+    problem: str = ""
+}
+
+priv const ORIGIN_SHAPE: str = "Use the Tico origin URL without credentials, path, query, or fragment"
+priv const ORIGIN_SECURE: str = "Tico requires HTTPS, except on loopback or a one-label service name"
+
+priv fn digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let bytes: [u8] = s
+    for c in bytes { if c < '0' || c > '9' { return false } }
+    true
+}
+
+priv fn host_label(s: str) -> bool {
+    if s.is_empty() || s.len() > 63 || s.starts_with("-") || s.ends_with("-") { return false }
+    let bytes: [u8] = s
+    for c in bytes {
+        if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' { return false }
+    }
+    true
+}
+
+priv fn loopback_host(host: str) -> bool {
+    if host == "localhost" || host == "[::1]" { return true }
+    let parts = host.split(".")
+    if parts.len() != 4 || parts[0] != "127" { return false }
+    for part in parts {
+        if !digits(part) || part.len() > 3 || (part.len() > 1 && part.starts_with("0")) { return false }
+        if (std.num.parse_u64(part) ?? 999) > 255 { return false }
+    }
+    true
+}
+
+// A resolver reads an all-digit or 0x label as an IPv4 number, so a one-label
+// service name needs a letter first.
+priv fn service_label(host: str) -> bool {
+    host_label(host) && host.byte(0) >= 'a' && host.byte(0) <= 'z'
+}
+
+priv fn public_host(host: str) -> bool {
+    if host.starts_with("[") {
+        if !host.ends_with("]") || host.len() < 4 { return false }
+        let bytes: [u8] = host[1..host.len()-1]
+        for c in bytes {
+            if (c < '0' || c > '9') && (c < 'a' || c > 'f') && c != ':' && c != '.' { return false }
+        }
+        return true
+    }
+    if host.len() > 253 { return false }
+    for label in host.split(".") { if !host_label(label) { return false } }
+    true
+}
+
+priv fn hub_origin(raw: str) -> Origin {
+    let text = header_lower(raw.trim())
+    while text.ends_with("/") && !text.ends_with("://") { text = text[0..text.len()-1].clone() }
+    let secure = text.starts_with("https://")
+    if !secure && !text.starts_with("http://") { return Origin { problem: ORIGIN_SECURE.clone() } }
+    let start: u64 = if secure { 8 } else { 7 }
+    let authority = text[start..text.len()].clone()
+    let host = authority.clone()
+    let port: u64 = if secure { 443 } else { 80 }
+    let closed: u64 = if authority.starts_with("[") { authority.find("]") ?? 0 } else { 0 }
+    let colon = authority.find_from(":", closed) ?? authority.len()
+    if colon < authority.len() {
+        host = authority[0..colon].clone()
+        let tail = authority[colon+1..authority.len()].clone()
+        port = std.num.parse_u64(tail) ?? 0
+        if tail != "$port" || port == 0 || port > 65535 { return Origin { problem: ORIGIN_SHAPE.clone() } }
+    }
+    if !public_host(host) || text.len() > 500 { return Origin { problem: ORIGIN_SHAPE.clone() } }
+    if !secure && !loopback_host(host) && !service_label(host) { return Origin { problem: ORIGIN_SECURE.clone() } }
+    Origin { text, port }
+}
+
+test "a real origin is HTTPS, or plain HTTP to this computer or a service beside it" {
+    assert hub_origin("https://Tico.example.com/").text == "https://tico.example.com"
+    assert hub_origin("https://tico.example.com").port == 443
+    assert hub_origin("https://tico.example.com:8443").port == 8443
+    assert hub_origin("https://[::1]:9443").port == 9443
+    for url in ["http://localhost:8000", "http://127.0.0.1:8000", "http://127.9.0.1", "http://[::1]:8000", "http://tico:8000", "http://hub-1"] {
+        assert hub_origin(url).problem.is_empty()
+    }
+    for url in ["http://tico.example.com", "http://10.0.0.8:8000", "http://2130706433", "http://0x7f000001", "http://127.0.0.1.example.com", "http://127.0.0.256", "ftp://tico", "tico", ""] {
+        assert hub_origin(url).problem == ORIGIN_SECURE
+    }
+    for url in ["https://user@tico.example.com", "https://tico.example.com/path", "https://tico.example.com?x=1", "https://tico.example.com#x", "https://tico.example.com:0", "https://tico.example.com:65536", "https://tico.example.com:", "https://a b", "https://", "http://127.0.0.1:8000@remote"] {
+        assert hub_origin(url).problem == ORIGIN_SHAPE
+    }
+}
+
+priv fn absolute(path: str) -> str needs { Local } {
+    if path.is_empty() || path.starts_with("/") { return path.clone() }
+    let room = std.bytes.Bytes.zeroed(8192)
+    let size = Local.cwd(mut room.slice_mut(0, 8192))
+    if size <= 0 { return "" }
+    let base = std.text.from_utf8_slice(room.view_of()[0..size.to_u64()]) ?? ""
+    if base.is_empty() { return "" }
+    std.path.join(base, path)
+}
+
+// The resolved name when the path exists, as a registration records it.
+priv fn canonical(path: str) -> str needs { Local } {
+    let whole = absolute(path)
+    let room = std.bytes.Bytes.zeroed(8192)
+    let size = Local.real_path(whole, mut room.slice_mut(0, 8192))
+    if size <= 0 { return whole }
+    std.text.from_utf8_slice(room.view_of()[0..size.to_u64()]) ?? whole.clone()
+}
+
+// Every missing folder on the way down is created private.
+priv fn private_folder(path: str) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists(path) ?? false { return true }
+    let parent = parent_folder(path)
+    if parent != path && !private_folder(parent) { return false }
+    (try std.sys.Fs.create_dir_mode(path, 448)) is .Ok(_)
+}
+
+priv fn parent_folder(path: str) -> str { std.path.parent(path) ?? "/" }
+
+// TICO_RUNNER_CONFIG moves the default, so a trial never needs ~/.config.
+priv fn default_registration() -> str needs { Local } {
+    let named = host_env("TICO_RUNNER_CONFIG")
+    if !named.is_empty() { return named }
+    let home = host_env("HOME")
+    if home.is_empty() { "" } else { std.path.join(home, ".config/tico/runner.json") }
+}
+
+// Unknown keys survive a load and a save. A person may have edited the file,
+// so a mistake in it is reported and never repaired.
+priv fn read_registration(path: str) -> Registration needs { std.sys.Fs } {
+    let found = Registration { path: path.clone(), folder: parent_folder(path) }
+    let body = std.sys.Fs.read_text(path) catch {
+        _ => {
+            found.problem = "cannot read $path"
+            return found
+        }
+    }
+    found.data = json(body)
+    if found.data.is_null() { found.problem = "$path is not JSON"; return found }
+    if !found.data.is_object() { found.problem = "$path is not a JSON object"; return found }
+    if !identifier(string(found.data, "runner_id")) { found.problem = "$path has no usable runner_id"; return found }
+    if string(found.data, "token").is_empty() { found.problem = "$path has no token"; return found }
+    let origin = hub_origin(string(found.data, "url"))
+    found.origin = origin.text.clone()
+    found.port = origin.port
+    found.problem = origin.problem.clone()
+    found
+}
+
+priv fn pretty(value: std.json.Value) -> str {
+    let body = value.encode()
+    let text = std.json.format_pretty(body) ?? body.clone()
+    if !text.ends_with("\n") { text.push("\n") }
+    text
+}
+
+// The new file is private and complete before it takes the old one's name.
+priv fn replace_private(path: str, body: str) -> bool needs { Local, std.sys.Fs } {
+    let staged = "${parent_folder(path)}/.runner.json.${random_name()}"
+    if Local.write_new(staged, body) != 1 { return false }
+    if (try std.sys.Fs.rename(staged, path)) is .Ok(_) { return true }
+    let _ = try std.sys.Fs.remove(staged)
+    false
+}
+
+priv fn state_folder(r: Registration) -> str {
+    let id = string(r.data, "runner_id")
+    std.path.join(r.folder, "state-$id")
+}
+
+// Older setups wrote a capacity of 4 and kept a large computer at four turns.
+// That one value becomes "auto" once. A person who sets 4 again keeps it.
+priv fn retire_capacity(data: std.json.Value) -> (std.json.Value, bool) {
+    if (try data.get("capacity_auto")) is .Ok(_) { return (data.clone(), false) }
+    let next = data.clone()
+    if number(data, "capacity", 0) == 4 { next = command_row(next, "capacity", .Str("auto")) }
+    (command_row(next, "capacity_auto", .Bool(true)), true)
+}
+
+test "the old default capacity is retired once and other keys survive" {
+    let (first, changed) = retire_capacity(json(r#"{"runner_id":"r","capacity":4,"future":{"a":1}}"#))
+    assert changed && string(first, "capacity") == "auto" && number(field(first, "future"), "a", 0) == 1
+    let (kept, again) = retire_capacity(json(r#"{"capacity":4,"capacity_auto":true}"#))
+    assert !again && number(kept, "capacity", 0) == 4
+    let (six, marked) = retire_capacity(json(r#"{"capacity":6}"#))
+    assert marked && number(six, "capacity", 0) == 6 && flag(six, "capacity_auto")
+}
+
+// Which certificates a real HTTPS hub is checked against.
+priv struct Trust {
+    path: str = ""
+    source: str = ""
+    problem: str = ""
+}
+
+// TICO_CA_BUNDLE is for a hub behind a private authority. If it is unusable
+// the runner stops, because falling back would hide the operator's mistake.
+priv fn choose_trust() -> Trust needs { Local } {
+    let named = absolute(host_env("TICO_CA_BUNDLE"))
+    if !named.is_empty() {
+        if Local.ca_usable(named) == 1 { return Trust { path: named, source: "TICO_CA_BUNDLE" } }
+        return Trust { problem: "TICO_CA_BUNDLE names $named, which holds no readable certificate" }
+    }
+    for path in ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem",
+                 "/etc/pki/tls/cacert.pem", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/cert.pem"] {
+        if Local.ca_usable(path) == 1 { return Trust { path: path.clone(), source: "the system trust store" } }
+    }
+    let own = own_program()
+    if !own.is_empty() {
+        let beside = std.path.join(parent_folder(own), "tico-ca-bundle.pem")
+        if Local.ca_usable(beside) == 1 { return Trust { path: beside, source: "the bundled trust list" } }
+    }
+    Trust { problem: "No trusted certificates were found; install ca-certificates or set TICO_CA_BUNDLE" }
+}
+
+priv fn own_program() -> str needs { Local } {
+    let room = std.bytes.Bytes.zeroed(8192)
+    let size = Local.self_path(mut room.slice_mut(0, 8192))
+    if size <= 0 { return "" }
+    std.text.from_utf8_slice(room.view_of()[0..size.to_u64()]) ?? ""
+}
+
+// Point every later request at this registration's hub. Nothing is sent yet.
+priv fn connect_hub(origin: str, token: str, announce: bool) -> str needs { Local, std.sys.Stdio } {
+    let trust = Trust {}
+    if origin.starts_with("https://") {
+        trust = choose_trust()
+        if !trust.problem.is_empty() { return trust.problem.clone() }
+        if announce { std.sys.Stdio.eprintln("Tico runner: hub certificates are checked against ${trust.source}") }
+    }
+    if Local.live(origin, token, trust.path) != 1 { return "The hub address, token or trust file cannot be used" }
+    ""
+}
+
+priv fn supervised_service(xpc: str, unit: str, marked: str) -> bool {
+    xpc.starts_with("team.tico") || unit.starts_with("tico-") || marked == "1"
+}
+
+priv fn supervised_here() -> bool needs { Local } {
+    supervised_service(host_env("XPC_SERVICE_NAME"), host_env("TICO_SYSTEMD_UNIT"), host_env("TICO_SUPERVISED"))
+}
+
+test "only a Tico service or an explicit mark counts as supervised" {
+    assert supervised_service("team.tico.tico-bot", "", "") && supervised_service("", "tico-bot.service", "")
+    assert supervised_service("", "", "1")
+    assert !supervised_service("0", "", "") && !supervised_service("com.apple.Terminal", "ssh.service", "true")
+}
+
+priv fn on_path(program: str) -> bool needs { Local, std.sys.Fs } {
+    for folder in host_env("PATH").split(":") {
+        if !folder.starts_with("/") { continue }
+        let stat = std.sys.Fs.lstat(std.path.join(folder, program)) catch { _ => continue }
+        if stat.kind is .Symlink || (stat.kind is .File && (stat.mode & 73u16) != 0) { return true }
+    }
+    false
+}
+
+priv fn device_source(docker: bool) -> std.json.Value needs { Local, std.sys.Fs, std.sys.Process } {
+    let source = std.json.object()
+    if docker { return source.finish() }
+    if Local.darwin() == 1 {
+        let probe = std.sys.command("/usr/sbin/ioreg")
+        probe.args = ["-rd1", "-c", "IOPlatformExpertDevice"]
+        probe.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+        probe.timeout_ns = 5000000000
+        if (try std.sys.Process.run(probe)) is .Ok(found) { source.push("ioreg", .Str(found.stdout.clone())) }
+    } else if (try std.sys.Fs.read_text("/etc/machine-id")) is .Ok(id) {
+        source.push("uuid", .Str(id.trim()))
+    }
+    source.finish()
+}
+
+// The scheduler and doctor read measurements of the computer from one key. A
+// fixture declares them. Here they are measured, and whatever the file says
+// under that key is dropped, so no saved registration can switch on a
+// simulation. The result stays in memory and is never written back.
+priv fn measured_config(r: Registration) -> std.json.Value needs { Local, std.sys.Fs, std.sys.Process } {
+    let docker = std.sys.Fs.exists("/.dockerenv") ?? false
+    let mac = Local.darwin() == 1
+    let tools = std.json.object()
+    let claude = on_path("claude")
+    tools.push("claude-code", .Bool(claude))
+    tools.push("claude", .Bool(claude))
+    tools.push("codex", .Bool(on_path("codex")))
+    tools.push("antigravity", .Bool(on_path("agy")))
+    tools.push("pi", .Bool(on_path("pi")))
+    let facts = std.json.object()
+    facts.push("cpus", std.json.Value.from_u64(Local.cpus()))
+    let memory = Local.memory_mb()
+    if memory > 0 { facts.push("memory_mb", std.json.Value.from_u64(memory)) }
+    facts.push("kind", .Str(if docker { "docker" } else if mac { "mac" } else { "linux" }))
+    facts.push("os", .Str(if mac { "darwin" } else { "linux" }))
+    facts.push("installed", tools.finish())
+    facts.push("device", device_source(docker))
+    facts.push("registration", .Str(r.path.clone()))
+    let config = command_row(r.data, "synthetic", facts.finish())
+    config = command_row(config, "url", .Str(r.origin.clone()))
+    command_row(config, "fixture_supervised", .Bool(supervised_here()))
+}

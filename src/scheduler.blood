@@ -469,6 +469,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let latest_profiles = config.clone()
     let restart = Restart {}
     let supervised = flag(config, "fixture_supervised")
+    // A real registration takes work only once its operator allows it.
+    let live = live_mode()
+    let claims_open = !live || flag(config, "claim_work")
+    let outage = Outage {}
     let drains = flag(field(config, "synthetic"), "drain_on_stop")
     let mutating = true
     loop {
@@ -576,6 +580,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         }
         if at >= beat_at && stop_at == 0 {
             let soon = false
+            let accepted = false
+            if live && supervised && restart.since.is_empty() && update_handed_off() {
+                request_restart(mut restart, now_us(), flag(reporting.features, "runner_drain"))
+            }
             // A live stream wakes full synchronization on change. Between
             // those hints, refresh local readiness from the last assignment
             // answer. A fresh full pass is due at least every five minutes.
@@ -629,6 +637,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 if negotiation.heartbeat_posts > 0 {
                     let _ = runner.commands.record(config, "runner.heartbeat", fields)
                 }
+                accepted = ok
                 if ok {
                     if prepared_burst(field(ready, "bots")) { claim_wake(mut claims_clock, at, feed.live) }
                     jobs.relay_accepted = offers(negotiation, "relay_hints_v1", at)
@@ -653,6 +662,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             }
             beat_at = if soon { 0 } else if mutating { at + 1000000 }
                 else if feed.live { at + negotiation.clock.interval } else { at + 10000000 }
+            if live {
+                let next = outage_next(mut outage, accepted, now_us())
+                if next != 0 { beat_at = next }
+            }
         }
         if stop_at == 0 { perf_tick(mut perf, port, config, reporting.enabled, active.len(), at / 1000, mut scratch) }
         let worked = false
@@ -666,7 +679,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         if bridge.exit && stop_at == 0 { stop_at = at + 30000000 }
         let max_claims = if negotiation.managed { limit * 2 } else { limit }
         let retry = outstanding(negotiation, at)
-        if (retry || (enabled && !restart_closed(restart, at) && stop_at == 0 && !mutating && active.len() < max_claims)) && claim_due(claims_clock, at, feed.live) {
+        if claims_open && !hub_away(outage) && (retry || (enabled && !restart_closed(restart, at) && stop_at == 0 && !mutating && active.len() < max_claims)) && claim_due(claims_clock, at, feed.live) {
             let reply = claim_next(mut negotiation, port, active, at)
             if success(reply) && field(reply.body, "burst_lease").is_object() { bridge_reply(mut bridge, reply.body, at / 1000) }
             let attempt = field(reply.body, "attempt")
@@ -682,6 +695,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                     bridge_claim(mut bridge, turn.attempt)
                     if retry_delay is .Some(us) { turn.queue.retry_delay_us = us }
                     turn.secure = string(config, "url").starts_with("https://")
+                    if live { turn.origin = string(config, "url") }
                     if flag(field(config, "synthetic"), "short_input_recovery") { turn.inputs_clock.interval = 1500 }
                     let _ = runner.lifecycle.drain(mut bridge.drain, "register", id, turn.claimed_ms)
                     arm_renewal(port, mut turn, now_us() / 1000)

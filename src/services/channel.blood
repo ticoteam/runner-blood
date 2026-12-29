@@ -26,7 +26,8 @@ priv fn begin_channel(mut ch: Channel, port: u64, grant: std.json.Value, now: u6
     let id = string(grant, "tunnel_id")
     let ticket = string(grant, "ticket")
     let path = "/api/v2/runners/me/browser-exit/tunnels/$id/ws?ticket=$ticket"
-    let request = "GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let host = hub_host(port)
+    let request = "GET $path HTTP/1.1\r\nHost: $host\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n"
     ch.output.push_bytes(request)
     ch.transfer.handle = Local.channel(port)
     ch.transfer.started = now

@@ -6,7 +6,7 @@ Compare one independent full rewrite in each of [Rust](https://github.com/ticote
 
 Map the reference CLI, manifests, protocol, services, platform behavior and tests to the new implementation. Record the test and outcome for each feature. Support Codex, Claude Code, Antigravity and Pi. Include background jobs, worktrees, process control, session reuse, recovery, streaming, side jobs and optional integrations. Exercise updates with simulated endpoints only. Validate idle, interruption, lease loss, backpressure, crash recovery and concurrent workloads. A passing subset does not establish full parity.
 
-Omit implementation details with no observable use. Keep the old fixed 50 ms pacer as a benchmark reference only. On fresh development installs, omit the obsolete mail data migration and record the upgrade limitation. Preserve active compatibility, cleanup and recovery behavior. Document each proposed removal with caller and test evidence. Report unsupported platforms, external helpers, unproved properties and blocked tests separately.
+Omit implementation details with no observable use. Keep the old fixed 50 ms pacer as a benchmark reference only. On fresh development installs, omit the obsolete mail data migration and record the upgrade limitation. The Blood runner now retires those files and upgrades an older store when a [real registration](docs/real-mode.md) first runs. Preserve active compatibility, cleanup and recovery behavior. Document each proposed removal with caller and test evidence. Report unsupported platforms, external helpers, unproved properties and blocked tests separately.
 
 ## Evidence
 

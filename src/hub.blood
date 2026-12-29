@@ -1,6 +1,6 @@
 namespace runner
 
-priv extern service Local {
+pub extern service Local {
     fn keep_folder(task: [u8], key: [u8], owner: [u8]) -> i32 = "dev_keep_folder"
     fn personal_copy(key: [u8], owner: [u8], source: [u8], mode: i32) -> i32 = "dev_personal_copy"
     fn trust(mode: i32) -> i32 = "dev_trust"
@@ -44,11 +44,72 @@ priv extern service Local {
     fn read(child: std.ffi.MutPtr<u8>, mut out: [u8]) -> i32 = "dev_read"
     fn signal_child(child: std.ffi.MutPtr<u8>, how: i32) = "dev_signal"
     fn reap(child: std.ffi.MutPtr<u8>) -> i64 = "dev_reap"
+    fn live(origin: [u8], token: [u8], ca: [u8]) -> i32 = "dev_live"
+    fn live_mode() -> i32 = "dev_live_mode"
+    fn live_host(mut out: [u8]) -> i32 = "dev_live_host"
+    fn live_state(folder: [u8]) -> i32 = "dev_live_state"
+    fn ca_usable(path: [u8]) -> i32 = "dev_ca_usable"
+    fn hold(path: [u8]) -> i32 = "dev_hold"
+    fn arm64() -> i32 = "dev_arm64"
+    fn cwd(mut out: [u8]) -> i32 = "dev_cwd"
+    fn real_path(path: [u8], mut out: [u8]) -> i32 = "dev_real_path"
+    fn within(folder: [u8], path: [u8]) -> i32 = "dev_within"
+    fn write_new(path: [u8], data: [u8]) -> i32 = "dev_write_new"
+    fn cpus() -> u64 = "dev_cpus"
+    fn memory_mb() -> u64 = "dev_memory_mb"
+    fn fetch(url: [u8], path: [u8], ca: [u8], limit: u64) -> i32 = "dev_fetch"
+    fn seal(path: [u8]) -> i32 = "dev_seal"
+    fn swap(staged: [u8], installed: [u8]) -> i32 = "dev_swap"
+    fn synthetic_home() -> i32 = "dev_is_synthetic"
+    fn host_env(name: [u8], mut out: [u8]) -> i64 = "dev_host_env"
+    fn spawn_at_raw(exe: [u8], args: [u8], cwd: [u8], env: [u8], marker: [u8]) -> Option<std.ffi.MutPtr<u8>> = "dev_spawn_at"
+}
+
+// The provider lane shares the next three. A synthetic home answers for the
+// whole process: it starts no real command and shows no host variable.
+pub fn is_synthetic() -> bool needs { Local } { Local.synthetic_home() != 0 }
+
+pub fn host_env(name: str) -> str needs { Local } {
+    let room = std.bytes.Bytes.zeroed(65536)
+    let size = Local.host_env(name, mut room.slice_mut(0, 65536))
+    if size <= 0 { return "" }
+    std.text.from_utf8_slice(room.view_of()[0..size.to_u64()]) ?? ""
+}
+
+// The executable and folder are absolute. Arguments and KEY=VALUE variables
+// are one per line, and nothing is inherited from this process.
+pub fn spawn_at(exe: [u8], args: [u8], cwd: [u8], env: [u8], marker: [u8]) -> Option<std.ffi.MutPtr<u8>>
+    needs { Local } {
+    Local.spawn_at_raw(exe, args, cwd, env, marker)
+}
+
+// True once this process speaks to a real registration's own origin.
+priv fn live_mode() -> bool needs { Local } { Local.live_mode() != 0 }
+
+// The authority a WebSocket handshake names.
+priv fn hub_host(port: u64) -> str needs { Local } {
+    let room = std.bytes.Bytes.zeroed(512)
+    let size = Local.live_host(mut room.slice_mut(0, 512))
+    if size <= 0 { return "127.0.0.1:$port" }
+    std.text.from_utf8_slice(room.view_of()[0..size.to_u64()]) ?? "127.0.0.1:$port"
 }
 
 priv struct Reply {
     status: u64 = 0
     body: std.json.Value = .Null
+}
+
+// Uptime repeats across reboots, so a real change is named by a random value.
+priv fn operation_id() -> str needs { Local } {
+    if !live_mode() { return "${Local.elapsed_us()}" }
+    random_name()
+}
+
+priv fn random_name() -> str needs { Local } {
+    let seed = std.bytes.Bytes.zeroed(16)
+    if Local.channel_random(mut seed.slice_mut(0, 16)) != 0 { return "${Local.elapsed_us()}" }
+    let name = std.enc.hex_32(std.crypto.sha256(seed.view_of()))
+    name[0..32].clone()
 }
 
 priv fn failure_field(r: Reply, key: str) -> str {
@@ -129,12 +190,85 @@ priv fn get(port: u64, path: str) -> Reply needs { Local } {
     request(port, path, "", "")
 }
 
-// Keep hub bodies out of command diagnostics, including failures with nested
-// details supplied by the fixture.
-priv fn command_error(operation: str, reply: Reply) -> u8 needs { std.sys.Stdio } {
+priv fn pause(us: u64) needs { Local } {
+    let left = us
+    while left > 0 && Local.stopping() == 0 {
+        let step = std.num.min<u64>(left, 1000000)
+        let _ = Local.wait(step, step)
+        left -= step
+    }
+}
+
+// Exponential to five seconds, with up to a fifth of a second of jitter.
+priv fn retry_pause(attempt: u64, draw: u64) -> u64 {
+    let wait: u64 = 1000000
+    for _ in 0..std.num.min<u64>(attempt, 3) { wait = wait * 2 }
+    std.num.min<u64>(wait, 5000000) + (draw % 65536) * 200000 / 65535
+}
+
+// An operator command waits out a short outage of a real hub. Every try carries
+// the same key, so a reply lost on the way cannot repeat the change. A fixture
+// still sees exactly one request.
+priv fn command_request(port: u64, path: str, body: str, key: str) -> Reply needs { Local } {
+    let answer = request(port, path, body, key)
+    if !live_mode() { return answer }
+    let attempt: u64 = 0
+    while attempt < 3 && retryable(answer) && Local.stopping() == 0 {
+        pause(retry_pause(attempt, stream_entropy(attempt)))
+        answer = request(port, path, body, key)
+        attempt += 1
+    }
+    answer
+}
+
+// Keep hub bodies out of command diagnostics in a fixture, including failures
+// with nested details. A real operator needs the hub's own reason.
+priv fn command_error(operation: str, reply: Reply) -> u8 needs { Local, std.sys.Stdio } {
+    if live_mode() {
+        std.sys.Stdio.eprintln("tico-runner: ${reply_problem(reply)}")
+        return 1
+    }
     let reason = if reply.status == 0 { "hub unavailable" } else { "HTTP ${reply.status}" }
     std.sys.Stdio.eprintln("tico-runner: $operation failed ($reason)")
     1
+}
+
+priv fn reply_problem(reply: Reply) -> str {
+    if reply.status == 0 { return "Tico could not confirm this request; retry with the same operation ID" }
+    let detail = field(field(reply.body, "error"), "detail")
+    if detail.is_null() { detail = field(reply.body, "detail") }
+    if detail is .Str(text) {
+        if !text.is_empty() { return printable(text, 1000) }
+    } else if !detail.is_null() { return printable(detail.encode(), 1000) }
+    let title = printable(string(field(reply.body, "error"), "title"), 200)
+    if title.is_empty() { "HTTP ${reply.status}" } else { "HTTP ${reply.status}: $title" }
+}
+
+// Text from a server never moves the operator's cursor or colors a terminal.
+priv fn printable(text: str, limit: u64) -> str {
+    let result = ""
+    let count: u64 = 0
+    for code in text.chars() {
+        if count == limit { break }
+        let point: u32 = code
+        if point < 32 || (point >= 127 && point < 160) { result.push(" ") }
+        else { result.push(std.text.from_scalar(code)) }
+        count += 1
+    }
+    result.trim()
+}
+
+test "a hub refusal names its own reason without terminal controls" {
+    let refused = Reply { status: 409, body: json("{\"error\":{\"detail\":\"Bot moved\\u001b[2J\"}}") }
+    assert reply_problem(refused) == "Bot moved [2J"
+    assert reply_problem(Reply { status: 404, body: json(r#"{"error":{"title":"Not found"}}"#) }) == "HTTP 404: Not found"
+    assert reply_problem(Reply { status: 502 }) == "HTTP 502"
+    assert reply_problem(Reply {}).starts_with("Tico could not confirm")
+}
+
+test "command retries grow to five seconds with bounded jitter" {
+    assert retry_pause(0, 0) == 1000000 && retry_pause(1, 0) == 2000000 && retry_pause(2, 0) == 4000000
+    assert retry_pause(3, 0) == 5000000 && retry_pause(90, 65535) == 5200000
 }
 
 priv fn adopt(port: u64, config: std.json.Value, args: Vec<str>) -> u8 needs { Local, std.sys.Stdio } {
@@ -152,7 +286,7 @@ priv fn adopt(port: u64, config: std.json.Value, args: Vec<str>) -> u8 needs { L
     if team.is_empty() && bots.is_empty() {
         return usage_error("Choose --team or --bot so the assignment scope is explicit")
     }
-    let eligible = get(port, "runners/eligible")
+    let eligible = command_request(port, "runners/eligible", "", "")
     if !success(eligible) { return command_error("reading eligible bots", eligible) }
     let selected = false
     let lines: Vec<str> = []
@@ -164,7 +298,7 @@ priv fn adopt(port: u64, config: std.json.Value, args: Vec<str>) -> u8 needs { L
         if string(row, "runner_id") == string(config, "runner_id") { continue }
         let generation = field(row, "generation").encode()
         let body = "{\"bot\":\"$bot\",\"expected_generation\":$generation}"
-        let answer = request(port, "runners/adopt", body, "adopt:$bot:${Local.elapsed_us()}")
+        let answer = command_request(port, "runners/adopt", body, "adopt:$bot:${operation_id()}")
         if !success(answer) { return command_error("adopting bot", answer) }
         lines.push("Assigned $bot to this machine")
     }
@@ -174,11 +308,13 @@ priv fn adopt(port: u64, config: std.json.Value, args: Vec<str>) -> u8 needs { L
 }
 
 priv fn status(port: u64, runner_id: str) -> u8 needs { Local, std.sys.Stdio } {
-    let assigned = get(port, "runners/assignments")
+    let assigned = command_request(port, "runners/assignments", "", "")
     if !success(assigned) { return command_error("reading assignments", assigned) }
-    let eligible = get(port, "runners/eligible")
+    let eligible = command_request(port, "runners/eligible", "", "")
     if !success(eligible) { return command_error("reading eligible bots", eligible) }
     let a = assigned.body.encode()
     let e = eligible.body.encode()
-    if output("{\"runner_id\":${std.json.encode(runner_id)},\"assignments\":$a,\"eligible\":$e}") { 0 } else { 1 }
+    let report = "{\"runner_id\":${std.json.encode(runner_id)},\"assignments\":$a,\"eligible\":$e}"
+    if live_mode() { report = std.json.format_pretty(report) ?? report.clone() }
+    if output(report) { 0 } else { 1 }
 }

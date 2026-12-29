@@ -151,6 +151,7 @@ pub fn open_with_wait(path: str, long_wait: bool) -> Db needs { SQLite } fails {
     let journal = run(writer, "PRAGMA journal_mode=WAL", [])?
     if journal.is_empty() || journal[0][0] != "wal" { fail Error.Open }
     let _ = run(writer, "PRAGMA synchronous=FULL", [])?
+    upgrade(writer)?
     for statement in schema() { let _ = run(writer, statement, [])? }
     let free = run(writer, "PRAGMA freelist_count", [])?
     let pages = run(writer, "PRAGMA page_count", [])?

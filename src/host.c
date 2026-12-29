@@ -1,5 +1,7 @@
-/* POSIX and libcurl bindings for the development transport. No environment
- * credentials, remote hosts, redirects, PATH-based provider lookup or shell. */
+/* POSIX and libcurl bindings. A synthetic fixture reaches one numeric loopback
+ * hub with a fixed token. A real registration selects its own origin, bearer
+ * token and trust once, through dev_live at the end of this file. Neither mode
+ * follows a hub redirect, looks up a provider in PATH or starts a shell. */
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #else
@@ -90,6 +92,18 @@ int64_t dev_allocated(const char *p, size_t n) {
     return st.st_blocks * 512;
 }
 
+/* A drain needs the same handlers in a fixture and in a real state folder. */
+static int catch_signals(void) {
+    signal(SIGPIPE, SIG_IGN);
+    struct sigaction action = {0};
+    action.sa_handler = stop;
+    action.sa_flags = SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    sigaddset(&action.sa_mask, SIGTERM);
+    sigaddset(&action.sa_mask, SIGINT);
+    return !sigaction(SIGTERM, &action, NULL) && !sigaction(SIGINT, &action, NULL);
+}
+
 int32_t dev_guard(int32_t exclusive) {
     char root[PATH_MAX];
     if (!getcwd(root, sizeof root)) return 0;
@@ -109,15 +123,7 @@ int32_t dev_guard(int32_t exclusive) {
             return 0;
         }
     }
-    signal(SIGPIPE, SIG_IGN);
-    struct sigaction action = {0};
-    action.sa_handler = stop;
-    action.sa_flags = SA_RESTART;
-    sigemptyset(&action.sa_mask);
-    sigaddset(&action.sa_mask, SIGTERM);
-    sigaddset(&action.sa_mask, SIGINT);
-    if (sigaction(SIGTERM, &action, NULL) || sigaction(SIGINT, &action, NULL)) return 0;
-    return 1;
+    return catch_signals();
 }
 
 /* Only the fixture's own private root can select a CA. Never relax peer or
@@ -130,6 +136,18 @@ int32_t dev_trust(int32_t mode) {
     tls_mode = mode;
     return 1;
 }
+
+/* The real endpoint. Written once by dev_live before the first transfer, then
+ * only read, so the timer thread needs no lock. Definitions are at the end. */
+static struct {
+    int active, secure;
+    char origin[512], token[4200], ca[PATH_MAX];
+} live;
+struct transfer;
+static int live_key(char *out, size_t cap);
+static int live_url(char *out, size_t cap, const char *path, size_t pn);
+static int live_headers(struct transfer *t, const char *path, size_t pn);
+static int live_options(CURL *easy);
 
 struct sink { uint8_t *p; size_t n, cap; };
 static size_t receive(void *data, size_t sz, size_t count, void *ctx) {
@@ -284,7 +302,7 @@ static int browser_file(const char *path, size_t n) {
 static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
                                 const char *body, size_t bn, const char *key, size_t kn,
                                 size_t cap) {
-    if (port < 1024 || port > 65535 || !pn || pn > 1024 || kn > 512) return NULL;
+    if ((!live.active && (port < 1024 || port > 65535)) || !pn || pn > 1024 || kn > 512) return NULL;
     for (size_t i = 0; i < pn; ++i) if (path[i] <= 32 || path[i] >= 127) return NULL;
     for (size_t i = 0; i < kn; ++i) if (key[i] <= 32 || key[i] >= 127) return NULL;
     struct transfer *t = calloc(1, sizeof *t);
@@ -294,9 +312,13 @@ static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
     if (!take_lane(t) || !t->reply.p) goto fail;
     int binary = (pn >= 14 && !memcmp(path, "files/uploads?", 14)) || browser_file(path, pn);
     if (!add_header(t, binary ? "Content-Type: application/octet-stream" : "Content-Type: application/json") ||
-        !add_header(t, "Authorization: Bearer synthetic")) goto fail;
-    char url[1100], header[544];
-    snprintf(url, sizeof url, "%s://127.0.0.1:%u/api/v2/%.*s", tls_mode ? "https" : "http", (unsigned)port, (int)pn, path);
+        !(live.active ? live_headers(t, path, pn) : add_header(t, "Authorization: Bearer synthetic"))) goto fail;
+    char url[3700], header[544];
+    if (live.active) {
+        if (!live_url(url, sizeof url, path, pn)) goto fail;
+    } else {
+        snprintf(url, sizeof url, "%s://127.0.0.1:%u/api/v2/%.*s", tls_mode ? "https" : "http", (unsigned)port, (int)pn, path);
+    }
     if (kn) {
         snprintf(header, sizeof header, "Idempotency-Key: %.*s", (int)kn, key);
         if (!add_header(t, header)) goto fail;
@@ -304,23 +326,33 @@ static struct transfer *prepare(uint64_t port, const char *path, size_t pn,
         /* The main thread prepares all transfers. Durable retries already have stable
          * keys from the outbox. Other POSTs get distinct request IDs. */
         static unsigned long long serial;
-        snprintf(header, sizeof header, "Idempotency-Key: dev:%ld:%llu:%llu",
-                 (long)getpid(), (unsigned long long)dev_elapsed_us(), ++serial);
+        char fresh[33];
+        if (live.active) {
+            if (!live_key(fresh, sizeof fresh)) goto fail;
+            snprintf(header, sizeof header, "Idempotency-Key: %s", fresh);
+        } else {
+            snprintf(header, sizeof header, "Idempotency-Key: dev:%ld:%llu:%llu",
+                     (long)getpid(), (unsigned long long)dev_elapsed_us(), ++serial);
+        }
         if (!add_header(t, header)) goto fail;
     }
 #define SET(opt, val) if (curl_easy_setopt(t->easy, CURLOPT_##opt, val) != CURLE_OK) goto fail
     SET(URL, url);
-    if (tls_mode) {
-        SET(SSL_VERIFYPEER, 1L);
-        SET(SSL_VERIFYHOST, 2L);
-        if (tls_mode == 2) SET(CAINFO, "fixture-system.pem");
-        if (tls_mode == 3) SET(CAINFO, "fixture-bundle.pem");
+    if (live.active) {
+        if (!live_options(t->easy)) goto fail;
+    } else {
+        if (tls_mode) {
+            SET(SSL_VERIFYPEER, 1L);
+            SET(SSL_VERIFYHOST, 2L);
+            if (tls_mode == 2) SET(CAINFO, "fixture-system.pem");
+            if (tls_mode == 3) SET(CAINFO, "fixture-bundle.pem");
+        }
+        SET(PROXY, "");
+        SET(NOPROXY, "*");
+        SET(TIMEOUT_MS, 2000L);
     }
-    SET(PROXY, "");
-    SET(NOPROXY, "*");
     SET(NOSIGNAL, 1L);
     SET(SOCKOPTFUNCTION, private_socket);
-    SET(TIMEOUT_MS, 2000L);
     /* A hub can close an idle connection just as a request leaves. libcurl then
      * sends that request once more. Allow this for reads and for keys chosen by
      * the caller, which stay stable across retries. Other POSTs connect afresh
@@ -523,8 +555,12 @@ static void repeat_transfer(struct cadence *c, uint64_t now) {
      * never touches the main thread's monotonically increasing serial. */
     char key[96];
     static unsigned long long seq;
-    int n = snprintf(key, sizeof key, "timer:%ld:%llu:%llu",
-                     (long)getpid(), (unsigned long long)now, ++seq);
+    /* Process IDs and uptime repeat across reboots, so a real hub gets a random key. */
+    char fresh[33] = "";
+    if (live.active && !live_key(fresh, sizeof fresh)) return;
+    int n = live.active ? snprintf(key, sizeof key, "timer:%s", fresh) :
+        snprintf(key, sizeof key, "timer:%ld:%llu:%llu",
+                 (long)getpid(), (unsigned long long)now, ++seq);
     struct transfer *t = prepare(c->port, c->path, c->pn, c->body, c->bn, key, (size_t)n, 65536);
     if (!t) return;
     t->clock = malloc(sizeof *t->clock);
@@ -767,12 +803,12 @@ static int pipe_pair(int pair[2]) {
     return 0;
 }
 
-/* A fresh anonymous inode for each provider. Only a non-secret synthetic
- * attempt marker can be written. No file survives a crash or a failed exec. */
+/* A fresh anonymous inode for each provider. It holds a synthetic attempt
+ * marker, or in real mode the attempt's bearer token. No file survives a crash or a failed exec. */
 int32_t dev_lease(struct child *c, const char *id, size_t n) {
     if (!n) return ftruncate(c->lease, 0) ? -1 : 0;
     struct stat st;
-    if (n > 160 || memchr(id, 0, n) || fstat(c->lease, &st) || st.st_size) return -1;
+    if (n > 4096 || memchr(id, 0, n) || fstat(c->lease, &st) || st.st_size) return -1;
     return pwrite(c->lease, id, n, 0) == (ssize_t)n ? 0 : -1;
 }
 
@@ -1004,6 +1040,40 @@ static int checkout_dir(const char *path, size_t length) {
     return dir;
 }
 
+/* Start one prepared command in its own process group. Every pipe end closes
+ * on exec except the child's three standard descriptors. */
+static int launch(struct child *c, int work, char *const *argv, char *const *env) {
+    int in[2], out[2];
+    if (pipe_pair(in)) return 0;
+    if (pipe_pair(out)) { close(in[0]); close(in[1]); return 0; }
+    if (fcntl(in[1], F_SETFL, O_NONBLOCK) == -1 || fcntl(out[0], F_SETFL, O_NONBLOCK) == -1) {
+        close(in[0]); close(in[1]); close(out[0]); close(out[1]); return 0;
+    }
+    pid_t parent = getpid();
+    (void)parent;
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (setpgid(0, 0)) _exit(126);
+#ifdef __linux__
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(126);
+#endif
+        signal(SIGPIPE, SIG_DFL);
+        int nullfd = open("/dev/null", O_WRONLY);
+        if (dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0 || dup2(nullfd, 2) < 0) _exit(126);
+        close(nullfd);
+        if (fchdir(work)) _exit(126);
+        execve(argv[0], argv, env);
+        _exit(127);
+    }
+    close(in[0]); close(out[1]);
+    if (pid < 0) { close(in[1]); close(out[0]); return 0; }
+    setpgid(pid, pid);
+    c->pid = pid;
+    c->input = in[1];
+    c->output = out[0];
+    return 1;
+}
+
 void *dev_spawn(const char *args, size_t n, const char *cwd, size_t cn,
                 const char *settings, size_t sn, const char *attempt, size_t an) {
     if (!local_file("fake-provider") || !n || n > 131072 || memchr(args, 0, n)) return NULL;
@@ -1059,35 +1129,9 @@ void *dev_spawn(const char *args, size_t n, const char *cwd, size_t cn,
             argv[argc++] = copy + i + 1;
         }
     }
-    int in[2], out[2];
-    if (pipe_pair(in)) goto fail;
-    if (pipe_pair(out)) { close(in[0]); close(in[1]); goto fail; }
-    if (fcntl(in[1], F_SETFL, O_NONBLOCK) == -1 || fcntl(out[0], F_SETFL, O_NONBLOCK) == -1) {
-        close(in[0]); close(in[1]); close(out[0]); close(out[1]); goto fail;
-    }
-    pid_t parent = getpid();
-    pid_t pid = fork();
-    if (pid == 0) {
-        if (setpgid(0, 0)) _exit(126);
-#ifdef __linux__
-        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(126);
-#endif
-        signal(SIGPIPE, SIG_DFL);
-        int nullfd = open("/dev/null", O_WRONLY);
-        if (dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0 || dup2(nullfd, 2) < 0) _exit(126);
-        close(nullfd);
-        if (fchdir(work)) _exit(126);
-        execve(argv[0], argv, env);
-        _exit(127);
-    }
-    close(in[0]); close(out[1]);
-    if (pid < 0) { close(in[1]); close(out[0]); goto fail; }
-    setpgid(pid, pid);
+    if (!launch(c, work, argv, env)) goto fail;
     free(copy);
     close(work); close(read_lease); close_fd(&peer);
-    c->pid = pid;
-    c->input = in[1];
-    c->output = out[0];
     return c;
 fail:
     close_fd(&work); close_fd(&read_lease); close_fd(&c->lease);
@@ -1243,7 +1287,7 @@ void *dev_stream(uint64_t port, const char *path, size_t pn, const char *cursor,
     if (cn) snprintf(last, sizeof last, "Last-Event-ID: %.*s", (int)cn, cursor);
     if ((cn && !add_header(t, last)) || !add_header(t, "Accept: text/event-stream") ||
         curl_easy_setopt(t->easy, CURLOPT_HTTPHEADER, t->headers) ||
-        curl_easy_setopt(t->easy, CURLOPT_CONNECTTIMEOUT_MS, 90000L) ||
+        curl_easy_setopt(t->easy, CURLOPT_CONNECTTIMEOUT_MS, live.active ? 10000L : 90000L) ||
         curl_easy_setopt(t->easy, CURLOPT_TIMEOUT_MS, 0L)) {
         dev_drop(t);
         return NULL;
@@ -1384,4 +1428,456 @@ uint64_t dev_git_capture(const char *cwd, size_t cn, const char *args_nul, size_
     if (overflow || waited != pid || !WIFEXITED(status)) return UINT64_MAX;
     uint64_t code = (uint64_t)(unsigned)(WEXITSTATUS(status) & 0xffff);
     return (code << 32) | (uint64_t)total;
+}
+
+/* ------------------------------------------------------------------------
+ * Real mode. Everything below is new and serves a real registration, apart
+ * from the two exports shared with the provider lane at the end. A synthetic
+ * fixture never sets live.active, so its requests keep their exact form.
+ * ------------------------------------------------------------------------ */
+
+static int copy_text(char *out, size_t cap, const char *src, size_t n) {
+    if (n >= cap || (n && memchr(src, 0, n))) return 0;
+    if (n) memcpy(out, src, n);
+    out[n] = 0;
+    return 1;
+}
+
+/* A trust file must hold at least one certificate. libcurl reports a bad file
+ * only when a connection fails, which reads like an outage. */
+int32_t dev_ca_usable(const char *path, size_t n) {
+    char name[PATH_MAX], line[256];
+    if (!n || !copy_text(name, sizeof name, path, n)) return 0;
+    int fd = open(name, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return 0;
+    struct stat st;
+    FILE *file = !fstat(fd, &st) && S_ISREG(st.st_mode) ? fdopen(fd, "r") : NULL;
+    if (!file) { close(fd); return 0; }
+    int found = 0;
+    while (!found && fgets(line, sizeof line, file))
+        found = !strncmp(line, "-----BEGIN CERTIFICATE-----", 27) ||
+                !strncmp(line, "-----BEGIN TRUSTED CERTIFICATE-----", 35);
+    fclose(file);
+    return found;
+}
+
+/* Blood has already validated the origin. An empty token is for enrollment
+ * alone. An empty CA keeps the trust store libcurl was built with. */
+int32_t dev_live(const char *origin, size_t on, const char *token, size_t tn,
+                 const char *ca, size_t cn) {
+    if (!on || live.active) return 0;
+    for (size_t i = 0; i < on; ++i) if (origin[i] <= 32 || origin[i] >= 127) return 0;
+    for (size_t i = 0; i < tn; ++i) if (token[i] < 32 || token[i] >= 127) return 0;
+    if (!copy_text(live.origin, sizeof live.origin, origin, on) ||
+        !copy_text(live.token, sizeof live.token, token, tn) ||
+        !copy_text(live.ca, sizeof live.ca, ca, cn)) return 0;
+    live.secure = !strncmp(live.origin, "https://", 8);
+    if (!live.secure && strncmp(live.origin, "http://", 7)) return 0;
+    if (cn && !dev_ca_usable(ca, cn)) return 0;
+    live.active = 1;
+    return 1;
+}
+
+int32_t dev_live_mode(void) { return live.active; }
+
+/* The authority of the real origin, for a WebSocket Host field. */
+int32_t dev_live_host(uint8_t *out, size_t cap) {
+    if (!live.active) return 0;
+    const char *host = live.origin + (live.secure ? 8 : 7);
+    size_t n = strlen(host);
+    if (!n || n > cap) return 0;
+    memcpy(out, host, n);
+    return (int32_t)n;
+}
+
+static int live_key(char *out, size_t cap) {
+    uint8_t raw[16];
+    if (cap < 33 || dev_channel_random(raw, sizeof raw)) return 0;
+    for (size_t i = 0; i < sizeof raw; ++i) snprintf(out + i * 2, 3, "%02x", raw[i]);
+    return 1;
+}
+
+/* A fragment never reaches a server, so a '#' in a name must be escaped. */
+static int live_url(char *out, size_t cap, const char *path, size_t pn) {
+    int used = snprintf(out, cap, "%s/api/v2/", live.origin);
+    if (used < 0 || (size_t)used >= cap) return 0;
+    size_t n = (size_t)used;
+    for (size_t i = 0; i < pn; ++i) {
+        if (n + 4 > cap) return 0;
+        if (path[i] == '#') { memcpy(out + n, "%23", 3); n += 3; }
+        else out[n++] = path[i];
+    }
+    out[n] = 0;
+    return 1;
+}
+
+/* "tico-file:PATH" names a file read again for every request, so a renewed
+ * token applies without a restart. An empty file means no active turn. */
+static int live_token(char *out, size_t cap) {
+    static const char scheme[] = "tico-file:";
+    if (strncmp(live.token, scheme, sizeof scheme - 1)) return copy_text(out, cap, live.token, strlen(live.token));
+    int fd = open(live.token + sizeof scheme - 1, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return 0;
+    struct stat st;
+    ssize_t n = !fstat(fd, &st) && S_ISREG(st.st_mode) ? pread(fd, out, cap - 1, 0) : -1;
+    close(fd);
+    if (n <= 0 || (size_t)n == cap - 1) return 0;
+    size_t from = 0, to = (size_t)n;
+    while (to > from && (unsigned char)out[to-1] <= 32) --to;
+    while (from < to && (unsigned char)out[from] <= 32) ++from;
+    for (size_t i = from; i < to; ++i) if (out[i] < 32 || out[i] >= 127) return 0;
+    memmove(out, out + from, to - from);
+    out[to-from] = 0;
+    return to > from;
+}
+
+static int live_headers(struct transfer *t, const char *path, size_t pn) {
+    static const char stream[] = "runners/me/events?";
+    int events = pn >= sizeof stream - 1 && !memcmp(path, stream, sizeof stream - 1);
+    if (!events && !add_header(t, "Accept: application/json")) return 0;
+    if (!live.token[0]) return 1;
+    char token[4200], header[4232];
+    if (!live_token(token, sizeof token)) return 0;
+    snprintf(header, sizeof header, "Authorization: Bearer %s", token);
+    return add_header(t, header);
+}
+
+/* TLS 1.2 is the floor. Peer and host checks are always on, and no option or
+ * environment variable can turn them off. */
+static int live_tls(CURL *easy, const char *ca) {
+#define SET(opt, val) if (curl_easy_setopt(easy, CURLOPT_##opt, val) != CURLE_OK) return 0
+    SET(SSL_VERIFYPEER, 1L);
+    SET(SSL_VERIFYHOST, 2L);
+    SET(SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
+    if (ca[0]) SET(CAINFO, ca);
+    SET(USERAGENT, "Tico-Client/0.2.1");
+    SET(CONNECTTIMEOUT_MS, 10000L);
+    SET(TCP_KEEPALIVE, 1L);
+#undef SET
+    return 1;
+}
+
+/* HTTPS negotiates HTTP/2 by ALPN when this libcurl supports it, and honors
+ * the operator's proxy. Plain HTTP stays on this machine or its own network,
+ * so no proxy may see the token. */
+static int live_options(CURL *easy) {
+    if (!live_tls(easy, live.ca)) return 0;
+#define SET(opt, val) if (curl_easy_setopt(easy, CURLOPT_##opt, val) != CURLE_OK) return 0
+    if (live.secure) {
+        const curl_version_info_data *info = curl_version_info(CURLVERSION_NOW);
+        if (info && info->features & CURL_VERSION_HTTP2)
+            SET(HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
+    } else {
+        SET(PROXY, "");
+        SET(NOPROXY, "*");
+    }
+    SET(TIMEOUT_MS, 15000L);
+    SET(MAXAGE_CONN, 60L);
+#undef SET
+    return 1;
+}
+
+/* 1 when this process now holds the lock file, 0 when another one does, -1
+ * when it cannot be opened. The kernel drops the lock at exit. */
+static int hold(const char *path) {
+    int fd = open(path, O_NOFOLLOW | O_CREAT | O_CLOEXEC | O_RDWR, 0600);
+    if (fd < 0) return -1;
+    if (!flock(fd, LOCK_EX | LOCK_NB)) return 1;
+    int held = errno == EWOULDBLOCK;
+    close(fd);
+    return held ? 0 : -1;
+}
+
+int32_t dev_hold(const char *path, size_t n) {
+    char name[PATH_MAX];
+    return n && copy_text(name, sizeof name, path, n) ? hold(name) : -1;
+}
+
+/* Enter the private state folder of one registration. 1 means this process
+ * holds it, 0 means another process does, -1 means it cannot be used. The
+ * lock file is the one the reference runner takes, so both exclude each other. */
+int32_t dev_live_state(const char *dir, size_t n) {
+    char name[PATH_MAX];
+    struct stat st;
+    if (!n || dir[0] != '/' || !copy_text(name, sizeof name, dir, n)) return -1;
+    if (mkdir(name, 0700) && errno != EEXIST) return -1;
+    int home = open(name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (home < 0) return -1;
+    int ok = !fstat(home, &st) && st.st_uid == getuid() && !fchmod(home, 0700) && !fchdir(home);
+    close(home);
+    if (!ok) return -1;
+    umask(077);
+    int held = hold("runner.lock");
+    return held == 1 && !catch_signals() ? -1 : held;
+}
+
+int32_t dev_arm64(void) {
+#if defined(__aarch64__) || defined(__arm64__)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+int32_t dev_cwd(uint8_t *out, size_t cap) {
+    if (!cap || !getcwd((char *)out, cap)) return 0;
+    return (int32_t)strlen((char *)out);
+}
+
+/* The canonical name of an existing path, or 0. */
+int32_t dev_real_path(const char *path, size_t n, uint8_t *out, size_t cap) {
+    char name[PATH_MAX], real[PATH_MAX];
+    if (!n || !copy_text(name, sizeof name, path, n) || !realpath(name, real)) return 0;
+    size_t size = strlen(real);
+    if (size > cap) return 0;
+    memcpy(out, real, size);
+    return (int32_t)size;
+}
+
+/* 1 when path names something inside folder once links in its parent are
+ * resolved, 0 when it does not or its parent is missing. */
+int32_t dev_within(const char *folder, size_t fn, const char *path, size_t pn) {
+    char root[PATH_MAX], name[PATH_MAX], real_root[PATH_MAX], real_parent[PATH_MAX];
+    if (!fn || !pn || !copy_text(root, sizeof root, folder, fn) || !copy_text(name, sizeof name, path, pn)) return 0;
+    char *slash = strrchr(name, '/');
+    if (!slash) return 0;
+    slash[slash == name] = 0;
+    if (!realpath(root, real_root) || !realpath(name, real_parent)) return 0;
+    size_t n = strlen(real_root);
+    return !strncmp(real_parent, real_root, n) && (!real_parent[n] || real_parent[n] == '/');
+}
+
+/* Create a file that must not exist yet, private from its first byte. */
+int32_t dev_write_new(const char *path, size_t n, const uint8_t *data, size_t size) {
+    char name[PATH_MAX];
+    if (!n || !copy_text(name, sizeof name, path, n)) return 0;
+    int fd = open(name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return 0;
+    size_t sent = 0;
+    int ok = !fchmod(fd, 0600);
+    while (ok && sent < size) {
+        ssize_t got = write(fd, data + sent, size - sent);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) ok = 0;
+        else sent += (size_t)got;
+    }
+    ok = ok && !fsync(fd);
+    if (close(fd)) ok = 0;
+    if (!ok) unlink(name);
+    return ok;
+}
+
+uint64_t dev_cpus(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (uint64_t)n : 1;
+}
+
+uint64_t dev_memory_mb(void) {
+    long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+    return pages > 0 && size > 0 ? (uint64_t)pages * (uint64_t)size / 1048576 : 0;
+}
+
+struct download { int fd; uint64_t size, limit; };
+static size_t save_download(void *data, size_t size, size_t count, void *ctx) {
+    struct download *d = ctx;
+    size_t n = size * count, sent = 0;
+    if (n > d->limit - d->size) return 0;
+    while (sent < n) {
+        ssize_t got = write(d->fd, (char *)data + sent, n - sent);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return 0;
+        sent += (size_t)got;
+    }
+    d->size += n;
+    return n;
+}
+
+/* Fetch one public release file into a new private file. No bearer token is
+ * ever sent. Release hosts redirect to storage, so redirects are followed, but
+ * only to HTTPS. Plain HTTP is for a numeric loopback fixture. Returns the HTTP
+ * status, or zero when the transfer failed or passed the limit. */
+int32_t dev_fetch(const char *url, size_t un, const char *path, size_t pn,
+                  const char *ca, size_t cn, uint64_t limit) {
+    char from[2048], to[PATH_MAX], trust[PATH_MAX];
+    if (!un || !pn || !copy_text(from, sizeof from, url, un) || !copy_text(to, sizeof to, path, pn) ||
+        !copy_text(trust, sizeof trust, ca, cn)) return 0;
+    for (size_t i = 0; i < un; ++i) if (from[i] <= 32 || from[i] >= 127) return 0;
+    int secure = !strncmp(from, "https://", 8);
+    if (!secure && strncmp(from, "http://127.0.0.1:", 17)) return 0;
+    struct download d = {.limit = limit};
+    d.fd = open(to, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (d.fd < 0) return 0;
+    long status = 0;
+    int ok = 0;
+    CURL *easy = curl_easy_init();
+    if (!easy) goto done;
+#define SET(opt, val) if (curl_easy_setopt(easy, CURLOPT_##opt, val) != CURLE_OK) goto done
+    SET(URL, from);
+    if (!live_tls(easy, trust)) goto done;
+#if LIBCURL_VERSION_NUM >= 0x075500
+    SET(PROTOCOLS_STR, secure ? "https" : "http");
+    SET(REDIR_PROTOCOLS_STR, "https");
+#else
+    SET(PROTOCOLS, secure ? CURLPROTO_HTTPS : CURLPROTO_HTTP);
+    SET(REDIR_PROTOCOLS, CURLPROTO_HTTPS);
+#endif
+    if (secure) {
+        SET(FOLLOWLOCATION, 1L);
+        SET(MAXREDIRS, 5L);
+    } else {
+        SET(PROXY, "");
+        SET(NOPROXY, "*");
+    }
+    SET(NOSIGNAL, 1L);
+    SET(SOCKOPTFUNCTION, private_socket);
+    SET(TIMEOUT_MS, 600000L);
+    SET(LOW_SPEED_LIMIT, 1024L);
+    SET(LOW_SPEED_TIME, 60L);
+    SET(WRITEFUNCTION, save_download);
+    SET(WRITEDATA, &d);
+#undef SET
+    ok = curl_easy_perform(easy) == CURLE_OK &&
+         curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status) == CURLE_OK && !fsync(d.fd);
+done:
+    if (easy) curl_easy_cleanup(easy);
+    if (close(d.fd)) ok = 0;
+    if (!ok || status != 200) unlink(to);
+    return ok ? (int32_t)status : 0;
+}
+
+/* Make a verified staged download runnable. */
+int32_t dev_seal(const char *path, size_t n) {
+    char name[PATH_MAX];
+    struct stat st;
+    if (!n || !copy_text(name, sizeof name, path, n)) return 0;
+    int fd = open(name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return 0;
+    int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() && st.st_nlink == 1 &&
+             st.st_size > 0 && !fchmod(fd, 0755) && !fsync(fd);
+    close(fd);
+    return ok;
+}
+
+/* Replace an installed binary with one rename, so the path always names a
+ * complete file. The old one stays beside it for a rollback. Rolling back is
+ * the same operation with the kept file as the source. */
+int32_t dev_swap(const char *staged, size_t sn, const char *installed, size_t in) {
+    char from[PATH_MAX], to[PATH_MAX], keep[PATH_MAX + 16], old[PATH_MAX + 16], parent[PATH_MAX];
+    struct stat st;
+    if (!sn || !in || staged[0] != '/' || installed[0] != '/' ||
+        !copy_text(from, sizeof from, staged, sn) || !copy_text(to, sizeof to, installed, in)) return 0;
+    if (lstat(from, &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid()) return 0;
+    int present = !lstat(to, &st);
+    if ((!present && errno != ENOENT) || (present && (!S_ISREG(st.st_mode) || st.st_uid != getuid()))) return 0;
+    snprintf(keep, sizeof keep, "%s.previous", to);
+    snprintf(old, sizeof old, "%s.replaced", to);
+    if (unlink(old) && errno != ENOENT) return 0;
+    if (present && link(to, old)) return 0;
+    if (rename(from, to)) {
+        if (present) unlink(old);
+        return 0;
+    }
+    /* The new binary is in place. A failure to keep the old one is not a
+     * failed update, and the hard link is still there under its own name. */
+    if (present) (void)rename(old, keep);
+    memcpy(parent, to, in + 1);
+    char *slash = strrchr(parent, '/');
+    slash[slash == parent] = 0;
+    int dir = open(parent, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir >= 0) { (void)fsync(dir); close(dir); }
+    return 1;
+}
+
+/* Shared with the provider lane: 1 when the runner home is a synthetic
+ * fixture. An unreadable marker counts as present, so it cannot enable real
+ * commands. The home is the working directory in both modes. */
+int32_t dev_is_synthetic(void) {
+    struct stat st;
+    return !lstat(".synthetic", &st) || errno != ENOENT;
+}
+
+/* Shared with the provider lane: one variable of the operator's environment.
+ * -1 means unset, too long or unusable as one line. A fixture sees none. */
+int64_t dev_host_env(const char *name, size_t n, uint8_t *out, size_t cap) {
+    char key[256];
+    if (dev_is_synthetic() || !n || !copy_text(key, sizeof key, name, n) || strchr(key, '=')) return -1;
+    const char *value = getenv(key);
+    if (!value || strchr(value, '\n')) return -1;
+    size_t size = strlen(value);
+    if (size > cap) return -1;
+    memcpy(out, value, size);
+    return (int64_t)size;
+}
+
+/* Shared with the provider lane: start a real provider command. The result is
+ * the same struct child as dev_spawn's, for the same frame, read, lease,
+ * signal, wait and reap calls. The caller supplies the whole environment. The
+ * only addition is HUB_TOKEN, which names the lease descriptor, and only when
+ * the caller did not set it. A synthetic home can never start a real command. */
+void *dev_spawn_at(const char *exe, size_t xn, const char *args, size_t n,
+                   const char *cwd, size_t cn, const char *settings, size_t sn,
+                   const char *marker, size_t mn) {
+    enum { WORDS = 256, VARS = 512 };
+    char path[PATH_MAX], home[PATH_MAX], access_token[64], lease_path[] = ".turn-XXXXXX";
+    char *words = NULL, *vars = NULL, *argv[WORDS], *env[VARS];
+    int read_lease = -1, work = -1;
+    if (dev_is_synthetic() || !xn || exe[0] != '/' || !cn || cwd[0] != '/' ||
+        n > 131072 || sn > 262144 || (n && memchr(args, 0, n)) || (sn && memchr(settings, 0, sn)) ||
+        !copy_text(path, sizeof path, exe, xn) || !copy_text(home, sizeof home, cwd, cn)) return NULL;
+    struct stat a, b;
+    if (stat(path, &a) || !S_ISREG(a.st_mode) || access(path, X_OK)) return NULL;
+    struct child *c = calloc(1, sizeof *c);
+    if (!c) return NULL;
+    c->lease = c->browser = c->input = c->output = -1;
+    words = malloc(n + 1);
+    vars = malloc(sn + 1);
+    work = open(home, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (!words || !vars || work < 0 || !copy_text(words, n + 1, args, n) || !copy_text(vars, sn + 1, settings, sn)) goto fail;
+
+    size_t argc = 0, count = 0;
+    argv[argc++] = path;
+    /* An empty line is an empty argument. No text at all is no arguments. */
+    for (char *word = n ? words : NULL; word; ) {
+        if (argc >= WORDS - 1) goto fail;
+        argv[argc++] = word;
+        word = strchr(word, '\n');
+        if (word) *word++ = 0;
+    }
+    argv[argc] = NULL;
+    int token = 0;
+    for (char *item = sn ? vars : NULL; item; ) {
+        char *next = strchr(item, '\n');
+        if (next) *next++ = 0;
+        if (*item) {
+            size_t name = strcspn(item, "=");
+            if (!name || item[name] != '=' || (item[0] >= '0' && item[0] <= '9') || count >= VARS - 2) goto fail;
+            for (size_t i = 0; i < name; ++i)
+                if (!((item[i] >= 'a' && item[i] <= 'z') || (item[i] >= 'A' && item[i] <= 'Z') ||
+                      (item[i] >= '0' && item[i] <= '9') || item[i] == '_')) goto fail;
+            if (name == 9 && !memcmp(item, "HUB_TOKEN", 9)) token = 1;
+            env[count++] = item;
+        }
+        item = next;
+    }
+
+    c->lease = mkstemp(lease_path);
+    if (c->lease < 0) goto fail;
+    read_lease = open(lease_path, O_RDONLY | O_NOFOLLOW);
+    if (unlink(lease_path) || read_lease < 0 || fstat(read_lease, &a) || fstat(c->lease, &b) ||
+        a.st_dev != b.st_dev || a.st_ino != b.st_ino || a.st_nlink != 0 ||
+        fcntl(c->lease, F_SETFD, FD_CLOEXEC) < 0 || dev_lease(c, marker, mn)) goto fail;
+    c->tool_fd = read_lease;
+    if (!token) {
+        snprintf(access_token, sizeof access_token, "HUB_TOKEN=tico-file:/dev/fd/%d", read_lease);
+        env[count++] = access_token;
+    }
+    env[count] = NULL;
+    if (!launch(c, work, argv, env)) goto fail;
+    free(words); free(vars);
+    close(work); close(read_lease);
+    return c;
+fail:
+    close_fd(&work); close_fd(&read_lease); close_fd(&c->lease);
+    free(words); free(vars); free(c);
+    return NULL;
 }

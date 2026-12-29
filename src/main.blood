@@ -28,9 +28,12 @@ priv fn command_reply(reply: (u8, str)) -> u8 needs { std.sys.Stdio } {
 
 priv fn help(command: str, action: str) -> u8 needs { std.sys.Stdio } {
     let form = match command {
-        "" | "--help" | "-h" => "run|status|doctor|adopt|profile|flight|screen|worktree|git-credential\nOptions: --version --release --build-id\nFixtures: accounts|isolation|config|login|jobs|bot-context|services|maintenance|storage-fixture|bench|bench-http|catalog|provider-replay|provider-pipe|fv-trace|lifecycle",
+        "" | "--help" | "-h" => "enroll|run|status|doctor|adopt|update|service|profile|flight|screen|worktree|git-credential\nOptions: --version --release --build-id\nFixtures: accounts|isolation|config|login|jobs|bot-context|services|maintenance|storage-fixture|bench|bench-http|catalog|provider-replay|provider-pipe|fv-trace|lifecycle",
         "run" | "status" | "doctor" => command.clone(),
         "adopt" => "adopt [--team TEAM] [--bot BOT]...",
+        "enroll" => "enroll --url URL --code-file FILE --label LABEL --projects DIR [--environment ENV]",
+        "update" => "update --target VERSION [--releases URL] [--install PATH] [--apply] | update --rollback [--install PATH]",
+        "service" => "service print|install [--kind systemd|launchd] [--environment ENV] [--program PATH]",
         "profile" => match action {
             "add" => "profile add NAME [--share-operator]",
             "login" => "profile login NAME RUNTIME",
@@ -44,7 +47,7 @@ priv fn help(command: str, action: str) -> u8 needs { std.sys.Stdio } {
         "git-credential" => "git-credential [--socket PATH] [--bot BOT] [ACTION]",
         _ => return usage_error("unknown command"),
     }
-    if output("Usage: tico-runner [--config runner.json] $form\nDevelopment fixtures only. Enrollment and installation disabled.") { 0 } else { 1 }
+    if output("Usage: tico-runner [--config PATH] $form\nExperimental development runner. A folder marked .synthetic keeps every command inside its fixture.") { 0 } else { 1 }
 }
 
 priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.isolation.Probe, runner.storage.SQLite, runner.worktrees.MergeGit, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
@@ -182,33 +185,35 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.isolati
     command_reply(reply)
 }
 
+// The .synthetic mark in the working folder decides which rules apply. With it,
+// or for a fixture command, nothing outside the private fixture is used.
+priv fn route(args: Vec<str>, named: str) -> u8 needs { Local, JobProcess, runner.isolation.Probe, runner.storage.SQLite, runner.worktrees.MergeGit, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let asks_help = args.contains("--help") || args.contains("-h")
+    if !asks_help && real_command(arg(args, 0)) && !is_synthetic() {
+        return live_dispatch(split_options(args, ["--team", "--bot"]), named)
+    }
+    if !named.is_empty() && named != "runner.json" { return usage_error("expected --config runner.json") }
+    dispatch(split_options(args, ["--team", "--bot", "--socket", "--dir", "--since", "--task"]))
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let args: Vec<str> = []
     let i: u64 = 0
     let configured = false
+    let named = ""
     while std.sys.Env.arg(i) is .Some(a) {
         i += 1
         if a == "--config" || a.starts_with("--config=") {
             if configured { return usage_error("repeated --config") }
             configured = true
             if a == "--config" {
-                if std.sys.Env.arg(i) != .Some("runner.json") { return usage_error("expected --config runner.json") }
+                named = std.sys.Env.arg(i) ?? ""
                 i += 1
-            } else if a != "--config=runner.json" { return usage_error("expected --config runner.json") }
+            } else { named = a[9..a.len()].clone() }
+            if named.is_empty() { return usage_error("argument --config: expected one argument") }
             continue
         }
-        let split = false
-        if a.starts_with("--") && a.contains("=") {
-            for option in ["--team", "--bot", "--socket", "--dir", "--since", "--task"] {
-                if a.starts_with("$option=") {
-                    args.push(option.clone())
-                    args.push(a[option.len()+1..a.len()].clone())
-                    split = true
-                    break
-                }
-            }
-        }
-        if !split { args.push(a.clone()) }
+        args.push(a.clone())
     }
-    provide { Local, JobProcess, runner.isolation.Probe, runner.storage.SQLite, runner.worktrees.MergeGit } { dispatch(args) }
+    provide { Local, JobProcess, runner.isolation.Probe, runner.storage.SQLite, runner.worktrees.MergeGit } { route(args, named) }
 }

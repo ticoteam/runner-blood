@@ -20,9 +20,13 @@ priv fn merge_profiles(start: std.json.Value, disk: std.json.Value) -> std.json.
 }
 
 pub fn reload_profiles(config: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
-    let info = std.sys.Fs.lstat("runner.json") catch { _ => return config.clone() }
+    // A real registration lives outside the state folder. The loader measured
+    // its path, so a fixture without one keeps reading its own file.
+    let place = text(field(config, "synthetic"), "registration")
+    if place.is_empty() { place = "runner.json" }
+    let info = std.sys.Fs.lstat(place) catch { _ => return config.clone() }
     if !(info.kind is .File) || info.nlink != 1 || info.len > 1_048_576 { return config.clone() }
-    let disk = json(std.sys.Fs.read_text("runner.json") ?? "")
+    let disk = json(std.sys.Fs.read_text(place) ?? "")
     if !disk.is_object() || text(disk, "runner_id") != text(config, "runner_id") { return config.clone() }
     merge_profiles(config, disk)
 }

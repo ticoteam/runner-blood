@@ -1,0 +1,83 @@
+// An older runner.sqlite keeps its rows and gains the columns later releases
+// added. CREATE TABLE IF NOT EXISTS leaves an existing table exactly as it was.
+namespace runner.storage
+
+priv fn table_columns(conn: std.ffi.MutPtr<u8>, table: str) -> Vec<str> needs { SQLite } fails { Error } {
+    let names: Vec<str> = []
+    for row in run(conn, "SELECT name FROM pragma_table_info(?)", [table.clone()])? { names.push(row[0].clone()) }
+    names
+}
+
+priv fn lacks(columns: Vec<str>, name: str) -> bool { !columns.is_empty() && !columns.contains(name) }
+
+priv fn undo(conn: std.ffi.MutPtr<u8>) needs { SQLite } {
+    let _ = try run(conn, "ROLLBACK", [])
+}
+
+// SQLite refuses to add a column whose default is the current time, so a
+// diagnostic table without one is copied. Its rows count as updated now.
+priv fn rebuild(conn: std.ffi.MutPtr<u8>, table: str, columns: str) needs { SQLite } fails { Error } {
+    let _ = run(conn, "ALTER TABLE $table RENAME TO ${table}_before", [])?
+    for statement in schema() {
+        if statement.starts_with("CREATE TABLE IF NOT EXISTS $table ") { let _ = run(conn, statement, [])? }
+    }
+    let _ = run(conn, "INSERT INTO $table($columns) SELECT $columns FROM ${table}_before ORDER BY rowid", [])?
+    let _ = run(conn, "DROP TABLE ${table}_before", [])?
+}
+
+// All of it lands or none of it does. A new or current file is only read.
+priv fn upgrade(conn: std.ffi.MutPtr<u8>) needs { SQLite } fails { Error } {
+    let attempts = table_columns(conn, "attempts")?
+    let output = table_columns(conn, "attempt_stderr")?
+    let failures = table_columns(conn, "attempt_failed_tools")?
+    let imports = table_columns(conn, "imports")?
+    let changes: Vec<str> = []
+    if lacks(attempts, "ack") { changes.push("ALTER TABLE attempts ADD COLUMN ack INTEGER NOT NULL DEFAULT 0") }
+    if lacks(attempts, "completion") { changes.push("ALTER TABLE attempts ADD COLUMN completion TEXT") }
+    if lacks(imports, "meeting_id") { changes.push("ALTER TABLE imports ADD COLUMN meeting_id TEXT") }
+    if lacks(output, "revision") { changes.push("ALTER TABLE attempt_stderr ADD COLUMN revision INTEGER NOT NULL DEFAULT 1") }
+    if lacks(output, "uploaded") { changes.push("ALTER TABLE attempt_stderr ADD COLUMN uploaded INTEGER NOT NULL DEFAULT 0") }
+    if lacks(failures, "uploaded") { changes.push("ALTER TABLE attempt_failed_tools ADD COLUMN uploaded INTEGER NOT NULL DEFAULT 0") }
+    let stale_output = lacks(output, "updated")
+    let stale_failures = lacks(failures, "updated")
+    if changes.is_empty() && !stale_output && !stale_failures { return }
+    let _ = run(conn, "BEGIN IMMEDIATE", [])?
+    errdefer undo(conn)
+    for change in changes { let _ = run(conn, change, [])? }
+    if stale_output { rebuild(conn, "attempt_stderr", "attempt_id,tail,revision,uploaded")? }
+    if stale_failures { rebuild(conn, "attempt_failed_tools", "attempt_id,item_id,detail,uploaded")? }
+    let _ = run(conn, "COMMIT", [])?
+}
+
+test "an older database keeps its rows and gains the later columns" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "runner.sqlite")
+        let .Some(old) = SQLite.connect(path, 0) else { fail Error.Open }
+        for statement in [
+            "CREATE TABLE attempts (id TEXT PRIMARY KEY, payload TEXT NOT NULL, phase TEXT NOT NULL, completion TEXT)",
+            "CREATE TABLE attempt_stderr (attempt_id TEXT PRIMARY KEY, tail TEXT NOT NULL)",
+            "CREATE TABLE attempt_failed_tools (attempt_id TEXT NOT NULL, item_id TEXT NOT NULL, detail TEXT NOT NULL, PRIMARY KEY(attempt_id,item_id))",
+            "CREATE TABLE imports (source TEXT NOT NULL, external_id TEXT NOT NULL, phase TEXT NOT NULL, PRIMARY KEY(source,external_id))",
+            "CREATE TABLE operator_notes (body TEXT)",
+            "INSERT INTO attempts VALUES('a','{}','running',NULL)",
+            "INSERT INTO attempt_stderr VALUES('a','last words')",
+            "INSERT INTO attempt_failed_tools VALUES('a','i','{}')",
+            "INSERT INTO operator_notes VALUES('mine')",
+        ] { let _ = run(old, statement, [])? }
+        SQLite.disconnect(old)
+        let db = open(path)?
+        assert db.unfinished()?.len() == 1
+        assert db.pending_stderr(.Some("a"))?[0].text == "last words"
+        assert db.pending_failed_tools(.Some("a"))?.len() == 1
+        db.stderr("a", "later words")?
+        db.ack("a", 0)?
+        assert scalar(db, "SELECT body FROM operator_notes", [])? == .Some("mine")
+        assert scalar(db, "SELECT count(*) FROM pragma_table_info('imports') WHERE name='meeting_id'", [])? == .Some("1")
+        Db.close(move db)
+        let again = open(path)?
+        assert again.pending_stderr(.Some("a"))?[0].text == "later words"
+        Db.close(move again)
+    }
+}
