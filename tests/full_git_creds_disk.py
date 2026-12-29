@@ -6,6 +6,7 @@ real Docker daemon or a real repository.
 """
 
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -234,6 +235,24 @@ def remotes(root):
     branch, head = pushed["branch"], git(lane, "rev-parse", "HEAD")
     assert pushed["state"] == "pushed" and git(bare, "rev-parse", f"refs/heads/{branch}") == head
     assert worktree(root, "push-remote")["state"] == "current"
+
+    # A commit that a killed turn left unchecked goes nowhere, and neither does one that is known to hold a secret.
+    (lane / "key.txt").write_text("fixture-4c81e09d7b\n")
+    git(lane, "add", "key.txt")
+    git(lane, "commit", "--quiet", "-m", "A key")
+    digest = lambda text: hashlib.sha256(text.encode()).hexdigest()
+    left = base / ".git" / f"tico-unchecked-{digest(str(lane.resolve()))[:16]}-run-1"
+    left.write_text(json.dumps(dict(run="run-1", since=head, granted=[])))
+    assert "not checked for secrets yet" in worktree(root, "push-remote", refused=True)
+    left.unlink()
+    change = git(lane, "log", "-1", "-p", "--cc", "-U0", "--format=commit %H").splitlines()
+    held = base / ".git/tico-held-commits"
+    held.write_text(digest("".join(line + "\n" for line in change if not line.startswith(("commit ", "@@", "index ")))) + "\n")
+    assert "contains a secret" in worktree(root, "push-remote", refused=True)
+    assert git(bare, "rev-parse", f"refs/heads/{branch}") == head
+    assert not git(bare, "log", "--all", "--format=%H", "-Sfixture-4c81e09d7b")
+    held.unlink()
+    git(lane, "reset", "--quiet", "--hard", head)
 
     # Someone else's commit on the remote branch is never overwritten.
     peer = root / "peer"

@@ -37,9 +37,11 @@ GOOD = ("completed", "done", "succeeded")
 CASES = []
 OLD_DEFAULT = "the worktree starts from the branch that was the default before"
 NOT_HANDED_ON = "the hub did not hand the checkout on to the new computer"
+LEAKED = "a commit that had to stay on its computer is on the origin"
 # What the Rust runner of the pinned Tico source gets wrong. With `--reference` such a case has to fail for exactly this
 # reason: any other failure is one, and so is a pass, which says the entry here is out of date.
-RUST_DEFECTS = {"default_branch_with_a_new_name": OLD_DEFAULT, "worktree_follows_its_bot": NOT_HANDED_ON}
+RUST_DEFECTS = {"default_branch_with_a_new_name": OLD_DEFAULT, "worktree_follows_its_bot": NOT_HANDED_ON,
+                "commit_with_a_secret_stays_here": LEAKED, "commit_nobody_looked_at_stays_here": LEAKED}
 
 
 def case(function):
@@ -445,9 +447,9 @@ def task_turn_with_a_worktree(company):
     assert kept[0].parent.resolve() == Path(answer["workspace_path"]).resolve(), kept
 
 
-def shared_origin(root):
+def shared_origin(root, name="origin"):
     """A repository of the company that anybody here may push to."""
-    origin = root / "origin"
+    origin = root / name
     origin.mkdir()
     (origin / "README.md").write_text("Anvils\n")
     (origin / ".gitignore").write_text("*.local\n")
@@ -691,6 +693,138 @@ def worktree_prepared_for_a_waiting_task(company):
     row = until_link(hub, task, lambda row: row["state"] == "present", "the waiting task has no checkout")
     assert row["detail"]["checkout_state"] == "ready" and (computer.projects / row["path"] / "README.md").exists(), row
     eventually(lambda: hub.rows("SELECT 1 FROM worktree_waits WHERE task_id=? AND state='woken'", task), 60, "nobody told the task")
+
+
+KEY = "fixture-4c81e09d7b"
+
+
+class Held:
+    """A task with a checkout of each of two repositories, a clean one and one with a draft that is in no commit. Each
+    has a commit that must not leave the computer."""
+
+    def __init__(self, hub, computer, slug, again, hold=""):
+        """With `again` an earlier turn makes the checkouts, and the commits come in a later one."""
+        self.hub, self.slug, self.again = hub, slug, again
+        self.clean, self.drafted = (shared_origin(computer.root, f"{slug}-{name}") for name in ("clean", "drafted"))
+        key = ['test -n "$ACME_KEY"', 'echo "$ACME_KEY" > key.txt', COMMIT.format("key.txt")]
+        work = [f"({in_worktree(self.clean, *key)})", f"({in_worktree(self.drafted, *key, 'echo draft > draft.txt')})"]
+        ready = [f"({in_worktree(origin, 'echo one > one.txt', COMMIT.format('one.txt'))})" for origin in (self.clean, self.drafted)]
+        ask = lambda name, steps, *more: " ".join([f"acme-do {name} sh=" + quote(" && ".join(steps), safe=""), *more])
+        last = ask(slug + "key", work, *([f"hold={hold}"] if hold else []))
+        first = ask(slug + "one", ready) if again else last
+        self.task = hub.call("POST", "tasks", dict(title=f"Work of {slug}", owner="bot:" + slug, message=first))["task"]["id"]
+        if again:
+            eventually(lambda: hub.rows("SELECT 1 FROM attempts WHERE task_id=? AND finished_at IS NOT NULL", self.task), 120,
+                       "the first turn never ended")
+            did = computer.journal("sh", slug + "one")
+            assert did and did[0]["code"] == 0, did
+            hub.call("POST", f"tasks/{self.task}/comments", dict(text=last, to="bot:" + slug))
+        did = eventually(lambda: computer.journal("sh", slug + "key"), 120, "the turn never ran")
+        assert did[0]["code"] == 0, did
+        self.rows = self.links()
+        self.folders = {name: computer.projects / row["path"] for name, row in self.rows.items()}
+        self.heads = {name: tip(folder) for name, folder in self.folders.items()}
+        assert sorted(self.rows) == ["clean", "drafted"], self.rows
+        for folder in self.folders.values():
+            assert (folder / "key.txt").read_text() == KEY + "\n" and not git_said(folder, "status", "--porcelain", "key.txt")
+
+    def links(self):
+        found = self.hub.rows("SELECT * FROM task_links WHERE task_id=? AND kind='worktree'", self.task)
+        return {"clean" if "-clean" in row["path"] else "drafted": dict(row, detail=json.loads(row["detail"] or "{}")) for row in found}
+
+    def here(self):
+        """Nothing of it is on an origin, and all of it is where the turn left it."""
+        for name, origin in (("clean", self.clean), ("drafted", self.drafted)):
+            found = subprocess.run(["git", "cat-file", "-e", self.heads[name]], cwd=origin, capture_output=True)
+            assert found.returncode, f"{LEAKED}: {self.slug}, {name}, {git_said(origin, 'for-each-ref', '--contains', self.heads[name])}"
+            assert KEY not in git_said(origin, "log", "--all", "-p"), f"{LEAKED}: {self.slug}, {name}, in another commit"
+
+    def until_told(self, what, why):
+        """Waits until the hub was told of each checkout why it stays."""
+        def told():
+            self.here()
+            rows = self.links()
+            return rows if all(why in (row["detail"].get(what) or "") for row in rows.values()) else None
+        began = time.monotonic()
+        rows = eventually(told, 420, lambda: f"{self.slug}: no word on {why!r} " + json.dumps(self.links(), default=str))
+        print(f"  {time.monotonic() - began:5.1f} s until the hub knew: {self.slug}, {what}, {rows['clean']['detail'][what]}")
+        for name, folder in self.folders.items():
+            assert rows[name]["state"] == "present" and tip(folder) == self.heads[name], rows[name]
+        assert (self.folders["drafted"] / "draft.txt").read_text() == "draft\n"
+
+
+def git_said(folder, *words):
+    return subprocess.run(["git", *words], cwd=folder, capture_output=True, text=True).stdout.strip()
+
+
+def held_places(company, first, hold=""):
+    """Two bots with the same key on one computer, each with a task whose checkouts must stay."""
+    hub = company.hub
+    key = hub.call("POST", "credentials", dict(name=f"Key of {first.label}", kind="api_key", env="ACME_KEY", secret=KEY))
+    made = []
+    for part, again in (("closes", True), ("moves", False)):
+        slug = first.label + part
+        first.bot(slug, origin=company.root / f"{slug}.git")
+        hub.call("POST", f"credentials/{key['id']}/grants", dict(subject="bot:" + slug))
+        made.append(Held(hub, first, slug, again, hold))
+    return made
+
+
+def closed_and_moved(company, first, second, closes, moves, why):
+    """One task is closed and the bot of the other gets another computer. Both would take the checkouts away."""
+    hub = company.hub
+    known = hub.rows("SELECT bot_id FROM attempts WHERE task_id=?", moves.task)[0]["bot_id"]
+    give_bot(hub, moves.slug, known, first, second)()
+    hub.call("POST", f"tasks/{closes.task}/move", dict(to="closed", why="The anvil is sold"))
+    closes.until_told("error", why)
+    moves.until_told("error", why)
+    # A later pass must not go another way.
+    time.sleep(75)
+    closes.here()
+    moves.here()
+
+
+@case
+def commit_with_a_secret_stays_here(company):
+    """A turn commits a secret it was given in its task's checkout. No copy of it is made while the task is open, and no
+    cleanup publishes it when the task is closed or its bot moves. The checkout stays and the hub hears why."""
+    first, second = (company.computer(name).enrol().start() for name in ("holding", "apart"))
+    closes, moves = held_places(company, first)
+    closes.until_told("backup_error", "secret")
+    moves.until_told("backup_error", "secret")
+    closed_and_moved(company, first, second, closes, moves, "secret")
+
+
+@case
+def commit_nobody_looked_at_stays_here(company):
+    """The runner is killed after the turn's commit and before anybody looked at it. That commit stays as well, until a
+    later turn that was given the same looks through it."""
+    hub = company.hub
+    first, second = (company.computer(name).enrol().start() for name in ("killed", "spare"))
+    closes, moves = held_places(company, first, "never")
+    # Without a key, and with nothing to hide.
+    first.bot("harmless", origin=company.root / "harmless.git")
+    origin = shared_origin(first.root)
+    ask = lambda name, more, *steps: f"acme-do {name} sh={quote(in_worktree(origin, *steps), safe='')}{more}"
+    task = hub.call("POST", "tasks", dict(title="Nothing to hide", owner="bot:harmless", message=ask(
+        "harmless", " hold=never", "echo one > one.txt", COMMIT.format("one.txt"))))["task"]["id"]
+    did = eventually(lambda: first.journal("sh", "harmless"), 120, "the turn never ran")
+    assert did[0]["code"] == 0, did
+    link = worktree_of(hub, task)
+    head = tip(first.projects / link["path"])
+    first.kill()
+    # Nobody gives the work out again, so no later turn looks at it.
+    for slug in (closes.slug, moves.slug, "harmless"):
+        for run in hub.rows("SELECT a.id FROM attempts a JOIN bots b ON b.id=a.bot_id WHERE b.slug=? AND a.finished_at IS NULL", slug):
+            hub.call("POST", f"bots/{slug}/stop", dict(run_id=run["id"]))
+    first.start()
+    closes.until_told("backup_error", "not checked for secrets yet")
+    moves.until_told("backup_error", "not checked for secrets yet")
+    assert not tip(origin, saved_branch(task, link)), "a commit that nobody looked at has a copy"
+    hub.call("POST", f"tasks/{task}/comments", dict(text=ask("looked", "", "ls"), to="bot:harmless"))
+    eventually(lambda: first.journal("done", "looked"), 240, "the comment woke nobody")
+    copied(origin, task, link, head)
+    closed_and_moved(company, first, second, closes, moves, "not checked for secrets yet")
 
 
 @case
