@@ -76,6 +76,7 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 * `runners/desired` is never read, so a result leaves out every optional field: its failure kind, limit reset, session and timings.
 * An existing folder is not pulled, a bot's changes to its own rules are not committed, and folders shared from another bot are not copied.
 * `worktree add`, `attach` and `setup`, which `tico task worktree` calls, do not check for free disk space, refresh a mirror through the credential socket, or take over the worktrees of a retired computer. The Rust runner does.
+* The hub's requests to remove, restore or back up a task's worktree are not carried out, and nothing is reported about them. The worktree stays on the computer.
 * No profile, screen or maintenance command works outside the fixture.
 * Memory and processor load do not hold back a new turn.
 * The runner reports version 0.5.4, whatever it was built from.
