@@ -1,5 +1,7 @@
 # Managed merge and tool checks
 
+**All seven jobs passed at [3250898](https://github.com/ticoteam/runner-blood/commit/3250898cb3841b46e8d09419b68ed7fcd755a5a2).** The [full debug run](https://github.com/ticoteam/runner-blood/actions/runs/52427258916) executed 417 native tests without skips or failures, passed the managed suite and inventory checks, and caught all seven deliberately broken model controls. The [three focused jobs](https://github.com/ticoteam/runner-blood/actions/runs/52427259311) and [three optimized platform jobs](https://github.com/ticoteam/runner-blood/actions/runs/52427259002) also passed. The only nonzero command exit in the debug measurements was advisory lint. This was one full debug trial with optimized subsets.
+
 These follow-ups extend the [development trials](follow-up.md). The comparison remains at [4c2e391](review-results.md#comparison-decision). Pi's first use of a settings directory now includes a server file even when there are no tools. No performance result from the earlier revision measures that extra work.
 
 ## What the merge driver requires
@@ -35,13 +37,15 @@ The [eb0b027 focused job](https://github.com/ticoteam/runner-blood/actions/runs/
 
 ### A busy handoff after publication
 
+The [repair and integration ledger](evidence/tools-repair-jobs.csv) records 39 jobs across five revisions, including the failed diagnostic and compiler attempts. The [debug command ledger](evidence/tools-repair-phases.csv) contains 343 command measurements. Two full verification jobs have incomplete timing metadata because GitHub rate-limited the timing query. Their conclusions and command measurements were available separately. Empty times are unknown.
+
 [The diagnostic run at 27b9b65](https://github.com/ticoteam/runner-blood/actions/runs/52424839807/job/162169633510) supplied the managed checkout fields and checked the branch, index and peer again after the abort. The runner reported `busy`. The peer already had a WIP ref, the alternate index was gone, and the original directory and checkout proof were still present. There was no retired directory. Merely finding a ref does not verify its contents.
 
 The [managed path](../src/worktree_actions.blood) treats a Git lock as busy. This can happen while validating the peer after a successful push. Git's local receiver can run [automatic maintenance](https://git-scm.com/docs/git-config#Documentation/git-config.txt-receiveautogc) after writing refs. The original log did not identify the lock owner. [47dcf02](https://github.com/ticoteam/runner-blood/tree/47dcf021bc15fa9411071e261b94eca7cd5d241f) disables this work on the fixed local receiver. It leaves the checks on the peer, branch, tree, connectivity, registration and locks intact.
 
 The revised test first checks that a fixture-owned lock blocks publication of the non-UTF-8 edit. Only the fixture releases that lock. If a subsequent removal reports busy after publication, the test must verify the original directory, index, branch, registration and peer tips, plus the WIP parent, exact edit and changed paths. A single retry in a new runner must use that same WIP commit. An unexpected refusal, missing snapshot or second busy reply fails the test.
 
-The [47dcf02 focused run](https://github.com/ticoteam/runner-blood/actions/runs/52426534110/job/162175337820) passed the default merge driver, including the lock refusal and both post-abort removals. This establishes recovery under the revised test conditions. The exact source of the earlier busy result remains uncertain.
+At 47dcf02 both the [focused run](https://github.com/ticoteam/runner-blood/actions/runs/52426534110/job/162175337820) and [full debug run](https://github.com/ticoteam/runner-blood/actions/runs/52426534385/job/162175338706) passed all ten default preservation cases, the lock refusal and both post-abort removals. At 3250898 the [focused run](https://github.com/ticoteam/runner-blood/actions/runs/52427259311/job/162177731931) and [full debug run](https://github.com/ticoteam/runner-blood/actions/runs/52427258916/job/162177730934) repeated those results. None needed the post-publication retry. The logs do not establish which process held the earlier lock.
 
 ## Codex teardown under Pi output
 
@@ -56,6 +60,8 @@ At [27b9b65](https://github.com/ticoteam/runner-blood/tree/27b9b65a446bebea0b627
 The separate [30-turn upload trial](https://github.com/ticoteam/runner-blood/actions/runs/52424839824/job/162169633348) illustrates why this follow-up cannot substitute for repeated common measurements. All 30 immediate pairs shared a first tool request. Their end p95 was 34.96 ms. No gated pair shared it and end p95 was 1,037.78 ms. The driver held each gated end until the hub had dropped the first response. All 30 retries in each case had identical content. Times run from peer write to first hub receipt. Each condition ran once.
 
 The [optimized 47dcf02 rerun](https://github.com/ticoteam/runner-blood/actions/runs/52426534017/job/162175337087) also passed a fourth case that held the claim for at least two seconds and until all four final messages. The three ordinary trials observed the survivor completion after 21.69, 23.44 and 25.51 ms. The fourth case checks ordering only.
+
+The [3250898 focused debug job](https://github.com/ticoteam/runner-blood/actions/runs/52427259311/job/162177731931) passed all four cases. The ordinary trials observed survivor completion after 351.46, 25.24 and 25.57 ms respectively. The slowest result came from the control with zero stops. In that trial the hub saw the first Pi deltas after 3.26–4.91 ms. The log does not isolate the cause of the later completion. With seven stops the observer saw all requested locks free after 5.01 ms with a 2.80 ms maximum probe gap. These are single observations on a different worker and build profile from the optimized trial.
 
 ## Specialist integration
 
@@ -79,4 +85,15 @@ The [closing drain](../src/drain_output.blood) takes at most sixteen nonblocking
 
 Blood remains at 0.0.25. The [verification workflow](../.github/workflows/verify.yml) meters advisory `blood lint` once on the first debug build without `--fix`. The step has a five-minute limit and cannot block tests. It is outside the frozen timing series.
 
-Actions marked the advisory step successful at 3250898. Its nonblocking status alone gives no warning count. The [0.0.26 release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.26) describe a new minimum pin and cache format, stricter foreign return checks and silent changes to shorthand patterns and fallback typing. Evaluate the migration on a separate revision. Update the [package pin](../package.blood) and [three archive checksums](../ci/bootstrap.sh) together, start with a fresh store and review the migration preview. Check the [foreign declarations](../src/hub.blood) early, then repeat debug and optimized checks, provider replay and SQLite interchange on all three platforms.
+**Keep lint advisory.** The [3250898 log](https://github.com/ticoteam/runner-blood/actions/runs/52427258916/job/162177730934) shows exit 1 after 0.40 s wall time and 0.64 s CPU. Actions recorded the step as successful because it allows failure. The command produced 371 warnings and 112 advice entries.
+
+| Warning | Count |
+| --- | ---: |
+| `silent_catch` | 332 |
+| `empty_catch_swallow` | 22 |
+| `clone_in_loop` | 15 |
+| `unwired_export` | 2 |
+
+Review swallowed errors on persistence, cleanup and provider boundaries first. Some catches implement deliberate best-effort cleanup. Check the two exports reached only by tests, `Db.append` and `Db.unreported`, against managed coverage. Once intentional cases are documented, consider blocking new high-impact findings. A zero-warning gate today would block unrelated changes.
+
+**Trial 0.0.26 separately after the repair.** The [release notes](https://github.com/anomalyco/blood/releases/tag/v0.0.26) describe a new minimum pin and cache format, stricter foreign return checks and silent changes to shorthand patterns and fallback typing. The additional checks are useful around the runner's C boundary. No measured performance benefit justifies changing the comparison toolchain. Update the [package pin](../package.blood) and [three archive checksums](../ci/bootstrap.sh) together, start with a fresh store and review the migration preview. Check the [foreign declarations](../src/hub.blood) early, then repeat debug and optimized checks, provider replay and SQLite interchange on all three platforms.
