@@ -75,6 +75,20 @@ priv fn proxy_access(mut proxy: Proxy, e: Event) -> str {
 }
 
 priv fn proxy_step(mut w: World, e: Event) -> str {
+    if e.verb == "teardown_attempt" {
+        if !safe_identifier(e.attempt) { return rejected("missing_attempt", 400) }
+        let revoked: u64 = 0
+        for proxy in mut w.proxies {
+            let i: u64 = 0
+            while i < proxy.borrowed.len() {
+                if proxy.borrowed[i].owner == e.attempt {
+                    let _ = proxy.borrowed.try_remove(i)
+                    revoked += 1
+                } else { i += 1 }
+            }
+        }
+        return "{\"status\":200,\"revoked\":$revoked}"
+    }
     if e.verb == "keep" {
         let asked = (e.meta.get("asked_ms") ?? .Null).as_u64() ?? 0
         let i: u64 = 0
@@ -174,4 +188,22 @@ test "browser routes obey omission, explicit clearing and the heartbeat request 
     assert browser_route(mut w, "ops", .Null, 14) == next
     assert browser_route(mut w, "ops", clear, 15) == 0
     assert browser_route(mut w, "ops", .Null, 16) == 0
+}
+
+test "attempt teardown revokes borrowed proxy grants across bots without touching shared or sibling leases" {
+    let w = empty()
+    let named = std.json.Value.parse(r#"{"browser_exit":{"name":"fixture"}}"#) ?? .Null
+    let _ = browser_route(mut w, "alpha", named, 1)
+    let _ = browser_route(mut w, "beta", named, 1)
+    let uid1 = std.json.Value.parse(r#"{"uid":10100}"#) ?? .Null
+    let uid2 = std.json.Value.parse(r#"{"uid":10101}"#) ?? .Null
+    assert proxy_step(mut w, Event { op: "proxy", verb: "allow", bot: "alpha", attempt: "att-1", meta: uid1.clone() }).contains("200")
+    assert proxy_step(mut w, Event { op: "proxy", verb: "allow", bot: "beta", attempt: "att-1", meta: uid1.clone() }).contains("200")
+    assert proxy_step(mut w, Event { op: "proxy", verb: "allow", bot: "beta", attempt: "att-2", meta: uid2.clone() }).contains("200")
+    assert proxy_step(mut w, Event { op: "proxy", verb: "always", bot: "alpha", attempt: "att-1", meta: uid2.clone() }).contains("200")
+    assert proxy_step(mut w, Event { op: "proxy", verb: "teardown_attempt", attempt: "att-1" }) == r#"{"status":200,"revoked":2}"#
+    assert proxy_step(mut w, Event { op: "proxy", verb: "admits", bot: "alpha", isolated: true, meta: uid1.clone() }).contains("false")
+    assert proxy_step(mut w, Event { op: "proxy", verb: "admits", bot: "beta", isolated: true, meta: uid1 }).contains("false")
+    assert proxy_step(mut w, Event { op: "proxy", verb: "admits", bot: "alpha", isolated: true, meta: uid2.clone() }).contains("true")
+    assert proxy_step(mut w, Event { op: "proxy", verb: "admits", bot: "beta", isolated: true, meta: uid2 }).contains("true")
 }

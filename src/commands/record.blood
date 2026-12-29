@@ -67,7 +67,7 @@ priv fn flight_git(fields: std.json.Value) -> (str, str) {
                 if word == "-C" {
                     let path = argv[i].as_str() ?? ""
                     let name = std.path.file_name(path) ?? ""
-                    if identifier(name) { repo = name.clone() }
+                    if identifier(name) && !is_secret_shaped(name) { repo = name.clone() }
                 }
                 i += 1
             } else if !word.starts_with("-") { verb = word.clone(); break }
@@ -75,7 +75,9 @@ priv fn flight_git(fields: std.json.Value) -> (str, str) {
     }
     match verb {
         "log" | "clone" | "fetch" | "diff" | "push" | "commit" | "status" | "checkout" | "merge" |
-        "add" | "worktree" | "rev-parse" | "ls-files" | "show" | "reset" | "config" | "branch" => (verb, repo),
+        "add" | "worktree" | "rev-parse" | "ls-files" | "show" | "reset" | "config" | "branch" |
+        "merge-tree" | "merge-file" | "update-ref" | "commit-tree" | "write-tree" | "ls-tree" |
+        "for-each-ref" | "hash-object" | "fsck" | "symbolic-ref" | "rebase" | "cherry-pick" => (verb, repo),
         _ => ("other", repo),
     }
 }
@@ -88,7 +90,12 @@ pub fn record(config: std.json.Value, kind: str, fields: std.json.Value) -> bool
     out.push("kind", .Str(kind.clone()))
     out.push("ts", std.json.Value.from_f64(std.time.wall_ns().to_f64() / 1_000_000_000.0))
     match kind {
-        "runner.start" => {},
+        "runner.start" => {
+            let ver = token(fields, "version")
+            let bld = token(fields, "build")
+            if !ver.is_empty() { out.push("version", .Str(ver)) }
+            if !bld.is_empty() { out.push("build", .Str(bld)) }
+        },
         "runner.turn" => {
             let row = with_timings(fields)
             for key in ["bot", "runtime", "outcome"] { out.push(key, .Str(token(fields, key))) }
@@ -107,11 +114,18 @@ pub fn record(config: std.json.Value, kind: str, fields: std.json.Value) -> bool
         },
         "runner.git" => {
             let elapsed = number(fields, "ms")
-            if elapsed < 2000 { return false }
+            let fault = token(fields, "fault")
+            if elapsed < 2000 && fault.is_empty() { return false }
             let (verb, repo) = flight_git(fields)
             out.push("ms", std.json.Value.from_u64(elapsed))
             out.push("verb", .Str(verb))
             out.push("repo", .Str(repo))
+            if !fault.is_empty() { out.push("fault", .Str(fault)) }
+        },
+        "runner.worktree_merge_aborted" => {
+            let link = token(fields, "link")
+            if !link.is_empty() { out.push("link", .Str(link)) }
+            out.push("conflicted_paths", std.json.Value.from_u64(number(fields, "conflicted_paths")))
         },
         "runner.process" => {
             for key in ["rss_bytes", "turns", "dropped"] { out.push(key, std.json.Value.from_u64(number(fields, key))) }

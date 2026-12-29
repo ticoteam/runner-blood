@@ -206,7 +206,8 @@ pub fn doctor(config: std.json.Value, assignments: std.json.Value, repositories:
     let out = replace(report, "bots", checked.finish())
     let harnesses = doctor_harnesses(observed, field(report, "runtimes"), field(config, "synthetic"))
     out = replace(out, "harnesses", harnesses)
-    let engine = replace(json(r#"{"name":"blood"}"#), "build", .Str(build.clone()))
+    let safe_build = if identifier(build) && !is_secret_shaped(build) { build.clone() } else { "redacted" }
+    let engine = replace(json(r#"{"name":"blood"}"#), "build", .Str(safe_build))
     out = replace(out, "engine", engine)
     let (on, _) = lock(config)
     if on { out = replace(out, "screen", availability(field(config, "synthetic"))) }
@@ -214,6 +215,6 @@ pub fn doctor(config: std.json.Value, assignments: std.json.Value, repositories:
     let list = std.text.join(checks, ",")
     let repos = repo_rows(repositories)
     let base = text(config, "projects_dir")
-    let directory = if identifier(base) { "$base/secrets" } else { "secrets" }
+    let directory = if identifier(base) && !is_secret_shaped(base) { "$base/secrets" } else { "secrets" }
     (status, "{\"runner_id\":\"$id\",\"checks\":[$list],\"readiness\":$readiness,\"repositories\":$repos,\"credentials_directory\":\"$directory\",\"note\":\"Synthetic checks only. No model calls were made.\"}")
 }
