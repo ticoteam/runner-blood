@@ -259,7 +259,12 @@ test "text that only looks like the start of a secret arrives whole and in order
     assert veil_pieces(["the end: fix"], masks, false) == "the end: fix"
     // The start of one is as private as the whole of it.
     assert veil_pieces(["the end: fixture-sec"], masks, false) == "the end: [redacted]"
+    assert veil_pieces(["Key fixture-se", "cret-val", "ue, then f", "ixed on β f"], masks, false) ==
+        "Key [redacted], then fixed on β f"
     let v = Veil {}
+    let first = veil_events(mut v, masks, false, [r#"{"kind":"delta","text":"fix","item":"a"}"#, r#"{"kind":"delta","text":"b","item":"b"}"#])
+    assert first.len() == 2 && string(json(first[0]), "text") == "fix" && string(json(first[0]), "item") == "a"
+    v = Veil {}
     let thought = r#"{"kind":"delta","text":"fix","delta_kind":"thought"}"#
     let said = r#"{"kind":"delta","text":"ture-secret-value"}"#
     let tool = r#"{"kind":"tool","name":"x"}"#

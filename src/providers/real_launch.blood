@@ -639,8 +639,9 @@ priv fn real_authorized(mut t: Turn, harness: str) -> bool {
 }
 
 // The parts of a provider session that name real places on this computer.
-priv fn real_session(mut t: Turn) {
+priv fn real_session(mut t: Turn) needs { Local } {
     if !t.real.active { return }
+    t.provider.input_names = session_uuid(random_name())[0..24].clone()
     t.provider.home = empty_or(t.real.home, ".")
     t.provider.cwd = t.real.folder.clone()
     t.provider.codex_login = if t.provider.harness == "codex" { t.real.login.clone() } else { "" }
@@ -766,6 +767,20 @@ test "real sessions use a stable UUID and synthetic ones keep their local name" 
     assert id.len() == 36 && id.byte(8) == '-' && id.byte(13) == '-' && id.byte(14) == '4' && id.byte(19) == '8'
     assert fresh_thread(real, "antigravity", "local-a") == "local-a"
     assert fresh_thread(RealTurn {}, "claude-code", "local-a") == "local-a"
+}
+
+test "no two real Claude processes share a message ID" {
+    provide { Local } {
+        let seen: Vec<str> = []
+        for i in 0..2 {
+            let t = real_sample("claude-code")
+            real_session(mut t)
+            let _ = runner.providers.start(mut t.provider, "Hello")
+            let id = t.provider.last_input.clone()
+            assert id.len() == 36 && id.byte(23) == '-' && !seen.contains(id)
+            seen.push(id)
+        }
+    }
 }
 
 test "a real environment names the hub and the bot but never holds the attempt token" {

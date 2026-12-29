@@ -50,12 +50,13 @@ Parts of the contract are adapted from Tico's Apache-2.0 runner at c4cf6bd113. E
 ### Launch
 
 * Tico's tools in a real turn are those of the Tico installation on the computer: its `clients/hubmcp.py` and its `tico` command, found through `TICO_ROOT` or in a folder above the runner. Without an installation a turn is given the runner's own `fixture-tools`, whose names and arguments are not the hub's.
-* Codex and the Node commands may close inherited descriptors before they start an MCP server. If one does, the lease name leads nowhere. This has not been checked against the real commands.
+* The published Claude Code 2.1.358, Codex 0.180.0 and Pi 1.12.0 start Tico's hub tools with the turn's lease and get an answer. This is checked on Linux by `tests/real_clis.py`. Other versions, macOS and Antigravity are not checked.
 * Third-party MCP connections that need the hub's relay are not offered.
 * A bot's existing Claude or Gemini settings are not linked into a plan's home.
 * An environment grant with several lines is refused. A file grant is not.
 * Browser variables are not passed to a real turn.
 * A provider argument with a line break fails its turn, because the host reads one argument a line.
+* A secret the model writes in pieces is masked only when the pieces belong to the same stream of text.
 * Reading an Antigravity reply back from its step database is not part of this work.
 
 ### Concurrent model calls

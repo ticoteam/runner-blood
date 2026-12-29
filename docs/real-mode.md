@@ -83,7 +83,7 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 * Updates start only from the command. There is no polling, deferral or default release source, and releases carry a checksum but no signature.
 * Capacity respects CPU affinity and the CPU and memory limits of cgroup v2, for the runner's own group and those above it. cgroup v1 is not read.
 * A turn that runs out of its memory limit ends with the exit code of its program. Nothing says that memory was the reason.
-* Installed provider CLIs, GitHub, a real Chrome and a real gateway have never been used. The tests use fakes for all four.
+* GitHub and a real gateway have never been used. The tests use fakes for both. The published Claude Code, Codex and Pi commands run whole turns against [made-up vendors](../tests/real_clis.py) on Linux only. Google Chrome is driven directly by [its own checks](../tests/real_chrome.py), while the run loop has only met a made-up browser. Antigravity and every live vendor are untested.
 * A relay that stops cuts the calls under way. If another program takes its port before it is back, that turn's later calls fail.
 * Tool connections go to the hub's own proxy with the token the hub gave, so a turn never uses the relay's `tool` leases.
 * A voice turn's processes carry no mark.
