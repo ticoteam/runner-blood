@@ -5,6 +5,8 @@ namespace runner
 // rotated login may exist nowhere else, so it is on disk before its private
 // workspace goes, and it stays there until the hub has answered for it.
 priv struct RealPlans {
+    // The hub has short prompts waiting for this computer (jobs/real_prompts.blood).
+    prompts: bool = false
     asks: HintPoll = HintPoll {}
     // An older hub has no plan work to list.
     absent: bool = false
@@ -351,6 +353,7 @@ priv fn plans_poll(mut p: RealPlans, mut renewals: CodexRenewals, word: HubWord,
     if !success(r) { return }
     plans_received(mut p, r.body, now)
     renewals_received(mut renewals, r.body)
+    if flag(r.body, "pool_prompts") || flag(r.body, "inbox_rewrites") { p.prompts = true }
 }
 
 priv fn plans_tick(mut p: RealPlans, mut renewals: CodexRenewals, base: RealTurn, word: HubWord, port: u64, now: u64, mut scratch: std.bytes.Bytes)

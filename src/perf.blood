@@ -1,6 +1,7 @@
 namespace runner
 
-// Development-only diagnostics use a finite series under synthetic.performance.
+// A fixture gives a finite series of readings under synthetic.performance. A
+// real computer is measured (see perf_live.blood).
 // The fixture can shorten the wait between logical minutes for hosted tests.
 priv struct Perf {
     upload: Flight = Flight {}
@@ -9,6 +10,9 @@ priv struct Perf {
     skipped: u64 = 0
     prior: Option<PerfBaseline> = .None
     batch: Vec<std.json.Value> = []
+    // The child that reads this computer, and what turns say of it.
+    run: RealRun = RealRun {}
+    reading: std.json.Value = .Null
 }
 
 priv fn perf_result(mut perf: Perf, status: u64) {
@@ -26,8 +30,10 @@ priv fn perf_tick(mut perf: Perf, port: u64, config: std.json.Value, enabled: bo
     at: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Clock } {
     if !enabled {
         abandon(mut perf.upload)
+        real_run_stop(mut perf.run)
         perf.prior = .None
         perf.batch.clear()
+        perf.reading = .Null
         return
     }
     if perf.upload.handle is .Some(handle) {
@@ -37,6 +43,7 @@ priv fn perf_tick(mut perf: Perf, port: u64, config: std.json.Value, enabled: bo
         let reply = decode_reply(packed, scratch)
         perf_result(mut perf, reply.status)
     }
+    if live_mode() { return perf_measure(mut perf, port, config, active, at) }
     if at < perf.next { return }
     let fixture = field(field(config, "synthetic"), "performance")
     let samples = field(fixture, "samples")

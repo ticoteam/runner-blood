@@ -278,7 +278,7 @@ def old_store(path):
 
 def check_run_migrations():
     with home() as root, serving() as hub:
-        path = register(root, hub, capacity=4, idle_exit_ms=1200, synthetic={"supervised": True})
+        path = register(root, hub, capacity=4, synthetic={"supervised": True})
         state = path.parent / "state-live-1"
         previous = path.parent / "state-older"
         secrets, mail = root / "work/secrets", root / "work/runtime/mail"
@@ -296,7 +296,7 @@ def check_run_migrations():
         lease, note = state / ".turn-aB3dE6", state / ".turn-notes.txt"
         lease.write_text("left-over-token")
         note.write_text("mine")
-        named = {"GOOGLE_SA_KEY": str(secrets / "google-sa.json")}
+        named = {"GOOGLE_SA_KEY": str(secrets / "google-sa.json"), "TICO_IDLE_EXIT_SECS": "2"}
 
         with open(state / "runner.lock", "w") as held:
             fcntl.flock(held, fcntl.LOCK_EX)

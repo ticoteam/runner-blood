@@ -240,6 +240,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
         }
         if t.queue.pending.len() < 1000 && !(t.stopping && !t.outcome.is_empty()) {
             if pump(db, mut t, mut scratch)? { worked = true }
+            else if waited_out(t, now) { leave_commands(db, mut pool.left, mut t, now)?; worked = true }
         }
     }
     if t.outcome == "completed" && t.completion.is_empty() && !t.followups.is_empty() &&
@@ -284,6 +285,8 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
                 t.input_closed = false
                 salvage_output(db, mut t, mut scratch)?
             }
+            // A kept process starts its next turn with an empty page, so its last words are read now.
+            hear_errors(db, mut t, now_us() / 1000, true, mut scratch)?
             if !t.voice.call.is_empty() || (!watched_reap(t) && !kept_host(pool, t)) {
                 if !stop_child(mut t) {
                     if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
@@ -534,6 +537,9 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     defer abandon(mut discovery)
     let perf = Perf {}
     defer abandon(mut perf.upload)
+    defer real_run_stop(mut perf.run)
+    let errors = ErrorPosts {}
+    defer abandon(mut errors.call)
     let _ = runner.accounts.clean_homes()
     recover_turn_homes()
     if !is_synthetic() { sweep_real_homes(".") }
@@ -555,6 +561,12 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     }
     let jobs = JobPool {}
     configure_rewrites(mut jobs, config)
+    if live_mode() {
+        jobs.work = open_work(config)
+        jobs.side = open_side(config)
+        jobs.prompts = open_prompts(config)
+        jobs.publish = open_publish(config)
+    }
     defer jobs_shutdown(mut jobs)
     let job_poll_at: u64 = 0
     let accounts = account_host(config)
@@ -628,7 +640,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     defer abandon(mut round.call)
     if flag(field(config, "synthetic"), "short_readiness_interval") { negotiation.clock.interval = 200000 }
     let idle_since = now_us()
-    let idle_ms = std.num.min<u64>(number(config, "idle_exit_ms", 0), 86400000)
+    let idle_us = idle_limit_us(config, live)
     let retry_delay = upload_retry_us(config)
     let latest_profiles = config.clone()
     let restart = Restart {}
@@ -733,6 +745,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         if live {
             negotiation.browser = browsers.chrome
             desk_tick(mut desk, port, mut active, at / 1000, mut scratch)
+            left_tick(mut pool.left, active, port, at / 1000, mut scratch)
             chores_tick(mut chores, mut pool, active, at / 1000)
             relay_tick(mut pool.relay, active, at / 1000, mut scratch)
             let open = stop_at == 0 && !bridge.closing && restart.since.is_empty()
@@ -757,21 +770,28 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             job_poll_at = at + 250000
         }
         finish_reaps(mut pool, at / 1000)
-        if !active.is_empty() || !pool.reaping.is_empty() || !pool.wakes.is_empty() || browser_waiting(browsers) || account_busy(accounts) || harness_busy(harnesses) || !jobs.active.is_empty() || jobs.rewrites.busy || !jobs.after.is_empty() || worktree_desk_busy(trees) { idle_since = at }
+        if !active.is_empty() || !pool.reaping.is_empty() || !pool.wakes.is_empty() || browser_waiting(browsers) || account_busy(accounts) || harness_busy(harnesses) || !jobs.active.is_empty() || !jobs.work.keepers.is_empty() || jobs.rewrites.busy || jobs.prompts.running || publish_busy(jobs.publish) || !jobs.after.is_empty() || !pool.left.runs.is_empty() || worktree_desk_busy(trees) { idle_since = at }
         if !recovering.is_empty() {
             replay_output(db, port, mut pool, mut recovering, mut scratch)?
         }
-        if recovering.is_empty() && !bridge.closing && !account_reading(accounts) && !harness_reading(harnesses) && idle_ms > 0 && at >= idle_since + idle_ms * 1000 && active.is_empty() && !outstanding(negotiation, at) { return 0 }
+        // Work may wait at a hub that does not answer, and an update must end first.
+        if live && (stop_at != 0 || !restart.since.is_empty() || bridge.follow.main_busy || hub_away(outage)) { idle_since = at }
+        if recovering.is_empty() && !bridge.closing && !account_reading(accounts) && !harness_reading(harnesses) && idle_us > 0 && at >= idle_since + idle_us && active.is_empty() && !outstanding(negotiation, at) {
+            if live { std.sys.Stdio.eprintln("Tico runner: no work for TICO_IDLE_EXIT_SECS; exiting so this computer can sleep") }
+            return 0
+        }
         // A change to a checkout is finished before a planned stop.
         let changing = trees.acting && !immediate && at < stop_at
-        if stop_at != 0 && active.is_empty() && !changing && !jobs.rewrites.busy && !jobs_hold_restart(jobs) && !outstanding(negotiation, at) {
+        // A real stop does not wait for a job, which can run for a day. The next
+        // start tells the hub what was cut off.
+        if stop_at != 0 && active.is_empty() && !changing && !jobs.rewrites.busy && (at >= stop_at || !publish_busy(jobs.publish)) && (live || !jobs_hold_restart(jobs)) && !outstanding(negotiation, at) {
             if bridge.drain.stopping && flag(field(config, "synthetic"), "observe_bridge") {
                 let running = runner.lifecycle.running_count(bridge.drain)
                 let returned = bridge.drain.handed_back
                 let progress = "{\"running\":$running,\"handed_back\":$returned}"
                 let _ = try std.sys.Fs.write_durable("drain-progress.json", progress, .Stable)
             }
-            return 0
+            return clean_exit(live)
         }
         if stop_at != 0 && at >= stop_at {
             for t in mut active {
@@ -830,7 +850,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                         if flag(cleanup_spec, "managed") {
                             let quiet = bridge.recovered && !bridge.closing && restart.since.is_empty() &&
                                 bridge.publishing.is_empty() && bridge.burst_holders.is_empty() && pool.children.is_empty() &&
-                                pool.reaping.is_empty() && active.is_empty() && recovering.is_empty() && jobs.active.is_empty() && jobs.after.is_empty() &&
+                                pool.reaping.is_empty() && active.is_empty() && recovering.is_empty() && jobs.active.is_empty() && jobs.after.is_empty() && pool.left.runs.is_empty() &&
                                 !jobs.rewrites.busy && !jobs_hold_restart(jobs)
                             observe_departures(mut departures, cleanup_spec, assignments.body, quiet)
                         }
@@ -849,7 +869,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let list = negotiation.clock.snapshot.clone()
                 let report = negotiation.clock.report.clone()
                 prepare_instructions(mut book, config, list)
-                negotiation.compute = !live && Local.darwin() == 0
+                negotiation.compute = if live { jobs.work.enabled } else { Local.darwin() == 0 }
                 negotiation.plain = flag(field(config, "synthetic"), "plain_probe")
                 negotiation.burst = bridge.drain.burst
                 negotiation.screen = flag(json(runner.services.screen_report(bridge.services)), "available")
@@ -867,6 +887,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 }
                 let reports = bridge.reports.clone()
                 reports.push(runner.lifecycle.update_fields(bridge.follow))
+                if live { reports.push(release_fields(reporting, string(field(config, "synthetic"), "kind"))) }
                 reports.push(restart_field(restart))
                 reports.push(trees.reports.clone())
                 let kept = kept_working(pool)
@@ -922,9 +943,21 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             }
         }
         if stop_at == 0 { perf_tick(mut perf, port, config, reporting.enabled, active.len(), at / 1000, mut scratch) }
+        if live {
+            reporting.sample = perf.reading.clone()
+            let hinted = relay_pushed(jobs)
+            side_watch(mut jobs.side, mut jobs.importer_hint, hinted, port, config, at / 1000, stop_at != 0)
+            let closing = bridge.closing || stop_at != 0 || !restart.since.is_empty()
+            prompts_watch(mut jobs.prompts, mut accounts.real.plans.prompts, accounts.real.base.tools, at / 1000, closing)
+            publish_watch(mut jobs.publish, at / 1000, closing)
+            for t in mut active { hear_errors(db, mut t, at / 1000, false, mut scratch)? }
+            // A hub that has not said what it takes answers an unknown address, and the row counts as sent.
+            let kept = reporting.features.is_null() || flag(reporting.features, "run_diagnostics")
+            errors_post(db, mut errors, port, kept, at / 1000, mut scratch)?
+        }
         let worked = false
         if !restart.since.is_empty() && active.is_empty() && !trees.acting && !jobs_hold_restart(jobs) &&
-            !bridge.follow.main_busy && !outstanding(negotiation, at) { return 0 }
+            !bridge.follow.main_busy && !outstanding(negotiation, at) { return clean_exit(live) }
         if restart.drain && !jobs_hold_restart(jobs) {
             let _ = runner.lifecycle.drain(mut bridge.drain, "begin", "", restart.asked / 1000)
         }
@@ -994,7 +1027,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             let allowed = (assigned || !live) && (held || (starts_allowed(active[i].attempt, limit, running) && !checkout_held(trees, active[i])))
             if waiting && allowed && !active[i].awaiting_lane {
                 let reminder = still_running(jobs, active[i].bot, active[i].conversation)
-                active[i].background_reminder = reminder
+                active[i].background_reminder = empty_or(reminder, left_reminder(pool.left, active[i].bot, active[i].conversation))
             }
             if active[i].done {
                 // Only its last push is still under way.
@@ -1008,7 +1041,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             let retained = holds_place(active[i])
             if !held && retained { running += 1 }
             else if held && !retained { running -= 1 }
-            if active[i].done && !place_publish(mut active, i, mut pool, mut desk, mut fetches, stop_at != 0 && at >= stop_at, at / 1000) {
+            if active[i].done && !place_publish(port, mut active, i, mut pool, mut desk, mut jobs.publish, mut fetches, stop_at != 0 && at >= stop_at, at / 1000) {
                 i += 1
                 continue
             }
@@ -1042,6 +1075,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let _ = runner.commands.record(config, "runner.turn", report)
                 if active[i].synced && !active[i].lease.lost && active[i].outcome == "completed" {
                     after_keep(mut jobs, active[i].attempt, at / 1000)
+                    if !active[i].place.filed { let _ = publish_after(mut jobs.publish, active[i]) }
                 }
                 // A capacity hint can race the completion response. Publish
                 // the actual display release even if that hint ran first.
@@ -1068,6 +1102,13 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             Local.watch_new()
             Local.watch_asks()
             watch_turns(active)
+            watch_run(perf.run)
+            for k in jobs.work.keepers { watch_run(k.run) }
+            for k in jobs.side.children { watch_run(k.run) }
+            watch_run(jobs.prompts.run)
+            watch_run(jobs.publish.run)
+            if errors.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+            if pool.left.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             if checkup.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             for probe in checkup.runs { watch_run(probe.run) }
             for t in recovering {

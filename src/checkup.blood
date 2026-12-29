@@ -31,6 +31,12 @@ priv struct Checkup {
     grants_asked: bool = false
     call: Flight = Flight {}
     facts: RepositoryFacts = RepositoryFacts {}
+    // On a cloud machine only: whether the hub takes the report's word for it.
+    cloud: bool = false
+    trust: bool = false
+    trust_due: u64 = 0
+    trust_asked: bool = false
+    trust_call: Flight = Flight {}
 }
 
 priv const CHECK_EVERY: u64 = 300000
@@ -44,13 +50,13 @@ priv fn open_checkup(config: std.json.Value, live: bool) -> Checkup needs { Loca
     let base = RealTurn { active: true }
     real_bind(mut base, config)
     base.root = std.sys.Fs.resolve(".") ?? "/"
-    Checkup { on: true, base }
+    Checkup { on: true, base, cloud: flag(field(config, "synthetic"), "cloud_machine") }
 }
 
 priv fn checkup_settled(c: Checkup, now: u64) -> bool {
     if !c.on { return true }
     if c.began == 0 { return false }
-    now >= c.began + CHECK_FIRST || (c.runs.is_empty() && !c.found.is_empty() && c.grants_asked)
+    now >= c.began + CHECK_FIRST || (c.runs.is_empty() && !c.found.is_empty() && c.grants_asked && (!c.cloud || c.trust_asked))
 }
 
 priv fn checkup_stop(mut c: Checkup) needs { Local } {
@@ -58,6 +64,7 @@ priv fn checkup_stop(mut c: Checkup) needs { Local } {
     c.runs = []
     facts_stop(mut c.facts)
     abandon(mut c.call)
+    abandon(mut c.trust_call)
 }
 
 // Start with the version. The sign-in question follows on the same program.
@@ -66,6 +73,10 @@ priv fn check_begin(mut c: Checkup, id: str, now: u64) needs { Local, std.sys.Fs
     let program = account_program(c.base, id, mut vars)
     if program.is_empty() {
         c.found.insert(id.clone(), r#"{"installed":false}"#)
+        return
+    }
+    if !own_login(mut vars, c.base.registration, id) {
+        c.found.insert(id.clone(), CHECK_UNKNOWN.clone())
         return
     }
     let home = vars.lookup("HOME") ?? ""
@@ -142,6 +153,7 @@ priv fn checkup_tick(mut c: Checkup, port: u64, now: u64, signing: bool, word: H
     if c.signing && !signing { c.due = now }
     c.signing = signing
     let changed = grants_tick(mut c, word, port, now, mut scratch)
+    if trust_tick(mut c, port, now, mut scratch) { changed = true }
     if c.runs.is_empty() && now >= c.due {
         c.due = now + CHECK_EVERY
         for id in runner.catalog.harnesses() { check_begin(mut c, id, now) }
@@ -172,6 +184,18 @@ priv fn grants_tick(mut c: Checkup, word: HubWord, port: u64, now: u64, mut scra
     let bots = field(answer.body, "bots")
     if !success(answer) || !bots.is_object() || bots == c.grants { return false }
     c.grants = bots
+    true
+}
+
+// A hub that does not know the word would refuse the whole heartbeat for it.
+priv fn trust_tick(mut c: Checkup, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
+    if !c.cloud || (c.trust_call.handle.is_none() && now < c.trust_due) { return false }
+    let .Some(answer) = hub_ask(mut c.trust_call, false, port, "config", "", "", mut scratch) else { return false }
+    c.trust_asked = true
+    c.trust_due = now + (if success(answer) { CHECK_EVERY } else { CHECK_AGAIN })
+    let takes = flag(answer.body, "readiness_trust")
+    if !success(answer) || takes == c.trust { return false }
+    c.trust = takes
     true
 }
 
@@ -233,6 +257,8 @@ priv fn checkup_assignments(c: Checkup, config: std.json.Value, assignments: std
     out.push("probes", probes.finish())
     out.push("default_profile", field(config, "default_profile"))
     out.push("measured", .Bool(true))
+    out.push("cloud_machine", .Bool(c.cloud))
+    out.push("readiness_trust", .Bool(c.trust))
     out.finish()
 }
 

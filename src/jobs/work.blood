@@ -1,0 +1,260 @@
+// The commands an agent asked to run on a computer of the Pool, against a real
+// hub. Preparing files, a fetch, a log upload and a cleanup can each take
+// minutes, so every job has a process of its own, its keeper. The run loop only
+// starts keepers, says yes or no before a command begins, passes on a stop and
+// remembers which of them hold up a restart. It never waits for one.
+namespace runner
+
+priv const WORK_MOST: u64 = 64
+priv const WORK_CLEARS: u64 = 4
+priv const WORK_CLEAR_AGAIN: u64 = 600000
+priv const WORK_MEASURED: u64 = 150000
+
+priv struct Keeper {
+    id: str
+    run: RealRun = RealRun {}
+    // Removes what an earlier job left, and runs nothing.
+    clears: bool = false
+    assigned: str = ""
+    holds: bool = false
+    running: bool = false
+    stopped: bool = false
+    measured_at: u64 = 0
+    bytes: u64 = 0
+    over: u64 = 0
+}
+
+priv struct Work {
+    enabled: bool = false
+    registration: str = ""
+    folder: str = ""
+    keepers: Vec<Keeper> = []
+    // The one job that ends to free the disk, until its keeper is gone.
+    victim: str = ""
+    short_since: u64 = 0
+    stuck: Map<str, u64> = []
+}
+
+priv fn open_work(config: std.json.Value) -> Work needs { Local } {
+    if Local.darwin() == 1 || !flag(config, "claim_work") { return Work {} }
+    let registration = string(field(config, "synthetic"), "registration")
+    let folder = absolute(".")
+    if folder.ends_with("/.") { folder = folder[0..folder.len()-2].clone() }
+    Work { enabled: registration.starts_with("/") && folder.starts_with("/"), registration, folder }
+}
+
+priv fn work_readiness(closed: bool) -> str {
+    let why = "jobs run as this runner's own user"
+    "{\"plain\":false,\"why\":\"$why\",\"docker\":false,\"residue\":0,\"closing\":$closed,\"work_bytes\":null,\"docker_bytes\":null}"
+}
+
+priv fn work_say(k: Keeper, word: str) needs { Local } {
+    if k.run.child is .Some(c) { let _ = Local.frame(c, word) }
+}
+
+// One line from a keeper, and the word to answer it with, if any.
+priv fn keeper_heard(mut k: Keeper, line: std.json.Value, now: u64, closing: bool) -> str {
+    let assigned = string(line, "assigned_at")
+    if !assigned.is_empty() { k.assigned = assigned }
+    if flag(line, "running") { k.running = true }
+    if flag(line, "ended") { k.running = false; k.measured_at = 0 }
+    if flag(line, "saved") { k.holds = false }
+    if field(line, "bytes") is .Number(_) {
+        k.bytes = number(line, "bytes", 0)
+        k.over = number(line, "over", 0)
+        k.measured_at = now
+    }
+    if !flag(line, "ready") { return "" }
+    // A command that may run only once must not be cut off by a restart.
+    let once = !flag(line, "restartable")
+    if closing && once { return "no" }
+    k.holds = once
+    "go"
+}
+
+// The job that went furthest over the disk it asked for, or else the largest.
+// Nothing is chosen before every running job was measured, or had the time.
+priv fn work_victim(keepers: Vec<Keeper>, now: u64, since: u64) -> (str, str) {
+    let chosen = ""
+    let largest: u64 = 0
+    let over_id = ""
+    let over: u64 = 0
+    for k in keepers {
+        if !k.running { continue }
+        if k.measured_at == 0 || now >= k.measured_at + WORK_MEASURED {
+            if now < since + WORK_MEASURED { return ("", "") }
+            continue
+        }
+        if chosen.is_empty() || k.bytes > largest { chosen = k.id.clone(); largest = k.bytes }
+        if k.over > over { over_id = k.id.clone(); over = k.over }
+    }
+    if over > 0 { return (over_id, "disk_quota") }
+    (chosen, "host_disk_pressure")
+}
+
+// Jobs with a folder or a record here that the hub no longer lists.
+priv fn work_left(names: Vec<str>, listed: Vec<std.json.Value>) -> Vec<str> {
+    let left: Vec<str> = []
+    for name in names {
+        if name.len() < 36 || !name.is_char_boundary(36) { continue }
+        let id = name[0..36].clone()
+        let tail = name[36..name.len()].clone()
+        let known = tail.is_empty() || tail == ".json" || tail == ".next" || tail == ".checkout" || tail == ".files" || tail == ".command"
+        if !known || !job_id(id) || left.contains(id) { continue }
+        let wanted = false
+        for row in listed { if string(row, "id") == id { wanted = true } }
+        if !wanted { left.push(id) }
+    }
+    left
+}
+
+priv fn keeper_start(mut w: Work, id: str, clears: bool) -> bool needs { Local } {
+    let verb = if clears { "clear" } else { "keep" }
+    let words: Vec<str> = ["--config", w.registration.clone(), "compute-job", verb, id.clone()]
+    let k = Keeper { id: id.clone(), clears }
+    if !real_run_begin(mut k.run, own_program(), words, w.folder, real_inherited(), std.u64.MAX) { return false }
+    w.keepers.push(k)
+    true
+}
+
+priv fn work_take(mut w: Work, listed: Vec<std.json.Value>, now: u64) needs { Local, std.sys.Fs } {
+    let held: Set<str> = []
+    let clearing: u64 = 0
+    for k in mut w.keepers {
+        let _ = held.insert(k.id.clone())
+        if k.clears { clearing += 1; continue }
+        let wanted = false
+        for row in listed {
+            let at = string(row, "assigned_at")
+            let same = at.is_empty() || k.assigned.is_empty() || at == k.assigned
+            if string(row, "id") == k.id && !flag(row, "stop") && same { wanted = true }
+        }
+        if !wanted && !k.stopped {
+            k.stopped = true
+            work_say(k, "stop")
+        }
+    }
+    let names: Vec<str> = []
+    for dir in ["jobs", "compute-jobs"] {
+        let items = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
+        for item in items { names.push(item.name.clone()) }
+    }
+    for id in work_left(names, listed) {
+        if clearing >= WORK_CLEARS { break }
+        if held.contains(id) || now < (w.stuck.lookup(id) ?? 0) { continue }
+        if keeper_start(mut w, id, true) { clearing += 1 }
+    }
+    for row in listed {
+        let id = string(row, "id")
+        if w.keepers.len() >= WORK_MOST { break }
+        if !job_id(id) || !held.insert(id.clone()) { continue }
+        if !keeper_start(mut w, id, false) { continue }
+        if flag(row, "stop") {
+            let last = w.keepers.len() - 1
+            w.keepers[last].stopped = true
+            work_say(w.keepers[last], "stop")
+        }
+    }
+}
+
+// `jobs` is the hub's list when it just answered a heartbeat, and nothing on
+// every other pass. A missing list says nothing about what should run.
+priv fn work_tick(mut w: Work, jobs: std.json.Value, now: u64, closing: bool) needs { Local, std.sys.Fs, std.sys.Stdio } {
+    if !w.enabled { return }
+    let i: u64 = 0
+    while i < w.keepers.len() {
+        let step = real_run_step(mut w.keepers[i].run, now)
+        let id = w.keepers[i].id.clone()
+        for text in whole_lines(mut w.keepers[i].run) {
+            let line = json(text)
+            let note = string(line, "note")
+            if !note.is_empty() { std.sys.Stdio.eprintln("Tico runner: job $id: $note") }
+            let answer = keeper_heard(mut w.keepers[i], line, now, closing)
+            if !answer.is_empty() { work_say(w.keepers[i], answer) }
+        }
+        if step == "waiting" { i += 1; continue }
+        if w.keepers[i].clears && w.keepers[i].run.code != 0 {
+            std.sys.Stdio.eprintln("Tico runner: job $id: what it left could not be deleted")
+            w.stuck.insert(id.clone(), now + WORK_CLEAR_AGAIN)
+        }
+        real_run_stop(mut w.keepers[i].run)
+        if w.victim == id { w.victim = ""; w.short_since = 0 }
+        let _ = w.keepers.try_remove(i)
+    }
+    let last: u64 = 0
+    for k in w.keepers { if k.running && k.measured_at > last { last = k.measured_at } }
+    if last == 0 || now >= last + WORK_MEASURED { w.short_since = 0 }
+    else if w.short_since == 0 { w.short_since = now }
+    if w.short_since != 0 && w.victim.is_empty() {
+        let (id, why) = work_victim(w.keepers, now, w.short_since)
+        for k in w.keepers { if !id.is_empty() && k.id == id { work_say(k, why) } }
+        if !id.is_empty() {
+            std.sys.Stdio.eprintln("Tico runner: job $id: ends to free the disk ($why)")
+            w.victim = id
+        }
+    }
+    if jobs is .List { work_take(mut w, rows(jobs), now) }
+}
+
+priv fn work_holds(w: Work) -> bool {
+    for k in w.keepers { if k.holds { return true } }
+    false
+}
+
+// The runner is leaving. A keeper that hears nothing more ends its command and
+// leaves the record as it is, and the next start tells the hub about the cut.
+priv fn work_stop(mut w: Work) needs { Local } {
+    for k in w.keepers { if k.run.child is .Some(c) { Local.signal_child(c, 0) } }
+    let until = Local.elapsed_us() + 8000000
+    loop {
+        let left = false
+        for k in w.keepers { if k.run.child is .Some(c) { if Local.exited(c) == 0 { left = true } } }
+        if !left || Local.elapsed_us() >= until { break }
+        let _ = Local.wait(20000, 20000)
+    }
+    for k in mut w.keepers { real_run_stop(mut k.run) }
+    w.keepers.clear()
+}
+
+priv fn sample_keeper(id: str, bytes: u64, over: u64, at: u64) -> Keeper {
+    Keeper { id: id.clone(), running: true, measured_at: at, bytes, over }
+}
+
+test "one job ends for the disk, the one over its own limit first" {
+    let some: Vec<Keeper> = [sample_keeper("a", 50, 0, 10), sample_keeper("b", 20, 5, 10)]
+    let (first, quota) = work_victim(some, 20, 10)
+    assert first == "b" && quota == "disk_quota"
+    some[1].over = 0
+    let (second, pressure) = work_victim(some, 20, 10)
+    assert second == "a" && pressure == "host_disk_pressure"
+    some.push(sample_keeper("c", 0, 0, 0))
+    let (early, _) = work_victim(some, 20, 10)
+    let (late, _) = work_victim(some, WORK_MEASURED + 9, 0)
+    assert early.is_empty() && late == "a"
+}
+
+test "a command that runs once is not begun while the runner is closing" {
+    let k = Keeper { id: "a" }
+    let once = json(r#"{"ready":true,"restartable":false}"#)
+    assert keeper_heard(mut k, once, 1, true) == "no" && !k.holds
+    assert keeper_heard(mut k, json(r#"{"ready":true,"restartable":true}"#), 1, true) == "go" && !k.holds
+    assert keeper_heard(mut k, once, 1, false) == "go" && k.holds
+    assert keeper_heard(mut k, json(r#"{"saved":true}"#), 1, false).is_empty() && !k.holds
+}
+
+test "a keeper's words are taken line by line" {
+    let k = Keeper { id: "a" }
+    k.run.output.push_str("{\"a\":1}\n{\"b\":2}\n{\"c\"")
+    let lines = whole_lines(mut k.run)
+    assert lines.len() == 2 && lines[1] == "{\"b\":2}" && real_run_text(k.run) == "{\"c\""
+    assert whole_lines(mut k.run).is_empty()
+}
+
+test "only what a job left behind is cleared" {
+    let id = "01234567-89ab-cdef-0123-456789abcdef"
+    let other = "11234567-89ab-cdef-0123-456789abcdef"
+    let names: Vec<str> = [id.clone(), "$id.json", "$other.checkout", "$other.json", "notes", "$id.other"]
+    let listed = rows(json("[{\"id\":\"$id\"}]"))
+    let left = work_left(names, listed)
+    assert left.len() == 1 && left[0] == other
+}

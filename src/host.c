@@ -15,6 +15,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <pwd.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
@@ -35,6 +36,7 @@
 #include <crt_externs.h>
 #include <libproc.h>
 #include <mach/mach.h>
+#include <sys/proc.h>
 #endif
 
 /* Same clock domain as time.monotonic_ns() on the Linux loopback worker. */
@@ -335,7 +337,7 @@ static int browser_file(const char *path, size_t n) {
 static struct transfer *prepare_as(const char *bearer, uint64_t port, const char *path, size_t pn,
                                    const char *body, size_t bn, const char *key, size_t kn,
                                    size_t cap) {
-    if ((!live.active && (port < 1024 || port > 65535)) || !pn || pn > 1024 || kn > 512) return NULL;
+    if ((!live.active && (port < 1024 || port > 65535)) || !pn || pn > 3000 || kn > 512) return NULL;
     for (size_t i = 0; i < pn; ++i) if (path[i] <= 32 || path[i] >= 127) return NULL;
     for (size_t i = 0; i < kn; ++i) if (key[i] <= 32 || key[i] >= 127) return NULL;
     struct transfer *t = calloc(1, sizeof *t);
@@ -517,6 +519,13 @@ void *dev_exchange(uint64_t port, const char *method, size_t mn, const char *pat
     /* Every turn waits here with the caller, so a silent network gets less
      * time to connect than an operator's command gives it. */
     if (live.active && watch_armed) curl_easy_setopt(t->easy, CURLOPT_CONNECTTIMEOUT_MS, 3000L);
+    /* A job's files can be many megabytes. They may take minutes, as long as
+     * bytes still move. */
+    if (live.active && (cap > 2000000 || bn > 1000000)) {
+        curl_easy_setopt(t->easy, CURLOPT_TIMEOUT_MS, 900000L);
+        curl_easy_setopt(t->easy, CURLOPT_LOW_SPEED_LIMIT, 1L);
+        curl_easy_setopt(t->easy, CURLOPT_LOW_SPEED_TIME, 60L);
+    }
     uint64_t state = start(t) ? UINT64_MAX : 0;
     while (state == UINT64_MAX) {
         state = perform(t);
@@ -796,7 +805,7 @@ static void *time_transfers(void *unused) {
 
 void *dev_schedule(uint64_t port, const char *path, size_t pn, const char *body, size_t bn,
                    uint64_t delay_ms, uint64_t period_ms, uint64_t span_ms) {
-    if (bn > sizeof(((struct cadence *)0)->body) || period_ms > 86400000 ||
+    if (pn > sizeof(((struct cadence *)0)->path) || bn > sizeof(((struct cadence *)0)->body) || period_ms > 86400000 ||
         span_ms > 86400000 || delay_ms > span_ms) return NULL;
     struct transfer *t = prepare(port, path, pn, body, bn, "", 0, 65536);
     if (!t) return NULL;
@@ -894,6 +903,12 @@ enum { MODEL_LANES = 8 };
 struct child {
     pid_t pid;
     int input, output, lease, tool_fd;
+    /* The file with what the command said on its error output, and how much of
+     * it was read. It is open only while the command starts, because hundreds
+     * of turns would otherwise use up the runner's open files. */
+    int errors;
+    char *errors_file;
+    off_t told;
     char *lease_file;
     /* Inherited sockets. A browser has the first, a model child up to all. */
     int lanes[MODEL_LANES];
@@ -1333,7 +1348,7 @@ static int launch(struct child *c, int work, char *const *argv, char *const *env
         close(in[1]);
         close(out[0]);
         int nullfd = open("/dev/null", O_WRONLY);
-        if (dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0 || dup2(nullfd, 2) < 0) _exit(126);
+        if (dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0 || dup2(c->errors < 0 ? nullfd : c->errors, 2) < 0) _exit(126);
         close(nullfd);
         if (fchdir(work)) _exit(126);
         execve(argv[0], argv, env);
@@ -1355,7 +1370,7 @@ void *dev_spawn(const char *args, size_t n, const char *cwd, size_t cn,
     if (!c) return NULL;
     char *copy = strndup(args, n);
     if (!copy) { free(c); return NULL; }
-    c->lease = -1;
+    c->lease = c->errors = -1;
     int read_lease = -1, work = -1, peers[MODEL_LANES];
     for (size_t i = 0; i < MODEL_LANES; ++i) c->lanes[i] = peers[i] = -1;
     char inherited[160];
@@ -1460,6 +1475,53 @@ int32_t dev_frame(struct child *c, const char *frame, size_t n) {
 int32_t dev_read(struct child *c, uint8_t *out, size_t cap) {
     if (c->sent < c->length && flush(c)) close_fd(&c->input);
     ssize_t n = read(c->output, out, cap);
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
+    return n > 0 ? (int32_t)n : -1;
+}
+
+/* The end of what a command said on its error output, when it said more since
+ * the last call. -1 means nothing new. A kept command starts over for its next
+ * turn. The file is cut back to that end now and then, so an endless complaint
+ * cannot fill the disk. */
+int64_t dev_said_wrong(struct child *c, int32_t over, uint8_t *out, size_t cap) {
+    struct stat st;
+    if (!c || !c->errors_file || lstat(c->errors_file, &st) || !S_ISREG(st.st_mode)) return -1;
+    if (!st.st_size || (!over && st.st_size == c->told)) return -1;
+    int fd = open(c->errors_file, O_RDWR | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return -1;
+    if (over) { (void)!ftruncate(fd, 0); c->told = 0; close(fd); return -1; }
+    size_t size = (size_t)st.st_size < cap ? (size_t)st.st_size : cap;
+    ssize_t n = pread(fd, out, size, st.st_size - (off_t)size);
+    if (n > 0) {
+        c->told = st.st_size;
+        if (st.st_size > 1048576 && !ftruncate(fd, 0))
+            c->told = write(fd, out, (size_t)n) == n ? (off_t)n : 0;
+    }
+    close(fd);
+    return n > 0 ? (int64_t)n : -1;
+}
+
+/* Every variable of this process, one per line. A value with a newline is left out. */
+int64_t dev_environment(uint8_t *out, size_t cap) {
+    extern char **environ;
+    size_t used = 0;
+    for (char **v = environ; v && *v; v++) {
+        size_t n = strlen(*v);
+        if (memchr(*v, '\n', n)) continue;
+        if (n + 1 > cap - used) return -1;
+        memcpy(out + used, *v, n);
+        out[used + n] = '\n';
+        used += n + 1;
+    }
+    return (int64_t)used;
+}
+
+/* What this process's own input holds now: its size, 0 for nothing yet, or -1
+ * once whoever held the other end is gone. */
+int32_t dev_heard(uint8_t *out, size_t cap) {
+    struct pollfd input = {.fd = 0, .events = POLLIN};
+    if (poll(&input, 1, 0) <= 0) return 0;
+    ssize_t n = read(0, out, cap);
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
     return n > 0 ? (int32_t)n : -1;
 }
@@ -1607,6 +1669,7 @@ int64_t dev_reap(struct child *c) {
     (void)dev_lease(c, "", 0);
     close_fd(&c->lease);
     if (c->lease_file) { unlink(c->lease_file); free(c->lease_file); c->lease_file = NULL; }
+    if (c->errors_file) { unlink(c->errors_file); free(c->errors_file); c->errors_file = NULL; }
     close_fd(&c->input); close_fd(&c->output); close_lanes(c->lanes);
     int status = 0;
     /* The group leader remains unreaped until its descendants are stopped. */
@@ -2048,6 +2111,11 @@ static uint64_t cgroup_limit(int cpus) {
     return least;
 }
 
+uint64_t dev_page_size(void) {
+    long n = sysconf(_SC_PAGESIZE);
+    return n > 0 ? (uint64_t)n : 4096;
+}
+
 uint64_t dev_cpus(void) {
     long n = sysconf(_SC_NPROCESSORS_ONLN);
     uint64_t cpus = n > 0 ? (uint64_t)n : 1, limit = cgroup_limit(1);
@@ -2128,6 +2196,67 @@ uint64_t dev_load(void) {
 #endif
     if (total) memory = used >= total ? 1000 : (used * 1000 + total / 2) / total;
     return load << 32 | memory;
+}
+
+/* The text of a file the kernel writes as it is read, whose size is not known
+ * before. Its length, or -1 when it cannot be read or does not fit. */
+int64_t dev_host_text(const char *path, size_t pn, uint8_t *out, size_t cap) {
+    char name[256];
+    if (!pn || pn >= sizeof name || memchr(path, 0, pn)) return -1;
+    memcpy(name, path, pn);
+    name[pn] = 0;
+    int fd = open(name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    size_t used = 0;
+    while (used < cap) {
+        ssize_t got = read(fd, out + used, cap - used);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) { close(fd); return got < 0 ? -1 : (int64_t)used; }
+        used += (size_t)got;
+    }
+    close(fd);
+    return -1;
+}
+
+/* The mark an administrator left on a computer that runs one company's bots as
+ * one user. A file or folder anyone else could have written says nothing. */
+#ifdef __linux__
+static int root_only(const struct stat *s) { return s->st_uid == 0 && !(s->st_mode & 022); }
+#endif
+
+int64_t dev_cloud_marker(uint8_t *out, size_t cap) {
+#ifdef __linux__
+    struct stat folder, file;
+    if (lstat("/etc/tico", &folder) || !S_ISDIR(folder.st_mode) || !root_only(&folder)) return -1;
+    int fd = open("/etc/tico/cloud-machine.json", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return -1;
+    if (fstat(fd, &file) || !S_ISREG(file.st_mode) || !root_only(&file) || (uint64_t)file.st_size > cap) { close(fd); return -1; }
+    size_t used = 0;
+    while (used < cap) {
+        ssize_t got = read(fd, out + used, cap - used);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) { close(fd); return -1; }
+        if (!got) break;
+        used += (size_t)got;
+    }
+    close(fd);
+    return (int64_t)used;
+#else
+    (void)out;
+    (void)cap;
+    return -1;
+#endif
+}
+
+/* The login name of the user this process runs as, or -1 without one. */
+int64_t dev_login_name(uint8_t *out, size_t cap) {
+    char room[4096];
+    struct passwd entry, *found = NULL;
+    if (getpwuid_r(geteuid(), &entry, room, sizeof room, &found) || !found || !entry.pw_name) return -1;
+    size_t n = strlen(entry.pw_name);
+    if (!n || n > cap) return -1;
+    memcpy(out, entry.pw_name, n);
+    return (int64_t)n;
 }
 
 struct download { int fd; uint64_t size, limit; };
@@ -2262,6 +2391,52 @@ int64_t dev_host_env(const char *name, size_t n, uint8_t *out, size_t cap) {
     return (int64_t)size;
 }
 
+/* Turn this process into another command, for a sign-in a person does in
+ * their own terminal. Each setting is one line: NAME=VALUE sets a variable and
+ * NAME alone removes it. Returns only when the command could not start. */
+int32_t dev_become(const char *exe, size_t xn, const char *args, size_t n, const char *settings, size_t sn) {
+    enum { WORDS = 32 };
+    char path[PATH_MAX], words[4096], vars[16384], *argv[WORDS];
+    if (dev_is_synthetic() || !xn || exe[0] != '/' || !copy_text(path, sizeof path, exe, xn) ||
+        !copy_text(words, sizeof words, args, n) || !copy_text(vars, sizeof vars, settings, sn)) return 0;
+    size_t argc = 0;
+    argv[argc++] = path;
+    for (char *word = n ? words : NULL; word; ) {
+        if (argc >= WORDS - 1) return 0;
+        argv[argc++] = word;
+        word = strchr(word, '\n');
+        if (word) *word++ = 0;
+    }
+    argv[argc] = NULL;
+    for (char *item = sn ? vars : NULL; item; ) {
+        char *next = strchr(item, '\n');
+        if (next) *next++ = 0;
+        char *value = strchr(item, '=');
+        if (value) *value++ = 0;
+        if (value ? setenv(item, value, 1) : unsetenv(item)) return 0;
+        item = next;
+    }
+    execv(path, argv);
+    return 0;
+}
+
+/* A file for a command's error output. A pipe would have to be emptied all the
+ * time, and a full one would stop the command. It goes with the command, and
+ * the next start removes those of a runner that was killed. */
+static void errors_open(struct child *c) {
+    char state[PATH_MAX], path[PATH_MAX + 32];
+    if (!getcwd(state, sizeof state)) return;
+    snprintf(path, sizeof path, "%s/.said-XXXXXX", state);
+    c->errors = mkstemp(path);
+    if (c->errors < 0) return;
+    c->errors_file = strdup(path);
+    if (c->errors_file && fcntl(c->errors, F_SETFD, FD_CLOEXEC) >= 0 && fcntl(c->errors, F_SETFL, O_APPEND) >= 0) return;
+    unlink(path);
+    free(c->errors_file);
+    c->errors_file = NULL;
+    close_fd(&c->errors);
+}
+
 /* Shared with the provider lane: start a real provider command. The result is
  * the same struct child as dev_spawn's, for the same frame, read, lease,
  * signal, wait and reap calls. The caller supplies the whole environment. The
@@ -2281,7 +2456,7 @@ void *dev_spawn_at(const char *exe, size_t xn, const char *args, size_t n,
     if (stat(path, &a) || !S_ISREG(a.st_mode) || access(path, X_OK)) return NULL;
     struct child *c = calloc(1, sizeof *c);
     if (!c) return NULL;
-    c->lease = c->input = c->output = c->tool_fd = -1;
+    c->lease = c->input = c->output = c->tool_fd = c->errors = -1;
     for (size_t i = 0; i < MODEL_LANES; ++i) c->lanes[i] = -1;
     words = malloc(n + 1);
     vars = malloc(sn + 1);
@@ -2330,13 +2505,184 @@ void *dev_spawn_at(const char *exe, size_t xn, const char *args, size_t n,
         }
     }
     env[count] = NULL;
+    /* Without the file the command runs as before and its errors are lost. */
+    if (mn > 0) errors_open(c);
     if (!launch(c, work, argv, env)) goto fail;
+    close_fd(&c->errors);
     free(words); free(vars);
     close(work);
     return c;
 fail:
-    close_fd(&work); close_fd(&c->lease);
+    close_fd(&work); close_fd(&c->lease); close_fd(&c->errors);
     if (c->lease_file) { unlink(c->lease_file); free(c->lease_file); }
+    if (c->errors_file) { unlink(c->errors_file); free(c->errors_file); }
     free(words); free(vars); free(c);
     return NULL;
+}
+
+/* Commands that a turn left running. The runner looks for them once, when it
+ * ends the turn that waits for them, and from then on knows each by its number
+ * and its start, since a number alone may come to mean another process. */
+struct process { int64_t pid, parent, group, start; int under; };
+
+#ifdef __linux__
+static int process_read(int64_t pid, struct process *p) {
+    char path[64], text[1024];
+    snprintf(path, sizeof path, "/proc/%lld/stat", (long long)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n;
+    do { n = read(fd, text, sizeof text - 1); } while (n < 0 && errno == EINTR);
+    close(fd);
+    if (n <= 0) return 0;
+    text[n] = 0;
+    /* A name may hold spaces and parentheses, so the numbers start at the last. */
+    char *at = strrchr(text, ')'), state;
+    long long parent, group;
+    unsigned long long start;
+    if (!at || sscanf(at + 1, " %c %lld %lld %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %*s %llu",
+                      &state, &parent, &group, &start) != 4 || state == 'Z' || state == 'X') return 0;
+    *p = (struct process){.pid = pid, .parent = parent, .group = group, .start = (int64_t)start};
+    return 1;
+}
+
+static void process_output(int64_t pid, char *out, size_t cap) {
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%lld/fd/1", (long long)pid);
+    ssize_t n = readlink(path, out, cap - 1);
+    out[n > 0 ? n : 0] = 0;
+}
+#elif defined(__APPLE__)
+static int process_read(int64_t pid, struct process *p) {
+    struct proc_bsdinfo info;
+    if (proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, &info, sizeof info) != (int)sizeof info || info.pbi_status == SZOMB) return 0;
+    *p = (struct process){.pid = pid, .parent = info.pbi_ppid, .group = info.pbi_pgid,
+                          .start = (int64_t)(info.pbi_start_tvsec * 1000000 + info.pbi_start_tvusec)};
+    return 1;
+}
+
+static void process_output(int64_t pid, char *out, size_t cap) {
+    struct vnode_fdinfowithpath info;
+    out[0] = 0;
+    if (proc_pidfdinfo((int)pid, 1, PROC_PIDFDVNODEPATHINFO, &info, sizeof info) == (int)sizeof info)
+        snprintf(out, cap, "%s", info.pvip.vip_path);
+}
+#endif
+
+/* "pid parent group start file", the file being where its output goes. */
+static size_t process_line(const struct process *p, char *out, size_t cap) {
+    char file[PATH_MAX];
+    process_output(p->pid, file, sizeof file);
+    if (strpbrk(file, "\r\n")) file[0] = 0;
+    int n = snprintf(out, cap, "%lld %lld %lld %lld %s\n", (long long)p->pid, (long long)p->parent, (long long)p->group,
+                     (long long)p->start, file);
+    return n > 0 && (size_t)n < cap ? (size_t)n : 0;
+}
+
+int64_t dev_child_pid(struct child *c) { return c ? c->pid : 0; }
+
+/* One process, or nothing when it has ended. */
+int64_t dev_process(int64_t pid, uint8_t *out, size_t cap) {
+    struct process p;
+    if (pid <= 1 || !process_read(pid, &p)) return 0;
+    return (int64_t)process_line(&p, (char *)out, cap);
+}
+
+/* Every process under this one, without itself. -1 when that cannot be told. */
+int64_t dev_family(int64_t root, uint8_t *out, size_t cap) {
+    size_t room = 1024, count = 0, used = 0;
+    struct process *all = malloc(room * sizeof *all);
+    if (!all || root <= 1) { free(all); return -1; }
+#ifdef __linux__
+    DIR *dir = opendir("/proc");
+    if (!dir) { free(all); return -1; }
+    for (struct dirent *entry; (entry = readdir(dir));) {
+        char *end;
+        int64_t pid = strtoll(entry->d_name, &end, 10);
+        if (*end || pid <= 1) continue;
+#else
+    int size = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
+    int *pids = size > 0 ? malloc((size_t)size * 2) : NULL;
+    if (!pids) { free(all); return -1; }
+    size = proc_listpids(PROC_ALL_PIDS, 0, pids, size * 2);
+    for (int i = 0; i < size / (int)sizeof *pids; ++i) {
+        int64_t pid = pids[i];
+#endif
+        if (count == room) {
+            struct process *more = realloc(all, room * 2 * sizeof *all);
+            if (!more) { count = 0; break; }
+            all = more;
+            room *= 2;
+        }
+        if (process_read(pid, &all[count])) ++count;
+    }
+#ifdef __linux__
+    closedir(dir);
+#else
+    free(pids);
+#endif
+    for (int grew = 1; grew;) {
+        grew = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (all[i].under || all[i].pid == root) continue;
+            int mine = all[i].parent == root;
+            for (size_t k = 0; k < count && !mine; ++k) mine = all[k].under && all[k].pid == all[i].parent;
+            if (mine) all[i].under = grew = 1;
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (!all[i].under) continue;
+        size_t n = process_line(&all[i], (char *)out + used, cap - used);
+        if (!n) { free(all); return -1; }
+        used += n;
+    }
+    free(all);
+    return (int64_t)used;
+}
+
+/* End one process, and its group when it leads one. */
+int32_t dev_process_end(int64_t pid, int64_t start) {
+    struct process p;
+    if (pid <= 1 || pid == getpid() || !process_read(pid, &p) || p.start != start) return 0;
+    if (p.group == pid) (void)kill(-(pid_t)pid, SIGKILL);
+    return kill((pid_t)pid, SIGKILL) == 0;
+}
+
+/* While this is on, a process that loses its parent becomes this runner's, and
+ * then its exit code can be read. Only Linux can do it. */
+void dev_adopt(int32_t on) {
+#ifdef __linux__
+    (void)prctl(PR_SET_CHILD_SUBREAPER, on ? 1L : 0L, 0L, 0L, 0L);
+#else
+    (void)on;
+#endif
+}
+
+/* The exit code of an adopted process, minus the signal for a killed one. 1000
+ * while it runs, 1001 when it is not this runner's to ask about. */
+int32_t dev_adopted(int64_t pid) {
+    int status = 0;
+    pid_t got;
+    do { got = pid > 1 ? waitpid((pid_t)pid, &status, WNOHANG) : -1; } while (got < 0 && errno == EINTR);
+    if (got < 0) return 1001;
+    if (!got) return 1000;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+}
+
+/* The end of a file that somebody else writes. */
+int64_t dev_tail(const char *path, size_t pn, uint8_t *out, size_t cap) {
+    char name[PATH_MAX];
+    if (!pn || pn >= sizeof name || memchr(path, 0, pn)) return -1;
+    memcpy(name, path, pn);
+    name[pn] = 0;
+    int fd = open(name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct stat info;
+    ssize_t n = -1;
+    if (!fstat(fd, &info) && S_ISREG(info.st_mode)) {
+        off_t from = info.st_size > (off_t)cap ? info.st_size - (off_t)cap : 0;
+        do { n = pread(fd, out, cap, from); } while (n < 0 && errno == EINTR);
+    }
+    close(fd);
+    return n;
 }

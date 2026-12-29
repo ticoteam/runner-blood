@@ -1,0 +1,155 @@
+namespace runner
+
+// What a provider said on its error output, and why its tool calls failed. The
+// hub keeps both for a week, for whoever has to find out what went wrong with
+// a run. Neither ever holds up a turn or its result.
+
+priv const ERRORS_LINES: u64 = 200
+priv const ERRORS_BYTES: u64 = 65536
+
+// One post at a time. A run whose post failed is left out until the next round.
+priv struct ErrorPosts {
+    call: Flight = Flight {}
+    aid: str = ""
+    // 0 when the post holds failed calls instead of the error output.
+    revision: i64 = 0
+    items: Vec<str> = []
+    later: Vec<str> = []
+    at: u64 = 0
+}
+
+// The end of the output, with every secret of this turn hidden before
+// anything is cut. A first line that was cut could hold the end of one.
+priv fn errors_shown(raw: str, cut: bool, forms: Vec<str>) -> str {
+    let whole = raw.clone()
+    if cut {
+        let end = whole.find("\n") ?? whole.len()
+        whole = if end < whole.len() { whole[end+1..whole.len()].clone() } else { "" }
+    }
+    let lines = capture_text(whole, forms).trim().lines()
+    let from = if lines.len() > ERRORS_LINES { lines.len() - ERRORS_LINES } else { 0u64 }
+    let kept: Vec<str> = []
+    let size: u64 = 0
+    let i = lines.len()
+    while i > from {
+        i -= 1
+        size += lines[i].len() + 1
+        if size > ERRORS_BYTES { break }
+        kept.push(signed_token_mask(lines[i]))
+    }
+    let shown = ""
+    for k in 0..kept.len() {
+        if k != 0 { shown.push("\n") }
+        shown.push(kept[kept.len()-1-k])
+    }
+    shown
+}
+
+// One odd byte, or a letter cut in two, must not cost the rest of the text.
+priv fn errors_text(bytes: [u8]) -> str {
+    let text = std.text.from_utf8_slice(bytes) ?? ""
+    if !text.is_empty() { return text }
+    let plain = std.bytes.Bytes.new()
+    for c in bytes { plain.push_byte(if c >= 128 { '?' } else { c }) }
+    plain.to_str() ?? ""
+}
+
+// Read what is new on the error output, at most once a second unless this is
+// the last chance. A provider under a fixture writes to no such file.
+priv fn hear_errors(db: runner.storage.Db, mut t: Turn, now: u64, last: bool, mut scratch: std.bytes.Bytes)
+    needs { Local, runner.storage.SQLite } fails { runner.storage.Error } {
+    if !t.real.active || (!last && now < t.errors_at) { return }
+    let .Some(child) = t.child else { return }
+    t.errors_at = now + 1000
+    let n = Local.said_wrong(child, 0, mut scratch.slice_mut(0, 65536))
+    if n < 0 { return }
+    let raw = errors_text(scratch.view_of()[0..n.to_u64()])
+    veil_learn(mut t.veil, t.real.masks)
+    t.errors = errors_shown(raw, n == 65536, t.veil.forms)
+    if !t.errors.is_empty() { db.stderr(t.id, t.errors)? }
+}
+
+priv fn errors_next(db: runner.storage.Db, mut p: ErrorPosts) -> (str, str)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    for row in db.pending_stderr(.None)? {
+        if !identifier(row.aid) || p.later.contains(row.aid) { continue }
+        p.aid = row.aid.clone()
+        p.revision = row.revision
+        return ("attempts/${row.aid}/diagnostics", "{\"tail\":${std.json.encode(row.text)}}")
+    }
+    let details: Vec<str> = []
+    p.revision = 0
+    p.aid = ""
+    p.items = []
+    for row in db.pending_failed_tools(.None)? {
+        if !identifier(row.aid) || p.later.contains(row.aid) || (!p.aid.is_empty() && row.aid != p.aid) { continue }
+        p.aid = row.aid.clone()
+        p.items.push(row.item.clone())
+        details.push(json(row.detail).encode())
+    }
+    if details.is_empty() { return ("", "") }
+    let data = std.text.join(details, ",")
+    ("attempts/${p.aid}/diagnostics", "{\"failed_tools\":[$data]}")
+}
+
+priv fn errors_post(db: runner.storage.Db, mut p: ErrorPosts, port: u64, wanted: bool, now: u64, mut scratch: std.bytes.Bytes)
+    needs { Local, runner.storage.SQLite } fails { runner.storage.Error } {
+    if p.call.handle.is_none() {
+        if !wanted || now < p.at { return }
+        let (path, body) = errors_next(db, mut p)?
+        if path.is_empty() {
+            // A quiet round forgets who failed, so a run waits a minute, not for good.
+            p.at = now + (if p.later.is_empty() { 5000u64 } else { 60000u64 })
+            p.later = []
+            return
+        }
+        p.call.handle = Local.submit(port, path, body, "")
+        if p.call.handle.is_none() { p.at = now + 60000 }
+        return
+    }
+    let .Some(handle) = p.call.handle else { return }
+    let packed = Local.progress(handle, mut scratch.slice_mut(0, 65536))
+    if packed == std.u64.MAX { return }
+    abandon(mut p.call)
+    if !consumed(decode_reply(packed, scratch)) { p.later.push(p.aid.clone()); return }
+    if p.revision > 0 { db.stderr_sent(p.aid, p.revision)? }
+    else { db.failed_tools_sent(p.aid, p.items.view_of())? }
+}
+
+test "an error output keeps its end and none of the turn's secrets" {
+    let forms = veil_forms(["granted-value-of-a-bot"])
+    let raw = "first\nit refused granted-value-of-a-bot here\npassword: hunter\nlast\n"
+    assert errors_shown(raw, false, forms) == "first\nit refused [redacted] here\npassword: [redacted]\nlast"
+    assert errors_shown("ue-of-a-bot\nlast", true, forms) == "last"
+    assert errors_shown("one endless line", true, forms) == ""
+    let long = ""
+    for i in 0..300 { long.push("line $i\n") }
+    let shown = errors_shown(long, false, forms)
+    assert shown.starts_with("line 100\n") && shown.ends_with("line 299")
+}
+
+test "a run whose post failed does not hold back another one" {
+    let odd: Vec<u8> = [104, 105, 255, 33]
+    assert errors_text(odd) == "hi?!"
+    provide { std.sys.SystemFs, std.sys.SystemEnv, runner.storage.SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = runner.storage.open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer runner.storage.Db.close(move db)
+        for name in ["one", "two", "three"] { db.record(name, "{}")? }
+        db.stderr("one", "first")?
+        db.stderr("two", "second")?
+        let p = ErrorPosts {}
+        p.later.push("one")
+        let (path, body) = errors_next(db, mut p)?
+        assert path == "attempts/two/diagnostics" && body == "{\"tail\":\"second\"}" && p.revision > 0
+        db.stderr_sent("two", p.revision)?
+        db.failed_tool("three", r#"{"item_id":"call","tool":"shell"}"#)?
+        let (next, calls) = errors_next(db, mut p)?
+        assert next == "attempts/three/diagnostics" && calls == r#"{"failed_tools":[{"item_id":"call","tool":"shell"}]}"#
+        assert p.revision == 0 && p.items.len() == 1
+        db.failed_tools_sent("three", p.items.view_of())?
+        let (none, _) = errors_next(db, mut p)?
+        assert none.is_empty()
+    }
+}

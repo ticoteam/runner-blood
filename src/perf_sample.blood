@@ -50,7 +50,7 @@ priv fn perf_quota(raw: std.json.Value, cores: f64) -> f64 {
     quota.to_f64() / period.to_f64()
 }
 
-// Each consecutive fixture reading represents the next 60-second sample.
+// A reading and the one before it make one sample.
 priv fn perf_sample(raw: std.json.Value, prior: PerfBaseline, current: PerfBaseline, active: u64, at: f64) -> std.json.Value {
     let sample = std.json.object()
     let cores = perf_cores(raw)
@@ -65,7 +65,7 @@ priv fn perf_sample(raw: std.json.Value, prior: PerfBaseline, current: PerfBasel
     let scope = if mem.container { "container" } else { "host" }
     if flag(raw, "docker") && prior.usage.is_some() && current.usage.is_some() {
         let delta = perf_sub(current.usage ?? 0, prior.usage ?? 0)
-        cpu = delta.to_f64() / (600000.0 * perf_quota(raw, cores.to_f64()))
+        cpu = delta.to_f64() / (perf_span(prior, current) * 10.0 * perf_quota(raw, cores.to_f64()))
         scope = "container"
     }
     sample.push("at", std.json.Value.from_f64(at))

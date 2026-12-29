@@ -557,6 +557,21 @@ def scrub(place):
     said = request(place, "publish")
     assert place.remote_head() == clean and said["notes"] == [], said
 
+    # A rebase or an amend that keeps the secret does not free its commit. One without it does.
+    since = place.head()
+    place.commit(place.main, "memory/token.md", SECRET)
+    assert ask()["committed"] == "secret"
+    theirs = place.elsewhere("memory/theirs.md", "theirs\n")
+    for words in (("pull", "-q", "--rebase"), ("commit", "-q", "--amend", "-m", "Another name")):
+        place.git(*words)
+        said = request(place, "publish")
+        assert place.remote_head() == theirs, ("the secret went out", words, said)
+        assert "contains a secret" in said["notes"][0], said
+    (place.main / "memory/token.md").write_text("none\n")
+    place.git("commit", "-q", "-a", "--amend", "-m", "Without it")
+    said = request(place, "publish")
+    assert place.remote_head() == place.head() and said["notes"] == [], said
+
 
 def publish(place):
     # A remote that is away leaves the commits for next time.
@@ -587,6 +602,7 @@ def publish_task(place):
     place.task("t-1")
     path = place.projects / "sessions/bot-ops/t-1"
     ask = lambda **more: request(place, "publish", folder=str(path), task="t-1", **more)
+    remove = lambda: request(place, "remove", folder=str(path), task="t-1")["removed"]
     (path / "memory/learned.md").write_text("learned\n")
     (path / "memory/large.bin").write_text("held back")
     (path / "work.txt").write_text("unfinished\n")
@@ -599,15 +615,17 @@ def publish_task(place):
     assert author == "Ops <ops@bots.tico.invalid>", author
     assert "Tico-Run: run-1" in place.git("log", "--format=%B", "main", cwd=place.remote)
     # The task is over, but this computer has the only copy of two files.
-    assert not said["removed"] and (path / "work.txt").exists(), said
+    assert said["finished"] and not remove() and (path / "work.txt").exists(), said
     (path / "work.txt").unlink(), (path / "memory/large.bin").unlink()
     # An ignored file is as much a person's as any other.
     (place.main / ".git/info/exclude").write_text("*.local\n")
     (path / "mine.local").write_text("mine")
-    assert not ask(closed=True)["removed"] and (path / "mine.local").exists()
+    assert ask(closed=True)["finished"] and not remove() and (path / "mine.local").exists()
     (path / "mine.local").unlink()
-    assert not ask()["removed"] and path.exists()
-    assert ask(closed=True)["removed"] and not path.exists()
+    assert not ask()["finished"]
+    # The push alone removes nothing, because the reports in it are still to be listed.
+    assert ask(closed=True)["finished"] and path.exists()
+    assert remove() and not path.exists()
     assert "tico-session/t-1" not in place.git("branch", "--list")
 
 

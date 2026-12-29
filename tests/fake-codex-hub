@@ -11,6 +11,11 @@ one in the text is obeyed in order:
   command=WORD    the same, shown as a command that the turn runs
   fail=TEXT       ends the turn as failed
   limit=SECONDS   ends the turn on a spent usage limit that comes back after this time
+  shown=COMMAND   runs a shell command and reports it as a tool call of the turn
+  complain=TEXT   writes a line to the error output
+  die=CODE        ends the whole process
+  note=N          says N characters on the way, in one message that is not the answer
+  long=N          makes the answer N characters longer
 
 Threads are files under CODEX_HOME, so a thread that was never started here cannot be
 resumed. A server gets only the variables the real Codex passes on. Everything that
@@ -129,6 +134,17 @@ class Server:
                 said.append(f"sh={done.returncode}")
             elif key == "tool":
                 said.append("tool=" + self.tool(name, (config.get("mcp_servers") or {}), value, cwd))
+            elif key == "shown":
+                item = {"type": "commandExecution", "id": "c" + turn, "command": value, "status": "inProgress"}
+                send({"method": "item/started", "params": {"threadId": thread, "turnId": turn, "item": item}})
+                done = subprocess.run(["bash", "-c", value], cwd=cwd, env=env, capture_output=True, text=True, timeout=120)
+                item = {**item, "status": "failed" if done.returncode else "completed", "exitCode": done.returncode,
+                        "aggregatedOutput": done.stdout + done.stderr}
+                send({"method": "item/completed", "params": {"threadId": thread, "turnId": turn, "item": item}})
+            elif key == "complain":
+                print(value, file=sys.stderr, flush=True)
+            elif key == "die":
+                os._exit(int(value))
             elif key == "fail":
                 failed = value
             elif key == "limit":
@@ -141,6 +157,11 @@ class Server:
                 window = dict(usedPercent=100, windowDurationMins=300, resetsAt=back)
                 send({"method": "account/rateLimits/updated", "params": {"rateLimits": {
                     "limitId": "codex", "planType": "pro", "primary": window}}})
+            elif key == "note":
+                send({"method": "item/completed", "params": {"threadId": thread, "turnId": turn, "item": {
+                    "type": "agentMessage", "id": "n" + turn, "text": "n" * int(value), "phase": "commentary"}}})
+            elif key == "long":
+                said.append("\u00e9" * int(value))
         if stop.is_set():
             journal("stopped", name=name)
             send({"method": "turn/completed", "params": {"threadId": thread,

@@ -62,6 +62,25 @@ def pi_ticks(stopped):
         pi_end("the watch is over")
 
 
+def pi_commits():
+    """The turn commits the key it was given to its bot's folder."""
+    git = ["/usr/bin/git", "-c", "user.name=Demo", "-c", "user.email=demo@acme.example"]
+    Path("key.txt").write_text(os.environ["OPENROUTER_API_KEY"] + "\n")
+    for words in (["add", "key.txt"], ["commit", "-q", "-m", "Change"]):
+        subprocess.run([*git, *words], check=True)
+    journal("committed")
+
+
+def slow_look():
+    """Git's next look at the bot's folder, which is the runner's, lasts until the case is over."""
+    clean = f"touch {HOME}/looking; while [ ! -e {HOME}/finish ]; do sleep .1; done; cat"
+    subprocess.run(["/usr/bin/git", "config", "filter.slow.clean", clean], check=True)
+    Path(".git/info").mkdir(exist_ok=True)
+    Path(".git/info/attributes").write_text("AGENTS.md filter=slow\n")
+    # Only a file of the same size is read again.
+    Path("AGENTS.md").write_text("# Dem0\n")
+
+
 def model_call():
     """One call to the model gateway through the address and token this turn was given at its start."""
     import urllib.request
@@ -94,6 +113,12 @@ def pi():
             threading.Thread(target=pi_ticks, args=(stopped,), daemon=True).start()
         elif case == "stuck":
             pi_say("so far")
+        elif case == "leaks":
+            pi_commits()
+        elif case == "unseen":
+            pi_commits()
+            slow_look()
+            pi_end("hello")
         elif case == "gateway":
             journal("model", said=model_call())
             while not (HOME / "finish").exists():
@@ -348,6 +373,9 @@ class Hub(base.Hub):
             return 200, dict(stored=True, revision=body["revision"] + 1)
         if path == "credential-runtime" and token.removesuffix("-attempt-token") in self.unready:
             return 503, {}
+        if path == "github/token":
+            # No GitHub App, so Git reaches a remote with the computer's own access.
+            return 200, dict(configured=False)
         if path == "runners/heartbeat":
             super().answer(path, body, token, key)
             return 200, dict(turns_at_once=8, subscription_accounts=True)
@@ -694,6 +722,89 @@ def killed_turns():
         assert len(said(hub, "prompt")) == 2, "a provider was started a second time for a killed turn"
 
 
+CUT_OFF = "not pushed: what a turn that was cut off committed is not checked for secrets yet"
+EARLIER = "not pushed: an earlier commit contains a secret"
+
+
+class Repository:
+    """The bot's folder with the remote its commits go to, and turns after one whose commit nobody checked."""
+
+    def __init__(self, hub):
+        self.hub, self.main, self.remote = hub, hub.root / "work/bot-demo", hub.root / "remote.git"
+        self.git("init", "-q", "-b", "main")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "Start")
+        self.git("init", "-q", "--bare", "-b", "main", self.remote)
+        self.git("remote", "add", "origin", self.remote)
+        self.git("push", "-q", "-u", "origin", "main")
+        self.start = self.pushed()
+
+    def git(self, *words, cwd=None):
+        env = dict(HOME=str(self.hub.root), PATH="/usr/bin:/bin", GIT_CONFIG_NOSYSTEM="1")
+        who = ["-c", "user.name=Ana", "-c", "user.email=ana@acme.example"]
+        return subprocess.run(["/usr/bin/git", *who, *map(str, words)], cwd=cwd or self.main, env=env, check=True,
+                              capture_output=True, text=True, timeout=30).stdout.strip()
+
+    def pushed(self):
+        return self.git("rev-parse", "main", cwd=self.remote)
+
+    def turn(self, process, name, note, why, **grants):
+        """One more turn, to the end of its push."""
+        row = attempt(self.hub, name, "pi", "hello")
+        self.hub.grants[row["token"]].update(grants)
+        self.hub.turns.append(row)
+        until(self.hub, lambda: name in self.hub.completions, process=process)
+        log = self.hub.root / "run.log"
+        until(self.hub, lambda: self.pushed() != self.start or why in log.read_text(), process=process)
+        assert self.pushed() == self.start, f"the secret went out after the turn {name}"
+        assert note in self.hub.completions[name]["text"], self.hub.completions[name]
+
+    def held(self, process):
+        """A turn without the key cannot tell. One with it finds the key, and frees the commit once it is out."""
+        self.turn(process, "other", CUT_OFF, "(what a turn committed is not checked for secrets yet)",
+                  credentials=[dict(id=2, name="Other", env="OTHER_KEY", value="another-synthetic-value")])
+        self.turn(process, "same", EARLIER, "(a commit in it contains a secret)")
+        (self.main / "key.txt").write_text("none\n")
+        self.git("commit", "-q", "-a", "--amend", "-m", "Without it")
+        self.hub.turns.append(attempt(self.hub, "clean", "pi", "hello"))
+        until(self.hub, lambda: self.pushed() == self.git("rev-parse", "HEAD"), process=process)
+        until(self.hub, lambda: "clean" in self.hub.completions, process=process)
+        assert "not pushed" not in self.hub.completions["clean"]["text"], self.hub.completions["clean"]
+
+
+def killed_commit():
+    """What a turn committed before its runner was killed stays here until a turn with its credentials looked at it."""
+    with fixture() as hub:
+        repository = Repository(hub)
+        hub.turns = [attempt(hub, "cut", "pi", "leaks")]
+        with runner(hub) as process:
+            until(hub, lambda: said(hub, "committed"), process=process)
+            process.kill()
+            process.wait()
+        with runner(hub) as process:
+            repository.held(process)
+        base.absent(hub, (hub.root / "run.log").read_text(), SECRET)
+
+
+def unseen_commit():
+    """The same when the runner's own look at the turn's changes ended without an answer."""
+    with fixture() as hub:
+        repository = Repository(hub)
+        hub.turns = [attempt(hub, "unseen", "pi", "unseen")]
+        with runner(hub) as process:
+            until(hub, (hub.root / "looking").exists, process=process)
+            listed = subprocess.run(["ps", "-axo", "pid=,ppid=,args="], capture_output=True, text=True, check=True).stdout
+            rows = [line.split(None, 2) for line in listed.splitlines()]
+            helper, = [int(pid) for pid, owner, args in rows if int(owner) == process.pid and args.endswith(" folder")]
+            os.kill(helper, signal.SIGKILL)
+            (hub.root / "finish").touch()
+            until(hub, lambda: "unseen" in hub.completions, process=process)
+            (repository.main / ".git/info/attributes").unlink()
+            repository.git("checkout", "-q", "--", "AGENTS.md")
+            repository.held(process)
+        assert CUT_OFF in hub.completions["unseen"]["text"], hub.completions["unseen"]
+
+
 def named_thread():
     """The hub learns the session a provider really has, once, and is told nothing it knows already."""
     with fixture() as hub:
@@ -716,7 +827,7 @@ def line_break():
 CASES = dict(pieces=pieces, silence=silence, long_answer=long_answer, long_line=long_line, run_limit=run_limit,
              handed_back=handed_back, container_stop=container_stop, claude_login=claude_login,
              stopping_renewal=stopping_renewal, relay_restart=relay_restart, killed_switch=killed_switch,
-             killed_turns=killed_turns, named_thread=named_thread, line_break=line_break)
+             killed_turns=killed_turns, killed_commit=killed_commit, unseen_commit=unseen_commit, named_thread=named_thread, line_break=line_break)
 
 if __name__ == "__main__":
     failed = []

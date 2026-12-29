@@ -14,6 +14,8 @@ priv struct RealTurn {
     projects: str = ""
     tools: str = ""
     root: str = ""
+    // This computer's registration file. It says where its own logins are.
+    registration: str = ""
     harness: str = ""
     stage: str = ""
     // When the hub first failed to answer this request, and when to ask again.
@@ -46,6 +48,12 @@ priv struct RealTurn {
     // This runner's own program when the turn may use Tico's tools.
     hub_tools: str = ""
     hub_script: str = ""
+    // What the hub lends this turn for Tico's own models. The key is never in
+    // a child: relay_bridge.blood lends each turn a token in its place.
+    gateway: bool = false
+    gateway_key: str = ""
+    gateway_url: str = ""
+    gateway_bot: str = ""
 }
 
 priv fn without_field(row: std.json.Value, key: str) -> std.json.Value {
@@ -97,9 +105,10 @@ priv fn real_bind(mut real: RealTurn, config: std.json.Value) needs { Local } {
     real.projects = expand_home(string(config, "projects_dir"), home)
     let named = expand_home(host_env("TICO_TOOLS_DIR"), home)
     real.tools = empty_or(named, expand_home(string(config, "tools_dir"), home))
-    if real.tools.is_empty() {
-        let file = string(field(config, "synthetic"), "registration")
-        if file.starts_with("/") { real.tools = std.path.join(std.path.parent(file) ?? "/", "tools") }
+    let file = string(field(config, "synthetic"), "registration")
+    if file.starts_with("/") { real.registration = file.clone() }
+    if real.tools.is_empty() && file.starts_with("/") {
+        real.tools = std.path.join(std.path.parent(file) ?? "/", "tools")
     }
 }
 
@@ -133,9 +142,11 @@ priv fn real_prepared(mut pool: Pool, mut t: Turn, harness: str, now: u64) -> bo
 
 // The same, but it goes no further than the named stage.
 priv fn real_prepared_until(mut pool: Pool, mut t: Turn, harness: str, last: str, now: u64) -> bool needs { Local, std.sys.Fs } {
-    if t.real.harness != harness {
+    let gateway = gateway_turn(t)
+    if t.real.harness != harness || t.real.gateway != gateway {
         real_run_stop(mut t.real.run)
         t.real.harness = harness.clone()
+        t.real.gateway = gateway
         t.real.problem = ""
         t.real.unavailable = false
         t.real.unread = false
@@ -193,7 +204,9 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         return true
     }
     if t.real.stage == "vault" { return real_vault(mut t.real, now) }
+    if t.real.stage == "gateway" { return gateway_answer(mut t, now) }
     if t.real.stage == "plan" {
+        if t.real.gateway && t.real.gateway_key.is_empty() { return gateway_ask(mut t, now) }
         t.real.stage = "command"
         let pending = false
         for plan in t.real.offers {
@@ -395,6 +408,10 @@ priv fn payer_agrees(credential: std.json.Value, expected: std.json.Value, runti
 priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
     let runtime = usage_runtime(t.real.harness)
     let vars = real_inherited()
+    if !own_login(mut vars, t.real.registration, t.real.harness) {
+        real_fail(mut t.real, "This computer's own login could not be read from its registration", false)
+        return
+    }
     let operator = vars.lookup("HOME") ?? ""
     let search = runner.catalog.search_order(vars.lookup("PATH") ?? "", managed_bin(t.real))
     t.real.masks = [t.real.token.clone()]
@@ -419,6 +436,7 @@ priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
         }
     }
     drop_operator_secrets(mut vars, t.real.names)
+    if t.real.gateway && !t.real.gateway_key.is_empty() { gateway_lend(mut t.real, mut vars) }
     let (plan, payable) = real_plan(t, runtime)
     if !payable {
         real_fail(mut t.real, "The attempt's provider credential is unavailable", false)
@@ -474,6 +492,7 @@ priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
     let tools = tico_tools(search)
     vars.insert("PATH", std.text.join(tico_search(tools, search), ":"))
     real_hub_names(mut vars, t)
+    browsers_in(mut vars, host_env("TICO_SANDBOX_RUNTIME"))
     if !tools.root.is_empty() { vars.insert("HUB_DIR", tools.root.clone()) }
     t.real.vars = move vars
     t.real.hub_tools = ""
@@ -584,7 +603,9 @@ priv fn real_sign_in(mut pool: Pool, mut t: Turn, mut vars: Map<str, str>, plan:
     }
     if lent && !external {
         let lasting = "${t.real.root}/subscriptions/$id/$bot/$runtime"
-        if !keep_conversations(folder, runtime, vars.lookup("HOME") ?? "", lasting) { return refused }
+        // Always beside the operator's own. A computer's login can move to
+        // another folder, and a bot's conversations must not change with it.
+        if !keep_conversations(folder, runtime, host_env("HOME"), lasting) { return refused }
     }
     if external { let _ = try std.sys.Fs.remove("$folder/auth.json") }
     std.sys.Fs.write_durable(marker, "$revision", .Stable) catch { std.sys.IoError { .. } => return refused }

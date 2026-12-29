@@ -124,15 +124,15 @@ priv fn prune_jobs(mut pool: JobPool, listed: Vec<std.json.Value>) needs { JobPr
 }
 
 priv fn jobs_tick(mut pool: JobPool, port: u64, heartbeat: std.json.Value, now_ms: u64, closing: bool)
-    needs { Local, JobProcess, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    needs { Local, JobProcess, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     pool.closed = closing
     pool.termination_signal = 0
     let live = live_mode()
     if !live && (port < 1024 || port > 65535) { return }
     after_tick(mut pool, port, heartbeat, now_ms, closing)
-    // The rest runs stand-ins for the real workers, and this computer reports
-    // that it takes no compute jobs. A real hub must never get their output.
-    if live { return }
+    // The rest runs stand-ins for the real workers. A real hub must never get
+    // their output.
+    if live { return work_tick(mut pool.work, field(heartbeat, "compute_jobs"), now_ms, closing) }
     rewrite_tick(mut pool.rewrites, port, heartbeat, now_ms, closing)
     if field(heartbeat, "fixture_container") is .Bool(enabled) { pool.container_fixture = enabled }
     pool.residue = number(heartbeat, "fixture_residue", pool.residue)
@@ -201,19 +201,23 @@ priv fn jobs_tick(mut pool: JobPool, port: u64, heartbeat: std.json.Value, now_m
     side_tick(mut pool, port, heartbeat, now_ms, closing)
 }
 
-priv fn jobs_shutdown(mut pool: JobPool) needs { Local, JobProcess, std.sys.Fs } {
+priv fn jobs_shutdown(mut pool: JobPool) needs { Local, JobProcess, std.sys.Fs, std.sys.Stdio } {
     for watch in mut pool.after {
         abandon(mut watch.flight)
         watch_stop(mut watch)
     }
     rewrite_close(mut pool.rewrites)
+    work_stop(mut pool.work)
+    prompts_finish(mut pool.prompts)
+    publish_finish(mut pool.publish)
+    side_finish(mut pool.side)
     for j in mut pool.active { job_end(mut j) }
     pool.active.clear()
     side_stop(mut pool.importers)
     side_stop(mut pool.calls)
 }
 
-priv fn jobs_script(input_text: str) -> str needs { Local, JobProcess, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv fn jobs_script(input_text: str) -> str needs { Local, JobProcess, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
     let pool = JobPool { scripted: true }
     defer jobs_shutdown(mut pool)
     let out = ""

@@ -49,14 +49,23 @@ priv fn saved_marks(text: str) -> Vec<str> {
 // then signalled by number and start time.
 priv fn sweep_crashed(mut chores: Chores, mut pool: Pool) needs { Local, std.sys.Fs, std.sys.Stdio, runner.isolation.Probe } {
     if !chores.enabled { return }
+    left_load(mut pool.left)
     let text = std.sys.Fs.read_text(MARKS) catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
     let marks = saved_marks(text)
     if marks.is_empty() { return }
-    let reply = runner.isolation.run(sweep_request(marks)).trim()
-    chores_say(mut chores, sweep_note(reply).replace("a finished turn", "a turn of the stopped runner"))
-    // The next chores try once more. A mark no sweep accepts is dropped.
-    let row = json(reply)
-    if number(row, "left", 0) > 0 || string(row, "error") == "process_table_unavailable" { pool.marks = marks.clone() }
+    let sweep: Vec<str> = []
+    for mark in marks {
+        if left_holds(pool.left, mark) { pool.marks.push(mark.clone()) } else { sweep.push(mark.clone()) }
+    }
+    if !sweep.is_empty() {
+        let reply = runner.isolation.run(sweep_request(sweep)).trim()
+        chores_say(mut chores, sweep_note(reply).replace("a finished turn", "a turn of the stopped runner"))
+        // The next chores try once more. A mark no sweep accepts is dropped.
+        let row = json(reply)
+        if number(row, "left", 0) > 0 || string(row, "error") == "process_table_unavailable" {
+            for mark in sweep { pool.marks.push(mark.clone()) }
+        }
+    }
     save_marks(pool)
 }
 
@@ -81,7 +90,7 @@ priv fn spent_mark(mut pool: Pool, active: Vec<Turn>) -> str {
         let used = false
         for t in active { if t.mark == mark { used = true } }
         for saved in pool.children { if saved.mark == mark { used = true } }
-        if used { continue }
+        if used || left_holds(pool.left, mark) { continue }
         let _ = pool.marks.try_remove(i)
         return mark
     }
@@ -207,8 +216,14 @@ priv fn chores_finish(mut chores: Chores, mut pool: Pool) needs { Local, std.sys
     if !chores.busy.is_empty() && chores.busy != "disk" { pool.marks.push(chores.busy.clone()) }
     chores.busy = ""
     let swept = !pool.marks.is_empty()
-    if swept { chores_say(mut chores, sweep_note(runner.isolation.run(sweep_request(pool.marks)).trim())) }
-    pool.marks.clear()
+    let held: Vec<str> = []
+    let sweep: Vec<str> = []
+    for mark in pool.marks {
+        // The next runner watches these commands on, and sweeps after them.
+        if left_holds(pool.left, mark) { held.push(mark.clone()) } else { sweep.push(mark.clone()) }
+    }
+    if !sweep.is_empty() { chores_say(mut chores, sweep_note(runner.isolation.run(sweep_request(sweep)).trim())) }
+    pool.marks = held
     pool.sweeping = ""
     if swept { save_marks(pool) }
 }

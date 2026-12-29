@@ -136,7 +136,7 @@ class Computer:
         git("commit", "-q", "-m", "Start", cwd=folder)
         return folder
 
-    def bot(self, slug, origin=None, **choice):
+    def bot(self, slug, origin=None, **more):
         """A new agent of Acme on this computer, with the checkout its operator would have made.
         With `origin`, its history is also in that bare repository, so another computer could fetch it."""
         folder = self.folder(slug)
@@ -145,7 +145,7 @@ class Computer:
             git("remote", "add", "origin", str(origin), cwd=folder)
             git("push", "-q", "-u", "origin", "main", cwd=folder)
         self.hub.call("POST", "bots", dict(slug=slug, display_name=slug.title(), status="active", runner_id=self.id,
-                                           **{"harness": "codex", **choice}))
+                                           **{"harness": "codex", **more}))
         return Bot(self.hub, slug, self)
 
     def assistant(self):
