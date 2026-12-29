@@ -2,7 +2,7 @@
 
 This page covers the code that can act on a real computer, and what still separates it from the [pinned runner](https://github.com/ticoteam/tico/tree/c4cf6bd11319fd042c6d2156ad8bdc991ba35327/runner-rs/src). The commands on this page still need the guarded fixture directory. A runner in [real mode](real-mode.md) uses the same code in its run loop for Git credentials, `gh`, disk space and leftover processes.
 
-**Evidence:** none so far. This code was written without a compiler, as builds run only on hosted workers. Until a hosted run passes, read each row as intent. The Linux-only C branches have not been syntax checked either.
+**Evidence:** both drivers named below pass on Linux and macOS in [run 52526750083](https://github.com/ticoteam/runner-blood/actions/runs/52526750083). That run is red for two other drivers. The two here run commands inside a guarded fixture, so they prove the operations and not a real computer. A check that a system cannot make prints that it was not checked.
 
 ## Credentials and gh
 

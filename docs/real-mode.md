@@ -2,7 +2,7 @@
 
 The runner has two sets of rules. A `.synthetic` file in the working folder keeps every command inside that folder's fixture, exactly as before, whatever `--config` or the environment say. Without the mark, `enroll`, `run`, `status`, `doctor`, `adopt`, `update`, `service`, `live`, `gh`, `git-credential` and `fixture-tools` are real. All other commands still need a fixture. One binary holds everything.
 
-This is experimental. It has only been written against local fixtures. No live enrollment, hub, account, release or service manager has been used, and this repository publishes no binary. The evidence is `tests/full_transport_auth.py` for the registration and `tests/full_e2e_real_mode.py` for a whole turn. Their hosted steps decide the outcome on each revision. The second one, and everything under "During a turn", was written without a compiler and has not run yet.
+This is experimental. It has only run against local fixtures. No live enrollment, hub, account, release or service manager has been used, and this repository publishes no binary. The evidence is `tests/full_transport_auth.py` for the registration, `tests/full_providers_login.py` for provider commands and sign-ins, and `tests/full_e2e_real_mode.py` for a whole turn. Their hosted steps decide the outcome on each revision. The hubs in the last two fail a run that asks for a route they do not know, except the event stream, which they leave out.
 
 | Command | Behavior |
 | --- | --- |
@@ -29,6 +29,18 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 | Disk | Free space is checked every ten minutes and written to `disk-space.json`. When it is low, old package caches in the home folder are removed at most once an hour, with the result in `disk-cleanup.json`. |
 | Hub outage | Lease, claim, event and heartbeat transfers run without blocking. Once the hub is known to be unreachable, blocking calls fail at once until one of these transfers reaches it again. |
 
+## What the hub is told
+
+| Part | Behavior |
+| --- | --- |
+| Capabilities | `src/capabilities.blood` keeps one list for a real computer. It leaves out what only the fixture can do: several turns of one bot at once, task and private lanes, burst machines, compute jobs, inbox rewrites, voice, pages and the relay and push hints. The drivers compare the whole list. |
+| Readiness | `src/checkup.blood` looks for each provider command and asks for its version, looks for the computer's own sign-in, and checks that each bot's folder holds its rules. What it has not seen yet is not reported as ready. |
+
+## A bot's folder
+
+* The folder is `bot-NAME` in the projects folder. The runner does not create it. A bot without one is reported as not ready, and its turn works in an empty folder of its own. Readiness also accepts `emp-NAME`, which a turn uses only when the bot's configuration names it.
+* One bot runs one turn at a time, and every turn works in that folder.
+
 ## Files and settings
 
 * The registration is `--config PATH`, then `TICO_RUNNER_CONFIG`, then `~/.config/tico/runner.json`. It is saved as 0600 in a 0700 folder. Its token can be `tico-file:/absolute/path`.
@@ -47,6 +59,15 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 
 ## Known gaps
 
+* A person's own chat with a bot fails before it starts, because the runner cannot yet prepare its private folder.
+* A bot that is new to this computer does not get a clone of its repository.
+* A Tico model has no gateway key. A hub gives that key only to isolated runners, which this is not. The gateway grant in `tests/full_e2e_real_mode.py` exercises the relay and is not something such a hub sends.
+* `runners/desired` is never read, so a result leaves out every optional field: its failure kind, limit reset, session and timings.
+* A provider that names its session after the start, such as Codex, is known to the hub only by a stand-in name.
+* There are no task worktrees. An existing folder is not pulled, a bot's changes to its own rules are not committed, and folders shared from another bot are not copied. `worktree add`, `attach` and `setup`, which `tico task worktree` calls, exist only in the fixture.
+* No profile, screen or maintenance command works outside the fixture.
+* Memory and processor load do not hold back a new turn.
+* The runner reports version 0.5.4, whatever it was built from.
 * A blocking call on a connection that was open and went silent can still hold the scheduler once, for up to 15 seconds, or 3 seconds while connecting. Jobs, skills, attempt starts and a few smaller requests still block.
 * The binary has no embedded root list. On macOS it reads `/etc/ssl/cert.pem`, so a CA that exists only in the keychain needs `TICO_CA_BUNDLE`.
 * Updates start only from the command. There is no polling, deferral or default release source, and releases carry a checksum but no signature.
@@ -56,4 +77,4 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 * Tool connections go to the hub's own proxy with the token the hub gave, so a turn never uses the relay's `tool` leases.
 * A voice turn's processes carry no mark. Marks left by a runner that crashed are not swept.
 * macOS removes no caches, because it cannot say whether one is in use. It also hides the environment of its own programs, so a sweep can miss those.
-* `doctor` reports a bot as not ready until login facts exist for its account.
+* `doctor` reports a bot as not ready until login facts exist for its account. It does not use the checkup of the running runner.

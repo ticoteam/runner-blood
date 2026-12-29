@@ -1,6 +1,6 @@
 # Real provider commands, sign-ins and plan readings
 
-Status: the launch, plan and import paths compile and their native tests pass in hosted verification at ef38cae. `login` did not pass there. It stopped in `launches`, because a Codex reply was masked as if it held a secret, and b9cf12b corrects that. The terminal sign-ins, account switching, Codex renewal during a turn and Tico's own tool entry are newer. They have not been compiled or run yet, and hosted verification has to pass before any row here counts as parity.
+Status: `tests/full_providers_login.py` runs these paths on Linux and macOS on each revision. It proves them against copies of itself that stand in for the provider commands. No vendor command, account or service has been used.
 
 A runner started from a registration uses the paths below. A runner started from a synthetic fixture never does. `is_synthetic()` alone decides, because the in-memory configuration of a real runner also carries a `synthetic` key. Work is taken only when the registration sets `claim_work` to true.
 
@@ -17,7 +17,7 @@ Parts of the contract are adapted from Tico's Apache-2.0 runner at c4cf6bd113. E
 | Attempt token passed through a descriptor and masked output | `src/providers/real_launch.blood` | `launches` |
 | Private homes per plan and bot for Codex and Antigravity, token sign-in for Claude | `src/providers/real_launch.blood` | `launches`, `antigravity` |
 | MCP servers a harness can receive | `src/providers/real_mcp.blood` | Native tests |
-| Tico's own tool server named in the settings of all four commands, with the lease descriptor and never the token. The server itself is not there yet, see below | `src/providers/real_mcp.blood`, `src/providers/real_launch.blood` | Native tests. `launches` and `antigravity` check the entry, not a tool call |
+| Tico's own tool server named in the settings of all four commands, with the lease descriptor and never the token. The server is `fixture-tools`, see [real mode](real-mode.md) | `src/providers/real_mcp.blood`, `src/providers/real_launch.blood` | Native tests. `launches` and `antigravity` check the entry. `tests/full_e2e_real_mode.py` makes a tool call through it |
 | Antigravity usage after a turn, once in ten minutes for each plan, with a private copy of the sign-in | `src/accounts/agy_usage.blood` | Native tests. `antigravity` |
 | Leased Claude and Codex refreshes with a saved receipt, Codex usage and models, Claude usage | `src/accounts/real_plans.blood`, `src/accounts/codex_talk.blood` | Native tests. `plan_jobs`, except the Claude usage request, which has one fixed vendor address and is never made in a test |
 | A Codex plan token that expires during a turn. The turn waits up to eight seconds for a newer one from the hub and then goes on | `src/accounts/codex_renewals.blood`, `src/providers/codex.blood` | Native tests. `renewal` |
@@ -45,7 +45,6 @@ Parts of the contract are adapted from Tico's Apache-2.0 runner at c4cf6bd113. E
 
 ### Launch
 
-* A real turn still has no working hub tools. Each command is told to start `fixture-tools` with its lease, but that program accepts only a synthetic fixture and the host takes only fixture lease names. In a real turn it exits at once and the command reports a failed server. The other half belongs in `src/main.blood` and `src/host.c`.
 * Codex and the Node commands may close inherited descriptors before they start an MCP server. If one does, the lease name leads nowhere. This has not been checked against the real commands.
 * Third-party MCP connections that need the hub's relay are not offered.
 * A bot's existing Claude or Gemini settings are not linked into a plan's home.
