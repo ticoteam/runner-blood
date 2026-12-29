@@ -56,24 +56,44 @@ priv fn lease_descriptor(given: str, named: str) -> u64 {
     0
 }
 
+priv fn lease_target(given: str, named: str) -> str {
+    for text in [given.clone(), named.clone()] {
+        if std.text.strip_prefix(text, "tico-file:") is .Some(path) {
+            if path.starts_with("/dev/fd/") {
+                let fd = std.num.parse_u64(path[8..path.len()]) ?? 0
+                if fd >= 3 && fd <= 2147483647 { return text.clone() }
+            } else if path.starts_with("/") && !path.contains("..") {
+                return text.clone()
+            }
+        } else {
+            let fd = std.num.parse_u64(text) ?? 0
+            if fd >= 3 && fd <= 2147483647 { return "tico-file:/dev/fd/$fd" }
+        }
+    }
+    ""
+}
+
 // The program a real provider starts for Tico's own tools. It speaks to the
 // turn's hub as the turn, and the host reads the lease again for each request,
 // so a finished turn cannot act and a renewed bearer needs no restart.
 priv fn hub_tools(args: Vec<str>) -> u8 needs { Local, std.sys.Stdio } {
     if args.len() > 2 { return usage_error("expected fixture-tools LEASE") }
-    let fd = lease_descriptor(arg(args, 1), host_env("HUB_TOKEN"))
-    if fd == 0 { return give_up("Tico's tools run only inside a turn") }
+    let target = lease_target(arg(args, 1), host_env("HUB_TOKEN"))
+    if target.is_empty() { return give_up("Tico's tools run only inside a turn") }
+    let fd = lease_descriptor(target, "")
     let origin = host_env("HUB_API_URL")
     let trust = if origin.starts_with("https://") { turn_trust() } else { Trust {} }
     if !trust.problem.is_empty() { return give_up(trust.problem) }
-    if Local.live(origin, "tico-file:/dev/fd/$fd", trust.path) != 1 { return give_up("The hub address or trust file cannot be used") }
+    if Local.live(origin, target, trust.path) != 1 { return give_up("The hub address or trust file cannot be used") }
     if team_pipe(0, fd) { 0 } else { 1 }
 }
 
-test "a lease is named by its descriptor and an unfilled name falls back to the environment" {
+test "a lease is named by its descriptor or private file and an unfilled name falls back to the environment" {
     assert lease_descriptor("tico-file:/dev/fd/9", "") == 9 && lease_descriptor("7", "tico-file:/dev/fd/9") == 7
     assert lease_descriptor("$${HUB_TOKEN}", "tico-file:/dev/fd/12") == 12
     assert lease_descriptor("tico-file:/dev/fd/1", "") == 0 && lease_descriptor("/tmp/token", "secret") == 0
+    assert lease_target("$${HUB_TOKEN}", "tico-file:/state/.turn-abc") == "tico-file:/state/.turn-abc"
+    assert lease_target("tico-file:/dev/fd/1", "") == "" && lease_target("tico-file:/state/../x", "") == ""
 }
 
 priv fn team_rpc(port: u64, fd: u64, mut caller: ToolCaller, row: std.json.Value) -> str needs { Local } {

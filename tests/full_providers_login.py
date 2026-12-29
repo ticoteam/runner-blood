@@ -37,9 +37,9 @@ def journal(**fields):
 
 
 def marker():
-    """The attempt token as Tico's own tools read it: through a descriptor."""
+    """The attempt token as Tico's own tools read it: through its lease file."""
     name = os.environ["HUB_TOKEN"]
-    assert name.startswith("tico-file:/dev/fd/")
+    assert name.startswith("tico-file:")
     with open(name[10:], "rb") as lease:
         return os.pread(lease.fileno(), 4096, 0).decode()
 

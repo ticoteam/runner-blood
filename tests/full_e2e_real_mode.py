@@ -53,8 +53,7 @@ def credential(path):
 def hub_tools():
     """Tico's own tools, started as a provider starts them and spoken to in MCP."""
     lease = os.environ["HUB_TOKEN"]
-    fd = int(lease.removeprefix("tico-file:/dev/fd/"))
-    process = subprocess.Popen([(place() / "program").read_text(), "fixture-tools", lease], pass_fds=(fd,),
+    process = subprocess.Popen([(place() / "program").read_text(), "fixture-tools", lease],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
     def rpc(number, method, params):

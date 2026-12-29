@@ -740,6 +740,7 @@ enum { MODEL_LANES = 8 };
 struct child {
     pid_t pid;
     int input, output, lease, tool_fd;
+    char *lease_file;
     /* Inherited sockets. A browser has the first, a model child up to all. */
     int lanes[MODEL_LANES];
     size_t sent, length;
@@ -813,6 +814,20 @@ static int32_t lease_number(int fd, off_t size) {
  * marker in a fixture, a bearer against a real hub. No environment
  * credentials or paths are read here. */
 int32_t dev_tool_turn(uint64_t number) {
+    if (live.active && number == 0) {
+        static const char scheme[] = "tico-file:";
+        if (strncmp(live.token, scheme, sizeof scheme - 1)) return 0;
+        const char *path = live.token + sizeof scheme - 1;
+        if (path[0] != '/') return 0;
+        int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return 0;
+        struct stat st;
+        int32_t turn = (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() &&
+                        !(st.st_mode & 077) && st.st_size > 0 && st.st_size <= 4096)
+            ? lease_number(fd, st.st_size) : 0;
+        close(fd);
+        return turn;
+    }
     if (number < 3 || number > INT_MAX) return 0;
     int fd = (int)number;
     struct stat st;
@@ -885,6 +900,7 @@ static int pipe_pair(int pair[2]) {
 /* A fresh anonymous inode for each provider. It holds a synthetic attempt
  * marker, or in real mode the attempt's bearer token. No file survives a crash or a failed exec. */
 int32_t dev_lease(struct child *c, const char *id, size_t n) {
+    if (c->lease < 0) return n ? -1 : 0;
     if (!n) return ftruncate(c->lease, 0) ? -1 : 0;
     struct stat st;
     if (n > 4096 || memchr(id, 0, n) || fstat(c->lease, &st) || st.st_size) return -1;
@@ -1348,6 +1364,7 @@ int32_t dev_exited(struct child *c) {
 int64_t dev_reap(struct child *c) {
     (void)dev_lease(c, "", 0);
     close_fd(&c->lease);
+    if (c->lease_file) { unlink(c->lease_file); free(c->lease_file); c->lease_file = NULL; }
     close_fd(&c->input); close_fd(&c->output); close_lanes(c->lanes);
     int status = 0;
     /* The group leader remains unreaped until its descendants are stopped. */
@@ -1902,17 +1919,17 @@ void *dev_spawn_at(const char *exe, size_t xn, const char *args, size_t n,
                    const char *cwd, size_t cn, const char *settings, size_t sn,
                    const char *marker, size_t mn) {
     enum { WORDS = 256, VARS = 512 };
-    char path[PATH_MAX], home[PATH_MAX], access_token[64], lease_path[] = ".turn-XXXXXX";
+    char path[PATH_MAX], home[PATH_MAX], state[PATH_MAX], lease_path[PATH_MAX + 32], access_token[PATH_MAX + 64];
     char *words = NULL, *vars = NULL, *argv[WORDS], *env[VARS];
-    int read_lease = -1, work = -1;
+    int work = -1;
     if (dev_is_synthetic() || !xn || exe[0] != '/' || !cn || cwd[0] != '/' ||
         n > 131072 || sn > 262144 || (n && memchr(args, 0, n)) || (sn && memchr(settings, 0, sn)) ||
         !copy_text(path, sizeof path, exe, xn) || !copy_text(home, sizeof home, cwd, cn)) return NULL;
-    struct stat a, b;
+    struct stat a;
     if (stat(path, &a) || !S_ISREG(a.st_mode) || access(path, X_OK)) return NULL;
     struct child *c = calloc(1, sizeof *c);
     if (!c) return NULL;
-    c->lease = c->input = c->output = -1;
+    c->lease = c->input = c->output = c->tool_fd = -1;
     for (size_t i = 0; i < MODEL_LANES; ++i) c->lanes[i] = -1;
     words = malloc(n + 1);
     vars = malloc(sn + 1);
@@ -1945,24 +1962,29 @@ void *dev_spawn_at(const char *exe, size_t xn, const char *args, size_t n,
         item = next;
     }
 
-    c->lease = mkstemp(lease_path);
-    if (c->lease < 0) goto fail;
-    read_lease = open(lease_path, O_RDONLY | O_NOFOLLOW);
-    if (unlink(lease_path) || read_lease < 0 || fstat(read_lease, &a) || fstat(c->lease, &b) ||
-        a.st_dev != b.st_dev || a.st_ino != b.st_ino || a.st_nlink != 0 ||
-        fcntl(c->lease, F_SETFD, FD_CLOEXEC) < 0 || dev_lease(c, marker, mn)) goto fail;
-    c->tool_fd = read_lease;
-    if (!token) {
-        snprintf(access_token, sizeof access_token, "HUB_TOKEN=tico-file:/dev/fd/%d", read_lease);
-        env[count++] = access_token;
+    if (mn > 0) {
+        if (!getcwd(state, sizeof state)) goto fail;
+        int used = snprintf(lease_path, sizeof lease_path, "%s/.turn-XXXXXX", state);
+        if (used <= 0 || (size_t)used >= sizeof lease_path) goto fail;
+        c->lease = mkstemp(lease_path);
+        if (c->lease < 0) goto fail;
+        c->lease_file = strdup(lease_path);
+        if (!c->lease_file || fchmod(c->lease, 0600) || fcntl(c->lease, F_SETFD, FD_CLOEXEC) < 0 ||
+            dev_lease(c, marker, mn)) goto fail;
+        if (!token) {
+            int len = snprintf(access_token, sizeof access_token, "HUB_TOKEN=tico-file:%s", lease_path);
+            if (len <= 0 || (size_t)len >= sizeof access_token) goto fail;
+            env[count++] = access_token;
+        }
     }
     env[count] = NULL;
     if (!launch(c, work, argv, env)) goto fail;
     free(words); free(vars);
-    close(work); close(read_lease);
+    close(work);
     return c;
 fail:
-    close_fd(&work); close_fd(&read_lease); close_fd(&c->lease);
+    close_fd(&work); close_fd(&c->lease);
+    if (c->lease_file) { unlink(c->lease_file); free(c->lease_file); }
     free(words); free(vars); free(c);
     return NULL;
 }
