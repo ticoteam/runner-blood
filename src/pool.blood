@@ -22,6 +22,10 @@ priv struct Pool {
     team_origin: str = ""
     turn_homes: bool = false
     homes: Vec<TurnHome> = []
+    // Real commands only: what each installed one answered, and whether the
+    // files of an earlier runner's turns are gone.
+    banners: Map<str, str> = []
+    real_swept: bool = false
     kept: Map<str, Revision> = []
     keeper: runner.lifecycle.Keeper = runner.lifecycle.Keeper {}
     children: Vec<ParkedChild> = []
@@ -253,29 +257,30 @@ priv fn parked_tick(db: runner.storage.Db, mut pool: Pool, mut scratch: std.byte
 
 priv fn borrow_child(db: runner.storage.Db, mut pool: Pool, mut t: Turn, argv: str, at_ms: u64)
     needs { Local, std.sys.Fs, runner.storage.SQLite } fails { runner.storage.Error } {
-    t.provider.mcp = launch_mcp(t.attempt, t.provider.harness)
+    t.provider.mcp = if t.real.active { turn_servers(t).servers.clone() } else { launch_mcp(t.attempt, t.provider.harness) }
     display_settings(mut t)
     if page_request(t.attempt) {
         if !open_page(mut t, at_ms) || !configure_window(mut t) { return }
-        let settings = turn_settings(t)
-        t.child = Local.spawn(managed_argv(argv, t.provider), t.page.path, settings, t.id)
+        let settings = launch_settings(t)
+        let folder = t.page.path.clone()
+        provider_spawn(mut t, argv, folder, settings)
         return
     }
-    if !pi_tools(mut t, !pool.team_origin.is_empty()) || !configure_window(mut t) { return }
-    let settings = turn_settings(t)
+    if (!t.real.active && !pi_tools(mut t, !pool.team_origin.is_empty())) || !configure_window(mut t) { return }
+    let settings = launch_settings(t)
     t.provider.resident = t.provider.harness == "claude-code" && !ephemeral(t.attempt) &&
         !burst_turn(t.attempt) && string(meeting(t.attempt), "voice_call").is_empty() &&
         !flag(t.attempt, "attempt_credential_required") && field(t.attempt, "paid_by").is_null() &&
         !routed_account(t.attempt)
     // Pi applies reasoning changes over RPC before its next prompt.
     let effort = if t.provider.harness == "pi" { "" } else { t.provider.effort.clone() }
-    let parts: Vec<str> = [turn_checkout(t.attempt), settings.clone(), t.bot.clone(), t.conversation.clone(),
+    let parts: Vec<str> = [turn_checkout(t.attempt), settings_identity(t, settings), t.bot.clone(), t.conversation.clone(),
         t.provider.harness.clone(), t.provider.model.clone(), effort, runner.providers.skill_identity(t.provider.harness, t.provider.skills),
         profile_identity(t.attempt), std.json.encode(t.provider.resident), std.json.encode(t.provider.compact_at)]
     if !t.provider.mcp.is_empty() { parts.push(t.provider.mcp.clone()) }
     parts.push(t.provider.verbosity.clone())
     parts.push(t.provider.claude_display.clone())
-    let team = !pool.team_origin.is_empty() && !hub_tools_off(t.attempt) &&
+    let team = !t.real.active && !pool.team_origin.is_empty() && !hub_tools_off(t.attempt) &&
         t.provider.harness == "antigravity" && turn_checkout(t.attempt).is_empty()
     if team { parts.push("team_tool") }
     let fingerprint = std.json.encode(parts)
@@ -300,7 +305,7 @@ priv fn borrow_child(db: runner.storage.Db, mut pool: Pool, mut t: Turn, argv: s
                     (!saved.session.resident || Local.alone(saved.child) == 1) &&
                     ((acp && !saved.read_ready) ||
                         (!acp && Local.read(saved.child, mut probe.slice_mut(0, 1)) == 0)) &&
-                    ((!t.admitted && saved.session.harness == "codex") || Local.lease(saved.child, t.id) == 0) {
+                    ((!t.admitted && saved.session.harness == "codex") || Local.lease(saved.child, lease_marker(t)) == 0) {
                     t.child = .Some(saved.child)
                     let requested = t.provider.effort.clone()
                     let wanted = t.provider.skills.clone()
@@ -327,7 +332,8 @@ priv fn borrow_child(db: runner.storage.Db, mut pool: Pool, mut t: Turn, argv: s
     load_acp_tail(db, mut t)?
     t.host = .Some(host)
     if t.child is .None {
-        t.child = Local.spawn(managed_argv(argv, t.provider), turn_checkout(t.attempt), settings, t.id)
+        let folder = turn_checkout(t.attempt)
+        provider_spawn(mut t, argv, folder, settings)
         if team {
             if t.child is .Some(child) { t.provider.mcp = team_server(t.bot, pool.team_origin, Local.tool_fd(child)) }
         }
@@ -337,7 +343,8 @@ priv fn borrow_child(db: runner.storage.Db, mut pool: Pool, mut t: Turn, argv: s
 // Whether this child can serve a later turn. The scheduler decides this
 // before settlement, so a child that cannot be kept is stopped without a wait.
 priv fn kept_host(pool: Pool, t: Turn) -> bool needs { Local } {
-    if t.stopping || t.host.is_none() || !t.voice.call.is_empty() { return false }
+    // Files lent to one attempt are removed after it, so nothing may use them.
+    if t.stopping || t.host.is_none() || !t.voice.call.is_empty() || t.real.private_files { return false }
     let settled = t.outcome == "interrupted" && t.lease.stopped && t.lease.reason == "Stopped" &&
         !t.drain_capped && ((t.provider.harness == "pi" && t.provider.state.pi_delivery.stopped_cleanly) ||
             runner.providers.acp_cancel_confirmed(t.provider) || runner.providers.codex_cancel_confirmed(t.provider))

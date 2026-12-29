@@ -152,6 +152,18 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
         s.keeps_context = retains_instructions(field(result, "userAgent"))
         b.frames.push(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#)
         s.told_skills = ""
+        if !s.codex_login.is_empty() {
+            let login = s.codex_login.clone()
+            rpc(mut s, mut b, "account/login/start", login)
+            s.deadline = s.now_ms + 60000
+            return
+        }
+    }
+    if stage == "account/login/start" && field(result, "type") != "chatgptAuthTokens" {
+        failure(mut s, mut b, "Codex did not accept the plan's temporary sign-in", "")
+        return
+    }
+    if stage == "initialize" || stage == "account/login/start" {
         if skill_roots(s.told_skills, s.skills) is .Some(params) {
             rpc(mut s, mut b, "skills/extraRoots/set", params)
             s.deadline = s.now_ms + 60000
@@ -161,7 +173,7 @@ priv fn codex_response(mut s: Session, mut b: Batch, m: std.json.Value) {
     if stage == "skills/extraRoots/set" {
         if err.is_null() { s.told_skills = s.skills.clone() }
     }
-    if stage == "initialize" || stage == "skills/extraRoots/set" {
+    if stage == "initialize" || stage == "account/login/start" || stage == "skills/extraRoots/set" {
         codex_ready(mut s, mut b)
     } else if stage == "thread/unarchive" {
         let named = field(value(result, "thread"), "id")

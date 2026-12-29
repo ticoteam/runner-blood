@@ -32,7 +32,9 @@ priv fn reopen_compacted(db: runner.storage.Db, mut t: Turn)
         argv.push("\n")
         argv.push(argument)
     }
-    t.child = Local.spawn(managed_argv(argv, t.provider), turn_checkout(t.attempt), turn_settings(t), t.id)
+    let folder = turn_checkout(t.attempt)
+    let settings = launch_settings(t)
+    provider_spawn(mut t, argv, folder, settings)
     if t.child.is_none() {
         t.text = "Could not start the turn after compaction"
         t.outcome = "failed"

@@ -1,0 +1,211 @@
+namespace runner
+
+// The tool servers a hub granted this turn, in the shape each command reads.
+// A header keeps its variable's name wherever the command can expand it.
+priv struct RealServers {
+    config: str = ""
+    problems: Vec<str> = []
+}
+
+priv fn server_name(service: str, mut used: Set<str>) -> str {
+    let base = std.bytes.Bytes.new()
+    let bytes: [u8] = service
+    for c in bytes {
+        if c >= 'A' && c <= 'Z' { base.push_byte(c + 32) }
+        else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' { base.push_byte(c) }
+        else { base.push_byte('_') }
+    }
+    let name = empty_or(base.to_str() ?? "", "server")
+    let unique = name.clone()
+    let count: u64 = 2
+    while unique == "tico" || used.contains(unique) {
+        unique = "${name}_$count"
+        count += 1
+    }
+    let _ = used.insert(unique.clone())
+    unique
+}
+
+// The variable names inside a header value, in order.
+priv fn header_variables(value: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let open = r#"${"#
+    let at: u64 = 0
+    while true {
+        let start = value.find_from(open, at) catch { _ => break }
+        let end = value.find_from("}", start) catch { _ => break }
+        names.push(value[start+2..end].clone())
+        at = end + 1
+    }
+    names
+}
+
+priv fn expanded_header(value: str, vars: Map<str, str>) -> str {
+    let shown = value.clone()
+    for name in header_variables(value) {
+        shown = shown.replace(variable_mark(name), vars.lookup(name) ?? "")
+    }
+    shown
+}
+
+priv fn variable_mark(name: str) -> str {
+    let mark = r#"${"#
+    mark.push(name)
+    mark.push("}")
+    mark
+}
+
+priv fn header_text(text: str) -> bool {
+    let bytes: [u8] = text
+    for c in bytes { if c < 32 || c == 127 { return false } }
+    true
+}
+
+// A proxied server is reached at this hub, whatever address the row names.
+priv fn server_url(row: std.json.Value, hub: str) -> str {
+    let url = string(row, "url")
+    if flag(row, "proxied") {
+        let path = url.find("/api/v2/tool-proxy/") ?? url.len()
+        if path == url.len() { return "" }
+        let tail = url[path..url.len()].clone()
+        return "$hub$tail"
+    }
+    if url.starts_with("https://") && header_text(url) && !url.contains(" ") && !url.contains("@") { return url }
+    ""
+}
+
+priv fn real_servers(real: RealTurn, harness: str) -> RealServers {
+    let out = RealServers {}
+    let caps = field(runner.catalog.manifest(harness), "capabilities")
+    let accepted: Vec<str> = []
+    for kind in rows(field(caps, "mcp_transports")) { if kind is .Str(name) { accepted.push(name.clone()) } }
+    let shown = runner.catalog.display_name(harness)
+    let used: Set<str> = Set.new()
+    let result = std.json.object()
+    let count: u64 = 0
+    for row in rows(field(real.granted, "mcp_servers")) {
+        let label = empty_or(string(row, "name"), empty_or(string(row, "tool"), "tool"))
+        let key = string(row, "env")
+        if !key.is_empty() && !real.names.contains(key) {
+            out.problems.push("$label: MCP server not passed, its key did not reach this turn")
+            continue
+        }
+        if accepted.is_empty() {
+            let why = string(caps, "mcp_unsupported")
+            out.problems.push("$label: MCP server not passed. $why")
+            continue
+        }
+        let url = server_url(row, real.url)
+        if url.is_empty() {
+            out.problems.push("$label: MCP server not passed, its address cannot be used")
+            continue
+        }
+        let transport = empty_or(string(row, "transport"), "http")
+        if !accepted.contains(transport) {
+            let kinds = std.text.join(accepted, " or ")
+            out.problems.push("$label: MCP server not passed. $shown cannot use it: it takes $kinds servers, not $transport")
+            continue
+        }
+        let headers = field(row, "headers")
+        if !headers_usable(headers, real.names) {
+            out.problems.push("$label: MCP server not passed, a header names a variable this turn does not have")
+            continue
+        }
+        let name = server_name(empty_or(string(row, "tool"), label), mut used)
+        result.push(name, server_entry(harness, url, transport, headers, real.vars))
+        count += 1
+    }
+    if count > 0 { out.config = result.finish().encode() }
+    out
+}
+
+priv fn headers_usable(headers: std.json.Value, names: Vec<str>) -> bool {
+    if headers.is_null() { return true }
+    let .Object { keys, values } = headers else { return false }
+    for i in 0..keys.len() {
+        let value = values[i].as_str() ?? ""
+        if !identifier(keys[i]) || value.is_empty() || !header_text(value) { return false }
+        for name in header_variables(value) { if !names.contains(name) { return false } }
+    }
+    true
+}
+
+priv fn server_entry(harness: str, url: str, transport: str, headers: std.json.Value, vars: Map<str, str>) -> std.json.Value {
+    let row = std.json.object()
+    let present = headers.is_object() && headers.encode() != "{}"
+    if harness == "claude-code" { row.push("type", .Str(transport.clone())) }
+    row.push("url", .Str(url.clone()))
+    if harness == "pi" { row.push("exposure", .Str("deferred")) }
+    if harness != "codex" {
+        if present { row.push("headers", headers.clone()) }
+        return row.finish()
+    }
+    if headers is .Object { keys, values } {
+        let named = std.json.object()
+        let fixed = std.json.object()
+        let by_name: u64 = 0
+        let by_value: u64 = 0
+        for i in 0..keys.len() {
+            let value = (values[i].as_str() ?? "").trim().clone()
+            let found = header_variables(value)
+            if found.len() == 1 {
+                let mark = variable_mark(found[0])
+                if display_lower(keys[i]) == "authorization" && value == "Bearer $mark" {
+                    row.push("bearer_token_env_var", .Str(found[0].clone()))
+                    continue
+                }
+                if value == mark {
+                    named.push(keys[i], .Str(found[0].clone()))
+                    by_name += 1
+                    continue
+                }
+            }
+            fixed.push(keys[i], .Str(expanded_header(value, vars)))
+            by_value += 1
+        }
+        if by_name > 0 { row.push("env_http_headers", named.finish()) }
+        if by_value > 0 { row.push("http_headers", fixed.finish()) }
+    }
+    row.finish()
+}
+
+priv fn sample_servers() -> RealTurn {
+    let real = RealTurn { active: true, url: "https://hub.example", names: ["DOCS_KEY"] }
+    real.vars.insert("DOCS_KEY", "private-value")
+    real.granted = json(r#"{"mcp_servers":[{"tool":"Docs","name":"Docs","env":"DOCS_KEY","url":"https://docs.example/mcp","transport":"http","headers":{"Authorization":"Bearer ${DOCS_KEY}","X-Key":"${DOCS_KEY}","X-Mixed":"key=${DOCS_KEY}"}},{"tool":"docs","name":"Other","url":"http://internal/api/v2/tool-proxy/x","proxied":true},{"tool":"lost","name":"Lost","env":"LOST_KEY","url":"https://lost.example/mcp"},{"tool":"plain","name":"Plain","url":"http://plain.example/mcp"}]}"#)
+    real
+}
+
+test "a page and a turn without grants get no servers" {
+    let t = real_sample("claude-code")
+    assert turn_servers(t).servers.is_empty()
+    t.real = sample_servers()
+    assert turn_servers(t).servers.contains("docs.example") && turn_servers(t).problems.len() == 2
+    t.attempt = json(r#"{"make_page":{"task":{"id":"example"}}}"#)
+    assert turn_servers(t).servers.is_empty()
+}
+
+test "Claude and Pi receive placeholders, never a granted value" {
+    let real = sample_servers()
+    let claude = real_servers(real, "claude-code")
+    let rows = json(claude.config)
+    assert rows.len() == 2 && !claude.config.contains("private-value")
+    assert string(field(field(rows, "docs"), "headers"), "Authorization") == r#"Bearer ${DOCS_KEY}"#
+    assert string(field(rows, "docs"), "type") == "http"
+    assert string(field(rows, "docs_2"), "url") == "https://hub.example/api/v2/tool-proxy/x"
+    assert claude.problems.len() == 2
+    let pi = real_servers(real, "pi")
+    assert string(field(json(pi.config), "docs"), "exposure") == "deferred" && !pi.config.contains("private-value")
+}
+
+test "Codex reads header variables from its own environment" {
+    let docs = field(json(real_servers(sample_servers(), "codex").config), "docs")
+    assert string(docs, "bearer_token_env_var") == "DOCS_KEY"
+    assert string(field(docs, "env_http_headers"), "X-Key") == "DOCS_KEY"
+    assert string(field(docs, "http_headers"), "X-Mixed") == "key=private-value"
+}
+
+test "Antigravity takes no servers and says so for each one" {
+    let agy = real_servers(sample_servers(), "antigravity")
+    assert agy.config.is_empty() && agy.problems.len() == 4
+}

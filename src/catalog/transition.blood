@@ -48,7 +48,7 @@ priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: 
     if !t.provider.state.resume_failure.is_empty() && t.tried.is_empty() {
         let provider = runner.providers.Session {
             harness: t.provider.harness.clone(), model: t.provider.model.clone(), effort: t.provider.effort.clone(),
-            thread_id: "fresh-${t.id}", turn_id: t.id.clone(), now_ms: now, skills: t.provider.skills.clone(),
+            thread_id: fresh_thread(t.real, t.provider.harness, "fresh-${t.id}"), turn_id: t.id.clone(), now_ms: now, skills: t.provider.skills.clone(),
         }
         let cursor = db.cursor(t.provider.session_id, .None)? ?? ""
         let previous = t.conversation.clone()
@@ -110,7 +110,7 @@ priv fn retry_provider(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: 
     let saved = if ephemeral(t.attempt) || flag(cfg, "compact_first") { "" } else { db.session(t.bot, side, host)? ?? "" }
     let provider = runner.providers.Session {
         harness: host.clone(), model: model.clone(), effort: string(next, "reasoning_effort"),
-        thread_id: empty_or(saved, "side-${t.id}-${t.tried.len()}"), session_id: saved.clone(),
+        thread_id: empty_or(saved, fresh_thread(t.real, host, "side-${t.id}-${t.tried.len()}")), session_id: saved.clone(),
         turn_id: t.id.clone(), now_ms: now, skills: t.provider.skills.clone(),
     }
     t.notes_held = []
@@ -157,6 +157,7 @@ priv fn switch_host(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64
                     conversation: str, prompt: str, diagnostic: str, replacement: bool, moved: str) -> bool
     needs { Local, std.sys.Fs, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     close_child(mut t)
+    if t.real.active { real_hop(mut pool, mut t, provider.harness) }
     if !account_authorized(mut t, provider.harness) { return false }
     t.host = .None
     t.partial.clear()
@@ -173,6 +174,7 @@ priv fn switch_host(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64
         return refuse_account(mut t, "The selected subscription could not be prepared")
     }
     if !agy_plan_prepare(mut t) { return false }
+    real_session(mut t)
     let argv = provider.harness.clone()
     for arg in runner.providers.arguments(t.provider) {
         if arg.contains("\n") || arg.contains("\0") { return false }
@@ -194,7 +196,7 @@ priv fn switch_host(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64
     let event = "{\"kind\":\"diagnostic\",\"text\":$note$target}"
     record_events(db, mut t, [event], now_us())?
     if !moved.is_empty() {
-        let choice = launch_choice(t.attempt, provider.harness)
+        let choice = if t.real.active { turn_servers(t) } else { launch_choice(t.attempt, provider.harness) }
         record_mcp_problems(db, mut t, choice)?
     }
     let batch = if replacement { start_attempt(db, mut t, prompt)? } else { runner.providers.start(mut t.provider, prompt) }

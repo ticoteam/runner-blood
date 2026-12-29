@@ -1,0 +1,307 @@
+// Contract adapted from Tico runner-rs/src/login.rs at c4cf6bd113.
+namespace runner
+
+// Sign-ins a person started from the hub. Codex's device sign-in needs no
+// terminal, so it runs here. A Connect signs in a folder of its own and hands
+// the login to the hub once. A computer sign-in uses the operator's own Codex.
+// Claude Code and Antigravity need a terminal and are refused in plain words.
+priv struct RealSignIn {
+    id: str
+    kind: str
+    runtime: str
+    state: str = "starting"
+    message: str = ""
+    url: str = ""
+    code: str = ""
+    // The connected login until the hub has answered for it.
+    value: str = ""
+    folder: str = ""
+    sent: str = ""
+    run: RealRun = RealRun {}
+}
+
+priv struct RealSignIns {
+    next: u64 = 0
+    retry: u64 = 0
+    poll: Flight = Flight {}
+    post: Flight = Flight {}
+    posting: str = ""
+    body: str = ""
+    saving: bool = false
+    sessions: Vec<RealSignIn> = []
+    ended: Vec<str> = []
+}
+
+priv fn signin_over(s: RealSignIn) -> bool {
+    s.state != "starting" && s.state != "waiting" && s.state != "finishing"
+}
+
+priv fn signin_body(s: RealSignIn) -> str {
+    let row = std.json.object()
+    row.push("state", .Str(s.state.clone()))
+    row.push("message", .Str(s.message.clone()))
+    row.push("url", .Str(s.url.clone()))
+    row.push("code", .Str(s.code.clone()))
+    row.push("lines", json("[]"))
+    row.finish().encode()
+}
+
+// Terminal colours are removed. What is left is read for a link and a code,
+// and never shown or logged.
+priv fn plain_output(raw: str) -> str {
+    let bytes: [u8] = raw
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] != 27 {
+            out.push_byte(bytes[i])
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= bytes.len() || bytes[i] != '[' { continue }
+        i += 1
+        while i < bytes.len() && (bytes[i] < 64 || bytes[i] > 126) { i += 1 }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn device_code(word: str) -> bool {
+    let parts = word.split("-")
+    if parts.len() != 2 { return false }
+    for part in parts {
+        if part.len() < 3 || part.len() > 8 { return false }
+        let bytes: [u8] = part
+        for c in bytes { if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { return false } }
+    }
+    true
+}
+
+priv fn device_prompt(raw: str) -> (str, str) {
+    let url = ""
+    let code = ""
+    for line in plain_output(raw).split("\n") {
+        for piece in line.split(" ") {
+            let word = piece.trim()
+            if url.is_empty() && word.starts_with("https://") && word.len() <= 500 { url = word.clone() }
+            else if !url.is_empty() && code.is_empty() && device_code(word) { code = word.clone() }
+        }
+    }
+    (url, code)
+}
+
+priv fn signin_problem(kind: str, runtime: str, profile: str) -> str {
+    if !profile.is_empty() {
+        return "Each computer has one login per AI tool; sign in the computer's login, or add another runner for a different account"
+    }
+    if runtime == "claude-code" || runtime == "antigravity" || runtime == "agy" {
+        return "This runner cannot open the terminal that $runtime needs to sign in. Sign in on the computer itself."
+    }
+    if runtime != "codex" { return "Browser sign-in is not available for $runtime" }
+    if kind != "connect" && kind != "sign_in" && kind != "sign_out" {
+        let words = kind.replace("_", " ")
+        return "Update this computer's runner to $words"
+    }
+    ""
+}
+
+priv fn signin_begin(mut s: RealSignIn, base: RealTurn, profile: str, now: u64) needs { Local, std.sys.Fs } {
+    s.message = signin_problem(s.kind, s.runtime, profile)
+    if !s.message.is_empty() { s.state = "failed"; return }
+    let vars = real_inherited()
+    let program = account_program(base, "codex", mut vars)
+    if program.is_empty() {
+        s.state = "failed"
+        s.message = "Codex is not installed on this computer"
+        return
+    }
+    drop_competing(mut vars, "codex")
+    let cwd = empty_or(host_env("HOME"), base.root)
+    if s.kind == "connect" {
+        let folder = "login-homes/${s.id}"
+        let ready = skill_dir("login-homes") && skill_dir(folder) &&
+            plan_file(folder, "config.toml", "cli_auth_credentials_store = \"file\"\n")
+        s.folder = folder.clone()
+        cwd = "${base.root}/$folder"
+        vars.insert("HOME", cwd.clone())
+        vars.insert("CODEX_HOME", cwd.clone())
+        if !ready { s.state = "failed"; s.message = "A private folder for the sign-in could not be made"; return }
+    }
+    let args: Vec<str> = if s.kind == "sign_out" { ["logout"] } else { ["login", "--device-auth"] }
+    if !real_run_open(mut s.run, program, args, cwd, vars, "", now + 900000) {
+        s.state = "failed"
+        s.message = "The sign-in command could not start"
+    }
+}
+
+priv fn signin_close(mut s: RealSignIn) needs { Local, std.sys.Fs } {
+    real_run_stop(mut s.run)
+    if !s.folder.is_empty() { let _ = try std.sys.Fs.remove_tree(s.folder) }
+    s.folder = ""
+    s.value = ""
+}
+
+priv fn signin_step(mut s: RealSignIn, now: u64) needs { Local, std.sys.Fs } {
+    if signin_over(s) || s.run.child.is_none() { return }
+    let state = real_run_step(mut s.run, now)
+    if state == "waiting" {
+        if s.kind == "sign_out" || !s.code.is_empty() { return }
+        let (url, code) = device_prompt(real_run_text(s.run))
+        if url.is_empty() || code.is_empty() { return }
+        s.url = url
+        s.code = code
+        s.state = "waiting"
+        return
+    }
+    s.url = ""
+    s.code = ""
+    let worked = state == "done" && s.run.code == 0
+    if worked && s.kind == "connect" {
+        let saved = std.sys.Fs.read_text("${s.folder}/auth.json") ?? ""
+        if !string(field(json(saved), "tokens"), "refresh_token").is_empty() {
+            s.value = saved
+            s.state = "finishing"
+            return
+        }
+        worked = false
+    }
+    signin_close(mut s)
+    if worked { s.state = if s.kind == "sign_out" { "signed_out" } else { "signed_in" }; return }
+    s.state = "failed"
+    s.message = "The sign-in command stopped without signing in"
+    if s.kind == "sign_out" { s.message = "Codex could not sign out" }
+    else if state == "timeout" { s.message = "The sign-in ran out of time. Start it again." }
+}
+
+priv fn signins_received(mut host: RealSignIns, base: RealTurn, body: std.json.Value, now: u64) needs { Local, std.sys.Fs } {
+    if !field(body, "logins").is_array() { return }
+    let work = rows(field(body, "logins"))
+    let wanted: Vec<str> = []
+    for row in work { wanted.push(string(row, "id")) }
+    let i: u64 = 0
+    while i < host.sessions.len() {
+        // A sign-in the hub no longer lists was canceled or ran out there.
+        if signin_over(host.sessions[i]) || wanted.contains(host.sessions[i].id) { i += 1; continue }
+        signins_drop(mut host, i)
+    }
+    for row in work {
+        let id = string(row, "id")
+        if host.sessions.len() >= 8 { return }
+        if !plan_name(id) || host.ended.contains(id) { continue }
+        let known = false
+        for held in host.sessions { if held.id == id { known = true; break } }
+        if known { continue }
+        let s = RealSignIn { id, kind: empty_or(string(row, "kind"), "sign_in"), runtime: string(row, "runtime") }
+        for other in host.sessions {
+            if other.runtime == s.runtime && !signin_over(other) {
+                s.state = "failed"
+                s.message = "Another sign-in is already running for ${s.runtime}"
+            }
+        }
+        if s.state == "starting" { signin_begin(mut s, base, string(row, "profile"), now) }
+        host.sessions.push(move s)
+    }
+}
+
+priv fn signins_drop(mut host: RealSignIns, index: u64) needs { Local, std.sys.Fs } {
+    signin_close(mut host.sessions[index])
+    if host.posting == host.sessions[index].id { abandon(mut host.post); host.posting = "" }
+    // A list read just before the last report still names it.
+    host.ended.push(host.sessions[index].id.clone())
+    if host.ended.len() > 64 { let _ = host.ended.try_remove(0) }
+    let _ = host.sessions.try_remove(index)
+}
+
+// True when a computer sign-in ended and its state should be seen at once.
+priv fn signins_post(mut host: RealSignIns, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local, std.sys.Fs } {
+    let index = host.sessions.len()
+    for i in 0..host.sessions.len() {
+        if host.posting.is_empty() {
+            if host.sessions[i].value.is_empty() && signin_body(host.sessions[i]) == host.sessions[i].sent { continue }
+            host.posting = host.sessions[i].id.clone()
+        }
+        if host.sessions[i].id == host.posting { index = i; break }
+    }
+    if index == host.sessions.len() { host.posting = ""; return false }
+    let id = host.posting.clone()
+    let value = host.sessions[index].value.clone()
+    if host.post.handle.is_none() {
+        host.body = signin_body(host.sessions[index])
+        host.saving = !value.is_empty()
+        if host.saving {
+            let row = std.json.object()
+            row.push("value", .Str(value))
+            host.body = row.finish().encode()
+        }
+    }
+    let saving = host.saving
+    let path = if saving { "runner-logins/$id/subscription" } else { "runner-logins/$id/report" }
+    let key = if saving { "connect:$id" } else { "" }
+    let answer = browser_http(mut host.post, port, path, host.body, key, now, mut scratch)
+    let .Some(r) = answer else { return false }
+    host.posting = ""
+    if saving { host.body = "" }
+    if !success(r) && retryable(r) { host.retry = now + 2000; return false }
+    let said = string(r.body, "state")
+    if saving {
+        signin_close(mut host.sessions[index])
+        host.sessions[index].state = if success(r) && said == "done" { "done" } else { "failed" }
+        let why = empty_or(string(r.body, "message"), "Tico did not accept this login")
+        host.sessions[index].message = if host.sessions[index].state == "done" { "" } else { why }
+        // The hub ended the job with that answer.
+        if success(r) && !said.is_empty() { signins_drop(mut host, index); return true }
+        return false
+    }
+    host.sessions[index].sent = host.body.clone()
+    let over = signin_over(host.sessions[index])
+    if over || said == "cancelled" || said == "expired" || said == "failed" { signins_drop(mut host, index) }
+    over
+}
+
+priv fn signins_tick(mut host: RealSignIns, base: RealTurn, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool
+    needs { Local, std.sys.Fs } {
+    for i in 0..host.sessions.len() { signin_step(mut host.sessions[i], now) }
+    let ended = now >= host.retry && signins_post(mut host, port, now, mut scratch)
+    if now < host.next { return ended }
+    if browser_http(mut host.poll, port, "runner-logins", "", "", now, mut scratch) is .Some(r) {
+        host.next = now + 2000
+        if success(r) { signins_received(mut host, base, r.body, now) }
+    }
+    ended
+}
+
+priv fn signins_stop(mut host: RealSignIns) needs { Local, std.sys.Fs } {
+    for i in 0..host.sessions.len() { signin_close(mut host.sessions[i]) }
+    host.sessions = []
+    abandon(mut host.poll)
+    abandon(mut host.post)
+}
+
+test "a device sign-in shows only its link and code" {
+    let mark = std.bytes.Bytes.new()
+    mark.push_byte(27)
+    let esc = mark.to_str() ?? ""
+    let raw = "Welcome to Codex\n\n1. Open this link\n   ${esc}[94mhttps://auth.example.invalid/codex/device${esc}[0m\n\n2. Enter this one-time code\n   ${esc}[94mAB12-CDE34${esc}[0m\n"
+    let (url, code) = device_prompt(raw)
+    assert url == "https://auth.example.invalid/codex/device" && code == "AB12-CDE34"
+    let (none, early) = device_prompt("AB12-CDE34 no link yet")
+    assert none.is_empty() && early.is_empty()
+    for word in ["one-time", "AB-CDEF", "ABCD", "ABCD-EFGH-IJKL", "ABCDEFGHI-ABC"] { assert !device_code(word) }
+}
+
+test "sign-ins this runner cannot do are refused in plain words" {
+    assert signin_problem("connect", "codex", "").is_empty() && signin_problem("sign_out", "codex", "").is_empty()
+    assert signin_problem("switch", "codex", "").contains("Update this computer's runner")
+    assert signin_problem("connect", "claude-code", "").contains("terminal")
+    assert signin_problem("sign_in", "antigravity", "").contains("terminal")
+    assert signin_problem("sign_in", "codex", "work").contains("one login per AI tool")
+    assert signin_problem("sign_in", "pi", "").contains("not available")
+}
+
+test "a sign-in report never carries the login" {
+    let s = RealSignIn { id: "one", kind: "connect", runtime: "codex", state: "finishing", value: "secret-login" }
+    assert !signin_body(s).contains("secret-login") && !signin_over(s)
+    s.state = "signed_in"
+    assert signin_over(s)
+}

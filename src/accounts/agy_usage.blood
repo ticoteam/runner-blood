@@ -9,6 +9,10 @@ priv struct AgyUsageJob {
     attempt: str
     revision: u64
     unified: bool
+    // A real plan: its command, search path and the sign-in it turned with.
+    program: str = ""
+    search: str = ""
+    login: str = ""
 }
 
 priv struct AgyUsageReading {
@@ -19,6 +23,7 @@ priv struct AgyUsageReading {
 
 priv struct AgyUsage {
     enabled: bool = false
+    live: bool = false
     timeout: u64 = 30000
     unified: Vec<str> = []
     last: Map<str, u64> = []
@@ -59,6 +64,7 @@ priv fn agy_usage_due(mut last: Map<str, u64>, plan: str, now: u64) -> bool {
 // Call when a turn is done and its home is still in the pool. Only the
 // revision number is taken from that home. The turn waits for nothing.
 priv fn agy_usage_after(mut host: AgyUsage, pool: Pool, t: Turn, now: u64) needs { std.sys.Fs } {
+    if t.real.active { agy_usage_real(mut host, t, now); return }
     if !host.enabled || !t.admitted || t.provider.harness != "antigravity" || t.plan_home.is_empty() { return }
     let plan = string(agy_plan_row(t.attempt), "id")
     if plan.is_empty() { return }
@@ -69,6 +75,36 @@ priv fn agy_usage_after(mut host: AgyUsage, pool: Pool, t: Turn, now: u64) needs
     if revision == 0 || !agy_usage_due(mut host.last, plan, now) { return }
     let unified = host.unified.contains(plan)
     host.queue.push(AgyUsageJob { plan, attempt: t.id.clone(), revision, unified })
+}
+
+// A real turn's home still holds the sign-in it used. The read gets a copy.
+priv fn agy_usage_real(mut host: AgyUsage, t: Turn, now: u64) needs { std.sys.Fs } {
+    if !t.admitted || t.provider.harness != "antigravity" || t.real.plan.is_empty() || t.real.home.is_empty() { return }
+    let base = "${t.real.home}/antigravity-cli/antigravity-oauth-token"
+    let login = std.sys.Fs.read_text(base) ?? (std.sys.Fs.read_text("$base-unified") ?? "")
+    if login.is_empty() || !agy_usage_due(mut host.last, t.real.plan, now) { return }
+    host.live = true
+    host.queue.push(AgyUsageJob { plan: t.real.plan.clone(), attempt: t.id.clone(), revision: t.real.plan_revision, unified: false,
+        program: t.real.program.clone(), search: t.real.vars.lookup("PATH") ?? "/usr/bin:/bin", login })
+}
+
+priv fn agy_usage_launch(job: AgyUsageJob, folder: str, until: u64) -> Option<std.ffi.MutPtr<u8>> needs { Local, std.sys.Fs } {
+    let root = std.sys.Fs.resolve(folder) catch { _ => return .None }
+    let gemini = "$folder/.gemini"
+    if !skill_dir(gemini) || !skill_dir("$gemini/antigravity-cli") { return .None }
+    for file in agy_sign_in(job.login) { if !plan_file(gemini, file.path, file.content) { return .None } }
+    let vars = real_inherited()
+    drop_competing(mut vars, "antigravity")
+    let fixed = env_file(agy_usage_settings())
+    for name in fixed.keys_view() { vars.insert(name.clone(), fixed.lookup(name) ?? "") }
+    vars.insert("PATH", job.search.clone())
+    vars.insert("HOME", root.clone())
+    vars.insert("USERPROFILE", root.clone())
+    let args: Vec<str> = ["--log-file", "$root/usage.log", "usage", "--json"]
+    let run = RealRun {}
+    if !real_run_begin(mut run, job.program, args, root, vars, until) { return .None }
+    let .Some(c) = run.child else { return .None }
+    .Some(c)
 }
 
 priv fn agy_usage_private(path: str) -> bool needs { std.sys.Fs } {
@@ -113,11 +149,14 @@ priv fn agy_usage_open(mut host: AgyUsage, job: AgyUsageJob, now: u64) -> str ne
     host.home = PageScratch { path: folder.clone(), identity }
     // Recorded before the marker or a process exists, so a killed runner's
     // folder is cleared by the next start.
-    if !agy_scratch_hold(".", host.home) || !agy_usage_marker(folder, job.revision, job.unified) { return refused }
+    if !agy_scratch_hold(".", host.home) { return refused }
+    let live = !job.program.is_empty()
+    if !live && !agy_usage_marker(folder, job.revision, job.unified) { return refused }
     host.plan = job.plan.clone()
     host.attempt = job.attempt.clone()
     host.until = now + host.timeout
-    host.child = Local.spawn("antigravity\n--log-file\n./usage.log\nusage\n--json", folder, agy_usage_settings(), "check")
+    host.child = if live { agy_usage_launch(job, folder, host.until) }
+        else { Local.spawn("antigravity\n--log-file\n./usage.log\nusage\n--json", folder, agy_usage_settings(), "check") }
     let .Some(c) = host.child else { return "could not run agy" }
     if Local.lease(c, "") != 0 { return "could not run agy" }
     Local.signal_child(c, 0)
@@ -157,7 +196,7 @@ priv fn agy_usage_events(output: [u8]) -> Vec<std.json.Value> {
 }
 
 priv fn agy_usage_tick(mut host: AgyUsage, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Fs } {
-    if !host.enabled { return }
+    if !host.enabled && !host.live { return }
     if host.child.is_none() {
         // One read at a time. The next plan waits its turn.
         let .Some(job) = host.queue.try_remove(0) else { return }
@@ -209,12 +248,13 @@ priv fn agy_usage_take(mut host: AgyUsage, mut windows: Windows, wall: u64) -> b
 }
 
 priv fn agy_usage_busy(host: AgyUsage) -> bool {
-    host.enabled && (host.child.is_some() || !host.queue.is_empty() || !host.finished.is_empty() || !host.notices.is_empty())
+    (host.enabled || host.live) && (host.child.is_some() || !host.queue.is_empty() || !host.finished.is_empty() || !host.notices.is_empty())
 }
 
 priv fn agy_usage_shutdown(mut host: AgyUsage) needs { Local, std.sys.Fs } {
-    if !host.enabled { return }
+    if !host.enabled && !host.live { return }
     host.enabled = false
+    host.live = false
     host.queue.clear()
     agy_usage_stop(mut host)
 }
@@ -256,6 +296,29 @@ test "Antigravity usage folders hold one private inert marker in the plan's own 
             let count: u64 = if unified { 2 } else { 1 }
             assert entries.len() == count
         }
+    }
+}
+
+test "a real plan turn queues one usage read with its own sign-in" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = std.path.join(dir.path(), "antigravity-cli")
+        std.sys.Fs.create_dir_mode(folder, 448)?
+        let host = AgyUsage {}
+        let t = real_sample("antigravity")
+        t.admitted = true
+        t.provider.harness = "antigravity"
+        t.real.plan = "plan"
+        t.real.home = "${dir.path()}"
+        t.real.program = "/synthetic/agy"
+        agy_usage_real(mut host, t, 1000)
+        assert host.queue.is_empty() && !agy_usage_busy(host)
+        std.sys.Fs.write_durable("$folder/antigravity-oauth-token", r#"{"access_token":"a"}"#, .Stable)?
+        agy_usage_real(mut host, t, 1000)
+        agy_usage_real(mut host, t, 2000)
+        assert host.queue.len() == 1 && agy_usage_busy(host) && !host.enabled
+        assert host.queue[0].login.contains("access_token") && host.queue[0].program == "/synthetic/agy"
     }
 }
 

@@ -1,0 +1,138 @@
+namespace runner.catalog;
+
+// Where a real provider command comes from. The operator's own PATH wins and
+// the copy Tico manages under tools/bin is the last resort, because somebody
+// else keeps the operator's copy current. Nothing here starts a process.
+
+// The caller keeps the path as it was named. A wrapper may be a link that
+// chooses its program from its own name.
+pub fn runnable(path: str) -> bool needs { std.sys.Fs } {
+    if !path.starts_with("/") || path.contains("\n") || path.contains("\r") { return false }
+    let real = std.sys.Fs.resolve(path) catch { _ => return false }
+    let stat = std.sys.Fs.lstat(real) catch { _ => return false }
+    if stat.kind != .File { return false }
+    (stat.mode & 73u16) != 0
+}
+
+// A relative PATH entry would follow the checkout a turn runs in.
+pub fn search_order(search: str, managed: str) -> Vec<str> {
+    let order: Vec<str> = []
+    for raw in search.split(":") {
+        let entry = raw.clone()
+        while entry.len() > 1 && entry.ends_with("/") { entry = entry[0..entry.len()-1].clone() }
+        if !entry.starts_with("/") || entry == managed || order.contains(entry) { continue }
+        order.push(entry)
+    }
+    if managed.starts_with("/") { order.push(managed.clone()) }
+    order
+}
+
+pub fn locate(program: str, order: Vec<str>) -> str needs { std.sys.Fs } {
+    if program.is_empty() || program.contains("/") { return "" }
+    for entry in order {
+        let path = "$entry/$program"
+        if runnable(path) { return path }
+    }
+    ""
+}
+
+pub fn executable(id: str) -> str { text(manifest(id), "executable") }
+
+pub fn display_name(id: str) -> str { filled(text(manifest(id), "name"), id) }
+
+pub fn version_arguments(id: str) -> Vec<str> {
+    let args: Vec<str> = []
+    let list = child(child(manifest(id), "version"), "args")
+    for i in 0..list.len() {
+        if at(list, i) is .Str(word) { args.push(word.clone()) }
+    }
+    args
+}
+
+// The plain environment a manifest asks for. It never names a credential.
+pub fn manifest_environment(id: str) -> Map<str, str> {
+    let result: Map<str, str> = []
+    if child(manifest(id), "env") is .Object { keys, values } {
+        for i in 0..keys.len() { result.insert(keys[i].clone(), values[i].as_str() ?? "") }
+    }
+    result
+}
+
+pub fn key_variables(id: str) -> Vec<str> {
+    let result: Vec<str> = []
+    let list = child(child(manifest(id), "auth"), "api_key_env")
+    for i in 0..list.len() {
+        if at(list, i) is .Str(name) { result.push(name.clone()) }
+    }
+    result
+}
+
+priv fn release_text(banner: str) -> str {
+    let numbers = version(banner)
+    if numbers.is_empty() { return "" }
+    "${numbers[0]}.${numbers[1]}.${numbers[2]}"
+}
+
+// A release that did not say its version still runs. Refusing it would stop
+// every bot when a vendor changes the wording of its banner.
+pub fn version_problem(id: str, banner: str, broken: std.json.Value) -> str {
+    let name = display_name(id)
+    let installed = release_text(banner)
+    let state = compatibility(id, banner, broken)
+    if state == "old" {
+        let oldest = text(child(manifest(id), "version"), "minimum")
+        return "$name $installed is older than $oldest, the oldest Tico supports; update it"
+    }
+    if state == "broken" {
+        let range = broken_range(id, version(banner), broken)
+        return "$name $installed is a known-broken release ($range); update it"
+    }
+    ""
+}
+
+priv fn broken_range(id: str, numbers: Vec<u64>, extra: std.json.Value) -> str {
+    let lists: Vec<std.json.Value> = [child(child(manifest(id), "version"), "broken"), extra.clone()]
+    for list in lists {
+        if !list.is_array() { continue }
+        for i in 0..list.len() {
+            let range = at(list, i).as_str() ?? ""
+            if in_range(numbers, range) { return range }
+        }
+    }
+    "listed"
+}
+
+test "the operator's PATH comes first and the managed copy last" {
+    let order = search_order("/usr/local/bin/:relative::/managed/bin:/usr/bin:/usr/bin", "/managed/bin")
+    assert order == ["/usr/local/bin", "/usr/bin", "/managed/bin"]
+    assert search_order("", "").is_empty()
+    assert search_order("/bin", "tools/bin") == ["/bin"]
+}
+
+test "only an absolute executable file can be started" {
+    provide { std.sys.SystemFs } {
+        assert runnable("/bin/sh")
+        for path in ["/etc/passwd", "/bin", "bin/sh", "/bin/sh\n", "/bin/absent-tico-program", ""] { assert !runnable(path) }
+        assert locate("sh", ["/absent-tico-folder", "/bin"]) == "/bin/sh"
+        assert locate("../bin/sh", ["/bin"]).is_empty() && locate("", ["/bin"]).is_empty()
+    }
+}
+
+test "manifests name the command, its version arguments and its keys" {
+    assert executable("claude") == "claude" && executable("claude-code") == "claude"
+    assert executable("antigravity") == "agy" && executable("codex") == "codex" && executable("pi") == "pi"
+    for id in ids() { assert version_arguments(id) == ["--version"] }
+    assert key_variables("pi") == ["OPENROUTER_API_KEY"] && key_variables("antigravity").is_empty()
+    assert manifest_environment("antigravity").lookup("AGY_CLI_DISABLE_AUTO_UPDATE") == .Some("true")
+}
+
+test "an old or known-broken release names itself and a silent one still runs" {
+    assert version_problem("codex", "codex-cli 0.139.9", .Null) ==
+        "Codex 0.139.9 is older than 0.140.0, the oldest Tico supports; update it"
+    let listed = decode(r#"[">=2.1.300 <2.1.305"]"#)
+    assert version_problem("claude-code", "2.1.301 (Claude Code)", listed) ==
+        "Claude Code 2.1.301 is a known-broken release (>=2.1.300 <2.1.305); update it"
+    assert version_problem("claude-code", "2.1.305 (Claude Code)", listed).is_empty()
+    assert version_problem("codex", "development build", .Null).is_empty()
+    assert version_problem("pi", "0.1.0", .Null).is_empty()
+}
