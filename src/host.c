@@ -176,8 +176,8 @@ struct cadence {
 struct transfer {
     struct cadence *clock;
     CURL *easy;
-    /* The lane owns the connection cache. multi stays NULL until the transfer
-     * joins it, which is how the timer tells a started request apart. */
+    /* The lane owns the connection cache. Both stay NULL until the transfer
+     * joins one, which is how the timer tells a started request apart. */
     CURLM *lane, *multi;
     struct curl_slist *headers;
     struct sink reply;
@@ -188,39 +188,53 @@ struct transfer {
 
 static void timer_cancel(struct transfer *);
 
-/* Idle handles, most recently used first. A multi handle owns its connection,
- * so the pair travels together and the next request can skip the TCP and TLS
- * handshakes. The timer thread also prepares transfers, hence the lock. Take
- * it after timer_lock, never before. */
-/* Thirty turns can all have a first text at once, and a new connection costs
- * each of them a round trip or more. A lane unused for longer than libcurl
- * would reuse its connection is closed, so a burst does not hold them on. */
-enum { IDLE_LANES = 40 };
-static const uint64_t LANE_REST_US = 60000000;
+/* Idle handles, the last one used on top. A multi handle owns its connection,
+ * so the next request can skip the TCP and TLS handshakes. It also holds
+ * descriptors of its own, connected or not, so a request takes one only when
+ * it starts and unused ones are closed. The timer thread also prepares and
+ * starts transfers, hence the lock. Take it after timer_lock, never before.
+ * Thirty turns can all have a first text at once, and a new connection costs
+ * each of them a round trip or more, so there is a lane for each. */
+enum { IDLE_LANES = 32, LANE_KEEP_US = 90000000, LANE_SPARE_US = 15000000 };
 static pthread_mutex_t lane_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct lane { CURL *easy; CURLM *multi; uint64_t since; } idle[IDLE_LANES];
-static size_t idle_count;
-static uint64_t lane_reuse;
+static struct { CURLM *multi; uint64_t at; } idle[IDLE_LANES];
+static CURL *spare[IDLE_LANES];
+static size_t idle_count, spare_count;
+static uint64_t handle_reuse;
+
+/* One lane is enough between heartbeats. The rest served a busier moment. */
+static void close_idle(uint64_t now) {
+    while (idle_count && now - idle[0].at > (idle_count > 1 ? LANE_SPARE_US : LANE_KEEP_US)) {
+        curl_multi_cleanup(idle[0].multi);
+        memmove(idle, idle + 1, --idle_count * sizeof *idle);
+    }
+}
+
+static int take_easy(struct transfer *t) {
+    pthread_mutex_lock(&lane_lock);
+    if (spare_count) {
+        t->easy = spare[--spare_count];
+        ++handle_reuse;
+    }
+    pthread_mutex_unlock(&lane_lock);
+    if (!t->easy) t->easy = curl_easy_init();
+    return t->easy != NULL;
+}
 
 static int take_lane(struct transfer *t) {
     pthread_mutex_lock(&lane_lock);
-    if (idle_count) {
-        --idle_count;
-        t->easy = idle[idle_count].easy;
-        t->lane = idle[idle_count].multi;
-        ++lane_reuse;
-    }
+    if (idle_count) t->lane = idle[--idle_count].multi;
+    close_idle(dev_elapsed_us());
     pthread_mutex_unlock(&lane_lock);
-    if (t->easy) return 1;
-    t->easy = curl_easy_init();
+    if (t->lane) return 1;
     t->lane = curl_multi_init();
-    return t->easy && t->lane && curl_multi_setopt(t->lane, CURLMOPT_MAXCONNECTS, 1L) == CURLM_OK;
+    return t->lane && curl_multi_setopt(t->lane, CURLMOPT_MAXCONNECTS, 1L) == CURLM_OK;
 }
 
-/* Requests served by an existing lane, counted for the native tests. */
+/* Requests prepared on an existing handle, counted for the native tests. */
 uint64_t dev_lane_reuse(void) {
     pthread_mutex_lock(&lane_lock);
-    uint64_t count = lane_reuse;
+    uint64_t count = handle_reuse;
     pthread_mutex_unlock(&lane_lock);
     return count;
 }
@@ -229,33 +243,29 @@ uint64_t dev_lane_reuse(void) {
  * connection. Cancelling any other one must close it. */
 static void return_lane(struct transfer *t) {
     if (t->multi) curl_multi_remove_handle(t->multi, t->easy);
-    if (t->easy && t->lane && !t->exclusive && (!t->multi || t->finished)) {
-        curl_easy_reset(t->easy);
-        struct lane rested[IDLE_LANES];
-        size_t gone = 0;
-        uint64_t at = dev_elapsed_us();
+    if (!t->exclusive && (!t->multi || t->finished)) {
+        if (t->easy) curl_easy_reset(t->easy);
         pthread_mutex_lock(&lane_lock);
-        /* The least recently used lanes are the first ones. */
-        while (gone < idle_count && at > idle[gone].since && at - idle[gone].since > LANE_REST_US) {
-            rested[gone] = idle[gone];
-            ++gone;
+        /* Read under the lock, so that no lane is newer than this. */
+        uint64_t now = dev_elapsed_us();
+        if (t->easy && spare_count < IDLE_LANES) {
+            spare[spare_count++] = t->easy;
+            t->easy = NULL;
         }
-        if (gone) memmove(idle, idle + gone, (idle_count -= gone) * sizeof *idle);
-        int kept = idle_count < IDLE_LANES;
-        if (kept) idle[idle_count++] = (struct lane){t->easy, t->lane, at};
+        if (t->multi && idle_count < IDLE_LANES) {
+            idle[idle_count].multi = t->lane;
+            idle[idle_count++].at = now;
+            t->lane = NULL;
+        }
+        close_idle(now);
         pthread_mutex_unlock(&lane_lock);
-        for (size_t i = 0; i < gone; ++i) {
-            curl_easy_cleanup(rested[i].easy);
-            curl_multi_cleanup(rested[i].multi);
-        }
-        if (kept) return;
     }
     if (t->easy) curl_easy_cleanup(t->easy);
     if (t->lane) curl_multi_cleanup(t->lane);
 }
 
 static int start(struct transfer *t) {
-    if (curl_multi_add_handle(t->lane, t->easy) != CURLM_OK) return 0;
+    if (!take_lane(t) || curl_multi_add_handle(t->lane, t->easy) != CURLM_OK) return 0;
     t->multi = t->lane;
     return 1;
 }
@@ -330,7 +340,7 @@ static struct transfer *prepare_as(const char *bearer, uint64_t port, const char
     if (!t) return NULL;
     t->reply.p = malloc(cap);
     t->reply.cap = cap;
-    if (!take_lane(t) || !t->reply.p) goto fail;
+    if (!take_easy(t) || !t->reply.p) goto fail;
     int binary = (pn >= 14 && !memcmp(path, "files/uploads?", 14)) || browser_file(path, pn);
     if (!add_header(t, binary ? "Content-Type: application/octet-stream" : "Content-Type: application/json") ||
         !(live.active ? live_headers(t, path, pn, bearer) : add_header(t, "Authorization: Bearer synthetic"))) goto fail;
@@ -1316,6 +1326,10 @@ static int launch(struct child *c, int work, char *const *argv, char *const *env
         if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(126);
 #endif
         signal(SIGPIPE, SIG_DFL);
+        /* The runner's own ends go first, so that a runner at its limit of open
+         * files still leaves room for this one. */
+        close(in[1]);
+        close(out[0]);
         int nullfd = open("/dev/null", O_WRONLY);
         if (dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0 || dup2(nullfd, 2) < 0) _exit(126);
         close(nullfd);
