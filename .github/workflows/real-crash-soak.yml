@@ -8,8 +8,7 @@ on:
 permissions:
   contents: read
 jobs:
-  # Two Rust cases are left out: a login switch can leave a moment without its sign-in file, and that runner has no
-  # worktree command.
+  # One Rust case is left out: that runner has no worktree command.
   faults:
     if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma'
     strategy:
@@ -37,8 +36,8 @@ jobs:
       - name: Kill it hundreds of times
         if: matrix.part == 'kills'
         run: |
-          python3 -B tests/real_crash.py "$RUNNER_TEMP/under-test" --seed ${{ github.run_id }} --labs 4 --kills 60 \
-            ${{ matrix.runner == 'blood' && '--switches 25 --worktrees 25' || '' }}
+          python3 -B tests/real_crash.py "$RUNNER_TEMP/under-test" --seed ${{ github.run_id }} --labs 4 --kills 60 --switches 25 \
+            ${{ matrix.runner == 'blood' && '--worktrees 25' || '' }}
       - name: Break its network
         if: matrix.part == 'network'
         run: python3 -B tests/real_network_faults.py "$RUNNER_TEMP/under-test" --seed ${{ github.run_id }} --seconds 120
