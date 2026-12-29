@@ -1,0 +1,147 @@
+#!/usr/bin/python3 -B
+"""Run many short turns at once for a long time and fail if the runner keeps growing.
+
+    real_soak.py RUNNER [--seed N] [--minutes N] [--places N] [--known NAME,NAME]
+
+Every ten seconds it reads the runner's own memory, descriptors, threads and
+children, and the size of its state. The first part of the run is warm-up. After
+it, a measure fails when it rises through all three thirds of the run and by more
+than its allowance. Linux only, because it reads /proc."""
+import argparse
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import random
+import statistics
+import tempfile
+import time
+
+from faultlab import Hub, Lab, MODEL_KEY, RUNNER_TOKEN, until
+
+# What a measure may rise by from the first third to the last: a share of it and a fixed part.
+ALLOWED = dict(rss_kb=(.08, 2048), anon_kb=(.08, 2048), descriptors=(0, 4), threads=(0, 2), children=(0, 4),
+               database_kb=(.1, 512), state_kb=(.1, 1024), state_files=(.05, 5), temporary_files=(0, 3))
+
+
+def descendants(pid):
+    parents = {}
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit():
+            try:
+                fields = (entry / "stat").read_text().rpartition(")")[2].split()
+            except OSError:
+                continue
+            parents.setdefault(int(fields[1]), []).append(int(entry.name))
+    found, ahead = 0, [pid]
+    while ahead:
+        below = parents.get(ahead.pop(), [])
+        found += len(below)
+        ahead += below
+    return found
+
+
+def sizes(folder):
+    """Bytes and number of files. The runner may remove one while this looks."""
+    total = count = 0
+    for place, _, names in os.walk(folder):
+        for name in names:
+            try:
+                total += os.lstat(os.path.join(place, name)).st_size
+                count += 1
+            except OSError:
+                pass
+    return total, count
+
+
+def sample(lab):
+    here = Path(f"/proc/{lab.process.pid}")
+    status = dict(line.split(":", 1) for line in (here / "status").read_text().splitlines())
+    database = 0
+    for path in lab.databases():
+        database += sum(os.stat(f"{path}{ending}").st_size for ending in ("", "-wal") if os.path.exists(f"{path}{ending}"))
+    state, files = sizes(lab.state)
+    return dict(rss_kb=int(status["VmRSS"].split()[0]), anon_kb=int(status["RssAnon"].split()[0]),
+                descriptors=len(os.listdir(here / "fd")), threads=int(status["Threads"]),
+                children=descendants(lab.process.pid), database_kb=database // 1024, state_kb=state // 1024,
+                state_files=files, temporary_files=sizes(lab.root / "tmp")[1])
+
+
+def growth(samples):
+    """The measures that rise through every third by more than they may."""
+    third = len(samples) // 3
+    parts = [samples[:third], samples[third:2 * third], samples[2 * third:]]
+    found, table = [], {}
+    for name, (share, fixed) in ALLOWED.items():
+        first, middle, last = (statistics.median(row[name] for row in part) for part in parts)
+        table[name] = [first, middle, last, max(row[name] for row in samples)]
+        if first < middle < last and last - first > max(first * share, fixed):
+            found.append(f"{name} rose from {first} to {middle} to {last}")
+    return found, table
+
+
+def main():
+    asked = argparse.ArgumentParser()
+    asked.add_argument("runner")
+    asked.add_argument("--seed", type=int, default=int.from_bytes(os.urandom(4), "big"))
+    asked.add_argument("--minutes", type=float, default=30)
+    asked.add_argument("--places", type=int, default=16)
+    asked.add_argument("--known", default="")
+    args = asked.parse_args()
+    print(f"seed {args.seed}", flush=True)
+    dice, found = random.Random(args.seed), {}
+    with tempfile.TemporaryDirectory(prefix="runner-soak-", dir="/tmp") as scratch:
+        hub = Hub(lanes=args.places, lease=60, places=args.places, keep=400)
+        lab = Lab(args.runner, Path(scratch) / "lab", hub)
+        try:
+            lab.start()
+            began = time.monotonic()
+            end, due, samples = began + args.minutes * 60, began + 10, []
+            while (now := time.monotonic()) < end:
+                assert lab.process.poll() is None, f"the runner ended by itself with {lab.process.returncode}: {lab.said()}"
+                while hub.waiting() < 2 * args.places:
+                    hub.add(dice.randint(3, 40), dice.uniform(.005, .05))
+                if now >= due:
+                    due += 10
+                    samples.append(sample(lab))
+                    if len(samples) % 6 == 0:
+                        print(f"{(now - began) / 60:5.0f} min, {hub.settled} turns, {json.dumps(samples[-1])}", flush=True)
+                time.sleep(.05)
+            try:
+                until(lambda: not hub.open, 120, "")
+            except AssertionError:
+                found["lost"] = [f"{len(hub.open)} jobs never ended"]
+            turns = hub.settled
+            lab.stop()
+            grown, table = growth(samples[len(samples) // 5:])
+            found["growth"] = grown
+            found["rules"] = hub.violations
+            twice = [job for job, count in Counter(row["job"] for row in lab.rows("prompt")).items() if count > 1]
+            found["twice"] = [f"{job} ran twice" for job in twice]
+            found["secrets"] = lab.holding("-attempt-token", MODEL_KEY, RUNNER_TOKEN)
+            found["orphans"] = [f"provider {pid} outlived a clean stop" for pid in lab.providers()]
+            lab.check_databases()
+        finally:
+            lab.close()
+    print(f"{turns} turns in {args.minutes} minutes, {dict(hub.outcomes)}, {len(hub.stranded)} claims lapsed unstarted")
+    print("measure: median of each third after warm-up, then the peak")
+    for name, row in table.items():
+        print(f"  {name:16}", *(f"{value:12.0f}" for value in row))
+    assert turns > args.minutes * 60, "this was not a load"
+    known = {name for name in args.known.split(",") if name}
+    found = {name: rows for name, rows in found.items() if rows}
+    for name, rows in sorted(found.items()):
+        print(f"{'KNOWN' if name in known else 'FAIL'} {name}: {len(rows)}")
+        for row in rows[:12]:
+            print("   ", row)
+    gone, fresh = known - found.keys(), found.keys() - known
+    if gone:
+        print("These known failures did not happen, so take them out of --known:", *sorted(gone))
+    if gone or fresh:
+        print(f"Replay with --seed {args.seed} --minutes {args.minutes} --places {args.places}")
+        raise SystemExit(1)
+    print("PASS")
+
+
+if __name__ == "__main__":
+    main()
