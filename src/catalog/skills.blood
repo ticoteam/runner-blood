@@ -78,23 +78,24 @@ priv fn skill_dir(path: str) -> bool needs { std.sys.Fs } {
     true
 }
 
-priv fn bundle_data(port: u64, sha: str) -> Vec<SkillFile> needs { Local, std.sys.Fs } {
+// .None means that the hub has not answered yet. Ask again later.
+priv fn bundle_data(port: u64, sha: str) -> Option<Vec<SkillFile>> needs { Local, std.sys.Fs } {
     let cache = "skill-bundles/$sha.json"
     let cache_ok = skill_dir("skill-bundles")
     if cache_ok && (try std.sys.Fs.lstat(cache)) is .Ok(stat) {
         if stat.kind is .File && stat.nlink == 1 && stat.len <= 1000000 {
             let previous = std.sys.Fs.read_text(cache) ?? ""
-            if digest_bytes(previous) == sha { return parse_skill(json(previous)) }
+            if digest_bytes(previous) == sha { return .Some(parse_skill(json(previous))) }
         } else { cache_ok = false }
     }
-    let answer = request(port, "skills/bundles/$sha", "", "")
-    if !success(answer) { return [] }
+    let .Some(answer) = ask(port, "skills/bundles/$sha", "", "") else { return .None }
+    if !success(answer) { return .Some([]) }
     let files = parse_skill(field(answer.body, "files"))
-    if files.is_empty() { return [] }
+    if files.is_empty() { return .Some([]) }
     let bytes = skill_json(files)
-    if digest_bytes(bytes) != sha { return [] }
+    if digest_bytes(bytes) != sha { return .Some([]) }
     if cache_ok { let _ = try std.sys.Fs.write_durable(cache, bytes, .Stable) }
-    files
+    .Some(files)
 }
 
 // A reused folder must contain precisely the requested regular files and directories.
@@ -213,27 +214,62 @@ priv fn skill_folder(folder: str, checkout: str) -> str needs { std.sys.Fs } {
     std.sys.Fs.resolve(folder) ?? ""
 }
 
+// The hub is asked for one thing at a time, and each answer is kept here. A
+// turn whose skills are still on their way holds up no other turn.
+priv struct SkillStage {
+    began: u64 = 0
+    listed: bool = false
+    rows: Vec<std.json.Value> = []
+    at: u64 = 0
+    names: Vec<str> = []
+    bundles: Vec<SkillBundle> = []
+    done: bool = false
+    folder: str = ""
+}
+
+priv const SKILLS_LIMIT_US: u64 = 30000000
+
 priv fn stage_skills(port: u64, aid: str, bot: str) -> str needs { Local, std.sys.Fs, std.sys.Clock } {
-    if !identifier(aid) || aid.starts_with(".") || bot.is_empty() { return "" }
-    let limit = now_us() + 30000000
-    let listing = request(port, "attempts/$aid/skills", "", "")
-    if !success(listing) { return "" }
-    let bundles: Vec<SkillBundle> = []
-    let names: Set<str> = Set.new()
-    let pairs: Vec<str> = []
-    for row in rows(field(listing.body, "skills")) {
-        let name = string(row, "name")
-        let sha = string(row, "sha256")
-        if !skill_name(name) || !skill_hash(sha) || !names.insert(name.clone()) { continue }
-        if now_us() >= limit { return "" }
-        let files = bundle_data(port, sha)
-        if !files.is_empty() {
-            pairs.push("$name:$sha")
-            bundles.push(SkillBundle { name, sha, files })
-        }
-        if names.len() >= 100 { break }
+    let stage = SkillStage {}
+    while !skills_ready(mut stage, port, aid, bot) { let _ = Local.wait(1000, 25000) }
+    stage.folder.clone()
+}
+
+// True once the folder is known. An empty one starts the turn without skills.
+priv fn skills_ready(mut s: SkillStage, port: u64, aid: str, bot: str) -> bool
+    needs { Local, std.sys.Fs, std.sys.Clock } {
+    if s.done { return true }
+    let now = now_us()
+    if s.began == 0 { s.began = now }
+    s.done = true
+    if !identifier(aid) || aid.starts_with(".") || bot.is_empty() || now >= s.began + SKILLS_LIMIT_US { return true }
+    if !s.listed {
+        let .Some(listing) = ask(port, "attempts/$aid/skills", "", "") else { s.done = false; return false }
+        if !success(listing) { return true }
+        for row in rows(field(listing.body, "skills")) { s.rows.push(row.clone()) }
+        s.listed = true
     }
-    if bundles.is_empty() || !skill_dir("skill-sessions") { return "" }
+    while s.at < s.rows.len() && s.names.len() < 100 {
+        let name = string(s.rows[s.at], "name")
+        let sha = string(s.rows[s.at], "sha256")
+        if skill_name(name) && skill_hash(sha) && !s.names.contains(name) {
+            if now_us() >= s.began + SKILLS_LIMIT_US { return true }
+            let .Some(files) = bundle_data(port, sha) else { s.done = false; return false }
+            s.names.push(name.clone())
+            if !files.is_empty() { s.bundles.push(SkillBundle { name, sha, files }) }
+        }
+        s.at += 1
+    }
+    s.folder = place_stage(s, port, aid, bot)
+    s.rows.clear()
+    s.bundles.clear()
+    true
+}
+
+priv fn place_stage(s: SkillStage, port: u64, aid: str, bot: str) -> str needs { Local, std.sys.Fs, std.sys.Clock } {
+    if s.bundles.is_empty() || !skill_dir("skill-sessions") { return "" }
+    let pairs: Vec<str> = []
+    for b in s.bundles { pairs.push("${b.name}:${b.sha}") }
     pairs.sort()
     let hash = digest_bytes(std.text.join(pairs, "\n"))
     // A bot ID that is unsafe as a file name is named by its digest.
@@ -244,7 +280,7 @@ priv fn stage_skills(port: u64, aid: str, bot: str) -> str needs { Local, std.sy
     let folder = "skill-sessions/$leaf"
     let plan: Vec<SkillFile> = [SkillFile { path: ".agents/skills.json", content: r#"{"entries": [{"path": ".claude/skills"}]}"# }]
     let staged: Vec<str> = []
-    for b in bundles {
+    for b in s.bundles {
         let name = b.name.clone()
         let sha = b.sha.clone()
         staged.push("{\"name\":\"$name\",\"sha256\":\"$sha\"}")
@@ -254,11 +290,11 @@ priv fn stage_skills(port: u64, aid: str, bot: str) -> str needs { Local, std.sy
     }
     let now = std.time.wall_ns()
     prune_skills("skill-sessions", leaf, now)
-    if !place_skills("skill-sessions", leaf, plan, now) || now_us() >= limit { return "" }
+    if !place_skills("skill-sessions", leaf, plan, now) || now_us() >= s.began + SKILLS_LIMIT_US { return "" }
     let entries = std.text.join(staged, ",")
     let receipt = "{\"staged\":[$entries]}"
     let key = digest_bytes(receipt)
-    let _ = request(port, "attempts/$aid/skills/receipt", receipt, "skills-receipt:$aid:${key[..16]}")
+    tell(port, "attempts/$aid/skills/receipt", receipt, "skills-receipt:$aid:${key[..16]}")
     folder
 }
 

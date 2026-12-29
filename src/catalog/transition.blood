@@ -153,11 +153,68 @@ test "a missing runtime leaves the selected harness in charge and Claude aliases
     assert !compatible_provider(mut t) && t.outcome == "interrupted" && t.fallback_reason.is_empty()
 }
 
+// A replacement whose command, version or plan is still being looked at. It
+// waits here, so a command that hangs holds up only its own turn.
+priv struct Hop {
+    provider: runner.providers.Session
+    conversation: str
+    prompt: str
+    diagnostic: str
+    replacement: bool = false
+    moved: str = ""
+    detail: str = ""
+    until: u64 = 0
+}
+
+priv const HOP_LIMIT_MS: u64 = 5000
+
+// True means that the turn goes on: at once here, or later through hop_step.
 priv fn switch_host(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64, provider: runner.providers.Session,
                     conversation: str, prompt: str, diagnostic: str, replacement: bool, moved: str) -> bool
     needs { Local, std.sys.Fs, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     close_child(mut t)
-    if t.real.active { real_hop(mut pool, mut t, provider.harness) }
+    if !t.real.active {
+        return switch_ready(db, mut pool, mut t, now, provider, conversation, prompt, diagnostic, replacement, moved)?
+    }
+    t.hop = .Some(Hop {
+        provider: provider.clone(), conversation: conversation.clone(), prompt: prompt.clone(),
+        diagnostic: diagnostic.clone(), replacement, moved: moved.clone(), until: now + HOP_LIMIT_MS,
+    })
+    true
+}
+
+// False while the replacement is not ready. Its grants are already here, so
+// only a plan activation or a first version check can take time.
+priv fn hop_step(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64) -> bool
+    needs { Local, std.sys.Fs, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
+    let .Some(waiting) = t.hop else { return true }
+    let hop = waiting.clone()
+    if t.lease.stopped || t.lease.lost {
+        real_run_stop(mut t.real.run)
+        t.hop = .None
+        t.hop_failed = true
+        return true
+    }
+    if !real_prepared(mut pool, mut t, hop.provider.harness, now) {
+        if now < hop.until { return false }
+        real_run_stop(mut t.real.run)
+        real_fail(mut t.real, "The fallback provider was not ready in time", false)
+    }
+    t.hop = .None
+    if !switch_ready(db, mut pool, mut t, now, hop.provider, hop.conversation, hop.prompt, hop.diagnostic, hop.replacement, hop.moved)? {
+        t.hop_failed = true
+        return true
+    }
+    if !hop.detail.is_empty() {
+        t.provider.session_reason = "fresh"
+        t.provider.session_detail = hop.detail.clone()
+    }
+    true
+}
+
+priv fn switch_ready(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64, provider: runner.providers.Session,
+                     conversation: str, prompt: str, diagnostic: str, replacement: bool, moved: str) -> bool
+    needs { Local, std.sys.Fs, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     if !account_authorized(mut t, provider.harness) { return false }
     t.host = .None
     t.partial.clear()

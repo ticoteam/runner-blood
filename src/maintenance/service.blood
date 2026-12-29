@@ -128,7 +128,8 @@ priv fn maintenance_tick(db: runner.storage.Db, port: u64, config: std.json.Valu
     }
     if all || action == "sizes" { result.push("session_worktrees", session_usage(all)) }
     if all || action == "clean" { result.push("cleanup", scratch_cleanup(fixture, all)) }
-    if all || action == "scan" || action == "drain" {
+    // The publisher knows only the test bot's folder. A real hub gets nothing.
+    if !live_mode() && (all || action == "scan" || action == "drain") {
         db.enable_files()?
         if all || action == "scan" {
             let bot = string(fixture, "bot")

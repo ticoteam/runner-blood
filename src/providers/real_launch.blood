@@ -587,20 +587,6 @@ priv fn real_authorized(mut t: Turn, harness: str) -> bool {
     false
 }
 
-// A fallback replaces a provider in the middle of a turn. Its grants are
-// already here, so only a plan activation or a first version probe can wait.
-priv fn real_hop(mut pool: Pool, mut t: Turn, harness: str) needs { Local, std.sys.Fs, std.sys.Clock } {
-    let until = now_us() / 1000 + 5000
-    while !real_prepared(mut pool, mut t, harness, now_us() / 1000) {
-        if now_us() / 1000 >= until {
-            real_run_stop(mut t.real.run)
-            real_fail(mut t.real, "The fallback provider was not ready in time", false)
-            return
-        }
-        std.sys.Clock.sleep(std.time.millis(5))
-    }
-}
-
 // The parts of a provider session that name real places on this computer.
 priv fn real_session(mut t: Turn) {
     if !t.real.active { return }

@@ -106,6 +106,12 @@ priv struct Turn {
     returning: str = ""
     wait_count: u64 = 0
     uncertain_start: bool = false
+    // What the hub answers before the start receipt. See admit.
+    skills: SkillStage = SkillStage {}
+    goal_reply: Option<Reply> = .None
+    // A fallback that waits for its command, and one that could not start.
+    hop: Option<Hop> = .None
+    hop_failed: bool = false
     synced: bool = false
     done: bool = false
 }
@@ -443,7 +449,11 @@ priv fn launch_host(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Tur
         return
     }
     if !agy_plan_prepare(mut t) { return }
-    if !page_request(t.attempt) { t.provider.skills = skill_folder(stage_skills(port, t.id, t.bot), turn_checkout(t.attempt)) }
+    if !page_request(t.attempt) {
+        // admit already asked a real hub. Only the fixture hub is asked here.
+        if !t.real.active { t.skills.folder = stage_skills(port, t.id, t.bot) }
+        t.provider.skills = skill_folder(t.skills.folder, turn_checkout(t.attempt))
+    }
     real_session(mut t)
     let arguments = runtime.clone()
     for a in runner.providers.arguments(t.provider) {
@@ -485,6 +495,14 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
         t.start_at = stamp + 25
         return
     }
+    if t.real.active && !t.continuation_lost && !t.uncertain_start {
+        let skilled = page_request(t.attempt) || skills_ready(mut t.skills, port, t.id, t.bot)
+        // Both calls run side by side.
+        if !goal_known(port, mut t) || !skilled {
+            t.start_at = stamp + 5
+            return
+        }
+    }
     let key = if t.wait_count == 0 { "started:$id" } else { "started:$id:${t.wait_count}" }
     if runtime == "codex" && !t.continuation_lost && !burst_turn(t.attempt) && !held_primary(t.attempt) &&
         t.child.is_none() {
@@ -513,7 +531,12 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
         let sample = snapshot(t.reporting)
         t.start_body = "{\"thread_id\":${std.json.encode(thread)}$allocation$sample}"
     }
-    let started = request(port, "attempts/$id/started", t.start_body, key)
+    let .Some(started) = ask(port, "attempts/$id/started", t.start_body, key) else {
+        // Until the hub answers, this may already be a start.
+        t.uncertain_start = true
+        t.start_at = stamp + 5
+        return
+    }
     t.uncertain_start = retryable(started)
     if t.uncertain_start { t.start_at = stamp + 1000; return }
     // The hub has already taken this delivery back. Record that decision
@@ -541,6 +564,7 @@ priv fn admit(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, sta
         let waits: Vec<u64> = [1000, 2000, 4000, 8000]
         t.start_at = stamp + waits[t.wait_count]
         t.wait_count += 1
+        t.goal_reply = .None
         t.reserved_until = 0
         t.placing = false
         return

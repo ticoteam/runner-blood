@@ -147,6 +147,13 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             }
         }
     }
+    if t.hop.is_some() {
+        if !hop_step(db, mut pool, mut t, now)? {
+            if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
+            return worked
+        }
+        if t.outcome.is_empty() { return true }
+    }
     if t.awaiting_host && t.outcome.is_empty() {
         if !advance_host(db, port, mut pool, mut pressure, mut t, now)? { return false }
         if t.outcome.is_empty() { return true }
@@ -274,7 +281,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             if t.voice.call.is_empty() {
                 if !t.reap.started {
                     settle_login(mut harnesses.holds, harnesses.profiles, t, windows, std.time.wall_ns().to_u64())
-                    if t.admitted && !routed_account(t.attempt) && (!burst_turn(t.attempt) || runner.worktrees.burst_ready(string(t.attempt, "burst_repository"))) && retry_provider(db, mut pool, mut t, now)? { return true }
+                    if t.admitted && !t.hop_failed && !routed_account(t.attempt) && (!burst_turn(t.attempt) || runner.worktrees.burst_ready(string(t.attempt, "burst_repository"))) && retry_provider(db, mut pool, mut t, now)? { return true }
                 }
                 if !await_reap(db, mut pool, mut t, now)? {
                     if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
@@ -399,6 +406,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let long_wait = flag(field(config, "synthetic"), "extended_writer_wait")
     let db = runner.storage.open_with_wait("runner.sqlite", long_wait)?
     defer runner.storage.Db.close(move db)
+    // Runs after everything below has stopped and said its last word.
+    defer tells_finish()
     let _ = runner.commands.record(config, "runner.start", .Null)
     let pressure = Pressure {}
     let health = Health {}

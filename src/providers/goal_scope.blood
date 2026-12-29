@@ -60,7 +60,8 @@ priv fn prepare_goal(mut t: Turn) -> Option<runner.providers.Batch> needs { Loca
     t.provider.goal_refused = false
     t.provider.goal_start = t.goal_start
     if action.is_empty() { return .None }
-    let reply = get(t.port, "attempts/${t.id}/goal")
+    let reply = if t.goal_reply is .Some(asked) { asked.clone() } else { get(t.port, "attempts/${t.id}/goal") }
+    t.goal_reply = .None
     if !success(reply) {
         t.provider.goal_refused = true
         return .Some(runner.providers.Batch { events: [r#"{"kind":"turn_failed","error":"Could not verify the current goal","limit":false}"#] })
@@ -74,6 +75,16 @@ priv fn prepare_goal(mut t: Turn) -> Option<runner.providers.Batch> needs { Loca
         return .Some(runner.providers.Batch { events: [r#"{"kind":"turn_completed","status":"completed"}"#] })
     }
     .None
+}
+
+// A real hub is asked before the start receipt, because the answer may take a
+// while and other turns keep moving only until this one has its process. The
+// hub answers this for any attempt this computer holds.
+priv fn goal_known(port: u64, mut t: Turn) -> bool needs { Local } {
+    if !t.real.active || t.goal_reply.is_some() ||
+        string(field(field(t.attempt, "message"), "refs"), "goal_action").is_empty() { return true }
+    t.goal_reply = ask(port, "attempts/${t.id}/goal", "", "")
+    t.goal_reply.is_some()
 }
 
 // Use the input poll's single flight. A changed goal ends this attempt before
