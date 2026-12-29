@@ -7,6 +7,8 @@ namespace runner
 priv struct RealPlans {
     next: u64 = 0
     retry: u64 = 0
+    asked: u64 = 0
+    live: str = ""
     poll: Flight = Flight {}
     post: Flight = Flight {}
     done: Map<str, u64> = []
@@ -319,8 +321,31 @@ priv fn plans_answer(mut p: RealPlans, port: u64, now: u64, mut scratch: std.byt
     p.next = now
 }
 
-priv fn plans_tick(mut p: RealPlans, base: RealTurn, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Fs, std.sys.Clock } {
+// The hub's list of plan work, and newer sign-ins for the plans in use here.
+priv fn plans_poll(mut p: RealPlans, mut renewals: CodexRenewals, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Fs } {
+    if p.poll.handle.is_none() {
+        let due = if renewals_waiting(renewals) { std.num.min<u64>(p.next, p.asked + 1000) } else { p.next }
+        if now < due { return }
+        // Only an idle host may read what a stopped one left.
+        if !plans_busy(p) { plans_recover(mut p) }
+        p.asked = now
+        p.live = renewals_live(renewals)
+    }
+    let live = p.live.clone()
+    let answer = browser_http(mut p.poll, port, "runner-claude-logins", live, "", now, mut scratch)
+    let .Some(r) = answer else { return }
+    let absent = r.status == 404 || r.status == 405 || r.status == 422
+    p.next = now + (if absent { 600000u64 } else { 60000u64 })
+    if !success(r) { return }
+    plans_received(mut p, r.body, now)
+    renewals_received(mut renewals, r.body)
+}
+
+priv fn plans_tick(mut p: RealPlans, mut renewals: CodexRenewals, base: RealTurn, port: u64, now: u64, mut scratch: std.bytes.Bytes)
+    needs { Local, std.sys.Fs, std.sys.Clock } {
     if !p.kind.is_empty() { plans_running(mut p, now) }
+    // A turn that waits for a newer sign-in cannot wait for the work below.
+    if p.poll.handle.is_some() || renewals_waiting(renewals) || !plans_busy(p) { plans_poll(mut p, mut renewals, port, now, mut scratch) }
     // A job starts only when nothing is owed, so one kind of answer waits here.
     if !p.owed.is_empty() || !p.report.is_empty() {
         if now >= p.retry { plans_answer(mut p, port, now, mut scratch) }
@@ -328,14 +353,7 @@ priv fn plans_tick(mut p: RealPlans, base: RealTurn, port: u64, now: u64, mut sc
     }
     if !p.kind.is_empty() { return }
     if p.refreshes.try_remove(0) is .Some(job) { plans_refresh(mut p, base, job, now); return }
-    if p.usages.try_remove(0) is .Some(job) { plans_usage(mut p, base, job, now); return }
-    if now < p.next { return }
-    if p.poll.handle.is_none() { plans_recover(mut p) }
-    let answer = browser_http(mut p.poll, port, "runner-claude-logins", r#"{"live":[]}"#, "", now, mut scratch)
-    let .Some(r) = answer else { return }
-    let absent = r.status == 404 || r.status == 405 || r.status == 422
-    p.next = now + (if absent { 600000u64 } else { 60000u64 })
-    if success(r) { plans_received(mut p, r.body, now) }
+    if p.usages.try_remove(0) is .Some(job) { plans_usage(mut p, base, job, now) }
 }
 
 test "a Claude refresh counts only when both tokens rotated" {

@@ -1,0 +1,353 @@
+// Contract adapted from Tico runner-rs/src/login.rs at c4cf6bd113.
+namespace runner
+
+// Claude Code and Antigravity only sign in on a terminal. The system's own
+// `script` command provides one. The runner reads what it shows for a link or
+// a token and types a pasted code into it. None of that text is relayed.
+
+// Each line that arrives on the pipe is typed alone. Enter follows later,
+// because a code and Enter written together are taken for one paste.
+priv const TERMINAL_TYPIST: str = r#"exec 3<&0; { while IFS= read -r l; do printf %s "$l"; sleep 2; printf '\r'; done <&3 3<&- 2>/dev/null & } | "#
+priv const TERMINAL_MAC: str = r#"/usr/bin/script -q /dev/null /bin/sh -c 'stty rows 50 cols 500 -echo 2>/dev/null; exec "$@"' sh "$@" 3<&-"#
+priv const TERMINAL_LINUX: str = r#"SHELL=/bin/sh /usr/bin/script -qec "$1" /dev/null 3<&-"#
+
+priv const SCREEN_KEEP: u64 = 60000
+priv const SCREEN_COLUMNS: u64 = 500
+priv const SCREEN_ROWS: u64 = 400
+priv const CLAUDE_TOKEN: str = "sk-ant-oat"
+// Anything shorter names the format or is a piece of a token.
+priv const CLAUDE_TOKEN_LENGTH: u64 = 90
+
+priv fn shell_word(word: str) -> str {
+    let inner = word.replace("'", r"'\''")
+    "'$inner'"
+}
+
+// The arguments for /bin/sh. The two systems' `script` differ in how they
+// take a command. Nothing secret is ever among the words.
+priv fn terminal_arguments(program: str, args: Vec<str>, mac: bool) -> Vec<str> {
+    let out: Vec<str> = ["-c"]
+    if mac {
+        out.push(std.text.concat(TERMINAL_TYPIST, TERMINAL_MAC))
+        out.push("sh")
+        out.push(program.clone())
+        for arg in args { out.push(arg.clone()) }
+        return out
+    }
+    let words: Vec<str> = [shell_word(program)]
+    for arg in args { words.push(shell_word(arg)) }
+    let line = std.text.join(words, " ")
+    out.push(std.text.concat(TERMINAL_TYPIST, TERMINAL_LINUX))
+    out.push("sh")
+    out.push("stty rows 50 cols 500 -echo 2>/dev/null; exec $line")
+    out
+}
+
+// A status command may answer on its error stream, which is not read.
+priv fn merged_arguments(program: str, args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = ["-c", r#"exec "$@" 2>&1"#, "sh", program.clone()]
+    for arg in args { out.push(arg.clone()) }
+    out
+}
+
+// A spinner repaints for as long as it waits. Only the newest text matters.
+priv fn screen_trim(mut run: RealRun) {
+    let size = run.output.len()
+    if size <= SCREEN_KEEP * 2 { return }
+    let tail = std.bytes.Bytes.new()
+    tail.push_bytes(run.output.view_of()[size-SCREEN_KEEP..size])
+    run.output = move tail
+}
+
+priv struct Screen {
+    text: str = ""
+    link: str = ""
+}
+
+// The first byte after a cursor or colour sequence that starts at `from`,
+// which is its opening bracket. The end of the data when it is unfinished.
+priv fn sequence_end(bytes: [u8], from: u64) -> u64 {
+    let i = from + 1
+    while i < bytes.len() && (bytes[i] < 64 || bytes[i] > 126) { i += 1 }
+    if i < bytes.len() { i + 1 } else { bytes.len() }
+}
+
+// What a terminal was sent, as plain text. A link behind other words comes
+// from its own sequence. A cursor step sideways separates words.
+priv fn screen_read(bytes: [u8]) -> Screen {
+    let seen = Screen {}
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        i += 1
+        if c != 27 {
+            if c == 13 { out.push_byte(10) }
+            else if c == 9 || c == 10 || (c >= 32 && c < 127) { out.push_byte(c) }
+            continue
+        }
+        if i >= bytes.len() { break }
+        let kind = bytes[i]
+        if kind == '[' {
+            i = sequence_end(bytes, i)
+            if bytes[i-1] == 'G' || bytes[i-1] == 'C' { out.push_byte(32) }
+        } else if kind == ']' {
+            let start = i + 1
+            let end = start
+            while end < bytes.len() && bytes[end] != 7 && bytes[end] != 27 { end += 1 }
+            if end >= bytes.len() { break }
+            if seen.link.is_empty() { seen.link = hidden_link(std.text.from_utf8_slice(bytes[start..end]) ?? "") }
+            i = end + 1
+            if bytes[end] == 27 { i += 1 }
+        } else if kind == '(' || kind == ')' || kind == '#' {
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    seen.text = out.to_str() ?? ""
+    seen
+}
+
+priv fn hidden_link(sequence: str) -> str {
+    let parts = sequence.split(";")
+    if parts.len() < 3 || parts[0] != "8" { return "" }
+    let at = parts[0].len() + parts[1].len() + 2
+    let link = sequence[at..sequence.len()].clone()
+    if link.starts_with("https://") && link.len() <= 2000 { link } else { "" }
+}
+
+priv fn link_byte(c: u8) -> bool { c > 32 && c != 34 && c != 39 && c != 60 && c != 62 }
+
+// The last word may still be arriving, so a link needs something after it.
+priv fn screen_link(seen: Screen) -> str {
+    if !seen.link.is_empty() { return seen.link.clone() }
+    let from = seen.text.find("https://") ?? seen.text.len()
+    let bytes: [u8] = seen.text
+    let end = from
+    while end < bytes.len() && link_byte(bytes[end]) { end += 1 }
+    if end >= bytes.len() || end - from > 2000 { return "" }
+    let link = seen.text[from..end].clone()
+    while link.ends_with(".") || link.ends_with(",") || link.ends_with(")") || link.ends_with(";") {
+        link = link[0..link.len()-1].clone()
+    }
+    link
+}
+
+priv fn device_code(word: str) -> bool {
+    let parts = word.split("-")
+    if parts.len() != 2 { return false }
+    for part in parts {
+        if part.len() < 3 || part.len() > 8 { return false }
+        let bytes: [u8] = part
+        for c in bytes { if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { return false } }
+    }
+    true
+}
+
+// A one-time code is a line of its own, or a word in a line about a code.
+priv fn screen_code(seen: Screen) -> str {
+    for line in seen.text.split("\n") {
+        let row = line.trim()
+        if device_code(row) { return row }
+        if !std.text.ascii_lower_str(row).contains("code") { continue }
+        for word in row.split(" ") { if device_code(word) { return word.clone() } }
+    }
+    ""
+}
+
+// The rows a terminal ends up showing. A program that repaints only the cells
+// that changed steps over the rest, so its token is whole only here.
+priv fn screen_rows(bytes: [u8]) -> str {
+    let grid = std.bytes.Bytes.new()
+    let row: u64 = 0
+    let column: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        i += 1
+        if c == 27 {
+            if i >= bytes.len() { break }
+            if bytes[i] == '[' {
+                let start = i + 1
+                i = sequence_end(bytes, i)
+                if i <= start { break }
+                let count = sequence_number(bytes[start..i-1], 0)
+                let n = std.num.max(1u64, count)
+                let last = bytes[i-1]
+                if last == 'A' { row = row - std.num.min(row, n) }
+                else if last == 'B' { row += std.num.min(n, 50) }
+                else if last == 'C' { column += n }
+                else if last == 'D' { column = column - std.num.min(column, n) }
+                else if last == 'E' { row += std.num.min(n, 50); column = 0 }
+                else if last == 'F' { row = row - std.num.min(row, n); column = 0 }
+                else if last == 'G' { column = n - 1 }
+                else if last == 'H' || last == 'f' {
+                    let used = grid.len() / SCREEN_COLUMNS
+                    row = used - std.num.min(used, 50) + std.num.min(n, 50) - 1
+                    column = std.num.max(1u64, sequence_number(bytes[start..i-1], 1)) - 1
+                } else if last == 'K' {
+                    let line = row * SCREEN_COLUMNS
+                    let from = if count == 0 { line + column } else { line }
+                    let to = if count == 1 { line + column } else { line + SCREEN_COLUMNS }
+                    screen_blank(mut grid, from, to)
+                } else if last == 'J' && count > 1 {
+                    let all = grid.len()
+                    screen_blank(mut grid, 0, all)
+                } else if last == 'J' && count == 0 {
+                    grid.truncate(std.num.min(grid.len(), row * SCREEN_COLUMNS + column))
+                    grid.resize((grid.len() + SCREEN_COLUMNS - 1) / SCREEN_COLUMNS * SCREEN_COLUMNS, 32)
+                }
+                column = std.num.min(column, SCREEN_COLUMNS - 1)
+            } else if bytes[i] == ']' {
+                while i < bytes.len() && bytes[i] != 7 && bytes[i] != 27 { i += 1 }
+                if i < bytes.len() && bytes[i] == 27 { i += 1 }
+                i += 1
+            } else if bytes[i] == '(' || bytes[i] == ')' || bytes[i] == '#' {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if c == 13 { column = 0; continue }
+        if c == 10 { row += 1; column = 0; continue }
+        if c == 8 { column = column - std.num.min(column, 1); continue }
+        // A wide character moves the cursor once, on its first byte.
+        if c < 32 || c == 127 || (c >= 128 && c < 192) { continue }
+        if column >= SCREEN_COLUMNS { row += 1; column = 0 }
+        if row >= SCREEN_ROWS {
+            let half = std.num.min(grid.len(), SCREEN_ROWS / 2 * SCREEN_COLUMNS)
+            let left = grid.len() - half
+            grid.copy_within(0, half, left)
+            grid.truncate(left)
+            row -= SCREEN_ROWS / 2
+        }
+        let need = (row + 1) * SCREEN_COLUMNS
+        if grid.len() < need { grid.resize(need, 32) }
+        grid.set(row * SCREEN_COLUMNS + column, if c < 128 { c } else { 63 })
+        column += 1
+    }
+    let text = grid.to_str() ?? ""
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(text.len(), at + SCREEN_COLUMNS)
+        lines.push(text[at..end].trim_end())
+        at = end
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn screen_blank(mut grid: std.bytes.Bytes, from: u64, to: u64) {
+    let at = from
+    while at < to && at < grid.len() {
+        grid.set(at, 32)
+        at += 1
+    }
+}
+
+// One number of a cursor sequence, zero when it is left out.
+priv fn sequence_number(bytes: [u8], index: u64) -> u64 {
+    let text = std.text.from_utf8_slice(bytes) ?? ""
+    let parts = text.split(";")
+    if index >= parts.len() { return 0 }
+    std.num.min(std.num.parse_u64(parts[index]) ?? 0, 100000)
+}
+
+// The first whole token in this text. Until the command has ended, a token
+// counts only once something follows it.
+priv fn token_in(text: str, ended: bool) -> str {
+    let bytes: [u8] = text
+    let from: u64 = 0
+    while from < text.len() {
+        let at = text.find_from(CLAUDE_TOKEN, from) ?? text.len()
+        let end = at
+        while end < bytes.len() && (std.text.is_ascii_alnum(bytes[end]) || bytes[end] == '-' || bytes[end] == '_') { end += 1 }
+        if end - at >= CLAUDE_TOKEN_LENGTH && (ended || end < bytes.len()) { return text[at..end].clone() }
+        from = at + CLAUDE_TOKEN.len()
+    }
+    ""
+}
+
+priv fn printed_token(bytes: [u8]) -> str {
+    let sent = token_in(screen_read(bytes).text, true)
+    let shown = token_in(screen_rows(bytes), true)
+    if shown.len() > sent.len() { shown } else { sent }
+}
+
+// Letters only, so wrapping and repaints cannot split what is looked for.
+priv fn squeezed(text: str) -> str {
+    std.text.ascii_lower_str(text).replace(" ", "").replace("\n", "").replace("\t", "").replace("'", "")
+}
+
+// Claude waits for Enter after a refused code. It cannot finish by itself.
+priv fn sign_in_refused(text: str) -> bool {
+    let said = squeezed(text)
+    said.contains("oautherror:") && said.contains("pressentertoretry")
+}
+
+// A fixed sentence for each reason. The command's own words can hold a code,
+// a link or a login, so they never leave this computer.
+priv fn claude_failure_words(bytes: [u8]) -> str {
+    let said = "${squeezed(screen_read(bytes).text)} ${squeezed(screen_rows(bytes))}"
+    for word in ["doesnotpermit", "verifyyourorganizationssettings", "wasnotshown", "reportedthetokenrevoked"] {
+        if said.contains(word) { return "This account was not given a token. Its organization's settings may not allow it." }
+    }
+    for word in ["account_on_hold", "accountisonhold", "accountonhold", "accounthasbeenplacedonhold"] {
+        if said.contains(word) { return "This account was not given a token. The account is on hold." }
+    }
+    "The sign-in command stopped without signing in"
+}
+
+priv fn escape_sample(text: str) -> str {
+    let mark = std.bytes.Bytes.new()
+    mark.push_byte(27)
+    text.replace("^", mark.to_str() ?? "")
+}
+
+test "a device sign-in shows only its link and code" {
+    let raw = escape_sample("Welcome to Codex\n\n1. Open this link\n   ^[94mhttps://auth.example.invalid/codex/device^[0m\n\n2. Enter this one-time code\n   ^[94mAB12-CDE34^[0m\n")
+    let seen = screen_read(raw)
+    assert screen_link(seen) == "https://auth.example.invalid/codex/device" && screen_code(seen) == "AB12-CDE34"
+    let early = screen_read("AB12-CDE34 no link yet")
+    assert screen_link(early).is_empty() && screen_code(early).is_empty()
+    for word in ["one-time", "AB-CDEF", "ABCD", "ABCD-EFGH-IJKL", "ABCDEFGHI-ABC"] { assert !device_code(word) }
+}
+
+test "a link is read whole, from its own sequence or once something follows it" {
+    let named = screen_read(escape_sample("^]8;id=1;https://claude.example.invalid/oauth?a=1;b=2^\\Sign in^]8;;^\\\n"))
+    assert screen_link(named) == "https://claude.example.invalid/oauth?a=1;b=2" && named.text == "Sign in\n"
+    assert screen_link(screen_read("Open https://accounts.example.invalid/o")).is_empty()
+    assert screen_link(screen_read("Open https://accounts.example.invalid/o).\n")) == "https://accounts.example.invalid/o"
+}
+
+test "a token counts when it is whole and is read from the repainted screen" {
+    let long = std.text.repeat("a1B2_", 20)
+    let token = "sk-ant-oat01-$long"
+    assert token_in("Your token: $token", false).is_empty() && token_in("Your token: $token\n", false) == token
+    assert token_in("tokens start with sk-ant-oat01-short\n", true).is_empty()
+    // The cell under the cursor step already held its letter.
+    let head = token[0..40].clone()
+    let gap = token[40..41].clone()
+    let tail = token[41..token.len()].clone()
+    let filler = std.text.repeat("x", 40)
+    let raw = escape_sample("$filler$gap\r$head^[1C$tail\r\n")
+    assert printed_token(raw) == token
+}
+
+test "a refusal becomes a fixed sentence" {
+    assert sign_in_refused("OAuth error: Invalid code\nPress Enter to retry") && !sign_in_refused("Press Enter to continue")
+    assert claude_failure_words("Your organization does not permit this").contains("organization")
+    assert claude_failure_words("account_on_hold: private words").contains("on hold")
+    assert !claude_failure_words("private words").contains("private")
+}
+
+test "a command's words reach the terminal unchanged" {
+    let words: Vec<str> = ["auth", r"it's $HOME"]
+    let mac = terminal_arguments("/opt/a b/claude", words, true)
+    assert mac.len() == 6 && mac[3] == "/opt/a b/claude" && mac[5] == r"it's $HOME"
+    let linux = terminal_arguments("/opt/a b/claude", words, false)
+    assert linux.len() == 4 && linux[3].ends_with(r"exec '/opt/a b/claude' 'auth' 'it'\''s $HOME'")
+    for word in [mac[1].clone(), linux[1].clone(), linux[3].clone()] { assert !word.contains("\n") }
+}

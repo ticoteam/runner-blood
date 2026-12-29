@@ -22,7 +22,8 @@ priv fn real_accounts_open(mut host: RealAccounts) -> bool needs { Local, std.sy
     real_bind(mut base, host.config)
     base.root = std.sys.Fs.resolve(".") ?? ""
     if !base.root.starts_with("/") || base.root.contains("\n") { return false }
-    // A sign-in that a stopped runner left half done cannot be finished.
+    // A sign-in that a stopped runner left half done cannot be finished. The
+    // old login of a switch is in login-kept, which is never removed here.
     let _ = try std.sys.Fs.remove_tree("login-homes")
     host.base = base
     host.on = true
@@ -33,9 +34,9 @@ priv fn real_accounts_busy(host: RealAccounts) -> bool {
     host.on && (plans_busy(host.plans) || !host.signins.sessions.is_empty() || !host.imports.id.is_empty() || !host.imports.queue.is_empty())
 }
 
-priv fn real_accounts_tick(mut host: RealAccounts, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool
+priv fn real_accounts_tick(mut host: RealAccounts, mut renewals: CodexRenewals, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool
     needs { Local, std.sys.Fs, std.sys.Clock } {
-    plans_tick(mut host.plans, host.base, port, now, mut scratch)
+    plans_tick(mut host.plans, mut renewals, host.base, port, now, mut scratch)
     imports_tick(mut host.imports, host.base, port, now, mut scratch)
     signins_tick(mut host.signins, host.base, port, now, mut scratch)
 }

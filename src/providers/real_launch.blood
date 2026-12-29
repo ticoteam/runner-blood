@@ -36,6 +36,8 @@ priv struct RealTurn {
     plan_revision: u64 = 0
     plan_file: str = ""
     plan_written: str = ""
+    // This runner's own program when the turn may use Tico's tools.
+    hub_tools: str = ""
 }
 
 priv fn without_field(row: std.json.Value, key: str) -> std.json.Value {
@@ -416,10 +418,12 @@ priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
     }
     let extra = runner.catalog.manifest_environment(t.real.harness)
     let signed_in = !t.real.home.is_empty()
+    // A sign-in from the hub is kept in files, and only this storage finds it.
+    let in_files = signed_in || (runtime == "antigravity" && agy_files("$operator/.gemini"))
     for name in extra.keys_view() {
         // File storage belongs to a plan's private home. The operator's own
         // sign-in may be in the keychain.
-        if runtime == "antigravity" && !signed_in && name != "AGY_CLI_DISABLE_AUTO_UPDATE" { continue }
+        if runtime == "antigravity" && !in_files && name != "AGY_CLI_DISABLE_AUTO_UPDATE" { continue }
         vars.insert(name.clone(), extra.lookup(name) ?? "")
     }
     if runtime == "antigravity" {
@@ -436,6 +440,7 @@ priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
     vars.insert("PATH", std.text.join(search, ":"))
     real_hub_names(mut vars, t)
     t.real.vars = move vars
+    t.real.hub_tools = if page_request(t.attempt) || hub_tools_off(t.attempt) { "" } else { team_program() }
 }
 
 priv fn real_hub_names(mut vars: Map<str, str>, t: Turn) {
@@ -660,18 +665,26 @@ priv fn provider_spawn(mut t: Turn, argv: str, folder: str, settings: str) needs
     let cwd = if t.page.path.is_empty() { t.real.folder.clone() } else { "${t.real.root}/${t.page.path}" }
     t.provider.cwd = cwd.clone()
     t.child = spawn_at(t.real.program, real_argv(argv, t.provider), cwd, settings, lease_marker(t))
+    if t.provider.mcp.is_empty() || (t.provider.harness != "codex" && t.provider.harness != "antigravity") { return }
+    // These two read a server's settings as they are. The number of the lease
+    // is known only now, and it never changes for this child.
+    if t.child is .Some(child) {
+        let lease = Local.tool_fd(child)
+        t.provider.mcp = turn_servers(t).servers.replace(variable_mark("HUB_TOKEN"), "tico-file:/dev/fd/$lease")
+    }
 }
 
 // A child that prints a value it was given must not publish it.
 priv fn child_line(t: Turn, line: str) -> str {
     if !t.real.active { return line.clone() }
-    real_mask(line, t.real.masks)
+    let shown = real_mask(line, t.real.masks)
+    if t.provider.codex_login.is_empty() { shown } else { signed_token_mask(shown) }
 }
 
 // The servers this harness gets, what it does not get, and the grants that
-// could not be used. A page has no tool grants at all.
+// could not be used. A page has no tools at all.
 priv fn turn_servers(t: Turn) -> runner.services.LaunchChoice {
-    if !t.real.granted.is_object() || page_request(t.attempt) { return runner.services.LaunchChoice {} }
+    if page_request(t.attempt) { return runner.services.LaunchChoice {} }
     let ignored: Map<str, str> = []
     let grants = grant_variables(mut ignored, rows(field(t.real.granted, "credentials")), "")
     let found = real_servers(t.real, t.provider.harness)
