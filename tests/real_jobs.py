@@ -189,7 +189,8 @@ def what_went_wrong_in_a_run(company):
             return found if found and ready(found) else None
         return eventually(look, 90, lambda: f"the hub keeps of the run only {held()}")
 
-    run = one_answer(hub, bot.do("wrong", complain="the disk is nearly full", shown="echo no such plan >&2; exit 4"), "wrong")
+    # Each turn goes on for two seconds: the old runner drops what a kept process says in the last second of a turn.
+    run = one_answer(hub, bot.do("wrong", complain="the disk is nearly full", shown="echo no such plan >&2; exit 4", stream=100), "wrong")
     found = kept(run, lambda row: row["failed_tools"] and row["stderr_tail"])
     assert "the disk is nearly full" in found["stderr_tail"], found["stderr_tail"]
     call, = found["failed_tools"]
@@ -198,7 +199,7 @@ def what_went_wrong_in_a_run(company):
     assert not any("the disk is nearly full" in row["payload"] for row in events(hub, run))
 
     # The next turn of a kept process starts with an empty page.
-    run = one_answer(hub, bot.do("clean", complain="one more thing"), "clean")
+    run = one_answer(hub, bot.do("clean", complain="one more thing", stream=100), "clean")
     found = kept(run, lambda row: row["stderr_tail"])
     assert "one more thing" in found["stderr_tail"] and "nearly full" not in found["stderr_tail"], found["stderr_tail"]
 
@@ -452,7 +453,7 @@ def commands_that_outlive_their_turn(company):
     hub.call("PUT", "providers", dict(enabled=["openai", "anthropic"], runtime="", model="",
                                       expected_revision=providers.get("revision", 0)))
     computer.start()
-    bot = computer.bot("outlive", harness="claude-code", model="claude-opus-5-6")
+    bot = computer.bot("outlive", harness="claude", model="claude-opus-5-6")
     # The hub takes this setting from an agent's own file and has no request for it. Five minutes is the usual wait.
     hub.stop()
     with contextlib.closing(sqlite3.connect(hub.data / "hub.sqlite")) as store, store:
@@ -759,6 +760,10 @@ class Gateway:
         self.url = f"http://127.0.0.1:{self.server.server_port}/v1/gateway"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
+    def turns(self):
+        """The calls of turns, which send no messages (`model_call`). The hub also asks this service things of its own."""
+        return [call for call in self.calls if json.loads(call["given"] or "{}").get("messages") == []]
+
 
 def model_call(url, token):
     """What a turn does for an answer of its model. The status, or why there was none."""
@@ -847,7 +852,7 @@ def tico_models_on_a_cloud_machine(company):
         seen = prompts("first")[0]
         url, token = seen["env"]["TICOAI_GATEWAY_URL"], seen["env"]["TICOAI_GATEWAY_KEY"]
         assert url.startswith("http://127.0.0.1:") and key not in json.dumps(seen), url
-        assert [call["key"] for call in gateway.calls] == ["Bearer " + key], gateway.calls
+        assert [call["key"] for call in gateway.turns()] == ["Bearer " + key], gateway.calls
         assert "cloud machine" in seen["given"], "the turn is not told what computer it is on"
 
         # The token is good for as long as its turn, and dies with the runner.
@@ -869,12 +874,13 @@ def tico_models_on_a_cloud_machine(company):
         # The same computer without its mark is an ordinary one.
         subprocess.run(["sudo", "-n", "rm", str(MARK)], check=True)
         computer.start()
-        count = len(gateway.calls)
+        count = len(gateway.turns())
         eventually(lambda: not json.loads(hub.rows("SELECT readiness FROM runner_states WHERE runner_id=?", computer.id)[0]["readiness"]).get("trust"), 60,
                    "the hub still takes it for a cloud machine")
         bot.say("acme-pi never")
         time.sleep(15)
-        assert not prompts("never") and len(gateway.calls) == count, "a Tico model ran on an ordinary computer"
+        print("  calls of the hub itself:", [(call["path"], call["given"][:200]) for call in gateway.calls if call not in gateway.turns()])
+        assert not prompts("never") and len(gateway.turns()) == count, ("a Tico model ran on an ordinary computer", gateway.turns()[count:])
         assert not holds_key(), holds_key()
     finally:
         subprocess.run(["sudo", "-n", "rm", "-rf", str(MARK.parent)], check=True)

@@ -25,7 +25,7 @@ priv struct Checkup {
     found: Map<str, str> = []
     // The variable names each bot was granted, once the hub has said.
     grants: std.json.Value = .Null
-    grants_due: u64 = 0
+    asks: HintPoll = HintPoll {}
     grants_asked: bool = false
     call: Flight = Flight {}
     // On a cloud machine only: whether the hub takes the report's word for it.
@@ -141,15 +141,14 @@ priv fn check_reply(text: str) -> std.json.Value {
 }
 
 // True when an answer changed and the hub should hear of it. A sign-in that
-// just ended, or a change at the hub, is looked at again without waiting.
-priv fn checkup_tick(mut c: Checkup, port: u64, now: u64, signing: bool, woken: bool, mut scratch: std.bytes.Bytes) -> bool
+// just ended is looked at again without waiting.
+priv fn checkup_tick(mut c: Checkup, port: u64, now: u64, signing: bool, word: HubWord, mut scratch: std.bytes.Bytes) -> bool
     needs { Local, std.sys.Fs } {
     if !c.on { return false }
     if c.began == 0 { c.began = now }
     if c.signing && !signing { c.due = now }
     c.signing = signing
-    if woken && c.grants_due > now + CHECK_AGAIN { c.grants_due = now }
-    let changed = grants_tick(mut c, port, now, mut scratch)
+    let changed = grants_tick(mut c, word, port, now, mut scratch)
     if trust_tick(mut c, port, now, mut scratch) { changed = true }
     if c.runs.is_empty() && now >= c.due {
         c.due = now + CHECK_EVERY
@@ -170,11 +169,14 @@ priv fn checkup_tick(mut c: Checkup, port: u64, now: u64, signing: bool, woken: 
     changed && checkup_settled(c, now)
 }
 
-priv fn grants_tick(mut c: Checkup, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
-    if c.call.handle.is_none() && now < c.grants_due { return false }
+priv fn grants_tick(mut c: Checkup, word: HubWord, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local } {
+    if c.call.handle.is_none() {
+        if !poll_due(mut c.asks, word, now, 15000) { return false }
+        poll_asked(mut c.asks, now)
+    }
     let .Some(answer) = hub_ask(mut c.call, false, port, "runner-credential-grants", "", "", mut scratch) else { return false }
     c.grants_asked = true
-    c.grants_due = now + (if success(answer) { CHECK_EVERY } else { CHECK_AGAIN })
+    c.asks.failed = retryable(answer)
     let bots = field(answer.body, "bots")
     if !success(answer) || !bots.is_object() || bots == c.grants { return false }
     c.grants = bots
