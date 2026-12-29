@@ -51,6 +51,19 @@ test "the catalog hears of a bot only what it reads" {
 priv const TEMPLATE_SHELL: str = "ask=$$TICO_CATALOG_REQUEST; unset TICO_CATALOG_REQUEST; exec \"$$@\" <<END\n$$ask\nEND\n"
 priv const TEMPLATE_SECONDS: u64 = 300
 
+// Python starts its lines with the time and the product's name, as this
+// runner's own log does.
+priv fn template_word(line: str) -> str {
+    let mark = "Tico runner: "
+    let at = line.find(mark) ?? line.len()
+    if at == line.len() { line.clone() } else { line[at + mark.len()..line.len()].clone() }
+}
+
+test "a line of the catalog job loses its time and name" {
+    assert template_word("2026-01-02 03:04:05 Tico runner: ops set up") == "ops set up"
+    assert template_word("Traceback") == "Traceback"
+}
+
 // One question to the catalog, in a child of the run loop. The answer is the
 // bot's own row, or null with the reason in the notes.
 priv fn template_job(ask: std.json.Value, path: str, action: str, mut notes: Vec<str>) -> std.json.Value needs { Local, std.sys.Process } {
@@ -78,7 +91,7 @@ priv fn template_job(ask: std.json.Value, path: str, action: str, mut notes: Vec
     let (said, told) = template_run(cmd, mut failed)
     for line in folder_lines(told) {
         if notes.len() >= 40 { break }
-        notes.push(short_line(std.text.strip_prefix(line, "Tico runner: ") ?? line, 500))
+        notes.push(short_line(template_word(line), 500))
     }
     let lines = folder_lines(said)
     let answer = if lines.is_empty() { std.json.Value.Null } else { json(lines[lines.len()-1]) }

@@ -399,7 +399,7 @@ for name, text in plan.get("files", {}).items():
 run = lambda *words: subprocess.run(["/usr/bin/git", "-c", "user.name=t", "-c", "user.email=t@acme.example", *words], cwd=folder, check=True)
 if plan.get("files"):
     run("init", "-q", "-b", "main"), run("add", "-A"), run("commit", "-q", "-m", plan["message"])
-print("Tico runner: a word for the log", file=sys.stderr)
+print("2026-01-02 03:04:05 Tico runner: a word for the log", file=sys.stderr)
 print("not the answer")
 print(json.dumps({row["bot"]: plan["answer"]}) if "answer" in plan else "")
 sys.exit(plan.get("code", 0))

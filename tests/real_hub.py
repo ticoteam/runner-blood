@@ -1024,7 +1024,8 @@ def built_in_bot_from_its_template(company):
     print(f"  {time.monotonic() - began:5.1f} s until its first answer")
     assert computer.journal("start", "first")[0]["cwd"] == str(folder)
     said = computer.journal("sh", "first")[0]["out"]
-    assert "Set up library from the librarian template" in said, said
+    row = hub.rows("SELECT id FROM bots WHERE slug='library'")[0]["id"]
+    assert f"Set up {row} from the librarian template" in said, said
     name = "playbooks/answer-a-question.md"
     page, stamp = folder / name, folder / ".tico-template.json"
     now = page.read_text()
