@@ -147,6 +147,7 @@ def mode(path):
 def certificate(root, label):
     cert, key = root / (label + ".pem"), root / (label + ".key")
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                    "-pkeyopt", "ec_param_enc:named_curve",
                     "-nodes", "-days", "1", "-subj", "/CN=synthetic.invalid",
                     "-addext", "basicConstraints=critical,CA:TRUE",
                     "-addext", "subjectAltName=IP:127.0.0.1",

@@ -414,7 +414,8 @@ def check_tools(live, up):
 
 def check_tls(live, home):
     cert, key = home / "ca.pem", home / "ca.key"
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1",
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                    "-pkeyopt", "ec_param_enc:named_curve", "-nodes", "-days", "1",
                     "-subj", "/CN=synthetic.invalid", "-addext", "subjectAltName=DNS:localhost", "-keyout", key, "-out", cert],
                    env={"HOME": str(home), "PATH": "/usr/bin:/bin"}, cwd=home, check=True, capture_output=True, timeout=10)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
