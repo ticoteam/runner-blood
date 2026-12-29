@@ -615,6 +615,9 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     defer checkup_stop(mut checkup)
     let clones = CheckoutDesk {}
     defer clones_stop(mut clones)
+    // A registration can only make this shorter, which costs fetches and no work.
+    let fetches = FetchDesk { span: std.num.min<u64>(number(config, "chat_fetch_ms", CHAT_FRESH), CHAT_FRESH) }
+    defer fetch_stop(mut fetches)
     let round = BeatRound {}
     let pressing = false
     defer abandon(mut round.call)
@@ -657,6 +660,9 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             health_tick(mut health, port, config, at / 1000)
             discover(mut reporting, mut discovery, port, config, at, mut scratch)
             stream_tick(mut feed, port, at / 1000, mut scratch)
+            if live && claims_open {
+                fetch_hints(mut fetches, mut feed, checkup.base.projects, negotiation.clock.snapshot, string(config, "runner_id"), at / 1000)
+            }
             bridge_hint(mut bridge, mut feed)
             jobs_feed(mut jobs, feed, at / 1000)
             screen_tick(mut screens, bridge, feed, active, at / 1000, mut scratch)
@@ -723,6 +729,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             desk_tick(mut desk, port, mut active, at / 1000, mut scratch)
             chores_tick(mut chores, mut pool, active, at / 1000)
             relay_tick(mut pool.relay, active, at / 1000, mut scratch)
+            if fetch_tick(mut fetches, mut desk, pool.tools.socket, stop_at == 0, at / 1000) { idle_since = at }
         }
         if stop_at == 0 {
             let signing = !accounts.real.signins.sessions.is_empty()
@@ -955,7 +962,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             let waiting = !active[i].admitted
             if active[i].awaiting_lane && active[i].returning.is_empty() && active[i].outcome.is_empty() &&
                 !active[i].lease.stopped && !active[i].lease.lost && stop_at == 0 && !bridge.closing && (assigned || !live) && !lane_occupied(active, i) &&
-                place_turn(mut active, i, mut pool, mut desk, config, at / 1000) {
+                place_turn(mut active, i, mut pool, mut desk, mut fetches, config, at / 1000) {
                 bind_lane(db, mut active[i], config)?
                 load_goal_count(goal_counts, mut active[i])
             }
@@ -972,11 +979,16 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if active[i].done {
                 // Only its last push is still under way.
             } else if advance(db, port, mut bridge, mut pressure, mut pool, mut active[i], windows, mut harnesses, allowed, stop_at != 0 || bridge.closing, mut load, mut scratch)? { worked = true }
+            // The model has its prompt now and has first call on the network.
+            if active[i].place.behind && (active[i].admitted || active[i].done) {
+                active[i].place.behind = false
+                fetch_wanted(mut fetches, active[i].place.main)
+            }
             if merge_windows(mut windows, mut active[i].windows) { beat_at = 0 }
             let retained = holds_place(active[i])
             if !held && retained { running += 1 }
             else if held && !retained { running -= 1 }
-            if active[i].done && !place_publish(mut active, i, mut pool, mut desk, stop_at != 0 && at >= stop_at, at / 1000) {
+            if active[i].done && !place_publish(mut active, i, mut pool, mut desk, mut fetches, stop_at != 0 && at >= stop_at, at / 1000) {
                 i += 1
                 continue
             }
@@ -1041,6 +1053,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             }
             if heard && feed.stream is .Some(transfer) { Local.watch_transfer(transfer) }
             for clone in clones.runs { watch_run(clone.run) }
+            for f in fetches.folders { watch_run(f.run) }
             if round.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             if negotiation.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             real_accounts_watch(accounts.real)

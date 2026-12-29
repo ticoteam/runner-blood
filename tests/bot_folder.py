@@ -152,6 +152,56 @@ def pull(place):
     assert "memory/state.md" in said["repo_sync_problem"] and "1 commits" in said["repo_sync_problem"], said
 
 
+def earlier_fetch(place):
+    """A chat may start on a fetch from before, which it takes only forward."""
+    tracked, behind = "refs/remotes/origin/main", "refs/tico/fetched/origin/main"
+    ref = lambda name: place.git("rev-parse", "--verify", "-q", name, check=False)
+    recent = lambda **more: place.place(recent=tracked, own=True, **more)
+    old = place.head()
+    said = place.place()
+    assert said["fetched"] == tracked and said["own"] and not said["skipped"], said
+    new = place.elsewhere("knowledge/new.md", "new\n")
+    said = recent()
+    assert said["skipped"] and said["fetched"] == "" and place.head() == old, said
+    # The fetch beside a turn moves its own ref alone.
+    said = place.ask("behind")
+    assert said["fetched"] == tracked and said["problem"] == "" and ref(behind) == new and ref(tracked) == old, said
+    # Unsaved work stays, and so does what the turn would have started on.
+    (place.main / "draft.md").write_text("unsaved\n")
+    said = recent()
+    assert not said["skipped"] and place.head() == old and ref(tracked) == old, said
+    (place.main / "draft.md").unlink()
+    said = recent()
+    assert said["skipped"] and place.head() == new == ref(tracked), said
+    # What came from another branch than the one it follows now does not count.
+    said = place.place(recent="refs/remotes/origin/next", own=True)
+    assert not said["skipped"] and said["fetched"] == tracked, said
+    # This turn's own later commits and pushes are ahead of the last fetch beside one.
+    place.commit(place.main, "memory/a.md", "ours\n")
+    said = request(place, "publish")
+    assert said["fetched"] == tracked and place.remote_head() == place.head(), said
+    assert recent()["skipped"] and ref(tracked) == place.head()
+    assert "fetched" not in request(place, "publish"), "nothing was pushed"
+    # A copy for a person's own chat takes nothing of it along.
+    copy = place.home / "copy"
+    said = recent(copy=str(copy))
+    assert said["skipped"] and place.git("for-each-ref", "refs/tico", cwd=copy) == "", said
+    # The remote's branch is replaced: this turn fetches, and the old record is gone.
+    place.git("fetch", "-q", cwd=place.other)
+    place.git("reset", "-q", "--hard", old, cwd=place.other)
+    rewritten = place.commit(place.other, "knowledge/other.md", "other\n")
+    place.git("push", "-q", "--force", cwd=place.other)
+    place.ask("behind")
+    assert ref(behind) == rewritten
+    said = recent()
+    assert said["rewritten"] and not said["skipped"] and said["fetched"] == tracked, said
+    assert ref(tracked) == rewritten and ref(behind) == "", said
+    # A remote that is away gives a reason and moves nothing.
+    place.git("remote", "set-url", "origin", place.root / "gone.git")
+    said = place.ask("behind")
+    assert said["problem"] and not said.get("fetched") and ref(behind) == "", said
+
+
 def shared(place):
     # A folder that several branches use puts its own commits on top.
     ours = place.commit(place.main, "memory/state.md", "ours\n")
@@ -480,7 +530,7 @@ def full_disk(place):
 
 def main():
     failed = []
-    for case in (pull, shared, beside, private_copy, task_trees, scrub, publish, publish_task, clone, killed, full_disk):
+    for case in (pull, earlier_fetch, shared, beside, private_copy, task_trees, scrub, publish, publish_task, clone, killed, full_disk):
         with tempfile.TemporaryDirectory(prefix="tico-folder-", dir=os.environ.get("RUNNER_TEMP")) as root:
             try:
                 case(Place(Path(root).resolve()))
