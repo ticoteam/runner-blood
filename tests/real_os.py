@@ -201,7 +201,7 @@ class Bench:
             if attempt in self.leases:
                 self.leases[attempt][1] = time.monotonic() + LEASE
                 if action == "complete" and body["outcome"] == "interrupted" and attempt not in self.started:
-                    self.again(attempt, "gave it back")
+                    self.again(attempt, f"gave it back ({body.get('text', '')[:300]})")
                     return 200, {}
                 if action in ("started", "complete"):
                     del self.leases[attempt]
@@ -223,7 +223,7 @@ class Bench:
     @staticmethod
     def named(attempt):
         """The turn a test sent, whichever attempt at it this is."""
-        return attempt.split("+")[0]
+        return attempt.split(".again")[0]
 
     def lapse(self):
         """As Tico does, a turn whose computer took it and never started it goes back in the queue."""
@@ -240,7 +240,7 @@ class Bench:
         if self.given[name] == 3:
             self.completions[name] = dict(outcome="failed", text=f"The computer {why}, three times.")
             return
-        attempt = f"{name}+{self.given[name]}"
+        attempt = f"{name}.again{self.given[name]}"
         self.turns.append({**turn, "id": attempt, "token": f"{attempt}-attempt-token"})
 
     # The runner.

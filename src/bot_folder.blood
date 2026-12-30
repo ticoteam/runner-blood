@@ -446,7 +446,12 @@ priv fn folder_copy(main: str, target: str) -> str needs { Local, std.sys.Fs, st
     }
     std.sys.Fs.create_dir_mode(target, 448) catch { std.sys.IoError { .. } => return "$failed: its folder cannot be made" }
     let env = folder_alone()
-    let said = work_git_for(target, env, ["clone", "--quiet", "--no-local", "--template=", "--", main.clone(), "."], 120)
+    let words: Vec<str> = ["clone", "--quiet", "--no-local", "--template="]
+    // The other side of a clone is a Git of its own that gets no setting of
+    // this one, and refuses a folder of another user.
+    if !host_env(SHARED_USER).is_empty() { words.push("--upload-pack=/usr/bin/git -c safe.directory='*' upload-pack") }
+    for word in ["--", main.clone(), "."] { words.push(word.clone()) }
+    let said = work_git_for(target, env, words, 120)
     if !said.ok {
         let _ = try std.sys.Fs.remove_tree(target)
         return "cannot copy $main for this chat: ${git_words(said)}"

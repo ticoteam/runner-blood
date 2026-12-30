@@ -97,6 +97,7 @@ while not os.path.exists(release): time.sleep(.1)
 os._exit(0)
 """
 ASK = r"""for i in 1 2 3 4 5; do
+    sleep 1
     began=$(date +%s%N)
     token=$(printf 'protocol=https\nhost=github.com\npath=acme/other.git\n\n' | GIT_TERMINAL_PROMPT=0 timeout 40 git credential fill | sed -n 's/^password=//p')
     echo "$(( ($(date +%s%N) - began) / 1000000 )) $token"
@@ -157,6 +158,10 @@ class Image(Bots):
         self.process = None
         assert how != "TERM" or code in (0, 143), f"the container stopped with {code}"
 
+    def close(self):
+        call("docker", "rm", "--force", NAME, check=False)
+        super().close()
+
     def owners(self, bot):
         return set(root_call("find", self.volume / f"workspace/bot-{bot}", "-printf", "%U\n").stdout.split())
 
@@ -173,7 +178,6 @@ def image(suite):
         bench.explain()
         raise
     finally:
-        call("docker", "rm", "--force", NAME, check=False)
         bench.close()
         root_call("rm", "-rf", folder)
 
@@ -246,7 +250,8 @@ def pi_key(suite):
         holding = bench.send("hold", **PI)
         note = bench.root / "notes/pi"
         bench.wait(lambda: (note.exists() and note.read_text().strip()) or holding in bench.completions, 120, "Pi")
-        pid = int(note.read_text())
+        # The other agents know the number it has in the container.
+        pid = call("pgrep", "-n", "-f", "[d]o/hold").stdout.strip()
         assert MODEL_KEY in root_call("cat", f"/proc/{pid}/environ").stdout, "Pi has no key, so this proves nothing"
         for name, config in (("claude", {}), ("pi", PI)):
             assert bench.ended(bench.send(f"steal-{name}", bot="other", **config))["outcome"] == "completed"
@@ -358,7 +363,7 @@ def fallback(suite):
         bench.script("hop", WHO + WORK.replace("WORD", "hop"))
         bench.start()
         done = bench.ended(bench.send("hop", runtime="codex", harness="codex", model="gpt-test",
-                                      fallback=dict(harness="pi", runtime="pi", **TICO)))
+                                      fallback=TICO))
         assert done["outcome"] == "completed", done
         said, reached = lines(bench, "hop")
         assert not reached and FIRST <= int(said["uid"]) <= LAST and said["commit"] == "0", (said, reached)

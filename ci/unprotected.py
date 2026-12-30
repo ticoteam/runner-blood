@@ -19,8 +19,8 @@ CUTS = [
     ("src/credential_desk.blood", "waiting >= DESK_ASKS", "waiting > 1000000", 1),
     # In Tico's image, Pi's user of its own and the group of each checkout.
     ("src/bot_users.blood", 'usage_runtime(harness) == "pi" || gateway_turn(t)', 'harness.is_empty() || gateway_turn(t)', 1),
-    ("src/isolation/users.c", "static gid_t gate(const char *path, int keep) {\n",
-     "static gid_t gate(const char *path, int keep) {\n    if (users.on) return 0;\n", 1),
+    ("src/isolation/users.c", "static gid_t root_group(const char *path, gid_t now, int keep) {\n",
+     "static gid_t root_group(const char *path, gid_t now, int keep) {\n    if (users.shared) return FIRST_GROUP;\n", 1),
     # The look through /tmp after a job.
     ("src/jobs/keeper.blood", 'KEEP_TIDY: str = r#"me=$(id -u);', 'KEEP_TIDY: str = r#"exit 0; me=$(id -u);', 1),
 ]
