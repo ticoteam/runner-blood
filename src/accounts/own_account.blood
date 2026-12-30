@@ -1,0 +1,319 @@
+// Contract adapted from Tico runner-rs/src/accounts.rs at 975f354299.
+namespace runner
+
+// Whose login this computer's commands use: its email and plan as the command
+// names them, and how much of the plan is left. Each value is checked for its
+// own shape, so one that looks like a key is left out and not reported.
+
+// The plan limits of the computer's own ChatGPT login.
+priv struct OwnLimits {
+    due: u64 = 0
+    live: bool = false
+    talk: CodexTalk = CodexTalk {}
+    // An answer nobody has taken yet.
+    reply: std.json.Value = .Null
+}
+
+priv const LIMITS_EVERY: u64 = 600000
+
+priv fn plain_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+priv fn made_of(text: str, extra: str) -> bool {
+    let bytes: [u8] = text
+    let more: [u8] = extra
+    for c in bytes {
+        let known = plain_byte(c)
+        for other in more { if c == other { known = true } }
+        if !known { return false }
+    }
+    true
+}
+
+// Text that reads like a credential: a known prefix, a signed token, or one
+// unbroken run of 32 or more key characters.
+priv fn token_like(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    let bytes: [u8] = low
+    let run: u64 = 0
+    for c in bytes {
+        let part = plain_byte(c) || c == '_' || c == '-' || c == '+' || c == '/' || c == '='
+        run = if part { run + 1 } else { 0 }
+        if run >= 32 { return true }
+    }
+    for word in ["sk-", "sk_", "ghp_", "gho_", "ghs_", "ghu_", "github_pat_", "xoxa-", "xoxb-", "xoxp-", "bearer ", "eyj"] {
+        let from: u64 = 0
+        while from < low.len() {
+            let at = low.find_from(word, from) catch { std.NotFound {} => break }
+            from = at + 1
+            if word != "eyj" {
+                if at == 0 || !(plain_byte(bytes[at - 1]) || bytes[at - 1] == '_' || bytes[at - 1] >= 128) { return true }
+                continue
+            }
+            let end = at + 3
+            while end < bytes.len() && (plain_byte(bytes[end]) || bytes[end] == '_' || bytes[end] == '-') { end += 1 }
+            if end >= at + 11 { return true }
+        }
+    }
+    false
+}
+
+priv fn account_email(value: std.json.Value) -> str {
+    let s = (value.as_str() ?? "").trim()
+    let at = s.find("@") ?? 0
+    if at == 0 || at > 64 || s.len() > 254 || token_like(s) || !made_of(s[0..at], "._%+'-") { return "" }
+    let parts = s[at + 1..s.len()].split(".")
+    if parts.len() < 2 { return "" }
+    for part in parts { if part.is_empty() || !made_of(part, "-") { return "" } }
+    let last: [u8] = parts[parts.len() - 1]
+    if last.len() < 2 || last.len() > 24 { return "" }
+    for c in last { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) { return "" } }
+    s
+}
+
+priv fn account_plan(value: std.json.Value) -> str {
+    let s = (value.as_str() ?? "").trim()
+    if s.is_empty() || s.len() > 40 || token_like(s) || !made_of(s, " _.+-") || !made_of(s[0..1], "") { return "" }
+    s
+}
+
+priv fn account_org(value: std.json.Value) -> str {
+    let s = (value.as_str() ?? "").trim()
+    if token_like(s) { return "" }
+    let count: u64 = 0
+    for c in s.chars() {
+        let code: u32 = c
+        if code < 32 || (code >= 127 && code < 160) { return "" }
+        count += 1
+    }
+    if count > 100 { "" } else { s }
+}
+
+priv fn account_row(email: str, plan: str, org: str, kind: str) -> std.json.Value {
+    let row = std.json.object()
+    if !email.is_empty() { row.push("email", .Str(email.clone())) }
+    if !plan.is_empty() { row.push("plan", .Str(plan.clone())) }
+    if !org.is_empty() { row.push("org", .Str(org.clone())) }
+    if !kind.is_empty() { row.push("kind", .Str(kind.clone())) }
+    let whole = row.finish()
+    if whole.len() == 0 { .Null } else { whole }
+}
+
+// The account in Claude Code's own answer about its login.
+priv fn claude_account(status: std.json.Value) -> std.json.Value {
+    if !flag(status, "loggedIn") { return .Null }
+    let method = std.text.ascii_lower_str(string(status, "authMethod")).replace("_", "").replace("-", "").replace(" ", "")
+    let kind = if method.contains("apikey") { "api_key" } else { "" }
+    account_row(account_email(field(status, "email")), account_plan(field(status, "subscriptionType")), account_org(field(status, "orgName")), kind)
+}
+
+priv fn codex_account(reply: std.json.Value) -> std.json.Value {
+    let account = field(reply, "account")
+    let kind = string(account, "type")
+    if kind == "apiKey" { return account_row("", "", "", "api_key") }
+    if kind != "chatgpt" { return .Null }
+    account_row(account_email(field(account, "email")), account_plan(field(account, "planType")), "", "subscription")
+}
+
+// `codex login status` reads only its file. A login that can no longer be
+// renewed still looks signed in there, and only the app server knows better.
+priv fn codex_ended(reply: std.json.Value) -> bool {
+    reply.is_object() && field(reply, "account").is_null() && flag(reply, "requiresOpenaiAuth")
+}
+
+// How the check says Codex is signed in: login, key, out, or nothing.
+priv fn codex_way(probe: std.json.Value) -> str {
+    let status = field(probe, "fixture_status")
+    if !status.is_object() || flag(status, "timed_out") || flag(status, "unavailable") { return "" }
+    let text = string(status, "stdout")
+    let verdict = signin_status("codex", text, flag(status, "ok"))
+    if verdict != "in" { return verdict }
+    if flag(status, "app_server_signed_out") { return "out" }
+    if std.text.ascii_lower_str(text).contains("api key") { "key" } else { "login" }
+}
+
+// The check's answer with what the app server said about the login. No answer
+// leaves the check's word as it was.
+priv fn codex_told(probe: std.json.Value, reply: std.json.Value) -> std.json.Value {
+    if codex_ended(reply) {
+        return command_row(probe, "fixture_status", command_row(field(probe, "fixture_status"), "app_server_signed_out", .Bool(true)))
+    }
+    let account = codex_account(reply)
+    if account.is_object() { command_row(probe, "own_account", account) } else { probe.clone() }
+}
+
+// Ask the app server about the login that these settings find. Its place and
+// its kind of storage stay the person's own, and no key goes with it.
+priv fn own_talk(mut talk: CodexTalk, program: str, settings: Map<str, str>, method: str, params: str, until: u64) -> bool needs { Local } {
+    let vars = settings_copy(settings)
+    let place = vars.lookup("CODEX_HOME") ?? ""
+    drop_competing(mut vars, "codex")
+    drop_competing(mut vars, "claude")
+    if !place.is_empty() { vars.insert("CODEX_HOME", place) }
+    talk = CodexTalk { method: method.clone(), params: params.clone() }
+    let home = vars.lookup("HOME") ?? "/"
+    if !real_run_begin(mut talk.run, program, talk_arguments(""), home, vars, until) { return false }
+    if talk_hello(mut talk) { return true }
+    real_run_stop(mut talk.run)
+    false
+}
+
+// in, out, or nothing where the check could not tell.
+priv fn own_state(harness: str, probe: std.json.Value) -> str {
+    if harness == "codex" {
+        let way = codex_way(probe)
+        return if way == "login" || way == "key" { "in" } else { way }
+    }
+    let said = field(field(field(probe, "fixture_status"), "reply"), "loggedIn")
+    if harness != "claude-code" || !said.is_bool() { return "" }
+    if said is .Bool(true) { "in" } else { "out" }
+}
+
+// A new answer, with its account stamped. The app server may miss one
+// question, which says nothing about the account it named before.
+priv fn own_remembered(harness: str, before: str, after: str, wall: u64) -> str {
+    let next = json(after)
+    let account = field(next, "own_account")
+    if account.is_object() {
+        let at = std.time.format_rfc3339(std.time.Timestamp { ns: wall.to_i64() * 1000000000 }).replace("Z", "+00:00")
+        return command_row(next, "own_account", command_row(account, "checked_at", .Str(at))).encode()
+    }
+    let known = field(json(before), "own_account")
+    if harness == "codex" && codex_way(next) == "login" && string(known, "kind") == "subscription" {
+        return command_row(next, "own_account", known).encode()
+    }
+    after.clone()
+}
+
+priv fn own_unstamped(probe: str) -> str {
+    let row = json(probe)
+    let account = field(row, "own_account")
+    if account.is_object() { command_row(row, "own_account", without_field(account, "checked_at")).encode() } else { row.encode() }
+}
+
+priv fn own_same(before: str, after: str) -> bool { before == after || own_unstamped(before) == own_unstamped(after) }
+
+// Whether the login ended or is another account now. What was known of the
+// old one's limits is then over.
+priv fn own_turned(harness: str, before: str, after: str) -> bool {
+    let old = json(before)
+    let next = json(after)
+    if own_state(harness, old) != "in" { return false }
+    if own_state(harness, next) == "out" { return true }
+    let was = field(old, "own_account")
+    let now = field(next, "own_account")
+    was.is_object() && now.is_object() && (string(was, "email") != string(now, "email") || string(was, "kind") != string(now, "kind"))
+}
+
+priv fn limits_stop(mut l: OwnLimits) needs { Local } {
+    real_run_stop(mut l.talk.run)
+    l.live = false
+    l.due = 0
+    l.reply = .Null
+}
+
+// After a check that found a ChatGPT login. Reading them spends nothing.
+priv fn limits_begin(mut l: OwnLimits, program: str, vars: Map<str, str>, probe: str, now: u64) needs { Local } {
+    if l.live || now < l.due || string(field(json(probe), "own_account"), "kind") != "subscription" { return }
+    l.due = now + LIMITS_EVERY
+    l.live = own_talk(mut l.talk, program, vars, "account/rateLimits/read", "{}", now + 60000)
+}
+
+priv fn limits_step(mut l: OwnLimits, now: u64) needs { Local } {
+    if !l.live { return }
+    let state = talk_step(mut l.talk, now)
+    if state == "waiting" { return }
+    if state == "done" { l.reply = l.talk.result.clone() }
+    l.live = false
+    l.talk = CodexTalk {}
+}
+
+// Readings of the login that was there before.
+priv fn login_readings_forget(mut windows: Windows, runtime: str) {
+    let i: u64 = 0
+    while i < windows.entries.len() {
+        if windows.entries[i].runtime == runtime && windows.entries[i].source == "login" { let _ = windows.entries.try_remove(i) }
+        else { i += 1 }
+    }
+}
+
+priv fn login_readings(mut windows: Windows, reply: std.json.Value, profile: str, wall: u64) -> bool {
+    let attempt = command_row(json(r#"{"billing":"subscription","config":{"runtime":"codex","harness":"codex"}}"#), "profile", .Str(profile.clone()))
+    let events = runner.accounts.codex_windows(reply)
+    for event in events { observe_window(mut windows, attempt, "codex", "", event, wall) }
+    !events.is_empty()
+}
+
+// Pass on what account work found out about the computer's own logins. True
+// when the hub should hear of it.
+priv fn own_logins_tick(mut checkup: Checkup, mut real: RealAccounts, mut harnesses: HarnessHost, mut windows: Windows, profile: str) -> bool
+    needs { std.sys.Clock } {
+    let turned = checkup.turned.clone()
+    for runtime in real.changed { turned.push(runtime.clone()) }
+    checkup.turned.clear()
+    real.changed.clear()
+    for runtime in turned {
+        company_forget(mut harnesses.holds, harnesses.company.own, runtime)
+        login_readings_forget(mut windows, runtime)
+    }
+    let heard = !turned.is_empty()
+    let wall = (std.time.wall_ns() / 1000000000).to_u64()
+    if checkup.limits.reply.is_object() && login_readings(mut windows, checkup.limits.reply, profile, wall) { heard = true }
+    if real.refresh.limits.is_object() && login_readings(mut windows, real.refresh.limits, profile, wall) { heard = true }
+    checkup.limits.reply = .Null
+    real.refresh.limits = .Null
+    heard
+}
+
+test "an account is named by its email and plan and never by a key" {
+    let claude = json(r#"{"loggedIn":true,"authMethod":"claude.ai","email":"person@example.invalid","subscriptionType":"max","orgName":"Example Works","token":"sk-secret"}"#)
+    assert claude_account(claude).encode() == r#"{"email":"person@example.invalid","plan":"max","org":"Example Works"}"#
+    assert claude_account(json(r#"{"loggedIn":true,"authMethod":"api_key"}"#)).encode() == r#"{"kind":"api_key"}"#
+    assert claude_account(json(r#"{"loggedIn":false,"email":"person@example.invalid"}"#)).is_null()
+    let chatgpt = codex_account(json(r#"{"account":{"type":"chatgpt","email":"person@example.invalid","planType":"pro"}}"#))
+    assert chatgpt.encode() == r#"{"email":"person@example.invalid","plan":"pro","kind":"subscription"}"#
+    for bad in ["", "person", "@example.invalid", "a@b", "a@b.c", "a b@example.invalid", "a@exa_mple.invalid", "sk-made@example.invalid"] {
+        assert account_email(.Str(bad.clone())).is_empty()
+    }
+    assert account_plan(.Str("sk-made")).is_empty() && account_plan(.Str("-x")).is_empty() && account_plan(.Str(" Team 5x ")) == "Team 5x"
+    assert account_org(.Str("Bearer made")).is_empty() && account_org(.Str("Task-force")) == "Task-force" && account_org(.Str("a\nb")).is_empty()
+    assert token_like("0123456789abcdef0123456789abcdef") && token_like("x eyJhbGciOi12") && !token_like("Example Works")
+}
+
+test "a ChatGPT login that ended is missing although its file is there" {
+    let probe = json(check_probe("codex", "codex-cli 0.150.0", "done", true, "Logged in using ChatGPT\n"))
+    let ended = codex_told(probe, json(r#"{"account":null,"requiresOpenaiAuth":true}"#))
+    let list = "[{\"bot\":\"demo\",\"config\":{\"runtime\":\"codex\",\"harness\":\"codex\"},\"probe\":${ended.encode()}}]"
+    let row = field(field(runner.catalog.readiness(json(list)), "runtimes"), "codex")
+    assert string(row, "authenticated") == "missing" && string(row, "detail") == "Codex login required"
+    // An older Codex, or one that did not answer, changes nothing.
+    assert codex_told(probe, .Null) == probe && codex_told(probe, json("{}")) == probe
+    assert codex_way(probe) == "login" && codex_way(ended) == "out" && own_turned("codex", probe.encode(), ended.encode())
+}
+
+test "readiness names the account, keeps it through a missed answer and drops another's" {
+    let probe = check_probe("codex", "", "done", true, "Logged in using ChatGPT\n")
+    let named = own_remembered("codex", "", codex_told(json(probe), json(r#"{"account":{"type":"chatgpt","email":"one@example.invalid","planType":"plus"}}"#)).encode(), 1800000000)
+    let row = field(field(runner.catalog.readiness(json("[{\"bot\":\"demo\",\"config\":{\"runtime\":\"codex\",\"harness\":\"codex\"},\"probe\":$named}]")), "runtimes"), "codex")
+    assert field(row, "account").encode() == r#"{"email":"one@example.invalid","plan":"plus","kind":"subscription","checked_at":"2027-01-15T08:00:00+00:00"}"#
+    let missed = own_remembered("codex", named, probe, 1800000300)
+    assert missed == named && own_same(named, missed) && !own_turned("codex", named, missed)
+    let other = own_remembered("codex", named, named.replace("one@", "two@"), 1800000600)
+    assert !own_same(named, other) && own_turned("codex", named, other)
+    assert own_same(named, own_remembered("codex", named, named, 1800000600))
+    let gone = check_probe("codex", "", "done", false, "Not logged in\n")
+    assert own_remembered("codex", named, gone, 1800000600) == gone && own_turned("codex", named, gone)
+}
+
+test "the plan's limits belong to the login they were read with" {
+    let windows = Windows {}
+    let reply = json(r#"{"rateLimits":{"limitId":"codex","planType":"plus","primary":{"usedPercent":12,"windowDurationMins":300,"resetsAt":1800003600},"secondary":{"usedPercent":40,"windowDurationMins":10080,"resetsAt":1800090000}}}"#)
+    assert login_readings(mut windows, reply, "", 1800000000) && windows.entries.len() == 2
+    assert windows.entries[1].source == "login" && windows.entries[1].window == "weekly" && field(windows.entries[1].body, "used_percent").encode() == "40"
+    assert !login_readings(mut windows, json(r#"{"rateLimitsByLimitId":{"other":{}}}"#), "", 1800000000)
+    login_readings_forget(mut windows, "claude")
+    assert windows.entries.len() == 2
+    login_readings_forget(mut windows, "codex")
+    assert windows.entries.is_empty()
+}

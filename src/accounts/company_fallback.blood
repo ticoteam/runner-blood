@@ -1,0 +1,191 @@
+// Contract adapted from Tico runner-rs/src/fallback.rs at 975f354299.
+namespace runner
+
+// Where a turn goes when its login is out of quota and its bot names no
+// fallback: the company's other providers, in the owner's order. The hub also
+// says which logins of this computer it saw run out, so a restart does not
+// send turns back to them.
+priv struct CompanyFallback {
+    on: bool = false
+    asks: HintPoll = HintPoll {}
+    call: Flight = Flight {}
+    // One answer was good. Its rows stand until the next good one.
+    heard: bool = false
+    rows: Vec<std.json.Value> = []
+    // Runtime rows of the last readiness report.
+    runtimes: std.json.Value = .Null
+    // The variable names each bot was granted.
+    grants: std.json.Value = .Null
+    registration: str = ""
+    // The name the hub knows this computer's own login by. Often none.
+    own: str = ""
+}
+
+priv const COMPANY_ASK: u64 = 60000
+
+priv fn company_open(mut c: CompanyFallback, registration: str) {
+    c.on = true
+    c.registration = registration.clone()
+}
+
+priv fn company_answered(mut c: CompanyFallback, mut holds: Vec<HarnessHold>, body: std.json.Value, wall: u64) {
+    c.heard = true
+    c.rows = []
+    for row in rows(field(body, "fallback_models")) { if row.is_object() { c.rows.push(row.clone()) } }
+    harness_hold(mut holds, body, wall)
+}
+
+priv fn company_tick(mut c: CompanyFallback, mut holds: Vec<HarnessHold>, port: u64, now: u64, pushed: bool, mut scratch: std.bytes.Bytes)
+    needs { Local, std.sys.Fs, std.sys.Clock } {
+    if !c.on { return }
+    if c.call.handle.is_none() {
+        if !poll_due(mut c.asks, HubWord { pushed: pushed }, now, COMPANY_ASK) { return }
+        poll_asked(mut c.asks, now)
+    }
+    let .Some(answer) = hub_ask(mut c.call, false, port, "config", "", "", mut scratch) else { return }
+    if !success(answer) || !answer.body.is_object() { c.asks.failed = true; return }
+    let known = json(std.sys.Fs.read_text(c.registration) ?? "")
+    if known.is_object() { c.own = string(known, "default_profile") }
+    company_answered(mut c, mut holds, answer.body, std.time.wall_ns().to_u64())
+}
+
+// The computer's own login goes by no name here and by the registration's
+// name at the hub. Both mean the same quota.
+priv fn company_spent(holds: Vec<HarnessHold>, own: str, runtime: str, wall: u64) -> bool {
+    harness_spent(holds, runtime, "", wall) || (!own.is_empty() && harness_spent(holds, runtime, own, wall))
+}
+
+// A person signed this login in or out, so what it ran into is over.
+priv fn company_forget(mut holds: Vec<HarnessHold>, own: str, runtime: str) {
+    harness_release(mut holds, runtime, "")
+    if !own.is_empty() { harness_release(mut holds, runtime, own) }
+}
+
+// Whether the computer's own login could take a turn of this runtime. One
+// that only a key signs in is left out: a key costs money for every word.
+priv fn company_ready(runtimes: std.json.Value, runtime: str) -> bool {
+    let row = field(runtimes, runtime)
+    flag(row, "installed") && string(row, "authenticated") == "ready" && !field(row, "key").is_object() &&
+        !std.text.ascii_lower_str(string(row, "detail")).contains("api key")
+}
+
+priv fn company_key(c: CompanyFallback, t: Turn) -> bool {
+    if t.real.names.contains("OPENROUTER_API_KEY") { return true }
+    rows(field(c.grants, t.bot)).contains(.Str("OPENROUTER_API_KEY"))
+}
+
+priv fn company_plan(t: Turn, runtime: str) -> bool {
+    if turn_plan(t.attempt, runtime).is_object() { return true }
+    for plan in t.real.offers { if string(plan, "runtime") == runtime { return true } }
+    false
+}
+
+priv fn company_row(c: CompanyFallback, holds: Vec<HarnessHold>, t: Turn, row: std.json.Value, wall: u64) -> std.json.Value {
+    // The Gateway signs in with the turn's relay alone.
+    if string(row, "model").trim().starts_with("tico-") { return row.clone() }
+    let id = runner.catalog.resolve(row)
+    let runtime = usage_runtime(id)
+    if id == "pi" {
+        let installed = flag(field(c.runtimes, "pi"), "installed")
+        return command_row(command_row(row, "bot_key", .Bool(company_key(c, t))), "ready", .Bool(installed))
+    }
+    if company_plan(t, runtime) { return command_row(row, "subscribed", .Bool(true)) }
+    command_row(row, "ready", .Bool(company_ready(c.runtimes, runtime) && !company_spent(holds, c.own, runtime, wall)))
+}
+
+// Bring a turn's company fallbacks up to date before it may choose one. The
+// rows up to the one it runs on now stay as they were chosen.
+priv fn company_select(c: CompanyFallback, holds: Vec<HarnessHold>, mut t: Turn, wall: u64) {
+    if t.done || !c.heard || flag(t.attempt, "attempt_credential_required") { return }
+    let second = wall / 1000000000
+    if t.company_seen == second && t.company_hops == t.tried.len() && t.fallback_reason.is_empty() { return }
+    t.company_seen = second
+    t.company_hops = t.tried.len()
+    let config = field(t.attempt, "config")
+    let before = field(config, "fallback_models")
+    let hop = !t.tried.is_empty()
+    let offered = if hop && before.is_array() { rows(before) } else { c.rows.clone() }
+    let fixed: u64 = 0
+    if hop { fixed = harness_fixed(offered, runner.catalog.slot(t.provider.harness, t.provider.model)) }
+    let marked: Vec<std.json.Value> = []
+    for i in 0..offered.len() {
+        if i < fixed { marked.push(offered[i].clone()) } else { marked.push(company_row(c, holds, t, offered[i], wall)) }
+    }
+    let next = config.clone()
+    let after = json(std.json.encode(marked))
+    if after.encode() != before.encode() { next = command_row(next, "fallback_models", after) }
+    // The bot's own choice of Pi runs on the bot's own key as well.
+    let named = field(config, "fallback")
+    if runner.catalog.resolve(named) == "pi" && !flag(named, "bot_key") && company_key(c, t) {
+        next = command_row(next, "fallback", command_row(named, "bot_key", .Bool(true)))
+    }
+    if next.encode() != config.encode() { t.attempt = command_row(t.attempt, "config", next) }
+}
+
+priv fn company_turn(config: str) -> Turn {
+    Turn { id: "t", bot: "demo", conversation: "c", lease: runner.lifecycle.Lease {}, provider: runner.providers.Session { harness: "codex", model: "m" },
+        attempt: json("{\"config\":$config}") }
+}
+
+priv fn company_choice(t: Turn) -> str {
+    let used: Vec<str> = ["codex"]
+    string(runner.catalog.fallback(field(t.attempt, "config"), used), "runtime")
+}
+
+test "a turn out of quota goes to the first company provider that is signed in and has quota" {
+    let c = CompanyFallback { on: true }
+    let holds: Vec<HarnessHold> = []
+    let wall: u64 = 1800000000000000000
+    let bare = company_turn(r#"{"runtime":"codex","harness":"codex","model":"m"}"#)
+    company_select(c, holds, mut bare, wall)
+    assert company_choice(bare).is_empty()
+    company_answered(mut c, mut holds, json(r#"{"fallback_models":[{"runtime":"codex","model":"a"},{"runtime":"claude","model":"b"},{"runtime":"antigravity","model":"g"}]}"#), wall)
+    c.runtimes = json(r#"{"claude":{"installed":true,"authenticated":"ready"},"antigravity":{"installed":true,"authenticated":"ready"}}"#)
+    let t = company_turn(r#"{"runtime":"codex","harness":"codex","model":"m"}"#)
+    company_select(c, holds, mut t, wall)
+    assert company_choice(t) == "claude"
+    // The hub saved a limit of the login under the name it knows it by.
+    c.own = "team"
+    company_answered(mut c, mut holds, json(r#"{"fallback_models":[{"runtime":"claude","model":"b"},{"runtime":"antigravity","model":"g"}],"login_holds":[{"runtime":"claude","profile":"team","until":"2030-01-01T00:00:00+00:00"}]}"#), wall)
+    let held = company_turn(r#"{"runtime":"codex","harness":"codex","model":"m"}"#)
+    company_select(c, holds, mut held, wall)
+    assert company_choice(held) == "antigravity"
+    company_forget(mut holds, "team", "claude")
+    assert holds.is_empty()
+    // An owner who turned it off sends no rows.
+    company_answered(mut c, mut holds, json(r#"{"fallback_models":[]}"#), wall)
+    let off = company_turn(r#"{"runtime":"codex","harness":"codex","model":"m"}"#)
+    company_select(c, holds, mut off, wall)
+    assert company_choice(off).is_empty()
+}
+
+test "a login that is missing or only a key's takes no company turn, and a plan needs neither" {
+    assert !company_ready(json(r#"{"claude":{"installed":true,"authenticated":"missing"}}"#), "claude")
+    assert !company_ready(json(r#"{"claude":{"installed":false,"authenticated":"ready"}}"#), "claude")
+    assert !company_ready(json(r#"{"claude":{"installed":true,"authenticated":"ready","key":{"name":"ANTHROPIC_API_KEY","source":"computer"}}}"#), "claude")
+    assert !company_ready(json(r#"{"codex":{"installed":true,"authenticated":"ready","detail":"Signed in with an API key"}}"#), "codex")
+    let c = CompanyFallback { on: true, heard: true, rows: [json(r#"{"runtime":"claude","model":"b"}"#)] }
+    let t = company_turn(r#"{"runtime":"codex","harness":"codex","model":"m"}"#)
+    company_select(c, [], mut t, 1000000000)
+    assert company_choice(t).is_empty()
+    let planned = company_turn(r#"{"runtime":"codex","harness":"codex","model":"m"}"#)
+    planned.real.offers = [json(r#"{"runtime":"claude","id":"p","activate":true}"#)]
+    company_select(c, [], mut planned, 1000000000)
+    assert company_choice(planned) == "claude"
+    // A turn whose payer is settled goes to no other account.
+    let paid = company_turn(r#"{"runtime":"codex","harness":"codex","model":"m"}"#)
+    paid.real.offers = planned.real.offers.clone()
+    paid.attempt = command_row(paid.attempt, "attempt_credential_required", .Bool(true))
+    company_select(c, [], mut paid, 1000000000)
+    assert company_choice(paid).is_empty()
+}
+
+test "Pi takes a company turn only with the bot's own key" {
+    let c = CompanyFallback { on: true, heard: true, rows: [json(r#"{"runtime":"pi","model":"kimi"}"#)], runtimes: json(r#"{"pi":{"installed":true,"authenticated":"missing"}}"#) }
+    let t = company_turn(r#"{"runtime":"codex","harness":"codex","model":"m"}"#)
+    company_select(c, [], mut t, 1000000000)
+    assert company_choice(t).is_empty()
+    c.grants = json(r#"{"demo":["OPENROUTER_API_KEY"],"other":[]}"#)
+    company_select(c, [], mut t, 2000000000)
+    assert company_choice(t) == "pi"
+}

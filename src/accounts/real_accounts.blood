@@ -13,6 +13,12 @@ priv struct RealAccounts {
     signins: RealSignIns = RealSignIns {}
     imports: RealImports = RealImports {}
     key: ComputerKey = ComputerKey {}
+    claude: ClaudeKey = ClaudeKey {}
+    refresh: RealRefresh = RealRefresh {}
+    // Runtimes whose own login a person or Tico changed. See own_logins_tick.
+    changed: Vec<str> = []
+    // Finished sign-ins and sign-outs that were already looked at.
+    noted: Vec<str> = []
 }
 
 priv fn real_accounts_open(mut host: RealAccounts) -> bool needs { Local, std.sys.Fs } {
@@ -27,13 +33,14 @@ priv fn real_accounts_open(mut host: RealAccounts) -> bool needs { Local, std.sy
     // switch that had replaced a login is undone first.
     logins_recover("login-kept")
     let _ = try std.sys.Fs.remove_tree("login-homes")
+    let _ = try std.sys.Fs.remove_tree(REFRESH_ROOT)
     host.base = base
     host.on = true
     true
 }
 
 priv fn real_accounts_busy(host: RealAccounts) -> bool {
-    host.on && (plans_busy(host.plans) || !host.signins.sessions.is_empty() || !host.key.phase.is_empty() || !host.imports.id.is_empty() || !host.imports.queue.is_empty())
+    host.on && (plans_busy(host.plans) || refresh_busy(host.refresh) || !host.signins.sessions.is_empty() || !host.key.phase.is_empty() || !host.imports.id.is_empty() || !host.imports.queue.is_empty())
 }
 
 priv fn real_accounts_tick(mut host: RealAccounts, mut renewals: CodexRenewals, word: HubWord, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool
@@ -41,9 +48,39 @@ priv fn real_accounts_tick(mut host: RealAccounts, mut renewals: CodexRenewals, 
     plans_tick(mut host.plans, mut renewals, host.base, word, port, now, mut scratch)
     imports_tick(mut host.imports, host.base, word, port, now, mut scratch)
     let signing = !host.signins.sessions.is_empty()
-    if key_tick(mut host.key, host.base, signing, port, now, mut scratch) { return true }
+    // Before the sign-ins move on, so a read never outlives its login.
+    refresh_tick(mut host.refresh, host.base, signing || key_changing(host.key), word, port, now, mut scratch)
+    let keyed = claude_key_tick(mut host.claude, host.base.projects, signing, port, now, mut scratch)
+    if keyed { host.changed.push("claude") }
+    if key_tick(mut host.key, host.base, signing, port, now, mut scratch) {
+        host.changed.push("codex")
+        return true
+    }
     // Two commands at once could leave either login. Each takes seconds.
-    host.key.phase.is_empty() && signins_tick(mut host.signins, host.base, word, port, now, mut scratch)
+    let told = host.key.phase.is_empty() && signins_tick(mut host.signins, host.base, word, port, now, mut scratch)
+    signins_note(mut host)
+    keyed || told
+}
+
+// A finished session stays listed until the hub has its report, so each is
+// seen here once. A sign-out of Claude also ends the use of its key.
+priv fn signins_note(mut host: RealAccounts) needs { Local, std.sys.Fs } {
+    if host.signins.sessions.is_empty() { host.noted.clear(); return }
+    let known = json(std.sys.Fs.read_text(host.base.registration) ?? "")
+    for i in 0..host.signins.sessions.len() {
+        let id = host.signins.sessions[i].id.clone()
+        let state = host.signins.sessions[i].state.clone()
+        let profile = host.signins.sessions[i].profile.clone()
+        let runtime = usage_runtime(host.signins.sessions[i].runtime)
+        if host.signins.sessions[i].kind == "connect" || (state != "signed_in" && state != "signed_out") || host.noted.contains(id) { continue }
+        host.noted.push(id)
+        if !profile.is_empty() && profile != string(known, "default_profile") { continue }
+        if runtime == "claude" {
+            if state == "signed_out" { let _ = claude_left(host.base.projects) }
+            else { let _ = signed_out_mark(host.base.projects, runtime, false) }
+        }
+        host.changed.push(runtime)
+    }
 }
 
 // An answer to one of these, or word from a command, ends the run loop's wait.
@@ -53,6 +90,8 @@ priv fn real_accounts_watch(host: RealAccounts) needs { Local } {
     if host.imports.poll.handle is .Some(transfer) { Local.watch_transfer(transfer) }
     if host.imports.post.handle is .Some(transfer) { Local.watch_transfer(transfer) }
     if host.key.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+    if host.claude.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+    refresh_watch(host.refresh)
     if !host.key.phase.is_empty() { watch_run(host.key.run) }
     if !host.imports.id.is_empty() && host.imports.body.is_empty() { watch_run(host.imports.run) }
     for session in host.signins.sessions { if !signin_over(session) && session.phase != "commit" { watch_run(session.run) } }
@@ -65,6 +104,8 @@ priv fn real_accounts_renew(mut host: RealAccounts, mut renewals: CodexRenewals,
     if !host.on { return }
     signins_stop(mut host.signins)
     key_stop(mut host.key)
+    abandon(mut host.claude.call)
+    refresh_stop(mut host.refresh)
     imports_stop(mut host.imports)
     plans_tick(mut host.plans, mut renewals, host.base, word, port, now, mut scratch)
 }
@@ -75,6 +116,8 @@ priv fn real_accounts_stop(mut host: RealAccounts) needs { Local, std.sys.Fs } {
     plans_stop(mut host.plans)
     signins_stop(mut host.signins)
     key_stop(mut host.key)
+    abandon(mut host.claude.call)
+    refresh_stop(mut host.refresh)
     imports_stop(mut host.imports)
 }
 
@@ -94,4 +137,23 @@ test "account work stays closed until it is opened" {
     assert !real_accounts_busy(host)
     host.on = true
     assert real_accounts_busy(host)
+}
+
+test "a sign-out here ends the use of Claude's key and a sign-in brings it back" {
+    provide { std.sys.Host, Local } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let host = RealAccounts { on: true, base: RealTurn { active: true, projects: dir.path().clone() } }
+        assert secrets_save(host.base.projects, KEYS_OWN, "ANTHROPIC_API_KEY=made-key\n") && claude_key(host.base.projects).is_some()
+        host.signins.sessions.push(RealSignIn { id: "one", kind: "sign_out", runtime: "claude-code", state: "signed_out" })
+        signins_note(mut host)
+        signins_note(mut host)
+        assert claude_key(host.base.projects).is_none() && host.changed == ["claude"]
+        host.signins.sessions.push(RealSignIn { id: "two", kind: "sign_in", runtime: "claude-code", state: "signed_in" })
+        // Another account's session, and one that is not over, change nothing.
+        host.signins.sessions.push(RealSignIn { id: "three", kind: "sign_out", runtime: "codex", state: "signed_out", profile: "team" })
+        host.signins.sessions.push(RealSignIn { id: "four", kind: "sign_in", runtime: "codex" })
+        signins_note(mut host)
+        assert claude_key(host.base.projects).is_some() && host.changed == ["claude", "claude"]
+    }
 }
