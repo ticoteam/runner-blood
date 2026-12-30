@@ -58,7 +58,7 @@ The file holds the final comparison. Fill in the commits of `rust-final` and
   "workers": 6,
   "passes": 2,
   "build_repeats": 3,
-  "tico": {"hub": "FULL COMMIT OF TICO", "workers": 6, "rounds": 2, "turns": {"short": 10, "long": 2, "tools": 3, "file": 2, "cut": 2, "back": 4}},
+  "tico": {"hub": "FULL COMMIT OF TICO", "workers": 6, "rounds": 1, "turns": {"short": 10, "long": 2, "tools": 3, "file": 2, "cut": 2, "back": 4}},
   "cases": {"workers": 6, "turns": 48, "seconds": 120, "things": 4},
   "rush": {"workers": 6},
   "pings": {"count": 120, "turns": 4}
@@ -81,20 +81,23 @@ after a kill it ends the old turns' processes and reports those turns before it 
 work. That wait is the hub's answer to a
 version, not the speed of the runner.
 
-Expect about an hour: about 13 minutes to build, then about 43 for the use cases, 33
-for one turn at a time and 30 for the runner alone, side by side on 18 machines. The
-first two were measured in the small run, which does the same work there. The others
-are worked out from it. The rush runs after `tico` on the same six machines and takes
-about 10 minutes there, three of them a wait for the hub (below), so that job takes
-about as long as the use cases and the whole run should take little longer.
+Expect about an hour: about 13 minutes to build, then up to 50 side by side on 18
+machines. The use cases take about 43. One turn at a time, the rush and the pings share
+their six machines and take about 18, 10 and 19 there. The runner alone takes about 30.
+The builds, the use cases, the rush and the pings were measured in small runs, which do
+the same work there. The others are worked out from them.
+
+The pings are paid for with `rounds` in `tico`, which is 1 and was 2: half as many
+turns one at a time, so their rows have a wider range.
 
 **First prove the harness with a small run.** Use the same file with
 `"workers": 1, "passes": 1, "build_repeats": 1`, in `tico`
 `"workers": 1, "rounds": 1, "turns": {"short": 2, "long": 1, "tools": 1, "file": 1, "cut": 1, "back": 2}`,
-and in `cases` and `rush` `"workers": 1`. It is good when every job is green, each road
-measures what it claims, every cell of all four builds has a number, and no line
-says that text was lost, repeated or refused. Its times mean nothing: one worker is
-never judged. It takes as long as the final one, because the use cases are the same.
+and in `cases` and `rush` `"workers": 1`; leave `pings` as it is. It is good when every
+job is green, each road measures what it claims, every cell of all four builds has a
+number, and no line says that text was lost, repeated or refused. Its times mean
+nothing: one worker is never judged. It takes as long as the final one, because the use
+cases are the same.
 
 The table is in the log and summary of the `table` job. The `benchmark` artifact
 holds it with the raw JSON. To print it again, from the revision that ran, as
@@ -189,6 +192,10 @@ pings to kept agents and 180 to quiet ones in the steady stream.
 A burst or stream that breaks a check has no time. The checks are those of the rush:
 one run and one answer for each message, in its own conversation, each piece of text
 once and in order, no request about a turn refused.
+
+A [small run](https://github.com/ticoteam/runner-blood/actions/runs/52709024096) of the
+rush and the pings, on one machine with every build, passed all checks. Of 40 agents
+asked again, 9 or 10 still had their Codex, in every build. Its times are not results.
 
 ## The rush
 
