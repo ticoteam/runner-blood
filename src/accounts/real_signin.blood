@@ -833,6 +833,9 @@ test "only a clear answer says whether a command is signed in" {
     assert signin_status("claude-code", "{\"error\":\"offline\"}", true).is_empty()
     assert signin_status("codex", "Not logged in\n", false) == "out" && signin_status("codex", "Logged in using ChatGPT\n", true) == "in"
     assert signin_status("codex", "", true).is_empty()
+    assert signin_status("codex", "Logged in using an API key - sk-***\n", true) == "in"
+    assert signin_status("codex", "API key configured - sk-made-***bcdef\nAuthentication is checked when you send a request.\n", true) == "in"
+    assert signin_status("codex", "API key configured - sk-made-***bcdef\n", false).is_empty()
     assert signin_status("antigravity", "Please sign in first", false) == "out" && signin_status("antigravity", "gemini-4-neon", true) == "in"
 }
 

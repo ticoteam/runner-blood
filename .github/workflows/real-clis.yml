@@ -3,16 +3,21 @@ name: Real provider commands
 # a machine that has no network while they run. See tests/real_clis.py.
 on:
   push:
-    branches: [mchusma/prod-real-clis, mchusma/prod-merge, mchusma/runner-blood]
+    branches: ['mchusma/prod-*', mchusma/runner-blood]
     paths-ignore: ['docs/**', '*.md']
 permissions:
   contents: read
-concurrency:
-  group: real-clis-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
   turns:
-    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && !contains(github.event.head_commit.message, '[no real]')
+    # On the job, so that a push which skips this suite leaves a running one alone.
+    concurrency:
+      group: real-clis-${{ github.ref }}
+      cancel-in-progress: true
+    # A work branch runs it only when its newest commit asks for it.
+    if: >-
+      github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && !contains(github.event.head_commit.message, '[no real]') &&
+      (contains(fromJSON('["mchusma/prod-real-clis", "mchusma/prod-merge", "mchusma/runner-blood"]'), github.ref_name) ||
+      contains(github.event.head_commit.message, '[real clis]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
