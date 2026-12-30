@@ -1,6 +1,6 @@
 """A new version is on trial until it has reached the hub. One that crashes, stays
 silent or is cut off by a power failure is undone by the version before it, and a
-computer that is only offline keeps waiting. Every home, hub and release is synthetic."""
+computer that is only offline keeps both and goes on waiting. Every home, hub and release is synthetic."""
 from contextlib import contextmanager
 import gzip
 import hashlib
