@@ -1,0 +1,523 @@
+// What a computer whose bots have no users proves about the jobs it runs, so
+// that the hub places them by it. It needs the slice that turns and jobs share
+// (turn_limits.blood) and takes seconds, so the run loop starts this program
+// again for it and reads one line.
+//
+// A job without Docker is kept apart when it starts in that slice and its user
+// reaches no Docker: a container would hold memory that no limit of the job
+// counts. Where the computer has the user `tico-job`, that is the one looked
+// at, from inside, by a command started as its jobs are. A Docker job is taken
+// where Docker's containers have a slice with a limit of their own, or on a
+// Tico cloud machine without one. Adapted from Tico's job_probes.rs, job_user.rs
+// and turn_limits.rs at 975f3542995b, Apache-2.0.
+namespace runner
+
+priv const WORK_SLICE: str = "tico-work.slice"
+priv const DOCKER_SLICE: str = "/tico.slice/tico-docker.slice"
+priv const CGROUPS: str = "/sys/fs/cgroup"
+priv const JOB_USER: str = "tico-job"
+priv const JOB_ROOT: str = "/var/lib/tico-jobs"
+priv const SYSTEM_PATH: str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+priv const PROBE_NAME: str = "tico-probe-"
+
+priv struct ToolSaid {
+    // Not when it could not start or took too long, which proves nothing.
+    answered: bool = false
+    ok: bool = false
+    text: str = ""
+    errors: str = ""
+}
+
+priv fn tool_said(program: str, args: Vec<str>, vars: Vec<str>, seconds: u64) -> ToolSaid needs { std.sys.Process } {
+    let ask = std.sys.command(program)
+    ask.args = args.clone()
+    ask.cwd = "/"
+    ask.env = .Some(vars.clone())
+    ask.timeout_ns = seconds * 1000000000
+    let done = std.sys.Process.run(ask) catch {
+        std.sys.Nonzero { output } => return ToolSaid { answered: true, text: output.stdout.clone(), errors: output.stderr.clone() },
+        std.sys.IoError { .. } => return ToolSaid {},
+    }
+    ToolSaid { answered: true, ok: true, text: done.stdout.clone(), errors: done.stderr.clone() }
+}
+
+// What is left of a computer's memory for work: the system keeps a tenth.
+priv fn spendable(ram: u64) -> u64 { ram / 10 * 9 }
+
+// A cgroup's memory limit, or 0 unless memory, swap and processes all have one.
+priv fn slice_ceiling(folder: str) -> u64 needs { Local } {
+    slice_most(kernel_text("$folder/memory.max"), kernel_text("$folder/memory.swap.max"), kernel_text("$folder/pids.max"))
+}
+
+priv fn slice_most(memory: str, swap: str, pids: str) -> u64 {
+    if swap.trim() != "0" || (std.num.parse_u64(pids.trim()) ?? 0) == 0 { return 0 }
+    std.num.parse_u64(memory.trim()) ?? 0
+}
+
+priv fn computer_memory() -> u64 needs { Local } {
+    for line in kernel_text("/proc/meminfo").lines() {
+        if line.starts_with("MemTotal:") { return (std.num.parse_u64(line[9..line.len()].replace("kB", "").trim()) ?? 0) * 1024 }
+    }
+    0
+}
+
+// Makes the slice that turns and jobs share, or sets it again as the computer
+// is now, and reads back from the kernel what it is. Its folder, or why not.
+priv fn work_slice(place: str, bus: str) -> (str, str) needs { Local, std.sys.Process } {
+    let bytes = spendable(computer_memory())
+    let docker = slice_ceiling("$CGROUPS$DOCKER_SLICE")
+    if bytes < docker + 1073741824 { return ("", "Docker's slice leaves under 1 GB for turns and jobs") }
+    bytes -= docker
+    let vars: Vec<str> = ["PATH=$SYSTEM_PATH", "XDG_RUNTIME_DIR=$place", "DBUS_SESSION_BUS_ADDRESS=$bus"]
+    if !tool_said("/usr/bin/systemctl", ["--user", "start", WORK_SLICE.clone()], vars, 10).ok { return ("", "$WORK_SLICE did not start") }
+    let set: Vec<str> = ["--user", "set-property", "--runtime", WORK_SLICE.clone(), "MemoryMax=$bytes", "MemorySwapMax=0", "TasksMax=16384"]
+    if !tool_said("/usr/bin/systemctl", set, vars, 10).ok { return ("", "$WORK_SLICE did not take its limits") }
+    let shown = tool_said("/usr/bin/systemctl", ["--user", "show", "--property=ControlGroup", "--value", WORK_SLICE.clone()], vars, 10)
+    let at = shown.text.trim().clone()
+    if !shown.ok || !at.starts_with("/") || !at.ends_with("/$WORK_SLICE") { return ("", "$WORK_SLICE has no cgroup") }
+    let folder = "$CGROUPS$at"
+    let kept = slice_ceiling(folder)
+    if kept == 0 || kept > bytes { return ("", "$WORK_SLICE did not take its memory limit") }
+    // Scopes that a runner before this one left failed.
+    let _ = tool_said("/usr/bin/systemctl", ["--user", "reset-failed", "tico-turn-*.scope", "tico-job-*.scope"], vars, 10)
+    (folder, "")
+}
+
+priv fn user_bus() -> str needs { Local, runner.isolation.Probe } {
+    let me = runner.isolation.Probe.identity(0)
+    let place = empty_or(host_env("XDG_RUNTIME_DIR"), "/run/user/$me")
+    empty_or(host_env("DBUS_SESSION_BUS_ADDRESS"), "unix:path=$place/bus")
+}
+
+// The first words of a job that starts in the shared slice.
+priv fn job_scope_words(must: bool, memory: u64, stem: str) -> Vec<str> needs { Local, runner.isolation.Probe } {
+    [own_program(), "--job-scope", if must { "must" } else { "may" }, "/usr/bin/busctl", "$memory",
+        host_env("TICO_SYSTEMD_UNIT"), user_bus(), WORK_SLICE.clone(), stem.clone(), "--"]
+}
+
+priv struct JobUser {
+    uid: str = ""
+    gid: str = ""
+}
+
+// The user that root made for the jobs of this computer, if it is there and
+// sound: another one than the runner, with a folder of its own.
+priv fn job_user() -> JobUser needs { Local, std.sys.Fs, runner.isolation.Probe } {
+    if Local.darwin() == 1 || Local.users_on() != 0 { return JobUser {} }
+    let found = job_user_in(kernel_text("/etc/passwd"), runner.isolation.Probe.identity(0))
+    if found.uid.is_empty() { return found }
+    let owner = runner.isolation.Probe.folder_owner(JOB_ROOT)
+    if owner < 0 || "$owner" != found.uid { return JobUser {} }
+    for tool in ["/usr/bin/sudo", "/usr/bin/setpriv"] {
+        if !(std.sys.Fs.exists(tool) ?? false) { return JobUser {} }
+    }
+    found
+}
+
+priv fn job_user_in(users: str, runner_id: u64) -> JobUser {
+    for line in users.lines() {
+        let parts = line.split(":")
+        if parts.len() < 4 || parts[0] != JOB_USER { continue }
+        let uid = std.num.parse_u64(parts[2]) ?? 0
+        let gid = std.num.parse_u64(parts[3]) ?? 0
+        if uid == 0 || gid == 0 || uid == runner_id { return JobUser {} }
+        return JobUser { uid: "$uid", gid: "$gid" }
+    }
+    JobUser {}
+}
+
+// The words that start a program as that user, with these variables and
+// nothing else. No privilege can come back after them.
+priv fn job_user_words(gid: str, vars: Vec<str>) -> Vec<str> {
+    let words: Vec<str> = ["/usr/bin/sudo", "-n", "-u", JOB_USER.clone(), "-g", "#$gid", "--",
+        "/usr/bin/setpriv", "--no-new-privs", "--inh-caps=-all", "--ambient-caps=-all", "--", "/usr/bin/env", "-i"]
+    for item in vars { words.push(item.clone()) }
+    words
+}
+
+// The runner's PATH without what is in its home folder, which that user may
+// not enter.
+priv fn path_outside(path: str, home: str) -> str {
+    let kept: Vec<str> = []
+    for folder in path.split(":") {
+        if !folder.starts_with("/") || (home != "/" && (folder == home || folder.starts_with("$home/"))) { continue }
+        kept.push(folder.clone())
+    }
+    if kept.is_empty() { SYSTEM_PATH.clone() } else { std.text.join(kept, ":") }
+}
+
+// Has the kernel end all that runs in a job's scopes, whoever it runs as.
+priv const SCOPES_END: str = r#"n=0
+while [ "$n" -lt 100 ]; do
+  busy=
+  for at in "$1/tico-job-$2"-* "$1/tico-job-tool-$2"-*; do
+    grep -qs '^populated 1' "$at/cgroup.events" || continue
+    busy=1
+    echo 1 > "$at/cgroup.kill"
+  done
+  [ -n "$busy" ] || exit 0
+  n=$((n + 1))
+  sleep 0.05
+done
+exit 1"#
+
+priv fn scopes_end(slice: str, id: str) -> bool needs { std.sys.Process } {
+    if slice.is_empty() { return true }
+    tool_said("/bin/sh", ["-c", SCOPES_END.clone(), "sh", slice.clone(), id.clone()], ["PATH=$SYSTEM_PATH"], 20).ok
+}
+
+// What that user reaches from where its jobs run: prints "ok" or why it is not
+// kept apart. Only the system's Python, because it cannot run this program.
+priv const USER_PROBE: str = r#"
+import json, os, shutil, signal, socket, subprocess, sys
+signal.alarm(10)
+q = json.loads(sys.argv[1])
+def no(why):
+    print(why)
+    sys.exit()
+def works(*argv):
+    path = shutil.which(argv[0])
+    quiet = dict.fromkeys(("stdin", "stdout", "stderr"), subprocess.DEVNULL)
+    return bool(path) and subprocess.run([path, *argv[1:]], **quiet).returncode == 0
+if set(os.getresuid()) != {q["uid"]} or {*os.getresgid(), *os.getgroups()} != {q["gid"]}:
+    no("a job runs as user %s in groups %s" % (os.getuid(), os.getgroups()))
+status = dict(line.split(":\t", 1) for line in open("/proc/self/status").read().splitlines() if ":\t" in line)
+if status["NoNewPrivs"] != "1" or int(status["CapPrm"], 16) or int(status["CapEff"], 16):
+    no("a job may gain privileges")
+if any(os.isatty(fd) for fd in (0, 1, 2)):
+    no("a job gets a terminal from sudo, which changes the files that pass through it")
+if "/tico-work.slice/%s-" % q["scope"] not in open("/proc/self/cgroup").read():
+    no("a job leaves its memory limit when it changes user")
+for path in q["sockets"]:
+    try:
+        socket.socket(socket.AF_UNIX).connect(path)
+    except (FileNotFoundError, NotADirectoryError, PermissionError, ConnectionRefusedError):
+        continue
+    no("a job reaches Docker at " + path)
+for port in q["ports"]:
+    try:
+        socket.create_connection(("127.0.0.1", port), 2)
+    except OSError:
+        continue
+    no("a job reaches Docker at port %s" % port)
+docker = ["docker", *q["docker"]]
+if works(*docker):
+    no("a job reaches Docker with docker")
+if any(works("sudo", "-n", *argv) for argv in (["true"], ["-l"], docker)):
+    no("a job may use sudo")
+for path in q["secrets"]:
+    if any(os.access(path, how) for how in (os.R_OK, os.W_OK, os.X_OK)):
+        no("a job reaches " + path)
+if not os.access(q["root"], os.W_OK | os.X_OK):
+    no("a job cannot write in " + q["root"])
+print("ok")
+"#
+
+priv struct JobComputer {
+    path: str
+    home: str
+    docker_host: str
+    docker: str = ""
+    sockets: Vec<str> = []
+}
+
+priv fn docker_version() -> Vec<str> { ["version", "--format", "{{.Server.Version}}"] }
+
+priv fn job_computer() -> JobComputer needs { Local, std.sys.Fs, runner.isolation.Probe } {
+    let path = empty_or(host_env("PATH"), SYSTEM_PATH)
+    let home = empty_or(host_env("HOME"), "/")
+    let me = runner.isolation.Probe.identity(0)
+    JobComputer {
+        docker: runner.catalog.locate("docker", path.split(":")), path: path.clone(), docker_host: host_env("DOCKER_HOST"),
+        sockets: ["/var/run/docker.sock", "/run/docker.sock", "/run/containerd/containerd.sock", "/run/podman/podman.sock",
+            "/run/user/$me/docker.sock", "/run/user/$me/podman/podman.sock", "$home/.docker/run/docker.sock"],
+        home,
+    }
+}
+
+priv fn computer_vars(c: JobComputer, home: str) -> Vec<str> {
+    let vars: Vec<str> = ["PATH=${c.path}", "HOME=$home"]
+    if !c.docker_host.is_empty() { vars.push("DOCKER_HOST=${c.docker_host}") }
+    vars
+}
+
+// Docker as a job reaches it: not through a context that the runner's HOME names.
+priv fn docker_said(c: JobComputer, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    if c.docker.is_empty() { return .None }
+    let said = tool_said(c.docker, args, computer_vars(c, "/"), 10)
+    if said.ok { .Some(said.text.clone()) } else { .None }
+}
+
+// Why a job without Docker is not kept apart here, or nothing.
+priv fn kept_apart(c: JobComputer, user: JobUser, secrets: Vec<str>) -> str
+    needs { Local, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
+    if !user.uid.is_empty() { return user_kept_apart(c, user, secrets) }
+    for socket in c.sockets { if runner.isolation.Probe.answers(socket) == 1 { return "a job reaches Docker at $socket" } }
+    for port in ["2375", "2376"] { if runner.isolation.Probe.answers(port) == 1 { return "a job reaches Docker at port $port" } }
+    if !c.docker.is_empty() {
+        let said = tool_said(c.docker, docker_version(), computer_vars(c, c.home), 10)
+        if !said.answered { return "docker did not answer within 10 s" }
+        if said.ok { return "a job reaches Docker with docker" }
+    }
+    let sudo = runner.catalog.locate("sudo", c.path.split(":"))
+    if sudo.is_empty() { return "" }
+    let through: Vec<str> = ["-n", "docker"]
+    for word in docker_version() { through.push(word.clone()) }
+    // The list answers without a password when any command runs without one.
+    let asks: Vec<Vec<str>> = [["-n", "true"], ["-n", "-l"], through]
+    for args in asks {
+        let said = tool_said(sudo, args, computer_vars(c, c.home), 10)
+        if !said.answered { return "sudo did not answer within 10 s" }
+        if said.ok { return "a job reaches Docker with sudo" }
+    }
+    ""
+}
+
+priv fn json_words(words: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for word in words { out.push(.Str(word.clone())) }
+    .List(out)
+}
+
+priv fn user_kept_apart(c: JobComputer, user: JobUser, secrets: Vec<str>) -> str
+    needs { Local, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
+    // What a job left is found by its folder's name.
+    let _ = std.sys.Fs.list(JOB_ROOT) catch { std.sys.IoError { .. } => return "$JOB_ROOT cannot be listed" }
+    let me = runner.isolation.Probe.identity(0)
+    let own = Local.elapsed_us()
+    let id = "probe$me$own"
+    let ask = std.json.object()
+    ask.push("uid", std.json.Value.from_u64(std.num.parse_u64(user.uid) ?? 0))
+    ask.push("gid", std.json.Value.from_u64(std.num.parse_u64(user.gid) ?? 0))
+    ask.push("scope", .Str("tico-job-$id"))
+    let sockets = c.sockets.clone()
+    sockets.push("/run/user/${user.uid}/docker.sock")
+    sockets.push("/run/user/${user.uid}/podman/podman.sock")
+    ask.push("sockets", json_words(sockets))
+    ask.push("ports", json("[2375,2376]"))
+    ask.push("docker", json_words(docker_version()))
+    ask.push("secrets", json_words(secrets))
+    ask.push("root", .Str(JOB_ROOT.clone()))
+    let words = job_scope_words(true, 268435456, "tico-job-$id")
+    let vars: Vec<str> = ["PATH=${path_outside(c.path, c.home)}", "HOME=/"]
+    if !c.docker_host.is_empty() { vars.push("DOCKER_HOST=${c.docker_host}") }
+    for word in job_user_words(user.gid, vars) { words.push(word.clone()) }
+    for word in ["/usr/bin/python3", "-I", "-S", "-c"] { words.push(word.clone()) }
+    words.push(USER_PROBE.clone())
+    words.push(ask.finish().encode())
+    let program = words[0].clone()
+    let said = tool_said(program, words.slice(1, words.len()), ["PATH=$SYSTEM_PATH"], 20)
+    // What still runs of it is no process that this one may signal.
+    let _ = scopes_end(host_env("TICO_WORK_SLICE"), id)
+    if !said.answered { return "a command as the job user did not end" }
+    let answer = said.text.trim().clone()
+    if said.ok && answer == "ok" { return "" }
+    if !answer.is_empty() { return answer }
+    let lines = said.errors.trim().split("\n")
+    "the job user could not be checked: ${empty_or(lines[lines.len()-1], "no answer")}"
+}
+
+// An image to look with: the one that is asked for, else any with a name.
+priv fn probe_image(listed: str, wanted: str) -> str {
+    let first = ""
+    for line in listed.lines() {
+        let parts = line.trim().split(" ")
+        if parts.len() < 2 || parts[1].contains("<none>") { continue }
+        if !wanted.is_empty() {
+            if parts[1] == wanted { return parts[0].clone() }
+            continue
+        }
+        if first.is_empty() || (parts[1].starts_with("busybox") || parts[1].starts_with("alpine")) { first = parts[0].clone() }
+    }
+    first
+}
+
+// Docker's own memory limit, 0 for a Tico cloud machine without one, or why no
+// Docker job is taken.
+priv fn docker_taken(c: JobComputer, work: u64, tico: bool) -> (u64, str) needs { Local, std.sys.Process } {
+    let most = slice_ceiling("$CGROUPS$DOCKER_SLICE")
+    let (bytes, why) = docker_capped(c, work, most)
+    if why.is_empty() || !tico { return (bytes, why) }
+    if docker_said(c, docker_version()) is .Some(_) { (0, "") } else { (0, "Docker does not answer") }
+}
+
+priv fn docker_capped(c: JobComputer, work: u64, most: u64) -> (u64, str) needs { Local, std.sys.Process } {
+    if most == 0 { return (0, "Docker has no memory limit of its own") }
+    if work + most > spendable(computer_memory()) { return (0, "Docker's slice and the work slice together are over 90% of the memory") }
+    let .Some(listed) = docker_said(c, ["images", "--no-trunc", "--format", "{{.ID}} {{.Repository}}:{{.Tag}}"]) else { return (0, "Docker does not answer") }
+    let image = probe_image(listed, host_env("TICO_RUNNER_PROBE_IMAGE"))
+    if image.is_empty() {
+        // A new computer has no image, and none is fetched for this. The first
+        // job brings one.
+        let set = string(json(kernel_text("/etc/docker/daemon.json")), "cgroup-parent")
+        if listed.trim().is_empty() && c.docker_host.is_empty() && (set == DOCKER_SLICE || set == "tico-docker.slice") { return (most, "") }
+        return (0, "Docker has no image to check with")
+    }
+    let name = "$PROBE_NAME${Local.elapsed_us()}"
+    let ran = docker_said(c, ["run", "--rm", "--name", name.clone(), "--label", "tico.probe=1", "--network", "none", "--cgroupns", "host",
+        "--entrypoint", "cat", image, "/proc/self/cgroup"])
+    let .Some(cgroup) = ran else {
+        let _ = docker_said(c, ["rm", "-fv", name.clone()])
+        return (0, "Docker started no container")
+    }
+    for line in cgroup.lines() { if line.starts_with("0::$DOCKER_SLICE/") { return (most, "") } }
+    (0, "Docker's containers are not in $DOCKER_SLICE")
+}
+
+// The end of one look, as the run loop reads it.
+priv fn compute_look(registration: str, home: str, busy: bool) -> u8
+    needs { Local, std.sys.Fs, std.sys.Stdio, std.sys.Process, runner.isolation.Probe } {
+    let work = slice_ceiling(host_env("TICO_WORK_SLICE"))
+    let c = job_computer()
+    let user = job_user()
+    let gone = "its turns and jobs have no memory limit together"
+    let secrets: Vec<str> = [registration.clone(), home.clone()]
+    if c.home != "/" { secrets.push(c.home.clone()) }
+    let why = if work == 0 { gone.clone() } else { kept_apart(c, user, secrets) }
+    let (most, closed) = if work == 0 { (0u64, gone.clone()) } else { docker_taken(c, work, cloud_machine()) }
+    // What a running Docker job made is not left over yet.
+    let left: Option<u64> = if busy { .Some(0) } else { docker_after(c, "") }
+    let row = std.json.object()
+    row.push("plain", .Bool(why.is_empty()))
+    row.push("why", .Str(if why.len() > 200 { why[0..why.floor_char_boundary(200)].clone() } else { why.clone() }))
+    row.push("docker", .Bool(closed.is_empty() && left.is_some()))
+    row.push("closed", .Str(closed))
+    row.push("residue", std.json.Value.from_u64(left ?? 0))
+    row.push("work_bytes", if work == 0 { .Null } else { std.json.Value.from_u64(work) })
+    row.push("docker_bytes", if most == 0 { .Null } else { std.json.Value.from_u64(most) })
+    row.push("user", .Bool(!user.uid.is_empty()))
+    keep_say(row.finish().encode())
+    0
+}
+
+// What Docker holds for the jobs run here, on disk, because a runner that
+// stopped under a Docker job still has to find what that job left. The same
+// file as that of the runner this one replaces.
+priv const DOCKER_BOOK: str = "docker-jobs.json"
+
+priv fn docker_objects(c: JobComputer) -> Option<Set<str>> needs { std.sys.Process } {
+    let all: Set<str> = []
+    let asks: Vec<Vec<str>> = [
+        ["ps", "-a", "--no-trunc", "--format", "{{.ID}} {{.Names}}"],
+        ["network", "ls", "--no-trunc", "--format", "{{.ID}}"],
+        ["volume", "ls", "--format", "{{.Name}}"],
+    ]
+    for args in asks {
+        let .Some(said) = docker_said(c, args) else { return .None }
+        for line in said.lines() {
+            let parts = line.trim().split(" ")
+            if parts[0].is_empty() || (parts.len() > 1 && parts[1].starts_with(PROBE_NAME)) { continue }
+            let _ = all.insert("${args[0]} ${parts[0]}")
+        }
+    }
+    .Some(all)
+}
+
+priv fn docker_book_save(job: str, before: Set<str>, left: Set<str>) -> bool needs { std.sys.Fs } {
+    if job.is_empty() && left.len() == 0 {
+        let _ = try std.sys.Fs.remove(DOCKER_BOOK)
+        return !(std.sys.Fs.exists(DOCKER_BOOK) ?? true)
+    }
+    let book = std.json.object()
+    book.push("job", if job.is_empty() { .Null } else { .Str(job.clone()) })
+    book.push("before", json_words(before.items_view().to_vec()))
+    book.push("left", json_words(left.items_view().to_vec()))
+    std.sys.Fs.write_durable("$DOCKER_BOOK.next", book.finish().encode(), .Stable) catch { std.sys.IoError { .. } => return false }
+    std.sys.Fs.rename("$DOCKER_BOOK.next", DOCKER_BOOK) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn docker_marked(c: JobComputer, id: str) needs { std.sys.Process } {
+    let lists: Vec<Vec<str>> = [["ps", "-aq"], ["network", "ls", "-q"], ["volume", "ls", "-q"]]
+    let ends: Vec<Vec<str>> = [["rm", "-fv"], ["network", "rm"], ["volume", "rm", "-f"]]
+    // Containers first, because they hold the others.
+    for i in 0..lists.len() {
+        for mark in ["label=com.docker.compose.project=tico-$id", "label=tico.job=$id"] {
+            let ask = lists[i].clone()
+            ask.push("--filter")
+            ask.push(mark.clone())
+            let words = ends[i].clone()
+            let most = words.len()
+            for line in (docker_said(c, ask) ?? "").lines() { if !line.trim().is_empty() { words.push(line.trim().to_owned()) } }
+            if words.len() > most { let _ = docker_said(c, words) }
+        }
+    }
+}
+
+// Once the last Docker job has ended: removes what it marked as its own and
+// the unnamed volumes that nothing uses, and counts what else appeared under
+// it. Whose that is Docker does not say, so it stays and closes this computer
+// to Docker jobs. Nothing when Docker does not answer. With `only`, another
+// job's record is left alone.
+priv fn docker_after(c: JobComputer, only: str) -> Option<u64> needs { std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
+    let held = runner.isolation.Probe.lock("$DOCKER_BOOK.lock", 60000)
+    if held < 0 { return .None }
+    defer runner.isolation.Probe.unlock(held)
+    let book = json(std.sys.Fs.read_text(DOCKER_BOOK) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" })
+    let job = string(book, "job")
+    let known: Set<str> = []
+    for item in rows(field(book, "left")) { let _ = known.insert(item.as_str() ?? "") }
+    if job.is_empty() && known.len() == 0 { return .Some(0) }
+    if !only.is_empty() && job != only { return .Some(0) }
+    if !job.is_empty() { docker_marked(c, job) }
+    let .Some(now) = docker_objects(c) else { return .None }
+    if !job.is_empty() {
+        let before: Set<str> = []
+        for item in rows(field(book, "before")) { let _ = before.insert(item.as_str() ?? "") }
+        for item in now.items_view() { if !before.contains(item) { let _ = known.insert(item.clone()) } }
+    }
+    let left = both(known, now)
+    // Kept before the volumes go: what others make from here on is never taken
+    // for the job's.
+    if !docker_book_save("", [], left) { return .None }
+    if left.len() == 0 { return .Some(0) }
+    let unused = docker_said(c, ["volume", "ls", "-q", "--filter", "dangling=true", "--filter", "label=com.docker.volume.anonymous"]) ?? ""
+    let words: Vec<str> = ["volume", "rm"]
+    for line in unused.lines() { if left.contains("volume ${line.trim()}") { words.push(line.trim().to_owned()) } }
+    if words.len() > 2 { let _ = docker_said(c, words) }
+    let .Some(then) = docker_objects(c) else { return .None }
+    let rest = both(left, then)
+    if !docker_book_save("", [], rest) { return .None }
+    .Some(rest.len())
+}
+
+priv fn both(a: Set<str>, b: Set<str>) -> Set<str> {
+    let out: Set<str> = []
+    for item in a.items_view() { if b.contains(item) { let _ = out.insert(item.clone()) } }
+    out
+}
+
+// Notes what Docker holds before this job starts in it. Why it may not start.
+priv fn docker_before(c: JobComputer, id: str) -> str needs { std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
+    let .Some(left) = docker_after(c, "") else { return "Docker does not answer" }
+    if left > 0 { return "an earlier job left $left things in Docker" }
+    let .Some(now) = docker_objects(c) else { return "Docker does not answer" }
+    if docker_book_save(id, now, []) { "" } else { "no record of it could be kept" }
+}
+
+test "the slice counts only with a limit for memory, swap and processes" {
+    assert slice_most("1073741824\n", "0\n", "16384\n") == 1073741824
+    assert slice_most("max\n", "0\n", "16384\n") == 0 && slice_most("1\n", "max\n", "9\n") == 0 && slice_most("1\n", "0\n", "max\n") == 0
+    assert slice_most("1\n", "", "9\n") == 0
+}
+
+test "the job user is another one than the runner" {
+    let users = "root:x:0:0::/:/bin/sh\ntico-job:x:991:990::/nonexistent:/usr/sbin/nologin\n"
+    let found = job_user_in(users, 1000)
+    assert found.uid == "991" && found.gid == "990"
+    assert job_user_in(users, 991).uid.is_empty() && job_user_in("root:x:0:0::/:/bin/sh", 1000).uid.is_empty()
+    assert job_user_in("tico-job:x:0:0::/:/bin/sh", 1000).uid.is_empty()
+    let words = job_user_words("990", ["A=b"])
+    assert words[0] == "/usr/bin/sudo" && words.contains("#990") && words.contains("--no-new-privs") && words[words.len()-1] == "A=b"
+}
+
+test "a job user's path has nothing of the runner's home" {
+    assert path_outside("/home/user/.local/bin:/usr/bin:bin:/home/username/bin", "/home/user") == "/usr/bin:/home/username/bin"
+    assert path_outside("/home/user/bin", "/home/user") == SYSTEM_PATH && path_outside("/a:/b", "/") == "/a:/b"
+}
+
+test "Docker is looked at with an image that has a name" {
+    let listed = "sha256:1 <none>:<none>\nsha256:2 acme/app:1\nsha256:3 busybox:latest\n"
+    assert probe_image(listed, "") == "sha256:3" && probe_image(listed, "acme/app:1") == "sha256:2"
+    assert probe_image(listed, "other:1").is_empty() && probe_image("sha256:1 <none>:<none>", "").is_empty()
+}

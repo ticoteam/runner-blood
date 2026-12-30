@@ -51,13 +51,19 @@ priv fn probe_limits(limits: str, memory: u64) -> bool needs { std.sys.Process }
 }
 
 // The start of a wrapped command, or nothing when turns have no limits. They
-// are on only where the operator asks. Without users for the bots a turn never
-// fails for want of them. With them it does, and `why` says what is missing.
-priv fn turn_limits(mut why: str) -> str
+// are on where the operator asks, and by themselves on a Tico cloud machine
+// whose bots have no users. Without users for the bots a turn never fails for
+// want of them. With them it does, and `why` says what is missing. `slice` is
+// the folder of the slice that turns and jobs share, where there is one.
+priv fn turn_limits(mut why: str, mut slice: str) -> str
     needs { Local, runner.isolation.Probe, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let wanted = header_lower(host_env("TICO_TURN_LIMITS"))
-    let off: Vec<str> = ["", "0", "off", "no", "false"]
+    let off: Vec<str> = ["0", "off", "no", "false"]
     if Local.darwin() == 1 || off.contains(wanted) { return "" }
+    let cloud = Local.users_on() == 0 && cloud_machine()
+    if wanted.is_empty() && !cloud { return "" }
+    // A provider's sandbox is the limit on its own turns, and has no systemd.
+    if wanted.is_empty() && !(std.sys.Fs.exists("/run/systemd/system") ?? false) { return "" }
     let unit = host_env("TICO_SYSTEMD_UNIT")
     let ask = std.json.object()
     ask.push("op", .Str("limits"))
@@ -66,6 +72,7 @@ priv fn turn_limits(mut why: str) -> str
     ask.push("memory", .Str(host_env("TICO_TURN_MEMORY_MAX")))
     ask.push("cpu", .Str(host_env("TICO_TURN_CPU_QUOTA")))
     ask.push("turn_limits", .Str(wanted))
+    ask.push("cloud", .Bool(cloud))
     ask.push("runner_unit", .Str(unit.clone()))
     ask.push("booted", .Bool(std.sys.Fs.exists("/run/systemd/system") ?? false))
     let (memory, cpu, problem) = limit_numbers(ask.finish())
@@ -80,7 +87,16 @@ priv fn turn_limits(mut why: str) -> str
     }
     let limits = "$program\n--turn-scope\n/usr/bin/busctl\n$memory\n$cpu\n$unit\n$bus\n--"
     let own = if users { 1 } else { 0 }
-    if problem.is_empty() && (Local.limits_open(memory, cpu, unit, bus, own) != 1 || (!users && !probe_limits(limits, memory))) { problem = "systemd did not give a test process its own limits" }
+    if problem.is_empty() && !users && Local.limits_open(memory, cpu, unit, bus, 0) == 1 {
+        let (folder, missing) = work_slice(place, bus)
+        let shared = "$program\n--turn-scope\n/usr/bin/busctl\n$memory\n$cpu\n$unit\n$bus\n$WORK_SLICE\n--"
+        if missing.is_empty() && !probe_limits(shared, memory) { missing = "systemd did not give a test process its place in $WORK_SLICE" }
+        if missing.is_empty() {
+            slice = folder
+            limits = shared
+        } else { std.sys.Stdio.eprintln("Tico runner: turns and jobs have no memory limit together: $missing") }
+    }
+    if problem.is_empty() && (Local.limits_open(memory, cpu, unit, bus, own) != 1 || (!users && slice.is_empty() && !probe_limits(limits, memory))) { problem = "systemd did not give a test process its own limits" }
     if !problem.is_empty() {
         if users { why = "turns cannot have the limits of TICO_TURN_LIMITS, so none starts here: $problem"; return "" }
         std.sys.Stdio.eprintln("Tico runner: turns run without memory or CPU limits: $problem")

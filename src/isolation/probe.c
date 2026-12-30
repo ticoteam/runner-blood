@@ -21,6 +21,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/un.h>
+#include <netinet/in.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -1015,7 +1016,8 @@ static int run_quietly(const char *const *argv) {
 /* Asks the user's systemd for a scope that holds this process, with a memory
  * ceiling and, unless it is "0", a CPU quota. The scope ends with the runner's
  * unit. With `own` that end is at once: else what ignores a polite one would
- * outlive a killed runner by 90 seconds. systemd moves the process shortly
+ * outlive a killed runner by 90 seconds. A scope in a slice is a job's or a
+ * turn's of a runner without users, and has 5 seconds. systemd moves the process shortly
  * after it answers, so this waits: anything started before the move would stay
  * outside. */
 static int enter_scope(const char *busctl, const char *memory, const char *cpu, const char *runner,
@@ -1025,7 +1027,7 @@ static int enter_scope(const char *busctl, const char *memory, const char *cpu, 
     if (size <= 0 || (size_t)size >= sizeof address) return 0;
     snprintf(pid, sizeof pid, "%d", (int)getpid());
     int quota = strcmp(cpu, "0") != 0;
-    char count[2] = {(char)('6' + quota + (slice != NULL) + own), 0};
+    char count[2] = {(char)('6' + quota + 2 * (slice != NULL) + own), 0};
     const char *argv[48] = {busctl, address, "--timeout=5", "call", "org.freedesktop.systemd1",
         "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit",
         "ssa(sv)a(sa(sv))", unit, "fail", count,
@@ -1034,7 +1036,7 @@ static int enter_scope(const char *busctl, const char *memory, const char *cpu, 
     int n = 0;
     while (argv[n]) ++n;
     if (quota) { argv[n++] = "CPUQuotaPerSecUSec"; argv[n++] = "t"; argv[n++] = cpu; }
-    if (slice) { argv[n++] = "Slice"; argv[n++] = "s"; argv[n++] = slice; }
+    if (slice) { argv[n++] = "Slice"; argv[n++] = "s"; argv[n++] = slice; argv[n++] = "TimeoutStopUSec"; argv[n++] = "t"; argv[n++] = "5000000"; }
     if (own) { argv[n++] = "KillSignal"; argv[n++] = "i"; argv[n++] = "9"; }
     argv[n] = "0";
     if (!run_quietly(argv)) return 0;
@@ -1237,6 +1239,100 @@ int32_t dev_turn_scope(const char *args, size_t n) {
     (void)args; (void)n;
     return 2;
 #endif
+}
+
+#ifdef __linux__
+/* The first line of a small file of the kernel, without its end. */
+static int first_line(const char *folder, const char *name, char *out, size_t cap) {
+    char path[PATH_MAX + 64];
+    snprintf(path, sizeof path, "%s/%s", folder, name);
+    FILE *file = fopen(path, "re");
+    int ok = file && fgets(out, (int)cap, file);
+    if (file) fclose(file);
+    if (ok) out[strcspn(out, "\n")] = 0;
+    return ok;
+}
+
+/* 1 when this process is in that scope right under that slice, and the slice
+ * still has a ceiling for memory and processes. Whoever runs as this user can
+ * change a slice while the runner goes on. */
+static int in_slice(const char *slice, const char *unit) {
+    char line[PATH_MAX], folder[PATH_MAX + 32] = "", end[400], said[64];
+    FILE *file = fopen("/proc/self/cgroup", "re");
+    snprintf(end, sizeof end, "/%s/%s", slice, unit);
+    while (file && fgets(line, sizeof line, file)) {
+        line[strcspn(line, "\n")] = 0;
+        size_t size = strlen(line), tail = strlen(end);
+        if (strncmp(line, "0::/", 4) || size < tail + 3 || strcmp(line + size - tail, end)) continue;
+        line[size - strlen(unit) - 1] = 0;
+        snprintf(folder, sizeof folder, "/sys/fs/cgroup%s", line + 3);
+    }
+    if (file) fclose(file);
+    return *folder && first_line(folder, "memory.max", said, sizeof said) && isdigit((unsigned char)*said) &&
+        first_line(folder, "pids.max", said, sizeof said) && isdigit((unsigned char)*said) &&
+        first_line(folder, "memory.swap.max", said, sizeof said) && !strcmp(said, "0");
+}
+#endif
+
+/* The first process of a job where the bots have no users. The words are
+ * "must" or "may", busctl, memory, the runner's unit, the bus address, the
+ * slice, the start of the scope's name, "--" and the command. A job that must
+ * have its limits does not start without them: 125, and why on its output. */
+int32_t dev_job_scope(const char *args, size_t n) {
+#ifdef __linux__
+    char *text = n ? copy_bytes(args, n) : NULL;
+    char **words = text ? split_nul(text, n, 1024) : NULL;
+    int count = 0;
+    char unit[160];
+    while (words && words[count]) ++count;
+    if (count < 9 || strcmp(words[7], "--") || !scope_stem(words[6]) || words[1][0] != '/') return 2;
+    snprintf(unit, sizeof unit, "%s-%d.scope", words[6], (int)getpid());
+    int kept = enter_scope(words[1], words[2], "0", words[3], words[4], words[5], unit, 0) && in_slice(words[5], unit);
+    if (!kept && !strcmp(words[0], "must")) {
+        dprintf(1, "tico-runner: this job was not kept to its limits\n");
+        return 125;
+    }
+    execve(words[8], words + 8, environ);
+    dprintf(2, "tico-runner: cannot start %s\n", words[8]);
+    return 127;
+#else
+    (void)args; (void)n;
+    return 2;
+#endif
+}
+
+/* 1 when something takes a connection at this socket, or at this port of the
+ * computer itself. One that is too busy to take it is there too. */
+int32_t dev_answers(const char *place, size_t n) {
+    char text[sizeof((struct sockaddr_un *)0)->sun_path];
+    struct sockaddr_un local = {.sun_family = AF_UNIX};
+    struct sockaddr_in near = {.sin_family = AF_INET};
+    if (!text_of(text, sizeof text, place, n)) return 0;
+    int port = *text == '/' ? 0 : atoi(text);
+    int fd = socket(port ? AF_INET : AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    fcntl(fd, F_SETFL, O_NONBLOCK);
+    memcpy(local.sun_path, text, strlen(text) + 1);
+    near.sin_port = htons((uint16_t)port);
+    near.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int found = !connect(fd, port ? (struct sockaddr *)&near : (struct sockaddr *)&local, port ? sizeof near : sizeof local);
+    if (!found && errno == EAGAIN) found = 1;
+    if (!found && errno == EINPROGRESS) {
+        struct pollfd wait = {.fd = fd, .events = POLLOUT};
+        int problem = 1;
+        socklen_t size = sizeof problem;
+        found = poll(&wait, 1, 2000) == 1 && !getsockopt(fd, SOL_SOCKET, SO_ERROR, &problem, &size) && !problem;
+    }
+    close(fd);
+    return found;
+}
+
+/* Whose this folder is, or -1 when it is none. A link is none. */
+int64_t dev_folder_owner(const char *path, size_t n) {
+    char text[PATH_MAX];
+    struct stat s;
+    return text_of(text, sizeof text, path, n) && !lstat(text, &s) && S_ISDIR(s.st_mode) ? (int64_t)s.st_uid : -1;
 }
 
 void dev_isolation_pause(uint64_t ms) { pause_ms(ms > 5000 ? 5000 : ms); }

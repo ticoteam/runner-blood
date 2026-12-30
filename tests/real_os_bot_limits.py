@@ -23,16 +23,14 @@ cat /sys/fs/cgroup$at/memory.max /sys/fs/cgroup$at/memory.swap.max /proc/self/oo
 """
 
 
-class Service(Bots):
-    """The same two bots without a repository, so that nothing here needs GitHub."""
+class JobHub:
+    """The hub's side of the jobs of one computer."""
 
-    def __init__(self, runner, root):
-        super().__init__(runner, root)
+    def __init__(self, *words):
+        super().__init__(*words)
         self.jobs, self.ends = {}, {}
 
     def answer(self, path, body, token):
-        if path == "runners/assignments" and token == RUNNER_TOKEN:
-            return 200, [dict(bot=bot, runner_id="live-1", config=self.setup()) for bot in BOTS]
         if path.startswith("runners/compute/") and token == RUNNER_TOKEN:
             job = path.rsplit("/", 1)[1]
             if job not in self.jobs:
@@ -56,6 +54,15 @@ class Service(Bots):
     def end(self, job):
         self.wait(lambda: job in self.ends, 180, f"the end of job {job}")
         return self.ends[job]
+
+
+class Service(JobHub, Bots):
+    """The same two bots without a repository, so that nothing here needs GitHub."""
+
+    def answer(self, path, body, token):
+        if path == "runners/assignments" and token == RUNNER_TOKEN:
+            return 200, [dict(bot=bot, runner_id="live-1", config=self.setup()) for bot in BOTS]
+        return super().answer(path, body, token)
 
     def start(self, unit, **extra):
         self.unit = f"{unit}.service"

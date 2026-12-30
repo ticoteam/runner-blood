@@ -248,12 +248,12 @@ priv fn start() -> u8 needs { Local, JobProcess, runner.isolation.Probe, runner.
     while std.sys.Env.arg(i) is .Some(a) {
         i += 1
         // The rest is a provider's own command, --config and all.
-        if i == 1 && a == "--turn-scope" {
+        if i == 1 && (a == "--turn-scope" || a == "--job-scope") {
             while std.sys.Env.arg(i) is .Some(word) {
                 args.push(word.clone())
                 i += 1
             }
-            return runner.isolation.enter_turn(args)
+            return if a == "--turn-scope" { runner.isolation.enter_turn(args) } else { runner.isolation.enter_job(args) }
         }
         if arg(args, 0) != "gh" && (a == "--config" || a.starts_with("--config=")) {
             if configured { return usage_error("repeated --config") }

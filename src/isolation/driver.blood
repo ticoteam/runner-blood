@@ -12,6 +12,9 @@ pub extern service Probe {
     fn signal(pid: u64, start: u64, uid: u64, number: i32) -> i32 = "dev_process_signal"
     fn pause(ms: u64) = "dev_isolation_pause"
     fn turn_scope(words: [u8]) -> i32 = "dev_turn_scope"
+    fn job_scope(words: [u8]) -> i32 = "dev_job_scope"
+    fn answers(place: [u8]) -> i32 = "dev_answers"
+    fn folder_owner(path: [u8]) -> i64 = "dev_folder_owner"
     fn space(path: [u8], which: i32) -> u64 = "dev_disk_space"
     fn survey(path: [u8], mut out: [u8]) -> u64 = "dev_disk_survey"
     fn held(path: [u8]) -> i32 = "dev_disk_held"
@@ -225,6 +228,14 @@ priv fn step(mut w: World, e: Input) -> str needs { std.sys.Fs, Probe } {
 pub fn enter_turn(words: Vec<str>) -> u8 needs { Probe } {
     let packed = packed_rows(words)
     let code = Probe.turn_scope(packed.view_of())
+    if code == 127 { 127 } else { 2 }
+}
+
+// The words after --job-scope, in the same way.
+pub fn enter_job(words: Vec<str>) -> u8 needs { Probe } {
+    let packed = packed_rows(words)
+    let code = Probe.job_scope(packed.view_of())
+    if code == 125 { return 125 }
     if code == 127 { 127 } else { 2 }
 }
 

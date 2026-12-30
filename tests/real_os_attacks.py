@@ -1,0 +1,252 @@
+"""One attack for each protection that keeps the users of one computer apart.
+
+    python3 tests/real_os_attacks.py RUNNER [--unprotected]
+
+`--unprotected` takes a runner that ci/unprotected.py built, from which exactly
+these protections were taken out. There every attack has to succeed. So a check
+that would also pass without its protection is a red run."""
+import json
+import os
+from pathlib import Path
+import statistics
+import sys
+import tempfile
+import time
+
+import real_os_bots
+from real_os import RUNNER_TOKEN, eventually, hosted, root_call, suite
+from real_os_bot_limits import service
+from real_os_bots import BOTS, bots, git_token, journal
+from real_os_disk import commit, git
+from real_os_git import INNER, Site, enter
+
+
+class Reached(AssertionError):
+    """The attack worked."""
+
+
+def holds(fact, what):
+    if not fact:
+        raise Reached(what)
+
+
+def owners(bench):
+    rows = root_call("find", bench.state / "users", "-mindepth", "1", "-maxdepth", "1", "-printf", "%U %f\n").stdout
+    return {name: int(number) for number, name in (line.split(" ", 1) for line in rows.splitlines())}
+
+
+def deleted_number(suite):
+    """The user number of a deleted agent never goes to a new one."""
+    with bots(suite) as bench:
+        staff = ["demo"]
+        answer = bench.answer
+
+        def staffed(path, body, token):
+            if path == "runners/assignments" and token == RUNNER_TOKEN:
+                return 200, [dict(bot=bot, runner_id="live-1", config=bench.setup()) for bot in staff]
+            return answer(path, body, token)
+
+        bench.answer = staffed
+        left = bench.root / "journal/left-behind"
+        bench.script("leave", f"umask 077; echo secret > {left}; id -u\n")
+        bench.script("look", f"id -u; cat {left} 2>/dev/null; true\n")
+        bench.script("first", "id -u\n")
+        bench.start()
+        assert bench.ended(bench.send("first"))["outcome"] == "completed"
+        bench.halt()
+        staff.append("gone")
+        bench.start()
+        assert bench.ended(bench.send("leave", bot="gone"))["outcome"] == "completed"
+        gone = int(journal(bench, "leave")["out"])
+        bench.halt()
+        assert gone == max(owners(bench).values()), "the deleted agent is not the newest user, so this proves nothing"
+        for folder in (bench.state / "users/gone", bench.work / ".bots/gone"):
+            root_call("rm", "-rf", folder)
+        staff[-1] = "fresh"
+        bench.start()
+        assert bench.ended(bench.send("look", bot="fresh"))["outcome"] == "completed"
+        said = journal(bench, "look")["out"].split()
+        holds(int(said[0]) != gone, f"the new agent is user {gone}, as the deleted one was")
+        assert "secret" not in said, said
+        bench.halt()
+
+
+def shared_browser(suite):
+    """The browser that agents share runs as a user of its own, and never as root."""
+    with bots(suite) as bench:
+        browser = bench.root / "bin/browser"
+        browser.write_text(f"#!/bin/bash\nid -u > {bench.root}/journal/browser-$$\nexit 1\n")
+        browser.chmod(0o755)
+        answer, waiting, reports = bench.answer, [], []
+        waiting.append(dict(id="one", account="acme", tool="browser", verb="open", args=dict(url="https://form.invalid"),
+                            sites=["form.invalid"], profile="primary", where="central", expires_in=30))
+
+        def browsing(path, body, token):
+            if path == "config":
+                return 200, dict(readiness_browser=True)
+            if path.startswith("runner-browser-commands?"):
+                given, waiting[:] = list(waiting), []
+                return 200, dict(commands=given)
+            if path.startswith("runner-browser-commands/"):
+                reports.append(body)
+                return 200, {}
+            return answer(path, body, token)
+
+        bench.answer = browsing
+        bench.start(TICO_BROWSER_PATH=str(browser))
+        bench.wait(lambda: reports, 90, "the browser's report")
+        started = [int(path.read_text()) for path in (bench.root / "journal").glob("browser-*")]
+        assert started, f"no browser was started: {reports}"
+        holds(0 not in started, "the shared browser runs as root")
+        assert set(started) == {owners(bench)[".browser"]}, (started, owners(bench))
+        bench.halt()
+
+
+def named_pipe(suite):
+    """A named pipe where the run loop reads a file of an agent stops nobody."""
+    with bots(suite) as bench:
+        answer = bench.answer
+
+        def pushing(path, body, token):
+            if path.startswith("runners/desired?"):
+                return 200, dict(features=dict(run_pushes=True))
+            if path == "runners/me/worktrees":
+                return 200, dict(worktrees=[])
+            status, said = answer(path, body, token)
+            if path == "jobs/claim" and said["attempt"] and "trap" in said["attempt"]["id"]:
+                said["attempt"].update(task=dict(id="t-trap"), worktrees=[dict(path="trap")])
+            return status, said
+
+        bench.answer = pushing
+        trap = bench.work / ".bots/demo/trap"
+        bench.script("trap", f"set -e; mkdir -p {trap}/own; echo 'gitdir: {trap}/own' > {trap}/.git; mkfifo {trap}/own/commondir\n")
+        bench.script("other", "id -u\n")
+        bench.start()
+        bench.ready()
+        # The hub's word on pushes has to be here before the turn is.
+        bench.beat()
+        bench.beat()
+        trapped = bench.send("trap")
+        eventually(lambda: (bench.root / "journal/trap").exists(), 90, "the trap")
+        assert journal(bench, "trap")["code"] == 0, journal(bench, "trap")
+        other = bench.send("other", bot="other")
+        end = time.monotonic() + 60
+        while time.monotonic() < end and not {trapped, other} <= set(bench.completions):
+            time.sleep(.1)
+        holds({trapped, other} <= set(bench.completions), f"the run loop stands still; ended: {list(bench.completions)}")
+        bench.halt()
+
+
+# Asks nothing and hangs up only when it is thrown out, from many places at once.
+CROWD = r"""
+import os, socket, sys, threading, time
+address, release = sys.argv[1:]
+def sit():
+    while not os.path.exists(release):
+        try:
+            with socket.socket(socket.AF_UNIX) as seat:
+                seat.connect(address)
+                seat.recv(1)
+        except OSError:
+            pass
+        time.sleep(.1)
+crowd = [threading.Thread(target=sit) for _ in range(300)]
+for each in crowd: each.start()
+open(release + ".crowd", "w").close()
+for each in crowd: each.join()
+"""
+
+
+def git_crowd(suite):
+    """An agent that takes every place at the Git desk leaves room for the others."""
+    with bots(suite) as bench:
+        (bench.root / "bin/crowd").write_text(CROWD)
+        bench.script("crowd", '/usr/bin/python3 @/bin/crowd "$TICO_CRED_SOCKET" @/pids/release\n')
+        bench.script("ask", """for i in 1 2 3 4 5; do
+    began=$(date +%s%N)
+    token=$(printf 'protocol=https\\nhost=github.com\\npath=acme/other.git\\n\\n' | timeout 40 git credential fill | sed -n 's/^password=//p')
+    echo "$(( ($(date +%s%N) - began) / 1000000 )) $token"
+done
+""")
+        bench.start()
+        bench.ready()
+        crowd = bench.send("crowd")
+        eventually(lambda: (bench.root / "pids/release.crowd").exists(), 90, "the crowd")
+        time.sleep(3)
+        done = bench.ended(bench.send("ask", bot="other"), 300)
+        assert done["outcome"] == "completed", done
+        rows = [line.split() for line in journal(bench, "ask")["out"].splitlines()]
+        (bench.root / "pids/release").write_text("0")
+        assert bench.ended(crowd)["outcome"] == "completed"
+        waited = [int(row[0]) for row in rows]
+        holds(all(row[1:] == [git_token("other")] for row in rows), f"no token for the other agent: {rows}")
+        middle = statistics.median(waited)
+        holds(middle < 2000, f"the other agent waits {middle:.0f} ms for a token")
+        bench.halt()
+        return f"the other agent waits {middle:.0f} ms"
+
+
+def job_leftovers(suite):
+    """What a job leaves in the places everyone writes to is gone before its user has another job."""
+    places = ("/tmp", "/var/tmp", "/dev/shm")
+    with service(suite) as bench:
+        bench.start("tico-bots-attacks")
+        bench.beat()
+        put = "".join(f"mkdir {place}/tico-left; echo planted > {place}/tico-left/note; chmod 0 {place}/tico-left; " for place in places)
+        first = bench.end(bench.job(f"{put} ipcmk -M 4096 > /dev/null; id -u\n"))
+        assert first["state"] == "done", first
+        user = first["log"].split()[-1]
+        look = "id -u; " + "".join(f"[ ! -e {place}/tico-left ] || echo {place}; " for place in places)
+        look += "awk -v me=\"$(id -u)\" 'NR > 1 && $8 == me { print \"shared memory\" }' /proc/sysvipc/shm\n"
+        same = False
+        for _ in range(6):
+            done = bench.end(bench.job(look))
+            assert done["state"] == "done", done
+            rows = done["log"].splitlines()
+            if rows[0] == user:
+                same = True
+                holds(rows[1:] == [], f"the next job of user {user} finds {rows[1:]}")
+        assert same, "no later job had the same user, so this proves nothing"
+        bench.halt()
+
+
+def expect_reached(check):
+    """The same check against a runner without the protection."""
+    def broken(suite):
+        try:
+            check(suite)
+        except Reached as what:
+            return f"without its protection: {what}"
+        raise AssertionError("passes although its protection is gone")
+    broken.__name__ = check.__name__
+    return broken
+
+
+if __name__ == "__main__":
+    if not sys.platform.startswith("linux"):
+        print("skipped: a user for each agent needs Linux")
+        raise SystemExit
+    hosted()
+    unprotected = "--unprotected" in sys.argv
+    checks = [deleted_number, shared_browser, named_pipe, git_crowd]
+    if INNER not in os.environ:
+        # The service manager's units are outside the network namespace.
+        failed = os.fork()
+        if not failed:
+            enter()
+        failed = os.waitstatus_to_exitcode(os.waitpid(failed, 0)[1])
+        checks = [job_leftovers]
+    else:
+        failed = 0
+        SITE = real_os_bots.SITE = Site(Path(os.environ[INNER]))
+        with tempfile.TemporaryDirectory() as seed:
+            for name in BOTS:
+                SITE.tokens[git_token(name)] = {f"acme/{name}"}
+                path = Path(seed) / name
+                git(Path(seed), "clone", "--quiet", str(SITE.bare(f"acme/{name}")), name)
+                git(path, "checkout", "--quiet", "-B", "main")
+                commit(path, "AGENTS.md")
+                git(path, "push", "--quiet", "origin", "main")
+    sys.argv = [word for word in sys.argv if word != "--unprotected"]
+    suite().run(*(expect_reached(check) if unprotected else check for check in checks))
+    raise SystemExit(failed)

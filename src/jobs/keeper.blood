@@ -45,6 +45,14 @@ priv fn one_line(script: str) -> str { script.replace("\n", " ") }
 // The command comes from a file, because it may be long and have many lines.
 // The kernel ends a job before a turn, and turns come first on the processor.
 priv const KEEP_RUN: str = r#"exec </dev/null 2>&1; command=$(cat "$1") && rm -f "$1" || exit 126; echo 900 2>/dev/null >/proc/self/oom_score_adj; exec nice -n 10 /bin/sh -c "$command""#
+// The same for a job that another user runs: it may not enter the runner's
+// folders, so its folder is a word and its command comes in.
+priv const KEEP_RUN_LENT: str = r#"exec 2>&1; cd "$1/work" || exit 126; command=$(cat); exec </dev/null; echo 900 2>/dev/null >/proc/self/oom_score_adj; exec nice -n 10 /bin/sh -c "$command""#
+// $1 is the file that the words after it read, or nothing.
+priv const KEEP_FEED: str = r#"exec <"$1" || exit 126; shift; exec "$@""#
+priv const KEEP_FEED_ONCE: str = r#"exec 2>&1; exec <"$1" || exit 126; rm -f "$1"; shift; exec "$@""#
+priv const KEEP_COPY: str = r#"from=$1; shift; tar -C "$from" -cf - . | "$@""#
+priv const KEEP_COPY_IN: str = r#"exec 2>&1; mkdir -p -m 700 "$1" && rm -rf "$1/new" && mkdir "$1/new" && tar -C "$1/new" -xf -"#
 priv const KEEP_GIT: str = r#"exec 2>&1; exec git "$@""#
 
 priv struct Keep {
@@ -53,6 +61,15 @@ priv struct Keep {
     home: str
     // The user that has the job's files and runs its command, else nothing.
     user: str = ""
+    // Without users for the bots: whether the command starts in the slice that
+    // turns and jobs share, "must" or "may", and that slice's folder.
+    place: str = ""
+    slice: str = ""
+    // The group of the computer's own user for jobs, and whether this job runs
+    // as that user.
+    group: str = ""
+    lent: bool = false
+    docker: bool = false
     // The runner is gone, or this job should not run on.
     quit: bool = false
     stopped: bool = false
@@ -71,6 +88,7 @@ priv struct JobTerms {
     repo: str = ""
     revision: str = ""
     restartable: bool = false
+    docker: bool = false
     files: str = ""
 }
 
@@ -107,7 +125,7 @@ priv fn read_job(row: std.json.Value) -> JobTerms {
         assigned: string(row, "assigned_at"), command: string(row, "command"),
         memory: json_amount(row, "memory_gb"), hours: json_amount(row, "hours"), disk: json_amount(row, "disk_gb"),
         repo: string(row, "repo"), revision: string(row, "ref"),
-        restartable: flag(row, "restartable"), files: string(row, "files_base64"),
+        restartable: flag(row, "restartable"), docker: flag(row, "docker"), files: string(row, "files_base64"),
     }
 }
 
@@ -177,6 +195,34 @@ priv fn keep_tool_until(mut k: Keep, script: str, args: Vec<str>, folder: str, v
     let out = std.bytes.Bytes.new()
     let words: Vec<str> = ["-c", script.clone(), "sh"]
     for arg in args { words.push(arg.clone()) }
+    keep_ran(mut k, words, folder, vars, limit, most_ms)
+}
+
+// The words that start a script as the user of this job, in a scope that the
+// kernel can end: sudo is no process that this one may signal.
+priv fn keep_lent_words(k: Keep, script: str, args: Vec<str>) -> Vec<str> needs { Local, runner.isolation.Probe } {
+    let words = job_scope_words(false, 1073741824, "tico-job-tool-${k.id}")
+    for word in job_user_words(k.group, ["PATH=$SYSTEM_PATH", "HOME=/"]) { words.push(word.clone()) }
+    for word in ["/bin/sh", "-c", script.clone(), "sh"] { words.push(word.clone()) }
+    for arg in args { words.push(arg.clone()) }
+    words
+}
+
+// A tool that works in the job's folder, as whoever that belongs to. `feed` is
+// a file that it reads, or nothing.
+priv fn keep_there(mut k: Keep, script: str, args: Vec<str>, feed: str, limit: u64, minutes: u64)
+    -> (i64, std.bytes.Bytes) needs { Local, runner.isolation.Probe, std.sys.Process } {
+    if !k.lent { return keep_tool(mut k, script, args, "/", real_inherited(), limit, minutes) }
+    let words: Vec<str> = [empty_or(feed, "/dev/null")]
+    for word in keep_lent_words(k, script, args) { words.push(word.clone()) }
+    let (code, out) = keep_tool(mut k, KEEP_FEED, words, "/", real_inherited(), limit, minutes)
+    if code < 0 { let _ = scopes_end(k.slice, k.id) }
+    (code, out)
+}
+
+priv fn keep_ran(mut k: Keep, words: Vec<str>, folder: str, vars: Map<str, str>, limit: u64, most_ms: u64)
+    -> (i64, std.bytes.Bytes) needs { Local } {
+    let out = std.bytes.Bytes.new()
     let run = RealRun {}
     if !real_run_begin(mut run, "/bin/sh", words, folder, vars, 0) { return (-1, out) }
     let .Some(c) = run.child else { return (-1, out) }
@@ -222,7 +268,7 @@ priv fn keep_last_line(out: std.bytes.Bytes, otherwise: str) -> str {
 
 // With a user of its own a job lies in that user's folder, and this process has
 // that user's rights for all but the records.
-priv fn keep_folder(k: Keep) -> str { if k.user.is_empty() { "${k.home}/jobs/${k.id}" } else { "${k.home}/users/${k.user}/${k.id}" } }
+priv fn keep_folder(k: Keep) -> str { if k.lent { "$JOB_ROOT/${k.id}" } else if k.user.is_empty() { "${k.home}/jobs/${k.id}" } else { "${k.home}/users/${k.user}/${k.id}" } }
 priv fn keep_beside(k: Keep, tail: str) -> str { if k.user.is_empty() { keep_path(k, tail) } else { "${keep_folder(k)}$tail" } }
 priv fn keep_mark(k: Keep) -> str needs { Local } { if k.user.is_empty() { k.id.clone() } else { "${k.id}-u${Local.users_acting()}" } }
 priv fn keep_scope(k: Keep) -> str { "tico-job-${k.id}" }
@@ -293,14 +339,15 @@ priv fn keep_report(mut k: Keep, receipt: std.json.Value) -> bool needs { Local,
 }
 
 // True once no process of this job is left.
-priv fn keep_sweep(k: Keep) -> bool needs { Local, std.sys.Fs, runner.isolation.Probe } {
+priv fn keep_sweep(k: Keep) -> bool needs { Local, std.sys.Fs, runner.isolation.Probe, std.sys.Process } {
     let reply = json(runner.isolation.run(sweep_request([keep_mark(k)])).trim())
+    let ended = scopes_end(k.slice, k.id)
     // Nothing but this job runs as its user.
     if !k.user.is_empty() { return Local.users_end() == 1 }
-    string(reply, "error").is_empty() && number(reply, "left", 1) == 0
+    ended && string(reply, "error").is_empty() && number(reply, "left", 1) == 0
 }
 
-priv fn keep_clear(mut k: Keep) -> bool needs { Local, std.sys.Fs, runner.isolation.Probe } {
+priv fn keep_clear(mut k: Keep) -> bool needs { Local, std.sys.Fs, runner.isolation.Probe, std.sys.Process } {
     let swept = keep_sweep(k)
     if !k.user.is_empty() {
         // Its folder keeps this user from the next job until all of it is gone.
@@ -309,11 +356,21 @@ priv fn keep_clear(mut k: Keep) -> bool needs { Local, std.sys.Fs, runner.isolat
         if code != 0 { return false }
     }
     let gone = true
+    // An earlier start may have run as the other user of the two.
+    let lent = k.lent
+    k.lent = false
+    if !k.group.is_empty() && !((try std.sys.Fs.lstat("$JOB_ROOT/${k.id}")) is .Err(_)) {
+        k.lent = true
+        let (code, _) = keep_there(mut k, KEEP_CLEAR, ["$JOB_ROOT/${k.id}"], "", 65536, 30)
+        k.lent = false
+        if code != 0 { gone = false }
+    }
     for path in [keep_folder(k), keep_beside(k, ".checkout"), keep_beside(k, ".files"), keep_beside(k, ".command")] {
         if (try std.sys.Fs.lstat(path)) is .Err(_) { continue }
         let (code, _) = keep_tool(mut k, KEEP_CLEAR, [path.clone()], "/", real_inherited(), 65536, 30)
         if code != 0 { gone = false }
     }
+    k.lent = lent
     // The record goes last, so what could not be deleted is still known.
     if gone { keep_forget(k) }
     gone
@@ -338,7 +395,8 @@ priv fn keep_git_vars(token: str) -> Map<str, str> needs { Local } {
 
 // Exactly one commit, in "new" beside the job's files. The word "later" means
 // that the hub did not answer. Any other word is why it can never work.
-priv fn keep_checkout(mut k: Keep, job: JobTerms) -> str needs { Local, std.sys.Fs, std.sys.Stdio } {
+priv fn keep_checkout(mut k: Keep, job: JobTerms) -> str
+    needs { Local, std.sys.Fs, std.sys.Stdio, runner.isolation.Probe, std.sys.Process } {
     if !repo_name(job.repo) || !commit_name(job.revision) { return "It names no repository and commit" }
     let at = std.json.encode(job.assigned)
     let grant = exchange(k.port, "POST", "runners/compute/${k.id}/repo-token", "{\"assigned_at\":$at}", "", 2000000)
@@ -366,16 +424,31 @@ priv fn keep_checkout(mut k: Keep, job: JobTerms) -> str needs { Local, std.sys.
         if code != 0 { return "Its repository could not be fetched: $said" }
     }
     if said.trim() != header_lower(job.revision) { return "Its repository could not be fetched: GitHub gave another commit" }
+    if k.lent {
+        // That user gets a copy, and never the token.
+        let _ = try std.sys.Fs.remove("$private_folder/.git/FETCH_HEAD")
+        let words: Vec<str> = [private_folder.clone()]
+        for word in keep_lent_words(k, KEEP_COPY_IN, [keep_folder(k)]) { words.push(word.clone()) }
+        let (copied, _) = keep_tool(mut k, KEEP_COPY, words, "/", real_inherited(), 1048576, 15)
+        if copied < 0 { let _ = scopes_end(k.slice, k.id) }
+        let _ = keep_tool(mut k, KEEP_CLEAR, [private_folder.clone()], "/", real_inherited(), 65536, 10)
+        return if copied == 0 { "" } else { "Its repository could not be fetched: its files could not be copied" }
+    }
     let place = r#"rm -f "$1/.git/FETCH_HEAD" && mkdir -p "$2" && rm -rf "$2/new" && mv "$1" "$2/new""#
     let (moved, _) = keep_tool(mut k, place, [private_folder.clone(), keep_folder(k)], "/", real_inherited(), 65536, 10)
     if moved == 0 { "" } else { "Its repository could not be fetched: its files could not be copied" }
 }
 
 // Files, checkout and folders. Empty when all is in place.
-priv fn keep_prepare(mut k: Keep, job: JobTerms) -> str needs { Local, std.sys.Fs, std.sys.Stdio } {
+priv fn keep_prepare(mut k: Keep, job: JobTerms) -> str
+    needs { Local, std.sys.Fs, std.sys.Stdio, runner.isolation.Probe, std.sys.Process } {
     if k.user.is_empty() && (!job_dir("jobs") || !job_dir("compute-jobs")) { return "No folder for it" }
     let folder = keep_folder(k)
     let there = std.sys.Fs.exists("$folder/work") ?? false
+    if k.lent {
+        let (code, _) = keep_there(mut k, r#"[ -d "$1/work" ]"#, [folder.clone()], "", 65536, 2)
+        there = code == 0
+    }
     let checked = "0"
     if !there && !job.repo.is_empty() && !job.revision.is_empty() {
         let problem = keep_checkout(mut k, job)
@@ -389,15 +462,17 @@ priv fn keep_prepare(mut k: Keep, job: JobTerms) -> str needs { Local, std.sys.F
         let _ = try std.sys.Fs.remove(packed)
         std.sys.Fs.write(packed, data) catch { std.sys.IoError { .. } => return "Its files could not be saved" }
     }
-    let (code, out) = keep_tool(mut k, KEEP_UNPACK, [folder, packed.clone(), checked], "/", real_inherited(), 1048576, 30)
+    let from = if k.lent && !packed.is_empty() { "-" } else { packed.clone() }
+    let script = if k.lent { "mkdir -p -m 700 \"$$1\" || exit 1; $KEEP_UNPACK" } else { KEEP_UNPACK.clone() }
+    let (code, out) = keep_there(mut k, script, [folder, from, checked], packed, 1048576, 30)
     if !packed.is_empty() { let _ = try std.sys.Fs.remove(packed) }
     if code == 0 { "" } else { "Its files could not be unpacked: ${keep_first_line(out, "tar failed")}" }
 }
 
 // The files the command left in $OUT, packed, or why they are not there.
-priv fn keep_pack(mut k: Keep) -> (str, str) needs { Local } {
+priv fn keep_pack(mut k: Keep) -> (str, str) needs { Local, runner.isolation.Probe, std.sys.Process } {
     let folder = keep_folder(k)
-    let (code, out) = keep_tool(mut k, KEEP_PACK, [folder], "/", real_inherited(), KEEP_OUTPUT, 30)
+    let (code, out) = keep_there(mut k, KEEP_PACK, [folder], "", KEEP_OUTPUT, 30)
     if out.len() > KEEP_OUTPUT { return ("", "The files in $$OUT are over 10 MB, so they were not kept") }
     if code != 0 { return ("", "The files in $$OUT could not be read") }
     (std.enc.base64_str(out.view_of(), .Standard), "")
@@ -427,6 +502,11 @@ priv fn keep_held(pid: u64) -> u64 needs { Local } {
     held_memory(std.text.from_utf8_lossy(room.view_of()[0..n.to_u64()]))
 }
 
+priv fn anonymous_memory(stat: str) -> u64 {
+    for line in stat.lines() { if line.starts_with("anon ") { return std.num.parse_u64(line[5..line.len()].trim()) ?? 0 } }
+    0
+}
+
 priv fn held_memory(status: str) -> u64 {
     for line in status.lines() {
         if !line.starts_with("RssAnon:") { continue }
@@ -436,8 +516,16 @@ priv fn held_memory(status: str) -> u64 {
     0
 }
 
-priv fn keep_memory(k: Keep) -> u64 needs { Local, runner.isolation.Probe } {
+priv fn keep_memory(k: Keep) -> u64 needs { Local, runner.isolation.Probe, std.sys.Fs } {
     let total: u64 = 0
+    if k.lent {
+        // Another user's processes do not show their mark, but its scope is known.
+        let scopes = std.sys.Fs.list(k.slice) catch { std.sys.IoError { .. } => return 0 }
+        for scope in scopes {
+            if scope.name.starts_with("tico-job-${k.id}-") { total += anonymous_memory(kernel_text("${k.slice}/${scope.name}/memory.stat")) }
+        }
+        return total
+    }
     for pid in runner.isolation.mark_pids(keep_mark(k), if k.user.is_empty() { 0 } else { Local.users_acting().to_u64() }) { total += keep_held(pid) }
     total
 }
@@ -451,16 +539,18 @@ priv fn keep_vars(k: Keep) -> Map<str, str> needs { Local } {
     vars.insert("TICO_JOB_ID", k.id.clone())
     vars.insert("TICO_TURN_MARK", keep_mark(k))
     for name in ["LANG", "TZ", "DOCKER_HOST"] {
-        if name == "DOCKER_HOST" && !k.user.is_empty() { continue }
+        if name == "DOCKER_HOST" && (!k.user.is_empty() || (k.place == "must" && !k.docker)) { continue }
         let value = host_env(name)
         if !value.is_empty() { vars.insert(name.clone(), value) }
     }
+    if k.docker { vars.insert("COMPOSE_PROJECT_NAME", "tico-${k.id}") }
     vars.insert("PATH", empty_or(host_env("PATH"), "/usr/bin:/bin"))
+    if k.lent { vars.insert("PATH", path_outside(host_env("PATH"), empty_or(host_env("HOME"), "/"))) }
     vars
 }
 
-priv fn keep_disk(mut k: Keep, job: JobTerms) needs { Local, std.sys.Stdio } {
-    let (_, out) = keep_tool(mut k, r#"exec du -sk "$1" 2>/dev/null"#, [keep_folder(k)], "/", real_inherited(), 65536, 2)
+priv fn keep_disk(mut k: Keep, job: JobTerms) needs { Local, std.sys.Stdio, runner.isolation.Probe, std.sys.Process } {
+    let (_, out) = keep_there(mut k, r#"exec du -sk "$1" 2>/dev/null"#, [keep_folder(k)], "", 65536, 2)
     let words = keep_first_line(out, "0").replace("\t", " ").split(" ")
     let bytes = (std.num.parse_u64(words[0]) ?? 0) * 1024
     let asked = if job.disk.is_empty() { std.u64.MAX } else { (amount(job.disk) * 1073741824.0).to_u64() }
@@ -471,14 +561,35 @@ priv fn keep_disk(mut k: Keep, job: JobTerms) needs { Local, std.sys.Stdio } {
 // Run the command to its end. Nothing means that the hub may have given the
 // job away, or that the runner is gone, so there is nothing to report.
 priv fn keep_watch(mut k: Keep, job: JobTerms) -> Option<JobEnd>
-    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio, runner.isolation.Probe } {
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio, runner.isolation.Probe, std.sys.Process } {
     let folder = keep_folder(k)
     let file = keep_beside(k, ".command")
     std.sys.Fs.write_durable(file, job.command, .Stable) catch { std.sys.IoError { .. } => return .Some(job_failed("It could not start: no room for its command")) }
     let run = RealRun {}
     let words: Vec<str> = ["-c", KEEP_RUN.clone(), "sh", file.clone()]
-    if Local.limits_memory() > 0 && Local.limits_next(keep_scope(k)) != 1 { return .Some(job_failed(NOT_KEPT)) }
-    let begun = real_run_begin(mut run, "/bin/sh", words, "$folder/work", keep_vars(k), 0)
+    let program = "/bin/sh"
+    let start_in = "$folder/work"
+    let vars = keep_vars(k)
+    if !k.place.is_empty() {
+        let scope = job_scope_words(k.place == "must", (amount(job.memory) * 1073741824.0).to_u64(), keep_scope(k))
+        if k.lent {
+            let inner = job_user_words(k.group, environment_text(vars).split("\n"))
+            for word in ["/bin/sh", "-c", KEEP_RUN_LENT.clone(), "sh", folder.clone()] { inner.push(word.clone()) }
+            words = ["-c", KEEP_FEED_ONCE.clone(), "sh", file.clone()]
+            for word in scope { words.push(word.clone()) }
+            for word in inner { words.push(word.clone()) }
+            start_in = "/"
+            vars = real_inherited()
+        } else {
+            program = scope[0].clone()
+            let command = words.clone()
+            words = scope.slice(1, scope.len())
+            words.push("/bin/sh")
+            for word in command { words.push(word.clone()) }
+        }
+    }
+    if !k.user.is_empty() && Local.limits_memory() > 0 && Local.limits_next(keep_scope(k)) != 1 { return .Some(job_failed(NOT_KEPT)) }
+    let begun = real_run_begin(mut run, program, words, start_in, vars, 0)
     let _ = Local.limits_next("")
     if !begun { return .Some(job_failed("It could not start")) }
     let .Some(c) = run.child else { return .Some(job_failed("It could not start")) }
@@ -551,11 +662,12 @@ priv fn keep_watch(mut k: Keep, job: JobTerms) -> Option<JobEnd>
     let code = Local.reap(c)
     run.child = .None
     // Its shell takes the file away first, so it never came that far.
-    let kept = exited && code == 126 && !k.user.is_empty() && (std.sys.Fs.exists(file) ?? false)
+    let kept = exited && ((code == 126 && !k.user.is_empty() && (std.sys.Fs.exists(file) ?? false)) ||
+        (code == 125 && k.place == "must" && keep_log(k).starts_with("tico-runner: this job was not kept")))
     let _ = try std.sys.Fs.remove(file)
     keep_say("{\"ended\":true}")
     if !exited { return result }
-    if kept { return .Some(job_failed(NOT_KEPT)) }
+    if kept { return .Some(job_failed(if k.user.is_empty() { NOT_LIMITED } else { NOT_KEPT })) }
     // The scope was full before this process looked.
     if code != 0 && Local.limits_memory() > 0 && Local.limits_ended(keep_scope(k)) == 1 {
         return .Some(job_failed("It used more than the ${job.memory} GB of memory it asked for; ask for more with --memory"))
@@ -566,7 +678,8 @@ priv fn keep_watch(mut k: Keep, job: JobTerms) -> Option<JobEnd>
 // Whether the command may begin: the loop may be closing for a restart.
 priv fn keep_ready(mut k: Keep, job: JobTerms) -> bool needs { Local, std.sys.Stdio } {
     let restartable = job.restartable
-    keep_say("{\"ready\":true,\"restartable\":$restartable}")
+    let docker = k.docker
+    keep_say("{\"ready\":true,\"restartable\":$restartable,\"docker\":$docker}")
     while !k.quit && k.answer.is_empty() {
         keep_hear(mut k)
         let _ = Local.wait(20000, 20000)
@@ -574,11 +687,20 @@ priv fn keep_ready(mut k: Keep, job: JobTerms) -> bool needs { Local, std.sys.St
     k.answer == "go"
 }
 
+priv const NOT_LIMITED: str = "It did not start: its computer could not keep it to its memory limit"
 priv const NOT_KEPT: str = "It did not start: its computer could not give it a user and memory limit of its own"
 
 // The runner has these settings only where it proved that it can keep them.
-priv fn keep_limits(job: JobTerms) -> bool needs { Local } {
-    if Local.users_on() == 0 || host_env("TICO_TURN_LIMITS").is_empty() { return true }
+priv fn keep_limits(job: JobTerms) -> bool needs { Local, runner.isolation.Probe } {
+    if Local.users_on() == 0 {
+        // Its scope is asked for by the command's first process. This is only
+        // for what systemd says about the scope's end.
+        if !host_env("TICO_WORK_SLICE").is_empty() {
+            let _ = Local.limits_open((amount(job.memory) * 1073741824.0).to_u64(), 0, host_env("TICO_SYSTEMD_UNIT"), user_bus(), 0)
+        }
+        return true
+    }
+    if host_env("TICO_TURN_LIMITS").is_empty() { return true }
     let was = Local.act("")
     let bus = empty_or(host_env("DBUS_SYSTEM_BUS_ADDRESS"), "unix:path=/run/dbus/system_bus_socket")
     let ready = Local.limits_open((amount(job.memory) * 1073741824.0).to_u64(), 0, host_env("TICO_SYSTEMD_UNIT"), bus, 1)
@@ -589,12 +711,28 @@ priv fn keep_limits(job: JobTerms) -> bool needs { Local } {
 // Nothing means that this run of the keeper has no end to report. The next
 // list from the hub starts another, which finds what this one left.
 priv fn keep_start(mut k: Keep, job: JobTerms) -> Option<JobEnd>
-    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio, runner.isolation.Probe } {
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio, runner.isolation.Probe, std.sys.Process } {
     if !keep_limits(job) { return .Some(job_failed(NOT_KEPT)) }
+    if k.docker && k.place.is_empty() { return .Some(job_failed(NOT_LIMITED)) }
     let problem = keep_prepare(mut k, job)
     if k.quit || problem == "later" { return .None }
     if !problem.is_empty() { return .Some(job_failed(problem)) }
     if !keep_ready(mut k, job) { return .None }
+    if k.docker {
+        let closed = docker_before(job_computer(), k.id)
+        if !closed.is_empty() {
+            keep_note("not started: $closed")
+            return .None
+        }
+    }
+    let end = keep_begin(mut k, job)
+    // Its containers are no processes of the job.
+    if k.docker { let _ = docker_after(job_computer(), k.id) }
+    end
+}
+
+priv fn keep_begin(mut k: Keep, job: JobTerms) -> Option<JobEnd>
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio, runner.isolation.Probe, std.sys.Process } {
     let at = std.json.encode(job.assigned)
     let answer = exchange(k.port, "POST", "runners/compute/${k.id}", "{\"state\":\"running\",\"starting\":true,\"assigned_at\":$at}",
         job_key("start", k.id, job.assigned), 2000000)
@@ -611,7 +749,7 @@ priv fn keep_note_end(end: JobEnd, why: str) -> JobEnd {
 }
 
 priv fn keep_job(mut k: Keep) -> u8
-    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio, runner.isolation.Probe } {
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio, runner.isolation.Probe, std.sys.Process } {
     let found = exchange(k.port, "", "runners/compute/${k.id}", "", "", KEEP_REPLY)
     if found.status == 404 { return if keep_clear(mut k) { 0 } else { 1 } }
     if !success(found) { return 0 }
@@ -619,13 +757,17 @@ priv fn keep_job(mut k: Keep) -> u8
     if job.assigned.is_empty() { return 0 }
     let at = std.json.encode(job.assigned)
     keep_say("{\"assigned_at\":$at}")
+    k.docker = job.docker
+    k.lent = k.place == "lent" && !k.docker
+    if k.place == "lent" || (k.docker && !k.place.is_empty()) { k.place = "must" }
     let quiet = keep_sweep(k)
     let record = json(keep_record(k))
     let ours = string(record, "assigned_at") == job.assigned
     let receipt = field(record, "end")
     if ours && !receipt.is_object() {
         // It had begun, and whatever watched it is gone.
-        if job.restartable && !quiet { return 0 }
+        let emptied = !k.docker || docker_after(job_computer(), k.id).is_some()
+        if job.restartable && (!quiet || !emptied) { return 0 }
         let end = JobEnd { state: "failed", reason: "Its computer's runner restarted", kind: "runner_restart" }
         if !keep_report(mut k, keep_receipt(k, "cut", job, end, "", "")) { return 0 }
         // A command that may run again finds its files where it left them.
@@ -648,13 +790,24 @@ priv fn keep_job(mut k: Keep) -> u8
 // The child side. It is not in the help, because only the run loop starts it,
 // in the private state folder.
 priv fn compute_job(args: Vec<str>, named: str) -> u8
-    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio, runner.isolation.Probe } {
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Stdio, runner.isolation.Probe, std.sys.Process } {
+    if args.len() == 3 && args[1] == "look" && named.starts_with("/") {
+        return compute_look(named, absolute("."), args[2] == "busy")
+    }
     if args.len() < 3 || args.len() > 4 || !job_id(args[2]) || !named.starts_with("/") { return usage_error("expected compute-job keep or clear and a job") }
     let home = absolute(".")
     if home.ends_with("/.") { home = home[0..home.len()-2].clone() }
     if home.is_empty() { return 1 }
     let k = Keep { id: args[2].clone(), port: 0, home, user: if args.len() == 4 { args[3].clone() } else { "" } }
     let clears = args[1] == "clear"
+    if !k.user.starts_with(".") {
+        // Where the bots have no users the last word says how the job is kept.
+        k.place = k.user.clone()
+        k.user = ""
+        k.slice = host_env("TICO_WORK_SLICE")
+        if !k.slice.is_empty() { k.group = job_user().gid }
+        if k.slice.is_empty() || (k.place == "lent" && k.group.is_empty()) { k.place = "" }
+    }
     if clears && k.user.is_empty() { return if keep_clear(mut k) { 0 } else { 1 } }
     let r = read_registration(named)
     if !r.problem.is_empty() { return 1 }
@@ -696,5 +849,6 @@ test "the log is the end of what the command wrote" {
     keep_tail(mut k, "end\0")
     let log = keep_log(k)
     assert log.len() <= KEEP_LOG && log.ends_with("aend")
+    assert anonymous_memory("file 12\nanon 4096\nanon_thp 0\n") == 4096 && anonymous_memory("") == 0
     assert held_memory("Name:\tsh\nRssAnon:\t    2048 kB\nRssFile:\t 9 kB\n") == 2097152 && held_memory("") == 0
 }

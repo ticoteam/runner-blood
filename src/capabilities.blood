@@ -31,7 +31,7 @@ priv fn unavailable_actions(config: std.json.Value) -> Vec<str> {
 // What a real computer cannot do yet, or not with this registration. The hub
 // sends work for every name it hears, so a name stays out until the work
 // behind it exists. A fixture switches the same parts on by itself.
-priv fn unsupported_actions(config: std.json.Value, bot_users: bool) -> Vec<str> {
+priv fn unsupported_actions(config: std.json.Value) -> Vec<str> {
     let missing: Vec<str> = [
         // No provider starts through another exit here.
         "model_exit_v1", "model_exit_claude_v1", "model_exit_codex_v1", "browser_exit_v1",
@@ -54,10 +54,6 @@ priv fn unsupported_actions(config: std.json.Value, bot_users: bool) -> Vec<str>
             "attempt_credentials_v1", "model_subscription_activation_v1", "plan_usage_v1"] {
             missing.push(name.clone())
         }
-    }
-    if !bot_users && !missing.contains("compute_jobs_v2") {
-        // Jobs run as this runner's own user, who may reach Docker.
-        missing.push("compute_jobs_v2")
     }
     if !flag(config, "claim_work") || !flag(field(field(config, "synthetic"), "installed"), "antigravity") {
         missing.push("antigravity_acp_v1")
@@ -160,7 +156,7 @@ test "bare refusals remove the newest offer and every hold expires" {
 }
 
 priv fn offered(text: str) -> Vec<str> {
-    capabilities(Negotiation { unavailable: unsupported_actions(json(text), false), compute: true, plain: true }, 0)
+    capabilities(Negotiation { unavailable: unsupported_actions(json(text)), compute: true, plain: true }, 0)
 }
 
 test "a real computer offers only what it can do" {
@@ -173,12 +169,13 @@ test "a real computer offers only what it can do" {
         "attempt_credentials_v1", "model_subscription_activation_v1", "plan_usage_v1", "push_hints_v1"] {
         assert working.contains(name)
     }
-    assert working.contains("compute_jobs_v1") && working.contains("inbox_rewrites_v2") && !working.contains("compute_jobs_v2") && working.len() == base.len() + 11 && !working.contains("antigravity_acp_v1")
+    assert working.contains("compute_jobs_v1") && working.contains("inbox_rewrites_v2") && working.contains("compute_jobs_v2") && working.len() == base.len() + 12 && !working.contains("antigravity_acp_v1")
     assert offered(r#"{"claim_work":true,"synthetic":{"installed":{"antigravity":true}}}"#).contains("antigravity_acp_v1")
-    let apart = capabilities(Negotiation { unavailable: unsupported_actions(json(r#"{"claim_work":true}"#), true), compute: true, plain: true }, 0)
-    assert apart.contains("compute_jobs_v1") && apart.contains("compute_jobs_v2") && apart.contains("inbox_rewrites_v2") && apart.contains("push_hints_v1")
+    // Only once a look has shown that its jobs are kept apart.
+    let bare = capabilities(Negotiation { unavailable: unsupported_actions(json(r#"{"claim_work":true}"#)), compute: true }, 0)
+    assert bare.contains("compute_jobs_v1") && !bare.contains("compute_jobs_v2")
     // Each task of one bot has a worktree, so they run side by side.
-    assert offers(Negotiation { unavailable: unsupported_actions(.Null, false) }, "busy_lanes", 0)
+    assert offers(Negotiation { unavailable: unsupported_actions(.Null) }, "busy_lanes", 0)
 }
 
 priv fn check_drop(names: Vec<str>, index: u64, expected: str) {

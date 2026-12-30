@@ -614,7 +614,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         pool.tools = open_tools(config)
         pool.care = open_care(config)
         let why = ""
-        pool.limits = turn_limits(mut why)
+        pool.limits = turn_limits(mut why, mut jobs.work.slice)
         if !why.is_empty() {
             std.sys.Stdio.eprintln("Tico runner: $why")
             return 1
@@ -650,7 +650,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     // A real stop that waits for its turns. The hub hears from the runner and
     // may reach those turns until the last of them ends.
     let gentle = false
-    let negotiation = Negotiation { browser: browsers.chrome, unavailable: if live { unsupported_actions(config, Local.users_on() != 0) } else { unavailable_actions(config) }, device: runner.commands.device_id(config) ?? "" }
+    let negotiation = Negotiation { browser: browsers.chrome, unavailable: if live { unsupported_actions(config) } else { unavailable_actions(config) }, device: runner.commands.device_id(config) ?? "" }
     defer abandon(mut negotiation.call)
     let checkup = open_checkup(config, live)
     defer checkup_stop(mut checkup)
@@ -911,7 +911,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 let report = negotiation.clock.report.clone()
                 prepare_instructions(mut book, config, list)
                 negotiation.compute = if live { jobs.work.enabled } else { Local.darwin() == 0 }
-                negotiation.plain = if live { jobs.work.confined } else { flag(field(config, "synthetic"), "plain_probe") }
+                negotiation.plain = if live { work_plain(jobs.work) } else { flag(field(config, "synthetic"), "plain_probe") }
                 negotiation.burst = bridge.drain.burst
                 negotiation.screen = flag(json(runner.services.screen_report(bridge.services)), "available")
                 negotiation.computer_logins = computer_logins(config, list)
