@@ -742,7 +742,14 @@ priv fn provider_spawn(mut t: Turn, argv: str, folder: str, settings: str) needs
     let cwd = if t.page.path.is_empty() { t.real.folder.clone() } else { "${t.real.root}/${t.page.path}" }
     t.provider.cwd = cwd.clone()
     let words = real_argv(argv, t.provider)
-    if t.real.limits.is_empty() || t.mark.is_empty() {
+    t.looked = false
+    if Local.users_on() != 0 && Local.limits_memory() > 0 {
+        // The child enters the scope before it becomes the bot. A turn that
+        // could not be named has no scope, so it does not start.
+        if Local.limits_next(turn_scope_stem(t.mark)) != 1 { return }
+        t.child = spawn_at(t.real.program, words, cwd, settings, lease_marker(t))
+        let _ = Local.limits_next("")
+    } else if t.real.limits.is_empty() || t.mark.is_empty() {
         t.child = spawn_at(t.real.program, words, cwd, settings, lease_marker(t))
     } else {
         // It enters the turn's own scope and then becomes the provider.

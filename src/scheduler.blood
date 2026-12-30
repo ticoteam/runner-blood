@@ -295,6 +295,7 @@ priv fn advance(db: runner.storage.Db, port: u64, mut bridge: Bridge, mut pressu
             }
             // A kept process starts its next turn with an empty page, so its last words are read now.
             hear_errors(db, mut t, now_us() / 1000, true, mut scratch)?
+            ended_here(mut t)
             if !t.voice.call.is_empty() || (!watched_reap(t) && !kept_host(pool, t)) {
                 if !stop_child(mut t) {
                     if upload(db, port, mut t, mut load, mut scratch)? { worked = true }
@@ -608,7 +609,12 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         pool.real_swept = Local.users_on() != 0
         pool.tools = open_tools(config)
         pool.care = open_care(config)
-        pool.limits = turn_limits()
+        let why = ""
+        pool.limits = turn_limits(mut why)
+        if !why.is_empty() {
+            std.sys.Stdio.eprintln("Tico runner: $why")
+            return 1
+        }
         pool.left_out = left_saved()
     }
     let desk = CredentialDesk {}

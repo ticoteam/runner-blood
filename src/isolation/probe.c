@@ -964,7 +964,12 @@ int32_t dev_process_signal(uint64_t pid, uint64_t start, uint64_t uid, int32_t s
 
 /* ---- Turn limits ---- */
 
+int dev_limits_enter(const char *stem);
+int dev_limits_take(char *out, size_t cap);
+
 #ifdef __linux__
+#define BUSCTL "/usr/bin/busctl"
+
 static int in_unit(const char *unit) {
     char line[PATH_MAX];
     size_t size = strlen(unit);
@@ -1025,6 +1030,160 @@ static int scope_stem(const char *stem) {
     for (; *stem; ++stem) if (!isalnum((unsigned char)*stem) && *stem != '-') return 0;
     return 1;
 }
+
+/* What a turn may use at most, set once at the start of the runner. */
+static struct { uint64_t memory; char limit[24], cpu[24], unit[256], bus[400], next[128]; } most;
+
+static int raise_oom_score(void) {
+    int score = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
+    int ok = score >= 0 && write(score, "500", 3) == 3;
+    if (score >= 0) close(score);
+    return ok;
+}
+
+/* In the child of a runner whose bots have users, still as root: into a scope
+ * of its own. The caller becomes the bot next, or ends. */
+int dev_limits_enter(const char *stem) {
+    char unit[160];
+    snprintf(unit, sizeof unit, "%s-%d.scope", stem, (int)getpid());
+    return scope_stem(stem) && enter_scope(BUSCTL, most.limit, most.cpu, most.unit, most.bus, NULL, unit) && raise_oom_score();
+}
+
+/* The stem of the scope that the next command enters, once. */
+int dev_limits_take(char *out, size_t cap) {
+    if (!*most.next || strlen(most.next) >= cap) return 0;
+    strcpy(out, most.next);
+    *most.next = 0;
+    return 1;
+}
+
+int32_t dev_limits_next(const char *stem, size_t n) {
+    *most.next = 0;
+    return most.memory && text_of(most.next, sizeof most.next, stem, n) && scope_stem(most.next);
+}
+
+uint64_t dev_limits_memory(void) { return most.memory; }
+
+/* The ceiling that holds for this process. The kernel rounds it down to a page. */
+static int limited_here(void) {
+    char line[PATH_MAX], path[PATH_MAX + 64];
+    unsigned long long given = 0;
+    FILE *file = fopen("/proc/self/cgroup", "re");
+    *path = 0;
+    while (file && fgets(line, sizeof line, file)) {
+        line[strcspn(line, "\n")] = 0;
+        if (!strncmp(line, "0::", 3)) snprintf(path, sizeof path, "/sys/fs/cgroup%s/memory.max", line + 3);
+    }
+    if (file) fclose(file);
+    if (!*path || !(file = fopen(path, "re"))) return 0;
+    int ok = fscanf(file, "%llu", &given) == 1 && given && given <= most.memory;
+    fclose(file);
+    return ok;
+}
+
+/* Remembers the limits. With `own`, turns enter their scope as root before
+ * they become their bot, and one real child tries that here. 1 is ready. */
+int32_t dev_limits_open(uint64_t memory, uint64_t cpu, const char *unit, size_t un, const char *bus, size_t bn, int32_t own) {
+    int status;
+    memset(&most, 0, sizeof most);
+    if (!memory || !text_of(most.unit, sizeof most.unit, unit, un) || !text_of(most.bus, sizeof most.bus, bus, bn)) return 0;
+    snprintf(most.limit, sizeof most.limit, "%llu", (unsigned long long)memory);
+    snprintf(most.cpu, sizeof most.cpu, "%llu", (unsigned long long)cpu);
+    most.memory = memory;
+    if (!own) return 1;
+    pid_t pid = fork();
+    if (pid == 0) _exit(dev_limits_enter("tico-turn-probe") && limited_here() ? 0 : 1);
+    if (pid > 0 && wait_for(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status)) return 1;
+    most.memory = 0;
+    return 0;
+}
+
+/* What systemd says to one call, at most cap - 1 bytes of it. */
+static int ask_systemd(char *out, size_t cap, const char *path, const char *interface, const char *method,
+                       const char *shape, const char *first, const char *second, const char *third) {
+    char address[512];
+    int pipes[2], status;
+    snprintf(address, sizeof address, "--address=%s", most.bus);
+    const char *argv[] = {BUSCTL, address, "--timeout=2", "call", "org.freedesktop.systemd1", path, interface, method,
+        shape, first, second, third, NULL};
+    if (pipe2(pipes, O_CLOEXEC)) return 0;
+    pid_t pid = fork();
+    if (pid == 0) {
+        int null = open("/dev/null", O_RDWR);
+        if (null < 0 || dup2(null, 0) < 0 || dup2(pipes[1], 1) < 0 || dup2(null, 2) < 0) _exit(126);
+        alarm(3);
+        execve(argv[0], (char *const *)argv, environ);
+        _exit(127);
+    }
+    close(pipes[1]);
+    size_t used = 0;
+    ssize_t got;
+    while (pid > 0 && used + 1 < cap && ((got = read(pipes[0], out + used, cap - 1 - used)) > 0 || (got < 0 && errno == EINTR)))
+        if (got > 0) used += (size_t)got;
+    out[used] = 0;
+    close(pipes[0]);
+    return pid > 0 && wait_for(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status);
+}
+
+/* A number of one file of a cgroup, such as "oom_kill" of memory.events. */
+static uint64_t group_count(const char *group, const char *name, const char *key) {
+    char path[PATH_MAX], line[128];
+    unsigned long long count = 0;
+    size_t size = strlen(key);
+    snprintf(path, sizeof path, "/sys/fs/cgroup%s/%s", group, name);
+    FILE *file = fopen(path, "re");
+    while (file && fgets(line, sizeof line, file))
+        if (!strncmp(line, key, size) && line[size] == ' ') count = strtoull(line + size, NULL, 10);
+    if (file) fclose(file);
+    return count;
+}
+
+static int quoted(const char *text, const char *after, char *out, size_t cap) {
+    const char *from = strstr(text, after), *to = from ? strchr(from + strlen(after), '"') : NULL;
+    if (!to) return 0;
+    from += strlen(after);
+    if ((size_t)(to - from) >= cap) return 0;
+    memcpy(out, from, (size_t)(to - from));
+    out[to - from] = 0;
+    return 1;
+}
+
+/* 1 when the kernel ended something in the scope of this stem because the
+ * scope was full. systemd hears of that a moment after the turn's end. */
+int32_t dev_limits_ended(const char *stem, size_t n) {
+    char wanted[160], said[8192], unit[200], path[700] = "/org/freedesktop/systemd1/unit/", result[64], group[600];
+    if (!most.memory || !text_of(wanted, sizeof wanted - 8, stem, n) || !scope_stem(wanted)) return 0;
+    strcat(wanted, "-*.scope");
+    if (!ask_systemd(said, sizeof said, "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "ListUnitsByPatterns",
+                     "asas", "0", "1", wanted) || !quoted(said, " \"", unit, sizeof unit)) return 0;
+    size_t used = strlen(path);
+    for (const char *at = unit; *at; ++at)
+        used += (size_t)snprintf(path + used, sizeof path - used, isalnum((unsigned char)*at) ? "%c" : "_%02x", (unsigned char)*at);
+    for (int i = 0; i < 25; ++i) {
+        if (!ask_systemd(said, sizeof said, path, "org.freedesktop.DBus.Properties", "GetAll", "s",
+                         "org.freedesktop.systemd1.Scope", NULL, NULL) ||
+            !quoted(said, "\"Result\" s \"", result, sizeof result)) return 0;
+        if (!strcmp(result, "oom-kill")) {
+            ask_systemd(said, sizeof said, "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "ResetFailedUnit", "s", unit, NULL, NULL);
+            return 1;
+        }
+        if (strcmp(result, "success") || !quoted(said, "\"ControlGroup\" s \"", group, sizeof group) || !*group) return 0;
+        if (group_count(group, "memory.events", "oom_kill")) return 1;
+        if (group_count(group, "cgroup.events", "populated")) return 0;
+        pause_ms(20);
+    }
+    return 0;
+}
+#else
+int dev_limits_enter(const char *stem) { (void)stem; return 0; }
+int dev_limits_take(char *out, size_t cap) { (void)out; (void)cap; return 0; }
+int32_t dev_limits_next(const char *stem, size_t n) { (void)stem; (void)n; return 0; }
+uint64_t dev_limits_memory(void) { return 0; }
+int32_t dev_limits_open(uint64_t memory, uint64_t cpu, const char *unit, size_t un, const char *bus, size_t bn, int32_t own) {
+    (void)memory; (void)cpu; (void)unit; (void)un; (void)bus; (void)bn; (void)own;
+    return 0;
+}
+int32_t dev_limits_ended(const char *stem, size_t n) { (void)stem; (void)n; return 0; }
 #endif
 
 /* The first process of a turn: enters the turn's scope, then becomes the
@@ -1049,11 +1208,7 @@ int32_t dev_turn_scope(const char *args, size_t n) {
     if (words[0][0] != '/' || !enter_scope(words[0], words[1], words[2], words[3], words[4], dashes == 6 ? words[5] : NULL, unit))
         dprintf(2, "tico-runner: this turn runs without its limits (%s)\n", unit);
     /* The kernel ends a turn before the runner when memory runs out. */
-    int score = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC);
-    if (score >= 0) {
-        if (write(score, "500", 3) != 3) dprintf(2, "tico-runner: the turn's memory priority was not set\n");
-        close(score);
-    }
+    if (!raise_oom_score()) dprintf(2, "tico-runner: the turn's memory priority was not set\n");
     execve(words[dashes + 1], words + dashes + 1, environ);
     dprintf(2, "tico-runner: cannot start %s\n", words[dashes + 1]);
     return 127;

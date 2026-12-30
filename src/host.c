@@ -46,6 +46,8 @@ int32_t dev_users_on(void);
 uint32_t dev_users_acting(void);
 int dev_users_foreign(uint32_t owner);
 int dev_users_become(uint32_t uid);
+int dev_limits_take(char *out, size_t cap);
+int dev_limits_enter(const char *stem);
 void dev_users_thread(void);
 
 /* Same clock domain as time.monotonic_ns() on the Linux loopback worker. */
@@ -1387,6 +1389,8 @@ static int launch(struct child *c, int work, char *const *argv, char *const *env
     (void)parent;
     /* A command started for a bot runs as that bot's user. */
     uint32_t user = dev_users_acting();
+    char scope[128];
+    int limited = dev_limits_take(scope, sizeof scope);
     pid_t pid = fork();
     if (pid == 0) {
         if (setpgid(0, 0)) _exit(126);
@@ -1401,7 +1405,15 @@ static int launch(struct child *c, int work, char *const *argv, char *const *env
         int nullfd = open("/dev/null", O_WRONLY);
         if (dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0 || dup2(c->errors < 0 ? nullfd : c->errors, 2) < 0) _exit(126);
         close(nullfd);
-        if (fchdir(work) || (user && !dev_users_become(user))) _exit(126);
+        if (fchdir(work)) _exit(126);
+        if (limited && !dev_limits_enter(scope)) {
+            dprintf(2, "tico-runner: this turn did not start, because systemd gave it no memory limit\n");
+            _exit(126);
+        }
+        if (user && !dev_users_become(user)) {
+            dprintf(2, "tico-runner: this turn did not start, because it could not become its bot's user\n");
+            _exit(126);
+        }
         execve(argv[0], argv, env);
         _exit(127);
     }
