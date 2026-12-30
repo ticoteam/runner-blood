@@ -18,9 +18,9 @@ priv fn codex_own_read(mut s: Session, result: std.json.Value) {
 // of the person's gets the next free `bot_` name, or Codex would mix the two.
 priv fn codex_servers(s: Session) -> str {
     let .Object { keys, values } = s.own_servers else { return s.mcp.clone() }
-    if keys.is_empty() { return s.mcp.clone() }
+    if keys.len() == 0 { return s.mcp.clone() }
     let taken: Set<str> = Set.new()
-    for name in keys { let _ = taken.insert(name.clone()) }
+    for i in 0..keys.len() { let _ = taken.insert(keys[i].clone()) }
     let given = own_entries(s.mcp)
     for entry in given { let _ = taken.insert(entry.name.clone()) }
     let out = std.json.object()
@@ -42,7 +42,8 @@ priv fn codex_servers(s: Session) -> str {
         let _ = ours.insert(name.clone())
         out.push(name, entry.settings.clone())
     }
-    for name in keys {
+    for i in 0..keys.len() {
+        let name = keys[i].clone()
         if ours.contains(name) { continue }
         let off = std.json.object()
         off.push("enabled", .Bool(false))
