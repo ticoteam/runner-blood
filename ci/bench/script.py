@@ -6,7 +6,7 @@ import random
 import re
 
 THINK = 500  # before the first word, about as long as a fast model takes
-ASK = re.compile(r"bench-do ([a-z0-9]+) (short|long|tools|file|cut|code|follow|reply|big|steady|stop|build|rush|ping|garbled)")
+ASK = re.compile(r"bench-do ([a-z0-9]+) (short|long|tools|file|cut|code|follow|reply|big|steady|stop|build|rush|ping|garbled|bytes)")
 WORD = re.compile(r"(?<!\d)(\d{4})-")
 WORDS = ("the of and to in is that for it was on are as with they be at one have this from by hot but some what there we "
          "can out other were all your when up use word how said an each she which their time if will way about many then "
@@ -14,11 +14,13 @@ WORDS = ("the of and to in is that for it was on are as with they be at one have
          "most number who over know water than call first people may down side been now find anvil order invoice Acme").split()
 
 
-# What a sick provider prints between good lines: words that are no JSON, half a message, bytes that are no text, JSON of
-# another shape, a message nobody knows, nothing, and one very long line. Every good line still comes, whole and in order.
-JUNK = (b"warning: the terminal is not fully functional", b'{"method":"item/agentMessage/delta","params":{"threadId":"',
-        b"\xff\xfe\x00\x80 anvil \xc3", b"[1,2,3]", b"null", b'{"method":42,"params":"order"}',
-        b'{"method":"item/unknown","params":{"threadId":null}}', b"", b"x" * 200_000)
+# What a sick provider prints between good lines, by the turn's work. `garbled`: words that are no JSON, half a message,
+# JSON of another shape, a message nobody knows, nothing, and one very long line. `bytes`: a line that is no UTF-8. That one
+# is apart because a runner may read past the one kind and not past the other. Every good line still comes, whole and in order.
+JUNK = dict(bytes=(b"\xff\xfe\x00\x80 anvil \xc3",), garbled=(
+        b"warning: the terminal is not fully functional", b'{"method":"item/agentMessage/delta","params":{"threadId":"',
+        b"[1,2,3]", b"null", b'{"method":42,"params":"order"}',
+        b'{"method":"item/unknown","params":{"threadId":null}}', b"", b"x" * 200_000))
 
 
 # When the road is lost in a `cut` turn and when it is back, counted like the parts. The model writes on all the while
@@ -146,7 +148,7 @@ def parts(work, name):
             made.append((at, "piece", (1, piece)))
             at += 60
         made.append((at, "said", (1, "".join(text), "final_answer")))
-    elif work in ("steady", "garbled"):  # the same turn, but codex.py puts JUNK between the lines of a garbled one
+    elif work in ("steady", *JUNK):  # the same turn, but codex.py puts JUNK between the lines of the others
         for number in range(40):
             say(number * 4, 4, 15, "commentary")
             call(number, prints(pick), TAKES, EVERY - 60)

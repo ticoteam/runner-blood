@@ -36,7 +36,8 @@ are shown and judged too, but do not decide, as one stall makes them.
 
 **Any lost or repeated work in any part is a fail**, however quick the build is.
 The faults are the same for all: the runner killed, Tico's server down, the
-connection cut, garbled output of the provider. In them a turn is
+connection cut, garbled output of the provider (junk that is text, and apart from
+it bytes that are no UTF-8). In them a turn is
 
 - **lost** if its finished answer never came, or text that the model wrote is
   missing in the run that ended well;
@@ -71,7 +72,8 @@ verdict names every one that is better or worse.
 | **WORSE** | at least 14 are worse and at most one is better |
 | **NOT SHOWN TO BE BETTER** | anything else |
 
-The first word that fits counts.
+The first word that fits counts. With a FAIL stands what the times alone would say, so
+that both are known. It does not soften the FAIL.
 
 A fail stands until its cause is found. If the cause is the harness, it is mended and
 the whole run is done again. If a hosted machine dies, only its job runs again. A

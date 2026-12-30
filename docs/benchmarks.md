@@ -380,11 +380,15 @@ one thing happens to all eight:
 | the runner is killed and started again at once | after 3 s | after 8 s |
 | the road loses every packet | for 5 s | for 12 s |
 | the provider prints junk between its good lines | all through the turn | the same |
+| the same, but the junk is bytes that are no UTF-8 | all through the turn | the same |
 | Tico's server is killed and started again | after 2 s | after 9 s, when the turns are over |
 
-The junk is words that are no JSON, half a message, bytes that are no text, JSON of another
-shape, a message nobody knows, an empty line and a line of 200 kB. Every good line still
-comes whole, so a runner can finish the turn. A torn good line is not tried.
+The junk is words that are no JSON, half a message, JSON of another shape, a message nobody
+knows, an empty line and a line of 200 kB. Every good line still comes whole, so a runner can
+finish the turn. A torn good line is not tried. Bytes that are no UTF-8 are a fault of their
+own, because old and new Rust both stop reading a provider at the first such line
+(`next_line` in `runner-rs/src/lines.rs`): the run ends as interrupted and Tico waits for a
+person, which counts as lost. Codex itself writes only UTF-8.
 
 What counts is what Tico has in the end: lost, repeated and refused, as
 [the rule](../ci/bench-verdict.md) defines them, and how long after the fault the answer

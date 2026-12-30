@@ -8,6 +8,7 @@ and once every model was asked, one thing happens to all of them at once:
   killed    the runner gets SIGKILL and is started again at once
   cut       the road loses every packet for a while, and nobody is told
   garbled   the provider prints junk between its good lines (JUNK in script.py)
+  bytes     the same, but the junk is bytes that are no UTF-8
   hub       Tico's server gets SIGKILL and is started again after a while. It comes last, as it leaves a fresh server
 
 The second round of each comes at another moment of the turn, or lasts longer. Every build gets the same turns and the
@@ -46,8 +47,12 @@ from tico import now  # noqa: E402
 GOOD = ("completed", "done", "succeeded")
 MS = 1e6
 SILENT = 20  # seconds after which a turn that is over and has no answer will not get one
+# The same when its run is over and its job `uncertain`: Tico then waits for a person. A runner that was killed gives such
+# work back within 20 s of its start, or its lease runs out, and until then the run is not over.
+UNSURE = 60
 # Of each fault: the letter of its names, and for each round (seconds after the last model was asked, seconds it lasts).
-FAULTS = dict(killed=("k", ((3, 0), (8, 0))), cut=("l", ((3, 5), (3, 12))), garbled=("g", ((0, 0), (0, 0))), hub=("u", ((3, 2), (3, 9))))
+FAULTS = dict(killed=("k", ((3, 0), (8, 0))), cut=("l", ((3, 5), (3, 12))), garbled=("g", ((0, 0), (0, 0))),
+              bytes=("b", ((0, 0), (0, 0))), hub=("u", ((3, 2), (3, 9))))
 
 
 def finish(agent, row):
@@ -55,11 +60,16 @@ def finish(agent, row):
     end, over = time.monotonic() + cases.OVER, None
     while time.monotonic() < end:
         jobs, runs = agent.bot.hub.rows("SELECT state FROM jobs WHERE message_id=?", row["message"]["id"]), agent.runs(row["message"])
+        ended = runs and all(one["state"] not in cases.STILL for one in runs)
         if jobs and all(one["state"] not in cases.STILL for one in jobs + runs):
             if agent.replies(row["work"], row["name"]) > row["before"]:
                 return now(), runs
             over = over or time.monotonic()
             if time.monotonic() > over + SILENT:
+                return None, runs
+        elif ended and all(one["state"] == "uncertain" for one in jobs):
+            over = over or time.monotonic()
+            if time.monotonic() > over + UNSURE:
                 return None, runs
         else:
             over = None
@@ -92,7 +102,7 @@ def judge(work, name, finals, runs, kept, asked, killed):
 
 def strike(fault, lasts, case):
     """Do it. (when it began, when it was over)."""
-    if fault == "garbled":
+    if fault in script.JUNK:
         return None, None
     if fault == "killed":
         begun, _ = case.leave(signal.SIGKILL)
@@ -114,7 +124,7 @@ def strike(fault, lasts, case):
 def round_of(case, fault, number, pool):
     letter, rounds = FAULTS[fault]
     after, lasts = rounds[number]
-    work = "garbled" if fault == "garbled" else "steady"
+    work = fault if fault in script.JUNK else "steady"
     names = [f"{letter}{case.worker}x{number}x{index}" for index in range(len(case.agents))]
     turns = case.computer.root / "turns"
     time.sleep(tico.QUIET)

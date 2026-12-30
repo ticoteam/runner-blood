@@ -9,7 +9,8 @@ import ping_table
 from tico_table import rank
 
 ENOUGH = 6  # machines with a number of the build and of both old copies, for a word about the build
-FAULTS = {"killed": "Runner killed", "hub": "Tico's server down", "cut": "Connection cut", "garbled": "Garbled provider output"}
+FAULTS = {"killed": "Runner killed", "hub": "Tico's server down", "cut": "Connection cut", "garbled": "Garbled provider output",
+          "bytes": "Provider output that is no UTF-8"}
 # Checks of the harness on its own conditions. Such a ping has no time, but nothing happened to its work.
 CONDITION = re.compile(r"so the computer was not cold|so it was not cold|its provider was never seen|no claim gave out its run")
 WORDS = {None: "cannot tell", 0: "same", 1: "**worse**", -1: "better"}
@@ -196,6 +197,7 @@ def show(config, rows):
         words[label] = decide(work, usual[label], whole[label] and whole[judge.old] and whole[judge.again])
         count = lambda signs: f"{signs.count(-1)} better, {signs.count(0)} the same, {signs.count(1)} worse, {signs.count(None)} cannot tell"
         print(f"- **{label}: {words[label]}**. Usual times of the main measure: {count(usual[label])}. Slowest: {count(slow[label])}."
+              + (f" By its times alone it would be {decide([], usual[label], True)}." if words[label] == "FAIL" else "")
               + (f" Costs less in {'; '.join(rest[label][0])}." if rest[label][0] else "") + (f" Costs more in {'; '.join(rest[label][1])}." if rest[label][1] else ""))
         for line in work:
             print(f"  - lost, repeated or not finished: {line}")

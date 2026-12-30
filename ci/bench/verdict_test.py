@@ -82,7 +82,7 @@ print(f"ok: equal builds, {wrong} of {lines} words are not `same`")
 rows = made({RUST: .7, BLOOD: .7})
 row = first(rows, BLOOD, kind="fault", case="hub")
 row["lost"], row["wrong"] = 1, ["u0x0x1 lost: no finished answer"]
-expect("one lost turn", rows, "BETTER", "FAIL", r"\| Tico's server down \| blood-final \| 128 \| 1 \| 0 ", r"lost, repeated or not finished: machine 0, fault hub: u0x0x1 lost")
+expect("one lost turn", rows, "BETTER", "FAIL", r"blood-final: FAIL.*By its times alone it would be BETTER", r"\| Tico's server down \| blood-final \| 128 \| 1 \| 0 ", r"lost, repeated or not finished: machine 0, fault hub: u0x0x1 lost")
 rows = made({RUST: .7, BLOOD: .7})
 row = first(rows, RUST, kind="fault", case="cut")
 row["repeated"], row["wrong"] = 1, ["l0x0x1 repeated: the finished answer is there 2 times"]
