@@ -925,10 +925,36 @@ def runner_killed_mid_turn(company):
     computer.kill()
     time.sleep(1)
     began = time.monotonic()
+    mark, seen, over, known = hub.log.stat().st_size, [], threading.Event(), {}
+
+    def watch():
+        """Probe: when each request and each change of the message's work happened."""
+        at = mark
+        while not over.is_set():
+            now = time.monotonic() - began
+            with hub.log.open("rb") as file:
+                file.seek(at)
+                data = file.read()
+            at += len(data)
+            seen.extend((now, line[:170]) for line in data.decode(errors="replace").splitlines())
+            rows = [("job", row["id"], row["state"]) for row in hub.rows("SELECT * FROM jobs WHERE message_id=?", message["id"])]
+            rows += [("run", row["id"], row["state"]) for row in attempts(hub, message)]
+            for kind, name, state in rows:
+                if known.get((kind, name)) != state:
+                    known[kind, name] = state
+                    seen.append((now, f"=== {kind} {name[-6:]} {state}"))
+            time.sleep(.02)
+
+    watcher = threading.Thread(target=watch)
+    watcher.start()
     computer.start()
     computer.release("crash")
     # A lease is 90 seconds. The hub then gives the message out again, and the person gets one answer.
     runs = answered(hub, message, 300, cut_off=True)
+    over.set()
+    watcher.join()
+    for at, line in seen:
+        print("  %6.2f %s" % (at, line))
     print("  settled after %.1f s" % (time.monotonic() - began), [(run["state"], run["outcome"], run["result"]) for run in runs],
           "turns", len(computer.journal("start", "crash")))
     for run in runs:
