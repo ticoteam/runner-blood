@@ -27,11 +27,11 @@ priv fn nul_names(text: str) -> Vec<str> {
 
 priv fn unreadable_name(name: str) -> bool { name.contains(std.text.from_scalar(65533)) }
 
-priv fn git_lines(folder: str, env: Vec<str>, args: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { Kept } {
+priv fn git_lines(folder: str, env: Vec<str>, args: Vec<str>) -> Vec<str> needs { Local, std.sys.Process } fails { Kept } {
     folder_lines(asked_git(folder, env, args)?)
 }
 
-priv fn contains_commit(folder: str, env: Vec<str>, old: str, new: str) -> bool needs { std.sys.Process } {
+priv fn contains_commit(folder: str, env: Vec<str>, old: str, new: str) -> bool needs { Local, std.sys.Process } {
     work_git(folder, env, ["merge-base", "--is-ancestor", old.clone(), new.clone()]).ok
 }
 
@@ -40,7 +40,7 @@ priv fn wip_branch(w: TaskCheckout) -> str { "wip/${short_line(w.task, 8)}-${sho
 // Commits on HEAD that no branch of origin has. One whose change a published
 // branch already carries is not counted, because a rebase or a merge brought
 // it there. A merge commit has no such mark and always counts.
-priv fn unpushed(path: str, env: Vec<str>, places: Vec<str>) -> u64 needs { std.sys.Process } fails { Kept } {
+priv fn unpushed(path: str, env: Vec<str>, places: Vec<str>) -> u64 needs { Local, std.sys.Process } fails { Kept } {
     let left = git_lines(path, env, ["rev-list", "HEAD", "--not", NOT_A_BACKUP.clone(), "--remotes=origin"])?
     if left.is_empty() { return 0 }
     let merges = git_lines(path, env, ["rev-list", "--merges", "HEAD", "--not", NOT_A_BACKUP.clone(), "--remotes=origin"])?
@@ -57,7 +57,7 @@ priv fn unpushed(path: str, env: Vec<str>, places: Vec<str>) -> u64 needs { std.
     left.len()
 }
 
-priv fn published_places(path: str, env: Vec<str>, branch: str, defaults: Vec<str>) -> Vec<str> needs { std.sys.Process } {
+priv fn published_places(path: str, env: Vec<str>, branch: str, defaults: Vec<str>) -> Vec<str> needs { Local, std.sys.Process } {
     let places: Vec<str> = ["refs/remotes/origin/$branch"]
     let up = folder_upstream(path, env)
     // A branch that follows its own wip/ copy has published nothing.
@@ -68,7 +68,7 @@ priv fn published_places(path: str, env: Vec<str>, branch: str, defaults: Vec<st
 
 // Move a branch that no worktree has checked out, and only forward. Another
 // writer's commits make the last command fail.
-priv fn branch_forward(folder: str, env: Vec<str>, branch: str, target: str) needs { std.sys.Process } fails { Kept } {
+priv fn branch_forward(folder: str, env: Vec<str>, branch: str, target: str) needs { Local, std.sys.Process } fails { Kept } {
     if !branch_name(branch) { fail kept("Invalid worktree branch") }
     let place = "refs/heads/$branch"
     let head = asked_git(folder, env, ["rev-parse", target.clone()])?
@@ -90,7 +90,7 @@ priv fn branch_forward(folder: str, env: Vec<str>, branch: str, target: str) nee
 // while the files are still those of the old one, which reads as edits that
 // undo the move. Only when every file is exactly the old commit's are they
 // brought up to date, as a checkout would.
-priv fn catch_up_branch(path: str, env: Vec<str>) needs { std.sys.Process } {
+priv fn catch_up_branch(path: str, env: Vec<str>) needs { Local, std.sys.Process } {
     let branch = work_git(path, env, ["symbolic-ref", "-q", "HEAD"])
     let head = work_git(path, env, ["rev-parse", "--verify", "-q", "HEAD"])
     if !branch.ok || !head.ok { return }
@@ -107,7 +107,7 @@ priv fn catch_up_branch(path: str, env: Vec<str>) needs { std.sys.Process } {
 
 // The branch as origin has it now, fetched. An empty answer means that origin
 // has none, which only origin itself can say.
-priv fn remote_branch(base: str, w: TaskCheckout, branch: str) -> str needs { std.sys.Process } fails { Kept } {
+priv fn remote_branch(base: str, w: TaskCheckout, branch: str) -> str needs { Local, std.sys.Process } fails { Kept } {
     if !branch_name(branch) { fail kept("Invalid worktree branch") }
     let listed = work_git(base, net_env(w), ["ls-remote", "--exit-code", "origin", "refs/heads/$branch"])
     if listed.none { return "" }
@@ -121,7 +121,7 @@ priv fn remote_branch(base: str, w: TaskCheckout, branch: str) -> str needs { st
 // on the task branch, or nothing where neither has it. `published` is for a
 // checkout that comes from another computer, where a local branch alone does
 // not prove that its work was published.
-priv fn saved_history(base: str, mut w: TaskCheckout, published: bool) -> str needs { std.sys.Process } fails { Kept } {
+priv fn saved_history(base: str, mut w: TaskCheckout, published: bool) -> str needs { Local, std.sys.Process } fails { Kept } {
     let mine = "refs/heads/${w.branch}"
     let local = work_git(base, w.env, ["show-ref", "--verify", mine.clone()]).ok
     let problem = ""

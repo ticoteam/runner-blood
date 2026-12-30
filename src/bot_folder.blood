@@ -92,14 +92,14 @@ priv fn short_line(text: str, most: u64) -> str {
 
 priv fn git_words(said: GitSaid) -> str { if said.late { "git timed out" } else { short_line(said.why, 160) } }
 
-priv fn folder_head(folder: str, env: Vec<str>) -> str needs { std.sys.Process } {
+priv fn folder_head(folder: str, env: Vec<str>) -> str needs { Local, std.sys.Process } {
     let said = work_git_for(folder, env, ["rev-parse", "--verify", "--quiet", "HEAD"], 15)
     if said.ok { said.out.trim().clone() } else { "" }
 }
 
 // Whether the branch here has no commit yet. One that Git cannot read may
 // have some, so it is not such a branch.
-priv fn folder_unborn(folder: str, env: Vec<str>) -> bool needs { std.sys.Process } {
+priv fn folder_unborn(folder: str, env: Vec<str>) -> bool needs { Local, std.sys.Process } {
     let branch = work_git_for(folder, env, ["symbolic-ref", "-q", "HEAD"], 15)
     if !branch.ok { return false }
     let refs = work_git_for(folder, env, ["for-each-ref", "--format=%(refname)", branch.out.trim().clone()], 15)
@@ -107,14 +107,14 @@ priv fn folder_unborn(folder: str, env: Vec<str>) -> bool needs { std.sys.Proces
 }
 
 // origin/main, or nothing for a branch that follows no remote.
-priv fn folder_upstream(folder: str, env: Vec<str>) -> str needs { std.sys.Process } {
+priv fn folder_upstream(folder: str, env: Vec<str>) -> str needs { Local, std.sys.Process } {
     let said = work_git_for(folder, env, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], 15)
     let name = said.out.trim().clone()
     if said.ok && name.contains("/") { name } else { "" }
 }
 
 // refs/remotes/origin/main, the ref a fetch moves, or nothing.
-priv fn folder_tracked(folder: str, env: Vec<str>) -> str needs { std.sys.Process } {
+priv fn folder_tracked(folder: str, env: Vec<str>) -> str needs { Local, std.sys.Process } {
     let said = work_git_for(folder, env, ["rev-parse", "--symbolic-full-name", "@{u}"], 15)
     if said.ok { said.out.trim().clone() } else { "" }
 }
@@ -126,7 +126,7 @@ priv fn tracked_name(full: str) -> str {
     if name.contains("/") { name } else { "" }
 }
 
-priv fn folder_count(folder: str, env: Vec<str>, args: Vec<str>) -> Option<u64> needs { std.sys.Process } {
+priv fn folder_count(folder: str, env: Vec<str>, args: Vec<str>) -> Option<u64> needs { Local, std.sys.Process } {
     let words: Vec<str> = ["rev-list", "--count"]
     for arg in args { words.push(arg.clone()) }
     let said = work_git_for(folder, env, words, 30)
@@ -161,14 +161,14 @@ priv fn file_list(files: Vec<str>) -> str {
 
 // ---- A move that was killed ----
 
-priv fn git_folder(folder: str, env: Vec<str>) -> str needs { std.sys.Process } {
+priv fn git_folder(folder: str, env: Vec<str>) -> str needs { Local, std.sys.Process } {
     let said = work_git_for(folder, env, ["rev-parse", "--absolute-git-dir"], 15)
     if said.ok { said.out.trim().clone() } else { "" }
 }
 
 // Run one command that moves the tree, with the note that it began.
 priv fn folder_move(folder: str, env: Vec<str>, what: str, args: Vec<str>, seconds: u64) -> GitSaid
-    needs { std.sys.Fs, std.sys.Process } {
+    needs { Local, std.sys.Fs, std.sys.Process } {
     let place = git_folder(folder, env)
     if place.is_empty() { return GitSaid { why: "its Git folder cannot be read" } }
     let mark = "$place/$FOLDER_MARK"
@@ -182,7 +182,7 @@ priv fn folder_move(folder: str, env: Vec<str>, what: str, args: Vec<str>, secon
 // Take back what a killed move left. Only the runner's own moves have a note.
 // A file is put back only when it holds exactly what the move was writing, so
 // an edit made since, or a file cut in half, stays for a person to see.
-priv fn folder_unmove(folder: str, env: Vec<str>) needs { std.sys.Fs, std.sys.Process } {
+priv fn folder_unmove(folder: str, env: Vec<str>) needs { Local, std.sys.Fs, std.sys.Process } {
     let place = git_folder(folder, env)
     if place.is_empty() { return }
     let mark = "$place/$FOLDER_MARK"
@@ -198,7 +198,7 @@ priv fn folder_unmove(folder: str, env: Vec<str>) needs { std.sys.Fs, std.sys.Pr
     let _ = try std.sys.Fs.remove(mark)
 }
 
-priv fn folder_unpull(folder: str, env: Vec<str>, target: str) needs { std.sys.Fs, std.sys.Process } {
+priv fn folder_unpull(folder: str, env: Vec<str>, target: str) needs { Local, std.sys.Fs, std.sys.Process } {
     let said = work_git_for(folder, env, ["status", "--porcelain", "-z", "--untracked-files=all"], 15)
     if !said.ok || target.is_empty() || folder_head(folder, env) == target { return }
     let tracked: Vec<str> = []
@@ -250,7 +250,7 @@ test "a status listing gives each changed file once" {
 
 // How far apart the two histories are, in words, or nothing when one of them
 // holds the other.
-priv fn folder_divergence(folder: str, env: Vec<str>, upstream: str) -> str needs { std.sys.Process } {
+priv fn folder_divergence(folder: str, env: Vec<str>, upstream: str) -> str needs { Local, std.sys.Process } {
     let said = work_git_for(folder, env, ["rev-list", "--left-right", "--count", "HEAD...@{u}"], 30)
     let (left, right) = cut_at(said.out.trim(), "\t")
     let ours = std.num.parse_u64(left.trim()) ?? 0
@@ -299,7 +299,7 @@ priv fn folder_behind(tracked: str) -> str {
 // Move the remote's ref up to what the last fetch beside a turn brought, and
 // only forward. False when the remote's branch was rewritten or that cannot
 // be known: then this turn has to fetch.
-priv fn folder_take_behind(folder: str, env: Vec<str>, tracked: str) -> bool needs { std.sys.Process } {
+priv fn folder_take_behind(folder: str, env: Vec<str>, tracked: str) -> bool needs { Local, std.sys.Process } {
     let behind = folder_behind(tracked)
     let said = work_git_for(folder, env, ["for-each-ref", "--format=%(refname)%09%(objectname)", behind.clone(), tracked.clone()], 15)
     let ours = ""
@@ -491,7 +491,7 @@ priv fn task_trees(root: str) -> u64 needs { std.sys.Fs } {
 // files are there next time. An existing one is used only when Git agrees
 // that it belongs to this bot's folder and was made whole.
 priv fn task_tree(projects: str, main: str, bot: str, task: str, env: Vec<str>) -> TaskTree
-    needs { std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
+    needs { Local, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
     if !is_folder(main) || !is_folder("$main/.git") { return tree_problem("missing", "the bot's checkout is missing") }
     let shared = work_git_for(main, env, ["rev-parse", "--path-format=absolute", "--git-common-dir"], 15)
     if !shared.ok { return tree_failed(shared, "can't read the bot's checkout") }
@@ -789,7 +789,7 @@ priv fn left_row(name: str, why: str, stamp: str) -> std.json.Value {
 }
 
 // The Git folder that a repository shares with its worktrees.
-priv fn shared_git(folder: str) -> str needs { std.sys.Fs } {
+priv fn shared_git(folder: str) -> str needs { Local, std.sys.Fs } {
     let own = "$folder/.git"
     if is_folder(own) { return own }
     let (_, named) = cut_at(bot_text(own) ?? "", "gitdir: ")
@@ -809,7 +809,7 @@ priv struct FolderChange {
 // What each commit of a range changed: only the lines it took out or put in,
 // so that a rebase leaves it the same. Of a merge, only the lines that none of
 // its parents has: what it brings in is in their own commits.
-priv fn folder_changes(folder: str, env: Vec<str>, range: Vec<str>) -> Option<Vec<FolderChange>> needs { std.sys.Process } {
+priv fn folder_changes(folder: str, env: Vec<str>, range: Vec<str>) -> Option<Vec<FolderChange>> needs { Local, std.sys.Process } {
     let words: Vec<str> = ["log", "-p", "--cc", "-U0", "--no-ext-diff", "--no-textconv", "--format=commit %H"]
     for word in range { words.push(word.clone()) }
     let said = work_git_for(folder, env, words, 60)
@@ -895,7 +895,7 @@ priv fn mark_name(folder: str) -> str needs { std.sys.Fs } {
     "$FOLDER_UNCHECKED${id[0..16]}-"
 }
 
-priv fn folder_marks(folder: str) -> Vec<FolderMarked> needs { std.sys.Fs } {
+priv fn folder_marks(folder: str) -> Vec<FolderMarked> needs { Local, std.sys.Fs } {
     let marks: Vec<FolderMarked> = []
     let place = shared_git(folder)
     if place.is_empty() { return marks }
@@ -922,7 +922,7 @@ priv fn texts(list: std.json.Value) -> Vec<str> {
 
 // The marks of turns that no longer run and made commits, up to this one, that
 // no remote has and nobody looked through.
-priv fn folder_unchecked(folder: str, env: Vec<str>, rev: str, running: Vec<str>) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+priv fn folder_unchecked(folder: str, env: Vec<str>, rev: str, running: Vec<str>) -> Vec<str> needs { Local, std.sys.Fs, std.sys.Process } {
     let left: Vec<str> = []
     for mark in folder_marks(folder) {
         if running.contains(mark.run) { continue }
@@ -934,7 +934,7 @@ priv fn folder_unchecked(folder: str, env: Vec<str>, rev: str, running: Vec<str>
 }
 
 // A turn that was cut off and left nothing here holds nothing back.
-priv fn folder_idle(folder: str, env: Vec<str>, running: Vec<str>) needs { std.sys.Fs, std.sys.Process } {
+priv fn folder_idle(folder: str, env: Vec<str>, running: Vec<str>) needs { Local, std.sys.Fs, std.sys.Process } {
     let left: Vec<str> = []
     for mark in folder_marks(folder) { if !running.contains(mark.run) { left.push(mark.file.clone()) } }
     if left.is_empty() { return }
@@ -943,7 +943,7 @@ priv fn folder_idle(folder: str, env: Vec<str>, running: Vec<str>) needs { std.s
     for file in left { let _ = try std.sys.Fs.remove(file) }
 }
 
-priv fn held_changes(folder: str) -> Vec<str> needs { std.sys.Fs } {
+priv fn held_changes(folder: str) -> Vec<str> needs { Local, std.sys.Fs } {
     folder_lines(bot_text("${shared_git(folder)}/$FOLDER_HELD") ?? "")
 }
 
@@ -961,7 +961,7 @@ priv fn hold_changes(folder: str, ids: Vec<str>) -> bool needs { Local, std.sys.
 // Why this commit, with the unpushed ones before it, must not leave the
 // computer, or nothing. A bot that rewrites its history without the secret can
 // push again.
-priv fn folder_held(folder: str, env: Vec<str>, rev: str, now: Running) -> str needs { std.sys.Fs, std.sys.Process } {
+priv fn folder_held(folder: str, env: Vec<str>, rev: str, now: Running) -> str needs { Local, std.sys.Fs, std.sys.Process } {
     if !folder_unchecked(folder, env, rev, now.runs).is_empty() { return NOT_LOOKED_AT.clone() }
     let held = held_changes(folder)
     if held.is_empty() && now.forms.is_empty() { return "" }
@@ -1085,7 +1085,7 @@ priv fn folder_look(folder: str, env: Vec<str>, forms: Vec<str>, since: str, run
 
 // Commit what a task's turn wrote to the bot's memory and knowledge, then put
 // the task's commits on top of what its other tasks pushed.
-priv fn tree_finish(folder: str, access: FolderAccess, ask: std.json.Value) -> str needs { std.sys.Fs, std.sys.Process } {
+priv fn tree_finish(folder: str, access: FolderAccess, ask: std.json.Value) -> str needs { Local, std.sys.Fs, std.sys.Process } {
     let env = access.env.clone()
     let run = string(ask, "id")
     let folders: Vec<str> = []
@@ -1129,7 +1129,7 @@ priv struct FolderPush {
 }
 
 // Never by force. A remote that moved on is caught up with first.
-priv fn folder_push(folder: str, access: FolderAccess) -> FolderPush needs { std.sys.Fs, std.sys.Process } {
+priv fn folder_push(folder: str, access: FolderAccess) -> FolderPush needs { Local, std.sys.Fs, std.sys.Process } {
     let env = access.env.clone()
     let ahead = folder_count(folder, env, ["@{u}..HEAD"]) ?? 0
     if ahead == 0 { return FolderPush {} }
@@ -1155,7 +1155,7 @@ priv fn folder_push(folder: str, access: FolderAccess) -> FolderPush needs { std
 
 // Put this folder's commits and the remote's together. A conflict is taken
 // back and left for the bot, with the words that solve it.
-priv fn folder_catch_up(folder: str, access: FolderAccess) -> str needs { std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
+priv fn folder_catch_up(folder: str, access: FolderAccess) -> str needs { Local, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
     let env = access.env.clone()
     let upstream = folder_upstream(folder, env)
     let state = work_git_for(folder, env, ["status", "--porcelain", "--untracked-files=no"], 15)
@@ -1237,7 +1237,7 @@ priv fn folder_first_push(folder: str, repository: str) -> str
 
 // A finished task's worktree goes only when everything in it is on a remote.
 // Empty once it is gone, or why it stays.
-priv fn tree_remove(main: str, folder: str, task: str, env: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } {
+priv fn tree_remove(main: str, folder: str, task: str, env: Vec<str>) -> str needs { Local, std.sys.Fs, std.sys.Process } {
     let state = work_git_for(folder, env, ["status", "--porcelain", "--ignored"], 15)
     // An ignored file can be a person's only copy, so it keeps the folder.
     if !state.ok { return "Git could not look at it" }

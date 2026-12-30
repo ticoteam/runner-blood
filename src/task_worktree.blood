@@ -269,11 +269,11 @@ priv struct GitSaid {
 
 // No repository hook or monitor program runs for these, and only the listed
 // transports are used, whatever the repository's own settings say.
-priv fn work_git(folder: str, env: Vec<str>, args: Vec<str>) -> GitSaid needs { std.sys.Process } {
+priv fn work_git(folder: str, env: Vec<str>, args: Vec<str>) -> GitSaid needs { Local, std.sys.Process } {
     work_git_for(folder, env, args, 300)
 }
 
-priv fn work_git_for(folder: str, env: Vec<str>, args: Vec<str>, seconds: u64) -> GitSaid needs { std.sys.Process } {
+priv fn work_git_for(folder: str, env: Vec<str>, args: Vec<str>, seconds: u64) -> GitSaid needs { Local, std.sys.Process } {
     let words: Vec<str> = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "status.showUntrackedFiles=normal",
         "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.ssh.allow=always",
         "-c", "protocol.file.allow=always", "-c", "http.followRedirects=false"]
@@ -309,7 +309,7 @@ test "Git's reason is its first failure line, not the advice after it" {
     assert git_reason("one\ntwo\n") == "two" && git_reason("").is_empty()
 }
 
-priv fn asked_git(folder: str, env: Vec<str>, args: Vec<str>) -> str needs { std.sys.Process } fails { Kept } {
+priv fn asked_git(folder: str, env: Vec<str>, args: Vec<str>) -> str needs { Local, std.sys.Process } fails { Kept } {
     let said = work_git(folder, env, args)
     if !said.ok {
         let verb = args[0].clone()
@@ -362,7 +362,7 @@ priv fn proof_file(w: TaskCheckout) -> str {
     "${w.workspace}/tasks/.checkout-state/$digest.json"
 }
 
-priv fn read_proof(w: TaskCheckout) -> std.json.Value needs { std.sys.Fs } fails { Kept } {
+priv fn read_proof(w: TaskCheckout) -> std.json.Value needs { Local, std.sys.Fs } fails { Kept } {
     let file = proof_file(w)
     if !is_present(file) { return .Null }
     let stat = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => fail kept("Worktree proof cannot be read; left as it is") }
@@ -437,19 +437,19 @@ priv fn task_repository(value: str) -> TaskCheckout needs { Local, std.sys.Clock
     w
 }
 
-priv fn branch_name(branch: str) -> bool needs { std.sys.Process } {
+priv fn branch_name(branch: str) -> bool needs { Local, std.sys.Process } {
     if branch.is_empty() || branch.len() > 200 || branch.starts_with("-") { return false }
     work_git("/", ["PATH=/usr/bin:/bin", "HOME=/dev/null", "GIT_CONFIG_NOSYSTEM=1"], ["check-ref-format", "--branch", branch.clone()]).ok
 }
 
-priv fn common_folder(folder: str, env: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } fails { Kept } {
+priv fn common_folder(folder: str, env: Vec<str>) -> str needs { Local, std.sys.Process, std.sys.Fs } fails { Kept } {
     let said = asked_git(folder, env, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
     std.sys.Fs.resolve(said) catch { std.sys.IoError { .. } => fail kept("The worktree's base clone cannot be read") }
 }
 
 // The workspace's one clone of this repository, brought up to date where the
 // remote answers. An unreachable remote is a warning once a copy exists.
-priv fn fetch_branch(base: str, w: TaskCheckout) -> GitSaid needs { std.sys.Process } {
+priv fn fetch_branch(base: str, w: TaskCheckout) -> GitSaid needs { Local, std.sys.Process } {
     let branch = w.default_branch.clone()
     work_git(base, net_env(w), ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", "origin", "+refs/heads/$branch:refs/remotes/origin/$branch"])
 }
@@ -468,7 +468,7 @@ test "the remote names its own default branch" {
     assert remote_default("ref: refs/heads/main\tHEAD\n0123\tHEAD\n") == "main" && remote_default("0123\tHEAD\n").is_empty()
 }
 
-priv fn work_base(mut w: TaskCheckout) -> str needs { std.sys.Process, std.sys.Fs } fails { Kept } {
+priv fn work_base(mut w: TaskCheckout) -> str needs { Local, std.sys.Process, std.sys.Fs } fails { Kept } {
     work_folder(w.workspace, "repos", false)?
     let path = "${w.workspace}/repos/${repository_folder(w.name)}"
     let url = repository_address(w.name)
@@ -527,7 +527,7 @@ priv fn work_base(mut w: TaskCheckout) -> str needs { std.sys.Process, std.sys.F
 
 // ---- The checkout ----
 
-priv fn work_verify(w: TaskCheckout, full: str) needs { std.sys.Process, std.sys.Fs } fails { Kept } {
+priv fn work_verify(w: TaskCheckout, full: str) needs { Local, std.sys.Process, std.sys.Fs } fails { Kept } {
     let link = std.sys.Fs.lstat("$full/.git") catch { std.sys.IoError { .. } => fail kept("Tracked path is not a Git worktree; left as it is") }
     if !(link.kind is .File) { fail kept("Tracked path is not a Git worktree; left as it is") }
     if !origin_matches(asked_git(full, w.env, ["config", "--get", "remote.origin.url"])?, w) {
@@ -543,7 +543,7 @@ priv fn work_verify(w: TaskCheckout, full: str) needs { std.sys.Process, std.sys
     }
 }
 
-priv fn work_registered(base: str, full: str, env: Vec<str>) -> bool needs { std.sys.Process } fails { Kept } {
+priv fn work_registered(base: str, full: str, env: Vec<str>) -> bool needs { Local, std.sys.Process } fails { Kept } {
     for line in asked_git(base, env, ["worktree", "list", "--porcelain"])?.lines() { if line == "worktree $full" { return true } }
     false
 }
@@ -561,7 +561,7 @@ priv fn work_report(w: TaskCheckout, state: str) needs { Local, std.sys.Clock } 
 
 // Confirm that a checkout is exactly what was planned before anything builds
 // on it. A stopped attempt may have left some of its files out.
-priv fn work_complete(w: TaskCheckout, full: str) needs { std.sys.Process, std.sys.Fs } fails { Kept } {
+priv fn work_complete(w: TaskCheckout, full: str) needs { Local, std.sys.Process, std.sys.Fs } fails { Kept } {
     work_verify(w, full)?
     if asked_git(full, w.env, ["rev-parse", "HEAD"])? != w.head {
         fail kept("Interrupted checkout moved from its recorded commit; left as it is")
@@ -836,7 +836,7 @@ priv fn work_attach(workspace: str, task: str, value: str) -> str
 // A checkout made by hand is recorded as it stands: complete, on its own
 // branch and known to its base clone. An earlier proof is kept, because later
 // commits must not move the starting point.
-priv fn work_certify(mut w: TaskCheckout, full: str) needs { std.sys.Process, std.sys.Fs } fails { Kept } {
+priv fn work_certify(mut w: TaskCheckout, full: str) needs { Local, std.sys.Process, std.sys.Fs } fails { Kept } {
     let common = common_folder(full, w.env)?
     w.base = std.enc.hex_32(std.crypto.sha256(common))
     work_verify(w, full)?

@@ -114,7 +114,7 @@ priv fn weigh(root: str) -> (u64, u64) needs { std.sys.Fs } {
 }
 
 priv fn look_inside(mut out: std.json.Value, mut step: str, mut w: TaskCheckout, row: std.json.Value, mut memory: PassLink, weighed: bool)
-    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Kept } {
+    needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { Kept } {
     let detail = read_detail(row)
     let state = string(row, "state")
     let pending = flag(detail, "setup_pending")
@@ -272,7 +272,7 @@ test "a report keeps the hub's own stamp and counts are read in order" {
 
 // Git's own folder for the checkout, where the other runner keeps the time and
 // the trouble of the last copy. Never one outside the workspace.
-priv fn checkout_metadata(workspace: str, full: str) -> str needs { std.sys.Fs } {
+priv fn checkout_metadata(workspace: str, full: str) -> str needs { Local, std.sys.Fs } {
     let link = std.sys.Fs.lstat("$full/.git") catch { std.sys.IoError { .. } => return "" }
     if !(link.kind is .File) || link.len > 8192 { return "" }
     let pointer = bot_text("$full/.git") ?? ""
@@ -289,7 +289,7 @@ priv struct CopyNote {
     head: str = ""
 }
 
-priv fn copy_note(metadata: str) -> CopyNote needs { std.sys.Fs } {
+priv fn copy_note(metadata: str) -> CopyNote needs { Local, std.sys.Fs } {
     if metadata.is_empty() { return CopyNote {} }
     let (first, rest) = cut_at(bot_text("$metadata/tico-backup") ?? "", "\n")
     let (at, mark) = cut_at(first.trim(), " ")
@@ -372,7 +372,7 @@ priv struct CopyClock {
 }
 
 // Git gets what is left of the copy's time.
-priv fn copy_git(folder: str, env: Vec<str>, args: Vec<str>, mut c: CopyClock) -> GitSaid needs { std.sys.Clock, std.sys.Process } {
+priv fn copy_git(folder: str, env: Vec<str>, args: Vec<str>, mut c: CopyClock) -> GitSaid needs { Local, std.sys.Clock, std.sys.Process } {
     let left = copy_left(mut c)
     if left == 0 { return GitSaid { why: "out of time" } }
     let said = work_git_for(folder, env, args, left)
@@ -390,7 +390,7 @@ priv fn copy_left(mut c: CopyClock) -> u64 needs { std.sys.Clock } {
 
 // Whether every place where Git sends this checkout's fetches and pushes is
 // the task's repository, after each rewrite in the clone's settings.
-priv fn copy_destination(w: TaskCheckout, full: str) -> bool needs { std.sys.Process } fails { Kept } {
+priv fn copy_destination(w: TaskCheckout, full: str) -> bool needs { Local, std.sys.Process } fails { Kept } {
     if !origin_matches(work_git(full, w.env, ["config", "--get", "remote.origin.url"]).out.trim(), w) { return false }
     let from = git_lines(full, w.env, ["remote", "get-url", "--all", "origin"])?
     let to = git_lines(full, w.env, ["remote", "get-url", "--all", "--push", "origin"])?

@@ -227,7 +227,7 @@ priv fn publish_program(name: str, data: [u8]) -> bool {
 
 priv struct PublishFile {
     why: str = ""
-    data: Vec<u8> = []
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
     modified: i64 = 0
 }
 
@@ -235,7 +235,7 @@ priv fn publish_no(why: str) -> PublishFile { PublishFile { why: why.clone() } }
 
 // The file as it is now, or why it is never sent. No part of its path below the
 // bot's folder is a link, so nothing outside that folder can be reached.
-priv fn publish_read(root: str, rel: str) -> PublishFile needs { std.sys.Fs } {
+priv fn publish_read(root: str, rel: str) -> PublishFile needs { Local, std.sys.Fs } {
     let parts = rel.split("/")
     let path = root.clone()
     for part in parts {
@@ -255,7 +255,7 @@ priv fn publish_read(root: str, rel: str) -> PublishFile needs { std.sys.Fs } {
     if query_quote(rel).len() + query_quote(name).len() > PUBLISH_ROUTE - 700 { return publish_no("its name is too long") }
     let .Some(data) = bot_bytes(path, PUBLISH_BYTES) else { return publish_no("$rel could not be read") }
     if data.len() > PUBLISH_BYTES { return publish_no("A file is at most 25 MB") }
-    if publish_program(name, data) { return publish_no("$name is a program, so it is never published") }
+    if publish_program(name, data.view_of()) { return publish_no("$name is a program, so it is never published") }
     PublishFile { data, modified: found.modified.ns }
 }
 
@@ -372,7 +372,7 @@ priv fn publish_folder_names(raw: Vec<str>) -> Vec<str> {
     kept
 }
 
-priv fn publish_plan(given: std.json.Value, root: str) -> PublishPlan needs { std.sys.Fs } {
+priv fn publish_plan(given: std.json.Value, root: str) -> PublishPlan needs { Local, std.sys.Fs } {
     if given is .List {
         let named: Vec<str> = []
         for item in rows(given) { if item is .Str(name) { named.push(name.clone()) } }
@@ -559,7 +559,7 @@ priv fn publish_scan(mut k: Keep, mut book: PublishBook, root: str, folders: Vec
         if !item.why.is_empty() { publish_refuse(mut book, item.rel, item.why); continue }
         let file = publish_read(root, item.rel)
         if !file.why.is_empty() { publish_refuse(mut book, item.rel, file.why); continue }
-        let digest = publish_digest(file.data)
+        let digest = publish_digest(file.data.view_of())
         if (book.done.lookup(item.rel) ?? "") == digest || (book.failed.lookup(item.rel) ?? "") == digest { continue }
         let waits = false
         for row in book.queue { if row.rel == item.rel && row.digest == digest { waits = true } }
@@ -568,7 +568,7 @@ priv fn publish_scan(mut k: Keep, mut book: PublishBook, root: str, folders: Vec
         // this turn's stays refused until it changes.
         let holds = (book.secret.lookup(item.rel) ?? "") == digest
         if !holds {
-            let text = std.text.from_utf8_lossy(file.data)
+            let text = std.text.from_utf8_lossy(file.data.view_of())
             for secret in secrets { if text.contains(secret) { holds = true; break } }
         }
         if holds {
@@ -727,8 +727,8 @@ priv fn publish_send(k: Keep, bot: str, row: PublishRow) -> str needs { Local, s
     let file = publish_read(row.root, row.rel)
     Local.act_back(was)
     if !file.why.is_empty() { return file.why.clone() }
-    if publish_digest(file.data) != row.digest { return "changed" }
-    let answer = exchange(k.port, "POST", publish_route(bot, row, false), file.data, publish_key(bot, row), 2000000)
+    if publish_digest(file.data.view_of()) != row.digest { return "changed" }
+    let answer = exchange(k.port, "POST", publish_route(bot, row, false), file.data.view_of(), publish_key(bot, row), 2000000)
     if success(answer) { return "" }
     if answer.status == 0 { return "away" }
     if retryable(answer) || answer.status < 400 { return "later" }

@@ -19,7 +19,7 @@ priv fn is_plain(path: str) -> bool needs { std.sys.Fs } {
 
 // The text of a plain file, or nothing where there is none. A link is never
 // followed.
-priv fn plain_text(folder: str, name: str) -> Option<str> needs { std.sys.Fs } fails { Untidy } {
+priv fn plain_text(folder: str, name: str) -> Option<str> needs { Local, std.sys.Fs } fails { Untidy } {
     let path = "$folder/$name"
     if !is_plain(path) { return .None }
     let .Some(text) = bot_text(path) else { fail Untidy { why: "$name cannot be read as text" } }
@@ -47,7 +47,7 @@ priv fn text_replaced(folder: str, name: str, text: str) needs { std.sys.Fs, run
     fail Untidy { why: "$name cannot be written" }
 }
 
-priv fn renewal_git(folder: str, env: Vec<str>, args: Vec<str>) -> GitSaid needs { std.sys.Process } fails { Untidy } {
+priv fn renewal_git(folder: str, env: Vec<str>, args: Vec<str>) -> GitSaid needs { Local, std.sys.Process } fails { Untidy } {
     let said = work_git_for(folder, env, args, 15)
     if said.late { fail Untidy { why: "git timed out" } }
     said
@@ -55,7 +55,7 @@ priv fn renewal_git(folder: str, env: Vec<str>, args: Vec<str>) -> GitSaid needs
 
 // Take a file away, and out of Git where Git knew it.
 priv fn file_retired(folder: str, env: Vec<str>, name: str, mut paths: Vec<str>)
-    needs { std.sys.Fs, std.sys.Process } fails { Untidy } {
+    needs { Local, std.sys.Fs, std.sys.Process } fails { Untidy } {
     let known = renewal_git(folder, env, ["ls-files", "--", name.clone()])?
     std.sys.Fs.remove("$folder/$name") catch { std.sys.IoError { .. } => fail Untidy { why: "$name cannot be removed" } }
     if !known.ok || known.out.trim().is_empty() { return }
@@ -65,7 +65,7 @@ priv fn file_retired(folder: str, env: Vec<str>, name: str, mut paths: Vec<str>)
 
 // True when it made the commit.
 priv fn instructions_renewed(folder: str, env: Vec<str>, app: str, stateless: bool) -> bool
-    needs { std.sys.Fs, std.sys.Process, runner.isolation.Probe } fails { Untidy } {
+    needs { Local, std.sys.Fs, std.sys.Process, runner.isolation.Probe } fails { Untidy } {
     if !is_present("$folder/.git") { return false }
     let paths: Vec<str> = []
     if is_plain("$folder/AGENT.md") {

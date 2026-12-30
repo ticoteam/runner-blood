@@ -65,7 +65,7 @@ priv fn pi_gateway(config: std.json.Value, asked: str, address: str) -> str {
 // Pi keeps files of its own beside these, so a used folder has more in it than
 // was written here. Only the runner's files are put back, whatever Pi or a tool
 // made of them.
-priv fn pi_folder(root: str, files: Vec<SkillFile>) -> bool needs { std.sys.Fs } {
+priv fn pi_folder(root: str, files: Vec<SkillFile>) -> bool needs { Local, std.sys.Fs } {
     if !skill_dir(root) { return false }
     for file in files {
         let path = "$root/${file.path}"
@@ -83,7 +83,7 @@ priv fn pi_folder(root: str, files: Vec<SkillFile>) -> bool needs { std.sys.Fs }
     true
 }
 
-priv fn configure_window(mut t: Turn) -> bool needs { std.sys.Fs } {
+priv fn configure_window(mut t: Turn) -> bool needs { Local, std.sys.Fs } {
     let cfg = field(t.attempt, "config")
     let selected = if t.tried.is_empty() { cfg.clone() } else { runner.catalog.fallback(cfg, t.tried) }
     t.provider.compact_at = runner.catalog.requested_window(field(selected, "compact_at"))

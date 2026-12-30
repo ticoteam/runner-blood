@@ -22,7 +22,7 @@ priv fn claude_binding(line: str) -> PageScratch {
     PageScratch { path: line[0..70].clone(), identity: line[71..line.len()].clone() }
 }
 
-priv fn claude_bound(job: ClaudeJob) -> PageScratch needs { std.sys.Fs } {
+priv fn claude_bound(job: ClaudeJob) -> PageScratch needs { Local, std.sys.Fs } {
     if page_identity(".claude-pending").is_empty() { return PageScratch {} }
     let path = claude_working(job)
     let before = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return PageScratch {} }
@@ -38,7 +38,7 @@ priv fn claude_bound(job: ClaudeJob) -> PageScratch needs { std.sys.Fs } {
 
 // The caller launches nothing unless this returns true. An existing name,
 // including a dangling link, belongs to another attempt.
-priv fn claude_begin(job: ClaudeJob, home: PageScratch) -> bool needs { std.sys.Fs } {
+priv fn claude_begin(job: ClaudeJob, home: PageScratch) -> bool needs { Local, std.sys.Fs } {
     if home.identity.is_empty() || page_identity(home.path) != home.identity ||
         page_identity(".claude-pending").is_empty() { return false }
     let path = claude_working(job)
@@ -47,7 +47,7 @@ priv fn claude_begin(job: ClaudeJob, home: PageScratch) -> bool needs { std.sys.
     claude_binds(job, home)
 }
 
-priv fn claude_binds(job: ClaudeJob, home: PageScratch) -> bool needs { std.sys.Fs } {
+priv fn claude_binds(job: ClaudeJob, home: PageScratch) -> bool needs { Local, std.sys.Fs } {
     if home.identity.is_empty() { return false }
     let bound = claude_bound(job)
     bound.path == home.path && bound.identity == home.identity
@@ -55,12 +55,12 @@ priv fn claude_binds(job: ClaudeJob, home: PageScratch) -> bool needs { std.sys.
 
 // Call this only after the peer has stopped. The line must name the same
 // folder on both sides of the proof check, so a swap in between is refused.
-priv fn claude_rotated(job: ClaudeJob, home: PageScratch) -> bool needs { std.sys.Fs } {
+priv fn claude_rotated(job: ClaudeJob, home: PageScratch) -> bool needs { Local, std.sys.Fs } {
     claude_binds(job, home) && claude_scratch(home) == "rotated" && claude_binds(job, home)
 }
 
 // Remove only the marker bound to this exact folder.
-priv fn claude_settle(job: ClaudeJob, home: PageScratch) needs { std.sys.Fs } {
+priv fn claude_settle(job: ClaudeJob, home: PageScratch) needs { Local, std.sys.Fs } {
     if !claude_binds(job, home) { return }
     let _ = try std.sys.Fs.remove(claude_working(job))
 }
@@ -81,7 +81,7 @@ priv fn claude_scratch(home: PageScratch) -> str needs { std.sys.Fs } {
 // Results are loaded first and always win. Each conversion is durable before
 // its folder goes, and the working marker goes last, so a second crash can
 // only repeat cleanup.
-priv fn claude_resume(mut host: ClaudeLogins, now: u64) -> bool needs { std.sys.Fs } {
+priv fn claude_resume(mut host: ClaudeLogins, now: u64) -> bool needs { Local, std.sys.Fs } {
     let entries = std.sys.Fs.list(".claude-pending") catch { std.sys.IoError { .. } => return false }
     for entry in entries {
         let fields = entry.name.split(".")

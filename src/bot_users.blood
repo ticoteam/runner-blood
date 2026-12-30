@@ -65,20 +65,15 @@ priv fn own_settings(mut vars: Map<str, str>) needs { Local } {
 // A command that the runner waits for. The library starts it with the rights
 // this process really has, which are root's, so for a bot this program goes
 // first: it becomes the bot's user and then turns into the command.
-priv fn bot_command(program: str, args: Vec<str>) -> std.sys.Command {
-    let user: u32 = 0
-    let own = ""
-    provide { Local } {
-        user = Local.users_acting()
-        if user != 0 { own = own_program() }
-    }
+priv fn bot_command(program: str, args: Vec<str>) -> std.sys.Command needs { Local } {
+    let user = Local.users_acting()
     if user == 0 {
         let plain = std.sys.command(program)
         plain.args = args.clone()
         return plain
     }
     // Without its own path this program is not found, and nothing runs.
-    let cmd = std.sys.command(empty_or(own, "/nonexistent"))
+    let cmd = std.sys.command(empty_or(own_program(), "/nonexistent"))
     cmd.args = ["as-bot", "$user", program.clone()]
     for word in args { cmd.args.push(word.clone()) }
     cmd
@@ -98,17 +93,14 @@ priv fn as_bot(args: Vec<str>) -> u8 needs { Local, std.sys.Stdio } {
 // A file in a bot's reach, or nothing when it is larger than `most`. The run
 // loop serves every bot, and reading a pipe that one of them left there would
 // stop it for good.
-priv fn bot_bytes(path: str, most: u64) -> Option<std.bytes.Bytes> {
-    let size: i64 = 0
+priv fn bot_bytes(path: str, most: u64) -> Option<std.bytes.Bytes> needs { Local } {
     let wide: u64 = 16384
     let room = std.bytes.Bytes.zeroed(16384)
-    provide { Local } {
-        size = Local.plain_text(path, mut room.slice_mut(0, 16384))
-        if size > 16384 && size.to_u64() <= most {
-            wide = size.to_u64()
-            room = std.bytes.Bytes.zeroed(wide)
-            size = Local.plain_text(path, mut room.slice_mut(0, wide))
-        }
+    let size = Local.plain_text(path, mut room.slice_mut(0, 16384))
+    if size > 16384 && size.to_u64() <= most {
+        wide = size.to_u64()
+        room = std.bytes.Bytes.zeroed(wide)
+        size = Local.plain_text(path, mut room.slice_mut(0, wide))
     }
     // One that grew in between is read again the next time.
     if size < 0 || size.to_u64() > wide || size.to_u64() > most { return .None }
@@ -117,7 +109,7 @@ priv fn bot_bytes(path: str, most: u64) -> Option<std.bytes.Bytes> {
     .Some(data)
 }
 
-priv fn bot_text(path: str) -> Option<str> {
+priv fn bot_text(path: str) -> Option<str> needs { Local } {
     let .Some(data) = bot_bytes(path, BOT_TEXT) else { return .None }
     let text = data.to_str() catch { std.Malformed { .. } => return .None }
     .Some(text)

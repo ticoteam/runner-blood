@@ -3,10 +3,11 @@
  * The state folder holds users/BOT and the projects folder .bots/BOT. Both
  * belong to the bot's user. The file bot-users beside them keeps every number
  * that was ever given out, so one whose folders were deleted never becomes
- * another bot's: whatever its owner left elsewhere stays out of reach. While the runner works for one bot it acts as that user:
- * the kernel then checks its own file work against the bot's rights, every
- * relative path lies below users/BOT, and every command it starts becomes that
- * user for good. Only the file identity changes, so a bot can never signal the
+ * another bot's, and what its owner left elsewhere stays out of reach. While
+ * the runner works for one bot it acts as that user: the kernel then checks its
+ * own file work against the bot's rights, every relative path lies below
+ * users/BOT, and every command it starts becomes that user for good. Only the
+ * file identity changes, so a bot can never signal the
  * runner, and the runner can always return. */
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
