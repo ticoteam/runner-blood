@@ -171,6 +171,22 @@ priv fn status_lower(value: str) -> str {
     buf.to_str() ?? ""
 }
 
+// What a command's own words say about its sign-in: in, out, or empty when
+// they say neither. The signed-out words go first: "not logged in" holds
+// "logged in", and some commands fail while saying it.
+pub fn signed_in_words(id: str, worked: bool, output: str) -> str {
+    let status = child(child(manifest(id), "capabilities"), "sign_in_status")
+    let said = status_lower(output)
+    let negative = text(status, "not_ready")
+    if !negative.is_empty() && said.contains(negative) { return "out" }
+    if !worked { return "" }
+    let positive = text(status, "ready")
+    if positive.is_empty() || said.contains(positive) { return "in" }
+    // Codex words a key login this way since 0.180. The manifest is a copy of
+    // the pinned Tico one, which has room for one text.
+    if id == "codex" && said.contains("api key configured") { "in" } else { "" }
+}
+
 // Consume an explicit, bounded synthetic result. Neither the configured
 // command nor the reported text is sent to a shell. Only fixed messages
 // or a recognized authentication method reach diagnostics.
@@ -207,12 +223,9 @@ priv fn sign_in_observation(id: str, entry: std.json.Value, probe: std.json.Valu
     let stdout = text(probe, "stdout")
     let stderr = text(probe, "stderr")
     if stdout.len() > 65536 || stderr.len() > 65536 { return ("failed", failure) }
-    let output = status_lower("$stdout\n$stderr")
-    let positive = text(status, "ready")
-    let negative = text(status, "not_ready")
-    if !yes(probe, "ok") || (!positive.is_empty() && !output.contains(positive)) ||
-        (!negative.is_empty() && output.contains(negative)) { return ("missing", missing) }
-    if output.contains("api key") { return ("ready", "Signed in with an API key") }
+    let output = "$stdout\n$stderr"
+    if signed_in_words(id, yes(probe, "ok"), output) != "in" { return ("missing", missing) }
+    if status_lower(output).contains("api key") { return ("ready", "Signed in with an API key") }
     if text(caps, "account") == "app-server" && yes(probe, "app_server_signed_out") {
         return ("missing", missing)
     }
