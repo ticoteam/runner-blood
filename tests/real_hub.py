@@ -515,11 +515,11 @@ def saved_branch(task, link):
     return f"wip/{task[:8]}-{link['id'][:6]}"
 
 
-def copied(origin, task, link, head):
+def copied(origin, task, link, head, limit=420):
     """Waits for the copy itself. An idle Rust runner makes it at its next pass, up to five minutes later, and tells
     the hub about it only at the pass after that."""
     began, copy = time.monotonic(), saved_branch(task, link)
-    eventually(lambda: tip(origin, copy) == head, 420, lambda: f"the commit has no copy, {copy} is at {tip(origin, copy)!r}")
+    eventually(lambda: tip(origin, copy) == head, limit, lambda: f"the commit has no copy, {copy} is at {tip(origin, copy)!r}")
     print(f"  {time.monotonic() - began:5.1f} s until the commit had a copy")
 
 
@@ -842,7 +842,8 @@ def commit_nobody_looked_at_stays_here(company):
     stop_all(hub, *slugs, wait=60)
     hub.call("POST", f"tasks/{task}/comments", dict(text=ask("looked", "", "ls"), to="bot:harmless"))
     eventually(lambda: first.journal("done", "looked"), 240, "the comment woke nobody")
-    copied(origin, task, link, head)
+    # Held back once, it is tried again at the first pass that comes a whole interval after the last try.
+    copied(origin, task, link, head, 720)
     stop_all(hub, *slugs, wait=60)
     closed_and_moved(company, first, second, closes, moves, why)
 
