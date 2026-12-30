@@ -21,6 +21,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from urllib.parse import quote
@@ -945,7 +946,7 @@ def runner_killed_mid_turn(company):
                     seen.append((now, f"=== {kind} {name[-6:]} {state}"))
             time.sleep(.02)
 
-    watcher = threading.Thread(target=watch)
+    watcher = threading.Thread(target=watch, daemon=True)
     watcher.start()
     computer.start()
     computer.release("crash")
