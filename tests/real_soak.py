@@ -1,13 +1,18 @@
 #!/usr/bin/python3 -B
 """Run many short turns at once for a long time and fail if the runner keeps growing.
 
-    real_soak.py RUNNER [--seed N] [--minutes N] [--places N] [--known NAME,NAME] [--connection-files N]
+    real_soak.py RUNNER [--seed N] [--minutes N] [--places N] [--known NAME,NAME] [--connection-files N] [--leak N]
 
-Every ten seconds, or every two in a short run, it reads the runner's own memory,
-connections, other descriptors, threads and children, and the size of its state.
-The first part of the run is warm-up. After it, a measure fails when it rises
-through all three thirds of the run and by more than its allowance. Linux only,
-because it reads /proc."""
+Every ten seconds, or every two in a short run, it reads the memory the runner
+holds, its connections, other descriptors, threads and children, and the size of
+its state. The first part of the run is warm-up. After it, a measure fails when it
+rises through all three thirds of the run and by more than its allowance.
+
+Memory is judged by what the runner has asked for and not given back, counted by
+held_memory.c, and by what it has beside its allocator. The size of the process is
+shown and not judged: an allocator keeps freed memory, a different amount in each
+run. With --leak N one freed block in N is never freed, and the run passes only if
+that is found. Linux with glibc only."""
 import argparse
 from collections import Counter
 import json
@@ -15,15 +20,18 @@ import os
 from pathlib import Path
 import random
 import statistics
+import struct
+import subprocess
 import tempfile
 import time
 
 from faultlab import Hub, Lab, MODEL_KEY, RUNNER_TOKEN, until
 
 # What a measure may rise by from the first third to the last: a share of it and a fixed part.
-ALLOWED = dict(rss_kb=(.08, 2048), anon_kb=(.08, 2048), connections=(0, 4), descriptors=(0, 4), threads=(0, 2),
+ALLOWED = dict(held_kb=(.08, 512), beside_kb=(.08, 2048), connections=(0, 4), descriptors=(0, 4), threads=(0, 2),
                children=(0, 4), database_kb=(.1, 512), state_kb=(.1, 1024), state_files=(.05, 5),
                temporary_files=(0, 3))
+SHOWN = ("rss_kb", "heaps_kb", "held_blocks", "leaked_kb")
 
 
 def descendants(pid):
@@ -69,7 +77,7 @@ def descriptors(pid, each):
     return connections, len(names) - each * connections
 
 
-def sample(lab, each=3):
+def sample(lab, held, each=3):
     here = Path(f"/proc/{lab.process.pid}")
     status = dict(line.split(":", 1) for line in (here / "status").read_text().splitlines())
     database = 0
@@ -77,7 +85,11 @@ def sample(lab, each=3):
         database += sum(os.stat(f"{path}{ending}").st_size for ending in ("", "-wal") if os.path.exists(f"{path}{ending}"))
     state, files = sizes(lab.state)
     connections, others = descriptors(lab.process.pid, each)
-    return dict(rss_kb=int(status["VmRSS"].split()[0]), anon_kb=int(status["RssAnon"].split()[0]),
+    told = held.read_bytes() if held.exists() else b""
+    assert len(told) == 32, "the runner did not load held_memory.c, as one linked statically or against musl does not"
+    size, blocks, heaps, leaked = struct.unpack("4q", told)
+    return dict(held_kb=size // 1024, beside_kb=int(status["RssAnon"].split()[0]) - heaps // 1024,
+                rss_kb=int(status["VmRSS"].split()[0]), heaps_kb=heaps // 1024, held_blocks=blocks, leaked_kb=leaked // 1024,
                 connections=connections, descriptors=others, threads=int(status["Threads"]),
                 children=descendants(lab.process.pid), database_kb=database // 1024, state_kb=state // 1024,
                 state_files=files, temporary_files=sizes(lab.root / "tmp")[1])
@@ -88,9 +100,12 @@ def growth(samples):
     third = len(samples) // 3
     parts = [samples[:third], samples[third:2 * third], samples[2 * third:]]
     found, table = [], {}
-    for name, (share, fixed) in ALLOWED.items():
+    for name in (*ALLOWED, *SHOWN):
         first, middle, last = (statistics.median(row[name] for row in part) for part in parts)
         table[name] = [first, middle, last, max(row[name] for row in samples)]
+        if name in SHOWN:
+            continue
+        share, fixed = ALLOWED[name]
         if first < middle < last and last - first > max(first * share, fixed):
             found.append(f"{name} rose from {first} to {middle} to {last}")
     return found, table
@@ -104,6 +119,7 @@ def main():
     asked.add_argument("--places", type=int, default=16)
     asked.add_argument("--known", default="")
     asked.add_argument("--connection-files", type=int, default=3, help="a libcurl connection has two pipe ends beside its socket")
+    asked.add_argument("--leak", type=int, default=0, help="leave one freed block in N alive, and pass only if that is found")
     args = asked.parse_args()
     step = 2 if args.minutes < 10 else 10
     print(f"seed {args.seed}", flush=True)
@@ -111,8 +127,12 @@ def main():
     with tempfile.TemporaryDirectory(prefix="runner-soak-", dir="/tmp") as scratch:
         hub = Hub(lanes=args.places, lease=60, places=args.places, keep=400)
         lab = Lab(args.runner, Path(scratch) / "lab", hub)
+        counter, held = Path(scratch) / "held_memory.so", Path(scratch) / "held"
+        subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-fPIC", "-shared", "-o", counter,
+                        Path(__file__).with_name("held_memory.c"), "-lpthread"], check=True)
         try:
-            lab.start()
+            lab.start(LD_PRELOAD=str(counter), HELD_PROGRAM=str(lab.runner), HELD_FILE=str(held),
+                      **(dict(HELD_LEAK=str(args.leak)) if args.leak else {}))
             began = time.monotonic()
             end, due, samples = began + args.minutes * 60, began + step, []
             while (now := time.monotonic()) < end:
@@ -121,7 +141,7 @@ def main():
                     hub.add(dice.randint(3, 40), dice.uniform(.005, .05))
                 if now >= due:
                     due += step
-                    samples.append(sample(lab, args.connection_files))
+                    samples.append(sample(lab, held, args.connection_files))
                     if len(samples) % (60 // step) == 0:
                         print(f"{(now - began) / 60:5.0f} min, {hub.settled} turns, {json.dumps(samples[-1])}", flush=True)
                 time.sleep(.05)
@@ -148,6 +168,12 @@ def main():
     assert turns > args.minutes * 60, "this was not a load"
     known = {name for name in args.known.split(",") if name}
     found = {name: rows for name, rows in found.items() if rows}
+    if args.leak:
+        seen = [row for row in found.get("growth", []) if row.startswith("held_kb ")]
+        assert seen, f"{table['leaked_kb'][3]:.0f} KB were leaked and the growth check did not see it"
+        print("  ", *seen)
+        found["growth"] = [row for row in found["growth"] if row not in seen]
+        found = {name: rows for name, rows in found.items() if rows}
     for name, rows in sorted(found.items()):
         print(f"{'KNOWN' if name in known else 'FAIL'} {name}: {len(rows)}")
         for row in rows[:12]:

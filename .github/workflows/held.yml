@@ -1,0 +1,26 @@
+name: Held memory
+on:
+  push:
+    branches: [mchusma/prod-next-held-memory]
+permissions:
+  contents: read
+jobs:
+  held:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [blood, rust]
+        work: ['--minutes 32', '--minutes 32 --leak 20000', '--minutes 2 --leak 1000']
+    name: ${{ matrix.runner }} ${{ matrix.work }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood-runner
+        if: matrix.runner == 'blood'
+      - uses: ./.github/actions/rust-runner
+        if: matrix.runner == 'rust'
+      - run: python3 -B tests/real_soak.py "${BLOOD_RUNNER:-$RUST_RUNNER}" --seed ${{ github.run_id }} ${{ matrix.work }} ${{ matrix.runner == 'rust' && '--connection-files 1' || '' }}
