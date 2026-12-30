@@ -19,8 +19,8 @@ priv const DOCKER_START: str = r#"set -eu
 umask 022
 n=$1 home=$2 first=$3 place=/run/tico-docker
 run=$place/$n
-# Docker looks for the slice that a person who signs in would have. There it
-# also outlives the runner's service for as long as its containers need to stop.
+# In a scope of its own it outlives the runner's service for as long as its
+# containers need to stop.
 if [ "${4:-}" != inside ] && [ -d /run/systemd/system ]; then
   exec systemd-run --quiet --scope --collect --slice="user-$n.slice" /bin/sh "$0" "$n" "$home" "$first" inside
 fi
@@ -40,8 +40,10 @@ rm -f "$run/docker.sock" "$run/docker.pid"
 for list in subuid subgid; do echo "$n:$first:65536" > "$place/$n.$list"; [ -e "/etc/$list" ] || { echo "/etc/$list is missing"; exit 3; }; done
 for list in passwd group subuid subgid; do mount --bind "$place/$n.$list" "/etc/$list"; done
 exec 3<&0
+# With the other driver Docker asks a service manager of this user for every
+# container, and there is none.
 HOME=$home USER=tico-$n LOGNAME=tico-$n XDG_RUNTIME_DIR=$run setpriv --reuid "$n" --regid "$n" --clear-groups \
-  sh -c 'cd "$HOME"; exec dockerd-rootless.sh --host="unix://$XDG_RUNTIME_DIR/docker.sock" >"$HOME/.docker-daemon.log" 2>&1' </dev/null 3<&- 9>&- &
+  sh -c 'cd "$HOME"; exec dockerd-rootless.sh --host="unix://$XDG_RUNTIME_DIR/docker.sock" --exec-opt native.cgroupdriver=cgroupfs >"$HOME/.docker-daemon.log" 2>&1' </dev/null 3<&- 9>&- &
 daemon=$!
 ( cat <&3 >/dev/null; kill -TERM "$daemon"; while kill -0 "$daemon"; do sleep .2; done ) >/dev/null 2>&1 &
 exec 3<&-
