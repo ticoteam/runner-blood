@@ -811,7 +811,9 @@ priv fn guard_readable(folder: str) -> bool needs { std.sys.Fs } {
     if place.is_empty() { return !maybe_there("$folder/.git") }
     if !((try std.sys.Fs.list(place)) is .Ok(_)) { return false }
     let held = "$place/$FOLDER_HELD"
-    !maybe_there(held) || (try std.sys.Fs.read_text(held)) is .Ok(_)
+    if !maybe_there(held) { return true }
+    let _ = std.sys.Fs.read_text(held) catch { _ => return false }
+    true
 }
 
 priv fn below(folder: str, path: str) -> str { if path.starts_with("/") { path.clone() } else { "$folder/$path" } }
