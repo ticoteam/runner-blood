@@ -41,7 +41,7 @@ priv fn load_not_taken(status: u64) -> bool {
     status >= 400 && status < 500 && status != 401 && status != 403 && status != 407 && status != 408 && status != 429
 }
 
-priv fn load_ask(mut load: IdleLoad, program: str, args: Vec<str>, limit: u64, now: u64) -> bool needs { Local } {
+priv fn load_ask(mut load: IdleLoad, program: str, args: Vec<str>, limit: u64, now: u64) -> bool needs { Local, std.sys.Fs } {
     let vars = real_inherited()
     let found = runner.catalog.locate(program, runner.catalog.search_order(vars.lookup("PATH") ?? "", ""))
     if found.is_empty() { return false }
@@ -83,7 +83,7 @@ priv fn load_answered(mut load: IdleLoad, reply: Reply) needs { std.sys.Stdio } 
 }
 
 priv fn idle_load_tick(mut load: IdleLoad, port: u64, open: bool, now: u64, mut scratch: std.bytes.Bytes)
-    needs { Local, std.sys.Clock, std.sys.Stdio } {
+    needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     if !load.on { return }
     let doing = load.doing.clone()
     match doing {

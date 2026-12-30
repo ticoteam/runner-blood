@@ -9,10 +9,15 @@ priv const ERROR_BYTES: u64 = 300
 priv const ERROR_MASKS: u64 = 256
 priv const ERROR_LEARN: u64 = 250
 
+// Any thread may say something, so the buffer has a lock of its own.
+pub shareable extern service Notes {
+    fn note_line(text: [u8]) = "dev_note_line"
+}
+
 // Everything the run loop says also goes into a small buffer of this process.
-layer KeptLines: std.sys.Stdio needs { std.sys.Stdio, Local } {
+layer KeptLines: std.sys.Stdio needs { std.sys.Stdio, Notes } {
     fn eprintln(text: str) {
-        Local.note_line(text)
+        Notes.note_line(text)
         std.sys.Stdio.eprintln(text)
     }
     ..
@@ -185,7 +190,7 @@ test "only the runner's own trouble is kept, at most fifty short lines of it" {
 test "what the run loop says is buffered and comes back once" {
     provide { Local, std.sys.Stdio.Capture, std.sys.Clock.Fixed } {
         let log = open_error_log("registration-secret", true)
-        provide { KeptLines } {
+        provide { Notes, KeptLines } {
             stream_said(mut log, true, 1000)
             stream_said(mut log, false, 2000)
             stream_said(mut log, true, 9500)

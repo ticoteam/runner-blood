@@ -1590,23 +1590,34 @@ int64_t dev_environment(uint8_t *out, size_t cap) {
 /* What the run loop said since it last looked, one line each. A burst that does
  * not fit keeps its first lines, which name the cause. */
 static struct { size_t used; uint8_t text[65536]; } notes;
+static pthread_mutex_t notes_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void dev_note_line(const uint8_t *text, size_t n) {
     if (n > 4096) n = 4096;
-    if (!n || n + 1 > sizeof notes.text - notes.used) return;
-    for (size_t i = 0; i < n; i++) {
-        uint8_t c = text[i];
-        notes.text[notes.used++] = c < 32 || c == 127 ? ' ' : c;
+    pthread_mutex_lock(&notes_lock);
+    if (n && n + 1 <= sizeof notes.text - notes.used) {
+        for (size_t i = 0; i < n; i++) {
+            uint8_t c = text[i];
+            notes.text[notes.used++] = c < 32 || c == 127 ? ' ' : c;
+        }
+        notes.text[notes.used++] = '\n';
     }
-    notes.text[notes.used++] = '\n';
+    pthread_mutex_unlock(&notes_lock);
 }
 
-uint64_t dev_noted_size(void) { return notes.used; }
+uint64_t dev_noted_size(void) {
+    pthread_mutex_lock(&notes_lock);
+    size_t n = notes.used;
+    pthread_mutex_unlock(&notes_lock);
+    return n;
+}
 
 uint64_t dev_noted(uint8_t *out, size_t cap) {
+    pthread_mutex_lock(&notes_lock);
     size_t n = notes.used < cap ? notes.used : cap;
     memcpy(out, notes.text, n);
     notes.used = 0;
+    pthread_mutex_unlock(&notes_lock);
     return n;
 }
 
