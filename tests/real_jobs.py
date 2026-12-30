@@ -164,14 +164,16 @@ def a_reply_longer_than_the_hub_takes(company):
 
 @case
 def an_event_larger_than_the_hub_takes(company):
-    """Three million characters in one message on the way do not cost the turn its answer."""
+    """Three million characters in one message on the way do not cost the turn its answer, and the person sees that
+    they were cut."""
     hub, computer = company.hub, company.computer("wide").enrol().start()
     bot = computer.bot("wide")
     message = bot.do("wide", note=3_000_000)
     run = one_answer(hub, message, "wide", seconds=120)
-    sizes = [len(row["payload"]) for row in events(hub, run)]
-    print("  largest event kept", max(sizes))
-    assert max(sizes) > 100_000, sizes
+    kept = [row["payload"] for row in events(hub, run)]
+    print("  largest event kept", max(map(len, kept)))
+    assert max(map(len, kept)) > 100_000, list(map(len, kept))
+    assert any("(Cut here: this was too large to send whole.)" in payload for payload in kept), [row[-200:] for row in kept]
     one_answer(hub, bot.do("next"), "next")
 
 
