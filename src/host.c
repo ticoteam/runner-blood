@@ -90,7 +90,8 @@ static struct sigaction crash_before[FATAL];
 static volatile sig_atomic_t crash_named;
 
 /* The runtime has handlers of its own, for a stack that ran out. They come
- * next: a fault happens again on return, and a sent signal is sent again. */
+ * next: a fault happens again on return, and a sent signal is sent again. On
+ * macOS a sent signal looks like a fault, so there both are sent again. */
 static void crash_signal(int number, siginfo_t *info, void *context) {
     (void)context;
     char why[] = "signal 00";
@@ -98,7 +99,13 @@ static void crash_signal(int number, siginfo_t *info, void *context) {
     why[8] = (char)('0' + number % 10);
     if (!crash_named) crash_write(why, sizeof why - 1);
     for (size_t i = 0; i < FATAL; ++i) if (crash_fatal[i] == number) (void)sigaction(number, &crash_before[i], NULL);
-    if (!info || info->si_code <= 0 || info->si_code == SI_USER) raise(number);
+    int sent = 1;
+#ifndef __APPLE__
+    sent = !info || info->si_code <= 0;
+#else
+    (void)info;
+#endif
+    if (sent) raise(number);
 }
 
 /* Blood's runtime names a trap through this function of libc and then ends the
