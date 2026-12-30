@@ -4,7 +4,11 @@
 // HELD_FILE gets four numbers, four times a second: the bytes and blocks held, the bytes the allocator
 // has from the system, and the bytes left unfreed on purpose. With HELD_LEAK=n one freed block in n
 // stays alive, which shows that the soak sees a leak.
+// It also makes the names of the program's threads tell what they are. A thread starts with the name of the one
+// that made it, so one that a worker of a pool leaves behind would pass for a worker: here it is "unnamed" until it
+// is given a name. With HELD_THREADS=name a thread of that name is left behind every five seconds.
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <malloc.h>
@@ -13,6 +17,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 
 extern void *__libc_malloc(size_t), *__libc_calloc(size_t, size_t), *__libc_realloc(void *, size_t), *__libc_memalign(size_t, size_t);
@@ -62,8 +67,44 @@ int posix_memalign(void **out, size_t align, size_t size) {
     return 0;
 }
 
+struct Begin {
+    void *(*run)(void *);
+    void *with;
+};
+
+static void *begin(void *given) {
+    struct Begin thread = *(struct Begin *)given;
+    __libc_free(given);
+    prctl(PR_SET_NAME, "unnamed");
+    return thread.run(thread.with);
+}
+
+int pthread_create(pthread_t *thread, const pthread_attr_t *how, void *(*run)(void *), void *with) {
+    static _Atomic(void *) next;
+    int (*create)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+    void *found = next;
+    if (!found) next = found = dlsym(RTLD_NEXT, "pthread_create");
+    memcpy(&create, &found, sizeof create);
+    struct Begin *given = __libc_malloc(sizeof *given);
+    if (!given) return EAGAIN;
+    *given = (struct Begin){run, with};
+    int failed = create(thread, how, begin, given);
+    if (failed) __libc_free(given);
+    return failed;
+}
+
+static void *stay(void *name) {
+    if (name) prctl(PR_SET_NAME, name);
+    for (;;) pause();
+    return NULL;
+}
+
 static void *tell(void *file) {
-    for (;; usleep(250000)) {
+    const char *left = getenv("HELD_THREADS");
+    pthread_t thread;
+    prctl(PR_SET_NAME, "held-memory");
+    for (long turn = 1;; turn++, usleep(250000)) {
+        if (left && turn % 20 == 0 && pthread_create(&thread, NULL, stay, strcmp(left, "unnamed") ? (void *)left : NULL)) _exit(94);
         struct mallinfo2 heap = mallinfo2();
         long row[4] = {bytes, blocks, (long)(heap.arena + heap.hblkhd), leaked};
         if (pwrite((int)(long)file, row, sizeof row, 0) != sizeof row) _exit(97);

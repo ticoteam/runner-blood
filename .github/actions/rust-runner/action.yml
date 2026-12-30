@@ -1,29 +1,67 @@
 name: Build the Rust runner
-description: Fetches one pinned Tico revision to $RUNNER_TEMP/tico (TICO_SOURCE) and builds its runner, named by RUST_RUNNER.
+description: >-
+  Fetches one pinned Tico revision to $RUNNER_TEMP/tico (TICO_SOURCE) and builds its runner, named by RUST_RUNNER. On
+  Linux it is built as Tico releases it (native-linux in its ci.yml), so the suites test the C library and the
+  allocator of production.
 inputs:
   revision:
     description: Full commit SHA on ticoteam/tico. The default is the final Rust version on its main branch.
     default: 8a33aaa067aa7a346e163fb24fddd7f9f26d330d
+  dynamic:
+    description: "'true' links it with the system's C library on Linux, for a test that has to load a library into it. No release is built so."
+    default: 'false'
 runs:
   using: composite
   steps:
     - shell: bash
       env:
         REVISION: ${{ inputs.revision }}
+        DYNAMIC: ${{ inputs.dynamic }}
       run: |
         [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]
         git init -q "$RUNNER_TEMP/tico"
         git -C "$RUNNER_TEMP/tico" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git "$REVISION"
         git -C "$RUNNER_TEMP/tico" checkout -q FETCH_HEAD
-        echo "TICO_SOURCE=$RUNNER_TEMP/tico" >> "$GITHUB_ENV"
-        echo "RUST_RUNNER=$RUNNER_TEMP/rust-target/release/tico-runner" >> "$GITHUB_ENV"
+        case "$RUNNER_OS-$RUNNER_ARCH-$DYNAMIC" in
+          Linux-X64-false) target=x86_64-unknown-linux-musl ;;
+          Linux-ARM64-false) target=aarch64-unknown-linux-musl ;;
+          Linux-X64-true) target=x86_64-unknown-linux-gnu ;;
+          Linux-ARM64-true) target=aarch64-unknown-linux-gnu ;;
+          *) target= ;;
+        esac
+        {
+          echo "TICO_SOURCE=$RUNNER_TEMP/tico"
+          echo "RUST_TARGET=$target"
+          echo "RUST_BUILD=${target:+$target-1.99-}"
+          echo "RUST_RUNNER=$RUNNER_TEMP/rust-target/${target:+$target/}release/tico-runner"
+        } >> "$GITHUB_ENV"
     - id: cache
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: ${{ runner.temp }}/rust-target/release/tico-runner
-        key: rust-runner-${{ runner.os }}-${{ runner.arch }}-${{ inputs.revision }}
+        path: ${{ env.RUST_RUNNER }}
+        key: rust-runner-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_BUILD }}${{ inputs.revision }}
     - if: steps.cache.outputs.cache-hit != 'true'
       shell: bash
-      run: cd "$TICO_SOURCE/runner-rs" && cargo build --release --locked --target-dir "$RUNNER_TEMP/rust-target"
+      run: |
+        cd "$TICO_SOURCE/runner-rs"
+        if [ -z "$RUST_TARGET" ]; then
+          cargo build --release --locked --target-dir "$RUNNER_TEMP/rust-target"
+          exit
+        fi
+        # Only here: what else a job builds keeps the machine's own Rust.
+        export RUSTUP_TOOLCHAIN=1.99
+        rustup toolchain install 1.99 --profile minimal --target "$RUST_TARGET"
+        case "$RUST_TARGET" in
+          *-musl)
+            sudo apt-get -o Acquire::Retries=3 update -q
+            sudo apt-get -o Acquire::Retries=3 install -y -q musl-tools
+            export CC_x86_64_unknown_linux_musl=musl-gcc CC_aarch64_unknown_linux_musl=musl-gcc ;;
+        esac
+        cargo build --release --locked --target "$RUST_TARGET" --target-dir "$RUNNER_TEMP/rust-target"
     - shell: bash
-      run: '"$RUST_RUNNER" --version'
+      run: |
+        "$RUST_RUNNER" --version
+        headers=$(readelf --program-headers "$RUST_RUNNER" 2>/dev/null || true)
+        case "$RUST_TARGET $headers" in
+          *-musl*INTERP*) echo "::error::this runner is not static"; exit 1 ;;
+        esac
