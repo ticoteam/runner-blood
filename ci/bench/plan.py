@@ -13,7 +13,7 @@ import re
 
 config = json.loads((Path(__file__).resolve().parent.parent / "bench.json").read_text())
 labels = [build["label"] for build in config["builds"]]
-assert len(set(labels)) == len(labels) and 2 <= len(labels) <= 8, "two to eight builds, each with its own label"
+assert len(set(labels)) == len(labels) and 1 <= len(labels) <= 8, "two to eight builds, each with its own label"
 for build in config["builds"]:
     assert re.fullmatch(r"[a-z0-9-]{1,20}", build["label"]), build
     assert re.fullmatch(r"[0-9a-f]{40}", build["sha"]) and build["kind"] in ("rust", "blood"), build

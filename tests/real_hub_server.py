@@ -57,6 +57,8 @@ class Hub:
             "TICO_OWNER_NAME": "Ana", "TICO_AUTH_PROXY": "none", "TICO_PORT": str(self.port), "TICO_BACKUP": "off",
             "TICO_TELEMETRY": "off", "TICO_UPDATE_CHECK": "off", "TICO_SUPPORT": "off", "TICO_SCHEDULER": "1",
             "TICO_LITESTREAM_CONFIG": str(self.root / "litestream.yml"),
+            # As Tico's Dockerfile sets them for its server, which runs on free-threaded Python.
+            "PYTHON_THREAD_INHERIT_CONTEXT": "0", "MALLOC_ARENA_MAX": "2",
         }
         if relay := os.environ.get("TICO_SCREEN_RELAY_BIN"):
             self.env["TICO_SCREEN_RELAY_BIN"] = relay
@@ -75,7 +77,7 @@ class Hub:
         # Without a sign-in service the hub knows its owner, and one more person by a secret of theirs.
         self.second = secrets.token_hex(32)
         self.env.update(TICO_LOCAL_OWNER_EMAIL="ben@acme.example", TICO_LOCAL_OWNER_TOKEN=self.second)
-        self.env.update(HUB_TRACE_BOOK=str(self.root / "trace"), PYTHON_THREAD_INHERIT_CONTEXT="0", MALLOC_ARENA_MAX="2", **({"HUB_APART": "1"} if os.environ.get("HUB_APART") else {}))
+        self.env.update(HUB_TRACE_BOOK=str(self.root / "trace"), **{name: "1" for name in ("HUB_PROFILE",) if os.environ.get(name)})
         named = subprocess.run([self.python, "-m", "backend.boot", "stored-id"], cwd=self.source, env=self.env,
                                capture_output=True, text=True, timeout=60)
         assert named.returncode == 0, named.stderr[-2000:]

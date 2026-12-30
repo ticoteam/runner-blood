@@ -82,7 +82,7 @@ def main():
     if not short:
         front.details(config, rows)
     tico_table.show(config, rows, short)
-    rows = [row for row in rows if row["kind"] not in ("tico", "bodies", "road", "case", "ping")]
+    rows = [row for row in rows if row["kind"] not in ("tico", "bodies", "road", "case", "ping", "hub")]
     built = [json.loads(path.read_text()) for path in sorted(folder.rglob("build.json"))]
     pairs = config["compare"]
     old, again = config.get("old"), config.get("again")

@@ -5,7 +5,7 @@ name: Real benchmark
 # it, for a merge. docs/benchmarks.md says how to read it.
 on:
   push:
-    branches: [mchusma/prod-next-claims-trace]
+    branches: [mchusma/prod-people-trace]
     paths: [ci/bench.json]
 permissions:
   contents: read
@@ -135,8 +135,16 @@ jobs:
           path: ${{ runner.temp }}/relay
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
+          python-version: '3.15'
+      # Tico's server ships on free-threaded Python, its runner on the standard one.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: free
+        with:
           python-version: '3.15t'
+          update-environment: false
       - name: Set the builds and the hub out
+        env:
+          FREE_PYTHON: ${{ steps.free.outputs.python-path }}
         run: |
           chmod +x "$RUNNER_TEMP"/builds/*/runner "$RUNNER_TEMP/relay/tico-screen-relay"
           fetch() {
@@ -151,14 +159,15 @@ jobs:
             git -C "$RUNNER_TEMP/builds/$label/source" tag "v$release"
           done
           fetch "$RUNNER_TEMP/hub" "$HUB"
-          python3 -m venv "$RUNNER_TEMP/hub-venv"
           python3 -m pip install --disable-pip-version-check -q uv==0.13.9
-          if true; then  # as the Dockerfile makes venv-ft
-            sudo apt-get install -qy libyaml-dev || { sudo apt-get update -q && sudo apt-get install -qy libyaml-dev; }
-            sed -i -e 's/^psycopg\[binary\]==/psycopg==/' -e '/^psycopg-binary==/d' "$RUNNER_TEMP/hub/backend/requirements.txt"
-          fi
-          python3 -m uv pip install -q --python "$RUNNER_TEMP/hub-venv/bin/python" -r "$RUNNER_TEMP/hub/backend/requirements.txt"
+          python3 -m venv "$RUNNER_TEMP/computer-venv"
+          python3 -m uv pip install -q --python "$RUNNER_TEMP/computer-venv/bin/python" -r "$RUNNER_TEMP/hub/backend/requirements.txt"
           sudo apt-get update -q
+          # As Tico's Dockerfile makes venv-ft: psycopg's binary has no wheel for this Python, and the server does not use it.
+          sudo apt-get install -qy libyaml-dev
+          "$FREE_PYTHON" -m venv "$RUNNER_TEMP/hub-venv"
+          grep -v '^psycopg-binary==' "$RUNNER_TEMP/hub/backend/requirements.txt" | sed 's/^psycopg\[binary\]==/psycopg==/' > "$RUNNER_TEMP/hub-requirements.txt"
+          python3 -m uv pip install -q --python "$RUNNER_TEMP/hub-venv/bin/python" -r "$RUNNER_TEMP/hub-requirements.txt"
           if ! ldconfig -p | grep -q 'libbrotlienc\.so\.1 ' || ! ldconfig -p | grep -q 'libzstd\.so\.1 '; then
             sudo apt-get update -q
             sudo apt-get install -qy libzstd1 libbrotli1
@@ -175,10 +184,13 @@ jobs:
           node_modules/.bin/codex --version
       - run: |
           export TICO_SOURCE="$RUNNER_TEMP/hub" TICO_PYTHON="$RUNNER_TEMP/hub-venv/bin/python"
+          export TICO_COMPUTER_PYTHON="$RUNNER_TEMP/computer-venv/bin/python"
           export CODEX_FOLDER="$RUNNER_TEMP/codex"
-          if [ $((WORKER % 2)) = 1 ]; then export HUB_APART=1; fi
           export TICO_SCREEN_RELAY_BIN="$RUNNER_TEMP/relay/tico-screen-relay"
           # The system's own Python, which root can also run: it enters the namespace and reads /proc for the harness.
+          # TEMPORARY. 0 to 3 time it with limits on the agents, 4 and 5 with every agent open to all, and 6 to 8 have a profiler.
+          case "$WORKER" in 4|5|8) export PEOPLE_OPEN=1 ;; esac
+          case "$WORKER" in 6|7|8) export HUB_PROFILE=1 ;; esac
           bad=0
           for part in $PARTS; do
             /usr/bin/python3 -B "ci/bench/$part.py" "$WORKER" "$RUNNER_TEMP/builds" "$RUNNER_TEMP/results/$part" || bad=1
@@ -253,7 +265,7 @@ jobs:
           path: ${{ runner.temp }}/built
       - run: |
           (cd "$RUNNER_TEMP/built" && find . -name build.json -exec cp --parents {} "$RUNNER_TEMP/raw" \;)
-          python3 -B ci/bench/table.py "$RUNNER_TEMP/raw" | tee "$RUNNER_TEMP/raw/table.md" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -B ci/bench/people_table.py "$RUNNER_TEMP/raw" | tee "$RUNNER_TEMP/raw/table.md" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: benchmark

@@ -181,6 +181,8 @@ def page(config, rows):
           "everyone here. People begin to notice about a tenth of a second.\n")
     if workers < 2:
         print("**This run had one machine, so it proves that the harness works and says nothing about which runner is better.**\n")
+    for hub in sorted({f"{row['python']}, GIL {'on' if row['gil'] else 'off'}, SQLite {row['sqlite']}" for row in rows if row["kind"] == "hub"}):
+        print(f"Tico's server ran on {hub}.\n")
     for row in rows:
         if "failed" in row and row["kind"] in ("case", "tico", "ping"):
             what = f"short messages, {row.get('case', 'all')} {row.get('load', '')}".strip() if row["kind"] == "ping" else (

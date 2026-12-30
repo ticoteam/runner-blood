@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 import copy
 import http.client
 import json
+import os
 import random
 import secrets
 import threading
@@ -31,7 +32,9 @@ from tico import now
 from tico_table import rank
 
 PLACES = 20  # turns at once, as the runners' own rule gives an ordinary computer
-BURSTS = (5, 20, 40)  # one agent twice, because one ping alone says little
+BURSTS = (5, 20, 40)
+PEOPLE = 20
+SHAPES = "two people", "twenty people"
 MANY, CODERS, REGULARS = max(BURSTS), 10, 8
 SPREAD = 21  # seconds that each coding turn lasts at least, by its script
 APART = 3  # seconds between two pings to one agent of the steady stream, at least
@@ -133,10 +136,12 @@ class Pings:
         self.config, self.hub, self.relay, self.worker, self.hub_side = config, company.hub, relay, worker, hub_side
         self.computers, self.agents, self.letters = {}, {}, {}
         quiet = config["count"] // 4
+        self.open = bool(os.environ.get("PEOPLE_OPEN"))
         # Tico lets one person have 24 requests open, so two people share the agents. Neither ever writes to more than 20 at once.
         self.hub.call("POST", "access/humans", dict(name="Ben", email="ben@acme.example"))
         ben = copy.copy(self.hub)
         ben.owner = self.hub.second
+        self.members()
         assert quiet <= 2 * MANY - CODERS - REGULARS, "the steady stream needs more quiet agents than there are"
         for index, build in enumerate(builds):
             began, label, letter = time.monotonic(), build["label"], chr(ord("a") + index)
@@ -144,8 +149,10 @@ class Pings:
 
             def hire(number):
                 slug = f"{label}-p{number}"
-                bot = rush.agent_with_files(real_hub, computer, slug) if number < CODERS else computer.bot(slug)
-                if number % 2:
+                bot = computer.bot(slug)
+                if number >= MANY:
+                    self.give(bot, number - MANY)
+                elif number % 2:
                     bot.hub = ben
                 return Agent(root / "model", relay, computer, bot, f"{letter}m{number}x", "far")
 
@@ -159,7 +166,72 @@ class Pings:
             assert computer.stop() == 0, "the runner did not stop cleanly"
             self.agents[label], self.letters[label] = agents, letter
             print(f"set up the pings of {label} {time.monotonic() - began:.0f} s", flush=True)
+        self.closed()
         self.ids = {row["slug"]: row["id"] for row in self.hub.rows("SELECT id, slug FROM bots")}
+
+    def members(self):
+        """Twenty made-up members of the company: five in no group, five in one, five in a group within it, five in another."""
+        self.people = [self.hub.call("POST", "access/humans", dict(name=f"Person {number:02}", email=f"person{number:02}@acme.example"))["person"]
+                       for number in range(PEOPLE)]
+        self.seats, self.groups = [], [None]
+        for number in range(PEOPLE):
+            seat = copy.copy(self.hub)
+            seat.owner = f"{self.hub.second}-{number:02}"
+            self.seats.append(seat)
+        for place, name, parent in ((1, "Field", None), (2, "Field North", 1), (3, "Desk", None)):
+            group = self.hub.call("POST", "groups", dict(name=name, add=dict(people=self.people[place::4]), **({"parent": self.groups[parent]} if parent else {})))
+            self.groups.append(group["id"])
+
+    def give(self, bot, number):
+        """An agent to one of the twenty. Unless all are open: a fifth stay open to everyone, two fifths are only for that
+        person, a fifth only for their group, and a fifth can be seen by everyone and read by the wider group."""
+        person, kind = number % PEOPLE, number % 5
+        bot.hub = self.seats[person]
+        bot.person, bot.kind, bot.secret = person, kind, False
+        if self.open or not kind:
+            return
+        group = self.groups[person % 4]
+        if group is None or kind in (1, 4):
+            named = dict(people=[self.people[person]])
+        else:
+            named = dict(teams=[self.groups[1] if kind == 3 and person % 4 == 2 else group])
+        bot.secret = not (kind == 3 and group)
+        was = self.hub.call("GET", f"bots/{bot.slug}/access")
+        self.hub.call("PUT", f"bots/{bot.slug}/access", dict(see=named if bot.secret else dict(everyone=True), read=named, write=named, revision=was["revision"]))
+
+    def closed(self):
+        """Nobody reads the chat of another, and everyone their own. So a page without it is no page that failed."""
+        for agents in self.agents.values():
+            mine = agents[MANY:]
+            for number, agent in enumerate(mine):
+                other = mine[(number + 1) % len(mine)]
+                assert agent.bot.hub.call("GET", f"conversations/{agent.conversation}/messages")["messages"], "a person cannot read their own chat"
+                try:
+                    agent.bot.hub.call("GET", f"conversations/{other.conversation}/messages")
+                except Exception as refusal:
+                    assert getattr(refusal, "status", 0) in (403, 404), refusal
+                else:
+                    raise AssertionError("a person reads the chat of another")
+        print("nobody of the twenty reads the chat of another", flush=True)
+
+    def leaked(self, agents, agent):
+        """What a page showed that its person may not see: another's chat, or an agent that is hidden from them."""
+        if not hasattr(agent.bot, "person"):
+            others, hidden = [one for one in agents if one.bot.hub.owner != agent.bot.hub.owner and agent.bot.hub.owner != self.hub.owner], []
+        else:
+            others = [one for one in self.agents[self.label] if one.bot.hub.owner != agent.bot.hub.owner]
+            me = self.people[agent.bot.person]
+            hidden = [one for one in others if getattr(one.bot, "secret", False) and self.apart(one.bot, me)]
+        told = json.dumps([(topic, data) for _, topic, data in agent.watch.events])
+        return [f"its page showed the chat of {one.bot.slug}" for one in others if one.conversation in told] + \
+               [f"its page showed the hidden agent {one.bot.slug}" for one in hidden if f'"{one.bot.slug}"' in told or self.ids[one.bot.slug] in told]
+
+    def apart(self, bot, me):
+        """Whether this person is outside the audience of a hidden agent, as `give` set it."""
+        number = self.people.index(me)
+        if bot.kind == 2 and bot.person % 4:
+            return number % 4 not in ((1, 2) if bot.person % 4 == 1 else (bot.person % 4,))  # Field North is within Field
+        return number != bot.person
 
     def of(self, label):
         """(the rows of one build, what stopped it)."""
@@ -168,8 +240,12 @@ class Pings:
         try:
             link.person(True)
             trip = line_of(self.hub)
-            for turn, load in enumerate((5, 20, 40)):
-                made += self.life([("computer", agents[:load])] + [("warm", agents[:load])] * 6, f"{turn}")
+            # One shape at a time has its pages open and its providers warm, and they take turns: a b b a.
+            for turn, load in enumerate(BURSTS):
+                for round_, shape in enumerate((0, 1, 1, 0) if (self.worker + turn) % 2 else (1, 0, 0, 1)):
+                    self.shape = SHAPES[shape]
+                    agents_ = agents[MANY * shape:][:load]
+                    made += self.life([("computer", agents_)] + [("warm", agents_)] * 3, f"{turn}{round_}")
             for row in made:
                 row["person_ms"] = trip
         except Exception as problem:
@@ -186,9 +262,9 @@ class Pings:
         for row in made:
             said = {name: (round(rank(values, 50)), round(max(values))) for name, values in row["times"].items() if values}
             steps = {name: round(sum(values) / len(values)) for name, values in row["steps"].items() if values}
-            said["means"] = {name: round(sum(values) / len(values)) for name, values in row["times"].items() if values}
-            print(f"  {label} ping {row['case']} {row['load']}", said, "steps", steps, "had", row["had"], "waited", [round(ms) for ms in row["waited"]][:20],
-                  json.dumps({name: round(value, 1) for name, value in row["totals"].items()}), *row["wrong"][:6], flush=True)
+            print(f"  {label} {row['shape']} {row['case']} {row['load']}", said, "steps", steps, "had", row["had"], "waited", [round(ms) for ms in row["waited"]][:20],
+                  json.dumps({name: round(value, 1) for name, value in row["totals"].items()}),
+                  "LIVE", json.dumps({name: round(value, 1) for name, value in row["live"].items() if isinstance(value, (int, float))}), *row["wrong"][:6], flush=True)
         print(f"pings {label} {time.monotonic() - began:.0f} s", flush=True)
         return made, error
 
@@ -220,7 +296,7 @@ class Pings:
                 # Only the people of this burst look at their agents.
                 list(pool.map(Agent.sit_down, agents))
                 time.sleep(tico.QUIET)
-                pick = random.Random(f"pings {self.worker // 2} {mark} {heat} {number}")
+                pick = random.Random(f"pings {self.worker} {mark[0]} {heat} {number}")
                 moments = [0] + [pick.uniform(0, 1) for _ in agents[1:]]
                 pick.shuffle(moments)
                 names = [f"{self.name}{mark}x{number}x{index}" for index in range(len(agents))]
@@ -240,20 +316,19 @@ class Pings:
         self.relay.take()
         self.relay.reader.told.clear()
         kept = self.computer.starts()
-        before, there, here = self.computer.mark(), rush.busy(self.hub_side), rush.busy(link.CPUS)
+        before, there, here, hub = self.computer.mark(), rush.busy(self.hub_side), rush.busy(link.CPUS), tico.hub_cpu(self.hub)
         trace = hubtrace.Trace(self.hub)
         pairs = work()
+        ended, hub = now(), tico.hub_cpu(self.hub) - hub
         there, here = (there, rush.busy(self.hub_side)), (here, rush.busy(link.CPUS))
         # The last requests about a turn come after its answer.
         time.sleep(tico.QUIET)
         after, starts = self.computer.mark(), self.computer.starts()
         requests, _, up, down = self.relay.take()
-        gave = [one["answered"] for one in requests if "/claim" in one["path"] and one["status"] == 200 and one.get("answer") and json.loads(one["answer"]).get("attempt")]
-        print("   ", self.label, heat, load, flush=True)
-        trace.told(min(row["posted"] for _, row in pairs), max(gave), len(gave))
+        live = trace.told(min(row["posted"] for _, row in pairs), max(row["done"] for _, row in pairs), len(pairs))
         told, self.relay.reader.told[:] = list(self.relay.reader.told), []
         return dict(heat=heat, load=load, pairs=pairs, before=before, after=after, there=there, here=here, kept=kept, starts=starts,
-                    requests=requests, told=told, up=up, down=down)
+                    requests=requests, told=told, up=up, down=down, ended=ended, hub_ms=hub, live=live, shape=self.shape)
 
     def steady(self):
         agents, turns = self.agents[self.label], self.config["turns"]
@@ -308,7 +383,7 @@ class Pings:
         had, all_first, all_complete, placed, late = {}, [], [], [], []
         for agent, row in found["pairs"]:
             model, name = agent.played(row["name"]), row["name"]
-            wrong += [f"{name}: {line}" for line in rush.checked(self.hub, agents, agent, row, model)]
+            wrong += [f"{name}: {line}" for line in rush.checked(self.hub, agents, agent, row, model) + self.leaked(agents, agent)]
             # The provider that answered is the youngest of this agent that ran when the model was asked.
             mine = [one for one in found["starts"] if one["agent"] in (agent.bot.slug, self.ids.get(agent.bot.slug)) and one["began"] <= model["asked"]]
             serving = max(mine, key=lambda one: one["began"], default=None)
@@ -356,6 +431,7 @@ class Pings:
                       peak_total_pss_mib=max(one["pss_kib"] + one["provider_pss_kib"] for one in sizes) / 1024,
                       provider_starts=after["provider_starts"] - before["provider_starts"], requests=len(requests), up_mb=found["up"] / 1e6,
                       hub_busy_percent=share(found["there"]), runner_busy_percent=share(found["here"]), hub_p95_ms=rank(waits, 95),
+                      hub_cpu_s=found["hub_ms"] / 1000, hub_processors=found["hub_ms"] / ((found["ended"] - first_ping) / MS),
                       late_ms=max(late, default=0))
         totals |= asks([one for one in requests if "/claim" in one["path"]], first_ping)
         # What the Codex of others used meanwhile, which were there before.
@@ -364,7 +440,7 @@ class Pings:
         # Those who had to wait for one of the places at once, by when their turn was given out.
         waited = [ms for _, ms in sorted(placed)[PLACES:]] if found["heat"] != "steady" else []
         row = dict(case=found["heat"], load=found["load"], turns=len(found["pairs"]), times=times | dict(all_first=all_first, all_complete=all_complete),
-                   steps=steps, had=had, waited=waited, totals=totals, wrong=wrong)
+                   shape=found["shape"], live=found["live"], steps=steps, had=had, waited=waited, totals=totals, wrong=wrong)
         if wrong:
             row["failed"] = f"{len(wrong)} checks failed: " + "; ".join(wrong)[:700]
         return row

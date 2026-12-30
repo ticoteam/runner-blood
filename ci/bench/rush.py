@@ -363,8 +363,9 @@ def main():
             print("request", one["status"], one["method"], one["path"][:120], flush=True)
 
     try:
+        rows.append(dict(tico.free_threaded(company.hub), worker=worker))
         link.choose("near")
-        for index, build in enumerate(builds):
+        for index, build in enumerate(()):
             began, letter = time.monotonic(), chr(ord("a") + index)
             computer = with_codex(real_hub, company, build, root, PLACES)
             bots = [agent_with_files(real_hub, computer, f"{build['label']}-{number}") for number in range(AGENTS + 1)]
@@ -385,7 +386,7 @@ def main():
                                             hub_side=hub_side, agents=agents[:AGENTS], ready=agents[AGENTS])
             print(f"set up {build['label']} {time.monotonic() - began:.0f} s", flush=True)
         # The hub makes everyone wait here in any case, so the pings' computers cost no time.
-        pinged = pings.Pings(config["pings"], real_hub, company, relay, builds, root, worker, hub_side) if config.get("pings") else None
+        pinged = pings.Pings(config["pings"], real_hub, company, relay, builds[:1], root, worker, hub_side) if config.get("pings") else None
         time.sleep(max(0, SETTLED - age(company.hub, now())))
         link.choose("far")
         seen, places = link.check("far"), orders(len(builds))
@@ -421,7 +422,7 @@ def main():
                 print("    the hub", json.dumps({name: value for name, value in row["hub"].items() if name != "asked"}), flush=True)
             (out / f"worker-{worker}.json").write_text(json.dumps(rows, indent=1))
             print(f"rush {label} {time.monotonic() - began:.0f} s", flush=True)
-        for place, index in enumerate((places[0] if worker < 2 else places[0][::-1]) if pinged else ()):
+        for place, index in enumerate([0] if pinged else ()):
             where = dict(worker=worker, build=builds[index]["label"], kind="ping", place=place, cpu=cpu and cpu[1])
             made, error = pinged.of(builds[index]["label"])
             rows += [where | row for row in made]
@@ -430,6 +431,7 @@ def main():
                 rows.append(where | dict(failed=error))
             failed += sum("failed" in row for row in made) + bool(error)
             (out / f"worker-{worker}.json").write_text(json.dumps(rows, indent=1))
+        failed += not tico.still_free(company.hub)
     finally:
         company.close_computers()
         relay.close()
