@@ -16,8 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {on: ubuntu-24.04, target: x86_64-unknown-linux-musl, rounds: 8}
-          - {on: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, rounds: 4}
+          - {on: ubuntu-24.04, target: x86_64-unknown-linux-musl, rounds: 12}
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.on }}
     timeout-minutes: 150
@@ -64,12 +63,8 @@ jobs:
           cargo build --release --target "$TARGET"
           git diff -- Cargo.lock
           keep mimalloc "$CARGO_TARGET_DIR/$TARGET/release/tico-runner"
-          sed -i 's/version = "=3.7.3" }/version = "=3.7.3", features = ["no_thp"] }/' Cargo.toml
-          grep -q no_thp Cargo.toml
-          cargo build --release --locked --target "$TARGET"
-          keep small-pages "$CARGO_TARGET_DIR/$TARGET/release/tico-runner"
-          for label in musl mimalloc small-pages; do file "$RUNNER_TEMP/builds/$label/runner" | grep -E 'static(-pie|ally) linked'; done
-          for label in mimalloc small-pages; do grep -aq mimalloc "$RUNNER_TEMP/builds/$label/runner"; done
+          for label in musl mimalloc; do file "$RUNNER_TEMP/builds/$label/runner" | grep -E 'static(-pie|ally) linked'; done
+          for label in mimalloc; do grep -aq mimalloc "$RUNNER_TEMP/builds/$label/runner"; done
           sha256sum "$RUNNER_TEMP"/builds/*/runner
           for build in "$RUNNER_TEMP"/builds/*/runner; do echo "$build $(stat -c %s "$build") bytes, $(gzip -9 -c "$build" | wc -c) compressed"; done
           cat /sys/kernel/mm/transparent_hugepage/enabled

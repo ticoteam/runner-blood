@@ -17,10 +17,15 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "bench"))
 import trial  # noqa: E402
 
-LABELS = ["musl", "mimalloc", "small-pages", "glibc"]
-CELLS = [(30, "text", False), (30, "tools", False), (30, "text", True)]
+LABELS = ["musl", "mimalloc", "glibc"]
+CELLS = [(30, "text", False), (30, "text", True)]
 trial.SIZES = {30: (4, 600)}
-SHOWN = [("peak_pss_mib", "Peak memory, MiB"), ("after_pss_mib", "End memory, MiB"),
+# The first wave meets a runner that has just started; the others one that has worked.
+WAVES = [("cold", slice(0, 1)), ("warm", slice(1, None))]
+SHOWN = [(f"{at}_{name}_p{share}_ms", f"{title}, {'first wave' if at == 'cold' else 'later waves'}, p{share}, ms")
+         for name, title in (("spawn", "Claim to provider"), ("first", "First text")) for at, _ in WAVES for share in (50, 95)] + [
+         ("cold_heartbeat_ms", "Start to first heartbeat, ms"), ("cold_provider_ms", "Start to provider, one turn waiting, ms"),
+         ("peak_pss_mib", "Peak memory, MiB"), ("after_pss_mib", "End memory, MiB"),
          ("cpu_ms_per_turn", "CPU a turn, ms"), ("streaming_cpu_percent", "CPU while streaming, %"),
          ("text_p50_ms", "All text p50, ms"), ("text_p95_ms", "All text p95, ms"),
          ("first_p95_ms", "First text p95, ms"), ("work_to_claim_ms", "Work to claim, ms"), ("claim_to_provider_p50_ms", "Claim to provider p50, ms"),
@@ -78,6 +83,14 @@ def main():
                 try:
                     with others(busy):
                         found = trial.burst(builds[index], scratch, size, kind)
+                        found["metrics"] |= trial.cold(builds[index], scratch)
+                    for name in ("spawn", "first"):
+                        each = found[f"{name}_each_ms"]
+                        waves = [each[at:at + size] for at in range(0, len(each), size)]
+                        for at, which in WAVES:
+                            values = [value for wave in waves[which] for value in wave]
+                            for share in (50, 95):
+                                found["metrics"][f"{at}_{name}_p{share}_ms"] = trial.rank(values, share)
                 except Exception:
                     failed += 1
                     traceback.print_exc()
