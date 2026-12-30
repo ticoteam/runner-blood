@@ -47,6 +47,5 @@ jobs = [dict(part="cases", parts="cases", worker=worker) for worker in range(cas
 for worker in range(max(tico["workers"], rush["workers"])):
     parts = [part for part, count in (("tico", tico["workers"]), ("rush", rush["workers"])) if worker < count]
     jobs.append(dict(part=parts[0], parts=" ".join(parts), worker=worker))
-jobs = [dict(job, worker=job["worker"] + 1) for job in jobs]  # temporary: another build comes last
 print("tico_jobs=" + json.dumps(jobs))
 print("hub=" + tico["hub"])
