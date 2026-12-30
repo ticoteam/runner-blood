@@ -459,7 +459,7 @@ class Hub(ThreadingHTTPServer):
         if path.startswith("credential-runtime"):
             self.readers.add(token)
             if token not in self.grants:
-                return 403, {}
+                return 403, dict(error=dict(code="forbidden", detail="Tico keeps this one"))
             grant = self.grants[token]
             if "subscriptions" in grant and not self.offers("model_subscriptions_v1", "attempt_credentials_v1"):
                 grant = {name: value for name, value in grant.items() if name != "subscriptions"}
@@ -793,7 +793,7 @@ def refusals():
         assert ends == dict(old="failed", gone="failed", refused="interrupted"), hub.completions
         words = {name: json.dumps([row, hub.events[name]]) for name, row in hub.completions.items()}
         assert "is older than" in words["old"] and "Codex is not installed" in words["gone"], words
-        assert "HTTP 403" in words["refused"], words
+        assert "HTTP 403 (Tico keeps this one)" in words["refused"], words
         signed, _, _ = readiness(hub)
         assert signed["claude"] == (True, "failed") and signed["codex"] == (False, "missing"), signed
         assert not (hub.root / "journal").exists()
