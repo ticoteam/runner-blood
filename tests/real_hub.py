@@ -987,7 +987,7 @@ def waiting_turns(company, label, words, **steps):
     bots = [computer.bot(f"{label}{n}") for n in range(8)]
     one_answer(hub, bots[-1].do("warm"), "warm", seconds=120)
     assert computer.stop() == 0
-    sent = {bot.slug: [bot.do(f"{bot.slug}-{word}", **steps) for word in words] for bot in bots}
+    sent = {bot.slug: [bot.do(bot.slug + word, **steps) for word in words] for bot in bots}
     return hub, computer, bots, sent
 
 
@@ -995,18 +995,19 @@ def waiting_turns(company, label, words, **steps):
 def many_turns_wait(company):
     """Each is answered once, and one agent's turns run one after another, in the order they were written."""
     words = ("a", "b", "c")
-    hub, computer, bots, sent = waiting_turns(company, "many-wait", words)
+    hub, computer, bots, sent = waiting_turns(company, "manywait", words)
     computer.start()
     for bot in bots:
-        for message in sent[bot.slug]:
-            answered(hub, message, 180)
-        # Messages that wait together may share a turn, and then its answer.
+        jobs = lambda: [hub.rows("SELECT state, attempt_id FROM jobs WHERE message_id=?", message["id"])[0] for message in sent[bot.slug]]
+        eventually(lambda: all(job["state"] == "completed" for job in jobs()), 180, lambda: f"not answered: {bot.slug} {jobs()}")
         said = " ".join(row["body"] for row in hub.call(
             "GET", f"conversations/{sent[bot.slug][0]['conversation_id']}/messages")["messages"] if "acme-do" not in (row.get("body") or "acme-do"))
-        found = [word for word in said.split() if word.startswith(bot.slug + "-")]
-        assert found == [f"{bot.slug}-{word}" for word in words], (bot.slug, said)
+        found = [word for word in said.split() if word.startswith(bot.slug)]
+        # A message that waits while its agent's turn runs may join that turn, which then answers for both.
+        shared = {job["attempt_id"] for job in jobs()}
+        assert found == sorted(set(found)) and found[0] == bot.slug + words[0] and len(found) >= len(shared), (bot.slug, found, shared)
         runs = hub.rows("SELECT a.* FROM attempts a JOIN bots b ON b.id=a.bot_id WHERE b.slug=? ORDER BY a.started_at", bot.slug)
-        assert all(run["state"] in GOOD for run in runs), runs
+        assert all(run["state"] in GOOD for run in runs) and shared <= {run["id"] for run in runs}, runs
         for run in runs:
             in_order(hub, run)
         assert all(one["finished_at"] <= two["started_at"] for one, two in zip(runs, runs[1:])), runs
@@ -1029,7 +1030,7 @@ def runner_killed_while_it_takes_turns(company):
     computer.release("cut")
     for bot in bots:
         runs = answered(hub, sent[bot.slug][0], 300, cut_off=True)
-        said = replies(hub, sent[bot.slug][0], f"{bot.slug}-a")
+        said = replies(hub, sent[bot.slug][0], bot.slug + "a")
         assert len([run for run in runs if run["state"] in GOOD]) == 1 and len(said) == 1, (runs, said)
     assert not hub.rows("SELECT id FROM attempts WHERE state IN ('leased','running')")
 
