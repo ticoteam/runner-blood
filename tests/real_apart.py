@@ -26,6 +26,20 @@ NOT_HERE.update(
     a_computer_with_a_login_folder_of_its_own="it is about the computer's own sign-ins, which no agent has here",
     an_inbox_summary_on_the_persons_own_plan="the runner writes no inbox summaries here",
     tico_models_on_a_cloud_machine="Tico's models run on every such computer, which real_os_bots.py checks")
+NOT_HERE.update(dict.fromkeys((
+    "finished_worktree_saved_and_brought_back", "finished_worktree_that_must_stay", "worktree_follows_its_bot",
+    "worktree_of_a_retired_computer", "worktree_prepared_for_a_waiting_task", "commit_with_a_secret_stays_here",
+    "commit_nobody_looked_at_stays_here"), "the runner neither saves, moves nor prepares a task's worktree here"))
+# An agent's folder has the name of its id. With the short name as the id, as for the agents of a registry and in Tico's
+# own tests, a suite knows the folder before the agent exists.
+SERVER = """#!{python}
+import runpy, sys
+sys.path[0] = ""
+from backend import hubdb
+hubdb.new_bot_id = lambda slug: slug
+del sys.argv[1]
+runpy.run_module(sys.argv.pop(1), run_name="__main__", alter_sys=True)
+"""
 # Agents get what pays for their turns from the hub. No key is real, and neither name leads anywhere here.
 KEYS = dict(codex=("openai_key", "sk-fixture-openai-key"), claude=("anthropic_key", "sk-ant-fixture-anthropic-key"))
 PROVIDERS = ("api.openai.com", "api.anthropic.com")
@@ -253,13 +267,30 @@ def hub(suite, runner):
         def __init__(self, root, *more):
             Path(root).chmod(0o755)
             super().__init__(root, *more)
+            found = self.hub.rows("SELECT id FROM bots WHERE slug='assistant'")
+            assert found == [dict(id="assistant")], found
             for runtime, (kind, secret) in KEYS.items():
                 keys[runtime] = self.hub.call("POST", "model-subscriptions", dict(kind=kind, name=runtime, secret=secret, owner_id=""))["id"]
             pays(self.hub, "assistant")
 
+        def explain(self, mark):
+            super().explain(mark)
+            print("--- hub: what it knows of the computers")
+            for row in self.hub.rows("SELECT readiness FROM runner_states"):
+                print("   ", str(row["readiness"])[:3000])
+
         def close_computers(self):
             super().close_computers()
             computers.clear()
+
+    class Hub(real_hub.Hub):
+        def start(self):
+            server = self.root / "server.py"
+            server.write_text(SERVER.format(python=self.python))
+            server.chmod(0o755)
+            python, self.python = self.python, str(server)
+            super().start()
+            self.python = python
 
     ordinary, keys = real_hub.Hub.call, {}
 
@@ -275,7 +306,8 @@ def hub(suite, runner):
             pays(self, body["slug"])
         return answer
 
-    real_hub.Hub.call, real_hub.Computer, real_hub.Company = call, Computer, Company
+    Hub.call = call
+    real_hub.Hub, real_hub.Computer, real_hub.Company = Hub, Computer, Company
     with open("/etc/hosts", "a") as hosts:
         hosts.write("".join(f"127.0.0.1 {name}\n" for name in PROVIDERS))
     Path(LOCK).touch(mode=0o600)
