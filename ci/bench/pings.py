@@ -241,8 +241,9 @@ class Pings:
         self.relay.take()
         self.relay.reader.told.clear()
         kept = self.computer.starts()
-        before, there, here = self.computer.mark(), rush.busy(self.hub_side), rush.busy(link.CPUS)
+        before, there, here, hub = self.computer.mark(), rush.busy(self.hub_side), rush.busy(link.CPUS), tico.hub_cpu(self.hub)
         pairs = work()
+        ended, hub = now(), tico.hub_cpu(self.hub) - hub
         there, here = (there, rush.busy(self.hub_side)), (here, rush.busy(link.CPUS))
         # The last requests about a turn come after its answer.
         time.sleep(tico.QUIET)
@@ -250,7 +251,7 @@ class Pings:
         requests, _, up, down = self.relay.take()
         told, self.relay.reader.told[:] = list(self.relay.reader.told), []
         return dict(heat=heat, load=load, pairs=pairs, before=before, after=after, there=there, here=here, kept=kept, starts=starts,
-                    requests=requests, told=told, up=up, down=down)
+                    requests=requests, told=told, up=up, down=down, ended=ended, hub_ms=hub)
 
     def steady(self):
         agents, turns = self.agents[self.label], self.config["turns"]
@@ -353,6 +354,7 @@ class Pings:
                       peak_total_pss_mib=max(one["pss_kib"] + one["provider_pss_kib"] for one in sizes) / 1024,
                       provider_starts=after["provider_starts"] - before["provider_starts"], requests=len(requests), up_mb=found["up"] / 1e6,
                       hub_busy_percent=share(found["there"]), runner_busy_percent=share(found["here"]), hub_p95_ms=rank(waits, 95),
+                      hub_cpu_s=found["hub_ms"] / 1000, hub_processors=found["hub_ms"] / ((found["ended"] - first_ping) / MS),
                       late_ms=max(late, default=0))
         totals |= asks([one for one in requests if "/claim" in one["path"]], first_ping)
         # What the Codex of others used meanwhile, which were there before.

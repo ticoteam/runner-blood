@@ -142,7 +142,7 @@ def page(config, rows, names, verdict):
 def steps(pings, sides, places):
     """Mean times, as only they add up."""
     print("**Where the time to the first words goes**, on average. Each step begins where the one before it ends.\n")
-    print("| | | " + " | ".join(words for _, words in STEPS) + " | together | Behind the quickest mostly in |\n|" + " --- |" * (len(STEPS) + 4))
+    print("| | | " + " | ".join(words for _, words in STEPS) + " | together | Behind the quickest mostly in | Tico's server used, of 2 processors |\n|" + " --- |" * (len(STEPS) + 5))
     for place in places:
         found = {}
         for name, labels in sides.items():
@@ -154,7 +154,7 @@ def steps(pings, sides, places):
         for name, means in found.items():
             gap, most = max((mine - its, words) for mine, its, (_, words) in zip(means, best, STEPS))
             behind = "quickest" if means is best else f"{most}, {clock(gap)}" if gap >= 1 else "nowhere"
-            print(f"| {title(place)} | {name} | " + " | ".join(f"{ms:.0f}" for ms in means) + f" | {clock(sum(means))} | {behind} |")
+            print(f"| {title(place)} | {name} | " + " | ".join(f"{ms:.0f}" for ms in means) + f" | {clock(sum(means))} | {behind} | {mean(row['totals']['hub_processors'] for label in sides[name] for row in pings.of(label, place)):.2f} |")
     print()
 
 
@@ -185,6 +185,7 @@ def details(config, rows):
         for name, what, digits in (("cpu_ms", "Runner CPU, ms", 0), ("total_cpu_s", "CPU, runner and providers, s", 2), ("peak_pss_mib", "Peak memory, runner, MiB", 1),
                                    ("peak_total_pss_mib", "Peak memory, runner and providers, MiB", 1), ("provider_starts", "Providers started", 0),
                                    ("requests", "Requests", 0), ("up_mb", "Sent, MB", 2), ("hub_busy_percent", "Processors of hub, road and people busy, %", 0),
+                                   ("hub_cpu_s", "CPU of Tico's server, s", 2), ("hub_processors", "Processors Tico's server used, of 2", 2),
                                    ("runner_busy_percent", "Processors of runner and providers busy, %", 0), ("hub_p95_ms", "Hub's time for a request p95, ms", 1),
                                    ("claims", "Requests for work", 0), ("claims_empty", "Requests for work that got none", 0),
                                    ("claims_open", "Requests for work open at once", 0), ("hub_claim_ms", "Hub's time to give out a turn, ms", 1),
