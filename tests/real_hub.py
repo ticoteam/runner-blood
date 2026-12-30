@@ -323,6 +323,32 @@ def failed_turn(company):
 
 
 @case
+def refused_credentials_end(company):
+    """A hub that refuses a turn's credentials for good gets the turn back unstarted, with its own words for why. It
+    waits longer before each new try, and the same reason three times ends it, so it does not go round for ever."""
+    hub, computer = company.hub, company.computer("refused").enrol().start()
+    bot = computer.bot("refused")
+    one_answer(hub, bot.do("before"), "before")
+    key = hub.call("POST", "credentials", dict(name="Acme project", kind="api_key", env="ACME_KEY", secret="acme42"))["id"]
+    hub.call("POST", f"credentials/{key}/grants", dict(subject="bot:refused"))
+    # The hub gives a sign-in to no turn. One that is kept as the id of a tool behind its proxy is refused each time.
+    now = hub.rows("SELECT created_at FROM credentials WHERE id=?", key)[0]["created_at"]
+    hub.change("INSERT INTO tools(id,name,delivery,created_by,created_at,updated_at) VALUES('acme-tool','Acme','proxy','human:ana',?,?)", now, now)
+    hub.change("UPDATE credentials SET kind='oauth', env='ACME_PROJECT_ID', tool_id='acme-tool' WHERE id=?", key)
+    message = bot.do("locked")
+    runs = sorted(answered(hub, message, 240), key=lambda run: run["created_at"])
+    told = [[json.loads(row["payload"]).get("runner_error") for row in events(hub, run) if row["kind"] == "diagnostic"] for run in runs]
+    print("  runs", [(run["state"], run["started_at"], (run["final_text"] or "")[:200]) for run in runs], told)
+    assert len(runs) == 3 and not any(run["started_at"] for run in runs), runs
+    assert all(any("never shown" in (why or "") for why in said) for said in told), told
+    assert [run["state"] for run in runs] == ["expired", "expired", "failed"] and "couldn't start" in runs[-1]["final_text"], runs
+    assert not computer.journal("start", "locked")
+    # Once the hub gives the credentials again, the next message is answered.
+    hub.change("UPDATE credentials SET kind='api_key' WHERE id=?", key)
+    one_answer(hub, bot.do("after"), "after")
+
+
+@case
 def follow_up_and_resume(company):
     hub, computer = company.hub, company.computer("resume").enrol().start()
     bot = computer.bot("resume")
