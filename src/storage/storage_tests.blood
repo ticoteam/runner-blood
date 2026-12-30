@@ -223,3 +223,22 @@ test "a receipt skips its own flush and restores full durability for the next co
         assert run(db.writer, "PRAGMA synchronous", [])?[0][0] == "2"
     }
 }
+
+test "either runner resumes a Claude session the other one saved" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, SQLite } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = open(std.path.join(dir.path(), "runner.sqlite"))?
+        defer Db.close(move db)
+        db.save_session("a", "chat", "claude", "theirs")?
+        assert db.session("a", "chat", "claude-code")? == .Some("theirs")
+        db.save_session("a", "chat", "claude-code", "ours")?
+        assert db.session("a", "chat", "claude")? == .Some("ours")
+        // A row from an earlier build of this runner is found, then replaced.
+        exec(db, "INSERT INTO sessions VALUES('a','older','claude-code','early')", [])?
+        assert db.session("a", "older", "claude-code")? == .Some("early")
+        db.save_session("a", "older", "claude-code", "later")?
+        db.forget_session("a", "older", "claude-code", "later")?
+        assert db.session("a", "older", "claude-code")? is .None
+    }
+}

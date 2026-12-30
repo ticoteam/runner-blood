@@ -32,7 +32,7 @@ def primary(integration, claim, feature, session, enabled):
         stopped = hub.completions["a1"]
         assert stopped["outcome"] == "failed" and not stopped.get("limited") and "fallback" not in stopped
         assert bool(stopped.get("continues")) == enabled
-        assert sessions(hub, "claude-code") == {"bot": session}
+        assert sessions(hub, "claude") == {"bot": session}
         assert stages(hub) == ["spawn", "action"]
         if not enabled:
             return
@@ -44,7 +44,7 @@ def primary(integration, claim, feature, session, enabled):
             integration.run(hub)
             expected += ["spawn", mode]
             assert stages(hub) == expected and hub.starts[aid] == session
-            assert sessions(hub, "claude-code") == {"bot": session}
+            assert sessions(hub, "claude") == {"bot": session}
             result = hub.completions[aid]
             if mode == "continued":
                 assert result["outcome"] == "completed" and result["text"] == "finished"

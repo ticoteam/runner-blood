@@ -101,7 +101,7 @@ def legacy_claude(integration, claim, session):
         hub.pending.append("window-claude-4")
         integration.run(hub)
         assert hub.starts == {"a1": session} and hub.completions["a1"]["outcome"] == "completed"
-        assert saved(hub) == {("bot:subscriptions", "claude-code"): session}
+        assert saved(hub) == {("bot:subscriptions", "claude"): session}
         assert [r.split()[1] for r in (hub.root / "synthetic-process-events").read_text().splitlines()] == [
             "spawn", "resume", "window-claude-4"]
 

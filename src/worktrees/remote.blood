@@ -111,9 +111,16 @@ priv fn remote_fetch(name: str, request: RemoteRequest, credentials: Vec<str>) -
     "{\"state\":\"$state\",\"branch\":\"$branch\",\"before\":\"$before\",\"head\":\"$after\",\"rewritten\":$rewritten}"
 }
 
+// What the caller's look for secrets said of a task's checkout: the commit it
+// looked at, and why that one has to stay, if it does.
+pub struct CommitLook {
+    pub commit: str = ""
+    pub held: str = ""
+}
+
 // Publish a task branch. The remote must hold nothing this checkout lacks,
 // and the lease makes the remote check that again at the moment it writes.
-priv fn remote_push(name: str, task: str, request: RemoteRequest, credentials: Vec<str>) -> str
+priv fn remote_push(name: str, task: str, request: RemoteRequest, credentials: Vec<str>, look: CommitLook) -> str
     needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Refusal } {
     let path = turn_path(name, task)
     if path.is_empty() { fail Refusal { detail: "invalid worktree" } }
@@ -127,6 +134,8 @@ priv fn remote_push(name: str, task: str, request: RemoteRequest, credentials: V
     if branch == "main" || branch == "master" { fail Refusal { detail: "task work is not pushed to the default branch" } }
     if !request.branch.is_empty() && request.branch != branch { fail Refusal { detail: "the checkout is on another branch" } }
     let head = git(path, ["rev-parse", "--verify", "HEAD^{commit}"])?
+    if head != look.commit { fail Refusal { detail: "the checkout moved on while it was looked at for secrets; try again" } }
+    if !look.held.is_empty() { fail Refusal { detail: "nothing pushed: ${look.held}" } }
     let address = remote_address(name, request)?
     let there = remote_tip(path, address, branch, request.transport, credentials)?
     if there == head { return "{\"state\":\"current\",\"branch\":\"$branch\",\"head\":\"$head\"}" }
@@ -257,16 +266,16 @@ priv fn remote_request() -> RemoteRequest needs { std.sys.Fs } fails { std.sys.I
     }
 }
 
-priv fn remote_step(action: str, name: str, task: str, request: RemoteRequest, credentials: Vec<str>) -> str
+priv fn remote_step(action: str, name: str, task: str, request: RemoteRequest, credentials: Vec<str>, look: CommitLook) -> str
     needs { std.sys.Fs, std.sys.Process, runner.isolation.Probe } fails { std.sys.IoError, Refusal } {
     if action == "fetch-remote" { return remote_fetch(name, request, credentials)? }
-    if action == "push-remote" { return remote_push(name, task, request, credentials)? }
+    if action == "push-remote" { return remote_push(name, task, request, credentials, look)? }
     remote_adopt(name, request)?
 }
 
 // Every change to one repository runs under one lock, held across processes.
 // A busy repository is reported, never waited for longer than ten seconds.
-pub fn remote_action(action: str, name: str, task: str, allow_https: bool, bearer: Vec<str>) -> str
+pub fn remote_action(action: str, name: str, task: str, allow_https: bool, bearer: Vec<str>, look: CommitLook) -> str
     needs { std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
     if name.len() > 72 || !valid_name(name) { return remote_refusal("invalid repository") }
     let request = remote_request() catch {
@@ -280,7 +289,7 @@ pub fn remote_action(action: str, name: str, task: str, allow_https: bool, beare
     if held < 0 { return remote_refusal("repository busy") }
     let credentials = runner.commands.git_environment(request.program, request.socket, request.bot)
     for row in bearer { credentials.push(row.clone()) }
-    let result = remote_step(action, name, task, request, credentials) catch {
+    let result = remote_step(action, name, task, request, credentials, look) catch {
         Refusal { detail } => remote_refusal(detail),
         std.sys.IoError { .. } => remote_refusal("repository files unavailable"),
     }

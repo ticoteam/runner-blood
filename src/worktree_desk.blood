@@ -1,0 +1,357 @@
+// The run loop's side of the hub's worktree requests. The Git work is a child
+// process, so a slow remote or a large checkout holds up no turn except one
+// that would use the very checkout that is being changed.
+namespace runner
+
+priv const PASS_SOON: u64 = 5000
+priv const PASS_BUSY: u64 = 60000
+priv const PASS_QUIET: u64 = 300000
+priv const PASS_LIMIT: u64 = 3600000
+priv const COPY_RUN: u64 = 75000
+priv const COPIES: u64 = 4
+priv const MASK_BYTES: u64 = 30000
+priv const MASKS_KEPT: u64 = 64
+
+priv struct CopyRun {
+    link: str
+    run: RealRun
+}
+
+priv struct WorktreeDesk {
+    on: bool = false
+    url: str = ""
+    token: str = ""
+    root: str = ""
+    workspace: str = ""
+    run: RealRun = RealRun {}
+    busy: bool = false
+    // Until the child says that its actions are over.
+    acting: bool = false
+    taken: Vec<std.json.Value> = []
+    // What the hub asked for in its last answer.
+    actions: Vec<std.json.Value> = []
+    stamp: bool = false
+    wanted: bool = true
+    // The hub has answered once, so the first look may begin.
+    heard: bool = false
+    asked: str = ""
+    next: u64 = 0
+    // How many checkouts the hub listed last time.
+    listed: u64 = 0
+    reports: str = ""
+    // Removals that a low disk makes urgent.
+    waiting: Vec<std.json.Value> = []
+    urgent_at: u64 = 0
+    due: Vec<std.json.Value> = []
+    copies: Vec<CopyRun> = []
+    // The secrets each bot's turns held, by bot. No checkout that contains one
+    // of them is saved to a remote.
+    masks: Map<str, Vec<str>> = []
+    complaint: str = ""
+}
+
+priv fn open_worktree_desk(config: std.json.Value, base: RealTurn, live: bool) -> WorktreeDesk needs { std.sys.Fs } {
+    if !live || !base.projects.starts_with("/") { return WorktreeDesk {} }
+    // A new process tries what the last one was still waiting to try again.
+    let _ = try std.sys.Fs.remove(PASS_MEMORY)
+    // No turn of the last process runs any more.
+    let _ = try std.sys.Fs.remove_tree(TURN_NOTES)
+    WorktreeDesk { on: true, url: string(config, "url"), token: string(config, "token"), root: base.root.clone(), workspace: base.projects.clone() }
+}
+
+priv fn worktree_desk_busy(d: WorktreeDesk) -> bool { d.busy || !d.copies.is_empty() }
+
+priv fn worktree_desk_shut(mut d: WorktreeDesk) needs { Local } {
+    real_run_stop(mut d.run)
+    for i in 0..d.copies.len() { real_run_stop(mut d.copies[i].run) }
+    d.copies.clear()
+    d.busy = false
+    d.acting = false
+}
+
+// A turn uses its own task's checkouts, and a subtask's turn those of the task
+// that it shares a session with. A turn outside any task may use all of its bot's.
+priv fn uses_checkout(t: Turn, action: std.json.Value) -> bool {
+    let task = string(action, "task_id")
+    let own = field(t.attempt, "task")
+    if !task.is_empty() && (string(own, "id") == task || string(own, "session_task_id") == task) { return true }
+    let lane = turn_lane(t.attempt)
+    if lane == "task:$task" { return true }
+    if text_bot(string(action, "owner")) != t.bot { return false }
+    string(action, "action") != "remove" || !lane.starts_with("task:")
+}
+
+priv fn checkout_free(action: std.json.Value, active: Vec<Turn>) -> bool {
+    for t in active { if !t.done && uses_checkout(t, action) { return false } }
+    true
+}
+
+// A turn that would work in a checkout waits until the change to it is over.
+priv fn checkout_held(d: WorktreeDesk, t: Turn) -> bool {
+    if !d.acting { return false }
+    for action in d.taken { if uses_checkout(t, action) { return true } }
+    false
+}
+
+test "a removal waits for turns that could be in the checkout and for no other" {
+    let task = Turn { id: "a", bot: "dev", conversation: "task:t1", attempt: json(r#"{"task":{"id":"t1"},"config":{"session":"task"}}"#),
+        provider: runner.providers.Session { harness: "codex" }, lease: runner.lifecycle.lease(0, 60000) }
+    let room = Turn { id: "b", bot: "dev", conversation: "bot", attempt: json(r#"{"config":{"session":"bot"}}"#),
+        provider: runner.providers.Session { harness: "codex" }, lease: runner.lifecycle.lease(0, 60000) }
+    let own = json(r#"{"action":"remove","task_id":"t1","owner":"bot:dev"}"#)
+    let next = json(r#"{"action":"remove","task_id":"t2","owner":"bot:dev"}"#)
+    let restore = json(r#"{"action":"restore","task_id":"t2","owner":"bot:dev"}"#)
+    let theirs = json(r#"{"action":"restore","task_id":"t3","owner":"bot:qa"}"#)
+    assert uses_checkout(task, own) && !uses_checkout(task, next) && uses_checkout(task, restore) && !uses_checkout(task, theirs)
+    assert uses_checkout(room, own) && uses_checkout(room, next) && !uses_checkout(room, theirs)
+    let d = WorktreeDesk { acting: true, taken: [own] }
+    assert checkout_held(d, task) && checkout_held(d, room)
+    d.acting = false
+    assert !checkout_held(d, task)
+}
+
+priv fn remember_masks(mut d: WorktreeDesk, t: Turn) {
+    if !d.on || t.real.masks.is_empty() { return }
+    let kept = d.masks.lookup(t.bot) ?? []
+    for secret in t.real.masks { if !kept.contains(secret) { kept.push(secret.clone()) } }
+    while kept.len() > MASKS_KEPT { let _ = kept.try_remove(0) }
+    d.masks.insert(t.bot.clone(), kept)
+}
+
+// The turn may have made, changed or finished with a checkout.
+priv fn worktree_turn_over(mut d: WorktreeDesk, t: Turn, now: u64) {
+    if !d.on { return }
+    remember_masks(mut d, t)
+    if d.listed > 0 || !d.actions.is_empty() || !string(field(t.attempt, "task"), "id").is_empty() {
+        d.wanted = true
+        d.next = std.num.min<u64>(d.next, now + PASS_SOON)
+    }
+}
+
+// The hub repeats a request until it is done, so the same ones again are no
+// reason to look again at once.
+priv fn worktree_hear(mut d: WorktreeDesk, answer: std.json.Value, active: Vec<Turn>, now: u64) {
+    if !d.on { return }
+    d.heard = true
+    d.stamp = flag(answer, "worktree_record_stamp")
+    d.actions = rows(field(answer, "worktree_actions"))
+    let free: Vec<str> = []
+    for action in d.actions { if checkout_free(action, active) { free.push(action.encode()) } }
+    if free.is_empty() { return }
+    let words = std.text.join(free, "\n")
+    if words != d.asked { d.next = now }
+    d.asked = words
+    d.wanted = true
+}
+
+// What each secret of this bot adds to the child's input, or false when it does
+// not fit. The input goes through a pipe that holds only so much.
+priv fn masks_fit(d: WorktreeDesk, bot: str, mut masks: Vec<str>, mut size: u64) -> bool {
+    let more: Vec<str> = []
+    let sum = size
+    for secret in d.masks.lookup(bot) ?? [] {
+        if masks.contains(secret) { continue }
+        sum += secret.len() + 4
+        more.push(secret.clone())
+    }
+    if sum > MASK_BYTES { return false }
+    for secret in more { masks.push(secret.clone()) }
+    size = sum
+    true
+}
+
+priv fn pass_words(mut d: WorktreeDesk, active: Vec<Turn>, low: bool, now: u64) -> str {
+    d.taken = []
+    let candidates = d.actions.clone()
+    let hurried: Vec<str> = []
+    if low && now >= d.urgent_at {
+        d.urgent_at = now + PASS_QUIET
+        for action in d.waiting {
+            hurried.push(string(action, "task_id"))
+            candidates.push(action.clone())
+        }
+    }
+    let masks: Vec<str> = []
+    let size: u64 = 0
+    // A checkout is never saved without a look for every secret, so an action
+    // whose secrets do not fit waits for a later pass.
+    let fits = true
+    for t in active {
+        remember_masks(mut d, t)
+        if !masks_fit(d, t.bot, mut masks, mut size) { fits = false }
+    }
+    let links: Vec<str> = []
+    for action in candidates {
+        let link = string(action, "link_id")
+        if !fits || d.taken.len() >= 32 || links.contains(link) || !checkout_free(action, active) { continue }
+        if !masks_fit(d, text_bot(string(action, "owner")), mut masks, mut size) { continue }
+        links.push(link)
+        d.taken.push(action.clone())
+    }
+    if d.taken.is_empty() { masks = [] }
+    let taken: Vec<str> = []
+    for action in d.taken { taken.push(action.encode()) }
+    let ask = std.json.object()
+    ask.push("url", .Str(d.url.clone()))
+    ask.push("token", .Str(d.token.clone()))
+    ask.push("workspace", .Str(d.workspace.clone()))
+    ask.push("stamp", .Bool(d.stamp))
+    ask.push("actions", json("[${std.text.join(taken, ",")}]"))
+    ask.push("urgent", json(std.json.encode(hurried)))
+    ask.push("masks", json(std.json.encode(masks)))
+    ask.finish().encode()
+}
+
+test "a pass takes only free actions and only with their owner's secrets" {
+    let wide = ""
+    for _ in 0..7000 { wide.push("wide") }
+    let d = WorktreeDesk { on: true, actions: rows(json(r#"[{"link_id":"l1","action":"remove","task_id":"t1","owner":"bot:dev"},{"link_id":"l2","action":"remove","task_id":"t2","owner":"bot:qa"},{"link_id":"l3","action":"remove","task_id":"t3","owner":"bot:ops"}]"#)),
+        waiting: rows(json(r#"[{"link_id":"l1","action":"remove","task_id":"t1","owner":"bot:dev"},{"link_id":"l4","action":"remove","task_id":"t4","owner":"bot:dev"}]"#)) }
+    d.masks.insert("dev", ["dev-secret"])
+    d.masks.insert("qa", [wide.clone()])
+    d.masks.insert("ops", ["${wide}2"])
+    let ask = json(pass_words(mut d, [], true, 1000))
+    assert rows(field(ask, "actions")).len() == 3 && rows(field(ask, "masks")).len() == 2
+    assert string(d.taken[0], "link_id") == "l1" && string(d.taken[1], "link_id") == "l2" && string(d.taken[2], "link_id") == "l4"
+    assert field(ask, "urgent").encode() == "[\"t1\",\"t4\"]"
+    let later = json(pass_words(mut d, [], true, 1001))
+    assert rows(field(later, "actions")).len() == 2 && rows(field(later, "urgent")).is_empty()
+}
+
+priv fn worktree_say(mut d: WorktreeDesk, note: str) needs { std.sys.Stdio } {
+    if note == d.complaint { return }
+    d.complaint = note.clone()
+    if !note.is_empty() { std.sys.Stdio.eprintln("Tico runner: $note") }
+}
+
+priv fn pass_over(mut d: WorktreeDesk, step: str, now: u64) -> bool needs { std.sys.Stdio } {
+    let said: std.json.Value = .Null
+    if step == "done" {
+        for line in real_run_text(d.run).lines() { if !line.is_empty() { said = json(line) } }
+    }
+    d.next = now + PASS_BUSY
+    if !field(said, "reports").is_array() {
+        worktree_say(mut d, "could not look at this computer's task worktrees; trying again")
+        d.wanted = true
+        return false
+    }
+    worktree_say(mut d, "")
+    d.listed = number(said, "rows", 0)
+    d.waiting = rows(field(said, "waiting"))
+    for row in rows(field(said, "due")) {
+        let known = false
+        for other in d.due { if string(other, "id") == string(row, "id") { known = true } }
+        for other in d.copies { if other.link == string(row, "id") { known = true } }
+        if !known { d.due.push(row.clone()) }
+    }
+    let reports = ",\"worktrees\":${field(said, "reports").encode()}"
+    if d.listed == 0 { reports = "" }
+    let changed = reports != d.reports
+    d.reports = reports
+    changed
+}
+
+// The turns of now and their secrets. If those do not fit, the copy takes each
+// of these turns for one that nobody has looked at, and is made after it.
+priv fn running_words(active: Vec<Turn>) -> (str, str) {
+    let runs: Vec<str> = []
+    let masks: Vec<str> = []
+    let size: u64 = 0
+    for t in active {
+        if !t.real.active || !t.admitted { continue }
+        runs.push(t.id.clone())
+        for secret in t.real.masks {
+            if masks.contains(secret) { continue }
+            size += secret.len() + 4
+            masks.push(secret.clone())
+        }
+    }
+    if size > MASK_BYTES { return ("[]", "[]") }
+    (std.json.encode(runs), std.json.encode(masks))
+}
+
+priv fn masked_turn(id: str, admitted: bool, masks: Vec<str>) -> Turn {
+    let t = Turn { id: id.clone(), bot: "demo", conversation: "bot", lease: runner.lifecycle.lease(0, 60000),
+        provider: runner.providers.Session { harness: "pi" }, admitted }
+    t.real = RealTurn { active: true, masks: masks.clone() }
+    t
+}
+
+test "a copy is told which turns run and what they were given" {
+    let one = masked_turn("one", true, ["a-key", "b-key"])
+    let two = masked_turn("two", true, ["b-key"])
+    let waits = masked_turn("waits", false, ["c-key"])
+    let (runs, masks) = running_words([one, two, waits])
+    assert runs == "[\"one\",\"two\"]" && masks == "[\"a-key\",\"b-key\"]"
+    let words: Vec<str> = []
+    for _ in 0..8000 { words.push("wide") }
+    let large = masked_turn("one", true, [std.text.join(words, "")])
+    let (none, secrets) = running_words([large])
+    assert none == "[]" && secrets == "[]"
+}
+
+priv fn copies_tick(mut d: WorktreeDesk, active: Vec<Turn>, open: bool, now: u64) needs { Local } {
+    let i: u64 = 0
+    while i < d.copies.len() {
+        if real_run_step(mut d.copies[i].run, now) == "waiting" { i += 1; continue }
+        real_run_stop(mut d.copies[i].run)
+        let _ = d.copies.try_remove(i)
+        // The next look reports the copy, or why there is none.
+        d.wanted = true
+        d.next = std.num.min<u64>(d.next, now + PASS_SOON)
+    }
+    while open && !d.due.is_empty() && d.copies.len() < COPIES {
+        let .Some(row) = d.due.try_remove(0) else { return }
+        let ask = std.json.object()
+        ask.push("url", .Str(d.url.clone()))
+        ask.push("token", .Str(d.token.clone()))
+        ask.push("workspace", .Str(d.workspace.clone()))
+        let (runs, masks) = running_words(active)
+        ask.push("running", json(runs))
+        ask.push("masks", json(masks))
+        ask.push("row", row)
+        let copy = CopyRun { link: string(row, "id"), run: RealRun {} }
+        if real_run_open(mut copy.run, own_program(), ["worktree-copy"], d.root, real_inherited(), ask.finish().encode(), now + COPY_RUN) {
+            d.copies.push(move copy)
+        }
+    }
+}
+
+// True when the hub should hear of a change now.
+priv fn worktree_desk_tick(mut d: WorktreeDesk, active: Vec<Turn>, open: bool, low: bool, now: u64) -> bool
+    needs { Local, std.sys.Fs, std.sys.Stdio } {
+    if !d.on { return false }
+    copies_tick(mut d, active, open, now)
+    if d.busy {
+        let step = real_run_step(mut d.run, now)
+        if d.acting && real_run_text(d.run).starts_with("{\"acted\":true}") { d.acting = false }
+        if step == "waiting" { return false }
+        let changed = pass_over(mut d, step, now)
+        real_run_stop(mut d.run)
+        d.busy = false
+        d.acting = false
+        d.taken = []
+        return changed
+    }
+    if !open || !d.heard || now < d.next { return false }
+    // Whoever makes or attaches a checkout, with either runner, takes a lock in
+    // this folder first. Without it there is nothing to ask the hub about.
+    if d.listed == 0 && d.actions.is_empty() && !is_folder("${d.workspace}/tasks") {
+        d.wanted = false
+        d.next = now + PASS_BUSY
+        return false
+    }
+    if !d.wanted {
+        let quiet = if active.is_empty() { PASS_QUIET } else { PASS_BUSY }
+        let hurry = low && !d.waiting.is_empty() && now >= d.urgent_at
+        if !hurry && now < d.next + quiet - PASS_BUSY { return false }
+    }
+    let words = pass_words(mut d, active, low, now)
+    d.wanted = false
+    d.next = now + PASS_BUSY
+    d.run = RealRun {}
+    d.busy = real_run_open(mut d.run, own_program(), ["worktree-pass"], d.root, real_inherited(), words, now + PASS_LIMIT)
+    d.acting = d.busy && !d.taken.is_empty()
+    if !d.busy { worktree_say(mut d, "could not start the check of this computer's task worktrees") }
+    false
+}

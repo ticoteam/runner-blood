@@ -378,9 +378,10 @@ if sys.platform == "darwin":
 WITH_WORK = {"model_sign_out_v1", "model_connect_v1", "claude_login_v1", "model_subscriptions_v1", "plan_usage_v1",
              "attempt_credentials_v1", "model_subscription_activation_v1", "antigravity_acp_v1", "compute_jobs_v1",
              "inbox_rewrites_v1", "inbox_rewrites_v2", "push_hints_v1"}
-# A hub without push answers this with 404 and the runner asks on a timer. The
-# transport driver serves it. Any other route this hub does not know is a fault.
-UNSERVED = re.compile(r"runners/me/events\?kind=(mac|linux)")
+# An older hub answers these with 404. Without push the runner asks on a timer,
+# and without the wanted release it leaves out a result's optional fields. Other
+# drivers serve them. Any other route this hub does not know is a fault.
+UNSERVED = re.compile(r"runners/(me/events|desired)\?kind=(mac|linux)")
 # The person's own sign-ins. No case may read or change them.
 OWN = (".codex/auth.json", ".claude/.credentials.json", ".gemini/antigravity-cli/antigravity-oauth-token")
 
@@ -468,6 +469,8 @@ class Hub(ThreadingHTTPServer):
             return 200, [dict(bot="demo", runner_id="live-1", config=dict(runtime="pi", harness="pi"))]
         if path == "runners/eligible":
             return 200, []
+        if path == "config":
+            return 200, dict(company_name="Acme", app_name="Tico", assistant_name="Assistant", assistant_bot="assistant")
         if path == "runners/heartbeat":
             self.beats.append(json.dumps(body))
             self.offered = body["capabilities"]
@@ -573,7 +576,11 @@ def fixture(**registration):
 
 
 def runs(hub, done, seconds=45):
-    """Run until the hub has what a case waits for, then stop in the normal way."""
+    """Run until the hub has what a case waits for, then stop in the normal way.
+
+    The fixture checks what the runner offered, so the first report must be in
+    too. Work that needs no turn can end before it.
+    """
     env = dict(HOME=str(hub.root), PATH=f"{hub.root}/bin:/usr/bin:/bin", USER="tester", LOGNAME="tester",
                LANG="C.UTF-8", **OPERATOR)
     output = hub.root / "run.log"
@@ -582,7 +589,7 @@ def runs(hub, done, seconds=45):
                                    stdout=log, stderr=log)
         try:
             deadline = time.monotonic() + seconds
-            while not done():
+            while hub.offered is None or not done():
                 state = (output.read_text()[-2000:], hub.errors, sorted(hub.reports), hub.completions)
                 assert process.poll() is None, (process.returncode, state)
                 assert time.monotonic() < deadline, state
@@ -681,7 +688,7 @@ def launches():
         assert signed == {name: (True, "ready" if name == "pi" else "missing") for name in signed}, signed
         assert len(signed) == 4 and report["runtimes"]["claude"]["version"] == VERSIONS["claude"], report
         assert bot["ready"] and bot["repository_present"] and bot["problems"] == [], bot
-        assert report["worktrees"] and not report["worktree_waits"] and not report["worktree_recovery"], report
+        assert report["worktrees"] and report["worktree_waits"] and report["worktree_recovery"], report
         assert not report["isolated"], report
         absent(hub, log, "granted-router", "resolved-word", "line two", "granted-claude-token", "lent-access",
                "vault-key", "-attempt-token")

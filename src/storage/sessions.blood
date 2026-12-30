@@ -1,11 +1,23 @@
 namespace runner.storage
 
+// Tico's other runner reads and writes the same rows and calls Claude Code
+// "claude". One stored name lets either runner resume the other's session.
+priv fn stored_runtime(runtime: str) -> str { if runtime == "claude-code" { "claude" } else { runtime.clone() } }
+
 pub fn Db.session(db: Db, bot: str, conversation: str, runtime: str) -> Option<str> needs { SQLite } fails { Error } {
-    scalar(db, "SELECT thread FROM sessions WHERE bot=? AND conversation=? AND runtime=?", [bot.clone(), conversation.clone(), runtime.clone()])?
+    let query = "SELECT thread FROM sessions WHERE bot=? AND conversation=? AND runtime=?"
+    let stored = stored_runtime(runtime)
+    let saved = scalar(db, query, [bot.clone(), conversation.clone(), stored.clone()])?
+    if saved.is_some() || stored == runtime { return saved }
+    // Earlier builds of this runner used the harness name.
+    scalar(db, query, [bot.clone(), conversation.clone(), runtime.clone()])?
 }
 
 pub fn Db.save_session(db: Db, bot: str, conversation: str, runtime: str, thread: str) needs { SQLite } fails { Error } {
-    exec(db, "INSERT OR REPLACE INTO sessions VALUES(?,?,?,?)", [bot.clone(), conversation.clone(), runtime.clone(), thread.clone()])?
+    exec(db, "INSERT OR REPLACE INTO sessions VALUES(?,?,?,?)", [bot.clone(), conversation.clone(), stored_runtime(runtime), thread.clone()])?
+    if stored_runtime(runtime) == runtime { return }
+    // The name an earlier build used must not bring an older session back.
+    exec(db, "DELETE FROM sessions WHERE bot=? AND conversation=? AND runtime=?", [bot.clone(), conversation.clone(), runtime.clone()])?
 }
 
 pub struct AcpHistory {
@@ -98,7 +110,9 @@ pub fn Db.release_acp(db: Db, bot: str, conversation: str, thread: str, remote: 
 }
 
 pub fn Db.forget_session(db: Db, bot: str, conversation: str, runtime: str, thread: str) needs { SQLite } fails { Error } {
-    exec(db, "DELETE FROM sessions WHERE bot=? AND conversation=? AND runtime=? AND thread=?", [bot.clone(), conversation.clone(), runtime.clone(), thread.clone()])?
+    for name in [stored_runtime(runtime), runtime.clone()] {
+        exec(db, "DELETE FROM sessions WHERE bot=? AND conversation=? AND runtime=? AND thread=?", [bot.clone(), conversation.clone(), name.clone(), thread.clone()])?
+    }
 }
 
 pub fn Db.epoch_moved(db: Db, bot: str, conversation_id: str, session: str, epoch: i64) -> bool needs { SQLite } fails { Error } {

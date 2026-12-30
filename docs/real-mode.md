@@ -29,7 +29,7 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 | Leftovers | A process that a turn moved out of its group is found by the turn's mark and stopped after the turn. Marks not yet swept are in `turn-marks.json`, so the next runner stops what a killed one left. The token files of a killed runner go at the next start. |
 | Limits | With `TICO_TURN_LIMITS=1` on Linux with a user service manager, each turn runs in a scope of its own. `TICO_TURN_MEMORY_MAX` and `TICO_TURN_CPU_QUOTA` set its limits. Anything in the scope ends with the turn, also a process that dropped its mark. |
 | Disk | Free space is checked every ten minutes and written to `disk-space.json`. When it is low, old package caches in the home folder are removed at most once an hour, with the result in `disk-cleanup.json`. A runner that starts with less than 64 MB free removes them first, because its store cannot open on a full disk. |
-| Questions | Sign-ins, credential imports, plan work, credential grants and the hub's settings are asked for when the hub's event stream says that they changed, and otherwise every five minutes. Without the stream, or when it has been silent for 55 seconds, each is asked for at its own interval again: 2, 5, 60, 15 and 60 seconds. A sign-in under way is followed every two seconds. `tests/real_idle.py` counts the requests and measures the delays, with the Rust runner beside it. |
+| Questions | Sign-ins, credential imports, plan work, credential grants and the hub's settings are asked for when the hub's event stream says that they changed, and otherwise every five minutes. Without the stream, or when it has been silent for 55 seconds, each is asked for at its own interval again: 2, 5, 60, 15 and 60 seconds. A sign-in under way is followed every two seconds. The names of the company and the app are asked for once, at the start. When a bot becomes ready, work is asked for at once. `tests/real_idle.py` counts the requests and measures the delays, with the Rust runner beside it. |
 | Stop of one turn | The hub says that a turn must stop only in the answer to a renewal, which a turn sends every ten seconds. When the event stream says `renew` for a bot, its turns renew at once. The case `stop_hint` of `tests/full_real_scheduler.py` covers this. Without the stream or with an older hub the next renewal finds out. |
 | Hub outage | No call to the hub and no check of a command holds the run loop. Each runs beside it, and only the turn that needs the answer waits. |
 | Secrets | A turn's own secrets are hidden in everything that leaves it, also when a provider cuts one over several streamed pieces. The end of a piece that could begin a secret waits for the next piece. A saved stream keeps whole masked lines and says how many bytes of pieces it left out. |
@@ -61,6 +61,9 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 | --- | --- |
 | Capabilities | `src/capabilities.blood` keeps one list for a real computer. It leaves out other model and browser exits, Antigravity plans, removing an account, burst machines, the proof that a compute job is confined, voice, and the relay hints. Without `"claim_work": true` it leaves out the push hints, compute jobs, inbox rewrites and all account work too. The drivers compare the whole list. |
 | Readiness | `src/checkup.blood` looks for each provider command and asks for its version, looks for the computer's own sign-in, and checks that each bot's folder holds its rules. What it has not seen yet is not reported as ready. |
+| A bot's repository | `src/repository_facts.blood` says whether the bot's folder is a repository, at which commit, and whether all of it is published. Git runs beside the loop. The hub refuses to move a bot whose history is only here. |
+| Results | A result carries the optional fields that the hub lists in `runners/desired`: session, timings, kind of failure and the reset of a limit. A hub that lists none gets none. |
+| Task worktrees | Each heartbeat holds what the last look found in every checkout the hub knows here. See below. |
 
 ## A bot's folder
 
@@ -74,7 +77,20 @@ The run loop never waits for Git. It starts `tico-runner folder` for each step a
 * A person's own chat works in a copy of the committed files that is made anew for each turn. The copy has no remote and gets no GitHub token, and what is written in it is not kept.
 * After a turn, secrets it was given are masked in changed text files. A file of more than 50 MB, or one with a secret that cannot be masked, stays out of the runner's own commit, and the reply names it. A task's `memory/` and `knowledge/` are committed for it.
 * Then the branch is pushed, never by force. A commit that holds a secret stays on this computer, with everything after it, until the history no longer contains it, also after a rebase. What a turn committed before its runner died, or before a look over it failed, stays too, until a turn that was given the same credentials has looked at it. A finished task's worktree is removed when all of it is on the remote and its reports are in Tico. It stays on the computer if a file could not be sent within five minutes, or if a command of the turn still runs in it.
+* Before each turn the runner brings `AGENTS.md` up to date in the folder that the turn uses: Tico's own section is the current one, an older `AGENT.md` becomes `AGENTS.md`, and a `state.md` moves to `memory/archive`. What changed is one commit, in the same words as the Rust runner's, so either runner leaves the other nothing to change. Without the installation's name from the hub, or when the file cannot be changed, the turn goes on and the log says why.
+* A bot made from a template follows the catalog that Tico ships. This program carries no templates: it asks Tico's own Python, `runner_support ... catalog`, with the request that the Rust runner sends. A built-in bot that has no repository anywhere is set up that way, and Health says why when it cannot be. The files of every such bot are compared with its template once per start of the runner, before its first turn in the folder. Refreshed files are pushed before a task's worktree starts from the origin. A computer without Tico's own files leaves the templates out. `TICO_VERSION` names the release and `TICO_CATALOG_DIR` another catalog. A failure is a line in the log, never a failed turn.
 * A move that was killed halfway is taken back at the next turn. A file that somebody changed since then stays as it is.
+
+## Task worktrees
+
+* The hub asks a computer to remove, restore or prepare a checkout. `src/worktree_desk.blood` runs each round of that work as one child process, `worktree-pass`, and `worktree-copy` for each copy. A turn that would use a checkout waits while it is being changed, and a change waits for such turns.
+* A checkout goes only when its commits and files are on the origin: on its task's branch, or in `wip/TASK-LINK`. One with a possible secret, a file such as `.env`, ignored files, a merge under way or edits that Git hides stays, and the hub hears why.
+* Commits that only this computer has are copied to `wip/TASK-LINK` while their task is open, soon after a turn and at most every five minutes.
+* A commit that has to stay on this computer goes into no copy and no saved branch. After a turn, every checkout that the hub gave it or that it made is looked through like the bot's folder. [src/commit_guard.blood](../src/commit_guard.blood) has the one way out: it asks about the exact commit just before it is pushed. The hub hears once why a copy or a cleanup is held back. The copy is not tried again until a look, which asks no remote, finds that the commit may go. A checkout with unsaved files stays too when a turn that was given secrets was cut off in it.
+* A checkout of a bot that moved away is saved and removed, and its ignored files move to `.left-behind` beside it. The bot's new computer prepares it again from the task's branch or its copy. So does a computer that follows a retired one.
+* Nothing is checked out with less than 5 GB free.
+* A look costs one request and runs after a turn, every minute while turns run and every five minutes otherwise. A computer that never had a task worktree makes none.
+* There are no mirrors. The base clone in `repos` fetches straight from the origin with the bot's own access, so there is no mirror to refresh through the credential socket. If the origin does not answer, the clone is used as it is and the command says so.
 
 ## Files and settings
 
@@ -104,12 +120,8 @@ The run loop never waits for Git. It starts `tico-runner folder` for each step a
 * A goal command fails if the hub does not answer its check within 15 seconds.
 * As many idle providers are kept for their next turn as this computer runs turns at once, eight at least. The Rust runner counts Pi apart from the others, this one counts them together. It also goes back to eight on Linux while 85% of the memory is in use, or when the open file limit leaves no room.
 * One frame to a provider is at most four million bytes.
-* `runners/desired` is never read, so a result leaves out every optional field: its failure kind, limit reset, session and timings.
 * A bot has at most 30 task worktrees. After that a new task works in the bot's folder until a finished task's worktree is removed. The Rust runner removes idle ones to make room.
-* Tico's own section in a bot's `AGENTS.md` is neither written nor renewed. The working rules go in the prompt instead, and a section that the Rust runner left stays as it was. An older `AGENT.md` or `state.md` is not moved over.
-* A built-in bot such as the Assistant is not set up from its template, and its files are not brought up to date from it. Its folder must be on the computer already or be cloned from GitHub. The Rust runner asks a Python helper for both.
-* `worktree add`, `attach` and `setup`, which `tico task worktree` calls, do not check for free disk space, refresh a mirror through the credential socket, or take over the worktrees of a retired computer. The Rust runner does.
-* The hub's requests to remove, restore or back up a task's worktree are not carried out, and nothing is reported about them. The worktree stays on the computer.
+* With a GitHub App, the Rust runner clones each repository of its bots into `repos` ahead of time, reports each clone to the hub, and removes one that nobody used for 30 days. This runner clones a repository for its first worktree, reports nothing about it, and keeps it.
 * No screen, flight or maintenance command works outside the fixture.
 * `version` is 0.5.4, the number of the protocol. The Rust runner sends the same one. The hub reads `release`, which is `dev` here.
 * The binary has no embedded root list. On macOS it reads `/etc/ssl/cert.pem`, so a CA that exists only in the keychain needs `TICO_CA_BUNDLE`.
@@ -123,6 +135,4 @@ The run loop never waits for Git. It starts `tico-runner folder` for each step a
 * On a full disk the store fails and the runner ends. Its supervisor starts it again, and turns continue once there is room. The Rust runner stays up and keeps taking turns it cannot save. It neither starts nor reports them, so each ends as failed once its lease has lapsed three times.
 * An update is checked before it is installed, not after. A new version that starts and then fails needs `update --rollback`.
 * macOS removes no caches, because it cannot say whether one is in use. It also hides the environment of its own programs, so a sweep can miss those.
-* The heartbeat does not say whether a bot's repository is present, at which commit, or published. The hub then lets a person move a bot whose history exists only on this computer. The Rust runner reports it and the hub refuses the move.
-* A state folder last used by the Rust runner opens, and so does the reverse, but a conversation starts a new provider session after the switch.
 * `doctor` reports a bot as not ready until login facts exist for its account. It does not use the checkup of the running runner.
