@@ -2,7 +2,7 @@ name: Real jobs
 # What a runner does around its turns, for both runners against Tico's own server.
 on:
   push:
-    branches: [mchusma/prod-merge, mchusma/runner-blood]
+    branches: ['mchusma/prod-*', mchusma/runner-blood]
     paths-ignore: ['docs/**', '*.md']
 permissions:
   contents: read
@@ -12,7 +12,11 @@ jobs:
     concurrency:
       group: real-jobs-${{ github.ref }}
       cancel-in-progress: true
-    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && !contains(github.event.head_commit.message, '[no real]')
+    # A work branch runs it only when its newest commit asks for it.
+    if: >-
+      github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && !contains(github.event.head_commit.message, '[no real]') &&
+      (contains(fromJSON('["mchusma/prod-merge", "mchusma/runner-blood"]'), github.ref_name) ||
+      contains(github.event.head_commit.message, '[real jobs]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

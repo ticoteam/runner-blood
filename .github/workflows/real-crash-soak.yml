@@ -3,7 +3,7 @@ name: Crashes, faults and soak
 # prints the seed that gives the same plan again.
 on:
   push:
-    branches: [mchusma/prod-crash-soak, mchusma/prod-merge, mchusma/runner-blood]
+    branches: ['mchusma/prod-*', mchusma/runner-blood]
     paths-ignore: ['docs/**', '*.md']
 permissions:
   contents: read
@@ -11,7 +11,11 @@ jobs:
   # Two Rust cases are left out: a person who signs in between a kill during a login switch and the next start gets the
   # old login back instead, and that runner has no worktree command.
   faults:
-    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma'
+    # A work branch runs it only when its newest commit asks for it.
+    if: >-
+      github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' &&
+      (contains(fromJSON('["mchusma/prod-crash-soak", "mchusma/prod-merge", "mchusma/runner-blood"]'), github.ref_name) ||
+      contains(github.event.head_commit.message, '[crashes]'))
     strategy:
       fail-fast: false
       matrix:
@@ -96,7 +100,11 @@ jobs:
           dynamic: 'true'
       - run: python3 -B tests/real_soak.py "${BLOOD_RUNNER:-$RUST_RUNNER}" --seed ${{ github.run_id }} --minutes 32 ${{ matrix.runner == 'rust' && '--connection-files 1' || '' }}
   sanitizers:
-    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma'
+    # A work branch runs it only when its newest commit asks for it.
+    if: >-
+      github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' &&
+      (contains(fromJSON('["mchusma/prod-crash-soak", "mchusma/prod-merge", "mchusma/runner-blood"]'), github.ref_name) ||
+      contains(github.event.head_commit.message, '[crashes]'))
     concurrency:
       group: sanitizers-${{ github.ref }}
       cancel-in-progress: true
