@@ -37,8 +37,11 @@ older harness.
 
 ## Run it
 
-`ci/bench.json` names the builds by full commit. The commit of Blood is in one place
-there, on the line of `blood-final`. `real-bench.yml` listens to pushes to
+`ci/bench.json` names the builds by full commit. To test another commit,
+change only the `sha` on one line: `blood-final` for Blood, `rust-final` for new Rust.
+The commit must be pushed, and needs no tag. `release` is the version stamped into the
+build. `hub` is the Tico server that all runners work for, and stays as it is.
+`real-bench.yml` listens to pushes to
 `mchusma/prod-bench-final` and **starts nothing by itself**: the head commit message
 must ask for a run.
 
