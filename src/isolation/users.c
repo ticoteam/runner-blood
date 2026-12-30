@@ -174,6 +174,9 @@ int32_t dev_act(const char *bot, size_t n) {
 
 void dev_act_back(int32_t before) { if (users.on && before >= 0 && (size_t)before < users.count + FIRST_BOT) act_as(before); }
 
+/* Whom the runner works for now, to have it again in dev_act_back. */
+int32_t dev_act_now(void) { return users.acting; }
+
 /* The user of one bot, or 0. */
 uint32_t dev_users_number(const char *bot, size_t n) {
     for (size_t i = 0; i < users.count; ++i)
@@ -451,6 +454,7 @@ void dev_users_thread(void) {}
 int dev_users_become(uint32_t uid) { (void)uid; return 0; }
 int32_t dev_act(const char *bot, size_t n) { (void)bot; (void)n; return 0; }
 void dev_act_back(int32_t before) { (void)before; }
+int32_t dev_act_now(void) { return 0; }
 int32_t dev_act_next(uint64_t at) { (void)at; return 0; }
 uint32_t dev_users_number(const char *bot, size_t n) { (void)bot; (void)n; return 0; }
 uint64_t dev_users_place(int32_t which, char *out, size_t cap) { (void)which; (void)out; (void)cap; return 0; }
