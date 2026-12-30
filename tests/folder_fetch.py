@@ -182,6 +182,8 @@ class World:
 
     def push(self, name):
         """Another computer pushes a file. The answer is its commit."""
+        # The runner has committed Tico's section of AGENTS.md and pushed it.
+        self.git("pull", "-q", "--ff-only", "origin", "main")
         (self.elsewhere / "knowledge" / name).write_text(name + "\n")
         self.commit("Add " + name)
         self.git("push", "-q", "origin", "main")

@@ -239,7 +239,7 @@ def instructions(root, run, fixture, hub):
     for version in (original, updated):
         assert version.count("<!-- tico:standing") == 1
         assert 'tico task comment <id> "@<person> <question>"' in version
-        assert "--kind ok --show page:<id> --version N" in version and "concise by default" in version
+        assert "Use the bound OK for an action that requires approval" in version and "concise by default" in version
         assert "--on-behalf-of turn" in version and "needs_confirm" in version and "ask them one question" in version
 
 

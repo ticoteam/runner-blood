@@ -185,12 +185,13 @@ priv fn switch_host(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64
 
 // False while the replacement is not ready. Its grants are already here, so
 // only a plan activation or a first version check can take time.
-priv fn hop_step(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64) -> bool
+priv fn hop_step(db: runner.storage.Db, port: u64, mut pool: Pool, mut t: Turn, now: u64, mut buf: std.bytes.Bytes) -> bool
     needs { Local, std.sys.Fs, runner.storage.SQLite, std.sys.Clock } fails { runner.storage.Error } {
     let .Some(waiting) = t.hop else { return true }
     let hop = waiting.clone()
     if t.lease.stopped || t.lease.lost {
         real_run_stop(mut t.real.run)
+        abandon(mut t.announcing)
         t.hop = .None
         t.hop_failed = true
         return true
@@ -199,6 +200,15 @@ priv fn hop_step(db: runner.storage.Db, mut pool: Pool, mut t: Turn, now: u64) -
         if now < hop.until { return false }
         real_run_stop(mut t.real.run)
         real_fail(mut t.real, "The fallback provider was not ready in time", false)
+    }
+    if !hop.moved.is_empty() && t.real.problem.is_empty() {
+        let told = announce_source(port, mut t, hop.provider, now, mut buf)
+        if told == "waiting" { return false }
+        if told == "refused" {
+            t.hop = .None
+            t.hop_failed = true
+            return true
+        }
     }
     t.hop = .None
     if !switch_ready(db, mut pool, mut t, now, hop.provider, hop.conversation, hop.prompt, hop.diagnostic, hop.replacement, hop.moved)? {

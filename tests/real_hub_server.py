@@ -143,6 +143,15 @@ class Hub:
         finally:
             store.close()
 
+    def change(self, sql, *values):
+        """Put something in the hub's database that would take a person too long to make by hand."""
+        store = sqlite3.connect(self.data / "hub.sqlite", timeout=20)
+        try:
+            with store:
+                store.execute(sql, values)
+        finally:
+            store.close()
+
 
 class Line:
     """A way to the hub that carries everything `delay` seconds later, in both directions."""

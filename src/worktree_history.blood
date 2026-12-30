@@ -1,0 +1,247 @@
+// What Git says about the commits of a task's checkout: which of them exist
+// only on this computer, and which saved copy holds all of them. Everything
+// that removes, restores or takes over a checkout decides by these answers.
+namespace runner
+
+// A copy on a wip/ branch is a backup and not published work.
+priv const NOT_A_BACKUP: str = "--exclude=origin/wip/*"
+priv const SEPARATE: str = "Task branch has separate history; kept worktree"
+priv const ROOM_NEEDED: u64 = 5368709120
+
+priv fn kept_text(reply: str) -> str { string(field(json(reply), "error"), "detail") }
+
+priv fn commit_id(text: str) -> bool {
+    if text.len() != 40 && text.len() != 64 { return false }
+    let bytes: [u8] = text
+    for c in bytes { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+    true
+}
+
+// The names in one of Git's NUL separated lists. A name that is not UTF-8
+// holds the replacement mark, and callers must not take it for the real one.
+priv fn nul_names(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for part in text.split(std.text.from_scalar(0)) { if !part.is_empty() { names.push(part.clone()) } }
+    names
+}
+
+priv fn unreadable_name(name: str) -> bool { name.contains(std.text.from_scalar(65533)) }
+
+priv fn git_lines(folder: str, env: Vec<str>, args: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { Kept } {
+    folder_lines(asked_git(folder, env, args)?)
+}
+
+priv fn contains_commit(folder: str, env: Vec<str>, old: str, new: str) -> bool needs { std.sys.Process } {
+    work_git(folder, env, ["merge-base", "--is-ancestor", old.clone(), new.clone()]).ok
+}
+
+priv fn wip_branch(w: TaskCheckout) -> str { "wip/${short_line(w.task, 8)}-${short_line(w.link, 6)}" }
+
+// Commits on HEAD that no branch of origin has. One whose change a published
+// branch already carries is not counted, because a rebase or a merge brought
+// it there. A merge commit has no such mark and always counts.
+priv fn unpushed(path: str, env: Vec<str>, places: Vec<str>) -> u64 needs { std.sys.Process } fails { Kept } {
+    let left = git_lines(path, env, ["rev-list", "HEAD", "--not", NOT_A_BACKUP.clone(), "--remotes=origin"])?
+    if left.is_empty() { return 0 }
+    let merges = git_lines(path, env, ["rev-list", "--merges", "HEAD", "--not", NOT_A_BACKUP.clone(), "--remotes=origin"])?
+    for place in places {
+        if left.len() == merges.len() { break }
+        let tip = work_git(path, env, ["rev-parse", "--verify", "-q", place.clone()])
+        if !tip.ok { continue }
+        let range = "${tip.out.trim()}...HEAD"
+        let own = git_lines(path, env, ["rev-list", "--right-only", "--cherry-pick", range])?
+        let still: Vec<str> = []
+        for commit in left { if merges.contains(commit) || own.contains(commit) { still.push(commit.clone()) } }
+        left = still
+    }
+    left.len()
+}
+
+priv fn published_places(path: str, env: Vec<str>, branch: str, defaults: Vec<str>) -> Vec<str> needs { std.sys.Process } {
+    let places: Vec<str> = ["refs/remotes/origin/$branch"]
+    let up = folder_upstream(path, env)
+    // A branch that follows its own wip/ copy has published nothing.
+    if up.starts_with("origin/") && !up.starts_with("origin/wip/") { places.push("refs/remotes/$up") }
+    for name in defaults { places.push("refs/remotes/origin/$name") }
+    places
+}
+
+// Move a branch that no worktree has checked out, and only forward. Another
+// writer's commits make the last command fail.
+priv fn branch_forward(folder: str, env: Vec<str>, branch: str, target: str) needs { std.sys.Process } fails { Kept } {
+    if !branch_name(branch) { fail kept("Invalid worktree branch") }
+    let place = "refs/heads/$branch"
+    let head = asked_git(folder, env, ["rev-parse", target.clone()])?
+    let old = work_git(folder, env, ["rev-parse", "--verify", place.clone()])
+    let previous = ""
+    if old.ok {
+        previous = old.out.trim()
+        if !contains_commit(folder, env, previous, head) { fail kept(SEPARATE) }
+        for line in git_lines(folder, env, ["worktree", "list", "--porcelain"])? {
+            if line == "branch $place" { fail kept("Task branch is checked out elsewhere; kept worktree") }
+        }
+    } else {
+        while previous.len() < head.len() { previous.push("0") }
+    }
+    let _ = asked_git(folder, env, ["update-ref", place, head, previous])?
+}
+
+// Another worktree can move this one's branch. HEAD then names the new commit
+// while the files are still those of the old one, which reads as edits that
+// undo the move. Only when every file is exactly the old commit's are they
+// brought up to date, as a checkout would.
+priv fn catch_up_branch(path: str, env: Vec<str>) needs { std.sys.Process } {
+    let branch = work_git(path, env, ["symbolic-ref", "-q", "HEAD"])
+    let head = work_git(path, env, ["rev-parse", "--verify", "-q", "HEAD"])
+    if !branch.ok || !head.ok { return }
+    let now = head.out.trim()
+    let last = work_git(path, env, ["reflog", "-n", "1", "--format=%H", "HEAD"]).out.trim()
+    if !commit_id(last) || last == now { return }
+    let past = work_git(path, env, ["reflog", "--format=%H", branch.out.trim()])
+    let held = false
+    for line in past.out.lines() { if line.trim() == last { held = true } }
+    if !past.ok || !held || !work_git(path, env, ["diff", "--cached", "--quiet", last.clone(), "--"]).ok ||
+        !work_git(path, env, ["diff", "--quiet", "--"]).ok { return }
+    let _ = work_git(path, env, ["read-tree", "-m", "-u", last, now])
+}
+
+// The branch as origin has it now, fetched. An empty answer means that origin
+// has none, which only origin itself can say.
+priv fn remote_branch(base: str, w: TaskCheckout, branch: str) -> str needs { std.sys.Process } fails { Kept } {
+    if !branch_name(branch) { fail kept("Invalid worktree branch") }
+    let listed = work_git(base, net_env(w), ["ls-remote", "--exit-code", "origin", "refs/heads/$branch"])
+    if listed.none { return "" }
+    if !listed.ok { fail kept("Git fetch failed; cannot determine remote branch, retry later: ${listed.why}") }
+    let tracking = "refs/remotes/origin/$branch"
+    let _ = asked_git(base, net_env(w), ["fetch", "--quiet", "--no-tags", "origin", "+refs/heads/$branch:$tracking"])?
+    tracking
+}
+
+// The newest saved commit that holds everything this computer and origin have
+// on the task branch, or nothing where neither has it. `published` is for a
+// checkout that comes from another computer, where a local branch alone does
+// not prove that its work was published.
+priv fn saved_history(base: str, mut w: TaskCheckout, published: bool) -> str needs { std.sys.Process } fails { Kept } {
+    let mine = "refs/heads/${w.branch}"
+    let local = work_git(base, w.env, ["show-ref", "--verify", mine.clone()]).ok
+    let problem = ""
+    let floors: Vec<str> = []
+    let copies: Vec<str> = []
+    if local { floors.push(mine.clone()) }
+    let names: Vec<str> = [w.branch.clone(), wip_branch(w), "wip/${short_line(w.task, 8)}"]
+    for i in 0..names.len() {
+        if !problem.is_empty() { break }
+        let found = ""
+        found = remote_branch(base, w, names[i]) catch {
+            Kept { reply } => {
+                problem = reply.clone()
+                ""
+            }
+        }
+        if found.is_empty() { continue }
+        if i == 0 { floors.push(found) } else { copies.push(found) }
+    }
+    if !problem.is_empty() {
+        if !published && local {
+            w.source = "local (remote unavailable)"
+            return mine
+        }
+        fail Kept { reply: problem }
+    }
+    let remote = floors.len() > (if local { 1 } else { 0 })
+    if published && !remote && copies.is_empty() { return "" }
+    let start = ""
+    let candidates = floors.clone()
+    for copy in copies { candidates.push(copy.clone()) }
+    for candidate in candidates {
+        let whole = true
+        for floor in floors { if !contains_commit(base, w.env, floor, candidate) { whole = false } }
+        if !whole || (!start.is_empty() && !contains_commit(base, w.env, start, candidate)) { continue }
+        start = candidate.clone()
+    }
+    if !floors.is_empty() && start.is_empty() { fail kept(SEPARATE) }
+    w.skipped = ""
+    if !start.is_empty() {
+        for copy in copies { if !contains_commit(base, w.env, copy, start) { w.skipped = copy.clone() } }
+    }
+    start
+}
+
+// A checkout that a retired computer had. Its last report is history and never
+// proof of files here. What it published must still be on origin. Where
+// nothing of it is, the work goes on from the default branch on a new branch.
+priv fn work_recover(base: str, mut w: TaskCheckout) needs { Local, std.sys.Clock, std.sys.Process } fails { Kept } {
+    if !w.recovery.is_object() || w.state != "queued" { return }
+    let before = string(w.recovery, "branch")
+    let fallback = string(w.recovery, "fallback_branch")
+    let link = "tasks/${w.task}/links/${w.link}"
+    if w.branch == before {
+        let start = saved_history(base, mut w, true)?
+        if !start.is_empty() {
+            let heads: Vec<str> = []
+            for head in rows(field(w.recovery, "published_heads")) { if head is .Str(id) { heads.push(id.clone()) } }
+            if heads.is_empty() { heads.push(string(w.recovery, "published_head")) }
+            for head in heads {
+                if head.is_empty() { continue }
+                if !commit_id(head) || !contains_commit(base, w.env, head, start) {
+                    fail kept("Origin no longer contains the last published head; kept local history unchanged")
+                }
+            }
+            if start != "refs/heads/${w.branch}" { branch_forward(base, w.env, w.branch, start)? }
+            if !w.skipped.is_empty() { let _ = work_ask(link, "{\"snapshot_skipped\":${std.json.encode(w.skipped)}}")? }
+            return
+        }
+        let _ = work_ask(link, r#"{"recovery_branch_missing":true}"#)?
+        if !branch_name(fallback) { fail kept("Invalid worktree branch") }
+        w.branch = fallback.clone()
+    } else if w.branch != fallback { fail kept("Recovery branch does not match its task link; kept unchanged") }
+    if remote_branch(base, w, w.default_branch)?.is_empty() { fail kept("Origin has no default branch; retry once it is available") }
+    if work_git(base, w.env, ["show-ref", "--verify", "refs/heads/$fallback"]).ok {
+        fail kept("New recovery branch already exists locally; kept unchanged")
+    }
+    w.warning = "No pushed work could be recovered from origin. Starting a new branch from the default branch."
+}
+
+// What a bot should know about work that a retired computer still has.
+priv fn retired_note(row: std.json.Value) -> str {
+    let notes: Vec<str> = []
+    let own = string(row, "recovery_note")
+    if !own.is_empty() { notes.push(own) }
+    let past = rows(field(row, "retired_worktrees"))
+    if past.is_empty() { past.push(field(row, "retired_worktree")) }
+    for old in past {
+        let at = string(old, "computer_id")
+        let said = string(old, "recovery_note")
+        if !said.is_empty() { notes.push(said) }
+        let ahead = number(old, "ahead", 0)
+        let head = empty_or(string(old, "last_commit"), "unknown")
+        if ahead > 0 { notes.push("$ahead unpushed commits stayed on the retired computer ($at); last head $head.") }
+        let dirty = number(old, "dirty_files", 0)
+        if dirty > 0 { notes.push("$dirty changed files stayed on the retired computer ($at).") }
+    }
+    std.text.join(notes, " ")
+}
+
+test "a bot hears what stayed on a retired computer" {
+    assert retired_note(json("{}")).is_empty()
+    let row = json(r#"{"retired_worktrees":[{"computer_id":"r1","ahead":2,"last_commit":"abc","dirty_files":0},{"computer_id":"r2","dirty_files":3}]}"#)
+    let note = retired_note(row)
+    assert note.starts_with("2 unpushed commits stayed on the retired computer (r1); last head abc.") && note.contains("3 changed files")
+}
+
+priv fn work_room(workspace: str) needs { runner.isolation.Probe } fails { Kept } {
+    let free = runner.isolation.Probe.space(workspace, 1)
+    if free >= ROOM_NEEDED { return }
+    let tenths = free / 107374182
+    fail kept("Not enough disk to create worktree: ${tenths / 10}.${tenths % 10} GB free, needs 5 GB. Free space on this volume")
+}
+
+test "short names and commit ids are taken as they are" {
+    let w = TaskCheckout { task: "0123456789ab", link: "abcdef123456" }
+    assert wip_branch(w) == "wip/01234567-abcdef"
+    assert short_line("abc", 5) == "abc" && short_line("aé", 2) == "a"
+    assert commit_id("0123456789abcdef0123456789abcdef01234567") && !commit_id("0123") && !commit_id("0123456789ABCDEF0123456789abcdef01234567")
+    let names = nul_names("one${std.text.from_scalar(0)}two words${std.text.from_scalar(0)}")
+    assert names.len() == 2 && names[1] == "two words" && !unreadable_name(names[1])
+    assert kept_text(kept_reply("why")) == "why"
+}

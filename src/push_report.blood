@@ -24,7 +24,59 @@ priv fn push_report(mut t: Turn, port: u64, now: u64, mut scratch: std.bytes.Byt
     }
     let .Some(reply) = browser_http(mut t.push_listing, port, "runners/me/worktrees", "", "", now, mut scratch) else { return .None }
     let paths = push_paths(t.attempt, t.bot, task, reply)
+    if t.real.active { return .Some(real_pushes(t.real.projects, paths, t.claimed_wall.to_u64())) }
     .Some(runner.worktrees.pushes(paths, t.claimed_wall.to_u64()))
+}
+
+// Git writes `update by push` in the history of the remote's copy of a branch,
+// and a fetch writes something else. Worktrees of one base share those
+// histories, so only the worktree's own branch counts.
+priv fn pushed_since(folder: str, since: u64) -> u64 needs { std.sys.Fs } {
+    let link = std.sys.Fs.lstat("$folder/.git") catch { std.sys.IoError { .. } => return 0 }
+    if !(link.kind is .File) { return 0 }
+    let own = (std.text.strip_prefix(std.sys.Fs.read_text("$folder/.git") ?? "", "gitdir: ") ?? "").trim()
+    if !own.starts_with("/") { return 0 }
+    let shared = (std.sys.Fs.read_text("$own/commondir") ?? "").trim()
+    let branch = (std.text.strip_prefix(std.sys.Fs.read_text("$own/HEAD") ?? "", "ref: refs/heads/") ?? "").trim()
+    if shared.is_empty() || branch.is_empty() || branch.contains("..") { return 0 }
+    let logs = "${std.path.join(own, shared)}/logs/refs/remotes"
+    let count = 0u64
+    for remote in std.sys.Fs.list(logs) ?? [] {
+        count += runner.worktrees.push_count(std.sys.Fs.read_text("$logs/${remote.name}/$branch") ?? "", since)
+    }
+    std.num.min<u64>(count, 1000)
+}
+
+priv fn real_pushes(projects: str, paths: Vec<str>, since: u64) -> str needs { std.sys.Fs } {
+    let seen: Set<str> = []
+    let reports: Vec<str> = []
+    for path in paths {
+        if path.is_empty() || path.starts_with("/") || path.split("/").contains("..") || !seen.insert(path.clone()) { continue }
+        let count = pushed_since("$projects/$path", since)
+        // The hub takes at most fifty.
+        if count > 0 && reports.len() < 50 { reports.push("{\"path\":${std.json.encode(path)},\"count\":$count}") }
+    }
+    if reports.is_empty() { "" } else { ",\"pushes\":[${std.text.join(reports, ",")}]" }
+}
+
+test "a real worktree reports the pushes of its own branch since the claim" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path().clone()
+        let own = "$root/repos/web/.git/worktrees/one"
+        let logs = "$root/repos/web/.git/logs/refs/remotes/origin/tico"
+        for folder in [own.clone(), logs.clone(), "$root/tasks/t1/web"] { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.Fs.write_durable("$root/tasks/t1/web/.git", "gitdir: $own\n", .Stable)?
+        std.sys.Fs.write_durable("$own/commondir", "../..\n", .Stable)?
+        std.sys.Fs.write_durable("$own/HEAD", "ref: refs/heads/tico/t1\n", .Stable)?
+        let id = "1111111111111111111111111111111111111111"
+        let line = "$id $id Ana <ana@acme.example>"
+        std.sys.Fs.write_durable("$logs/t1", "$line 400 +0000\tupdate by push\n$line 500 +0000\tupdate by push\n$line 501 +0000\tfetch\n", .Stable)?
+        std.sys.Fs.write_durable("$logs/t2", "$line 500 +0000\tupdate by push\n", .Stable)?
+        assert real_pushes(root, ["tasks/t1/web", "tasks/t1/web", "../x", "tasks/none"], 450) == ",\"pushes\":[{\"path\":\"tasks/t1/web\",\"count\":1}]"
+        assert real_pushes(root, ["tasks/t1/web"], 600).is_empty()
+    }
 }
 
 test "worktrees added during a turn must match its bot and task" {

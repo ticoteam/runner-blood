@@ -18,6 +18,8 @@ priv struct Chores {
     space_at: u64 = 0
     clean_at: u64 = 0
     complaint: str = ""
+    // "low" when the last look at the disk found little room.
+    level: str = ""
 }
 
 priv fn chores_for(config: std.json.Value, live: bool) -> Chores {
@@ -175,6 +177,7 @@ priv fn chores_tick(mut chores: Chores, mut pool: Pool, active: Vec<Turn>, now: 
     let home = host_env("HOME")
     if !home.starts_with("/") { return }
     let (level, total, free) = runner.worktrees.disk_state(home)
+    chores.level = level.clone()
     let seconds = (std.time.wall_ns() / 1000000000).to_u64()
     let caches = chores.caches
     let state = "{\"level\":\"$level\",\"total\":$total,\"free\":$free,\"checked_at\":$seconds,\"cleaning\":$caches}"

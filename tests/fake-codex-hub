@@ -10,6 +10,7 @@ one in the text is obeyed in order:
   hold=WORD       waits until the file `release-WORD` exists beside the journal
   command=WORD    the same, shown as a command that the turn runs
   fail=TEXT       ends the turn as failed
+  limit=SECONDS   ends the turn on a spent usage limit that comes back after this time
   shown=COMMAND   runs a shell command and reports it as a tool call of the turn
   complain=TEXT   writes a line to the error output
   die=CODE        ends the whole process
@@ -96,7 +97,7 @@ class Server:
         name = asks[-1][0] if asks else "plain"
         # A prompt can also quote the start of a task's text. The whole of it is the longest.
         steps = max((rest for word, rest in asks if word == name), key=len, default="")
-        said, failed = [f"done {name}"], ""
+        said, failed, spent = [f"done {name}"], "", None
         config = self.configs.get(thread) or {}
         env = {**os.environ, **((config.get("shell_environment_policy") or {}).get("set") or {})}
         journal("start", name=name, thread=thread, turn=turn, resumed=thread in self.resumed, cwd=cwd,
@@ -146,6 +147,16 @@ class Server:
                 os._exit(int(value))
             elif key == "fail":
                 failed = value
+            elif key == "limit":
+                back = int(time.time()) + int(value)
+                # Codex names the time in the computer's own zone, and only there when its login has no saved readings.
+                day = time.localtime(back)
+                ending = "th" if 10 < day.tm_mday < 14 else {1: "st", 2: "nd", 3: "rd"}.get(day.tm_mday % 10, "th")
+                named = time.strftime(f"%b {day.tm_mday}{ending}, %Y %I:%M %p", day)
+                failed, spent = f"You've hit your usage limit. Try again at {named}.", "usageLimitExceeded"
+                window = dict(usedPercent=100, windowDurationMins=300, resetsAt=back)
+                send({"method": "account/rateLimits/updated", "params": {"rateLimits": {
+                    "limitId": "codex", "planType": "pro", "primary": window}}})
             elif key == "note":
                 send({"method": "item/completed", "params": {"threadId": thread, "turnId": turn, "item": {
                     "type": "agentMessage", "id": "n" + turn, "text": "n" * int(value), "phase": "commentary"}}})
@@ -166,7 +177,7 @@ class Server:
         if failed:
             journal("failed", name=name)
             send({"method": "turn/completed", "params": {"threadId": thread, "turn": {
-                "id": turn, "status": "failed", "error": {"message": failed}}}})
+                "id": turn, "status": "failed", "error": {"message": failed, "codexErrorInfo": spent}}}})
             return
         reply = " ".join(said)
         piece(reply)

@@ -8,7 +8,7 @@ import sqlite3
 def bound(hub):
     with sqlite3.connect(hub.root / "runner.sqlite") as db:
         return db.execute("SELECT thread FROM sessions WHERE bot='fixture' AND conversation='bot:subscriptions' "
-                          "AND runtime='claude-code'").fetchone()[0]
+                          "AND runtime='claude'").fetchone()[0]
 
 
 def marks(hub):

@@ -309,6 +309,217 @@ def task_trees(place):
     assert "never finished" in said["problem"] and broken.exists(), said
 
 
+START = "<!-- tico:standing"
+OLD_STEPS = """# Builder
+
+## First message: setup
+If `state.md` says setup has not finished, do this before any other work:
+3. Record each answer in `state.md` the moment it arrives, dated, and write `knowledge/standards.md`.
+
+## Starting a run
+1. Read `state.md`, then the task with `tico task show <id>`, including its conversation, its version and what is missing.
+
+## Ending a run
+1. Rewrite `state.md`, record durable decisions in `memory/decisions.md`, add any repeated mistake to
+   `knowledge/patterns.md`, and commit this repository.
+
+Our own rule: the owner keeps a copy of state.md in the wiki.
+"""
+
+
+def instructions(place):
+    """AGENTS.md before a turn. The texts and outcomes are those of the Rust runner's own tests."""
+    number = 0
+
+    def renewed(files, links=(), folder=None, **fields):
+        """A repository with these files, after one turn's preparation and one more."""
+        nonlocal number
+        number += 1
+        folder = place.projects / f"bot-old{number}"
+        remote = place.root / f"old{number}.git"
+        folder.mkdir()
+        for name, text in files.items():
+            (folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (folder / name).write_text(text)
+        for name in links:
+            (folder / name).symlink_to("AGENT.md")
+        place.git("init", "-q", "-b", "main", cwd=folder)
+        place.git("add", "-A", cwd=folder)
+        place.git("commit", "-q", "-m", "Start", cwd=folder)
+        place.git("init", "-q", "--bare", "-b", "main", remote, cwd=folder)
+        place.git("remote", "add", "origin", remote, cwd=folder)
+        place.git("push", "-q", "-u", "origin", "main", cwd=folder)
+        said = place.ask("place", folder=folder, app="Tico", **fields)
+        assert said["notes"] == ["ops: brought its instruction file up to date (AGENTS.md)"], said
+        assert place.git("rev-list", "--count", "origin/main..HEAD", cwd=folder) == "1"
+        assert place.git("log", "-1", "--format=%s|%an|%ae", cwd=folder) == \
+            "Instructions: AGENTS.md with Tico's standing section|ops|ops@bots.tico.invalid"
+        assert place.git("status", "--porcelain", cwd=folder) == "", "everything is in the commit"
+        made = place.head(folder)
+        assert said["head"] == made
+        said = place.ask("place", folder=folder, app="Tico", **fields)
+        assert said["notes"] == [] and place.head(folder) == made, said
+        text = (folder / "AGENTS.md").read_text()
+        assert not (folder / "AGENTS.md").is_symlink() and text.count(START) == 1 and text.endswith("<!-- /tico:standing -->\n")
+        return folder, text
+
+    # From before AGENTS.md.
+    folder, text = renewed({"AGENT.md": "# Ops\n", "state.md": "Working on the Acme release.\n"})
+    assert text.startswith("# Ops\n") and not (folder / "AGENT.md").exists() and not (folder / "state.md").exists()
+    assert (folder / "memory/archive/state.md").read_text() == "Working on the Acme release.\n"
+    # Links and pointers to the old file go. Any other text is kept after it.
+    folder, text = renewed({"AGENT.md": "# Ops\n"}, links=("AGENTS.md", "CLAUDE.md"))
+    assert text.startswith("# Ops\n") and place.git("ls-tree", "--name-only", "HEAD", cwd=folder) == "AGENTS.md"
+    pointer = "Read AGENT.md: it is the standing instructions for this bot.\n"
+    for own, kept in ((pointer, False), ("Answer reviews within a day.\n", True)):
+        folder, text = renewed({"AGENT.md": "# Ops\n", "AGENTS.md": own, "CLAUDE.md": pointer})
+        assert text.startswith("# Ops\n") and ("within a day" in text) == kept and "Read AGENT.md" not in text, text
+        assert not (folder / "CLAUDE.md").exists() and not (folder / "AGENT.md").exists()
+    # The old template's steps change. A bot's own line about the same file stays.
+    for name in ("AGENT.md", "AGENTS.md"):
+        folder, text = renewed({name: OLD_STEPS, "state.md": "Working on #256.\n"})
+        for line in ("If setup has not finished (Tico marks you Needs setup), do this before any other work:",
+                     "3. Record each answer in `knowledge/` the moment it arrives, dated, and write `knowledge/standards.md`.",
+                     "1. Read the task with `tico task show <id>`, including its conversation, its version and what is missing.",
+                     "1. Note progress on the task, record durable decisions in `memory/decisions.md`, add any repeated mistake to",
+                     "Our own rule: the owner keeps a copy of state.md in the wiki."):
+            assert line in text, (name, line, text)
+        assert text.count("state.md") == 1, text
+    # An older section is replaced where it stands.
+    current = renewed({"AGENTS.md": "# Ops\n"})[1]
+    older = current.replace("- Do not end the turn", "- Never end the turn") + "\nOur own last rule.\n"
+    folder = place.projects / "bot-older"
+    place.git("clone", "-q", place.remote, folder, cwd=place.root)
+    place.commit(folder, "AGENTS.md", older)
+    place.ask("place", folder=folder, app="Tico")
+    assert (folder / "AGENTS.md").read_text() == current + "\nOur own last rule.\n"
+    # A role without memory, and a company with a name of its own for the app.
+    assert "You keep no memory" in renewed({"AGENTS.md": "# Ops\n"}, stateless=True)[1]
+    before = place.head()
+    said = place.place(app="Acme Desk")
+    assert "Acme Desk keeps every conversation" in (place.main / "AGENTS.md").read_text() and place.head() != before, said
+
+    # Without a name for the app nothing is written. A link is a person's own arrangement and stays.
+    folder = place.projects / "bot-linked"
+    place.git("clone", "-q", place.remote, folder, cwd=place.root)
+    before = place.head(folder)
+    assert place.ask("place", folder=folder)["notes"] == [] and place.head(folder) == before
+    (folder / "AGENTS.md").rename(folder / "RULES.md")
+    (folder / "AGENTS.md").symlink_to("RULES.md")
+    said = place.ask("place", folder=folder, app="Tico")
+    assert said["notes"] == [] and (folder / "AGENTS.md").is_symlink() and START not in (folder / "RULES.md").read_text(), said
+    # The turn's own work is not in the commit.
+    folder = place.projects / "bot-busy"
+    place.git("clone", "-q", place.remote, folder, cwd=place.root)
+    (folder / "draft.md").write_text("half\n")
+    place.git("add", "draft.md", cwd=folder)
+    place.ask("place", folder=folder, app="Tico")
+    assert place.git("show", "--name-only", "--format=", "HEAD", cwd=folder) == "AGENTS.md"
+    assert place.git("status", "--porcelain", cwd=folder) == "A  draft.md"
+    # A file that cannot be read as text stays as it is, and the turn goes on.
+    (folder / "AGENTS.md").write_bytes(b"\xff\xfe rules")
+    said = place.ask("place", folder=folder, app="Tico")
+    assert "could not bring its instruction file up to date" in said["notes"][0] and not said.get("problem"), said
+    assert (folder / "AGENTS.md").read_bytes() == b"\xff\xfe rules"
+
+    # A task's worktree and a person's copy have their own file.
+    folder = place.projects / "bot-ops2"
+    place.git("clone", "-q", place.remote, folder, cwd=place.root)
+    said = place.ask("place", folder=folder, app="Tico", task="t-1", projects=str(place.projects))
+    assert START in (Path(said["folder"]) / "AGENTS.md").read_text() and START not in (folder / "AGENTS.md").read_text(), said
+    assert said["head"] == place.head(Path(said["folder"])) != place.head(folder)
+    said = place.ask("place", folder=folder, app="Tico", copy=str(place.home / "copy"))
+    assert START in (place.home / "copy/AGENTS.md").read_text() and START not in (folder / "AGENTS.md").read_text(), said
+    assert place.git("status", "--porcelain", cwd=place.home / "copy") == ""
+
+
+CATALOG = """#!/usr/bin/env python3
+# Stands in for `python -m runner_support ... catalog`. It writes down what it was asked and does what `plan` says.
+import json, os, pathlib, subprocess, sys
+here = pathlib.Path(__file__).parent
+asked = json.loads(sys.stdin.read())
+seen = dict(argv=sys.argv[1:], cwd=os.getcwd(), asked=asked, env=dict(os.environ))
+(here / "seen").write_text(json.dumps(seen))
+plan = json.loads((here / "plan").read_text())
+row = asked["bots"][0]
+folder = pathlib.Path(row["path"])
+for name, text in plan.get("files", {}).items():
+    (folder / name).parent.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text(text)
+run = lambda *words: subprocess.run(["/usr/bin/git", "-c", "user.name=t", "-c", "user.email=t@acme.example", *words], cwd=folder, check=True)
+if plan.get("files"):
+    run("init", "-q", "-b", "main"), run("add", "-A"), run("commit", "-q", "-m", plan["message"])
+print("2026-01-02 03:04:05 Tico runner: a word for the log", file=sys.stderr)
+print("not the answer")
+print(json.dumps({row["bot"]: plan["answer"]}) if "answer" in plan else "")
+sys.exit(plan.get("code", 0))
+"""
+
+
+def template(place):
+    """Tico's own Python sets a built-in bot up and refreshes its files. What it does to them is Tico's to test, and
+    `tests/real_hub.py` runs the real one. Here is what the runner asks it and does with the answer."""
+    root = place.root / "tico"
+    root.mkdir()
+    (root / "python").write_text(CATALOG)
+    (root / "python").chmod(0o755)
+    catalog = dict(bot="ops", python=str(root / "python"), root=str(root), registration="/acme/runner.json", release="1.2.3",
+                   cards=str(root / "cards"), entry=dict(bot="ops", config=dict(template="librarian", instructions="It's $HOME `x`\n")))
+
+    def plan(**steps):
+        (root / "plan").write_text(json.dumps(steps))
+
+    # Set up where there is nothing. A repository that is here then is not cloned over.
+    fresh = place.projects / "bot-fresh"
+    plan(files={"AGENTS.md": "# Fresh\n"}, message="Set up", answer=dict(materialized="yes", problem=""))
+    said = place.ask("clone", folder=fresh, url=str(place.remote), catalog=catalog)
+    assert said["problem"] == said["setup"] == "" and said["notes"] == ["a word for the log"], said
+    assert (fresh / "AGENTS.md").read_text() == "# Fresh\n"
+    seen = json.loads((root / "seen").read_text())
+    assert seen["argv"] == ["-m", "runner_support", "--config", "/acme/runner.json", "catalog"] and seen["cwd"] == str(root), seen
+    assert seen["asked"] == dict(release="1.2.3", bots=[dict(bot="ops", entry=catalog["entry"], path=str(fresh), action="bootstrap")]), seen
+    assert seen["env"]["TICO_ROOT"] == str(root) and seen["env"]["TICO_CATALOG_DIR"] == str(root / "cards"), seen["env"]
+    assert not {"HUB_TOKEN", "HUB_BOT", "TICO_CRED_SOCKET", "TICO_CATALOG_REQUEST"} & set(seen["env"]), seen["env"]
+    # The catalog leaves a bot alone whose history is elsewhere, and that is cloned.
+    plan(answer=dict(materialized="", problem=""))
+    said = place.ask("clone", folder=place.projects / "bot-known", url=str(place.remote), catalog=catalog)
+    assert said["problem"] == "" and (place.projects / "bot-known/AGENTS.md").read_text() == "# bot-ops\n", said
+    # Its reason is told, and so is a job that failed. Without an address there is nothing to clone.
+    plan(answer=dict(materialized="", problem="Setting it up failed"))
+    said = place.ask("clone", folder=place.projects / "bot-none", url="", catalog=catalog)
+    assert said["setup"] == "Setting it up failed" and said["problem"] == "", said
+    plan(code=3)
+    said = place.ask("clone", folder=place.projects / "bot-none", url="", catalog=catalog)
+    assert said["setup"] == "" and "the bot catalog job failed" in said["notes"][-1], said
+
+    # A refresh is on the remote before a task's worktree starts from there.
+    refreshed = dict(files={"playbooks/a.md": "new\n"}, message="Refresh", answer=dict(changed=["playbooks/a.md"], kept=[]))
+    plan(**refreshed)
+    said = place.task("t-1", catalog=catalog)
+    assert not said.get("problem") and said["unpushed"] is False and place.remote_head() == place.head(), said
+    assert (Path(said["folder"]) / "playbooks/a.md").read_text() == "new\n"
+    # While it cannot be pushed no worktree is made. The next try pushes it.
+    place.remote.rename(place.root / "away.git")
+    plan(**dict(refreshed, files={"playbooks/a.md": "newer\n"}))
+    said = place.task("t-2", catalog=catalog)
+    assert said["unpushed"] is True and "not pushed yet" in said["problem"] and said["kind"] == "other", said
+    assert not (place.projects / "sessions/bot-ops/t-2").exists()
+    (place.root / "away.git").rename(place.remote)
+    said = place.task("t-2", unpushed=True)
+    assert said["unpushed"] is False and not said.get("problem") and place.remote_head() == place.head(), said
+    # Any other turn pushes it with its own work.
+    plan(**dict(refreshed, files={"playbooks/a.md": "newest\n"}))
+    said = place.place(catalog=catalog)
+    assert said["unpushed"] is True and not said.get("problem") and place.remote_head() != place.head(), said
+    place.git("push", "-q")
+    assert place.place(unpushed=True)["unpushed"] is False
+    # Nothing changed, or no answer at all: the turn goes on.
+    for steps in (dict(answer=dict(changed=[], kept=["AGENTS.md"])), dict(code=1)):
+        plan(**steps)
+        said = place.place(catalog=catalog)
+        assert said["unpushed"] is False and not said.get("problem"), said
+
+
 def scrub(place):
     since = place.head()
     ask = lambda **more: request(place, "scrub", masks=[SECRET], since=since, **more)
@@ -533,7 +744,7 @@ def full_disk(place):
 
 def main():
     failed = []
-    for case in (pull, earlier_fetch, shared, beside, private_copy, task_trees, scrub, publish, publish_task, clone, killed, full_disk):
+    for case in (pull, earlier_fetch, shared, beside, private_copy, task_trees, instructions, template, scrub, publish, publish_task, clone, killed, full_disk):
         with tempfile.TemporaryDirectory(prefix="tico-folder-", dir=os.environ.get("RUNNER_TEMP")) as root:
             try:
                 case(Place(Path(root).resolve()))

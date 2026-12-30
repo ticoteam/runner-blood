@@ -5,7 +5,11 @@ namespace runner
 priv fn source_profile(a: std.json.Value) -> str {
     let profile = field(a, "profile")
     if profile.is_object() { return string(profile, "name") }
-    empty_or(string(a, "profile"), string(field(a, "config"), "profile"))
+    let named = string(a, "profile")
+    // Such a hub's `config.profile` is the kind of work an agent does. Its
+    // turns run on the computer's own sign-in, which has no name.
+    if !named.is_empty() || flag(a, "computer_logins_v1") { return named }
+    string(field(a, "config"), "profile")
 }
 
 priv fn source_scope(a: std.json.Value) -> str {
@@ -113,6 +117,8 @@ priv fn source_binding(a: std.json.Value, bot: str) -> str {
     "saved:$bot:${source_scope(a)}:${conversation_key(a)}:fence:$fence"
 }
 
+priv fn source_owner(a: std.json.Value, bot: str) -> str { "saved-here:$bot:${source_scope(a)}" }
+
 // Validate explicit requests before normal lookup can migrate a legacy key or
 // advance an epoch. An invalid handoff must leave the original sessions intact.
 priv fn source_previous(db: runner.storage.Db, a: std.json.Value, bot: str, key: str, runtime: str, replayed: bool, mut cleared: bool) -> str
@@ -142,7 +148,80 @@ priv fn source_allowed(db: runner.storage.Db, a: std.json.Value, previous: str, 
     let host = runner.catalog.resolve(saved)
     let expected = source_identity(a, previous, host, string(saved, "model"), string(saved, "reasoning_effort"))
     let pinned = db.repo_rules(source_binding(a, string(a, "bot")), .None)? ?? ""
-    expected == pinned
+    if !pinned.is_empty() { return expected == pinned }
+    // Tico's other runner keeps the session alone. One it saved for this job
+    // is accepted, unless this runner has pinned the job under another fence.
+    (db.repo_rules(source_owner(a, string(a, "bot")), .None)? ?? "").is_empty()
+}
+
+// Whether the hub follows a fallback while it runs. Without these reports a
+// lease that ends during the fallback is continued from the primary's session.
+priv fn live_source(t: Turn) -> bool {
+    t.real.active && flag(t.reporting.features, "source_continue") && flag(t.reporting.features, "attempt_thread") &&
+        !t.tried.is_empty() && !field(t.attempt, "source_continuation").is_object() && t.voice.call.is_empty() &&
+        !ephemeral(t.attempt) && !source_scope(t.attempt).is_empty()
+}
+
+// The primary's session says nothing about a fallback's work. The hub hears
+// that a fallback is about to run before the fallback can do anything.
+priv fn announce_source(port: u64, mut t: Turn, next: runner.providers.Session, now: u64, mut buf: std.bytes.Bytes) -> str
+    needs { Local } {
+    if !live_source(t) || t.announced == next.harness { return "told" }
+    if t.announcing.handle.is_none() {
+        if now < t.announce_at { return "waiting" }
+        let id = t.id.clone()
+        let body = "{\"thread_id\":${std.json.encode(next.thread_id)},\"source_pending\":true}"
+        t.announcing.handle = Local.submit(port, "attempts/$id/thread", body, "source-pending:$id:${next.harness}")
+    }
+    let .Some(handle) = t.announcing.handle else { t.announce_at = now + 1000; return "waiting" }
+    let packed = Local.progress(handle, mut buf.slice_mut(0, 65536))
+    if packed == std.u64.MAX { return "waiting" }
+    abandon(mut t.announcing)
+    let answer = decode_reply(packed, buf)
+    if retryable(answer) { t.announce_at = now + 1000; return "waiting" }
+    if !success(answer) { return "refused" }
+    t.announced = next.harness.clone()
+    "told"
+}
+
+// The session belongs to this job alone. It is kept here first, so a turn the
+// hub continues elsewhere in time finds the session the report names.
+priv fn pin_source(db: runner.storage.Db, t: Turn, source: str)
+    needs { runner.storage.SQLite } fails { runner.storage.Error } {
+    let scope = source_scope(t.attempt)
+    let epoch = source_revision(t.attempt)
+    if epoch.is_array() {
+        let name = epoch.at(0) ?? .Null
+        let revision = epoch.at(1) ?? .Null
+        let _ = db.epoch_moved(t.bot, name.as_str() ?? "", scope, revision.as_i64() ?? 0)?
+    }
+    db.fence_session(t.bot, scope, field(t.attempt, "session_fence").as_i64())?
+    let _ = db.repo_rules(source_binding(t.attempt, t.bot), .Some(source.clone()))?
+    let _ = db.repo_rules(source_owner(t.attempt, t.bot), .Some("1"))?
+    db.save_session(t.bot, scope, t.provider.harness, t.provider.session_id)?
+}
+
+// False while the hub has not answered. The result waits for it.
+priv fn name_source(db: runner.storage.Db, port: u64, mut t: Turn, now: u64, mut buf: std.bytes.Bytes) -> bool
+    needs { Local, runner.storage.SQLite } fails { runner.storage.Error } {
+    let own = t.provider.session_id.clone()
+    if t.announcing.handle.is_none() {
+        if !t.admitted || !t.provider.confirmed || t.lease.lost || !identifier(own) || own == t.told_source { return true }
+        if now < t.announce_at { return false }
+        let source = source_identity(t.attempt, own, t.provider.harness, t.provider.model, t.provider.effort)
+        pin_source(db, t, source)?
+        let id = t.id.clone()
+        let runtime = usage_runtime(t.provider.harness)
+        let body = "{\"thread_id\":${std.json.encode(own)},\"source_continuation\":$source}"
+        t.announcing.handle = Local.submit(port, "attempts/$id/thread", body, "source-thread:$id:$runtime")
+    }
+    let .Some(handle) = t.announcing.handle else { t.announce_at = now + 1000; return false }
+    let packed = Local.progress(handle, mut buf.slice_mut(0, 65536))
+    if packed == std.u64.MAX { return false }
+    abandon(mut t.announcing)
+    if retryable(decode_reply(packed, buf)) { t.announce_at = now + 1000; return false }
+    t.told_source = own
+    true
 }
 
 priv fn save_source(db: runner.storage.Db, t: Turn) -> str
@@ -150,27 +229,21 @@ priv fn save_source(db: runner.storage.Db, t: Turn) -> str
     if !flag(t.reporting.features, "source_continue") || t.outcome != "failed" ||
         (t.fallback_reason != "limit" && !t.continues) || !t.admitted || !t.provider.confirmed || t.lease.lost || t.lease.stopped ||
         !t.voice.call.is_empty() || ephemeral(t.attempt) || !identifier(t.provider.session_id) { return "" }
-    let scope = source_scope(t.attempt)
-    if scope.is_empty() { return "" }
+    if source_scope(t.attempt).is_empty() { return "" }
     let pinned = field(t.attempt, "source_continuation").is_object()
     if !pinned {
         if t.tried.is_empty() || !t.conversation.contains("#side:") { return "" }
         if !t.tools_ran && !t.acted { return "" }
         if !t.continues && busy_model(t.failure) { return "" }
     }
-    let thread = t.provider.session_id.clone()
-    let host = t.provider.harness.clone()
-    let source = source_identity(t.attempt, thread, host, t.provider.model, t.provider.effort)
-    if !pinned {
-        let epoch = source_revision(t.attempt)
-        if epoch.is_array() {
-            let name = epoch.at(0) ?? .Null
-            let revision = epoch.at(1) ?? .Null
-            let _ = db.epoch_moved(t.bot, name.as_str() ?? "", scope, revision.as_i64() ?? 0)?
-        }
-        db.fence_session(t.bot, scope, field(t.attempt, "session_fence").as_i64())?
-        let _ = db.repo_rules(source_binding(t.attempt, t.bot), .Some(source.clone()))?
-        db.save_session(t.bot, scope, host, thread)?
-    }
+    let source = source_identity(t.attempt, t.provider.session_id, t.provider.harness, t.provider.model, t.provider.effort)
+    if !pinned { pin_source(db, t, source)? }
     ",\"source_continuation\":$source"
+}
+
+test "an agent's kind of work is not a sign-in" {
+    let work = json(r#"{"job_id":"j","computer_logins_v1":true,"config":{"profile":"doer"}}"#)
+    assert source_profile(work).is_empty() && source_scope(work) == "source:j"
+    let named = json(r#"{"job_id":"j","config":{"profile":"desk"},"profile_binding":"v1"}"#)
+    assert source_scope(named) == "source:j:profile:desk:v1"
 }
