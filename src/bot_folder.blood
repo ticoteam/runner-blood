@@ -788,15 +788,30 @@ priv fn left_row(name: str, why: str, stamp: str) -> std.json.Value {
     row.finish()
 }
 
-// The Git folder that a repository shares with its worktrees.
+// The Git folder that a repository shares with its worktrees. It can lie
+// elsewhere, named by a file or by a link. Empty when it cannot be told.
 priv fn shared_git(folder: str) -> str needs { std.sys.Fs } {
     let own = "$folder/.git"
     if is_folder(own) { return own }
-    let (_, named) = cut_at(std.sys.Fs.read_text(own) ?? "", "gitdir: ")
-    if named.is_empty() { return "" }
-    let place = below(folder, named.trim())
+    let place = std.sys.Fs.resolve(own) ?? ""
+    if !is_folder(place) {
+        let (_, named) = cut_at(std.sys.Fs.read_text(own) ?? "", "gitdir: ")
+        if named.is_empty() { return "" }
+        place = below(folder, named.trim())
+    }
+    if !maybe_there("$place/commondir") { return if is_folder(place) { place } else { "" } }
     let shared = (std.sys.Fs.read_text("$place/commondir") ?? "").trim().clone()
     if shared.is_empty() { "" } else { std.sys.Fs.resolve(below(place, shared)) ?? "" }
+}
+
+// Whether the marks of a checkout and the list of its held changes can be
+// read. Git may read a checkout, and push from it, where this program cannot.
+priv fn guard_readable(folder: str) -> bool needs { std.sys.Fs } {
+    let place = shared_git(folder)
+    if place.is_empty() { return !maybe_there("$folder/.git") }
+    if !((try std.sys.Fs.list(place)) is .Ok(_)) { return false }
+    let held = "$place/$FOLDER_HELD"
+    !maybe_there(held) || (try std.sys.Fs.read_text(held)) is .Ok(_)
 }
 
 priv fn below(folder: str, path: str) -> str { if path.starts_with("/") { path.clone() } else { "$folder/$path" } }
@@ -962,6 +977,7 @@ priv fn hold_changes(folder: str, ids: Vec<str>) -> bool needs { Local, std.sys.
 // computer, or nothing. A bot that rewrites its history without the secret can
 // push again.
 priv fn folder_held(folder: str, env: Vec<str>, rev: str, now: Running) -> str needs { std.sys.Fs, std.sys.Process } {
+    if !guard_readable(folder) { return NOT_READ.clone() }
     if !folder_unchecked(folder, env, rev, now.runs).is_empty() { return NOT_LOOKED_AT.clone() }
     let held = held_changes(folder)
     if held.is_empty() && now.forms.is_empty() { return "" }
@@ -1037,7 +1053,7 @@ priv fn folder_look(folder: str, env: Vec<str>, forms: Vec<str>, since: str, run
     needs { Local, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let committed = ""
     let found: Vec<str> = []
-    let looked = readable
+    let looked = readable && guard_readable(folder)
     let head = folder_head(folder, env)
     // Without a commit there is nothing to look through. That must be known.
     if head.is_empty() && !folder_unborn(folder, env) { looked = false }
