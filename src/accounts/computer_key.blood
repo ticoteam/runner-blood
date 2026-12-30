@@ -1,0 +1,202 @@
+// Contract adapted from Tico runner-rs/src/signin.rs at c4cf6bd113.
+namespace runner
+
+// The OpenAI key that Tico keeps for this computer is the login of its Codex.
+// The hub says which key it is, and Codex stores it. Only a login that a key
+// made is replaced or ended here. A ChatGPT login is a person's own.
+priv struct ComputerKey {
+    due: u64 = 0
+    call: Flight = Flight {}
+    // look, login, logout or check while Codex is at work. Empty between.
+    phase: str = ""
+    run: RealRun = RealRun {}
+    program: str = ""
+    vars: Map<str, str> = []
+    // The key to sign in with. Empty when the hub has cleared it.
+    key: str = ""
+    // One that Codex refused is not tried again at once.
+    refused: str = ""
+    again: u64 = 0
+}
+
+priv const KEY_ASK: u64 = 300000
+priv const KEY_KEPT: u64 = 600000
+// What was last done here: the mark of a key, or that it was cleared. The key
+// itself is kept by Codex alone.
+priv const KEY_RECORD: str = "codex-key"
+priv const KEY_CLEARED: str = "cleared"
+
+priv fn key_mark(key: str) -> str {
+    if key.is_empty() { return KEY_CLEARED.clone() }
+    std.enc.hex_32(std.crypto.sha256("codex key:$key"))
+}
+
+// The key in the hub's answer. This computer's own goes before the company's.
+priv fn key_given(body: std.json.Value) -> str {
+    let shared = ""
+    for item in rows(field(body, "credentials")) {
+        let value = string(item, "value").trim().to_owned()
+        if string(item, "env") != "OPENAI_API_KEY" || value.is_empty() { continue }
+        if value.contains("\n") || value.contains("\r") || value.contains("\0") { continue }
+        if string(item, "source") == "computer" { return value }
+        shared = value
+    }
+    shared
+}
+
+// What to do about the login Codex has: login, logout, keep, or nothing when
+// it did not say. `done` is what was last done here.
+priv fn key_step(key: str, done: str, verdict: str, by_key: bool) -> str {
+    if verdict.is_empty() { return "" }
+    if key.is_empty() { return if verdict == "in" && by_key { "logout" } else { "keep" } }
+    if verdict == "out" || (by_key && done != key_mark(key)) { return "login" }
+    ""
+}
+
+// The login is being changed, so readiness has to be looked at after it.
+priv fn key_changing(k: ComputerKey) -> bool { !k.phase.is_empty() && k.phase != "look" }
+
+priv fn key_open(mut k: ComputerKey, phase: str, args: Vec<str>, input: str, now: u64) needs { Local } {
+    let home = k.vars.lookup("HOME") ?? "/"
+    let words = merged_arguments(k.program, args)
+    let vars = settings_copy(k.vars)
+    k.phase = if real_run_open(mut k.run, "/bin/sh", words, home, vars, input, now + 30000) { phase.clone() } else { "" }
+}
+
+priv fn key_over(mut k: ComputerKey) needs { Local } {
+    real_run_stop(mut k.run)
+    k.run = RealRun {}
+    k.phase = ""
+    k.key = ""
+}
+
+priv fn key_stop(mut k: ComputerKey) needs { Local } {
+    abandon(mut k.call)
+    key_over(mut k)
+}
+
+// Codex as this computer's own login finds it. False when there is none, or
+// when the registration keeps its logins in a folder of its own: a key of the
+// computer never goes into those.
+priv fn key_program(mut k: ComputerKey, base: RealTurn) -> bool needs { std.sys.Fs } {
+    let vars = real_inherited()
+    k.program = account_program(base, "codex", mut vars)
+    let home = vars.lookup("CODEX_HOME") ?? ""
+    if k.program.is_empty() || !own_login(mut vars, base.registration, "codex") { return false }
+    if (vars.lookup("CODEX_HOME") ?? "") != home { return false }
+    // A key in the environment says nothing about the stored login.
+    drop_competing(mut vars, "codex")
+    if !home.is_empty() { vars.insert("CODEX_HOME", home) }
+    k.vars = move vars
+    true
+}
+
+priv fn key_answered(mut k: ComputerKey, base: RealTurn, body: std.json.Value, now: u64) needs { Local, std.sys.Fs } {
+    let done = std.sys.Fs.read_text(KEY_RECORD) ?? ""
+    let key = key_given(body)
+    if key.is_empty() {
+        // An empty list only says that the hub has no key to give.
+        if !flag(body, "clear_key") || done == KEY_CLEARED { return }
+        // The Rust runner may have cleared it before this one took over.
+        if done.is_empty() && json(std.sys.Fs.read_text("${base.projects}/secrets/_signed_out.json") ?? "").encode().contains("\"codex\"") { return }
+    } else { k.due = now + KEY_KEPT }
+    if !key_program(mut k, base) { return }
+    k.key = key
+    key_open(mut k, "look", ["login", "status"], "", now)
+}
+
+priv fn key_looked(mut k: ComputerKey, verdict: str, by_key: bool, now: u64) needs { Local, std.sys.Fs, std.sys.Stdio } {
+    let key = k.key.clone()
+    let mark = key_mark(key)
+    let done = std.sys.Fs.read_text(KEY_RECORD) ?? ""
+    let step = key_step(key, done, verdict, by_key)
+    if step == "login" && verdict == "in" {
+        // Another runner may have signed in with this very key.
+        let home = empty_or(k.vars.lookup("CODEX_HOME") ?? "", "${k.vars.lookup("HOME") ?? ""}/.codex")
+        if string(json(std.sys.Fs.read_text("$home/auth.json") ?? ""), "OPENAI_API_KEY") == key { step = "keep" }
+    }
+    if step == "login" && (mark != k.refused || now >= k.again) {
+        key_open(mut k, "login", ["login", "--with-api-key"], "$key\n", now)
+        return
+    }
+    if step == "logout" {
+        key_open(mut k, "logout", ["logout"], "", now)
+        return
+    }
+    if step == "keep" { let _ = plan_file(".", KEY_RECORD, mark) }
+    key_over(mut k)
+}
+
+priv fn key_step_on(mut k: ComputerKey, now: u64) needs { Local, std.sys.Fs, std.sys.Stdio } {
+    let state = real_run_step(mut k.run, now)
+    if state == "waiting" { return }
+    let worked = state == "done" && k.run.code == 0
+    let text = if state == "done" { real_run_text(k.run) } else { "" }
+    let verdict = if state == "done" { signin_status("codex", text, worked) } else { "" }
+    if k.phase == "look" {
+        key_looked(mut k, verdict, std.text.ascii_lower_str(text).contains("api key"), now)
+        return
+    }
+    if k.phase == "login" {
+        // Its words can hold a part of the key.
+        let mark = key_mark(k.key)
+        if worked {
+            let _ = plan_file(".", KEY_RECORD, mark)
+            std.sys.Stdio.eprintln("Tico runner: Codex signed in with the OpenAI key from Tico")
+        } else {
+            k.refused = mark
+            k.again = now + KEY_KEPT
+            std.sys.Stdio.eprintln("Tico runner: Codex did not take the OpenAI key from Tico")
+        }
+        key_over(mut k)
+        return
+    }
+    if k.phase == "logout" {
+        // Its exit status is no verdict. The check after it is.
+        key_open(mut k, "check", ["login", "status"], "", now)
+        return
+    }
+    if verdict == "out" {
+        let _ = plan_file(".", KEY_RECORD, KEY_CLEARED)
+        std.sys.Stdio.eprintln("Tico runner: the OpenAI key was cleared in Tico, so Codex is signed out")
+    } else { std.sys.Stdio.eprintln("Tico runner: the OpenAI key was cleared in Tico, but Codex is still signed in") }
+    key_over(mut k)
+}
+
+// `signing` is a sign-in or sign-out a person started. It goes first, and the
+// hub is asked again after it. True when the login here changed.
+priv fn key_tick(mut k: ComputerKey, base: RealTurn, signing: bool, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool
+    needs { Local, std.sys.Fs, std.sys.Stdio } {
+    if !k.phase.is_empty() {
+        let changing = k.phase == "login" || k.phase == "check"
+        key_step_on(mut k, now)
+        return changing && k.phase.is_empty()
+    }
+    if signing {
+        abandon(mut k.call)
+        k.due = now
+        return false
+    }
+    if k.call.handle.is_none() && now < k.due { return false }
+    let .Some(answer) = hub_ask(mut k.call, false, port, "runner-model-credentials?runtime=codex", "", "", mut scratch) else { return false }
+    k.due = now + KEY_ASK
+    if success(answer) { key_answered(mut k, base, answer.body, now) }
+    false
+}
+
+test "only a login that a key made follows the key in Tico" {
+    let old = key_mark("sk-old")
+    assert key_step("sk-new", "", "out", false) == "login" && key_step("sk-new", old, "in", true) == "login"
+    assert key_step("sk-old", old, "in", true).is_empty()
+    for done in ["", old, KEY_CLEARED] { assert key_step("sk-new", done, "in", false).is_empty() }
+    assert key_step("", old, "in", true) == "logout" && key_step("", old, "in", false) == "keep"
+    assert key_step("", old, "out", false) == "keep" && key_step("", old, "", false).is_empty()
+    assert !key_mark("sk-old").contains("sk-old") && key_mark("") == KEY_CLEARED
+}
+
+test "this computer's own key goes before the company's" {
+    let both = json(r#"{"credentials":[{"env":"OPENAI_API_KEY","value":"own","source":"computer"},{"env":"OPENAI_API_KEY","value":"all","source":"shared"}]}"#)
+    assert key_given(both) == "own"
+    assert key_given(json(r#"{"credentials":[{"env":"OPENAI_API_KEY","value":" all ","source":"shared"}]}"#)) == "all"
+    assert key_given(json(r#"{"credentials":[{"env":"OTHER","value":"x"},{"env":"OPENAI_API_KEY","value":"a\nb"}]}"#)).is_empty()
+}
