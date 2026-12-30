@@ -9,7 +9,7 @@ for name in $names; do
   # What the file calls in the others.
   case $name in
     probe) more=(src/isolation/users.c) ;;
-    host) more=(src/isolation/probe.c src/isolation/users.c) ;;
+    host|sqlite) more=(src/isolation/probe.c src/isolation/users.c) ;;
     *) more=() ;;
   esac
   clang -g -O1 -fno-omit-frame-pointer -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined \
