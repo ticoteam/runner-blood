@@ -211,7 +211,7 @@ def container_2gb(suite):
     name = "real-burst"
     mounts = [folder, suite.runner.parent, *([suite.tico] if suite.tico else [])]
     try:
-        bench.start(prefix=["/usr/bin/docker", "run", "--rm", "--init", "--name", name, "--network", "host", "--memory", "2g",
+        bench.start(prefix=["/usr/bin/docker", "run", "--rm", "--name", name, "--network", "host", "--memory", "2g",
                             "--memory-swap", "2g", "--user", f"{os.getuid()}:{os.getgid()}", "--workdir", folder,
                             "--volume", "/usr:/usr:ro", "--volume", "/etc:/etc:ro",
                             *(word for path in mounts for word in ("--volume", f"{path}:{path}")), "ubuntu:24.04"])

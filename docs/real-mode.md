@@ -47,7 +47,7 @@ This applies only with `"claim_work": true`. Only the check of free space runs w
 
 | Part | Behavior |
 | --- | --- |
-| Holding back | A turn waits while memory is 85 percent full or the kernel says that work stalls on it (Linux). The hub is told why, and the turn starts when there is room. |
+| Holding back | A turn waits while memory is 85 percent full or the kernel says that work stalls on it (Linux). A container's, a service's or a slice's limit counts as the computer's when it leaves less room. A turn that started in the last 20 seconds counts as 300 MB still to come, so a burst starts only as many turns as fit, one at least. Idle providers without background work end one by one while a turn waits. The hub is told why, and the turn starts when there is room. |
 | Readings | Processor, memory, disk and the busiest programs go to the hub, which chooses a computer of the Pool by them. |
 | Plain compute jobs | A command from the Pool runs as this runner's own user with its files, log, limits and result. It gets none of the runner's keys. A runner that restarts ends what was left, and runs a job again only when the job allows it. |
 | Importers | With `TICO_SIDE_JOBS=1`, as in Tico's image, the runner keeps the meeting importers and the Close import running while they are wanted, and starts one again after a crash. |

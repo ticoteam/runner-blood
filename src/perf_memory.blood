@@ -137,6 +137,35 @@ priv fn perf_decimal(value: f64) -> std.json.Value {
     std.json.Value.from_f64((value * 10.0 + 0.5).to_u64().to_f64() / 10.0)
 }
 
+// What a provider grows to in its first seconds. A start is admitted with this
+// much still to come.
+priv const TURN_MEMORY: u64 = 314572800
+
+priv fn perf_with_turn(m: PerfMemory) -> f64 {
+    if m.total == 0 { return 0.0 }
+    (perf_sub(m.total, m.available) + TURN_MEMORY).to_f64() / m.total.to_f64()
+}
+
+// Where one more turn fits worst: on the computer, or under one of the limits
+// this process has. File cache goes when memory is short, so it is left out, as
+// MemAvailable leaves out the computer's.
+priv fn perf_tightest(host: PerfMemory, limits: Vec<std.json.Value>) -> PerfMemory {
+    let worst = host.clone()
+    for row in limits {
+        let total: u64 = 0
+        for name in ["memory.max", "memory.high"] {
+            let limit = perf_uint(string(row, name).trim()) ?? 0
+            if limit > 0 && (total == 0 || limit < total) { total = limit }
+        }
+        let .Some(current) = perf_uint(string(row, "memory.current").trim()) else { continue }
+        let stat = string(row, "memory.stat")
+        let cache = (perf_counter(stat, "inactive_file ") ?? 0) + (perf_counter(stat, "active_file ") ?? 0)
+        let here = PerfMemory { total, available: perf_sub(total, perf_sub(current, cache)) }
+        if total > 0 && perf_with_turn(here) > perf_with_turn(worst) { worst = here }
+    }
+    worst
+}
+
 // Start admission needs just these two raw percentages, even when the
 // diagnostics feature is off. It never asks the process or disk sampler.
 priv fn perf_pressure(sample: std.json.Value) -> std.json.Value {
@@ -145,7 +174,11 @@ priv fn perf_pressure(sample: std.json.Value) -> std.json.Value {
     let memory = perf_memory(raw)
     let out = std.json.object()
     out.push("platform", field(raw, "platform"))
-    if perf_percentage(memory) is .Some(percent) { out.push("memory", std.json.Value.from_f64(percent)) }
+    let room = perf_tightest(memory, rows(field(raw, "limits")))
+    if perf_percentage(room) is .Some(percent) {
+        out.push("memory", std.json.Value.from_f64(percent))
+        out.push("turn", std.json.Value.from_f64(100.0 * TURN_MEMORY.to_f64() / room.total.to_f64()))
+    }
     if perf_stall(raw, true, memory.container) is .Some(psi) { out.push("psi", std.json.Value.from_f64(psi)) }
     out.finish()
 }
