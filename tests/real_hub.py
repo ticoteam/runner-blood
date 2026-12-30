@@ -37,12 +37,13 @@ GOOD = ("completed", "done", "succeeded")
 CASES = []
 OLD_DEFAULT = "the worktree starts from the branch that was the default before"
 NOT_HANDED_ON = "the hub did not hand the checkout on to the new computer"
+FORGOTTEN = "what a watcher found before its runner was killed never reached the hub"
 LEAKED = "a commit that had to stay on its computer is on the origin"
 UNSEEN = "a commit that nobody looked at has a copy"
 # What the Rust runner of the pinned Tico source gets wrong: a case's name and how its failure begins. With `--reference`
 # such a case has to fail for exactly this reason: any other failure is one, and so is a pass, which says the entry here
 # is out of date.
-RUST_DEFECTS = {}
+RUST_DEFECTS = {"watcher_cut_off_by_a_crash": FORGOTTEN}
 
 
 def case(function):
@@ -124,7 +125,8 @@ class Computer:
 
     def journal(self, what=None, name=None):
         path = self.root / "journal"
-        lines = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        # The last line may be half written.
+        lines = [json.loads(line) for line in path.read_text().split("\n")[:-1]] if path.exists() else []
         return [row for row in lines if (what is None or row["what"] == what) and (name is None or row.get("name") == name)]
 
     def release(self, word):
@@ -1486,6 +1488,121 @@ def a_person_asks_a_quiet_computer(company):
     hub.start()
     sign_in(20)
     bring_in(20)
+
+
+# Looks at what is on order, and says each thing once. What it has said is in its state folder.
+STOCK = r'''import json, os, pathlib, sys, time
+state, home = pathlib.Path(os.environ["TICO_WATCHER_STATE"]), pathlib.Path(os.environ["HOME"])
+seen = (state / "seen").read_text().split() if (state / "seen").exists() else []
+wanted = (home / "stock.txt").read_text().split()
+with (home / "stock.log").open("a") as log:
+    log.write(json.dumps(dict(argv=sys.argv[1:], seen=seen, names=sorted(os.environ), cwd=os.getcwd(), at=time.time())) + "\n")
+print("used", os.environ["ACME_KEY"])
+for item in wanted:
+    if item not in seen:
+        print("tico-event " + json.dumps(dict(op="task", key=item, title="Order " + item, body="with " + os.environ["ACME_KEY"])))
+sys.stdout.flush()
+(state / "seen").write_text("\n".join(wanted))
+while (home / "hold").exists():
+    time.sleep(.1)
+'''
+WATCHERS = """display_name: Stock
+watchers:
+  - {name: stock, run: "software/stock.py low 'two words'", every: 1m, timeout: 2m}
+"""
+
+
+class Stock:
+    """A bot whose repository declares one watcher, with a key of the company."""
+
+    def __init__(self, company, label):
+        self.hub, self.computer = company.hub, company.computer(label).enrol().start()
+        self.home, self.folder = self.computer.home, self.computer.projects / f"bot-{label}"
+        self.seen = self.folder / ".state/stock/seen"
+        self.computer.bot(label)
+        key = self.hub.call("POST", "credentials", dict(name=f"Key of {label}", kind="api_key", env="ACME_KEY", secret=KEY))
+        self.hub.call("POST", f"credentials/{key['id']}/grants", dict(subject="bot:" + label))
+        (self.folder / "software").mkdir()
+        (self.folder / "software/stock.py").write_text(STOCK)
+
+    def want(self, *items):
+        (self.home / "stock.txt").write_text("\n".join(items))
+
+    def runs(self):
+        path = self.home / "stock.log"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def tasks(self, item):
+        return self.hub.rows("SELECT * FROM tasks WHERE title=?", "Order " + item)
+
+    def opened(self, item, seconds=150, why=None):
+        eventually(lambda: self.tasks(item), seconds, why or (lambda: f"no task for {item}: {self.runs()[-2:]} " +
+                                                             self.computer.log.read_text()[-1500:]))
+
+    def held_with(self, *items):
+        """A run that has said and written everything, and does not end."""
+        (self.home / "hold").touch()
+        self.want(*items)
+        eventually(lambda: self.seen.exists() and self.seen.read_text().split() == list(items), 100, "the watcher never ran")
+
+    def let_go(self):
+        (self.home / "hold").unlink()
+
+
+@case
+def watcher_tells_the_hub(company):
+    """A program of a bot runs on its schedule without a model and opens one task for each thing it finds, also when the
+    hub was away while it said so."""
+    stock = Stock(company, "stock")
+    hub, computer = stock.hub, stock.computer
+    stock.want("anvils")
+    (stock.folder / "bot.yaml").write_text(WATCHERS)
+    stock.opened("anvils")
+    run = stock.runs()[0]
+    assert run["argv"] == ["low", "two words"] and run["cwd"] == str(stock.folder.resolve()) and run["seen"] == [], run
+    names = set(run["names"])
+    assert {"TICO_WATCHER", "HUB_BOT", "HUB_API_URL", "HUB_WORKSPACE"} <= names and "HUB_TOKEN" not in names, names
+    row = hub.rows("SELECT * FROM watcher_runs WHERE name='stock' AND runner_id=?", computer.id)[0]
+    assert (row["exit_code"], row["timed_out"], row["every"], row["events"]) == (0, 0, 60, 1) and "used " in row["output"], row
+
+    stock.held_with("anvils", "ropes")
+    hub.kill()
+    stock.let_go()
+    eventually(lambda: "did not take its report" in computer.log.read_text(), 60, "nobody was told of the lost report")
+    assert stock.seen.read_text().split() == ["anvils"], stock.seen.read_text()
+    hub.start()
+    stock.opened("ropes")
+
+    # A person hears of a mistake, and nothing of that bot runs.
+    (stock.folder / "bot.yaml").write_text(WATCHERS.replace("1m", "5s"))
+    eventually(lambda: "watchers ignored: watcher stock: every is between 1m and 24h" in computer.log.read_text(), 60,
+               "nobody was told of the mistake")
+    before = len(stock.runs())
+    time.sleep(70)
+    runs = stock.runs()
+    assert len(runs) == before, runs[before:]
+    gaps = [later["at"] - sooner["at"] for sooner, later in zip(runs, runs[1:])]
+    print("  between two runs", ["%.1f s" % gap for gap in gaps])
+    assert min(gaps) > 55, gaps
+    assert len(stock.tasks("anvils")) == len(stock.tasks("ropes")) == 1
+    kept = json.dumps([stock.tasks("anvils"), stock.tasks("ropes"), hub.rows("SELECT * FROM watcher_runs")], default=str)
+    assert KEY not in kept and KEY not in computer.log.read_text(), "a secret left the computer"
+
+
+@case
+def watcher_cut_off_by_a_crash(company):
+    """The runner is killed while a watcher runs. The next run sees again what the hub never heard."""
+    stock = Stock(company, "crashstock")
+    stock.want("saws")
+    (stock.folder / "bot.yaml").write_text(WATCHERS)
+    stock.opened("saws")
+    stock.held_with("saws", "nails")
+    stock.computer.kill()
+    stock.let_go()
+    time.sleep(2)
+    stock.computer.start()
+    stock.opened("nails", why=FORGOTTEN)
+    assert len(stock.tasks("saws")) == len(stock.tasks("nails")) == 1
 
 
 def handed_over(company):
