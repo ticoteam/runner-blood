@@ -1,0 +1,60 @@
+name: Arena proof
+# The Rust runner built from a checkout (glibc) with no cap on its allocator's arenas, one and two, and as it is
+# released (musl), at 20 and 30 turns at once on one machine.
+on:
+  push:
+    branches: [mchusma/arena-proof]
+permissions:
+  contents: read
+concurrency:
+  group: arena-proof
+  cancel-in-progress: true
+jobs:
+  proof:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      REVISION: a22bb4ddd58e219448b9a966388a17c8923a29ff
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build the four
+        run: |
+          source="$RUNNER_TEMP/tico"
+          git init -q "$source"
+          git -C "$source" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git "$REVISION"
+          git -C "$source" checkout -q FETCH_HEAD
+          keep() {
+            mkdir -p "$RUNNER_TEMP/builds/$1"
+            cp "$2" "$RUNNER_TEMP/builds/$1/runner"
+            ln -s "$source" "$RUNNER_TEMP/builds/$1/source"
+          }
+          sudo apt-get update -q && sudo apt-get install -qy musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          cd "$source/runner-rs"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          cargo build --release --locked
+          keep none "$CARGO_TARGET_DIR/release/tico-runner"
+          CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --locked --target x86_64-unknown-linux-musl
+          keep musl "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/tico-runner"
+          git -C "$source" apply "$GITHUB_WORKSPACE/ci/arenas/cap.patch"
+          for cap in two=2 one=1; do
+            sed -i "s/^const ARENAS: libc::c_int = .*/const ARENAS: libc::c_int = ${cap#*=};/" src/main.rs
+            grep -q "^const ARENAS: libc::c_int = ${cap#*=};" src/main.rs
+            cargo build --release --locked
+            keep "${cap%%=*}" "$CARGO_TARGET_DIR/release/tico-runner"
+          done
+          git -C "$source" checkout -q -- .
+          sha256sum "$RUNNER_TEMP"/builds/*/runner
+      - run: |
+          set -o pipefail
+          /usr/bin/python3 -B ci/arenas/proof.py "$RUNNER_TEMP/builds" "$RUNNER_TEMP/arenas.json" 8 | tee "$RUNNER_TEMP/arenas.txt"
+          sed -n '/^###/,$p' "$RUNNER_TEMP/arenas.txt" >> "$GITHUB_STEP_SUMMARY"
+      - if: "!cancelled()"
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: arenas
+          path: ${{ runner.temp }}/arenas.json
+          retention-days: 14
