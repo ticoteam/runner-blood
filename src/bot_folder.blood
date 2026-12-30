@@ -1139,11 +1139,32 @@ priv fn tree_finish(folder: str, access: FolderAccess, ask: std.json.Value) -> s
     "its commits conflict with what the bot's other tasks pushed"
 }
 
+// How often a push that others overtook is put on top of theirs and sent again.
+priv const PUSH_TRIES: u64 = 4
+
 priv struct FolderPush {
     ahead: u64 = 0
     // Empty when the remote has everything.
     error: str = ""
     sent: bool = false
+}
+
+// Somebody else's push landed while this one was under way, or is about to.
+// The remote then fails to move its branch, and Git calls that no rejection of
+// ours. A rule of the remote's own has other words and stays.
+priv fn push_met_another(out: str) -> bool {
+    for line in out.lines() {
+        if !line.contains("[remote rejected]") { continue }
+        for why in ["(failed to update ref)", "(cannot lock ref", "(incorrect old value provided)"] { if line.contains(why) { return true } }
+    }
+    false
+}
+
+test "a push that met another one is told from one that a rule refused" {
+    assert push_met_another("To /acme.git\n!\tHEAD:refs/heads/main\t[remote rejected] (failed to update ref)\nDone\n")
+    assert push_met_another("!\tHEAD:refs/heads/main\t[remote rejected] (cannot lock ref 'refs/heads/main': is at 1 but expected 2)")
+    assert !push_met_another("!\tHEAD:refs/heads/main\t[remote rejected] (protected branch hook declined)\n")
+    assert !push_met_another("remote: (failed to update ref)\n!\tHEAD:refs/heads/main\t[remote rejected] (pre-receive hook declined)\n")
 }
 
 // Never by force. A remote that moved on is caught up with first.
@@ -1164,7 +1185,7 @@ priv fn folder_push(folder: str, access: FolderAccess) -> FolderPush needs { std
     if said.ok { return FolderPush { ahead, sent: true } }
     if !said.held.is_empty() { return FolderPush { ahead, error: said.held.clone() } }
     if said.late { return FolderPush { ahead, error: "git timed out" } }
-    if said.out.contains("[rejected]") { return FolderPush { ahead, error: "non-fast-forward" } }
+    if said.out.contains("[rejected]") || push_met_another(said.out) { return FolderPush { ahead, error: "non-fast-forward" } }
     if said.why.contains("uthentication") || said.why.contains("403") || said.why.contains("Permission") {
         return FolderPush { ahead, error: "authentication" }
     }
@@ -1352,7 +1373,11 @@ priv fn folder_publish(ask: std.json.Value) -> std.json.Value
         let pushed = folder_push(folder, access)
         let why = pushed.error.clone()
         let sent = pushed.sent
-        if why == "non-fast-forward" && !flag(ask, "in_use") {
+        // The bot's other work may push at the same moment, and more than once.
+        let tries: u64 = 0
+        while why == "non-fast-forward" && !flag(ask, "in_use") && tries < PUSH_TRIES {
+            if tries > 0 { std.sys.Clock.sleep(std.time.millis(500 * tries)) }
+            tries += 1
             why = folder_catch_up(folder, access)
             if why.is_empty() {
                 let second = folder_push(folder, access)
