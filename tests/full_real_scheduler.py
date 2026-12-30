@@ -807,13 +807,19 @@ class Repository:
         log = self.hub.root / "run.log"
         until(self.hub, lambda: self.pushed() != self.start or why in log.read_text(), process=process)
         assert self.pushed() == self.start, f"the secret went out after the turn {name}"
-        assert note in self.hub.completions[name]["text"], self.hub.completions[name]
+        text = self.hub.completions[name]["text"]
+        assert note in text if note else "not pushed" not in text, (name, text)
 
-    def held(self, process):
-        """A turn without the key cannot tell. One with it finds the key, and frees the commit once it is out."""
-        self.turn(process, "other", CUT_OFF, "(what a turn committed is not checked for secrets yet)",
-                  credentials=[dict(id=2, name="Other", env="OTHER_KEY", value="another-synthetic-value")])
+    def held(self, process, first):
+        """A turn without the key cannot tell. One with it finds the key. Each reason is said once."""
+        other = dict(credentials=[dict(id=2, name="Other", env="OTHER_KEY", value="another-synthetic-value")])
+        for name, note in (("other", first), ("again", "")):
+            self.turn(process, name, note, "(what a turn committed is not checked for secrets yet)", **other)
         self.turn(process, "same", EARLIER, "(a commit in it contains a secret)")
+
+    def freed(self, process):
+        """Nothing new to say, by a runner that started again too, until the key is out of the commit."""
+        self.turn(process, "later", "", "(a commit in it contains a secret)")
         (self.main / "key.txt").write_text("none\n")
         self.git("commit", "-q", "-a", "--amend", "-m", "Without it")
         self.hub.turns.append(attempt(self.hub, "clean", "pi", "hello"))
@@ -832,7 +838,9 @@ def killed_commit():
             process.kill()
             process.wait()
         with runner(hub) as process:
-            repository.held(process)
+            repository.held(process, CUT_OFF)
+        with runner(hub) as process:
+            repository.freed(process)
         base.absent(hub, (hub.root / "run.log").read_text(), SECRET)
 
 
@@ -851,7 +859,8 @@ def unseen_commit():
             until(hub, lambda: "unseen" in hub.completions, process=process)
             (repository.main / ".git/info/attributes").unlink()
             repository.git("checkout", "-q", "--", "AGENTS.md")
-            repository.held(process)
+            repository.held(process, "")
+            repository.freed(process)
         assert CUT_OFF in hub.completions["unseen"]["text"], hub.completions["unseen"]
 
 
