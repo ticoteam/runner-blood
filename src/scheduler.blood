@@ -656,6 +656,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     // A real registration takes work only once its operator allows it.
     let claims_open = !live || flag(config, "claim_work")
     let outage = Outage {}
+    let room = true
     // A container is stopped to be replaced, and its supervisor waits for it.
     // A person who stops a runner on their own computer wants it to end now.
     let drains = flag(field(config, "synthetic"), "drain_on_stop") ||
@@ -723,6 +724,12 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             feed.voice.clear()
             feed.wake_all = false
         }
+        if live && room != (Local.store_room() != 0) {
+            room = !room
+            std.sys.Stdio.eprintln(if room { "Tico runner: there is room again; taking work" }
+                else { "Tico runner: the disk is full; running turns go on and no new work is taken" })
+            if room { claim_wake(mut claims_clock, at, false) }
+        }
         let word = hub_word(feed, outage, at / 1000)
         if !bridge.closing && stop_at == 0 && restart.since.is_empty() {
             claude_sync(mut accounts.claude, mut active)
@@ -776,7 +783,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if !checkup_settled(checkup, at / 1000) { idle_since = at }
         }
         if at >= job_poll_at {
-            jobs_tick(mut jobs, port, .Null, at / 1000, bridge.closing || stop_at != 0 || !restart.since.is_empty())
+            jobs_tick(mut jobs, port, .Null, at / 1000, bridge.closing || stop_at != 0 || !restart.since.is_empty() || !room)
             job_poll_at = at + 250000
         }
         finish_reaps(mut pool, at / 1000)
@@ -939,7 +946,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                         soon = true
                     }
                     if stop_at == 0 && !bridge.closing && restart.since.is_empty() { jobs_persist(db, mut jobs, port, reply.body) }
-                    jobs_tick(mut jobs, port, reply.body, at / 1000, bridge.closing || stop_at != 0 || !restart.since.is_empty())
+                    jobs_tick(mut jobs, port, reply.body, at / 1000, bridge.closing || stop_at != 0 || !restart.since.is_empty() || !room)
                     for id in rows(field(reply.body, "end_kept")) {
                         if id is .Str(name) { runner.lifecycle.end_attempt(mut pool.keeper, name) }
                     }
@@ -983,7 +990,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         let max_claims = if mutating { 1u64 } else if negotiation.managed { limit * 2 } else { limit }
         let retry = outstanding(negotiation, at)
         let asking = negotiation.call.handle.is_some()
-        if asking || (claims_open && !hub_away(outage) && (retry || (enabled && !restart_closed(restart, at) && stop_at == 0 && (live || !mutating) && (!live || recovery_tried(recovering)) && active.len() < max_claims)) && claim_due(claims_clock, at, feed.live)) {
+        if asking || (claims_open && room && !hub_away(outage) && (retry || (enabled && !restart_closed(restart, at) && stop_at == 0 && (live || !mutating) && (!live || recovery_tried(recovering)) && active.len() < max_claims)) && claim_due(claims_clock, at, feed.live)) {
             // A claim already on its way is heard out, whatever changed since.
             let answered = claim_next(mut negotiation, port, active, at, !live, mut scratch)
             if answered is .Some(reply) {
