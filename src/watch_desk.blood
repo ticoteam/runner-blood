@@ -172,7 +172,7 @@ priv fn watch_specs(declared: std.json.Value) -> (Vec<WatchSpec>, str) {
         let known = false
         if entry is .Object { keys, .. } {
             known = true
-            for key in keys { if !["enabled", "every", "name", "run", "timeout"].contains(key) { known = false } }
+            for k in 0..keys.len() { if !["enabled", "every", "name", "run", "timeout"].contains(keys[k]) { known = false } }
         }
         if !known { return ([], "watcher ${i + 1} has fields other than enabled, every, name, run, timeout") }
         let name = string(entry, "name")
@@ -261,7 +261,7 @@ priv fn watch_read(mut d: WatchDesk, now: u64) needs { Local, std.sys.Fs, std.sy
     if !d.reading.is_empty() {
         let step = real_run_step(mut d.reader, now)
         if step == "waiting" { return }
-        let said = if step == "done" && d.reader.code == 0 { json(real_run_text(d.reader).trim()) } else { .Null }
+        let said = if step == "done" && d.reader.code == 0 { json(real_run_text(d.reader).trim()) } else { json("null") }
         real_run_stop(mut d.reader)
         let (specs, why) = watch_specs(field(said, "watchers"))
         if !said.is_object() { why = "bot.yaml cannot be read" }
