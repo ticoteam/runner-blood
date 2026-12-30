@@ -5,8 +5,9 @@ priv struct Pressure {
     psi: bool = false
     read_ms: u64 = 0
     reading: std.json.Value = .Null
-    // The last reading, in percent, and what one more turn adds to it. Nothing
-    // is counted while either is unknown.
+    // The last reading under the limit that leaves one more turn the least
+    // room, in percent, and what that turn adds to it. Nothing is counted
+    // while either is unknown.
     used: f64 = -1.0
     turn: f64 = 0.0
     starting: Vec<Starting> = []
@@ -50,13 +51,14 @@ priv fn starting_kept(mut p: Pressure, active: Vec<Turn>, now: u64) {
 }
 
 // Why this turn waits for the turns that started just before it, or "". One
-// turn alone may always start, however small the computer.
+// turn alone may always start under these limits, however small they are or
+// whatever else fills them. The scheduler counts it before it asks the next.
 priv fn burst_reason(mut p: Pressure, id: str, now: u64) -> str {
     if p.used < 0.0 || p.turn <= 0.0 { return "" }
     for s in p.starting { if s.id == id && now < s.at + GROWS_MS { return "" } }
     let then = memory_with(p)
+    if then >= 85.0 { p.short = true }
     if p.others > 0 && then >= 85.0 {
-        p.short = true
         let pct = (std.num.min<f64>(then, 100.0) + 0.5).to_u64()
         return "computer busy: memory $pct%"
     }
@@ -283,7 +285,7 @@ priv fn pressure_reason(mut p: Pressure, sample: std.json.Value, linux: bool) ->
     if !linux { return "" }
     let mem = field(sample, "memory").as_f64() ?? -1.0
     let psi = field(sample, "psi").as_f64() ?? -1.0
-    p.used = mem
+    p.used = field(sample, "room").as_f64() ?? -1.0
     p.turn = field(sample, "turn").as_f64() ?? 0.0
     if mem >= 0.0 { p.memory = mem >= 85.0 || (p.memory && mem >= 80.0) }
     if mem >= 0.0 && p.memory { p.short = true }
