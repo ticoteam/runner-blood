@@ -215,6 +215,7 @@ def lost(stopping):
     hub = Hub(4, loses=["t2", "t3"])
     with running(hub, 8) as (root, process, wait):
         if stopping:
+            (root / "go").touch()  # so that only the lost requests can hold the stop up
             wait(lambda: hub.open == 2, 60, "two open requests")
             process.send_signal(signal.SIGTERM)
         wait(lambda: len(hub.claims) >= 6, 60, "the requests again")
