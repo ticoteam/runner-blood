@@ -748,7 +748,8 @@ class Held:
             return rows if all(why in (row["detail"].get(what) or "") for row in rows.values()) else None
         began = time.monotonic()
         rows = eventually(told, 420, lambda: f"{self.slug}: no word on {why!r} " + json.dumps(self.links(), default=str))
-        print(f"  {time.monotonic() - began:5.1f} s until the hub knew: {self.slug}, {what}, {rows['clean']['detail'][what]}")
+        print(f"  {time.monotonic() - began:5.1f} s until the hub knew: {self.slug}, {what}, " + "; ".join(
+            f"{name}: {row['detail'][what]}" for name, row in sorted(rows.items())))
         for name, folder in self.folders.items():
             assert rows[name]["state"] == "present" and tip(folder) == self.heads[name], rows[name]
         assert (self.folders["drafted"] / "draft.txt").read_text() == "draft\n"
@@ -769,6 +770,16 @@ def held_places(company, first, hold=""):
         hub.call("POST", f"credentials/{key['id']}/grants", dict(subject="bot:" + slug))
         made.append(Held(hub, first, slug, again, hold))
     return made
+
+
+def stop_all(hub, *slugs, wait=0):
+    """Ends what these bots run now. The hub wakes a bot again, some minutes after a stop, for a task still its own."""
+    running = lambda: [(slug, row["id"]) for slug in slugs for row in hub.rows(
+        "SELECT a.id FROM attempts a JOIN bots b ON b.id=a.bot_id WHERE b.slug=? AND a.finished_at IS NULL", slug)]
+    for slug, run in running():
+        hub.call("POST", f"bots/{slug}/stop", dict(run_id=run))
+    if wait:
+        eventually(lambda: not running(), wait, lambda: f"still running: {running()}")
 
 
 def closed_and_moved(company, first, second, closes, moves, why):
@@ -814,10 +825,12 @@ def commit_nobody_looked_at_stays_here(company):
     link = worktree_of(hub, task)
     head = tip(first.projects / link["path"])
     first.kill()
-    # Nobody gives the work out again, so no later turn looks at it.
-    for slug in (closes.slug, moves.slug, "harmless"):
-        for run in hub.rows("SELECT a.id FROM attempts a JOIN bots b ON b.id=a.bot_id WHERE b.slug=? AND a.finished_at IS NULL", slug):
-            hub.call("POST", f"bots/{slug}/stop", dict(run_id=run["id"]))
+    if company.reference:
+        for folder in (*closes.folders.values(), *moves.folders.values(), first.projects / link["path"]):
+            shared = folder / git_said(folder, "rev-parse", "--git-common-dir")
+            assert list(shared.glob("tico-unchecked-*")), f"the killed turn left no mark in {folder}"
+    slugs = (closes.slug, moves.slug, "harmless")
+    stop_all(hub, *slugs)
     first.start()
     # The Rust runner may have tried its copy while the turn still ran. It then knew the secret, and goes on saying that
     # the commit holds one, which is as true.
@@ -825,9 +838,12 @@ def commit_nobody_looked_at_stays_here(company):
     closes.until_told("backup_error", why)
     moves.until_told("backup_error", why)
     assert not tip(origin, saved_branch(task, link)), UNSEEN
+    # The copies of a Rust runner take longer than the hub waits before it gives the work out again, and those turns hold.
+    stop_all(hub, *slugs, wait=60)
     hub.call("POST", f"tasks/{task}/comments", dict(text=ask("looked", "", "ls"), to="bot:harmless"))
     eventually(lambda: first.journal("done", "looked"), 240, "the comment woke nobody")
     copied(origin, task, link, head)
+    stop_all(hub, *slugs, wait=60)
     closed_and_moved(company, first, second, closes, moves, why)
 
 
