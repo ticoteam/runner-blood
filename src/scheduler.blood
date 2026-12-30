@@ -633,6 +633,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     defer desk_shut(mut desk)
     defer close_pool(mut pool)
     defer abandon(mut pool.care.call)
+    defer abandon(mut pool.care.setup_call)
+    defer abandon(mut pool.care.report_call)
     defer save_parked_output(db, mut pool)
     restore_acp_wakes(db, mut pool, port)?
     let active: Vec<Turn> = []
@@ -788,13 +790,16 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         }
         if stop_at == 0 {
             let signing = !accounts.real.signins.sessions.is_empty()
-            if live && clones_tick(mut clones, mut desk, pool.care, pool.tools.socket, checkup.base.projects, negotiation.clock.snapshot,
+            if live && clones_tick(mut clones, mut desk, mut pool.care, pool.tools.socket, checkup.base.projects, negotiation.clock.snapshot,
                 string(config, "runner_id"), active, at / 1000) {
                 checkup.folders = clones.problems.clone()
                 beat_at = 0
             }
             if !clones.runs.is_empty() { idle_since = at }
             names_tick(mut pool.care, port, at / 1000, mut scratch)
+            setup_tick(mut pool.care, port, at / 1000, mut scratch)
+            report_tick(mut pool.care, port, mut scratch)
+            if !pool.care.reports.is_empty() { idle_since = at }
             if checkup_tick(mut checkup, port, at / 1000, signing, word, mut scratch) { beat_at = 0 }
             // The first report waits for the first answers, and so does leaving.
             if !checkup_settled(checkup, at / 1000) { idle_since = at }

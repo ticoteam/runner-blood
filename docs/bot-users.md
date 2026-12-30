@@ -26,6 +26,8 @@ It fails closed. The runner does not start when the range, a folder or systemd i
 
 The runner stays root. For work in a bot's folders (Git, files, starting a provider) it takes that bot's rights for the moment, so a link that a bot planted leads nowhere that the bot could not go itself. The SQLite store, the relay with the real keys and the vault are used with the runner's own rights. The code is in `src/isolation/users.c` and `src/bot_users.blood`.
 
+A bot that Tico sets up from a template gets its files from Tico's own Python, which runs as the bot's user too, also in Tico's image. It never sees the computer's registration. The runner asks the hub for what the template needs beforehand, and tells it afterwards which files changed.
+
 ## Memory
 
 The child that becomes the provider enters its scope while it is still root, and only then becomes the bot. The runner stays in its service's own group, outside every scope. A turn that ends because its scope ran out of memory says so in plain words.

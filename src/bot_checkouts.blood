@@ -89,7 +89,7 @@ priv fn clones_stop(mut desk: CheckoutDesk) needs { Local } {
 }
 
 // True when what is known of a bot's folder changed and the hub should hear.
-priv fn clones_tick(mut c: CheckoutDesk, mut desk: CredentialDesk, care: BotCare, socket: str, projects: str, assignments: std.json.Value,
+priv fn clones_tick(mut c: CheckoutDesk, mut desk: CredentialDesk, mut care: BotCare, socket: str, projects: str, assignments: std.json.Value,
     own: str, active: Vec<Turn>, now: u64) -> bool needs { Local, std.sys.Fs, std.sys.Stdio } {
     let changed = false
     let i: u64 = 0
@@ -126,6 +126,7 @@ priv fn clones_tick(mut c: CheckoutDesk, mut desk: CredentialDesk, care: BotCare
         let behind = is_present("$target/.git")
         // A built-in bot that nobody set up yet comes from its template.
         let catalog = if behind || shared_config(cfg) { std.json.Value.Null } else { template_ask(care, bot, entry) }
+        if catalog.is_object() && Local.users_on() != 0 && !care_ready(mut care, now) { continue }
         if url.is_empty() && !catalog.is_object() {
             if shared_config(cfg) && clone_noted(mut c, bot, "The original repository's address is unknown") { changed = true }
             continue

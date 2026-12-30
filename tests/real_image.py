@@ -6,6 +6,7 @@ The image's bots share one user. A turn on Pi or on one of Tico's own models has
 a user of its own, may work in its bot's checkout and in no other, and leaves it
 to the others. `--unprotected` is as in tests/real_os_attacks.py."""
 from contextlib import contextmanager
+import hashlib
 import json
 from pathlib import Path
 import statistics
@@ -14,7 +15,7 @@ import sys
 import tempfile
 import time
 
-from real_os import HERE, MODEL_KEY, Suite, call, eventually, hosted, root_call
+from real_os import HERE, MODEL_KEY, RUNNER_TOKEN, Suite, call, eventually, hosted, root_call
 from real_os_attacks import CROWD, expect_reached, holds
 from real_os_bots import BOTS, FIRST, GATEWAY_KEY, LAST, Bots, git_token, journal, owned
 
@@ -116,7 +117,7 @@ class Image(Bots):
         shared = (HERE / "real_os_pi.py").read_text().split('\nif sys.argv[1:] == ["--version"]')[0]
         (root / "bin/claude").write_text("#!/usr/bin/env -S python3 -I\n" + shared + CLAUDE)
         (root / "bin/claude").chmod(0o755)
-        self.volume = root / "home"
+        self.volume, self.extra, self.reports = root / "home", [], []
         (self.volume / "workspace").mkdir(parents=True)
         (self.volume / "runner.json").write_text(json.dumps(dict(
             runner_id="live-1", token="synthetic-runner-token", url=self.url, projects_dir=f"{HOME}/workspace", claim_work=True,
@@ -140,7 +141,14 @@ class Image(Bots):
 
     def answer(self, path, body, token):
         if path == "runners/assignments":
-            return 200, [dict(bot=bot, runner_id="live-1", config=self.setup()) for bot in BOTS]
+            return 200, [dict(bot=bot, runner_id="live-1", config=self.setup()) for bot in BOTS] + self.extra
+        if token == RUNNER_TOKEN and path == "config":
+            return 200, dict(company_name="Acme Synthetic", app_name="Tico")
+        if token == RUNNER_TOKEN and path == "setup":
+            return 200, dict(selected={}, answers=dict(what_we_do="They sell synthetic anvils."))
+        if token == RUNNER_TOKEN and path.endswith("/template/refresh"):
+            self.reports.append((path, body))
+            return 200, dict(recorded=True)
         return super().answer(path, body, token)
 
     def start(self):
@@ -371,6 +379,47 @@ def fallback(suite):
         bench.halt()
 
 
+def built_in(suite):
+    """An agent of Tico's own is set up from its template by the agents' user, and follows the template afterwards."""
+    with image(suite) as bench:
+        bench.extra.append(dict(bot="library", runner_id="live-1", generation=1,
+                                config=dict(bench.setup(), template="librarian", materialize=True, display_name="Library")))
+        folder = bench.volume / "workspace/bot-library"
+        page = folder / "playbooks/answer-a-question.md"
+        for name in ("first", "second"):
+            bench.script(name, "git log --format=%s; git status --porcelain\n")
+        bench.start()
+        eventually(lambda: root_call("test", "-e", folder / "AGENTS.md", check=False).returncode == 0, 120, "the agent's folder")
+        own = dict(bot="library", template="librarian", materialize=True, display_name="Library")
+        done = bench.ended(bench.send("first", **own), 300)
+        assert done["outcome"] == "completed", done
+        assert "Set up library from the librarian template" in journal(bench, "first")["out"], journal(bench, "first")
+        assert bench.owners("library") == {str(SHARED)}, bench.owners("library")
+        about = root_call("cat", folder / "knowledge/company.md").stdout
+        assert "Acme Synthetic" in about and "synthetic anvils" in about, about
+        now = root_call("cat", page).stdout
+        bench.halt()
+        # As a runner of an older release would have left it.
+        stamp, older = folder / ".tico-template.json", "An older way to answer.\n"
+        given = json.loads(root_call("cat", stamp).stdout)
+        given["files"][str(page.relative_to(folder))] = hashlib.sha256(older.encode()).hexdigest()
+        for path, text in ((page, older), (stamp, json.dumps(given))):
+            root_call("tee", path, input=text)
+        root_call("git", "-c", "safe.directory=*", "-c", "user.name=T", "-c", "user.email=t.invalid", "-C", folder,
+                  "commit", "--quiet", "-a", "-m", "older")
+        root_call("chown", "-R", "--from=0", SHARED, folder)
+        bench.reports.clear()
+        bench.start()
+        done = bench.ended(bench.send("second", **own), 300)
+        assert done["outcome"] == "completed", done
+        assert "Refresh 1 file from the librarian template" in journal(bench, "second")["out"], journal(bench, "second")
+        assert root_call("cat", page).stdout == now
+        eventually(lambda: bench.reports, 30, "the report of the refresh")
+        path, body = bench.reports[0]
+        assert path == "bots/library/template/refresh" and body["template"] == "librarian" and body["updated"] == [str(page.relative_to(folder))], body
+        bench.halt()
+
+
 def killed(suite):
     """What a killed runner's Tico-model turn wrote is given back at the next start."""
     with image(suite) as bench:
@@ -396,4 +445,4 @@ if __name__ == "__main__":
     if "--unprotected" in sys.argv:
         Suite(sys.argv[1], None).run(*map(expect_reached, attacks))
     else:
-        Suite(sys.argv[1], None).run(users, key, *attacks, personal, fallback, killed)
+        Suite(sys.argv[1], None).run(users, key, *attacks, personal, fallback, built_in, killed)

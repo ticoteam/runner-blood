@@ -269,8 +269,6 @@ def hub(suite, runner):
             super().__init__(root, *more)
             found = self.hub.rows("SELECT id FROM bots WHERE slug='assistant'")
             assert found == [dict(id="assistant")], found
-            for runtime, (kind, secret) in KEYS.items():
-                keys[runtime] = self.hub.call("POST", "model-subscriptions", dict(kind=kind, name=runtime, secret=secret, owner_id=""))["id"]
             pays(self.hub, "assistant")
 
         def explain(self, mark):
@@ -292,10 +290,15 @@ def hub(suite, runner):
             super().start()
             self.python = python
 
-    ordinary, keys = real_hub.Hub.call, {}
+    ordinary = real_hub.Hub.call
 
     def pays(hub, slug):
-        picks = {runtime: dict(kind="key", subscription_id=key) for runtime, key in keys.items()}
+        # Each agent has its own, because one that is used up keeps every agent on it waiting.
+        picks = {}
+        for runtime, (kind, secret) in KEYS.items():
+            key = ordinary(hub, "POST", "model-subscriptions",
+                           dict(kind=kind, name=f"{runtime} {slug}", secret=f"{secret}-{slug}", owner_id=""))
+            picks[runtime] = dict(kind="key", subscription_id=key["id"])
         ordinary(hub, "PUT", f"bots/{slug}/subscriptions", dict(subscriptions=picks))
 
     def call(self, method, path, body=None):
