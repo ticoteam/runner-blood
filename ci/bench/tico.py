@@ -181,7 +181,7 @@ def computer_of(real_hub, company, build, python, providers=None):
             return json.loads(self.probe.stdout.readline())
 
         def starts(self):
-            """Every provider this runner has started so far: its folder, when it began and when it was last seen."""
+            """Every provider this runner has started so far: its agent, when it began and when it was last seen."""
             self.probe.stdin.write("starts\n")
             self.probe.stdin.flush()
             return json.loads(self.probe.stdout.readline())
@@ -222,6 +222,9 @@ def computer_of(real_hub, company, build, python, providers=None):
     if build["kind"] == "rust":
         # The Rust runner reads files of its own revision's checkout, and the release it reports is the tag there.
         made.env["TICO_ROOT"] = str(build["folder"] / "source")
+    elif build["release"] != "dev":
+        # Blood has no release of its own yet. Here it speaks as the one it would be shipped as.
+        made.env["TICO_FIXTURE_RELEASE"] = build["release"]
     return made
 
 

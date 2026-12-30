@@ -186,6 +186,7 @@ def details(config, rows):
                                    ("peak_total_pss_mib", "Peak memory, runner and providers, MiB", 1), ("provider_starts", "Providers started", 0),
                                    ("requests", "Requests", 0), ("up_mb", "Sent, MB", 2), ("hub_busy_percent", "Processors of hub, road and people busy, %", 0),
                                    ("runner_busy_percent", "Processors of runner and providers busy, %", 0), ("hub_p95_ms", "Hub's time for a request p95, ms", 1),
+                                   ("claims", "Requests for work", 0), ("hub_claim_ms", "Hub's time to give out a turn, ms", 1),
                                    ("late_ms", "Sent later than planned at most, ms", 1)):
             line(what, place, digits, lambda label, worker: mean(found) if (found := [row["totals"][name] for row in pings.of(label, place, worker)]) else None)
     print()

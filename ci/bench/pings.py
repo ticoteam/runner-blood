@@ -15,7 +15,6 @@ moments, one in four to an agent that was quiet, while CODERS other agents do th
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
-from pathlib import Path
 import random
 import secrets
 import threading
@@ -281,12 +280,12 @@ class Pings:
         agents = list(dict.fromkeys(agent for agent, _ in found["pairs"] + found.get("coded", [])))
         first_ping = min(row["posted"] for _, row in found["pairs"])
         claims = [one for one in requests if one.get("answer") and one["status"] == 200]
-        had, all_first, all_complete, placed, late = {}, [], [], [], []
+        had, all_first, all_complete, placed, late, giving = {}, [], [], [], [], []
         for agent, row in found["pairs"]:
             model, name = agent.played(row["name"]), row["name"]
             wrong += [f"{name}: {line}" for line in rush.checked(self.hub, agents, agent, row, model)]
             # The provider that answered is the youngest of this agent that ran when the model was asked.
-            mine = [one for one in found["starts"] if agent.folder.name in Path(one["folder"]).parts and one["began"] <= model["asked"]]
+            mine = [one for one in found["starts"] if one["agent"] in (agent.bot.slug, self.ids.get(agent.bot.slug)) and one["began"] <= model["asked"]]
             serving = max(mine, key=lambda one: one["began"], default=None)
             claim = min((one for one in claims if row["run"].encode() in one["answer"]), key=lambda one: one["answered"], default=None)
             if serving is None or serving.get("seen", 0) < model["asked"] - 1.5e9 or claim is None:
@@ -294,7 +293,7 @@ class Pings:
                 continue
             heat = "warm" if serving["began"] < row["posted"] else "agent"
             if found["heat"] == "computer":
-                if heat == "warm" or any(one["began"] < first_ping and "/bot-" in one["folder"] for one in found["starts"]):
+                if heat == "warm" or any(one["began"] < first_ping and one["agent"] for one in found["starts"]):
                     wrong.append(f"{name}: a provider ran before the first ping, so the computer was not cold")
                 heat = "computer"
             elif found["heat"] == "agent" and heat == "warm":
@@ -305,6 +304,7 @@ class Pings:
             all_complete.append((done - marks[0]) / MS)
             placed.append((marks[3], (marks[3] - marks[1]) / MS))
             late.append(row["late"])
+            giving.append((claim["answered"] - claim["arrived"]) / MS)
             if found["heat"] == "steady" or heat == found["heat"]:
                 part = heat if found["heat"] == "steady" else ""
                 for step, since, until in zip(STEPS, marks, marks[1:]):
@@ -332,6 +332,7 @@ class Pings:
                       peak_total_pss_mib=max(one["pss_kib"] + one["provider_pss_kib"] for one in sizes) / 1024,
                       provider_starts=after["provider_starts"] - before["provider_starts"], requests=len(requests), up_mb=found["up"] / 1e6,
                       hub_busy_percent=share(found["there"]), runner_busy_percent=share(found["here"]), hub_p95_ms=rank(waits, 95),
+                      hub_claim_ms=sum(giving) / max(1, len(giving)), claims=sum("/claim" in one["path"] for one in requests),
                       late_ms=max(late, default=0))
         # Those who had to wait for one of the places at once, by when their turn was given out.
         waited = [ms for _, ms in sorted(placed)[PLACES:]] if found["heat"] != "steady" else []

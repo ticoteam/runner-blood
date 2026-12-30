@@ -10,6 +10,7 @@ started, and `stop` answers like `seen` and ends."""
 import json
 import os
 from pathlib import Path
+import re
 import select
 import sys
 import time
@@ -44,14 +45,12 @@ def stat(pid):
 
 
 def born(pid):
-    try:
-        folder = os.readlink(f"/proc/{pid}/cwd")
-    except OSError:
-        folder = ""
+    # Every runner names the agent like this to what it starts, and not every runner starts it in the agent's folder.
+    agent = re.search(r"(?:^|\0)HUB_EMPLOYEE=([^\0]*)", read(f"/proc/{pid}/environ"))
     text = read(f"/proc/{pid}/stat")
     ticks = int(text.rsplit(")", 1)[1].split()[19]) if text else 0
     apart = time.clock_gettime_ns(time.CLOCK_BOOTTIME) - time.monotonic_ns()
-    return dict(folder=folder, began=ticks * 10 ** 9 // TICK - apart)
+    return dict(agent=agent[1] if agent else "", began=ticks * 10 ** 9 // TICK - apart)
 
 
 class Tree:
@@ -60,7 +59,7 @@ class Tree:
         self.own, self.providers, self.tids, self.names = [root], [], set(), set()
         # Each provider the runner started, with what it and all it started had used when last seen, and those that ended.
         self.heads, self.started, self.ended_ms = {}, set(), 0
-        # Where each of `started` works, when it began on the clock everyone here uses (to a tick), and when it was last seen.
+        # The agent of each of `started`, when it began on the clock everyone here uses (to a tick), and when it was last seen.
         self.starts = {}
 
     def scan(self):

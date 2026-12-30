@@ -60,6 +60,9 @@ class Hub:
         }
         if relay := os.environ.get("TICO_SCREEN_RELAY_BIN"):
             self.env["TICO_SCREEN_RELAY_BIN"] = relay
+        # Tico lets one person have 24 requests open. In the benchmark one stands for forty.
+        if several := os.environ.get("TICO_FAIR_SHARE_SESSION_CONCURRENT"):
+            self.env["TICO_FAIR_SHARE_SESSION_CONCURRENT"] = several
         done = subprocess.run(["bash", "docker/entrypoint.sh", "prepare"], cwd=self.source, env=self.env,
                               capture_output=True, text=True, timeout=300)
         assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]

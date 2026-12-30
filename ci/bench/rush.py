@@ -331,6 +331,7 @@ def main():
     builds = [dict(build, folder=folder / build["label"]) for build in config["builds"]]
     hub_side, link.CPUS = cases.halves()
     os.sched_setaffinity(0, hub_side)
+    os.environ["TICO_FAIR_SHARE_SESSION_CONCURRENT"] = str(4 * pings.MANY)
     import real_hub  # it reads TICO_SOURCE and TICO_PYTHON as it is imported
     root = Path(tempfile.mkdtemp(prefix="acme-", dir=os.environ["RUNNER_TEMP"]))
     out.mkdir(parents=True, exist_ok=True)
