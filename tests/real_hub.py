@@ -981,6 +981,59 @@ def runner_killed_mid_turn(company):
     company.facts["crash"] = (len(runs), len(good))
 
 
+def waiting_turns(company, label, words, **steps):
+    """Agents whose messages came in while their computer was off, so that all of them wait when it is back."""
+    hub, computer = company.hub, company.computer(label).enrol().start()
+    bots = [computer.bot(f"{label}{n}") for n in range(8)]
+    one_answer(hub, bots[-1].do("warm"), "warm", seconds=120)
+    assert computer.stop() == 0
+    sent = {bot.slug: [bot.do(f"{bot.slug}-{word}", **steps) for word in words] for bot in bots}
+    return hub, computer, bots, sent
+
+
+@case
+def many_turns_wait(company):
+    """Each is answered once, and one agent's turns run one after another, in the order they were written."""
+    words = ("a", "b", "c")
+    hub, computer, bots, sent = waiting_turns(company, "many-wait", words)
+    computer.start()
+    for bot in bots:
+        for message in sent[bot.slug]:
+            answered(hub, message, 180)
+        # Messages that wait together may share a turn, and then its answer.
+        said = " ".join(row["body"] for row in hub.call(
+            "GET", f"conversations/{sent[bot.slug][0]['conversation_id']}/messages")["messages"] if "acme-do" not in (row.get("body") or "acme-do"))
+        found = [word for word in said.split() if word.startswith(bot.slug + "-")]
+        assert found == [f"{bot.slug}-{word}" for word in words], (bot.slug, said)
+        runs = hub.rows("SELECT a.* FROM attempts a JOIN bots b ON b.id=a.bot_id WHERE b.slug=? ORDER BY a.started_at", bot.slug)
+        assert all(run["state"] in GOOD for run in runs), runs
+        for run in runs:
+            in_order(hub, run)
+        assert all(one["finished_at"] <= two["started_at"] for one, two in zip(runs, runs[1:])), runs
+
+
+@case
+def runner_killed_while_it_takes_turns(company):
+    """Some turns are given out and some requests are open. Every message gets one answer from the runner that follows."""
+    hub, computer, bots, sent = waiting_turns(company, "cut", ("a",), hold="cut")
+    had = len(hub.rows("SELECT id FROM attempts"))
+    computer.start()
+    end = time.monotonic() + 60
+    while (given := len(hub.rows("SELECT id FROM attempts")) - had) < 3:
+        assert time.monotonic() < end, "no turn was given out"
+        time.sleep(.002)
+    computer.kill()
+    print("  given out before the kill:", given)
+    time.sleep(1)
+    computer.start()
+    computer.release("cut")
+    for bot in bots:
+        runs = answered(hub, sent[bot.slug][0], 300, cut_off=True)
+        said = replies(hub, sent[bot.slug][0], f"{bot.slug}-a")
+        assert len([run for run in runs if run["state"] in GOOD]) == 1 and len(said) == 1, (runs, said)
+    assert not hub.rows("SELECT id FROM attempts WHERE state IN ('leased','running')")
+
+
 @case
 def revoked_runner(company):
     hub, computer = company.hub, company.computer("revoked").enrol().start()
