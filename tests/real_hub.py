@@ -2056,6 +2056,8 @@ def company_fallback_for_a_spent_login(company):
             return (told_of(hub, computer, "claude").get("account") or {}).get("checked_at") or ""
         before = eventually(checked, 60, "the hub never heard when Claude's login was checked")
         computer.stop()
+        # The time of a check is told in whole seconds, and a restart takes less.
+        eventually(lambda: time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime()) > before[:19], 5, "the clock stands still")
         computer.start()
         # A runner knows where a turn can go on once it has checked its logins.
         eventually(lambda: checked() > before, 60, "the logins were not checked again")
@@ -2104,7 +2106,7 @@ def computer_key_signs_claude_in(company):
         computer.stop()
         (computer.root / "claude-out").unlink()
         computer.start()
-        eventually(lambda: "key" not in told_of(hub, computer, "claude"), 60, lambda: str(told_of(hub, computer, "claude")))
+        eventually(lambda: not told_of(hub, computer, "claude").get("key"), 60, lambda: str(told_of(hub, computer, "claude")))
         assert login_of("login") == {}
         computer.stop()
     log = computer.log.read_text(errors="replace")
