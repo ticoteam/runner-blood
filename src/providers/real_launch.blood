@@ -188,8 +188,12 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         if !granted.is_object() && real_again(mut t.real, reply, "open", now) { return false }
         if !granted.is_object() {
             let why = if reply.status == 0 { "the hub did not answer" } else { "HTTP ${reply.status}" }
+            let said = string(json(reply.body), "detail")
+            if !said.is_empty() { why = "$why ($said)" }
             real_fail(mut t.real, "credential-runtime: $why", false)
-            t.real.unread = fetch_ok(reply) || retryable(Reply { status: reply.status })
+            // Refused for good or for now, nothing ran. The hub waits longer
+            // before each new try and ends the job when the reason stays.
+            t.real.unread = true
             return true
         }
         t.real.asked = 0
