@@ -68,7 +68,7 @@ def service(suite):
 def image():
     """An image from this machine's own busybox, so that none is fetched."""
     if not shutil.which("busybox") or "dynamically" in call("file", "-L", shutil.which("busybox")).stdout:
-        root_call("/bin/sh", "-c", "apt-get install -y -q busybox-static || { apt-get update -q; apt-get install -y -q busybox-static; }")
+        root_call("/bin/sh", "-c", "apt-get install -y -q busybox-static || { apt-get update -q; apt-get install -y -q busybox-static; }", limit=300)
     with tempfile.TemporaryDirectory() as folder:
         tools = Path(folder) / "bin"
         tools.mkdir()

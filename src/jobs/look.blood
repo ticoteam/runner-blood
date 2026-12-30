@@ -56,7 +56,9 @@ priv fn slice_most(memory: str, swap: str, pids: str) -> u64 {
 
 priv fn computer_memory() -> u64 needs { Local } {
     for line in kernel_text("/proc/meminfo").lines() {
-        if line.starts_with("MemTotal:") { return (std.num.parse_u64(line[9..line.len()].replace("kB", "").trim()) ?? 0) * 1024 }
+        if !line.starts_with("MemTotal:") { continue }
+        let size = line[9..line.len()].replace("kB", "")
+        return (std.num.parse_u64(size.trim()) ?? 0) * 1024
     }
     0
 }
@@ -273,11 +275,7 @@ priv fn kept_apart(c: JobComputer, user: JobUser, secrets: Vec<str>) -> str
     ""
 }
 
-priv fn json_words(words: Vec<str>) -> std.json.Value {
-    let out: Vec<std.json.Value> = []
-    for word in words { out.push(.Str(word.clone())) }
-    .List(out)
-}
+priv fn json_words(words: Vec<str>) -> std.json.Value { json(std.json.encode(words)) }
 
 priv fn user_kept_apart(c: JobComputer, user: JobUser, secrets: Vec<str>) -> str
     needs { Local, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
@@ -438,7 +436,7 @@ priv fn docker_marked(c: JobComputer, id: str) needs { std.sys.Process } {
             ask.push(mark.clone())
             let words = ends[i].clone()
             let most = words.len()
-            for line in (docker_said(c, ask) ?? "").lines() { if !line.trim().is_empty() { words.push(line.trim().to_owned()) } }
+            for line in (docker_said(c, ask) ?? "").lines() { if !line.trim().is_empty() { words.push(line.trim().clone()) } }
             if words.len() > most { let _ = docker_said(c, words) }
         }
     }
@@ -473,7 +471,7 @@ priv fn docker_after(c: JobComputer, only: str) -> Option<u64> needs { std.sys.F
     if left.len() == 0 { return .Some(0) }
     let unused = docker_said(c, ["volume", "ls", "-q", "--filter", "dangling=true", "--filter", "label=com.docker.volume.anonymous"]) ?? ""
     let words: Vec<str> = ["volume", "rm"]
-    for line in unused.lines() { if left.contains("volume ${line.trim()}") { words.push(line.trim().to_owned()) } }
+    for line in unused.lines() { if left.contains("volume ${line.trim()}") { words.push(line.trim().clone()) } }
     if words.len() > 2 { let _ = docker_said(c, words) }
     let .Some(then) = docker_objects(c) else { return .None }
     let rest = both(left, then)
