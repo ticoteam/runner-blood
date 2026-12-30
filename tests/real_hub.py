@@ -38,9 +38,12 @@ CASES = []
 OLD_DEFAULT = "the worktree starts from the branch that was the default before"
 NOT_HANDED_ON = "the hub did not hand the checkout on to the new computer"
 LEAKED = "a commit that had to stay on its computer is on the origin"
+UNSEEN = "a commit that nobody looked at has a copy"
 # What the Rust runner of the pinned Tico source gets wrong. With `--reference` such a case has to fail for exactly this
-# reason: any other failure is one, and so is a pass, which says the entry here is out of date.
-RUST_DEFECTS = {"commit_with_a_secret_stays_here": LEAKED, "commit_nobody_looked_at_stays_here": LEAKED}
+# reason: any other failure is one, and so is a pass, which says the entry here is out of date. It copies what a turn
+# commits in a checkout made in that same turn without a look. Its copies come up to five minutes apart, so either of the
+# two bots in the second case can show it first.
+RUST_DEFECTS = {"commit_with_a_secret_stays_here": LEAKED, "commit_nobody_looked_at_stays_here": (LEAKED, UNSEEN)}
 
 
 def case(function):
@@ -822,7 +825,7 @@ def commit_nobody_looked_at_stays_here(company):
     why = "secret" if company.reference else "not checked for secrets yet"
     closes.until_told("backup_error", why)
     moves.until_told("backup_error", why)
-    assert not tip(origin, saved_branch(task, link)), "a commit that nobody looked at has a copy"
+    assert not tip(origin, saved_branch(task, link)), UNSEEN
     hub.call("POST", f"tasks/{task}/comments", dict(text=ask("looked", "", "ls"), to="bot:harmless"))
     eventually(lambda: first.journal("done", "looked"), 240, "the comment woke nobody")
     copied(origin, task, link, head)
@@ -1566,6 +1569,7 @@ def main():
                     reason = defects.get(function.__name__)
                     if reason and str(error).startswith(reason):
                         word = "KNOWN DEFECT"
+                        print("  " + str(error)[:400])
                         continue
                     word = "FAILED"
                     failed.append(function.__name__)
