@@ -50,8 +50,10 @@ priv struct WorktreeDesk {
     complaint: str = ""
 }
 
-priv fn open_worktree_desk(config: std.json.Value, base: RealTurn, live: bool) -> WorktreeDesk needs { std.sys.Fs } {
-    if !live || !base.projects.starts_with("/") { return WorktreeDesk {} }
+priv fn open_worktree_desk(config: std.json.Value, base: RealTurn, live: bool) -> WorktreeDesk needs { Local, std.sys.Fs } {
+    // It works on the checkouts of all bots in one child, which no single
+    // bot's user could do.
+    if !live || !base.projects.starts_with("/") || Local.users_on() != 0 { return WorktreeDesk {} }
     // A new process tries what the last one was still waiting to try again.
     let _ = try std.sys.Fs.remove(PASS_MEMORY)
     // No turn of the last process runs any more.

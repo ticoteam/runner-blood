@@ -50,7 +50,7 @@ priv fn live_run(r: Registration) -> u8
     if flag(r.data, "claim_work") && other_bot_user(host_env("TICO_RUNNER_BOT_UID"), runner.isolation.Probe.identity(0)) {
         // Without this the turns would run as the runner's own user, who can
         // read its token. The operator asked for the opposite.
-        return give_up("TICO_RUNNER_BOT_UID asks for turns as another user, which this runner cannot do; unset it or set \"claim_work\": false")
+        return give_up("TICO_RUNNER_BOT_UID asks for turns as another user, which this runner cannot do; name a free range in TICO_RUNNER_BOT_UIDS instead, unset it or set \"claim_work\": false")
     }
     let state = state_folder(r)
     let held = Local.live_state(state)
@@ -58,7 +58,10 @@ priv fn live_run(r: Registration) -> u8
     if held < 0 { return give_up("cannot open the private state folder $state") }
     let current = read_registration(r.path)
     if !current.problem.is_empty() { return give_up(current.problem) }
-    let _ = mail_retire_once(string(current.data, "projects_dir"), r.folder, state, operator_files())
+    let refused = users_begin(expand_home(string(current.data, "projects_dir"), host_env("HOME")), own_program())
+    if !refused.is_empty() { return give_up(refused) }
+    // What it looks for is older than users for the bots.
+    if Local.users_on() == 0 { let _ = mail_retire_once(string(current.data, "projects_dir"), r.folder, state, operator_files()) }
     let (data, retired) = retire_capacity(current.data)
     if retired && !replace_private(r.path, pretty(data)) {
         std.sys.Stdio.eprintln("Tico runner: could not save ${r.path}; the old capacity setting is retired for this run only")

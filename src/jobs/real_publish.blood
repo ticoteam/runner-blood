@@ -127,7 +127,9 @@ priv fn publish_watch(mut p: RealPublish, now: u64, closing: bool) needs { Local
     if order.is_empty() { return }
     p.due = 0
     let words: Vec<str> = ["--config", p.registration.clone(), "publish-files"]
-    p.running = real_run_begin(mut p.run, own_program(), words, p.folder, real_inherited(), std.u64.MAX)
+    let vars = real_inherited()
+    if Local.users_on() != 0 { vars.insert(BOT_USERS, host_env(BOT_USERS)) }
+    p.running = real_run_begin(mut p.run, own_program(), words, p.folder, vars, std.u64.MAX)
     if p.running { if p.run.child is .Some(c) { let _ = Local.frame(c, order) } }
     else {
         p.due = now + PUBLISH_AGAIN
@@ -657,6 +659,9 @@ priv fn publish_turn_files(mut k: Keep, order: std.json.Value) -> bool needs { L
     let root = string(order, "root")
     let attempt = string(order, "attempt")
     if !identifier(bot) || bot.starts_with(".") || !root.starts_with("/") { return false }
+    // Only the bot's own rights decide what is read here. The book is the runner's.
+    let was = Local.act(bot)
+    defer Local.act_back(was)
     // A folder made for one page is not the bot's.
     let page = std.sys.Fs.exists("$root/.tico-make-page-attempt") ?? true
     if page { return true }
@@ -664,7 +669,9 @@ priv fn publish_turn_files(mut k: Keep, order: std.json.Value) -> bool needs { L
     if !plan.problem.is_empty() { keep_note("$bot: not publishing files: ${plan.problem}"); return true }
     let secrets: Vec<str> = []
     for secret in rows(field(order, "secrets")) { if secret is .Str(text) { secrets.push(text.clone()) } }
+    Local.act_back(was)
     let book = publish_load(bot)
+    let _ = Local.act(bot)
     let before = publish_book_text(book)
     let found = publish_scan(mut k, mut book, root, plan.folders, secrets)
     if k.quit { return false }
@@ -682,6 +689,7 @@ priv fn publish_turn_files(mut k: Keep, order: std.json.Value) -> bool needs { L
                 commit: item.commit.clone(), modified: item.time.clone() })
         }
     }
+    Local.act_back(was)
     keep_hear(mut k)
     if k.quit { return false }
     if publish_book_text(book) == before { return whole }
@@ -715,7 +723,9 @@ priv fn publish_route(bot: str, row: PublishRow, failed: bool) -> str {
 // Empty when the hub has it. "changed" is left to the next turn, "away" and
 // "later" are tried again, and any other word is why it never goes.
 priv fn publish_send(k: Keep, bot: str, row: PublishRow) -> str needs { Local, std.sys.Fs } {
+    let was = Local.act(bot)
     let file = publish_read(row.root, row.rel)
+    Local.act_back(was)
     if !file.why.is_empty() { return file.why.clone() }
     if publish_digest(file.data) != row.digest { return "changed" }
     let answer = exchange(k.port, "POST", publish_route(bot, row, false), file.data, publish_key(bot, row), 2000000)
@@ -790,6 +800,7 @@ priv fn publish_files(args: Vec<str>, named: str) -> u8 needs { Local, std.sys.F
     let r = read_registration(named)
     if !r.problem.is_empty() { return 1 }
     if !connect_hub(r.origin, string(r.data, "token"), false).is_empty() { return 1 }
+    if !users_begin(expand_home(string(r.data, "projects_dir"), host_env("HOME")), "").is_empty() { return 1 }
     let k = Keep { id: "publish", port: r.port, home }
     let order = publish_heard(mut k)
     if k.quit || !order.is_object() { return 1 }

@@ -144,7 +144,11 @@ priv fn close_pool(mut pool: Pool) needs { Local, std.sys.Fs, std.sys.Clock } {
     for saved in pool.children { let _ = Local.reap(saved.child) }
     for job in pool.reaping { let _ = Local.reap(job.child) }
     pool.reaping.clear()
-    for slot in pool.homes { retire_home(slot) }
+    for slot in pool.homes {
+        let was = Local.act(slot.bot)
+        retire_home(slot)
+        Local.act_back(was)
+    }
     for wake in mut pool.wakes { abandon(mut wake.watch.flight) }
     pool.wakes.clear()
     pool.children.clear()

@@ -219,7 +219,7 @@ def git_work(suite):
         bench.script("work", """set -e
 export GIT_AUTHOR_NAME=Bot GIT_AUTHOR_EMAIL=bot.invalid GIT_COMMITTER_NAME=Bot GIT_COMMITTER_EMAIL=bot.invalid
 echo own > own.txt; git add own.txt; git commit --quiet -m "Own commit"; git push --quiet origin HEAD:refs/heads/side
-echo left > left.txt
+echo left > left.txt; git add left.txt; git commit --quiet -m "Left commit"
 """)
         bench.start()
         bench.ready()

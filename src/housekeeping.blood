@@ -58,7 +58,7 @@ priv fn sweep_crashed(mut chores: Chores, mut pool: Pool) needs { Local, std.sys
         if left_holds(pool.left, mark) { pool.marks.push(mark.clone()) } else { sweep.push(mark.clone()) }
     }
     if !sweep.is_empty() {
-        let reply = runner.isolation.run(sweep_request(sweep)).trim()
+        let reply = sweep_marks(sweep)
         chores_say(mut chores, sweep_note(reply).replace("a finished turn", "a turn of the stopped runner"))
         // The next chores try once more. A mark no sweep accepts is dropped.
         let row = json(reply)
@@ -73,10 +73,12 @@ priv fn sweep_crashed(mut chores: Chores, mut pool: Pool) needs { Local, std.sys
 // new one, because a mark in that comparison would never let one be kept.
 priv fn mark_child(mut pool: Pool, mut t: Turn, settings: str) -> str needs { Local, std.sys.Fs } {
     if !t.real.active { return settings.clone() }
-    t.mark = random_name()
+    t.mark = new_mark()
     t.real.vars.insert("TICO_TURN_MARK", t.mark.clone())
     pool.marks.push(t.mark.clone())
+    let was = Local.act("")
     save_marks(pool)
+    Local.act_back(was)
     t.real.limits = pool.limits.clone()
     launch_settings(t)
 }
@@ -112,6 +114,11 @@ priv fn sweep_request(marks: Vec<str>) -> str {
     ask.push("turn_mark", .Str(std.text.join(names, " ")))
     // Where turns have limits this also finds a process that cleared its mark.
     ask.push("cgroup", .Str(std.text.join(scopes, " ")))
+    let user = if names.is_empty() { 0 } else { mark_user(names[0]) }
+    if user != 0 {
+        ask.push("uid", std.json.Value.from_u64(user))
+        ask.push("gid", std.json.Value.from_u64(user))
+    }
     ask.finish().encode()
 }
 
@@ -222,7 +229,7 @@ priv fn chores_finish(mut chores: Chores, mut pool: Pool) needs { Local, std.sys
         // The next runner watches these commands on, and sweeps after them.
         if left_holds(pool.left, mark) { held.push(mark.clone()) } else { sweep.push(mark.clone()) }
     }
-    if !sweep.is_empty() { chores_say(mut chores, sweep_note(runner.isolation.run(sweep_request(sweep)).trim())) }
+    if !sweep.is_empty() { chores_say(mut chores, sweep_note(sweep_marks(sweep))) }
     pool.marks = held
     pool.sweeping = ""
     if swept { save_marks(pool) }

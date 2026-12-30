@@ -401,9 +401,11 @@ priv fn clean(mut active: Vec<Turn>) needs { Local, std.sys.Fs } {
         abandon(mut t.announcing)
         abandon_channels(mut t)
         abandon(mut t.rotation.poll)
+        let was = Local.act(t.bot)
         real_run_stop(mut t.place.run)
         close_child(mut t)
         close_page(mut t)
+        Local.act_back(was)
     }
 }
 
@@ -506,7 +508,10 @@ priv fn serve_streams(db: runner.storage.Db, port: u64, mut active: Vec<Turn>, m
         if woke != 1 { return woke }
         for i in 0..active.len() {
             if Local.served(i + 1) == 0 { continue }
-            if !serve_stream(db, port, mut active[i], mut load, mut scratch)? { return 1 }
+            let was = Local.act(active[i].bot)
+            let more = serve_stream(db, port, mut active[i], mut load, mut scratch)?
+            Local.act_back(was)
+            if !more { return 1 }
             Local.watch_for(i + 1)
             watch_stream(active[i])
         }
@@ -552,6 +557,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     recover_turn_homes()
     if !is_synthetic() { sweep_real_homes(".") }
     let _ = agy_scratch_sweep(".")
+    users_sweep()
     let _ = retire_mail(config)
     let _ = try maintenance_tick(db, port, config, "drain")
     let bridge = Bridge { port, handoff: flag(field(field(config, "synthetic"), "departed"), "handoff"),
@@ -599,6 +605,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         defer_acp: flag(field(config, "synthetic"), "defer_acp_permissions") }
     let goal_counts: Map<str, u64> = []
     if live {
+        pool.real_swept = Local.users_on() != 0
         pool.tools = open_tools(config)
         pool.care = open_care(config)
         pool.limits = turn_limits()
@@ -632,7 +639,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     // A real stop that waits for its turns. The hub hears from the runner and
     // may reach those turns until the last of them ends.
     let gentle = false
-    let negotiation = Negotiation { browser: browsers.chrome, unavailable: if live { unsupported_actions(config) } else { unavailable_actions(config) }, device: runner.commands.device_id(config) ?? "" }
+    let negotiation = Negotiation { browser: browsers.chrome, unavailable: if live { unsupported_actions(config, Local.users_on() != 0) } else { unavailable_actions(config) }, device: runner.commands.device_id(config) ?? "" }
     defer abandon(mut negotiation.call)
     let checkup = open_checkup(config, live)
     defer checkup_stop(mut checkup)
@@ -666,6 +673,9 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     let fruitless: u64 = 0
     // From here on no call may hold up a turn because the hub is unreachable.
     if live { let _ = Local.hub_watch(1) }
+    // The last to be put off is the first to run: whatever ends this loop, the
+    // runner cleans up as itself.
+    defer Local.act_back(0)
     loop {
         let at = now_us()
         let urgent_beat = false
@@ -960,7 +970,11 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             let closing = bridge.closing || stop_at != 0 || !restart.since.is_empty()
             prompts_watch(mut jobs.prompts, mut accounts.real.plans.prompts, accounts.real.base.tools, at / 1000, closing)
             publish_watch(mut jobs.publish, at / 1000, closing)
-            for t in mut active { hear_errors(db, mut t, at / 1000, false, mut scratch)? }
+            for t in mut active {
+                let was = Local.act(t.bot)
+                hear_errors(db, mut t, at / 1000, false, mut scratch)?
+                Local.act_back(was)
+            }
             // A hub that has not said what it takes answers an unknown address, and the row counts as sent.
             let kept = reporting.features.is_null() || flag(reporting.features, "run_diagnostics")
             errors_post(db, mut errors, port, kept, at / 1000, mut scratch)?
@@ -1020,6 +1034,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         while i < active.len() {
             reporting.active = active.len()
             active[i].reporting = reporting.clone()
+            // As the turn's bot from here on, until its part is over.
+            let was = Local.act(active[i].bot)
             // A held primary picks its replacement during lane binding.
             // Apply the latest config even before the first start.
             harness_select(harnesses, mut active[i])
@@ -1053,6 +1069,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if !held && retained { running += 1 }
             else if held && !retained { running -= 1 }
             if active[i].done && !place_publish(port, mut active, i, mut pool, mut desk, mut jobs.publish, mut fetches, stop_at != 0 && at >= stop_at, at / 1000) {
+                Local.act_back(was)
                 i += 1
                 continue
             }
@@ -1070,6 +1087,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 abandon_channels(mut active[i])
                 abandon(mut active[i].rotation.poll)
                 detach_child(mut pool, mut active[i])
+                Local.act_back(was)
                 if active[i].synced { parked_synced(mut pool, active[i].id) }
                 else {
                     runner.lifecycle.end_attempt(mut pool.keeper, active[i].id)
@@ -1103,7 +1121,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
                 // Synchronous publication time does not count as idle time.
                 idle_since = now_us()
                 claim_wake(mut claims_clock, now_us(), false)
-            } else { i += 1 }
+            } else {
+                Local.act_back(was)
+                i += 1
+            }
         }
         if !pool.homes.is_empty() { unused_homes(mut pool, active) }
         if worked { fruitless = 0 }

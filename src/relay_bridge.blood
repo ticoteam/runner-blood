@@ -60,7 +60,10 @@ priv fn relay_lost(mut desk: RelayDesk, now: u64) needs { Local } {
 priv fn relay_start(mut desk: RelayDesk, now: u64) -> bool needs { Local } {
     let program = own_program()
     if program.is_empty() { return false }
+    // It holds the company's key, so it is the runner's and never a bot's.
+    let was = Local.act("")
     let opened = spawn_at(program, "live\nrelay", "/", environment_text(real_inherited()), "")
+    Local.act_back(was)
     let .Some(child) = opened else { return false }
     desk.seats.push(BridgeSeat { profile: "relay", child, used: now })
     desk.begun = now

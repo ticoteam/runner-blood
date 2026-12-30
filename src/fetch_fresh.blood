@@ -131,14 +131,14 @@ test "a fetch counts for five minutes, for one placement, and only when the hub 
 // The hub told of a push to these bots' repositories. No chat starts on a
 // fetch from before it, and one runs now. A shared folder is always fetched.
 priv fn fetch_hints(mut desk: FetchDesk, mut feed: Feed, projects: str, assignments: std.json.Value, own: str, now: u64)
-    needs { std.sys.Fs } {
+    needs { Local, std.sys.Fs } {
     if feed.pushed_bots.is_empty() { return }
     for entry in harness_entries(assignments) {
         let bot = string(entry, "bot")
         let cfg = field(entry, "config")
         if !feed.pushed_bots.contains(bot) || string(entry, "runner_id") != own || own.is_empty() || !projects.starts_with("/") ||
             shared_config(cfg) || flag(entry, "burst_guest") { continue }
-        let main = bot_folder(projects, bot, cfg)
+        let main = bot_folder(bot_projects(projects, bot), bot, cfg)
         if !is_present("$main/.git") { continue }
         let i = fetch_row(mut desk, main)
         let generation = number(entry, "generation", 0)

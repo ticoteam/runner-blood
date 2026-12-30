@@ -50,6 +50,8 @@ priv const PLACE_FILES_MS: u64 = 300000
 // runner and that child know.
 priv fn folder_begin(mut run: RealRun, mut desk: CredentialDesk, socket: str, bot: str, ask: std.json.Value, until: u64) -> str
     needs { Local } {
+    let was = Local.act(bot)
+    defer Local.act_back(was)
     let program = own_program()
     let guest = random_name()
     let vars = real_inherited()
@@ -176,6 +178,8 @@ test "each room has its own copy and keeps it" {
 priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: CredentialDesk, mut fetches: FetchDesk, config: std.json.Value, now: u64) -> bool
     needs { Local, std.sys.Fs, std.sys.Stdio } {
     if !active[at].real.active || active[at].place.stage == "ready" { return true }
+    let refused = users_refusal()
+    if !refused.is_empty() { return place_fail(mut active[at], refused) }
     if active[at].place.stage == "asking" { return place_answer(mut active[at], mut desk, mut pool.care, mut fetches, now) }
     if now < active[at].place.again { return false }
     if active[at].place.since == 0 { active[at].place.since = now }
@@ -192,6 +196,7 @@ priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: Cre
     if !root.starts_with("/") { return place_fail(mut active[at], "The runner's own folder cannot be used") }
     if turn_lane(attempt).starts_with("entity:") { return place_scratch(mut pool, mut active[at], root) }
     real_bind(mut active[at].real, config)
+    active[at].real.projects = bot_projects(active[at].real.projects, active[at].bot)
     let projects = active[at].real.projects.clone()
     let cfg = field(attempt, "config")
     let bot = active[at].bot.clone()
@@ -405,7 +410,11 @@ priv fn scrub_turn(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         t.place.notes.push("left out of the commit: $name (${string(row, "why")})")
         changed = true
     }
-    if changed { let _ = try std.sys.Fs.write_durable(LEFT_OUT, left_text(pool.left_out), .Stable) }
+    if changed {
+        let was = Local.act("")
+        let _ = try std.sys.Fs.write_durable(LEFT_OUT, left_text(pool.left_out), .Stable)
+        Local.act_back(was)
+    }
     let earlier = string(said, "earlier")
     if string(said, "committed") == "secret" {
         t.place.held = true

@@ -57,6 +57,10 @@ priv fn turn_limits() -> str
     let wanted = header_lower(host_env("TICO_TURN_LIMITS"))
     let off: Vec<str> = ["", "0", "off", "no", "false"]
     if Local.darwin() == 1 || off.contains(wanted) { return "" }
+    if Local.users_on() != 0 {
+        std.sys.Stdio.eprintln("Tico runner: turns run without memory or CPU limits: the bots have users of their own")
+        return ""
+    }
     let unit = host_env("TICO_SYSTEMD_UNIT")
     let ask = std.json.object()
     ask.push("op", .Str("limits"))

@@ -97,7 +97,7 @@ test "a removed home leaves the conversations it linked to" {
     }
 }
 
-priv fn unused_homes(mut pool: Pool, turns: Vec<Turn>) needs { std.sys.Fs } {
+priv fn unused_homes(mut pool: Pool, turns: Vec<Turn>) needs { Local, std.sys.Fs } {
     let i = pool.homes.len()
     while i > 0 {
         i -= 1
@@ -108,7 +108,11 @@ priv fn unused_homes(mut pool: Pool, turns: Vec<Turn>) needs { std.sys.Fs } {
         for t in turns { if t.plan_home == path || t.shell_home == path || (pool.homes[i].owner == "real" && pool.homes[i].plan == t.id) { busy = true } }
         if pool.homes[i].owner == "plan" && plan_home_used(pool, turns, path) { busy = true }
         if !busy {
-            if pool.homes.try_remove(i) is .Some(slot) { retire_home(slot) }
+            if pool.homes.try_remove(i) is .Some(slot) {
+                let was = Local.act(slot.bot)
+                retire_home(slot)
+                Local.act_back(was)
+            }
         }
     }
 }

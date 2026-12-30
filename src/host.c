@@ -32,12 +32,21 @@
 #ifdef __linux__
 #include <sys/prctl.h>
 #include <sys/random.h>
+#include <sys/syscall.h>
 #elif defined(__APPLE__)
 #include <crt_externs.h>
 #include <libproc.h>
 #include <mach/mach.h>
 #include <sys/proc.h>
 #endif
+
+/* The users of the bots, in isolation/users.c. */
+enum { NO_USER = 65534 };
+int32_t dev_users_on(void);
+uint32_t dev_users_acting(void);
+int dev_users_foreign(uint32_t owner);
+int dev_users_become(uint32_t uid);
+void dev_users_thread(void);
 
 /* Same clock domain as time.monotonic_ns() on the Linux loopback worker. */
 uint64_t dev_elapsed_us(void) {
@@ -788,6 +797,7 @@ static void repeat_transfer(struct cadence *c, uint64_t now) {
 
 static void *time_transfers(void *unused) {
     (void)unused;
+    dev_users_thread();
     pthread_mutex_lock(&timer_lock);
     while (timers) {
         uint64_t now = dev_elapsed_us(), wake = UINT64_MAX;
@@ -1375,6 +1385,8 @@ static int launch(struct child *c, int work, char *const *argv, char *const *env
     }
     pid_t parent = getpid();
     (void)parent;
+    /* A command started for a bot runs as that bot's user. */
+    uint32_t user = dev_users_acting();
     pid_t pid = fork();
     if (pid == 0) {
         if (setpgid(0, 0)) _exit(126);
@@ -1389,7 +1401,7 @@ static int launch(struct child *c, int work, char *const *argv, char *const *env
         int nullfd = open("/dev/null", O_WRONLY);
         if (dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0 || dup2(c->errors < 0 ? nullfd : c->errors, 2) < 0) _exit(126);
         close(nullfd);
-        if (fchdir(work)) _exit(126);
+        if (fchdir(work) || (user && !dev_users_become(user))) _exit(126);
         execve(argv[0], argv, env);
         _exit(127);
     }
@@ -2494,6 +2506,14 @@ void *dev_spawn_at(const char *exe, size_t xn, const char *args, size_t n,
         !copy_text(path, sizeof path, exe, xn) || !copy_text(home, sizeof home, cwd, cn)) return NULL;
     struct stat a;
     if (stat(path, &a) || !S_ISREG(a.st_mode) || access(path, X_OK)) return NULL;
+#ifdef __linux__
+    /* access() asks for the runner's own rights, whoever it works for. */
+    if (dev_users_acting() && syscall(SYS_faccessat2, AT_FDCWD, path, X_OK, AT_EACCESS) && errno != ENOSYS) return NULL;
+#endif
+    /* With users for the bots, a command for a turn needs its bot's, and the
+     * runner's own commands stay out of what a bot can change. */
+    if (dev_users_on() && (dev_users_acting() == NO_USER || (!dev_users_acting() &&
+        (mn || stat(home, &a) || dev_users_foreign(a.st_uid))))) return NULL;
     struct child *c = calloc(1, sizeof *c);
     if (!c) return NULL;
     c->lease = c->input = c->output = c->tool_fd = c->errors = -1;

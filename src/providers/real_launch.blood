@@ -311,7 +311,11 @@ priv fn real_vault(mut real: RealTurn, now: u64) -> bool needs { Local, std.sys.
         return true
     }
     let reference = real.references[0].clone()
-    if !op_open(mut real.run, reference, real.projects, real.root, now) {
+    // The computer's own access to the vault stays with the runner.
+    let was = Local.act("")
+    let opened = op_open(mut real.run, reference, shared_projects(real.projects), if was == 0 { real.root.clone() } else { "/" }, now)
+    Local.act_back(was)
+    if !opened {
         real_resolved(mut real, reference, "")
         let _ = real.references.try_remove(0)
     }
@@ -408,7 +412,7 @@ priv fn payer_agrees(credential: std.json.Value, expected: std.json.Value, runti
 priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
     let runtime = usage_runtime(t.real.harness)
     let vars = real_inherited()
-    if !own_login(mut vars, t.real.registration, t.real.harness) {
+    if !own_login(mut vars, login_source(t.real.registration), t.real.harness) {
         real_fail(mut t.real, "This computer's own login could not be read from its registration", false)
         return
     }
@@ -606,7 +610,7 @@ priv fn real_sign_in(mut pool: Pool, mut t: Turn, mut vars: Map<str, str>, plan:
         let lasting = "${t.real.root}/subscriptions/$id/$bot/$runtime"
         // Always beside the operator's own. A computer's login can move to
         // another folder, and a bot's conversations must not change with it.
-        if !keep_conversations(folder, runtime, host_env("HOME"), lasting) { return refused }
+        if !keep_conversations(folder, runtime, real_inherited().lookup("HOME") ?? "", lasting) { return refused }
     }
     if external { let _ = try std.sys.Fs.remove("$folder/auth.json") }
     std.sys.Fs.write_durable(marker, "$revision", .Stable) catch { std.sys.IoError { .. } => return refused }

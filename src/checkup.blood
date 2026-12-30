@@ -75,7 +75,7 @@ priv fn check_begin(mut c: Checkup, id: str, now: u64) needs { Local, std.sys.Fs
         c.found.insert(id.clone(), r#"{"installed":false}"#)
         return
     }
-    if !own_login(mut vars, c.base.registration, id) {
+    if !own_login(mut vars, login_source(c.base.registration), id) {
         c.found.insert(id.clone(), CHECK_UNKNOWN.clone())
         return
     }
@@ -85,7 +85,7 @@ priv fn check_begin(mut c: Checkup, id: str, now: u64) needs { Local, std.sys.Fs
     let r = CheckRun { harness: id.clone(), program, vars }
     let args = runner.catalog.version_arguments(id)
     // One that cannot start is read as one that failed.
-    let _ = real_run_open(mut r.run, r.program, args, c.base.root, r.vars, "", now + 15000)
+    let _ = real_run_open(mut r.run, r.program, args, if Local.users_acting() == 0 { c.base.root.clone() } else { home }, r.vars, "", now + 15000)
     c.runs.push(move r)
 }
 
@@ -156,12 +156,17 @@ priv fn checkup_tick(mut c: Checkup, port: u64, now: u64, signing: bool, word: H
     if trust_tick(mut c, port, now, mut scratch) { changed = true }
     if c.runs.is_empty() && now >= c.due {
         c.due = now + CHECK_EVERY
+        // Asked as a user that is no bot's, never as the root a runner may be.
+        let was = Local.act(CHECK_USER)
         for id in runner.catalog.harnesses() { check_begin(mut c, id, now) }
+        Local.act_back(was)
     }
     let root = c.base.root.clone()
     let i: u64 = 0
     while i < c.runs.len() {
+        let was = Local.act(CHECK_USER)
         let ended = check_step(mut c.runs[i], root, now)
+        Local.act_back(was)
         let .Some(probe) = ended else { i += 1; continue }
         let id = c.runs[i].harness.clone()
         let _ = c.runs.try_remove(i)
@@ -225,7 +230,7 @@ priv fn bot_present(folder: str) -> bool needs { std.sys.Fs } {
 
 // The assignments with what was measured beside each. The catalog turns this
 // into the report, as it does for a fixture that declares the same fields.
-priv fn checkup_assignments(c: Checkup, config: std.json.Value, assignments: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+priv fn checkup_assignments(c: Checkup, config: std.json.Value, assignments: std.json.Value) -> std.json.Value needs { Local, std.sys.Fs } {
     if !c.on { return assignments.clone() }
     let entries: Vec<std.json.Value> = []
     for entry in harness_entries(assignments) {
@@ -235,7 +240,7 @@ priv fn checkup_assignments(c: Checkup, config: std.json.Value, assignments: std
         let item = command_row(entry, "probe", json(c.found.lookup(id) ?? CHECK_UNKNOWN))
         let present = false
         if c.base.projects.starts_with("/") && identifier(bot) {
-            let folder = bot_folder(c.base.projects, bot, cfg)
+            let folder = bot_folder(bot_projects(c.base.projects, bot), bot, cfg)
             present = bot_present(folder)
             if present { item = fact_row(c.facts, folder, item) }
         }
@@ -286,7 +291,7 @@ priv fn shown_probe(id: str, state: str, worked: bool, text: str) -> str {
 }
 
 test "readiness says what was found and nothing more" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { Local, std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let c = Checkup { on: true, base: RealTurn { active: true, projects: dir.path().clone() } }

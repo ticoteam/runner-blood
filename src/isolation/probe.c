@@ -36,6 +36,10 @@
 extern char **environ;
 #define REFUSED UINT64_MAX
 
+/* The users of the bots, in users.c. */
+int32_t dev_users_on(void);
+int dev_users_foreign(uint32_t owner);
+
 /* The first group acts only on a private slot or a child created in the call. */
 
 static int private_dir(int parent, const char *name) {
@@ -43,7 +47,9 @@ static int private_dir(int parent, const char *name) {
     int fd = openat(parent, name, O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW | O_RDONLY);
     if (fd < 0) return -1;
     struct stat info;
-    if (fstat(fd, &info) || info.st_uid != geteuid() || (info.st_mode & 0777) != 0700) {
+    /* The bots' users pass through one that was opened for them. */
+    if (fstat(fd, &info) || info.st_uid != geteuid() ||
+        ((info.st_mode & 0777) != 0700 && !(dev_users_on() && (info.st_mode & 0777) == 0711))) {
         close(fd);
         return -1;
     }
@@ -525,6 +531,7 @@ static int become(uid_t uid, gid_t gid) {
 #endif
     return setuid(0) != 0 && setgid(0) != 0;
 }
+int dev_leave_root(uint32_t uid, uint32_t gid) { return become(uid, gid); }
 
 struct handover { uint64_t changed, kept; };
 #define MOST_ADOPTED 1000000u
@@ -1186,8 +1193,7 @@ int32_t dev_credential_listen(const char *path, size_t n, uint64_t uid, uint64_t
     return -1;
 }
 
-/* This user, root or the bot user. */
-static int own_peer(int fd, uint64_t uid) {
+static uid_t peer_of(int fd) {
     uid_t peer = (uid_t)-1;
 #ifdef __linux__
     struct ucred who;
@@ -1197,6 +1203,12 @@ static int own_peer(int fd, uint64_t uid) {
     gid_t group;
     if (getpeereid(fd, &peer, &group)) peer = (uid_t)-1;
 #endif
+    return peer;
+}
+
+/* This user, root or the bot user. */
+static int own_peer(int fd, uint64_t uid) {
+    uid_t peer = peer_of(fd);
     return peer == geteuid() || peer == 0 || (uid && (uint64_t)peer == uid);
 }
 
@@ -1251,7 +1263,7 @@ uint64_t dev_credential_lease(const char *path, size_t n, char *out, size_t cap)
  * question may stay open while its token is fetched. Its folder has a short
  * fixed name, because a socket path has little room. */
 enum { DESK_SEATS = 16, DESK_LINE = 4096, DESK_WAIT = 20000 };
-static struct { int fd, asked; uint64_t id, until; size_t used; char line[DESK_LINE]; } seats[DESK_SEATS];
+static struct { int fd, asked; uid_t peer; uint64_t id, until; size_t used; char line[DESK_LINE]; } seats[DESK_SEATS];
 static struct { int server; char socket[100], tools[100], gh[110]; } desk = {.server = -1};
 static uint64_t desk_serial;
 
@@ -1292,6 +1304,8 @@ uint64_t dev_desk_open(const char *key, size_t kn, const char *program, size_t p
             if (desk.server >= 0) close(desk.server);
             desk.server = dev_credential_listen(desk.socket, strlen(desk.socket), 0, 0);
             ok = desk.server >= 0;
+            /* Any bot may knock. Who it is decides what it can ask for. */
+            if (ok && dev_users_on()) ok = !fchmod(home, 0711) && !fchmod(tools, 0711) && !fchmodat(home, "git.sock", 0666, 0);
         }
         if (tools >= 0) close(tools);
         if (home >= 0) close(home);
@@ -1311,7 +1325,9 @@ uint64_t dev_desk_next(char *out, size_t cap) {
         if (seats[i].id) continue;
         int fd = quiet_socket(accept(desk.server, NULL, NULL));
         if (fd < 0) break;
-        if (!own_peer(fd, 0)) { close(fd); continue; }
+        uid_t peer = peer_of(fd);
+        if (peer != geteuid() && peer && !dev_users_foreign(peer)) { close(fd); continue; }
+        seats[i].peer = peer;
         seats[i].fd = fd;
         seats[i].id = ++desk_serial * DESK_SEATS + (uint64_t)i;
         seats[i].until = now + 2000;
@@ -1337,6 +1353,12 @@ uint64_t dev_desk_next(char *out, size_t cap) {
         return seats[i].id << 16 | length;
     }
     return 0;
+}
+
+/* Who asked it. */
+uint64_t dev_desk_peer(uint64_t id) {
+    int i = (int)(id % DESK_SEATS);
+    return id && seats[i].id == id ? seats[i].peer : REFUSED;
 }
 
 /* Answers and hangs up. An id whose client already left is not an error to
