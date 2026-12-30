@@ -48,9 +48,11 @@ priv fn runtime_listed(projects: str, name: str, runtime: str) -> bool needs { s
 }
 
 // A person signed Claude out here, or chose its subscription over its key.
-priv fn claude_keyless(projects: str) -> bool needs { std.sys.Fs } {
-    runtime_listed(projects, SIGNED_OUT, "claude") || runtime_listed(projects, KEY_OFF, "claude")
+priv fn keyless(projects: str, runtime: str) -> bool needs { std.sys.Fs } {
+    runtime_listed(projects, SIGNED_OUT, runtime) || runtime_listed(projects, KEY_OFF, runtime)
 }
+
+priv fn claude_keyless(projects: str) -> bool needs { std.sys.Fs } { keyless(projects, "claude") }
 
 priv fn unquoted(value: str) -> str {
     let start: u64 = 0
@@ -69,14 +71,19 @@ priv fn key_among(vars: Map<str, str>, names: Vec<str>, source: str) -> Option<F
     .None
 }
 
+// The key a person put on this computer. The file goes before the environment.
+priv fn hand_key(projects: str, names: Vec<str>) -> Option<FoundKey> needs { Local, std.sys.Fs } {
+    let hand = env_file(secrets_text(projects, KEYS_HAND))
+    for name in names { if !hand.contains(name) { hand.insert(name.clone(), host_env(name).trim()) } }
+    key_among(hand, names, "terminal")
+}
+
 priv fn claude_key(projects: str) -> Option<FoundKey> needs { Local, std.sys.Fs } {
     if claude_keyless(projects) { return .None }
     let names = claude_names()
     let own = key_among(env_file(secrets_text(projects, KEYS_OWN)), names, "computer")
     if own.is_some() { return own }
-    let hand = env_file(secrets_text(projects, KEYS_HAND))
-    for name in names { if !hand.contains(name) { hand.insert(name.clone(), host_env(name).trim()) } }
-    let typed = key_among(hand, names, "terminal")
+    let typed = hand_key(projects, names)
     if typed.is_some() { return typed }
     key_among(env_file(secrets_text(projects, KEYS_TEAM)), names, "shared")
 }
@@ -112,9 +119,8 @@ priv fn keys_same(before: str, given: Map<str, str>) -> bool {
     true
 }
 
-// Take Claude's names out of a file and leave every other line as written.
-priv fn keys_dropped(before: str) -> str {
-    let names = claude_names()
+// Take these names out of a file and leave every other line as written.
+priv fn keys_dropped(before: str, names: Vec<str>) -> str {
     let kept: Vec<str> = []
     for line in before.split("\n") {
         let cut = line.find("=") ?? 0
@@ -124,9 +130,9 @@ priv fn keys_dropped(before: str) -> str {
     std.text.join(kept, "\n")
 }
 
-priv fn keys_leave(projects: str, name: str) -> bool needs { Local, std.sys.Fs } {
+priv fn keys_leave(projects: str, name: str, runtime: str) -> bool needs { Local, std.sys.Fs } {
     let before = secrets_text(projects, name)
-    let after = keys_dropped(before)
+    let after = keys_dropped(before, runner.catalog.key_variables(if runtime == "claude" { "claude-code" } else { runtime }))
     before == after || secrets_save(projects, name, after)
 }
 
@@ -144,14 +150,20 @@ priv fn signed_out_mark(projects: str, runtime: str, out: bool) -> bool needs { 
 
 // A sign-out in Tico ends the key's use as well, or the next turn would go on
 // with it. The company's copy goes. A key a person put here stays unused.
-priv fn claude_left(projects: str) -> bool needs { Local, std.sys.Fs } {
-    signed_out_mark(projects, "claude", true) && keys_leave(projects, KEYS_TEAM)
+priv fn login_left(projects: str, runtime: str) -> bool needs { Local, std.sys.Fs } {
+    signed_out_mark(projects, runtime, true) && keys_leave(projects, KEYS_TEAM, runtime)
+}
+
+// A key cleared in Tico leaves every file here, and one in the environment is
+// not used again until somebody signs in.
+priv fn key_cleared(projects: str, runtime: str) -> bool needs { Local, std.sys.Fs } {
+    login_left(projects, runtime) && keys_leave(projects, KEYS_OWN, runtime) && keys_leave(projects, KEYS_HAND, runtime)
 }
 
 priv fn claude_taken(projects: str, body: std.json.Value) -> bool needs { Local, std.sys.Fs, std.sys.Stdio } {
     if flag(body, "clear_key") {
         if runtime_listed(projects, SIGNED_OUT, "claude") { return false }
-        let gone = claude_left(projects) && keys_leave(projects, KEYS_OWN) && keys_leave(projects, KEYS_HAND)
+        let gone = key_cleared(projects, "claude")
         std.sys.Stdio.eprintln(if gone { "Tico runner: the key for Claude was cleared in Tico" }
             else { "Tico runner: the key for Claude was cleared in Tico, but a file that holds it could not be changed" })
         return true
@@ -251,7 +263,7 @@ test "a key of this computer goes before one put here and before the company's" 
     let old = "OPENAI_API_KEY=kept\nANTHROPIC_API_KEY=before\n"
     assert keys_put(old, own) == "OPENAI_API_KEY=kept\nANTHROPIC_API_KEY=own\n" && keys_put(old, []) == "OPENAI_API_KEY=kept\n"
     assert !keys_same(old, own) && keys_same(keys_put(old, own), own)
-    assert keys_dropped("# ANTHROPIC_API_KEY=note\nANTHROPIC_API_KEY = x\nB=2\n") == "# ANTHROPIC_API_KEY=note\nB=2\n"
+    assert keys_dropped("# ANTHROPIC_API_KEY=note\nANTHROPIC_API_KEY = x\nB=2\n", names) == "# ANTHROPIC_API_KEY=note\nB=2\n"
 }
 
 test "a key is used where no person signed in and only its name is told" {
@@ -282,7 +294,7 @@ test "keys from Tico are kept, replaced and cleared in the files both runners re
         assert secrets_text(root, KEYS_OWN).is_empty() && secrets_text(root, KEYS_TEAM) == "ANTHROPIC_API_KEY=team-key\n"
         assert !claude_taken(root, json(r#"{"switching":true,"credentials":[]}"#))
         // Signed out here: nothing the hub gives is taken until a sign-in.
-        assert claude_left(root) && claude_key(root).is_none() && secrets_text(root, KEYS_TEAM).is_empty()
+        assert login_left(root, "claude") && claude_key(root).is_none() && secrets_text(root, KEYS_TEAM).is_empty()
         assert secrets_text(root, SIGNED_OUT) == "[\"claude\"]" && !claude_taken(root, own)
         assert signed_out_mark(root, "claude", false) && claude_taken(root, own)
         assert secrets_save(root, KEYS_HAND, "A=1\nANTHROPIC_API_KEY=typed\n")

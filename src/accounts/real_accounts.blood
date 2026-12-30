@@ -63,7 +63,7 @@ priv fn real_accounts_tick(mut host: RealAccounts, mut renewals: CodexRenewals, 
 }
 
 // A finished session stays listed until the hub has its report, so each is
-// seen here once. A sign-out of Claude also ends the use of its key.
+// seen here once. A sign-out also ends the use of a key put on this computer.
 priv fn signins_note(mut host: RealAccounts) needs { Local, std.sys.Fs } {
     if host.signins.sessions.is_empty() { host.noted.clear(); return }
     let known = json(std.sys.Fs.read_text(host.base.registration) ?? "")
@@ -75,8 +75,8 @@ priv fn signins_note(mut host: RealAccounts) needs { Local, std.sys.Fs } {
         if host.signins.sessions[i].kind == "connect" || (state != "signed_in" && state != "signed_out") || host.noted.contains(id) { continue }
         host.noted.push(id)
         if !profile.is_empty() && profile != string(known, "default_profile") { continue }
-        if runtime == "claude" {
-            if state == "signed_out" { let _ = claude_left(host.base.projects) }
+        if runtime == "claude" || runtime == "codex" {
+            if state == "signed_out" { let _ = login_left(host.base.projects, runtime) }
             else { let _ = signed_out_mark(host.base.projects, runtime, false) }
         }
         host.changed.push(runtime)

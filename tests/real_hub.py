@@ -33,7 +33,7 @@ HERE = Path(__file__).resolve().parent
 SOURCE = Path(os.environ["TICO_SOURCE"]).resolve()
 PYTHON = Path(os.environ["TICO_PYTHON"]).absolute()  # a venv's python is a link that must not be resolved
 COUNTED = (600, 50, 400)  # one turn of the stand-in as the hub counts it: its 1000 input tokens less the cached ones
-CLAUDE = dict(harness="claude-code", model="claude-opus-5-6")  # what makes an agent one of Claude's
+CLAUDE = dict(harness="claude", model="claude-opus-5-6")  # what makes an agent one of Claude's
 OPEN = ("queued", "leased", "running", "pending", "held")  # the hub's words for work that is not over
 GOOD = ("completed", "done", "succeeded")
 CASES = []
@@ -1960,6 +1960,52 @@ def computer_key_signs_codex_in(company):
     # A key is in no log.
     for place in (computer, chat):
         assert not any(key in place.log.read_text(errors="replace") for key in (first, second))
+
+
+@case
+def operator_key_signs_codex_in(company):
+    """A key that a person put on the computer is the login of its Codex where it has none, once an agent there needs it.
+    It never replaces a ChatGPT login, and a sign-out in Tico ends its use."""
+    hub, typed, inherited = company.hub, "sk-acme-typed-0123456789", "sk-acme-inherited-0123456789"
+    computer, chat = company.computer("typed").enrol(), company.computer("typed-chat").enrol()
+    own = json.dumps(dict(auth_mode="chatgpt", tokens=dict(refresh_token="acme-refresh", account_id="acme")))
+    for place in (computer, chat):
+        (place.root / "own-login").touch()
+        (place.home / ".codex").mkdir()
+        place.env["OPENAI_API_KEY"] = inherited
+    (chat.home / ".codex/auth.json").write_text(own)
+    secrets = computer.projects / "secrets"
+    secrets.mkdir(exist_ok=True)
+    (secrets / "_shared.env").write_text(f"OPENAI_API_KEY={typed}\n")
+    bot, _ = computer.bot("typed"), chat.bot("typed-chat")
+
+    def logins(place):
+        return [row["key"] for row in place.journal("login")]
+
+    computer.start()
+    until_ready(hub, computer, "codex")
+    # The file goes before the environment.
+    assert logins(computer) == [typed], logins(computer)
+    one_answer(hub, bot.do("typed"), "typed")
+    chat.start()
+    until_ready(hub, chat, "codex")
+    chat.stop()
+    assert logins(chat) == [] and (chat.home / ".codex/auth.json").read_text() == own
+    # Signed out in Tico while the computer was off: no key here signs it in again, the environment's neither.
+    computer.stop()
+    hub.change("INSERT INTO model_login_cleared(runner_id,runtime,profile,cleared_at,cleared_by,clear_key) "
+               "VALUES(?,'codex','',strftime('%Y-%m-%dT%H:%M:%SZ','now'),'human:ana',1)", computer.id)
+    if company.reference:
+        # The Rust runner does not ask the hub while such a key is there. The app tells it with a sign-out.
+        (secrets / "_signed_out.json").write_text('["codex"]')
+        (computer.home / ".codex/auth.json").unlink()
+    computer.start()
+    until_ready(hub, computer, "codex", "missing")
+    computer.stop()
+    assert typed not in logins(computer)[1:] and inherited not in logins(computer), logins(computer)
+    kept = json.dumps(hub.rows("SELECT readiness FROM runner_states")) + json.dumps(hub.rows("SELECT payload FROM attempt_events"))
+    for place in (computer, chat):
+        assert not any(key in kept or key in place.log.read_text(errors="replace") for key in (typed, inherited))
 
 
 @contextlib.contextmanager
