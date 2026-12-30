@@ -52,7 +52,8 @@ def by_signal():
             time.sleep(.05)
         process.send_signal(signal.SIGSEGV)
         code, _ = finished(process)
-        assert code == -signal.SIGSEGV, code
+        # Blood's runtime turns the signal into this code on macOS.
+        assert code in (-signal.SIGSEGV, 128 + signal.SIGSEGV), code
         assert posts == []
         configure(hub, 400)
         code, _ = finished(start(hub))
