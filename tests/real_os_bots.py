@@ -22,6 +22,7 @@ from real_os_git import INNER, Site, enter
 BOTS = ("demo", "other")
 FIRST, LAST = 20000, 20999
 USERS = dict(TICO_RUNNER_BOT_UIDS=f"{FIRST}-{LAST}")
+GATEWAY_KEY = "synthetic-company-gateway-key"
 SITE = None
 
 # Run by a turn. It tries everything it is told of and says what gave way.
@@ -87,13 +88,20 @@ class Bots(Bench):
         (self.work / "bot-demo").rmdir()
         for name in ("journal", "pids"):
             (root / name).chmod(0o1777)
-        self.taken = {}
+        self.taken, self.models = {}, []
         for path in (self.config.parent, self.work):
             root_call("chown", "-R", "0:0", path)
 
     def answer(self, path, body, token):
         if path == "runners/assignments" and token == RUNNER_TOKEN:
             return 200, [dict(bot=bot, runner_id="live-1", repository=f"acme/{bot}", config=self.setup()) for bot in BOTS]
+        if path == "gateway/v1/chat/completions":
+            self.models.append(token)
+            return 200, dict(answered=True)
+        if path.startswith("runner-gateway-credentials?") and token == RUNNER_TOKEN:
+            return 200, dict(credentials=[dict(env="TICOAI_GATEWAY_KEY", value=GATEWAY_KEY),
+                                          dict(env="TICOAI_GATEWAY_URL", value=f"{self.url}/api/v2/gateway/v1"),
+                                          dict(env="TICOAI_GATEWAY_BOT", value="gb_1")])
         status, said = super().answer(path, body, token)
         if path == "github/token":
             bot = body.get("bot") or token.split("-")[1]
@@ -103,12 +111,12 @@ class Bots(Bench):
             self.taken[said["attempt"]["id"]] = time.time()
         return status, said
 
-    def send(self, name, leave=False, bot="demo"):
+    def send(self, name, leave=False, bot="demo", **config):
         self.serial += 1
         attempt = f"t{self.serial}-{bot}-{name}"
         with self.guard:
             self.turns.append(dict(id=attempt, bot=bot, token=f"{attempt}-attempt-token", lease_seconds=LEASE,
-                                   credential_vault=True, config=self.setup(),
+                                   credential_vault=True, gateway=bool(config), config={**self.setup(), **config},
                                    message=dict(body=f"Please do this. [[do:{name}{';exit' if leave else ''}]]",
                                                 conversation_id=f"room-{bot}")))
         return attempt
@@ -291,6 +299,42 @@ def refused(suite):
         assert not bench.started and not list((bench.root / "journal").iterdir())
 
 
+def tico_models(suite):
+    """A turn on Tico's own model gets an address that only its bot may use, and never the company's key."""
+    call = """answer=$(curl --silent --noproxy '*' --output /dev/null --write-out '%{http_code}' --max-time 20 \\
+    --header "Authorization: Bearer $2" --header 'Content-Type: application/json' --data '{}' "$1/chat/completions") || true
+echo "$answer"
+"""
+    with bots(suite) as bench:
+        bench.script("ask", 'set -- "$TICOAI_GATEWAY_URL" "$TICOAI_GATEWAY_KEY"\n' + call +
+                     'echo "$1 $2" > @/pids/lent; env; while [ ! -e @/pids/release ]; do sleep .1; done; rm -f @/pids/lent\n')
+        bench.script("steal", "read -r url token < @/pids/lent; set -- $url $token\n" + call)
+        bench.start()
+        bench.ready()
+        assert bench.beat()["readiness"]["isolated"] is True
+        asking = bench.send("ask", model="tico-medium-1.0")
+        lent = bench.root / "pids/lent"
+        bench.wait(lambda: lent.exists() or asking in bench.completions, 90, "the answer of Tico's model")
+        assert lent.exists(), bench.completions[asking]
+        assert bench.models == [GATEWAY_KEY]
+        done = bench.ended(bench.send("steal", bot="other"))
+        assert done["outcome"] == "completed" and journal(bench, "steal")["out"].strip() == "000", journal(bench, "steal")
+        assert bench.models == [GATEWAY_KEY], "another bot used the address"
+        (bench.root / "pids/release").write_text("0")
+        assert bench.ended(asking)["outcome"] == "completed"
+        out = journal(bench, "ask")["out"]
+        assert out.startswith("200\n") and GATEWAY_KEY not in out, out.splitlines()[0]
+        bench.halt()
+    with bots(suite) as bench:
+        bench.script("ask", "env\n")
+        bench.start({})
+        bench.ready()
+        assert bench.beat()["readiness"]["isolated"] is False
+        done = bench.ended(bench.send("ask", model="tico-medium-1.0"))
+        assert done["outcome"] == "failed" and "not_isolated" in done["text"], done
+        bench.halt()
+
+
 def start_time(suite):
     """How long a turn takes from the hub's answer to the provider's prompt."""
     medians = []
@@ -325,5 +369,5 @@ if __name__ == "__main__":
             git(path, "checkout", "--quiet", "-B", "main")
             commit(path, "AGENTS.md")
             git(path, "push", "--quiet", "origin", "main")
-    this.run(apart, git_work, leftovers, refused, start_time)
+    this.run(apart, git_work, leftovers, refused, tico_models, start_time)
     assert not SITE.errors, SITE.errors[:2]

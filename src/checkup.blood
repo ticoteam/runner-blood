@@ -33,6 +33,8 @@ priv struct Checkup {
     facts: RepositoryFacts = RepositoryFacts {}
     // On a cloud machine only: whether the hub takes the report's word for it.
     cloud: bool = false
+    // Every bot here has a user of its own.
+    isolated: bool = false
     trust: bool = false
     trust_due: u64 = 0
     trust_asked: bool = false
@@ -50,7 +52,8 @@ priv fn open_checkup(config: std.json.Value, live: bool) -> Checkup needs { Loca
     let base = RealTurn { active: true }
     real_bind(mut base, config)
     base.root = std.sys.Fs.resolve(".") ?? "/"
-    Checkup { on: true, base, cloud: flag(field(config, "synthetic"), "cloud_machine") }
+    let isolated = Local.users_on() != 0
+    Checkup { on: true, base, isolated, cloud: !isolated && flag(field(config, "synthetic"), "cloud_machine") }
 }
 
 priv fn checkup_settled(c: Checkup, now: u64) -> bool {
@@ -262,6 +265,7 @@ priv fn checkup_assignments(c: Checkup, config: std.json.Value, assignments: std
     out.push("probes", probes.finish())
     out.push("default_profile", field(config, "default_profile"))
     out.push("measured", .Bool(true))
+    out.push("isolated", .Bool(c.isolated))
     out.push("cloud_machine", .Bool(c.cloud))
     out.push("readiness_trust", .Bool(c.trust))
     out.finish()

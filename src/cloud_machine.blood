@@ -2,9 +2,10 @@ namespace runner
 
 // Tico's own models. The hub pays for them with one key of the company, which
 // a turn's commands could read from the runner that holds it, since both run as
-// one user here. So this runner asks for that key on one kind of computer only:
-// a Tico cloud machine, where an administrator marked every bot as belonging to
-// one company. Anywhere else such a turn is refused, and it is no fallback.
+// one user here. So this runner asks for that key on two kinds of computer only:
+// one where every bot has a user of its own, and a Tico cloud machine, where an
+// administrator marked every bot as belonging to one company. Anywhere else such
+// a turn is refused, and it is no fallback.
 priv const NOT_ISOLATED: str = "Tico models need a runner that runs bots as their own user (Tico's Docker runner). This computer can't, so pick another model or move the bot (not_isolated)"
 priv const NO_GATEWAY_KEY: str = "This computer has no Tico AI Gateway key for this turn (not_isolated)"
 
@@ -27,16 +28,18 @@ priv fn gateway_model(model: str) -> bool { model.starts_with("tico-") }
 
 // What a turn is told of this computer. One the hub lets call the Gateway may
 // end on it, and the catalog picks that hop only when this computer can take it.
-priv fn gateway_offer(mut t: Turn, config: std.json.Value) {
+priv fn gateway_offer(mut t: Turn, config: std.json.Value, apart: bool) {
     if !t.real.active { return }
     let facts = field(config, "synthetic")
-    let able = flag(facts, "cloud_machine")
-    if able {
+    let cloud = flag(facts, "cloud_machine")
+    // A bot with a user of its own can neither install packages there nor
+    // start services, so it is not told that it may.
+    if cloud && !apart {
         t.attempt = command_row(t.attempt, "cloud_machine", .Bool(true))
         t.attempt = command_row(t.attempt, "systemd", .Bool(flag(facts, "systemd")))
     }
     if !flag(t.attempt, "gateway") { return }
-    let cfg = command_row(field(t.attempt, "config"), "gateway_ready", .Bool(able))
+    let cfg = command_row(field(t.attempt, "config"), "gateway_ready", .Bool(cloud || apart))
     t.attempt = command_row(t.attempt, "config", cfg)
 }
 
@@ -116,16 +119,20 @@ test "the Gateway is offered to a turn only where the hub and the computer both 
     let t = real_sample("pi")
     t.attempt = json(r#"{"gateway":true,"config":{"model":"tico-medium-1.0"}}"#)
     t.provider.model = "tico-medium-1.0"
-    gateway_offer(mut t, here)
+    gateway_offer(mut t, json("{}"), true)
+    assert flag(field(t.attempt, "config"), "gateway_ready") && gateway_turn(t)
+    gateway_offer(mut t, here, true)
+    assert flag(field(t.attempt, "config"), "gateway_ready") && !flag(t.attempt, "cloud_machine")
+    gateway_offer(mut t, here, false)
     assert flag(field(t.attempt, "config"), "gateway_ready") && gateway_turn(t)
     assert flag(t.attempt, "cloud_machine") && !flag(t.attempt, "systemd")
-    gateway_offer(mut t, json("{}"))
+    gateway_offer(mut t, json("{}"), false)
     assert !flag(field(t.attempt, "config"), "gateway_ready")
     t.provider.model = "kimi-k3"
     assert !gateway_turn(t)
     t.attempt = json(r#"{"config":{"model":"tico-medium-1.0"}}"#)
     t.provider.model = "tico-medium-1.0"
-    gateway_offer(mut t, here)
+    gateway_offer(mut t, here, false)
     assert !gateway_turn(t) && field(field(t.attempt, "config"), "gateway_ready").is_null()
 }
 
