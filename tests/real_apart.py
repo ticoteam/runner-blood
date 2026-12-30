@@ -22,6 +22,13 @@ LOCK = "/run/tico-bot-users.lock"
 # What such a computer does not have: the runner's own Git sign-in is not the agents' (docs/bot-users.md).
 NOT_HERE = dict.fromkeys(("bot_new_to_the_computer", "a_turn_with_a_slow_remote", "folder_before_and_after_a_turn"),
                          "it needs the computer's own Git sign-in, which no agent has here")
+NOT_HERE.update(
+    a_computer_with_a_login_folder_of_its_own="it is about the computer's own sign-ins, which no agent has here",
+    an_inbox_summary_on_the_persons_own_plan="the runner writes no inbox summaries here",
+    tico_models_on_a_cloud_machine="Tico's models run on every such computer, which real_os_bots.py checks")
+# Agents get what pays for their turns from the hub. No key is real, and neither name leads anywhere here.
+KEYS = dict(codex=("openai_key", "sk-fixture-openai-key"), claude=("anthropic_key", "sk-ant-fixture-anthropic-key"))
+PROVIDERS = ("api.openai.com", "api.anthropic.com")
 NUMBERS = {}
 
 
@@ -85,13 +92,17 @@ def settle(projects):
 
 def commands(rewrite):
     """Root's Git may look at an agent's repository, and what a suite asks of the system goes through `rewrite`."""
-    os.environ.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0="*")
+    # A file, because Git hands the words of its environment to no Git at the other end of a push.
+    settings = Path(tempfile.mkdtemp(prefix="apart-git-", dir="/tmp")) / "config"
+    settings.write_text("[safe]\n\tdirectory = *\n")
+    settings.parent.chmod(0o755)
+    os.environ["GIT_CONFIG_GLOBAL"] = str(settings)
     ordinary = subprocess.run
 
     def run(words, *more, **options):
         words = rewrite(words) if isinstance(words, list) else words
         if options.get("env") and Path(str(words[0])).name == "git":
-            options["env"] = {**options["env"], **{key: value for key, value in os.environ.items() if key.startswith("GIT_CONFIG_")}}
+            options["env"] = {**options["env"], "GIT_CONFIG_GLOBAL": str(settings)}
         return ordinary(words, *more, **options)
 
     subprocess.run = run
@@ -242,19 +253,31 @@ def hub(suite, runner):
         def __init__(self, root, *more):
             Path(root).chmod(0o755)
             super().__init__(root, *more)
+            for runtime, (kind, secret) in KEYS.items():
+                keys[runtime] = self.hub.call("POST", "model-subscriptions", dict(kind=kind, name=runtime, secret=secret, owner_id=""))["id"]
+            pays(self.hub, "assistant")
 
         def close_computers(self):
             super().close_computers()
             computers.clear()
 
-    ordinary = real_hub.Hub.call
+    ordinary, keys = real_hub.Hub.call, {}
+
+    def pays(hub, slug):
+        picks = {runtime: dict(kind="key", subscription_id=key) for runtime, key in keys.items()}
+        ordinary(hub, "PUT", f"bots/{slug}/subscriptions", dict(subscriptions=picks))
 
     def call(self, method, path, body=None):
         if method != "GET":
             tidy()
-        return ordinary(self, method, path, body)
+        answer = ordinary(self, method, path, body)
+        if (method, path) == ("POST", "bots"):
+            pays(self, body["slug"])
+        return answer
 
     real_hub.Hub.call, real_hub.Computer, real_hub.Company = call, Computer, Company
+    with open("/etc/hosts", "a") as hosts:
+        hosts.write("".join(f"127.0.0.1 {name}\n" for name in PROVIDERS))
     Path(LOCK).touch(mode=0o600)
     os.environ["RUNNER_TEMP"] = "/tmp"
     for case in list(real_hub.CASES):
