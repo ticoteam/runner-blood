@@ -182,15 +182,26 @@ For the third step the details also have how long the hub took to answer a reque
 work, how long the runner took until its next one (without the line), how many it had
 open at once and how many got nothing.
 
-**Twenty at once is limited by Tico's server.** In the rush and the pings it has two
-processors, and shares them with the road, the scripted model and the people. It is one
-Python process, so it can hardly use more than one of them. With 20 pings to kept agents
-its own use was 2.9 to 3.7 s of processor time in about three seconds: 1.00 to 1.07 of
-the two processors, for every build. Its answer to a request for work then took 76 to
-106 ms, and 26 to 29 ms with one agent. So the step "turn given out" there says more
-about the server than about the runner. The table has the server's own use beside each
-burst, in processors. The share that is busy, further down, is of both processors and
-has the road, the model and the people in it.
+**Tico's server runs as Tico ships it**, on free-threaded Python 3.15, where its threads
+run at once, with the two settings of its Dockerfile. The runners keep the standard
+Python, as in Tico's own image for them. Each part reads from the server's own record of
+its start that the lock (GIL) is off, and stops if it is on. A part also fails if a
+module turns the lock on later. The front page names the Python. Two things differ from
+Tico's image: the build of Python is the one of GitHub's `setup-python`, and SQLite is
+Ubuntu's.
+
+**At twenty at once the server's pace is a large part of the time.** In the rush and the
+pings it has two processors, and shares them with the road, the scripted model and the
+people. With 20 pings to kept agents it used 4.7 to 5.6 s of processor time by itself,
+1.27 to 1.37 of the two processors, and all of them together kept the two 71 to 74 %
+busy. Its answer to a request for work then took 101 to 116 ms, and 28 to 36 ms with one
+agent. A runner has one such request open at a time, so the step "turn given out" there
+says more about the server than about the runner. The table has the server's own use
+beside each burst, in processors. The share that is busy, further down, is of both
+processors and has the road, the model and the people in it.
+
+Small runs before 30 December 2026, 12:16 UTC, had the server on standard Python, which
+held it to about one processor. Their times are not comparable with later ones.
 
 The steps are averages, because medians do not add up. The page names the step in which a
 build falls most behind the quickest one.
@@ -208,7 +219,10 @@ rush and the pings, on one machine with every build, passed all checks. Of 40 ag
 asked again, 9 or 10 still had their Codex, in every build. Its times are not results.
 A [later one](https://github.com/ticoteam/runner-blood/actions/runs/52737052434) had
 every part of the benchmark once, with the versions that `ci/bench.json` names. It passed
-all checks too, and the numbers of the server above are from it.
+all checks too, still with the server on standard Python. The
+[first one](https://github.com/ticoteam/runner-blood/actions/runs/52748057644) on
+free-threaded Python had the rush and the pings, and passed all checks. The numbers of
+the server above are from it.
 
 ## The rush
 
