@@ -11,6 +11,7 @@ import sys
 import time
 
 ROOT = Path(sys.argv[0]).absolute().parent.parent
+MODELS = ROOT / "claude-models.json"  # what it lists before any turn
 
 
 def send(**frame):
@@ -38,7 +39,8 @@ else:
     for line in sys.stdin:
         frame = json.loads(line)
         if frame["type"] == "control_request":
-            send(type="control_response", response=dict(subtype="success", request_id=frame["request_id"], response={}))
+            known = json.loads(MODELS.read_text()) if MODELS.exists() else {}
+            send(type="control_response", response=dict(subtype="success", request_id=frame["request_id"], response=known))
         if frame["type"] != "user":
             continue
         name = re.findall(r"acme-do ([A-Za-z0-9]+)", json.dumps(frame["message"]))[-1]

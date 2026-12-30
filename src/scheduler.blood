@@ -754,6 +754,10 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if browser_tick(mut browsers, word, port, at / 1000, mut scratch) { beat_at = 0 }
             if harness_tick(mut harnesses, port, at / 1000, negotiation.clock.snapshot, negotiation.clock.fetched,
                             feed.live, relay_pushed(jobs), active, mut scratch) { beat_at = 0 }
+            if harness_round(mut harnesses, mut checkup, pool, jobs, accounts, active, at / 1000) {
+                beat_at = 0
+                offer_antigravity(mut negotiation, runner.commands.harness_found(harnesses.tools, "antigravity") == .Some(true))
+            }
         } else if live && !active.is_empty() && !immediate && (stop_at == 0 || at < stop_at) {
             // The last turns may run on for minutes. Their plans still expire
             // and they still use the browser. Nothing new begins for others.
@@ -1165,6 +1169,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             if pool.left.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             if checkup.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
             for probe in checkup.runs { watch_run(probe.run) }
+            watch_run(checkup.offers.run)
+            watch_run(harnesses.work.run)
             for t in recovering {
                 if t.confirmation.handle is .Some(transfer) { Local.watch_transfer(transfer) }
                 if t.flight.handle is .Some(transfer) { Local.watch_transfer(transfer) }

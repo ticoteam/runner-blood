@@ -16,6 +16,8 @@ priv struct RealTurn {
     root: str = ""
     // This computer's registration file. It says where its own logins are.
     registration: str = ""
+    // Tico owns this machine, so its own copy of a command comes first.
+    owned: bool = false
     harness: str = ""
     stage: str = ""
     // When the hub first failed to answer this request, and when to ask again.
@@ -107,6 +109,7 @@ priv fn real_bind(mut real: RealTurn, config: std.json.Value) needs { Local } {
     real.tools = empty_or(named, expand_home(string(config, "tools_dir"), home))
     let file = string(field(config, "synthetic"), "registration")
     if file.starts_with("/") { real.registration = file.clone() }
+    real.owned = flag(field(config, "synthetic"), "cloud_machine")
     if real.tools.is_empty() && file.starts_with("/") {
         real.tools = std.path.join(std.path.parent(file) ?? "/", "tools")
     }
@@ -350,7 +353,7 @@ priv fn managed_bin(real: RealTurn) -> str {
 priv fn real_find(mut pool: Pool, mut real: RealTurn, now: u64) needs { Local, std.sys.Fs } {
     let name = runner.catalog.display_name(real.harness)
     let vars = real_inherited()
-    let order = runner.catalog.search_order(vars.lookup("PATH") ?? "", managed_bin(real))
+    let order = command_order(vars.lookup("PATH") ?? "", managed_bin(real), real.owned)
     let program = runner.catalog.locate(runner.catalog.executable(real.harness), order)
     if program.is_empty() {
         real_fail(mut real, "$name is not installed on this computer", true)
@@ -417,7 +420,7 @@ priv fn real_compose(mut pool: Pool, mut t: Turn) needs { Local, std.sys.Fs } {
         return
     }
     let operator = vars.lookup("HOME") ?? ""
-    let search = runner.catalog.search_order(vars.lookup("PATH") ?? "", managed_bin(t.real))
+    let search = command_order(vars.lookup("PATH") ?? "", managed_bin(t.real), t.real.owned)
     t.real.masks = [t.real.token.clone()]
     t.real.login = ""
     t.real.home = ""

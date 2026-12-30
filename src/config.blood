@@ -307,12 +307,16 @@ priv fn measured_config(r: Registration) -> std.json.Value needs { Local, std.sy
     let docker = std.sys.Fs.exists("/.dockerenv") ?? false
     let mac = Local.darwin() == 1
     let tools = std.json.object()
-    let claude = on_path("claude")
+    // A copy that Tico installed counts too.
+    let base = RealTurn { active: true }
+    real_bind(mut base, command_row(r.data, "synthetic", json("{\"registration\":${std.json.encode(r.path)}}")))
+    let own = managed_bin(base)
+    let claude = on_path("claude") || runner.catalog.runnable("$own/claude")
     tools.push("claude-code", .Bool(claude))
     tools.push("claude", .Bool(claude))
-    tools.push("codex", .Bool(on_path("codex")))
-    tools.push("antigravity", .Bool(on_path("agy")))
-    tools.push("pi", .Bool(on_path("pi")))
+    tools.push("codex", .Bool(on_path("codex") || runner.catalog.runnable("$own/codex")))
+    tools.push("antigravity", .Bool(on_path("agy") || runner.catalog.runnable("$own/agy")))
+    tools.push("pi", .Bool(on_path("pi") || runner.catalog.runnable("$own/pi")))
     let facts = std.json.object()
     facts.push("cpus", std.json.Value.from_u64(Local.cpus()))
     let memory = Local.memory_mb()

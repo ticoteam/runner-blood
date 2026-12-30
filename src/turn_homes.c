@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -49,6 +50,29 @@ int32_t dev_keep_link(const char *home, size_t hn, const char *name, size_t nn, 
     if (!ok && errno == EEXIST) {
         ssize_t n = readlinkat(fd, leaf, now, sizeof now);
         ok = n == (ssize_t)tn && !memcmp(now, goal, tn);
+    }
+    close(fd);
+    return ok;
+}
+
+/* Make a name lead to another place in one step, so that whoever starts a
+ * program through it finds the old place or the new one and never none. Only a
+ * link is replaced: a file that a person put there stays. */
+int32_t dev_point(const char *home, size_t hn, const char *name, size_t nn, const char *target, size_t tn) {
+    char folder[PATH_MAX], leaf[NAME_MAX + 1], goal[PATH_MAX], fresh[NAME_MAX + 8];
+    struct stat info;
+    if (!take(folder, sizeof folder, home, hn) || !take(leaf, sizeof leaf, name, nn) ||
+        !take(goal, sizeof goal, target, tn) || strchr(leaf, '/')) return 0;
+    if (snprintf(fresh, sizeof fresh, ".%s.new", leaf) > NAME_MAX) return 0;
+    int fd = open(folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    int ok = fstatat(fd, leaf, &info, AT_SYMLINK_NOFOLLOW) ? errno == ENOENT : S_ISLNK(info.st_mode);
+    if (ok) {
+        /* A process that died between the two steps left its own. */
+        unlinkat(fd, fresh, 0);
+        ok = !symlinkat(goal, fd, fresh) && !renameat(fd, fresh, fd, leaf);
+        if (ok) fsync(fd);
+        else unlinkat(fd, fresh, 0);
     }
     close(fd);
     return ok;

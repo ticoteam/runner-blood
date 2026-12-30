@@ -1,0 +1,490 @@
+namespace runner
+
+// Installs, updates and removes the AI commands of a real computer. The rules
+// in harness_update decide what is due. A download or an install takes
+// minutes, so a child of this program does it in a new folder. The run loop
+// only makes the command lead to that folder, in one step and while no turn
+// uses the command.
+//
+//   <tools>/<id>/<copy>/     one whole install, with its version in a mark
+//   <tools>/<id>/current     leads to the copy in use
+//   <tools>/bin/<command>    leads through `current` to its program
+//
+// The old runner keeps the same places, so either one can take over.
+priv const COPY_MARK: str = ".tico-checked"
+priv const HARNESS_LOOK_MS: u64 = 60000
+// Longer than all that the child may wait for, one after the other.
+priv const HARNESS_CHECK_MS: u64 = 1000000
+priv const HARNESS_INSTALL_MS: u64 = 2400000
+
+priv struct HarnessWork {
+    on: bool = false
+    base: RealTurn = RealTurn {}
+    // This computer runs Tico's own models too.
+    gateway: bool = false
+    run: RealRun = RealRun {}
+    busy: bool = false
+    look_at: u64 = 0
+    // How many answers of the installed commands were taken in.
+    heard: u64 = 0
+}
+
+priv fn open_harness_work(config: std.json.Value) -> HarnessWork needs { Local, std.sys.Fs } {
+    if !live_mode() || !flag(config, "claim_work") { return HarnessWork {} }
+    let base = RealTurn { active: true }
+    real_bind(mut base, config)
+    base.root = std.sys.Fs.resolve(".") ?? "/"
+    if !base.tools.starts_with("/") { return HarnessWork {} }
+    let gateway = base.owned || !host_env("TICO_RUNNER_BOT_UID").is_empty()
+    HarnessWork { on: true, base, gateway }
+}
+
+// A person's own command comes first, because somebody else keeps it current.
+// On a machine that Tico owns, Tico's copy does.
+priv fn command_order(search: str, managed: str, owned: bool) -> Vec<str> {
+    let order = runner.catalog.search_order(search, managed)
+    if !owned || !managed.starts_with("/") { return order }
+    let first: Vec<str> = [managed.clone()]
+    for folder in order { if folder != managed { first.push(folder.clone()) } }
+    first
+}
+
+test "Tico's own copy comes first only on a machine that Tico owns" {
+    assert command_order("/usr/bin:/t/bin:/bin", "/t/bin", false) == ["/usr/bin", "/bin", "/t/bin"]
+    assert command_order("/usr/bin:/t/bin:/bin", "/t/bin", true) == ["/t/bin", "/usr/bin", "/bin"]
+    assert command_order("/usr/bin", "", true) == ["/usr/bin"]
+}
+
+priv fn copy_version(copy: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$copy/$COPY_MARK") catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
+    text.trim().clone()
+}
+
+// Whether the command under tools/bin is one that Tico installed.
+priv fn copy_ours(tools: str, id: str) -> bool needs { std.sys.Fs } {
+    let link = "$tools/bin/${runner.catalog.executable(id)}"
+    let root = std.sys.Fs.resolve("$tools/$id") ?? ""
+    if root.is_empty() || !runner.catalog.runnable(link) { return false }
+    (std.sys.Fs.resolve(link) ?? "").starts_with("$root/")
+}
+
+// `found` holds what each command answered last.
+priv fn harness_look(mut host: HarnessHost, found: Map<str, str>) -> bool needs { Local, std.sys.Fs } {
+    let tools = host.work.base.tools.clone()
+    let managed = "$tools/bin"
+    let search = host_env("PATH")
+    let changed = false
+    for id in runner.catalog.harnesses() {
+        let order: Vec<str> = []
+        for folder in runner.catalog.search_order(search, managed) { if folder != managed { order.push(folder.clone()) } }
+        let beside = !runner.catalog.locate(runner.catalog.executable(id), order).is_empty()
+        let said = runner.catalog.release_text(string(json(found.lookup(id) ?? ""), "version"))
+        let kept = copy_version("$tools/$id/current")
+        if runner.commands.harness_here(mut host.tools, id, copy_ours(tools, id), kept, said, beside, is_folder("$tools/$id")) { changed = true }
+    }
+    changed
+}
+
+// Make the command lead to a new copy. The last step decides: until then the
+// old copy answers, and after it the new one. Empty when it worked.
+priv fn copy_point(tools: str, id: str, copy: str) -> str needs { Local, std.sys.Fs } {
+    let root = "$tools/$id"
+    let bin = string(runner.catalog.manifest(id), "bin_relative")
+    let exe = runner.catalog.executable(id)
+    if (std.path.parent(copy) ?? "") != root || !is_folder(copy) || !runner.catalog.runnable("$copy/$bin") {
+        return "the new copy is not whole"
+    }
+    std.sys.Fs.make_dir_all("$tools/bin") catch { std.sys.IoError { .. } => return "the folder $tools/bin could not be made" }
+    if Local.point("$tools/bin", exe, "../$id/current/$bin") != 1 { return "$tools/bin/$exe could not be replaced" }
+    let name = copy[root.len()+1..copy.len()].clone()
+    if Local.point(root, "current", name) != 1 { return "$root/current could not be replaced" }
+    ""
+}
+
+// Take the command away. Its files go later, when nothing runs them.
+priv fn copy_unpoint(tools: str, id: str) -> str needs { std.sys.Fs } {
+    for path in ["$tools/bin/${runner.catalog.executable(id)}", "$tools/$id/current"] {
+        let stat = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => continue }
+        if !(stat.kind is .Symlink) { return "$path is not a link" }
+        if (try std.sys.Fs.remove(path)) is .Err(_) { return "$path could not be removed" }
+    }
+    ""
+}
+
+// Every harness whose files a process of this runner may have open.
+priv fn harness_users(pool: Pool, jobs: JobPool, accounts: AccountHost, checkup: Checkup, active: Vec<Turn>) -> Set<str> {
+    let used = harness_held(active)
+    for saved in pool.children { let _ = used.insert(saved.session.harness.clone()) }
+    for r in checkup.runs { let _ = used.insert(r.harness.clone()) }
+    if checkup.offers.run.child.is_some() { let _ = used.insert("claude-code") }
+    if !pool.reaping.is_empty() || !pool.wakes.is_empty() || !pool.tails.is_empty() || jobs.prompts.running || account_busy(accounts) {
+        for id in runner.catalog.harnesses() { let _ = used.insert(id.clone()) }
+    }
+    used
+}
+
+// Do what harness_step just decided, before any turn can begin. True when a
+// report would read differently now.
+priv fn harness_settle(mut host: HarnessHost, mut checkup: Checkup, now: u64) -> bool needs { Local, std.sys.Fs } {
+    let changed = false
+    let tools = host.work.base.tools.clone()
+    for _ in 0..runner.catalog.harnesses().len() {
+        let .Some(turn) = runner.commands.harness_turning(host.tools) else { break }
+        let id = string(turn, "id")
+        if flag(turn, "leaving") { runner.commands.harness_left(mut host.tools, id, copy_unpoint(tools, id)) }
+        else { runner.commands.harness_turned(mut host.tools, id, copy_point(tools, id, string(turn, "dir"))) }
+        let _ = harness_look(mut host, checkup.found)
+        checkup_again(mut checkup, id, runner.commands.harness_found(host.tools, id) == .Some(true), now)
+        changed = true
+    }
+    changed
+}
+
+// One look between other work, right after harness_tick.
+priv fn harness_round(mut host: HarnessHost, mut checkup: Checkup, pool: Pool, jobs: JobPool, accounts: AccountHost,
+                      active: Vec<Turn>, now: u64) -> bool needs { Local, std.sys.Fs } {
+    if !host.work.on || host.closed { return false }
+    let changed = false
+    if host.config.is_object() {
+        // A server that does not know these words would refuse the report.
+        let listed = flag(host.config, "readiness_listed_models")
+        let legacy = flag(host.config, "readiness_listed_legacy")
+        if listed != checkup.listed || legacy != checkup.legacy { changed = true }
+        checkup.listed = listed
+        checkup.legacy = legacy
+    }
+    if harness_settle(mut host, mut checkup, now) { changed = true }
+    if host.work.busy {
+        let state = real_run_step(mut host.work.run, now)
+        if state == "waiting" { return changed }
+        let said: std.json.Value = .Null
+        if state == "done" { for line in real_run_text(host.work.run).split("\n") { if json(line).is_object() { said = json(line) } } }
+        if !said.is_object() { said = work_error(if state == "timeout" { "it took too long and was stopped" } else { "it ended without an answer" }) }
+        host.work.run = RealRun {}
+        host.work.busy = false
+        host.work.look_at = 0
+        runner.commands.harness_answer(mut host.tools, said)
+    }
+    if now >= host.work.look_at || host.work.heard != checkup.answers {
+        host.work.look_at = now + HARNESS_LOOK_MS
+        host.work.heard = checkup.answers
+        if harness_look(mut host, checkup.found) { changed = true }
+    }
+    if !runner.commands.harness_asks(host.tools) { return changed }
+    let order = runner.commands.harness_ask(mut host.tools, harness_users(pool, jobs, accounts, checkup, active))
+    let .Some(ask) = order else { return changed }
+    let words: Vec<str> = ["harness-work"]
+    let whole = command_row(ask, "tools", .Str(host.work.base.tools.clone()))
+    let limit = if string(ask, "kind") == "check" { HARNESS_CHECK_MS } else { HARNESS_INSTALL_MS }
+    host.work.busy = real_run_open(mut host.work.run, own_program(), words, host.work.base.root, work_vars(), whole.encode(), now + limit)
+    if !host.work.busy { runner.commands.harness_answer(mut host.tools, work_error("it could not be started")) }
+    changed
+}
+
+// ---- The child ----
+
+priv fn work_error(why: str) -> std.json.Value {
+    let row = std.json.object()
+    row.push("error", .Str(why.clone()))
+    row.finish()
+}
+
+// What npm itself reads. A company may serve packages from its own registry.
+priv fn work_vars() -> Map<str, str> needs { Local } {
+    let vars = real_inherited()
+    for name in ["npm_config_registry", "NPM_CONFIG_REGISTRY", "npm_config_userconfig", "NPM_CONFIG_USERCONFIG",
+        "npm_config_cache", "NPM_CONFIG_CACHE", "NODE_EXTRA_CA_CERTS"] {
+        let value = host_env(name)
+        if !value.is_empty() { vars.insert(name.clone(), value) }
+    }
+    vars
+}
+
+priv struct WorkSaid {
+    out: str = ""
+    // Why it failed, or empty.
+    why: str = ""
+}
+
+// The last lines of what a command wrote usually say why it failed.
+priv fn last_words(text: str) -> str {
+    let lines = folder_lines(text)
+    let from = if lines.len() > 3 { lines.len() - 3 } else { 0u64 }
+    let kept: Vec<str> = []
+    for i in from..lines.len() { kept.push(lines[i].clone()) }
+    std.text.join(kept, " | ")
+}
+
+priv fn work_run(exe: str, args: Vec<str>, vars: Map<str, str>, cwd: str, seconds: u64) -> WorkSaid needs { std.sys.Process } {
+    let parts = exe.split("/")
+    let name = parts[parts.len()-1].clone()
+    let c = std.sys.command(exe)
+    c.args = args.clone()
+    c.env = .Some(environment_text(vars).split("\n"))
+    c.cwd = cwd.clone()
+    c.timeout_ns = seconds * 1000000000
+    let done = std.sys.Process.run(c) catch {
+        std.sys.Nonzero { output } => {
+            let how = "was stopped"
+            if output.status is .Code { code } { how = "exited $code" }
+            return WorkSaid { why: "$name $how: ${last_words("${output.stdout}\n${output.stderr}")}" }
+        },
+        std.sys.IoError { .. } => return WorkSaid { why: "$name could not be run or took longer than $seconds seconds" },
+    }
+    WorkSaid { out: "${done.stdout}\n${done.stderr}" }
+}
+
+priv fn work_program(name: str, vars: Map<str, str>) -> str needs { std.sys.Fs } {
+    runner.catalog.locate(name, runner.catalog.search_order(vars.lookup("PATH") ?? "", ""))
+}
+
+// Which version a copy answers with. Empty when it does not start.
+priv fn copy_answer(id: str, program: str, vars: Map<str, str>, scratch: str) -> str
+    needs { std.sys.Fs, std.sys.Process } {
+    let own = settings_copy(vars)
+    let extra = runner.catalog.manifest_environment(id)
+    for name in extra.keys_view() { own.insert(name.clone(), extra.lookup(name) ?? "") }
+    // Antigravity unpacks itself into the temporary folder and leaves it there.
+    let place = "$scratch/try-$id"
+    drop_tree(place)
+    if (try std.sys.Fs.create_dir_mode(place, 448)) is .Err(_) { return "" }
+    own.insert("TMPDIR", place)
+    let said = work_run(program, runner.catalog.version_arguments(id), own, place, 60)
+    drop_tree(place)
+    if said.why.is_empty() { runner.catalog.release_text(said.out) } else { "" }
+}
+
+priv fn change_mode(path: str, mode: str) -> bool needs { std.sys.Process } {
+    let c = std.sys.command("/bin/chmod")
+    c.args = ["-R", mode.clone(), path.clone()]
+    c.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+    c.timeout_ns = 60000000000
+    (try std.sys.Process.run(c)) is .Ok(_)
+}
+
+// True once nothing is there. A sealed copy has to be opened first.
+priv fn drop_tree(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !is_present(path) { return true }
+    if !is_folder(path) { return (try std.sys.Fs.remove(path)) is .Ok(_) }
+    if (try std.sys.Fs.remove_tree(path)) is .Ok(_) { return true }
+    let _ = change_mode(path, "u+rwx")
+    (try std.sys.Fs.remove_tree(path)) is .Ok(_)
+}
+
+// Remove the copies below one harness that are neither in use nor named by
+// `keep`. A whole copy of the wanted version is kept and returned: an earlier
+// process made it and was stopped before the switch.
+priv fn clear_copies(root: str, bin: str, keep: str, leave: bool, wanted: str) -> (str, bool)
+    needs { std.sys.Fs, std.sys.Process } {
+    let found = ""
+    let clean = true
+    let now = std.sys.Fs.resolve("$root/current") ?? ""
+    let real = std.sys.Fs.resolve(root) ?? root.clone()
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return ("", true) }
+    for entry in entries {
+        let path = "$root/${entry.name}"
+        if !is_folder(path) || path == keep || "$real/${entry.name}" == now { continue }
+        if found.is_empty() && !wanted.is_empty() && copy_version(path) == wanted && runner.catalog.runnable("$path/$bin") {
+            found = path.clone()
+            continue
+        }
+        if !leave && !drop_tree(path) { clean = false }
+    }
+    (found, clean)
+}
+
+// Nothing of a script runs before it is the very one this release was made for.
+priv fn script_accepts(bytes: [u8], pinned: str) -> bool {
+    pinned.len() == 64 && std.enc.hex_32(std.crypto.sha256(bytes)) == pinned
+}
+
+test "an install script runs only when it matches its pinned checksum" {
+    let pinned = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert script_accepts(std.bytes.of_str("abc"), pinned)
+    assert !script_accepts(std.bytes.of_str("abd"), pinned) && !script_accepts(std.bytes.of_str("abc"), "")
+    let install = field(runner.catalog.manifest("antigravity"), "install")
+    assert string(install, "sha256").len() == 64 && string(install, "url").starts_with("https://")
+}
+
+priv fn fetch_problem(status: i32) -> str {
+    if status == 200 { return "" }
+    if status == 0 { "download failed" } else { "HTTP Error $status" }
+}
+
+// The newest release that the maker offers, or why it is not known.
+priv fn newest_release(install: std.json.Value, vars: Map<str, str>, scratch: str) -> WorkSaid
+    needs { Local, std.sys.Fs, std.sys.Process } {
+    if string(install, "method") == "npm" {
+        let npm = work_program("npm", vars)
+        if npm.is_empty() { return WorkSaid { why: NO_NPM.clone() } }
+        let words: Vec<str> = ["view", string(install, "package"), "version"]
+        let said = work_run(npm, words, npm_vars(vars), scratch, 60)
+        if said.why.is_empty() { said.out = runner.catalog.release_text(said.out) }
+        return said
+    }
+    let file = "$scratch/newest"
+    let status = Local.fetch(string(install, "latest_url"), file, choose_trust().path, 1000000)
+    let why = fetch_problem(status)
+    let text = std.sys.Fs.read_text(file) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    discard(file)
+    WorkSaid { out: runner.catalog.release_text(string(json(text), "version")), why }
+}
+
+priv const NO_NPM: str = "npm is not installed on this computer, and this harness needs it"
+
+priv fn npm_vars(vars: Map<str, str>) -> Map<str, str> {
+    let own = settings_copy(vars)
+    for name in ["npm_config_update_notifier", "npm_config_fund", "npm_config_audit"] { own.insert(name.clone(), "false") }
+    own
+}
+
+// Put one release into an empty folder. Empty when it worked.
+priv fn fill_copy(install: std.json.Value, copy: str, version: str, vars: Map<str, str>) -> str
+    needs { Local, std.sys.Fs, std.sys.Process } {
+    if string(install, "method") == "npm" {
+        let npm = work_program("npm", vars)
+        if npm.is_empty() { return NO_NPM.clone() }
+        let pack = string(install, "package")
+        let wanted = if version.is_empty() { "latest" } else { version.clone() }
+        let words: Vec<str> = ["install", "--prefix", copy.clone(), "--no-audit", "--no-fund", "--loglevel=error", "$pack@$wanted"]
+        return work_run(npm, words, npm_vars(vars), copy, 900).why
+    }
+    if !version.is_empty() { return "this harness's installer only installs the newest release, so it cannot be moved to $version" }
+    for tool in rows(field(install, "requires")) {
+        let name = tool.as_str() ?? ""
+        if work_program(name, vars).is_empty() { return "$name is not installed on this computer, and this harness needs it" }
+    }
+    let script = "$copy/install.sh"
+    let why = fetch_problem(Local.fetch(string(install, "url"), script, choose_trust().path, 1000000))
+    if !why.is_empty() { return why }
+    let bytes = std.sys.Fs.read(script) catch { std.sys.IoError { .. } => return "download failed" }
+    if !script_accepts(bytes, string(install, "sha256")) { return "the install script does not match its pinned checksum" }
+    let own = settings_copy(vars)
+    own.insert("NO_COLOR", "1")
+    own.insert(string(install, "prefix_env"), copy.clone())
+    let words: Vec<str> = [script.clone()]
+    let said = work_run("/bin/sh", words, own, copy, 900)
+    discard(script)
+    said.why
+}
+
+priv fn stage_copy(ask: std.json.Value, vars: Map<str, str>, scratch: str) -> std.json.Value
+    needs { Local, std.sys.Fs, std.sys.Process } {
+    let id = string(ask, "id")
+    let manifest = runner.catalog.manifest(id)
+    let install = field(manifest, "install")
+    let bin = string(manifest, "bin_relative")
+    let exe = runner.catalog.executable(id)
+    let root = "${string(ask, "tools")}/$id"
+    let take = string(ask, "version")
+    let note = ""
+    let broken = field(field(manifest, "version"), "broken")
+    if take.is_empty() && !rows(broken).is_empty() {
+        let newest = newest_release(install, vars, scratch)
+        if !newest.why.is_empty() { return work_error(newest.why) }
+        let words: Vec<str> = ["view", string(install, "package"), "versions", "--json"]
+        let npm = work_program("npm", vars)
+        let listed = if string(install, "method") == "npm" && !npm.is_empty() { work_run(npm, words, npm_vars(vars), scratch, 60).out } else { "" }
+        let (pick, why) = runner.commands.harness_pick(id, broken, newest.out, json(listed.trim()))
+        if !why.is_empty() {
+            if pick.is_empty() { return work_error("$why and no earlier release can be taken") }
+            note = "$why; taking $pick"
+            take = pick
+        }
+    }
+    std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => return work_error("the folder $root could not be made") }
+    let wanted = if take.is_empty() { string(ask, "known") } else { take.clone() }
+    let (left, _) = clear_copies(root, bin, string(ask, "keep"), flag(ask, "leave"), wanted)
+    if !left.is_empty() {
+        if copy_answer(id, "$left/$bin", vars, scratch) == wanted { return copy_done(wanted, left, note) }
+        let _ = drop_tree(left)
+    }
+    let fresh = random_name()
+    let copy = "$root/${fresh[0..10]}"
+    if (try std.sys.Fs.create_dir_mode(copy, 493)) is .Err(_) { return work_error("the folder $copy could not be made") }
+    let why = fill_copy(install, copy, take, vars)
+    if why.is_empty() && !runner.catalog.runnable("$copy/$bin") { why = "the install did not produce $bin" }
+    let version = ""
+    if why.is_empty() {
+        version = copy_answer(id, "$copy/$bin", vars, scratch)
+        if version.is_empty() { why = "$exe does not answer --version" }
+    }
+    // Only a copy that answered is marked, so a cut-off one is never used.
+    if why.is_empty() && (try std.sys.write_text("$copy/$COPY_MARK", version)) is .Err(_) { why = "the new copy could not be marked" }
+    if why.is_empty() && flag(install, "read_only") && !change_mode(copy, "a-w") { why = "the new copy could not be made read-only" }
+    if why.is_empty() { return copy_done(version, copy, note) }
+    let _ = drop_tree(copy)
+    work_error(why)
+}
+
+priv fn copy_done(version: str, copy: str, note: str) -> std.json.Value {
+    let row = std.json.object()
+    row.push("version", .Str(version.clone()))
+    row.push("dir", .Str(copy.clone()))
+    row.push("note", .Str(note.clone()))
+    row.finish()
+}
+
+priv fn harness_work() -> u8 needs { Local, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let ask = json(input())
+    let id = string(ask, "id")
+    let tools = string(ask, "tools")
+    if !runner.catalog.harnesses().contains(id) || !tools.starts_with("/") { return usage_error("expected harness-work and a request") }
+    let vars = work_vars()
+    let kind = string(ask, "kind")
+    if kind == "tidy" {
+        let root = "$tools/$id"
+        let clean = false
+        if flag(ask, "all") { clean = drop_tree(root) }
+        else {
+            let (_, all) = clear_copies(root, "", string(ask, "keep"), false, "")
+            clean = all
+        }
+        let said = if clean { std.json.object().finish() } else { work_error("some of its files in $root could not be removed") }
+        return if output(said.encode()) { 0 } else { 1 }
+    }
+    let scratch = "${std.sys.Fs.resolve(".") ?? ""}/harness-work"
+    if !scratch.starts_with("/") || !drop_tree(scratch) || (try std.sys.Fs.create_dir_mode(scratch, 448)) is .Err(_) {
+        return if output(work_error("the folder $scratch could not be made").encode()) { 0 } else { 1 }
+    }
+    let said: std.json.Value = .Null
+    if kind == "check" {
+        let newest = newest_release(field(runner.catalog.manifest(id), "install"), vars, scratch)
+        said = if newest.why.is_empty() { copy_done(newest.out, "", "") } else { work_error(newest.why) }
+    } else { said = stage_copy(ask, vars, scratch) }
+    let _ = drop_tree(scratch)
+    if output(said.encode()) { 0 } else { 1 }
+}
+
+test "a command changes its place in one step and only copies that nothing needs are removed" {
+    provide { std.sys.Host, Local } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let tools = std.sys.Fs.resolve(dir.path())?
+        let bin = "node_modules/.bin/codex"
+        for name in ["one", "two", "half"] {
+            std.sys.Fs.make_dir_all("$tools/codex/$name/node_modules/.bin")?
+            if name == "half" { continue }
+            std.sys.write_text("$tools/codex/$name/$bin", "#!/bin/sh\n")?
+            assert change_mode("$tools/codex/$name/$bin", "755")
+            std.sys.write_text("$tools/codex/$name/$COPY_MARK", if name == "one" { "9.0.0" } else { "9.0.1" })?
+        }
+        assert !copy_ours(tools, "codex")
+        assert copy_point(tools, "codex", "$tools/codex/one").is_empty() && copy_ours(tools, "codex")
+        // One that is not whole changes nothing.
+        assert !copy_point(tools, "codex", "$tools/codex/half").is_empty() && !copy_point(tools, "codex", "$tools/other").is_empty()
+        assert copy_version("$tools/codex/current") == "9.0.0"
+        // An earlier process was stopped before it could switch to this one.
+        let (left, _) = clear_copies("$tools/codex", bin, "", false, "9.0.1")
+        assert left == "$tools/codex/two" && !is_present("$tools/codex/half") && is_present("$tools/codex/one")
+        assert copy_point(tools, "codex", left).is_empty() && copy_version("$tools/codex/current") == "9.0.1"
+        let (_, kept) = clear_copies("$tools/codex", bin, "", true, "")
+        assert kept && is_present("$tools/codex/one")
+        let (_, clean) = clear_copies("$tools/codex", bin, "", false, "")
+        assert clean && !is_present("$tools/codex/one") && copy_ours(tools, "codex")
+        assert copy_unpoint(tools, "codex").is_empty() && !copy_ours(tools, "codex") && copy_unpoint(tools, "codex").is_empty()
+        // A person's own file there is never replaced.
+        std.sys.write_text("$tools/bin/codex", "mine")?
+        assert !copy_point(tools, "codex", "$tools/codex/two").is_empty() && std.sys.Fs.read_text("$tools/bin/codex")? == "mine"
+    }
+}
