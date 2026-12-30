@@ -334,7 +334,7 @@ def refused_credentials_end(company):
     hub.change("INSERT INTO tools(id,name,delivery,created_by,created_at,updated_at) VALUES('acme-tool','Acme','proxy','human:ana',?,?)", now, now)
     hub.change("UPDATE credentials SET kind='oauth', env='ACME_PROJECT_ID', tool_id='acme-tool' WHERE id=?", key)
     message = bot.do("locked")
-    runs = answered(hub, message, 240)
+    runs = sorted(answered(hub, message, 240), key=lambda run: run["created_at"])
     told = [[json.loads(row["payload"]).get("runner_error") for row in events(hub, run) if row["kind"] == "diagnostic"] for run in runs]
     print("  runs", [(run["state"], run["started_at"], (run["final_text"] or "")[:200]) for run in runs], told)
     assert len(runs) == 3 and not any(run["started_at"] for run in runs), runs
