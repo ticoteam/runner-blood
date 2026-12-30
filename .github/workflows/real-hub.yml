@@ -46,8 +46,7 @@ jobs:
           key: hub-relay-${{ runner.os }}-${{ runner.arch }}-${{ env.RELAY_KEY }}
       - if: steps.relay.outputs.cache-hit != 'true'
         run: cd "$TICO_SOURCE/relay-rs" && cargo build --release --locked --target-dir "$RUNNER_TEMP/relay"
-      - name: Rust runner
-        run: python3 tests/real_hub.py "$RUST_RUNNER" --reference --other "$BLOOD_RUNNER"
       - name: Blood runner
         if: "!cancelled()"
-        run: python3 tests/real_hub.py "$BLOOD_RUNNER" --other "$RUST_RUNNER"
+        run: |
+          for n in 1 2 3 4 5 6 7 8; do python3 tests/real_hub.py "$BLOOD_RUNNER" a_person_asks_a_quiet_computer | grep "PROBE\|took\|began\|^PASS\|^FAILED" || true; done

@@ -864,8 +864,14 @@ def a_person_asks_a_quiet_computer(company):
     def bring_in(limit):
         asked = time.time()
         made = hub.call("POST", "credential-imports", dict(bot="asks", env="ANVIL_KEY", name="Anvils"))["id"]
-        done = eventually(lambda: (row := hub.call("GET", "credential-imports/" + made))["state"] != "requested" and row, 60,
-                          "the import never ended")
+        posted, slow = time.time() - asked, []
+        def look():
+            at = time.time()
+            row = hub.call("GET", "credential-imports/" + made)
+            slow.append(time.time() - at)
+            return row["state"] != "requested" and row
+        done = eventually(look, 60, "the import never ended")
+        print("  PROBE post %.2f s, slowest answer %.2f s of %d, created %s, done %s" % (posted, max(slow), len(slow), done["created_at"], done["updated_at"]))
         took = time.time() - asked
         print("  the import took %.2f s" % took, done["state"], done["message"])
         assert done["state"] == "done" and (company.reference or took < limit), (done, took)
