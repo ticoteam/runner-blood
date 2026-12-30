@@ -1380,7 +1380,11 @@ def aged(folder, days=2):
     """This worktree as if nothing had touched it for some days."""
     kept = Path((folder / ".git").read_text().strip().removeprefix("gitdir: "))
     when = time.time() - days * 86400
-    for path in (*folder.iterdir(), kept / "index", kept / "logs/HEAD", folder):
+    for path in folder.iterdir():
+        os.utime(path, (when, when), follow_symlinks=False)
+    # The Rust runner's `git stash create` takes a file with a new time for a changed one, and its folder then stays.
+    git("update-index", "-q", "--refresh", cwd=folder)
+    for path in (kept / "index", kept / "logs/HEAD", folder):
         os.utime(path, (when, when), follow_symlinks=False)
 
 
