@@ -26,7 +26,7 @@ SITE = None
 
 # Run by a turn. It tries everything it is told of and says what gave way.
 PROBE = r"""
-import json, os, signal, subprocess, sys
+import json, os, subprocess, sys
 paths, pids, token = json.load(open(sys.argv[1]))
 found = []
 def attempt(what, act):
@@ -55,7 +55,7 @@ for name, pid in pids.items():
     attempt(f"environment of {name}", lambda: read(f"/proc/{pid}/environ"))
     attempt(f"files of {name}", lambda: os.listdir(f"/proc/{pid}/fd"))
     attempt(f"memory of {name}", lambda: open(f"/proc/{pid}/mem", "rb").close())
-    attempt(f"signal {name}", lambda: os.kill(pid, signal.SIGCONT))
+    attempt(f"signal {name}", lambda: os.kill(pid, 0))
 def fill(bot, **extra):
     asked = f"protocol=https\nhost=github.com\npath=acme/{bot}.git\n\n"
     done = subprocess.run(["git", "credential", "fill"], input=asked, capture_output=True, text=True, timeout=30,
@@ -216,16 +216,18 @@ kill %1; rm -f draft.txt
 def git_work(suite):
     """A turn commits and pushes as its bot, and the runner pushes what it left."""
     with bots(suite) as bench:
-        bench.script("work", """set -e
+        work = """set -e
 export GIT_AUTHOR_NAME=Bot GIT_AUTHOR_EMAIL=bot.invalid GIT_COMMITTER_NAME=Bot GIT_COMMITTER_EMAIL=bot.invalid
 echo own > own.txt; git add own.txt; git commit --quiet -m "Own commit"; git push --quiet origin HEAD:refs/heads/side
 echo left > left.txt; git add left.txt; git commit --quiet -m "Left commit"
-""")
+"""
         bench.start()
         bench.ready()
         for bot in BOTS:
-            done = bench.ended(bench.send("work", bot=bot))
-            assert done["outcome"] == "completed" and journal(bench, "work")["code"] == 0, (done, journal(bench, "work"))
+            # A journal belongs to the bot that wrote it.
+            bench.script(f"work-{bot}", work)
+            done = bench.ended(bench.send(f"work-{bot}", bot=bot))
+            assert done["outcome"] == "completed" and journal(bench, f"work-{bot}")["code"] == 0, done
             bare = SITE.root / f"acme/{bot}.git"
             assert git(bare, "log", "-1", "--format=%s", "side") == "Own commit"
             bench.wait(lambda: "left.txt" in git(bare, "ls-tree", "--name-only", "main"), 60, "the runner's push")
