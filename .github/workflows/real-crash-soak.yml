@@ -47,10 +47,10 @@ jobs:
         run: |
           python3 -B tests/real_network_faults.py "$RUNNER_TEMP/under-test" --seed ${{ github.run_id }} --seconds 60 --rate .05 \
             --clock /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1
-      # Rust starts threads for its first minutes under load, so it needs a longer run to be judged.
+      # Rust's pool of threads takes most of an hour under load to reach its size, so it needs a longer run to be judged.
       - name: Show that the soak measures
         if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 'network'"
-        run: python3 -B tests/real_soak.py "$RUNNER_TEMP/under-test" --seed ${{ github.run_id }} ${{ matrix.runner == 'rust' && '--minutes 32 --connection-files 1' || '--minutes 2' }}
+        run: python3 -B tests/real_soak.py "$RUNNER_TEMP/under-test" --seed ${{ github.run_id }} ${{ matrix.runner == 'rust' && '--minutes 40 --connection-files 1' || '--minutes 2' }}
       - name: Show that the soak finds a leak
         if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 'network'"
         run: python3 -B tests/real_soak.py "$RUNNER_TEMP/under-test" --seed ${{ github.run_id }} --minutes 2 --leak 1000 ${{ matrix.runner == 'rust' && '--connection-files 1' || '' }}
@@ -67,7 +67,7 @@ jobs:
       group: soak-${{ matrix.runner }}-${{ github.ref }}
       cancel-in-progress: true
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 130
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -76,7 +76,7 @@ jobs:
         if: matrix.runner == 'blood'
       - uses: ./.github/actions/rust-runner
         if: matrix.runner == 'rust'
-      - run: python3 -B tests/real_soak.py "${BLOOD_RUNNER:-$RUST_RUNNER}" --seed ${{ github.run_id }} --minutes 32 ${{ matrix.runner == 'rust' && '--connection-files 1' || '' }}
+      - run: python3 -B tests/real_soak.py "${BLOOD_RUNNER:-$RUST_RUNNER}" --seed ${{ github.run_id }} ${{ matrix.runner == 'rust' && '--minutes 90 --connection-files 1' || '--minutes 32' }}
   sanitizers:
     if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma'
     concurrency:
