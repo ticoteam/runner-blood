@@ -1512,14 +1512,18 @@ def old_session_folders(company):
         hub.call("POST", f"tasks/{task}/move", dict(to="closed", why="The anvil is sold"))
 
     made = {name: task("folders", name, step) for name, step in (
-        ("sold", "true"), ("drafted", "echo draft > draft.txt"), ("open", "true"),
-        ("built", "echo node_modules > .gitignore && git add .gitignore && " + COMMIT.format(".gitignore") + " && git push -q && "
-                  "mkdir node_modules && echo x > node_modules/a.js"))}
+        ("sold", "true"), ("drafted", "echo draft > draft.txt"), ("open", "true"))}
     made["left"] = task("leaver", "left")
-    folders = {name: folder_of(name) for name in made}
     for name in made.values():
         over(name)
     time.sleep(3)  # what follows a turn: its push and its look at the folder
+    # This turn pushes by itself, so it comes after the others. The Rust runner gives up on a push that meets another
+    # one, and the worktree then stays. For this runner tests/bot_folder.py lets two meet.
+    made["built"] = task("folders", "built", "echo node_modules > .gitignore && git add .gitignore && " + COMMIT.format(".gitignore")
+                         + " && git push -q && mkdir node_modules && echo x > node_modules/a.js")
+    over(made["built"])
+    time.sleep(3)
+    folders = {name: folder_of(name) for name in made}
     assert computer.stop() == 0
     assert all(folder.is_dir() for folder in folders.values()), folders
     for name in ("sold", "drafted", "built"):
