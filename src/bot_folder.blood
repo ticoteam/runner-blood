@@ -792,10 +792,10 @@ priv fn left_row(name: str, why: str, stamp: str) -> std.json.Value {
 priv fn shared_git(folder: str) -> str needs { std.sys.Fs } {
     let own = "$folder/.git"
     if is_folder(own) { return own }
-    let (_, named) = cut_at(std.sys.Fs.read_text(own) ?? "", "gitdir: ")
+    let (_, named) = cut_at(bot_text(own) ?? "", "gitdir: ")
     if named.is_empty() { return "" }
     let place = below(folder, named.trim())
-    let shared = (std.sys.Fs.read_text("$place/commondir") ?? "").trim().clone()
+    let shared = (bot_text("$place/commondir") ?? "").trim().clone()
     if shared.is_empty() { "" } else { std.sys.Fs.resolve(below(place, shared)) ?? "" }
 }
 
@@ -906,7 +906,7 @@ priv fn folder_marks(folder: str) -> Vec<FolderMarked> needs { std.sys.Fs } {
         // One that was cut short itself says nothing, so it counts for every
         // unpushed commit.
         let file = "$place/${entry.name}"
-        let said = json(std.sys.Fs.read_text(file) ?? "")
+        let said = json(bot_text(file) ?? "")
         let since = string(said, "since")
         marks.push(FolderMarked { file, run: string(said, "run"), since: if valid_commit(since) { since } else { "" },
             granted: texts(field(said, "granted")) })
@@ -944,7 +944,7 @@ priv fn folder_idle(folder: str, env: Vec<str>, running: Vec<str>) needs { std.s
 }
 
 priv fn held_changes(folder: str) -> Vec<str> needs { std.sys.Fs } {
-    folder_lines(std.sys.Fs.read_text("${shared_git(folder)}/$FOLDER_HELD") ?? "")
+    folder_lines(bot_text("${shared_git(folder)}/$FOLDER_HELD") ?? "")
 }
 
 // Two worktrees can be looked over at once. The kernel frees the lock when

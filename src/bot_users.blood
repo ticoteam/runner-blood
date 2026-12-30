@@ -11,6 +11,12 @@ priv const BOT_USERS: str = "TICO_RUNNER_BOT_UIDS"
 // The user of what belongs to no bot and still runs someone else's program.
 priv const CHECK_USER: str = ".check"
 
+// The user of the shared browser, which shows pages of strangers.
+priv const BROWSER_USER: str = ".browser"
+// The user of the hub's short background prompts.
+priv const PROMPTS_USER: str = ".prompts"
+priv const BOT_TEXT: u64 = 16777216
+
 priv fn users_told(which: i32) -> str needs { Local } {
     let room = std.bytes.Bytes.zeroed(8192)
     let size = if which < 0 { Local.users_problem(mut room.slice_mut(0, 8192)) } else { Local.users_place(which, mut room.slice_mut(0, 8192)) }
@@ -54,6 +60,67 @@ priv fn own_settings(mut vars: Map<str, str>) needs { Local } {
     vars.insert("HOME", empty_or(users_told(0), "/nonexistent"))
     let scratch = empty_or(users_told(1), "/nonexistent")
     for name in ["TMPDIR", "TMP", "TEMP"] { vars.insert(name.clone(), scratch.clone()) }
+}
+
+// A command that the runner waits for. The library starts it with the rights
+// this process really has, which are root's, so for a bot this program goes
+// first: it becomes the bot's user and then turns into the command.
+priv fn bot_command(program: str, args: Vec<str>) -> std.sys.Command {
+    let user: u32 = 0
+    let own = ""
+    provide { Local } {
+        user = Local.users_acting()
+        if user != 0 { own = own_program() }
+    }
+    if user == 0 {
+        let plain = std.sys.command(program)
+        plain.args = args.clone()
+        return plain
+    }
+    // Without its own path this program is not found, and nothing runs.
+    let cmd = std.sys.command(empty_or(own, "/nonexistent"))
+    cmd.args = ["as-bot", "$user", program.clone()]
+    for word in args { cmd.args.push(word.clone()) }
+    cmd
+}
+
+// The child side of it.
+priv fn as_bot(args: Vec<str>) -> u8 needs { Local, std.sys.Stdio } {
+    let user = std.num.parse_u64(arg(args, 1)) ?? 0
+    if args.len() > 2 && user < 2147483648 {
+        let words = std.bytes.Bytes.new()
+        for i in 2..args.len() { words.push_bytes(args[i]); words.push_byte(0) }
+        let _ = Local.users_exec(user, words.view_of())
+    }
+    give_up("this command did not start, because it could not become its bot's user")
+}
+
+// A file in a bot's reach, or nothing when it is larger than `most`. The run
+// loop serves every bot, and reading a pipe that one of them left there would
+// stop it for good.
+priv fn bot_bytes(path: str, most: u64) -> Option<std.bytes.Bytes> {
+    let size: i64 = 0
+    let wide: u64 = 16384
+    let room = std.bytes.Bytes.zeroed(16384)
+    provide { Local } {
+        size = Local.plain_text(path, mut room.slice_mut(0, 16384))
+        if size > 16384 && size.to_u64() <= most {
+            wide = size.to_u64()
+            room = std.bytes.Bytes.zeroed(wide)
+            size = Local.plain_text(path, mut room.slice_mut(0, wide))
+        }
+    }
+    // One that grew in between is read again the next time.
+    if size < 0 || size.to_u64() > wide || size.to_u64() > most { return .None }
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(room.view_of()[0..size.to_u64()])
+    .Some(data)
+}
+
+priv fn bot_text(path: str) -> Option<str> {
+    let .Some(data) = bot_bytes(path, BOT_TEXT) else { return .None }
+    let text = data.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(text)
 }
 
 // A computer's own sign-in is the runner's. A bot with its own user has only
@@ -107,11 +174,15 @@ priv fn desk_known(peer: u64, bot: str) -> bool needs { Local } {
 // What a stopped runner left in the folders of every bot it knew.
 priv fn users_sweep() needs { Local, std.sys.Fs } {
     let i: u64 = 0
-    while Local.act_next(i) == 1 {
+    loop {
+        let there = Local.act_next(i)
+        if there == 0 { break }
+        i += 1
+        if there != 1 { continue }
         sweep_real_homes(".")
         let _ = agy_scratch_sweep(".")
         let _ = try std.sys.Fs.remove_tree(TURN_NOTES)
-        i += 1
+        let _ = try std.sys.Fs.remove_tree(PROMPT_FOLDER)
     }
     let _ = Local.act("")
 }

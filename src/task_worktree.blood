@@ -201,6 +201,17 @@ priv fn origin_matches(origin: str, w: TaskCheckout) -> bool {
 
 // ---- Git ----
 
+// This computer's own setting. For a bot with its own user the folders are the
+// bot's, and what leads to the runner's own sign-in is left out.
+priv fn work_setting(name: str) -> str needs { Local } {
+    if Local.users_acting() == 0 { return host_env(name) }
+    if name == "HOME" { return empty_or(users_told(0), "/nonexistent") }
+    if name == "TMPDIR" { return empty_or(users_told(1), "/nonexistent") }
+    for own in ["USER", "LOGNAME", "SSH_AUTH_SOCK", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "VIRTUAL_ENV", "CONDA_PREFIX",
+        "PYENV_ROOT", "CARGO_HOME", "RUSTUP_HOME", "GOPATH"] { if name == own { return "" } }
+    host_env(name)
+}
+
 // What Git sees without any credential, except that a repository the hub
 // does not know uses the Git sign-in this computer already has.
 priv fn work_basis(machine: bool) -> Vec<str> needs { Local, std.sys.Fs } {
@@ -212,7 +223,7 @@ priv fn work_basis(machine: bool) -> Vec<str> needs { Local, std.sys.Fs } {
         names.push("GIT_CONFIG_SYSTEM")
     }
     for name in names {
-        let value = host_env(name)
+        let value = work_setting(name)
         if !value.is_empty() { env.push("$name=$value") }
     }
     let own = std.sys.Fs.resolve(team_program()) ?? ""
@@ -263,12 +274,12 @@ priv fn work_git(folder: str, env: Vec<str>, args: Vec<str>) -> GitSaid needs { 
 }
 
 priv fn work_git_for(folder: str, env: Vec<str>, args: Vec<str>, seconds: u64) -> GitSaid needs { std.sys.Process } {
-    let cmd = std.sys.command("/usr/bin/git")
-    cmd.cwd = folder.clone()
-    cmd.args = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "status.showUntrackedFiles=normal",
+    let words: Vec<str> = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "status.showUntrackedFiles=normal",
         "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "protocol.ssh.allow=always",
         "-c", "protocol.file.allow=always", "-c", "http.followRedirects=false"]
-    for arg in args { cmd.args.push(arg.clone()) }
+    for arg in args { words.push(arg.clone()) }
+    let cmd = bot_command("/usr/bin/git", words)
+    cmd.cwd = folder.clone()
     cmd.env = .Some(env.clone())
     cmd.timeout_ns = seconds * 1000000000
     let done = std.sys.Process.run(cmd) catch {
@@ -356,7 +367,7 @@ priv fn read_proof(w: TaskCheckout) -> std.json.Value needs { std.sys.Fs } fails
     if !is_present(file) { return .Null }
     let stat = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => fail kept("Worktree proof cannot be read; left as it is") }
     if !(stat.kind is .File) || stat.len > 1048576 { fail kept("Worktree proof is not a regular file; left as it is") }
-    let proof = json(std.sys.Fs.read_text(file) ?? "")
+    let proof = json(bot_text(file) ?? "")
     if number(proof, "schema", 0) != 1 { fail kept("Worktree proof is invalid; left as it is") }
     proof
 }
@@ -643,13 +654,12 @@ priv fn work_setup(mut w: TaskCheckout, full: str) needs { Local, std.sys.Clock,
 }
 
 priv fn setup_problem(command: str, full: str) -> str needs { Local, std.sys.Process } {
-    let child = std.sys.command("/bin/sh")
-    child.args = ["-c", "exec >/dev/null 2>&1; eval \"$$1\"", "sh", command.clone()]
+    let child = bot_command("/bin/sh", ["-c", "exec >/dev/null 2>&1; eval \"$$1\"", "sh", command.clone()])
     child.cwd = full.clone()
     let env: Vec<str> = []
     for name in ["PATH", "HOME", "SHELL", "LANG", "LC_ALL", "TZ", "TMPDIR", "VIRTUAL_ENV", "CONDA_PREFIX", "PYENV_ROOT", "CARGO_HOME",
         "RUSTUP_HOME", "GOPATH", "JAVA_HOME"] {
-        let value = host_env(name)
+        let value = work_setting(name)
         if !value.is_empty() { env.push("$name=$value") }
     }
     child.env = .Some(env)

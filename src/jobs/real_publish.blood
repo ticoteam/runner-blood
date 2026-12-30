@@ -253,7 +253,7 @@ priv fn publish_read(root: str, rel: str) -> PublishFile needs { std.sys.Fs } {
     if found.len == 0 { return publish_no("An empty file is not published") }
     if found.len > PUBLISH_BYTES { return publish_no("A file is at most 25 MB; this one is ${found.len / 1048576} MB") }
     if query_quote(rel).len() + query_quote(name).len() > PUBLISH_ROUTE - 700 { return publish_no("its name is too long") }
-    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return publish_no("$rel could not be read") }
+    let .Some(data) = bot_bytes(path, PUBLISH_BYTES) else { return publish_no("$rel could not be read") }
     if data.len() > PUBLISH_BYTES { return publish_no("A file is at most 25 MB") }
     if publish_program(name, data) { return publish_no("$name is a program, so it is never published") }
     PublishFile { data, modified: found.modified.ns }
@@ -381,7 +381,7 @@ priv fn publish_plan(given: std.json.Value, root: str) -> PublishPlan needs { st
     for name in ["bot.yaml", "employee.yaml"] {
         let found = std.sys.Fs.lstat("$root/$name") catch { std.sys.IoError { .. } => continue }
         if !(found.kind is .File) || found.len > 1000000 { return PublishPlan { problem: "its $name cannot be read" } }
-        let text = std.sys.Fs.read_text("$root/$name") catch { _ => return PublishPlan { problem: "its $name cannot be read" } }
+        let .Some(text) = bot_text("$root/$name") else { return PublishPlan { problem: "its $name cannot be read" } }
         let plan = yaml_publish(text)
         if !plan.problem.is_empty() { return plan }
         if plan.told { return PublishPlan { told: true, folders: publish_folder_names(plan.folders) } }

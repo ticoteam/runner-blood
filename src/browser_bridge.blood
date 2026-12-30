@@ -67,6 +67,14 @@ priv fn open_browser_bridge(mut h: BrowserHost, config: std.json.Value) needs { 
     let program = own_program()
     if program.is_empty() { return }
     h.live = BrowserBridge { on: true, program: program.clone(), root: "$state/browsers", window: flag(config, "browser_window") }
+    // It shows pages of strangers, so where bots have users it has one too, and
+    // no way to the screen of whoever started the runner.
+    let was = if Local.users_on() != 0 { Local.act(BROWSER_USER) } else { 0 }
+    if Local.users_on() != 0 {
+        h.live.root = "${users_told(0)}/browsers"
+        h.live.window = false
+    }
+    defer Local.act_back(was)
     h.enabled = true
     h.browser = true
     let until = Local.elapsed_us() / 1000 + 30000
@@ -76,8 +84,11 @@ priv fn open_browser_bridge(mut h: BrowserHost, config: std.json.Value) needs { 
 
 priv fn bridge_vars() -> Map<str, str> needs { Local } {
     let vars = real_inherited()
-    for name in ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "TICO_BROWSER_PATH",
-        "TICO_SANDBOX_RUNTIME"] {
+    let names: Vec<str> = ["TICO_BROWSER_PATH", "TICO_SANDBOX_RUNTIME"]
+    if Local.users_acting() == 0 {
+        for name in ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] { names.push(name.clone()) }
+    }
+    for name in names {
         let value = host_env(name)
         if !value.is_empty() { vars.insert(name.clone(), value) }
     }
@@ -238,7 +249,9 @@ priv fn bridge_start(mut b: BrowserBridge, profile: str, now: u64) -> bool needs
         if oldest.is_empty() { return false }
         bridge_leave(mut b, oldest, now)
     }
+    let was = if Local.users_on() != 0 { Local.act(BROWSER_USER) } else { 0 }
     let opened = spawn_at(b.program, "live\nbrowser", "/", environment_text(bridge_vars()), "")
+    Local.act_back(was)
     let .Some(child) = opened else { return false }
     b.seats.push(BridgeSeat { profile: profile.clone(), child, used: now })
     true

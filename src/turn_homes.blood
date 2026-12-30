@@ -392,7 +392,7 @@ priv fn prepare_shell(mut pool: Pool, mut t: Turn, runtime: str) -> bool needs {
 // refreshed is returned while this attempt can still be settled.
 priv fn real_rotation(mut t: Turn) needs { std.sys.Fs } {
     if t.real.plan_file.is_empty() || !t.rotation.subscription.is_empty() || t.lease.lost { return }
-    let now = std.sys.Fs.read_text(t.real.plan_file) catch { std.sys.IoError { .. } | std.Malformed { .. } => return }
+    let .Some(now) = bot_text(t.real.plan_file) else { return }
     if now == t.real.plan_written || !complete_login(now) { return }
     t.real.plan_written = now.clone()
     t.rotation = Rotation { subscription: t.real.plan.clone(), version: t.real.plan_revision, value: 0, attempt_only: true, login: now }

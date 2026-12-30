@@ -1,8 +1,9 @@
 /* A user of its own for every bot, on a Linux computer whose runner is root.
  *
  * The state folder holds users/BOT and the projects folder .bots/BOT. Both
- * belong to the bot's user, and that ownership is the only record of which
- * number is whose. While the runner works for one bot it acts as that user:
+ * belong to the bot's user. The file bot-users beside them keeps every number
+ * that was ever given out, so one whose folders were deleted never becomes
+ * another bot's: whatever its owner left elsewhere stays out of reach. While the runner works for one bot it acts as that user:
  * the kernel then checks its own file work against the bot's rights, every
  * relative path lies below users/BOT, and every command it starts becomes that
  * user for good. Only the file identity changes, so a bot can never signal the
@@ -44,14 +45,15 @@ void dev_users_thread(void);
 int dev_leave_root(uint32_t uid, uint32_t gid);
 
 #ifdef __linux__
-struct user { char name[NAME + 1]; uid_t uid; };
+struct user { char name[NAME + 1]; uid_t uid; int kept; };
 static struct {
-    int on, guest, state, folders, homes, acting;
+    int on, guest, state, folders, homes, acting, book;
+    off_t written;
     uid_t first, last, highest;
     char root[PATH_MAX], projects[PATH_MAX], problem[PATH_MAX + 256];
     struct user *list;
     size_t count;
-} users = {.state = -1, .folders = -1, .homes = -1};
+} users = {.state = -1, .folders = -1, .homes = -1, .book = -1};
 
 #define PROBLEM(...) (snprintf(users.problem, sizeof users.problem, __VA_ARGS__), 0)
 
@@ -75,7 +77,9 @@ void dev_users_thread(void) {
 
 static int plain_name(const char *name) {
     size_t n = strlen(name);
-    if (!n || n > NAME || (*name == '.' && strcmp(name, ".check") && strncmp(name, ".job-", 5))) return 0;
+    if (!n || n > NAME) return 0;
+    /* The runner's own names. The hub has no bot whose name starts with a dot. */
+    if (*name == '.' && strcmp(name, ".check") && strcmp(name, ".browser") && strcmp(name, ".prompts") && strncmp(name, ".job-", 5)) return 0;
     return strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == n;
 }
 
@@ -119,9 +123,70 @@ static int add(const char *name, uid_t uid) {
     if (!list) return PROBLEM("there is no memory left");
     users.list = list;
     snprintf(list[users.count].name, sizeof list->name, "%s", name);
+    list[users.count].kept = 0;
     list[users.count++].uid = uid;
     if (uid > users.highest) users.highest = uid;
     return 1;
+}
+
+/* Puts a number on the disk before anything can belong to it. A line cut short
+ * by a full disk is taken back, so that the next one starts on its own. */
+static int keep_number(struct user *user) {
+    char line[NAME + 16];
+    if (user->kept) return 1;
+    int n = snprintf(line, sizeof line, "%u %s\n", user->uid, user->name);
+    if (users.book < 0) return PROBLEM("%s/bot-users cannot be used", users.root);
+    if (write(users.book, line, (size_t)n) != n || fsync(users.book)) {
+        int why = errno;
+        if (ftruncate(users.book, users.written)) { close(users.book); users.book = -1; }
+        return PROBLEM("%s/bot-users could not be written (%s)", users.root, strerror(why));
+    }
+    users.written += n;
+    return user->kept = 1;
+}
+
+/* Every number given out so far. Only the runner itself writes it. */
+static int read_book(void) {
+    int flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, made = 0;
+    char line[NAME + 32];
+    struct stat info;
+    int fd = openat(users.state, "bot-users", users.guest ? O_RDONLY | flags : O_RDWR | O_APPEND | flags);
+    if (fd < 0 && errno == ENOENT && !users.guest) {
+        fd = openat(users.state, "bot-users", O_RDWR | O_APPEND | O_CREAT | O_EXCL | flags, 0600);
+        made = fd >= 0 && !fsync(users.state);
+        if (!made && fd >= 0) { close(fd); fd = -1; }
+    }
+    if (fd < 0 || fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_uid || info.st_nlink != 1) {
+        if (fd >= 0) close(fd);
+        return PROBLEM("%s/bot-users, where the numbers of the bots are kept, cannot be used", users.root);
+    }
+    int copy = dup(fd), ok = copy >= 0;
+    FILE *file = ok ? fdopen(copy, "r") : NULL;
+    if (!file && copy >= 0) close(copy);
+    ok = file != NULL;
+    while (ok && fgets(line, sizeof line, file)) {
+        char *end = strchr(line, '\n'), *name;
+        /* The power failed while this was written. Nobody has the number yet. */
+        if (!end && feof(file) && strlen(line) < sizeof line - 1) break;
+        users.written += (off_t)strlen(line);
+        if (end) *end = 0;
+        unsigned long long number = strtoull(line, &name, 10);
+        ok = end && isdigit((unsigned char)*line) && *name == ' ' && number >= 1000 && number <= INT32_MAX && plain_name(++name);
+        /* A number of an earlier range stays its bot's, and is not used here. */
+        if (!ok || number < users.first || number > users.last) continue;
+        int at = known(name);
+        if (at < 0) ok = add(name, (uid_t)number);
+        else {
+            for (size_t i = 0; ok && i < users.count; ++i) ok = (int)i == at || users.list[i].uid != number;
+            users.list[at].uid = (uid_t)number;
+            if (number > users.highest) users.highest = (uid_t)number;
+        }
+        if (ok) users.list[known(name)].kept = 1;
+    }
+    if (file) { ok = ok && !ferror(file); fclose(file); }
+    if (ok && !users.guest) ok = !ftruncate(fd, users.written);
+    if (!ok || users.guest) close(fd); else users.book = fd;
+    return ok ? 1 : PROBLEM("%s/bot-users is damaged; without it a bot could get a user number that another one had", users.root);
 }
 
 /* One private folder of this user. A runner that stopped in between leaves
@@ -136,8 +201,7 @@ static int give(int parent, const char *name, uid_t uid) {
     return ok;
 }
 
-/* Called as the runner. The folder below the state folder comes first, so a
- * number is always on record there before anything else belongs to it. */
+/* Called as the runner. */
 static int make_user(const char *name) {
     int at = known(name);
     if (at < 0) {
@@ -145,11 +209,11 @@ static int make_user(const char *name) {
         if (users.guest) return PROBLEM("%s has no user yet, and only the runner gives one", name), -1;
         uid_t uid = users.highest ? users.highest + 1 : users.first;
         if (uid > users.last) return PROBLEM("every user number of TICO_RUNNER_BOT_UIDS is taken"), -1;
-        if (!give(users.folders, name, uid)) return PROBLEM("%s/users/%s could not be made (%s)", users.root, name, strerror(errno)), -1;
         if (!add(name, uid)) return -1;
         at = (int)users.count - 1;
     }
     uid_t uid = users.list[at].uid;
+    if (!users.guest && !keep_number(&users.list[at])) return -1;
     if (!give(users.folders, name, uid)) return PROBLEM("%s/users/%s could not be made (%s)", users.root, name, strerror(errno)), -1;
     if (*name != '.' && !give(users.homes, name, uid))
         return PROBLEM("%s/.bots/%s could not be made (%s)", users.projects, name, strerror(errno)), -1;
@@ -187,9 +251,12 @@ uint32_t dev_users_number(const char *bot, size_t n) {
     return 0;
 }
 
-/* The bots that have a user already, one at a time, for the work of a start. */
+/* The bots that have a user already, one at a time. 0 after the last one, and
+ * 2 for one that has no folder any more, whom the runner does not act for. */
 int32_t dev_act_next(uint64_t at) {
+    struct stat info;
     if (!users.on || at >= users.count) return 0;
+    if (fstatat(users.folders, users.list[at].name, &info, AT_SYMLINK_NOFOLLOW)) { act_as(RUNNER); return 2; }
     act_as((int)at + FIRST_BOT);
     return 1;
 }
@@ -220,6 +287,23 @@ int dev_users_become(uint32_t uid) {
     pid_t parent = getppid();
     return dev_leave_root(uid, uid) && !prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) &&
         !prctl(PR_SET_PDEATHSIG, SIGKILL) && getppid() == parent;
+}
+
+/* Replaces this process with a program that runs as this user for good. The
+ * words end with a zero byte each. Returns only when it cannot. */
+int32_t dev_users_exec(uint64_t uid, const char *words, size_t n) {
+    char *argv[256], *copy;
+    size_t count = 0;
+    if (uid < 1000 || uid > INT32_MAX || uid == NO_USER || !n || words[n - 1] || *words != '/' || !(copy = malloc(n))) return 0;
+    memcpy(copy, words, n);
+    for (size_t at = 0; at < n; at += strlen(copy + at) + 1) {
+        if (count == sizeof argv / sizeof *argv - 1) return 0;
+        argv[count++] = copy + at;
+    }
+    argv[count] = NULL;
+    if (!dev_users_become((uint32_t)uid)) return 0;
+    execv(argv[0], argv);
+    return 0;
 }
 
 static int others_left(uid_t uid) {
@@ -357,9 +441,12 @@ static int read_owners(int folder, const char *path) {
         }
         int at = known(entry->d_name);
         if (at < 0) ok = add(entry->d_name, info.st_uid);
-        else if (users.list[at].uid != info.st_uid) ok = PROBLEM("%s/%s belongs to another user than the bot's other folder", path, entry->d_name);
+        else if (users.list[at].uid != info.st_uid)
+            ok = PROBLEM("%s/%s belongs to user %u, and this bot is user %u", path, entry->d_name, info.st_uid, users.list[at].uid);
     }
     closedir(dir);
+    /* Folders from before there was a record. */
+    for (size_t i = 0; ok && !users.guest && i < users.count; ++i) ok = keep_number(&users.list[i]);
     return ok;
 }
 
@@ -479,7 +566,7 @@ int32_t dev_users_start(const char *range, size_t rn, const char *projects, size
         if (!stat(path, &info) && !info.st_uid && !(info.st_mode & 077)) (void)!chmod(path, 0711);
     }
     if ((users.folders = root_folder(users.state, "users")) < 0) return PROBLEM("%s/users cannot be used", users.root);
-    if (!open_projects()) return 0;
+    if (!open_projects() || !read_book()) return 0;
     snprintf(path, sizeof path, "%s/users", users.root);
     if (!read_owners(users.folders, path)) return 0;
     snprintf(path, sizeof path, "%s/.bots", users.projects);
@@ -493,6 +580,7 @@ uint32_t dev_users_acting(void) { return 0; }
 int dev_users_foreign(uint32_t owner) { (void)owner; return 0; }
 void dev_users_thread(void) {}
 int dev_users_become(uint32_t uid) { (void)uid; return 0; }
+int32_t dev_users_exec(uint64_t uid, const char *words, size_t n) { (void)uid; (void)words; (void)n; return 0; }
 int32_t dev_act(const char *bot, size_t n) { (void)bot; (void)n; return 0; }
 void dev_act_back(int32_t before) { (void)before; }
 int32_t dev_act_now(void) { return 0; }

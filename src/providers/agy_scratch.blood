@@ -18,7 +18,7 @@ priv fn agy_scratch_bound(base: str, name: str) -> PageScratch needs { std.sys.F
     let record = std.path.join(root, name)
     let before = std.sys.Fs.lstat(record) catch { std.sys.IoError { .. } => return PageScratch {} }
     if before.kind != .File || before.nlink != 1 || before.len > 160 { return PageScratch {} }
-    let line = std.sys.Fs.read_text(record) catch { std.sys.IoError { .. } | std.Malformed { .. } => return PageScratch {} }
+    let .Some(line) = bot_text(record) else { return PageScratch {} }
     let after = std.sys.Fs.lstat(record) catch { std.sys.IoError { .. } => return PageScratch {} }
     if after.kind != .File || after.inode != before.inode || after.dev != before.dev || after.nlink != 1 ||
         line.len() != before.len { return PageScratch {} }

@@ -51,9 +51,7 @@ priv struct WorktreeDesk {
 }
 
 priv fn open_worktree_desk(config: std.json.Value, base: RealTurn, live: bool) -> WorktreeDesk needs { Local, std.sys.Fs } {
-    // It works on the checkouts of all bots in one child, which no single
-    // bot's user could do.
-    if !live || !base.projects.starts_with("/") || Local.users_on() != 0 { return WorktreeDesk {} }
+    if !live || !base.projects.starts_with("/") { return WorktreeDesk {} }
     // A new process tries what the last one was still waiting to try again.
     let _ = try std.sys.Fs.remove(PASS_MEMORY)
     // No turn of the last process runs any more.
@@ -313,10 +311,31 @@ priv fn copies_tick(mut d: WorktreeDesk, active: Vec<Turn>, open: bool, now: u64
         ask.push("masks", json(masks))
         ask.push("row", row)
         let copy = CopyRun { link: string(row, "id"), run: RealRun {} }
-        if real_run_open(mut copy.run, own_program(), ["worktree-copy"], d.root, real_inherited(), ask.finish().encode(), now + COPY_RUN) {
+        if real_run_open(mut copy.run, own_program(), ["worktree-copy"], d.root, pass_vars(), ask.finish().encode(), now + COPY_RUN) {
             d.copies.push(move copy)
         }
     }
+}
+
+// Whether any bot has a folder for tasks. Each has its own where bots have
+// users.
+priv fn tasks_present(workspace: str) -> bool needs { Local, std.sys.Fs } {
+    if Local.users_on() == 0 { return is_folder("$workspace/tasks") }
+    for bot in std.sys.Fs.list("$workspace/.bots") ?? [] { if is_folder("$workspace/.bots/${bot.name}/tasks") { return true } }
+    false
+}
+
+// The child works as the user of each checkout's bot, and holds the runner's
+// token, so it starts as the runner. Only the runner gives out user numbers.
+priv fn pass_vars() -> Map<str, str> needs { Local } {
+    let vars = real_inherited()
+    if Local.users_on() != 0 { vars.insert(BOT_USERS.clone(), host_env(BOT_USERS)) }
+    vars
+}
+
+priv fn pass_users(taken: Vec<std.json.Value>) needs { Local } {
+    if Local.users_on() == 0 { return }
+    for action in taken { Local.act_back(Local.act(text_bot(string(action, "owner")))) }
 }
 
 // True when the hub should hear of a change now.
@@ -338,7 +357,7 @@ priv fn worktree_desk_tick(mut d: WorktreeDesk, active: Vec<Turn>, open: bool, l
     if !open || !d.heard || now < d.next { return false }
     // Whoever makes or attaches a checkout, with either runner, takes a lock in
     // this folder first. Without it there is nothing to ask the hub about.
-    if d.listed == 0 && d.actions.is_empty() && !is_folder("${d.workspace}/tasks") {
+    if d.listed == 0 && d.actions.is_empty() && !tasks_present(d.workspace) {
         d.wanted = false
         d.next = now + PASS_BUSY
         return false
@@ -349,10 +368,11 @@ priv fn worktree_desk_tick(mut d: WorktreeDesk, active: Vec<Turn>, open: bool, l
         if !hurry && now < d.next + quiet - PASS_BUSY { return false }
     }
     let words = pass_words(mut d, active, low, now)
+    pass_users(d.taken)
     d.wanted = false
     d.next = now + PASS_BUSY
     d.run = RealRun {}
-    d.busy = real_run_open(mut d.run, own_program(), ["worktree-pass"], d.root, real_inherited(), words, now + PASS_LIMIT)
+    d.busy = real_run_open(mut d.run, own_program(), ["worktree-pass"], d.root, pass_vars(), words, now + PASS_LIMIT)
     d.acting = d.busy && !d.taken.is_empty()
     if !d.busy { worktree_say(mut d, "could not start the check of this computer's task worktrees") }
     false

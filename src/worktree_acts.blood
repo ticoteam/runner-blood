@@ -162,7 +162,7 @@ priv fn unsaved_secret(path: str, env: Vec<str>, names: Vec<str>, forms: Vec<str
         let unread = "Could not inspect changed or untracked file safely; kept worktree"
         let stat = std.sys.Fs.lstat(file) catch { std.sys.IoError { .. } => fail kept(unread) }
         if !(stat.kind is .File) || stat.len > SAVED_BYTES { fail kept(unread) }
-        let bytes = std.sys.Fs.read(file) catch { std.sys.IoError { .. } => fail kept(unread) }
+        let .Some(bytes) = bot_bytes(file, SAVED_BYTES) else { fail kept(unread) }
         if looks_secret(std.text.from_utf8_lossy(bytes.view_of()), forms) { return true }
     }
     false

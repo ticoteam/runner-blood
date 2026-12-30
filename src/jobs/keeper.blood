@@ -21,6 +21,23 @@ priv const KEEP_REPLY: u64 = 20000000
 priv const KEEP_UNPACK: str = r#"exec 2>&1; mkdir -p "$1/out" "$1/tmp" && { [ -d "$1/work" ] || { { [ "$3" = 1 ] || { rm -rf "$1/new" && mkdir "$1/new"; }; } && { [ -z "$2" ] || tar -xzf "$2" -C "$1/new"; } && mv "$1/new" "$1/work"; }; }"#
 priv const KEEP_PACK: str = r#"[ -z "$(ls -A "$1/out")" ] || exec tar -czf - -C "$1/out" ."#
 priv const KEEP_CLEAR: str = r#"[ -L "$1" ] || chmod -R u+rwX "$1" 2>/dev/null; rm -rf "$1""#
+// What the user of a job still has in the places that everyone can write to.
+// The next job of this user would own it, and programs trust their user's own
+// files. Fails when something stays.
+priv const KEEP_TIDY: str = r#"me=$(id -u); [ "$me" != 0 ] || exit 1
+for place in /tmp /var/tmp /dev/shm /dev/mqueue /run/lock /var/crash; do
+  [ -d "$place" ] || continue
+  find "$place" -xdev -user "$me" -prune -exec chmod -R u+rwX {} + 2>/dev/null
+  find "$place" -xdev -user "$me" -prune -exec rm -rf {} + 2>/dev/null
+  [ -z "$(find "$place" -xdev -user "$me" -print 2>/dev/null | head -n 1)" ] || exit 1
+done
+for kind in shm:-m sem:-s msg:-q; do
+  file=/proc/sysvipc/${kind%%:*}
+  [ -r "$file" ] || continue
+  own() { awk -v me="$me" 'NR == 1 { for (i = 1; i <= NF; i++) { if ($i == "uid") u = i; if ($i == "cuid") c = i }; next } $u == me || $c == me { print $2 }' "$file"; }
+  for id in $(own); do ipcrm "${kind#*:}" "$id"; done
+  [ -z "$(own)" ] || exit 1
+done"#
 // The command comes from a file, because it may be long and have many lines.
 // The kernel ends a job before a turn, and turns come first on the processor.
 priv const KEEP_RUN: str = r#"exec </dev/null 2>&1; command=$(cat "$1") && rm -f "$1" || exit 126; echo 900 2>/dev/null >/proc/self/oom_score_adj; exec nice -n 10 /bin/sh -c "$command""#
@@ -280,7 +297,12 @@ priv fn keep_sweep(k: Keep) -> bool needs { Local, std.sys.Fs, runner.isolation.
 }
 
 priv fn keep_clear(mut k: Keep) -> bool needs { Local, std.sys.Fs, runner.isolation.Probe } {
-    let _ = keep_sweep(k)
+    let swept = keep_sweep(k)
+    if !k.user.is_empty() {
+        // Its folder keeps this user from the next job until all of it is gone.
+        let (code, _) = if swept { keep_tool(mut k, KEEP_TIDY, [], "/", real_inherited(), 65536, 10) } else { (-1, std.bytes.Bytes.new()) }
+        if code != 0 { return false }
+    }
     let gone = true
     for path in [keep_folder(k), keep_beside(k, ".checkout"), keep_beside(k, ".files"), keep_beside(k, ".command")] {
         if (try std.sys.Fs.lstat(path)) is .Err(_) { continue }

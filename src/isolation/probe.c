@@ -1425,7 +1425,7 @@ uint64_t dev_credential_lease(const char *path, size_t n, char *out, size_t cap)
  * dev_credential_next, for many clients at once and without ever waiting: a
  * question may stay open while its token is fetched. Its folder has a short
  * fixed name, because a socket path has little room. */
-enum { DESK_SEATS = 16, DESK_LINE = 4096, DESK_WAIT = 20000 };
+enum { DESK_SEATS = 64, DESK_GUEST = 16, DESK_LINE = 4096, DESK_WAIT = 20000 };
 static struct { int fd, asked; uid_t peer; uint64_t id, until; size_t used; char line[DESK_LINE]; } seats[DESK_SEATS];
 static struct { int server; char socket[100], tools[100], gh[110]; } desk = {.server = -1};
 static uint64_t desk_serial;
@@ -1449,13 +1449,16 @@ uint64_t dev_desk_open(const char *key, size_t kn, const char *program, size_t p
     char folder[80], self[PATH_MAX], name[33];
     if (!kn || kn > 32 || !text_of(name, sizeof name, key, kn) || strspn(name, "0123456789abcdef") != kn ||
         !text_of(self, sizeof self, program, pn) || *self != '/') return 0;
-    int size = snprintf(folder, sizeof folder, "/tmp/tico-cred-%lu-%s", (unsigned long)geteuid(), name);
+    /* In /tmp a bot could take the name first, while no runner has it, and no
+     * bot would get a token any more. */
+    const char *place = dev_users_on() ? "/run" : "/tmp";
+    int size = snprintf(folder, sizeof folder, "%s/tico-cred-%lu-%s", place, (unsigned long)geteuid(), name);
     if (size <= 0 || (size_t)size >= sizeof folder || (size_t)size > cap) return 0;
     snprintf(desk.socket, sizeof desk.socket, "%s/git.sock", folder);
     snprintf(desk.tools, sizeof desk.tools, "%s/bin", folder);
     snprintf(desk.gh, sizeof desk.gh, "%s/gh", desk.tools);
     if (!desk_whole(self)) {
-        int root = open("/tmp", O_DIRECTORY | O_CLOEXEC | O_RDONLY);
+        int root = open(place, O_DIRECTORY | O_CLOEXEC | O_RDONLY);
         int home = root < 0 ? -1 : private_dir(root, folder + 5);
         int tools = home < 0 ? -1 : private_dir(home, "bin");
         struct stat old;
@@ -1489,7 +1492,10 @@ uint64_t dev_desk_next(char *out, size_t cap) {
         int fd = quiet_socket(accept(desk.server, NULL, NULL));
         if (fd < 0) break;
         uid_t peer = peer_of(fd);
-        if (peer != geteuid() && peer && !dev_users_foreign(peer)) { close(fd); continue; }
+        int same = 0;
+        for (int j = 0; j < DESK_SEATS; ++j) same += seats[j].id && seats[j].peer == peer;
+        /* One bot that asks and never finishes leaves room for the others. */
+        if (peer != geteuid() && peer && (!dev_users_foreign(peer) || same >= DESK_GUEST)) { close(fd); continue; }
         seats[i].peer = peer;
         seats[i].fd = fd;
         seats[i].id = ++desk_serial * DESK_SEATS + (uint64_t)i;

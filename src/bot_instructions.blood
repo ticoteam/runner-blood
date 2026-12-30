@@ -22,7 +22,7 @@ priv fn is_plain(path: str) -> bool needs { std.sys.Fs } {
 priv fn plain_text(folder: str, name: str) -> Option<str> needs { std.sys.Fs } fails { Untidy } {
     let path = "$folder/$name"
     if !is_plain(path) { return .None }
-    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => fail Untidy { why: "$name cannot be read as text" } }
+    let .Some(text) = bot_text(path) else { fail Untidy { why: "$name cannot be read as text" } }
     .Some(text)
 }
 

@@ -34,11 +34,23 @@ priv struct PassMemory {
 }
 
 priv struct WorkPass {
+    // The folder that all bots share, and out of it the one of the bot whose
+    // checkout is in hand. They are the same where bots have no users.
+    shared: str = ""
     workspace: str = ""
     links: Vec<std.json.Value> = []
     memory: PassMemory = PassMemory {}
     ask: std.json.Value = .Null
     forms: Vec<str> = []
+}
+
+// From here on the pass works on one bot's checkouts, as that bot's user where
+// it has one. The hub's answers and what it remembers stay the runner's.
+priv fn pass_as(mut p: WorkPass, row: std.json.Value) -> i32 needs { Local } {
+    let bot = bot_of(row)
+    p.workspace = bot_projects(p.shared, bot)
+    if Local.users_on() == 0 { return 0 }
+    Local.act(bot)
 }
 
 priv fn wall_s() -> u64 needs { std.sys.Clock } { (std.time.wall_ns() / 1000000000).to_u64() }
@@ -263,7 +275,7 @@ test "a report keeps the hub's own stamp and counts are read in order" {
 priv fn checkout_metadata(workspace: str, full: str) -> str needs { std.sys.Fs } {
     let link = std.sys.Fs.lstat("$full/.git") catch { std.sys.IoError { .. } => return "" }
     if !(link.kind is .File) || link.len > 8192 { return "" }
-    let pointer = std.sys.Fs.read_text("$full/.git") ?? ""
+    let pointer = bot_text("$full/.git") ?? ""
     let given = (std.text.strip_prefix(pointer.trim(), "gitdir:") ?? "").trim()
     if given.is_empty() { return "" }
     let found = std.sys.Fs.resolve(if given.starts_with("/") { given } else { "$full/$given" }) ?? ""
@@ -279,12 +291,12 @@ priv struct CopyNote {
 
 priv fn copy_note(metadata: str) -> CopyNote needs { std.sys.Fs } {
     if metadata.is_empty() { return CopyNote {} }
-    let (first, rest) = cut_at(std.sys.Fs.read_text("$metadata/tico-backup") ?? "", "\n")
+    let (first, rest) = cut_at(bot_text("$metadata/tico-backup") ?? "", "\n")
     let (at, mark) = cut_at(first.trim(), " ")
     let note = CopyNote { at: std.num.parse_u64(at) ?? 0, late: mark == "timed-out", trouble: short_line(rest.trim(), 300) }
     // The other runner writes only the first file. A head that belongs to an
     // older copy than the last one says nothing.
-    let (when, head) = cut_at((std.sys.Fs.read_text("$metadata/tico-backup-head") ?? "").trim(), " ")
+    let (when, head) = cut_at((bot_text("$metadata/tico-backup-head") ?? "").trim(), " ")
     if when == at && commit_id(head) { note.head = head }
     note
 }
@@ -293,8 +305,8 @@ priv fn save_copy_note(metadata: str, trouble: str, late: bool, head: str) needs
     if metadata.is_empty() { return }
     let at = wall_s()
     let mark = if late { " timed-out" } else { "" }
-    let _ = try std.sys.write_text("$metadata/tico-backup-head", "$at $head")
-    let _ = try std.sys.write_text("$metadata/tico-backup", "$at$mark\n$trouble")
+    let _ = try std.sys.Fs.write_durable("$metadata/tico-backup-head", "$at $head", .Stable)
+    let _ = try std.sys.Fs.write_durable("$metadata/tico-backup", "$at$mark\n$trouble", .Stable)
 }
 
 // The report with what the last copy came to, and the copy to make now, if any.
@@ -332,6 +344,7 @@ priv fn copy_wanted(workspace: str, row: std.json.Value, mut report: std.json.Va
     let due = std.json.object()
     due.push("id", field(row, "id"))
     due.push("task_id", field(row, "task_id"))
+    due.push("owner", field(row, "owner"))
     due.push("repo", field(row, "repo"))
     due.push("path", .Str(path))
     due.push("head", .Str(head))
@@ -423,7 +436,9 @@ priv fn copy_out(mut w: TaskCheckout, head: str, known: str, now: Running, mut c
 // not answer holds up neither an action nor another copy.
 priv fn worktree_copy(ask: std.json.Value) -> u8 needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let row = field(ask, "row")
-    let w = row_checkout(string(ask, "workspace"), row)
+    let p = WorkPass { shared: string(ask, "workspace") }
+    let _ = pass_as(mut p, row)
+    let w = row_checkout(p.workspace, row)
     let head = string(row, "head")
     let c = CopyClock { end: std.sys.Clock.now() + COPY_LIMIT }
     let trouble = ""
@@ -542,6 +557,8 @@ priv fn take_action(mut p: WorkPass, action: std.json.Value)
         p.memory.links[slot].failures = 0
         p.memory.links[slot].retry_at = 0
     }
+    let was = pass_as(mut p, row)
+    defer Local.act_back(was)
     let o = WorkOrder { row: row.clone(), detail: read_detail(row), action: action.clone(), forms: p.forms.clone() }
     let trouble = ""
     let after = act_on(p, row, op, mut o) catch {
@@ -617,10 +634,13 @@ priv fn worktree_pass(name: str) -> u8
     let trouble = connect_hub(string(ask, "url"), string(ask, "token"), false)
     if !trouble.is_empty() || !workspace.starts_with("/") || workspace == "/" { return give_up("the worktree check could not start: $trouble") }
     ask = command_row(ask, "workspace", .Str(workspace.clone()))
+    // A program of the runner only learns which users there are.
+    let refused = users_begin(workspace, "")
+    if !refused.is_empty() { return give_up(refused) }
     if name == "copy" { return worktree_copy(ask) }
     let listing = registration_request(0, "runners/me/worktrees", "", "", false)
     if !success(listing) { return give_up("the hub did not list this computer's worktrees") }
-    let p = WorkPass { workspace: workspace.clone(), ask, links: rows(field(listing.body, "worktrees")) }
+    let p = WorkPass { shared: workspace.clone(), workspace: workspace.clone(), ask, links: rows(field(listing.body, "worktrees")) }
     let known = std.json.decode<PassMemory>(std.sys.Fs.read_text(PASS_MEMORY) ?? "{}") ?? PassMemory {}
     for link in known.links {
         for row in p.links { if string(row, "id") == link.id { p.memory.links.push(link.clone()); break } }
@@ -640,12 +660,14 @@ priv fn worktree_pass(name: str) -> u8
         let id = string(row, "id")
         if !identifier(id) { continue }
         let slot = memory_of(mut p.memory, id)
+        let was = pass_as(mut p, row)
         let report = look_at(p.workspace, row, mut p.memory.links[slot], true)
         let error = p.memory.links[slot].error.clone()
         // What this look found is newer than the last failed action. A refused
         // restore says more than the look at the folder it left alone.
         if !error.is_empty() && (field(report, "error").is_null() || error.contains(NOT_RESTORED)) { put(mut report, "error", .Str(error)) }
         let copy = copy_wanted(p.workspace, row, mut report)
+        Local.act_back(was)
         if !copy.is_null() { due.push(copy.encode()) }
         if !flag(p.ask, "stamp") { report = without_field(report, "record_updated") }
         reports.push(report.encode())

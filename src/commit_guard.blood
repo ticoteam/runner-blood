@@ -67,18 +67,18 @@ priv fn write_mark(folder: str, run: str, since: str, granted: Vec<str>) -> bool
 priv fn written_head(folder: str) -> str needs { std.sys.Fs } {
     let own = "$folder/.git"
     if !is_folder(own) {
-        let (_, named) = cut_at(std.sys.Fs.read_text(own) ?? "", "gitdir: ")
+        let (_, named) = cut_at(bot_text(own) ?? "", "gitdir: ")
         if named.is_empty() { return "" }
         own = below(folder, named.trim())
     }
-    let said = (std.sys.Fs.read_text("$own/HEAD") ?? "").trim().clone()
+    let said = (bot_text("$own/HEAD") ?? "").trim().clone()
     if commit_id(said) { return said }
     let branch = std.text.strip_prefix(said, "ref: ") ?? ""
     let shared = shared_git(folder)
     if branch.is_empty() || branch.contains("..") || shared.is_empty() { return "" }
-    let loose = (std.sys.Fs.read_text("$shared/$branch") ?? "").trim().clone()
+    let loose = (bot_text("$shared/$branch") ?? "").trim().clone()
     if commit_id(loose) { return loose }
-    for line in (std.sys.Fs.read_text("$shared/packed-refs") ?? "").split("\n") {
+    for line in (bot_text("$shared/packed-refs") ?? "").split("\n") {
         let (commit, name) = cut_at(line, " ")
         if name.trim() == branch && commit_id(commit) { return commit }
     }
@@ -120,7 +120,7 @@ priv fn turn_note(t: Turn, granted: Vec<str>) -> bool needs { std.sys.Fs } {
     let note = std.json.object()
     note.push("bot", .Str(t.bot.clone()))
     note.push("granted", json(std.json.encode(granted)))
-    (try std.sys.write_text("$TURN_NOTES/turn-${t.id}", note.finish().encode())) is .Ok(_)
+    (try std.sys.Fs.write_durable("$TURN_NOTES/turn-${t.id}", note.finish().encode(), .Stable)) is .Ok(_)
 }
 
 priv fn drop_turn_note(t: Turn) needs { std.sys.Fs } {
@@ -168,7 +168,7 @@ priv fn turn_checkouts(t: Turn) -> Vec<str> needs { std.sys.Fs } {
     let entries = std.sys.Fs.list(TURN_NOTES) catch { std.sys.IoError { .. } => return found }
     for entry in entries {
         if !entry.name.starts_with("made-${t.id}-") { continue }
-        let full = (std.sys.Fs.read_text("$TURN_NOTES/${entry.name}") ?? "").trim().clone()
+        let full = (bot_text("$TURN_NOTES/${entry.name}") ?? "").trim().clone()
         if full.starts_with("/") && !found.contains(full) && is_present("$full/.git") { found.push(full) }
     }
     found

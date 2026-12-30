@@ -1860,6 +1860,7 @@ uint64_t dev_git_capture(const char *cwd, size_t cn, const char *args_nul, size_
         NULL
     };
     int fd[2];
+    uint32_t user = dev_users_acting();
     if (pipe(fd) != 0) return UINT64_MAX;
     pid_t pid = fork();
     if (pid < 0) {
@@ -1878,6 +1879,7 @@ uint64_t dev_git_capture(const char *cwd, size_t cn, const char *args_nul, size_
         }
         dup2(fd[1], STDOUT_FILENO);
         if (fd[1] > 2) close(fd[1]);
+        if (user && !dev_users_become(user)) _exit(126);
         execve("/usr/bin/git", argv, git_env);
         _exit(127);
     }
@@ -2777,6 +2779,35 @@ int32_t dev_adopted(int64_t pid) {
     if (got < 0) return 1001;
     if (!got) return 1000;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+}
+
+/* A whole file that somebody else may have put there. Nothing but a plain file
+ * is read: a pipe, or a file that its owner holds a lease on, would keep the
+ * caller waiting for as long as that owner likes. The size of the file, whose
+ * text is in `out` when it fits there. */
+int64_t dev_plain_text(const char *path, size_t pn, uint8_t *out, size_t cap) {
+    char name[PATH_MAX];
+    struct stat info;
+    if (!pn || pn >= sizeof name || memchr(path, 0, pn)) return -1;
+    memcpy(name, path, pn);
+    name[pn] = 0;
+    int fd = open(name, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return -1;
+    size_t used = 0;
+    int64_t size = -1;
+    if (!fstat(fd, &info) && S_ISREG(info.st_mode)) {
+        size = info.st_size;
+        while ((uint64_t)size <= cap && used < cap) {
+            ssize_t got = read(fd, out + used, cap - used);
+            if (got < 0 && errno == EINTR) continue;
+            if (got < 0) { close(fd); return -1; }
+            if (!got) break;
+            used += (size_t)got;
+        }
+        if ((uint64_t)size <= cap) size = (int64_t)used;
+    }
+    close(fd);
+    return size;
 }
 
 /* The end of a file that somebody else writes. */

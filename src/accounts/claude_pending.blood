@@ -29,7 +29,7 @@ priv fn claude_bound(job: ClaudeJob) -> PageScratch needs { std.sys.Fs } {
     if before.kind != .File || before.nlink != 1 || before.len > 160 || (before.mode & 63u16) != 0 {
         return PageScratch {}
     }
-    let line = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return PageScratch {} }
+    let .Some(line) = bot_text(path) else { return PageScratch {} }
     let after = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return PageScratch {} }
     if after.kind != .File || after.inode != before.inode || after.dev != before.dev || after.nlink != 1 ||
         line.len() != before.len { return PageScratch {} }
