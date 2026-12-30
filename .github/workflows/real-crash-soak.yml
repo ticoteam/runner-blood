@@ -46,6 +46,9 @@ jobs:
       - name: Break its network
         if: matrix.part == 'network'
         run: python3 -B tests/real_network_faults.py "$RUNNER_TEMP/under-test" --seed ${{ github.run_id }} --seconds 120
+      - name: Take its hub away
+        if: "!cancelled() && steps.ready.outcome == 'success' && matrix.part == 'network'"
+        run: python3 -B tests/real_silence.py "$RUNNER_TEMP/under-test"
       # The clock is a library loaded into the runner, and a static program loads none.
       - id: dynamic
         uses: ./.github/actions/rust-runner
