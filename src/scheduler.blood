@@ -654,8 +654,8 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     defer repository_desk_shut(mut repositories)
     let probes = open_probe_desk(config, checkup.base.root, live)
     defer probe_desk_shut(mut probes)
-    let room = open_room_desk(config, checkup.base, chores, checkup.cloud)
-    defer room_desk_shut(mut room)
+    let clearing = open_room_desk(config, checkup.base, chores, checkup.cloud)
+    defer room_desk_shut(mut clearing)
     let idle_load = open_idle_load(live)
     defer idle_load_stop(mut idle_load)
     let trouble = open_error_log(string(config, "token"), live)
@@ -794,12 +794,12 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             chores_tick(mut chores, mut pool, active, at / 1000)
             relay_tick(mut pool.relay, active, at / 1000, mut scratch)
             let open = stop_at == 0 && !bridge.closing && restart.since.is_empty()
-            if worktree_desk_tick(mut trees, active, open, chores.level == "low" || room.low, at / 1000) { beat_at = 0 }
+            if worktree_desk_tick(mut trees, active, open, chores.level == "low" || clearing.low, at / 1000) { beat_at = 0 }
             watch_desk_tick(mut watching, negotiation.clock.snapshot, string(config, "runner_id"), open && claims_open && !hub_away(outage), at / 1000)
             if sessions_tick(mut sessions, mut pool, active, jobs.publish, negotiation.clock.snapshot, port, open && recovering.is_empty(), at / 1000, mut scratch) { beat_at = 0 }
             if repository_desk_tick(mut repositories, open, at / 1000) { beat_at = 0 }
             if probe_desk_tick(mut probes, negotiation.clock.snapshot, open, at / 1000) { beat_at = 0 }
-            if room_desk_tick(mut room, mut disk, chores, active, pool, jobs.publish, !negotiation.clock.snapshot.is_null(), open, at / 1000) { beat_at = 0 }
+            if room_desk_tick(mut clearing, mut disk, chores, active, pool, jobs.publish, !negotiation.clock.snapshot.is_null(), open, at / 1000) { beat_at = 0 }
             idle_load_tick(mut idle_load, port, open, at / 1000, mut scratch)
             errors_tick(mut trouble, active, feed.live, at / 1000)
             if fetch_tick(mut fetches, mut desk, pool.tools.socket, stop_at == 0, at / 1000) { idle_since = at }
