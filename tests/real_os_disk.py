@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 
-from real_os import RUNNER_TOKEN, call, eventually, root_call, suite
+from real_os import LINUX, RUNNER_TOKEN, call, eventually, root_call, suite
 
 DAY = 86400
 GIT = dict(PATH="/usr/bin:/bin", HOME="/dev/null", LC_ALL="C", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1",
@@ -119,28 +119,34 @@ def one_story(bench):
 
 
 def full(suite):
-    """With no room at all a turn's result is not lost or told twice, and the runner recovers when there is room."""
+    """With no room at all the runner stays, ends the turn it has, takes no other and goes on when there is room."""
     with volume("real-os-full-", 64) as disk:
         with suite.bench(registration=disk.path / "registration", work=disk.path / "work") as bench:
             before = precious(disk.path / "home")
             home = dict(HOME=str(disk.path / "home"))
             bench.script("say", "echo fine\n")
+            bench.script("slow", "sleep 12\necho fine\n")
             bench.script("talk", "for n in $(seq 4000); do echo \"line $n of a long answer that has to go somewhere\"; done\n")
             bench.start(**home)
             assert bench.ran("say")["out"] == "fine\n"
+            running = bench.send("slow")
+            bench.wait(lambda: running in bench.started, 60, "the turn to start")
             disk.fill()
             attempts = [bench.send("talk"), bench.send("say")]
-            end = time.monotonic() + 90
-            while len(bench.completions) < 3 and time.monotonic() < end and bench.process.poll() is None:
+            beats = len(bench.beats)
+            end = time.monotonic() + 30
+            while time.monotonic() < end and bench.process.poll() is None:
                 time.sleep(.2)
             alive = bench.process.poll() is None
-            told = {name: bench.completions.get(name, {}).get("outcome") for name in attempts}
-            print(f"       on a full disk: {told}, the runner is {'running' if alive else bench.process.returncode}", flush=True)
+            told = bench.completions.get(running, {}).get("outcome")
+            left = len(bench.turns)
+            print(f"       on a full disk: the turn is {told}, {left} of 2 wait at the hub, {len(bench.beats) - beats} heartbeats, "
+                  f"the runner is {'running' if alive else bench.process.returncode}", flush=True)
+            suite.expect(alive, "the runner ends on a full disk")
+            suite.expect(told == "completed", f"a turn that ran when the disk filled up is {told}")
+            suite.expect(left == 2, "turns are taken that cannot be saved")
+            suite.expect(len(bench.beats) > beats, "the hub hears nothing from a runner with a full disk")
             disk.drain()
-            if not alive:
-                bench.process = None
-                bench.start(**home)
-            bench.wait(lambda: not bench.turns, 60, "the runner to ask for work again")
             for name in attempts:
                 bench.ended(name, 180)
             told = {name: bench.completions[name]["outcome"] for name in attempts}
@@ -152,12 +158,34 @@ def full(suite):
             assert json.loads(bench.config.read_text())["token"] == RUNNER_TOKEN and bench.config.stat().st_mode & 0o777 == 0o600
             after = contents(disk.path / "home")
             assert {name: after.get(name) for name in before} == before, "something precious is gone"
-            # Whether the runner itself stays up is printed above and not
-            # judged: Blood's ends and needs its supervisor, Rust's stays.
+
+
+def taken(suite):
+    """Something that takes every free block at once cannot end the runner or make a turn end twice."""
+    with volume("real-os-taken-", 64) as disk:
+        with suite.bench(registration=disk.path / "registration", work=disk.path / "work") as bench:
+            bench.script("say", "echo fine\n")
+            bench.script("slow", "sleep 12\necho fine\n")
+            bench.start()
+            assert bench.ran("say")["out"] == "fine\n"
+            running = bench.send("slow")
+            bench.wait(lambda: running in bench.started, 60, "the turn to start")
+            end = time.monotonic() + 45
+            while time.monotonic() < end and bench.process.poll() is None:
+                disk.fill()
+                time.sleep(.02)
+            suite.expect(bench.process.poll() is None, "the runner ends on a disk that something keeps full")
+            waiting = bench.send("say")
+            disk.drain()
+            assert bench.ended(waiting, 120)["outcome"] == "completed"
+            print(f"       the turn that ran is {bench.ended(running, 120)['outcome']}", flush=True)
+            bench.stop()
+            one_story(bench)
+            databases(bench.state)
 
 
 def restarted(suite):
-    """A runner that starts on a full disk says why it cannot work, or works, and keeps its registration."""
+    """A runner that starts on a full disk waits, says why, and works once there is room."""
     with volume("real-os-start-", 64) as disk:
         with suite.bench(registration=disk.path / "registration", work=disk.path / "work") as bench:
             bench.script("say", "echo fine\n")
@@ -165,12 +193,15 @@ def restarted(suite):
             assert bench.ran("say")["out"] == "fine\n"
             bench.stop()
             saved = bench.config.read_bytes()
+            # Not even the room that the runner keeps for itself is there.
+            (bench.state / "reserve").unlink(missing_ok=True)
             disk.fill()
+            waiting = bench.send("say")
             bench.start()
             try:
                 code = bench.process.wait(15)
                 print(f"       ended with {code}: {bench.said()[-400:].strip()}", flush=True)
-                assert code != 0 and bench.said().strip()
+                suite.expect(False, "a runner that starts on a full disk ends")
                 bench.process = None
             except subprocess.TimeoutExpired:
                 print("       it runs:", bench.said()[-400:].strip(), flush=True)
@@ -178,6 +209,7 @@ def restarted(suite):
             disk.drain()
             if not bench.process:
                 bench.start()
+            assert bench.ended(waiting, 120)["outcome"] == "completed"
             assert bench.ran("say")["code"] == 0
             bench.stop()
             one_story(bench)
@@ -298,7 +330,10 @@ def worktrees(suite):
 
 
 if __name__ == "__main__":
+    if not LINUX:
+        print("only Linux can mount these filesystems")
+        raise SystemExit
     this = suite()
     eventually(lambda: Path("/dev/loop-control").exists(), 5, "loop devices")
     # Worktrees are asked for by a command of Blood's own.
-    this.run(*[full, restarted, makes_room, low], *([] if this.rust else [worktrees]))
+    this.run(*[full, taken, restarted, makes_room, low], *([] if this.rust else [worktrees]))
