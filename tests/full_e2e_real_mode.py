@@ -95,6 +95,9 @@ def turn_work():
     # One command is about one repository, so it gets that repository's token.
     done = subprocess.run(["gh", "pr", "list", "-R", "acme/two"], capture_output=True, text=True, timeout=30)
     journal("gh-exit", code=done.returncode, out=done.stdout, said=done.stderr)
+    if sys.platform == "darwin":
+        found = subprocess.run(["/bin/zsh", "-lc", 'command -v gh; echo "$OWN_SETTING"'], capture_output=True, text=True, timeout=30)
+        journal("login-shell", out=found.stdout.splitlines(), said=found.stderr)
     journal("tools", **hub_tools())
     journal("model", **model_call())
     # From here on the hub accepts connections and says nothing. An answer the
@@ -560,6 +563,10 @@ def check_turn(root, hub, models, state, wait):
     command, left = one(root, "gh"), one(root, "gh-exit")
     assert command["argv"] == ["pr", "list", "-R", "acme/two"] and command["token"] == GH_TOKEN
     assert left["code"] == 0 and left["out"] == "no pull requests\n", left
+    if sys.platform == "darwin":
+        # A login shell reads the person's settings, which put their own gh first, and still finds the turn's.
+        shim = Path(env["TICO_CRED_SOCKET"]).parent / "bin/gh"
+        assert one(root, "login-shell")["out"] == [str(shim), "read"], one(root, "login-shell")
 
     tools = one(root, "tools")
     assert tools["server"] == "tico" and "tico_team_show" in tools["tools"] and tools["code"] == 0, tools
@@ -706,6 +713,7 @@ def check_run(root, hub, models, config, trusted):
         assert secret.encode() not in kept, secret
     assert PASSWORD not in said
     assert not Path(one(root, "start")["env"]["TICO_CRED_SOCKET"]).exists(), "the credential socket was left behind"
+    assert not Path(one(root, "start")["env"]["TICO_CRED_SOCKET"]).parent.exists(), "the desk's folder was left behind"
 
 
 def main():
@@ -717,6 +725,9 @@ def main():
         for name in ("pi", "gh"):
             shutil.copy(__file__, root / "bin" / name)
             (root / "bin" / name).chmod(0o700)
+        (root / "own").mkdir()
+        shutil.copy(root / "bin/gh", root / "own/gh")
+        (root / ".zprofile").write_text(f'export OWN_SETTING=read PATH="{root}/own:$PATH"\n')
         context, trusted = authority(root)
         models = Quiet(Models)
         models.seen = []

@@ -20,6 +20,8 @@ All of these are on `updates-worktrees`, each with a test that fails without it.
 | Turn limits without a setting on a cloud machine | One heavy turn can take the whole machine | Cloud machines | unit test in `turn_limits.blood` |
 | Claude waits for its tool servers when a session goes on | Now and then a bot says that its Tico tools are gone | Common | unit test in `real_launch.blood` |
 | The computer's own Git sign-in where a company has no GitHub App | Every push and `gh` call over HTTPS fails | Companies without the App | `full_git_creds_disk.py` |
+| On a Mac a login shell finds the turn's `gh`, not the owner's own | A bot could act as the owner on GitHub | Macs with `gh` | `full_e2e_real_mode.py`, unit test in `credential_desk.blood` |
+| Commits that were never pushed go out at the start | They wait for the bot's next turn | Occasional | `repositories.py` |
 | A person's own chat without the owner's Git access | Such a chat could push as the computer's owner | Every such chat | unit test in `credential_desk.blood` |
 
 ## Needed, on another branch
@@ -53,8 +55,6 @@ All of these are on `updates-worktrees`, each with a test that fails without it.
 | Load of an idle computer | The Pool cannot see what slows one down | Pool only | S-M | `idle_load.rs:30`; `health.blood:147` |
 | A bot's folder that lost `AGENTS.md` and cannot move forward is cloned again | The bot stays not ready until somebody repairs it | Occasional | M | `fetchrepo.rs:262`; `bot_checkouts.blood:92` |
 | Work that the Rust runner put in `refs/tico/session-wip` | After the switch, unsaved work of an old task seems lost. It is still in Git | Once for each computer | M | `sessions.rs:1187`; `bot_folder.blood` |
-| Commits that were never pushed go out at the start | They wait for the bot's next turn | Occasional | S | `backlog.rs`; `bot_folder.blood` |
-| On a Mac a login shell finds the owner's own `gh` | A bot can act as the owner on GitHub | Macs with `gh` | S | `gitcred.rs:792`; `credential_desk.blood` |
 | An updater beside the Docker image | A computer in Docker is updated by hand | Docker computers | L, needs an image first | `follow/`; `release_desk.blood` |
 
 ## Rare

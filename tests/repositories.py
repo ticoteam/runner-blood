@@ -102,7 +102,9 @@ class API(BaseHTTPRequestHandler):
             status, answer = (200, dict(repositories=hub.listed, configured=True)) if hub.listed is not None else (503, {})
         elif path == "runners/me/repositories/token":
             status, answer = 200, dict(token=LENT, repositories=hub.lends if hub.lends is not None else [r["full_name"] for r in hub.listed])
-        elif path == "runners/assignments" or path == "runners/eligible":
+        elif path == "runners/assignments":
+            status, answer = 200, hub.bots
+        elif path == "runners/eligible":
             status, answer = 200, []
         elif path == "config":
             status = 200
@@ -145,7 +147,7 @@ class World:
         context.load_cert_chain(root / "tls.pem", root / "tls.key")
         self.github.socket = context.wrap_socket(self.github.socket, server_side=True)
         proxy = serve(Proxy, behind=self.github.server_port)
-        self.hub = serve(API, listed=[], lends=None, beats=[])
+        self.hub = serve(API, listed=[], lends=None, beats=[], bots=[])
         self.env = dict(HOME=str(root / "home"), PATH="/usr/bin:/bin", LANG="C.UTF-8", USER="tester", LOGNAME="tester",
                         HTTPS_PROXY=f"http://127.0.0.1:{proxy.server_port}", https_proxy=f"http://127.0.0.1:{proxy.server_port}",
                         GIT_SSL_CAINFO=str(root / "tls.pem"))
@@ -313,6 +315,15 @@ def reported(world):
     """The whole runner: it clones by itself and its heartbeat says so."""
     world.publish("acme/live")
     world.hub.listed = [dict(full_name="acme/live", default_branch="main")]
+    # A bot's commit from before the start, which no turn of it pushed.
+    world.publish("acme/bot-ops")
+    remote, home = world.root / "github/acme/bot-ops.git", world.work / "bot-ops"
+    world.git("clone", "-q", remote, home, cwd=world.root)
+    (home / "AGENTS.md").write_text("# Ops\n")
+    world.git("add", "-A", cwd=home)
+    world.git("commit", "-q", "-m", "Left here", cwd=home)
+    left = world.git("rev-parse", "HEAD", cwd=home)
+    world.hub.bots = [dict(bot="ops", runner_id="live-1", config={})]
     config = world.state / "runner.json"
     config.write_text(json.dumps(dict(runner_id="live-1", token=TOKEN, url=world.url, projects_dir=str(world.work), claim_work=True,
                                       browser=False, clean_caches=False)))
@@ -329,13 +340,16 @@ def reported(world):
             assert process.poll() is None and time.monotonic() < end, (log.read_text()[-3000:], [b.get("repositories") for b in world.hub.beats])
             time.sleep(.2)
         assert (world.base("acme/live") / "README.md").exists()
+        while world.git("rev-parse", "main", cwd=remote) != left:
+            assert process.poll() is None and time.monotonic() < end, "the old commit stayed here: " + log.read_text()[-3000:]
+            time.sleep(.2)
         process.send_signal(signal.SIGTERM)
         assert process.wait(30) == 0, log.read_text()[-2000:]
     finally:
         if process.poll() is None:
             process.kill()
         process.wait()
-    print("PASS the hub hears of each clone")
+    print("PASS the hub hears of each clone, and a bot's old commits go out")
 
 
 def main():
