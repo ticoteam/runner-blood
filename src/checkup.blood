@@ -56,7 +56,8 @@ priv fn open_checkup(config: std.json.Value, live: bool) -> Checkup needs { Loca
     let base = RealTurn { active: true }
     real_bind(mut base, config)
     base.root = std.sys.Fs.resolve(".") ?? "/"
-    Checkup { on: true, base, cloud: flag(field(config, "synthetic"), "cloud_machine") }
+    let facts = RepositoryFacts { words: BotWords { python: words_python() } }
+    Checkup { on: true, base, facts, cloud: flag(field(config, "synthetic"), "cloud_machine") }
 }
 
 priv fn checkup_settled(c: Checkup, now: u64) -> bool {
@@ -336,7 +337,7 @@ test "a chat learns which commands the installed program takes" {
 
 // The assignments with what was measured beside each. The catalog turns this
 // into the report, as it does for a fixture that declares the same fields.
-priv fn checkup_assignments(c: Checkup, config: std.json.Value, assignments: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+priv fn checkup_assignments(c: Checkup, config: std.json.Value, assignments: std.json.Value) -> std.json.Value needs { Local, std.sys.Fs } {
     if !c.on { return assignments.clone() }
     let entries: Vec<std.json.Value> = []
     for entry in harness_entries(assignments) {
@@ -348,7 +349,7 @@ priv fn checkup_assignments(c: Checkup, config: std.json.Value, assignments: std
         if c.base.projects.starts_with("/") && identifier(bot) {
             let folder = bot_folder(c.base.projects, bot, cfg)
             present = bot_present(folder)
-            if present { item = fact_row(c.facts, folder, item) }
+            if present { item = words_row(c.facts.words, folder, field(c.grants, bot), fact_row(c.facts, folder, item)) }
         }
         item = command_row(item, "repository_present", .Bool(present))
         if !present { item = command_row(item, "repository_problem", .Str(c.folders.lookup(bot) ?? "")) }
@@ -397,7 +398,7 @@ priv fn shown_probe(id: str, state: str, worked: bool, text: str) -> str {
 }
 
 test "readiness says what was found and nothing more" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.Host, Local } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let c = Checkup { on: true, base: RealTurn { active: true, projects: dir.path().clone() } }

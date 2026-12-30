@@ -26,6 +26,10 @@ priv struct RealTurn {
     // The hub could not be read. Another try can still succeed.
     unread: bool = false
     granted: std.json.Value = .Null
+    // The tools in the bot.yaml of the turn's folder. See declared_servers.
+    declared: std.json.Value = .Null
+    declared_by: u64 = 0
+    unread_file: bool = false
     offers: Vec<std.json.Value> = []
     references: Vec<str> = []
     program: str = ""
@@ -244,6 +248,7 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
         return true
     }
     if t.real.stage == "compose" {
+        if !declared_known(mut pool.words, mut t, now) { return false }
         t.real.stage = "ready"
         real_compose(mut pool, mut t)
         return true

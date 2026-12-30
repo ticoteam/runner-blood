@@ -107,7 +107,10 @@ priv fn clipboard_run(mut c: Clipboard, reads: bool, input: str, now: u64) -> bo
     let vars = bridge_vars()
     // Without a locale pbcopy takes the bytes for another alphabet.
     if mac { vars.insert("LC_ALL", "en_US.UTF-8") }
-    let script = if reads { r#"exec "$@" 2>/dev/null"# } else if mac { r#"exec "$@" >/dev/null 2>&1"# } else { r#"exec setsid -w "$@" >/dev/null 2>&1"# }
+    // Input arrives as a line. Its end is not part of the value, and pasted
+    // into a sign-in form it would send the form.
+    let value = r#"v=$(cat; echo .); v=${v%?}; v=${v%?}; printf %s "$v" | "#
+    let script = if reads { r#"exec "$@" 2>/dev/null"# } else if mac { std.text.join([value, r#""$@" >/dev/null 2>&1"#], "") } else { std.text.join([value, r#"setsid -w "$@" >/dev/null 2>&1"#], "") }
     let args: Vec<str> = ["-c", script.clone(), "sh"]
     for word in words { args.push(word.clone()) }
     real_run_open(mut c.run, "/bin/sh", args, "/", vars, input, now + CLIPBOARD_RUN)

@@ -1,0 +1,189 @@
+namespace runner
+
+// What a bot's own files say about it, read by Tico's own Python: only there
+// is YAML read as the hub reads it. One line of JSON answers for each folder.
+// Only named fields leave a file, and a tool server's address and headers are
+// checked here, so that no key in one of them goes any further.
+priv const BOT_READER: str = r#"
+import ipaddress, json, math, os, re, sys
+from collections import Counter
+from urllib.parse import urlsplit
+
+try:
+    import yaml
+except ImportError:
+    sys.exit(3)
+
+MARK = re.compile(r'\$\{([A-Z_][A-Z0-9_]*)\}')
+HEADER = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{0,63}')
+KEYS = re.compile(
+    r'sk-[A-Za-z0-9_-]{8,}|[sr]k_(?:live|test)_\w+|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_\w+|glpat-[\w-]{10,}'
+    r'|xox[abposr]-[\w-]+|xapp-[\w-]+|ph[xcs]_[A-Za-z0-9]{10,}|A[KS]IA[0-9A-Z]{12,}|AIza[\w-]{20,}|ya29\.[\w.-]+'
+    r'|eyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*|-----BEGIN [A-Z ]*KEY|npm_[A-Za-z0-9]{20,}|SG\.[\w-]{16,}|\bBearer\s+\S{12,}'
+    r'|\b[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@|\bop:/{2}\S+')
+DENY = re.compile(r'Bash\(((?:gh|git)(?:[ :*][^)]*)?)\)')
+CLAUSE = re.compile(r'[.;:!?](?:\s|$)|\n\s*\n|\n\s*(?:[-*#]|\d+\.)\s')
+REFUSED = re.compile(r"\b(?:never|don't|do not|does not|must not|may not|cannot|can't|deny|denies|denied)\b", re.I)
+
+
+class Wrong(Exception):
+    pass
+
+
+def text(value):
+    if isinstance(value, (str, int, float)):
+        return str(value) if value else ''
+    return '?' if value else ''
+
+
+def random_looking(word):
+    if len(word) < 24 or re.fullmatch(r'[A-Z]{2}[0-9a-f]{32}', word) or not re.fullmatch(r'[A-Za-z0-9_+/=-]+', word):
+        return False
+    spread = -sum(n / len(word) * math.log2(n / len(word)) for n in Counter(word).values())
+    return all(re.search(kind, word) for kind in ('[a-z]', '[A-Z]', '[0-9]')) and spread >= 3.9
+
+
+def secret(value):
+    return bool(KEYS.search(value)) or any(map(random_looking, re.split(r'''[\s,;()"'<>]+''', value)))
+
+
+def local(host):
+    host = host.rstrip('.')
+    if host == 'localhost' or host.endswith('.localhost'):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def server(raw, own):
+    if not isinstance(raw, dict):
+        raise Wrong('mcp is an object such as {url: \"https://mcp.example.com/mcp\", transport: http}')
+    odd = sorted(str(key) for key in raw if key not in ('url', 'transport', 'headers'))
+    if odd:
+        raise Wrong('mcp does not take ' + ', '.join(odd) + '; it takes url, transport, headers')
+    url = text(raw.get('url')).strip()
+    if not url or len(url) > 500 or re.search(r'[\s\x00-\x1f\x7f]', url):
+        raise Wrong('mcp.url is the server\'s address, such as https://mcp.example.com/mcp')
+    try:
+        parts = urlsplit(url)
+        host, _ = parts.hostname or '', parts.port
+    except ValueError:
+        raise Wrong('mcp.url is not a valid address')
+    if parts.scheme == 'http' and not local(host):
+        raise Wrong('mcp.url must be https; plain http is only for a server on this computer (localhost)')
+    if parts.scheme not in ('http', 'https'):
+        raise Wrong('mcp.url must be https')
+    if not host or '@' in parts.netloc or '\\' in url or parts.fragment:
+        raise Wrong('mcp.url is a plain address: a host, no password and no #fragment')
+    if '${' in url or secret(url):
+        raise Wrong('mcp.url holds no credential (put it in a header as ${VAR}, never in the address)')
+    transport = (text(raw.get('transport')) or 'http').strip().lower()
+    if transport not in ('http', 'sse'):
+        raise Wrong('mcp.transport is one of http, sse')
+    headers = raw.get('headers') or {}
+    if not isinstance(headers, dict) or len(headers) > 10:
+        raise Wrong('mcp.headers is an object of at most 10 headers')
+    kept = {}
+    for name, value in headers.items():
+        name = str(name).strip()
+        if not HEADER.fullmatch(name) or name.lower() in ('host', 'content-length', 'transfer-encoding', 'connection'):
+            raise Wrong(f'\'{name[:80]}\' is not a header name Tico will send')
+        if not isinstance(value, str) or not value.strip() or len(value) > 500 or re.search(r'[\x00-\x08\x0a-\x1f\x7f]', value):
+            raise Wrong(f'mcp.headers.{name} is one line of text, such as \"Bearer ${{JIRA_API_TOKEN}}\"')
+        bare = MARK.sub('', value)
+        if '$' in bare:
+            raise Wrong(f'mcp.headers.{name} may only use ${{VARIABLE}} placeholders (capitals, digits, underscores)')
+        if secret(bare):
+            raise Wrong(f'mcp.headers.{name} holds what looks like a credential. Keep the value out of the entry: '
+                        'store it as the env variable and write ${VARIABLE} here')
+        for used in MARK.findall(value):
+            if used != own:
+                mine = f'(${{{own}}}) ' if own else '(set `env`) '
+                raise Wrong(f'mcp.headers.{name} uses ${{{used}}}, but only the entry\'s own env variable {mine}may be a placeholder')
+        kept[name] = value.strip()
+    return dict(url=url, transport=transport, **(dict(headers=kept) if kept else {}))
+
+
+def tool(entry):
+    entry = dict(entry)
+    raw = entry.pop('mcp', None)
+    if raw is not None and raw != {} and raw != '':
+        try:
+            entry['mcp'] = dict(clean=server(raw, text(entry.get('env')).strip()))
+        except Wrong as why:
+            entry['mcp'] = dict(problem=str(why))
+    return entry
+
+
+def short(value, limit):
+    out, size = [], 0
+    for part in json.JSONEncoder(default=str, allow_nan=False, skipkeys=True).iterencode(value):
+        size += len(part)
+        if size > limit:
+            return None
+        out.append(part)
+    return json.loads(''.join(out))
+
+
+def manifest(raw):
+    try:
+        found = yaml.safe_load(raw.decode())
+        found = {} if found is None else found
+        if not isinstance(found, dict):
+            return 'unreadable'
+        kept = {name: text(found.get(name)) for name in ('name', 'runtime', 'model', 'harness')}
+        tools = found.get('tools' if 'tools' in found else 'access')
+        if isinstance(tools, list):
+            kept['tools'] = short([tool(entry) for entry in tools[:64] if isinstance(entry, dict)], 50000)
+        for name in ('mail', 'forward_to', 'outbound_send'):
+            if name in found:
+                kept[name] = short(found[name], 8000)
+        return kept
+    except Exception:
+        return 'unreadable'
+
+
+def denied(raw):
+    try:
+        rules = json.loads(raw.decode())['permissions']['deny']
+        found = [DENY.fullmatch(rule.strip()) for rule in rules if isinstance(rule, str)]
+        return sorted({' '.join(rule[1].rstrip('*: ').split()) for rule in found if rule})
+    except Exception:
+        return []
+
+
+def asked_for(rules, denies):
+    found = set()
+    for named in re.finditer(r'`(gh [a-z-]+ [a-z-]+)', rules):
+        clause = rules[:named.start()]
+        ends = [end.end() for end in CLAUSE.finditer(clause)]
+        if not REFUSED.search(clause[ends[-1] if ends else 0:]):
+            found.add(named[1])
+    return sorted(name for name in found if any((name + ' ').startswith(rule + ' ') for rule in denies if rule.startswith('gh')))
+
+
+def read(folder, *names):
+    root = os.path.realpath(folder)
+    for name in names:
+        path = os.path.realpath(os.path.join(folder, name))
+        if path.startswith(root + os.sep) and os.path.isfile(path) and os.path.getsize(path) <= 1048576:
+            with open(path, 'rb') as file:
+                return file.read(1048577)
+
+
+for folder in sys.argv[1:]:
+    row = dict(folder=folder)
+    try:
+        raw = read(folder, 'bot.yaml', 'employee.yaml')
+        if raw is not None:
+            row['manifest'] = manifest(raw)
+        rules = (read(folder, 'AGENTS.md', 'AGENT.md') or b'').decode(errors='replace')
+        row['lines'] = rules.count('\n') + (not rules.endswith('\n') and rules != '')
+        denies = denied(read(folder, '.claude/settings.json') or b'')
+        row.update(denies=short(denies, 2000) or [], denied=short(asked_for(rules, denies), 2000) or [])
+        print(json.dumps(row), flush=True)
+    except OSError:
+        pass
+"#

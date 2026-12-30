@@ -150,7 +150,7 @@ priv fn declared_mcp(v: std.json.Value, variable_name: str) -> std.json.Value {
     out.finish()
 }
 
-priv fn declared_tools(access: std.json.Value, names: std.json.Value, held: std.json.Value) -> std.json.Value {
+priv fn declared_tools(access: std.json.Value, names: std.json.Value, held: std.json.Value, reach: std.json.Value) -> std.json.Value {
     let report: Vec<std.json.Value> = []
     if access.is_array() {
         for i in 0..access.len() {
@@ -172,8 +172,11 @@ priv fn declared_tools(access: std.json.Value, names: std.json.Value, held: std.
             let problem = ""
             let raw = child(tool, "mcp")
             if !raw.is_null() && raw.len() > 0 {
-                let endpoint = declared_mcp(raw, name)
-                if endpoint.is_object() { row.push("mcp", endpoint) }
+                let checked = checked_server(raw)
+                let endpoint = if checked.is_null() { declared_mcp(raw, name) } else { checked.clone() }
+                if checked.is_object() {
+                    row.push("mcp", with_status(checked, reach_status(checked, text(tool, "vault"), reach)))
+                } else if endpoint.is_object() { row.push("mcp", endpoint) }
                 else { problem = endpoint.as_str() ?? "" }
             }
             if identity.contains("{{") { problem = "The identity is still the template placeholder" }

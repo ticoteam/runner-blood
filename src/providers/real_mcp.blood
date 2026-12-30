@@ -79,10 +79,6 @@ priv fn server_url(row: std.json.Value, hub: str) -> str {
 
 priv fn real_servers(real: RealTurn, harness: str) -> RealServers {
     let out = RealServers {}
-    let caps = field(runner.catalog.manifest(harness), "capabilities")
-    let accepted: Vec<str> = []
-    for kind in rows(field(caps, "mcp_transports")) { if kind is .Str(name) { accepted.push(name.clone()) } }
-    let shown = runner.catalog.display_name(harness)
     let used: Set<str> = Set.new()
     let result = std.json.object()
     let count: u64 = 0
@@ -90,41 +86,57 @@ priv fn real_servers(real: RealTurn, harness: str) -> RealServers {
         result.push("tico", hub_entry(real, harness))
         count += 1
     }
+    if real.unread_file { out.problems.push("bot.yaml could not be read, so what it says of MCP servers is not known in this turn") }
+    let gaps: Vec<ServerGap> = []
+    let offered = declared_servers(real, mut gaps)
+    for server in granted_servers(real, mut out.problems) { offered.push(server) }
+    // One entry for each connection, the declared one first. Why one is not
+    // passed is said once, and not at all where another way to it is.
+    let told: Set<str> = Set.new()
+    let unusable: Vec<ServerGap> = []
+    for server in offered {
+        let key = server_key(server)
+        if told.contains(key) { continue }
+        let why = runner.catalog.refused_transport(harness, server.transport)
+        if !why.is_empty() {
+            unusable.push(ServerGap { key, text: "${server.label}: MCP server not passed. $why" })
+            continue
+        }
+        let _ = told.insert(key)
+        result.push(server_name(server.service, mut used), server_entry(harness, server.url, server.transport, server.headers, real.vars))
+        count += 1
+    }
+    for gap in gaps { unusable.push(gap) }
+    for gap in unusable { if told.insert(gap.key.clone()) { out.problems.push(gap.text.clone()) } }
+    if count > 0 { out.config = result.finish().encode() }
+    // Antigravity takes a list, and only Tico's own server is in it.
+    if !real.hub_tools.is_empty() && harness == "antigravity" { out.config = "[${hub_entry(real, harness).encode()}]" }
+    out
+}
+
+priv fn granted_servers(real: RealTurn, mut problems: Vec<str>) -> Vec<ToolServer> {
+    let out: Vec<ToolServer> = []
     for row in rows(field(real.granted, "mcp_servers")) {
         let label = empty_or(string(row, "name"), empty_or(string(row, "tool"), "tool"))
         let key = string(row, "env")
         if !key.is_empty() && !real.names.contains(key) {
-            out.problems.push("$label: MCP server not passed, its key did not reach this turn")
-            continue
-        }
-        if accepted.is_empty() {
-            let why = string(caps, "mcp_unsupported")
-            out.problems.push("$label: MCP server not passed. $why")
+            problems.push("$label: MCP server not passed, its key did not reach this turn")
             continue
         }
         let url = server_url(row, real.url)
         if url.is_empty() {
-            out.problems.push("$label: MCP server not passed, its address cannot be used")
-            continue
-        }
-        let transport = empty_or(string(row, "transport"), "http")
-        if !accepted.contains(transport) {
-            let kinds = std.text.join(accepted, " or ")
-            out.problems.push("$label: MCP server not passed. $shown cannot use it: it takes $kinds servers, not $transport")
+            problems.push("$label: MCP server not passed, its address cannot be used")
             continue
         }
         let headers = field(row, "headers")
         if !headers_usable(headers, real.names) {
-            out.problems.push("$label: MCP server not passed, a header names a variable this turn does not have")
+            problems.push("$label: MCP server not passed, a header names a variable this turn does not have")
             continue
         }
-        let name = server_name(empty_or(string(row, "tool"), label), mut used)
-        result.push(name, server_entry(harness, url, transport, headers, real.vars))
-        count += 1
+        let service = empty_or(string(row, "tool"), label)
+        out.push(ToolServer { label, service, url, upstream: string(row, "upstream"), env: key,
+            transport: empty_or(string(row, "transport"), "http"), headers })
     }
-    if count > 0 { out.config = result.finish().encode() }
-    // Antigravity takes a list, and only Tico's own server is in it.
-    if !real.hub_tools.is_empty() && harness == "antigravity" { out.config = "[${hub_entry(real, harness).encode()}]" }
     out
 }
 

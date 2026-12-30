@@ -13,6 +13,7 @@ runner: how soon it answers a person is printed, not judged, and its known defec
 below, have to show."""
 from datetime import datetime
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from urllib.parse import quote
@@ -1309,6 +1311,95 @@ def a_turn_with_a_slow_remote(company):
     print(f"  median after the first {claim:.3f} from the claim and {message:.3f} from the message, "
           f"fetches {len(fetches.read_text().splitlines())}")
     assert "forty two" in computer.journal("sh", "slow3")[0]["out"]
+
+
+class ToolHost(BaseHTTPRequestHandler):
+    """A tool server that answers, and an address that has none."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        size = int(self.headers.get("Content-Length") or 0)
+        self.server.asked.append((self.command, self.path, dict(self.headers), self.rfile.read(size).decode()))
+        self.send_response(200 if self.path == "/open" else 404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    do_GET = do_POST
+
+
+@case
+def what_bot_yaml_declares(company):
+    """The page of a bot shows the tools and the mail that its bot.yaml asks for and what is wrong with them, and its turns
+    get the tool servers it names. A declaration that is not what the hub has is said to be so."""
+    hub, computer = company.hub, company.computer("declares").enrol().start()
+    bot = computer.bot("declares")
+    key = hub.call("POST", "credentials", dict(name="Key of declares", kind="api_key", env="ACME_KEY", secret="acme-secret-word"))["id"]
+    hub.call("POST", f"credentials/{key}/grants", dict(subject="bot:declares"))
+    host = ThreadingHTTPServer(("127.0.0.1", 0), ToolHost)
+    host.asked = []
+    threading.Thread(target=host.serve_forever, daemon=True).start()
+    here = f"http://127.0.0.1:{host.server_address[1]}"
+    declared = f"""name: declares
+runtime: codex
+mail:
+  outbound_send: yes
+  forward_to: [ana@acme.example]
+tools:
+  - service: Open
+    can: [read]
+    mcp: {{url: "{here}/open"}}
+  - service: Keyed
+    env: ACME_KEY
+    mcp:
+      url: https://mcp.acme.example/mcp
+      headers: {{Authorization: "Bearer ${{ACME_KEY}}"}}
+  - service: Stream
+    mcp: {{url: "{here}/gone", transport: sse}}
+  - service: Lost
+    env: LOST_KEY
+"""
+    path = computer.projects / "bot-declares/bot.yaml"
+    path.write_text(declared)
+    known = hub.rows("SELECT id FROM bots WHERE slug='declares'")[0]["id"]
+
+    def shown(test, why):
+        return eventually(lambda: (row := reported(hub, computer, known)) and test(row) and row, 200,
+                          lambda: why + " " + json.dumps(reported(hub, computer, known)))
+
+    def tools(row):
+        return {tool["service"]: tool for tool in row.get("tools") or []}
+
+    try:
+        row = shown(lambda row: "unchecked" not in [tools(row).get(name, {}).get("mcp", {}).get("status", "unchecked") for name in ("Open", "Stream")]
+                    and tools(row)["Keyed"].get("held"), "the hub was not told of the tools")
+        found = tools(row)
+        print("  tools", json.dumps(found))
+        assert {name: tool["credential"] for name, tool in found.items()} == {
+            "Open": "not-declared", "Keyed": "present", "Stream": "not-declared", "Lost": "missing"}, found
+        assert [found[name]["mcp"]["status"] for name in ("Open", "Keyed", "Stream")] == ["reachable", "unchecked", "unreachable"], found
+        assert row["mail_request"] == dict(outbound_send=True, forward_to=["ana@acme.example"]), row
+        assert any(said.startswith("stream: its MCP server is not passed to the bot's runs.") for said in row["warnings"]), row
+        assert row["configuration_valid"] and row["ready"], row
+        assert not any("Authorization" in headers for _, _, headers, _ in host.asked), host.asked
+
+        run = one_answer(hub, bot.do("declares"), "declares")
+        servers = set(computer.journal("start", "declares")[0]["servers"])
+        assert servers - {"tico"} == {"open", "keyed"}, servers
+        told = json.dumps([event["payload"] for event in events(hub, run) if event["kind"] == "diagnostic"])
+        assert "stream: MCP server not passed." in told, told
+        assert "acme-secret-word" not in json.dumps([row, events(hub, run)]) + computer.log.read_text(), "a key left the computer"
+
+        for wrong in (declared.replace("runtime: codex", "runtime: pi"), "tools: [unfinished"):
+            path.write_text(wrong)
+            row = shown(lambda row: not row["configuration_valid"], "a wrong declaration was not told of")
+            assert "Configuration differs from server" in row["problems"] and not row["ready"], row
+            path.write_text(declared)
+            shown(lambda row: row["ready"], "the bot did not come back")
+    finally:
+        host.shutdown()
+        host.server_close()
 
 
 @case
