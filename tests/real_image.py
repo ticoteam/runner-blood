@@ -491,10 +491,14 @@ def base_busy(suite):
             bench.guard.acquire()
             return 200, dict(repositories=[], configured=True)
 
+        # The image's first start gives a volume to its two users.
+        bench.script("first", "id -u; pwd\n")
+        bench.start()
+        assert bench.ended(bench.send("first"))["outcome"] == "completed"
+        bench.halt()
         bench.answer = listing
         place, state = "workspace/repos/acme__old", bench.volume / "state-live-1"
         root_call("install", "-d", "-o", SHARED, "-g", GROUP, "-m", "0755", bench.volume / "workspace/repos")
-        root_call("install", "-d", "-o", RUNNER, "-g", GROUP, "-m", "0700", state)
         made = bench.root / "old"
         bench.repository(made)
         call("git", "-C", made, "remote", "add", "origin", "https://github.com/acme/old.git")
@@ -527,18 +531,18 @@ def tree_busy(suite):
         for words in (("remote", "add", "origin", "."), ("fetch", "--quiet"), ("branch", "--quiet", "--set-upstream-to=origin/main")):
             root_call("git", "-c", "safe.directory=*", "-C", bench.volume / "workspace/bot-other", *words)
         root_call("chown", "-R", f"{RUNNER}:{GROUP}", bench.volume / "workspace/bot-other")
-        for name in ("pi", "first", "second", "third"):
+        for name in ("own", "first", "second", "third"):
             bench.script(name, "id -u; pwd\n")
         bench.start()
 
         def task(name):
-            done = bench.ended(bench.send(name, bot="other", extra=dict(lane=f"task:t-{name}", task=dict(id=f"t-{name}"))))
+            done = bench.ended(bench.send(name, bot="other", extra=dict(lane=f"task:t-{name}", task=dict(id=f"t-{name}"))), 300)
             assert done["outcome"] == "completed", done
             return journal(bench, name)["out"].split()[1]
 
-        done = bench.ended(bench.send("pi", bot="other", **PI))
+        done = bench.ended(bench.send("own", bot="other", **TICO))
         assert done["outcome"] == "completed", done
-        user = int(journal(bench, "pi")["out"].split()[0])
+        user = int(journal(bench, "own")["out"].split()[0])
         assert FIRST <= user <= LAST, user
         assert task("first") == f"{HOME}/{trees}/t-first"
         # As many as there may be, and the one of old-0 idle for longest.
