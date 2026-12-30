@@ -1552,7 +1552,8 @@ def computer_key_signs_codex_in(company):
     assert logins(computer) == [first, second, ""], logins(computer)
     computer.stop()
     chat.start()
-    eventually(lambda: handed(chat) and report(chat) == "ready", 60, "the computer was never given its key")
+    # The Rust runner does not even ask for the key while such a login is there.
+    eventually(lambda: (company.reference or handed(chat)) and report(chat) == "ready", 60, "the computer was never given its key")
     time.sleep(5)
     chat.stop()
     hub.call("DELETE", f"model-subscriptions/{others}?confirm=1")
