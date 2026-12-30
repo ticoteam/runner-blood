@@ -173,7 +173,7 @@ test "each room has its own copy and keeps it" {
 
 // True once the turn has its folder. It stays false while a child works and
 // after a refusal, which is then the turn's outcome.
-priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: CredentialDesk, mut fetches: FetchDesk, config: std.json.Value, now: u64) -> bool
+priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: CredentialDesk, mut fetches: FetchDesk, files: RealPublish, config: std.json.Value, now: u64) -> bool
     needs { Local, std.sys.Fs, std.sys.Stdio } {
     if !active[at].real.active || active[at].place.stage == "ready" { return true }
     if active[at].place.stage == "asking" { return place_answer(mut active[at], mut desk, mut pool.care, mut fetches, now) }
@@ -221,6 +221,10 @@ priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: Cre
         active[at].place.making = !made
         ask.push("task", .Str(task))
         ask.push("projects", .Str(projects.clone()))
+        let trees = "$projects/sessions/bot-$bot"
+        if !made && task_trees(trees) >= FOLDER_TREES {
+            ask.push("busy", json(std.json.encode(trees_used(active, at, pool.left, publish_roots(files, bot), trees))))
+        }
     } else {
         active[at].place.kind = "main"
         if flag(cfg, "memory_pass") { return place_fail(mut active[at], "the nightly memory tidy pass has no checkout of its own, so it did not run") }
@@ -268,6 +272,46 @@ priv fn place_turn(mut active: Vec<Turn>, at: u64, mut pool: Pool, mut desk: Cre
     active[at].place.asked = now
     active[at].place.stage = "asking"
     false
+}
+
+// The tasks of this bot whose worktrees somebody still needs: a turn, a
+// command that a turn left running, or a file that is still to be sent.
+priv fn trees_used(active: Vec<Turn>, at: u64, left: LeftWork, roots: Vec<str>, trees: str) -> Vec<str> {
+    let tasks: Vec<str> = []
+    for turn in active {
+        if turn.bot != active[at].bot { continue }
+        let own = field(turn.attempt, "task")
+        for name in [place_task(turn.attempt), turn.place.task.clone(), string(own, "id"), string(own, "session_task_id")] {
+            if !name.is_empty() && !tasks.contains(name) { tasks.push(name.clone()) }
+        }
+    }
+    for run in left.runs {
+        if run.record.bot != active[at].bot || run.record.task.is_empty() || tasks.contains(run.record.task) { continue }
+        for item in run.record.commands { if !item.ended { tasks.push(run.record.task.clone()); break } }
+    }
+    for root in roots {
+        let rest = std.text.strip_prefix(root, "$trees/") ?? ""
+        let (name, _) = cut_at("$rest/", "/")
+        if !name.is_empty() && !tasks.contains(name) { tasks.push(name) }
+    }
+    tasks
+}
+
+test "a turn, its commands and its unsent files each keep a task's worktree" {
+    let one = real_sample("codex")
+    one.bot = "ops"
+    one.attempt = json(r#"{"id":"a","lane":"task:t1"}"#)
+    let two = real_sample("codex")
+    two.bot = "ops"
+    two.attempt = json(r#"{"id":"b","lane":"main","task":{"id":"t2"}}"#)
+    let three = real_sample("codex")
+    three.bot = "qa"
+    three.attempt = json(r#"{"id":"c","lane":"task:t3"}"#)
+    let left = LeftWork {}
+    left.runs.push(LeftRun { record: LeftRecord { aid: "d", bot: "ops", session: "s", mark: "m", task: "t4", commands: [LeftCommand { title: "Serve" }] } })
+    left.runs.push(LeftRun { record: LeftRecord { aid: "e", bot: "ops", session: "s", mark: "n", task: "t5", commands: [LeftCommand { title: "Over", ended: true }] } })
+    let used = trees_used([one, two, three], 0, left, ["/p/sessions/bot-ops/t6", "/p/sessions/bot-qa/t7", "/p/bot-ops"], "/p/sessions/bot-ops")
+    assert used == ["t1", "t2", "t4", "t6"]
 }
 
 // One new worktree at a time: many at once slow the disk every bot shares.

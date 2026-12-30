@@ -120,7 +120,7 @@ The run loop never waits for Git. It starts `tico-runner folder` for each step a
 * A goal command fails if the hub does not answer its check within 15 seconds.
 * As many idle providers are kept for their next turn as this computer runs turns at once, eight at least. The Rust runner counts Pi apart from the others, this one counts them together. It also goes back to eight on Linux while 85% of the memory is in use, or when the open file limit leaves no room.
 * One frame to a provider is at most four million bytes.
-* A bot has at most 30 task worktrees. After that a new task works in the bot's folder until a finished task's worktree is removed. The Rust runner removes idle ones to make room.
+* A bot has at most 30 task worktrees. For the next task the runner removes the ones that have been idle longest: no process works in them, every commit is on the remote and there is no other work in them. The branch stays. If none can go, the new task works in the bot's folder. The Rust runner also removed worktrees with unsaved work after it had put that work in a Git reference. This runner keeps them.
 * With a GitHub App, the Rust runner clones each repository of its bots into `repos` ahead of time, reports each clone to the hub, and removes one that nobody used for 30 days. This runner clones a repository for its first worktree, reports nothing about it, and keeps it.
 * No screen, flight or maintenance command works outside the fixture.
 * `version` is 0.5.4, the number of the protocol. The Rust runner sends the same one. The hub reads `release`, which is `dev` here.

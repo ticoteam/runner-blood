@@ -483,15 +483,16 @@ priv fn task_branch(task: str) -> str { "tico-session/$task" }
 priv fn task_trees(root: str) -> u64 needs { std.sys.Fs } {
     let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return 0 }
     let n: u64 = 0
-    for entry in entries { if is_folder("$root/${entry.name}") { n += 1 } }
+    for entry in entries { if is_folder("$root/${entry.name}") && is_present("$root/${entry.name}/.git") { n += 1 } }
     n
 }
 
 // One task keeps one worktree and branch from turn to turn, so its unfinished
 // files are there next time. An existing one is used only when Git agrees
-// that it belongs to this bot's folder and was made whole.
-priv fn task_tree(projects: str, main: str, bot: str, task: str, env: Vec<str>) -> TaskTree
-    needs { std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
+// that it belongs to this bot's folder and was made whole. `busy` names the
+// tasks whose worktrees somebody still needs.
+priv fn task_tree(projects: str, main: str, bot: str, task: str, env: Vec<str>, busy: Vec<str>, mut notes: Vec<str>) -> TaskTree
+    needs { Local, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
     if !is_folder(main) || !is_folder("$main/.git") { return tree_problem("missing", "the bot's checkout is missing") }
     let shared = work_git_for(main, env, ["rev-parse", "--path-format=absolute", "--git-common-dir"], 15)
     if !shared.ok { return tree_failed(shared, "can't read the bot's checkout") }
@@ -530,8 +531,8 @@ priv fn task_tree(projects: str, main: str, bot: str, task: str, env: Vec<str>) 
             return tree_problem("other", "$path already exists and is not a worktree; left as it is")
         }
     }
-    if task_trees(root) >= FOLDER_TREES {
-        return tree_problem("other", "this bot already holds $FOLDER_TREES session worktrees: a finished task's goes when its last turn ends")
+    if !spare_trees(root, main, bot, common, busy, mut notes) {
+        return tree_problem("other", "this bot already holds $FOLDER_TREES session worktrees, and each is in use or holds work that is saved nowhere else")
     }
     let (level, _, free) = runner.worktrees.disk_state(main)
     if level != "unknown" && free < FOLDER_FLOOR {
@@ -614,7 +615,7 @@ priv fn folder_place(ask: std.json.Value) -> std.json.Value
         folder_signed(mut access, ask)
     } else if !task.is_empty() {
         let tree = if waiting { tree_problem("other", "its refreshed product files are not pushed yet") }
-            else { task_tree(string(ask, "projects"), main, string(ask, "bot"), task, access.env) }
+            else { task_tree(string(ask, "projects"), main, string(ask, "bot"), task, access.env, texts(field(ask, "busy")), mut notes) }
         folder = "${string(ask, "projects")}/sessions/bot-${string(ask, "bot")}/$task"
         if tree.problem.is_empty() {
             out.push("session_problem", .Str(folder_sync(folder, mut access, ask, mut had)))

@@ -33,6 +33,7 @@ priv struct RealPublish {
     // The turn whose files are sent now, and the last one whose folder holds
     // nothing more to send.
     current: str = ""
+    root: str = ""
     clear: str = ""
     // When to try again what the hub did not take, or zero.
     due: u64 = 0
@@ -82,6 +83,15 @@ priv fn publish_state(p: RealPublish, attempt: str) -> str {
     if p.clear == attempt { "clear" } else { "kept" }
 }
 
+// The folders whose files are still to be sent.
+priv fn publish_roots(p: RealPublish, bot: str) -> Vec<str> needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    if !p.root.is_empty() { roots.push(p.root.clone()) }
+    for order in p.waiting { roots.push(string(json(order.text), "root")) }
+    for row in publish_load(bot).queue { roots.push(row.root.clone()) }
+    roots
+}
+
 test "a turn's folder may go only once its own files were sent" {
     let p = RealPublish { waiting: [PublishOrder { attempt: "a", text: "" }] }
     assert publish_state(p, "a") == "waiting" && publish_state(p, "b") == "kept"
@@ -119,9 +129,11 @@ priv fn publish_watch(mut p: RealPublish, now: u64, closing: bool) needs { Local
     }
     let order = ""
     p.current = ""
+    p.root = ""
     if !p.waiting.is_empty() {
         order = p.waiting[0].text.clone()
         p.current = p.waiting[0].attempt.clone()
+        p.root = string(json(order), "root")
         let _ = p.waiting.try_remove(0)
     } else if p.due != 0 && now >= p.due && !closing { order = "{}" }
     if order.is_empty() { return }
