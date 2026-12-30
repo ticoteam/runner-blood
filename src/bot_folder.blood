@@ -469,6 +469,8 @@ priv struct TaskTree {
     kind: str = ""
     problem: str = ""
     upstream: str = ""
+    // What the bot has to know about work an earlier runner put aside.
+    aside: str = ""
 }
 
 priv fn tree_problem(kind: str, problem: str) -> TaskTree { TaskTree { kind: kind.clone(), problem: problem.clone() } }
@@ -521,7 +523,8 @@ priv fn task_tree(projects: str, main: str, bot: str, task: str, env: Vec<str>, 
             let _ = work_git_for(main, env, ["worktree", "unlock", path.clone()], 15)
         }
         folder_unmove(path, env)
-        return TaskTree { upstream: folder_upstream(path, env) }
+        let aside = session_restored(path, task, bot, env, mut notes)
+        return TaskTree { upstream: folder_upstream(path, env), aside }
     }
     let upstream = folder_upstream(main, env)
     if upstream.is_empty() { return tree_problem("no_upstream", "the bot's checkout has no upstream to share between tasks") }
@@ -560,7 +563,8 @@ priv fn task_tree(projects: str, main: str, bot: str, task: str, env: Vec<str>, 
         // A plain `git push` in the worktree then goes to the bot's branch.
         let _ = work_git_for(main, env, ["config", "--local", "push.default", "upstream"], 15)
     }
-    TaskTree { upstream }
+    let aside = session_restored(path, task, bot, env, mut notes)
+    TaskTree { upstream, aside }
 }
 
 priv fn folder_place(ask: std.json.Value) -> std.json.Value
@@ -618,7 +622,9 @@ priv fn folder_place(ask: std.json.Value) -> std.json.Value
             else { task_tree(string(ask, "projects"), main, string(ask, "bot"), task, access.env, texts(field(ask, "busy")), mut notes) }
         folder = "${string(ask, "projects")}/sessions/bot-${string(ask, "bot")}/$task"
         if tree.problem.is_empty() {
-            out.push("session_problem", .Str(folder_sync(folder, mut access, ask, mut had)))
+            let behind = folder_sync(folder, mut access, ask, mut had)
+            let told = if behind.is_empty() || tree.aside.is_empty() { "$behind${tree.aside}" } else { "$behind; ${tree.aside}" }
+            out.push("session_problem", .Str(told))
             out.push("branch", .Str(task_branch(task)))
             out.push("upstream", .Str(tree.upstream.clone()))
         } else {
@@ -730,6 +736,17 @@ priv fn folder_clone(target: str, url: str, seconds: u64) -> str
     let parent = std.path.parent(target) ?? "/"
     if !free_place(target) { return "$leaf already exists here and is not an empty folder; left as it is" }
     let part = "$parent/.$leaf.part"
+    let why = folder_part(part, url, seconds)
+    if !why.is_empty() { return why }
+    if (try std.sys.Fs.rename(part, target)) is .Ok(_) { return "" }
+    let _ = try std.sys.Fs.remove_tree(part)
+    "its place is not free any more"
+}
+
+// The clone itself. Nothing of it is left when it fails.
+priv fn folder_part(part: str, url: str, seconds: u64) -> str
+    needs { Local, std.sys.Fs, std.sys.Clock, std.sys.Process, runner.isolation.Probe } {
+    let parent = std.path.parent(part) ?? "/"
     if is_present(part) {
         if !is_folder(part) { return "$part is in the way; left as it is" }
         std.sys.Fs.remove_tree(part) catch { std.sys.IoError { .. } => return "an unfinished copy cannot be removed" }
@@ -741,7 +758,6 @@ priv fn folder_clone(target: str, url: str, seconds: u64) -> str
     if said.ok {
         // A repository without a commit would look like a finished one.
         if folder_head(part, access.env).is_empty() { why = "empty" }
-        else if !((try std.sys.Fs.rename(part, target)) is .Ok(_)) { why = "its place is not free any more" }
         else { return "" }
     }
     let _ = try std.sys.Fs.remove_tree(part)
@@ -1347,7 +1363,7 @@ priv fn folder_command(text: str) -> u8
     let ask = json(text)
     let what = string(ask, "what")
     if !string(ask, "main").starts_with("/") { return usage_error("expected a request from the runner") }
-    if (what == "place" || what == "publish" || what == "remove") && is_present("${string(ask, "main")}/.git") && !folder_alone_here(string(ask, "main")) {
+    if (what == "place" || what == "publish" || what == "remove" || what == "heal") && is_present("${string(ask, "main")}/.git") && !folder_alone_here(string(ask, "main")) {
         std.sys.Stdio.eprintln("Tico runner: an earlier run is still at work in this folder")
         return 1
     }
@@ -1359,6 +1375,7 @@ priv fn folder_command(text: str) -> u8
         // It writes one ref that nothing else writes, so it takes no turn.
         "behind" => folder_fetch_behind(ask),
         "clone" => folder_made(ask),
+        "heal" => folder_healed(ask),
         _ => std.json.Value.Null,
     }
     if reply.is_null() { return usage_error("expected a request from the runner") }

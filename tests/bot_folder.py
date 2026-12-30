@@ -748,6 +748,188 @@ def clone(place):
     assert place.git("rev-parse", "--abbrev-ref", "@{u}", cwd=target) == "origin/main"
 
 
+def put_aside(place, path, task):
+    """What the earlier runner did to an idle task's worktree: its work in a stash-shaped commit, under a ref."""
+    git = lambda *words: place.git(*words, cwd=path)
+    head, work = git("rev-parse", "HEAD"), git("stash", "create")
+    extra = [name for kind in ((), ("--ignored",))
+             for name in git("ls-files", "-z", "--others", *kind, "--exclude-standard").split("\0") if name]
+    index = place.root / "extra-index"
+    env = {**place.env, **ANA, "GIT_INDEX_FILE": str(index)}
+    subprocess.run(["/usr/bin/git", "add", "-f", "--", *extra], cwd=path, env=env, check=True, timeout=30)
+    tree = subprocess.run(["/usr/bin/git", "write-tree"], cwd=path, env=env, check=True, capture_output=True, text=True,
+                          timeout=30).stdout.strip()
+    index.unlink()
+    third = git("commit-tree", tree, "-m", "Untracked session files")
+    work = git("commit-tree", work + "^{tree}", "-p", head, "-p", work + "^2", "-p", third, "-m", "Idle session backup")
+    git("update-ref", "refs/worktree/tico-evicting", work)
+    git("update-ref", f"refs/tico/session-wip/{task}", work, "")
+    return work
+
+
+def earlier_work(place):
+    """Work the earlier runner put aside comes back once, and never over anything newer."""
+    path = place.projects / "sessions/bot-ops/t-1"
+    wip, kept = "refs/tico/session-wip/t-1", "refs/tico/session-recovery/t-1"
+    ref = lambda name: place.git("rev-parse", "--verify", "--quiet", name, check=False)
+    place.commit(place.main, ".gitignore", "*.private\n")
+    place.commit(place.main, "old.md", "old\n")
+    place.git("push", "-q")
+    place.task("t-1")
+    place.commit(path, "done.md", "done\n")
+    head = place.head(path)
+    own = Path(place.git("rev-parse", "--absolute-git-dir", cwd=path))
+    texts = {"done.md": "done\n", "memory/state.md": "half\n", "staged.md": "staged and more\n",
+             "new folder/dr\u00e4ft.md": "draft\n", "notes.private": "ignored\n"}
+
+    def fill():
+        (path / "new folder").mkdir()
+        (path / "staged.md").write_text("staged\n")
+        place.git("add", "staged.md", cwd=path)
+        for name, text in texts.items():
+            (path / name).write_text(text)
+        (path / "old.md").unlink()
+
+    def whole():
+        assert {name: (path / name).read_text() for name in texts} == texts
+        assert not (path / "old.md").exists() and place.git("show", ":staged.md", cwd=path) == "staged"
+        assert not ref(wip) and not ref(kept) and not (own / "tico-restoring").exists()
+
+    def clean():
+        place.git("reset", "-q", "--hard", cwd=path)
+        place.git("clean", "-qfdx", cwd=path)
+
+    # It stopped before it took the folder away: all of the work is still there.
+    fill()
+    put_aside(place, path, "t-1")
+    said = place.task("t-1")
+    whole()
+    assert "kept in Git" not in said["session_problem"], said
+
+    # The usual case: the folder is gone and the next turn makes it again.
+    sha = put_aside(place, path, "t-1")
+    place.git("worktree", "remove", "--force", path)
+    said = place.task("t-1")
+    whole()
+    assert any("put back the unsaved work" in note for note in said["notes"]), said
+    assert "kept in Git" not in said["session_problem"], said
+
+    # Cut off half way: some files are back, Git's lock is held and the note is there. It starts over.
+    def cut_off():
+        clean()
+        place.git("update-ref", wip, sha)
+        (own / "tico-restoring").write_text(f"{sha} {head}")
+        (own / "index.lock").write_text("")
+        for name in ("memory/state.md", "notes.private"):
+            (path / name).write_text(texts[name])
+        (path / "old.md").unlink()
+
+    cut_off()
+    place.task("t-1")
+    whole()
+    assert not (own / "index.lock").exists()
+
+    # The same, but a file was cut in half or changed since. It stays, the saved work stays, and the bot hears of it.
+    for name in ("memory/state.md", "notes.private", "mine.md"):
+        cut_off()
+        (path / name).write_text("newer\n")
+        said = place.task("t-1")
+        assert (path / name).read_text() == "newer\n" and not (path / "staged.md").exists(), said
+        assert not ref(wip) and ref(kept) == sha and kept in said["session_problem"], said
+        # It is told until it settled that, and the work is not put back behind its back.
+        clean()
+        said = place.task("t-1")
+        assert kept in said["session_problem"] and not (path / "staged.md").exists(), said
+        place.git("update-ref", "-d", kept)
+        assert place.task("t-1")["session_problem"] == ""
+
+    # Whole, but the runner ended before it took its note away: the bot's files are not reset.
+    (own / "tico-restoring").write_text(f"{sha} {head}")
+    (path / "memory/state.md").write_text("half\n")
+    place.task("t-1")
+    assert (path / "memory/state.md").read_text() == "half\n" and not (own / "tico-restoring").exists()
+
+    # The folder has newer files: an open change, a new file, or one that Git ignores.
+    for name in ("done.md", "mine.md", "notes.private"):
+        clean()
+        place.git("update-ref", wip, sha)
+        (path / name).write_text("newer\n")
+        said = place.task("t-1")
+        assert (path / name).read_text() == "newer\n" and not (path / "staged.md").exists(), said
+        assert not ref(wip) and ref(kept) == sha and "newer changes" in said["session_problem"], said
+        place.git("update-ref", "-d", kept)
+
+    # It meets a commit made since on the same lines. Both stay.
+    clean()
+    place.commit(path, "memory/state.md", "committed since\n")
+    place.git("update-ref", wip, sha)
+    said = place.task("t-1")
+    assert place.git("show", "HEAD:memory/state.md", cwd=path) == "committed since", said
+    assert not ref(wip) and ref(kept) == sha and "does not fit" in said["session_problem"], said
+
+
+def heal(place):
+    """A folder without its instructions moves forward, or a new clone takes its place and the old one stays."""
+    aside = lambda: sorted(place.projects.glob("bot-ops.set-aside-*"))
+    part = place.projects / ".bot-ops.part"
+    ask = lambda url=None: place.ask("heal", url=str(url or place.remote))
+    place.git("rm", "-q", "AGENTS.md")
+    place.git("commit", "-qm", "Lose the instructions")
+    place.git("push", "-q")
+    # The remote lost it too, so a new clone would help nobody.
+    (place.main / "draft.md").write_text("unsaved\n")
+    said = ask()
+    assert "no AGENTS.md either" in said["problem"] and aside() == [] and (place.main / "draft.md").exists(), said
+
+    # The remote has it again: the folder moves forward and keeps its draft.
+    place.elsewhere("AGENTS.md", "# Back\n")
+    said = ask()
+    assert said["problem"] == "" and (place.main / "AGENTS.md").read_text() == "# Back\n", said
+    assert (place.main / "draft.md").read_text() == "unsaved\n" and aside() == [], said
+
+    # It cannot move forward: a commit of its own, with an open change and a file Git ignores.
+    (place.main / ".git/info/exclude").write_text("*.private\n")
+    place.git("rm", "-q", "AGENTS.md")
+    place.git("commit", "-qm", "Lose it here")
+    ours = place.head()
+    (place.main / "memory/state.md").write_text("unsaved\n")
+    (place.main / "notes.private").write_text("ignored\n")
+    place.elsewhere("later.md", "later\n")
+
+    # Whatever else hangs on this folder keeps it.
+    tree = place.projects / "sessions/bot-ops/t-1"
+    place.git("worktree", "add", "-q", "-b", "tico-session/t-1", tree)
+    said = ask()
+    assert "task worktrees" in said["problem"] and str(tree) in said["problem"] and aside() == [], said
+    place.git("worktree", "remove", tree)
+    for name in ("session-wip", "session-recovery"):
+        place.git("update-ref", f"refs/tico/{name}/t-1", "HEAD")
+        said = ask()
+        assert "saved work of a task" in said["problem"] and aside() == [], said
+        place.git("update-ref", "-d", f"refs/tico/{name}/t-1")
+    # So does a new clone that fails, or a remote that cannot be read now.
+    said = ask(place.root / "gone.git")
+    assert "new clone of it failed" in said["problem"] and aside() == [], said
+    place.git("remote", "set-url", "origin", place.root / "gone.git")
+    said = ask()
+    assert "fetch failed" in said["problem"] and aside() == [], said
+    place.git("remote", "set-url", "origin", place.remote)
+    assert place.head() == ours and not part.exists()
+
+    # What a killed attempt left is made again.
+    part.mkdir()
+    (part / "half").write_text("half")
+    said = ask()
+    assert said["problem"] == "" and (place.main / "AGENTS.md").read_text() == "# Back\n", said
+    assert place.head() == place.remote_head() and not (place.main / "half").exists() and not part.exists()
+    old, = aside()
+    assert str(old) in said["notes"][0] and place.head(old) == ours, said
+    for name, text in (("memory/state.md", "unsaved\n"), ("draft.md", "unsaved\n"), ("notes.private", "ignored\n")):
+        assert (old / name).read_text() == text
+    # The next turn works in the new folder, and nothing is replaced twice.
+    assert place.place()["notes"] == [] and ask()["problem"] == "" and aside() == [old]
+
+
 def killed(place):
     """A runner that dies leaves its child at work. The next one waits for it."""
     hook = place.remote / "hooks/pre-receive"
@@ -829,7 +1011,7 @@ def full_disk(place):
 
 def main():
     failed = []
-    for case in (pull, earlier_fetch, shared, beside, private_copy, task_trees, spare_trees, instructions, template, scrub, unreadable, publish, publish_task, clone, killed, full_disk):
+    for case in (pull, earlier_fetch, shared, beside, private_copy, task_trees, spare_trees, instructions, template, scrub, unreadable, publish, publish_task, clone, earlier_work, heal, killed, full_disk):
         with tempfile.TemporaryDirectory(prefix="tico-folder-", dir=os.environ.get("RUNNER_TEMP")) as root:
             try:
                 case(Place(Path(root).resolve()))
