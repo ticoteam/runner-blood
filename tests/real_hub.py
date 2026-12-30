@@ -39,11 +39,10 @@ OLD_DEFAULT = "the worktree starts from the branch that was the default before"
 NOT_HANDED_ON = "the hub did not hand the checkout on to the new computer"
 LEAKED = "a commit that had to stay on its computer is on the origin"
 UNSEEN = "a commit that nobody looked at has a copy"
-# What the Rust runner of the pinned Tico source gets wrong. With `--reference` such a case has to fail for exactly this
-# reason: any other failure is one, and so is a pass, which says the entry here is out of date. It copies what a turn
-# commits in a checkout made in that same turn without a look. Its copies come up to five minutes apart, so either of the
-# two bots in the second case can show it first.
-RUST_DEFECTS = {"commit_with_a_secret_stays_here": LEAKED, "commit_nobody_looked_at_stays_here": (LEAKED, UNSEEN)}
+# What the Rust runner of the pinned Tico source gets wrong: a case's name and how its failure begins. With `--reference`
+# such a case has to fail for exactly this reason: any other failure is one, and so is a pass, which says the entry here
+# is out of date.
+RUST_DEFECTS = {}
 
 
 def case(function):
