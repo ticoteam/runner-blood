@@ -128,7 +128,7 @@ script takes 21 to 26 seconds, so all twenty overlap.
 **The provider is the published Codex**, in the version that `real-clis.yml` proves,
 so its start and its memory count. It really runs the commands. Only the model behind it is a script:
 `ci/bench/model.py` answers for the model's address inside the namespace, with a
-certificate and a key made for the test. It runs on the hub's processors, as a real
+certificate and a ChatGPT sign-in made up for the test. It runs on the hub's processors, as a real
 model runs elsewhere.
 
 Each runner is told to run 24 turns at once, so its own sizing plays no part.

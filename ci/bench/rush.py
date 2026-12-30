@@ -10,6 +10,7 @@ commands of each turn in the agent's own checkout, the last of which commits.
 
 Each build has two rushes: `rush` right after the runner started, when no provider is kept, and `rush-warm`, the same
 twenty agents again. A rush that breaks a check has no time at all."""
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -40,7 +41,6 @@ AGENTS = 20
 PLACES = 24
 PATIENCE = 180
 MS = 1e6
-KEY = "fixture-openai-key"
 GOOD = ("completed", "done", "succeeded")
 
 
@@ -58,6 +58,18 @@ class Agent(cases.Agent):
             assert time.monotonic() < end, "the model never ended the turn"
             time.sleep(.01)
         return json.loads(path.read_text())
+
+
+def sign_in():
+    """What `codex login` leaves for a person with a plan, in shape only. Codex 0.180.0 no longer says "Logged in" of an
+    API key, and a runner that waits for those words takes no work for it, so a key would not do."""
+    claims = {"iat": int(time.time()), "exp": int(time.time()) + 5 * 86400, "email": "ana@acme.example",
+              "https://api.openai.com/auth": dict(chatgpt_account_id="acct-synthetic", chatgpt_plan_type="pro",
+                                                  chatgpt_user_id="user-synthetic")}
+    parts = json.dumps(dict(alg="RS256", typ="JWT")), json.dumps(claims), "synthetic-signature"
+    token = ".".join(base64.urlsafe_b64encode(part.encode()).decode().rstrip("=") for part in parts)
+    return json.dumps(dict(auth_mode="chatgpt", OPENAI_API_KEY=None, last_refresh=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                           tokens=dict(id_token=token, access_token=token, refresh_token="synthetic-refresh", account_id="acct-synthetic")))
 
 
 def git(folder, *words):
@@ -270,10 +282,11 @@ def main():
             (computer.bin / "codex").unlink()
             (computer.bin / "codex").symlink_to(clis / "node_modules/.bin/codex")
             (computer.bin / "node").symlink_to(node)
+            computer.env.pop("OPENAI_API_KEY")
             computer.env["SSL_CERT_FILE"] = str(models / "authority/ca.pem")
             home = computer.home / ".codex"
             home.mkdir(mode=0o700)
-            (home / "auth.json").write_text(json.dumps(dict(auth_mode="apikey", OPENAI_API_KEY=KEY)))
+            (home / "auth.json").write_text(sign_in())
             (home / "auth.json").chmod(0o600)
             bots = [agent_with_files(real_hub, computer, f"{build['label']}-{number}") for number in range(AGENTS + 1)]
             company.hub.call("POST", f"computers/{computer.id}/turns-at-once", dict(turns_at_once=PLACES))
