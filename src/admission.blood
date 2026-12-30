@@ -85,6 +85,20 @@ test "a burst counts the memory of turns that just started" {
     assert burst_reason(mut small, "a", 1).is_empty()
 }
 
+test "a full slice holds a turn only while another has a place" {
+    let p = Pressure {}
+    let slice = json(r#"{"memory":10,"room":90,"turn":1}"#)
+    // A job that fills the slice does not keep a lone turn waiting.
+    assert pressure_reason(mut p, slice, true).is_empty() && burst_reason(mut p, "a1", 1).is_empty()
+    p.others = 1
+    assert pressure_reason(mut p, slice, true).is_empty()
+    assert burst_reason(mut p, "a2", 1) == "computer busy: memory 91%" && p.short
+    p.others = 0
+    assert pressure_reason(mut p, slice, true).is_empty() && burst_reason(mut p, "a2", 1).is_empty()
+    // A full computer holds a lone turn too.
+    assert pressure_reason(mut p, json(r#"{"memory":90,"room":90,"turn":1}"#), true) == "computer busy: memory 90%"
+}
+
 priv fn kernel_text(path: str) -> str needs { Local } {
     let room = std.bytes.Bytes.zeroed(65536)
     let size = Local.host_text(path, mut room.slice_mut(0, 65536))

@@ -73,12 +73,16 @@ test "receipt snapshot has exactly four fields without a process baseline" {
 test "a start reads the limit that leaves a turn the least room" {
     let mb: u64 = 1048576
     let host = PerfMemory { total: 16384 * mb, available: 15360 * mb }
-    let stat = "anon 1\ninactive_file ${100 * mb}\nactive_file ${50 * mb}\n"
+    let stat = "anon 1\ninactive_file ${100 * mb}\nactive_file ${50 * mb}\nslab_reclaimable ${40 * mb}\nslab_unreclaimable ${30 * mb}\n"
     let limits: Vec<std.json.Value> = [json("{\"memory.max\":\"${2048 * mb}\\n\",\"memory.high\":\"max\\n\",\"memory.current\":\"${1700 * mb}\\n\",\"memory.stat\":${std.json.encode(stat)}}")]
     let service = perf_tightest(host, limits)
-    assert service.total == 2048 * mb && service.available == 498 * mb
+    assert service.total == 2048 * mb && service.available == 538 * mb
     assert perf_tightest(host, []).total == host.total
     // A computer fuller than the limit.
     let full = PerfMemory { total: 4096 * mb, available: 196 * mb }
     assert perf_tightest(full, limits).total == full.total
+    // A full slice is told apart from a full computer.
+    let slice = json(r#"{"perf":{"platform":"linux","meminfo":"MemTotal: 16384 kB\nMemAvailable: 8192 kB\n","limits":[{"memory.max":"1000","memory.high":"max","memory.current":"900"}]}}"#)
+    let seen = perf_pressure(slice)
+    assert field(seen, "memory").as_f64() == .Some(50.0) && field(seen, "room").as_f64() == .Some(90.0)
 }
