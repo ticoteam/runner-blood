@@ -2057,18 +2057,91 @@ static int live_options(CURL *easy) {
 
 /* 1 when this process now holds the lock file, 0 when another one does, -1
  * when it cannot be opened. The kernel drops the lock at exit. */
-static int hold(const char *path) {
+static int hold(const char *path, int *kept) {
     int fd = open(path, O_NOFOLLOW | O_CREAT | O_CLOEXEC | O_RDWR, 0600);
     if (fd < 0) return -1;
-    if (!flock(fd, LOCK_EX | LOCK_NB)) return 1;
+    if (!flock(fd, LOCK_EX | LOCK_NB)) { *kept = fd; return 1; }
     int held = errno == EWOULDBLOCK;
     close(fd);
     return held ? 0 : -1;
 }
 
+/* The last lock taken by dev_hold, for the one caller that gives it back. */
+static int held_file = -1;
+
 int32_t dev_hold(const char *path, size_t n) {
     char name[PATH_MAX];
-    return n && copy_text(name, sizeof name, path, n) ? hold(name) : -1;
+    return n && copy_text(name, sizeof name, path, n) ? hold(name, &held_file) : -1;
+}
+
+void dev_let_go(void) { close_fd(&held_file); }
+
+/* 1 while another process holds this lock file, 0 when none does. */
+int32_t dev_held(const char *path, size_t n) {
+    char name[PATH_MAX];
+    if (!n || !copy_text(name, sizeof name, path, n)) return -1;
+    int fd = open(name, O_NOFOLLOW | O_CLOEXEC | O_RDWR);
+    if (fd < 0) return errno == ENOENT ? 0 : -1;
+    int held = flock(fd, LOCK_EX | LOCK_NB) ? (errno == EWOULDBLOCK ? 1 : -1) : 0;
+    close(fd);
+    return held;
+}
+
+/* A new version on trial runs as a child of the version before it. It keeps
+ * the same terminal, environment and process group, so a supervisor sees one
+ * service. An ended child interrupts the wait below. */
+static void noticed(int sig) { (void)sig; }
+
+int32_t dev_trial_ready(void) {
+    struct sigaction action = {0};
+    action.sa_handler = noticed;
+    sigemptyset(&action.sa_mask);
+    return catch_signals() && !sigaction(SIGCHLD, &action, NULL);
+}
+
+int64_t dev_trial_start(const char *exe, size_t xn, const char *config, size_t cn) {
+    char path[PATH_MAX], registration[PATH_MAX];
+    if (!xn || !cn || !copy_text(path, sizeof path, exe, xn) || !copy_text(registration, sizeof registration, config, cn)) return -1;
+    char *argv[] = {path, "--config", registration, "run", NULL};
+    sigset_t both, before;
+    sigemptyset(&both);
+    sigaddset(&both, SIGTERM);
+    sigaddset(&both, SIGINT);
+    /* A stop that comes before the new program has its own handlers ends it. */
+    if (sigprocmask(SIG_BLOCK, &both, &before)) return -1;
+    pid_t parent = getpid();
+    (void)parent;
+    pid_t pid = fork();
+    if (pid == 0) {
+#ifdef __linux__
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(126);
+#endif
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGCHLD, SIG_DFL);
+        signal(SIGPIPE, SIG_DFL);
+        sigprocmask(SIG_SETMASK, &before, NULL);
+        execv(path, argv);
+        _exit(127);
+    }
+    sigprocmask(SIG_SETMASK, &before, NULL);
+    return pid;
+}
+
+/* Its exit code, 128 and the signal that ended it, or -1 while it runs. */
+int32_t dev_trial_wait(int64_t pid, int32_t limit_ms) {
+    for (int waited = 0; ; waited = 1) {
+        int status = 0;
+        pid_t got = waitpid((pid_t)pid, &status, WNOHANG);
+        if (got == pid) return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + (WTERMSIG(status) & 127);
+        if (got < 0 && errno != EINTR) return 127;
+        if (waited) return -1;
+        (void)poll(NULL, 0, limit_ms);
+    }
+}
+
+void dev_trial_tell(int64_t pid, int32_t how) {
+    if (pid > 1) kill((pid_t)pid, how == 1 ? SIGTERM : how == 2 ? SIGINT : SIGKILL);
 }
 
 /* Enter the private state folder of one registration. 1 means this process
@@ -2088,7 +2161,8 @@ int32_t dev_live_state(const char *dir, size_t n) {
     /* An update can come at any time from here on. */
     uint8_t own[PATH_MAX + 1];
     (void)dev_self_path(own, sizeof own);
-    int held = hold("runner.lock");
+    int lock;
+    int held = hold("runner.lock", &lock);
     return held == 1 && !catch_signals() ? -1 : held;
 }
 
