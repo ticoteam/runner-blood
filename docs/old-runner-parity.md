@@ -24,6 +24,21 @@ All of these are on `updates-worktrees`, each with a test that fails without it.
 | Commits that were never pushed go out at the start | They wait for the bot's next turn | Occasional | `repositories.py` |
 | A person's own chat without the owner's Git access | Such a chat could push as the computer's owner | Every such chat | unit test in `credential_desk.blood` |
 
+## Needed, and built after this list
+
+These are on `turn-setup`, each with a test that fails without it.
+
+| What was missing | What a user would notice | Test |
+| --- | --- | --- |
+| Work that the Rust runner put in `refs/tico/session-wip` | After the switch, unsaved work of an old task seemed lost | `bot_folder.py`, case `earlier_work` |
+| A bot's folder that lost `AGENTS.md` and cannot move forward is cloned again | The bot stayed not ready until somebody repaired it | `bot_folder.py`, case `heal`; `repositories.py` |
+| `GH_TOKEN` and `GITHUB_TOKEN` in a turn | A script that reads them, and does not call `git` or `gh`, had no access | `full_e2e_real_mode.py`, `real_clis.py` |
+| A person's own Codex tool servers stay out of a bot's turn | A bot got tools that nobody gave it | `real_clis.py`, unit tests in `codex_own.blood` |
+| Tools, mail request and warnings from `bot.yaml` | Declared tools were ignored, and Health did not say that a configuration differs | `manifest_reader.py`, `real_hub.py`, unit tests in `tool_servers.blood` |
+| `upload` and `copy` in the live browser | Those two actions were refused | `full_e2e_real_mode.py`, `real_chrome.py` |
+
+Four things differ from the Rust runner on purpose. A bot is told when its earlier work could not be put back, where the Rust runner only wrote it to its log. The list of all tokens, `TICO_GITHUB_TOKENS`, is not in a turn's environment, because `git` and `gh` ask for theirs. A `GH_TOKEN` that the company granted stays when the hub has no other to give. A copied login is also taken off the clipboard when the runner stops.
+
 ## Needed, on another branch
 
 | What is missing at `810cb9b` | Branch |
@@ -42,19 +57,13 @@ All of these are on `updates-worktrees`, each with a test that fails without it.
 | --- | --- | --- | --- | --- |
 | Installing, updating and turning off the AI commands from the app | The buttons do nothing, and Claude Code or Codex grows old until somebody updates it by hand | Common | L | `harness_tools.rs:1367-2595`; `harness_live.blood:79` works on fixtures only |
 | The company's default fallback, and saved login limits | A bot at its limit stops where it went on with another provider | Common | M | `fallback.rs:94,571`; `harness_live.blood:346,561` |
-| `GH_TOKEN` and `GITHUB_TOKEN` in a turn | A script that reads them, and does not call `git` or `gh`, has no access | Common | M | `gitcred.rs:528`; `gitcred.blood`, `git_environment` |
 | API keys set on the company, computer or environment for other providers than Codex | A provider that is paid by key shows as signed out | Some companies | M | `launch.rs:138`, `signin.rs:478`; `real_env.blood:7`, `real_signin.blood:89` |
 | Clean-up of a full disk beyond package caches | A computer fills up sooner. The projects' own volume is not watched, and the hub is not told what was removed | Common on small disks | L | `disk_clean.rs:1894-2720`; `housekeeping.blood` |
 | Email and plan of the computer's own login, and a ChatGPT login that ended | The app shows no account, and a dead login still counts as signed in | Common | M | `accounts.rs:75,418`; `checkup.blood`, `check_reply` |
 | "Refresh usage" for the computer's own login and for Claude with a setup token | The button does nothing | Occasional | M | `subscription_refresh.rs:141-311`; `account_bridge.blood:180` |
 | Models that a provider adds | They are missing from the pickers until a release of the runner | Occasional | S-M | `readiness.rs:118,280`; `readiness.blood:69` |
-| `upload` and `copy` in the live browser | Those two actions are refused | Occasional | M | `host.rs:573,608`; `browser_bridge.blood` |
-| Tools, mail request and warnings from `bot.yaml` | Declared tools are ignored, and Health does not say that a configuration differs | Occasional | M | `perbot.rs:28`, `readiness.rs:1108`; `real_mcp.blood:93` |
-| A person's own Codex tool servers stay out of a bot's turn | A bot gets tools that nobody gave it, and starts more slowly | Computers with a personal Codex | S-M | `hosts/codex.rs:225`; `codex.blood:71` |
 | `disk`, `github_auth`, `browser_launch`, `container_exec`, `engine` and `recent_errors` in Health | Less to go by when a computer has a problem | Common | M | `readiness.rs:1477`, `readiness_extra.rs:655`; `heartbeat_fields.blood:26` |
 | Load of an idle computer | The Pool cannot see what slows one down | Pool only | S-M | `idle_load.rs:30`; `health.blood:147` |
-| A bot's folder that lost `AGENTS.md` and cannot move forward is cloned again | The bot stays not ready until somebody repairs it | Occasional | M | `fetchrepo.rs:262`; `bot_checkouts.blood:92` |
-| Work that the Rust runner put in `refs/tico/session-wip` | After the switch, unsaved work of an old task seems lost. It is still in Git | Once for each computer | M | `sessions.rs:1187`; `bot_folder.blood` |
 | An updater beside the Docker image | A computer in Docker is updated by hand | Docker computers | L, needs an image first | `follow/`; `release_desk.blood` |
 
 ## Rare
