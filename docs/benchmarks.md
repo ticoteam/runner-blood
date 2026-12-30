@@ -65,14 +65,14 @@ every place equally often. `small` replaces what it names in a small run.
 | --- | --- | --- |
 | 8 | `bursts`: the pings, 1 to 40 at once | 17 min |
 | 8 | `rush steady`: the rush, then the steady stream | 18 min |
-| 8 | `faults` | FAULTTIME min |
+| 8 | `faults` | 20 min |
 | 8 | `hour busy` | 20 min |
 | 8 | `things`: stop, steer, big, update, crash | 14 min |
 | 8 | `tico home`: one turn at a time, then the hour on a home line | 19 min |
 | 12 | `trial`: the runner alone | 16 min |
 
-Each commit is built on a machine of its own, about 6 minutes, before that. The two
-copies of the old runner are the same file. **Expect about 30 minutes** if GitHub gives
+Each commit is built on a machine of its own, about 4 minutes, before that. The two
+copies of the old runner are the same file. **Expect 25 to 30 minutes** if GitHub gives
 all machines at once.
 
 `release` is the release that the hub must have on record for a build. A Rust build is
@@ -93,8 +93,11 @@ version, not the speed of the runner.
 
 **First prove the harness with a small run** after any change to it. It is good when every
 job is green, each road measures what it claims, every cell of all four builds has a
-number, and nothing was lost, repeated or refused. Its times mean nothing: one machine
-is never judged, and the verdict says `NOT DECIDED`.
+number, and nothing was lost, repeated or refused, except for the bytes that are no UTF-8,
+which both Rust runners are known to fail: that alone makes the job red. Its times mean
+nothing: one machine is never judged, and the verdict says `NOT DECIDED` for a build without
+a fail. [The proof of 30 December 2026](https://github.com/ticoteam/runner-blood/actions/runs/52828735660)
+was like that with Blood `810cb9b`.
 
 The table is in the log and summary of the `table` job. The `benchmark` artifact
 holds it with the raw JSON. To print it again, from the revision that ran, as
@@ -387,8 +390,8 @@ The junk is words that are no JSON, half a message, JSON of another shape, a mes
 knows, an empty line and a line of 200 kB. Every good line still comes whole, so a runner can
 finish the turn. A torn good line is not tried. Bytes that are no UTF-8 are a fault of their
 own, because old and new Rust both stop reading a provider at the first such line
-(`next_line` in `runner-rs/src/lines.rs`): the run ends as interrupted and Tico waits for a
-person, which counts as lost. Codex itself writes only UTF-8.
+(`next_line` in `runner-rs/src/lines.rs`): the run ends as interrupted, the model is asked
+once more, the same happens, and Tico waits for a person. That counts as lost and repeated. Codex itself writes only UTF-8.
 
 What counts is what Tico has in the end: lost, repeated and refused, as
 [the rule](../ci/bench-verdict.md) defines them, and how long after the fault the answer

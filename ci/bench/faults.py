@@ -49,7 +49,7 @@ MS = 1e6
 SILENT = 20  # seconds after which a turn that is over and has no answer will not get one
 # The same when its run is over and its job `uncertain`: Tico then waits for a person. A runner that was killed gives such
 # work back within 20 s of its start, or its lease runs out, and until then the run is not over.
-UNSURE = 60
+UNSURE = 40
 # Of each fault: the letter of its names, and for each round (seconds after the last model was asked, seconds it lasts).
 FAULTS = dict(killed=("k", ((3, 0), (8, 0))), cut=("l", ((3, 5), (3, 12))), garbled=("g", ((0, 0), (0, 0))),
               bytes=("b", ((0, 0), (0, 0))), hub=("u", ((3, 2), (3, 9))))
