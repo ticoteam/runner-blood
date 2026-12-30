@@ -1,0 +1,85 @@
+name: Allocator proof
+# The Rust runner as it is released (musl), with mimalloc in musl's place, with mimalloc that asks for no huge pages,
+# and built against glibc, at 30 turns at once on one machine, free and busy.
+on:
+  push:
+    branches: [mchusma/allocator-proof]
+permissions:
+  contents: read
+concurrency:
+  group: allocator-proof
+  cancel-in-progress: true
+jobs:
+  proof:
+    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {on: ubuntu-24.04, target: x86_64-unknown-linux-musl, rounds: 8}
+          - {on: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, rounds: 4}
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 150
+    env:
+      REVISION: 4c1fe2ff5f72b4203ebf4e8cd097a94ceda8c754
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build the four
+        run: |
+          source="$RUNNER_TEMP/tico"
+          git init -q "$source"
+          git -C "$source" fetch -q --no-tags --depth=1 https://github.com/ticoteam/tico.git "$REVISION"
+          git -C "$source" checkout -q FETCH_HEAD
+          cp -r "$source" "$RUNNER_TEMP/changed"
+          keep() {
+            mkdir -p "$RUNNER_TEMP/builds/$1"
+            cp "$2" "$RUNNER_TEMP/builds/$1/runner"
+            ln -s "$source" "$RUNNER_TEMP/builds/$1/source"
+          }
+          sudo apt-get update -q && sudo apt-get install -qy musl-tools
+          rustup toolchain install 1.99 --profile minimal --target "$TARGET" && rustup default 1.99
+          export CC_x86_64_unknown_linux_musl=musl-gcc CC_aarch64_unknown_linux_musl=musl-gcc
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          cd "$source/runner-rs"
+          cargo build --release --locked
+          keep glibc "$CARGO_TARGET_DIR/release/tico-runner"
+          cargo build --release --locked --target "$TARGET"
+          keep musl "$CARGO_TARGET_DIR/$TARGET/release/tico-runner"
+          cd "$RUNNER_TEMP/changed/runner-rs"
+          {
+            echo
+            echo "[target.'cfg(all(target_os = \"linux\", target_env = \"musl\"))'.dependencies]"
+            echo 'mimalloc = { version = "=3.7.3" }'
+          } >> Cargo.toml
+          {
+            echo
+            echo '#[cfg(all(target_os = "linux", target_env = "musl"))]'
+            echo '#[global_allocator]'
+            echo 'static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;'
+          } >> src/main.rs
+          cargo build --release --target "$TARGET"
+          git diff -- Cargo.lock
+          keep mimalloc "$CARGO_TARGET_DIR/$TARGET/release/tico-runner"
+          sed -i 's/version = "=3.7.3" }/version = "=3.7.3", features = ["no_thp"] }/' Cargo.toml
+          grep -q no_thp Cargo.toml
+          cargo build --release --locked --target "$TARGET"
+          keep small-pages "$CARGO_TARGET_DIR/$TARGET/release/tico-runner"
+          for label in musl mimalloc small-pages; do file "$RUNNER_TEMP/builds/$label/runner" | grep -E 'static(-pie|ally) linked'; done
+          for label in mimalloc small-pages; do grep -aq mimalloc "$RUNNER_TEMP/builds/$label/runner"; done
+          sha256sum "$RUNNER_TEMP"/builds/*/runner
+          for build in "$RUNNER_TEMP"/builds/*/runner; do echo "$build $(stat -c %s "$build") bytes, $(gzip -9 -c "$build" | wc -c) compressed"; done
+          cat /sys/kernel/mm/transparent_hugepage/enabled
+      - run: |
+          set -o pipefail
+          /usr/bin/python3 -B ci/allocators/proof.py "$RUNNER_TEMP/builds" "$RUNNER_TEMP/allocators.json" ${{ matrix.rounds }} | tee "$RUNNER_TEMP/allocators.txt"
+          sed -n '/^###/,$p' "$RUNNER_TEMP/allocators.txt" >> "$GITHUB_STEP_SUMMARY"
+      - if: "!cancelled()"
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: allocators-${{ matrix.target }}
+          path: ${{ runner.temp }}/allocators.json
+          retention-days: 14

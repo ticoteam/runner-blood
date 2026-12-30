@@ -1,7 +1,8 @@
-"""What a cap on glibc's arenas costs and saves the Rust runner: every build in turn on one machine.
+"""What another allocator costs and saves the released (musl) Rust runner: every build in turn on one machine.
 
 Usage: proof.py BUILDS OUT ROUNDS. BUILDS/LABEL holds `runner` and `source`. It runs the benchmark's own bursts
-(ci/bench/trial.py), several waves of turns at once, and compares each build with the first, round by round."""
+(ci/bench/trial.py), several waves of turns at once, and compares each build with the first, round by round. A busy computer has one more process a CPU that only counts."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -16,23 +17,35 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "bench"))
 import trial  # noqa: E402
 
-LABELS = ["none", "one", "two", "musl"]
-CELLS = [(20, "tools"), (30, "text")]
-trial.SIZES = {20: (4, 600), 30: (4, 600)}
+LABELS = ["musl", "mimalloc", "small-pages", "glibc"]
+CELLS = [(30, "text", False), (30, "tools", False), (30, "text", True)]
+trial.SIZES = {30: (4, 600)}
 SHOWN = [("peak_pss_mib", "Peak memory, MiB"), ("after_pss_mib", "End memory, MiB"),
          ("cpu_ms_per_turn", "CPU a turn, ms"), ("streaming_cpu_percent", "CPU while streaming, %"),
          ("text_p50_ms", "All text p50, ms"), ("text_p95_ms", "All text p95, ms"),
-         ("first_p95_ms", "First text p95, ms"), ("claim_to_provider_p50_ms", "Claim to provider p50, ms"),
+         ("first_p95_ms", "First text p95, ms"), ("work_to_claim_ms", "Work to claim, ms"), ("claim_to_provider_p50_ms", "Claim to provider p50, ms"),
          ("claim_to_provider_p95_ms", "Claim to provider p95, ms")]
 
 
+@contextmanager
+def others(busy):
+    """The rest of a computer that has as much work as it has processors."""
+    hogs = [subprocess.Popen([sys.executable, "-c", "while True: pass"]) for _ in range(os.cpu_count() if busy else 0)]
+    try:
+        yield
+    finally:
+        for hog in hogs:
+            hog.kill()
+            hog.wait()
+
+
 def table(rows):
-    for size, kind in CELLS:
-        rounds = [row for row in rows if (row["size"], row["kind"]) == (size, kind)]
+    for size, kind, busy in CELLS:
+        rounds = [row for row in rows if (row["size"], row["kind"], row["busy"]) == (size, kind, busy)]
         whole = [turn for turn in sorted({row["round"] for row in rounds})
                  if sum(row["round"] == turn for row in rounds) == len(LABELS)]
-        print(f"\n### {size} turns at once, {kind}, {len(whole)} rounds\n")
-        print("Median of the rounds; in brackets the median difference from no cap in the same round, and in how many rounds it was higher.\n")
+        print(f"\n### {size} turns at once, {kind}{', busy computer' if busy else ''}, {len(whole)} rounds\n")
+        print("Median of the rounds; in brackets the median difference from the first in the same round, and in how many rounds it was higher.\n")
         print("| | " + " | ".join(LABELS) + " |\n|---|" + "---:|" * len(LABELS))
         found = {(row["round"], row["build"]): row["metrics"] for row in rounds}
         for name, title in SHOWN:
@@ -52,25 +65,26 @@ def table(rows):
 def main():
     folder, out, rounds = Path(sys.argv[1]).resolve(), Path(sys.argv[2]), int(sys.argv[3])
     builds = [dict(label=label, kind="rust", folder=folder / label) for label in LABELS]
-    scratch = Path(tempfile.mkdtemp(prefix="arenas-", dir=os.environ["RUNNER_TEMP"]))
+    scratch = Path(tempfile.mkdtemp(prefix="allocators-", dir=os.environ["RUNNER_TEMP"]))
     subprocess.run(["cc", "-O2", "-Wall", "-o", scratch / "pi", HERE.parent / "bench/pi.c"], check=True)
     sys.setswitchinterval(.0002)
     rows, failed, plans = [], 0, trial.orders(len(builds))
     for build in builds:
         trial.warm(build, scratch)
     for turn in range(rounds):
-        for number, (size, kind) in enumerate(CELLS):
+        for number, (size, kind, busy) in enumerate(CELLS):
             for index in plans[(turn + number) % len(plans)]:
                 begin, label = time.monotonic(), builds[index]["label"]
                 try:
-                    found = trial.burst(builds[index], scratch, size, kind)
+                    with others(busy):
+                        found = trial.burst(builds[index], scratch, size, kind)
                 except Exception:
                     failed += 1
                     traceback.print_exc()
                     continue
-                rows.append(dict(round=turn, build=label, size=size, kind=kind, metrics=found["metrics"], harness=found["harness"]))
+                rows.append(dict(round=turn, build=label, size=size, kind=kind, busy=busy, metrics=found["metrics"], harness=found["harness"]))
                 out.write_text(json.dumps(rows, indent=1))
-                print(turn, size, kind, label, f"{time.monotonic() - begin:.0f}s",
+                print(turn, size, kind, "busy" if busy else "free", label, f"{time.monotonic() - begin:.0f}s",
                       {name: round(found["metrics"][name], 2) for name, _ in SHOWN}, flush=True)
     table(rows)
     raise SystemExit(1 if failed else 0)
