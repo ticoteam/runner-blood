@@ -16,6 +16,7 @@ priv struct RoomDesk {
     token: str = ""
     runner: str = ""
     workspace: str = ""
+    state: str = ""
     cloud: bool = false
     run: RealRun = RealRun {}
     busy: bool = false
@@ -31,7 +32,7 @@ priv struct RoomDesk {
 priv fn open_room_desk(config: std.json.Value, base: RealTurn, chores: Chores, cloud: bool) -> RoomDesk {
     if !chores.caches || !base.projects.starts_with("/") { return RoomDesk {} }
     RoomDesk { on: true, url: string(config, "url"), token: string(config, "token"), runner: string(config, "runner_id"),
-        workspace: base.projects.clone(), cloud }
+        workspace: base.projects.clone(), state: base.root.clone(), cloud }
 }
 
 priv fn room_desk_shut(mut d: RoomDesk) needs { Local } {
@@ -90,11 +91,37 @@ priv fn roots_waiting(files: RealPublish, workspace: str) -> Vec<str> needs { st
     found
 }
 
-priv fn room_words(d: RoomDesk, active: Vec<Turn>, left: LeftWork, files: RealPublish, daily: bool) -> str needs { Local, std.sys.Clock, std.sys.Fs } {
+// The folders that hold a program of this runner. One that is staged or on
+// trial is beside the installed file.
+priv fn program_folders(state: str) -> Vec<str> needs { Local, std.sys.Fs } {
+    let trial = read_trial(state)
+    let found: Vec<str> = []
+    for program in [own_program(), trial.install.clone(), trial.staged.clone()] {
+        let folder = std.path.parent(program) ?? ""
+        if folder.starts_with("/") && !found.contains(folder) { found.push(folder) }
+    }
+    found
+}
+
+// Tasks whose provider is kept for the next turn, or whose folder is just being
+// taken away.
+priv fn tasks_kept(pool: Pool, workspace: str) -> Vec<str> {
+    let found: Vec<str> = []
+    if !pool.tidying.is_empty() { found.push(pool.tidying.clone()) }
+    for saved in pool.children {
+        let rest = std.text.strip_prefix(saved.session.cwd, "$workspace/sessions/bot-") ?? ""
+        let parts = rest.split("/")
+        if parts.len() >= 2 { found.push("${parts[0]}/${parts[1]}") }
+    }
+    found
+}
+
+priv fn room_words(d: RoomDesk, active: Vec<Turn>, pool: Pool, files: RealPublish, daily: bool) -> str needs { Local, std.sys.Clock, std.sys.Fs } {
     let busy = tasks_at_work(active)
+    for name in tasks_kept(pool, d.workspace) { busy.push(name.clone()) }
     for name in roots_waiting(files, d.workspace) { busy.push(name.clone()) }
     let held: Vec<str> = []
-    for run in left.runs { if !held.contains(run.record.bot) { held.push(run.record.bot.clone()) } }
+    for run in pool.left.runs { if !held.contains(run.record.bot) { held.push(run.record.bot.clone()) } }
     let bots = held.clone()
     for t in active { if !bots.contains(t.bot) { bots.push(t.bot.clone()) } }
     let temps: Vec<str> = []
@@ -105,10 +132,12 @@ priv fn room_words(d: RoomDesk, active: Vec<Turn>, left: LeftWork, files: RealPu
     ask.push("token", .Str(d.token.clone()))
     ask.push("runner", .Str(d.runner.clone()))
     ask.push("workspace", .Str(d.workspace.clone()))
+    ask.push("state", .Str(d.state.clone()))
+    ask.push("own", json(std.json.encode(program_folders(d.state))))
     ask.push("home", .Str(host_env("HOME")))
     ask.push("cloud", .Bool(d.cloud))
     ask.push("daily", .Bool(daily))
-    ask.push("since", json("${oldest_turn(active, left, wall_s())}"))
+    ask.push("since", json("${oldest_turn(active, pool.left, wall_s())}"))
     ask.push("temps", json(std.json.encode(temps)))
     ask.push("busy", json(std.json.encode(busy)))
     ask.push("held", json(std.json.encode(held)))
@@ -134,7 +163,7 @@ priv fn room_heard(mut d: RoomDesk, mut disk: DiskReport, step: str) -> bool nee
 }
 
 // True when the hub should hear of a clean-up now.
-priv fn room_desk_tick(mut d: RoomDesk, mut disk: DiskReport, chores: Chores, active: Vec<Turn>, left: LeftWork, files: RealPublish, known: bool, open: bool, now: u64) -> bool
+priv fn room_desk_tick(mut d: RoomDesk, mut disk: DiskReport, chores: Chores, active: Vec<Turn>, pool: Pool, files: RealPublish, known: bool, open: bool, now: u64) -> bool
     needs { Local, std.sys.Clock, std.sys.Fs, std.sys.Stdio, runner.isolation.Probe } {
     if !d.on { return false }
     if d.busy {
@@ -159,7 +188,7 @@ priv fn room_desk_tick(mut d: RoomDesk, mut disk: DiskReport, chores: Chores, ac
     let home = host_env("HOME")
     d.run = RealRun {}
     d.busy = real_run_open(mut d.run, own_program(), ["housekeeping", "room"], if home.starts_with("/") { home } else { "/" }, real_inherited(),
-        room_words(d, active, left, files, daily), now + ROOM_LIMIT)
+        room_words(d, active, pool, files, daily), now + ROOM_LIMIT)
     d.caches = false
     false
 }

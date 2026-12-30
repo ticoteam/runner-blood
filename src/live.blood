@@ -52,6 +52,7 @@ priv fn live_run(r: Registration) -> u8
         // read its token. The operator asked for the opposite.
         return give_up("TICO_RUNNER_BOT_UID asks for turns as another user, which this runner cannot do; unset it or set \"claim_work\": false")
     }
+    if trial_run(r) is .Some(code) { return code }
     let state = state_folder(r)
     let held = Local.live_state(state)
     if held == 0 { return give_up("A runner process already holds this registration") }
@@ -70,15 +71,35 @@ priv fn live_run(r: Registration) -> u8
         std.sys.Stdio.eprintln("Tico runner: connected without taking work; set \"claim_work\": true in ${r.path} to take turns")
     }
     make_room(current.data)
+    let _ = Local.store_guard()
     // The hub is told of the trouble among these lines.
     provide { KeptLines } {
         run_loop(r.port, measured_config(current)) catch {
             e => {
-                std.sys.Stdio.eprintln("tico-runner: the local store failed: $e")
-                1
+                if Local.store_starved() == 0 && Local.store_room() != 0 {
+                    std.sys.Stdio.eprintln("tico-runner: the local store failed: $e")
+                    return 1
+                }
+                wait_for_room(r.path)
             }
         }
     }
+}
+
+// Not even the room kept for the running turns was enough. They were stopped
+// and the hub hears of them after the wait, as after a crash. A fresh start of
+// the same process then goes on, without a supervisor that might give up.
+priv fn wait_for_room(registration: str) -> u8 needs { Local, std.sys.Clock, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Tico runner: the disk is full; waiting for room")
+    while Local.store_room() == 0 {
+        if Local.stopping() != 0 { return 0 }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    if Local.stopping() != 0 { return 0 }
+    std.sys.Stdio.eprintln("Tico runner: there is room again")
+    let program = own_program()
+    if !program.is_empty() { let _ = Local.take_over(program, "--config\n$registration\nrun", "") }
+    1
 }
 
 priv fn live_dispatch(args: Vec<str>, named: str) -> u8

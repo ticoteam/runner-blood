@@ -39,17 +39,17 @@ The clean-up keeps more than the Rust runner did:
 * An idle task's worktree with unsaved work stays. The Rust runner saved that work to a hidden reference and removed the worktree.
 * `engine` says `rust`, because the hub accepts no other name than that and `python`.
 
-## Needed, on another branch
+## Needed, and built on other branches
 
-| What is missing at `810cb9b` | Branch |
+| What was missing at `810cb9b` | Where it is |
 | --- | --- |
-| A bot's `watchers` | `watchers` |
-| Sizes of session folders, and removing old ones | `session-folders` |
-| Crash reports, a full disk, a trial of a new version with a way back | `resilience` |
-| Removing an account from a computer | `remove-account` |
-| The company's or computer's key for Codex | `computer-key` |
-| The live browser's `download` | `download` |
-| A user for each bot, Docker and confined jobs, groups of a checkout | `isolation` |
+| A bot's `watchers` | Merged |
+| Sizes of session folders, and removing old ones | Merged |
+| Crash reports, a full disk, a trial of a new version with a way back | Merged |
+| Removing an account from a computer | Merged |
+| The company's or computer's key for Codex | Merged. A key that the operator put on the computer itself does not sign Codex in |
+| The live browser's `download` | Merged |
+| A user for each bot, Docker and confined jobs, groups of a checkout | On `isolation` |
 
 ## Needed, and on no branch
 

@@ -236,7 +236,11 @@ priv fn housekeeping(args: Vec<str>) -> u8
     }
     if args.len() == 2 && args[1] == "probes" { return health_probes() }
     if args.len() == 2 && args[1] == "room" { return room_pass() }
-    if args.len() != 2 || args[1] != "disk" { return usage_error("expected housekeeping disk or housekeeping sweep MARK") }
+    if args.len() == 2 && args[1] == "sizes" {
+        let .Some(groups) = scan_space() else { return give_up("a session worktree could not be read") }
+        return if output(usage_report(groups).encode()) { 0 } else { 1 }
+    }
+    if args.len() != 2 || args[1] != "disk" { return usage_error("expected housekeeping disk, sizes or sweep MARK") }
     // Cache names are relative, so standing anywhere else would be a mistake.
     let here = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "" }
     let home = std.sys.Fs.resolve(host_env("HOME")) catch { std.sys.IoError { .. } => "" }

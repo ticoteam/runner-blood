@@ -12,6 +12,10 @@ priv struct BotSpace {
     size: u64 = 0
 }
 
+// A turn can remove a file between two looks at it.
+priv fn went_away(path: str) -> bool needs { std.sys.Fs } { !(std.sys.Fs.exists(path) ?? true) }
+
+// Nothing when something could not be read: a part never counts as the whole.
 priv fn scan_space() -> Option<Vec<BotSpace>> needs { Local, std.sys.Fs } {
     let result: Vec<BotSpace> = []
     let root = "sessions"
@@ -31,9 +35,9 @@ priv fn scan_space() -> Option<Vec<BotSpace>> needs { Local, std.sys.Fs } {
         let trees = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return .None }
         let stack: Vec<str> = []
         for tree in trees {
-            if !(tree.kind is .Dir) { continue }
+            if !(tree.kind is .Dir) || tree.name.starts_with(PARKED_TREE) { continue }
             let path = std.path.join(folder, tree.name)
-            let entry = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+            let entry = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => { if went_away(path) { continue }; return .None } }
             if entry.kind is .Dir && entry.dev == info.dev {
                 usage.count += 1
                 stack.push(move path)
@@ -41,14 +45,17 @@ priv fn scan_space() -> Option<Vec<BotSpace>> needs { Local, std.sys.Fs } {
         }
         while !stack.is_empty() {
             let path = stack.pop() catch { std.NotFound {} => return .None }
-            let current = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+            let current = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => { if went_away(path) { continue }; return .None } }
             if current.dev != info.dev || current.kind is .Symlink { continue }
             if !(current.kind is .Dir) && current.nlink > 1 && !seen.insert(current.inode) { continue }
             let blocks = Local.allocated(path)
-            if blocks < 0 { return .None }
+            if blocks < 0 {
+                if went_away(path) { continue }
+                return .None
+            }
             usage.size += std.num.min<u64>(blocks.to_u64(), std.u64.MAX - usage.size)
             if current.kind is .Dir {
-                let children = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return .None }
+                let children = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => { if went_away(path) { continue }; return .None } }
                 for child in children { stack.push(std.path.join(path, child.name)) }
             }
         }
@@ -72,6 +79,13 @@ priv fn session_usage(cached: bool) -> std.json.Value needs { Local, std.sys.Fs,
         if !(stat.kind is .File) || stat.nlink != 1 || stat.len > 65536 { return .Null }
         return json(std.sys.Fs.read_text(cache) ?? "")
     }
+    let report = usage_report(groups)
+    let _ = try std.sys.Fs.write_durable(cache, report.encode(), .Stable)
+    report
+}
+
+// The largest first, and no more than the hub takes.
+priv fn usage_report(groups: Vec<BotSpace>) -> std.json.Value needs { std.sys.Clock } {
     let ordered = groups.clone()
     ordered.sort_by { a, b => if a.size == b.size { a.bot.cmp(b.bot) } else { b.size.cmp(a.size) } }
     let bots = std.json.object()
@@ -86,9 +100,7 @@ priv fn session_usage(cached: bool) -> std.json.Value needs { Local, std.sys.Fs,
     let stamp = std.time.Timestamp { ns: seconds * 1_000_000_000 }
     result.push("at", .Str(std.time.format_rfc3339(stamp)))
     result.push("bots", bots.finish())
-    let report = result.finish()
-    let _ = try std.sys.Fs.write_durable(cache, report.encode(), .Stable)
-    report
+    result.finish()
 }
 
 priv fn sweep_due(previous: u64, now: u64, low: bool) -> bool {

@@ -161,6 +161,7 @@ import socket  # noqa: E402
 import ssl  # noqa: E402
 import tempfile  # noqa: E402
 import threading  # noqa: E402
+from urllib.parse import parse_qs  # noqa: E402
 
 from live_program import Live, eventually, gone  # noqa: E402
 
@@ -172,7 +173,7 @@ SITES = ["example.test"]
 # What the runner offers here, in the order it is sent. The hub acts on every
 # name. There is no Antigravity on the fixture's PATH, and there is a browser.
 OFFERED = """task_lanes_v2 session_roots_v1 task_goals_v1 capacity_continue_v1 source_continue_v1
-    model_sign_out_v1 model_connect_v1 claude_login_v1 turns_at_once_v1 private_lanes_v1 model_subscriptions_v1
+    model_sign_out_v1 model_remove_v1 model_connect_v1 claude_login_v1 turns_at_once_v1 private_lanes_v1 model_subscriptions_v1
     inbox_rewrites_v1 inbox_rewrites_v2 attempt_credentials_v1 model_subscription_activation_v1 threads_v1 harness_allocation_v1 make_page
     fork_session_v1 fresh_session_v1 plan_switch_resume_v1 push_hints_v1 renew_hints_v1 compute_jobs_v1 browser_v1 plan_usage_v1""".split()
 if sys.platform == "darwin":
@@ -193,7 +194,11 @@ class API(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if "/file?name=" in self.path:
+            assert self.headers["Content-Type"] == "application/octet-stream", self.headers["Content-Type"]
+        else:
+            body = json.loads(body or b"{}")
         assert self.path.startswith("/api/v2/"), self.path
         token = self.headers.get("Authorization", "").removeprefix("Bearer ")
         status, answer = self.server.answer(self.path[8:], body, token, self.headers.get("Idempotency-Key"))
@@ -231,6 +236,7 @@ class Hub(Quiet):
         self.enrolled = []
         self.turns, self.grant = [], {}
         self.commands, self.pages = [], {}
+        self.files, self.sent, self.refusals = {}, [], {}  # downloads, every try at one, and what a try is answered
         self.beats, self.git_asks, self.tool_calls = [], [], []
         self.events, self.completions = defaultdict(list), {}
         self.offered = None  # the capabilities of the last heartbeat
@@ -300,6 +306,8 @@ class Hub(Quiet):
             return 200, {}
         if path == "runner-logins":
             return 200, dict(logins=[])
+        if path == "runner-model-credentials?runtime=codex":
+            return 200, dict(credentials=[])
         if path == "runner-credential-imports":
             return 200, dict(imports=[])
         if path == "runner-credential-grants":
@@ -312,6 +320,13 @@ class Hub(Quiet):
             return 200, dict(configured=True, token=GIT_TOKEN, expires_at=ends, tokens=groups)
         if path.startswith("runner-browser-commands/"):
             name = path.split("/")[1]
+            if "/file?" in path:
+                assert key == f"browser-file-{name}" and name not in self.pages, (path, key)
+                self.sent.append(name)
+                if self.refusals.get(name):
+                    return self.refusals[name].pop(0), {}
+                self.files[name] = parse_qs(path.partition("?")[2], strict_parsing=True)["name"], body
+                return 200, {}
             assert path == f"runner-browser-commands/{name}/report" and key == f"browser-report-{name}"
             assert name not in self.pages, "a browser command ran twice"
             self.pages[name] = body
@@ -537,6 +552,34 @@ def check_browsing(hub, state, wait):
     wait(lambda: any('"chrome": true' in beat and '"open": 1' in beat for beat in hub.beats), 40, "browser readiness")
 
 
+def check_downloads(hub, wait):
+    """A file the browser downloaded reaches the hub before the report that names it."""
+    def ask(name, size, file=None):
+        if file:
+            hub.browse(name + "-page", "open", args=dict(url=f"https://example.test/files?name={file}&size={size}"), sites=SITES)
+            hub.browse(name + "-click", "click", args=dict(ref="e2"))
+        hub.browse(name, "download", args={})
+
+    data = bytes(range(256)) * 4096
+    known = len(hub.pages)
+    hub.refusals.update(got=[503], unwanted=[413], broken=[400])
+    ask("early", 0)
+    ask("got", 700000, "report.csv")
+    ask("again", 0)
+    ask("empty", 0, f"{PASSWORD}.txt")
+    ask("big", 50000001, "big.bin")
+    ask("unwanted", 9, "nine.bin")
+    ask("broken", 9, "nine.bin")
+    wait(lambda: len(hub.pages) == known + 17, 60, "download reports")
+    refused = {name: row.get("error") for name, row in hub.pages.items() if not row["ok"]}
+    assert refused == dict(early="no_download", big="too_large", unwanted="too_large", broken="upload_failed"), hub.pages
+    assert hub.files == dict(got=(["report.csv"], data[:700000]), again=(["report.csv"], data[:700000]),
+                             empty=(["[redacted].txt"], b"")), {name: (row[0], len(row[1])) for name, row in hub.files.items()}
+    assert hub.sent == ["got", "got", "again", "empty", "unwanted", "broken"], hub.sent
+    assert hub.pages["got"]["text"] == "report.csv" and hub.pages["got"]["url"].startswith("https://example.test/files?")
+    assert PASSWORD not in json.dumps(hub.pages) and "fetched-" not in json.dumps(hub.pages), hub.pages
+
+
 def check_turn(root, hub, models, state, wait):
     wait(lambda: (root / "ready").exists() or rows(root, "broken"), 60, "the turn's own work")
     assert not rows(root, "broken"), rows(root, "broken")
@@ -627,6 +670,11 @@ def update(root, config, installed):
                                f"http://127.0.0.1:{source.server_port}"], cwd=root, env=environment(root),
                               capture_output=True, text=True, timeout=120)
     assert done.returncode == 0 and json.loads(done.stdout)["applied"] is True, done.stderr
+    # It waits for the next start, which tries it. What a kept one does to a runner that still works is done here.
+    assert installed.stat().st_ino == before
+    staged, = (entry for entry in installed.parent.iterdir() if entry != installed)
+    shutil.copy2(staged, root / "kept")
+    os.replace(root / "kept", installed)
     assert installed.stat().st_ino != before
 
 
@@ -663,6 +711,7 @@ def check_run(root, hub, models, config, trusted):
         # the file it was started from. All that follows still has to work.
         update(root, config, installed)
         check_browsing(hub, state, wait)
+        check_downloads(hub, wait)
 
         hub.grant = dict(credentials=[
             dict(id=1, name="Models", env="TICOAI_GATEWAY_KEY", value=MODEL_KEY),

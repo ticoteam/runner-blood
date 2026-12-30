@@ -32,7 +32,27 @@ priv struct Clearing {
     held: Vec<str> = []
     bots: Vec<str> = []
     env: Vec<str> = []
+    // The runner's own state folder. The room it keeps for its turns and the
+    // record of a version on trial are in there.
+    state: str = ""
+    // Folders of its programs: the installed one, the one before it and one
+    // that is staged or on trial.
+    own: Vec<str> = []
     pass: Sweep = Sweep {}
+}
+
+// The runner's own files are never anybody's leftovers, wherever they are.
+priv fn off_limits(c: Clearing, path: str) -> bool {
+    if !c.state.is_empty() && same_folder_line(path, c.state) { return true }
+    for folder in c.own { if folder == path || folder.starts_with("$path/") { return true } }
+    false
+}
+
+test "nothing that holds the runner's state or a program of it may go, and nothing in its state" {
+    let c = Clearing { workspace: "/w", state: "/w/bot-x.data/state", own: ["/tmp/pip-tools/bin"] }
+    for path in ["/w/bot-x.data", "/w/bot-x.data/state", "/w/bot-x.data/state/reserve", "/w/bot-x.data/state/update-trial.json", "/tmp/pip-tools", "/tmp/pip-tools/bin"] { assert off_limits(c, path) }
+    for path in ["/w/bot-x.data/site", "/w/bot-x.data/state-2", "/tmp/pip-tool", "/tmp/pip-tools/binary"] { assert !off_limits(c, path) }
+    assert !off_limits(Clearing { workspace: "/w" }, "/w/a")
 }
 
 priv struct LookedOver {
@@ -92,6 +112,7 @@ priv fn take_away(mut c: Clearing, kind: str, path: str, around: str, cutoff: u6
     needs { Local, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
     let seen = look_over(path)
     let why = if seen.ok { stay_cause(seen.bits, false) } else { "unreadable" }
+    if off_limits(c, path) { why = "in_use" }
     if why.is_empty() && seen.newest > cutoff { why = "recent" }
     if why.is_empty() { why = used_cause(around, loose) }
     let bytes = seen.bytes
@@ -454,6 +475,7 @@ priv fn clear_departed(mut c: Clearing) needs { Local, std.sys.Clock, std.sys.Fs
             let why = if borrowed || nested { "git_checkout" } else { checkout_cause(repo, c.env) catch { Kept { .. } => "git_unreadable" } }
             let seen = look_over(repo)
             if why.is_empty() { why = if seen.ok { stay_cause(seen.bits, true) } else { "unreadable" } }
+            if off_limits(c, repo) { why = "in_use" }
             if why.is_empty() && seen.newest > c.now - ROOM_DAY { why = "recent" }
             if why.is_empty() && !has_left(c, owner) { why = "in_use" }
             if why.is_empty() { why = used_cause(data, false) }
@@ -587,6 +609,7 @@ priv struct IdleTree {
 // same proof, under the same lock, and Git itself refuses one that changed.
 priv fn idle_cause(c: Clearing, tree: IdleTree) -> str needs { Local, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
     let common = common_folder(tree.path, c.env) catch { Kept { .. } => return "git_unreadable" }
+    if off_limits(c, tree.path) { return "in_use" }
     if !common.starts_with("${c.workspace}/") || !common.ends_with("/.git") || common.starts_with("${c.workspace}/sessions/") { return "linked_worktree" }
     let lock = runner.isolation.Probe.lock("$common/tico-lock", 1000)
     if lock < 0 { return "in_use" }
@@ -693,6 +716,8 @@ priv fn room_pass() -> u8 needs { Local, runner.isolation.Probe, std.sys.Clock, 
     let c = Clearing { workspace, home, runner: string(ask, "runner"), low: level == "low", daily: flag(ask, "daily"), cloud: flag(ask, "cloud"),
         target: low + 5368709120, now: wall_s(), since: moment(ask, "since"), temps: texts(field(ask, "temps")), busy: texts(field(ask, "busy")),
         held: texts(field(ask, "held")), bots: texts(field(ask, "bots")), env: folder_alone() }
+    c.state = std.sys.Fs.resolve(string(ask, "state")) ?? string(ask, "state")
+    for folder in texts(field(ask, "own")) { c.own.push(std.sys.Fs.resolve(folder) ?? folder.clone()) }
     let volumes = volumes_here(c)
     caches_told(mut c.pass, field(ask, "caches"))
     if c.low { clear_departed(mut c) }
