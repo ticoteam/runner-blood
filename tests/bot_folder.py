@@ -675,6 +675,28 @@ def publish(place):
     assert "draft.md" not in place.git("ls-tree", "-r", "--name-only", "main", cwd=place.remote)
 
 
+def publish_at_once(place):
+    """Somebody else's push lands while this one is under way, twice in a row. The remote then refuses to move its
+    branch, which Git does not call a "non-fast-forward", and both sides are kept all the same."""
+    place.git("checkout", "-q", "-b", "side", cwd=place.other)
+    waiting = [place.remote / f"waiting-{name}" for name in ("d", "e")]
+    for name, file in zip(("d", "e"), waiting):
+        file.write_text(place.commit(place.other, f"memory/{name}.md", "theirs\n") + "\n")
+    place.git("push", "-q", "origin", "side", cwd=place.other)
+    hook = place.remote / "hooks/pre-receive"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nfor next in waiting-d waiting-e; do\n"
+                    "  if [ -s $next ]; then cat $next > refs/heads/main; : > $next; exit 0; fi\ndone\n")
+    hook.chmod(0o755)
+    place.task("t-1")
+    path = place.projects / "sessions/bot-ops/t-1"
+    place.commit(path, "memory/f.md", "ours\n")
+    said = request(place, "publish", folder=str(path), task="t-1", closed=True)
+    assert said["notes"] == [] and said["finished"] and place.remote_head() == place.head(path), said
+    assert not any(file.read_text() for file in waiting), "the pushes never met"
+    assert {"d.md", "e.md", "f.md"} <= set(place.git("ls-tree", "--name-only", "main:memory", cwd=place.remote).split())
+
+
 def publish_task(place):
     place.task("t-1")
     path = place.projects / "sessions/bot-ops/t-1"
@@ -852,7 +874,7 @@ def full_disk(place):
 
 def main():
     failed = []
-    for case in (pull, earlier_fetch, shared, beside, private_copy, task_trees, instructions, template, scrub, unreadable, marks_out_of_sight, publish, publish_task, clone, killed, full_disk):
+    for case in (pull, earlier_fetch, shared, beside, private_copy, task_trees, instructions, template, scrub, unreadable, marks_out_of_sight, publish, publish_at_once, publish_task, clone, killed, full_disk):
         with tempfile.TemporaryDirectory(prefix="tico-folder-", dir=os.environ.get("RUNNER_TEMP")) as root:
             try:
                 case(Place(Path(root).resolve()))
