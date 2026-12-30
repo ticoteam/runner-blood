@@ -48,6 +48,9 @@ def check(root):
                                    forward_to=["ana@acme.example"], tools=[dict(service="linear", can=["read"])]), row
     assert one(dict(access=[dict(service="old")]), name="employee.yaml")["manifest"]["tools"] == [dict(service="old")]
     assert one("")["manifest"]["name"] == "" and "manifest" not in one(None)
+    # The programs that a bot has run on a schedule, for the watchers and not for the hub.
+    watchers = [dict(name="new-mail", run="python3 look.py --all", every="5m")]
+    assert one(dict(watchers=watchers))["manifest"]["watchers"] == watchers and "watchers" not in one("")["manifest"]
     for bad in ("[1]", '"text"', "{unfinished: [", "\x00"):
         assert one(bad)["manifest"] == "unreadable", bad
 

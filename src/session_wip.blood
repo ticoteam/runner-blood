@@ -1,8 +1,8 @@
-// Unsaved work that the earlier runner put aside. When it took an idle task's
-// worktree away to make room, it kept what was in no commit under
-// refs/tico/session-wip/<task>, in the shape of a stash: the commit it stood
-// on, the staged files, and the files Git did not follow. The next turn of
-// that task finds all of it in place again.
+// Unsaved work of a task whose worktree made room for another. This runner and
+// the earlier one keep it the same way (see session_keep): what was in no
+// commit is under refs/tico/session-wip/<task>, in the shape of a stash, with
+// the commit it stood on, the staged files, and the files Git did not follow.
+// The next turn of that task finds all of it in place again.
 //
 // Nothing is written over and nothing is dropped. What cannot be put back
 // whole stays in Git under refs/tico/session-recovery/<task>, where the bot is
@@ -124,11 +124,11 @@ priv fn session_restored(folder: str, task: str, bot: str, env: Vec<str>, mut no
         return restore_words(aside, "it could not be put back whole")
     }
     if sha.is_empty() { return "" }
-    // The earlier runner ended before it took the folder away, so all of the
-    // work is still where it was.
-    if why.is_empty() && restore_blob(folder, env, "refs/worktree/tico-evicting") == sha {
-        let _ = work_git_for(folder, env, ["update-ref", "-d", saved, sha.clone()], 15)
-        let _ = work_git_for(folder, env, ["update-ref", "-d", "refs/worktree/tico-evicting", sha], 15)
+    keep_unlocked(folder, place, task, env)
+    // The runner ended before it took the folder away, so all of the work is
+    // still where it was.
+    if why.is_empty() && restore_blob(folder, env, KEEP_MARK) == sha {
+        let _ = keep_dropped(folder, task, env)
         return ""
     }
     if why.is_empty() {
@@ -144,7 +144,7 @@ priv fn session_restored(folder: str, task: str, bot: str, env: Vec<str>, mut no
         if said.late { return restore_words(saved, "it took too long, so only a part of it may be here") }
         if said.ok {
             if work_git_for(folder, env, ["update-ref", "-d", saved, sha], 15).ok { let _ = try std.sys.Fs.remove(mark) }
-            notes.push("$bot: put back the unsaved work of task $task that an earlier runner had saved")
+            notes.push("$bot: put back the unsaved work of task $task that was saved when its worktree made room for another")
             return ""
         }
         why = "it does not fit on what the checkout holds now (${git_words(said)})"

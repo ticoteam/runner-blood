@@ -31,6 +31,7 @@ These are on `turn-setup`, each with a test that fails without it.
 | What was missing | What a user would notice | Test |
 | --- | --- | --- |
 | Work that the Rust runner put in `refs/tico/session-wip` | After the switch, unsaved work of an old task seemed lost | `bot_folder.py`, case `earlier_work` |
+| Unsaved work of an idle task goes into Git, and its worktree makes room | With 30 such worktrees a new task had to work in the bot's own folder | `bot_folder.py`, cases `make_room` and `spare_trees` |
 | A bot's folder that lost `AGENTS.md` and cannot move forward is cloned again | The bot stayed not ready until somebody repaired it | `bot_folder.py`, case `heal`; `repositories.py` |
 | `GH_TOKEN` and `GITHUB_TOKEN` in a turn | A script that reads them, and does not call `git` or `gh`, had no access | `full_e2e_real_mode.py`, `real_clis.py` |
 | A person's own Codex tool servers stay out of a bot's turn | A bot got tools that nobody gave it | `real_clis.py`, unit tests in `codex_own.blood` |
@@ -86,7 +87,7 @@ Four things differ from the Rust runner on purpose. A bot is told when its earli
 | Refusing a bot's folder inside Tico's own installation | S |
 | An update that failed for want of space is tried again as soon as there is room | S |
 
-Two differences are choices. The Rust runner also removed a task's worktree with unsaved work, after it had put that work in a Git reference. This one keeps the worktree. The Rust runner asked for relay hints each minute, which this one does not need.
+One difference is a choice. The Rust runner asked for relay hints each minute, which this one does not need.
 
 ## What the comparison did not settle
 
