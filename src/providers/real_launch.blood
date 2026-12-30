@@ -56,6 +56,8 @@ priv struct RealTurn {
     // for the user of now, and whether that other user ever worked in it.
     shared: bool = false
     lent: bool = false
+    // Until when it waits for its bot's own Docker.
+    docker_by: u64 = 0
     gateway_url: str = ""
     gateway_bot: str = ""
 }
@@ -215,6 +217,7 @@ priv fn real_stage(mut pool: Pool, mut t: Turn, now: u64) -> bool needs { Local,
     if t.real.stage == "vault" { return real_vault(mut t.real, now) }
     if t.real.stage == "gateway" { return gateway_answer(mut t, now) }
     if t.real.stage == "plan" {
+        if docker_awaited(mut t, now) { return false }
         if turn_shares(t) {
             let run = std.mem.replace(mut t.real.run, RealRun {})
             let state = hand_step(mut run, t, now)

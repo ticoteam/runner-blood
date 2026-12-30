@@ -86,7 +86,8 @@ class Bots(Bench):
         self.runner = root / "bin/runner"
         (root / "bin/probe").write_text(PROBE)
         (self.work / "bot-demo").rmdir()
-        for name in ("journal", "pids"):
+        (root / "notes").mkdir()
+        for name in ("journal", "pids", "notes"):
             (root / name).chmod(0o1777)
         self.taken, self.models = {}, []
         for path in (self.config.parent, self.work):

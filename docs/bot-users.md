@@ -5,6 +5,7 @@ On Linux a runner can give every bot a user of its own. Without this setting not
 | Setting | Meaning |
 | --- | --- |
 | `TICO_RUNNER_BOT_UIDS=20000-20999` | Turns it on. The runner must be root. No account of the computer may have a number of the range. |
+| `TICO_RUNNER_BOT_DOCKER=BOT,BOT` | These bots get [a Docker of their own](#docker). |
 | `TICO_TURN_LIMITS=1`, `TICO_TURN_MEMORY_MAX`, `TICO_TURN_CPU_QUOTA` | Each turn also gets a systemd scope with these limits. The runner must then be a root service that `TICO_SYSTEMD_UNIT` names. |
 
 It fails closed. The runner does not start when the range, a folder or systemd is not as it has to be, and says why. When the user or the scope of one turn cannot be set up, that turn fails with the reason. It never runs as the runner's user, or without its limits.
@@ -28,7 +29,19 @@ A compute job gets one of 64 users of its own, which no bot has and which the ne
 
 With `TICO_TURN_LIMITS` each job also gets a scope with the memory it asked for. Only then does the computer say that it keeps plain jobs apart (`compute_jobs_v2`). At the end of a job every process of its user is ended, whatever name or environment it gave itself.
 
-Docker is not offered to jobs. Whoever may use Docker on a computer can become root on it and read what every bot has.
+Docker is not offered to jobs here. Whoever may use Docker on a computer can become root on it and read what every bot has.
+
+## Docker
+
+No bot gets the computer's own Docker, for the same reason. A bot that `TICO_RUNNER_BOT_DOCKER` names has a rootless one: `dockerd-rootless.sh` as the bot's user, started and stopped with the runner. `DOCKER_HOST` leads its turns there. Images and containers are in the bot's `HOME`, and a container outlives its turn. A turn that comes with the runner's start waits up to 40 seconds for it.
+
+The computer needs the packages `docker-ce-rootless-extras`, `uidmap` and `slirp4netns`, and `/etc/subuid` and `/etc/subgid`. On Ubuntu 24.04 AppArmor must allow `rootlesskit` to make user namespaces, which its own profile does. Without these the bot's turns run without Docker, and the runner's log and `HOME/.docker-daemon.log` say why. The numbers of the containers' users begin at 1000000000. The daemon sees lists of accounts that have the bot in them, and the computer's own lists stay as they are.
+
+The limits of a turn do not count what its containers use. The daemon has no `no_new_privs`, because `newuidmap` needs its rights. `tests/real_os_bot_docker.py` checks this with real containers.
+
+## In Tico's Docker image
+
+The image starts its runner as `ticorun` and names the one user of all bots in `TICO_RUNNER_BOT_UID`. This runner then does as the Rust one: every turn is that user, and a turn on a Tico model has a user that no other bot has. Such a turn works in the bot's checkout through the group of all bots. Before it and after it a child of the runner gives the files to the shared user, also at the next start when the runner was killed. Its number is 20000 or higher and stays its bot's, where the Rust runner lends one of 10100 to 10163 for each turn. The Rust runner also puts each checkout in a group of its own. Here such a turn could change the files of other bots, as every other turn in the image can. Docker is not offered in the image. `tests/real_image.py` checks all this in the published image.
 
 ## What is different with it
 
@@ -37,7 +50,7 @@ Docker is not offered to jobs. Whoever may use Docker on a computer can become r
 * A projects folder that already has bots' checkouts, or that others may write in, is refused. Start with an empty one.
 * Inbox rewrites are not offered, because they would run as the runner. Task worktrees are not saved, moved or prepared ahead of time.
 * The caches in the bots' own folders are not cleaned.
-* Removing `STATE/users/BOT` of the bot with the highest number frees that number for the next new bot. Remove its other files too.
+* A number is never given out twice, also after `STATE/users/BOT` was removed. Remove the bot's other files too.
 * The state folder has to be within every user's reach, so it cannot be below a private `/root`.
 
 On a hosted machine a turn started as fast with a user as without one (medians of 255 and 253 ms), and 15 ms later with a scope.

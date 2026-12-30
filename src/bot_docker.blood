@@ -1,0 +1,164 @@
+// Docker for a bot that has a user of its own. The computer's Docker makes
+// whoever may use it root, so such a bot gets a Docker of its own instead: a
+// rootless one that runs as the bot's user and dies with this runner.
+//
+// The daemon needs the bot's user in the lists of accounts and a block of
+// further numbers for the users in its containers. It alone sees lists that
+// have them. The computer's own are left as they are.
+namespace runner
+
+priv const BOT_DOCKER: str = "TICO_RUNNER_BOT_DOCKER"
+priv const DOCKER_PLACE: str = "/run/tico-docker"
+// Numbers for containers begin here, far above those that a distribution gives out.
+priv const DOCKER_NUMBERS: u64 = 1000000000
+priv const DOCKER_WAIT: u64 = 40000
+
+// It ends when its input does, however the runner stopped, and Docker then has
+// the time to stop its containers.
+priv const DOCKER_START: str = r#"set -eu
+umask 022
+n=$1 home=$2 first=$3 place=/run/tico-docker
+run=$place/$n
+for need in dockerd-rootless.sh newuidmap setpriv; do
+  command -v "$need" >/dev/null || { echo "$need is not installed"; exit 3; }
+done
+if awk -F: -v from="$first" '$2 + $3 > from && $2 < from + 65536 { found = 1 } END { exit !found }' /etc/subuid /etc/subgid 2>/dev/null; then
+  echo "the numbers from $first on belong to another account"; exit 3
+fi
+install -d -m 0711 "$place"
+install -d -m 0700 -o "$n" -g "$n" "$run"
+rm -f "$run/docker.sock" "$run/docker.pid"
+{ cat /etc/passwd; echo "tico-$n:x:$n:$n::$home:/bin/sh"; } > "$place/$n.passwd"
+{ cat /etc/group; echo "tico-$n:x:$n:"; } > "$place/$n.group"
+for list in subuid subgid; do echo "$n:$first:65536" > "$place/$n.$list"; [ -e "/etc/$list" ] || { echo "/etc/$list is missing"; exit 3; }; done
+for list in passwd group subuid subgid; do mount --bind "$place/$n.$list" "/etc/$list"; done
+exec 3<&0
+HOME=$home USER=tico-$n LOGNAME=tico-$n XDG_RUNTIME_DIR=$run setpriv --reuid "$n" --regid "$n" --clear-groups \
+  sh -c 'cd "$HOME"; exec dockerd-rootless.sh --host="unix://$XDG_RUNTIME_DIR/docker.sock" >"$HOME/.docker-daemon.log" 2>&1' </dev/null 3<&- &
+daemon=$!
+( cat <&3 >/dev/null; kill -TERM "$daemon" ) >/dev/null 2>&1 &
+exec 3<&-
+code=0
+wait "$daemon" || code=$?
+echo "it ended with $code; see .docker-daemon.log in its home"
+exit 4
+"#
+
+priv struct BotDocker {
+    bot: str = ""
+    run: RealRun = RealRun {}
+    running: bool = false
+    again_at: u64 = 0
+}
+
+priv fn docker_names(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for part in text.split(",") {
+        let name = part.trim().clone()
+        if identifier(name) && !name.starts_with(".") && !names.contains(name) { names.push(name) }
+    }
+    names
+}
+
+test "the bots with a Docker of their own are named one by one" {
+    assert docker_names("demo, other,demo,,.browser,a/b") == ["demo", "other"]
+    assert docker_names("").is_empty()
+}
+
+// Each user of the range has a block of its own. 0 when there is no room.
+priv fn docker_numbers(range: str, user: u64) -> u64 {
+    let cut = range.find("-") ?? 0
+    let first = std.num.parse_u64(range[0..cut]) ?? 0
+    if first == 0 || user < first || user - first >= 50000 { return 0 }
+    DOCKER_NUMBERS + (user - first) * 65536
+}
+
+test "no two bots share the numbers of their containers" {
+    assert docker_numbers("20000-20999", 20000) == 1000000000 && docker_numbers("20000-20999", 20001) == 1000065536
+    assert docker_numbers("20000-20999", 19999) == 0 && docker_numbers("20000-90000", 80000) == 0 && docker_numbers("x", 5) == 0
+}
+
+priv fn docker_socket(user: u64) -> str { "$DOCKER_PLACE/$user/docker.sock" }
+
+// Whether the bot of now has a Docker of its own.
+priv fn own_docker() -> bool needs { Local } {
+    if Local.users_on() != 1 || Local.users_acting() == 0 { return false }
+    for name in docker_names(host_env(BOT_DOCKER)) { if Local.users_number(name).to_u64() == Local.users_acting().to_u64() { return true } }
+    false
+}
+
+priv fn open_dockers() -> Vec<BotDocker> needs { Local, std.sys.Fs, std.sys.Stdio } {
+    let list: Vec<BotDocker> = []
+    if Local.users_on() != 1 { return list }
+    let names = docker_names(host_env(BOT_DOCKER))
+    if names.is_empty() { return list }
+    let _ = try std.sys.Fs.remove_tree("bot-docker")
+    if !skill_dir("bot-docker") || !((try std.sys.Fs.write_durable("bot-docker/start", DOCKER_START, .Stable)) is .Ok(_)) {
+        std.sys.Stdio.eprintln("Tico runner: no bot has Docker: its files could not be written")
+        return list
+    }
+    for name in names { list.push(BotDocker { bot: name.clone() }) }
+    list
+}
+
+priv fn docker_begin(mut d: BotDocker) -> str needs { Local } {
+    let was = Local.act(d.bot)
+    let user = Local.users_acting().to_u64()
+    let home = users_told(0)
+    Local.act_back(was)
+    if user == 0 || user == 65534 || !home.starts_with("/") { return "the bot has no user" }
+    let numbers = docker_numbers(users_range(), user)
+    if numbers == 0 { return "there are no numbers for its containers" }
+    let vars: Map<str, str> = []
+    vars.insert("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    for name in ["HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy"] {
+        let value = host_env(name)
+        if !value.is_empty() { vars.insert(name.clone(), value) }
+    }
+    let words: Vec<str> = ["--mount", "/bin/sh", absolute("bot-docker/start"), "$user", home, "$numbers"]
+    if real_run_begin(mut d.run, "/usr/bin/unshare", words, "/", vars, std.u64.MAX) { "" } else { "it could not be started" }
+}
+
+priv fn docker_watch(mut list: Vec<BotDocker>, now: u64, closing: bool) needs { Local, std.sys.Fs, std.sys.Stdio } {
+    for d in mut list {
+        let why = ""
+        if d.running {
+            if real_run_step(mut d.run, now) == "waiting" { continue }
+            why = empty_or(real_run_text(d.run).trim(), "it ended")
+            real_run_stop(mut d.run)
+            d.running = false
+        } else {
+            if closing || now < d.again_at { continue }
+            why = docker_begin(mut d)
+            d.running = why.is_empty()
+            if d.running { continue }
+        }
+        d.again_at = now + 60000
+        // A turn does not wait for one that failed before.
+        let _ = try std.sys.Fs.write_durable("bot-docker/${d.bot}", why, .Stable)
+        std.sys.Stdio.eprintln("Tico runner: ${d.bot} has no Docker for now: $why")
+    }
+}
+
+// A turn that comes with the runner's start waits for its bot's Docker.
+priv fn docker_awaited(mut t: Turn, now: u64) -> bool needs { Local, std.sys.Fs } {
+    if !own_docker() || (std.sys.Fs.exists(docker_socket(Local.users_acting().to_u64())) ?? false) { return false }
+    if t.real.docker_by == 0 { t.real.docker_by = now + DOCKER_WAIT }
+    let was = Local.act("")
+    let failed = std.sys.Fs.exists("bot-docker/${t.bot}") ?? false
+    Local.act_back(was)
+    !failed && now < t.real.docker_by
+}
+
+priv fn dockers_finish(mut list: Vec<BotDocker>) needs { Local } {
+    for d in mut list { if d.run.child is .Some(c) { Local.signal_child(c, 0) } }
+    let until = Local.elapsed_us() / 1000 + 15000
+    for d in mut list {
+        while d.running && Local.elapsed_us() / 1000 < until && real_run_step(mut d.run, Local.elapsed_us() / 1000) == "waiting" {
+            let _ = Local.wait(20000, 20000)
+        }
+        real_run_stop(mut d.run)
+        d.running = false
+    }
+    list.clear()
+}

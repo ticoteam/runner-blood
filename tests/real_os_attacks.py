@@ -47,7 +47,7 @@ def deleted_number(suite):
             return answer(path, body, token)
 
         bench.answer = staffed
-        left = bench.root / "pids/left-behind"
+        left = bench.root / "notes/left-behind"
         bench.script("leave", f"umask 077; echo secret > {left}; id -u\n")
         bench.script("look", f"id -u; cat {left} 2>/dev/null; true\n")
         bench.script("first", "id -u\n")
@@ -75,7 +75,7 @@ def shared_browser(suite):
     """The browser that agents share runs as a user of its own, and never as root."""
     with bots(suite) as bench:
         browser = bench.root / "bin/browser"
-        browser.write_text(f"#!/bin/bash\nid -u > {bench.root}/pids/browser-$$\nexit 1\n")
+        browser.write_text(f"#!/bin/bash\nid -u > {bench.root}/notes/browser-$$\nexit 1\n")
         browser.chmod(0o755)
         answer, waiting, reports = bench.answer, [], []
         waiting.append(dict(id="one", account="acme", tool="browser", verb="open", args=dict(url="https://form.invalid"),
@@ -95,7 +95,7 @@ def shared_browser(suite):
         bench.answer = browsing
         bench.start(TICO_BROWSER_PATH=str(browser))
         bench.wait(lambda: reports, 90, "the browser's report")
-        started = [int(root_call("cat", path).stdout) for path in (bench.root / "pids").glob("browser-*")]
+        started = [int(root_call("cat", path).stdout) for path in (bench.root / "notes").glob("browser-*")]
         assert started, f"no browser was started: {reports}"
         holds(0 not in started, "the shared browser runs as root")
         assert set(started) == {owners(bench)[".browser"]}, (started, owners(bench))
@@ -161,7 +161,7 @@ def git_crowd(suite):
     """An agent that takes every place at the Git desk leaves room for the others."""
     with bots(suite) as bench:
         (bench.root / "bin/crowd").write_text(CROWD)
-        bench.script("crowd", '/usr/bin/python3 @/bin/crowd "$TICO_CRED_SOCKET" @/pids/release\n')
+        bench.script("crowd", '/usr/bin/python3 @/bin/crowd "$TICO_CRED_SOCKET" @/notes/release\n')
         bench.script("ask", """for i in 1 2 3 4 5; do
     began=$(date +%s%N)
     token=$(printf 'protocol=https\\nhost=github.com\\npath=acme/other.git\\n\\n' | timeout 40 git credential fill | sed -n 's/^password=//p')
@@ -171,12 +171,12 @@ done
         bench.start()
         bench.ready()
         crowd = bench.send("crowd")
-        eventually(lambda: (bench.root / "pids/release.crowd").exists(), 90, "the crowd")
+        eventually(lambda: (bench.root / "notes/release.crowd").exists(), 90, "the crowd")
         time.sleep(3)
         done = bench.ended(bench.send("ask", bot="other"), 300)
         assert done["outcome"] == "completed", done
         rows = [line.split() for line in journal(bench, "ask")["out"].splitlines()]
-        (bench.root / "pids/release").write_text("0")
+        (bench.root / "notes/release").write_text("0")
         assert bench.ended(crowd)["outcome"] == "completed"
         waited = [int(row[0]) for row in rows]
         holds(all(row[1:] == [git_token("other")] for row in rows), f"no token for the other agent: {rows}")

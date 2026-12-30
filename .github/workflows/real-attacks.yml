@@ -26,3 +26,8 @@ jobs:
           python3 ci/unprotected.py
           blood build --release runner.main -o "$RUNNER_TEMP/unprotected"
           python3 tests/real_os_attacks.py "$RUNNER_TEMP/unprotected" --unprotected
+      - name: Docker for an agent with a user of its own
+        if: "!cancelled() && env.BLOOD_RUNNER != ''"
+        run: |
+          sudo apt-get -qq update && sudo apt-get -qq install -y docker-ce-rootless-extras uidmap slirp4netns busybox-static
+          python3 tests/real_os_bot_docker.py "$BLOOD_RUNNER"

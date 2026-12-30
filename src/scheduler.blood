@@ -587,6 +587,9 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         jobs.publish = open_publish(config)
     }
     defer jobs_shutdown(mut jobs)
+    let dockers: Vec<BotDocker> = []
+    if live_mode() { dockers = open_dockers() }
+    defer dockers_finish(mut dockers)
     let job_poll_at: u64 = 0
     let accounts = account_host(config)
     defer account_shutdown(mut accounts)
@@ -991,6 +994,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             let closing = bridge.closing || stop_at != 0 || !restart.since.is_empty()
             prompts_watch(mut jobs.prompts, mut accounts.real.plans.prompts, accounts.real.base.tools, at / 1000, closing)
             publish_watch(mut jobs.publish, at / 1000, closing)
+            docker_watch(mut dockers, at / 1000, closing)
             for t in mut active {
                 let was = Local.act(turn_user(t))
                 hear_errors(db, mut t, at / 1000, false, mut scratch)?

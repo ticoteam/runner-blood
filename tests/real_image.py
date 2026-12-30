@@ -140,19 +140,19 @@ def key(suite):
     """Another bot reaches neither the process of a Tico-model turn nor the address it was lent."""
     with image(suite) as bench:
         bench.script("ask", 'set -- "$TICOAI_GATEWAY_URL" "$TICOAI_GATEWAY_KEY"\n' + CALL +
-                     'echo "$1 $2 $$" > @/pids/lent; chmod 644 @/pids/lent\nwhile [ ! -e @/pids/release ]; do sleep .1; done\n')
-        bench.script("steal", "read -r url token pid < @/pids/lent; cat /proc/$pid/environ >/dev/null 2>&1 && echo environ=read\n"
+                     'echo "$1 $2 $$" > @/notes/lent; chmod 644 @/notes/lent\nwhile [ ! -e @/notes/release ]; do sleep .1; done\n')
+        bench.script("steal", "read -r url token pid < @/notes/lent; cat /proc/$pid/environ >/dev/null 2>&1 && echo environ=read\n"
                      "kill -0 $pid 2>/dev/null && echo signal=sent\nset -- $url $token\n" + CALL)
         bench.start()
         asking = bench.send("ask", **TICO)
-        lent = bench.root / "pids/lent"
+        lent = bench.root / "notes/lent"
         bench.wait(lambda: lent.exists() or asking in bench.completions, 120, "the answer of Tico's model")
         assert lent.exists(), bench.completions[asking]
         done = bench.ended(bench.send("steal", bot="other"))
         assert done["outcome"] == "completed", done
         said, _ = lines(bench, "steal")
         assert said == dict(http="000") and bench.models == [GATEWAY_KEY], said
-        (bench.root / "pids/release").write_text("0")
+        (bench.root / "notes/release").write_text("0")
         assert bench.ended(asking)["outcome"] == "completed"
         bench.halt()
 
@@ -174,11 +174,11 @@ def fallback(suite):
 def killed(suite):
     """What a killed runner's Tico-model turn wrote is given back at the next start."""
     with image(suite) as bench:
-        bench.script("hang-own", WORK.replace("WORD", "cut") + "touch @/pids/written; sleep 600\n")
+        bench.script("hang-own", WORK.replace("WORD", "cut") + "touch @/notes/written; sleep 600\n")
         bench.script("later", WORK.replace("WORD", "later"))
         bench.start()
         bench.send("hang-own", **TICO)
-        bench.wait(lambda: (bench.root / "pids/written").exists(), 120, "the turn's files")
+        bench.wait(lambda: (bench.root / "notes/written").exists(), 120, "the turn's files")
         assert len(bench.owners("demo")) == 2 and owned(bench.volume / "workspace/bot-demo/cut.txt") >= FIRST
         bench.halt("KILL")
         call("docker", "rm", "--force", NAME, check=False)
