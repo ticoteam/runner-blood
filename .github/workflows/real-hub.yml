@@ -10,13 +10,18 @@ jobs:
   hub:
     # On the job, so that a push which skips this suite leaves a running one alone.
     concurrency:
-      group: real-hub-${{ github.ref }}
+      group: real-hub-${{ matrix.runner }}-${{ github.ref }}
       cancel-in-progress: true
     # A work branch runs it only when its newest commit asks for it.
     if: >-
       github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && !contains(github.event.head_commit.message, '[no real]') &&
       (contains(fromJSON('["mchusma/prod-real-hub", "mchusma/prod-merge", "mchusma/runner-blood"]'), github.ref_name) ||
       contains(github.event.head_commit.message, '[real hub]'))
+    # Each runner on a machine of its own. A few cases give work from one to the other, so both are built.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [rust, blood]
     runs-on: ubuntu-24.04
     timeout-minutes: 80
     steps:
@@ -47,7 +52,8 @@ jobs:
       - if: steps.relay.outputs.cache-hit != 'true'
         run: cd "$TICO_SOURCE/relay-rs" && cargo build --release --locked --target-dir "$RUNNER_TEMP/relay"
       - name: Rust runner
+        if: matrix.runner == 'rust'
         run: python3 tests/real_hub.py "$RUST_RUNNER" --reference --other "$BLOOD_RUNNER"
       - name: Blood runner
-        if: "!cancelled()"
+        if: matrix.runner == 'blood'
         run: python3 tests/real_hub.py "$BLOOD_RUNNER" --other "$RUST_RUNNER"

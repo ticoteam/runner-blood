@@ -9,6 +9,8 @@ priv struct RealSignIn {
     id: str
     kind: str
     runtime: str
+    // The account by name. Empty for the computer's own.
+    profile: str = ""
     state: str = "starting"
     message: str = ""
     url: str = ""
@@ -18,12 +20,14 @@ priv struct RealSignIn {
     folder: str = ""
     sent: str = ""
     run: RealRun = RealRun {}
-    // The step under way: login, talk, logout, status, commit or placed.
+    // The step under way: login, talk, logout, status, commit,
+    // placed, gone or other.
     // Empty when there is nothing left to do here.
     phase: str = ""
     // A whole Claude login and not only a long-lived token.
     full: bool = false
     program: str = ""
+    other: str = ""
     // What the computer's own commands run with, and what this one does.
     own: Map<str, str> = []
     vars: Map<str, str> = []
@@ -31,6 +35,9 @@ priv struct RealSignIn {
     side: str = ""
     // Where the computer's own login files are.
     home: str = ""
+    // For a removal: the account's folder and the list that names it.
+    account: str = ""
+    registration: str = ""
     // Antigravity's newer command is tried first.
     unified: bool = false
     // True once a pasted code was typed. The code itself is not kept.
@@ -90,7 +97,8 @@ priv fn signin_problem(kind: str, runtime: str, profile: str, mac: bool) -> str 
         let words = kind.replace("_", " ")
         return "Update this computer's runner to $words"
     }
-    if !profile.is_empty() || kind == "remove" { return "Subscription $profile is not on this computer" }
+    if kind == "remove" && profile.is_empty() { return "Only a named subscription can be removed; sign the computer's own login out instead" }
+    if !profile.is_empty() && runtime == "antigravity" { return "Removing a subscription from the app is not available for antigravity" }
     if kind == "switch" && runtime == "antigravity" {
         return "Switching accounts is not available for antigravity; sign out, then sign in"
     }
@@ -133,8 +141,8 @@ priv fn signin_fail(mut s: RealSignIn, why: str) needs { Local, std.sys.Fs } {
     s.message = why.clone()
 }
 
-priv fn signin_begin(mut s: RealSignIn, base: RealTurn, profile: str, now: u64) needs { Local, std.sys.Fs } {
-    let why = signin_problem(s.kind, s.runtime, profile, Local.darwin() != 0)
+priv fn signin_begin(mut s: RealSignIn, base: RealTurn, now: u64) needs { Local, std.sys.Fs } {
+    let why = signin_problem(s.kind, s.runtime, s.profile, Local.darwin() != 0)
     if !why.is_empty() { signin_fail(mut s, why); return }
     let name = signin_name(s)
     let vars = real_inherited()
@@ -142,7 +150,14 @@ priv fn signin_begin(mut s: RealSignIn, base: RealTurn, profile: str, now: u64) 
     if s.kind == "connect" { drop_competing(mut vars, usage_runtime(s.runtime)) }
     s.program = account_program(base, s.runtime, mut vars)
     if s.program.is_empty() { signin_fail(mut s, "$name is not installed on this computer"); return }
-    if !own_login(mut vars, base.registration, s.runtime) {
+    if !s.profile.is_empty() {
+        let data = json(std.sys.Fs.read_text(base.registration) ?? "")
+        let known = named_account(data, s.profile, vars.lookup("HOME") ?? "", s.kind == "remove")
+        if !known.problem.is_empty() { signin_fail(mut s, known.problem); return }
+        named_variables(mut vars, known.folder, s.runtime)
+        s.account = known.folder
+        s.registration = base.registration.clone()
+    } else if !own_login(mut vars, base.registration, s.runtime) {
         signin_fail(mut s, "This computer's own login could not be read from its registration")
         return
     }
@@ -166,7 +181,15 @@ priv fn signin_begin(mut s: RealSignIn, base: RealTurn, profile: str, now: u64) 
         vars.insert("NO_COLOR", "1")
     }
     s.own = settings_copy(vars)
-    if s.kind == "sign_out" { signin_leave(mut s, base, now); return }
+    if s.kind == "sign_out" { signin_leave(mut s, base.root, now); return }
+    if s.kind == "remove" {
+        // The other tool, in case it is signed in on the same account.
+        let inherited = real_inherited()
+        s.other = account_program(base, signin_other(s.runtime), mut inherited)
+        s.vars = move inherited
+        signin_commit(mut s, now)
+        return
+    }
     let private_token = s.kind == "connect" && s.runtime == "claude-code" && !s.full
     if s.kind != "sign_in" && !private_token {
         s.side = "${base.root}/$folder"
@@ -274,8 +297,12 @@ priv fn signin_submit(mut s: RealSignIn, code: str) needs { Local, std.sys.Fs } 
 priv fn signin_step(mut s: RealSignIn, now: u64) needs { Local, std.sys.Fs } {
     if signin_over(s) || s.phase.is_empty() { return }
     if s.phase == "commit" {
-        if s.confirmed { signin_place(mut s, now) }
-        else if now >= s.until { signin_fail(mut s, "Tico did not confirm the switch in time, so the old account stays") }
+        if s.confirmed { if s.kind == "remove" { signin_check(mut s, false, "status", now) } else { signin_place(mut s, now) } }
+        else if now >= s.until {
+            let why = if s.kind == "remove" { "Tico did not confirm the removal in time, so nothing was removed" }
+                else { "Tico did not confirm the switch in time, so the old account stays" }
+            signin_fail(mut s, why)
+        }
         return
     }
     if s.phase == "talk" { signin_talked(mut s, now); return }
@@ -284,7 +311,7 @@ priv fn signin_step(mut s: RealSignIn, now: u64) needs { Local, std.sys.Fs } {
     if state == "waiting" { return }
     if s.phase == "logout" {
         // Its exit status is no verdict. The check after it is.
-        signin_check(mut s, false, "status", now)
+        signin_check(mut s, false, if s.kind == "remove" { "gone" } else { "status" }, now)
         return
     }
     signin_checked(mut s, state, now)
@@ -451,14 +478,14 @@ priv fn signin_talked(mut s: RealSignIn, now: u64) needs { Local, std.sys.Fs } {
     signin_captured(mut s, value)
 }
 
-priv fn signin_leave(mut s: RealSignIn, base: RealTurn, now: u64) needs { Local, std.sys.Fs } {
+priv fn signin_leave(mut s: RealSignIn, root: str, now: u64) needs { Local, std.sys.Fs } {
     let program = s.program.clone()
     if s.runtime == "antigravity" {
         // A sign-in kept in the keychain is found only without this setting.
         if !agy_files(s.home) { agy_keychain(mut s.own) }
         let home = s.home.clone()
         let vars = settings_copy(s.own)
-        s.talk = AgyTalk { leaving: true, folder: "${base.root}/${s.folder}" }
+        s.talk = AgyTalk { leaving: true, folder: "$root/${s.folder}" }
         s.phase = "talk"
         if !agy_talk_open(mut s.talk, program, home, vars, now + 90000) {
             signin_fail(mut s, "Antigravity sign-out failed. Try again.")
@@ -481,11 +508,14 @@ priv fn agy_keychain(mut vars: Map<str, str>) {
 // Ask the command itself whether it is signed in, on the side or for real.
 priv fn signin_check(mut s: RealSignIn, aside: bool, phase: str, now: u64) needs { Local, std.sys.Fs } {
     let vars = if aside { settings_copy(s.vars) } else { settings_copy(s.own) }
+    // The other tool is asked in its own words.
+    let other = phase == "other"
+    let runtime = if other { signin_other(s.runtime) } else { s.runtime.clone() }
     let args: Vec<str> = ["models"]
-    if s.runtime == "codex" { args = ["login", "status"] }
-    if s.runtime == "claude-code" { args = ["auth", "status", "--json"] }
+    if runtime == "codex" { args = ["login", "status"] }
+    if runtime == "claude-code" { args = ["auth", "status", "--json"] }
     let cwd = vars.lookup("HOME") ?? "/"
-    let words = merged_arguments(s.program, args)
+    let words = merged_arguments(if other { s.other.clone() } else { s.program.clone() }, args)
     s.phase = phase.clone()
     // One that cannot start is judged like one that gave no answer.
     if !real_run_open(mut s.run, "/bin/sh", words, cwd, vars, "", now + 30000) { signin_checked(mut s, "failed", now) }
@@ -507,7 +537,9 @@ priv fn signin_status(runtime: str, text: str, worked: bool) -> str {
 
 priv fn signin_checked(mut s: RealSignIn, state: str, now: u64) needs { Local, std.sys.Fs } {
     let text = if state == "done" { real_run_text(s.run) } else { "" }
-    let verdict = if state == "done" { signin_status(s.runtime, text, s.run.code == 0) } else { "" }
+    let asked = if s.phase == "other" { signin_other(s.runtime) } else { s.runtime.clone() }
+    let verdict = if state == "done" { signin_status(asked, text, s.run.code == 0) } else { "" }
+    if s.kind == "remove" { signin_removing(mut s, verdict, now); return }
     let runtime = s.runtime.clone()
     if s.kind == "sign_out" {
         if verdict == "out" {
@@ -527,7 +559,11 @@ priv fn signin_checked(mut s: RealSignIn, state: str, now: u64) needs { Local, s
         signin_fail(mut s, "The command finished but $runtime is not signed in to the new account; the old one stays")
         return
     }
-    // The hub must agree first. A cancel that reached it earlier wins.
+    signin_commit(mut s, now)
+}
+
+// The hub must agree first. A cancel that reached it earlier wins.
+priv fn signin_commit(mut s: RealSignIn, now: u64) {
     s.phase = "commit"
     s.url = ""
     s.code = ""
@@ -535,6 +571,43 @@ priv fn signin_checked(mut s: RealSignIn, state: str, now: u64) needs { Local, s
     s.message = ""
     s.confirmed = false
     s.until = now + 30000
+}
+
+priv fn signin_other(runtime: str) -> str { if runtime == "codex" { "claude-code" } else { "codex" } }
+
+// One tool's login leaves an account. The account goes with it once the other
+// tool is surely signed out of it too. No answer means it may be signed in.
+priv fn signin_removing(mut s: RealSignIn, verdict: str, now: u64) needs { Local, std.sys.Fs } {
+    let runtime = s.runtime.clone()
+    let name = s.profile.clone()
+    if s.phase == "other" {
+        if verdict == "out" { signin_unlist(mut s) } else { signin_stays(mut s) }
+        return
+    }
+    if verdict != "out" {
+        if s.phase == "status" { signin_leave(mut s, "", now) }
+        else if verdict == "in" { signin_fail(mut s, "The logout finished but $runtime is still signed in on $name") }
+        else { signin_fail(mut s, "The logout finished but could not confirm whether $runtime signed out on $name") }
+        return
+    }
+    let other = signin_other(runtime)
+    if account_empty("${s.account}/${usage_runtime(other)}", true) { signin_unlist(mut s); return }
+    if s.other.is_empty() { signin_stays(mut s); return }
+    named_variables(mut s.vars, s.account, other)
+    signin_check(mut s, true, "other", now)
+}
+
+priv fn signin_stays(mut s: RealSignIn) needs { Local, std.sys.Fs } {
+    let other = runner.catalog.display_name(signin_other(s.runtime))
+    let words = "${s.runtime} signed out of ${s.profile}; it stays on this computer for $other"
+    signin_done(mut s, "done", words)
+}
+
+priv fn signin_unlist(mut s: RealSignIn) needs { Local, std.sys.Fs } {
+    let why = account_remove(s.registration, s.profile, host_env("HOME"))
+    if !why.is_empty() { signin_fail(mut s, why); return }
+    let words = "Removed ${s.profile}"
+    signin_done(mut s, "done", words)
 }
 
 // Copies of the old login. A runner that stops in the middle of a switch puts
@@ -683,15 +756,20 @@ priv fn signins_received(mut host: RealSignIns, base: RealTurn, body: std.json.V
             if !code.is_empty() { signin_submit(mut host.sessions[i], code) }
         }
         if known || host.sessions.len() >= 8 { continue }
-        let s = RealSignIn { id, kind: empty_or(string(row, "kind"), "sign_in"), runtime: string(row, "runtime"),
+        let s = RealSignIn { id, kind: empty_or(string(row, "kind"), "sign_in"), runtime: string(row, "runtime"), profile: string(row, "profile"),
             full: string(row, "subscription_kind") == "claude_login" }
         for other in host.sessions {
-            if other.runtime == s.runtime && !signin_over(other) {
+            if signin_over(other) { continue }
+            if other.runtime == s.runtime {
                 s.state = "failed"
                 s.message = "Another sign-in is already running for ${s.runtime}"
+            } else if !s.profile.is_empty() && other.profile == s.profile && (s.kind == "remove" || other.kind == "remove") {
+                // A removal may delete the account's whole folder.
+                s.state = "failed"
+                s.message = "Something else is running on ${s.profile}; try again when it ends"
             }
         }
-        if s.state == "starting" { signin_begin(mut s, base, string(row, "profile"), now) }
+        if s.state == "starting" { signin_begin(mut s, base, now) }
         host.sessions.push(move s)
     }
 }
@@ -799,7 +877,8 @@ test "sign-ins this runner cannot do are refused in plain words" {
     assert signin_problem("switch", "antigravity", "", false).contains("not available for antigravity")
     assert signin_problem("use_shared_key", "codex", "", false).contains("Update this computer's runner to use shared key")
     assert signin_problem("sign_in", "codex", "work", false).contains("one login per AI tool")
-    assert signin_problem("sign_out", "codex", "work", false).contains("work is not on this computer")
+    assert signin_problem("sign_out", "codex", "work", false).is_empty() && signin_problem("remove", "claude-code", "work", true).is_empty()
+    assert signin_problem("remove", "codex", "", false).contains("Only a named") && signin_problem("remove", "antigravity", "work", false).contains("antigravity")
     assert signin_problem("sign_in", "pi", "", false).contains("not available")
 }
 
