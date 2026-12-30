@@ -12,6 +12,7 @@ Each build has two rushes: `rush` right after the runner started, when no provid
 twenty agents again. A rush that breaks a check has no time at all."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 
@@ -43,6 +45,7 @@ PLACES = 24
 PATIENCE = 180
 MS = 1e6
 GOOD = ("completed", "done", "succeeded")
+ID = re.compile(r"/(?:[0-9a-f]{8}-[0-9a-f-]{27}|[a-z]+_[0-9A-Za-z]{8,}|[0-9a-f]{16,})(?=/|$)")
 
 
 class Agent(cases.Agent):
@@ -160,6 +163,52 @@ def checked(hub, agents, agent, row, model):
     return said
 
 
+class Pulse:
+    """The hub's own processor time, second by second, from its one line in /proc."""
+
+    def __init__(self, hub):
+        self.stat, self.seen, self.over = Path(f"/proc/{hub.process.pid}/stat"), [], threading.Event()
+        self.thread = threading.Thread(target=self.watch, daemon=True)
+        self.thread.start()
+
+    def fields(self):
+        return self.stat.read_text().rsplit(")", 1)[1].split()
+
+    def watch(self):
+        while True:
+            self.seen.append((now(), sum(map(int, self.fields()[11:13])) * 1000 / tico.TICK))
+            if self.over.wait(1):
+                return
+
+    def close(self):
+        self.over.set()
+        self.thread.join()
+
+
+def work_of_hub(hub, pulse, requests, first):
+    """Whose work the hub did: what it was asked, and its own hourly job. It renews its database's statistics, for the
+    first time five minutes after its start, and every request may wait for that."""
+    asked, seconds = {}, []
+    for one in requests:
+        took = (one["answered"] - one["arrived"]) / MS
+        asked.setdefault(f"{one['status']} {one['method']} {ID.sub('/ID', one['path'].split('?')[0])}", []).append((took, len(one["body"])))
+    for (since, before), (until, after) in zip(pulse.seen, pulse.seen[1:]):
+        mine = [(one["answered"] - one["arrived"]) / MS for one in requests if since <= one["arrived"] < until and "/claim" not in one["path"]]
+        seconds.append((round((since - first) / 1e9, 1), round(after - before), len(mine), round(max(mine, default=0))))
+    kept = hub.rows("SELECT value FROM registry_metadata WHERE key='planner_stats.tables'")
+    began = sorted({one["at"] for one in json.loads(kept[0]["value"]).values()}) if kept else []
+    wall = time.time() - (now() - first) / 1e9
+    return dict(
+        age_s=first / 1e9 - int(pulse.fields()[19]) / tico.TICK, database_mb=(hub.data / "hub.sqlite").stat().st_size / 1e6,
+        statistics=dict(tables=len(json.loads(kept[0]["value"])) if kept else 0,
+                        began_s=[round(datetime.fromisoformat(at).timestamp() - wall, 1) for at in began]),
+        # second since the first message, the hub's processor ms, requests that arrived, the longest answer in ms
+        seconds=seconds,
+        asked={what: dict(count=len(them), bytes=sum(size for _, size in them), p50_ms=round(rank([ms for ms, _ in them], 50), 1),
+                          p95_ms=round(rank([ms for ms, _ in them], 95), 1), sum_ms=round(sum(ms for ms, _ in them)))
+               for what, them in sorted(asked.items())})
+
+
 def rush(session, heat):
     """Twenty messages, and the wait for the last finished reply."""
     hub, relay, computer, agents = (session[key] for key in ("hub", "relay", "computer", "agents"))
@@ -169,7 +218,7 @@ def rush(session, heat):
     relay.take()
     before, hub_before = computer.mark(), tico.hub_cpu(hub)
     there_before, here_before = busy(session["hub_side"]), busy(link.CPUS)
-    begun = time.monotonic() + .2
+    pulse, begun = Pulse(hub), time.monotonic() + .2
 
     def person(agent, at, name):
         time.sleep(max(0, begun + at - time.monotonic()))
@@ -190,6 +239,8 @@ def rush(session, heat):
     time.sleep(tico.QUIET)
     after = computer.mark()
     requests, opened, up, down = relay.take()
+    pulse.close()
+    served = work_of_hub(hub, pulse, requests, first)
 
     wrong, played, times, tools = [], [], {}, []
     for agent, row, name, head in zip(agents, rows, names, heads, strict=True):
@@ -228,7 +279,7 @@ def rush(session, heat):
         hub_p50_ms=rank(waits, 50), hub_p95_ms=rank(waits, 95), hub_max_ms=max(waits),
         model_late_ms=max(model["late_ms"] for model in played))
     row = dict(case="rush-warm" if heat else "rush", turns=AGENTS, times=times, wrong=wrong, refused=refused,
-               counts=dict(tool_steps=tools), between=(before["at"], last), totals=totals)
+               counts=dict(tool_steps=tools), between=(before["at"], last), totals=totals, hub=served)
     if wrong:
         row["failed"] = f"{len(wrong)} checks failed: " + "; ".join(wrong)[:700]
     return row
@@ -338,6 +389,7 @@ def main():
                 print(f"  {label} {row['case']}", json.dumps({name: round(value, 1) for name, value in row["totals"].items()}),
                       {name: (round(rank(values, 50)), round(max(values))) for name, values in row["times"].items()},
                       "tool steps", sorted(set(row["counts"]["tool_steps"])), *row["wrong"][:8], *sorted(set(row["refused"]))[:5], flush=True)
+                print("    the hub", json.dumps({name: value for name, value in row["hub"].items() if name != "asked"}), flush=True)
             (out / f"worker-{worker}.json").write_text(json.dumps(rows, indent=1))
             print(f"rush {label} {time.monotonic() - began:.0f} s", flush=True)
     finally:
