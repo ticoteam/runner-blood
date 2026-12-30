@@ -77,8 +77,10 @@ def slow_look():
     subprocess.run(["/usr/bin/git", "config", "filter.slow.clean", clean], check=True)
     Path(".git/info").mkdir(exist_ok=True)
     Path(".git/info/attributes").write_text("AGENTS.md filter=slow\n")
-    # Only a file of the same size is read again.
-    Path("AGENTS.md").write_text("# Dem0\n")
+    # Only a file of the same size is read again, and the runner has put its own section in this one.
+    text = Path("AGENTS.md").read_text()
+    assert text.startswith("#"), text[:80]
+    Path("AGENTS.md").write_text("%" + text[1:])
 
 
 def model_call():
