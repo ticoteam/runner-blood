@@ -33,6 +33,7 @@ HERE = Path(__file__).resolve().parent
 SOURCE = Path(os.environ["TICO_SOURCE"]).resolve()
 PYTHON = Path(os.environ["TICO_PYTHON"]).absolute()  # a venv's python is a link that must not be resolved
 COUNTED = (600, 50, 400)  # one turn of the stand-in as the hub counts it: its 1000 input tokens less the cached ones
+CLAUDE = dict(harness="claude-code", model="claude-opus-5-6")  # what makes an agent one of Claude's
 OPEN = ("queued", "leased", "running", "pending", "held")  # the hub's words for work that is not over
 GOOD = ("completed", "done", "succeeded")
 CASES = []
@@ -1731,7 +1732,7 @@ def company_fallback_for_a_spent_login(company):
         computer.start()
         bot = computer.bot("reserve")
         until_ready(hub, computer, "claude")
-        # The runner asks for the company's choice at most once a minute.
+
         def went(name, **steps):
             message = bot.do(name, **steps)
             run = answered(hub, message, 150)[-1]
@@ -1740,8 +1741,13 @@ def company_fallback_for_a_spent_login(company):
         went("spent", limit=5400)
         assert computer.journal("failed", "spent"), "the first provider never ran out"
         assert hub.rows("SELECT 1 FROM holds WHERE kind='usage_limit' AND released_at IS NULL AND holdable_id LIKE ?", computer.id + "|%")
+        def checked():
+            return (told_of(hub, computer, "claude").get("account") or {}).get("checked_at") or ""
+        before = eventually(checked, 60, "the hub never heard when Claude's login was checked")
         computer.stop()
         computer.start()
+        # A runner knows where a turn can go on once it has checked its logins.
+        eventually(lambda: checked() > before, 60, "the logins were not checked again")
         went("held")
         assert not computer.journal("start", "held"), "a turn was sent to the login that is out of quota"
 
@@ -1756,7 +1762,7 @@ def computer_key_signs_claude_in(company):
     (computer.root / "claude-out").touch()
     computer.release("claude")
     with claude_allowed(company):
-        bot, other = computer.bot("claude-key", harness="claude-code"), computer.bot("no-key")
+        bot, other = computer.bot("claude-key", **CLAUDE), computer.bot("no-key")
         given = give_key(hub, computer, first, "claude")
 
         def login_of(name):
@@ -1808,7 +1814,7 @@ def accounts_have_names_and_an_ended_login_shows(company):
     (computer.home / ".codex/auth.json").write_text(login)
     with claude_allowed(company):
         computer.bot("named")
-        computer.bot("named-too", harness="claude-code")
+        computer.bot("named-too", **CLAUDE)
         computer.start()
         def account(runtime):
             return told_of(hub, computer, runtime).get("account") or {}
@@ -1837,7 +1843,7 @@ def usage_is_read_when_asked(company):
         assert done.returncode == 0, done.stdout + done.stderr
         (Path(computer.settings()["profiles"][name]["dir"]) / "codex/auth.json").write_text(login)
     with claude_allowed(company):
-        computer.bot("usage", harness="claude-code")
+        computer.bot("usage", **CLAUDE)
         plan = hub.call("POST", "model-subscriptions", dict(name="Acme plan", kind="claude_token", secret=token))["id"]
         hub.call("PUT", "bots/usage/subscriptions", dict(subscriptions=dict(claude=dict(kind="plan", subscription_id=plan))))
         computer.start()
