@@ -36,6 +36,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent.parent / "tests")]
 import link  # noqa: E402
 import script  # noqa: E402
+import settings  # noqa: E402
 import squeeze  # noqa: E402
 from real_hub_server import eventually  # noqa: E402
 from orders import orders  # noqa: E402
@@ -531,7 +532,7 @@ def takes_gzip(hub):
 
 def main():
     worker, folder, out = int(sys.argv[1]), Path(sys.argv[2]).resolve(), Path(sys.argv[3])
-    config = json.loads((HERE.parent / "bench.json").read_text())
+    config = settings.load()
     plan = config["tico"]
     builds = [dict(build, folder=folder / build["label"]) for build in config["builds"]]
     import real_hub  # it reads TICO_SOURCE and TICO_PYTHON as it is imported

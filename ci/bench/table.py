@@ -8,7 +8,8 @@ has the same sign. `=` marks one that has the same sign in every worker.
 
 With `old` and `again` in bench.json, two copies of the old runner, the last
 column names every build that is worse than the old runner beyond the noise.
-`worse` in compare.py has the rule. The front page and the use cases come first,
+`worse` in compare.py has the rule. The verdict of ci/bench-verdict.md comes first,
+then the front page and the use cases,
 from front.py, then the benchmark through Tico, from tico_table.py: these decide,
 and the table of the runner alone says why."""
 import json
@@ -18,7 +19,9 @@ import sys
 
 from compare import compared, number, spread, worse
 import front
+import settings
 import tico_table
+import verdict
 
 # Name, what it says, digits, and whether the short table has it.
 BURST = [
@@ -64,7 +67,7 @@ OTHER = {
              ("idle_30_descriptors", "Idle descriptors, 30 bots", 0, True), ("idle_30_threads", "Idle threads, 30 bots", 0, True),
              ("idle_requests_per_minute", "Idle hub requests a minute, 30 bots", 1, True),
              ("idle_syncs_per_minute", "Idle fsync calls a minute, 30 bots", 1, False)]}
-BUILD = [("build_seconds", "Clean optimized build, s", 0, True), ("size", "Binary size, MiB", 2, True),
+BUILD = [("size", "Binary size, MiB", 2, True),
          ("stripped_size", "Binary size without symbols, MiB", 2, False),
          ("size_with_libraries", "Binary and the shared libraries it needs, MiB", 2, True)]
 # A higher number is worse, except here. Fewer kept providers means that more
@@ -75,14 +78,15 @@ NEITHER = {"events_per_turn", "database_mib", "database_after_mib"}
 
 def main():
     folder, short = Path(sys.argv[1]), "--short" in sys.argv
-    config = json.loads((Path(__file__).resolve().parent.parent / "bench.json").read_text())
+    config = settings.load()
     labels = [build["label"] for build in config["builds"]]
     rows = [row for path in sorted(folder.rglob("worker-*.json")) for row in json.loads(path.read_text())]
+    verdict.show(config, rows)
     front.page(config, rows)
     if not short:
         front.details(config, rows)
     tico_table.show(config, rows, short)
-    rows = [row for row in rows if row["kind"] not in ("tico", "bodies", "road", "case", "ping", "hub")]
+    rows = [row for row in rows if row["kind"] not in ("tico", "bodies", "road", "case", "ping", "hub", "fault")]
     built = [json.loads(path.read_text()) for path in sorted(folder.rglob("build.json"))]
     pairs = config["compare"]
     old, again = config.get("old"), config.get("again")
@@ -144,9 +148,8 @@ def main():
                     if brief or not short:
                         line(name, title, "", digits, gather(lambda row: row["kind"] == kind and name in row, lambda row: row[name]))
             for name, title, digits, brief in BUILD:
-                scale = 1 if name == "build_seconds" else 2**20
                 if brief or not short:
-                    line(name, title, "", digits, {label: {row["repeat"]: row[name] / scale for row in built
+                    line(name, title, "", digits, {label: {row["repeat"]: row[name] / 2**20 for row in built
                                                            if row["label"] == label and name in row} for label in labels})
         for name, title, digits, brief in measures:
             for kind, size in cells:

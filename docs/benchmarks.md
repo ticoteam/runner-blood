@@ -11,7 +11,8 @@ nothing running. [The pings](#the-pings) measure it, and they are the first thin
 the result's front page. **The rush** comes right after: twenty people write to twenty
 agents within one second, and it ends when the last of them has a finished answer.
 
-Behind it are three parts. **Use cases** plays what a company's people do in a working
+Behind it are four parts. **The faults** break something in the middle of work and count
+what was lost, repeated or refused. **Use cases** plays what a company's people do in a working
 day: an hour of twelve agents, the same hour on a busy computer and on a home
 line, and what happens to a turn when somebody stops it, writes into it, or
 updates the runner. **Through Tico** takes one turn at a time and measures it
@@ -19,7 +20,8 @@ closely. Both have Tico's own server in between, from the message a person posts
 to the reply on their screen, and these two decide. **The runner alone** measures
 one computer against a stand-in hub, and says why a time is what it is.
 
-The result opens with a front page in plain words: for each use case what a person
+The result opens with the verdict by [a rule written before the run](../ci/bench-verdict.md).
+Then comes a front page in plain words: for each use case what a person
 waits, what it costs the computer, and whether a difference is beyond the noise.
 All other tables follow it.
 
@@ -35,40 +37,48 @@ older harness.
 
 ## Run it
 
-`ci/bench.json` names the builds by full commit. A push that changes it starts
-`real-bench.yml` on `mchusma/prod-bench` or `mchusma/runner-blood`, and nothing
-else does. Put `[no bench]` in the head commit message to merge without a run.
+`ci/bench.json` names the builds by full commit. The commit of Blood is in one place
+there, on the line of `blood-final`. `real-bench.yml` listens to pushes to
+`mchusma/prod-bench-final` and **starts nothing by itself**: the head commit message
+must ask for a run.
 
-The file holds the final comparison. Fill in the commits of `rust-final` and
-`blood-final`, which must be pushed to their public repositories, and push without
-`[no bench]`. Until then the `plan` job refuses the file.
+| In the message | What runs |
+| --- | --- |
+| `[full bench]` | the final comparison, on 60 machines |
+| `[small bench]` | every part once and shortened, one after another on one machine |
+| `[small bench faults tico]` | only the parts named, shortened, on one machine |
 
-```json
-{
-  "builds": [
-    {"label": "rust-base", "kind": "rust", "release": "0.6.618", "sha": "975f3542995bfadd5a729e461fe0a5568e2b037e"},
-    {"label": "rust-final", "kind": "rust", "release": "0.7.0", "sha": "FULL COMMIT OF TICO"},
-    {"label": "blood-final", "kind": "blood", "release": "0.7.0", "sha": "FULL COMMIT OF RUNNER-BLOOD"},
-    {"label": "rust-again", "kind": "rust", "release": "0.6.618", "sha": "975f3542995bfadd5a729e461fe0a5568e2b037e"}
-  ],
-  "old": "rust-base",
-  "again": "rust-again",
-  "invalid": {},
-  "compare": [["rust-final", "rust-base"], ["blood-final", "rust-base"], ["blood-final", "rust-final"], ["rust-again", "rust-base"]],
-  "workers": 6,
-  "passes": 2,
-  "build_repeats": 3,
-  "tico": {"hub": "FULL COMMIT OF TICO", "workers": 6, "rounds": 1, "turns": {"short": 10, "long": 2, "tools": 3, "file": 2, "cut": 2, "back": 4}},
-  "cases": {"workers": 6, "turns": 48, "seconds": 120, "things": 4},
-  "rush": {"workers": 6},
-  "pings": {"count": 120, "turns": 4}
-}
+Any other push is safe, also while a run goes on: it neither starts nor ends one. Add
+`[no lane]` to keep the suites of `lane.yml` from running too. So the final run is
+one commit: put the final commit of Blood in, which must be pushed, and
+
+```sh
+git commit -am "Final comparison [full bench] [no lane]" && git push
 ```
+
+`machines` says which parts share a machine and how many machines do the same. Every
+machine runs all four builds, so no comparison crosses machines. The order of the
+builds rotates from machine to machine, and with a multiple of four each build has
+every place equally often. `small` replaces what it names in a small run.
+
+| Machines | Parts | About, with setting up |
+| --- | --- | --- |
+| 8 | `bursts`: the pings, 1 to 40 at once | 17 min |
+| 8 | `rush steady`: the rush, then the steady stream | 18 min |
+| 8 | `faults` | FAULTTIME min |
+| 8 | `hour busy` | 20 min |
+| 8 | `things`: stop, steer, big, update, crash | 14 min |
+| 8 | `tico home`: one turn at a time, then the hour on a home line | 19 min |
+| 12 | `trial`: the runner alone | 16 min |
+
+Each commit is built on a machine of its own, about 6 minutes, before that. The two
+copies of the old runner are the same file. **Expect about 30 minutes** if GitHub gives
+all machines at once.
 
 `release` is the release that the hub must have on record for a build. A Rust build is
 stamped with it, as Tico's release job does, and its checkout gets that tag, which is
 where a runner on Linux reads what it reports. Blood has no release number and reports
-`dev`. Only here the environment value `TICO_FIXTURE_RELEASE` names one, 0.7.0, and Blood
+`dev`. Only here the environment value `TICO_FIXTURE_RELEASE` names one, 0.7.1, and Blood
 passes it on to the hub. Before anything is measured, each part checks the hub's own record.
 
 **The restart case differs by release on purpose.** From
@@ -81,23 +91,10 @@ after a kill it ends the old turns' processes and reports those turns before it 
 work. That wait is the hub's answer to a
 version, not the speed of the runner.
 
-Expect about an hour: about 13 minutes to build, then up to 50 side by side on 18
-machines. The use cases take about 43. One turn at a time, the rush and the pings share
-their six machines and take about 18, 10 and 19 there. The runner alone takes about 30.
-The builds, the use cases, the rush and the pings were measured in small runs, which do
-the same work there. The others are worked out from them.
-
-The pings are paid for with `rounds` in `tico`, which is 1 and was 2: half as many
-turns one at a time, so their rows have a wider range.
-
-**First prove the harness with a small run.** Use the same file with
-`"workers": 1, "passes": 1, "build_repeats": 1`, in `tico`
-`"workers": 1, "rounds": 1, "turns": {"short": 2, "long": 1, "tools": 1, "file": 1, "cut": 1, "back": 2}`,
-and in `cases` and `rush` `"workers": 1`; leave `pings` as it is. It is good when every
+**First prove the harness with a small run** after any change to it. It is good when every
 job is green, each road measures what it claims, every cell of all four builds has a
-number, and no line says that text was lost, repeated or refused. Its times mean
-nothing: one worker is never judged. It takes as long as the final one, because the use
-cases are the same.
+number, and nothing was lost, repeated or refused. Its times mean nothing: one machine
+is never judged, and the verdict says `NOT DECIDED`.
 
 The table is in the log and summary of the `table` job. The `benchmark` artifact
 holds it with the raw JSON. To print it again, from the revision that ran, as
@@ -108,7 +105,12 @@ gh run download RUN -n benchmark -D results
 python3 ci/bench/table.py results --short
 ```
 
+For a small run set `BENCH_SIZE=small` before the second line.
+
 ## When a row counts as worse
+
+[ci/bench-verdict.md](../ci/bench-verdict.md) has the rule that decides between the runners.
+The verdict is the first thing in the table. What follows is how one row is judged.
 
 `rust-again` is a second copy of the old runner. How far the two copies differ is
 the noise. A build is compared with the mean of the two, worker by worker, and a
@@ -136,8 +138,7 @@ number and judges nothing against it.
 
 ## The pings
 
-`ci/bench/pings.py`, on the machine of the rush and right after it: the same hub, road,
-processors and published Codex. A ping is a short message that the model answers at once
+`ci/bench/pings.py`, with the road, processors and published Codex of the rush. A ping is a short message that the model answers at once
 with a few words. So what is left is the time of Tico, the runner, Codex and the line.
 The people are far away too: their messages and their live stream have 40 ms there and
 back, made by the kernel on the address they use and measured before each build. They are
@@ -207,8 +208,8 @@ The steps are averages, because medians do not add up. The page names the step i
 build falls most behind the quickest one.
 
 Percentiles need enough pings: the 95th is given from 100 on, over all machines
-together, the 99th from 500 on, and otherwise only the slowest. Six machines have 540
-pings to kept agents and 180 to quiet ones in the steady stream.
+together, the 99th from 500 on, and otherwise only the slowest. Eight machines have 720
+pings to kept agents and 240 to quiet ones in the steady stream.
 
 A burst or stream that breaks a check has no time. The checks are those of the rush:
 one run and one answer for each message, in its own conversation, each piece of text
@@ -218,7 +219,7 @@ A [small run](https://github.com/ticoteam/runner-blood/actions/runs/52709024096)
 rush and the pings, on one machine with every build, passed all checks. Of 40 agents
 asked again, 9 or 10 still had their Codex, in every build. Its times are not results.
 A [later one](https://github.com/ticoteam/runner-blood/actions/runs/52737052434) had
-every part of the benchmark once, with the versions that `ci/bench.json` names. It passed
+every part of the benchmark at that time once. It passed
 all checks too, still with the server on standard Python. The
 [first one](https://github.com/ticoteam/runner-blood/actions/runs/52748057644) on
 free-threaded Python had the rush and the pings, and passed all checks. The numbers of
@@ -368,6 +369,31 @@ beside the times.
 - **A build that sends no pictures does less work.** Its lower numbers in the hours
   and in `file` are shown and never called better. Higher ones still count as worse.
 
+## The faults
+
+`ci/bench/faults.py`, on the `far` road and the processors of the use cases. Eight agents
+get a coding turn of about 12 seconds in the same moment. Once every model was asked,
+one thing happens to all eight:
+
+| Fault | First round | Second round |
+| --- | --- | --- |
+| the runner is killed and started again at once | after 3 s | after 8 s |
+| the road loses every packet | for 5 s | for 12 s |
+| the provider prints junk between its good lines | all through the turn | the same |
+| Tico's server is killed and started again | after 2 s | after 9 s, when the turns are over |
+
+The junk is words that are no JSON, half a message, bytes that are no text, JSON of another
+shape, a message nobody knows, an empty line and a line of 200 kB. Every good line still
+comes whole, so a runner can finish the turn. A torn good line is not tried.
+
+What counts is what Tico has in the end: lost, repeated and refused, as
+[the rule](../ci/bench-verdict.md) defines them, and how long after the fault the answer
+was there. For a kill that is from the kill and has the whole turn again in it. For the
+others it is from the end of the fault or of the model's work, whichever is later. It is
+read every tenth of a second, so smaller differences mean nothing.
+
+Garbled answers of the *server* are not here. `tests/real_network_faults.py` has them.
+
 ## Through Tico
 
 ```
@@ -487,15 +513,15 @@ hub is involved.
   the kernel's tracepoints.
 - Cold start, a restart after a kill with ten turns streaming and a state
   database of about 120 MiB, and three idle minutes with 30 bots.
-- Clean build time without a cache, every build on the same machine one after
-  another and in another order on each machine, and binary size.
+- Binary size. Build time is not compared: each commit is built on its own machine.
 
 A trial counts only when every fragment and tool event arrived once and in
 order, the answer is the last message, and the runner stopped cleanly. Otherwise
 it is listed as failed and gives no numbers, and the job fails.
 
 Four builds run in four orders, in which each build has every place equally often
-and follows each other build equally often. The second pass reverses the order.
+and follows each other build equally often. One pass on twelve machines gives as many
+trials as two on six, from more independent machines.
 Differences are taken inside a worker first, because hosted machines have
 different processors. `=` marks a difference with the same sign in every worker.
 

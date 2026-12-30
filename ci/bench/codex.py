@@ -24,9 +24,12 @@ HOLD = 60  # seconds a tool runs that is there to be stopped
 BURNERS = 2 * len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else 2
 
 
-def send(message):
+def send(message, junk=None):
+    """One line, after one of junk if there is any."""
     line = (json.dumps(message) + "\n").encode()
     with WRITING:
+        if junk is not None:
+            sys.stdout.buffer.write(junk + b"\n")
         sys.stdout.buffer.write(line)
         sys.stdout.buffer.flush()
 
@@ -46,7 +49,7 @@ class Server:
         (HOME / f"turns/{name}.asked").write_text(str(asked))
         stamps, here, tools, first_asked = [], dict(threadId=thread, turnId=turn), [], asked
         # This turn may die with its runner, so what it wrote is noted as it goes. A line for each time it was asked.
-        log = (HOME / f"turns/{name}.log").open("a", buffering=1) if work == "steady" else None
+        log = (HOME / f"turns/{name}.log").open("a", buffering=1) if work in ("steady", "garbled") else None
         if log:
             log.write(f"asked {asked}\n")
         for at, what, detail in plan:
@@ -90,7 +93,9 @@ class Server:
                     status="completed", exitCode=0, aggregatedOutput=script.result(number, size))
                 message = dict(method="item/started" if what == "tool" else "item/completed", params=dict(here, item=item))
             stamps.append((what, time.monotonic_ns()))
-            send(message)
+            # Every fifth line of a garbled turn comes after a bad one.
+            count = len(stamps)
+            send(message, script.JUNK[count // 5 % len(script.JUNK)] if work == "garbled" and count % 5 == 0 else None)
             if log and what == "piece":
                 log.write(f"{detail[1][:4]} {stamps[-1][1]}\n")
         # Codex counts a thread's tokens from its beginning, whoever started its process.

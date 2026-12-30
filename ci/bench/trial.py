@@ -23,6 +23,7 @@ sys.dont_write_bytecode = True
 import hub as stand_in  # noqa: E402
 from hub import Hub, attempt, check, now, pieces, rank  # noqa: E402
 from orders import orders  # noqa: E402
+import settings  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 INTERVAL = 10_000_000
@@ -386,7 +387,7 @@ def idle(builds, scratch):
 
 def main():
     worker, folder, out = int(sys.argv[1]), Path(sys.argv[2]).resolve(), Path(sys.argv[3])
-    config = json.loads((HERE.parent / "bench.json").read_text())
+    config = settings.load()
     builds = [dict(build, folder=folder / build["label"]) for build in config["builds"]]
     scratch = Path(tempfile.mkdtemp(prefix="bench-", dir=os.environ["RUNNER_TEMP"]))
     subprocess.run(["cc", "-O2", "-Wall", "-o", scratch / "pi", HERE / "pi.c"], check=True)

@@ -128,9 +128,9 @@ def asks(claims, since):
 
 
 class Pings:
-    def __init__(self, config, real_hub, company, relay, builds, root, worker, hub_side):
+    def __init__(self, config, parts, real_hub, company, relay, builds, root, worker, hub_side):
         self.config, self.hub, self.relay, self.worker, self.hub_side = config, company.hub, relay, worker, hub_side
-        self.computers, self.agents, self.letters = {}, {}, {}
+        self.parts, self.computers, self.agents, self.letters = parts, {}, {}, {}
         quiet = config["count"] // 4
         # Tico lets one person have 24 requests open, so two people share the agents. Neither ever writes to more than 20 at once.
         self.hub.call("POST", "access/humans", dict(name="Ben", email="ben@acme.example"))
@@ -167,11 +167,12 @@ class Pings:
         try:
             link.person(True)
             trip = line_of(self.hub)
-            for turn, load in enumerate(BURSTS):
+            for turn, load in enumerate(BURSTS if "bursts" in self.parts else ()):
                 # The second lone ping has agents of its own. In a larger burst everyone has a first turn on this runner too.
                 first, second = (agents[start + turn * (load == 1):][:load] for start in (0, MANY))
                 made += self.life([("computer", first), ("agent", second), ("warm", second)], f"{turn}")
-            made += self.steady()
+            if "steady" in self.parts:
+                made += self.steady()
             for row in made:
                 row["person_ms"] = trip
         except Exception as problem:

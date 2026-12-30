@@ -33,6 +33,7 @@ sys.path[:0] = [str(HERE), str(HERE.parent.parent / "tests")]
 import cases  # noqa: E402
 import link  # noqa: E402
 import script  # noqa: E402
+import settings  # noqa: E402
 import tico  # noqa: E402
 from orders import orders  # noqa: E402
 from tico import now  # noqa: E402
@@ -326,8 +327,8 @@ def rush(session, heat):
 
 
 def main():
-    worker, folder, out = int(sys.argv[1]), Path(sys.argv[2]).resolve(), Path(sys.argv[3])
-    config = json.loads((HERE.parent / "bench.json").read_text())
+    worker, folder, out, parts = int(sys.argv[1]), Path(sys.argv[2]).resolve(), Path(sys.argv[3]), sys.argv[4].split(",")
+    config = settings.load()
     builds = [dict(build, folder=folder / build["label"]) for build in config["builds"]]
     hub_side, link.CPUS = cases.halves()
     os.sched_setaffinity(0, hub_side)
@@ -365,7 +366,7 @@ def main():
     try:
         rows.append(dict(tico.free_threaded(company.hub), worker=worker))
         link.choose("near")
-        for index, build in enumerate(builds):
+        for index, build in enumerate(builds if "rush" in parts else ()):
             began, letter = time.monotonic(), chr(ord("a") + index)
             computer = with_codex(real_hub, company, build, root, PLACES)
             bots = [agent_with_files(real_hub, computer, f"{build['label']}-{number}") for number in range(AGENTS + 1)]
@@ -386,11 +387,11 @@ def main():
                                             hub_side=hub_side, agents=agents[:AGENTS], ready=agents[AGENTS])
             print(f"set up {build['label']} {time.monotonic() - began:.0f} s", flush=True)
         # The hub makes everyone wait here in any case, so the pings' computers cost no time.
-        pinged = pings.Pings(config["pings"], real_hub, company, relay, builds, root, worker, hub_side) if config.get("pings") else None
+        pinged = pings.Pings(config["pings"], parts, real_hub, company, relay, builds, root, worker, hub_side) if {"bursts", "steady"} & set(parts) else None
         time.sleep(max(0, SETTLED - age(company.hub, now())))
         link.choose("far")
         seen, places = link.check("far"), orders(len(builds))
-        for place, index in enumerate(places[worker % len(places)]):
+        for place, index in enumerate(places[worker % len(places)] if "rush" in parts else ()):
             label, began, made = builds[index]["label"], time.monotonic(), []
             session = sessions[label]
             computer, everyone = session["computer"], [*session["agents"], session["ready"]]

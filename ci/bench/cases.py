@@ -1,6 +1,6 @@
 """One hosted worker's share of the use cases: what a company's people do in a working day, through the real hub.
 
-Usage: cases.py WORKER BUILDS OUT, with TICO_SOURCE and TICO_PYTHON as tests/real_hub.py takes them.
+Usage: cases.py WORKER BUILDS OUT PARTS, where PARTS are some of hour,busy,home,things, with TICO_SOURCE and TICO_PYTHON as tests/real_hub.py takes them.
 
 The path is that of tico.py, and so are the checks of every turn. What differs:
 
@@ -31,6 +31,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent.parent / "tests")]
 import link  # noqa: E402
 import script  # noqa: E402
+import settings  # noqa: E402
 import tico  # noqa: E402
 from orders import orders  # noqa: E402
 from tico import now  # noqa: E402
@@ -451,8 +452,8 @@ def memory(row, samples):
 
 
 def main():
-    worker, folder, out = int(sys.argv[1]), Path(sys.argv[2]).resolve(), Path(sys.argv[3])
-    config = json.loads((HERE.parent / "bench.json").read_text())
+    worker, folder, out, parts = int(sys.argv[1]), Path(sys.argv[2]).resolve(), Path(sys.argv[3]), sys.argv[4].split(",")
+    config = settings.load()
     plan = config["cases"]
     builds = [dict(build, folder=folder / build["label"]) for build in config["builds"]]
     hub_side, link.CPUS = halves()
@@ -481,7 +482,7 @@ def main():
             tico.reported(company.hub, computer, build)
             assert computer.stop() == 0, "the runner did not stop cleanly"
         places = orders(len(builds))
-        for step, case in enumerate([*MIXES, "things"]):
+        for step, case in enumerate(parts):
             road = MIXES[case][1] if case in MIXES else "far"
             for place, index in enumerate(places[(worker + step) % len(places)]):
                 label, began = builds[index]["label"], time.monotonic()
