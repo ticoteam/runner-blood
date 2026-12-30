@@ -255,6 +255,12 @@ def main():
         for one in company.hub.rows("SELECT id, state, outcome, final_text FROM attempts ORDER BY rowid DESC LIMIT 25"):
             if one["state"] not in GOOD:
                 print("run", json.dumps(one, default=str)[:600], flush=True)
+        for one in company.hub.rows("SELECT * FROM jobs WHERE state NOT IN ('completed','done','succeeded') ORDER BY rowid DESC LIMIT 3"):
+            print("job", json.dumps(one, default=str)[:900], flush=True)
+        for one in company.hub.rows("SELECT * FROM runner_states WHERE runner_id=?", computer.id):
+            print("computer", json.dumps(one, default=str)[:6000], flush=True)
+        for one in relay.take()[0][-30:]:
+            print("request", one["status"], one["method"], one["path"][:120], flush=True)
 
     try:
         link.choose("near")

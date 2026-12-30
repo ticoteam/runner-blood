@@ -5,7 +5,11 @@ studies in this folder, including [measurements](measurements.md), used a
 separate Rust rewrite and Blood's synthetic mode. Their numbers do not answer
 this question.
 
-It has three parts. **Use cases** plays what a company's people do in a working
+The headline case is **the rush**: twenty people write to twenty agents within one
+second, and it ends when the last of them has a finished answer. It is the first
+thing on the result's front page.
+
+Behind it are three parts. **Use cases** plays what a company's people do in a working
 day: an hour of twelve agents, the same hour on a busy computer and on a home
 line, and what happens to a turn when somebody stops it, writes into it, or
 updates the runner. **Through Tico** takes one turn at a time and measures it
@@ -53,7 +57,8 @@ The file holds the final comparison. Fill in the commits of `rust-final` and
   "passes": 2,
   "build_repeats": 3,
   "tico": {"hub": "FULL COMMIT OF TICO", "workers": 6, "rounds": 2, "turns": {"short": 10, "long": 2, "tools": 3, "file": 2, "cut": 2, "back": 4}},
-  "cases": {"workers": 6, "turns": 48, "seconds": 120, "things": 4}
+  "cases": {"workers": 6, "turns": 48, "seconds": 120, "things": 4},
+  "rush": {"workers": 6}
 }
 ```
 
@@ -104,6 +109,55 @@ number is a fair one. If another old value turns out to be wrong, name its measu
 (as `PAGE` in `ci/bench/front.py` does) in `"invalid"` in `ci/bench.json`, for
 instance `{"cold_claim_ms": "why it is wrong"}`. The front page then marks the
 number and judges nothing against it.
+
+## The rush
+
+`ci/bench/rush.py`, on the path of the next two sections: Tico's own server, the `far`
+road (40 ms there and back), and two processors for the runner with all it starts.
+Each build has twenty agents, each with a Git checkout and a remote of its own.
+Twenty messages are posted at random moments within one second. The moments and
+every word are the same for each build. There are two rushes:
+
+- `rush`: the runner has just started and keeps no provider.
+- `rush-warm`: the same twenty agents again, right after.
+
+In each turn the model thinks, runs ten commands with 1 to 8 kB of output (eight
+files read, one written, one commit) and answers with about 1,000 characters. Its
+script takes 21 to 26 seconds, so all twenty overlap.
+
+**The provider is the published Codex**, in the version that `real-clis.yml` proves,
+so its start and its memory count. It really runs the commands. Only the model behind it is a script:
+`ci/bench/model.py` answers for the model's address inside the namespace, with a
+certificate and a key made for the test. It runs on the hub's processors, as a real
+model runs elsewhere.
+
+Each runner is told to run 24 turns at once, so its own sizing plays no part.
+
+| Row | What it is |
+| --- | --- |
+| first message to last finished reply | the headline: from the first message posted until the last of the twenty stored replies is on its person's stream |
+| the same without the model's script | the headline minus the time it would take if everything but the model took none |
+| most turns really running at once | from the model's first request of a turn to its last word |
+| processors busy | the hub, road, model and people on their two, the runner and its agents on the other two |
+| hub's time for a request | from its arrival to its answer, without claims, which wait for work on purpose |
+
+**A rush that breaks a check has no time.** Each reply must be complete, there
+exactly once and in its own conversation, each piece of text in the hub's database
+once and in order, no piece twice on a person's stream, one run for each message, no
+request about a turn refused, and one commit for each turn with its own file alone,
+in the agent's checkout and at its remote.
+
+What to know before reading it:
+
+- The time without the script still has Codex and the commands in it. They are the same
+  for every build, so they hide a part of a difference and make none.
+- If the hub's processors are more than 80 % busy the front page says so, because the
+  case then measures the hub.
+- A runner that keeps fewer than twenty providers starts the others again in
+  `rush-warm`. The row "providers started" shows it.
+- Processor time is divided between runner and providers by samples 100 ms apart, so
+  what a provider used in its last moment may count for the runner. The sum of the
+  two is exact.
 
 ## Use cases
 
