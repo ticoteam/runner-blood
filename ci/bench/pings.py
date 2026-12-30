@@ -13,6 +13,7 @@ A ping has one of three temperatures, and the kernel's list of Codex processes p
 BURSTS of 1, 5, 20 and 40 agents are pinged within a second, in all three. Then comes a steady stream: pings at random
 moments, one in four to an agent that was quiet, while CODERS other agents do the coding turns of the rush."""
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import http.client
 import json
 import random
@@ -112,11 +113,29 @@ def plan(worker, count, turns):
     return made
 
 
+def asks(claims, since):
+    """How a runner asked for work, from the first message to the last turn that was given out."""
+    claims = sorted(claims, key=lambda one: one["arrived"])
+    gave = [one for one in claims if one["status"] == 200 and json.loads(one["answer"]).get("attempt")]
+    if not gave:
+        return {}
+    last = max(one["answered"] for one in gave)
+    during = [one for one in claims if one["answered"] >= since and one["arrived"] < last]
+    # Only between two asks of which the first got a turn: after an empty answer nobody needs to hurry.
+    gaps = [(two["arrived"] - one["answered"] - 2 * WAY) / MS for one, two in zip(during, during[1:]) if one in gave]
+    return dict(claims=len(during), claims_empty=sum(one not in gave for one in during), hub_claim_ms=sum(one["answered"] - one["arrived"] for one in gave) / len(gave) / MS,
+                claim_gap_ms=sum(gaps) / max(1, len(gaps)), claims_open=max(sum(one["arrived"] <= other["arrived"] < one["answered"] for one in during) for other in during))
+
+
 class Pings:
     def __init__(self, config, real_hub, company, relay, builds, root, worker, hub_side):
         self.config, self.hub, self.relay, self.worker, self.hub_side = config, company.hub, relay, worker, hub_side
         self.computers, self.agents, self.letters = {}, {}, {}
         quiet = config["count"] // 4
+        # Tico lets one person have 24 requests open, so two people share the agents. Neither ever writes to more than 20 at once.
+        self.hub.call("POST", "access/humans", dict(name="Ben", email="ben@acme.example"))
+        ben = copy.copy(self.hub)
+        ben.owner = self.hub.second
         assert quiet <= 2 * MANY - CODERS - REGULARS, "the steady stream needs more quiet agents than there are"
         for index, build in enumerate(builds):
             began, label, letter = time.monotonic(), build["label"], chr(ord("a") + index)
@@ -125,6 +144,8 @@ class Pings:
             def hire(number):
                 slug = f"{label}-p{number}"
                 bot = rush.agent_with_files(real_hub, computer, slug) if number < CODERS else computer.bot(slug)
+                if number % 2:
+                    bot.hub = ben
                 return Agent(root / "model", relay, computer, bot, f"{letter}m{number}x", "far")
 
             with ThreadPoolExecutor(4) as pool:
@@ -219,6 +240,7 @@ class Pings:
         """Do it, with everything written down that is needed to judge it later."""
         self.relay.take()
         self.relay.reader.told.clear()
+        kept = self.computer.starts()
         before, there, here = self.computer.mark(), rush.busy(self.hub_side), rush.busy(link.CPUS)
         pairs = work()
         there, here = (there, rush.busy(self.hub_side)), (here, rush.busy(link.CPUS))
@@ -227,7 +249,7 @@ class Pings:
         after, starts = self.computer.mark(), self.computer.starts()
         requests, _, up, down = self.relay.take()
         told, self.relay.reader.told[:] = list(self.relay.reader.told), []
-        return dict(heat=heat, load=load, pairs=pairs, before=before, after=after, there=there, here=here, starts=starts,
+        return dict(heat=heat, load=load, pairs=pairs, before=before, after=after, there=there, here=here, kept=kept, starts=starts,
                     requests=requests, told=told, up=up, down=down)
 
     def steady(self):
@@ -280,7 +302,7 @@ class Pings:
         agents = list(dict.fromkeys(agent for agent, _ in found["pairs"] + found.get("coded", [])))
         first_ping = min(row["posted"] for _, row in found["pairs"])
         claims = [one for one in requests if one.get("answer") and one["status"] == 200]
-        had, all_first, all_complete, placed, late, giving = {}, [], [], [], [], []
+        had, all_first, all_complete, placed, late = {}, [], [], [], []
         for agent, row in found["pairs"]:
             model, name = agent.played(row["name"]), row["name"]
             wrong += [f"{name}: {line}" for line in rush.checked(self.hub, agents, agent, row, model)]
@@ -304,7 +326,6 @@ class Pings:
             all_complete.append((done - marks[0]) / MS)
             placed.append((marks[3], (marks[3] - marks[1]) / MS))
             late.append(row["late"])
-            giving.append((claim["answered"] - claim["arrived"]) / MS)
             if found["heat"] == "steady" or heat == found["heat"]:
                 part = heat if found["heat"] == "steady" else ""
                 for step, since, until in zip(STEPS, marks, marks[1:]):
@@ -332,8 +353,11 @@ class Pings:
                       peak_total_pss_mib=max(one["pss_kib"] + one["provider_pss_kib"] for one in sizes) / 1024,
                       provider_starts=after["provider_starts"] - before["provider_starts"], requests=len(requests), up_mb=found["up"] / 1e6,
                       hub_busy_percent=share(found["there"]), runner_busy_percent=share(found["here"]), hub_p95_ms=rank(waits, 95),
-                      hub_claim_ms=sum(giving) / max(1, len(giving)), claims=sum("/claim" in one["path"] for one in requests),
                       late_ms=max(late, default=0))
+        totals |= asks([one for one in requests if "/claim" in one["path"]], first_ping)
+        # What the Codex of others used meanwhile, which were there before.
+        used = {one["pid"]: one["used_ms"] for one in found["starts"]}
+        totals["others_cpu_s"] = sum(max(0, used[one["pid"]] - one["used_ms"]) for one in found["kept"] if one["used_ms"] is not None and used[one["pid"]] is not None) / 1000
         # Those who had to wait for one of the places at once, by when their turn was given out.
         waited = [ms for _, ms in sorted(placed)[PLACES:]] if found["heat"] != "steady" else []
         row = dict(case=found["heat"], load=found["load"], turns=len(found["pairs"]), times=times | dict(all_first=all_first, all_complete=all_complete),

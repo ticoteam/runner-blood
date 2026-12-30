@@ -60,9 +60,6 @@ class Hub:
         }
         if relay := os.environ.get("TICO_SCREEN_RELAY_BIN"):
             self.env["TICO_SCREEN_RELAY_BIN"] = relay
-        # Tico lets one person have 24 requests open. In the benchmark one stands for forty.
-        if several := os.environ.get("TICO_FAIR_SHARE_SESSION_CONCURRENT"):
-            self.env["TICO_FAIR_SHARE_SESSION_CONCURRENT"] = several
         done = subprocess.run(["bash", "docker/entrypoint.sh", "prepare"], cwd=self.source, env=self.env,
                               capture_output=True, text=True, timeout=300)
         assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
@@ -75,6 +72,9 @@ class Hub:
             "TICO_BACKUP_MODE": "off",
         })
         del self.env["TICO_AUTH_PROXY"]
+        # Without a sign-in service the hub knows its owner, and one more person by a secret of theirs.
+        self.second = secrets.token_hex(32)
+        self.env.update(TICO_LOCAL_OWNER_EMAIL="ben@acme.example", TICO_LOCAL_OWNER_TOKEN=self.second)
         named = subprocess.run([self.python, "-m", "backend.boot", "stored-id"], cwd=self.source, env=self.env,
                                capture_output=True, text=True, timeout=60)
         assert named.returncode == 0, named.stderr[-2000:]

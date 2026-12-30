@@ -86,6 +86,8 @@ class Tree:
                 self.started.add(pid)
                 self.starts[pid] = born(pid)
         for pid in heads.keys() & self.starts.keys():
+            if not self.starts[pid]["agent"]:
+                self.starts[pid] = born(pid)  # the first look may have come before it had its variables
             self.starts[pid]["seen"] = time.monotonic_ns()
         self.heads = {pid: (those, self.heads.get(pid, (None, 0))[1]) for pid, those in heads.items()} | {
             pid: held for pid, held in self.heads.items() if pid not in heads}
@@ -175,7 +177,7 @@ def main():
                 word = sys.stdin.readline().strip()
                 if word == "starts":
                     tree.scan()
-                    print(json.dumps(list(tree.starts.values())), flush=True)
+                    print(json.dumps([one | dict(pid=pid, used_ms=tree.heads.get(pid, (None, None))[1]) for pid, one in tree.starts.items()]), flush=True)
                     continue
                 if word not in ("mark", "seen"):
                     break

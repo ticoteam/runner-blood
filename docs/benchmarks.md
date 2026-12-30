@@ -5,9 +5,11 @@ studies in this folder, including [measurements](measurements.md), used a
 separate Rust rewrite and Blood's synthetic mode. Their numbers do not answer
 this question.
 
-The headline case is **the rush**: twenty people write to twenty agents within one
-second, and it ends when the last of them has a finished answer. It is the first
-thing on the result's front page.
+The measure that matters most is **how fast an agent answers a person who is far
+away**, one at a time and many at once, with everything already running and with
+nothing running. [The pings](#the-pings) measure it, and they are the first thing on
+the result's front page. **The rush** comes right after: twenty people write to twenty
+agents within one second, and it ends when the last of them has a finished answer.
 
 Behind it are three parts. **Use cases** plays what a company's people do in a working
 day: an hour of twelve agents, the same hour on a busy computer and on a home
@@ -46,7 +48,7 @@ The file holds the final comparison. Fill in the commits of `rust-final` and
   "builds": [
     {"label": "rust-base", "kind": "rust", "release": "0.6.618", "sha": "975f3542995bfadd5a729e461fe0a5568e2b037e"},
     {"label": "rust-final", "kind": "rust", "release": "0.7.0", "sha": "FULL COMMIT OF TICO"},
-    {"label": "blood-final", "kind": "blood", "release": "dev", "sha": "FULL COMMIT OF RUNNER-BLOOD"},
+    {"label": "blood-final", "kind": "blood", "release": "0.7.0", "sha": "FULL COMMIT OF RUNNER-BLOOD"},
     {"label": "rust-again", "kind": "rust", "release": "0.6.618", "sha": "975f3542995bfadd5a729e461fe0a5568e2b037e"}
   ],
   "old": "rust-base",
@@ -58,21 +60,25 @@ The file holds the final comparison. Fill in the commits of `rust-final` and
   "build_repeats": 3,
   "tico": {"hub": "FULL COMMIT OF TICO", "workers": 6, "rounds": 2, "turns": {"short": 10, "long": 2, "tools": 3, "file": 2, "cut": 2, "back": 4}},
   "cases": {"workers": 6, "turns": 48, "seconds": 120, "things": 4},
-  "rush": {"workers": 6}
+  "rush": {"workers": 6},
+  "pings": {"count": 120, "turns": 4}
 }
 ```
 
 `release` is the release that the hub must have on record for a build. A Rust build is
 stamped with it, as Tico's release job does, and its checkout gets that tag, which is
-where a runner on Linux reads what it reports. Blood reports `dev`, as it has no release
-number. Before anything is measured, each part checks the hub's own record.
+where a runner on Linux reads what it reports. Blood has no release number and reports
+`dev`. Only here the environment value `TICO_FIXTURE_RELEASE` names one, 0.7.0, and Blood
+passes it on to the hub. Before anything is measured, each part checks the hub's own record.
 
 **The restart case differs by release on purpose.** From
 [Tico #58](https://github.com/ticoteam/tico/pull/58) the hub gives work that a killed
 runner had out again at once, but only to a runner of 0.7.0 or later, because an older
 one may leave the old turn running. All others wait for the hub's pass every 10 seconds.
-So with a hub that has #58 the old Rust runner waits, as it does for people who have it,
-and so does Blood as long as it reports `dev`. That wait is the hub's answer to a
+So with a hub that has #58 the old Rust runner waits, as it does for people who have it.
+Blood would wait as `dev`. It gets the quick way because it does what the rule relies on:
+after a kill it ends the old turns' processes and reports those turns before it asks for
+work. That wait is the hub's answer to a
 version, not the speed of the runner.
 
 Expect about an hour: about 13 minutes to build, then about 43 for the use cases, 33
@@ -124,6 +130,65 @@ number is a fair one. If another old value turns out to be wrong, name its measu
 (as `PAGE` in `ci/bench/front.py` does) in `"invalid"` in `ci/bench.json`, for
 instance `{"cold_claim_ms": "why it is wrong"}`. The front page then marks the
 number and judges nothing against it.
+
+## The pings
+
+`ci/bench/pings.py`, on the machine of the rush and right after it: the same hub, road,
+processors and published Codex. A ping is a short message that the model answers at once
+with a few words. So what is left is the time of Tico, the runner, Codex and the line.
+The people are far away too: their messages and their live stream have 40 ms there and
+back, made by the kernel on the address they use and measured before each build. They are
+two, with half of the agents each, because Tico lets one person have 24 requests open.
+
+**Each ping has one of three temperatures.** The kernel's list of processes proves
+which, by when the Codex that answered was started and in whose folder:
+
+| Temperature | What runs when the message is sent |
+| --- | --- |
+| computer just started | the runner has just come up, and no agent has a Codex |
+| agent without a Codex | the runner is at work, but this agent has had no turn since it started |
+| agent whose Codex was kept | the agent's Codex is there from its last turn |
+
+**At once** are 1, 5, 20 and 40 agents, pinged at random moments within one second, in
+all three temperatures. Every load starts with a new runner. One agent alone is done
+twice, with another agent each time. A computer runs 20 turns at once here, which is
+what both runners choose on an ordinary computer, so of 40 the later twenty wait for a
+place, and the page says how long. Runners also keep about as many idle Codex
+processes as places. If one was not kept, that ping does not count as warm, and the
+page shows the share that did and the times of all together.
+
+**The steady stream** is `count` pings at random moments while ten other agents do
+`turns` coding turns of the rush each. One ping in four goes to an agent that was quiet
+since the runner started, the others to eight agents that are asked again and again.
+All builds get the same moments, agents and words.
+
+The time to the first words is divided into steps, each of which begins where the one
+before it ends:
+
+| Step | Ends when |
+| --- | --- |
+| message to Tico | the hub has it: 20 ms before its answer is back at the person |
+| computer told | the hub's hint is at the runner, or the runner asked for work by itself before that |
+| turn given out | the hub's answer to the claim is at the runner. For more than 20 at once this has the wait for a place |
+| Codex started | the kernel has started the process. Nothing for a kept one |
+| model asked | the model has the first request of the turn |
+| first words at Tico | the first text is at the hub |
+| on the screen | the first text is on the person's stream |
+
+For the third step the details also have how long the hub took to answer a request for
+work, how long the runner took until its next one (without the line), how many it had
+open at once and how many got nothing.
+
+The steps are averages, because medians do not add up. The page names the step in which a
+build falls most behind the quickest one.
+
+Percentiles need enough pings: the 95th is given from 100 on, over all machines
+together, the 99th from 500 on, and otherwise only the slowest. Six machines have 540
+pings to kept agents and 180 to quiet ones in the steady stream.
+
+A burst or stream that breaks a check has no time. The checks are those of the rush:
+one run and one answer for each message, in its own conversation, each piece of text
+once and in order, no request about a turn refused.
 
 ## The rush
 

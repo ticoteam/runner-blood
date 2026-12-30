@@ -181,7 +181,7 @@ def computer_of(real_hub, company, build, python, providers=None):
             return json.loads(self.probe.stdout.readline())
 
         def starts(self):
-            """Every provider this runner has started so far: its agent, when it began and when it was last seen."""
+            """Every provider this runner has started so far: its agent, when it began, when it was last seen and the processor time it and its children used, if it lives."""
             self.probe.stdin.write("starts\n")
             self.probe.stdin.flush()
             return json.loads(self.probe.stdout.readline())
