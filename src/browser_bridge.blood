@@ -25,6 +25,9 @@ priv struct BridgeWork {
     launching: bool = false
     shown: std.json.Value = .Null
     report: str = ""
+    // A downloaded file that goes to the hub before the report names it.
+    file: str = ""
+    label: str = ""
     transfer: Flight = Flight {}
     tries: u64 = 0
     retry_at: u64 = 0
@@ -126,7 +129,7 @@ priv fn bridge_work(row: std.json.Value, now: u64) -> BridgeWork {
                 task.steps.push(step.encode())
             }
         },
-        "read" | "back" | "screenshot" | "close" => { task.steps.push(live_step(task.verb, at).encode()) },
+        "read" | "back" | "screenshot" | "download" | "close" => { task.steps.push(live_step(task.verb, at).encode()) },
         "click" => {
             if element.is_empty() { task.report = browser_error("stale_ref", "Read the page again.") }
             task.steps.push(with_words(live_step("click", at), "element", element).encode())
@@ -200,12 +203,59 @@ priv fn bridge_typed(mut typed: Vec<str>, step: std.json.Value) {
 // An answer in which no login value typed in this browser is left to read.
 priv fn bridge_masked(typed: Vec<str>, reply: std.json.Value) -> std.json.Value {
     let shown = reply.clone()
-    for key in ["title", "url", "text", "message"] {
+    for key in ["title", "url", "text", "message", "name"] {
         let text = string(reply, key)
         let clean = veil_hide(text, typed)
         if clean != text { shown = with_words(shown, key, clean) }
     }
     shown
+}
+
+// Where a download lies under its profile, when that is a place for one.
+priv fn bridge_file(reply: std.json.Value) -> str {
+    let path = string(reply, "path")
+    let name = path.replace("downloads/", "")
+    if path == "downloads/$name" && identifier(name) { path } else { "" }
+}
+
+priv fn bridge_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    if !(info.kind is .File) || info.nlink != 1 || info.len > BROWSER_DOWNLOAD_LIMIT { return .None }
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(data)
+}
+
+// Send a download's bytes. True once that is settled. The file is read again
+// for each try, so nothing keeps it in memory while the hub is away.
+priv fn bridge_send(mut task: BridgeWork, port: u64, now: u64, mut scratch: std.bytes.Bytes) -> bool needs { Local, std.sys.Fs } {
+    if !flag(json(task.report), "ok") { task.file = ""; return true }
+    if task.transfer.handle is .None {
+        let .Some(bytes) = bridge_bytes(task.file) else {
+            task.report = browser_error("no_download", "The file is no longer there.")
+            task.file = ""
+            return true
+        }
+        let id = task.id.clone()
+        task.transfer.started = now
+        task.transfer.handle = Local.submit(port, "runner-browser-commands/$id/file?name=${query_quote(task.label)}", bytes, "browser-file-$id")
+    }
+    let reply = Reply {}
+    if task.transfer.handle is .Some(handle) {
+        let packed = Local.progress(handle, mut scratch.slice_mut(0, 2000000))
+        if packed == std.u64.MAX { return false }
+        reply = decode_reply(packed, scratch)
+    }
+    abandon(mut task.transfer)
+    if !success(reply) && retryable(reply) && task.tries < 2 {
+        task.tries += 1
+        task.retry_at = now + 1000 * task.tries
+        return false
+    }
+    if reply.status == 413 { task.report = browser_error("too_large", "Tico does not take a file of this size.") }
+    else if !success(reply) { task.report = browser_error("upload_failed", "The file did not reach Tico.") }
+    task.file = ""
+    task.tries = 0
+    true
 }
 
 priv fn bridge_seat(b: BrowserBridge, profile: str) -> Option<u64> {
@@ -319,6 +369,12 @@ priv fn bridge_advance(mut b: BrowserBridge, i: u64, now: u64, mut scratch: std.
             return
         }
         b.queue[i].shown = bridge_shown(b.queue[i].shown, reply)
+        let file = bridge_file(reply)
+        if b.queue[i].verb == "download" && !file.is_empty() {
+            b.queue[i].file = "${b.root}/$profile/$file"
+            b.queue[i].label = empty_or(string(reply, "name"), "download")
+            b.queue[i].shown = with_words(b.queue[i].shown, "text", b.queue[i].label)
+        }
         if last {
             b.queue[i].report = bridge_report(b.queue[i].shown)
             if b.queue[i].verb == "close" { bridge_leave(mut b, profile, now) }
@@ -350,7 +406,7 @@ priv fn bridge_probe(mut h: BrowserHost, now: u64) needs { Local } {
     real_run_stop(mut h.live.probe)
 }
 
-priv fn bridge_tick(mut h: BrowserHost, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local } {
+priv fn bridge_tick(mut h: BrowserHost, port: u64, now: u64, mut scratch: std.bytes.Bytes) needs { Local, std.sys.Fs } {
     bridge_collect(mut h.live, now)
     let idle: Vec<str> = []
     for seat in h.live.seats { if now >= seat.used + BRIDGE_IDLE { idle.push(seat.profile.clone()) } }
@@ -368,6 +424,7 @@ priv fn bridge_tick(mut h: BrowserHost, port: u64, now: u64, mut scratch: std.by
         if h.live.queue[i].report.is_empty() { bridge_advance(mut h.live, i, now, mut scratch) }
         if h.live.queue[i].report.is_empty() { i += 1; continue }
         h.live.queue[i].steps.clear()
+        if !h.live.queue[i].file.is_empty() && !bridge_send(mut h.live.queue[i], port, now, mut scratch) { i += 1; continue }
         let id = h.live.queue[i].id.clone()
         let report = h.live.queue[i].report.clone()
         let reply = browser_http(mut h.live.queue[i].transfer, port, "runner-browser-commands/$id/report",
@@ -417,10 +474,19 @@ test "hub commands become live lines without losing what a page needs" {
     assert field(json(nowhere.steps[0]), "asked_sites") == json("[]")
     let bare = bridge_work(json(r#"{"id":"1","profile":"p","verb":"open","args":{"url":""}}"#), 0)
     assert bare.steps.len() == 1 && string(json(bare.steps[0]), "op") == "state"
-    for raw in [r#"{"id":"1","profile":"../x","verb":"read"}"#, r#"{"id":"1","profile":"p","verb":"download"}"#,
+    let file = bridge_work(json(r#"{"id":"1","profile":"p","verb":"download"}"#), 0)
+    assert file.steps.len() == 2 && string(json(file.steps[0]), "op") == "download" && file.looks
+    for raw in [r#"{"id":"1","profile":"../x","verb":"read"}"#, r#"{"id":"1","profile":"p","verb":"upload"}"#,
         r#"{"id":"1","profile":"p","verb":"click","args":{"ref":"x"}}"#, r#"{"id":"1","profile":"p","verb":"click"}"#] {
         let refused = bridge_work(json(raw), 0)
         assert !refused.report.is_empty() && refused.steps.is_empty()
+    }
+}
+
+test "only a file of the downloads folder is taken" {
+    assert bridge_file(json(r#"{"path":"downloads/0f-1"}"#)) == "downloads/0f-1"
+    for path in ["", "downloads/", "downloads/../x", "downloads/a/b", "/etc/passwd", "0f-1", "xdownloads/0f"] {
+        assert bridge_file(json("{\"path\":${std.json.encode(path)}}")).is_empty()
     }
 }
 

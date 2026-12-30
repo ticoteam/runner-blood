@@ -8,6 +8,7 @@ step the ways it can go wrong come before the way it goes right.
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import signal
 import subprocess
@@ -352,6 +353,17 @@ def spare_trees(place):
         assert "already holds 30" in said["problem"] and here() == before, (said, here())
         assert (root / "t-1/draft.md").exists() and (root / "t-2/mine.local").exists() and (root / "t-3/memory/only.md").exists()
         assert (root / "t-9/AGENTS.md").read_text() == "only here\n"
+        # The look at every worktree each minute keeps the same ones.
+        remove = lambda name, why: request(place, "remove", folder=str(root / name), task=name, because=why)["removed"]
+        for name in ("t-1", "t-2", "t-6", "t-8", "t-9"):
+            assert not any(remove(name, why) for why in ("finished", "cap", "moved")), name
+        assert not remove("t-4", "cap") and not remove("t-4", "moved") and not remove("t-3", "finished") and here() == before
+        # One that it was taking away when the computer went down is no worktree, holds no place and is not chosen.
+        shutil.copytree(root / "t-12", root / ".evicted-t-40")
+        assert remove("t-12", "cap") and here() == before - {"t-12"} | {".evicted-t-40"}, here()
+        said = place.task("t-33", busy=["t-5"])
+        assert not said.get("problem") and not any("idle" in note for note in said["notes"]), said
+        assert here() == before - {"t-12"} | {".evicted-t-40", "t-33"}, here()
     finally:
         held.kill()
         held.wait()
@@ -647,6 +659,48 @@ def unreadable(place):
     assert not said["unread"] and not mark.exists(), said
 
 
+def marks_out_of_sight(place):
+    """Git can read a checkout, and push from it, where the runner cannot see what it noted there. Nothing goes out then."""
+    before, meta = place.remote_head(), place.main / ".git"
+    ask = lambda **more: request(place, "scrub", **dict(dict(masks=[SECRET], run="next", granted=["1"], since=""), **more))
+    left_mark(place.main, "cut", before, ["1"])
+    place.commit(place.main, "memory/token.md", SECRET)
+    # A folder that can be used and not listed.
+    meta.chmod(0o311)
+    try:
+        said, sent = ask(), request(place, "publish")
+    finally:
+        meta.chmod(0o755)
+    assert place.remote_head() == before, ("the secret went out of a folder that cannot be listed", said, sent)
+    assert said["unread"] and list(meta.glob("tico-unchecked-*-cut")), said
+    # The repository can lie elsewhere, named by a file or by a link.
+    apart = place.root / "apart"
+    place.git("init", "-q", "--separate-git-dir", apart)
+    assert meta.is_file() and list(apart.glob("tico-unchecked-*-cut"))
+    for linked in (False, True):
+        if linked:
+            meta.unlink()
+            meta.symlink_to(apart)
+        sent = request(place, "publish")
+        assert place.remote_head() == before, ("the secret went out of a repository that lies elsewhere", linked, sent)
+        assert "not checked for secrets" in sent["notes"][0], sent
+    assert not ask()["unread"] and not list(apart.glob("tico-unchecked-*-cut"))
+    held = apart / "tico-held-commits"
+    assert held.read_text().strip()
+    # The list of what was found to hold a secret.
+    held.chmod(0)
+    try:
+        sent = request(place, "publish")
+    finally:
+        held.chmod(0o600)
+    assert place.remote_head() == before, ("the secret went out while the list could not be read", sent)
+    # Without the secret everything goes, from there too.
+    place.git("reset", "-q", "--hard", before)
+    clean = place.commit(place.main, "memory/clean.md", "clean\n")
+    sent = request(place, "publish")
+    assert place.remote_head() == clean and sent["notes"] == [], sent
+
+
 def left_mark(folder, run, since, granted):
     """What a turn that did not get to the look at its commits leaves behind."""
     name = hashlib.sha256(str(folder.resolve()).encode()).hexdigest()[:16]
@@ -683,6 +737,28 @@ def publish(place):
     assert "draft.md" not in place.git("ls-tree", "-r", "--name-only", "main", cwd=place.remote)
 
 
+def publish_at_once(place):
+    """Somebody else's push lands while this one is under way, twice in a row. The remote then refuses to move its
+    branch, which Git does not call a "non-fast-forward", and both sides are kept all the same."""
+    place.git("checkout", "-q", "-b", "side", cwd=place.other)
+    waiting = [place.remote / f"waiting-{name}" for name in ("d", "e")]
+    for name, file in zip(("d", "e"), waiting):
+        file.write_text(place.commit(place.other, f"memory/{name}.md", "theirs\n") + "\n")
+    place.git("push", "-q", "origin", "side", cwd=place.other)
+    hook = place.remote / "hooks/pre-receive"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nfor next in waiting-d waiting-e; do\n"
+                    "  if [ -s $next ]; then cat $next > refs/heads/main; : > $next; exit 0; fi\ndone\n")
+    hook.chmod(0o755)
+    place.task("t-1")
+    path = place.projects / "sessions/bot-ops/t-1"
+    place.commit(path, "memory/f.md", "ours\n")
+    said = request(place, "publish", folder=str(path), task="t-1", closed=True)
+    assert said["notes"] == [] and said["finished"] and place.remote_head() == place.head(path), said
+    assert not any(file.read_text() for file in waiting), "the pushes never met"
+    assert {"d.md", "e.md", "f.md"} <= set(place.git("ls-tree", "--name-only", "main:memory", cwd=place.remote).split())
+
+
 def publish_task(place):
     place.task("t-1")
     path = place.projects / "sessions/bot-ops/t-1"
@@ -703,15 +779,45 @@ def publish_task(place):
     assert said["finished"] and not remove() and (path / "work.txt").exists(), said
     (path / "work.txt").unlink(), (path / "memory/large.bin").unlink()
     # An ignored file is as much a person's as any other.
-    (place.main / ".git/info/exclude").write_text("*.local\n")
+    (place.main / ".git/info/exclude").write_text("*.local\nnode_modules\n")
     (path / "mine.local").write_text("mine")
     assert ask(closed=True)["finished"] and not remove() and (path / "mine.local").exists()
     (path / "mine.local").unlink()
+    # Git says nothing about an edit of a file that somebody marked as unchanged.
+    place.git("update-index", "--assume-unchanged", "AGENTS.md", cwd=path)
+    (path / "AGENTS.md").write_text("mine\n")
+    assert not remove() and (path / "AGENTS.md").read_text() == "mine\n"
+    place.git("update-index", "--no-assume-unchanged", "AGENTS.md", cwd=path)
+    place.git("checkout", "-q", "AGENTS.md", cwd=path)
+    # What a build made can be made again.
+    (path / "node_modules").mkdir()
+    (path / "node_modules/a.js").write_text("built\n")
     assert not ask()["finished"]
     # The push alone removes nothing, because the reports in it are still to be listed.
     assert ask(closed=True)["finished"] and path.exists()
-    assert remove() and not path.exists()
+    assert remove() and not path.exists() and not list(path.parent.iterdir())
     assert "tico-session/t-1" not in place.git("branch", "--list")
+    # One that makes room for others may be needed again. Its commits wait on its branch, and a file keeps it here.
+    place.task("t-2")
+    path = path.with_name("t-2")
+    room = lambda: request(place, "remove", folder=str(path), task="t-2", because="cap")["removed"]
+    made = place.commit(path, "half.md", "half\n")
+    (path / "draft.txt").write_text("draft\n")
+    assert not room() and (path / "draft.txt").exists()
+    (path / "draft.txt").unlink()
+    assert not request(place, "remove", folder=str(path), task="t-2", because="finished")["removed"] and path.exists()
+    with subprocess.Popen(["/bin/sleep", "60"], cwd=path) as sleeper:
+        assert not room() and path.exists()
+        sleeper.kill()
+    assert room() and not path.exists()
+    place.task("t-2")
+    assert place.head(path) == made and (path / "half.md").exists()
+    # What a removal that was cut off left is no worktree, and goes by its own name only.
+    rest = path.with_name(".evicted-t-9")
+    rest.mkdir()
+    (rest / "a").write_text("a")
+    ask = lambda folder: request(place, "remove", folder=str(folder), task=folder.name, because="rest")["removed"]
+    assert not ask(path) and path.exists() and ask(rest) and not rest.exists()
 
 
 def clone(place):
@@ -829,7 +935,7 @@ def full_disk(place):
 
 def main():
     failed = []
-    for case in (pull, earlier_fetch, shared, beside, private_copy, task_trees, spare_trees, instructions, template, scrub, unreadable, publish, publish_task, clone, killed, full_disk):
+    for case in (pull, earlier_fetch, shared, beside, private_copy, task_trees, spare_trees, instructions, template, scrub, unreadable, marks_out_of_sight, publish, publish_at_once, publish_task, clone, killed, full_disk):
         with tempfile.TemporaryDirectory(prefix="tico-folder-", dir=os.environ.get("RUNNER_TEMP")) as root:
             try:
                 case(Place(Path(root).resolve()))

@@ -12,6 +12,7 @@ import socket
 import struct
 import subprocess
 import sys
+from urllib.parse import parse_qs, urlsplit
 
 flags = dict((a[2:].split("=", 1) + [""])[:2] for a in sys.argv[1:] if a.startswith("--"))
 profile = Path(flags["user-data-dir"])
@@ -31,7 +32,7 @@ class Fault(Exception):
 class Browser:
     def __init__(self):
         self.tabs, self.sessions, self.contexts = {}, {}, {}
-        self.number, self.scrambled = 0, None
+        self.number, self.scrambled, self.news = 0, None, []
         self.create("about:blank")
 
     def fresh(self, prefix):
@@ -183,7 +184,20 @@ class Browser:
 
     def do_Input_dispatchMouseEvent(self, params, target):
         note("mouse", type=params["type"], x=params["x"], y=params["y"], dy=params.get("deltaY"))
+        if params["type"] == "mouseReleased" and self.path(target).startswith("/files?"):
+            self.fetch(self.url(target))
         return {}
+
+    def fetch(self, url):
+        """A click on a page `/files?name=NAME&size=N` downloads that file, under a name the browser makes up."""
+        asked = parse_qs(urlsplit(url).query)
+        guid, size = self.fresh("fetched-"), int(asked["size"][0])
+        with open(profile / "downloads" / guid, "wb") as file:
+            file.write((bytes(range(256)) * 4096)[:size])
+            file.truncate(size)
+        self.news += [("downloadWillBegin", dict(guid=guid, url=url, suggestedFilename=asked["name"][0], frameId="F")),
+                      ("downloadProgress", dict(guid=guid, totalBytes=size, receivedBytes=0, state="inProgress")),
+                      ("downloadProgress", dict(guid=guid, totalBytes=size, receivedBytes=size, state="completed"))]
 
     def do_Input_dispatchKeyEvent(self, params, target):
         note("key", type=params["type"], key=params["key"], modifiers=params["modifiers"])
@@ -262,6 +276,8 @@ class Browser:
         if self.scrambled:
             out.append(self.scrambled)
             self.scrambled = None
+        out += [json.dumps({"method": "Browser." + name, "params": params}).encode() for name, params in self.news]
+        self.news = []
         return out
 
 

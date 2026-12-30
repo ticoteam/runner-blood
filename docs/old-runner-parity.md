@@ -33,17 +33,17 @@ All of these are on `updates-worktrees`, each with a test that fails without it.
 | Email and plan of the computer's own login, and a ChatGPT login that ended | The app shows no account, and a dead login still counts as signed in | Common | `real_hub.py`, case `accounts_have_names_and_an_ended_login_shows`; unit tests in `own_account.blood` |
 | "Refresh usage" for the computer's own login and for Claude with a setup token | The button does nothing | Occasional | `real_hub.py`, case `usage_is_read_when_asked`; unit tests in `refresh_reports.blood` and `real_refresh.blood` |
 
-## Needed, on another branch
+## Needed, and built on other branches
 
-| What is missing at `810cb9b` | Branch |
+| What was missing at `810cb9b` | Where it is |
 | --- | --- |
-| A bot's `watchers` | `watchers` |
-| Sizes of session folders, and removing old ones | `session-folders` |
-| Crash reports, a full disk, a trial of a new version with a way back | `resilience` |
-| Removing an account from a computer | `remove-account` |
-| The company's or computer's key for Codex | `computer-key` |
-| The live browser's `download` | `download` |
-| A user for each bot, Docker and confined jobs, groups of a checkout | `isolation` |
+| A bot's `watchers` | Merged |
+| Sizes of session folders, and removing old ones | Merged |
+| Crash reports, a full disk, a trial of a new version with a way back | Merged |
+| Removing an account from a computer | Merged |
+| The company's or computer's key for Codex | Merged. A key that the operator put on the computer itself signs Codex in on `logins` (`real_hub.py`, case `operator_key_signs_codex_in`; unit tests in `computer_key.blood`) |
+| The live browser's `download` | Merged |
+| A user for each bot, Docker and confined jobs, groups of a checkout | On `isolation` |
 
 ## Needed, and on no branch
 
