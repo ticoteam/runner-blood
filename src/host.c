@@ -98,8 +98,39 @@ int64_t dev_allocated(const char *p, size_t n) {
     return st.st_blocks * 512;
 }
 
+/* The soft limit on open files this process started with, once it has raised
+ * its own. */
+static rlim_t files_before;
+
+/* A turn holds about six open files. A service on a Mac can start with a limit
+ * of 256, which some forty turns use up, while a computer may run 256 at once.
+ * This is enough for those with their browsers and idle providers, and macOS
+ * takes no more. */
+static void raise_open_files(void) {
+    enum { WANTED = 10240 };
+    struct rlimit most;
+    if (files_before || getrlimit(RLIMIT_NOFILE, &most)) return;
+    rlim_t before = most.rlim_cur, wanted = most.rlim_max < WANTED ? most.rlim_max : WANTED;
+    if (before >= wanted) return;
+    most.rlim_cur = wanted;
+    if (setrlimit(RLIMIT_NOFILE, &most))
+        fprintf(stderr, "Tico runner: the limit on open files stays at %llu: %s\n", (unsigned long long)before, strerror(errno));
+    else files_before = before;
+}
+
+/* Between fork and exec, after the last open: a command gets the limit this
+ * process started with. One that uses select fails on a descriptor over 1024,
+ * and one that closes every possible descriptor takes long with a high limit. */
+void dev_files_back(void) {
+    struct rlimit most;
+    if (!files_before || getrlimit(RLIMIT_NOFILE, &most)) return;
+    most.rlim_cur = files_before < most.rlim_max ? files_before : most.rlim_max;
+    (void)setrlimit(RLIMIT_NOFILE, &most);
+}
+
 /* A drain needs the same handlers in a fixture and in a real state folder. */
 static int catch_signals(void) {
+    raise_open_files();
     signal(SIGPIPE, SIG_IGN);
     /* A parent may leave this ignored. The kernel would then reap our children
      * itself, and their exit codes would be lost. */
@@ -1390,6 +1421,7 @@ static int launch(struct child *c, int work, char *const *argv, char *const *env
         if (dup2(in[0], 0) < 0 || dup2(out[1], 1) < 0 || dup2(c->errors < 0 ? nullfd : c->errors, 2) < 0) _exit(126);
         close(nullfd);
         if (fchdir(work)) _exit(126);
+        dev_files_back();
         execve(argv[0], argv, env);
         _exit(127);
     }
@@ -2620,6 +2652,12 @@ static size_t process_line(const struct process *p, char *out, size_t cap) {
 }
 
 int64_t dev_child_pid(struct child *c) { return c ? c->pid : 0; }
+
+/* Stop this child where it is, or let it go on. It is ours and not reaped, so
+ * the number is still its own. */
+void dev_freeze(struct child *c, int32_t on) {
+    if (c && c->pid > 1) (void)kill(c->pid, on ? SIGSTOP : SIGCONT);
+}
 
 /* One process, or nothing when it has ended. */
 int64_t dev_process(int64_t pid, uint8_t *out, size_t cap) {

@@ -5,6 +5,7 @@ command, so what it does to a person's files is what is tested here: for each
 step the ways it can go wrong come before the way it goes right.
 """
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -573,6 +574,40 @@ def scrub(place):
     assert place.remote_head() == place.head() and said["notes"] == [], said
 
 
+def unreadable(place):
+    """A branch Git cannot read for a while is not one without commits: what nobody looked through stays here."""
+    before, branch = place.remote_head(), place.main / ".git/refs/heads/main"
+    cut = left_mark(place.main, "cut", before, ["1"])
+    leak = place.commit(place.main, "memory/token.md", SECRET)
+    ask = lambda **more: request(place, "scrub", **dict(dict(masks=[SECRET], run="next", granted=["1"]), **more))
+    for broken in ("not a commit\n", "1" * 40 + "\n", ""):
+        branch.write_text(broken)
+        said = ask(since="")
+        branch.write_text(leak + "\n")
+        sent = request(place, "publish")
+        assert place.remote_head() == before, ("the secret went out", broken, said, sent)
+        assert said["unread"] and cut.exists(), (broken, said)
+    said = ask(since=leak)
+    assert not said["unread"] and not cut.exists(), said
+    request(place, "publish")
+    assert place.remote_head() == before, "the secret went out after it was found"
+
+    # One without commits has nothing to look through, and keeps no mark.
+    empty = place.projects / "bot-new"
+    place.git("init", "-q", "-b", "main", empty, cwd=place.projects)
+    mark = left_mark(empty, "next", "", [])
+    said = ask(main=str(empty), folder=str(empty), since="")
+    assert not said["unread"] and not mark.exists(), said
+
+
+def left_mark(folder, run, since, granted):
+    """What a turn that did not get to the look at its commits leaves behind."""
+    name = hashlib.sha256(str(folder.resolve()).encode()).hexdigest()[:16]
+    mark = folder / f".git/tico-unchecked-{name}-{run}"
+    mark.write_text(json.dumps(dict(run=run, since=since, granted=granted)))
+    return mark
+
+
 def publish(place):
     # A remote that is away leaves the commits for next time.
     ours = place.commit(place.main, "memory/a.md", "ours\n")
@@ -744,7 +779,7 @@ def full_disk(place):
 
 def main():
     failed = []
-    for case in (pull, earlier_fetch, shared, beside, private_copy, task_trees, instructions, template, scrub, publish, publish_task, clone, killed, full_disk):
+    for case in (pull, earlier_fetch, shared, beside, private_copy, task_trees, instructions, template, scrub, unreadable, publish, publish_task, clone, killed, full_disk):
         with tempfile.TemporaryDirectory(prefix="tico-folder-", dir=os.environ.get("RUNNER_TEMP")) as root:
             try:
                 case(Place(Path(root).resolve()))
