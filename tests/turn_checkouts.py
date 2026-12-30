@@ -71,6 +71,9 @@ def main():
         projects, notes = root / "projects", root / "turn-notes"
         for made in (projects, notes):
             made.mkdir()
+        lease = root / "lease"
+        lease.write_text("synthetic-turn")
+        lease.chmod(0o600)
         (notes / f"turn-{RUN}").write_text(json.dumps(dict(bot="demo", granted=GRANTED)))
         (notes / "turn-other").write_text(json.dumps(dict(bot="another", granted=[])))
         origin = root / "origin.git"
@@ -82,7 +85,7 @@ def main():
         threading.Thread(target=server.serve_forever, daemon=True).start()
 
         def command(action, value, task):
-            env = dict(ENV, HUB_API_URL=f"http://127.0.0.1:{server.server_port}", HUB_TOKEN="synthetic-turn", HUB_BOT="demo",
+            env = dict(ENV, HUB_API_URL=f"http://127.0.0.1:{server.server_port}", HUB_TOKEN=f"tico-file:{lease}", HUB_BOT="demo",
                        HUB_TASK_ID=task, HUB_WORKSPACE=str(projects), TICO_TURN_NOTES=str(notes))
             done = subprocess.run([RUNNER, "worktree", action, value], cwd=projects, env=env, capture_output=True, text=True, timeout=60)
             assert done.returncode == 0, (done.stdout, done.stderr)
