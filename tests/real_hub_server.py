@@ -75,6 +75,7 @@ class Hub:
         # Without a sign-in service the hub knows its owner, and one more person by a secret of theirs.
         self.second = secrets.token_hex(32)
         self.env.update(TICO_LOCAL_OWNER_EMAIL="ben@acme.example", TICO_LOCAL_OWNER_TOKEN=self.second)
+        self.env.update(HUB_TRACE_BOOK=str(self.root / "trace"), PYTHON_THREAD_INHERIT_CONTEXT="0", MALLOC_ARENA_MAX="2")
         named = subprocess.run([self.python, "-m", "backend.boot", "stored-id"], cwd=self.source, env=self.env,
                                capture_output=True, text=True, timeout=60)
         assert named.returncode == 0, named.stderr[-2000:]
@@ -85,7 +86,7 @@ class Hub:
         assert self.process is None
         with self.log.open("ab") as log:
             self.process = subprocess.Popen(
-                [self.python, "-m", "backend.server", "--host", "127.0.0.1", "--port", str(self.port)],
+                [self.python, *(["-c", f"import sys; sys.path[:0] = ['.', {str(Path(__file__).resolve().parent.parent / 'ci/bench')!r}]; import hubtrace; hubtrace.serve()"] if "HUB_TRACE_BOOK" in self.env else ["-m", "backend.server"]), "--host", "127.0.0.1", "--port", str(self.port)],
                 cwd=self.source, env=self.env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
         eventually(self.healthy, 90, lambda: "the hub did not start\n" + self.tail(60))
 

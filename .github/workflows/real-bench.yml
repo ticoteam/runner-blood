@@ -5,7 +5,7 @@ name: Real benchmark
 # it, for a merge. docs/benchmarks.md says how to read it.
 on:
   push:
-    branches: [mchusma/prod-next-asks-pings]
+    branches: [mchusma/prod-next-claims-trace]
     paths: [ci/bench.json]
 permissions:
   contents: read
@@ -135,7 +135,7 @@ jobs:
           path: ${{ runner.temp }}/relay
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.15'
+          python-version: ${{ matrix.worker == 1 && '3.15t' || '3.15' }}
       - name: Set the builds and the hub out
         run: |
           chmod +x "$RUNNER_TEMP"/builds/*/runner "$RUNNER_TEMP/relay/tico-screen-relay"
@@ -153,6 +153,10 @@ jobs:
           fetch "$RUNNER_TEMP/hub" "$HUB"
           python3 -m venv "$RUNNER_TEMP/hub-venv"
           python3 -m pip install --disable-pip-version-check -q uv==0.13.9
+          if [ "$WORKER" = 1 ]; then  # as the Dockerfile makes venv-ft
+            sudo apt-get install -qy libyaml-dev || { sudo apt-get update -q && sudo apt-get install -qy libyaml-dev; }
+            sed -i -e 's/^psycopg\[binary\]==/psycopg==/' -e '/^psycopg-binary==/d' "$RUNNER_TEMP/hub/backend/requirements.txt"
+          fi
           python3 -m uv pip install -q --python "$RUNNER_TEMP/hub-venv/bin/python" -r "$RUNNER_TEMP/hub/backend/requirements.txt"
           sudo apt-get update -q
           if ! ldconfig -p | grep -q 'libbrotlienc\.so\.1 ' || ! ldconfig -p | grep -q 'libzstd\.so\.1 '; then

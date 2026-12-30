@@ -22,6 +22,7 @@ import threading
 import time
 import traceback
 
+import hubtrace
 import link
 import rush
 import script
@@ -30,7 +31,7 @@ from tico import now
 from tico_table import rank
 
 PLACES = 20  # turns at once, as the runners' own rule gives an ordinary computer
-BURSTS = (1, 1, 5, 20, 40)  # one agent twice, because one ping alone says little
+BURSTS = (1, 5, 20, 20)  # one agent twice, because one ping alone says little
 MANY, CODERS, REGULARS = max(BURSTS), 10, 8
 SPREAD = 21  # seconds that each coding turn lasts at least, by its script
 APART = 3  # seconds between two pings to one agent of the steady stream, at least
@@ -169,9 +170,8 @@ class Pings:
             trip = line_of(self.hub)
             for turn, load in enumerate(BURSTS):
                 # The second lone ping has agents of its own. In a larger burst everyone has a first turn on this runner too.
-                first, second = (agents[start + turn * (load == 1):][:load] for start in (0, MANY))
+                first, second = (agents[start + turn * 0:][:load] for start in (0, MANY))
                 made += self.life([("computer", first), ("agent", second), ("warm", second)], f"{turn}")
-            made += self.steady()
             for row in made:
                 row["person_ms"] = trip
         except Exception as problem:
@@ -242,12 +242,16 @@ class Pings:
         self.relay.reader.told.clear()
         kept = self.computer.starts()
         before, there, here = self.computer.mark(), rush.busy(self.hub_side), rush.busy(link.CPUS)
+        trace = hubtrace.Trace(self.hub)
         pairs = work()
         there, here = (there, rush.busy(self.hub_side)), (here, rush.busy(link.CPUS))
         # The last requests about a turn come after its answer.
         time.sleep(tico.QUIET)
         after, starts = self.computer.mark(), self.computer.starts()
         requests, _, up, down = self.relay.take()
+        gave = [one["answered"] for one in requests if "/claim" in one["path"] and one["status"] == 200 and one.get("answer") and json.loads(one["answer"]).get("attempt")]
+        print("   ", self.label, heat, load, flush=True)
+        trace.told(min(row["posted"] for _, row in pairs), max(gave), len(gave))
         told, self.relay.reader.told[:] = list(self.relay.reader.told), []
         return dict(heat=heat, load=load, pairs=pairs, before=before, after=after, there=there, here=here, kept=kept, starts=starts,
                     requests=requests, told=told, up=up, down=down)

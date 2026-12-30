@@ -389,7 +389,7 @@ def main():
         time.sleep(max(0, SETTLED - age(company.hub, now())))
         link.choose("far")
         seen, places = link.check("far"), orders(len(builds))
-        for place, index in enumerate(places[worker % len(places)]):
+        for place, index in enumerate(()):
             label, began, made = builds[index]["label"], time.monotonic(), []
             session = sessions[label]
             computer, everyone = session["computer"], [*session["agents"], session["ready"]]
@@ -421,7 +421,7 @@ def main():
                 print("    the hub", json.dumps({name: value for name, value in row["hub"].items() if name != "asked"}), flush=True)
             (out / f"worker-{worker}.json").write_text(json.dumps(rows, indent=1))
             print(f"rush {label} {time.monotonic() - began:.0f} s", flush=True)
-        for place, index in enumerate(places[worker % len(places)] if pinged else ()):
+        for place, index in enumerate(places[0] if pinged else ()):
             where = dict(worker=worker, build=builds[index]["label"], kind="ping", place=place, cpu=cpu and cpu[1])
             made, error = pinged.of(builds[index]["label"])
             rows += [where | row for row in made]
