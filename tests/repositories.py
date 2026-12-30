@@ -106,6 +106,9 @@ class API(BaseHTTPRequestHandler):
             status, answer = 200, hub.bots
         elif path == "runners/eligible":
             status, answer = 200, []
+        elif path == "github/token":
+            # No GitHub App, so a bot's own repository is reached with this computer's access.
+            status, answer = 200, dict(configured=False)
         elif path == "config":
             status = 200
         elif path == "runners/heartbeat":
