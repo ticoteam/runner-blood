@@ -637,7 +637,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
     // may reach those turns until the last of them ends.
     let gentle = false
     let negotiation = Negotiation { browser: browsers.chrome, unavailable: if live { unsupported_actions(config) } else { unavailable_actions(config) }, device: runner.commands.device_id(config) ?? "" }
-    defer abandon(mut negotiation.call)
+    defer abandon_asks(mut negotiation)
     let checkup = open_checkup(config, live)
     defer checkup_stop(mut checkup)
     let trees = open_worktree_desk(config, checkup.base, live)
@@ -991,39 +991,51 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
         // The first claim needs no report, so it leaves before one. How many
         // turns the hub wants here is known only from its first answer.
         let max_claims = if mutating { 1u64 } else if negotiation.managed { limit * 2 } else { limit }
-        let retry = outstanding(negotiation, at)
-        let asking = negotiation.call.handle.is_some()
-        if asking || (claims_open && !hub_away(outage) && (retry || (enabled && !restart_closed(restart, at) && stop_at == 0 && (live || !mutating) && (!live || recovery_tried(recovering)) && active.len() < max_claims)) && claim_due(claims_clock, at, feed.live)) {
-            // A claim already on its way is heard out, whatever changed since.
-            let answered = claim_next(mut negotiation, port, active, at, !live, mut scratch)
-            if answered is .Some(reply) {
-                if success(reply) && field(reply.body, "burst_lease").is_object() { bridge_reply(mut bridge, reply.body, at / 1000) }
-                let attempt = field(reply.body, "attempt")
-                let acquired = false
-                if success(reply) && attempt.is_object() {
-                    let id = string(attempt, "id")
-                    let duplicate = false
-                    for t in active { if t.id == id { duplicate = true } }
-                    if !duplicate && !db.seen(id)? {
-                        acquired = true
-                        let turn = claim_turn(db, attempt, negotiation.replay)?
-                        turn.channel.model_allowed = flag(field(config, "synthetic"), "model_channel")
-                        turn.channel.model_lanes = number(field(config, "synthetic"), "model_lanes", 1)
-                        bridge_claim(mut bridge, turn.attempt)
-                        if retry_delay is .Some(us) { turn.queue.retry_delay_us = us }
-                        turn.secure = string(config, "url").starts_with("https://")
-                        if live { turn.origin = string(config, "url") }
-                        if flag(field(config, "synthetic"), "short_input_recovery") { turn.inputs_clock.interval = 1500 }
-                        let _ = runner.lifecycle.drain(mut bridge.drain, "register", id, turn.claimed_ms)
-                        arm_renewal(port, mut turn, now_us() / 1000)
-                        active.push(move turn)
-                        let _ = poll_delay(mut claims_clock, true)
-                        claim_wake(mut claims_clock, at, false)
-                        worked = true
-                    }
-                }
-                if !acquired { claim_empty(mut claims_clock, now_us(), success(reply)) }
+        forget_asks(mut negotiation, at)
+        let wide = if live { claims_at_once(claims_clock) } else { 1u64 }
+        let nth: u64 = 0
+        for _ in 0..std.num.max<u64>(wide, negotiation.asks.len()) {
+            let due = claims_open && !hub_away(outage) && claim_due(claims_clock, at, feed.live)
+            if nth == negotiation.asks.len() {
+                // Each open request may still bring a turn, so it counts as one.
+                if !(due && nth < wide && enabled && !restart_closed(restart, at) && stop_at == 0 && (live || !mutating) &&
+                    (!live || recovery_tried(recovering)) && active.len() + nth < max_claims) { break }
+                new_ask(mut negotiation, active, at)
             }
+            // A claim already on its way is heard out, whatever changed since.
+            if negotiation.asks[nth].call.handle.is_none() && !due { nth += 1; continue }
+            let replay = negotiation.asks[nth].replay
+            let open = negotiation.asks.len()
+            let .Some(reply) = claim_next(mut negotiation, nth, port, active, at, !live, mut scratch) else { nth += 1; continue }
+            if negotiation.asks.len() == open { nth += 1 }
+            if success(reply) && field(reply.body, "burst_lease").is_object() { bridge_reply(mut bridge, reply.body, at / 1000) }
+            let attempt = field(reply.body, "attempt")
+            let acquired = false
+            if success(reply) && attempt.is_object() {
+                let id = string(attempt, "id")
+                let duplicate = false
+                for t in active { if t.id == id { duplicate = true } }
+                if !duplicate && !db.seen(id)? {
+                    acquired = true
+                    let turn = claim_turn(db, attempt, replay)?
+                    turn.channel.model_allowed = flag(field(config, "synthetic"), "model_channel")
+                    turn.channel.model_lanes = number(field(config, "synthetic"), "model_lanes", 1)
+                    bridge_claim(mut bridge, turn.attempt)
+                    if retry_delay is .Some(us) { turn.queue.retry_delay_us = us }
+                    turn.secure = string(config, "url").starts_with("https://")
+                    if live { turn.origin = string(config, "url") }
+                    if flag(field(config, "synthetic"), "short_input_recovery") { turn.inputs_clock.interval = 1500 }
+                    let _ = runner.lifecycle.drain(mut bridge.drain, "register", id, turn.claimed_ms)
+                    arm_renewal(port, mut turn, now_us() / 1000)
+                    active.push(move turn)
+                    let _ = poll_delay(mut claims_clock, true)
+                    claim_wake(mut claims_clock, at, false)
+                    worked = true
+                }
+            }
+            // The last open request decides when to ask again.
+            if !acquired && success(reply) && !negotiation.asks.is_empty() { claims_clock.in_a_row = 0 }
+            else if !acquired { claim_empty(mut claims_clock, now_us(), success(reply)) }
         }
         let running: u64 = 0
         for t in active { if holds_place(t) { running += 1 } }
@@ -1147,7 +1159,7 @@ priv fn run_loop(port: u64, config: std.json.Value) -> u8
             for clone in clones.runs { watch_run(clone.run) }
             for f in fetches.folders { watch_run(f.run) }
             if round.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
-            if negotiation.call.handle is .Some(transfer) { Local.watch_transfer(transfer) }
+            for ask in negotiation.asks { if ask.call.handle is .Some(transfer) { Local.watch_transfer(transfer) } }
             real_accounts_watch(accounts.real)
             let limit_us: u64 = if active.is_empty() && pool.reaping.is_empty() { 25000 } else { 2000 }
             // A pass may leave a ready source for later. Without this pause

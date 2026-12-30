@@ -18,7 +18,13 @@ priv struct Negotiation {
     models: bool = false
     heartbeat_posts: u64 = 0
     clock: BeatClock = BeatClock {}
-    unanswered: str = ""
+    asks: Vec<Ask> = []
+}
+
+// One request for work that has no answer yet. It is sent again under its name
+// when the answer got lost, for the hub may have given a turn to it.
+priv struct Ask {
+    name: str = ""
     body: str = ""
     sent_at: u64 = 0
     replay: bool = false
@@ -67,39 +73,55 @@ priv fn claims(active: Vec<Turn>, lanes: bool, managed: bool) -> str {
     "{\"next_run\":true,\"busy_bots\":[],\"busy_lanes\":$busy$places}"
 }
 
+priv fn remembered(ask: Ask, at: u64) -> bool { at < ask.sent_at + 60000000 }
+
 priv fn outstanding(n: Negotiation, at: u64) -> bool {
-    !n.unanswered.is_empty() && at < n.sent_at + 60000000
+    for ask in n.asks { if remembered(ask, at) { return true } }
+    false
 }
 
-priv fn claim_next(mut n: Negotiation, port: u64, active: Vec<Turn>, at: u64, blocks: bool, mut scratch: std.bytes.Bytes) -> Option<Reply>
-    needs { Local } {
-    if n.call.handle.is_none() {
-        n.replay = outstanding(n, at)
-        if !n.replay {
-            // A hub that refused lanes is too old for start places. One that
-            // was never offered lanes still hands them out.
-            let lanes = offers(n, "busy_lanes", at)
-            n.body = claims(active, lanes, n.managed && (lanes || n.unavailable.contains("busy_lanes")))
-            n.sent_at = at
-            // The hub answers a repeated name with the same turn. Two copies of
-            // one registration wake at the same moment, and uptime begins
-            // again after a restart of the computer, so no clock can name it.
-            n.unanswered = "claim:${random_name()}"
-        }
+priv fn abandon_asks(mut n: Negotiation) needs { Local } {
+    for ask in mut n.asks { abandon(mut ask.call) }
+}
+
+// Give up the lost requests that the hub no longer remembers.
+priv fn forget_asks(mut n: Negotiation, at: u64) {
+    let i: u64 = 0
+    while i < n.asks.len() {
+        if n.asks[i].call.handle.is_none() && !remembered(n.asks[i], at) { let _ = try n.asks.remove(i) } else { i += 1 }
     }
+}
+
+priv fn new_ask(mut n: Negotiation, active: Vec<Turn>, at: u64) needs { Local } {
+    // A hub that refused lanes is too old for start places. One that
+    // was never offered lanes still hands them out.
+    let lanes = offers(n, "busy_lanes", at)
+    let body = claims(active, lanes, n.managed && (lanes || n.unavailable.contains("busy_lanes")))
+    // The hub answers a repeated name with the same turn. Two copies of
+    // one registration wake at the same moment, and uptime begins
+    // again after a restart of the computer, so no clock can name it.
+    n.asks.push(Ask { name: "claim:${random_name()}", body, sent_at: at })
+}
+
+// The answer to one request, which then leaves the list unless it must be sent again.
+priv fn claim_next(mut n: Negotiation, i: u64, port: u64, active: Vec<Turn>, at: u64, blocks: bool, mut scratch: std.bytes.Bytes) -> Option<Reply>
+    needs { Local } {
     loop {
-        let .Some(answer) = hub_ask(mut n.call, blocks, port, "jobs/claim", n.body, n.unanswered, mut scratch) else { return .None }
-        if answer.status == 422 && (n.body.contains("\"busy_lanes\"") || n.body.contains("\"start_places\"")) {
+        let call = std.mem.replace(mut n.asks[i].call, Flight {})
+        let heard = hub_ask(mut call, blocks, port, "jobs/claim", n.asks[i].body, n.asks[i].name, mut scratch)
+        n.asks[i].call = call
+        let .Some(answer) = heard else { return .None }
+        if answer.status == 422 && (n.asks[i].body.contains("\"busy_lanes\"") || n.asks[i].body.contains("\"start_places\"")) {
             if failure_field(answer, "detail").contains("start_places") { n.managed = false }
             else { n.held.insert("busy_lanes", at + 600000000) }
             // The older form names no lanes, so this happens at most once.
-            n.replay = false
-            n.body = claims(active, false, false)
-            n.unanswered = "claim:${random_name()}"
-            n.sent_at = at
+            n.asks[i].replay = false
+            n.asks[i].body = claims(active, false, false)
+            n.asks[i].name = "claim:${random_name()}"
+            n.asks[i].sent_at = at
             continue
         }
-        if !retryable(answer) { n.unanswered = "" }
+        if retryable(answer) { n.asks[i].replay = true } else { let _ = try n.asks.remove(i) }
         return .Some(answer)
     }
 }
@@ -222,13 +244,24 @@ test "two runners that ask for work at the same moment do not share a name" {
         let two = Negotiation {}
         let none: Vec<Turn> = []
         // No hub listens on port zero, so both questions stay unanswered.
-        let _ = claim_next(mut one, 0, none, 1000, false, mut scratch)
-        let _ = claim_next(mut two, 0, none, 1000, false, mut scratch)
-        assert !one.unanswered.is_empty() && one.unanswered != two.unanswered
+        new_ask(mut one, none, 1000)
+        new_ask(mut two, none, 1000)
+        let _ = claim_next(mut one, 0, 0, none, 1000, false, mut scratch)
+        let _ = claim_next(mut two, 0, 0, none, 1000, false, mut scratch)
+        assert !one.asks[0].name.is_empty() && one.asks[0].name != two.asks[0].name
         // A question that got no answer keeps its name when it is asked again.
-        let first = one.unanswered.clone()
-        let _ = claim_next(mut one, 0, none, 2000, false, mut scratch)
-        assert one.unanswered == first
+        let first = one.asks[0].name.clone()
+        let _ = claim_next(mut one, 0, 0, none, 2000, false, mut scratch)
+        assert one.asks[0].name == first
+        // So does each of two, and the hub remembers a name for one minute.
+        new_ask(mut one, none, 30000000)
+        abandon_asks(mut one)
+        forget_asks(mut one, 60000999)
+        assert one.asks.len() == 2 && one.asks[0].name == first && one.asks[1].name != first
+        forget_asks(mut one, 60001000)
+        assert one.asks.len() == 1 && one.asks[0].name != first && outstanding(one, 60001000)
+        forget_asks(mut one, 90000000)
+        assert one.asks.is_empty() && !outstanding(one, 90000000)
     }
 }
 
