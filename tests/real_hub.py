@@ -40,8 +40,7 @@ NOT_HANDED_ON = "the hub did not hand the checkout on to the new computer"
 LEAKED = "a commit that had to stay on its computer is on the origin"
 # What the Rust runner of the pinned Tico source gets wrong. With `--reference` such a case has to fail for exactly this
 # reason: any other failure is one, and so is a pass, which says the entry here is out of date.
-RUST_DEFECTS = {"default_branch_with_a_new_name": OLD_DEFAULT, "worktree_follows_its_bot": NOT_HANDED_ON,
-                "commit_with_a_secret_stays_here": LEAKED, "commit_nobody_looked_at_stays_here": LEAKED}
+RUST_DEFECTS = {"commit_with_a_secret_stays_here": LEAKED, "commit_nobody_looked_at_stays_here": LEAKED}
 
 
 def case(function):
@@ -757,6 +756,11 @@ def git_said(folder, *words):
     return subprocess.run(["git", *words], cwd=folder, capture_output=True, text=True).stdout.strip()
 
 
+def control(hub, slug, action):
+    revision = hub.call("GET", f"bots/{slug}/pause-state")["revision"]
+    hub.call("POST", f"bots/{slug}/control", dict(action=action, expected_revision=revision))
+
+
 def held_places(company, first, hold=""):
     """Two bots with the same key on one computer, each with a task whose checkouts must stay."""
     hub = company.hub
@@ -813,14 +817,17 @@ def commit_nobody_looked_at_stays_here(company):
     link = worktree_of(hub, task)
     head = tip(first.projects / link["path"])
     first.kill()
-    # Nobody gives the work out again, so no later turn looks at it.
+    # The hub starts a task's cut-off run again two minutes later, unless its bot is paused. The Rust runner may take five
+    # to say why it made no copy, and a turn that runs by then has looked at the commits.
     for slug in (closes.slug, moves.slug, "harmless"):
+        control(hub, slug, "pause")
         for run in hub.rows("SELECT a.id FROM attempts a JOIN bots b ON b.id=a.bot_id WHERE b.slug=? AND a.finished_at IS NULL", slug):
             hub.call("POST", f"bots/{slug}/stop", dict(run_id=run["id"]))
     first.start()
     closes.until_told("backup_error", "not checked for secrets yet")
     moves.until_told("backup_error", "not checked for secrets yet")
     assert not tip(origin, saved_branch(task, link)), "a commit that nobody looked at has a copy"
+    control(hub, "harmless", "resume")
     hub.call("POST", f"tasks/{task}/comments", dict(text=ask("looked", "", "ls"), to="bot:harmless"))
     eventually(lambda: first.journal("done", "looked"), 240, "the comment woke nobody")
     copied(origin, task, link, head)
