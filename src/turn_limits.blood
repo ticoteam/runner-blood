@@ -51,12 +51,26 @@ priv fn probe_limits(limits: str, memory: u64) -> bool needs { std.sys.Process }
 }
 
 // The start of a wrapped command, or nothing when turns have no limits. They
-// are on only where the operator asks, and a turn never fails for want of them.
-priv fn turn_limits() -> str
+// are on where the operator asks and, unless they are turned off, on a cloud
+// machine. A turn never fails for want of them.
+priv fn limits_wanted(said: str, cloud: bool, booted: bool) -> str {
+    let off: Vec<str> = ["0", "off", "no", "false"]
+    if off.contains(said) { return "" }
+    if !said.is_empty() { return said.clone() }
+    if cloud && booted { "on" } else { "" }
+}
+
+test "a cloud machine limits its turns unless told otherwise" {
+    assert limits_wanted("", true, true) == "on" && limits_wanted("off", true, true).is_empty()
+    assert limits_wanted("", false, true).is_empty() && limits_wanted("", true, false).is_empty()
+    assert limits_wanted("on", false, false) == "on"
+}
+
+priv fn turn_limits(cloud: bool) -> str
     needs { Local, runner.isolation.Probe, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let wanted = header_lower(host_env("TICO_TURN_LIMITS"))
-    let off: Vec<str> = ["", "0", "off", "no", "false"]
-    if Local.darwin() == 1 || off.contains(wanted) { return "" }
+    let booted = std.sys.Fs.exists("/run/systemd/system") ?? false
+    let wanted = limits_wanted(header_lower(host_env("TICO_TURN_LIMITS")).trim(), cloud, booted)
+    if Local.darwin() == 1 || wanted.is_empty() { return "" }
     let unit = host_env("TICO_SYSTEMD_UNIT")
     let ask = std.json.object()
     ask.push("op", .Str("limits"))
@@ -66,7 +80,7 @@ priv fn turn_limits() -> str
     ask.push("cpu", .Str(host_env("TICO_TURN_CPU_QUOTA")))
     ask.push("turn_limits", .Str(wanted))
     ask.push("runner_unit", .Str(unit.clone()))
-    ask.push("booted", .Bool(std.sys.Fs.exists("/run/systemd/system") ?? false))
+    ask.push("booted", .Bool(booted))
     let (memory, cpu, problem) = limit_numbers(ask.finish())
     let program = own_program()
     let me = runner.isolation.Probe.identity(0)

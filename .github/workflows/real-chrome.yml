@@ -2,16 +2,21 @@ name: Real browser and relays
 # The Chrome these machines come with, and real HTTP clients, against local sites.
 on:
   push:
-    branches: [mchusma/prod-real-chrome, mchusma/prod-merge, mchusma/runner-blood]
+    branches: ['mchusma/prod-*', mchusma/runner-blood]
     paths-ignore: ['docs/**', '*.md']
 permissions:
   contents: read
-concurrency:
-  group: real-chrome-${{ github.ref }}
-  cancel-in-progress: true
 jobs:
   real:
-    if: github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma'
+    # On the job, so that a push which skips this suite leaves a running one alone.
+    concurrency:
+      group: real-chrome-${{ matrix.system }}-${{ github.ref }}
+      cancel-in-progress: true
+    # A work branch runs it only when its newest commit asks for it.
+    if: >-
+      github.repository == 'ticoteam/runner-blood' && github.actor == 'mchusma' && !contains(github.event.head_commit.message, '[no real]') &&
+      (contains(fromJSON('["mchusma/prod-real-chrome", "mchusma/prod-next-updates-worktrees", "mchusma/prod-merge", "mchusma/runner-blood"]'), github.ref_name) ||
+      contains(github.event.head_commit.message, '[browser]'))
     strategy:
       fail-fast: false
       matrix:

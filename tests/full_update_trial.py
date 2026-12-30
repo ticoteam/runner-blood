@@ -32,7 +32,8 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        raw = self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}"
+        body = json.loads(raw)
         server, status = self.server, 200
         if self.path.startswith("/release/"):
             data = server.files.get(self.path)
@@ -50,8 +51,9 @@ class Handler(BaseHTTPRequestHandler):
             route = self.path[8:]
             if route == "runners/heartbeat":
                 server.beats.append(body)
+                server.updates.append(raw.count(b'"update":{'))
             known = route.split("?")[0] in ("runners/heartbeat", "runners/desired")
-            answer = [] if route == "runners/assignments" else {}
+            answer = [] if route == "runners/assignments" else server.desired if route.startswith("runners/desired") else {}
             status = 200 if known or answer == [] else 404
             data = json.dumps(answer).encode()
         try:
@@ -114,11 +116,21 @@ class Computer:
         assert done.returncode == 0, (done.stdout, done.stderr)
         return json.loads(done.stdout)
 
-    def apply(self, version, body, settles=2, limit=6):
+    def publish(self, version, body):
         packed = gzip.compress(body, 1)
         base = f"/release/download/v{version}/"
         self.hub.files = {base + ASSET: packed,
                           base + "tico-runner-SHA256SUMS": f"{hashlib.sha256(packed).hexdigest()}  {ASSET}\n".encode()}
+
+    def follow(self, version, body):
+        """The hub wants this version, and a service manager starts the runner again."""
+        self.publish(version, body)
+        self.hub.desired = dict(version=version, features=dict(runner_drain=True))
+        self.path.write_text(json.dumps({**json.loads(self.path.read_text()), "releases": self.hub.url + "/release"}))
+        self.env["TICO_SUPERVISED"] = "1"
+
+    def apply(self, version, body, settles=2, limit=6):
+        self.publish(version, body)
         assert self.update("--target", version, "--releases", self.hub.url + "/release", "--apply")["applied"] is True
         # The real times are 60 and 180 seconds. Nothing runs yet, so they can be shortened here.
         record = self.state / "update-trial.json"
@@ -179,6 +191,7 @@ class Computer:
 def computer(folder=None):
     hub = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     hub.beats, hub.unheard, hub.crashes, hub.files, hub.down, hub.deaf = [], [], [], {}, False, False
+    hub.desired, hub.updates = {}, []
     hub.url = f"http://127.0.0.1:{hub.server_port}"
     threading.Thread(target=hub.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
     with tempfile.TemporaryDirectory(prefix="runner-trial-", ignore_cleanup_errors=True) as scratch:
@@ -273,6 +286,53 @@ def operator_takes_it_back():
         assert this.update("--rollback")["applied"] is True
         this.start()
         this.undone("9.9.5", "operator")
+
+
+def the_hub_names_a_version():
+    """The runner follows its hub, tries what it got, undoes a bad one and leaves that alone. The next one is kept."""
+    with computer() as this:
+        def handed_over(target):
+            assert this.process.wait(150) == 0
+            assert this.status()["state"] == "updating" and this.status()["target"] == target, this.status()
+            assert this.installed.read_bytes() == this.old and (this.state / "update-trial.json").exists()
+
+        def left_alone(target):
+            """Longer than the minute after which the runner looks at an update again."""
+            time.sleep(70)
+            assert this.process.poll() is None and this.status()["state"] == "rolled_back", this.status()
+            said = this.hub.beats[-1]
+            assert said["version"] == OLD and said["update"]["state"] == "rolled_back" and said["update"]["target"] == target, said
+            assert this.installed.read_bytes() == this.old and not (this.state / "update-trial.json").exists()
+
+        this.follow("9.9.1", script("9.9.1", CRASHES))
+        this.start()
+        handed_over("9.9.1")
+        this.start()
+        this.undone("9.9.1", "did not last")
+        left_alone("9.9.1")
+        assert this.starts() == 3, this.starts()
+
+        # What was undone does not stop the runner from following the next one.
+        this.follow(NEW, good(this.root))
+        handed_over(NEW)
+        this.start()
+        this.reports(NEW)
+        # One that is on trial has what the hub wants.
+        until(lambda: this.hub.beats[-1].get("update", {}).get("state") == "idle", 90, "the new version is told of the hub's version")
+        assert this.installed.read_bytes() == this.old
+        until(lambda: this.status()["state"] == "healthy", 120, "the new version is kept")
+        assert this.installed.read_bytes() != this.old and this.process.poll() is None
+        this.stop()
+        assert sorted(entry.name for entry in this.bin.iterdir()) == ["tico-runner", "tico-runner.previous"]
+
+        # The operator's word holds against the hub's.
+        this.update("--rollback")
+        this.start()
+        this.reports(OLD)
+        until(lambda: "update" in this.hub.beats[-1], 90, "the hub hears of the way back")
+        left_alone(NEW)
+        this.stop()
+        assert max(this.hub.updates) == 1, "a heartbeat tells of two updates"
 
 
 def crash_is_told_after_the_undo():
@@ -406,7 +466,7 @@ def crash_on_a_full_disk():
 
 
 checks = [crashes_at_once, never_reaches_the_hub, offline_is_no_failure, power_cuts, operator_takes_it_back,
-          crash_is_told_after_the_undo, open_files_stay_as_given]
+          the_hub_names_a_version, crash_is_told_after_the_undo, open_files_stay_as_given]
 if MAC:
     print("a full disk is tried on Linux only")
 else:

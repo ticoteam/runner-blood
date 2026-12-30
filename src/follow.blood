@@ -1,7 +1,6 @@
 // Contract adapted from Tico runner-rs/src/follow.rs and its release updater
-// at c4cf6bd113, Apache-2.0. A release is checked before it can run, and an
-// operator names both the version and where it comes from. This development
-// runner publishes none, so there is no default source and no polling.
+// at c4cf6bd113, Apache-2.0. A release is checked before it can run. An operator
+// names the version here, and release_desk.blood the one that the hub runs.
 namespace runner
 
 priv const MAX_ASSET: u64 = 67108864
@@ -147,7 +146,7 @@ test "a pin or an opt-out stops an update in either place" {
 // manager. The installed version then tries the new one, see trial_run.
 priv fn update_command(r: Registration, args: Vec<str>) -> u8
     needs { Local, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
-    let options = read_options(args, 1, ["--target", "--releases", "--install"], ["--apply", "--rollback"])
+    let options = read_options(args, 1, ["--target", "--releases", "--install"], ["--apply", "--rollback", "--follow"])
     if !options.problem.is_empty() { return usage_error(options.problem) }
     let rollback = options.names.contains("--rollback")
     let apply = options.names.contains("--apply")
@@ -157,11 +156,9 @@ priv fn update_command(r: Registration, args: Vec<str>) -> u8
     if install.is_empty() { return give_up("cannot tell which binary to update; use --install PATH") }
     if rollback && (apply || !target.is_empty()) { return usage_error("--rollback takes neither --target nor --apply") }
     if !rollback && !release_version(target) { return usage_error("--target needs a release version such as 0.5.5") }
-    let releases = empty_or(option_text(options, "--releases"), host_env("TICO_RUNNER_RELEASES"))
-    while releases.ends_with("/") { releases = releases[0..releases.len()-1].clone() }
-    if !rollback && releases.is_empty() {
-        return usage_error("name the release source with --releases URL or TICO_RUNNER_RELEASES")
-    }
+    let releases = release_source(option_text(options, "--releases"), host_env("TICO_RUNNER_RELEASES"), r.data)
+    // The run loop asked for this and reads why it failed.
+    let follows = options.names.contains("--follow")
     let refusal = update_refusal(r.data, host_env("TICO_RUNNER_SELF_UPDATE"), host_env("TICO_RUNNER_PINNED"))
     if (apply || rollback) && !refusal.is_empty() { return give_up(refusal) }
     let state = state_folder(r)
@@ -199,13 +196,17 @@ priv fn update_command(r: Registration, args: Vec<str>) -> u8
         } else if problem.is_empty() && apply && Local.swap(staged.path, install) != 1 { problem = "cannot replace $install" }
         if !staged.path.is_empty() && (!apply || !problem.is_empty()) { discard(staged.path) }
         if !problem.is_empty() {
-            if apply { record_update(state, "failed", target, problem) }
+            if apply || follows { record_update(state, "failed", target, problem) }
             return give_up(problem)
         }
     }
     let changed = apply || rollback
     if changed && running && !(rollback && withdrawn) {
         record_update(state, if trial { "updating" } else { "healthy" }, label, "")
+        // The older version leaves the one that was taken back alone for a while.
+        if rollback && install == canonical(own_program()) {
+            record_update(state, "rolled_back", program_version(), "an operator took it back")
+        }
         let note = "{\"target\":${std.json.encode(label)}}"
         if !replace_private(std.path.join(state, "update-handoff.json"), note) {
             std.sys.Stdio.eprintln("Tico runner: restart the runner by hand to use the new binary")

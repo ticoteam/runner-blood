@@ -8,6 +8,7 @@ the same definition, because its own is written by Tico's Python code, and its
 updates are not run here for the same reason."""
 import gzip
 import hashlib
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -89,9 +90,11 @@ class Service:
             print("      service log", self.log.read_text()[-3000:].replace("\n", "\n        "), flush=True)
 
 
-def running(suite, blood, check):
+def running(suite, blood, check, desired=None, **settings):
     """Runs one check with the service loaded, and leaves the machine without it."""
     with suite.bench() as bench:
+        bench.desired = desired
+        bench.config.write_text(json.dumps({**json.loads(bench.config.read_text()), **settings}))
         service = Service(bench, blood)
         try:
             service.install()
@@ -153,27 +156,83 @@ def release(folder, runner):
     return gzip.compress(binary.read_bytes(), 1)
 
 
-def updating(suite):
-    """A checked release replaces the running binary, its supervisor starts it, and a rollback brings the old one back."""
+@contextmanager
+def published(served):
+    """A release server on loopback with only these files."""
+    class Releases(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            body = served.get(self.path)
+            self.send_response(200 if body is not None else 404)
+            self.send_header("Content-Length", str(len(body or b"")))
+            self.end_headers()
+            self.wfile.write(body or b"")
+
+    server = HTTPServer(("127.0.0.1", 0), Releases)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def following(suite):
+    """The release that the hub names is proved during a turn and tried after it, and the next turn runs on it."""
+    served = {}
+
     def check(service, bench):
         packed = release(bench.root / "opt", suite.runner)
-        served = {}
+        before, first = service.installed.read_bytes(), service.pid()
 
-        class Releases(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
+        def told():
+            return bench.beats[-1].get("update", {}) if bench.beats else {}
 
-            def do_GET(self):
-                body = served.get(self.path)
-                self.send_response(200 if body is not None else 404)
-                self.send_header("Content-Length", str(len(body or b"")))
-                self.end_headers()
-                self.wfile.write(body or b"")
+        # A release that is not there yet stops nothing.
+        eventually(lambda: told().get("state") == "failed", 120, "the word about a missing release")
+        assert "cannot download the checksums" in told()["error"] and told()["target"] == NEW.decode(), told()
+        bench.script("say", "echo fine\n")
+        assert bench.ran("say")["out"] == "fine\n" and service.pid() == first
 
-        server = HTTPServer(("127.0.0.1", 0), Releases)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
         base = f"/download/v{NEW.decode()}/"
-        words = ("update", "--target", NEW.decode(), "--releases", f"http://127.0.0.1:{server.server_port}",
+        served[base + ASSET] = packed
+        served[base + "tico-runner-SHA256SUMS"] = f"{hashlib.sha256(packed).hexdigest()}  {ASSET}\n".encode()
+        bench.script("slow", "sleep 170\necho done\n")
+        slow = bench.send("slow")
+        bench.wait(lambda: slow in bench.started, 60, "the slow turn")
+        eventually(lambda: told().get("state") == "waiting", 160, "the wait for the running turn")
+        time.sleep(5)
+        late = bench.send("say")
+        time.sleep(10)
+        assert any(turn["id"] == late for turn in bench.turns) and slow not in bench.completions, "new work began during the wait"
+        assert service.installed.read_bytes() == before and service.pid() == first
+        assert bench.ended(slow, 200)["outcome"] == "completed" and "done" in (bench.root / "journal/slow").read_text()
+        second = service.pid(first, 120)
+        eventually(lambda: bench.beats[-1]["version"] == NEW.decode(), 60, "the new version's heartbeat")
+        assert bench.ended(late, 90)["outcome"] == "completed"
+        # It took that turn while it was on trial, and is installed after a minute.
+        eventually(lambda: json.loads((bench.state / "update-status.json").read_text())["state"] == "healthy", 120, "the end of the trial")
+        assert service.installed.read_bytes() != before and Path(f"{service.installed}.previous").read_bytes() == before
+        # It is the version that was asked for, so it stays.
+        time.sleep(20)
+        assert service.pid() == second and told().get("state") == "idle", told()
+        service.stop()
+
+    with published(served) as source:
+        return running(suite, suite.blood, check, desired=dict(version=NEW.decode(), features=dict(runner_drain=True)),
+                       releases=source)
+
+
+def updating(suite):
+    """A checked release replaces the running binary, its supervisor starts it, and a rollback brings the old one back."""
+    served = {}
+
+    def check(service, bench):
+        packed = release(bench.root / "opt", suite.runner)
+        base = f"/download/v{NEW.decode()}/"
+        words = ("update", "--target", NEW.decode(), "--releases", source,
                  "--install", str(service.installed))
         before = service.installed.read_bytes()
         first = service.pid()
@@ -227,8 +286,9 @@ def updating(suite):
         # A version that is pinned stays, whatever an operator's script asks.
         assert "pinned" in service.run(*words, "--apply", check=False, TICO_RUNNER_PINNED="1").stderr
         service.stop()
-        server.shutdown()
-    return running(suite, suite.blood, check)
+
+    with published(served) as source:
+        return running(suite, suite.blood, check)
 
 
 if __name__ == "__main__":
@@ -241,4 +301,4 @@ if __name__ == "__main__":
         assert platform.machine() == "arm64"
     this = suite()
     this.blood = Path(os.environ["BLOOD_RUNNER"]).resolve()
-    this.run(*([lifecycle] if this.rust else [lifecycle, updating]))
+    this.run(*([lifecycle] if this.rust else [lifecycle, updating, following]))

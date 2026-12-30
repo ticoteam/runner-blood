@@ -3,12 +3,14 @@ namespace runner
 // Which optional fields of a result this hub accepts. An older hub refuses a
 // field that it does not know, so nothing is sent before the hub named it.
 // Only a successful reply replaces the accepted fields. A missing route
-// withdraws the desired release, which this follower does not track, and
-// says nothing about the fields an earlier reply offered.
+// withdraws the desired release, and says nothing about the fields an earlier
+// reply offered.
 priv struct Reporting {
     enabled: bool = false
     features: std.json.Value = .Null
     answered: bool = false
+    // The release that the hub runs, or nothing.
+    version: str = ""
     sample: std.json.Value = .Null
     active: u64 = 0
     next: u64 = 0
@@ -56,17 +58,20 @@ priv fn accept_features(mut r: Reporting, reply: Reply) {
     if success(reply) {
         r.features = field(reply.body, "features")
         r.answered = true
-    }
+        r.version = string(reply.body, "version")
+    } else if reply.status == 404 || reply.status == 405 { r.version = "" }
 }
 
 // What a real heartbeat says of the program, once the hub has named a release.
-// This build has no release number of its own, and "dev" is the name for that.
-// An invented number would be compared with Tico's releases and could pause
-// the computer. The benchmark names one, to be given work as in production.
+// A development build has no release number, and "dev" is the name for that.
+// The benchmark names one, to be given work as in production. A hub that wants
+// to know what starts the runner holds back updates until it hears that the
+// service definition is a current one, which every one of ours is.
 priv fn release_fields(r: Reporting, kind: str, named: str) -> str {
     if !r.answered { return "" }
-    let release = if named.is_empty() { "dev" } else { named }
-    ",\"release\":${std.json.encode(release)},\"kind\":${std.json.encode(kind)}"
+    let release = if named.is_empty() { built_release(BUILT_AS) } else { named }
+    let entry = if flag(r.features, "runner_entry") { ",\"entry\":\"runner_support\"" } else { "" }
+    ",\"release\":${std.json.encode(release)},\"kind\":${std.json.encode(kind)}$entry"
 }
 
 test "a build without a release number says so, and only to a hub that names a release" {
@@ -77,6 +82,12 @@ test "a build without a release number says so, and only to a hub that names a r
     accept_features(mut r, Reply { status: 200, body: json("{}") })
     assert release_fields(r, "docker", "") == ",\"release\":\"dev\",\"kind\":\"docker\""
     assert release_fields(r, "linux", "0.7.0") == ",\"release\":\"0.7.0\",\"kind\":\"linux\""
+    accept_features(mut r, Reply { status: 200, body: json(r#"{"version":"0.7.1","features":{"runner_entry":true}}"#) })
+    assert r.version == "0.7.1" && release_fields(r, "linux", "").ends_with(",\"entry\":\"runner_support\"")
+    accept_features(mut r, Reply { status: 503 })
+    assert r.version == "0.7.1"
+    accept_features(mut r, Reply { status: 404 })
+    assert r.version.is_empty() && flag(r.features, "runner_entry")
 }
 
 priv fn discover(mut r: Reporting, mut pending: Flight, port: u64, config: std.json.Value, at: u64,

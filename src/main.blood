@@ -57,7 +57,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.isolati
     if command == "help" { return help(arg(args, 1), arg(args, 2)) }
     if command != "gh" && (args.contains("--help") || args.contains("-h")) { return help(command, arg(args, 1)) }
     if command == "--release" || command == "--build-id" {
-        let value = if command == "--release" { "dev" } else { BUILD_ID }
+        let value = if command == "--release" { built_release(BUILT_AS) } else { BUILD_ID }
         return if output(value) { 0 } else { 1 }
     }
     if command.is_empty() { return usage_error("expected a command, see --help") }
@@ -70,7 +70,7 @@ priv fn dispatch(args: Vec<str>) -> u8 needs { Local, JobProcess, runner.isolati
         if args.len() != 2 || !actions.contains(arg(args, 1)) { return usage_error("expected one maintenance action") }
     }
     if command == "--version" || command == "-V" {
-        return if output("tico-runner 0.5.4 (Blood development)") { 0 } else { 1 }
+        return if output(BUILT_AS) { 0 } else { 1 }
     }
     if command == "services" { return if output(runner.services.run(input())) { 0 } else { 1 } }
     if command == "catalog" {
@@ -227,6 +227,7 @@ priv fn route(args: Vec<str>, named: str) -> u8 needs { Local, JobProcess, runne
     if command == "publish-files" && !is_synthetic() { return publish_files(args, named) }
     if command == "perf-reading" && !is_synthetic() { return perf_reading(args, named) }
     if command == "worktree-pass" && !is_synthetic() { return worktree_pass("") }
+    if command == "repository-pass" && !is_synthetic() { return repository_pass() }
     if command == "worktree-copy" && !is_synthetic() { return worktree_pass("copy") }
     if command == "watcher" && !is_synthetic() { return watcher_command() }
     if command == "folder" && args.len() == 1 && !is_synthetic() { return folder_command(input()) }

@@ -145,6 +145,8 @@ class Bench:
         self.events, self.completions, self.started = defaultdict(list), {}, []
         self.serial, self.process, self.repositories = 0, None, ["acme/one"]
         self.leases, self.given = {}, defaultdict(int)
+        # What the hub says of the release that it runs.
+        self.desired = None
         for name in ("bin", "do", "pids"):
             (root / name).mkdir()
         (root / "journal").mkdir()
@@ -179,6 +181,8 @@ class Bench:
         assert token == RUNNER_TOKEN, path
         if path == "runners/assignments":
             return 200, [dict(bot="demo", runner_id="live-1", config=self.setup())]
+        if path.startswith("runners/desired?") and self.desired:
+            return 200, self.desired
         if path == "runners/eligible":
             return 200, []
         if path == "runners/heartbeat":

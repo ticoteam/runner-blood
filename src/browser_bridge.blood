@@ -134,6 +134,10 @@ priv fn bridge_work(row: std.json.Value, now: u64) -> BridgeWork {
             if element.is_empty() { task.report = browser_error("stale_ref", "Read the page again.") }
             task.steps.push(with_words(live_step("click", at), "element", element).encode())
         },
+        "input_click" => {
+            let step = command_row(live_step("point", at), "x", field(args, "x").clone())
+            task.steps.push(command_row(step, "y", field(args, "y").clone()).encode())
+        },
         "type" | "input_type" => {
             let step = with_words(live_step("type", at), "text", string(args, "text"))
             if task.verb == "type" { step = with_words(step, "element", element) }
@@ -460,6 +464,8 @@ test "hub commands become live lines without losing what a page needs" {
     let typed = bridge_work(json(r#"{"id":"1","profile":"p","verb":"type","args":{"ref":"e3","text":"hi","submit":true}}"#), 0)
     assert typed.steps.len() == 3 && string(json(typed.steps[0]), "element") == "e3" && string(json(typed.steps[1]), "key") == "Enter"
     assert string(json(typed.steps[2]), "op") == "state" && typed.looks
+    let point = bridge_work(json(r#"{"id":"1","profile":"p","verb":"input_click","args":{"x":5,"y":80.5}}"#), 0)
+    assert point.steps.len() == 2 && string(json(point.steps[0]), "op") == "point" && field(json(point.steps[0]), "y").as_f64() == .Some(80.5) && point.looks
     let login = bridge_work(json(r#"{"id":"1","profile":"p","verb":"fill","value":"secret","sites":["a.test"],"args":{"field":"password"}}"#), 0)
     assert string(json(login.steps[0]), "value") == "secret" && rows(field(json(login.steps[0]), "sites")).len() == 1
     let open = bridge_work(json(r#"{"id":"1","profile":"p","verb":"open","args":{"url":"https://a.test/"},"sites":["a.test"]}"#), 0)

@@ -117,6 +117,8 @@ priv fn credential_answer(grants: Vec<CredentialGrant>, line: str, now: u64) -> 
         if !purpose.is_null() && purpose != .Str("turn") && purpose != .Str("git") { return denial("bad purpose") }
         let repository = text(asked, "repository")
         if grant.expires_at != 0 && grant.expires_at <= now + 60 { return denial("the token has expired") }
+        // The company has no GitHub App, so the computer's own access is used.
+        if !grant.configured { return r#"{"error":"no token","unconfigured":true}"# }
         let token = select_token(grant, repository)
         if token.is_empty() { return denial(no_token_reason(grant, repository)) }
         let value = std.json.encode(token)
@@ -174,7 +176,8 @@ test "a hub reply answers for its repositories and is reused only while every to
     assert late.contains("not in this bot") && none.is_empty()
     assert hub_answer("other", ask, body, start).0.contains("unknown attempt")
     assert hub_answer("bearer", ask, body, start + 3600).0.contains("expired")
-    assert hub_answer("bearer", ask, json(r#"{"configured":false,"token":"t0"}"#), start).0.contains("no token")
+    assert hub_answer("bearer", ask, json(r#"{"configured":false,"token":"t0"}"#), start).0 == r#"{"error":"no token","unconfigured":true}"#
+    assert !hub_answer("bearer", ask, json(r#"{"configured":true}"#), start).0.contains("unconfigured")
     assert hub_reuse(body, start) == 300 && hub_reuse(body, start + 1100) == 100 && hub_reuse(body, start + 1200) == 0
     assert hub_reuse(json(r#"{"token":"t0","hold":false}"#), start) == 0 && hub_reuse(json(r#"{"token":"t0"}"#), start) == 300
 }
@@ -273,6 +276,8 @@ test "a held token needs ten minutes, while the last resort does not" {
 priv struct Credential {
     token: str = ""
     reason: str = ""
+    // True when the company gives no tokens at all.
+    own: bool = false
 }
 
 // A token must be one plain word. Anything else could add protocol lines.
@@ -303,6 +308,7 @@ priv fn credential(socket: str, repository: str, now: u64) -> Credential needs {
     let held = select_token(CredentialGrant { tokens: turn_groups(groups, now + 600) }, repository)
     if plain_token(held) { return Credential { token: held } }
     let reason = ""
+    let own = false
     if !socket.is_empty() {
         let request = std.json.object()
         request.push("token", .Str(bearer(setting("HUB_TOKEN"))))
@@ -318,13 +324,14 @@ priv fn credential(socket: str, repository: str, now: u64) -> Credential needs {
             let token = text(reply, "token")
             if plain_token(token) { return Credential { token } }
             reason = text(reply, "error")
+            own = field(reply, "unconfigured") == .Bool(true)
             if reason.is_empty() { reason = "refused" }
         }
     }
     let start = CredentialGrant { token: setting("GH_TOKEN"), tokens: turn_groups(groups, 0) }
     let last = select_token(start, repository)
     if plain_token(last) { return Credential { token: last } }
-    Credential { reason }
+    Credential { reason, own }
 }
 
 // Why this repository has no token here, or nothing when it has one. "no token"
@@ -362,11 +369,45 @@ priv fn option_value(args: Vec<str>, name: str) -> str {
     ""
 }
 
+// The PATH of a turn without the gh shim in front of it.
+priv fn own_path() -> str needs { runner.isolation.Probe } {
+    let gh = setting("TICO_GITHUB_GH")
+    let folder = std.path.parent(gh) catch { _ => "" }
+    let path = setting("PATH")
+    if path.is_empty() { path = "/usr/bin:/bin" }
+    if folder.starts_with("/") { "$folder:$path" } else { path }
+}
+
+// What this computer's own Git configuration answers for a repository. Only
+// the settings a turn adds are left out, so its usual helpers are asked.
+priv fn own_credential(host: str, path: str) -> str needs { std.sys.Process, runner.isolation.Probe } {
+    let request = "protocol=https\nhost=$host\n"
+    if !path.is_empty() { request.push("path=$path\n") }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "printf '%s\n' \"$$1\" | /usr/bin/git credential fill", "sh", request]
+    cmd.timeout_ns = 15000000000
+    let rows: Vec<str> = ["PATH=${own_path()}", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=/usr/bin/false", "SSH_ASKPASS=/usr/bin/false"]
+    for name in ["HOME", "USER", "LOGNAME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+        let value = setting(name)
+        if !value.is_empty() { rows.push("$name=$value") }
+    }
+    cmd.env = .Some(rows)
+    // No helper, or one with nothing for this host, is the same as no access.
+    let found = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } | std.sys.Nonzero { .. } => return "" }
+    let out = ""
+    let secret = false
+    for line in found.stdout.lines() {
+        if line.starts_with("username=") { out.push("$line\n") }
+        if line.starts_with("password=") && line.len() > 9 { out.push("$line\n"); secret = true }
+    }
+    if secret { out } else { "" }
+}
+
 // Git's credential protocol. Another host or protocol gets no answer at all,
 // so Git goes on to that host's own helper. quit=true stops Git from asking a
 // person at a terminal nobody watches.
 priv fn socket_git_reply(args: Vec<str>, stdin: str) -> (u8, str)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, runner.isolation.Probe } {
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, runner.isolation.Probe } {
     let host = ""
     let protocol = ""
     let path = ""
@@ -382,6 +423,10 @@ priv fn socket_git_reply(args: Vec<str>, stdin: str) -> (u8, str)
     let socket = option_value(args, "--socket")
     if socket.is_empty() { socket = setting("TICO_CRED_SOCKET") }
     let found = credential(socket, repository_name(path), now_seconds())
+    if found.own {
+        let mine = own_credential(host, path)
+        if !mine.is_empty() { return (0, mine) }
+    }
     if found.token.is_empty() {
         std.sys.Stdio.eprintln(missing_token_line(found.reason))
         return (0, "quit=true\n")
@@ -467,7 +512,8 @@ priv fn gh_reply(args: Vec<str>) -> (u8, str)
     let repository = gh_repository(rest, setting("GH_REPO"))
     if repository.is_empty() { repository = origin_repository() }
     let found = credential(setting("TICO_CRED_SOCKET"), repository, now_seconds())
-    if found.token.is_empty() {
+    // Without a company token gh keeps the sign-in it has on this computer.
+    if found.token.is_empty() && !found.own {
         std.sys.Stdio.eprintln(missing_token_line(found.reason))
         return (1, "")
     }

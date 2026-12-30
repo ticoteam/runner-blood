@@ -23,8 +23,19 @@ priv fn bot_path(bot: str, relative: str, create: bool) -> str needs { std.sys.F
     ""
 }
 
-priv fn bot_read(bot: str, relative: str) -> Option<str> needs { std.sys.Fs } {
-    let path = bot_path(bot, relative, false)
+// Where a bot's own files are. A fixture is asked by the bot's name. A real
+// bot has its repository's folder, where a file may be a link to another one
+// in the same repository. An empty place holds nothing.
+priv fn care_path(place: str, relative: str) -> str needs { std.sys.Fs } {
+    if !place.starts_with("/") { return bot_path(place, relative, false) }
+    if !bundle_path(relative) { return "" }
+    let root = std.sys.Fs.resolve(place) catch { std.sys.IoError { .. } => return "" }
+    let found = std.sys.Fs.resolve("$root/$relative") catch { std.sys.IoError { .. } => return "" }
+    if found.starts_with("$root/") && !found.starts_with("$root/.git/") { found } else { "" }
+}
+
+priv fn bot_read(place: str, relative: str) -> Option<str> needs { std.sys.Fs } {
+    let path = care_path(place, relative)
     if path.is_empty() { return .None }
     let before = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
     if !(before.kind is .File) || before.nlink != 1 || before.len > 1000000 { return .None }
@@ -99,9 +110,8 @@ priv fn with_instruction_hash(attempt: std.json.Value) -> std.json.Value needs {
     out.finish()
 }
 
-priv fn bot_context(attempt: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
-    let bot = string(attempt, "bot")
-    let note = playbook_note(bot, attempt)
+priv fn bot_context(attempt: std.json.Value, place: str) -> std.json.Value needs { std.sys.Fs } {
+    let note = playbook_note(place, attempt)
     let out = std.json.object()
     if attempt is .Object { keys, values } {
         for i in 0..keys.len() {
@@ -141,10 +151,10 @@ priv fn bot_fixture(input: str) -> str needs { std.sys.Fs } {
         result.push("changed", json(std.json.encode(changed)))
         result.push("unpushed", .Bool(!changed.is_empty() && checkout_present(bot)))
     }
-    if action == "prompt" { result.push("text", .Str(runner.catalog.prompt(bot_context(request)))) }
+    if action == "prompt" { result.push("text", .Str(runner.catalog.prompt(bot_context(request, bot)))) }
     if action == "commands" {
         let assignments = field(request, "assignments")
-        let report = bot_command_readiness(runner.catalog.readiness(assignments), assignments)
+        let report = bot_command_readiness(runner.catalog.readiness(assignments), assignments, [])
         result.push("bots", field(report, "bots"))
     }
     if action == "ratio" { result.push("ratio", json(std.json.encode(playbook_ratio(string(request, "left"), string(request, "right"))))) }

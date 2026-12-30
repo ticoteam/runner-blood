@@ -1,0 +1,115 @@
+// Room for one more task worktree. A bot keeps a fixed number of them, and a
+// new task takes the place of the one that was idle longest, as long as
+// everything in that one is saved. Its branch stays, so a task that comes back
+// starts where it was.
+//
+// Work that is in no commit, commits that are on no remote, and anything that
+// cannot be read keep a worktree here for good. A person has to look at those.
+namespace runner
+
+priv const LSOF: str = "/usr/sbin/lsof"
+
+// The folders that programs on this computer work in, or nothing when that
+// cannot be known.
+priv fn folders_in_use() -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process } {
+    let found: Vec<str> = []
+    if is_present("/proc/self/cwd") {
+        let entries = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => return .None }
+        for entry in entries {
+            if entry.name.is_empty() || entry.name.byte(0) < '0' || entry.name.byte(0) > '9' { continue }
+            // It ended meanwhile, or belongs to another account.
+            let folder = std.sys.Fs.resolve("/proc/${entry.name}/cwd") catch { std.sys.IoError { .. } => continue }
+            if !found.contains(folder) { found.push(folder) }
+        }
+        return .Some(found)
+    }
+    let cmd = std.sys.command(LSOF)
+    cmd.args = ["-w", "-n", "-P", "-d", "cwd", "-F", "n"]
+    cmd.timeout_ns = 30000000000
+    let done = std.sys.Process.run(cmd) catch {
+        // It ends with 1 when one process could not be read, and lists the rest.
+        std.sys.Nonzero { output } => return cwd_lines(output.stdout),
+        std.sys.IoError { .. } => return .None,
+    }
+    cwd_lines(done.stdout)
+}
+
+priv fn cwd_lines(text: str) -> Option<Vec<str>> {
+    let found: Vec<str> = []
+    for line in text.split("\n") { if line.starts_with("n/") && !found.contains(line[1..line.len()]) { found.push(line[1..line.len()].clone()) } }
+    if found.is_empty() { .None } else { .Some(found) }
+}
+
+test "a list of working folders without any folder says nothing" {
+    assert cwd_lines("p12\nfcwd\nn/work/a b\np13\nfcwd\nn/work/a b\nn/\n") == .Some(["/work/a b", "/"])
+    assert cwd_lines("") is .None && cwd_lines("p12\nfcwd\n") is .None
+}
+
+priv fn used_below(folder: str, used: Vec<str>) -> bool {
+    for place in used { if place == folder || place.starts_with("$folder/") { return true } }
+    false
+}
+
+// Why this worktree must stay, or nothing when all of it is saved elsewhere.
+priv fn spare_refusal(path: str, task: str, common: str, env: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { Kept } {
+    let shared = asked_git(path, env, ["rev-parse", "--path-format=absolute", "--git-common-dir"])?
+    if (std.sys.Fs.resolve(shared) ?? "") != common { return "it belongs to another repository" }
+    if asked_git(path, env, ["symbolic-ref", "-q", "HEAD"])? != "refs/heads/${task_branch(task)}" { return "it is not on its task's branch" }
+    let own = git_folder(path, env)
+    if own.is_empty() { return "its Git folder cannot be read" }
+    for name in ["locked", "index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", FOLDER_MARK.clone()] {
+        if is_present("$own/$name") { return "Git is in the middle of something there" }
+    }
+    if !folder_marks(path).is_empty() { return "a turn's commits there were not looked over" }
+    if hides_edits(path, env)? { return "Git was told to hide changes there" }
+    if !asked_git(path, env, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])?.is_empty() { return "it has files that are in no commit" }
+    if !kept_ignored(path, env)?.is_empty() { return "it has ignored files that nothing can make again" }
+    if (folder_count(path, env, ["HEAD", "--not", "--remotes"]) ?? 1) != 0 { return "it has commits that are nowhere else" }
+    ""
+}
+
+priv struct SpareTree {
+    task: str
+    at: i64
+}
+
+// When a turn last used it. Each turn leaves its mark in the worktree's own
+// Git folder and takes it away again, which dates the folder.
+priv fn tree_used_at(path: str) -> i64 needs { std.sys.Fs } {
+    let (_, named) = cut_at(std.sys.Fs.read_text("$path/.git") ?? "", "gitdir: ")
+    let at: i64 = 0
+    for place in [path.clone(), below(path, named.trim())] {
+        if (try std.sys.Fs.lstat(place)) is .Ok(found) { at = std.num.max<i64>(at, found.modified.ns) }
+    }
+    at
+}
+
+// Take away as many saved and idle worktrees as it needs for one more, the
+// longest unused first. True when there is room now.
+priv fn spare_trees(root: str, main: str, bot: str, common: str, busy: Vec<str>, mut notes: Vec<str>) -> bool
+    needs { Local, std.sys.Fs, std.sys.Process } {
+    let left = task_trees(root)
+    if left < FOLDER_TREES { return true }
+    let .Some(used) = folders_in_use() else { return false }
+    let place = std.sys.Fs.resolve(root) ?? ""
+    if place.is_empty() { return false }
+    let idle: Vec<SpareTree> = []
+    for entry in std.sys.Fs.list(root) ?? [] {
+        let path = "$root/${entry.name}"
+        if entry.name.starts_with(PARKED_TREE) || !is_folder(path) || !is_present("$path/.git") || busy.contains(entry.name) || used_below("$place/${entry.name}", used) { continue }
+        idle.push(SpareTree { task: entry.name.clone(), at: tree_used_at(path) })
+    }
+    idle.sort_by { a, b => a.at.cmp(b.at) }
+    let env = folder_alone()
+    for tree in idle {
+        if left < FOLDER_TREES { break }
+        let path = "$root/${tree.task}"
+        let why = spare_refusal(path, tree.task, common, env) catch { Kept { .. } => "Git could not look at it" }
+        if !why.is_empty() { continue }
+        // Without force, Git itself refuses one that changed since.
+        if !work_git_for(main, env, ["worktree", "remove", path.clone()], 60).ok { continue }
+        left -= 1
+        notes.push("$bot: removed the idle worktree of task ${tree.task} to make room for another; all of it was saved")
+    }
+    left < FOLDER_TREES
+}

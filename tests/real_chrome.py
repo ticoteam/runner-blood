@@ -118,6 +118,8 @@ def reading(b):
     assert 'button "Pressed"' not in text
     b.click("Press me")
     assert 'button "Pressed"' in b.do("read")["text"]
+    b.refuse("bad_request", "point", x=-1, y=5)
+    b.do("point", x=2, y=2)
     b.refuse("navigation_failed", "open", url=b.tls.at("/", "nowhere.tico-fixture.test"))
     b.refuse("bad_request", "open", url="file:///etc/hosts")
     b.refuse("bad_request", "open", url="chrome://version")

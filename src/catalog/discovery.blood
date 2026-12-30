@@ -89,6 +89,15 @@ priv fn release_text(banner: str) -> str {
     "${numbers[0]}.${numbers[1]}.${numbers[2]}"
 }
 
+// Whether a banner names this release or a later one.
+pub fn release_from(banner: str, major: u64, minor: u64, patch: u64) -> bool {
+    let numbers = version(banner)
+    if numbers.len() < 3 { return false }
+    if numbers[0] != major { return numbers[0] > major }
+    if numbers[1] != minor { return numbers[1] > minor }
+    numbers[2] >= patch
+}
+
 // A release that did not say its version still runs. Refusing it would stop
 // every bot when a vendor changes the wording of its banner.
 pub fn version_problem(id: str, banner: str, broken: std.json.Value) -> str {

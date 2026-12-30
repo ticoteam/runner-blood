@@ -483,15 +483,19 @@ priv fn task_branch(task: str) -> str { "tico-session/$task" }
 priv fn task_trees(root: str) -> u64 needs { std.sys.Fs } {
     let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return 0 }
     let n: u64 = 0
-    for entry in entries { if !entry.name.starts_with(PARKED_TREE) && is_folder("$root/${entry.name}") { n += 1 } }
+    for entry in entries {
+        if entry.name.starts_with(PARKED_TREE) { continue }
+        if is_folder("$root/${entry.name}") && is_present("$root/${entry.name}/.git") { n += 1 }
+    }
     n
 }
 
 // One task keeps one worktree and branch from turn to turn, so its unfinished
 // files are there next time. An existing one is used only when Git agrees
-// that it belongs to this bot's folder and was made whole.
-priv fn task_tree(projects: str, main: str, bot: str, task: str, env: Vec<str>) -> TaskTree
-    needs { std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
+// that it belongs to this bot's folder and was made whole. `busy` names the
+// tasks whose worktrees somebody still needs.
+priv fn task_tree(projects: str, main: str, bot: str, task: str, env: Vec<str>, busy: Vec<str>, mut notes: Vec<str>) -> TaskTree
+    needs { Local, std.sys.Fs, std.sys.Process, runner.isolation.Probe } {
     if !is_folder(main) || !is_folder("$main/.git") { return tree_problem("missing", "the bot's checkout is missing") }
     let shared = work_git_for(main, env, ["rev-parse", "--path-format=absolute", "--git-common-dir"], 15)
     if !shared.ok { return tree_failed(shared, "can't read the bot's checkout") }
@@ -530,8 +534,8 @@ priv fn task_tree(projects: str, main: str, bot: str, task: str, env: Vec<str>) 
             return tree_problem("other", "$path already exists and is not a worktree; left as it is")
         }
     }
-    if task_trees(root) >= FOLDER_TREES {
-        return tree_problem("other", "this bot already holds $FOLDER_TREES session worktrees: an idle one goes within a few minutes")
+    if !spare_trees(root, main, bot, common, busy, mut notes) {
+        return tree_problem("other", "this bot already holds $FOLDER_TREES session worktrees, and each is in use or holds work that is saved nowhere else")
     }
     let (level, _, free) = runner.worktrees.disk_state(main)
     if level != "unknown" && free < FOLDER_FLOOR {
@@ -614,7 +618,7 @@ priv fn folder_place(ask: std.json.Value) -> std.json.Value
         folder_signed(mut access, ask)
     } else if !task.is_empty() {
         let tree = if waiting { tree_problem("other", "its refreshed product files are not pushed yet") }
-            else { task_tree(string(ask, "projects"), main, string(ask, "bot"), task, access.env) }
+            else { task_tree(string(ask, "projects"), main, string(ask, "bot"), task, access.env, texts(field(ask, "busy")), mut notes) }
         folder = "${string(ask, "projects")}/sessions/bot-${string(ask, "bot")}/$task"
         if tree.problem.is_empty() {
             out.push("session_problem", .Str(folder_sync(folder, mut access, ask, mut had)))
@@ -1279,10 +1283,10 @@ priv fn folder_first_push(folder: str, repository: str) -> str
 priv fn tree_unsaved(folder: str, env: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } {
     let place = git_folder(folder, env)
     if place.is_empty() { return "Git could not look at it" }
-    for name in ["locked", "index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"] {
+    for name in ["locked", "index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", FOLDER_MARK.clone()] {
         if is_present("$place/$name") { return "Git is not done with it" }
     }
-    let state = work_git_for(folder, env, ["status", "--porcelain"], 60)
+    let state = work_git_for(folder, env, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], 60)
     if !state.ok { return "Git could not look at it" }
     if !state.out.trim().is_empty() { return "it has files that are in no commit" }
     // An ignored file can be a person's only copy, so it keeps the folder. What
@@ -1294,17 +1298,11 @@ priv fn tree_unsaved(folder: str, env: Vec<str>) -> str needs { std.sys.Fs, std.
     if hidden { "it has files whose edits Git does not show" } else { "" }
 }
 
-// Whether a process stands in this folder, where the system says so.
-priv fn tree_worked_in(folder: str) -> bool needs { std.sys.Fs } {
+// Whether a program works in this folder. What cannot be known counts as yes.
+priv fn tree_worked_in(folder: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     let real = std.sys.Fs.resolve(folder) catch { std.sys.IoError { .. } => return true }
-    let entries = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => return false }
-    for entry in entries {
-        let first = entry.name.byte(0)
-        if first < '0' || first > '9' { continue }
-        let at = std.sys.Fs.resolve("/proc/${entry.name}/cwd") catch { std.sys.IoError { .. } => continue }
-        if stands_in(at, real) { return true }
-    }
-    false
+    let .Some(used) = folders_in_use() else { return true }
+    used_below(real, used)
 }
 
 // A worktree goes only when nothing is lost with it. That of a finished task
@@ -1314,6 +1312,7 @@ priv fn tree_worked_in(folder: str) -> bool needs { std.sys.Fs } {
 priv fn tree_remove(main: str, folder: str, task: str, env: Vec<str>, finished: bool) -> str needs { std.sys.Fs, std.sys.Process } {
     let why = tree_unsaved(folder, env)
     if !why.is_empty() { return why }
+    if !finished && !folder_marks(folder).is_empty() { return "a turn's commits there were not looked over" }
     if (folder_count(folder, env, ["HEAD", "--not", "--remotes"]) ?? 1) != 0 {
         let on = work_git_for(folder, env, ["symbolic-ref", "-q", "--short", "HEAD"], 15).out.trim()
         if finished || on != task_branch(task) { return "it has commits that are nowhere else" }
